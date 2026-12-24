@@ -969,6 +969,60 @@ pub extern "C" fn rust_w2_handle_soa_combined(n: u32, pct: u32, pattern: u32, se
     }
 }
 
+// Verification exports are outside every timed phase. They expose the exact
+// five f32 words per live row, preserving dense iteration order across layouts.
+fn write_field_bits(rows: impl Iterator<Item = [f32; 5]>, out: *mut u32, capacity: u32) -> u32 {
+    let mut written = 0usize;
+    for row in rows {
+        assert!(written + 5 <= capacity as usize);
+        for value in row {
+            unsafe { *out.add(written) = value.to_bits(); }
+            written += 1;
+        }
+    }
+    written as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w3_aos_field_bits(w: *const RustW3Aos, out: *mut u32, capacity: u32) -> u32 {
+    write_field_bits((*w).rows.iter().map(|p| [p.px, p.py, p.vx, p.vy, p.life]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w3_vec_soa_field_bits(w: *const RustW3VecSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    write_field_bits((0..w.life.len()).map(|i| [w.pos[i][0], w.pos[i][1], w.vel[i][0], w.vel[i][1], w.life[i]]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w3_scalar_soa_field_bits(w: *const RustW3ScalarSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    write_field_bits((0..w.life.len()).map(|i| [w.px[i], w.py[i], w.vx[i], w.vy[i], w.life[i]]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w3_id_soa_field_bits(w: *const RustW3IdSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    write_field_bits((0..w.life.len()).map(|i| [w.pos[i][0], w.pos[i][1], w.vel[i][0], w.vel[i][1], w.life[i]]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w2_aos_field_bits(w: *const RustW2Aos, out: *mut u32, capacity: u32) -> u32 {
+    write_field_bits((*w).rows.iter().map(|p| [p.px, p.py, p.vx, p.vy, p.life]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w2_scalar_soa_field_bits(w: *const RustW2ScalarSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    write_field_bits((0..w.life.len()).map(|i| [w.px[i], w.py[i], w.vx[i], w.vy[i], w.life[i]]), out, capacity)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_w2_handle_soa_field_bits(w: *const RustW2HandleSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    write_field_bits((0..w.life.len()).map(|i| [w.pos[i][0], w.pos[i][1], w.vel[i][0], w.vel[i][1], w.life[i]]), out, capacity)
+}
+
 #[repr(C)]
 pub struct W4Slice<T> {
     data: *const T,

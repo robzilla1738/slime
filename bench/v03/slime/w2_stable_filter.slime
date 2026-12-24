@@ -152,6 +152,22 @@ pub fn w2_checksum_plain(mut w: FilterWorld) -> i32 {
     checksum
 }
 
+// Verification only. Includes every surviving row and field in stable order.
+@export
+@no_alloc
+pub fn w2_field_bits(mut w: FilterWorld, mut out: [u32]) -> u32 {
+    let mut i = 0u32
+    for _, p in w.particles {
+        out[i] = p.pos.x.to_bits()
+        out[i + 1u32] = p.pos.y.to_bits()
+        out[i + 2u32] = p.vel.x.to_bits()
+        out[i + 3u32] = p.vel.y.to_bits()
+        out[i + 4u32] = p.life.to_bits()
+        i += 5u32
+    }
+    i
+}
+
 @export
 @no_alloc
 pub fn w2_checksum_handles(mut w: FilterWorld) -> i32 {

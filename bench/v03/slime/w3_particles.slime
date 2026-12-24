@@ -127,6 +127,23 @@ pub fn w3_checksum(mut w: ParticleWorld) -> i32 {
     checksum
 }
 
+// Verification only. Writes every live f32 field in stable row order as its
+// exact IEEE-754 word. The caller provides at least 5 * particles.len() words.
+@export
+@no_alloc
+pub fn w3_field_bits(mut w: ParticleWorld, mut out: [u32]) -> u32 {
+    let mut i = 0u32
+    for _, p in w.particles {
+        out[i] = p.pos.x.to_bits()
+        out[i + 1u32] = p.pos.y.to_bits()
+        out[i + 2u32] = p.vel.x.to_bits()
+        out[i + 3u32] = p.vel.y.to_bits()
+        out[i + 4u32] = p.life.to_bits()
+        i += 5u32
+    }
+    i
+}
+
 @export
 pub fn w3_combined(n: u32, ticks: u32, seed: u32) -> i32 {
     let mut particles = table.<Particle>.with_capacity(n)
