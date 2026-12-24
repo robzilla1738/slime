@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 mod reuse;
@@ -12,10 +13,10 @@ use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap, Span,
 };
-use slime_hir::{lower_module_for_target, DefHash, DefId, Hasher, HirModule, ModuleId};
+use slime_hir::{lower_module_for_target, DefHash, DefId, HirModule, ModuleId};
 use slime_syntax::{format_source, parse};
 
-use crate::hash::{compute_def_fingerprints, FileFingerprints};
+use crate::hash::{compute_def_fingerprints, fn_key, FileFingerprints};
 use crate::index::{CompletionItem, DocumentSymbol, FileIndex, HoverInfo, Location};
 use crate::workspace::WorkspaceState;
 
@@ -80,7 +81,7 @@ struct FileEntry {
     path: String,
     text: String,
     revision: u64,
-    content_hash: DefHash,
+    gpu_functions: BTreeSet<String>,
     target: TargetKind,
     verified: Option<slime_mir::Module>,
     fingerprints: FileFingerprints,
@@ -95,7 +96,7 @@ pub struct SlimeDb {
     next_file_id: u32,
     path_to_id: BTreeMap<String, FileId>,
     files: BTreeMap<FileId, FileEntry>,
-    source_map: SourceMap,
+    source_map: OnceLock<SourceMap>,
     total_updates: u64,
     total_cache_hits: u64,
     total_checks_run: u64,
@@ -115,7 +116,7 @@ impl SlimeDb {
             next_file_id: 0,
             path_to_id: BTreeMap::new(),
             files: BTreeMap::new(),
-            source_map: SourceMap::new(),
+            source_map: OnceLock::new(),
             total_updates: 0,
             total_cache_hits: 0,
             total_checks_run: 0,
@@ -147,13 +148,12 @@ impl SlimeDb {
         let text = text.into();
         self.total_updates += 1;
 
-        let content_hash = hash_bytes(text.as_bytes());
         let existing_id = self.path_to_id.get(&path).copied();
 
         // Fast path 1: byte-identical content — zero parse, zero lower, zero check.
         if let Some(fid) = existing_id {
             if let Some(entry) = self.files.get_mut(&fid) {
-                if entry.content_hash == content_hash && entry.text == text && entry.target == target {
+                if entry.target == target && entry.text == text {
                     entry.revision += 1;
                     self.total_cache_hits += 1;
                     return UpdateReport {
@@ -183,7 +183,7 @@ impl SlimeDb {
             self.path_to_id.insert(path.clone(), id);
             id
         });
-        self.rebuild_source_map(&path, &text, fid);
+        self.source_map.take();
 
         let parsed = parse(fid, &text);
         let parse_diags: Vec<Diagnostic> = parsed.diagnostics.as_slice().to_vec();
@@ -216,6 +216,7 @@ impl SlimeDb {
             self.total_checks_run += 1;
         }
         let mut verified = None;
+        let mut gpu_functions = BTreeSet::new();
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
             // MIR includes source spans and whole-program contracts. Rebuild it
             // even after trivia edits so the saved artifact always matches.
@@ -226,8 +227,29 @@ impl SlimeDb {
                 Ok(module)
             });
             if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
-                if let Err(errors) = slime_lower::lower_to_gpu(&path, &hir, &check) {
-                    check.diagnostics.extend(errors);
+                // Successful GPU lowering enumerates all transitive helpers.
+                // Reuse its clean verdict only when the checker reused each
+                // of these bodies and no interface or layout changed.
+                if let Some(old) = prev.filter(|old| {
+                    signatures.is_empty()
+                        && !old.gpu_functions.is_empty()
+                        && old.gpu_functions.is_subset(&reuse.keys)
+                }) {
+                    gpu_functions.clone_from(&old.gpu_functions);
+                } else {
+                    match slime_lower::lower_to_gpu(&path, &hir, &check) {
+                        Ok(module) => {
+                            // A name can also belong to a method. Track every
+                            // matching definition, including qualified names.
+                            let names: BTreeSet<_> = module.functions.iter()
+                                .map(|function| function.name.as_str())
+                                .collect();
+                            gpu_functions.extend(hir.fns.values()
+                                .filter(|function| names.contains(function.name.as_str()))
+                                .map(|function| fn_key(&hir, function)));
+                        }
+                        Err(errors) => check.diagnostics.extend(errors),
+                    }
                 }
             }
             match result {
@@ -269,7 +291,7 @@ impl SlimeDb {
             elapsed_us: 0,
         };
         self.files.insert(fid, FileEntry {
-            path, text, revision, content_hash, target, verified, fingerprints, parse_diags,
+            path, text, revision, gpu_functions, target, verified, fingerprints, parse_diags,
             hir, check, index,
         });
         drop(prior);
@@ -288,7 +310,7 @@ impl SlimeDb {
             return false;
         };
         self.files.remove(&fid);
-        self.rebuild_source_map("", "", fid);
+        self.source_map.take();
         true
     }
 
@@ -309,7 +331,18 @@ impl SlimeDb {
 
     /// Returns a snapshot [`SourceMap`] containing all loaded files.
     pub fn source_map(&self) -> &SourceMap {
-        &self.source_map
+        self.source_map.get_or_init(|| {
+            let mut sources = SourceMap::new();
+            for idx in 0..self.next_file_id {
+                if let Some(entry) = self.files.get(&FileId(idx)) {
+                    sources.add_file(entry.path.clone(), entry.text.clone());
+                } else {
+                    // Preserve FileId indices when a file is closed.
+                    sources.add_file(String::new(), String::new());
+                }
+            }
+            sources
+        })
     }
 
     /// Returns all parse, HIR, and type/safety diagnostics for `file`.
@@ -326,9 +359,12 @@ impl SlimeDb {
     /// Renders diagnostics for `file` as human-readable terminal text.
     pub fn diagnostics_human(&self, file: FileId) -> String {
         let diags = self.diagnostics(file);
+        if diags.is_empty() {
+            return String::new();
+        }
         render_diagnostics_human(
             &diags,
-            &self.source_map,
+            self.source_map(),
             RenderConfig {
                 color: ColorMode::Never,
                 ..RenderConfig::default()
@@ -339,7 +375,10 @@ impl SlimeDb {
     /// Renders diagnostics for `file` as structured JSON.
     pub fn diagnostics_json(&self, file: FileId) -> String {
         let diags = self.diagnostics(file);
-        render_diagnostics_json(&diags, &self.source_map)
+        if diags.is_empty() {
+            return "[]".to_owned();
+        }
+        render_diagnostics_json(&diags, self.source_map())
     }
 
     /// Returns semantic hover information at byte offset `offset` inside `file`.
@@ -504,22 +543,6 @@ impl SlimeDb {
         }
     }
 
-    fn rebuild_source_map(&mut self, updated_path: &str, updated_text: &str, updated_id: FileId) {
-        let mut sm = SourceMap::new();
-        for idx in 0..self.next_file_id {
-            let fid = FileId(idx);
-            if fid == updated_id {
-                sm.add_file(updated_path.to_string(), updated_text.to_string());
-            } else if let Some(entry) = self.files.get(&fid) {
-                sm.add_file(entry.path.clone(), entry.text.clone());
-            } else {
-                // Keep empty tombstone slot so FileId indices never shift after remove_file.
-                sm.add_file(String::new(), String::new());
-            }
-        }
-        self.source_map = sm;
-    }
-
     /// Accesses the lowered [`HirModule`] for `file`.
     pub fn hir(&self, file: FileId) -> Option<&HirModule> {
         self.files.get(&file).map(|e| &e.hir)
@@ -537,7 +560,7 @@ impl SlimeDb {
 
     /// Helper returning 1-based `(start_line, start_col), (end_line, end_col)` via `SourceMap`.
     pub fn span_line_col(&self, span: Span) -> Option<((usize, usize), (usize, usize))> {
-        let sf = self.source_map.get(span.file)?;
+        let sf = self.source_map().get(span.file)?;
         let (s, e) = sf.span_line_cols(span);
         Some(((s.line, s.column), (e.line, e.column)))
     }
@@ -583,12 +606,6 @@ fn diff_fingerprints(
     }
 
     (changed_sigs, changed_bodies)
-}
-
-fn hash_bytes(bytes: &[u8]) -> DefHash {
-    let mut h = Hasher::new();
-    h.write_bytes(bytes);
-    h.finish()
 }
 
 fn json_escape(s: &str) -> String {

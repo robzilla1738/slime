@@ -218,8 +218,11 @@ fn remove_file_preserves_remaining_file_ids_in_source_map() {
     let f0 = db.set_file("a.slime", "fn a() -> i32 { 1 }\n").file;
     let f1 = db.set_file("b.slime", "fn b() -> i32 { true }\n").file;
     assert_ne!(f0, f1);
+    assert_eq!(db.source_map().get(f0).unwrap().name(), "a.slime");
     assert!(db.remove_file("a.slime"));
+    assert_eq!(db.source_map().get(f0).unwrap().source(), "");
     let _ = db.set_file("b.slime", "fn b() -> i32 { true }\n\n");
+    assert_eq!(db.source_map().get(f1).unwrap().source(), db.source(f1).unwrap());
     let diags = db.diagnostics(f1);
     assert!(!diags.is_empty());
     let rendered = db.diagnostics_human(f1);
@@ -280,4 +283,31 @@ test "positive" { assert use_seed(2) > 0 }
         assert_eq!(db.goto_definition(id, pos), cold.goto_definition(id, pos));
         assert_eq!(db.references(id, pos), cold.references(id, pos));
     }
+}
+
+#[test]
+fn editing_a_transitive_gpu_helper_invalidates_cached_shader_checks() {
+    let source = r#"fn leaf(x: u32) -> u32 { x + 1u32 }
+fn helper(x: u32) -> u32 { leaf(x) }
+@gpu(compute)
+@workgroup_size(1)
+fn on_gpu(@storage(read_write) out: [u32]) { out[0u32] = helper(3u32) }
+fn cpu() -> u32 { 7u32 }
+"#;
+    let mut db = SlimeDb::new();
+    let id = db.set_file("gpu", source).file;
+    assert!(db.diagnostics(id).is_empty(), "{}", db.diagnostics_human(id));
+    let cpu_edit = source.replace("7u32", "42u32");
+    let report = db.set_file("gpu", &cpu_edit);
+    assert_eq!(report.rechecked_defs, ["fn:cpu"]);
+    assert!(db.diagnostics(id).is_empty());
+    let gpu_edit = cpu_edit.replace("x + 1u32", "let message = \"gpu\"\n    x + 1u32");
+    db.set_file("gpu", &gpu_edit);
+    let mut cold = SlimeDb::new();
+    let clean_id = cold.set_file("gpu", gpu_edit).file;
+    assert_eq!(db.diagnostics_json(id), cold.diagnostics_json(clean_id));
+    assert!(db.diagnostics_human(id).contains("E0529"), "{}", db.diagnostics_human(id));
+    assert!(db.verified_mir(id).is_none());
+    db.set_file("gpu", cpu_edit);
+    assert!(db.diagnostics(id).is_empty());
 }
