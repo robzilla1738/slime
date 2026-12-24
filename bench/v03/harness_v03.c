@@ -23,6 +23,10 @@ extern void w3_reset_in_place(SlimeW3World *w, uint32_t seed);
 extern void w3_update(SlimeW3World *w, uint32_t ticks);
 extern int32_t w3_checksum(SlimeW3World *w);
 extern int32_t w3_combined(uint32_t n, uint32_t ticks, uint32_t seed);
+extern int32_t rust_w3_aos_combined(uint32_t n, uint32_t ticks, uint32_t seed);
+extern int32_t rust_w3_vec_soa_combined(uint32_t n, uint32_t ticks, uint32_t seed);
+extern int32_t rust_w3_scalar_soa_combined(uint32_t n, uint32_t ticks, uint32_t seed);
+extern int32_t rust_w3_id_soa_combined(uint32_t n, uint32_t ticks, uint32_t seed);
 
 extern void *rust_w3_aos_new(uint32_t n, uint32_t seed);
 extern void rust_w3_aos_reset(void *w, uint32_t seed);
@@ -54,6 +58,9 @@ extern void w2_filter_only(SlimeW2World *w);
 extern int32_t w2_checksum_plain(SlimeW2World *w);
 extern int32_t w2_checksum_handles(SlimeW2World *w);
 extern int32_t w2_combined(uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
+extern int32_t rust_w2_aos_combined(uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
+extern int32_t rust_w2_scalar_soa_combined(uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
+extern int32_t rust_w2_handle_soa_combined(uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
 
 extern void *rust_w2_aos_new(uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
 extern void rust_w2_aos_filter(void *w);
@@ -122,35 +129,16 @@ int main(int argc, char **argv) {
     (void)a3;
     uint32_t n = a0, ticks = a1, seed = a2;
     if (strcmp(phase, "combined_full") == 0 || strcmp(phase, "combined") == 0) {
+        int32_t (*combined)(uint32_t, uint32_t, uint32_t) = NULL;
+        if (strcmp(var, "slime_soa") == 0) combined = w3_combined;
+        else if (strcmp(var, "rust_aos") == 0) combined = rust_w3_aos_combined;
+        else if (strcmp(var, "rust_vec_soa") == 0) combined = rust_w3_vec_soa_combined;
+        else if (strcmp(var, "rust_scalar_soa") == 0) combined = rust_w3_scalar_soa_combined;
+        else if (strcmp(var, "rust_id_soa") == 0) combined = rust_w3_id_soa_combined;
+        else { fprintf(stderr, "unknown w3 variant %s\n", var); return 2; }
         for (uint32_t k = 0; k < repeat; k++) {
             uint64_t t0 = now_ns();
-            int32_t chk = 0;
-            if (strcmp(var, "slime_soa") == 0) {
-                chk = w3_combined(n, ticks, seed);
-            } else if (strcmp(var, "rust_aos") == 0) {
-                void *w = rust_w3_aos_new(n, seed);
-                rust_w3_aos_update(w, ticks);
-                chk = rust_w3_aos_checksum(w);
-                rust_w3_aos_free(w);
-            } else if (strcmp(var, "rust_vec_soa") == 0) {
-                void *w = rust_w3_vec_soa_new(n, seed);
-                rust_w3_vec_soa_update(w, ticks);
-                chk = rust_w3_vec_soa_checksum(w);
-                rust_w3_vec_soa_free(w);
-            } else if (strcmp(var, "rust_scalar_soa") == 0) {
-                void *w = rust_w3_scalar_soa_new(n, seed);
-                rust_w3_scalar_soa_update(w, ticks);
-                chk = rust_w3_scalar_soa_checksum(w);
-                rust_w3_scalar_soa_free(w);
-            } else if (strcmp(var, "rust_id_soa") == 0) {
-                void *w = rust_w3_id_soa_new(n, seed);
-                rust_w3_id_soa_update(w, ticks);
-                chk = rust_w3_id_soa_checksum(w);
-                rust_w3_id_soa_free(w);
-            } else {
-                fprintf(stderr, "unknown w3 variant %s\n", var);
-                return 2;
-            }
+            int32_t chk = combined(n, ticks, seed);
             uint64_t t1 = now_ns();
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
         }
@@ -310,30 +298,15 @@ int main(int argc, char **argv) {
 #elif defined(V03_W2)
     uint32_t n = a0, pct = a1, pat = a2, seed = a3;
     if (strcmp(phase, "combined") == 0) {
+        int32_t (*combined)(uint32_t, uint32_t, uint32_t, uint32_t) = NULL;
+        if (strcmp(var, "slime_soa") == 0) combined = w2_combined;
+        else if (strcmp(var, "rust_aos") == 0) combined = rust_w2_aos_combined;
+        else if (strcmp(var, "rust_scalar_soa") == 0) combined = rust_w2_scalar_soa_combined;
+        else if (strcmp(var, "rust_handle_soa") == 0) combined = rust_w2_handle_soa_combined;
+        else { fprintf(stderr, "unknown w2 variant %s\n", var); return 2; }
         for (uint32_t k = 0; k < repeat; k++) {
             uint64_t t0 = now_ns();
-            int32_t chk = 0;
-            if (strcmp(var, "slime_soa") == 0) {
-                chk = w2_combined(n, pct, pat, seed);
-            } else if (strcmp(var, "rust_aos") == 0) {
-                void *w = rust_w2_aos_new(n, pct, pat, seed);
-                rust_w2_aos_filter(w);
-                chk = rust_w2_aos_checksum(w);
-                rust_w2_aos_free(w);
-            } else if (strcmp(var, "rust_scalar_soa") == 0) {
-                void *w = rust_w2_scalar_soa_new(n, pct, pat, seed);
-                rust_w2_scalar_soa_filter(w);
-                chk = rust_w2_scalar_soa_checksum(w);
-                rust_w2_scalar_soa_free(w);
-            } else if (strcmp(var, "rust_handle_soa") == 0) {
-                void *w = rust_w2_handle_soa_new(n, pct, pat, seed, 0);
-                rust_w2_handle_soa_filter(w);
-                chk = rust_w2_handle_soa_checksum_plain(w);
-                rust_w2_handle_soa_free(w);
-            } else {
-                fprintf(stderr, "unknown w2 variant %s\n", var);
-                return 2;
-            }
+            int32_t chk = combined(n, pct, pat, seed);
             uint64_t t1 = now_ns();
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
         }
@@ -453,12 +426,13 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(phase, "combined_legacy") == 0) {
+        int64_t (*combined)(uint32_t, uint32_t) = NULL;
+        if (strcmp(var, "slime_native") == 0) combined = w4_combined_legacy;
+        else if (strcmp(var, "rust_native") == 0) combined = rust_w4_combined_legacy;
+        else { fprintf(stderr, "unknown w4 variant %s\n", var); return 2; }
         for (uint32_t k = 0; k < repeat; k++) {
             uint64_t t0 = now_ns();
-            int64_t chk = 0;
-            if (strcmp(var, "slime_native") == 0) chk = w4_combined_legacy(n, seed);
-            else if (strcmp(var, "rust_native") == 0) chk = rust_w4_combined_legacy(n, seed);
-            else { fprintf(stderr, "unknown w4 variant %s\n", var); return 2; }
+            int64_t chk = combined(n, seed);
             uint64_t t1 = now_ns();
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
         }

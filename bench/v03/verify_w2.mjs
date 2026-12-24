@@ -68,12 +68,37 @@ export function readVerifiedRun(dir) {
   assert.ok(["v03", "all"].includes(manifest.suite));
   assert.ok(Number.isSafeInteger(manifest.config.blocks_requested) && manifest.config.blocks_requested >= 2);
   assert.ok(Number.isSafeInteger(manifest.config.warm_process_reps) && manifest.config.warm_process_reps >= 0);
+  verifyRecordedEligibility(manifest, registration);
   const trials = path.join(dir, "trials.jsonl");
   assert.equal(sha256File(trials), manifest.trials_sha256);
   const summary = summarizeRunData(manifest, parseTrialsJsonl(fs.readFileSync(trials, "utf8")),
     { resamples: manifest.config.bootstrap_resamples });
   assert.equal(fs.readFileSync(path.join(dir, "summary.json"), "utf8"), JSON.stringify(summary, null, 2) + "\n");
   return { manifest, summary, contract };
+}
+
+export function verifyRecordedEligibility(manifest, registration) {
+  if (!manifest.publishable) return false;
+  assert.equal(manifest.run_class, "clean_verified", "publishable run class");
+  assert.equal(manifest.input_class, "public_development", "public kernel input class");
+  assert.deepEqual(manifest.unavailable_comparators,
+    registration.comparators_unavailable, "registered unavailable comparators");
+  assert.deepEqual(manifest.comparators, ["slime", "rust"], "recorded comparison arms");
+  assert.equal(manifest.config.full_strata, true, "complete registered strata");
+  assert.ok(manifest.config.warmup_blocks >= 2, "at least two warmup blocks");
+  assert.ok(manifest.config.warm_process_reps >= 2, "at least two warm process repetitions");
+  assert.ok(manifest.config.bootstrap_resamples >= 10000, "registered bootstrap count");
+  const { git, cli, harness } = manifest.provenance ?? {};
+  assert.equal(manifest.provenance?.publishable, true, "provenance eligibility");
+  assert.equal(git?.git_dirty, false, "clean compiler tree");
+  assert.equal(harness?.git_dirty, false, "clean harness tree");
+  assert.equal(cli?.stale, false, "fresh compiler");
+  assert.equal(cli?.rebuilt, true, "compiler rebuild recorded");
+  assert.equal(cli?.profile, "release", "release compiler");
+  assert.equal(git?.git_rev, manifest.git_sha, "compiler revision");
+  assert.equal(git?.git_tree_sha, manifest.git_tree_sha, "compiler tree");
+  assert.equal(cli?.sha256, manifest.cli_sha256, "compiler binary digest");
+  return true;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

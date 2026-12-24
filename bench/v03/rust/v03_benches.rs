@@ -917,3 +917,54 @@ pub extern "C" fn rust_w4_combined_legacy(n: u32, seed: u32) -> i64 {
         .wrapping_add(conflicts.wrapping_mul(11))
         .wrapping_add(total_cents)
 }
+
+// Match Slime's combined entry boundary. Each C trial calls one exported
+// function that owns construction, update/filter, checksum and teardown.
+macro_rules! combined_w3 {
+    ($name:ident, $new:ident, $update:ident, $checksum:ident, $free:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $name(n: u32, ticks: u32, seed: u32) -> i32 {
+            let world = $new(n, seed);
+            unsafe {
+                $update(world, ticks);
+                let checksum = $checksum(world);
+                $free(world);
+                checksum
+            }
+        }
+    };
+}
+
+combined_w3!(rust_w3_aos_combined, rust_w3_aos_new, rust_w3_aos_update, rust_w3_aos_checksum, rust_w3_aos_free);
+combined_w3!(rust_w3_vec_soa_combined, rust_w3_vec_soa_new, rust_w3_vec_soa_update, rust_w3_vec_soa_checksum, rust_w3_vec_soa_free);
+combined_w3!(rust_w3_scalar_soa_combined, rust_w3_scalar_soa_new, rust_w3_scalar_soa_update, rust_w3_scalar_soa_checksum, rust_w3_scalar_soa_free);
+combined_w3!(rust_w3_id_soa_combined, rust_w3_id_soa_new, rust_w3_id_soa_update, rust_w3_id_soa_checksum, rust_w3_id_soa_free);
+
+macro_rules! combined_w2 {
+    ($name:ident, $new:ident, $filter:ident, $checksum:ident, $free:ident) => {
+        #[no_mangle]
+        pub extern "C" fn $name(n: u32, pct: u32, pattern: u32, seed: u32) -> i32 {
+            let world = $new(n, pct, pattern, seed);
+            unsafe {
+                $filter(world);
+                let checksum = $checksum(world);
+                $free(world);
+                checksum
+            }
+        }
+    };
+}
+
+combined_w2!(rust_w2_aos_combined, rust_w2_aos_new, rust_w2_aos_filter, rust_w2_aos_checksum, rust_w2_aos_free);
+combined_w2!(rust_w2_scalar_soa_combined, rust_w2_scalar_soa_new, rust_w2_scalar_soa_filter, rust_w2_scalar_soa_checksum, rust_w2_scalar_soa_free);
+
+#[no_mangle]
+pub extern "C" fn rust_w2_handle_soa_combined(n: u32, pct: u32, pattern: u32, seed: u32) -> i32 {
+    let world = rust_w2_handle_soa_new(n, pct, pattern, seed, 0);
+    unsafe {
+        rust_w2_handle_soa_filter(world);
+        let checksum = rust_w2_handle_soa_checksum_plain(world);
+        rust_w2_handle_soa_free(world);
+        checksum
+    }
+}
