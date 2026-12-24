@@ -9,7 +9,7 @@ use std::{
 pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
     let needs = |name: &str| ir.contains(&format!("call float @__slime_{name}f("));
     let wide = |name: &str| ir.contains(&format!("call double @__slime_{name}("));
-    let names = ["pow", "exp", "log", "atan2", "tan", "sin", "cos", "round"];
+    let names = ["pow", "exp", "log", "log2", "atan2", "tan", "sin", "cos", "round"];
     if !names.iter().any(|name| needs(name) || wide(name)) {
         return Ok(false);
     }
@@ -56,6 +56,12 @@ pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
     }
     if wide("log") {
         stage!("log.c", "log_data.h", "log_data.c");
+    }
+    if needs("log2") {
+        stage!("log2f.c", "log2f_data.h", "log2f_data.c");
+    }
+    if wide("log2") {
+        stage!("log2.c", "log2_data.h", "log2_data.c");
     }
     if needs("atan2") {
         stage!("atan2f.c", "atanf.c");

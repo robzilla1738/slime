@@ -257,6 +257,7 @@ impl JitHostState {
             ("slime_rt_f32_cos", rt_f32_cos as *const u8),
             ("slime_rt_f32_exp", rt_f32_exp as *const u8),
             ("slime_rt_f32_log", rt_f32_log as *const u8),
+            ("slime_rt_f32_log2", rt_f32_log2 as *const u8),
             ("slime_rt_f32_tan", rt_f32_tan as *const u8),
             ("slime_rt_f32_atan2", rt_f32_atan2 as *const u8),
             ("slime_rt_f64_min", rt_f64_min as *const u8),
@@ -267,6 +268,7 @@ impl JitHostState {
             ("slime_rt_f64_cos", rt_f64_cos as *const u8),
             ("slime_rt_f64_exp", rt_f64_exp as *const u8),
             ("slime_rt_f64_log", rt_f64_log as *const u8),
+            ("slime_rt_f64_log2", rt_f64_log2 as *const u8),
             ("slime_rt_f64_tan", rt_f64_tan as *const u8),
             ("slime_rt_f64_atan2", rt_f64_atan2 as *const u8),
             ("slime_rt_alloc", rt_alloc as *const u8),
@@ -366,6 +368,9 @@ extern "C" fn rt_f32_exp(x: f32) -> f32 {
 extern "C" fn rt_f32_log(x: f32) -> f32 {
     x.ln()
 }
+extern "C" fn rt_f32_log2(x: f32) -> f32 {
+    x.log2()
+}
 
 extern "C" fn rt_f32_tan(x: f32) -> f32 {
     x.tan()
@@ -397,6 +402,9 @@ extern "C" fn rt_f64_exp(x: f64) -> f64 {
 
 extern "C" fn rt_f64_log(x: f64) -> f64 {
     x.ln()
+}
+extern "C" fn rt_f64_log2(x: f64) -> f64 {
+    x.log2()
 }
 
 extern "C" fn rt_f64_tan(x: f64) -> f64 {

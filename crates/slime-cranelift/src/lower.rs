@@ -2073,12 +2073,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     UnOp::FAbs => self.builder.ins().fabs(v),
                     UnOp::FFloor => self.builder.ins().floor(v),
                     UnOp::FCeil => self.builder.ins().ceil(v),
-                    UnOp::FExp | UnOp::FLog | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
+                    UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
                         let fref = match (op, &ty) {
                             (UnOp::FExp, Type::F32) => Helper::F32Exp,
                             (UnOp::FExp, Type::F64) => Helper::F64Exp,
                             (UnOp::FLog, Type::F32) => Helper::F32Log,
+                            (UnOp::FLog2, Type::F32) => Helper::F32Log2,
                             (UnOp::FLog, Type::F64) => Helper::F64Log,
+                            (UnOp::FLog2, Type::F64) => Helper::F64Log2,
                             (UnOp::FTan, Type::F32) => Helper::F32Tan,
                             (UnOp::FTan, Type::F64) => Helper::F64Tan,
                             (UnOp::FRound, Type::F32) => Helper::F32Round,
@@ -2154,6 +2156,19 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             CastKind::U32ToF64 | CastKind::U64ToF64 => self.builder.ins().fcvt_from_uint(types::F64, v),
             CastKind::F32ToF64 => self.builder.ins().fpromote(types::F64, v),
             CastKind::F64ToF32 => self.builder.ins().fdemote(types::F32, v),
+            CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
+                let (lo, hi) = if kind == CastKind::F32ToU32Checked {
+                    (self.builder.ins().f32const(0.0f32), self.builder.ins().f32const(4294967296.0f32))
+                } else {
+                    (self.builder.ins().f64const(0.0f64), self.builder.ins().f64const(4294967296.0f64))
+                };
+                let nonnegative = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, v, lo);
+                let fits = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
+                let in_range = self.builder.ins().band(nonnegative, fits);
+                let bad = self.builder.ins().bxor_imm_s(in_range, 1);
+                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
+                self.builder.ins().fcvt_to_uint(types::I32, v)
+            }
             CastKind::F32ToI32Checked => {
                 let lo = self.builder.ins().f32const(-2147483648.0f32);
                 let hi = self.builder.ins().f32const(2147483648.0f32);

@@ -1959,6 +1959,7 @@ fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
         (UnOp::WrapNeg, Value::U64(x)) => Value::U64(x.wrapping_neg()),
         (UnOp::FExp, Value::F32(x)) => Value::F32(x.exp()),
         (UnOp::FLog, Value::F32(x)) => Value::F32(x.ln()),
+        (UnOp::FLog2, Value::F32(x)) => Value::F32(x.log2()),
         (UnOp::FTan, Value::F32(x)) => Value::F32(x.tan()),
         (UnOp::FAbs, Value::F32(x)) => Value::F32(x.abs()),
         (UnOp::FSqrt, Value::F32(x)) => Value::F32(x.sqrt()),
@@ -1970,6 +1971,7 @@ fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
         (UnOp::FNeg, Value::F32(x)) => Value::F32(-x),
         (UnOp::FExp, Value::F64(x)) => Value::F64(x.exp()),
         (UnOp::FLog, Value::F64(x)) => Value::F64(x.ln()),
+        (UnOp::FLog2, Value::F64(x)) => Value::F64(x.log2()),
         (UnOp::FTan, Value::F64(x)) => Value::F64(x.tan()),
         (UnOp::FAbs, Value::F64(x)) => Value::F64(x.abs()),
         (UnOp::FSqrt, Value::F64(x)) => Value::F64(x.sqrt()),
@@ -2012,6 +2014,13 @@ fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
     })
 }
 
+fn checked_float_to_u32(x: f64, span: Span) -> Result<Value, VmError> {
+    if !(0.0..4294967296.0).contains(&x) {
+        return Err(trap(TrapCode::IntegerOverflow, "float->u32 out of range", span));
+    }
+    Ok(Value::U32(x.trunc() as u32))
+}
+
 fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
     Ok(match (kind, v) {
         (CastKind::I32ToI64, Value::I32(x)) => Value::I64(x as i64),
@@ -2048,6 +2057,10 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::U32ToF64, Value::U32(x)) => Value::F64(x as f64),
         (CastKind::F32ToF64, Value::F32(x)) => Value::F64(x as f64),
         (CastKind::F64ToF32, Value::F64(x)) => Value::F32(x as f32),
+        (CastKind::F32ToU32Checked, Value::F32(x)) => {
+            checked_float_to_u32(f64::from(x), span)?
+        }
+        (CastKind::F64ToU32Checked, Value::F64(x)) => checked_float_to_u32(x, span)?,
         (CastKind::F32ToI32Checked, Value::F32(x)) => {
             if !x.is_finite() || x < -2147483648.0f32 || x >= 2147483648.0f32 {
                 return Err(trap(TrapCode::IntegerOverflow, "f32->i32 out of range", span));

@@ -350,15 +350,15 @@ All math primitives are `@copy`, layout-stable across CPU and GPU, and map 1:1 t
 *(See [03-gpu-and-shaders.md](03-gpu-and-shaders.md#4-std140--std430-layout-rules) for full struct and array-stride layout rules.)*
 
 Operations:
-- Component-wise `+`, `-`, `*`, `/` and scalar broadcast (`vec * f32`, `f32 * vec`).
+- Component-wise `+`, `-`, `*`, `/` support scalar broadcast in either operand position. The scalar must match the vector element type. Subtraction and division preserve operand order.
 - Matrix-vector (`mat4 * vec4 -> vec4`) and matrix-matrix (`mat4 * mat4 -> mat4`) multiplication.
 - Constructors: `vec2(x, y)`, `vec3(x, y, z)`, `vec3(v2, z)`, `vec4(x, y, z, w)`, `vec4(v2, z, w)`, `vec4(v3, w)`, `vec4(s)` (splat), `mat4.identity()`, `mat4.from_cols(c0, c1, c2, c3)`.
 - Swizzling: `.x/.y/.z/.w` and `.r/.g/.b/.a` (e.g., `c.rgb`, `p.xy`, `p.yx`). Duplicate components are read-only (`p.xx` cannot be assigned).
-- Built-in math methods/functions: `dot`, `cross`, `len`, `len_sq`, `normalize`, `lerp`, `clamp`, `min`, `max`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `sin`, `cos`, `tan`, `atan2`, `pow`, `exp`, `log`, `mix`, `smoothstep`, `step`.
+- Built-in math methods/functions: `dot`, `cross`, `len`, `len_sq`, `normalize`, `lerp`, `clamp`, `min`, `max`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `sin`, `cos`, `tan`, `atan2`, `pow`, `exp`, `log`, `log2`, `mix`, `smoothstep`, `step`.
 
 #### Scalar math
 
-For scalar `f32` and `f64`, all operands of a math function have the same precision. Angles are in radians. `atan2(y, x)` takes the vertical coordinate first. `log` is the natural logarithm. Native LLVM builds use the system math library (link with `-lm` where required). WebAssembly builds include the needed freestanding math routines. Transcendental results can differ in their last bits across libraries.
+For scalar `f32` and `f64`, all operands of a math function have the same precision. Angles are in radians. `atan2(y, x)` takes the vertical coordinate first. `log` is the natural logarithm and `log2` is the base-two logarithm. Native LLVM builds use the system math library (link with `-lm` where required). WebAssembly builds include the needed freestanding math routines. Transcendental results can differ in their last bits across libraries.
 
 - `sqrt` preserves signed zero and returns NaN for a negative argument. Floating-point `abs` clears the sign bit. Unsigned integer `abs` leaves the value unchanged. Signed integer `abs` traps on the minimum representable value.
 - `floor` rounds down, `ceil` rounds up, and `round` rounds to the nearest integer with ties away from zero. They return the input float type. The methods `x.round_i32()` and `x.trunc_i32()` round or truncate toward zero, respectively, before a checked conversion. Non-finite or out-of-range conversion results trap.
@@ -392,6 +392,7 @@ A range can be stored, passed to a function or used directly in a loop. If the s
   - Integer conversions such as `.to_i32()`, `.to_u32()`, `.to_i64()`, `.to_u64()` and `.to_usize()` trap with `IntegerOverflow` when the destination cannot represent the value. Integer-to-float conversions `.to_f32()` and `.to_f64()` round directly to the requested IEEE format.
   - For any integer destination `T`, `T.try_from(x)` returns `Some(value)` when the integer fits and `None` otherwise. For example, `u8.try_from(256u32)` returns `None`.
   - The integer methods `.count_ones()`, `.leading_zeros()` and `.trailing_zeros()` return `u32` counts over the declared bit width. Both zero counts return the full width for zero. The methods `.rotate_left(n)` and `.rotate_right(n)` take a `u32` count modulo that width.
+  - On the CPU, `f32` and `f64` values support `.to_u32()`. Inputs in `[0, 2^32)` truncate toward zero. Both signed zeros produce zero. Other inputs, including negative fractions, infinities and NaNs, trap with `IntegerOverflow`. GPU shaders use the target shader conversion and must keep inputs in range.
   - Floating-point `.to_bits()` preserves the exact IEEE representation as `u32` for `f32` and `u64` for `f64`.
   - Explicit lossy/truncating conversions: `.trunc_i32()`, `.round_i32()`, `.clamp_u8()`, `.wrap_u8()`.
 - **Checked arithmetic everywhere:**

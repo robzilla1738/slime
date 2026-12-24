@@ -1432,6 +1432,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Pow => (MathFunction::Pow, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Exp => (MathFunction::Exp, pick(0)?, None, None, None),
                     GpuMathFn::Log => (MathFunction::Log, pick(0)?, None, None, None),
+                    GpuMathFn::Log2 => (MathFunction::Log2, pick(0)?, None, None, None),
                     GpuMathFn::Sqrt => (MathFunction::Sqrt, pick(0)?, None, None, None),
                     GpuMathFn::Abs => (MathFunction::Abs, pick(0)?, None, None, None),
                     GpuMathFn::Floor => (MathFunction::Floor, pick(0)?, None, None, None),

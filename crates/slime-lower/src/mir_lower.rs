@@ -828,9 +828,18 @@ impl<'a> MirLowerCtx<'a> {
                         other => {
                             let cur_op = Operand::Copy(place.clone());
                             let cur_ty = self.place_ty(&bc.func, &place);
-                            let bop = assign_op_to_binop(*other, &cur_ty, &self.operand_ty(&bc.func, &rhs));
-                            emit_source_binary(bc, cur_ty, self.check.expr_types.get(&target.id),
-                                bop, cur_op, rhs, span)
+                            let rhs_ty = self.operand_ty(&bc.func, &rhs);
+                            let source_ty = self.check.expr_types.get(&target.id);
+                            if let (Some(Ty::Vec(..)), Type::Array(elem, n)) = (source_ty, &cur_ty) {
+                                let bop = assign_op_to_binop(*other, elem, elem);
+                                vectors::binary(bc, *elem.clone(), *n, bop, (cur_op, cur_ty), (rhs, rhs_ty), span)
+                            } else {
+                                let bop = assign_op_to_binop(*other, &cur_ty, &rhs_ty);
+                                let rhs = if cur_ty.is_vec() && rhs_ty == Type::F32 && bop != BinOp::VecScale {
+                                    vectors::splat(bc, rhs, &cur_ty, span)
+                                } else { rhs };
+                                emit_source_binary(bc, cur_ty, source_ty, bop, cur_op, rhs, span)
+                            }
                         }
                     };
                     bc.emit(Statement::Assign {
@@ -1418,32 +1427,16 @@ impl<'a> MirLowerCtx<'a> {
                         });
                         return Operand::Copy(Place::local(tmp));
                     }
-                    BinaryOp::Div if lty.is_vec() && rty.is_float() => {
-                        let (kind, n) = match lty {
-                            Type::Vec2 => (AggregateKind::Vec2, 2),
-                            Type::Vec3 => (AggregateKind::Vec3, 3),
-                            _ => (AggregateKind::Vec4, 4),
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div
+                        if (lty.is_vec() && rty == Type::F32) || (lty == Type::F32 && rty.is_vec()) =>
+                    {
+                        let (lhs, rhs, ty) = if lty.is_vec() {
+                            (l, vectors::splat(bc, r, &lty, span), lty)
+                        } else {
+                            (vectors::splat(bc, l, &rty, span), r, rty)
                         };
-                        let splat = bc.new_temp(lty.clone(), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(splat),
-                            rvalue: Rvalue::Aggregate {
-                                kind,
-                                operands: vec![r; n],
-                            },
-                            span,
-                        });
-                        let tmp = bc.new_temp(lty.clone(), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(tmp),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::VecDiv,
-                                lhs: l,
-                                rhs: Operand::Copy(Place::local(splat)),
-                            },
-                            span,
-                        });
-                        return Operand::Copy(Place::local(tmp));
+                        let op = binop_for_types(*op, &ty);
+                        return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
                     }
                     _ => {
                         let b = binop_for_types(*op, &lty);
@@ -3728,6 +3721,8 @@ impl<'a> MirLowerCtx<'a> {
             _ => method,
         };
         match (method, &rty) {
+            ("to_u32", Type::F32) => return emit_cast(bc, CastKind::F32ToU32Checked, recv, Type::U32, span),
+            ("to_u32", Type::F64) => return emit_cast(bc, CastKind::F64ToU32Checked, recv, Type::U32, span),
             ("to_u32", Type::Bool) => return emit_cast(bc, CastKind::BoolToU32, recv, Type::U32, span),
             ("to_u32", Type::Enum(_)) => {
                 let tmp = bc.new_temp(rty, span);
@@ -4453,6 +4448,7 @@ fn unary_float_op(sym: BuiltinSym) -> Option<UnOp> {
         BuiltinSym::FnRound => UnOp::FRound,
         BuiltinSym::FnExp => UnOp::FExp,
         BuiltinSym::FnLog => UnOp::FLog,
+        BuiltinSym::FnLog2 => UnOp::FLog2,
         BuiltinSym::FnTan => UnOp::FTan,
         BuiltinSym::FnCos => UnOp::FCos,
         BuiltinSym::FnSin => UnOp::FSin,

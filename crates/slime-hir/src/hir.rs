@@ -212,6 +212,8 @@ pub enum BuiltinSym {
     FnExp,
     /// `log(x)`
     FnLog,
+    /// `log2(x)`
+    FnLog2,
     /// `normalize(x)`
     FnNormalize,
     /// `dot(a, b)`
@@ -322,6 +324,7 @@ impl BuiltinSym {
             "pow" => Self::FnPow,
             "exp" => Self::FnExp,
             "log" => Self::FnLog,
+            "log2" => Self::FnLog2,
             "normalize" => Self::FnNormalize,
             "dot" => Self::FnDot,
             "cross" => Self::FnCross,

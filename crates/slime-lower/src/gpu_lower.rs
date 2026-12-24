@@ -1124,6 +1124,7 @@ fn map_math_fn(name: &str) -> Option<GpuMathFn> {
         "pow" => GpuMathFn::Pow,
         "exp" => GpuMathFn::Exp,
         "log" => GpuMathFn::Log,
+        "log2" => GpuMathFn::Log2,
         "sqrt" => GpuMathFn::Sqrt,
         "abs" => GpuMathFn::Abs,
         "floor" => GpuMathFn::Floor,

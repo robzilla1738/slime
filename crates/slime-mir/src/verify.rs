@@ -1448,7 +1448,7 @@ fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
                 Err(format!("{:?} expects integer type, got {:?}", op, t))
             }
         }
-        UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FTan
+        UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan
         | UnOp::FAbs | UnOp::FSqrt | UnOp::FFloor | UnOp::FCeil | UnOp::FRound | UnOp::FSin | UnOp::FCos => {
             if t.is_float() {
                 Ok(t.clone())
@@ -1515,6 +1515,8 @@ fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
         CastKind::U32ToF64 => (Type::U32, Type::F64),
         CastKind::F32ToF64 => (Type::F32, Type::F64),
         CastKind::F64ToF32 => (Type::F64, Type::F32),
+        CastKind::F32ToU32Checked => (Type::F32, Type::U32),
+        CastKind::F64ToU32Checked => (Type::F64, Type::U32),
         CastKind::F32ToI32Checked => (Type::F32, Type::I32),
         CastKind::F64ToI64Checked => (Type::F64, Type::I64),
         CastKind::I64ToU64Wrap => (Type::I64, Type::U64),

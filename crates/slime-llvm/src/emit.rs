@@ -434,7 +434,7 @@ pub fn emit_module_with_sources(
 
     // Only declare helpers referenced by this translation unit. Native links
     // libm, while wasm32 uses the embedded freestanding implementation.
-    for name in ["exp", "log", "tan", "atan2", "sin", "cos", "round"] {
+    for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "round"] {
         for (suffix, ty) in [("f", "float"), ("", "double")] {
             let symbol = math_symbol(options.target, name, suffix == "f");
             if out.contains(&format!("call {ty} @{symbol}(")) {
@@ -3967,13 +3967,14 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
                 out
             }
-            UnOp::FExp | UnOp::FLog | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
+            UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
                 let name = match op {
                     UnOp::FSin => "sin",
                     UnOp::FCos => "cos",
                     UnOp::FRound => "round",
                     UnOp::FExp => "exp",
                     UnOp::FLog => "log",
+                    UnOp::FLog2 => "log2",
                     _ => "tan",
                 };
                 let symbol = math_symbol(self.opts.target, name, *t == Type::F32);
@@ -4146,6 +4147,24 @@ impl<'a> FnEmitter<'a> {
             }
             CastKind::F64ToF32 => {
                 let _ = writeln!(self.out, "  {} = fptrunc double {} to float", out, v);
+                out
+            }
+            CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
+                let ty = if kind == CastKind::F32ToU32Checked { "float" } else { "double" };
+                let nonnegative = self.next_tmp();
+                let fits = self.next_tmp();
+                let valid = self.next_tmp();
+                let trap = self.next_lbl("f2u_bad");
+                let ok = self.next_lbl("f2u_ok");
+                // Ordered comparisons exclude NaN. Branch before fptoui to avoid poison.
+                let _ = writeln!(self.out, "  {nonnegative} = fcmp oge {ty} {v}, 0.0");
+                let _ = writeln!(self.out, "  {fits} = fcmp olt {ty} {v}, 4294967296.0");
+                let _ = writeln!(self.out, "  {valid} = and i1 {nonnegative}, {fits}");
+                let _ = writeln!(self.out, "  br i1 {valid}, label %{ok}, label %{trap}");
+                let _ = writeln!(self.out, "{trap}:");
+                self.emit_trap(TrapCode::IntegerOverflow);
+                let _ = writeln!(self.out, "{ok}:");
+                let _ = writeln!(self.out, "  {out} = fptoui {ty} {v} to i32");
                 out
             }
             CastKind::F32ToI32Checked => {

@@ -109,13 +109,13 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     },
     SemanticsMatrixEntry {
         category: "casts",
-        feature: "Float <-> Int & Float <-> Float casts (8 CastKinds)",
-        contract: "F32ToI32Checked / F64ToI64Checked trap TrapCode::IntegerOverflow (1) on NaN, +/-Inf, or out-of-range; truncate toward zero otherwise.",
+        feature: "Float <-> Int & Float <-> Float casts",
+        contract: "Checked float casts (including f32/f64 to u32, domain [0, 2^32)) trap TrapCode::IntegerOverflow (1) on NaN, +/-Inf, or out-of-range; truncate toward zero otherwise.",
         vm: SupportLevel::Full,
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Full,
         llvm_wasm32: SupportLevel::Full,
-        notes: "Ordered fcmp guards run prior to fptosi.",
+        notes: "Ordered fcmp guards run prior to fptosi or fptoui.",
     },
     SemanticsMatrixEntry {
         category: "float",

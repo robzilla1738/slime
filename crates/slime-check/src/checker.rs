@@ -1897,6 +1897,19 @@ impl<'a> Checker<'a> {
     fn check_binary_types(&mut self, op: BinaryOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
         let l = self.tctx.resolve(lhs);
         let r = self.tctx.resolve(rhs);
+        if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div) {
+            match (&l, &r) {
+                (Ty::Vec(elem, width), scalar) | (scalar, Ty::Vec(elem, width))
+                    if matches!(scalar, Ty::Int(_) | Ty::Float(_) | Ty::Infer(_)) =>
+                {
+                    if !self.tctx.unify(&elem.scalar_ty(), scalar) {
+                        self.type_mismatch(span, &elem.scalar_ty(), scalar);
+                    }
+                    return Ty::Vec(*elem, *width);
+                }
+                _ => {}
+            }
+        }
         match op {
             BinaryOp::And | BinaryOp::Or => {
                 let _ = self.tctx.unify(&l, &Ty::Bool);
@@ -1909,46 +1922,8 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Bool
             }
-            BinaryOp::Mul => {
-                // mat * vec -> vec, vec * scalar -> vec, scalar * vec -> vec
-                match (&l, &r) {
-                    (Ty::Mat(m), Ty::Vec(VecElem::F32, v)) if m == v => Ty::Vec(VecElem::F32, *v),
-                    (Ty::Vec(el, n), s) | (s, Ty::Vec(el, n))
-                        if matches!(s, Ty::Float(FloatTy::F32) | Ty::Infer(_)) && *el == VecElem::F32 =>
-                    {
-                        let _ = self.tctx.unify(s, &Ty::Float(FloatTy::F32));
-                        Ty::Vec(*el, *n)
-                    }
-                    (Ty::Vec(el, n), s) | (s, Ty::Vec(el, n))
-                        if matches!(s, Ty::Int(IntTy::I32) | Ty::Infer(_)) && *el == VecElem::I32 =>
-                    {
-                        let _ = self.tctx.unify(s, &Ty::Int(IntTy::I32));
-                        Ty::Vec(*el, *n)
-                    }
-                    _ => {
-                        if !self.tctx.unify(&l, &r) {
-                            self.type_mismatch(span, &l, &r);
-                        }
-                        self.tctx.resolve(&l)
-                    }
-                }
-            }
-            BinaryOp::Div => match (&l, &r) {
-                (Ty::Vec(VecElem::F32, n), s)
-                    if matches!(s, Ty::Float(FloatTy::F32) | Ty::Infer(_)) =>
-                {
-                    let _ = self.tctx.unify(s, &Ty::Float(FloatTy::F32));
-                    Ty::Vec(VecElem::F32, *n)
-                }
-                _ => {
-                    if !self.tctx.unify(&l, &r) {
-                        self.type_mismatch(span, &l, &r);
-                    }
-                    self.tctx.resolve(&l)
-                }
-            },
-            BinaryOp::Add
-            | BinaryOp::Sub
+            BinaryOp::Mul if matches!((&l, &r), (Ty::Mat(m), Ty::Vec(VecElem::F32, n)) if m == n) => r,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
             | BinaryOp::Rem
             | BinaryOp::BitAnd
             | BinaryOp::BitOr
@@ -2406,7 +2381,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(first_ty)
             }
-            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan
+            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnLog2 | BuiltinSym::FnTan
             | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
             | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnFract
             | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
@@ -2414,6 +2389,7 @@ impl<'a> Checker<'a> {
                     BuiltinSym::FnPow => ("pow", 2),
                     BuiltinSym::FnExp => ("exp", 1),
                     BuiltinSym::FnLog => ("log", 1),
+                    BuiltinSym::FnLog2 => ("log2", 1),
                     BuiltinSym::FnTan => ("tan", 1),
                     BuiltinSym::FnSqrt => ("sqrt", 1),
                     BuiltinSym::FnCeil => ("ceil", 1),
@@ -2854,8 +2830,8 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        let float_method = matches!(method, "pow" | "exp" | "log" | "tan" | "sin" | "cos" | "abs" | "sqrt"
-            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32");
+        let float_method = matches!(method, "pow" | "exp" | "log" | "log2" | "tan" | "sin" | "cos" | "abs" | "sqrt"
+            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32" | "to_u32");
         let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
         let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
         if (float_method && float_receiver) || (method == "abs" && integer_receiver) {
@@ -2870,7 +2846,11 @@ impl<'a> Checker<'a> {
                     self.type_mismatch(a.span, &resolved, &got);
                 }
             }
-            return if matches!(method, "round_i32" | "trunc_i32") { Ty::Int(IntTy::I32) } else { resolved };
+            return match method {
+                "round_i32" | "trunc_i32" => Ty::Int(IntTy::I32),
+                "to_u32" => Ty::Int(IntTy::U32),
+                _ => resolved,
+            };
         }
 
         if integer_receiver && matches!(method,

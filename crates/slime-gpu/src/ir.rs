@@ -518,6 +518,8 @@ pub enum GpuMathFn {
     Exp,
     /// `log(x)`
     Log,
+    /// `log2(x)`
+    Log2,
     /// `sqrt(x)`
     Sqrt,
     /// `abs(x)`

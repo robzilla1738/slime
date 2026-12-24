@@ -167,6 +167,12 @@ fn scalar_math(
     }
 }
 
+pub(super) fn splat(bc: &mut BodyCtx, scalar: Operand, ty: &Type, span: MirSpan) -> Operand {
+    let n = width(ty).expect("checked vector width") as usize;
+    let (kind, ty) = vector_shape(n);
+    bc.value(ty, Rvalue::Aggregate { kind, operands: vec![scalar; n] }, span)
+}
+
 pub(super) fn binary(
     bc: &mut BodyCtx,
     elem: Type,
