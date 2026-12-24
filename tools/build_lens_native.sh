@@ -3,9 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 out="${LENS_OUT:-target/lens-native}"
 mkdir -p "$out"
-work=$(mktemp -d "${TMPDIR:-/tmp}/lens-native.XXXXXXXX")
-cp -R packages/lens_core/{src,slime.toml} "$work/"
-"${SLIME:-target/debug/slime}" build "$work" --lib --target native --release -o "$out"
+"${SLIME:-target/debug/slime}" build packages/lens_core --locked --offline --lib --target native --release -o "$out"
 build() {
   local src=$1 dest=$2
   shift 2

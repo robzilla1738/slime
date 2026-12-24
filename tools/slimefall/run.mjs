@@ -92,7 +92,8 @@ async function source(target, want, vm) {
   const check = await run(slime, ["check", target]);
   if (!check.ok) return ["rejected", firstError(check.out)];
   const out = path.join(tmp, target.replace(/\W/g, "_"));
-  const build = await run(slime, ["build", target, "--lib", "--target", "web", "--release", "--out", out]);
+  const flags = vm ? [] : ["--locked", "--offline"];
+  const build = await run(slime, ["build", target, "--lib", "--target", "web", "--release", ...flags, "--out", out]);
   if (!build.ok) return ["late", firstError(build.out)];
   const got = await callF(out);
   const test = vm ? await run(slime, ["test", target]) : { ok: got === want };

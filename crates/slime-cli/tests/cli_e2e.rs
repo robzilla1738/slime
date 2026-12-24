@@ -722,7 +722,7 @@ fn release_profiles_preserve_entrypoints_and_checks() {
         pub fn main() -> i32 { scale(21) }
     "#,
     )
-    .unwrap();
+    .expect("write exported application");
     for mode in ["size", "speed"] {
         let result = run_slime(
             &[
@@ -741,7 +741,7 @@ fn release_profiles_preserve_entrypoints_and_checks() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let output = Command::new(tmp.join(mode).join("entry")).output().unwrap();
+        let output = Command::new(tmp.join(mode).join("entry")).output().expect("run native entry point");
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
         let web = run_slime(
@@ -781,7 +781,7 @@ fn release_profiles_preserve_entrypoints_and_checks() {
         "#,
             ])
             .status()
-            .unwrap();
+            .expect("run checked SIMD export in Node");
         assert!(status.success());
     }
     for flags in [

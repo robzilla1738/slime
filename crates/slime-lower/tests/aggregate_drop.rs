@@ -430,18 +430,18 @@ fn return_through_buffer_view_precedes_owner_cleanup() {
             values[i]
         }
     "#;
-    let mut module = slime_lower::compile_to_mir("return_view", source).unwrap();
-    verify_all(&mut module).unwrap();
+    let mut module = slime_lower::compile_to_mir("return_view", source).expect("lower indexed return");
+    verify_all(&mut module).expect("verify return and drops");
     let mut vm = Vm::new(&module);
-    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).unwrap();
+    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).expect("initialize JIT");
     for (i, expected) in [17, 29].into_iter().enumerate() {
         let args = vec![Value::U64(i as u64)];
         assert_eq!(
-            vm.call_by_name("pick", args.clone()).unwrap(),
+            vm.call_by_name("pick", args.clone()).expect("execute indexed VM return"),
             Value::U32(expected)
         );
         assert_eq!(
-            jit.call_by_name("pick", args).unwrap(),
+            jit.call_by_name("pick", args).expect("execute indexed JIT return"),
             Value::U32(expected)
         );
     }

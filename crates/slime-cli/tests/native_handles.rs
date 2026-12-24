@@ -16,7 +16,7 @@ fn run(command: &mut Command) {
 #[test]
 fn c_and_cpp_own_and_transfer_native_records() {
     let dir = std::env::temp_dir().join(format!("slime-native-handles-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&dir).expect("create native handle fixture");
     let table = include_str!("../../../tools/slimefall/interop/web_host_heap/main.slime");
     let world = r#"
         @world
@@ -26,7 +26,7 @@ fn c_and_cpp_own_and_transfer_native_records() {
         @export("read_gauge")
         pub fn read(g: Gauge) -> f32 { g.value }
     "#;
-    fs::write(dir.join("owners.slime"), format!("{table}\n{world}")).unwrap();
+    fs::write(dir.join("owners.slime"), format!("{table}\n{world}")).expect("write owner source");
     run(Command::new(env!("CARGO_BIN_EXE_slime"))
         .current_dir(&dir)
         .args([
@@ -68,7 +68,7 @@ fn c_and_cpp_own_and_transfer_native_records() {
         ("cc", "-std=c11", "client.c"),
         ("c++", "-std=c++17", "client.cpp"),
     ] {
-        fs::write(dir.join(file), client).unwrap();
+        fs::write(dir.join(file), client).expect("write embedding client");
         run(Command::new(compiler).current_dir(&dir).args([
             standard,
             "-Wall",
@@ -81,5 +81,5 @@ fn c_and_cpp_own_and_transfer_native_records() {
         ]));
         run(&mut Command::new(dir.join("client")));
     }
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).expect("clean native handle fixture");
 }
