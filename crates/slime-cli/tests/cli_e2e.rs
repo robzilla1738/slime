@@ -186,6 +186,7 @@ fn cli_build_native_web_bundle_libs_and_size() {
     assert!(bw.status.success(), "web lib build failed: {} {}", String::from_utf8_lossy(&bw.stdout), String::from_utf8_lossy(&bw.stderr));
     assert!(web_lib_dir.join("lib.wasm").exists());
     assert!(web_lib_dir.join("lib.d.ts").exists());
+    assert!(web_lib_dir.join("lib.d.mts").exists());
     assert!(web_lib_dir.join("lib.mjs").exists());
     // Confirm the custom @export symbol `slime_energy_x2` actually runs in Node.js!
     let node_out = Command::new("node")

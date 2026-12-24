@@ -1134,16 +1134,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                             slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Wasm32)
                         })
                     }).map_err(|e| e.to_string())?;
-                    let dts_path = out_dir.join(format!("{stem}.d.ts"));
+
                     let mjs_path = out_dir.join(format!("{stem}.mjs"));
                     fs::write(&host_path, HOST)
                         .map_err(|e| format!("failed to write {}: {e}", host_path.display()))?;
                     artifacts.push(host_path.display().to_string());
-                    fs::write(&dts_path, dts)
-                        .map_err(|e| format!("failed to write {}: {e}", dts_path.display()))?;
+                    // NodeNext resolves explicit .mjs imports via .d.mts. Keep the
+                    // .d.ts entry point for projects using extensionless resolution.
+                    for ext in ["d.ts", "d.mts"] {
+                        let path = out_dir.join(format!("{stem}.{ext}"));
+                        fs::write(&path, &dts)
+                            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                        artifacts.push(path.display().to_string());
+                    }
                     fs::write(&mjs_path, mjs)
                         .map_err(|e| format!("failed to write {}: {e}", mjs_path.display()))?;
-                    artifacts.push(dts_path.display().to_string());
                     artifacts.push(mjs_path.display().to_string());
                 }
             }
