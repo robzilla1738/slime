@@ -636,3 +636,55 @@ fn narrow_operators_respect_declared_width() {
     eprintln!("narrow: {} cases", inputs.lines().count());
     run_compiled("narrow", &m, &names, &inputs);
 }
+
+#[test]
+fn integer_literal_extrema_across_backends() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut rows = Vec::new();
+    for (ty, t, literal, value) in [
+        (Type::I32, "i8", "-128", i8::MIN as u32 as u64),
+        (Type::I32, "i16", "-32768", i16::MIN as u32 as u64),
+        (Type::I32, "i32", "-2147483648", i32::MIN as u32 as u64),
+        (Type::I32, "i32", "-0x8000_0000", i32::MIN as u32 as u64),
+        (Type::I64, "i64", "-9223372036854775808", i64::MIN as u64),
+        (Type::I64, "i64", "-0x8000_0000_0000_0000", i64::MIN as u64),
+        (Type::U32, "u8", "255", u8::MAX as u64),
+        (Type::U32, "u16", "65535", u16::MAX as u64),
+        (Type::U32, "u32", "4294967295", u32::MAX as u64),
+        (Type::U64, "u64", "18446744073709551615", u64::MAX),
+    ] {
+        for suffix in ["", t] {
+            let k = format!("K{}", names.len());
+            writeln!(src, "const {k}: {t} = {literal}{suffix}").expect("constant");
+            for expr in [format!("{literal}{suffix}"), k] {
+                let name = format!("p{}", names.len());
+                writeln!(src, "pub fn {name}(x: {t}, y: {t}) -> {t} {{ {expr} }}").expect("expr");
+                names.push(name);
+                rows.push((ty.clone(), value));
+            }
+        }
+    }
+    let mut m = compile_to_mir("extrema", &src).expect("lower literals");
+    verify_all(&mut m).expect("verify literals");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
+    let mut inputs = String::new();
+    for (i, (ty, value)) in rows.into_iter().enumerate() {
+        let name = &names[i];
+        let args = vec![typed(&ty, 0); 2];
+        assert_eq!(
+            vm.call_by_name(name, args.clone()).map(bits),
+            Ok(value),
+            "VM {name}"
+        );
+        assert_eq!(
+            jit.call_by_name(name, args).map(bits).expect("JIT"),
+            value,
+            "JIT {name}"
+        );
+        let w = width(&ty);
+        writeln!(inputs, "{i} 0 0 0 {value} {w} {w}").expect("inputs");
+    }
+    run_compiled("literal", &m, &names, &inputs);
+}

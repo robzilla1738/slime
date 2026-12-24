@@ -316,3 +316,29 @@ fn integer_methods_require_the_declared_count_and_type() {
         assert_rejected_with(&format!("fn f(x: i64) {{ let _ = {expr} }}"), "E0301", "type mismatch");
     }
 }
+
+#[test]
+fn rejects_out_of_range_integer_literals_after_inference() {
+    for (t, bad) in [
+        ("i8", "128"), ("i8", "-129"), ("u8", "256"), ("u8", "0x1_00"),
+        ("i16", "32768"), ("i16", "-32769"), ("u16", "65536"),
+        ("i32", "2147483648"), ("i32", "-2147483649"), ("u32", "4294967296"),
+        ("i64", "9223372036854775808"), ("i64", "-9223372036854775809"),
+        ("u64", "18446744073709551616"), ("u64", "0x1_0000_0000_0000_0000"),
+        ("isize", "2147483648"), ("usize", "4294967296"),
+    ] {
+        for suffix in ["", t] {
+            let src = format!("fn f() -> {t} {{ {bad}{suffix} }}");
+            assert_rejected_with(&src, "E0319", "out of range");
+        }
+    }
+    for src in [
+        "const LIMIT: u8 = 256",
+        "fn f() -> u8 { let n = 256\nn }",
+        "fn f(x: u8) -> u8 { x.wrapping_add(256) }",
+        "fn f(x: i8) -> i8 { x - 128 }",
+        "fn f() -> i32 { -2147483648i32 + 2147483648i32 }",
+    ] {
+        assert_rejected_with(src, "E0319", "out of range");
+    }
+}
