@@ -626,26 +626,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             cur_ty = *elem;
                         }
                         Type::Slice { elem, .. } => {
-                            let base = self.builder.ins().load(
-                                self.ptr_ty,
-                                MemFlagsData::new(),
-                                addr,
-                                NATIVE_SLICE_PTR_OFF as i32,
-                            );
-                            let len = self.builder.ins().load(
-                                types::I64,
-                                MemFlagsData::new(),
-                                addr,
-                                NATIVE_SLICE_LEN_OFF as i32,
-                            );
+                            let (base, len, stride) = self.validate_slice(addr, &elem, span)?;
                             let oob = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
                             self.emit_trap_if(oob, TrapCode::OutOfBounds, span);
-                            let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
-                            self.emit_trap_if(is_null, TrapCode::OutOfBounds, span);
-                            let stride = array_elem_stride(self.module, &elem).ok_or("slice stride")?;
-                            let stride_v = self.builder.ins().iconst(types::I64, stride as i64);
-                            let (byte_off, mul_ovf) = self.builder.ins().umul_overflow(idx_val, stride_v);
-                            self.emit_trap_if(mul_ovf, TrapCode::OutOfBounds, span);
+                            // The complete byte range was checked before computing the offset.
+                            let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
                             addr = self.builder.ins().iadd(base, byte_off);
                             cur_ty = *elem;
                         }
@@ -664,6 +649,48 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
         }
         Ok((addr, cur_ty))
+    }
+
+    // HostArg owns the backing storage. These ABI checks establish bounds and
+    // alignment, but cannot establish provenance for an arbitrary raw pointer.
+    fn validate_slice(
+        &mut self,
+        addr: ClValue,
+        elem: &Type,
+        span: Span,
+    ) -> Result<(ClValue, ClValue, u32), String> {
+        let len = self.builder.ins().load(
+            types::I64, MemFlagsData::new(), addr, NATIVE_SLICE_LEN_OFF as i32,
+        );
+        let oversized = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, len, u32::MAX as i64);
+        self.emit_trap_if(oversized, TrapCode::IntegerOverflow, span);
+        let base = self.builder.ins().load(
+            self.ptr_ty, MemFlagsData::new(), addr, NATIVE_SLICE_PTR_OFF as i32,
+        );
+        let stride = array_elem_stride(self.module, elem).ok_or("slice stride")?;
+        if stride != 0 {
+            let limit = i64::MAX / i64::from(stride);
+            if limit < i64::from(u32::MAX) {
+                let too_big = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, len, limit);
+                self.emit_trap_if(too_big, TrapCode::OutOfBounds, span);
+            }
+            let bytes = self.builder.ins().imul_imm_s(len, i64::from(stride));
+            let (_, wraps) = self.builder.ins().uadd_overflow(base, bytes);
+            self.emit_trap_if(wraps, TrapCode::OutOfBounds, span);
+            let nonempty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
+            let null = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
+            let invalid = self.builder.ins().band(nonempty, null);
+            self.emit_trap_if(invalid, TrapCode::OutOfBounds, span);
+            let (_, align) = type_size_align_abi(self.module, elem).ok_or("slice alignment")?;
+            if align > 1 {
+                let mask = self.builder.ins().iconst(self.ptr_ty, i64::from(align - 1));
+                let bits = self.builder.ins().band(base, mask);
+                let misaligned = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
+                let invalid = self.builder.ins().band(nonempty, misaligned);
+                self.emit_trap_if(invalid, TrapCode::Alignment, span);
+            }
+        }
+        Ok((base, len, stride))
     }
 
     fn load_index_u64(&mut self, idx_local: LocalId, span: Span) -> Result<ClValue, String> {
@@ -1391,19 +1418,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         let v = self.builder.ins().iconst(types::I32, n as i64);
                         self.builder.ins().store(MemFlagsData::new(), v, dst_addr, 0);
                     }
-                    Type::Slice { .. } => {
-                        let len64 = self.builder.ins().load(
-                            types::I64,
-                            MemFlagsData::new(),
-                            addr,
-                            NATIVE_SLICE_LEN_OFF as i32,
-                        );
-                        let too_big = self.builder.ins().icmp_imm_s(
-                            IntCC::UnsignedGreaterThan,
-                            len64,
-                            u32::MAX as i64,
-                        );
-                        self.emit_trap_if(too_big, TrapCode::IntegerOverflow, span);
+                    Type::Slice { elem, .. } => {
+                        let (_, len64, _) = self.validate_slice(addr, &elem, span)?;
                         let len32 = self.builder.ins().ireduce(types::I32, len64);
                         self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
                     }

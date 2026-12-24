@@ -2366,6 +2366,21 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
     );
     assert_eq!(n_ovf, Err(100 + TrapCode::IntegerOverflow as i32));
 
+    let wrapped = run_native_harness(
+        &m,
+        r#"#include <stdint.h>
+           #include <stddef.h>
+           typedef struct { const int32_t *ptr; size_t len; } SliceI32;
+           typedef struct { int32_t tag; SliceI32 data; } Packet;
+           extern int32_t pkt_sum(Packet p);
+           int main(void) {
+               Packet p = { 0, { (const int32_t *)(UINTPTR_MAX - 3), 2 } };
+               return pkt_sum(p);
+           }"#,
+        "t04_slice_wrap",
+    );
+    assert_eq!(wrapped, Err(100 + TrapCode::OutOfBounds as i32));
+
     // Wasm32: { ptr, i32 } (8 B, align 4) matching slime-interop WASM32 & slime_host.mjs!
     let w_opts = CodegenOptions {
         target: Target::Wasm32,
@@ -2380,6 +2395,24 @@ fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
     assert!(w_em.llvm_ir.contains("%slime.Slice = type { ptr, i32 }"));
     let w_path = temp_out("t02_slice.wasm");
     compile_wasm(&w_em.llvm_ir, &w_path, &w_opts).unwrap();
+    let script = r#"
+        const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
+        for (const [ptr,len,expected] of [[4096,3,0],[0,2,3],[4097,2,10],[0xfffffffc,2,3],[4096,0x40000000,3]]) {
+            const ex = new WebAssembly.Instance(m).exports;
+            const view = new DataView(ex.memory.buffer);
+            view.setUint32(4100,20,true);
+            let value;
+            try { value = ex.pkt_sum(7,ptr,len); }
+            catch (err) {
+                const code = view.getUint32(ex.__slime_trap_code.value,true);
+                if (!(err instanceof WebAssembly.RuntimeError) || !expected || code !== expected)
+                    throw Error('ptr='+ptr+' len='+len+' trap='+code+' '+err);
+                continue;
+            }
+            if (expected || value !== 30) throw Error('unexpected packet sum '+value);
+        }
+    "#;
+    assert!(Command::new("node").arg("-e").arg(script).arg(&w_path).status().unwrap().success());
     let _ = fs::remove_file(&w_path);
 }
 

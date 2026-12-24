@@ -1741,11 +1741,11 @@ impl<'a> FnEmitter<'a> {
         let (elem_sz, elem_align) = llvm_type_size_align(self.m, elem_ty, self.opts.target);
         let stride = align_up(elem_sz, elem_align);
 
+        let bytes = self.next_tmp();
         if stride > 0 {
             match self.opts.target {
                 Target::Native => {
                     let pair = self.next_tmp();
-                    let bytes = self.next_tmp();
                     let mul_ovf = self.next_tmp();
                     let too_big = self.next_tmp();
                     let bad_c = self.next_tmp();
@@ -1771,7 +1771,6 @@ impl<'a> FnEmitter<'a> {
                 }
                 Target::Wasm32 => {
                     let pair = self.next_tmp();
-                    let bytes = self.next_tmp();
                     let mul_ovf = self.next_tmp();
                     let too_big = self.next_tmp();
                     let bad_c = self.next_tmp();
@@ -1833,21 +1832,28 @@ impl<'a> FnEmitter<'a> {
             self.emit_trap(TrapCode::OutOfBounds);
             let _ = writeln!(self.out, "{}:", null_ok);
 
-            // Alignment check on non-empty slice when elem_align > 1
+            // A representable byte count can still wrap when added to the base.
+            let p_int_ty = match self.opts.target {
+                Target::Native => "i64",
+                Target::Wasm32 => "i32",
+            };
+            let pi = self.next_tmp();
+            let end = self.next_tmp();
+            let wraps = self.next_tmp();
+            let wrap_bad = self.next_lbl("slice_wrap");
+            let range_ok = self.next_lbl("slice_range_ok");
+            let _ = writeln!(self.out, "  {pi} = ptrtoint ptr {data_p} to {p_int_ty}");
+            let _ = writeln!(self.out, "  {end} = add {p_int_ty} {pi}, {bytes}");
+            let _ = writeln!(self.out, "  {wraps} = icmp ult {p_int_ty} {end}, {pi}");
+            let _ = writeln!(self.out, "  br i1 {wraps}, label %{wrap_bad}, label %{range_ok}");
+            let _ = writeln!(self.out, "{wrap_bad}:");
+            self.emit_trap(TrapCode::OutOfBounds);
+            let _ = writeln!(self.out, "{range_ok}:");
+
             if elem_align > 1 {
-                let p_int_ty = match self.opts.target {
-                    Target::Native => "i64",
-                    Target::Wasm32 => "i32",
-                };
-                let pi = self.next_tmp();
                 let rem = self.next_tmp();
                 let mis = self.next_tmp();
                 let align_bad = self.next_lbl("slice_misaligned");
-                let _ = writeln!(
-                    self.out,
-                    "  {} = ptrtoint ptr {} to {}",
-                    pi, data_p, p_int_ty
-                );
                 let _ = writeln!(
                     self.out,
                     "  {} = and {} {}, {}",

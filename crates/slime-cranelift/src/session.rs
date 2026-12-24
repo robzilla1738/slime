@@ -1070,7 +1070,7 @@ mod tests {
     use slime_mir::{Operand, Place, Rvalue, Statement, Terminator};
 
     #[test]
-    fn slice_header_guards_overflow_len_and_null_base() {
+    fn slice_header_guards_length_and_indexing() {
         let sp = Span::new(0, 1, 2);
         let mut m = Module::new("slice_guards");
 
@@ -1120,25 +1120,39 @@ mod tests {
             Err(e) => panic!("compile failed: {}", e),
         };
 
-        // Header with len = u32::MAX + 1 must trap IntegerOverflow on Rvalue::Len.
-        let mut ovf_hdr = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
+        let mut backing = [42_i32, 7];
+        let ptr = backing.as_mut_ptr() as u64;
+        let mut header = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
+        let p_off = NATIVE_SLICE_PTR_OFF as usize;
         let l_off = NATIVE_SLICE_LEN_OFF as usize;
-        ovf_hdr.as_bytes_mut()[l_off..l_off + 8]
-            .copy_from_slice(&((u32::MAX as u64) + 1).to_ne_bytes());
-        let mut ret4 = [0u8; 4];
-        let raw_args = [ovf_hdr.as_mut_ptr() as u64];
-        let st = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx_ptr| {
-            call_dispatch(ctx_ptr, len_fid.0, &raw_args, &mut ret4)
-        });
-        assert_eq!(st, TrapCode::IntegerOverflow as u32);
-
-        // Header with null ptr and len = 4 must trap OutOfBounds before dereferencing.
-        let mut null_hdr = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
-        null_hdr.as_bytes_mut()[l_off..l_off + 8].copy_from_slice(&4u64.to_ne_bytes());
-        let read_args = [null_hdr.as_mut_ptr() as u64, 0u64];
-        let st2 = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx_ptr| {
-            call_dispatch(ctx_ptr, read_fid.0, &read_args, &mut ret4)
-        });
-        assert_eq!(st2, TrapCode::OutOfBounds as u32);
+        for (base, len, expected) in [
+            (0, u64::from(u32::MAX) + 1, TrapCode::IntegerOverflow as u32),
+            (0, 4, TrapCode::OutOfBounds as u32),
+            (ptr + 1, 1, TrapCode::Alignment as u32),
+            (u64::MAX - 3, 2, TrapCode::OutOfBounds as u32),
+            (0, 0, 0),
+            (ptr + 1, 0, 0),
+            (ptr, 2, 0),
+        ] {
+            header.as_bytes_mut()[p_off..p_off + 8].copy_from_slice(&base.to_ne_bytes());
+            header.as_bytes_mut()[l_off..l_off + 8].copy_from_slice(&len.to_ne_bytes());
+            let args = [header.as_mut_ptr() as u64, 0];
+            let mut ret = [0u8; 4];
+            let status = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx| {
+                call_dispatch(ctx, len_fid.0, &args[..1], &mut ret)
+            });
+            assert_eq!(status, expected, "length, base={base} len={len}");
+            if status == 0 {
+                assert_eq!(u32::from_ne_bytes(ret), len as u32);
+            }
+            let status = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx| {
+                call_dispatch(ctx, read_fid.0, &args, &mut ret)
+            });
+            let read_status = if len == 0 { TrapCode::OutOfBounds as u32 } else { expected };
+            assert_eq!(status, read_status, "index, base={base} len={len}");
+            if status == 0 {
+                assert_eq!(i32::from_ne_bytes(ret), 42);
+            }
+        }
     }
 }

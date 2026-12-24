@@ -180,12 +180,12 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     SemanticsMatrixEntry {
         category: "slice",
         feature: "Foreign Slice ABI & boundary validation (len, alignment, null, stride overflow)",
-        contract: "Native 64-bit: { ptr, i64 } (16 B, align 8); Wasm32: { ptr, i32 } (8 B, align 4). len > u32::MAX -> IntegerOverflow (1); len > 0 with null ptr or len*stride overflow or idx >= len -> OutOfBounds (3); len > 0 with misaligned ptr -> Alignment (10). Empty { null, 0 } yields len()==0.",
+        contract: "Native 64-bit: { ptr, i64 } (16 B, align 8); Wasm32: { ptr, i32 } (8 B, align 4). len > u32::MAX -> IntegerOverflow (1); len > 0 with null ptr or len*stride overflow or base+bytes wrap or idx >= len -> OutOfBounds (3); len > 0 with misaligned ptr -> Alignment (10). Empty { null, 0 } yields len()==0.",
         vm: SupportLevel::Partial,
         cranelift: SupportLevel::Partial,
         llvm_native: SupportLevel::Full,
         llvm_wasm32: SupportLevel::Full,
-        notes: "VM models arrays/slices as safe Rust Vecs (no raw pointers); Cranelift checks len/null/mul_ovf (alignment enforced by HostArg AlignedBuf).",
+        notes: "VM models arrays/slices as safe Rust Vecs (no raw pointers); Cranelift checks length, address range, null and alignment on length and indexing. HostArg supplies owned backing storage. Header checks alone cannot establish native pointer provenance.",
     },
     SemanticsMatrixEntry {
         category: "table",
