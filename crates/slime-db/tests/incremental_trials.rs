@@ -239,6 +239,24 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
         let cold = observe(&mut clean, &src, state.target);
         assert_eq!(warm.diagnostics, cold.diagnostics, "{lines} {step} {kind}");
         assert_eq!(warm.value, cold.value, "{lines} {step} {kind}");
+        match (db.verified_mir(id), clean.verified_mir(id)) {
+            (Some(warm), Some(cold)) => {
+                // Function equality includes every local, lexical scope, statement,
+                // terminator, and source span. Compare module contracts too so a
+                // reused body cannot silently refer to a stale type or function.
+                assert_eq!(warm.functions, cold.functions, "{lines} {step} {kind} MIR");
+                assert_eq!(warm.structs, cold.structs, "{kind} structs");
+                assert_eq!(warm.enums, cold.enums, "{kind} enums");
+                assert_eq!(warm.table_types, cold.table_types, "{kind} table types");
+                assert_eq!(warm.tables, cold.tables, "{kind} tables");
+                assert_eq!(warm.func_sigs, cold.func_sigs, "{kind} signatures");
+                assert_eq!(warm.globals, cold.globals, "{kind} globals");
+                assert_eq!(warm.entry_points, cold.entry_points, "{kind} entry points");
+                assert_eq!(warm.assertion_messages, cold.assertion_messages, "{kind} asserts");
+            }
+            (None, None) => {}
+            _ => panic!("{lines} {step} {kind}: verified MIR differs"),
+        }
         let expected =
             (!state.broken).then_some(13 + state.price as i32 + i32::from(state.two_args));
         assert_eq!(warm.value, expected, "{kind}: {}", db.diagnostics_human(id));
@@ -338,6 +356,12 @@ fn compare(lines: usize, edits: usize, jobs: usize) {
 #[test]
 fn differential_smoke() {
     compare(100, 24, 1);
+}
+
+#[test]
+#[ignore = "focused large-file index and diagnostic comparison"]
+fn large_edit_smoke() {
+    compare(50_000, 12, 1);
 }
 
 #[test]
