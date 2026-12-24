@@ -1,0 +1,69 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src data:">
+<title>Lens · Local log inspector</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--bg:#101417;--line:#30383e;--sub:#a5b1bc;--ink:#edf2f4;--accent:#6be1c1;--panel:#171d21;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:0 clamp(14px,4vw,62px)}
+header,.row,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{padding:18px 0;border-bottom:1px solid var(--line)}
+svg{color:var(--accent)}b{font-size:21px;letter-spacing:-.6px}small,footer,#fileName{color:var(--sub)}
+.grow{flex:1;min-width:0}button,select{background:var(--panel);border:1px solid #3b474f;border-radius:7px;color:inherit;cursor:pointer;font:inherit;padding:8px 13px}
+button:hover,select:hover{border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--accent);color:#08271f;border-color:transparent;font-weight:650}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#drop{margin:12vh auto;text-align:center;padding:70px 20px;border:1px dashed #4e6763;border-radius:18px;background:radial-gradient(ellipse at top,#1c3432,transparent 65%)}
+body.drag #drop,body.drag main{outline:2px solid var(--accent)}
+h1{letter-spacing:-1px;font-size:clamp(26px,4vw,40px);font-weight:600;margin:18px 0 10px}
+p{color:var(--sub);line-height:1.6}#drop button{margin:14px 3px}
+nav{margin:20px 0}label{display:flex;gap:8px;align-items:center;color:var(--sub)}select{color:var(--ink);max-width:190px}
+#chart{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:16px 18px}
+#plot{position:relative;margin:14px 0 8px}
+#plot canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
+#bars[data-backend=webgpu] button:after{display:none}
+#bars{display:flex;gap:clamp(1px,.45vw,9px);height:108px;background:repeating-linear-gradient(0deg,#2a3339 0 1px,transparent 1px 33.33%)}
+#bars button{flex:1;position:relative;padding:0;border:0;background:none;max-width:160px;border-radius:0}
+#bars button:after{content:"";position:absolute;inset:auto 0 0;height:var(--bar);background:#57bca6;border-radius:3px 3px 0 0}
+#bars button:hover:after,#bars button[aria-pressed=true]:after{background:#afffe4}
+#bars:has([aria-pressed=true]) button[aria-pressed=false]{opacity:.32}
+#range{justify-content:space-between;font:12px var(--mono);color:var(--sub)}
+#issue{color:#ffbd7a}#issues{max-height:160px;overflow:auto;color:#ffca96;font:13px/1.7 var(--mono)}
+h2{font-size:15px;margin:18px 0;font-weight:600}
+.grid{display:grid;grid-template-columns:72px 145px 90px minmax(120px,15%) minmax(260px,1fr);align-items:center;min-width:715px;width:100%;gap:10px;height:36px;text-align:left;padding:0 12px;border:none;border-bottom:1px solid #263037;border-radius:0;background:none;font:13px var(--mono)}
+.grid span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grid span:first-child,.grid span:nth-child(2){color:var(--sub)}
+.grid:hover,.grid.active{background:#213735}
+.grid.active{box-shadow:inset 3px 0 var(--accent)}
+#table{overflow-x:auto;border:1px solid var(--line);border-radius:8px}
+.head{background:#1d242a;font:12px system-ui;color:#bbc6cc}
+#viewport{position:relative;height:clamp(220px,calc(100vh - 500px),600px);overflow:auto;min-width:715px}
+#rows{position:absolute;top:0;left:0;right:0}
+#empty{position:absolute;top:30%;width:100%;text-align:center;color:var(--sub)}
+footer{font-size:12px;padding:12px 0 20px}#notice{color:var(--accent);overflow-wrap:anywhere}
+#fileName{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:12px;width:min(760px,94vw)}dialog::backdrop{background:#0009}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:55vh;overflow:auto;line-height:1.6}
+@media(max-width:630px){header small,#fileName{display:none}nav{gap:8px}label{font-size:12px}select{max-width:130px}button,select{padding:7px 9px}}
+</style></head><body>
+<main>
+<header><svg width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="2.3"><circle cx="13" cy="13" r="10"/><path d="m20 20 7 7M8 16v-5m5 7V7m5 9v-4"/></svg><b>Lens</b><small>Local log inspector</small><span class="grow" id="fileName"></span><button id="open">Open file</button><button id="save" class="primary" disabled>Export matches ↓</button></header>
+<input type="file" id="file" accept=".jsonl,.ndjson,.log,.txt" hidden>
+<section id="drop">
+<svg width="112" height="52" viewBox="0 0 112 52" stroke="currentColor" stroke-width="6" stroke-linecap="round"><path d="M5 40V33M18 40V24M31 40V29M44 40V16M57 40V6M70 40V20M83 40V30M96 40V24M109 40V35"/></svg>
+<h1>Explore a log file</h1><p>Drop a JSON Lines file here to inspect events by time, severity and component.<br>Your data stays on this device.</p>
+<button id="choose" class="primary">Choose file</button><button id="sample">Try sample log</button></section>
+<div id="notice" role="status"></div>
+<section id="work" hidden>
+<nav><label>Severity <select id="level"><option value="15">All levels</option><option value="1">Debug</option><option value="2">Info</option><option value="4">Warn</option><option value="8">Error</option><option value="12">Warn + error</option></select></label>
+<label>Component <select id="component"><option value="0">All components</option></select></label><button id="reset">Reset filters</button><span class="grow"></span><button id="issue" hidden></button></nav>
+<div id="issues" hidden></div>
+<div id="chart"><div class="row"><strong>Events over time</strong><span class="grow"></span><small id="hint">Select a bar to filter</small></div>
+<div id="plot"><div id="bars" data-backend="css"></div></div><div id="range" class="row"></div></div>
+<div class="row"><h2 id="matches" aria-live="polite"></h2><span class="grow"></span><small>↑ ↓ Navigate &nbsp; Enter Inspect &nbsp; C Copy</small></div>
+<div id="table"><div class="grid head"><span>Line</span><span>Time · UTC</span><span>Severity</span><span>Component</span><span>Message</span></div>
+<div tabindex="0" id="viewport" aria-label="Log records"><div id="spacer"></div><div id="rows"></div><div id="empty" hidden>No matching events</div></div></div>
+<footer><span id="total"></span><span class="grow"></span>Processed locally with Slime</footer>
+</section>
+<dialog id="details"><div class="row"><b id="line"></b><span class="grow"></span><button id="copy">Copy JSON</button><button id="close">Close</button></div><pre id="raw"></pre></dialog>
+</main><script type="module">/*APP*/</script></body></html>

@@ -1,0 +1,22 @@
+// One bar per instance. Only normalized bounds and tint cross the device boundary.
+@copy
+struct Bar {
+    @location(0) bounds: vec4,
+    @location(1) tint: vec4,
+}
+
+@copy
+struct Vertex {
+    @builtin(position) position: vec4,
+    @location(0) tint: vec4,
+}
+
+@gpu(vertex)
+fn histogram(bar: Bar, @builtin(vertex_index) index: u32) -> Vertex {
+    let x = if index % 2u32 == 0u32 { bar.bounds.x } else { bar.bounds.z }
+    let y = if index < 2u32 { bar.bounds.y } else { bar.bounds.w }
+    Vertex { position: vec4(x, y, 0.0, 1.0), tint: bar.tint }
+}
+
+@gpu(fragment)
+fn shade(vertex: Vertex) -> @location(0) vec4 { vertex.tint }
