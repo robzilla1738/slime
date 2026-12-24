@@ -1,0 +1,112 @@
+; Private, single-threaded owned allocations. The address-ordered free list
+; contains only released Slime storage. Host slabs have independent lifetimes
+; and obtain new regions through the same checked linear-memory cursor.
+; Each region is 8-byte aligned and contains its header in the recorded size.
+%slime.Block = type { ptr, i32 }
+@__slime_free_head = internal global ptr null, align 4
+
+define internal ptr @__slime_alloc(i64 %bytes) nounwind {
+entry:
+  %too_big = icmp ugt i64 %bytes, 4294967295
+  br i1 %too_big, label %oom, label %round
+round:
+  %small = icmp ult i64 %bytes, 8
+  %payload = select i1 %small, i64 8, i64 %bytes
+  %padded = add i64 %payload, 15
+  %aligned = and i64 %padded, -8
+  %oversize = icmp ugt i64 %aligned, 4294967295
+  br i1 %oversize, label %oom, label %search
+search:
+  %need = trunc i64 %aligned to i32
+  br label %scan
+scan:
+  %link = phi ptr [ @__slime_free_head, %search ], [ %block, %size ]
+  %block = load ptr, ptr %link, align 4
+  %empty = icmp eq ptr %block, null
+  br i1 %empty, label %grow, label %size
+size:
+  %size_ptr = getelementptr %slime.Block, ptr %block, i32 0, i32 1
+  %capacity = load i32, ptr %size_ptr, align 4
+  %fits = icmp uge i32 %capacity, %need
+  br i1 %fits, label %reuse, label %scan
+reuse:
+  %after = load ptr, ptr %block, align 4
+  %spare = sub i32 %capacity, %need
+  %split = icmp uge i32 %spare, 16
+  br i1 %split, label %divide, label %whole
+divide:
+  %tail = getelementptr i8, ptr %block, i32 %need
+  %tail_size = getelementptr %slime.Block, ptr %tail, i32 0, i32 1
+  store i32 %spare, ptr %tail_size, align 4
+  store ptr %after, ptr %tail, align 4
+  store ptr %tail, ptr %link, align 4
+  br label %finish
+whole:
+  store ptr %after, ptr %link, align 4
+  br label %finish
+grow:
+  %fresh = call ptr @__slime_alloc_aligned(i64 %aligned, i32 8)
+  br label %finish
+finish:
+  %base = phi ptr [ %fresh, %grow ], [ %block, %whole ], [ %block, %divide ]
+  %length = phi i32 [ %need, %grow ], [ %capacity, %whole ], [ %need, %divide ]
+  %header = getelementptr %slime.Block, ptr %base, i32 0, i32 1
+  store i32 %length, ptr %header, align 4
+  %data = getelementptr %slime.Block, ptr %base, i32 1
+  ret ptr %data
+oom:
+  call void @__slime_trap(i32 OOM_CODE)
+  unreachable
+}
+
+; Merge with a free successor if the two address ranges touch. Check for
+; null first because the exclusive end of the last Wasm page can equal 2^32.
+define internal void @__slime_merge_next(ptr %block) nounwind {
+entry:
+  %next = load ptr, ptr %block, align 4
+  %last = icmp eq ptr %next, null
+  br i1 %last, label %done, label %check
+check:
+  %size_ptr = getelementptr %slime.Block, ptr %block, i32 0, i32 1
+  %size = load i32, ptr %size_ptr, align 4
+  %end = getelementptr i8, ptr %block, i32 %size
+  %adjacent = icmp eq ptr %end, %next
+  br i1 %adjacent, label %merge, label %done
+merge:
+  %next_size_ptr = getelementptr %slime.Block, ptr %next, i32 0, i32 1
+  %next_size = load i32, ptr %next_size_ptr, align 4
+  %combined = add i32 %size, %next_size
+  %after = load ptr, ptr %next, align 4
+  store ptr %after, ptr %block, align 4
+  store i32 %combined, ptr %size_ptr, align 4
+  br label %done
+done:
+  ret void
+}
+
+define internal void @__slime_free(ptr %p) nounwind {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %start
+start:
+  %block = getelementptr %slime.Block, ptr %p, i32 -1
+  br label %scan
+scan:
+  %link = phi ptr [ @__slime_free_head, %start ], [ %next, %scan ]
+  %next = load ptr, ptr %link, align 4
+  %last = icmp eq ptr %next, null
+  %before = icmp ult ptr %block, %next
+  %here = or i1 %last, %before
+  br i1 %here, label %insert, label %scan
+insert:
+  store ptr %next, ptr %block, align 4
+  store ptr %block, ptr %link, align 4
+  call void @__slime_merge_next(ptr %block)
+  %first = icmp eq ptr %link, @__slime_free_head
+  br i1 %first, label %done, label %join
+join:
+  call void @__slime_merge_next(ptr %link)
+  br label %done
+done:
+  ret void
+}

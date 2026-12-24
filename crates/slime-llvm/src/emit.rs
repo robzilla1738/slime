@@ -602,11 +602,6 @@ declare i32 @llvm.wasm.memory.grow.i32(i32, i32)
 @__heap_base = external global i8
 @__slime_heap_ptr = internal global i64 0, align 8
 
-define internal ptr @__slime_alloc(i64 %bytes) nounwind {{
-  %p = call ptr @__slime_alloc_aligned(i64 %bytes, i32 8)
-  ret ptr %p
-}}
-
 define ptr @__slime_bump_alloc(i32 %size, i32 %align) nounwind "wasm-export-name"="__slime_bump_alloc" {{
   %n = zext i32 %size to i64
   %p = call ptr @__slime_alloc_aligned(i64 %n, i32 %align)
@@ -663,10 +658,8 @@ oom:
   unreachable
 }}
 
-define internal void @__slime_free(ptr %p) nounwind {{
-  ret void
-}}
 "#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
+            out.push_str(&include_str!("wasm_heap.ir").replace("OOM_CODE", &(TrapCode::OutOfMemory as u32).to_string()));
         }
         Target::Native => {
             let _ = writeln!(out, "declare ptr @malloc(i64)");

@@ -15,3 +15,26 @@ pub fn total(v: [u32]) -> u32 {
     for i in 0usize..v.len() { s += v[i] }
     s
 }
+
+@export("churn")
+pub fn churn(n: u32) -> u32 {
+    let mut rows = table.<Row>.with_capacity(n)
+    for i in 0u32..n { let _ = rows.try_insert(Row { a: i, b: n }) }
+    let mut count = 0u32
+    for _, row in rows {
+        assert row.a == count
+        assert row.b == n
+        count += 1u32
+    }
+    count
+}
+
+@export("live")
+pub fn live(b: Box) -> u32 {
+    let mut count = 0u32
+    for _, row in b.rows {
+        assert row.a == 7u32 && row.b == 7u32
+        count += 1u32
+    }
+    count
+}
