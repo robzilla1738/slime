@@ -52,6 +52,8 @@ pub struct CodegenOptions {
     pub trap_mode: TrapMode,
     pub tree_shake: bool,
     pub strip_wasm: bool,
+    /// Reserve shared buffers from JavaScript even if the Wasm kernel never allocates.
+    pub host_allocator: bool,
     pub native_triple: String,
     pub wasm_exports: Vec<String>,
     /// Optional `(mir_fn_name, exported_symbol)` aliases for `@export("custom_sym")`.
@@ -73,6 +75,7 @@ impl Default for CodegenOptions {
             trap_mode: TrapMode::TrapCode,
             tree_shake: true,
             strip_wasm: true,
+            host_allocator: false,
             native_triple: match (std::env::consts::ARCH, std::env::consts::OS) {
                 ("aarch64", "macos") => "arm64-apple-darwin",
                 ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
@@ -187,7 +190,8 @@ pub fn emit_module_with_sources(
     };
 
     let uses_tables = module_uses_tables(m);
-    let uses_alloc = uses_tables || module_uses_alloc(m);
+    let uses_alloc = uses_tables || module_uses_alloc(m)
+        || (options.target == Target::Wasm32 && options.host_allocator);
     let uses_slices = module_mentions_slice_types(m);
 
     let mut out = String::with_capacity(4096);

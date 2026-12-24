@@ -53,6 +53,7 @@ pub struct BuildRequest<'a> {
     pub release: bool,
     pub opt: Option<OptLevel>,
     pub simd128: bool,
+    pub host_allocator: bool,
     /// Attach native symbols or emit a WebAssembly source map.
     pub debug: bool,
     /// Verify `slime.lock` for package inputs.
@@ -1114,6 +1115,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 target: Target::Wasm32,
                 opt_level: opt,
                 strip_wasm: !req.debug,
+                host_allocator: req.host_allocator,
                 profile: mir_profile,
                 wasm_exports,
                 export_aliases,
@@ -1556,8 +1558,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
-            profile_name, opt.as_flag(), req.simd128,
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"host_allocator\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
+            profile_name, opt.as_flag(), req.simd128, req.host_allocator,
             size_rep.raw_bytes
         );
     } else {

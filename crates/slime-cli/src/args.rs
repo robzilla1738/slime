@@ -113,6 +113,7 @@ pub enum Command {
         release: bool,
         opt: Option<slime_llvm::OptLevel>,
         simd128: bool,
+        host_allocator: bool,
         /// Emit native DWARF or a WebAssembly source map.
         debug: bool,
         /// Enforce `slime.lock` verification.
@@ -509,6 +510,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut release = false;
     let mut opt = None;
     let mut simd128 = false;
+    let mut host_allocator = false;
     let mut debug = false;
     let mut locked = false;
     let mut offline = false;
@@ -538,6 +540,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--window" => window = true,
             "--release" => release = true,
             "--simd128" => simd128 = true,
+            "--host-allocator" => host_allocator = true,
             "--opt" => {
                 let value = next_arg(args, &mut i, "--opt")?;
                 opt = Some(match value.as_str() {
@@ -582,6 +585,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    if host_allocator && target != BuildTarget::Web {
+        return Err("--host-allocator requires --target web".into());
+    }
     if simd128 && target != BuildTarget::Web {
         return Err("--simd128 requires --target web".into());
     }
@@ -591,6 +597,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     Ok(Command::Build {
         opt,
         simd128,
+        host_allocator,
         file: file.ok_or_else(|| "missing <file|pkg> for `slime build`".to_owned())?,
         target,
         lib,
@@ -1005,7 +1012,7 @@ Commands:
   test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                  Run all `test \"name\" { ... }` blocks in VM
   build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev] [--debug]
-                   [--opt size|speed] [--simd128 (web)]
+                   [--opt size|speed] [--simd128 (web)] [--host-allocator (web)]
                    [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
                    [--emit-shaders] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]

@@ -198,6 +198,9 @@ pub fn compile_wasm_with_symbols(
     if explicit_exports.is_empty() {
         cmd.arg("-Wl,--export-all");
     } else {
+        // Custom hosts must reserve buffers from the module's heap cursor.
+        // Modules without a heap must remain freestanding and allocator-free.
+        cmd.arg("-Wl,--export-if-defined=__slime_bump_alloc");
         for exp in explicit_exports {
             cmd.arg(format!("-Wl,--export={}", exp));
         }
