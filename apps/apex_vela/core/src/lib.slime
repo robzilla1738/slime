@@ -1,0 +1,711 @@
+//! APEX VELA core: numbers, vectors, noise, the command list the page plays
+//! on WebGPU, and the builder every mesh goes through.
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+// ---------------------------------------------------------------- scalars
+
+@copy
+pub struct Rng { pub s: u32 }
+
+impl Rng {
+    @no_alloc
+    pub fn next(mut self) -> f32 {
+        let mut x = self.s
+        x = x ^ x.wrapping_mul(8192u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ x.wrapping_mul(32u32)
+        self.s = x
+        (x >> 8u32).to_f32() / 16777216.0
+    }
+    @no_alloc
+    pub fn range(mut self, a: f32, b: f32) -> f32 { a + (b - a) * self.next() }
+    @no_alloc
+    pub fn sign(mut self) -> f32 { self.next() * 2.0 - 1.0 }
+}
+
+@no_alloc
+pub fn rng(seed: u32) -> Rng { Rng { s: seed.wrapping_mul(2654435761u32) | 1u32 } }
+
+@no_alloc
+pub fn hash2(x: i32, y: i32, s: i32) -> f32 {
+    let mut n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(s.wrapping_mul(1442695041))
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177)
+    n = n ^ (n >> 16)
+    (n & 0xFFFFFF).to_f32() / 16777215.0
+}
+
+@no_alloc
+pub fn sat(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@no_alloc
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@no_alloc
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+@no_alloc
+pub fn fsin(x: f32) -> f32 { x.sin() }
+@no_alloc
+pub fn fcos(x: f32) -> f32 { x.cos() }
+@no_alloc
+pub fn fl_i(x: f32) -> i32 { x.floor().trunc_i32() }
+/// Whole part of a number that is not negative.
+@no_alloc
+pub fn fu(x: f32) -> u32 { if x <= 0.0 { 0u32 } else { x.trunc_i32().to_u32() } }
+@no_alloc
+pub fn wrap_angle(a: f32) -> f32 {
+    let t = a / 6.2831853
+    (t - (t + 0.5).floor()) * 6.2831853
+}
+/// Move `a` towards `b` by at most `d`.
+@no_alloc
+pub fn toward(a: f32, b: f32, d: f32) -> f32 { if a < b { min(a + d, b) } else { max(a - d, b) } }
+/// Frame-rate independent smoothing.
+@no_alloc
+pub fn damp(a: f32, b: f32, rate: f32, dt: f32) -> f32 { a + (b - a) * (1.0 - (0.0 - rate * dt).exp()) }
+@no_alloc
+pub fn signf(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+/// `|x|^p` with the sign of `x`.
+@no_alloc
+pub fn spow(x: f32, p: f32) -> f32 {
+    let a = x.abs()
+    if a < 0.000001 { 0.0 } else { signf(x) * a.pow(p) }
+}
+/// Catmull-Rom between `b` and `c`.
+@no_alloc
+pub fn crom(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+// ---------------------------------------------------------------- vectors
+
+@no_alloc
+pub fn mix3(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
+@no_alloc
+pub fn norm3(v: vec3) -> vec3 {
+    let l = v.dot(v)
+    if l < 0.0000000001 { vec3(0.0, 1.0, 0.0) } else { v * (1.0 / l.sqrt()) }
+}
+@no_alloc
+pub fn cross3(a: vec3, b: vec3) -> vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@no_alloc
+pub fn len3(v: vec3) -> f32 { v.dot(v).sqrt() }
+@no_alloc
+pub fn crom3(a: vec3, b: vec3, c: vec3, d: vec3, t: f32) -> vec3 {
+    vec3(crom(a.x, b.x, c.x, d.x, t), crom(a.y, b.y, c.y, d.y, t), crom(a.z, b.z, c.z, d.z, t))
+}
+
+/// A turn, as three axes: right, up, forward.
+@copy
+pub struct Axes { pub r: vec3, pub u: vec3, pub f: vec3 }
+
+/// Axes looking along `f`, as upright as `up` allows. Right is `up` x `f`.
+@no_alloc
+pub fn axes_look(f: vec3, up: vec3) -> Axes {
+    let ff = norm3(f)
+    let r = norm3(cross3(up, ff))
+    Axes { r: r, u: cross3(ff, r), f: ff }
+}
+@no_alloc
+pub fn axes_yaw(a: f32) -> Axes {
+    Axes { r: vec3(fcos(a), 0.0, 0.0 - fsin(a)), u: vec3(0.0, 1.0, 0.0), f: vec3(fsin(a), 0.0, fcos(a)) }
+}
+@no_alloc
+pub fn axes_id() -> Axes { Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, 1.0, 0.0), f: vec3(0.0, 0.0, 1.0) } }
+/// Turn a vector from the space of `a` into the world.
+@no_alloc
+pub fn out_of(a: Axes, v: vec3) -> vec3 { a.r * v.x + a.u * v.y + a.f * v.z }
+@no_alloc
+pub fn into(a: Axes, v: vec3) -> vec3 { vec3(a.r.dot(v), a.u.dot(v), a.f.dot(v)) }
+/// First `b`, then `a`.
+@no_alloc
+pub fn axes_mul(a: Axes, b: Axes) -> Axes { Axes { r: out_of(a, b.r), u: out_of(a, b.u), f: out_of(a, b.f) } }
+/// Turn about x (pitch), y (yaw), z (roll), applied roll first.
+@no_alloc
+pub fn axes_euler(pitch: f32, yaw: f32, roll: f32) -> Axes {
+    let cr = fcos(roll)
+    let sr = fsin(roll)
+    let cp = fcos(pitch)
+    let sp = fsin(pitch)
+    let zr = Axes { r: vec3(cr, sr, 0.0), u: vec3(0.0 - sr, cr, 0.0), f: vec3(0.0, 0.0, 1.0) }
+    let xr = Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, cp, sp), f: vec3(0.0, 0.0 - sp, cp) }
+    axes_mul(axes_yaw(yaw), axes_mul(xr, zr))
+}
+/// The same turn as a quaternion (x, y, z, w), the way instances carry it.
+@no_alloc
+pub fn quat_of(a: Axes) -> vec4 {
+    let m00 = a.r.x
+    let m11 = a.u.y
+    let m22 = a.f.z
+    let t = m00 + m11 + m22
+    if t > 0.0 {
+        let s = (t + 1.0).sqrt() * 2.0
+        return vec4((a.u.z - a.f.y) / s, (a.f.x - a.r.z) / s, (a.r.y - a.u.x) / s, 0.25 * s)
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        return vec4(0.25 * s, (a.u.x + a.r.y) / s, (a.f.x + a.r.z) / s, (a.u.z - a.f.y) / s)
+    }
+    if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        return vec4((a.u.x + a.r.y) / s, 0.25 * s, (a.f.y + a.u.z) / s, (a.f.x - a.r.z) / s)
+    }
+    let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+    vec4((a.f.x + a.r.z) / s, (a.f.y + a.u.z) / s, 0.25 * s, (a.r.y - a.u.x) / s)
+}
+
+// ---------------------------------------------------------------- matrices
+
+/// Four columns.
+@copy
+pub struct M4 { pub a: vec4, pub b: vec4, pub c: vec4, pub d: vec4 }
+
+@no_alloc
+pub fn m4v(m: M4, v: vec4) -> vec4 { m.a * v.x + m.b * v.y + m.c * v.z + m.d * v.w }
+@no_alloc
+pub fn m4mul(m: M4, n: M4) -> M4 { M4 { a: m4v(m, n.a), b: m4v(m, n.b), c: m4v(m, n.c), d: m4v(m, n.d) } }
+/// World to eye: x right, y up, z forward.
+@no_alloc
+pub fn m4view(p: vec3, e: Axes) -> M4 {
+    M4 {
+        a: vec4(e.r.x, e.u.x, e.f.x, 0.0),
+        b: vec4(e.r.y, e.u.y, e.f.y, 0.0),
+        c: vec4(e.r.z, e.u.z, e.f.z, 0.0),
+        d: vec4(0.0 - p.dot(e.r), 0.0 - p.dot(e.u), 0.0 - p.dot(e.f), 1.0),
+    }
+}
+/// Eye to clip, with depth 1 at `near` and 0 at infinity. `ty` is the tangent
+/// of half the height of the view.
+@no_alloc
+pub fn m4persp(ty: f32, aspect: f32, near: f32) -> M4 {
+    M4 {
+        a: vec4(1.0 / (ty * aspect), 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / ty, 0.0, 0.0),
+        c: vec4(0.0, 0.0, 0.0, 1.0),
+        d: vec4(0.0, 0.0, near, 0.0),
+    }
+}
+/// Eye to clip for a box `hx` by `hy` around the axis; depth 1 at `z0`, 0 at `z1`.
+@no_alloc
+pub fn m4ortho(hx: f32, hy: f32, z0: f32, z1: f32) -> M4 {
+    let k = 1.0 / (z0 - z1)
+    M4 {
+        a: vec4(1.0 / hx, 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / hy, 0.0, 0.0),
+        c: vec4(0.0, 0.0, k, 0.0),
+        d: vec4(0.0, 0.0, 0.0 - z1 * k, 1.0),
+    }
+}
+
+// ---------------------------------------------------------------- noise
+
+@no_alloc
+pub fn vnoise(x: f32, y: f32, seed: i32) -> f32 {
+    let xi = fl_i(x)
+    let yi = fl_i(y)
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    lerpf(lerpf(hash2(xi, yi, seed), hash2(xi + 1, yi, seed), ux), lerpf(hash2(xi, yi + 1, seed), hash2(xi + 1, yi + 1, seed), ux), uy)
+}
+@no_alloc
+pub fn fbm(x: f32, y: f32, oct: u32, seed: i32) -> f32 {
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut k = 1.0
+    for i in 0u32..oct {
+        s += a * vnoise(x * k, y * k, seed + i.to_i32() * 17)
+        n += a
+        a *= 0.5
+        k *= 2.03
+    }
+    s / n
+}
+@no_alloc
+pub fn ridge(x: f32, y: f32, oct: u32, seed: i32) -> f32 {
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut k = 1.0
+    let mut w = 1.0
+    for i in 0u32..oct {
+        let q = 1.0 - (vnoise(x * k, y * k, seed + i.to_i32() * 31) * 2.0 - 1.0).abs()
+        let r = q * q * w
+        w = sat(r * 1.6)
+        s += a * r
+        n += a
+        a *= 0.5
+        k *= 2.07
+    }
+    s / n
+}
+
+// ---------------------------------------------------------------- command list
+// Word 0 counts the words that follow. The page plays them in order.
+
+pub const O_BUF: u32 = 1u32
+pub const O_TEX: u32 = 2u32
+pub const O_SAMP: u32 = 3u32
+pub const O_LAYOUT: u32 = 4u32
+pub const O_PIPE: u32 = 5u32
+pub const O_WBUF: u32 = 6u32
+pub const O_PASS: u32 = 7u32
+pub const O_SETP: u32 = 8u32
+pub const O_BIND: u32 = 9u32
+pub const O_VTX: u32 = 10u32
+pub const O_IDX: u32 = 11u32
+pub const O_DRAW: u32 = 12u32
+pub const O_FLAT: u32 = 13u32
+pub const O_END: u32 = 14u32
+pub const O_SIZE: u32 = 15u32
+
+/// Buffer uses, as WebGPU numbers them (all can also be copied into).
+pub const B_INDEX: u32 = 24u32
+pub const B_VERTEX: u32 = 40u32
+pub const B_UNIFORM: u32 = 72u32
+
+pub const F_NONE: u32 = 0u32
+pub const F_RGBA8: u32 = 1u32
+pub const F_HDR: u32 = 2u32
+pub const F_DEPTH: u32 = 3u32
+pub const F_CANVAS: u32 = 4u32
+pub const F_R8: u32 = 5u32
+pub const F_SRGB: u32 = 6u32
+
+/// Which lent buffer an upload reads.
+pub const SRC_VERT: u32 = 0u32
+pub const SRC_INDEX: u32 = 1u32
+pub const SRC_DYN: u32 = 2u32
+
+@no_alloc
+pub fn put(mut w: [u32], v: u32) {
+    let n = w[0] + 1u32
+    w[n] = v
+    w[0] = n
+}
+@no_alloc
+pub fn put3(mut w: [u32], a: u32, b: u32, c: u32) {
+    put(mut w, a)
+    put(mut w, b)
+    put(mut w, c)
+}
+@no_alloc
+pub fn put4(mut w: [u32], a: u32, b: u32, c: u32, d: u32) {
+    put3(mut w, a, b, c)
+    put(mut w, d)
+}
+@no_alloc
+pub fn c_buf(mut w: [u32], id: u32, bytes: u32, kind: u32) { put4(mut w, O_BUF, id, bytes, kind) }
+/// `cube` is 1 for a cube map with six layers.
+@no_alloc
+pub fn c_tex(mut w: [u32], id: u32, tw: u32, th: u32, mips: u32, fmt: u32, samples: u32, cube: u32) {
+    put4(mut w, O_TEX, id, tw, th)
+    put4(mut w, mips, fmt, samples, cube)
+}
+@no_alloc
+pub fn c_upload(mut w: [u32], buf: u32, at_byte: u32, src: u32, first_word: u32, words: u32) {
+    if words == 0u32 { return }
+    put3(mut w, O_WBUF, buf, at_byte)
+    put3(mut w, src, first_word, words)
+}
+
+/// What a pass draws on. `load` 0 clears, 1 keeps. `keep_depth` stores depth.
+@copy
+pub struct Target {
+    pub color: u32,
+    pub layer: u32,
+    pub mip: u32,
+    pub resolve: u32,
+    pub depth: u32,
+    pub load: u32,
+    pub load_depth: u32,
+    pub keep_depth: u32,
+    pub vx: u32,
+    pub vy: u32,
+    pub vw: u32,
+    pub vh: u32,
+}
+/// No colour target.
+pub const NONE: u32 = 9999u32
+@no_alloc
+pub fn target(color: u32) -> Target {
+    Target { color: color, layer: 0u32, mip: 0u32, resolve: NONE, depth: NONE, load: 0u32, load_depth: 0u32, keep_depth: 0u32, vx: 0u32, vy: 0u32, vw: 0u32, vh: 0u32 }
+}
+@no_alloc
+pub fn c_pass(mut w: [u32], t: Target) {
+    put4(mut w, O_PASS, t.color, t.layer, t.mip)
+    put4(mut w, t.resolve, t.depth, t.load, t.load_depth)
+    put(mut w, t.keep_depth)
+    put4(mut w, t.vx, t.vy, t.vw, t.vh)
+}
+@no_alloc
+pub fn c_end(mut w: [u32]) { put(mut w, O_END) }
+@no_alloc
+pub fn c_pipe(mut w: [u32], id: u32) {
+    put(mut w, O_SETP)
+    put(mut w, id)
+}
+@no_alloc
+pub fn c_vtx(mut w: [u32], slot: u32, buf: u32, at_byte: u32) { put4(mut w, O_VTX, slot, buf, at_byte) }
+@no_alloc
+pub fn c_idx(mut w: [u32], buf: u32) {
+    put(mut w, O_IDX)
+    put(mut w, buf)
+}
+@no_alloc
+pub fn c_draw(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    put(mut w, O_DRAW)
+    put4(mut w, count, inst, first, first_inst)
+}
+@no_alloc
+pub fn c_flat(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    put(mut w, O_FLAT)
+    put4(mut w, count, inst, first, first_inst)
+}
+
+// ---------------------------------------------------------------- dynamic data
+// Slot 0 of the dynamic buffer is its own fill mark, in floats.
+
+@no_alloc
+pub fn dyn_reset(mut d: [f32]) { d[0] = 128.0 }
+@no_alloc
+pub fn dyn_at(d: [f32]) -> u32 { fu(d[0]) }
+/// Claim `n` floats, starting on a multiple of `step`.
+@no_alloc
+pub fn dyn_take(mut d: [f32], n: u32, step: u32) -> u32 {
+    let at = (fu(d[0]) + step - 1u32) / step * step
+    d[0] = (at + n).to_f32()
+    at
+}
+@no_alloc
+pub fn dyn4(mut d: [f32], at: u32, v: vec4) {
+    d[at] = v.x
+    d[at + 1u32] = v.y
+    d[at + 2u32] = v.z
+    d[at + 3u32] = v.w
+}
+@no_alloc
+pub fn dyn_m4(mut d: [f32], at: u32, m: M4) {
+    dyn4(mut d, at, m.a)
+    dyn4(mut d, at + 4u32, m.b)
+    dyn4(mut d, at + 8u32, m.c)
+    dyn4(mut d, at + 12u32, m.d)
+}
+/// One instance: place and size, turn, and four numbers the shader reads.
+pub const INST: u32 = 12u32
+@no_alloc
+pub fn dyn_inst(mut d: [f32], p: vec3, size: f32, q: vec4, k: vec4) {
+    let at = fu(d[0])
+    dyn4(mut d, at, vec4(p.x, p.y, p.z, size))
+    dyn4(mut d, at + 4u32, q)
+    dyn4(mut d, at + 8u32, k)
+    d[0] = (at + 12u32).to_f32()
+}
+
+// ---------------------------------------------------------------- meshes
+
+/// Floats per vertex: place, normal, two texture coordinates, then material,
+/// shade (baked ambient light), and two numbers the material may use.
+pub const VERT: u32 = 12u32
+
+/// Where the builder is. `m`, `k0`, `k1` stamp every vertex; `at` and `ax`
+/// place what is added.
+@copy
+pub struct Pen {
+    pub v: u32,
+    pub i: u32,
+    pub m: f32,
+    pub k0: f32,
+    pub k1: f32,
+    pub at: vec3,
+    pub ax: Axes,
+    /// 1 mirrors x, and turns triangles round to match.
+    pub flip: bool,
+    /// Fineness: 1 is full detail.
+    pub q: f32,
+}
+@no_alloc
+pub fn pen(v: u32, i: u32) -> Pen {
+    Pen { v: v, i: i, m: 0.0, k0: 0.0, k1: 0.0, at: vec3(0.0, 0.0, 0.0), ax: axes_id(), flip: false, q: 1.0 }
+}
+/// `n` steps at the current fineness, never fewer than `lo`.
+@no_alloc
+pub fn fine(p: Pen, n: u32, lo: u32) -> u32 { max(fu(n.to_f32() * p.q + 0.5), lo) }
+
+@no_alloc
+pub fn vert(mut vb: [f32], mut p: Pen, q: vec3, n: vec3, u: f32, v: f32) -> u32 {
+    let mut a = q
+    let mut b = n
+    if p.flip {
+        a.x = 0.0 - a.x
+        b.x = 0.0 - b.x
+    }
+    let w = p.at + out_of(p.ax, a)
+    let k = out_of(p.ax, b)
+    let at = p.v * VERT
+    vb[at] = w.x
+    vb[at + 1u32] = w.y
+    vb[at + 2u32] = w.z
+    vb[at + 3u32] = k.x
+    vb[at + 4u32] = k.y
+    vb[at + 5u32] = k.z
+    vb[at + 6u32] = u
+    vb[at + 7u32] = v
+    vb[at + 8u32] = p.m
+    vb[at + 9u32] = 1.0
+    vb[at + 10u32] = p.k0
+    vb[at + 11u32] = p.k1
+    p.v += 1u32
+    p.v - 1u32
+}
+@no_alloc
+pub fn tri(mut ib: [u32], mut p: Pen, a: u32, b: u32, c: u32) {
+    ib[p.i] = a
+    if p.flip {
+        ib[p.i + 1u32] = c
+        ib[p.i + 2u32] = b
+    } else {
+        ib[p.i + 1u32] = b
+        ib[p.i + 2u32] = c
+    }
+    p.i += 3u32
+}
+@no_alloc
+pub fn vpos(vb: [f32], i: u32) -> vec3 { vec3(vb[i * VERT], vb[i * VERT + 1u32], vb[i * VERT + 2u32]) }
+
+/// Join a grid of vertices laid out row by row, `cols` in each of `rows`.
+/// A front face shows its a, b, c clockwise from outside when x is right.
+@no_alloc
+pub fn weave(mut ib: [u32], mut p: Pen, first: u32, rows: u32, cols: u32) {
+    for r in 0u32..rows - 1u32 {
+        for c in 0u32..cols - 1u32 {
+            let a = first + r * cols + c
+            tri(mut ib, mut p, a, a + cols, a + 1u32)
+            tri(mut ib, mut p, a + 1u32, a + cols, a + cols + 1u32)
+        }
+    }
+}
+
+/// Smooth normals for the vertices from `v0` on, from the triangles from `i0`
+/// on. Vertices of one grid whose ends meet can be joined with `seam`.
+@no_alloc
+pub fn smooth(mut vb: [f32], ib: [u32], p: Pen, v0: u32, i0: u32) {
+    for i in v0..p.v {
+        vb[i * VERT + 3u32] = 0.0
+        vb[i * VERT + 4u32] = 0.0
+        vb[i * VERT + 5u32] = 0.0
+    }
+    let mut t = i0
+    while t < p.i {
+        let a = vec3(vb[ib[t] * VERT], vb[ib[t] * VERT + 1u32], vb[ib[t] * VERT + 2u32])
+        let b = vec3(vb[ib[t + 1u32] * VERT], vb[ib[t + 1u32] * VERT + 1u32], vb[ib[t + 1u32] * VERT + 2u32])
+        let c = vec3(vb[ib[t + 2u32] * VERT], vb[ib[t + 2u32] * VERT + 1u32], vb[ib[t + 2u32] * VERT + 2u32])
+        let n = cross3(b - a, c - a)
+        for k in 0u32..3u32 {
+            let at = ib[t + k] * VERT + 3u32
+            vb[at] += n.x
+            vb[at + 1u32] += n.y
+            vb[at + 2u32] += n.z
+        }
+        t += 3u32
+    }
+    for i in v0..p.v { unit_normal(mut vb, i) }
+}
+@no_alloc
+fn unit_normal(mut vb: [f32], i: u32) {
+    let at = i * VERT + 3u32
+    let n = norm3(vec3(vb[at], vb[at + 1u32], vb[at + 2u32]))
+    vb[at] = n.x
+    vb[at + 1u32] = n.y
+    vb[at + 2u32] = n.z
+}
+/// Give two vertices in the same place one normal.
+@no_alloc
+pub fn seam(mut vb: [f32], a: u32, b: u32) {
+    let x = a * VERT + 3u32
+    let y = b * VERT + 3u32
+    let n = norm3(vec3(vb[x] + vb[y], vb[x + 1u32] + vb[y + 1u32], vb[x + 2u32] + vb[y + 2u32]))
+    vb[x] = n.x
+    vb[x + 1u32] = n.y
+    vb[x + 2u32] = n.z
+    vb[y] = n.x
+    vb[y + 1u32] = n.y
+    vb[y + 2u32] = n.z
+}
+
+/// A flat quad a, b, c, d (clockwise from its front), with texture corners
+/// (0,1) (0,0) (1,0) (1,1).
+@no_alloc
+pub fn quad(mut vb: [f32], mut ib: [u32], mut p: Pen, a: vec3, b: vec3, c: vec3, d: vec3) {
+    let n = norm3(cross3(b - a, c - a) + cross3(c - a, d - a))
+    let i = vert(mut vb, mut p, a, n, 0.0, 1.0)
+    vert(mut vb, mut p, b, n, 0.0, 0.0)
+    vert(mut vb, mut p, c, n, 1.0, 0.0)
+    vert(mut vb, mut p, d, n, 1.0, 1.0)
+    tri(mut ib, mut p, i, i + 1u32, i + 2u32)
+    tri(mut ib, mut p, i, i + 2u32, i + 3u32)
+}
+
+/// A box with texture coordinates in metres.
+@no_alloc
+pub fn box3(mut vb: [f32], mut ib: [u32], mut p: Pen, c: vec3, h: vec3) {
+    for s in 0u32..2u32 {
+        let k = if s == 0u32 { 1.0 } else { -1.0 }
+        face(mut vb, mut ib, mut p, c + vec3(h.x * k, 0.0, 0.0), vec3(0.0, 0.0, h.z * k), vec3(0.0, h.y, 0.0))
+        face(mut vb, mut ib, mut p, c + vec3(0.0, 0.0, h.z * k), vec3(0.0 - h.x * k, 0.0, 0.0), vec3(0.0, h.y, 0.0))
+        face(mut vb, mut ib, mut p, c + vec3(0.0, h.y * k, 0.0), vec3(h.x, 0.0, 0.0), vec3(0.0, 0.0, h.z * k))
+    }
+}
+/// A flat rectangle around `c`: `r` to its right, `u` up, seen from `u` x `r`.
+@no_alloc
+pub fn face(mut vb: [f32], mut ib: [u32], mut p: Pen, c: vec3, r: vec3, u: vec3) {
+    let n = norm3(cross3(u, r))
+    let w = len3(r) * 2.0
+    let h = len3(u) * 2.0
+    let i = vert(mut vb, mut p, c - r - u, n, 0.0, h)
+    vert(mut vb, mut p, c - r + u, n, 0.0, 0.0)
+    vert(mut vb, mut p, c + r + u, n, w, 0.0)
+    vert(mut vb, mut p, c + r - u, n, w, h)
+    tri(mut ib, mut p, i, i + 1u32, i + 2u32)
+    tri(mut ib, mut p, i, i + 2u32, i + 3u32)
+}
+
+/// A round bar from `a` to `b`. `rx`, `ry` are the half sizes across; `wing`
+/// is the direction `rx` points in.
+@no_alloc
+pub fn bar(mut vb: [f32], mut ib: [u32], mut p: Pen, a: vec3, b: vec3, rx: f32, ry: f32, wing: vec3, sides: u32) {
+    let f = norm3(b - a)
+    let e = axes_look(f, cross3(f, norm3(wing)))
+    let first = p.v
+    let n = fine(p, sides, 4u32)
+    let l = len3(b - a)
+    for k in 0u32..2u32 {
+        let c = if k == 0u32 { a } else { b }
+        for i in 0u32..n + 1u32 {
+            let t = i.to_f32() / n.to_f32() * TAU
+            let x = fcos(t)
+            let y = 0.0 - fsin(t)
+            vert(mut vb, mut p, c + e.r * (x * rx) + e.u * (y * ry), norm3(e.r * (x * ry) + e.u * (y * rx)), i.to_f32() / n.to_f32(), k.to_f32() * l)
+        }
+    }
+    weave(mut ib, mut p, first, 2u32, n + 1u32)
+    for k in 0u32..2u32 {
+        let c = if k == 0u32 { a } else { b }
+        let nn = if k == 0u32 { f * -1.0 } else { f }
+        let m = vert(mut vb, mut p, c, nn, 0.5, 0.5)
+        for i in 0u32..n + 1u32 {
+            let t = i.to_f32() / n.to_f32() * TAU
+            vert(mut vb, mut p, c + e.r * (fcos(t) * rx) - e.u * (fsin(t) * ry), nn, 0.5, 0.5)
+        }
+        for i in 0u32..n { if k == 0u32 { tri(mut ib, mut p, m, m + 1u32 + i, m + 2u32 + i) } else { tri(mut ib, mut p, m, m + 2u32 + i, m + 1u32 + i) } }
+    }
+}
+
+/// A profile turned about the axis `along` x: points are (x, radius) pairs in
+/// `pr`, `n` of them. Texture v runs along the profile, u around.
+@no_alloc
+pub fn lathe(mut vb: [f32], mut ib: [u32], mut p: Pen, c: vec3, pr: [f32], n: u32, sides: u32) {
+    let first = p.v
+    let i0 = p.i
+    let m = fine(p, sides, 10u32)
+    for k in 0u32..n {
+        let x = pr[k * 2u32]
+        let r = pr[k * 2u32 + 1u32]
+        for i in 0u32..m + 1u32 {
+            let t = i.to_f32() / m.to_f32() * TAU
+            vert(mut vb, mut p, c + vec3(x, fsin(t) * r, fcos(t) * r), vec3(1.0, 0.0, 0.0), i.to_f32() / m.to_f32(), k.to_f32() / (n - 1u32).to_f32())
+        }
+    }
+    weave(mut ib, mut p, first, n, m + 1u32)
+    smooth(mut vb, ib, p, first, i0)
+    for k in 0u32..n { seam(mut vb, first + k * (m + 1u32), first + k * (m + 1u32) + m) }
+}
+
+// ---------------------------------------------------------------- baked shade
+
+/// Side of the depth maps used for baking.
+pub const BAKE: u32 = 160u32
+
+/// How much open sky each vertex from `v0` sees, tried along `dirs` directions
+/// by drawing the mesh from there into `z` and asking what is in front.
+/// `rad` must reach round everything from `mid`. Ground at `floor` blocks light.
+@no_alloc
+pub fn bake(mut vb: [f32], ib: [u32], mut z: [f32], p: Pen, v0: u32, i0: u32, mid: vec3, rad: f32, dirs: u32, ground: f32, bias: f32) {
+    let n = BAKE
+    let nf = n.to_f32()
+    for i in v0..p.v { vb[i * VERT + 9u32] = 0.0 }
+    let mut total = 0.0
+    for d in 0u32..dirs {
+        // Evenly spread over the sphere, weighted towards the sky.
+        let y = 1.0 - (d.to_f32() + 0.5) / dirs.to_f32() * 1.45
+        let r = max(1.0 - y * y, 0.0).sqrt()
+        let a = d.to_f32() * 2.3999632
+        let f = vec3(fcos(a) * r, y, fsin(a) * r)
+        let e = axes_look(f * -1.0, if y.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) })
+        let weight = if y > 0.0 { 1.0 } else { 0.45 }
+        total += 0.5 * weight
+        for i in 0u32..n * n { z[i] = 1000000.0 }
+        let s = nf * 0.5 / rad
+        let mut t = i0
+        while t < p.i {
+            let q0 = eye(vb, ib[t], mid, e, s, nf)
+            let q1 = eye(vb, ib[t + 1u32], mid, e, s, nf)
+            let q2 = eye(vb, ib[t + 2u32], mid, e, s, nf)
+            plot(mut z, q0, q1, q2)
+            t += 3u32
+        }
+        for i in v0..p.v {
+            let at = i * VERT
+            let nn = vec3(vb[at + 3u32], vb[at + 4u32], vb[at + 5u32])
+            let c = nn.dot(f)
+            if c > 0.0 {
+                let v = vec3(vb[at], vb[at + 1u32], vb[at + 2u32])
+                let mut open = 1.0
+                // Below the horizon the light comes off the ground.
+                if y < 0.0 && v.y < ground + 0.02 { open = 0.0 }
+                let w = v + nn * bias - mid
+                let x = clamp(w.dot(e.r) * s + nf * 0.5, 0.0, nf - 1.0)
+                let yy = clamp(w.dot(e.u) * s + nf * 0.5, 0.0, nf - 1.0)
+                if z[fu(yy) * n + fu(x)] < w.dot(e.f) - bias * 1.5 { open = 0.0 }
+                vb[at + 9u32] += open * c * weight
+            }
+        }
+    }
+    for i in v0..p.v { vb[i * VERT + 9u32] = sat(vb[i * VERT + 9u32] / total * 1.12) }
+}
+@no_alloc
+fn eye(vb: [f32], i: u32, mid: vec3, e: Axes, s: f32, nf: f32) -> vec3 {
+    let w = vec3(vb[i * VERT], vb[i * VERT + 1u32], vb[i * VERT + 2u32]) - mid
+    vec3(w.dot(e.r) * s + nf * 0.5, w.dot(e.u) * s + nf * 0.5, w.dot(e.f))
+}
+/// Draw one triangle's depth, nearest wins, either way round.
+@no_alloc
+fn plot(mut z: [f32], a: vec3, b: vec3, c: vec3) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area.abs() < 0.0001 { return }
+    let top = (BAKE - 1u32).to_f32()
+    let x0 = fu(clamp(min(a.x, min(b.x, c.x)), 0.0, top))
+    let x1 = fu(clamp(max(a.x, max(b.x, c.x)), 0.0, top))
+    let y0 = fu(clamp(min(a.y, min(b.y, c.y)), 0.0, top))
+    let y1 = fu(clamp(max(a.y, max(b.y, c.y)), 0.0, top))
+    let k = 1.0 / area
+    for y in y0..y1 + 1u32 {
+        for x in x0..x1 + 1u32 {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let wb = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) * k
+            let wc = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) * k
+            if wb >= 0.0 && wc >= 0.0 && wb + wc <= 1.0 {
+                let d = a.z + (b.z - a.z) * wb + (c.z - a.z) * wc
+                let at = y * BAKE + x
+                if d < z[at] { z[at] = d }
+            }
+        }
+    }
+}

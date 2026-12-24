@@ -1,0 +1,168 @@
+//! studio
+use vela_shade.{v01_mesh}
+use vela_core.{put3, Pen, pen, c_buf, c_upload, c_pass, c_end, c_vtx, c_idx, c_draw, c_flat, c_tex, target, NONE, dyn_reset, dyn_take, dyn_at, dyn_inst, fu, axes_look, axes_id, axes_yaw, fsin, fcos, norm3, B_INDEX, B_VERTEX, SRC_VERT, SRC_INDEX, SRC_DYN, O_SIZE, m4mul, vert, tri, quat_of}
+use vela_view.{G_VERT, G_INDEX, G_DYN, T_ENV, T_SKY, P_SKY, P_CAR, P_GROUND, P_UNDER, P_SHADE, Look, Eye, evening, look_from, uni, sun_view, setup, resize, bind, ART_STEPS, art, sky_cube, shade_pass, scene_pass, finish, overlay, mesh_put, mesh, M_BODY, M_FRONT, M_REAR, M_UNDER, CAR_STEPS, car_step, Stance, stance_body, stance_wheel}
+
+struct Game { step: u32, time: f32, v: u32, i: u32, cw: u32, ch: u32, yaw: f32, pitch: f32, dist: f32, ty: f32, tx: f32, tz: f32, th: f32, lod: u32 }
+
+@no_alloc @export("need")
+pub fn need(k: u32) -> u32 {
+    match k { 0u32 => 6000000u32, 1u32 => 2400000u32, 2u32 => 1200000u32, 3u32 => 200000u32, 4u32 => 400000u32, _ => 1024u32 }
+}
+@no_alloc @export("start")
+pub fn start(mut g: Game, seed: u32) {
+    g.step = 0u32
+    g.time = 0.0
+    g.v = 0u32
+    g.i = 0u32
+    g.cw = 0u32
+    g.yaw = 2.4
+    g.pitch = 0.2
+    g.dist = 7.0
+    g.ty = 0.32
+    g.tx = 0.0
+    g.tz = 0.0
+    g.th = 0.4
+    g.lod = 0u32
+}
+@no_alloc @export("resume")
+pub fn resume(mut g: Game, s: [u32]) { }
+@no_alloc @export("save")
+pub fn save(mut g: Game, mut s: [u32]) -> u32 { 0u32 }
+@no_alloc @export("sound")
+pub fn sound(mut g: Game, mut e: [f32], mut o: [f32], n: u32, rate: f32) { }
+@no_alloc @export("poke")
+pub fn poke(mut g: Game, k: u32, v: f32) {
+    if k == 0u32 { g.yaw = v }
+    if k == 1u32 { g.pitch = v }
+    if k == 2u32 { g.dist = v }
+    if k == 3u32 { g.ty = v }
+    if k == 4u32 { g.tx = v }
+    if k == 5u32 { g.th = v }
+    if k == 6u32 { g.tz = v }
+    if k == 7u32 { g.lod = fu(v) }
+}
+@no_alloc @export("probe")
+pub fn probe(g: Game, k: u32) -> f32 { if k == 0u32 { g.step.to_f32() } else if k == 1u32 { g.v.to_f32() } else { g.i.to_f32() } }
+@no_alloc
+fn ground_quad(mut vb: [f32], mut ib: [u32], mut p: Pen, x0: f32, x1: f32, m: f32) {
+    p.m = m
+    p.k0 = 7.0
+    p.k1 = 0.0
+    let a = vert(mut vb, mut p, vec3(x0, 0.0, -100.0), vec3(0.0, 1.0, 0.0), x0, 500.0)
+    let b = vert(mut vb, mut p, vec3(x0, 0.0, 200.0), vec3(0.0, 1.0, 0.0), x0, 800.0)
+    let c = vert(mut vb, mut p, vec3(x1, 0.0, 200.0), vec3(0.0, 1.0, 0.0), x1, 800.0)
+    let d = vert(mut vb, mut p, vec3(x1, 0.0, -100.0), vec3(0.0, 1.0, 0.0), x1, 500.0)
+    tri(mut ib, mut p, a, b, c)
+    tri(mut ib, mut p, a, c, d)
+}
+@no_alloc @export("frame")
+pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32], mut l: [f32]) {
+    dyn_reset(mut d)
+    g.time += 0.016
+    let cw = fu(inp[1])
+    let ch = fu(inp[2])
+    let k0 = evening(g.time)
+    if g.step == 0u32 {
+        setup(mut w, true)
+        g.step = 1u32
+        return
+    }
+    if g.step <= CAR_STEPS {
+        let mut p = pen(g.v, g.i)
+        car_step(mut vb, mut ib, mut d, mut l, mut p, g.step - 1u32)
+        g.v = p.v
+        g.i = p.i
+        g.step += 1u32
+        return
+    }
+    if g.step == 5u32 {
+        let mut p = pen(g.v, g.i)
+        ground_quad(mut vb, mut ib, mut p, -7.0, 7.0, 0.0)
+        ground_quad(mut vb, mut ib, mut p, -40.0, -7.0, 2.0)
+        ground_quad(mut vb, mut ib, mut p, 7.0, 40.0, 2.0)
+        mesh_put(mut l, 11u32, g.i, p.i - g.i)
+        g.v = p.v
+        g.i = p.i
+        c_buf(mut w, G_VERT, g.v * 48u32, B_VERTEX)
+        c_buf(mut w, G_INDEX, g.i * 4u32, B_INDEX)
+        c_upload(mut w, G_VERT, 0u32, SRC_VERT, 0u32, g.v * 12u32)
+        c_upload(mut w, G_INDEX, 0u32, SRC_INDEX, 0u32, g.i)
+        g.step = 6u32
+        return
+    }
+    if inp[9] > 0.0 { return }
+    if g.step < 6u32 + ART_STEPS {
+        art(mut w, mut d, k0, g.step - 6u32)
+        c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+        g.step += 1u32
+        return
+    }
+    if g.step == 6u32 + ART_STEPS {
+        sky_cube(mut w, mut d, k0, T_SKY)
+        c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+        g.step += 1u32
+        return
+    }
+    if cw != g.cw || ch != g.ch {
+        g.cw = cw
+        g.ch = ch
+        put3(mut w, O_SIZE, cw, ch)
+        resize(mut w, cw, ch)
+    }
+    let mut k = k0
+    k.s0 = sun_view(vec3(0.0, 0.0, 0.0), 14.0, 60.0)
+    k.s1 = sun_view(vec3(0.0, 0.0, 0.0), 160.0, 600.0)
+    let dir = vec3(fsin(g.yaw) * fcos(g.pitch), fsin(g.pitch), fcos(g.yaw) * fcos(g.pitch))
+    let at = vec3(g.tx, g.th, g.tz)
+    let e = Eye { p: at + dir * g.dist, ax: axes_look(dir * -1.0, vec3(0.0, 1.0, 0.0)), ty: g.ty }
+    k = look_from(k, e, cw.to_f32() / ch.to_f32(), 0.1)
+    k.pv = k.vp
+    k.par = vec4(1.0, 4000.0, 0.0, 1.0)
+    let first = dyn_take(mut d, 0u32, 12u32)
+    for i in 0u32..3u32 {
+        let s = Stance { p: vec3(if i == 0u32 { 0.0 } else if i == 1u32 { -2.8 } else { 2.9 }, 0.0, if i == 0u32 { 0.0 } else if i == 1u32 { 9.0 } else { 16.0 }), ax: axes_yaw(0.0), steer: 0.12, spin: 0.3, blur: 0.0, team: i.to_f32(), number: 27.0 + i.to_f32() * 5.0, light: 0.0, compound: i.to_f32(), heat: 0.0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0, far: 0u32 }
+        stance_body(mut d, s)
+        for j in 0u32..4u32 { stance_wheel(mut d, s, j) }
+    }
+    dyn_inst(mut d, vec3(0.0, 0.0, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
+    dyn_inst(mut d, vec3(0.0, 0.015, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
+    for q in 0u32..2u32 {
+        let mut s = k
+        s.vp = if q == 0u32 { k.s0 } else { k.s1 }
+        let at = uni(mut d, s)
+        shade_pass(mut w, q == 1u32)
+        bind(mut w, P_SHADE, at, NONE, NONE)
+        c_vtx(mut w, 0u32, G_VERT, 0u32)
+        c_vtx(mut w, 1u32, G_DYN, 0u32)
+        c_idx(mut w, G_INDEX)
+        cars(mut w, l, first / 12u32, g.lod)
+        c_end(mut w)
+    }
+    let main = uni(mut d, k)
+    scene_pass(mut w)
+    c_idx(mut w, G_INDEX)
+    bind(mut w, P_CAR, main, T_SKY, NONE)
+    c_vtx(mut w, 0u32, G_VERT, 0u32)
+    c_vtx(mut w, 1u32, G_DYN, 0u32)
+    cars(mut w, l, first / 12u32, g.lod)
+    bind(mut w, P_GROUND, main, T_SKY, NONE)
+    mesh(mut w, l, 11u32, 1u32, first / 12u32 + 15u32)
+    bind(mut w, P_UNDER, main, NONE, NONE)
+    mesh(mut w, l, M_UNDER, 1u32, first / 12u32 + 16u32)
+    bind(mut w, P_SKY, main, NONE, NONE)
+    c_flat(mut w, 3u32, 1u32, 0u32, 0u32)
+    c_end(mut w)
+    finish(mut w, mut d, k, cw, ch, 2u32)
+    c_end(mut w)
+    c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+}
+@no_alloc
+fn cars(mut w: [u32], l: [f32], first: u32, lod: u32) {
+    for i in 0u32..3u32 {
+        let a = first + i * 5u32
+        mesh(mut w, l, M_BODY + lod, 1u32, a)
+        mesh(mut w, l, M_FRONT + lod, 2u32, a + 1u32)
+        mesh(mut w, l, M_REAR + lod, 2u32, a + 3u32)
+    }
+}

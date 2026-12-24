@@ -1,0 +1,644 @@
+//! The car, sculpted from numbers: lofted bodywork, aerofoil wings, swept
+//! tubes and turned wheels. x is right, y up, z forward, in metres, with the
+//! ground at 0 and the axles 3.6 m apart.
+use vela_core.{Pen, pen, fine, vert, tri, weave, smooth, seam, quad, face, box3, bar, lathe, bake, VERT, crom, spow, sat, lerpf, sstep, fsin, fcos, norm3, cross3, len3, mix3, crom3, fu, PI, TAU}
+
+pub const PAINT: f32 = 0.0
+pub const BANNER: f32 = 1.0
+pub const CARBON: f32 = 2.0
+pub const BLACK: f32 = 3.0
+pub const METAL: f32 = 4.0
+pub const WALL: f32 = 5.0
+pub const TREAD: f32 = 6.0
+pub const COVER: f32 = 7.0
+pub const VISOR: f32 = 8.0
+pub const HELMET: f32 = 9.0
+pub const DISC: f32 = 10.0
+pub const REDLIGHT: f32 = 11.0
+pub const SUIT: f32 = 12.0
+pub const GLASS: f32 = 13.0
+pub const HOT: f32 = 14.0
+
+/// Axles and wheels: half track, distance ahead of the middle, radius.
+pub const FRONT_X: f32 = 0.80
+pub const REAR_X: f32 = 0.775
+pub const FRONT_Z: f32 = 1.72
+pub const REAR_Z: f32 = -1.88
+pub const TYRE_R: f32 = 0.36
+
+/// Numbers per loft section: z, middle x, half width, top, bottom, height of
+/// the widest point, squareness above and below it (2 is an ellipse).
+const SEC: u32 = 8u32
+
+@no_alloc
+fn key(k: [f32], n: u32, t: f32, c: u32) -> f32 {
+    let i = min(fu(t), n - 2u32)
+    let f = t - i.to_f32()
+    let a = if i == 0u32 { 0u32 } else { i - 1u32 }
+    let d = min(i + 2u32, n - 1u32)
+    crom(k[a * SEC + c], k[i * SEC + c], k[(i + 1u32) * SEC + c], k[d * SEC + c], f)
+}
+
+/// Skin a run of `n` sections. `hole` is 0, or how wide the cockpit is cut.
+@no_alloc
+fn loft(mut vb: [f32], mut ib: [u32], mut p: Pen, k: [f32], n: u32, sub: u32, sides: u32, hole: f32) {
+    let v0 = p.v
+    let i0 = p.i
+    let step = fine(p, sub, 1u32)
+    let rows = (n - 1u32) * step + 1u32
+    let cols = fine(p, sides, 10u32) / 2u32 * 2u32 + 1u32
+    for r in 0u32..rows {
+        let t = r.to_f32() / step.to_f32()
+        let z = key(k, n, t, 0u32)
+        let cx = key(k, n, t, 1u32)
+        let hw = max(key(k, n, t, 2u32), 0.001)
+        let top = key(k, n, t, 3u32)
+        let bot = key(k, n, t, 4u32)
+        let wy = key(k, n, t, 5u32)
+        let et = 2.0 / key(k, n, t, 6u32)
+        let eb = 2.0 / key(k, n, t, 7u32)
+        let mut t0 = 0.0
+        if hole > 0.0 {
+            let w = cockpit(z) * hole
+            if w > 0.0 {
+                let s = sat(w / hw).pow(1.0 / et)
+                t0 = asin1(s)
+            }
+        }
+        for c in 0u32..cols {
+            let a = t0 + (TAU - 2.0 * t0) * c.to_f32() / (cols - 1u32).to_f32()
+            let ca = fcos(a)
+            let e = if ca > 0.0 { et } else { eb }
+            let x = cx - hw * spow(fsin(a), e)
+            let y = if ca > 0.0 { wy + (top - wy) * spow(ca, e) } else { wy + (wy - bot) * spow(ca, e) }
+            vert(mut vb, mut p, vec3(x, y, z), vec3(0.0, 1.0, 0.0), c.to_f32() / (cols - 1u32).to_f32() * (hw * 5.0), 0.0 - z)
+        }
+    }
+    weave(mut ib, mut p, v0, rows, cols)
+    smooth(mut vb, ib, p, v0, i0)
+    for r in 0u32..rows {
+        if hole == 0.0 || vb[(v0 + r * cols) * VERT] == vb[(v0 + r * cols + cols - 1u32) * VERT] { seam(mut vb, v0 + r * cols, v0 + r * cols + cols - 1u32) }
+    }
+}
+@no_alloc
+fn asin1(s: f32) -> f32 {
+    let c = max(1.0 - s * s, 0.0).sqrt()
+    atan2(s, c)
+}
+/// Half width of the cockpit opening at `z`.
+@no_alloc
+fn cockpit(z: f32) -> f32 {
+    let t = (z - 0.14) / 0.50
+    let q = 1.0 - (t * t) * (t * t)
+    if q <= 0.0 { 0.0 } else { 0.245 * q.sqrt() * (1.0 - 0.18 * max(t, 0.0)) }
+}
+
+/// Numbers per wing station: x, y, leading edge z, chord, angle, thickness, camber.
+const STA: u32 = 7u32
+@no_alloc
+fn sta(k: [f32], n: u32, t: f32, c: u32) -> f32 {
+    let i = min(fu(t), n - 2u32)
+    let f = t - i.to_f32()
+    let a = if i == 0u32 { 0u32 } else { i - 1u32 }
+    let d = min(i + 2u32, n - 1u32)
+    crom(k[a * STA + c], k[i * STA + c], k[(i + 1u32) * STA + c], k[d * STA + c], f)
+}
+/// An upside-down aerofoil through `n` stations, on one side of the car.
+/// Texture u runs over `u0..u1` along the span, v over the chord.
+@no_alloc
+fn foil(mut vb: [f32], mut ib: [u32], mut p: Pen, k: [f32], n: u32, sub: u32, u0: f32, u1: f32) {
+    let v0 = p.v
+    let i0 = p.i
+    let step = fine(p, sub, 1u32)
+    let rows = (n - 1u32) * step + 1u32
+    let half = fine(p, 10u32, 4u32)
+    let sheet_of = p.m == BANNER && u0 == 0.5
+    let cols = half * 2u32 + 1u32
+    for r in 0u32..rows {
+        let t = r.to_f32() / step.to_f32()
+        let x = sta(k, n, t, 0u32)
+        let y = sta(k, n, t, 1u32)
+        let z = sta(k, n, t, 2u32)
+        let ch = sta(k, n, t, 3u32)
+        let an = sta(k, n, t, 4u32)
+        let th = sta(k, n, t, 5u32)
+        let cm = sta(k, n, t, 6u32)
+        for c in 0u32..cols {
+            // From the trailing edge, over the top to the nose, and back underneath.
+            let s = c.to_f32() / half.to_f32() - 1.0
+            let q = 1.0 - fcos(s.abs() * PI * 0.5)
+            let y0 = 5.0 * th * (0.2969 * q.sqrt() - 0.1260 * q - 0.3516 * q * q + 0.2843 * q * q * q - 0.0986 * q * q * q * q) + 0.004
+            let yy = (if s < 0.0 { y0 } else { 0.0 - y0 }) - cm * 4.0 * q * (1.0 - q)
+            let zz = q * ch
+            let up = yy * ch
+            vert(mut vb, mut p, vec3(x, y + zz * fsin(an) + up * fcos(an), z - zz * fcos(an) + up * fsin(an)), vec3(0.0, 1.0, 0.0), if sheet_of && s < 0.0 { 1.0 - lerpf(u0, u1, t / (n - 1u32).to_f32()) } else { lerpf(u0, u1, t / (n - 1u32).to_f32()) }, 1.0 - q)
+        }
+    }
+    weave(mut ib, mut p, v0, rows, cols)
+    smooth(mut vb, ib, p, v0, i0)
+    // Close the ends.
+    for e in 0u32..2u32 {
+        let first = v0 + (if e == 0u32 { 0u32 } else { (rows - 1u32) * cols })
+        let base = p.v
+        for c in 0u32..cols {
+            let at = (first + c) * VERT
+            let q = vec3(vb[at], vb[at + 1u32], vb[at + 2u32])
+            raw(mut vb, mut p, q, vec3(if e == 0u32 { -1.0 } else { 1.0 }, 0.0, 0.0))
+        }
+        for c in 0u32..half { quad4(mut ib, mut p, base + c, base + c + 1u32, base + cols - 2u32 - c, base + cols - 1u32 - c) }
+    }
+}
+/// A vertex already in its final place.
+@no_alloc
+fn raw(mut vb: [f32], mut p: Pen, q: vec3, n: vec3) {
+    let f = p.flip
+    p.flip = false
+    vert(mut vb, mut p, q, n, 0.0, 0.0)
+    p.flip = f
+}
+@no_alloc
+fn quad4(mut ib: [u32], mut p: Pen, a: u32, b: u32, c: u32, d: u32) {
+    tri(mut ib, mut p, a, b, c)
+    tri(mut ib, mut p, a, c, d)
+}
+
+/// A curved sheet between four corners, bulging by `b` in the middle and
+/// rounded at the corner where both u and v are 1 when `cut` is above 0.
+@no_alloc
+fn sheet(mut vb: [f32], mut ib: [u32], mut p: Pen, a: vec3, b: vec3, c: vec3, d: vec3, bulge: vec3, cut: f32) {
+    let v0 = p.v
+    let i0 = p.i
+    let n = fine(p, 10u32, 2u32)
+    let nf = n.to_f32()
+    for i in 0u32..n + 1u32 {
+        for j in 0u32..n + 1u32 {
+            let u = j.to_f32() / nf
+            let v = i.to_f32() / nf
+            let k = 1.0 - cut * u * u * v * v * v
+            let q = mix3(mix3(a, b, u), mix3(d, c, u * k), v * k) + bulge * (4.0 * u * (1.0 - u) * 0.5 + 4.0 * v * (1.0 - v) * 0.5)
+            vert(mut vb, mut p, q, vec3(0.0, 1.0, 0.0), u, 1.0 - v)
+        }
+    }
+    weave(mut ib, mut p, v0, n + 1u32, n + 1u32)
+    smooth(mut vb, ib, p, v0, i0)
+}
+
+/// A round tube through `n` points (x, y, z each), `rx` wide and `ry` high.
+@no_alloc
+fn tube(mut vb: [f32], mut ib: [u32], mut p: Pen, k: [f32], n: u32, sub: u32, rx: f32, ry: f32, sides: u32) {
+    let v0 = p.v
+    let i0 = p.i
+    let step = fine(p, sub, 2u32)
+    let rows = (n - 1u32) * step + 1u32
+    let cols = fine(p, sides, 6u32) + 1u32
+    for r in 0u32..rows {
+        let t = r.to_f32() / step.to_f32()
+        let q = along(k, n, t)
+        let f = norm3(along(k, n, min(t + 0.05, (n - 1u32).to_f32())) - along(k, n, max(t - 0.05, 0.0)))
+        let hint = if f.y.abs() > 0.8 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) }
+        let side = norm3(cross3(hint, f))
+        let up = cross3(f, side)
+        for c in 0u32..cols {
+            let a = c.to_f32() / (cols - 1u32).to_f32() * TAU
+            vert(mut vb, mut p, q + side * (fcos(a) * rx) - up * (fsin(a) * ry), vec3(0.0, 1.0, 0.0), c.to_f32() / (cols - 1u32).to_f32() * rx * 6.0, t * 0.2)
+        }
+    }
+    weave(mut ib, mut p, v0, rows, cols)
+    smooth(mut vb, ib, p, v0, i0)
+    for r in 0u32..rows { seam(mut vb, v0 + r * cols, v0 + r * cols + cols - 1u32) }
+}
+@no_alloc
+fn along(k: [f32], n: u32, t: f32) -> vec3 {
+    let i = min(fu(t), n - 2u32)
+    let a = if i == 0u32 { 0u32 } else { i - 1u32 }
+    let d = min(i + 2u32, n - 1u32)
+    crom3(pt(k, a), pt(k, i), pt(k, i + 1u32), pt(k, d), t - i.to_f32())
+}
+@no_alloc
+fn pt(k: [f32], i: u32) -> vec3 { vec3(k[i * 3u32], k[i * 3u32 + 1u32], k[i * 3u32 + 2u32]) }
+
+/// Part of an egg: longitudes `a0..a1` (0 faces forward), latitudes `b0..b1`.
+@no_alloc
+fn egg(mut vb: [f32], mut ib: [u32], mut p: Pen, c: vec3, r: vec3, a0: f32, a1: f32, b0: f32, b1: f32, n: u32) {
+    let v0 = p.v
+    let rows = fine(p, n, 5u32) + 1u32
+    let cols = fine(p, n * 2u32, 8u32) + 1u32
+    for i in 0u32..rows {
+        let b = lerpf(b0, b1, i.to_f32() / (rows - 1u32).to_f32())
+        for j in 0u32..cols {
+            let u = j.to_f32() / (cols - 1u32).to_f32()
+            let a = lerpf(a0, a1, u)
+            let d = vec3(fsin(a) * fcos(b), fsin(b), fcos(a) * fcos(b))
+            vert(mut vb, mut p, c + vec3(d.x * r.x, d.y * r.y, d.z * r.z), norm3(vec3(d.x / r.x, d.y / r.y, d.z / r.z)), a / TAU + 0.5, b / PI + 0.5)
+        }
+    }
+    weave(mut ib, mut p, v0, rows, cols)
+}
+
+/// The whole body without wheels. `lod` 0 has every part, 2 only the shape.
+@no_alloc
+pub fn body(mut vb: [f32], mut ib: [u32], mut z: [f32], mut p: Pen, lod: u32) {
+    let v0 = p.v
+    let i0 = p.i
+    p.q = if lod == 0u32 { 1.0 } else if lod == 1u32 { 0.5 } else { 0.25 }
+    // Nose, survival cell and gearbox in one skin.
+    p.m = PAINT
+    loft(mut vb, mut ib, mut p, [
+        2.700, 0.0, 0.020, 0.232, 0.212, 0.222, 2.0, 2.0,
+        2.690, 0.0, 0.066, 0.262, 0.188, 0.224, 2.1, 2.1,
+        2.620, 0.0, 0.098, 0.296, 0.172, 0.230, 2.3, 2.3,
+        2.350, 0.0, 0.122, 0.352, 0.176, 0.258, 2.6, 2.5,
+        2.000, 0.0, 0.148, 0.424, 0.192, 0.305, 2.9, 2.8,
+        1.600, 0.0, 0.182, 0.505, 0.196, 0.355, 3.2, 3.0,
+        1.200, 0.0, 0.226, 0.572, 0.172, 0.385, 3.5, 3.0,
+        0.800, 0.0, 0.276, 0.622, 0.140, 0.400, 3.8, 3.0,
+        0.450, 0.0, 0.318, 0.645, 0.115, 0.400, 4.0, 3.0,
+        0.000, 0.0, 0.340, 0.668, 0.100, 0.400, 4.0, 3.0,
+        -0.350, 0.0, 0.334, 0.720, 0.100, 0.400, 3.4, 3.0,
+        -0.700, 0.0, 0.310, 0.750, 0.100, 0.400, 2.8, 3.0,
+        -1.100, 0.0, 0.262, 0.690, 0.105, 0.380, 2.4, 2.8,
+        -1.550, 0.0, 0.188, 0.560, 0.120, 0.340, 2.2, 2.6,
+        -2.000, 0.0, 0.112, 0.440, 0.170, 0.310, 2.2, 2.4,
+        -2.300, 0.0, 0.062, 0.400, 0.250, 0.325, 2.4, 2.4,
+        -2.520, 0.0, 0.050, 0.385, 0.280, 0.332, 3.0, 3.0], 17u32, 6u32, 56u32, 1.0)
+    // Roll hoop, air intake and spine.
+    loft(mut vb, mut ib, mut p, [
+        -0.420, 0.0, 0.076, 0.925, 0.775, 0.850, 2.4, 2.2,
+        -0.290, 0.0, 0.092, 0.945, 0.752, 0.850, 2.4, 2.2,
+        -0.262, 0.0, 0.106, 0.962, 0.736, 0.848, 2.4, 2.2,
+        -0.300, 0.0, 0.124, 0.980, 0.715, 0.840, 2.4, 2.3,
+        -0.450, 0.0, 0.152, 0.988, 0.560, 0.800, 2.3, 2.6,
+        -0.800, 0.0, 0.158, 0.958, 0.450, 0.720, 2.2, 2.8,
+        -1.200, 0.0, 0.130, 0.868, 0.400, 0.620, 2.1, 2.8,
+        -1.650, 0.0, 0.092, 0.725, 0.340, 0.520, 2.0, 2.6,
+        -2.050, 0.0, 0.058, 0.575, 0.340, 0.450, 2.0, 2.4,
+        -2.200, 0.0, 0.046, 0.525, 0.360, 0.440, 2.0, 2.4], 10u32, 5u32, 36u32, 0.0)
+    p.m = BLACK
+    egg(mut vb, mut ib, mut p, vec3(0.0, 0.85, -0.43), vec3(0.078, 0.078, 0.02), -1.57, 1.57, -1.57, 1.57, 5u32)
+    // Fin.
+    p.m = PAINT
+    sheet(mut vb, mut ib, mut p, vec3(0.0, 0.70, -1.05), vec3(0.0, 0.46, -2.16), vec3(0.0, 0.745, -2.20), vec3(0.0, 0.915, -1.02), vec3(0.0, 0.0, 0.0), 0.10)
+    for s in 0u32..2u32 {
+        p.flip = s == 1u32
+        side_parts(mut vb, mut ib, mut p, lod)
+    }
+    p.flip = false
+    centre_parts(mut vb, mut ib, mut p, lod)
+    // Stand-ins for the wheels shade the body while light is baked.
+    let keep = p
+    p.m = BLACK
+    for s in 0u32..2u32 {
+        let x = if s == 0u32 { 1.0 } else { -1.0 }
+        bar(mut vb, mut ib, mut p, vec3(x * 0.66, 0.36, FRONT_Z), vec3(x * 0.95, 0.36, FRONT_Z), 0.35, 0.35, vec3(0.0, 1.0, 0.0), 24u32)
+        bar(mut vb, mut ib, mut p, vec3(x * 0.60, 0.36, REAR_Z), vec3(x * 0.96, 0.36, REAR_Z), 0.35, 0.35, vec3(0.0, 1.0, 0.0), 24u32)
+    }
+    bake(mut vb, ib, mut z, p, v0, i0, vec3(0.0, 0.45, 0.05), 2.95, if lod == 0u32 { 72u32 } else { 40u32 }, 0.0, 0.022)
+    p = keep
+}
+
+@no_alloc
+fn side_parts(mut vb: [f32], mut ib: [u32], mut p: Pen, lod: u32) {
+    // Sidepod: a letterbox inlet, a deep undercut, and a ramp down to the tail.
+    p.m = PAINT
+    loft(mut vb, mut ib, mut p, [
+        0.180, 0.512, 0.150, 0.575, 0.450, 0.520, 5.0, 4.0,
+        0.400, 0.512, 0.185, 0.598, 0.425, 0.525, 5.0, 4.0,
+        0.440, 0.512, 0.200, 0.612, 0.408, 0.525, 5.0, 3.6,
+        0.415, 0.512, 0.214, 0.626, 0.388, 0.525, 5.0, 3.2,
+        0.250, 0.516, 0.226, 0.636, 0.310, 0.525, 4.6, 2.4,
+        -0.100, 0.516, 0.236, 0.628, 0.220, 0.515, 4.2, 1.9,
+        -0.500, 0.500, 0.242, 0.580, 0.160, 0.470, 3.8, 1.8,
+        -0.900, 0.460, 0.232, 0.480, 0.125, 0.380, 3.4, 1.9,
+        -1.300, 0.398, 0.200, 0.350, 0.100, 0.270, 3.0, 2.2,
+        -1.650, 0.330, 0.150, 0.225, 0.085, 0.170, 2.8, 2.4,
+        -1.860, 0.280, 0.100, 0.150, 0.080, 0.110, 2.6, 2.4], 11u32, 5u32, 48u32, 0.0)
+    p.m = BLACK
+    face(mut vb, mut ib, mut p, vec3(0.512, 0.52, 0.24), vec3(-0.165, 0.0, 0.0), vec3(0.0, 0.075, 0.0))
+    // Floor, with a rolled edge.
+    p.m = CARBON
+    loft(mut vb, mut ib, mut p, [
+        1.080, 0.26, 0.16, 0.110, 0.070, 0.09, 6.0, 6.0,
+        1.050, 0.27, 0.27, 0.100, 0.050, 0.07, 8.0, 8.0,
+        0.850, 0.30, 0.35, 0.085, 0.038, 0.06, 10.0, 10.0,
+        0.450, 0.36, 0.39, 0.078, 0.034, 0.055, 10.0, 10.0,
+        -0.400, 0.37, 0.39, 0.076, 0.034, 0.055, 10.0, 10.0,
+        -1.200, 0.36, 0.38, 0.078, 0.034, 0.055, 10.0, 10.0,
+        -1.420, 0.28, 0.29, 0.080, 0.036, 0.055, 10.0, 10.0,
+        -1.720, 0.27, 0.27, 0.100, 0.055, 0.078, 10.0, 10.0], 8u32, 3u32, 28u32, 0.0)
+    foil(mut vb, mut ib, mut p, [
+        0.735, 0.100, 0.52, 0.055, 1.25, 0.06, 0.05,
+        0.750, 0.112, 0.20, 0.060, 1.15, 0.06, 0.05,
+        0.748, 0.118, -0.40, 0.070, 1.05, 0.06, 0.05,
+        0.730, 0.116, -1.05, 0.075, 1.00, 0.06, 0.05], 4u32, 3u32, 0.0, 1.0)
+    // Tunnel fences.
+    if lod < 2u32 {
+        for i in 0u32..3u32 {
+            let x = 0.34 + i.to_f32() * 0.115
+            sheet(mut vb, mut ib, mut p, vec3(x, 0.04, 1.14 - i.to_f32() * 0.05), vec3(x + 0.075, 0.04, 0.62), vec3(x + 0.075, 0.09, 0.62), vec3(x, 0.215 - i.to_f32() * 0.02, 1.16 - i.to_f32() * 0.05), vec3(0.015, 0.0, 0.0), 0.0)
+        }
+    }
+    // Diffuser: ramp, side wall and strakes.
+    sheet(mut vb, mut ib, mut p, vec3(0.0, 0.055, -1.62), vec3(0.50, 0.055, -1.62), vec3(0.50, 0.30, -2.36), vec3(0.0, 0.335, -2.36), vec3(0.0, -0.02, 0.0), 0.0)
+    for i in 0u32..3u32 {
+        let x = 0.50 - i.to_f32() * 0.15
+        sheet(mut vb, mut ib, mut p, vec3(x - 0.02, 0.045, -1.72), vec3(x, 0.055, -2.42 + i.to_f32() * 0.02), vec3(x, 0.315, -2.40), vec3(x - 0.02, 0.095, -1.72), vec3(0.01, 0.0, 0.0), 0.10)
+    }
+    front_wing(mut vb, mut ib, mut p, lod)
+    rear_wing(mut vb, mut ib, mut p, lod)
+    if lod == 2u32 { return }
+    suspension(mut vb, mut ib, mut p)
+    // Mirror on two stays.
+    p.m = PAINT
+    loft(mut vb, mut ib, mut p, [
+        0.560, 0.515, 0.020, 0.728, 0.708, 0.718, 2.4, 2.4,
+        0.545, 0.515, 0.060, 0.742, 0.694, 0.718, 2.8, 2.8,
+        0.500, 0.515, 0.088, 0.750, 0.686, 0.718, 3.4, 3.4,
+        0.455, 0.515, 0.094, 0.752, 0.684, 0.718, 3.8, 3.8], 4u32, 3u32, 24u32, 0.0)
+    p.m = GLASS
+    face(mut vb, mut ib, mut p, vec3(0.515, 0.718, 0.458), vec3(0.082, 0.0, 0.0), vec3(0.0, 0.028, 0.0))
+    p.m = CARBON
+    bar(mut vb, mut ib, mut p, vec3(0.47, 0.700, 0.50), vec3(0.285, 0.600, 0.46), 0.020, 0.006, vec3(0.0, 0.0, 1.0), 10u32)
+    bar(mut vb, mut ib, mut p, vec3(0.56, 0.690, 0.49), vec3(0.545, 0.618, 0.36), 0.018, 0.006, vec3(0.0, 0.0, 1.0), 10u32)
+    // Rail round the cockpit.
+    p.m = CARBON
+    tube(mut vb, mut ib, mut p, [
+        0.0, 0.640, 0.640, 0.120, 0.644, 0.610, 0.196, 0.650, 0.500, 0.238, 0.662, 0.280, 0.246, 0.676, 0.050, 0.236, 0.700, -0.180, 0.170, 0.722, -0.320, 0.0, 0.730, -0.355], 8u32, 5u32, 0.013, 0.012, 10u32)
+    // Halo: one arm of the hoop.
+    p.m = CARBON
+    tube(mut vb, mut ib, mut p, [
+        0.300, 0.690, -0.420, 0.300, 0.775, -0.270, 0.298, 0.842, -0.040, 0.278, 0.872, 0.200, 0.212, 0.884, 0.430, 0.110, 0.886, 0.565, 0.0, 0.886, 0.600], 7u32, 7u32, 0.032, 0.022, 14u32)
+    // Shoulder and arm.
+    p.m = SUIT
+    egg(mut vb, mut ib, mut p, vec3(0.13, 0.545, -0.03), vec3(0.11, 0.085, 0.12), 0.0, TAU, -1.57, 1.57, 8u32)
+    tube(mut vb, mut ib, mut p, [0.17, 0.540, 0.02, 0.215, 0.500, 0.18, 0.165, 0.535, 0.36, 0.135, 0.572, 0.425], 4u32, 4u32, 0.040, 0.040, 10u32)
+    p.m = BLACK
+    egg(mut vb, mut ib, mut p, vec3(0.132, 0.580, 0.440), vec3(0.034, 0.048, 0.040), 0.0, TAU, -1.57, 1.57, 6u32)
+    // Headrest.
+    p.m = SUIT
+    p.k0 = 0.12
+    tube(mut vb, mut ib, mut p, [0.165, 0.660, 0.230, 0.200, 0.672, 0.080, 0.202, 0.694, -0.080, 0.160, 0.712, -0.200, 0.0, 0.722, -0.245], 5u32, 5u32, 0.042, 0.050, 12u32)
+    p.k0 = 0.0
+}
+
+@no_alloc
+fn front_wing(mut vb: [f32], mut ib: [u32], mut p: Pen, lod: u32) {
+    p.m = CARBON
+    // Main plane, then three flaps that climb towards the nose.
+    foil(mut vb, mut ib, mut p, [
+        0.000, 0.150, 2.760, 0.270, 0.04, 0.10, 0.03,
+        0.160, 0.142, 2.750, 0.270, 0.05, 0.10, 0.04,
+        0.420, 0.098, 2.710, 0.265, 0.06, 0.10, 0.05,
+        0.720, 0.090, 2.650, 0.245, 0.06, 0.10, 0.05,
+        0.930, 0.112, 2.590, 0.215, 0.05, 0.10, 0.04], 5u32, 4u32, 0.0, 1.0)
+    p.m = BANNER
+    foil(mut vb, mut ib, mut p, [
+        0.085, 0.205, 2.560, 0.190, 0.26, 0.10, 0.05,
+        0.300, 0.172, 2.545, 0.195, 0.28, 0.10, 0.06,
+        0.600, 0.140, 2.500, 0.185, 0.27, 0.10, 0.06,
+        0.800, 0.136, 2.450, 0.170, 0.24, 0.10, 0.06,
+        0.945, 0.142, 2.410, 0.150, 0.20, 0.10, 0.05], 5u32, 4u32, 0.76, 0.99)
+    foil(mut vb, mut ib, mut p, [
+        0.095, 0.262, 2.420, 0.170, 0.44, 0.10, 0.06,
+        0.300, 0.236, 2.400, 0.175, 0.48, 0.10, 0.07,
+        0.600, 0.198, 2.365, 0.160, 0.46, 0.10, 0.07,
+        0.800, 0.182, 2.325, 0.140, 0.40, 0.10, 0.06,
+        0.950, 0.176, 2.295, 0.120, 0.32, 0.10, 0.05], 5u32, 4u32, 0.76, 0.99)
+    p.m = CARBON
+    foil(mut vb, mut ib, mut p, [
+        0.110, 0.338, 2.300, 0.150, 0.62, 0.10, 0.06,
+        0.300, 0.322, 2.275, 0.155, 0.68, 0.10, 0.07,
+        0.560, 0.272, 2.250, 0.140, 0.64, 0.10, 0.07,
+        0.780, 0.236, 2.220, 0.115, 0.54, 0.10, 0.06,
+        0.952, 0.216, 2.200, 0.090, 0.42, 0.10, 0.05], 5u32, 4u32, 0.0, 1.0)
+    // Endplate, leaning out, with a dive plane.
+    p.m = PAINT
+    sheet(mut vb, mut ib, mut p, vec3(0.930, 0.075, 2.640), vec3(0.985, 0.075, 2.080), vec3(0.990, 0.330, 2.110), vec3(0.925, 0.165, 2.560), vec3(0.022, 0.0, 0.0), 0.05)
+    if lod == 0u32 {
+        p.m = CARBON
+        sheet(mut vb, mut ib, mut p, vec3(0.955, 0.120, 2.500), vec3(1.000, 0.215, 2.110), vec3(0.965, 0.225, 2.110), vec3(0.945, 0.125, 2.500), vec3(0.0, -0.01, 0.0), 0.0)
+        sheet(mut vb, mut ib, mut p, vec3(0.900, 0.050, 2.600), vec3(0.980, 0.050, 2.060), vec3(1.000, 0.062, 2.070), vec3(0.945, 0.078, 2.600), vec3(0.0, 0.0, 0.0), 0.0)
+        // Flap brackets.
+        for i in 0u32..3u32 {
+            let x = 0.32 + i.to_f32() * 0.20
+            bar(mut vb, mut ib, mut p, vec3(x, 0.105, 2.50), vec3(x, 0.300 - i.to_f32() * 0.035, 2.24), 0.012, 0.004, vec3(0.0, 1.0, 0.0), 6u32)
+        }
+    }
+}
+
+@no_alloc
+fn rear_wing(mut vb: [f32], mut ib: [u32], mut p: Pen, lod: u32) {
+    p.m = CARBON
+    foil(mut vb, mut ib, mut p, [
+        0.000, 0.800, -2.060, 0.300, 0.16, 0.11, 0.06,
+        0.240, 0.812, -2.060, 0.300, 0.18, 0.11, 0.07,
+        0.400, 0.836, -2.066, 0.290, 0.20, 0.11, 0.07,
+        0.480, 0.862, -2.080, 0.270, 0.22, 0.10, 0.06], 4u32, 5u32, 0.0, 1.0)
+    p.m = BANNER
+    let tip = if p.flip { 0.25 } else { 0.75 }
+    foil(mut vb, mut ib, mut p, [
+        0.000, 0.878, -2.322, 0.205, 0.66, 0.10, 0.05,
+        0.240, 0.884, -2.322, 0.205, 0.66, 0.10, 0.05,
+        0.420, 0.892, -2.325, 0.200, 0.66, 0.10, 0.05,
+        0.482, 0.896, -2.328, 0.196, 0.66, 0.10, 0.05], 4u32, 5u32, 0.5, tip)
+    // Beam wing.
+    p.m = CARBON
+    foil(mut vb, mut ib, mut p, [
+        0.000, 0.445, -2.200, 0.150, 0.30, 0.10, 0.06,
+        0.250, 0.435, -2.200, 0.150, 0.32, 0.10, 0.06,
+        0.470, 0.405, -2.215, 0.140, 0.30, 0.10, 0.06], 3u32, 4u32, 0.0, 1.0)
+    foil(mut vb, mut ib, mut p, [
+        0.000, 0.500, -2.320, 0.130, 0.62, 0.10, 0.06,
+        0.250, 0.490, -2.320, 0.130, 0.64, 0.10, 0.06,
+        0.475, 0.455, -2.330, 0.120, 0.60, 0.10, 0.06], 3u32, 4u32, 0.0, 1.0)
+    // Endplate: narrow at the foot, sweeping out to the wing tips.
+    p.m = PAINT
+    let v0 = p.v
+    let i0 = p.i
+    let rows = fine(p, 14u32, 5u32) + 1u32
+    let cols = fine(p, 8u32, 2u32) + 1u32
+    for r in 0u32..rows {
+        let t = r.to_f32() / (rows - 1u32).to_f32()
+        let y = lerpf(0.330, 0.965, t)
+        let out = 0.462 + 0.036 * sstep(0.1, 0.8, t)
+        let front = lerpf(-2.150, -1.985, sstep(0.0, 1.0, t)) - 0.16 * sat(t * 8.0 - 7.0) * sat(t * 8.0 - 7.0)
+        let back = lerpf(-2.420, -2.555, sstep(0.0, 0.7, t)) + 0.05 * sat(t * 8.0 - 7.0)
+        for c in 0u32..cols {
+            let u = c.to_f32() / (cols - 1u32).to_f32()
+            vert(mut vb, mut p, vec3(out + 0.012 * fsin(u * PI), y, lerpf(front, back, u)), vec3(1.0, 0.0, 0.0), u, 1.0 - t)
+        }
+    }
+    weave(mut ib, mut p, v0, rows, cols)
+    smooth(mut vb, ib, p, v0, i0)
+}
+
+@no_alloc
+fn suspension(mut vb: [f32], mut ib: [u32], mut p: Pen) {
+    p.m = CARBON
+    let w = vec3(0.0, 0.0, 1.0)
+    let f = FRONT_Z
+    let r = REAR_Z
+    bar(mut vb, mut ib, mut p, vec3(0.13, 0.475, 1.98), vec3(0.70, 0.500, f + 0.02), 0.034, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.17, 0.515, 1.42), vec3(0.70, 0.500, f - 0.02), 0.034, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.12, 0.235, 2.02), vec3(0.70, 0.205, f + 0.03), 0.034, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.17, 0.215, 1.38), vec3(0.70, 0.205, f - 0.03), 0.034, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.15, 0.490, 1.66), vec3(0.68, 0.245, f), 0.026, 0.012, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.13, 0.410, 2.04), vec3(0.69, 0.430, f + 0.15), 0.024, 0.009, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.17, 0.500, r + 0.42), vec3(0.66, 0.500, r + 0.02), 0.032, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.08, 0.440, r - 0.24), vec3(0.66, 0.500, r - 0.02), 0.032, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.17, 0.205, r + 0.40), vec3(0.66, 0.205, r + 0.03), 0.032, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.08, 0.260, r - 0.26), vec3(0.66, 0.205, r - 0.03), 0.032, 0.010, w, 12u32)
+    bar(mut vb, mut ib, mut p, vec3(0.13, 0.250, r + 0.22), vec3(0.65, 0.460, r + 0.05), 0.024, 0.012, w, 12u32)
+    p.m = METAL
+    bar(mut vb, mut ib, mut p, vec3(0.09, 0.345, r), vec3(0.66, 0.360, r), 0.024, 0.024, w, 14u32)
+    // Brake drums, and the scoops that feed them.
+    p.m = CARBON
+    lathe(mut vb, mut ib, mut p, vec3(0.665, 0.36, f), [-0.035, 0.05, -0.030, 0.205, 0.0, 0.222, 0.10, 0.222], 4u32, 30u32)
+    lathe(mut vb, mut ib, mut p, vec3(0.610, 0.36, r), [-0.035, 0.05, -0.030, 0.205, 0.0, 0.222, 0.10, 0.222], 4u32, 30u32)
+    sheet(mut vb, mut ib, mut p, vec3(0.625, 0.20, f + 0.12), vec3(0.560, 0.20, f + 0.25), vec3(0.560, 0.52, f + 0.22), vec3(0.625, 0.52, f + 0.10), vec3(-0.02, 0.0, 0.0), 0.0)
+    sheet(mut vb, mut ib, mut p, vec3(0.575, 0.18, r + 0.12), vec3(0.500, 0.18, r + 0.25), vec3(0.500, 0.54, r + 0.22), vec3(0.575, 0.54, r + 0.10), vec3(-0.02, 0.0, 0.0), 0.0)
+    // Winglet that follows the front tyre round.
+    let v0 = p.v
+    let i0 = p.i
+    let n = fine(p, 14u32, 4u32) + 1u32
+    for i in 0u32..n {
+        let t = i.to_f32() / (n - 1u32).to_f32()
+        let a = lerpf(0.75, 2.25, t)
+        let rr = 0.392 + 0.01 * fsin(t * PI)
+        let wide = 0.030 + 0.075 * fsin(t * 2.4 + 0.35)
+        for c in 0u32..3u32 {
+            let k = c.to_f32() * 0.5
+            vert(mut vb, mut p, vec3(0.638 + wide * k, 0.36 + fsin(a) * (rr + 0.012 * k), f + fcos(a) * rr), vec3(0.0, 1.0, 0.0), k * 0.1, t * 0.5)
+        }
+    }
+    weave(mut ib, mut p, v0, n, 3u32)
+    smooth(mut vb, ib, p, v0, i0)
+    sheet(mut vb, mut ib, mut p, vec3(0.630, 0.52, f + 0.10), vec3(0.630, 0.52, f - 0.10), vec3(0.640, 0.755, f - 0.20), vec3(0.640, 0.755, f + 0.16), vec3(0.0, 0.0, 0.0), 0.0)
+}
+
+@no_alloc
+fn centre_parts(mut vb: [f32], mut ib: [u32], mut p: Pen, lod: u32) {
+    // Halo pillar.
+    p.m = CARBON
+    tube(mut vb, mut ib, mut p, [0.0, 0.884, 0.585, 0.0, 0.850, 0.660, 0.0, 0.760, 0.780, 0.0, 0.600, 0.930], 4u32, 5u32, 0.013, 0.034, 12u32)
+    if lod == 2u32 {
+        tube(mut vb, mut ib, mut p, [-0.300, 0.72, -0.38, -0.298, 0.842, -0.04, -0.212, 0.884, 0.43, 0.0, 0.886, 0.60, 0.212, 0.884, 0.43, 0.298, 0.842, -0.04, 0.300, 0.72, -0.38], 7u32, 6u32, 0.032, 0.022, 14u32)
+    }
+    // Well of the cockpit.
+    p.m = BLACK
+    let v0 = p.v
+    let i0 = p.i
+    let n = fine(p, 36u32, 12u32) + 1u32
+    for r in 0u32..4u32 {
+        let d = r.to_f32() / 3.0
+        for c in 0u32..n {
+            let a = c.to_f32() / (n - 1u32).to_f32() * TAU
+            let z = 0.14 + 0.497 * spow(fcos(a), 0.62)
+            let x = 0.245 * spow(fsin(a), 0.62)
+            let y = 0.655 + 0.05 * sat(0.0 - z * 2.0 + 0.2)
+            vert(mut vb, mut p, vec3(x * (1.0 - 0.20 * d), y - 0.33 * d, 0.14 + (z - 0.14) * (1.0 - 0.12 * d)), vec3(0.0, 1.0, 0.0), 0.0, 0.0)
+        }
+    }
+    weave(mut ib, mut p, v0, 4u32, n)
+    smooth(mut vb, ib, p, v0, i0)
+    face(mut vb, mut ib, mut p, vec3(0.0, 0.33, 0.14), vec3(0.24, 0.0, 0.0), vec3(0.0, 0.0, 0.45))
+    // Driver.
+    let c = vec3(0.0, 0.735, -0.02)
+    p.m = HELMET
+    egg(mut vb, mut ib, mut p, c, vec3(0.122, 0.142, 0.142), 0.0 - PI, PI, -1.57, 1.57, 16u32)
+    p.m = VISOR
+    egg(mut vb, mut ib, mut p, c + vec3(0.0, 0.004, 0.0), vec3(0.1255, 0.146, 0.1465), -1.35, 1.35, -0.30, 0.34, 10u32)
+    p.m = SUIT
+    p.k0 = 0.5
+    egg(mut vb, mut ib, mut p, vec3(0.0, 0.52, -0.06), vec3(0.20, 0.10, 0.14), 0.0, TAU, -1.57, 1.57, 8u32)
+    p.k0 = 0.0
+    if lod < 2u32 {
+        // Steering wheel with its screen.
+        p.m = CARBON
+        loft(mut vb, mut ib, mut p, [
+            0.452, 0.0, 0.100, 0.635, 0.545, 0.590, 5.0, 5.0,
+            0.448, 0.0, 0.128, 0.648, 0.532, 0.590, 4.0, 4.0,
+            0.432, 0.0, 0.130, 0.650, 0.530, 0.590, 4.0, 4.0,
+            0.426, 0.0, 0.118, 0.644, 0.538, 0.590, 4.0, 4.0], 4u32, 2u32, 28u32, 0.0)
+        face(mut vb, mut ib, mut p, vec3(0.0, 0.590, 0.427), vec3(0.115, 0.0, 0.0), vec3(0.0, 0.050, 0.0))
+        p.m = REDLIGHT
+        face(mut vb, mut ib, mut p, vec3(0.0, 0.602, 0.424), vec3(0.045, 0.0, 0.0), vec3(0.0, 0.026, 0.0))
+        // Camera pod on the roll hoop, and the aerials on the nose.
+        p.m = BANNER
+        loft(mut vb, mut ib, mut p, [
+            -0.360, 0.0, 0.010, 1.040, 1.020, 1.030, 2.4, 2.4,
+            -0.375, 0.0, 0.040, 1.058, 1.004, 1.030, 3.0, 3.0,
+            -0.420, 0.0, 0.060, 1.066, 0.996, 1.030, 4.0, 4.0,
+            -0.560, 0.0, 0.052, 1.062, 0.998, 1.030, 4.0, 4.0,
+            -0.640, 0.0, 0.020, 1.040, 1.010, 1.025, 3.0, 3.0], 5u32, 3u32, 20u32, 0.0)
+        p.m = CARBON
+        bar(mut vb, mut ib, mut p, vec3(0.0, 0.970, -0.48), vec3(0.0, 1.010, -0.48), 0.05, 0.014, vec3(0.0, 0.0, 1.0), 8u32)
+        bar(mut vb, mut ib, mut p, vec3(0.0, 0.480, 1.66), vec3(0.0, 0.590, 1.62), 0.004, 0.004, vec3(0.0, 0.0, 1.0), 6u32)
+        bar(mut vb, mut ib, mut p, vec3(0.0, 0.588, 1.62), vec3(0.0, 0.590, 1.74), 0.004, 0.004, vec3(1.0, 0.0, 0.0), 6u32)
+        // Wing pylons, bent over the main plane, and the flap actuator.
+        for s in 0u32..2u32 {
+            let x = if s == 0u32 { 0.085 } else { -0.085 }
+            tube(mut vb, mut ib, mut p, [x * 0.45, 0.400, -2.14, x * 0.75, 0.560, -2.06, x, 0.740, -1.99, x, 0.850, -2.03, x, 0.862, -2.16], 5u32, 4u32, 0.009, 0.040, 10u32)
+        }
+        loft(mut vb, mut ib, mut p, [
+            -2.080, 0.0, 0.006, 0.900, 0.880, 0.890, 2.0, 2.0,
+            -2.120, 0.0, 0.020, 0.912, 0.862, 0.888, 2.2, 2.2,
+            -2.240, 0.0, 0.022, 0.920, 0.862, 0.890, 2.2, 2.2,
+            -2.340, 0.0, 0.010, 0.915, 0.890, 0.900, 2.2, 2.2], 4u32, 3u32, 14u32, 0.0)
+    }
+    // Exhaust.
+    p.m = HOT
+    lathe_z(mut vb, mut ib, mut p, vec3(0.0, 0.600, -2.02), 0.058, 0.30)
+    // Rain light on the tail.
+    p.m = CARBON
+    box3(mut vb, mut ib, mut p, vec3(0.0, 0.335, -2.53), vec3(0.052, 0.062, 0.022))
+    p.m = REDLIGHT
+    face(mut vb, mut ib, mut p, vec3(0.0, 0.335, -2.555), vec3(0.040, 0.0, 0.0), vec3(0.0, 0.050, 0.0))
+}
+/// An open pipe pointing backwards.
+@no_alloc
+fn lathe_z(mut vb: [f32], mut ib: [u32], mut p: Pen, c: vec3, r: f32, l: f32) {
+    let v0 = p.v
+    let i0 = p.i
+    let n = fine(p, 20u32, 8u32) + 1u32
+    for k in 0u32..4u32 {
+        let z = if k == 0u32 { 0.0 } else if k == 3u32 { 0.0 - l * 0.4 } else { 0.0 - l }
+        let q = if k == 1u32 { r } else if k == 0u32 { r * 0.9 } else { r * 0.86 }
+        for i in 0u32..n {
+            let a = i.to_f32() / (n - 1u32).to_f32() * TAU
+            vert(mut vb, mut p, c + vec3(0.0 - fcos(a) * q, fsin(a) * q, z), vec3(0.0, 1.0, 0.0), 0.0, k.to_f32() * 0.33)
+        }
+    }
+    weave(mut ib, mut p, v0, 4u32, n)
+    smooth(mut vb, ib, p, v0, i0)
+    p.m = BLACK
+    face(mut vb, mut ib, mut p, c + vec3(0.0, 0.0, 0.0 - l * 0.4), vec3(r * 0.86, 0.0, 0.0), vec3(0.0, r * 0.86, 0.0))
+}
+
+/// One wheel around its own middle, outside towards +x. `wide` is half the
+/// width of the tyre.
+@no_alloc
+pub fn wheel(mut vb: [f32], mut ib: [u32], mut p: Pen, wide: f32, lod: u32) {
+    p.q = if lod == 0u32 { 1.0 } else if lod == 1u32 { 0.55 } else { 0.3 }
+    let o = vec3(0.0, 0.0, 0.0)
+    let w = wide
+    let v0 = p.v
+    p.m = TREAD
+    lathe(mut vb, mut ib, mut p, o, [0.0 - w * 0.93, 0.3420, 0.0 - w * 0.80, 0.3530, 0.0 - w * 0.5, 0.3590, 0.0, 0.3605, w * 0.5, 0.3590, w * 0.80, 0.3530, w * 0.93, 0.3420], 7u32, 56u32)
+    p.m = WALL
+    lathe(mut vb, mut ib, mut p, o, [w * 0.93, 0.3420, w * 0.985, 0.3300, w * 1.015, 0.3080, w * 1.02, 0.2850, w * 1.0, 0.2600, w * 0.93, 0.2380, w * 0.90, 0.2320], 7u32, 56u32)
+    lathe(mut vb, mut ib, mut p, o, [0.0 - w * 0.90, 0.2320, 0.0 - w * 0.93, 0.2380, 0.0 - w * 1.0, 0.2600, 0.0 - w * 1.02, 0.2850, 0.0 - w * 1.015, 0.3080, 0.0 - w * 0.985, 0.3300, 0.0 - w * 0.93, 0.3420], 7u32, 56u32)
+    p.m = METAL
+    lathe(mut vb, mut ib, mut p, o, [w * 0.88, 0.2340, w * 0.935, 0.2335, w * 0.945, 0.2290, w * 0.90, 0.2240], 4u32, 48u32)
+    p.m = COVER
+    lathe(mut vb, mut ib, mut p, o, [w * 0.86, 0.2260, w * 0.88, 0.2000, w * 0.96, 0.1400, w * 0.93, 0.0800, w * 0.84, 0.0520], 5u32, 48u32)
+    p.m = METAL
+    lathe(mut vb, mut ib, mut p, o, [w * 0.80, 0.0540, w * 0.95, 0.0480, w * 1.0, 0.0360, w * 1.0, 0.0010], 4u32, 18u32)
+    p.m = DISC
+    lathe(mut vb, mut ib, mut p, o, [0.0 - w * 0.72, 0.0400, 0.0 - w * 0.70, 0.2280, 0.0 - w * 0.88, 0.2330], 3u32, 40u32)
+    // Light falls off towards the hub.
+    for i in v0..p.v {
+        let at = i * VERT
+        let r = (vb[at + 1u32] * vb[at + 1u32] + vb[at + 2u32] * vb[at + 2u32]).sqrt()
+        vb[at + 9u32] = 0.42 + 0.48 * sstep(0.18, 0.36, r)
+    }
+}

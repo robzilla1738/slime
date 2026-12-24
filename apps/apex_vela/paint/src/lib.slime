@@ -1,0 +1,693 @@
+//! Everything flat: a stroke typeface, the shapes the display is built from,
+//! the teams' liveries and the boards round the circuit. All of it is lists of
+//! boxes and rings that the `ink` shader turns into smooth edges.
+use vela_core.{sat, lerpf, fsin, fcos, fu, crom, put4, dyn4, PI, TAU}
+
+pub const __: u8 = 0u8
+pub const A: u8 = 1u8
+pub const B: u8 = 2u8
+pub const C: u8 = 3u8
+pub const D: u8 = 4u8
+pub const E: u8 = 5u8
+pub const F: u8 = 6u8
+pub const G: u8 = 7u8
+pub const H: u8 = 8u8
+pub const I: u8 = 9u8
+pub const J: u8 = 10u8
+pub const K: u8 = 11u8
+pub const L: u8 = 12u8
+pub const M: u8 = 13u8
+pub const N: u8 = 14u8
+pub const O: u8 = 15u8
+pub const P: u8 = 16u8
+pub const Q: u8 = 17u8
+pub const R: u8 = 18u8
+pub const S: u8 = 19u8
+pub const T: u8 = 20u8
+pub const U: u8 = 21u8
+pub const V: u8 = 22u8
+pub const W: u8 = 23u8
+pub const X: u8 = 24u8
+pub const Y: u8 = 25u8
+pub const Z: u8 = 26u8
+pub const D0: u8 = 27u8
+pub const D1: u8 = 28u8
+pub const D2: u8 = 29u8
+pub const D3: u8 = 30u8
+pub const D4: u8 = 31u8
+pub const D5: u8 = 32u8
+pub const D6: u8 = 33u8
+pub const D7: u8 = 34u8
+pub const D8: u8 = 35u8
+pub const D9: u8 = 36u8
+pub const DOT: u8 = 37u8
+pub const COMMA: u8 = 38u8
+pub const DASH: u8 = 39u8
+pub const COLON: u8 = 40u8
+pub const SLASH: u8 = 41u8
+pub const PCT: u8 = 42u8
+pub const PLUS: u8 = 43u8
+pub const BANG: u8 = 44u8
+pub const QUERY: u8 = 45u8
+pub const APOS: u8 = 46u8
+pub const GT: u8 = 47u8
+pub const LT: u8 = 48u8
+pub const GEM: u8 = 49u8
+pub const UP: u8 = 50u8
+pub const NIL: u8 = 255u8
+
+// ---------------------------------------------------------------- typeface
+
+@no_alloc
+fn pts(mut p: [u32], s: [u32]) -> u32 {
+    for i in 0usize..s.len() { p[i] = s[i] }
+    s.len().to_u32()
+}
+
+/// Strokes of one glyph on a 5 x 7 grid, each point as x * 10 + y; 99 lifts
+/// the pen. Returns the number of points.
+@no_alloc
+pub fn strokes(g: u32, mut p: [u32]) -> u32 {
+    match g {
+        1u32 => pts(mut p, [6u32, 1u32, 10u32, 30u32, 41u32, 46u32, 99u32, 4u32, 44u32]),
+        2u32 => pts(mut p, [0u32, 30u32, 41u32, 42u32, 33u32, 3u32, 99u32, 33u32, 44u32, 45u32, 36u32, 6u32, 0u32]),
+        3u32 => pts(mut p, [41u32, 30u32, 10u32, 1u32, 5u32, 16u32, 36u32, 45u32]),
+        4u32 => pts(mut p, [0u32, 30u32, 41u32, 45u32, 36u32, 6u32, 0u32]),
+        5u32 => pts(mut p, [40u32, 0u32, 6u32, 46u32, 99u32, 3u32, 33u32]),
+        6u32 => pts(mut p, [40u32, 0u32, 6u32, 99u32, 3u32, 33u32]),
+        7u32 => pts(mut p, [41u32, 30u32, 10u32, 1u32, 5u32, 16u32, 36u32, 45u32, 43u32, 23u32]),
+        8u32 => pts(mut p, [0u32, 6u32, 99u32, 40u32, 46u32, 99u32, 3u32, 43u32]),
+        9u32 => pts(mut p, [20u32, 26u32]),
+        10u32 => pts(mut p, [40u32, 45u32, 36u32, 16u32, 5u32]),
+        11u32 => pts(mut p, [0u32, 6u32, 99u32, 40u32, 3u32, 46u32]),
+        12u32 => pts(mut p, [0u32, 6u32, 46u32]),
+        13u32 => pts(mut p, [6u32, 0u32, 23u32, 40u32, 46u32]),
+        14u32 => pts(mut p, [6u32, 0u32, 46u32, 40u32]),
+        15u32 => pts(mut p, [10u32, 30u32, 41u32, 45u32, 36u32, 16u32, 5u32, 1u32, 10u32]),
+        16u32 => pts(mut p, [6u32, 0u32, 30u32, 41u32, 42u32, 33u32, 3u32]),
+        17u32 => pts(mut p, [10u32, 30u32, 41u32, 45u32, 36u32, 16u32, 5u32, 1u32, 10u32, 99u32, 24u32, 46u32]),
+        18u32 => pts(mut p, [6u32, 0u32, 30u32, 41u32, 42u32, 33u32, 3u32, 99u32, 23u32, 46u32]),
+        19u32 => pts(mut p, [41u32, 30u32, 10u32, 1u32, 2u32, 13u32, 33u32, 44u32, 45u32, 36u32, 16u32, 5u32]),
+        20u32 => pts(mut p, [0u32, 40u32, 99u32, 20u32, 26u32]),
+        21u32 => pts(mut p, [0u32, 5u32, 16u32, 36u32, 45u32, 40u32]),
+        22u32 => pts(mut p, [0u32, 26u32, 40u32]),
+        23u32 => pts(mut p, [0u32, 16u32, 22u32, 36u32, 40u32]),
+        24u32 => pts(mut p, [0u32, 46u32, 99u32, 40u32, 6u32]),
+        25u32 => pts(mut p, [0u32, 23u32, 40u32, 99u32, 23u32, 26u32]),
+        26u32 => pts(mut p, [0u32, 40u32, 6u32, 46u32]),
+        27u32 => pts(mut p, [10u32, 30u32, 41u32, 45u32, 36u32, 16u32, 5u32, 1u32, 10u32]),
+        28u32 => pts(mut p, [11u32, 20u32, 26u32, 99u32, 16u32, 36u32]),
+        29u32 => pts(mut p, [1u32, 10u32, 30u32, 41u32, 42u32, 6u32, 46u32]),
+        30u32 => pts(mut p, [1u32, 10u32, 30u32, 41u32, 42u32, 33u32, 13u32, 99u32, 33u32, 44u32, 45u32, 36u32, 16u32, 5u32]),
+        31u32 => pts(mut p, [36u32, 30u32, 4u32, 44u32]),
+        32u32 => pts(mut p, [40u32, 0u32, 3u32, 33u32, 44u32, 45u32, 36u32, 16u32, 5u32]),
+        33u32 => pts(mut p, [31u32, 30u32, 10u32, 1u32, 5u32, 16u32, 36u32, 45u32, 44u32, 33u32, 3u32]),
+        34u32 => pts(mut p, [0u32, 40u32, 16u32]),
+        35u32 => pts(mut p, [13u32, 2u32, 1u32, 10u32, 30u32, 41u32, 42u32, 33u32, 13u32, 4u32, 5u32, 16u32, 36u32, 45u32, 44u32, 33u32]),
+        36u32 => pts(mut p, [43u32, 13u32, 2u32, 1u32, 10u32, 30u32, 41u32, 45u32, 36u32, 16u32]),
+        37u32 => pts(mut p, [26u32, 26u32]),
+        38u32 => pts(mut p, [25u32, 17u32]),
+        39u32 => pts(mut p, [13u32, 33u32]),
+        40u32 => pts(mut p, [22u32, 22u32, 99u32, 25u32, 25u32]),
+        41u32 => pts(mut p, [6u32, 40u32]),
+        42u32 => pts(mut p, [6u32, 40u32, 99u32, 1u32, 1u32, 99u32, 45u32, 45u32]),
+        43u32 => pts(mut p, [13u32, 33u32, 99u32, 22u32, 24u32]),
+        44u32 => pts(mut p, [20u32, 24u32, 99u32, 26u32, 26u32]),
+        45u32 => pts(mut p, [1u32, 10u32, 30u32, 41u32, 42u32, 23u32, 24u32, 99u32, 26u32, 26u32]),
+        46u32 => pts(mut p, [20u32, 21u32]),
+        47u32 => pts(mut p, [11u32, 33u32, 15u32]),
+        48u32 => pts(mut p, [31u32, 13u32, 35u32]),
+        49u32 => pts(mut p, [20u32, 43u32, 26u32, 3u32, 20u32, 99u32, 3u32, 43u32]),
+        50u32 => pts(mut p, [2u32, 20u32, 42u32, 99u32, 20u32, 26u32]),
+        _ => 0u32
+    }
+}
+
+
+/// Append one shape: middle and half size, colour above and below, turn
+/// (cosine, sine) with kind and corner radius, and the kind's own numbers.
+pub const INK: u32 = 20u32
+@no_alloc
+pub fn ink(mut d: [f32], a: vec4, b: vec4, c: vec4, t: vec4, k: vec4) {
+    let at = fu(d[0])
+    dyn4(mut d, at, a)
+    dyn4(mut d, at + 4u32, b)
+    dyn4(mut d, at + 8u32, c)
+    dyn4(mut d, at + 12u32, t)
+    dyn4(mut d, at + 16u32, k)
+    d[0] = (at + 20u32).to_f32()
+}
+@no_alloc
+pub fn rgb(r: f32, g: f32, b: f32) -> vec4 { vec4(r, g, b, 1.0) }
+@no_alloc
+pub fn alpha(c: vec4, a: f32) -> vec4 { vec4(c.x, c.y, c.z, c.w * a) }
+@no_alloc
+pub fn mix4(a: vec4, b: vec4, t: f32) -> vec4 { a + (b - a) * t }
+/// A filled box round (x, y), `slant` leaning it to the right.
+@no_alloc
+pub fn block(mut d: [f32], x: f32, y: f32, hx: f32, hy: f32, r: f32, slant: f32, c: vec4) {
+    ink(mut d, vec4(x, y, hx, hy), c, c, vec4(1.0, 0.0, 0.0, r), vec4(0.0, 0.0, 0.0, slant))
+}
+/// The same, shading from `a` to `b`, downwards or (when `across`) to the right.
+@no_alloc
+pub fn fade(mut d: [f32], x: f32, y: f32, hx: f32, hy: f32, r: f32, slant: f32, a: vec4, b: vec4, across: bool) {
+    ink(mut d, vec4(x, y, hx, hy), a, b, vec4(1.0, 0.0, 0.0, r), vec4(0.0, 0.0, if across { 1.0 } else { 0.0 }, slant))
+}
+@no_alloc
+pub fn frame_of(mut d: [f32], x: f32, y: f32, hx: f32, hy: f32, r: f32, slant: f32, wide: f32, c: vec4) {
+    ink(mut d, vec4(x, y, hx, hy), c, c, vec4(1.0, 0.0, 0.0, r), vec4(wide, 0.0, 0.0, slant))
+}
+@no_alloc
+pub fn glow(mut d: [f32], x: f32, y: f32, hx: f32, hy: f32, r: f32, soft: f32, c: vec4) {
+    ink(mut d, vec4(x, y, hx, hy), c, c, vec4(1.0, 0.0, 3.0, r), vec4(soft, 0.0, 0.0, 0.0))
+}
+@no_alloc
+pub fn dot(mut d: [f32], x: f32, y: f32, r: f32, c: vec4) { block(mut d, x, y, r, r, r, 0.0, c) }
+/// An arc `wide` thick, from angle `a0` (0 points right, turning clockwise).
+@no_alloc
+pub fn arc(mut d: [f32], x: f32, y: f32, r: f32, a0: f32, long: f32, wide: f32, c: vec4) {
+    ink(mut d, vec4(x, y, r, r), c, c, vec4(1.0, 0.0, 1.0, 0.0), vec4(a0, long, wide * 0.5, 0.0))
+}
+/// A straight stroke; `ext` lengthens it at both ends.
+@no_alloc
+pub fn line(mut d: [f32], ax: f32, ay: f32, bx: f32, by: f32, wide: f32, ext: f32, r: f32, c: vec4) {
+    let x = bx - ax
+    let y = by - ay
+    let l = max((x * x + y * y).sqrt(), 0.0001)
+    ink(mut d, vec4((ax + bx) * 0.5, (ay + by) * 0.5, l * 0.5 + ext, wide * 0.5), c, c, vec4(x / l, y / l, 0.0, r), vec4(0.0, 0.0, 0.0, 0.0))
+}
+
+/// How text is set. `size` is the height of capitals. `align` is 0 for left,
+/// 0.5 for the middle, 1 for right. (cx, cy) is the direction it runs in.
+@copy
+pub struct Type { pub size: f32, pub weight: f32, pub slant: f32, pub align: f32, pub wide: f32, pub gap: f32, pub cx: f32, pub cy: f32, pub fixed: bool }
+@no_alloc
+pub fn face_of(size: f32, align: f32) -> Type {
+    Type { size: size, weight: 0.17, slant: 0.18, align: align, wide: 0.92, gap: 0.30, cx: 1.0, cy: 0.0, fixed: false }
+}
+@no_alloc
+fn span(p: [u32], n: u32) -> vec2 {
+    let mut lo = 9.0
+    let mut hi = 0.0
+    for i in 0u32..n {
+        if p[i] != 99u32 {
+            let x = (p[i] / 10u32).to_f32()
+            lo = min(lo, x)
+            hi = max(hi, x)
+        }
+    }
+    vec2(lo, hi)
+}
+@no_alloc
+pub fn text_width(s: [u8], t: Type) -> f32 {
+    let mut p: [u32; 20] = [0u32; 20]
+    let mut w = 0.0
+    let u = (t.size - t.size * t.weight) / 6.0 * t.wide
+    for i in 0usize..s.len() {
+        let g = s[i].to_u32()
+        if g == 255u32 { continue }
+        if g == 0u32 {
+            w += t.size * 0.42
+            continue
+        }
+        let n = strokes(g, mut p)
+        let e = if t.fixed && g >= 27u32 && g <= 36u32 { vec2(0.0, 4.0) } else { span(p, n) }
+        w += (e.y - e.x) * u + t.size * (t.weight + t.gap * 0.5)
+    }
+    max(w - t.size * t.gap * 0.5, 0.0)
+}
+/// Set a line of text with its capitals centred on `y`. Returns where it ends.
+@no_alloc
+pub fn text(mut d: [f32], s: [u8], x: f32, y: f32, t: Type, c: vec4) -> f32 {
+    let mut p: [u32; 20] = [0u32; 20]
+    let w = text_width(s, t)
+    let th = t.size * t.weight
+    let v = (t.size - th) / 6.0
+    let u = v * t.wide
+    let mut at = 0.0 - w * t.align
+    for i in 0usize..s.len() {
+        let g = s[i].to_u32()
+        if g == 255u32 { continue }
+        if g == 0u32 {
+            at += t.size * 0.42
+            continue
+        }
+        let n = strokes(g, mut p)
+        let e = if t.fixed && g >= 27u32 && g <= 36u32 { vec2(0.0, 4.0) } else { span(p, n) }
+        let left = at + th * 0.5 - e.x * u
+        let mut k = 0u32
+        while k + 1u32 < n {
+            if p[k] == 99u32 || p[k + 1u32] == 99u32 {
+                k += 1u32
+                continue
+            }
+            let ax = (p[k] / 10u32).to_f32()
+            let ay = (p[k] % 10u32).to_f32()
+            let bx = (p[k + 1u32] / 10u32).to_f32()
+            let by = (p[k + 1u32] % 10u32).to_f32()
+            let before = k > 0u32 && p[k - 1u32] != 99u32
+            let after = k + 2u32 < n && p[k + 2u32] != 99u32
+            let mut bend = 0u32
+            if (ax - bx).abs() == (ay - by).abs() && (ax - bx).abs() > 0.5 && (ax - bx).abs() < 2.5 {
+                if before && p[k - 1u32] % 10u32 == p[k] % 10u32 { bend = 1u32 }
+                else if before && p[k - 1u32] / 10u32 == p[k] / 10u32 { bend = 2u32 }
+                else if after && p[k + 2u32] % 10u32 == p[k + 1u32] % 10u32 { bend = 2u32 }
+                else if after && p[k + 2u32] / 10u32 == p[k + 1u32] / 10u32 { bend = 1u32 }
+            }
+            if bend == 0u32 {
+                stroke(mut d, x, y, t, left + ax * u, (ay - 3.0) * v, left + bx * u, (by - 3.0) * v, th, if before || after { th * 0.08 } else { 0.0 }, c)
+                // Square off a corner between two straight strokes.
+                if after && k + 2u32 < n {
+                    let qx = (p[k + 2u32] / 10u32).to_f32()
+                    let qy = (p[k + 2u32] % 10u32).to_f32()
+                    let round = (qx - bx).abs() == (qy - by).abs() && (qx - bx).abs() < 2.5 && (ax == bx || ay == by)
+                    if !round {
+                        let square = (ax == bx || ay == by) && (qx == bx || qy == by)
+                        spot(mut d, x, y, t, left + bx * u, (by - 3.0) * v, th * 0.5, if square { 0.0 } else { th * 0.5 }, c)
+                    }
+                }
+            } else {
+                let kx = if bend == 1u32 { bx } else { ax }
+                let ky = if bend == 1u32 { ay } else { by }
+                let mut ox = ax
+                let mut oy = ay
+                for j in 1u32..5u32 {
+                    let q = j.to_f32() * 0.25
+                    let r = 1.0 - q
+                    let nx = ax * r * r + kx * 2.0 * r * q + bx * q * q
+                    let ny = ay * r * r + ky * 2.0 * r * q + by * q * q
+                    stroke(mut d, x, y, t, left + ox * u, (oy - 3.0) * v, left + nx * u, (ny - 3.0) * v, th, th * 0.10, c)
+                    ox = nx
+                    oy = ny
+                }
+            }
+            k += 1u32
+        }
+        at += (e.y - e.x) * u + th + t.size * t.gap * 0.5
+    }
+    x + (w - w * t.align) * t.cx
+}
+@no_alloc
+fn stroke(mut d: [f32], x: f32, y: f32, t: Type, ax: f32, ay: f32, bx: f32, by: f32, th: f32, ext: f32, c: vec4) {
+    let dx = bx - ax
+    let dy = by - ay
+    let l = (dx * dx + dy * dy).sqrt()
+    if l < 0.0001 {
+        spot(mut d, x, y, t, ax, ay, th * 0.56, 0.0, c)
+        return
+    }
+    let mx = (ax + bx) * 0.5
+    let my = (ay + by) * 0.5
+    let ex = dx / l
+    let ey = dy / l
+    let px = mx - my * t.slant
+    ink(mut d, vec4(x + px * t.cx - my * t.cy, y + px * t.cy + my * t.cx, l * 0.5 + ext, th * 0.5), c, c,
+        vec4(ex * t.cx - ey * t.cy, ex * t.cy + ey * t.cx, 0.0, 0.0), vec4(0.0, 0.0, 0.0, if t.cy == 0.0 { t.slant } else { 0.0 }))
+}
+@no_alloc
+fn spot(mut d: [f32], x: f32, y: f32, t: Type, ax: f32, ay: f32, h: f32, r: f32, c: vec4) {
+    let px = ax - ay * t.slant
+    ink(mut d, vec4(x + px * t.cx - ay * t.cy, y + px * t.cy + ay * t.cx, h, h), c, c, vec4(t.cx, t.cy, 0.0, r), vec4(0.0, 0.0, 0.0, if t.cy == 0.0 { t.slant } else { 0.0 }))
+}
+/// Write a whole number into `s` at `at`, padded to `pad` digits. Returns the
+/// place after it.
+@no_alloc
+pub fn digits(mut s: [u8], at: usize, n: u32, pad: u32) -> usize {
+    let mut len = 1u32
+    let mut q = n / 10u32
+    while q > 0u32 {
+        len += 1u32
+        q = q / 10u32
+    }
+    len = max(len, pad)
+    q = n
+    for i in 0u32..len {
+        s[at + (len - 1u32 - i).to_usize()] = (27u32 + q % 10u32).to_u8()
+        q = q / 10u32
+    }
+    at + len.to_usize()
+}
+/// A lap time, 1:23.456, into `s`. Returns its length.
+@no_alloc
+pub fn clock(mut s: [u8], secs: f32) -> usize {
+    let ms = fu(max(secs, 0.0) * 1000.0 + 0.5)
+    let mut n = digits(mut s, 0usize, ms / 60000u32, 1u32)
+    s[n] = COLON
+    n = digits(mut s, n + 1usize, ms / 1000u32 % 60u32, 2u32)
+    s[n] = DOT
+    digits(mut s, n + 1usize, ms % 1000u32, 3u32)
+}
+/// A gap, +1.234, into `s`. Returns its length.
+@no_alloc
+pub fn gap_text(mut s: [u8], secs: f32) -> usize {
+    s[0] = if secs < 0.0 { DASH } else { PLUS }
+    let ms = fu(secs.abs() * 1000.0 + 0.5)
+    let n = digits(mut s, 1usize, ms / 1000u32, 1u32)
+    s[n] = DOT
+    digits(mut s, n + 1usize, ms % 1000u32, 3u32)
+}
+@no_alloc
+pub fn number(mut d: [f32], n: u32, pad: u32, x: f32, y: f32, t: Type, c: vec4) -> f32 {
+    let mut s: [u8; 12] = [255u8; 12]
+    digits(mut s, 0usize, n, pad)
+    text(mut d, s, x, y, t, c)
+}
+@no_alloc
+pub fn time(mut d: [f32], secs: f32, x: f32, y: f32, t: Type, c: vec4) -> f32 {
+    let mut s: [u8; 12] = [255u8; 12]
+    clock(mut s, secs)
+    text(mut d, s, x, y, t, c)
+}
+
+// ---------------------------------------------------------------- teams
+
+/// Colours of team `t`: 0 the main one, 1 the second, 2 the accent.
+@no_alloc
+pub fn team_col(t: u32, k: u32) -> vec4 {
+    let i = t * 3u32 + k
+    match i {
+        0u32 => rgb(1.00, 0.36, 0.10), 1u32 => rgb(0.07, 0.10, 0.24), 2u32 => rgb(1.00, 0.93, 0.80),
+        3u32 => rgb(0.93, 0.95, 0.97), 4u32 => rgb(0.20, 0.62, 0.92), 5u32 => rgb(0.05, 0.08, 0.14),
+        6u32 => rgb(0.02, 0.36, 0.24), 7u32 => rgb(0.88, 0.70, 0.30), 8u32 => rgb(0.94, 0.95, 0.90),
+        9u32 => rgb(0.09, 0.16, 0.62), 10u32 => rgb(1.00, 0.80, 0.08), 11u32 => rgb(0.92, 0.16, 0.18),
+        12u32 => rgb(0.10, 0.11, 0.12), 13u32 => rgb(0.72, 0.98, 0.10), 14u32 => rgb(0.80, 0.82, 0.84),
+        15u32 => rgb(0.02, 0.66, 0.64), 16u32 => rgb(1.00, 0.38, 0.60), 17u32 => rgb(0.03, 0.12, 0.17),
+        18u32 => rgb(0.78, 0.04, 0.10), 19u32 => rgb(0.96, 0.96, 0.95), 20u32 => rgb(0.08, 0.05, 0.07),
+        21u32 => rgb(0.56, 0.58, 0.62), 22u32 => rgb(0.42, 0.20, 0.86), 23u32 => rgb(0.12, 0.10, 0.18),
+        24u32 => rgb(1.00, 0.82, 0.06), 25u32 => rgb(0.06, 0.06, 0.07), 26u32 => rgb(0.98, 0.98, 0.96),
+        27u32 => rgb(0.92, 0.87, 0.76), 28u32 => rgb(0.42, 0.06, 0.15), 29u32 => rgb(0.10, 0.20, 0.28),
+        _ => rgb(1.0, 1.0, 1.0)
+    }
+}
+/// Write one of the invented names. 0 to 9 are the teams, then the backers.
+@no_alloc
+pub fn brand(mut d: [f32], n: u32, x: f32, y: f32, t: Type, c: vec4) -> f32 {
+    match n {
+        0u32 => text(mut d, [S, O, L, A, N, E], x, y, t, c),
+        1u32 => text(mut d, [N, O, R, R, V, I, K], x, y, t, c),
+        2u32 => text(mut d, [K, E, S, T, R, E, L], x, y, t, c),
+        3u32 => text(mut d, [H, A, L, C, Y, O, N], x, y, t, c),
+        4u32 => text(mut d, [O, B, S, I, D, I, A, N], x, y, t, c),
+        5u32 => text(mut d, [M, A, R, E, A], x, y, t, c),
+        6u32 => text(mut d, [F, U, L, M, I, N, E], x, y, t, c),
+        7u32 => text(mut d, [T, E, S, S, E, R, A], x, y, t, c),
+        8u32 => text(mut d, [J, U, N, O], x, y, t, c),
+        9u32 => text(mut d, [R, Y, E, C, R, O, F, T], x, y, t, c),
+        10u32 => text(mut d, [S, L, I, M, E], x, y, t, c),
+        11u32 => text(mut d, [P, E, L, A, G, O], x, y, t, c),
+        12u32 => text(mut d, [K, O, R, V, I, N], x, y, t, c),
+        13u32 => text(mut d, [N, I, M, B, A, R, A], x, y, t, c),
+        14u32 => text(mut d, [T, R, I, V, A, N, T, E], x, y, t, c),
+        15u32 => text(mut d, [O, K, T, A, R, A], x, y, t, c),
+        16u32 => text(mut d, [Z, E, P, H, R, A], x, y, t, c),
+        17u32 => text(mut d, [V, A, N, T, E, R, R, A], x, y, t, c),
+        18u32 => text(mut d, [B, R, I, S, A], x, y, t, c),
+        19u32 => text(mut d, [Q, U, O, L, L], x, y, t, c),
+        _ => text(mut d, [A, P, E, X, __, V, E, L, A], x, y, t, c)
+    }
+}
+
+// ---------------------------------------------------------------- liveries
+
+/// One team's cell in the livery sheet, in pixels, and the strips inside it.
+pub const CELL_W: u32 = 1024u32
+pub const CELL_H: u32 = 704u32
+pub const SHEET_W: u32 = 2048u32
+pub const SHEET_H: u32 = 3584u32
+
+/// A band that follows four points and changes width along the way.
+@no_alloc
+fn sweep(mut d: [f32], p: [f32], wa: f32, wb: f32, c: vec4) {
+    let n = 28u32
+    let mut ox = p[0]
+    let mut oy = p[1]
+    for i in 1u32..29u32 {
+        let t = i.to_f32() / n.to_f32() * 3.0
+        let s = min(fu(t), 2u32)
+        let f = t - s.to_f32()
+        let a = if s == 0u32 { 0u32 } else { s - 1u32 }
+        let e = min(s + 2u32, 3u32)
+        let x = crom(p[a * 2u32], p[s * 2u32], p[s * 2u32 + 2u32], p[e * 2u32], f)
+        let y = crom(p[a * 2u32 + 1u32], p[s * 2u32 + 1u32], p[s * 2u32 + 3u32], p[e * 2u32 + 1u32], f)
+        let w = lerpf(wa, wb, i.to_f32() / n.to_f32())
+        line(mut d, ox, oy, x, y, w, w * 0.12 + 1.0, 0.0, c)
+        ox = x
+        oy = y
+    }
+}
+/// One flank, 1024 x 192 pixels: 5.8 m long, 1.12 m high.
+@no_alloc
+pub fn livery_side(mut d: [f32], team: u32, left: bool) {
+    let a = team_col(team, 0u32)
+    let b = team_col(team, 1u32)
+    let c = team_col(team, 2u32)
+    let g = if left { -1.0 } else { 1.0 }
+    let m = 1024.0 / 5.8
+    let o = if left { 2.9 * m } else { 2.9 * m }
+    let v = 192.0 / 1.12
+    let k = m * g
+    fade(mut d, 512.0, 96.0, 514.0, 98.0, 0.0, 0.0, mix4(a, rgb(1.0, 1.0, 1.0), 0.04), mix4(a, rgb(0.0, 0.0, 0.0), 0.12), false)
+    let style = team % 5u32
+    if style == 0u32 {
+        // One long wave from the nose, over the sidepod and up the spine.
+        sweep(mut d, [o + 2.9 * k, 160.0, o + 0.9 * k, 128.0, o - 0.9 * k, 122.0, o - 2.9 * k, 30.0], 40.0, 120.0, b)
+        sweep(mut d, [o + 2.9 * k, 134.0, o + 0.9 * k, 104.0, o - 0.9 * k, 80.0, o - 2.9 * k, -40.0], 6.0, 14.0, c)
+        block(mut d, o + 2.75 * k, 100.0, 0.22 * m, 100.0, 0.0, 0.0, b)
+    } else if style == 1u32 {
+        // Shards leaning backwards.
+        block(mut d, o - 2.15 * k, 96.0, 0.85 * m, 100.0, 0.0, 0.9 * g, b)
+        block(mut d, o - 1.10 * k, 96.0, 0.07 * m, 100.0, 0.0, 0.9 * g, c)
+        block(mut d, o - 0.90 * k, 96.0, 0.035 * m, 100.0, 0.0, 0.9 * g, b)
+        block(mut d, o + 2.62 * k, 96.0, 0.36 * m, 100.0, 0.0, 0.9 * g, b)
+        block(mut d, o + 2.18 * k, 96.0, 0.03 * m, 100.0, 0.0, 0.9 * g, c)
+        block(mut d, o, 180.0, 1.8 * m, 14.0, 0.0, 0.0, c)
+    } else if style == 2u32 {
+        // Pinstripes along the shoulder and a dark belly.
+        block(mut d, o, 176.0, 520.0, 34.0, 0.0, 0.0, mix4(a, rgb(0.0, 0.0, 0.0), 0.55))
+        sweep(mut d, [o + 2.9 * k, 138.0, o + 1.0 * k, 92.0, o - 0.8 * k, 78.0, o - 2.9 * k, 60.0], 5.0, 9.0, b)
+        sweep(mut d, [o + 2.9 * k, 148.0, o + 1.0 * k, 104.0, o - 0.8 * k, 92.0, o - 2.9 * k, 76.0], 2.5, 4.0, b)
+        block(mut d, o - 2.40 * k, 60.0, 0.30 * m, 90.0, 0.0, 0.5 * g, b)
+    } else if style == 3u32 {
+        // Colour breaks up into dashes towards the tail.
+        for i in 0u32..13u32 {
+            let q = i.to_f32()
+            let y = 6.0 + q * 15.0
+            let l = 0.5 + 0.55 * fsin(q * 2.4 + 1.0).abs() + q * 0.05
+            block(mut d, o - 2.9 * k + l * 0.5 * k, y, l * 0.5 * m, 7.8, 0.0, 0.7 * g, b)
+            block(mut d, o - 2.9 * k + (l + 0.18) * k, y, 0.10 * m, 7.8, 0.0, 0.7 * g, if i % 3u32 == 0u32 { c } else { b })
+        }
+        sweep(mut d, [o + 2.9 * k, 168.0, o + 1.6 * k, 150.0, o + 0.4 * k, 170.0, o - 1.4 * k, 190.0], 60.0, 10.0, b)
+        sweep(mut d, [o + 2.9 * k, 132.0, o + 1.6 * k, 114.0, o + 0.4 * k, 150.0, o - 1.4 * k, 182.0], 7.0, 4.0, c)
+    } else {
+        // Two halves with a sharp diagonal.
+        block(mut d, o - 1.95 * k, 96.0, 1.25 * m, 100.0, 0.0, -1.4 * g, b)
+        block(mut d, o - 0.62 * k, 96.0, 0.05 * m, 100.0, 0.0, -1.4 * g, c)
+        block(mut d, o + 2.70 * k, 96.0, 0.30 * m, 100.0, 0.0, -0.8 * g, b)
+        block(mut d, o + 1.0 * k, 176.0, 1.3 * m, 20.0, 0.0, 0.0, b)
+    }
+    let on = 10u32 + (team * 3u32 + 1u32) % 10u32
+    let mut t = face_of(30.0, 0.5)
+    t.wide = 1.05
+    let pod = if team == 0u32 || team == 2u32 || team == 4u32 || team == 6u32 { c } else if team == 1u32 || team == 8u32 { team_col(team, if team == 1u32 { 2u32 } else { 1u32 }) } else if team == 9u32 { b } else { rgb(1.0, 1.0, 1.0) }
+    // The backer's name along the sidepod, the team's on the nose.
+    brand(mut d, if team == 0u32 { 10u32 } else { on }, o - 0.22 * k, (1.12 - 0.535) * v, t, pod)
+    t.size = 17.0
+    brand(mut d, team, o + 1.35 * k, (1.12 - 0.40) * v, t, pod)
+    t.size = 14.0
+    let tail = if style == 0u32 || style == 3u32 || style == 1u32 { if team == 1u32 || team == 6u32 { a } else { c } } else if style == 4u32 { a } else { a }
+    t.cx = 1.0
+    brand(mut d, 10u32 + (team * 7u32 + 3u32) % 10u32, o - 2.27 * k, (1.12 - 0.62) * v, t, tail)
+    t.size = 11.0
+    brand(mut d, 10u32 + (team * 5u32 + 6u32) % 10u32, o - 1.0 * k, (1.12 - 0.86) * v, t, if style == 0u32 { c } else { pod })
+}
+/// The view from above, 1024 x 256 pixels: 5.8 m from the nose back, 1.5 m across.
+@no_alloc
+pub fn livery_top(mut d: [f32], team: u32) {
+    let a = team_col(team, 0u32)
+    let b = team_col(team, 1u32)
+    let c = team_col(team, 2u32)
+    let m = 1024.0 / 5.8
+    let w = 256.0 / 1.5
+    block(mut d, 512.0, 128.0, 514.0, 130.0, 0.0, 0.0, mix4(a, rgb(1.0, 1.0, 1.0), 0.04))
+    let style = team % 5u32
+    if style == 0u32 {
+        block(mut d, 30.0, 128.0, 0.34 * m, 130.0, 0.0, 0.0, b)
+        for s in 0u32..2u32 {
+            let g = if s == 0u32 { 1.0 } else { -1.0 }
+            sweep(mut d, [100.0, 128.0 + g * 14.0, 420.0, 128.0 + g * 66.0, 640.0, 128.0 + g * 110.0, 1030.0, 128.0 + g * 60.0], 8.0, 46.0, b)
+            sweep(mut d, [100.0, 128.0 + g * 6.0, 420.0, 128.0 + g * 48.0, 640.0, 128.0 + g * 78.0, 1030.0, 128.0 + g * 26.0], 3.0, 6.0, c)
+        }
+    } else if style == 1u32 {
+        block(mut d, 60.0, 128.0, 70.0, 130.0, 0.0, 0.0, b)
+        block(mut d, 142.0, 128.0, 5.0, 130.0, 0.0, 0.0, c)
+        block(mut d, 900.0, 128.0, 160.0, 130.0, 0.0, 0.0, b)
+        block(mut d, 726.0, 128.0, 6.0, 130.0, 0.0, 0.0, c)
+    } else if style == 2u32 {
+        block(mut d, 512.0, 128.0, 514.0, 9.0, 0.0, 0.0, b)
+        block(mut d, 512.0, 108.0, 514.0, 2.0, 0.0, 0.0, b)
+        block(mut d, 512.0, 148.0, 514.0, 2.0, 0.0, 0.0, b)
+    } else if style == 3u32 {
+        block(mut d, 60.0, 128.0, 90.0, 130.0, 0.0, 0.0, b)
+        for i in 0u32..13u32 {
+            let q = i.to_f32()
+            block(mut d, 950.0 - 90.0 * fsin(q * 2.4 + 1.0).abs(), q * 20.0 + 8.0, 170.0, 10.2, 0.0, 0.0, b)
+        }
+    } else {
+        block(mut d, 512.0, 60.0, 514.0, 62.0, 0.0, 0.0, b)
+        block(mut d, 512.0, 124.0, 514.0, 4.0, 0.0, 0.0, c)
+    }
+    // The team across the engine cover, read from behind.
+    let mut t = face_of(0.12 * w, 0.5)
+    t.cx = 0.0
+    t.cy = -1.0
+    t.size = 15.0
+    brand(mut d, team, (2.9 + 0.62) * m, 128.0 - 0.52 * w, t, rgb(1.0, 1.0, 1.0))
+    brand(mut d, team, (2.9 + 0.62) * m, 128.0 + 0.52 * w, t, rgb(1.0, 1.0, 1.0))
+}
+/// The strip for the wings, 1024 x 64 pixels.
+@no_alloc
+pub fn livery_banner(mut d: [f32], team: u32) {
+    let a = team_col(team, 0u32)
+    let b = team_col(team, 1u32)
+    let c = team_col(team, 2u32)
+    let dark = team == 0u32 || team == 4u32 || team == 8u32 || team == 6u32
+    let back = if team == 8u32 { a } else if team == 4u32 { b } else if dark { a } else { b }
+    block(mut d, 512.0, 32.0, 514.0, 34.0, 0.0, 0.0, back)
+    let mut t = face_of(33.0, 0.5)
+    t.wide = 1.10
+    let word = if team == 1u32 || team == 9u32 || team == 3u32 { if team == 9u32 { a } else if team == 3u32 { a } else { rgb(1.0, 1.0, 1.0) } } else if team == 4u32 || team == 8u32 { rgb(0.05, 0.05, 0.06) } else if team == 2u32 { rgb(0.02, 0.14, 0.10) } else { rgb(1.0, 1.0, 1.0) }
+    brand(mut d, team, 512.0, 33.0, t, word)
+    block(mut d, 885.0, 32.0, 140.0, 34.0, 0.0, 0.0, a)
+    fade(mut d, 960.0, 32.0, 90.0, 34.0, 0.0, 0.6, alpha(b, 0.0), b, true)
+    block(mut d, 885.0, 6.0, 140.0, 4.0, 0.0, 0.0, c)
+}
+/// The figures 0 to 9 on the last strip of the sheet, 2048 x 64, white on
+/// black, for the numbers on the cars.
+@no_alloc
+pub fn livery_digits(mut d: [f32]) {
+    let mut t = face_of(46.0, 0.5)
+    t.weight = 0.22
+    t.fixed = true
+    t.slant = 0.0
+    for i in 0u32..10u32 { number(mut d, i, 1u32, 32.0 + i.to_f32() * 64.0, 32.0, t, rgb(1.0, 1.0, 1.0)) }
+}
+
+// ---------------------------------------------------------------- boards
+
+pub const SIGN_W: u32 = 2048u32
+pub const SIGN_H: u32 = 2048u32
+/// Trackside boards: 16 of 1024 x 128, two abreast, then the big ones.
+@no_alloc
+pub fn signs(mut d: [f32]) {
+    for i in 0u32..16u32 {
+        let x = 512.0 + (i % 2u32).to_f32() * 1024.0
+        let y = 64.0 + (i / 2u32).to_f32() * 128.0
+        let n = match i {
+            0u32 => 10u32, 1u32 => 20u32, 2u32 => 11u32, 3u32 => 12u32, 4u32 => 13u32, 5u32 => 14u32, 6u32 => 15u32, 7u32 => 16u32,
+            8u32 => 17u32, 9u32 => 18u32, 10u32 => 19u32, 11u32 => 10u32, 12u32 => 0u32, 13u32 => 5u32, 14u32 => 20u32, _ => 3u32
+        }
+        let back = match i {
+            0u32 => rgb(0.36, 0.86, 0.20), 1u32 => rgb(0.03, 0.10, 0.20), 2u32 => rgb(0.02, 0.42, 0.62), 3u32 => rgb(0.93, 0.93, 0.92), 4u32 => rgb(0.55, 0.12, 0.42), 5u32 => rgb(0.95, 0.95, 0.94), 6u32 => rgb(0.90, 0.12, 0.10), 7u32 => rgb(0.10, 0.11, 0.13),
+            8u32 => rgb(0.02, 0.34, 0.26), 9u32 => rgb(1.00, 0.76, 0.10), 10u32 => rgb(0.12, 0.13, 0.42), 11u32 => rgb(0.05, 0.08, 0.06), 12u32 => rgb(1.00, 0.36, 0.10), 13u32 => rgb(0.02, 0.62, 0.62), 14u32 => rgb(0.94, 0.93, 0.90), _ => rgb(0.09, 0.16, 0.62)
+        }
+        let word = match i {
+            0u32 => rgb(0.03, 0.10, 0.03), 3u32 => rgb(0.10, 0.10, 0.50), 5u32 => rgb(0.85, 0.20, 0.08), 9u32 => rgb(0.10, 0.06, 0.02), 11u32 => rgb(0.45, 0.98, 0.25), 14u32 => rgb(0.03, 0.10, 0.20), 7u32 => rgb(1.00, 0.55, 0.15), _ => rgb(0.98, 0.98, 0.97)
+        }
+        block(mut d, x, y, 511.0, 63.0, 0.0, 0.0, back)
+        let mut t = face_of(70.0, 0.5)
+        t.wide = 1.12
+        t.weight = 0.19
+        mark(mut d, n, x - 400.0, y, 34.0, word, back)
+        mark(mut d, n, x + 400.0, y, 34.0, word, back)
+        brand(mut d, n, x, y, t, word)
+        block(mut d, x, y + 59.0, 511.0, 3.0, 0.0, 0.0, alpha(word, 0.7))
+    }
+    // The start gantry, 2048 x 256.
+    fade(mut d, 1024.0, 1152.0, 1024.0, 128.0, 0.0, 0.0, rgb(0.03, 0.11, 0.22), rgb(0.02, 0.05, 0.12), false)
+    let mut t = face_of(118.0, 0.5)
+    t.wide = 1.10
+    t.weight = 0.20
+    text(mut d, [A, P, E, X, __, V, E, L, A], 1024.0, 1150.0, t, rgb(0.99, 0.97, 0.93))
+    for i in 0u32..3u32 {
+        block(mut d, 250.0 + i.to_f32() * 54.0, 1152.0, 16.0, 60.0, 0.0, 0.5, if i == 1u32 { rgb(1.0, 0.93, 0.80) } else { rgb(1.0, 0.36, 0.10) })
+        block(mut d, 1690.0 + i.to_f32() * 54.0, 1152.0, 16.0, 60.0, 0.0, 0.5, if i == 1u32 { rgb(1.0, 0.93, 0.80) } else { rgb(1.0, 0.36, 0.10) })
+    }
+    // Braking boards and arrows, 256 square.
+    for i in 0u32..3u32 {
+        let x = 128.0 + i.to_f32() * 256.0
+        block(mut d, x, 1408.0, 126.0, 126.0, 0.0, 0.0, rgb(0.96, 0.96, 0.94))
+        block(mut d, x, 1408.0, 112.0, 112.0, 0.0, 0.0, rgb(0.90, 0.10, 0.08))
+        let mut q = face_of(86.0, 0.5)
+        q.slant = 0.0
+        q.weight = 0.2
+        number(mut d, 150u32 - i * 50u32, 1u32, x, 1408.0, q, rgb(1.0, 1.0, 1.0))
+    }
+    for i in 0u32..2u32 {
+        let x = 896.0 + i.to_f32() * 256.0
+        let g = if i == 0u32 { 1.0 } else { -1.0 }
+        block(mut d, x, 1408.0, 126.0, 126.0, 0.0, 0.0, rgb(0.06, 0.06, 0.07))
+        for j in 0u32..2u32 {
+            let q = x + (j.to_f32() * 96.0 - 78.0) * g
+            line(mut d, q, 1330.0, q + 62.0 * g, 1408.0, 40.0, 0.0, 0.0, rgb(1.0, 0.80, 0.10))
+            line(mut d, q, 1486.0, q + 62.0 * g, 1408.0, 40.0, 0.0, 0.0, rgb(1.0, 0.80, 0.10))
+        }
+    }
+    // Chequered cloth.
+    for i in 0u32..64u32 {
+        let c = if (i + i / 8u32) % 2u32 == 0u32 { rgb(0.95, 0.95, 0.94) } else { rgb(0.04, 0.04, 0.05) }
+        block(mut d, 1296.0 + (i % 8u32).to_f32() * 32.0, 1296.0 + (i / 8u32).to_f32() * 32.0, 16.0, 16.0, 0.0, 0.0, c)
+    }
+    // The podium wall of small marks, 512 square.
+    block(mut d, 1792.0, 1536.0, 256.0, 256.0, 0.0, 0.0, rgb(0.03, 0.10, 0.20))
+    for i in 0u32..12u32 {
+        let mut q = face_of(24.0, 0.5)
+        q.wide = 1.05
+        brand(mut d, 10u32 + (i * 3u32) % 11u32, 1664.0 + (i % 2u32).to_f32() * 256.0, 1320.0 + (i / 2u32).to_f32() * 86.0, q, rgb(0.95, 0.96, 0.98))
+    }
+    // The ten garage headers, 512 x 64.
+    for i in 0u32..10u32 {
+        let x = 256.0 + (i % 3u32).to_f32() * 512.0
+        let y = 1824.0 + (i / 3u32).to_f32() * 64.0
+        block(mut d, x, y, 255.0, 31.0, 0.0, 0.0, team_col(i, 0u32))
+        block(mut d, x - 226.0, y, 20.0, 31.0, 0.0, 0.4, team_col(i, 1u32))
+        let mut q = face_of(30.0, 0.5)
+        q.wide = 1.1
+        let light = i == 1u32 || i == 8u32 || i == 9u32
+        brand(mut d, i, x, y, q, if light { rgb(0.05, 0.06, 0.08) } else { rgb(1.0, 1.0, 1.0) })
+    }
+    // Balloon and sail stripes.
+    for i in 0u32..8u32 {
+        block(mut d, 1568.0 + i.to_f32() * 64.0, 1920.0, 32.0, 120.0, 0.0, 0.0, if i % 2u32 == 0u32 { rgb(1.0, 0.45, 0.14) } else { rgb(0.98, 0.94, 0.86) })
+    }
+}
+/// A small emblem beside a name, drawn from two or three shapes.
+@no_alloc
+pub fn mark(mut d: [f32], n: u32, x: f32, y: f32, r: f32, c: vec4, back: vec4) {
+    match n % 6u32 {
+        0u32 => {
+            arc(mut d, x, y, r, 0.6, 4.8, r * 0.34, c)
+            dot(mut d, x, y, r * 0.30, c)
+        }
+        1u32 => {
+            block(mut d, x - r * 0.35, y, r * 0.22, r, 0.0, 0.6, c)
+            block(mut d, x + r * 0.35, y, r * 0.22, r, 0.0, 0.6, c)
+        }
+        2u32 => {
+            dot(mut d, x, y, r, c)
+            dot(mut d, x + r * 0.35, y - r * 0.2, r * 0.72, back)
+        }
+        3u32 => {
+            line(mut d, x - r, y + r * 0.7, x, y - r * 0.8, r * 0.34, 0.0, 0.0, c)
+            line(mut d, x + r, y + r * 0.7, x, y - r * 0.8, r * 0.34, 0.0, 0.0, c)
+        }
+        4u32 => {
+            // A drop.
+            dot(mut d, x, y + r * 0.25, r * 0.72, c)
+            line(mut d, x, y - r, x, y, r * 0.52, 0.0, r * 0.2, c)
+            dot(mut d, x + r * 0.25, y + r * 0.1, r * 0.16, back)
+        }
+        _ => {
+            for i in 0u32..3u32 { block(mut d, x, y - r * 0.66 + i.to_f32() * r * 0.66, r * (1.0 - i.to_f32() * 0.22), r * 0.2, 0.0, 0.5, c) }
+        }
+    }
+}

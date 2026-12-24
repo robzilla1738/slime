@@ -1,0 +1,12 @@
+[package]
+name = "apex_vela"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+vela_shade = { path = "../shade" }
+vela_core = { path = "../core" }
+vela_car = { path = "../car" }
+vela_paint = { path = "../paint" }
+vela_view = { path = "../view" }

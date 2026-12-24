@@ -1,0 +1,1112 @@
+//! APEX VELA shaders: every pixel of the game is computed in here.
+//!
+//! Entry points are numbered (`v01_`, `f01_`), because the drawing list asks
+//! for them by number. The `gpu_` functions are the graphics chip's own
+//! operations: the compiler replaces them, so their bodies are never used.
+
+// ---------------------------------------------------------------- the chip's own operations
+
+fn gpu_tex(slot: u32, smp: u32, uv: vec2) -> vec4 { vec4(uv.x, uv.y, 0.0, 1.0) }
+fn gpu_tex_lod(slot: u32, smp: u32, uv: vec2, lod: f32) -> vec4 { vec4(uv.x, uv.y, lod, 1.0) }
+fn gpu_cube_lod(slot: u32, smp: u32, d: vec3, lod: f32) -> vec4 { vec4(d.x, d.y, d.z, lod) }
+fn gpu_shadow(slot: u32, smp: u32, uv: vec2, z: f32) -> f32 { z }
+fn gpu_fwidth(v: f32) -> f32 { v }
+fn gpu_fwidth2(v: vec2) -> vec2 { v }
+fn gpu_ddx3(v: vec3) -> vec3 { v }
+fn gpu_ddy3(v: vec3) -> vec3 { v }
+fn gpu_fract(v: f32) -> f32 { v }
+fn gpu_fract2(v: vec2) -> vec2 { v }
+fn gpu_floor2(v: vec2) -> vec2 { v }
+fn gpu_abs2(v: vec2) -> vec2 { v }
+fn gpu_max3(a: vec3, b: vec3) -> vec3 { a }
+fn gpu_min3(a: vec3, b: vec3) -> vec3 { a }
+fn gpu_mix3(a: vec3, b: vec3, t: f32) -> vec3 { a }
+fn gpu_mix4(a: vec4, b: vec4, t: f32) -> vec4 { a }
+fn gpu_reflect(a: vec3, b: vec3) -> vec3 { a }
+fn gpu_cos3(v: vec3) -> vec3 { v }
+fn gpu_max2(a: vec2, b: vec2) -> vec2 { a }
+fn gpu_atan2(y: f32, x: f32) -> f32 { y }
+fn gpu_ddx(v: f32) -> f32 { v }
+fn gpu_ddy(v: f32) -> f32 { v }
+fn gpu_discard() { }
+
+const NOISE: u32 = 0
+const ATLAS: u32 = 1
+const LEAF: u32 = 3
+const ENV: u32 = 4
+const NEAR: u32 = 5
+const FAR: u32 = 6
+const SRC: u32 = 7
+const GLOW: u32 = 8
+const REPEAT: u32 = 0
+const CLAMP: u32 = 1
+const CMP: u32 = 2
+
+/// What every pass knows. One per pass, 512 bytes apart.
+@copy
+struct Frame {
+    vp: mat4,
+    s0: mat4,
+    s1: mat4,
+    pv: mat4,
+    cam: vec4,
+    sun: vec4,
+    sunc: vec4,
+    zen: vec4,
+    hor: vec4,
+    gnd: vec4,
+    r: vec4,
+    u: vec4,
+    f: vec4,
+    par: vec4,
+    res: vec4,
+    fog: vec4,
+    fx: vec4,
+    own: vec4,
+}
+
+@copy
+struct Vary {
+    @builtin(position) clip: vec4,
+    @location(0) w: vec3,
+    @location(1) n: vec3,
+    @location(2) uv: vec2,
+    @location(3) m: vec4,
+    @location(4) k: vec4,
+    @location(5) l: vec3,
+    @location(6) ln: vec3,
+}
+@copy
+struct Flat { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+
+// ---------------------------------------------------------------- small tools
+
+fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+fn sq(x: f32) -> f32 { x * x }
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = s01((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+/// Every hue in turn as `h` goes from 0 to 1.
+fn hue(h: f32) -> vec3 { gpu_cos3(vec3(h, h + 0.33, h + 0.67) * 6.28318) * 0.5 + vec3(0.5, 0.5, 0.5) }
+fn hash(p: vec2) -> f32 { gpu_fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453) }
+fn lum(c: vec3) -> f32 { dot(c, vec3(0.2126, 0.7152, 0.0722)) }
+fn turn(q: vec4, v: vec3) -> vec3 { v + 2.0 * cross(q.xyz, cross(q.xyz, v) + v * q.w) }
+/// Colours are kept squeezed below 1 until the last pass, so that smoothing
+/// an edge between sun and shade looks right.
+fn squeeze(c: vec3) -> vec3 { c / (1.0 + max(c.x, max(c.y, c.z))) }
+fn unsqueeze(c: vec3) -> vec3 { c / max(1.0 - max(c.x, max(c.y, c.z)), 0.004) }
+/// A stripe of half width `w` around 0, smooth over one pixel.
+fn stripe(x: f32, w: f32, px: f32) -> f32 { s01((w - abs(x)) / max(px, 0.0001) + 0.5) }
+
+// ---------------------------------------------------------------- sky, haze
+
+fn sky(@uniform frame: Frame, d: vec3) -> vec3 {
+    let y = max(d.y, 0.0)
+    let c = max(dot(d, frame.sun.xyz), 0.0)
+    let flat = (d * vec3(1.0, 0.0, 1.0) + vec3(0.0, 0.0001, 0.0)).normalize()
+    let side = 0.5 + 0.5 * dot(flat, (frame.sun.xyz * vec3(1.0, 0.0, 1.0)).normalize())
+    let low = gpu_mix3(frame.gnd.xyz, frame.hor.xyz, side * side)
+    let mut col = gpu_mix3(low, frame.zen.xyz, 1.0 - exp(0.0 - y * 4.2))
+    col += frame.hor.xyz * (exp(0.0 - y * 9.0) * 0.35 * side)
+    col += frame.sunc.xyz * (pow(c, 6.0) * 0.028 + pow(c, 40.0) * 0.07 + pow(c, 400.0) * 0.35)
+    col
+}
+
+fn cloud(p: vec2) -> f32 {
+    let a = gpu_tex_lod(NOISE, REPEAT, p, 0.0).y
+    let b = gpu_tex_lod(NOISE, REPEAT, p * 2.7 + vec2(0.31, 0.17), 0.0).y
+    let c = gpu_tex_lod(NOISE, REPEAT, p * 7.1 + vec2(0.71, 0.43), 0.0).z
+    a * 0.58 + b * 0.28 + c * 0.14
+}
+
+fn sky_full(@uniform frame: Frame, d: vec3, disc: f32) -> vec3 {
+    let mut col = sky(frame, d)
+    let c = max(dot(d, frame.sun.xyz), 0.0)
+    if d.y > 0.004 {
+        // Puffed clouds low on the sky, thin streaks high above them.
+        let p = d.xz / (d.y + 0.16) * 0.085 + vec2(frame.cam.w * 0.0004, 0.13)
+        let cover = frame.fog.w
+        let n = cloud(p)
+        let dens = ramp(cover, cover + 0.22, n)
+        let toward = cloud(p + frame.sun.xz * 0.018 / (d.y + 0.25))
+        let light = s01(1.0 - ramp(cover - 0.03, cover + 0.30, toward) * 0.85)
+        let rim = pow(c, 5.0) * (1.0 - dens) * 1.6
+        let shade = gpu_mix3(frame.zen.xyz * 0.75 + frame.gnd.xyz * 0.42, frame.sunc.xyz * 0.17 + frame.hor.xyz * 0.40, light) + frame.sunc.xyz * (rim * 0.10)
+        let fade = ramp(0.01, 0.14, d.y)
+        col = gpu_mix3(col, shade, dens * fade * 0.93)
+        let q = d.xz / (d.y + 0.30)
+        let s = gpu_tex_lod(NOISE, REPEAT, vec2(q.x * 0.05 + q.y * 0.03, q.y * 0.21 - q.x * 0.10), 0.0).z
+        let t = gpu_tex_lod(NOISE, REPEAT, vec2(q.x * 0.16, q.y * 0.05) + vec2(0.4, 0.2), 0.0).y
+        let wisp = ramp(0.46, 0.86, s * 0.6 + t * 0.4) * (1.0 - dens) * ramp(0.06, 0.4, d.y) * 0.55
+        col = gpu_mix3(col, frame.hor.xyz * 0.65 + frame.sunc.xyz * (0.06 + 0.10 * pow(c, 8.0)), wisp)
+    }
+    col += frame.sunc.xyz * (ramp(0.99985, 0.99996, c) * 26.0 * disc)
+    col
+}
+
+/// Air between the eye and `w`: thicker near the ground, warm towards the sun.
+fn haze(@uniform frame: Frame, col: vec3, w: vec3) -> vec3 {
+    let v = w - frame.cam.xyz
+    let dist = v.len()
+    let d = v / max(dist, 0.001)
+    let mid = max((w.y + frame.cam.y) * 0.5, 0.0)
+    let t = 1.0 - exp(0.0 - dist * frame.fog.x * exp(0.0 - mid * frame.fog.y))
+    let air = sky(frame, (d * vec3(1.0, 0.35, 1.0) + vec3(0.0, 0.035, 0.0)).normalize())
+    gpu_mix3(col, air, s01(t))
+}
+
+// ---------------------------------------------------------------- shadow
+
+fn shade_near(p: vec3) -> f32 {
+    let t = 1.15 / 2048.0
+    (gpu_shadow(NEAR, CMP, p.xy + vec2(0.0 - t, 0.0 - t * 0.4), p.z) + gpu_shadow(NEAR, CMP, p.xy + vec2(t * 0.4, 0.0 - t), p.z) +
+        gpu_shadow(NEAR, CMP, p.xy + vec2(t, t * 0.4), p.z) + gpu_shadow(NEAR, CMP, p.xy + vec2(0.0 - t * 0.4, t), p.z)) * 0.25
+}
+fn shade_far(p: vec3) -> f32 {
+    let t = 0.9 / 2048.0
+    (gpu_shadow(FAR, CMP, p.xy + vec2(0.0 - t, 0.0 - t * 0.4), p.z) + gpu_shadow(FAR, CMP, p.xy + vec2(t * 0.4, 0.0 - t), p.z) +
+        gpu_shadow(FAR, CMP, p.xy + vec2(t, t * 0.4), p.z) + gpu_shadow(FAR, CMP, p.xy + vec2(0.0 - t * 0.4, t), p.z)) * 0.25
+}
+fn shadow(@uniform frame: Frame, w: vec3, n: vec3) -> f32 {
+    let a = frame.s0 * vec4(w + n * 0.035, 1.0)
+    let b = frame.s1 * vec4(w + n * 0.30, 1.0)
+    let pa = vec3(a.x * 0.5 + 0.5, 0.5 - a.y * 0.5, a.z)
+    let pb = vec3(b.x * 0.5 + 0.5, 0.5 - b.y * 0.5, b.z)
+    let ea = max(abs(a.x), abs(a.y))
+    let eb = max(abs(b.x), abs(b.y))
+    let mut s = 1.0
+    if eb < 0.99 { s = mix(shade_far(pb), 1.0, ramp(0.9, 0.99, eb)) }
+    if ea < 0.98 { s = mix(min(shade_near(pa), 1.0), s, ramp(0.88, 0.98, ea)) }
+    s
+}
+
+// ---------------------------------------------------------------- light
+
+fn ambient(@uniform frame: Frame, n: vec3) -> vec3 {
+    let up = n.y * 0.5 + 0.5
+    let side = 0.5 + 0.5 * dot(n, (frame.sun.xyz * vec3(1.0, 0.0, 1.0)).normalize())
+    let over = frame.zen.xyz * 0.95 + frame.hor.xyz * (0.10 + 0.34 * side)
+    let under = frame.sunc.xyz * 0.030 + frame.gnd.xyz * 0.16
+    gpu_mix3(under, over, up)
+}
+fn ggx(n: vec3, v: vec3, l: vec3, rough: f32) -> f32 {
+    let h = (v + l).normalize()
+    let a = max(rough * rough, 0.0025)
+    let nh = max(dot(n, h), 0.0)
+    let nl = max(dot(n, l), 0.0)
+    let nv = max(dot(n, v), 0.02)
+    let d = nh * nh * (a * a - 1.0) + 1.0
+    let k = a * 0.5
+    a * a / (3.14159 * d * d) * nl / (4.0 * (nl * (1.0 - k) + k) * (nv * (1.0 - k) + k))
+}
+/// How much of the surroundings a surface mirrors: scale and bias on its base
+/// reflectance.
+fn mirror(rough: f32, nv: f32) -> vec2 {
+    let r = vec4(rough * -1.0 + 1.0, rough * -0.0275 + 0.0425, rough * -0.572 + 1.04, rough * 0.022 - 0.04)
+    let a = min(r.x * r.x, exp(nv * -6.4327)) * r.x + r.y
+    vec2(a * -1.04 + r.z, a * 1.04 + r.w)
+}
+/// A lit surface. `f0` is what it reflects head on.
+fn lit(@uniform frame: Frame, alb: vec3, f0: vec3, rough: f32, n: vec3, w: vec3, ao: f32, sh: f32) -> vec3 {
+    let v = (frame.cam.xyz - w).normalize()
+    let l = frame.sun.xyz
+    let nv = max(dot(n, v), 0.02)
+    let e = mirror(rough, nv)
+    let r = gpu_reflect(v * -1.0, n)
+    let env = gpu_cube_lod(ENV, CLAMP, r, rough * 6.0).xyz
+    let occ = s01(ao * 1.25 - 0.05) * mix(1.0, s01(1.0 + r.y * 3.0), 0.5)
+    alb * (frame.sunc.xyz * (max(dot(n, l), 0.0) * sh * 0.3183) + ambient(frame, n) * ao) +
+        f0 * (frame.sunc.xyz * (ggx(n, v, l, rough) * sh)) + env * ((f0 * e.x + vec3(e.y, e.y, e.y)) * occ)
+}
+/// Lacquer over a surface already lit as `under`.
+fn lacquer(@uniform frame: Frame, under: vec3, rough: f32, n: vec3, w: vec3, ao: f32, sh: f32) -> vec3 {
+    let v = (frame.cam.xyz - w).normalize()
+    let nv = max(dot(n, v), 0.0)
+    let f = 0.045 + 0.955 * pow(1.0 - nv, 5.0)
+    let r = gpu_reflect(v * -1.0, n)
+    let env = gpu_cube_lod(ENV, CLAMP, r, rough * 6.0).xyz
+    let occ = s01(ao * 1.4 - 0.05)
+    under * (1.0 - f) + env * (f * occ) + frame.sunc.xyz * (min(ggx(n, v, frame.sun.xyz, rough), 60.0) * sh * 0.045)
+}
+fn done(@uniform frame: Frame, col: vec3, w: vec3) -> vec4 {
+    let z = dot(w - frame.cam.xyz, frame.f.xyz)
+    vec4(squeeze(gpu_max3(haze(frame, col, w), vec3(0.0, 0.0, 0.0))), min(2.0 / max(z, 0.01), 4.0))
+}
+
+// ---------------------------------------------------------------- meshes
+
+fn place(@uniform frame: Frame, p: vec3, n: vec3, uv: vec2, m: vec4, a: vec4, q: vec4, k: vec4) -> Vary {
+    let w = a.xyz + turn(q, p * a.w)
+    Vary { clip: frame.vp * vec4(w, 1.0), w: w, n: turn(q, n), uv: uv, m: m, k: k, l: p, ln: n }
+}
+@gpu(vertex)
+pub fn v01_mesh(@location(0) p: vec3, @location(1) n: vec3, @location(2) uv: vec2, @location(3) m: vec4,
+    @location(4) a: vec4, @location(5) q: vec4, @location(6) k: vec4, @uniform frame: Frame) -> Vary {
+    place(frame, p, n, uv, m, a, q, k)
+}
+/// The same mesh, position only, for shadows.
+@gpu(vertex)
+pub fn v02_depth(@location(0) p: vec3, @location(4) a: vec4, @location(5) q: vec4, @uniform frame: Frame) -> @builtin(position) vec4 {
+    frame.vp * vec4(a.xyz + turn(q, p * a.w), 1.0)
+}
+/// Leaves sway.
+@gpu(vertex)
+pub fn v03_leaf(@location(0) p: vec3, @location(1) n: vec3, @location(2) uv: vec2, @location(3) m: vec4,
+    @location(4) a: vec4, @location(5) q: vec4, @location(6) k: vec4, @uniform frame: Frame) -> Vary {
+    let t = frame.cam.w * 1.7 + a.x * 0.13 + a.z * 0.11
+    let sway = vec3(sin(t) * 0.05 + sin(t * 2.3 + p.y) * 0.025, 0.0, cos(t * 0.8) * 0.04) * (max(p.y, 0.0) * 0.16 * m.z)
+    place(frame, p + sway, n, uv, m, a, q, k)
+}
+
+// ---------------------------------------------------------------- sky
+
+@gpu(vertex)
+pub fn v04_screen(@builtin(vertex_index) i: u32) -> Flat {
+    let x = if i == 1u32 { 3.0 } else { -1.0 }
+    let y = if i == 2u32 { -3.0 } else { 1.0 }
+    Flat { clip: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
+}
+@gpu(fragment)
+pub fn f04_sky(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
+    let d = (frame.f.xyz + frame.r.xyz * (i.uv.x * 2.0 - 1.0) + frame.u.xyz * (1.0 - i.uv.y * 2.0)).normalize()
+    vec4(squeeze(sky_full(frame, d, frame.par.x)), 0.0)
+}
+
+// ---------------------------------------------------------------- the car
+
+fn weave(uv: vec2) -> f32 {
+    // Two-over-two twill: which way the thread on top runs.
+    let c = gpu_floor2(uv)
+    let t = c.x + c.y
+    ramp(0.35, 0.65, gpu_fract(t * 0.25) + 0.001)
+}
+
+@gpu(fragment)
+pub fn f03_car(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let id = floor(i.m.x + 0.5)
+    let mut n = i.n.normalize()
+    let v = (frame.cam.xyz - i.w).normalize()
+    if dot(n, v) < 0.0 && id != 8.0 { n = (n - v * (dot(n, v) * 1.05)).normalize() }
+    let ao = i.m.y
+    let sh = shadow(frame, i.w, n)
+    let team = floor(i.k.x + 0.5)
+    // This team's cell in the livery sheet: two columns of five.
+    let cell = vec2((team % 2.0) * 0.5, floor(team * 0.5) * 0.1964286)
+    let mut alb = vec3(0.02, 0.02, 0.022)
+    let mut f0 = vec3(0.04, 0.04, 0.04)
+    let mut rough = 0.5
+    let mut coat = 0.0
+    let mut add = vec3(0.0, 0.0, 0.0)
+    if id == 0.0 || id == 1.0 {
+        let l = i.l
+        let u = (2.9 - l.z) / 5.8
+        let mut s = vec2(u, 0.0)
+        if id == 1.0 { s = vec2(i.uv.x, 0.9090909 + clamp(i.uv.y, 0.02, 0.98) * 0.0909091) }
+        else if abs(i.ln.x) > abs(i.ln.y) * 0.85 + 0.12 || l.y < 0.13 {
+            let h = clamp((1.12 - l.y) / 1.12, 0.004, 0.996) * 0.2727273
+            s = if l.x > 0.0 { vec2(1.0 - u, h) } else { vec2(u, 0.2727273 + h) }
+        } else { s = vec2(u, 0.5454545 + clamp(l.x / 1.5 + 0.5, 0.004, 0.996) * 0.3636364) }
+        let c = gpu_tex(ATLAS, CLAMP, cell + vec2(clamp(s.x, 0.002, 0.998) * 0.5, s.y * 0.1964286))
+        alb = c.xyz * c.xyz
+        // The driver's number, on the nose and on the fin.
+        if id == 0.0 {
+            let up = i.ln.y > 0.6 && l.z > 1.42 && l.z < 1.74
+            let fin = l.z > -1.62 && l.z < -1.30 && l.y > 0.62 && l.y < 0.80
+            if up || fin {
+                let q = if up { vec2(0.5 - l.x / 0.30, (l.z - 1.44) / 0.27) } else { vec2(0.5 + (l.z + 1.46) * signum(l.x) / 0.30, (0.795 - l.y) / 0.16) }
+                let num = floor(i.k.y + 0.5)
+                let two = num > 9.5
+                let x = if two { q.x * 2.0 } else { q.x * 2.0 - 0.5 }
+                let place = floor(x)
+                if x > 0.0 && x < (if two { 2.0 } else { 1.0 }) && q.y > 0.0 && q.y < 1.0 {
+                    let fig = if two && place < 0.5 { floor(num / 10.0) } else { num % 10.0 }
+                    let ink = gpu_tex_lod(ATLAS, CLAMP, vec2((fig + 0.12 + gpu_fract(x) * 0.76) / 32.0, 0.9821429 + (0.08 + q.y * 0.84) * 0.0178571), 0.0).x
+                    let dark = step(0.30, lum(alb))
+                    alb = gpu_mix3(alb, vec3(0.9, 0.9, 0.9) * (1.0 - dark) + vec3(0.012, 0.012, 0.015) * dark, ink)
+                }
+            }
+        }
+        // A little metal in the paint, seen where it turns away.
+        let flake = gpu_tex(NOISE, REPEAT, i.l.xz * 9.0 + i.l.xy * 7.0).x
+        let nv = max(dot(n, v), 0.0)
+        f0 = gpu_mix3(vec3(0.04, 0.04, 0.04), alb * (0.7 + 0.6 * flake), 0.42)
+        alb = alb * 0.78
+        rough = mix(0.30, 0.46, flake)
+        coat = 0.035
+        add = alb * (pow(1.0 - nv, 3.0) * 0.02)
+    } else if id == 2.0 {
+        let t = weave(i.uv * 90.0)
+        let far = s01(gpu_fwidth(i.uv.x) * 90.0 - 0.3)
+        let g = mix(mix(0.6, 1.5, t), 1.0, far)
+        alb = vec3(0.012, 0.0125, 0.014) * g
+        f0 = vec3(0.055, 0.056, 0.06) * g
+        rough = 0.34
+        coat = 0.05
+    } else if id == 3.0 {
+        alb = vec3(0.018, 0.018, 0.02)
+        rough = 0.62
+    } else if id == 4.0 {
+        alb = vec3(0.05, 0.05, 0.05)
+        f0 = vec3(0.56, 0.55, 0.53)
+        rough = 0.30
+    } else if id == 5.0 || id == 6.0 {
+        // Rubber: the wall carries a coloured band, the tread is scuffed.
+        let g = gpu_tex(NOISE, REPEAT, vec2(i.uv.x * 7.0, i.uv.y * 2.0))
+        alb = vec3(0.016, 0.0155, 0.016) * (0.7 + 0.6 * g.y)
+        rough = 0.58
+        if id == 5.0 {
+            let band = stripe(i.uv.y - 0.55, 0.055, gpu_fwidth(i.uv.y))
+            let a = gpu_fract(i.uv.x * 2.0)
+            let gap = 1.0 - ramp(0.30, 0.31, abs(a - 0.5) + 0.0)
+            let blur = s01(i.k.y)
+            let ink = if i.k.z < 0.5 { vec3(0.75, 0.035, 0.03) } else if i.k.z < 1.5 { vec3(0.85, 0.55, 0.03) } else { vec3(0.75, 0.75, 0.75) }
+            alb = gpu_mix3(alb, ink, band * mix(gap, 0.61, blur))
+            rough = 0.45
+        } else {
+            alb = alb * (0.75 + 0.7 * ramp(0.4, 0.7, g.z)) + vec3(0.012, 0.011, 0.010)
+            rough = 0.72
+        }
+    } else if id == 7.0 {
+        // Wheel cover: spokes smear out as it spins.
+        let spoke = gpu_fract(i.uv.x * 10.0)
+        let cut = ramp(0.06, 0.10, abs(spoke - 0.5)) 
+        let s = mix(cut, 0.82, s01(i.k.y))
+        let ring = stripe(i.uv.y - 0.12, 0.02, 0.01)
+        alb = vec3(0.02, 0.02, 0.022) * (0.4 + s)
+        f0 = gpu_mix3(vec3(0.10, 0.10, 0.11), vec3(0.45, 0.44, 0.42), ring) * (0.35 + 0.65 * s)
+        rough = 0.32
+        add = vec3(2.6, 0.42, 0.05) * (i.k.w * i.k.w * (1.0 - s) * 1.4)
+    } else if id == 8.0 {
+        // Visor: dark glass with a gold to violet film.
+        let nv = s01(dot(n, v))
+        let film = hue(nv * 1.3)
+        alb = vec3(0.004, 0.004, 0.006)
+        f0 = film * 0.55 + vec3(0.06, 0.05, 0.04)
+        rough = 0.05
+    } else if id == 9.0 {
+        // Helmet: three bands in the driver's own colours.
+        let h = gpu_fract(i.k.y * 0.381966 + 0.13)
+        let a = hue(h)
+        let b = hue(h + 0.45)
+        let q = i.uv.y + 0.10 * sin(i.uv.x * 6.28318 * 2.0)
+        let px = gpu_fwidth(q)
+        alb = gpu_mix3(vec3(0.82, 0.82, 0.80), a * a * 0.85, stripe(q - 0.52, 0.10, px))
+        alb = gpu_mix3(alb, b * b * 0.8, stripe(q - 0.30, 0.05, px))
+        alb = gpu_mix3(alb, vec3(0.02, 0.02, 0.03), stripe(q - 0.655, 0.018, px))
+        rough = 0.35
+        coat = 0.04
+    } else if id == 10.0 {
+        alb = vec3(0.03, 0.03, 0.03)
+        f0 = vec3(0.25, 0.25, 0.25)
+        rough = 0.4
+        add = vec3(3.0, 0.5, 0.06) * (i.k.w * i.k.w * 2.0)
+    } else if id == 11.0 {
+        // Rain light.
+        alb = vec3(0.10, 0.004, 0.004)
+        rough = 0.25
+        let dot2 = gpu_fract2(vec2(i.uv.x * 6.0, i.uv.y * 10.0)) - vec2(0.5, 0.5)
+        add = vec3(9.0, 0.35, 0.22) * ((0.05 + i.k.z) * (0.35 + ramp(0.5, 0.2, dot2.len())))
+    } else if id == 12.0 {
+        // Race suit and belts.
+        alb = gpu_mix3(vec3(0.05, 0.05, 0.06), vec3(0.4, 0.4, 0.4), i.m.z)
+        rough = 0.85
+    } else if id == 13.0 {
+        alb = vec3(0.01, 0.01, 0.01)
+        f0 = vec3(0.85, 0.86, 0.88)
+        rough = 0.03
+    } else {
+        // Hot metal: blued titanium.
+        alb = vec3(0.03, 0.02, 0.02)
+        f0 = gpu_mix3(vec3(0.45, 0.34, 0.24), vec3(0.22, 0.24, 0.42), s01(i.uv.y))
+        rough = 0.28
+    }
+    let mut col = lit(frame, alb, f0, rough, n, i.w, ao, sh)
+    if coat > 0.0 { col = lacquer(frame, col, coat, n, i.w, ao, sh) }
+    vec4(squeeze(haze(frame, col + add, i.w)), -1.0)
+}
+
+/// The soft dark patch a car leaves under itself where no sky reaches.
+@gpu(fragment)
+pub fn f07_under(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let p = i.l
+    let q = gpu_abs2(vec2(p.x, p.z))
+    let body = ramp(0.62, 0.0, (gpu_max2(q - vec2(0.62, 2.0), vec2(0.0, 0.0))).len())
+    let zf = abs(abs(p.z) - 1.72)
+    let wheel = ramp(0.42, 0.02, (gpu_max2(vec2(abs(q.x - 0.80), zf) - vec2(0.10, 0.05), vec2(0.0, 0.0))).len())
+    let d = 1.0 - max(body * 0.80, wheel * 0.88)
+    vec4(d, d, d, 1.0)
+}
+
+// ---------------------------------------------------------------- the ground
+
+/// Bend a normal by the slope of a height seen on screen.
+fn bump(w: vec3, n: vec3, h: f32) -> vec3 {
+    let px = gpu_ddx3(w)
+    let py = gpu_ddy3(w)
+    let hx = gpu_ddx(h)
+    let hy = gpu_ddy(h)
+    let a = cross(py, n)
+    let b = cross(n, px)
+    let det = dot(px, a)
+    let g = (a * hx + b * hy) * signum(det)
+    (n * abs(det) - g).normalize()
+}
+fn signum(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// Tarmac. `uv` is metres from the middle and metres along the lap; `half` is
+/// half the road; `line` is where the cars drive.
+fn tarmac(uv: vec2, half: f32, line: f32, dist: f32) -> vec4 {
+    let fine = gpu_tex(NOISE, REPEAT, uv * 1.35)
+    let mid = gpu_tex(NOISE, REPEAT, uv * 0.11)
+    let big = gpu_tex(NOISE, REPEAT, uv * vec2(0.06, 0.009))
+    let mut g = 0.085 + 0.055 * (fine.x - 0.5) + 0.05 * (mid.y - 0.5) + 0.05 * (big.y - 0.5)
+    // Rubber laid down on the racing line, in two tracks, and dust off it.
+    let o = uv.x - line
+    let lane = exp(0.0 - o * o * 0.17)
+    let twin = exp(0.0 - sq(abs(o) - 0.82) * 5.5)
+    let streak = 0.72 + 0.5 * gpu_tex(NOISE, REPEAT, uv * vec2(0.9, 0.012)).y
+    g = g * (1.0 - s01(lane * 0.34 + twin * 0.26) * streak)
+    let dust = ramp(2.6, 6.5, abs(o)) * (0.4 + 0.6 * mid.z)
+    let mut c = gpu_mix3(vec3(g * 1.02, g, g * 0.985), vec3(0.165, 0.150, 0.130), dust * 0.36)
+    // Joints and mended patches.
+    let j = gpu_fract(uv.y / 48.0) * 48.0
+    c = c * (1.0 - 0.35 * stripe(j - 6.0, 0.02, gpu_fwidth(uv.y)) * (1.0 - ramp(20.0, 60.0, dist)))
+    c = c * (1.0 - 0.30 * stripe(uv.x - 0.12, 0.018, gpu_fwidth(uv.x)))
+    vec4(c, lane)
+}
+
+@gpu(fragment)
+pub fn f01_ground(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let id = floor(i.m.x + 0.5)
+    let mut n = i.n.normalize()
+    let to = frame.cam.xyz - i.w
+    let dist = to.len()
+    let mut alb = vec3(0.1, 0.1, 0.1)
+    let mut rough = 0.85
+    let mut f0 = 0.04
+    let near = 1.0 - ramp(18.0, 70.0, dist)
+    let a = gpu_tex(NOISE, REPEAT, i.w.xz * 0.23)
+    let b = gpu_tex(NOISE, REPEAT, i.w.xz * 0.021)
+    let c = gpu_tex(NOISE, REPEAT, i.w.xz * 0.0043)
+    if id == 0.0 {
+        let half = i.m.z
+        let t = tarmac(i.uv, half, i.m.w, dist)
+        alb = t.xyz
+        rough = mix(0.66, 0.50, t.w)
+        f0 = 0.045
+        let px = gpu_fwidth(i.uv.x)
+        let wear = 0.80 + 0.35 * gpu_tex(NOISE, REPEAT, i.uv * vec2(0.8, 0.21)).y
+        let edge = stripe(abs(i.uv.x) - (half - 0.22), 0.075, px)
+        alb = gpu_mix3(alb, vec3(0.62, 0.61, 0.58), s01(edge * wear))
+        // Start line and grid: two staggered columns of boxes behind the line.
+        let s = i.uv.y
+        let pz = gpu_fwidth(s)
+        if s < 6.0 || s > frame.par.y - 190.0 {
+            let back = if s > 100.0 { frame.par.y - s } else { 0.0 - s }
+            let q = gpu_floor2(vec2(i.uv.x / 0.5, s / 0.5))
+            let chk = gpu_fract((q.x + q.y) * 0.5) * 2.0
+            alb = gpu_mix3(alb, gpu_mix3(vec3(0.03, 0.03, 0.03), vec3(0.65, 0.65, 0.63), chk), stripe(s - 1.0, 1.0, pz) * step(abs(i.uv.x), half - 0.4) * 0.9)
+            let row = floor((back - 3.0) / 8.0)
+            let inn = back - 3.0 - row * 8.0
+            let col = if (row % 2.0) < 0.5 { -3.1 } else { 3.1 }
+            if row >= 0.0 && row < 20.0 {
+                let gx = i.uv.x - col
+                let bar = stripe(inn - 0.6, 0.06, pz) * step(abs(gx), 1.35)
+                let leg = stripe(abs(gx) - 1.3, 0.06, px) * step(0.55, inn) * step(inn, 1.9)
+                alb = gpu_mix3(alb, vec3(0.62, 0.61, 0.58), s01(max(bar, leg)) * 0.95)
+            }
+        }
+        let g = gpu_tex(NOISE, REPEAT, i.uv * 2.6)
+        n = bump(i.w, n, (g.x * 0.006 + a.y * 0.004) * near)
+        // Glancing light finds the polished stones.
+        let vv = to / dist
+        let graze = pow(1.0 - max(dot(n, vv), 0.0), 4.0)
+        rough = mix(rough, rough * 0.72, graze)
+    } else if id == 1.0 {
+        // Kerb: painted blocks two metres long, scuffed by tyres.
+        let px = gpu_fwidth(i.uv.y)
+        let q = abs(gpu_fract(i.uv.y / 4.0) - 0.5) * 4.0 - 1.0
+        let red = s01(q / max(px, 0.001) + 0.5)
+        let paint = gpu_mix3(vec3(0.66, 0.65, 0.62), if i.m.w > 0.5 { vec3(0.02, 0.16, 0.30) } else { vec3(0.58, 0.035, 0.025) }, red)
+        let scuff = ramp(0.45, 0.8, gpu_tex(NOISE, REPEAT, i.uv * vec2(0.8, 0.10)).y) * 0.55
+        alb = gpu_mix3(paint, vec3(0.07, 0.068, 0.065), scuff)
+        rough = 0.5
+        n = bump(i.w, n, a.x * 0.003 * near)
+    } else if id == 2.0 {
+        // Mown grass, in bands, dry in patches.
+        let g = gpu_tex(NOISE, REPEAT, i.w.xz * 0.9)
+        let band = stripe(abs(gpu_fract(i.uv.y / 24.0) - 0.5) * 24.0 - 3.0, 3.0, 1.0)
+        let dry = ramp(0.42, 0.72, b.y * 0.6 + c.z * 0.4)
+        alb = gpu_mix3(vec3(0.060, 0.105, 0.022), vec3(0.170, 0.150, 0.055), dry) * (0.62 + 0.55 * g.x + 0.35 * a.y)
+        alb = alb * (0.92 + 0.16 * band)
+        n = bump(i.w, n, (g.x * 0.05 + a.y * 0.05) * near)
+        rough = 0.9
+        f0 = 0.03
+    } else if id == 3.0 {
+        // Gravel, raked.
+        let g = gpu_tex(NOISE, REPEAT, i.w.xz * 1.7)
+        let rake = sin(i.uv.x * 14.0) * 0.5 + 0.5
+        alb = vec3(0.36, 0.295, 0.215) * (0.55 + 0.55 * g.x + 0.25 * g.w + 0.10 * rake * near)
+        n = bump(i.w, n, (g.x * 0.045 + rake * 0.018) * near)
+        rough = 0.95
+    } else if id == 4.0 {
+        // Painted run-off: wide bands of the circuit's colours.
+        let g = gpu_tex(NOISE, REPEAT, i.uv * 1.1)
+        let q = gpu_fract((i.uv.y + i.uv.x * 1.2) / 16.0) * 16.0 - 8.0
+        let px = gpu_fwidth(q)
+        alb = vec3(0.115, 0.115, 0.118) * (0.8 + 0.5 * (g.x - 0.5) + 0.3 * a.y)
+        alb = gpu_mix3(alb, vec3(0.02, 0.17, 0.30) * (0.75 + 0.5 * a.y), stripe(q - 2.0, 2.0, min(px, 4.0)) * i.m.w)
+        alb = gpu_mix3(alb, vec3(0.60, 0.60, 0.58) * (0.8 + 0.4 * a.y), stripe(q + 2.0, 0.5, min(px, 4.0)) * i.m.w)
+        rough = 0.7
+        n = bump(i.w, n, g.x * 0.005 * near)
+    } else if id == 6.0 {
+        // Pavement and quay stone.
+        let g = gpu_abs2(gpu_fract2(i.w.xz * 0.5) - vec2(0.5, 0.5))
+        let joint = ramp(0.485, 0.5, max(g.x, g.y)) * near
+        alb = vec3(0.33, 0.30, 0.265) * (0.75 + 0.4 * a.y + 0.2 * (b.z - 0.5)) * (1.0 - joint * 0.4)
+        rough = 0.75
+    } else {
+        // Open hillside: grass, scrub, bare earth and rock by slope and height.
+        let slope = 1.0 - n.y
+        let g = gpu_tex(NOISE, REPEAT, i.w.xz * 0.55)
+        let k = b.y * 0.5 + c.y * 0.5
+        let dry = ramp(0.36, 0.66, k + (a.z - 0.5) * 0.25)
+        alb = gpu_mix3(vec3(0.058, 0.088, 0.024), vec3(0.225, 0.185, 0.082), dry) * (0.6 + 0.5 * g.x + 0.4 * a.y)
+        alb = gpu_mix3(alb, vec3(0.030, 0.050, 0.016) * (0.7 + 0.7 * a.y), ramp(0.55, 0.70, a.z * 0.45 + b.z * 0.55) * 0.75)
+        let rock = ramp(0.10, 0.24, slope + (b.x - 0.5) * 0.10 + (a.y - 0.5) * 0.12)
+        let strata = gpu_tex(NOISE, REPEAT, vec2(i.w.x * 0.02 + i.w.z * 0.02, i.w.y * 0.21)).y
+        alb = gpu_mix3(alb, gpu_mix3(vec3(0.30, 0.235, 0.17), vec3(0.42, 0.36, 0.28), strata) * (0.6 + 0.6 * a.y), rock)
+        // Beach.
+        alb = gpu_mix3(vec3(0.46, 0.38, 0.27) * (0.8 + 0.3 * a.y), alb, ramp(0.7, 2.6, i.w.y + (b.y - 0.5) * 1.4))
+        n = bump(i.w, n, (a.y * 0.30 + g.x * 0.10) * (1.0 - ramp(40.0, 160.0, dist)))
+        rough = 0.92
+        f0 = 0.03
+    }
+    let sh = shadow(frame, i.w, i.n.normalize())
+    let mut ao = i.m.y
+    if id == 2.0 || id == 5.0 { ao = ao * (0.75 + 0.35 * a.y) }
+    done(frame, lit(frame, alb, vec3(f0, f0, f0), rough, n, i.w, ao, sh), i.w)
+}
+
+// ---------------------------------------------------------------- buildings, stands, walls
+
+fn person(uv: vec2, t: f32) -> vec4 {
+    // One cell is one seat: a head over shoulders, in a colour of its own.
+    let c = gpu_floor2(uv)
+    let h = hash(c)
+    let g = hash(c + vec2(17.0, 5.0))
+    let hop = max(sin(t * (3.0 + 3.0 * g) + h * 40.0), 0.0) * step(0.62, g) * 0.16
+    let q = gpu_fract2(uv) - vec2(0.5 + (h - 0.5) * 0.25, 0.0)
+    let y = 1.0 - q.y - hop
+    let head = ramp(0.16, 0.13, (vec2(q.x, (y - 0.70) * 0.85)).len())
+    let body = ramp(0.03, 0.0, max(abs(q.x) - 0.30 + max(y - 0.42, 0.0) * 0.7, y - 0.58))
+    let shirt = hue(g * 1.7)
+    let white = step(0.55, h)
+    let cloth = gpu_mix3(shirt * shirt * 0.75, vec3(0.66, 0.64, 0.60) * (0.5 + 0.5 * g), white)
+    let skin = gpu_mix3(vec3(0.42, 0.25, 0.16), vec3(0.20, 0.11, 0.07), step(0.6, gpu_fract(h * 7.0)))
+    let hat = gpu_mix3(gpu_mix3(skin, vec3(0.05, 0.03, 0.02), step(0.74, y)), shirt, step(0.74, y) * step(0.5, gpu_fract(g * 9.0)))
+    vec4(gpu_mix3(cloth, hat, head), max(head, body) * step(0.10, gpu_fract(h * 13.0)))
+}
+
+@gpu(fragment)
+pub fn f02_props(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let id = floor(i.m.x + 0.5)
+    let mut n = i.n.normalize()
+    let to = frame.cam.xyz - i.w
+    let dist = to.len()
+    let v = to / dist
+    if dot(n, v) < 0.0 { n = n * -1.0 }
+    let a = gpu_tex(NOISE, REPEAT, i.w.xz * 0.13 + vec2(i.w.y * 0.11, i.w.y * 0.17))
+    let near = 1.0 - ramp(25.0, 90.0, dist)
+    let tint = i.k.xyz
+    let mut alb = tint * i.m.z
+    let mut rough = 0.6
+    let mut f0 = vec3(0.04, 0.04, 0.04)
+    let mut ao = i.m.y
+    let mut add = vec3(0.0, 0.0, 0.0)
+    let geo = n
+    if id == 1.0 {
+        // Plaster wall with shuttered windows, 3.2 m a floor, 2.6 m a bay.
+        let bay = vec2(i.uv.x / 2.6, i.uv.y / 3.2)
+        let q = gpu_fract2(bay) - vec2(0.5, 0.52)
+        let c = gpu_floor2(bay) + gpu_floor2(vec2(i.k.w * 31.0, i.k.w * 17.0))
+        let h = hash(c)
+        let px = gpu_fwidth2(bay)
+        let w = stripe(q.x, 0.15, px.x) * stripe(q.y, 0.26, px.y)
+        let s = stripe(abs(q.x) - 0.235, 0.075, px.x) * stripe(q.y, 0.27, px.y) * step(0.25, h)
+        let sill = stripe(q.y - 0.29, 0.018, px.y) * stripe(q.x, 0.19, px.x)
+        let stain = 0.80 + 0.32 * a.y - 0.10 * a.z
+        alb = tint * stain
+        let shut = gpu_mix3(vec3(0.04, 0.12, 0.10), vec3(0.05, 0.13, 0.24), step(0.5, gpu_fract(i.k.w * 7.0)))
+        let slat = 0.75 + 0.35 * ramp(0.2, 0.6, gpu_fract(i.uv.y * 9.0)) * near
+        alb = gpu_mix3(alb, shut * slat, s)
+        alb = gpu_mix3(alb, tint * 1.12 + vec3(0.04, 0.04, 0.04), sill)
+        let lamp = step(0.86, h)
+        alb = gpu_mix3(alb, vec3(0.015, 0.018, 0.022), w)
+        add = vec3(1.5, 0.80, 0.30) * (w * lamp * 0.55 * frame.par.z)
+        f0 = gpu_mix3(f0, vec3(0.16, 0.16, 0.17), w)
+        rough = mix(0.85, 0.12, w)
+        ao = ao * (1.0 - 0.35 * stripe(q.y + 0.24, 0.03, px.y) * stripe(q.x, 0.17, px.x) * near)
+        n = bump(i.w, n, a.x * 0.01 * near * (1.0 - w))
+    } else if id == 2.0 {
+        // Clay roof tiles.
+        let c = gpu_floor2(vec2(i.uv.x / 0.24, i.uv.y / 0.40))
+        let h = hash(c)
+        let r = gpu_fract(i.uv.x / 0.24) - 0.5
+        let s = gpu_fract(i.uv.y / 0.40)
+        let keep = 1.0 - ramp(20.0, 110.0, dist)
+        alb = gpu_mix3(vec3(0.40, 0.155, 0.075), vec3(0.50, 0.25, 0.13), h) * (0.72 + 0.4 * a.y)
+        alb = alb * mix(0.80, 0.55 + 0.6 * ramp(0.5, 0.1, abs(r)) * ramp(0.0, 0.2, s), keep)
+        n = bump(i.w, n, (0.05 * sqrt(max(0.25 - r * r, 0.0)) * 2.0 - s * 0.02) * keep)
+        rough = 0.8
+    } else if id == 3.0 {
+        alb = tint * i.m.z * 0.3
+        f0 = tint * i.m.z * 0.7
+        rough = 0.42
+    } else if id == 4.0 {
+        // Glass with frames.
+        let q = gpu_abs2(gpu_fract2(i.uv / vec2(2.4, 2.8)) - vec2(0.5, 0.5))
+        let px = gpu_fwidth2(i.uv / vec2(2.4, 2.8))
+        let fr = max(s01((q.x - 0.48) / px.x + 0.5), s01((q.y - 0.475) / px.y + 0.5))
+        alb = gpu_mix3(vec3(0.010, 0.014, 0.018), tint, fr)
+        f0 = gpu_mix3(vec3(0.14, 0.15, 0.16), vec3(0.04, 0.04, 0.04), fr)
+        rough = mix(0.04, 0.5, fr)
+        add = vec3(1.2, 0.85, 0.45) * ((1.0 - fr) * step(0.72, hash(gpu_floor2(i.uv / vec2(2.4, 2.8)))) * 0.28 * frame.par.z)
+    } else if id == 5.0 {
+        let q = vec2(i.uv.x / 0.52, i.uv.y)
+        let blur = s01(gpu_fwidth(q.x) * 1.6 - 0.45)
+        let p = person(q, frame.cam.w)
+        let mean = vec4(vec3(0.30, 0.25, 0.22) * (0.7 + 0.6 * hash(gpu_floor2(q / 3.0))), 0.82)
+        let m = gpu_mix4(p, mean, blur)
+        if m.w < 0.5 { gpu_discard() }
+        alb = m.xyz
+        ao = ao * (0.45 + 0.55 * (1.0 - gpu_fract(i.uv.y)))
+        rough = 0.9
+        n = (n + vec3(0.0, 0.6, 0.0)).normalize()
+    } else if id == 6.0 {
+        // Boards and banners from the sign sheet.
+        let c = gpu_tex(ATLAS, CLAMP, i.uv)
+        alb = c.xyz * c.xyz
+        rough = 0.35
+        add = alb * i.m.z
+    } else if id == 7.0 {
+        alb = tint * (0.70 + 0.5 * a.y) * i.m.z
+        let seamx = stripe(gpu_fract(i.uv.x / 4.0) - 0.5, 0.004, gpu_fwidth(i.uv.x / 4.0))
+        alb = alb * (1.0 - 0.35 * seamx)
+        alb = alb * (0.80 + 0.2 * ramp(0.0, 0.5, i.uv.y))
+        n = bump(i.w, n, a.x * 0.006 * near)
+        rough = 0.8
+    } else if id == 8.0 {
+        // Stacked tyres behind a painted belt.
+        let q = vec2(i.uv.x / 0.62, i.uv.y / 0.26)
+        let r = gpu_fract2(q) - vec2(0.5, 0.5)
+        let round = sqrt(max(1.0 - 3.6 * r.x * r.x, 0.0)) * (1.0 - 1.6 * r.y * r.y)
+        let row = floor(q.y)
+        let block = floor(i.uv.x / 6.2)
+        let col = if (block % 2.0) < 0.5 { vec3(0.60, 0.05, 0.035) } else { vec3(0.66, 0.65, 0.62) }
+        alb = (if row == 1.0 || row == 2.0 { col } else { vec3(0.022, 0.022, 0.024) }) * (0.35 + 0.75 * round)
+        n = (n + vec3(0.0, r.y * -1.2 * near, 0.0)).normalize()
+        rough = 0.7
+        ao = ao * (0.4 + 0.6 * round)
+    } else if id == 9.0 {
+        // Steel guard rail: three waves.
+        let q = i.uv.y / 0.33
+        let wv = cos(gpu_fract(q) * 6.28318)
+        alb = vec3(0.10, 0.10, 0.105) * (0.75 + 0.45 * a.y)
+        f0 = vec3(0.42, 0.42, 0.43) * (0.8 + 0.3 * a.x)
+        rough = 0.44
+        n = (n + vec3(0.0, sin(gpu_fract(q) * 6.28318) * 0.75, 0.0)).normalize()
+        ao = ao * (0.65 + 0.35 * (wv * 0.5 + 0.5))
+        let post = stripe(gpu_fract(i.uv.x / 2.0) - 0.5, 0.02, gpu_fwidth(i.uv.x / 2.0))
+        ao = ao * (1.0 - 0.4 * post)
+    } else if id == 11.0 {
+        alb = vec3(0.05, 0.05, 0.05)
+        add = tint * i.m.z
+    } else if id == 12.0 {
+        let g = gpu_tex(NOISE, REPEAT, vec2(i.uv.x * 1.2, i.uv.y * 0.22))
+        alb = tint * (0.45 + 0.9 * g.y)
+        n = bump(i.w, n, g.y * 0.04 * near)
+        rough = 0.95
+    } else if id == 13.0 {
+        alb = tint * i.m.z
+        rough = 0.25
+    } else if id == 15.0 {
+        // Flags and awnings let some light through.
+        alb = tint * i.m.z
+        rough = 0.8
+        add = alb * frame.sunc.xyz * (max(0.0 - dot(geo, frame.sun.xyz), 0.0) * 0.12)
+    } else if id == 16.0 {
+        let g = gpu_tex(NOISE, REPEAT, i.w.xz * 0.31 + vec2(i.w.y * 0.27, i.w.y * 0.19))
+        alb = vec3(0.30, 0.255, 0.20) * (0.45 + 0.8 * g.y)
+        n = bump(i.w, n, (g.y * 0.22 + a.y * 0.3) * near)
+        rough = 0.95
+    }
+    let sh = shadow(frame, i.w, geo)
+    let mut col = lit(frame, alb, f0, rough, n, i.w, ao, sh)
+    if id == 13.0 { col = lacquer(frame, col, 0.06, n, i.w, ao, sh) }
+    done(frame, col + add, i.w)
+}
+
+/// Wire fence: blended, because no pixel is as thin as the wire.
+@gpu(fragment)
+pub fn f08_fence(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let q = vec2(i.uv.x + i.uv.y, i.uv.x - i.uv.y) * 7.0
+    let g = gpu_abs2(gpu_fract2(q) - vec2(0.5, 0.5))
+    let px = gpu_fwidth2(q)
+    let wire = max(s01((g.x - 0.44) / max(px.x, 0.02) + 0.5), s01((g.y - 0.44) / max(px.y, 0.02) + 0.5))
+    let far = s01(max(px.x, px.y) * 1.2 - 0.2)
+    let post = stripe(gpu_fract(i.uv.x / 4.0) - 0.5, 0.010, gpu_fwidth(i.uv.x / 4.0))
+    let rail = stripe(i.uv.y - 0.06, 0.03, gpu_fwidth(i.uv.y)) 
+    let a = max(max(mix(wire * 0.75, 0.20, far), post), rail)
+    let n = i.n.normalize()
+    let sh = shadow(frame, i.w, n)
+    let c = vec3(0.20, 0.20, 0.21) * (frame.sunc.xyz * (0.10 * sh) + ambient(frame, vec3(0.0, 1.0, 0.0)))
+    vec4(squeeze(haze(frame, c, i.w)), a)
+}
+
+// ---------------------------------------------------------------- leaves
+
+@gpu(fragment)
+pub fn f05_leaf(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let c = gpu_tex(LEAF, REPEAT, i.uv)
+    // Keep the same share of leaves however far away the tree is.
+    let px = gpu_fwidth2(i.uv * 512.0)
+    let sharp = s01((c.w - 0.40) / max(gpu_fwidth(c.w), 0.02) + 0.5)
+    if c.w < 0.12 { gpu_discard() }
+    let n = i.n.normalize()
+    let v = (frame.cam.xyz - i.w).normalize()
+    let l = frame.sun.xyz
+    let sh = shadow(frame, i.w, n)
+    let wrap = s01(dot(n, l) * 0.6 + 0.4)
+    let through = pow(s01(0.0 - dot(v, l)), 3.0) * 0.9 + 0.12
+    let alb = i.k.xyz * (0.45 + 1.1 * c.x)
+    let col = alb * (frame.sunc.xyz * ((wrap * 0.26 + through * 0.20) * mix(0.10, 1.0, sh)) + ambient(frame, n) * i.m.y)
+    vec4(squeeze(haze(frame, col, i.w)), sharp)
+}
+/// Leaves in the shadow map.
+@copy
+struct Cut { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+@gpu(vertex)
+pub fn v06_leafdepth(@location(0) p: vec3, @location(2) uv: vec2, @location(4) a: vec4, @location(5) q: vec4, @uniform frame: Frame) -> Cut {
+    Cut { clip: frame.vp * vec4(a.xyz + turn(q, p * a.w), 1.0), uv: uv }
+}
+@gpu(fragment)
+pub fn f06_leafdepth(i: Cut) {
+    if gpu_tex(LEAF, REPEAT, i.uv).w < 0.42 { gpu_discard() }
+}
+
+// ---------------------------------------------------------------- the sea
+
+@gpu(fragment)
+pub fn f09_sea(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
+    let to = frame.cam.xyz - i.w
+    let dist = to.len()
+    let v = to / dist
+    let t = frame.cam.w
+    let p = i.w.xz
+    let a = gpu_tex(NOISE, REPEAT, p * 0.013 + vec2(t * 0.0045, t * 0.0021))
+    let b = gpu_tex(NOISE, REPEAT, p * 0.051 + vec2(0.0 - t * 0.011, t * 0.008))
+    let c = gpu_tex(NOISE, REPEAT, p * 0.19 + vec2(t * 0.026, 0.0 - t * 0.021))
+    let calm = 1.0 / (1.0 + dist * 0.0035)
+    // Slopes from pairs of independent noise channels.
+    let sx = (a.y - 0.5) * 0.30 + (b.y - 0.5) * 0.34 * calm + (c.y - 0.5) * 0.30 * calm
+    let sz = (a.z - 0.5) * 0.30 + (b.z - 0.5) * 0.34 * calm + (c.z - 0.5) * 0.30 * calm
+    let n = vec3(sx, 1.0, sz).normalize()
+    let nv = max(dot(n, v), 0.02)
+    let fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0)
+    let mut r = gpu_reflect(v * -1.0, n)
+    r.y = abs(r.y) + 0.02
+    let env = sky(frame, r.normalize())
+    let depth = i.m.z
+    let shallow = exp(0.0 - max(depth, 0.0) * 0.22)
+    let body = gpu_mix3(vec3(0.004, 0.030, 0.050), vec3(0.035, 0.20, 0.19), shallow) * (frame.sunc.xyz * 0.075 + frame.zen.xyz * 0.9)
+    let rough = 0.10 + 0.16 * (1.0 - calm)
+    let glint = min(ggx(n, v, frame.sun.xyz, rough), 14.0) * 0.045
+    let mut col = body * (1.0 - fres) + env * fres + frame.sunc.xyz * glint
+    // Foam where it meets the land, in moving lines.
+    let edge = ramp(1.5, 0.0, depth + (b.y - 0.5) * 1.2 + sin(t * 0.6 + a.y * 9.0) * 0.3)
+    let lace = ramp(0.42, 0.62, c.y * 0.6 + b.z * 0.4 + edge * 0.30)
+    let sh = shadow(frame, i.w, vec3(0.0, 1.0, 0.0))
+    col = gpu_mix3(col, vec3(0.75, 0.76, 0.74) * (frame.sunc.xyz * (0.16 * sh) + ambient(frame, vec3(0.0, 1.0, 0.0))), s01(edge * lace))
+    done(frame, col, i.w)
+}
+
+// ---------------------------------------------------------------- smoke, sparks, dust
+
+@copy
+struct Puff { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) c: vec4, @location(2) w: vec3, @location(3) k: vec2 }
+/// a: place, size. b: colour, strength. c: stretch along the velocity, kind.
+@gpu(vertex)
+pub fn v10_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1) b: vec4, @location(2) c: vec4, @uniform frame: Frame) -> Puff {
+    let x = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { -1.0 }
+    let y = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { -1.0 }
+    let r = (frame.r.xyz).normalize()
+    let u = (frame.u.xyz).normalize()
+    let mut w = a.xyz
+    if c.w > 0.5 {
+        // A spark is a streak along the way it flies.
+        let d = c.xyz
+        let s = cross(d, frame.cam.xyz - a.xyz).normalize()
+        w += d * (y * 0.5) + s * (x * a.w)
+    } else { w += r * (x * a.w * cos(c.x) - y * a.w * sin(c.x)) + u * (x * a.w * sin(c.x) + y * a.w * cos(c.x)) }
+    Puff { clip: frame.vp * vec4(w, 1.0), uv: vec2(x, y), c: b, w: w, k: vec2(c.w, c.y) }
+}
+@gpu(fragment)
+pub fn f10_puff(i: Puff, @uniform frame: Frame) -> @location(0) vec4 {
+    let r = i.uv.len()
+    if i.k.x > 0.5 {
+        let g = ramp(1.0, 0.0, abs(i.uv.x)) * ramp(1.0, 0.6, abs(i.uv.y))
+        return vec4(squeeze(i.c.xyz * 14.0), g * i.c.w)
+    }
+    let n = gpu_tex(NOISE, REPEAT, i.uv * 0.16 + vec2(i.k.y, i.k.y * 1.7))
+    let body = ramp(1.0, 0.15, r + (n.y - 0.5) * 0.9)
+    let nn = (frame.u.xyz.normalize() * (0.0 - i.uv.y * -1.0) + frame.r.xyz.normalize() * i.uv.x - frame.f.xyz * (1.0 - r * 0.6)).normalize()
+    let l = s01(dot(nn, frame.sun.xyz) * 0.55 + 0.45)
+    let c = i.c.xyz * (frame.sunc.xyz * (0.22 * l) + ambient(frame, nn))
+    vec4(squeeze(haze(frame, c, i.w)), body * i.c.w)
+}
+
+// ---------------------------------------------------------------- flat drawing: display, liveries, signs
+
+@copy
+struct Ink { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1) h: vec2, @location(2) c: vec4, @location(3) d: vec4, @location(4) k: vec4 }
+/// a: middle and half size. b: colour at the top. c: colour at the bottom.
+/// d: turn (cosine, sine), kind and corner radius. e: numbers for the kind.
+@gpu(vertex)
+pub fn v11_ink(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1) b: vec4, @location(2) c: vec4, @location(3) d: vec4, @location(4) e: vec4, @uniform frame: Frame) -> Ink {
+    let x = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { -1.0 }
+    let y = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { -1.0 }
+    let g = 1.5 + (if d.z == 3.0 { e.x } else { 0.0 })
+    let q = vec2(x * (a.z + g), y * (a.w + g))
+    let slant = if d.z < 2.0 { e.w } else { 0.0 }
+    let o = vec2(q.x * d.x - q.y * d.y, q.x * d.y + q.y * d.x)
+    let s = vec2(a.x + o.x - o.y * slant, a.y + o.y)
+    let mut f = vec2(0.5 + q.y / max(a.w * 2.0, 0.001), 0.0)
+    if d.z == 0.0 && e.z > 0.5 { f = vec2(0.5 + q.x / max(a.z * 2.0, 0.001), 0.0) }
+    Ink { clip: vec4(s.x * frame.res.z * 2.0 - 1.0, 1.0 - s.y * frame.res.w * 2.0, 0.0, 1.0), p: q, h: a.zw, c: gpu_mix4(b, c, s01(f.x)), d: d, k: e }
+}
+@gpu(fragment)
+pub fn f11_ink(i: Ink) -> @location(0) vec4 {
+    let kind = i.d.z
+    let r = i.d.w
+    let mut a = 1.0
+    if kind == 1.0 {
+        // Ring from angle k.x, k.y long, k.z wide.
+        let l = i.p.len()
+        let rad = min(i.h.x, i.h.y) - i.k.z
+        a = s01(i.k.z - abs(l - rad) + 0.5)
+        let t = gpu_fract((gpu_atan2(i.p.y, i.p.x) - i.k.x) / 6.2831853)
+        let e = i.k.y / 6.2831853
+        a = a * s01((e - t) * 6.2831853 * l + 0.5) * s01(t * 6.2831853 * l + 0.5)
+        if i.k.y > 6.28 { a = s01(i.k.z - abs(l - rad) + 0.5) }
+    } else if kind == 3.0 {
+        // Soft shadow or glow, k.x wide.
+        let q = gpu_abs2(i.p) - i.h + vec2(r, r)
+        let d = gpu_max2(q, vec2(0.0, 0.0)).len() + min(max(q.x, q.y), 0.0) - r
+        let s = s01(0.5 - d / max(i.k.x * 2.0, 0.001))
+        a = s * s * (3.0 - 2.0 * s)
+    } else {
+        let q = gpu_abs2(i.p) - i.h + vec2(r, r)
+        let d = gpu_max2(q, vec2(0.0, 0.0)).len() + min(max(q.x, q.y), 0.0) - r
+        a = s01(0.5 - d)
+        // k.x draws only an outline that wide.
+        if i.k.x > 0.0 { a = a * s01(d + i.k.x + 0.5) }
+    }
+    vec4(i.c.xyz * (i.c.w * a), i.c.w * a)
+}
+
+// ---------------------------------------------------------------- textures made at the start
+
+fn ihash(x: f32, y: f32, s: f32) -> f32 { gpu_fract(sin(x * 127.1 + y * 311.7 + s * 74.7) * 43758.5453) }
+/// Noise that repeats every `per` cells.
+fn tnoise(p: vec2, per: f32, s: f32) -> f32 {
+    let c = gpu_floor2(p)
+    let f = gpu_fract2(p)
+    let u = f * f * (vec2(3.0, 3.0) - 2.0 * f)
+    let x0 = c.x % per
+    let y0 = c.y % per
+    let x1 = (c.x + 1.0) % per
+    let y1 = (c.y + 1.0) % per
+    mix(mix(ihash(x0, y0, s), ihash(x1, y0, s), u.x), mix(ihash(x0, y1, s), ihash(x1, y1, s), u.x), u.y)
+}
+fn tfbm(uv: vec2, per: f32, s: f32) -> f32 {
+    let mut a = 0.5
+    let mut n = 0.0
+    let mut t = 0.0
+    let mut q = per
+    for k in 0u32..7u32 {
+        t += a * tnoise(uv * q, q, s + k.to_f32() * 3.0)
+        n += a
+        a *= 0.55
+        q *= 2.0
+    }
+    t / n
+}
+/// Distance to the nearest of one point per cell, repeating.
+fn tcell(p: vec2, per: f32, s: f32) -> f32 {
+    let c = gpu_floor2(p)
+    let mut best = 9.0
+    for y in -1i32..=1i32 {
+        for x in -1i32..=1i32 {
+            let q = c + vec2(x.to_f32(), y.to_f32())
+            let h = vec2(ihash((q.x + per) % per, (q.y + per) % per, s), ihash((q.x + per) % per, (q.y + per) % per, s + 5.0))
+            best = min(best, (q + h - p).len())
+        }
+    }
+    best
+}
+/// x: grain. y, z: two independent fractal noises. w: pebbles.
+@gpu(fragment)
+pub fn f12_noise(i: Flat) -> @location(0) vec4 {
+    let g = tnoise(i.uv * 256.0, 256.0, 1.0) * 0.55 + tnoise(i.uv * 128.0, 128.0, 2.0) * 0.45
+    let y = tfbm(i.uv, 4.0, 11.0)
+    let z = tfbm(i.uv, 5.0, 37.0)
+    let c = tcell(i.uv * 40.0, 40.0, 3.0)
+    vec4(ramp(0.12, 0.88, g), ramp(0.22, 0.78, y), ramp(0.22, 0.78, z), s01(c))
+}
+
+/// Four kinds of foliage, one to a quarter: pine needles, broad leaves,
+/// cypress, palm frond.
+fn leaf_at(p: vec2, kind: u32) -> vec2 {
+    let mut shade = 0.0
+    let mut a = 0.0
+    let count = if kind == 0u32 { 70u32 } else { 58u32 }
+    for k in 0u32..count {
+        let t = k.to_f32()
+        let h = ihash(t, 1.0, 3.0 + kind.to_f32())
+        let g = ihash(t, 2.0, 7.0 + kind.to_f32())
+        let e = ihash(t, 3.0, 9.0 + kind.to_f32())
+        let ang = h * 6.28318
+        let rad = sqrt(g) * 0.40
+        let c = vec2(0.5 + cos(ang) * rad, 0.5 + sin(ang) * rad)
+        let dir = ang + (e - 0.5) * 2.4
+        let q = p - c
+        let x = q.x * cos(dir) + q.y * sin(dir)
+        let y = q.y * cos(dir) - q.x * sin(dir)
+        if kind == 0u32 {
+            // A tuft of needles.
+            let l = q.len()
+            let spin = gpu_fract(gpu_atan2(q.y, q.x) / 6.28318 * 17.0 + h)
+            let w = abs(spin - 0.5) * 6.28318 / 17.0 * l
+            if l < 0.095 && w < 0.0042 * (1.2 - l * 8.0) + 0.0012 {
+                a = 1.0
+                shade = 0.35 + 0.65 * e
+            }
+        } else {
+            let len = 0.060 + 0.030 * e
+            let wide = if kind == 1u32 { 0.024 } else { 0.014 }
+            let b = y / (wide * sqrt(max(1.0 - x * x / (len * len), 0.0001)))
+            if abs(x) < len && abs(b) < 1.0 {
+                a = 1.0
+                shade = (0.35 + 0.65 * e) * (0.72 + 0.28 * ramp(0.0, 0.25, abs(b)))
+            }
+        }
+    }
+    vec2(shade, a)
+}
+@gpu(fragment)
+pub fn f13_leaf(i: Flat) -> @location(0) vec4 {
+    let q = i.uv * 2.0
+    let p = gpu_fract2(q)
+    let k = floor(q.x) + floor(q.y) * 2.0
+    let mut s = vec2(0.0, 0.0)
+    if k > 2.5 {
+        // Palm frond: a spine along u with blades both sides.
+        let x = p.x
+        let y = p.y - 0.5
+        let reach = 0.42 * sqrt(max(sin(min(x * 1.05 + 0.03, 1.0) * 3.14159), 0.0)) + 0.02
+        let slope = x - abs(y) * 0.85
+        let blade = abs(gpu_fract(slope * 30.0) - 0.5) * 2.0
+        let on = step(abs(y), reach * (0.85 + 0.15 * ihash(floor(slope * 30.0), 1.0, 2.0))) * step(blade, 0.80 - 0.6 * abs(y) / reach)
+        s = vec2(0.35 + 0.5 * ihash(floor(slope * 30.0), signum(y), 4.0), max(on, step(abs(y), 0.012)))
+    } else { s = leaf_at(p, k.trunc_i32().to_u32()) }
+    vec4(s.x, s.x, s.x * 0.9, s.y)
+}
+
+// ---------------------------------------------------------------- after the scene
+
+@gpu(fragment)
+pub fn f20_copy(i: Flat) -> @location(0) vec4 { gpu_tex_lod(SRC, CLAMP, i.uv, 0.0) }
+
+/// Half size, keeping what is brighter than the picture will show.
+@gpu(fragment)
+pub fn f21_bright(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
+    let t = frame.par.xy
+    let mut c = vec3(0.0, 0.0, 0.0)
+    for k in 0u32..4u32 {
+        let o = vec2(if k % 2u32 == 0u32 { -1.0 } else { 1.0 }, if k < 2u32 { -1.0 } else { 1.0 })
+        let s = min3(unsqueeze(gpu_max3(gpu_tex_lod(SRC, CLAMP, i.uv + o * t, 0.0).xyz, vec3(0.0, 0.0, 0.0))), 24.0)
+        let l = lum(s) * frame.fx.x
+        c += s * (0.012 + ramp(0.9, 2.6, l)) * 0.25
+    }
+    vec4(c, 1.0)
+}
+fn min3(c: vec3, m: f32) -> vec3 { gpu_min3(c, vec3(m, m, m)) }
+@gpu(fragment)
+pub fn f22_down(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
+    let t = frame.par.xy
+    let c = gpu_tex_lod(SRC, CLAMP, i.uv, 0.0).xyz * 4.0 +
+        gpu_tex_lod(SRC, CLAMP, i.uv + t, 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv - t, 0.0).xyz +
+        gpu_tex_lod(SRC, CLAMP, i.uv + vec2(t.x, 0.0 - t.y), 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv + vec2(0.0 - t.x, t.y), 0.0).xyz
+    vec4(c * 0.125, 1.0)
+}
+@gpu(fragment)
+pub fn f23_up(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
+    let t = frame.par.xy
+    let mut c = gpu_tex_lod(SRC, CLAMP, i.uv + vec2(t.x * -2.0, 0.0), 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv + vec2(t.x * 2.0, 0.0), 0.0).xyz +
+        gpu_tex_lod(SRC, CLAMP, i.uv + vec2(0.0, t.y * -2.0), 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv + vec2(0.0, t.y * 2.0), 0.0).xyz
+    c += (gpu_tex_lod(SRC, CLAMP, i.uv + t, 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv - t, 0.0).xyz +
+        gpu_tex_lod(SRC, CLAMP, i.uv + vec2(t.x, 0.0 - t.y), 0.0).xyz + gpu_tex_lod(SRC, CLAMP, i.uv + vec2(0.0 - t.x, t.y), 0.0).xyz) * 2.0
+    vec4(c * (0.0833333 * frame.par.z), 1.0)
+}
+
+/// Film response (Hill's fit of ACES), which keeps hot colours from clipping.
+fn film(c: vec3) -> vec3 {
+    let a = vec3(dot(c, vec3(0.59719, 0.35458, 0.04823)), dot(c, vec3(0.07600, 0.90834, 0.01566)), dot(c, vec3(0.02840, 0.13383, 0.83777)))
+    let b = (a * (a + vec3(0.0245786, 0.0245786, 0.0245786)) - vec3(0.000090537, 0.000090537, 0.000090537)) /
+        (a * (0.983729 * a + vec3(0.4329510, 0.4329510, 0.4329510)) + vec3(0.238081, 0.238081, 0.238081))
+    vec3(dot(b, vec3(1.60475, -0.53108, -0.07367)), dot(b, vec3(-0.10208, 1.10813, -0.00605)), dot(b, vec3(-0.00327, -0.07276, 1.07602)))
+}
+fn curve(x: f32) -> f32 {
+    let c = s01(x)
+    if c < 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 0.4166667) - 0.055 }
+}
+
+/// Motion blur, bloom, film, grain. fx: exposure, bloom, shutter, vignette.
+@gpu(fragment)
+pub fn f24_final(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
+    let here = gpu_tex_lod(SRC, CLAMP, i.uv, 0.0)
+    let nd = vec2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0)
+    let mut c = unsqueeze(gpu_max3(here.xyz, vec3(0.0, 0.0, 0.0)))
+    if frame.fx.z > 0.0 && here.w >= 0.0 {
+        // Where this spot of the world was on screen one frame ago.
+        let ray = frame.f.xyz + frame.r.xyz * nd.x + frame.u.xyz * nd.y
+        let q = frame.pv * vec4(frame.cam.xyz * (here.w * 0.5) + ray, here.w * 0.5)
+        let was = q.xy / max(q.w, 0.0001)
+        let mut vel = (nd - was) * vec2(0.5, -0.5) * frame.fx.z
+        let l = (vel * vec2(frame.res.x / frame.res.y, 1.0)).len()
+        vel = vel * min(1.0, 0.055 / max(l, 0.00001))
+        let j = gpu_fract(52.9829189 * gpu_fract(i.uv.x * frame.res.x * 0.06711056 + i.uv.y * frame.res.y * 0.00583715)) - 0.5
+        let mut sum = here.xyz
+        let mut n = 1.0
+        for k in 0u32..8u32 {
+            let t = (k.to_f32() + 0.5 + j) / 8.0 - 0.5
+            let s = gpu_tex_lod(SRC, CLAMP, i.uv + vel * t, 0.0)
+            let ok = step(-0.02, s.w)
+            sum += s.xyz * ok
+            n += ok
+        }
+        c = unsqueeze(gpu_max3(sum / n, vec3(0.0, 0.0, 0.0)))
+    }
+    c += gpu_tex_lod(GLOW, CLAMP, i.uv, 0.0).xyz * frame.fx.y
+    let d = nd * vec2(0.86, 0.72)
+    c = c * (1.0 - frame.fx.w * ramp(0.35, 1.35, d.len())) * frame.fx.x
+    let mut o = film(c)
+    // A light grade: a little more colour, cool shadows, warm lights.
+    let g = lum(o)
+    o = gpu_mix3(vec3(g, g, g), o, 1.10)
+    o += gpu_mix3(vec3(-0.004, 0.000, 0.010), vec3(0.012, 0.004, -0.010), s01(g * 1.6))
+    let grain = (hash(i.uv * frame.res.xy * 0.37 + vec2(gpu_fract(frame.cam.w * 7.3) * 91.0, 3.0)) - 0.5) * 0.012
+    vec4(curve(o.x) * frame.par.w + grain, curve(o.y) * frame.par.w + grain, curve(o.z) * frame.par.w + grain, 1.0)
+}
