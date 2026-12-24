@@ -1,0 +1,1322 @@
+//! SLIMEFALL engine: a software renderer in Slime.
+//! Voxel-space terrain, sky, water reflections, z-buffered triangles, shaded
+//! sphere impostors, additive glow, bloom, and a signed-distance font.
+//!
+//! Pixels are packed 0xGGBBGGRR (little-endian RGBA). While a frame is being
+//! drawn the top byte is not alpha: it holds how strongly a pixel blooms.
+//! `post` turns it into bloom and then writes a solid alpha.
+//!
+//! The scene buffers are stored column by column (index = x * h + y), because
+//! terrain is drawn a column at a time; that alone made frames about a third
+//! faster. `post` turns the picture the right way round for the canvas.
+
+// ---------------------------------------------------------------- layout
+
+/// Heightmap is MAP x MAP cells, followed by its half and quarter mips.
+pub const MAP: u32 = 1024u32
+pub const MAPM: u32 = 1023u32
+pub const MIP1: u32 = 1048576u32
+pub const MIP2: u32 = 1310720u32
+/// Living-slime grid: 256 x 256, one cell per 4 x 4 map cells.
+pub const GRID: u32 = 256u32
+pub const GRIDM: u32 = 255u32
+pub const GOO_LAYER: u32 = 65536u32
+pub const HEAT: u32 = 65536u32
+pub const SCORCH: u32 = 131072u32
+
+/// `rom` holds data generated once at start: noise, font, meshes.
+pub const ROM_NOISE: u32 = 0u32
+pub const ROM_FONT: u32 = 65536u32
+pub const GLYPH_W: u32 = 24u32
+pub const GLYPH_H: u32 = 32u32
+pub const GLYPH_N: u32 = 768u32
+pub const ROM_MESH: u32 = 114688u32
+pub const TRI: u32 = 13u32
+
+pub const FAR: f32 = 640.0
+pub const SKYZ: f32 = 1.0e9
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+// ---------------------------------------------------------------- scalars
+
+@copy
+pub struct Rng { pub s: u32 }
+
+impl Rng {
+    @no_alloc
+    pub fn next(mut self) -> f32 {
+        let mut x = self.s
+        x = x ^ x.wrapping_mul(8192u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ x.wrapping_mul(32u32)
+        self.s = x
+        (x >> 8u32).to_f32() / 16777216.0
+    }
+    @no_alloc
+    pub fn range(mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.next()
+    }
+    @no_alloc
+    pub fn sign(mut self) -> f32 {
+        self.next() * 2.0 - 1.0
+    }
+}
+
+@no_alloc
+pub fn rng(seed: u32) -> Rng {
+    Rng { s: seed.wrapping_mul(2654435761u32) | 1u32 }
+}
+
+@no_alloc
+pub fn hash2(x: i32, y: i32, s: i32) -> f32 {
+    let mut n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(s.wrapping_mul(1442695041))
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177)
+    n = n ^ (n >> 16)
+    (n & 0xFFFFFF).to_f32() / 16777215.0
+}
+
+@no_alloc
+pub fn sat(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+@no_alloc
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@no_alloc
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Fast sine, max error about 0.001. The host libm version is a C call.
+@no_alloc
+pub fn fsin(x: f32) -> f32 {
+    let mut t = x * 0.15915494
+    t = t - (t + 0.5).floor()
+    let y = 8.0 * t - 16.0 * t * t.abs()
+    y * (0.775 + 0.225 * y.abs())
+}
+@no_alloc
+pub fn fcos(x: f32) -> f32 { fsin(x + 1.5707963) }
+
+@no_alloc
+pub fn fl_i(x: f32) -> i32 { x.floor().trunc_i32() }
+
+@no_alloc
+pub fn wrap_angle(a: f32) -> f32 {
+    let t = a / 6.2831853
+    (t - (t + 0.5).floor()) * 6.2831853
+}
+
+/// Shortest signed offset on the wrapped map axis.
+@no_alloc
+pub fn wrapd(d: f32) -> f32 {
+    d - ((d + 512.0) / 1024.0).floor() * 1024.0
+}
+
+@no_alloc
+pub fn mix3(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
+
+@no_alloc
+pub fn norm3(v: vec3) -> vec3 {
+    let l = v.dot(v)
+    if l < 0.0000001 { vec3(0.0, 1.0, 0.0) } else { v * (1.0 / l.sqrt()) }
+}
+
+@no_alloc
+pub fn cross3(a: vec3, b: vec3) -> vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+// ---------------------------------------------------------------- colour
+
+@no_alloc
+pub fn u8f(x: f32) -> u32 {
+    if x <= 0.0 { 0u32 } else if x >= 1.0 { 255u32 } else { (x * 255.0).trunc_i32().to_u32() }
+}
+
+/// Pack a linear 0..1 colour with a bloom weight.
+@no_alloc
+pub fn pack(c: vec3, glow: f32) -> u32 {
+    u8f(c.x) | (u8f(c.y) << 8u32) | (u8f(c.z) << 16u32) | (u8f(glow) << 24u32)
+}
+
+@no_alloc
+pub fn unpack(c: u32) -> vec3 {
+    vec3((c & 255u32).to_f32(), ((c >> 8u32) & 255u32).to_f32(), ((c >> 16u32) & 255u32).to_f32()) * 0.003921569
+}
+
+/// Blend two packed colours, t in 0..256, all four bytes at once.
+@no_alloc
+pub fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let s = 256u32 - t
+    let rb = ((a & 0xFF00FFu32) * s + (b & 0xFF00FFu32) * t) >> 8u32
+    let ga = ((a >> 8u32) & 0xFF00FFu32) * s + ((b >> 8u32) & 0xFF00FFu32) * t
+    (rb & 0xFF00FFu32) | (ga & 0xFF00FF00u32)
+}
+
+/// Saturating add of all four bytes.
+@no_alloc
+pub fn addsat(a: u32, b: u32) -> u32 {
+    let lo = (a & 0xFF00FFu32) + (b & 0xFF00FFu32)
+    let hi = ((a >> 8u32) & 0xFF00FFu32) + ((b >> 8u32) & 0xFF00FFu32)
+    let lm = (lo & 0x1000100u32) - ((lo & 0x1000100u32) >> 8u32)
+    let hm = (hi & 0x1000100u32) - ((hi & 0x1000100u32) >> 8u32)
+    ((lo | lm) & 0xFF00FFu32) | (((hi | hm) & 0xFF00FFu32) << 8u32)
+}
+
+/// Scale a packed colour by t/256.
+@no_alloc
+pub fn dim(a: u32, t: u32) -> u32 {
+    let rb = ((a & 0xFF00FFu32) * t) >> 8u32
+    let ga = ((a >> 8u32) & 0xFF00FFu32) * t
+    (rb & 0xFF00FFu32) | (ga & 0xFF00FF00u32)
+}
+
+// ---------------------------------------------------------------- view
+
+@copy
+pub struct View {
+    pub w: u32,
+    pub h: u32,
+    pub wf: f32,
+    pub hf: f32,
+    /// Focal length in pixels.
+    pub f: f32,
+    pub pos: vec3,
+    pub fx: f32,
+    pub fz: f32,
+    /// Screen row of the horizon at the middle column.
+    pub hor: f32,
+    /// Roll, as horizon rows per column.
+    pub rs: f32,
+    /// Sun direction in view space, for shading impostors.
+    pub sun: vec3,
+    pub t: f32,
+}
+
+@no_alloc
+pub fn make_view(w: u32, h: u32, fov: f32, pos: vec3, yaw: f32, pitch: f32, roll: f32, sun: vec3, t: f32) -> View {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let base = if wf > hf { wf * 0.62 + hf * 0.32 } else { wf * 0.55 + hf * 0.42 }
+    let f = base * fov
+    let s = fsin(yaw)
+    let c = fcos(yaw)
+    let p = clamp(pitch, -1.1, 1.1)
+    let hor = hf * 0.46 + (fsin(p) / fcos(p)) * f
+    let r = clamp(roll, -1.05, 1.05)
+    let vs = vec3(sun.x * c - sun.z * s, sun.y, sun.x * s + sun.z * c)
+    View { w: w, h: h, wf: wf, hf: hf, f: f, pos: pos, fx: s, fz: c, hor: hor, rs: fsin(r) / fcos(r), sun: vs, t: t }
+}
+
+/// World position to (screen x, screen y, depth). Depth <= 0 is behind.
+@no_alloc
+pub fn project(v: View, p: vec3) -> vec3 {
+    let dx = wrapd(p.x - v.pos.x)
+    let dz = wrapd(p.z - v.pos.z)
+    let rz = dx * v.fx + dz * v.fz
+    let rx = dx * v.fz - dz * v.fx
+    if rz < 0.35 { return vec3(0.0, 0.0, -1.0) }
+    let k = v.f / rz
+    let ox = rx * k
+    vec3(v.wf * 0.5 + ox, v.hor + ox * v.rs - (p.y - v.pos.y) * k, rz)
+}
+
+// ---------------------------------------------------------------- noise
+
+@no_alloc
+fn vnoise(x: f32, y: f32, period: i32, seed: i32) -> f32 {
+    let xi = fl_i(x)
+    let yi = fl_i(y)
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let m = period - 1
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash2(xi & m, yi & m, seed)
+    let b = hash2((xi + 1) & m, yi & m, seed)
+    let c = hash2(xi & m, (yi + 1) & m, seed)
+    let d = hash2((xi + 1) & m, (yi + 1) & m, seed)
+    lerpf(lerpf(a, b, ux), lerpf(c, d, ux), uy)
+}
+
+/// Tiling fractal noise. `period` is the first octave's lattice size over 0..1.
+@no_alloc
+pub fn fbm(u: f32, v: f32, period: i32, oct: u32, seed: i32) -> f32 {
+    let mut p = period
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    for i in 0u32..oct {
+        s += a * vnoise(u * p.to_f32(), v * p.to_f32(), p, seed + i.to_i32() * 17)
+        n += a
+        a *= 0.5
+        p = p * 2
+    }
+    s / n
+}
+
+/// Ridged version: sharp crests, broad valleys.
+@no_alloc
+pub fn ridged(u: f32, v: f32, period: i32, oct: u32, seed: i32) -> f32 {
+    let mut p = period
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut w = 1.0
+    for i in 0u32..oct {
+        let q = 1.0 - (vnoise(u * p.to_f32(), v * p.to_f32(), p, seed + i.to_i32() * 31) * 2.0 - 1.0).abs()
+        let r = q * q * w
+        w = sat(r * 1.6)
+        s += a * r
+        n += a
+        a *= 0.5
+        p = p * 2
+    }
+    s / n
+}
+
+@no_alloc
+pub fn gen_noise(mut rom: [f32]) {
+    for y in 0u32..256u32 {
+        for x in 0u32..256u32 {
+            let u = x.to_f32() / 256.0
+            let v = y.to_f32() / 256.0
+            rom[y * 256u32 + x] = sstep(0.18, 0.82, fbm(u, v, 4, 6u32, 911))
+        }
+    }
+}
+
+/// Bilinear sample of the 256 x 256 noise tile; one unit is one texel.
+@no_alloc
+pub fn noise_at(rom: [f32], x: f32, y: f32) -> f32 {
+    let xi = fl_i(x)
+    let yi = fl_i(y)
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let x0 = (xi & 255).to_u32()
+    let x1 = ((xi + 1) & 255).to_u32()
+    let y0 = (yi & 255).to_u32() * 256u32
+    let y1 = ((yi + 1) & 255).to_u32() * 256u32
+    lerpf(lerpf(rom[y0 + x0], rom[y0 + x1], fx), lerpf(rom[y1 + x0], rom[y1 + x1], fx), fy)
+}
+
+// ---------------------------------------------------------------- sampling the world
+
+@no_alloc
+pub fn height_at(hgt: [f32], x: f32, z: f32) -> f32 {
+    let xi = fl_i(x)
+    let zi = fl_i(z)
+    let fx = x - xi.to_f32()
+    let fz = z - zi.to_f32()
+    let x0 = (xi & 1023).to_u32()
+    let x1 = ((xi + 1) & 1023).to_u32()
+    let z0 = (zi & 1023).to_u32() * 1024u32
+    let z1 = ((zi + 1) & 1023).to_u32() * 1024u32
+    lerpf(lerpf(hgt[z0 + x0], hgt[z0 + x1], fx), lerpf(hgt[z1 + x0], hgt[z1 + x1], fx), fz)
+}
+
+/// Bilinear sample of one layer of the living-slime grid, in map units.
+@no_alloc
+pub fn goo_at(goo: [f32], layer: u32, x: f32, z: f32) -> f32 {
+    let gx = x * 0.25 - 0.5
+    let gz = z * 0.25 - 0.5
+    let xi = fl_i(gx)
+    let zi = fl_i(gz)
+    let fx = gx - xi.to_f32()
+    let fz = gz - zi.to_f32()
+    let x0 = (xi & 255).to_u32()
+    let x1 = ((xi + 1) & 255).to_u32()
+    let z0 = layer + (zi & 255).to_u32() * 256u32
+    let z1 = layer + ((zi + 1) & 255).to_u32() * 256u32
+    lerpf(lerpf(goo[z0 + x0], goo[z0 + x1], fx), lerpf(goo[z1 + x0], goo[z1 + x1], fx), fz)
+}
+
+// ---------------------------------------------------------------- environment
+
+@copy
+pub struct Env {
+    pub zenith: vec3,
+    pub horizon: vec3,
+    pub fog: vec3,
+    pub sun: vec3,
+    pub sun_col: vec3,
+    pub cloud: vec3,
+    /// 0 clear sky, 1 overcast.
+    pub cover: f32,
+    /// 0 day, 1 night with stars.
+    pub night: f32,
+    pub fog_k: f32,
+    pub water: f32,
+    pub deep: vec3,
+    /// 0 reflective water, 1 glowing lava.
+    pub lava: f32,
+    pub goo_a: vec3,
+    pub goo_b: vec3,
+    /// How much the slime glows by itself.
+    pub goo_glow: f32,
+}
+
+@copy
+pub struct Light { pub p: vec3, pub r: f32, pub c: vec3 }
+
+/// One sky colour, for a ray (dx, dz) at elevation slope e.
+@no_alloc
+fn sky_color(env: Env, rom: [f32], cam: vec3, dx: f32, dz: f32, e: f32, warm: f32, t: f32) -> u32 {
+    let up = if e < 0.0 { 0.0 } else { e }
+    let k = up / (up + 0.32)
+    let mut c = mix3(env.horizon, env.zenith, k)
+    c = c + env.sun_col * (warm * (1.0 - k) * 0.55)
+    let mut glow = warm * (1.0 - k) * 0.25
+    if env.night > 0.01 && e > 0.03 {
+        let band = noise_at(rom, dx * 60.0 / (0.5 + e) + 40.0, dz * 60.0 / (0.5 + e))
+        let m = sstep(0.45, 0.95, band) * env.night
+        c = c + vec3(0.10, 0.07, 0.20) * m
+    }
+    if env.cover > 0.01 && e > 0.015 {
+        let q = 26.0 / (e + 0.05)
+        let cx = cam.x * 0.02 + dx * q + t * 0.9
+        let cz = cam.z * 0.02 + dz * q
+        let n = noise_at(rom, cx, cz) * 0.68 + noise_at(rom, cx * 3.1, cz * 3.1) * 0.32
+        let d = sstep(1.0 - env.cover, 1.35 - env.cover, n) * sat(e * 9.0)
+        if d > 0.01 {
+            let n2 = noise_at(rom, cx + env.sun.x * 5.0, cz + env.sun.z * 5.0)
+            let lit = sat(0.62 + (n - n2) * 1.6 + warm * 0.5)
+            let cc = mix3(env.zenith * 0.55 + env.horizon * 0.25, env.cloud, lit) + env.sun_col * (warm * 0.5 * (1.0 - d * 0.5))
+            c = mix3(c, cc, d * 0.92)
+        }
+    }
+    pack(c, glow)
+}
+
+// ---------------------------------------------------------------- terrain
+
+/// Sky colours down one screen column, one entry for every 4 rows.
+@no_alloc
+fn sky_column(env: Env, rom: [f32], v: View, x: u32, n: u32, mut out: [u32]) {
+    let ox = x.to_f32() + 0.5 - v.wf * 0.5
+    let u = ox / v.f
+    let dx = v.fx + v.fz * u
+    let dz = v.fz - v.fx * u
+    let hx = v.hor + ox * v.rs
+    let il = 1.0 / (dx * dx + dz * dz).sqrt()
+    let sd = sat((dx * env.sun.x + dz * env.sun.z) * il / (env.sun.y + 0.15) * 0.9)
+    let warm = sd * sd * sd * sd
+    for j in 0u32..n {
+        out[j] = sky_color(env, rom, v.pos, dx * il, dz * il, (hx - (j * 4u32).to_f32()) / v.f * il, warm, v.t)
+    }
+}
+
+/// Voxel-space terrain, sky and water, column by column, front to back.
+///
+/// The march shares one table of depths, so perspective and fog are worked
+/// out once per step instead of once per sample. A sample is only shaded when
+/// it rises above everything drawn so far in its column.
+@no_alloc
+pub fn draw_world(v: View, env: Env, l0: Light, l1: Light, ship: vec3, maxh: f32, quality: f32, mut px: [u32], mut zb: [f32], hgt: [f32], col: [u32], goo: [f32], rom: [f32]) {
+    let w = v.w
+    let h = v.h
+    let f = v.f
+    let cam = v.pos
+    let t = v.t
+    let lava = env.lava
+    let wl = env.water
+    let sun_h = 1.0 / (env.sun.y + 0.15)
+    let deep = pack(env.deep, 0.0)
+    let headroom = if maxh > cam.y { maxh - cam.y } else { 0.0 }
+    let mut zt: [f32; 512] = [0.0; 512]
+    let mut kt: [f32; 512] = [0.0; 512]
+    let mut ft: [f32; 512] = [0.0; 512]
+    let mut steps = 0u32
+    let mut zz = 1.4
+    while zz < FAR && steps < 512u32 {
+        zt[steps] = zz
+        kt[steps] = f / zz
+        let q = zz * env.fog_k
+        let edge = sat((zz - FAR * 0.72) / (FAR * 0.27))
+        ft[steps] = q * q + edge * edge * 6.0
+        let step = zz * quality
+        zz += if step < 0.5 { 0.5 } else { step }
+        steps += 1u32
+    }
+    let mut sky_a: [u32; 512] = [0u32; 512]
+    let mut sky_b: [u32; 512] = [0u32; 512]
+    let nsky = h / 4u32 + 2u32
+    sky_column(env, rom, v, 0u32, nsky, mut sky_b)
+    // Keeping coordinates positive lets a plain truncation act as floor.
+    let bx = cam.x + 4096.0
+    let bz = cam.z + 4096.0
+    for x in 0u32..w {
+        let ox = x.to_f32() + 0.5 - v.wf * 0.5
+        let u = ox / f
+        let dx = v.fx + v.fz * u
+        let dz = v.fz - v.fx * u
+        let hx = v.hor + ox * v.rs
+        let il = 1.0 / (dx * dx + dz * dz).sqrt()
+        let sd = sat((dx * env.sun.x + dz * env.sun.z) * il * sun_h * 0.9)
+        let warm = sd * sd * sd * sd
+        let fogc = pack(mix3(env.fog, env.sun_col, warm * 0.45), warm * 0.18)
+        let mut yb = h.to_i32()
+        let mut ybf = v.hf
+        let mut pc = 0u32
+        let mut fresh = false
+        let mut wy0 = 100000i32
+        let mut wy1 = 0i32 - 1i32
+        let mut i = 0u32
+        while i < steps && yb > 0 {
+            let z = zt[i]
+            let kz = kt[i]
+            if hx - headroom * kz >= ybf { break }
+            let wx = bx + dx * z
+            let wz = bz + dz * z
+            let ix = wx.trunc_i32()
+            let iz = wz.trunc_i32()
+            let mut g = 0.0
+            let mut hh = 0.0
+            let mut ci = 0u32
+            if z < 150.0 {
+                let fx = wx - ix.to_f32()
+                let fz = wz - iz.to_f32()
+                let x0 = (ix & 1023).to_u32()
+                let x1 = ((ix + 1) & 1023).to_u32()
+                let z0 = (iz & 1023).to_u32() * 1024u32
+                let z1 = ((iz + 1) & 1023).to_u32() * 1024u32
+                hh = lerpf(lerpf(hgt[z0 + x0], hgt[z0 + x1], fx), lerpf(hgt[z1 + x0], hgt[z1 + x1], fx), fz)
+                ci = z0 + x0
+                g = goo_at(goo, 0u32, wx, wz)
+            } else if z < 330.0 {
+                // Half-size mip, still bilinear so far ridges stay smooth.
+                let qx = wx * 0.5
+                let qz = wz * 0.5
+                let jx = qx.trunc_i32()
+                let jz = qz.trunc_i32()
+                let fx = qx - jx.to_f32()
+                let fz = qz - jz.to_f32()
+                let x0 = (jx & 511).to_u32()
+                let x1 = ((jx + 1) & 511).to_u32()
+                let z0 = MIP1 + (jz & 511).to_u32() * 512u32
+                let z1 = MIP1 + ((jz + 1) & 511).to_u32() * 512u32
+                hh = lerpf(lerpf(hgt[z0 + x0], hgt[z0 + x1], fx), lerpf(hgt[z1 + x0], hgt[z1 + x1], fx), fz)
+                ci = z0 + x0
+                g = goo[((iz >> 2) & 255).to_u32() * 256u32 + ((ix >> 2) & 255).to_u32()]
+                if g > 0.0 { g = goo_at(goo, 0u32, wx, wz) }
+            } else {
+                let qx = wx * 0.25
+                let qz = wz * 0.25
+                let jx = qx.trunc_i32()
+                let jz = qz.trunc_i32()
+                let fx = qx - jx.to_f32()
+                let fz = qz - jz.to_f32()
+                let x0 = (jx & 255).to_u32()
+                let x1 = ((jx + 1) & 255).to_u32()
+                let z0 = (jz & 255).to_u32() * 256u32
+                let z1 = ((jz + 1) & 255).to_u32() * 256u32
+                hh = lerpf(lerpf(hgt[MIP2 + z0 + x0], hgt[MIP2 + z0 + x1], fx), lerpf(hgt[MIP2 + z1 + x0], hgt[MIP2 + z1 + x1], fx), fz)
+                ci = MIP2 + z0 + x0
+                g = goo[z0 + x0]
+            }
+            let ground = hh
+            let mut wet = hh < wl
+            if wet { hh = wl }
+            let mut cov = 0.0
+            let mut bub = 0.5
+            if g > 0.06 {
+                cov = sstep(0.06, 0.34, g)
+                if z < 200.0 { bub = noise_at(rom, wx * 1.7 + t * 2.2, wz * 1.7 + t * 1.1) }
+                hh += cov * (0.8 + g * 3.0 + bub * 1.6 * g)
+                if cov > 0.5 { wet = false }
+            }
+            let syf = hx - (hh - cam.y) * kz
+            if syf < ybf - 0.5 {
+                let sy = if syf < 0.0 { 0i32 } else { syf.trunc_i32() }
+                if sy < yb {
+                    let mut c = 0u32
+                    if z < 90.0 {
+                        let fx = wx - ix.to_f32()
+                        let fz = wz - iz.to_f32()
+                        let x1 = ((ix + 1) & 1023).to_u32()
+                        let x0 = (ix & 1023).to_u32()
+                        let z1 = ((iz + 1) & 1023).to_u32() * 1024u32
+                        let z0 = (iz & 1023).to_u32() * 1024u32
+                        let ifx = (fx * 256.0).trunc_i32().to_u32()
+                        let ifz = (fz * 256.0).trunc_i32().to_u32()
+                        c = blend(blend(col[z0 + x0], col[z0 + x1], ifx), blend(col[z1 + x0], col[z1 + x1], ifx), ifz)
+                        // Close-up grain, fading out with distance.
+                        let nx = ((wx * 5.0).trunc_i32() & 255).to_u32()
+                        let nz = ((wz * 5.0).trunc_i32() & 255).to_u32()
+                        let gr = (rom[nz * 256u32 + nx] - 0.62) * (if z < 50.0 { 50.0 - z } else { 0.0 }) * 0.010
+                        c = dim(c, (256.0 * sat(1.0 + gr)).trunc_i32().to_u32())
+                    } else {
+                        c = col[ci]
+                    }
+                    if ground < wl {
+                        if lava > 0.5 {
+                            let n = noise_at(rom, wx * 0.9 + t * 1.6, wz * 0.9 - t * 0.8) * 0.6 + noise_at(rom, wx * 3.0 - t * 2.0, wz * 3.0) * 0.4
+                            let k = sstep(0.40, 0.80, n)
+                            c = pack(mix3(env.deep * (0.35 + 0.9 * n), vec3(1.0, 0.70, 0.18), k), 0.10 + 0.55 * k)
+                        } else {
+                            let dep = sat((wl - ground) * 0.12)
+                            c = blend(c, deep, (70.0 + 170.0 * dep).trunc_i32().to_u32())
+                        }
+                    }
+                    if cov > 0.0 {
+                        // Living slime: thick, glossy, breathing.
+                        let mut slope = 0.0
+                        let mut sp = 0.0
+                        let mut dark = 0.0
+                        if z < 200.0 {
+                            let g2 = goo_at(goo, 0u32, wx + env.sun.x * 2.5, wz + env.sun.z * 2.5)
+                            let b2 = noise_at(rom, (wx + env.sun.x * 0.8) * 1.7 + t * 2.2, (wz + env.sun.z * 0.8) * 1.7 + t * 1.1)
+                            let far = 1.0 - z * 0.004
+                            slope = clamp((g - g2) * 1.1, -0.35, 0.35) + (bub - b2) * 3.6 * far
+                            sp = sat(slope * 3.0 - 0.42) * far
+                            dark = (0.55 - bub) * 0.9 * far
+                        }
+                        // The ground's own light carries through, so slime sits in shadow too.
+                        let gl = unpack(c)
+                        let lum = clamp((gl.x + gl.y + gl.z) * 0.85, 0.52, 1.0)
+                        let lit = sat(0.58 + slope - dark)
+                        let mut sc = mix3(env.goo_b, env.goo_a, lit) * ((0.52 + 0.66 * lit) * lerpf(lum, 1.0, env.goo_glow))
+                        let mut gw = env.goo_glow * (0.15 + 0.7 * lit) + sp * 0.35
+                        sc = sc + env.sun_col * (sp * 0.75)
+                        let heat = goo[HEAT + ((iz >> 2) & 255).to_u32() * 256u32 + ((ix >> 2) & 255).to_u32()]
+                        if heat > 0.02 {
+                            let ht = sat(heat)
+                            let fk = sat(noise_at(rom, wx * 3.1 + t * 9.0, wz * 3.1 - t * 21.0) * 1.7 - 0.62)
+                            sc = mix3(sc, mix3(vec3(0.62, 0.10, 0.01), vec3(1.0, 0.66, 0.16), fk), sat(ht * 1.4))
+                            gw += ht * (0.18 + 0.5 * fk)
+                        }
+                        c = blend(c, pack(sc, gw), (cov * 256.0).trunc_i32().to_u32())
+                    } else {
+                        let sc = goo[SCORCH + ((iz >> 2) & 255).to_u32() * 256u32 + ((ix >> 2) & 255).to_u32()]
+                        if sc > 0.02 && !wet { c = dim(c, (256.0 - 150.0 * sat(sc * 1.5)).trunc_i32().to_u32()) }
+                    }
+                    if z < 150.0 {
+                        // Ship shadow falls down-sun of the ship.
+                        let a = wrapd(wx - ship.x + env.sun.x * (ship.y - hh) * sun_h)
+                        let b = wrapd(wz - ship.z + env.sun.z * (ship.y - hh) * sun_h)
+                        let d2 = a * a + b * b
+                        if d2 < 5.0 { c = dim(c, (120.0 + d2 * 27.0).trunc_i32().to_u32()) }
+                    }
+                    if l0.r > 0.0 {
+                        let a = wrapd(wx - l0.p.x)
+                        let b = wrapd(wz - l0.p.z)
+                        let k = 1.0 - (a * a + b * b) / (l0.r * l0.r)
+                        if k > 0.0 { c = addsat(c, pack(l0.c * (k * k), k * k * 0.2)) }
+                    }
+                    if l1.r > 0.0 {
+                        let a = wrapd(wx - l1.p.x)
+                        let b = wrapd(wz - l1.p.z)
+                        let k = 1.0 - (a * a + b * b) / (l1.r * l1.r)
+                        if k > 0.0 { c = addsat(c, pack(l1.c * (k * k), k * k * 0.2)) }
+                    }
+                    // Distance fog, thicker in low ground.
+                    let q = ft[i] * (if hh < wl + 14.0 { 1.35 } else { 1.0 })
+                    let fa = (q / (1.0 + q) * 256.0).trunc_i32().to_u32()
+                    c = blend(c, fogc, fa)
+                    let run = yb - sy
+                    let zs = if wet && lava < 0.5 { 0.0 - z } else { z }
+                    if wet {
+                        if sy < wy0 { wy0 = sy }
+                        if yb - 1 > wy1 { wy1 = yb - 1 }
+                    }
+                    let mut o = x * h + sy.to_u32()
+                    if run == 1 {
+                        px[o] = c
+                        zb[o] = zs
+                    } else {
+                        // Tall runs are cliffs or close ground: fade from this sample to
+                        // the last one, and roughen by height so rock faces keep texture.
+                        let near = fresh && run < 90
+                        let stp = 256u32 / run.to_u32()
+                        let rough = run > 3 && !wet && cov < 0.3 && z < 260.0
+                        let side = ((wx + wz) * 1.3).trunc_i32()
+                        let ik = 5.0 / kz
+                        let nrow = (side & 255).to_u32()
+                        let amt = 80.0 * (1.0 - fa.to_f32() * 0.0039)
+                        let mut k = 0u32
+                        let mut hy = (cam.y + 400.0) * 5.0 + (hx - sy.to_f32()) * ik
+                        for y in 0i32..run {
+                            let mut cc = if near { blend(c, pc, k) } else { c }
+                            if rough {
+                                let n = rom[(hy.trunc_i32() & 255).to_u32() * 256u32 + nrow]
+                                cc = dim(cc, (256.0 - amt * n).trunc_i32().to_u32())
+                                hy -= ik
+                            }
+                            px[o] = cc
+                            zb[o] = zs
+                            o += 1u32
+                            k += stp
+                        }
+                    }
+                    yb = sy
+                    ybf = sy.to_f32()
+                    fresh = true
+                    pc = c
+                }
+            } else {
+                fresh = false
+            }
+            i += 1u32
+        }
+        // Sky: worked out on a coarse grid (every 4th row and column) and
+        // blended between, since clouds and haze are soft anyway.
+        if x & 3u32 == 0u32 {
+            sky_a = sky_b
+            sky_column(env, rom, v, x + 4u32, nsky, mut sky_b)
+        }
+        if yb > 0 {
+            let kx = (x & 3u32) * 64u32
+            let mut c0 = blend(sky_a[0], sky_b[0], kx)
+            let ye = yb.to_u32()
+            let mut y = 0u32
+            let mut j = 1u32
+            let mut o = x * h
+            while y < ye {
+                let c1 = blend(sky_a[j], sky_b[j], kx)
+                for k in 0u32..4u32 {
+                    if y < ye {
+                        px[o] = blend(c0, c1, k * 64u32)
+                        zb[o] = SKYZ
+                        o += 1u32
+                        y += 1u32
+                    }
+                }
+                c0 = c1
+                j += 1u32
+            }
+        }
+        // Water mirrors the finished column about the horizon.
+        if wy1 >= 0 && lava < 0.5 {
+            let hi = h.to_i32()
+            let mut n = 0.0
+            let mut stale = true
+            for y in wy0..(wy1 + 1) {
+                let o = x * h + y.to_u32()
+                let d = zb[o]
+                if d < 0.0 {
+                    let dd = 0.0 - d
+                    zb[o] = dd
+                    let wx = bx + dx * dd
+                    let wz = bz + dz * dd
+                    // Ripples are smooth: every other row is enough up close.
+                    if stale || dd > 60.0 {
+                    let n1 = rom[((wz * 0.9 + t * 1.3).trunc_i32() & 255).to_u32() * 256u32 + ((wx * 2.2 + t * 2.8).trunc_i32() & 255).to_u32()]
+                    n = noise_at(rom, wx * 1.9 + t * 3.8, wz * 1.9 + t * 2.3) * 0.6 + n1 * 0.4 - 0.5
+                    }
+                    stale = !stale
+                    let ry = 2.0 * hx - y.to_f32() + n * 200.0 / (4.0 + dd * 0.09)
+                    let mut yy = if ry < 0.0 { (ry * -0.35).trunc_i32() } else if ry > 90000.0 { 90000i32 } else { ry.trunc_i32() }
+                    if yy >= y { yy = if y > 0 { y - 1 } else { 0i32 } }
+                    if yy >= hi { yy = hi - 1 }
+                    let r = px[x * h + yy.to_u32()]
+                    let fres = sat(0.26 + dd * 0.0034)
+                    let mut c = blend(px[o], r & 0xFFFFFFu32, (fres * 230.0).trunc_i32().to_u32())
+                    let sp = if n > 0.16 - warm * 0.20 { sat((n - 0.16 + warm * 0.20) * 5.0) * sat(0.10 + warm * 1.3) } else { 0.0 }
+                    if sp > 0.02 { c = addsat(c, pack(env.sun_col * sp, sp * 0.5)) }
+                    px[o] = c
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- triangles
+
+/// Z-buffered flat triangle; vertices are (sx, sy, depth).
+@no_alloc
+pub fn tri(v: View, mut px: [u32], mut zb: [f32], a0: vec3, b0: vec3, c0: vec3, color: u32) {
+    if a0.z <= 0.0 || b0.z <= 0.0 || c0.z <= 0.0 { return }
+    // Scan along columns to match the buffer, so x and y trade places here.
+    let mut a = vec3(a0.y, a0.x, a0.z)
+    let mut b = vec3(b0.y, b0.x, b0.z)
+    let mut c = vec3(c0.y, c0.x, c0.z)
+    if b.y < a.y { let s = a; a = b; b = s }
+    if c.y < a.y { let s = a; a = c; c = s }
+    if c.y < b.y { let s = b; b = c; c = s }
+    if c.y < 0.0 || a.y >= v.wf || c.y - a.y < 0.02 { return }
+    if (a.x < 0.0 && b.x < 0.0 && c.x < 0.0) || (a.x >= v.hf && b.x >= v.hf && c.x >= v.hf) { return }
+    let ia = 1.0 / a.z
+    let ib = 1.0 / b.z
+    let ic = 1.0 / c.z
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if area.abs() < 0.01 { return }
+    let dzx = ((ib - ia) * (c.y - a.y) - (ic - ia) * (b.y - a.y)) / area
+    let y0 = clamp(a.y - 0.5, 0.0, v.wf).ceil().trunc_i32()
+    let y1 = clamp(c.y - 0.5, -1.0, v.wf - 1.0).floor().trunc_i32()
+    let ilong = 1.0 / (c.y - a.y)
+    for y in y0..(y1 + 1) {
+        let fy = y.to_f32() + 0.5
+        let tl = (fy - a.y) * ilong
+        let xl = a.x + (c.x - a.x) * tl
+        let zl = ia + (ic - ia) * tl
+        let mut xr = 0.0
+        if fy < b.y {
+            xr = a.x + (b.x - a.x) * ((fy - a.y) / (b.y - a.y))
+        } else {
+            let d = c.y - b.y
+            xr = if d < 0.0001 { b.x } else { b.x + (c.x - b.x) * ((fy - b.y) / d) }
+        }
+        let lo = if xl < xr { xl } else { xr }
+        let hi = if xl < xr { xr } else { xl }
+        let x0 = clamp(lo - 0.5, 0.0, v.hf).ceil().trunc_i32()
+        let x1 = clamp(hi - 0.5, -1.0, v.hf - 1.0).floor().trunc_i32()
+        if x1 >= x0 {
+            let mut iz = zl + (x0.to_f32() + 0.5 - xl) * dzx
+            let mut o = y.to_u32() * v.h + x0.to_u32()
+            for x in x0..(x1 + 1) {
+                if iz > 0.0 && iz * zb[o] > 1.0 {
+                    zb[o] = 1.0 / iz
+                    px[o] = color
+                }
+                iz += dzx
+                o += 1u32
+            }
+        }
+    }
+}
+
+/// Orientation: right, up, forward columns.
+@copy
+pub struct Basis { pub r: vec3, pub u: vec3, pub f: vec3 }
+
+@no_alloc
+pub fn basis(yaw: f32, pitch: f32, roll: f32) -> Basis {
+    let sy = fsin(yaw)
+    let cy = fcos(yaw)
+    let sp = fsin(pitch)
+    let cp = fcos(pitch)
+    let f = vec3(sy * cp, sp, cy * cp)
+    let r0 = vec3(cy, 0.0, 0.0 - sy)
+    let u0 = cross3(f, r0)
+    let sr = fsin(roll)
+    let cr = fcos(roll)
+    Basis { r: r0 * cr + u0 * sr, u: u0 * cr - r0 * sr, f: f }
+}
+
+@copy
+pub struct Mat {
+    pub base: vec3,
+    pub trim: vec3,
+    pub glow: vec3,
+    pub amb: vec3,
+    pub sun_col: vec3,
+    pub flash: f32,
+    /// 0 solid, 1 lost in fog.
+    pub fog: f32,
+    pub fog_col: vec3,
+}
+
+/// Draw a baked mesh. Each triangle is 3 vertices, a normal and a material id:
+/// 0 base, 1 trim, 2 dark metal, 3 glow, 4 glass.
+@no_alloc
+pub fn draw_mesh(v: View, mut px: [u32], mut zb: [f32], rom: [f32], first: u32, count: u32, pos: vec3, b: Basis, s: f32, sun: vec3, m: Mat) {
+    let q = project(v, pos)
+    if q.z < 0.0 { return }
+    for i in 0u32..count {
+        let o = first + i * TRI
+        let nl = vec3(rom[o + 9u32], rom[o + 10u32], rom[o + 11u32])
+        let n = b.r * nl.x + b.u * nl.y + b.f * nl.z
+        let p0 = vec3(rom[o], rom[o + 1u32], rom[o + 2u32]) * s
+        let w0 = pos + b.r * p0.x + b.u * p0.y + b.f * p0.z
+        let to = vec3(wrapd(w0.x - v.pos.x), w0.y - v.pos.y, wrapd(w0.z - v.pos.z))
+        if to.dot(n) < 0.0 {
+            let p1 = vec3(rom[o + 3u32], rom[o + 4u32], rom[o + 5u32]) * s
+            let p2 = vec3(rom[o + 6u32], rom[o + 7u32], rom[o + 8u32]) * s
+            let id = rom[o + 12u32].trunc_i32()
+            let mut c = m.base
+            let mut gl = 0.0
+            if id == 1 { c = m.trim }
+            if id == 2 { c = vec3(0.16, 0.17, 0.20) }
+            if id == 4 { c = vec3(0.10, 0.22, 0.34) }
+            if id == 3 {
+                c = m.glow
+                gl = 0.9
+            } else {
+                let nd = n.dot(sun)
+                let dif = if nd > 0.0 { nd } else { 0.0 }
+                let sky = 0.55 + 0.45 * n.y
+                let e = norm3(to)
+                let rf = e - n * (2.0 * e.dot(n))
+                let mut sp = rf.dot(sun)
+                sp = if sp > 0.0 { sp * sp * sp * sp } else { 0.0 }
+                sp = sp * sp * (if id == 4 { 1.4 } else { 0.55 })
+                c = c * (m.amb * sky + m.sun_col * dif) + m.sun_col * sp
+                gl = sp * 0.4
+                if id == 4 { c = c + m.amb * (0.35 * sat(rf.y)) }
+            }
+            c = c + vec3(1.0, 1.0, 1.0) * m.flash
+            c = mix3(c, m.fog_col, m.fog)
+            let k = pack(c, gl * (1.0 - m.fog) + m.flash * 0.5)
+            let a1 = project(v, w0)
+            let b1 = project(v, pos + b.r * p1.x + b.u * p1.y + b.f * p1.z)
+            let c1 = project(v, pos + b.r * p2.x + b.u * p2.y + b.f * p2.z)
+            tri(v, mut px, mut zb, a1, b1, c1, k)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- mesh building
+
+/// Append a triangle; returns the new count. Winding decides the normal.
+@no_alloc
+pub fn add_tri(mut rom: [f32], first: u32, n: u32, a: vec3, b: vec3, c: vec3, m: f32) -> u32 {
+    let o = first + n * TRI
+    let k = norm3(cross3(b - a, c - a))
+    rom[o] = a.x
+    rom[o + 1u32] = a.y
+    rom[o + 2u32] = a.z
+    rom[o + 3u32] = b.x
+    rom[o + 4u32] = b.y
+    rom[o + 5u32] = b.z
+    rom[o + 6u32] = c.x
+    rom[o + 7u32] = c.y
+    rom[o + 8u32] = c.z
+    rom[o + 9u32] = k.x
+    rom[o + 10u32] = k.y
+    rom[o + 11u32] = k.z
+    rom[o + 12u32] = m
+    n + 1u32
+}
+
+@no_alloc
+pub fn add_quad(mut rom: [f32], first: u32, n: u32, a: vec3, b: vec3, c: vec3, d: vec3, m: f32) -> u32 {
+    let k = add_tri(mut rom, first, n, a, b, c, m)
+    add_tri(mut rom, first, k, a, c, d, m)
+}
+
+@no_alloc
+fn mx(p: vec3) -> vec3 { vec3(0.0 - p.x, p.y, p.z) }
+
+/// A triangle and its mirror image across x = 0.
+@no_alloc
+pub fn sym_tri(mut rom: [f32], first: u32, n: u32, a: vec3, b: vec3, c: vec3, m: f32) -> u32 {
+    let k = add_tri(mut rom, first, n, a, b, c, m)
+    add_tri(mut rom, first, k, mx(a), mx(c), mx(b), m)
+}
+
+@no_alloc
+pub fn sym_quad(mut rom: [f32], first: u32, n: u32, a: vec3, b: vec3, c: vec3, d: vec3, m: f32) -> u32 {
+    let k = sym_tri(mut rom, first, n, a, b, c, m)
+    sym_tri(mut rom, first, k, a, c, d, m)
+}
+
+@no_alloc
+pub fn add_box(mut rom: [f32], first: u32, n0: u32, c: vec3, h: vec3, m: f32) -> u32 {
+    let a = c - h
+    let b = c + h
+    let mut n = n0
+    n = add_quad(mut rom, first, n, vec3(a.x, a.y, a.z), vec3(a.x, b.y, a.z), vec3(b.x, b.y, a.z), vec3(b.x, a.y, a.z), m)
+    n = add_quad(mut rom, first, n, vec3(b.x, a.y, b.z), vec3(b.x, b.y, b.z), vec3(a.x, b.y, b.z), vec3(a.x, a.y, b.z), m)
+    n = add_quad(mut rom, first, n, vec3(a.x, a.y, b.z), vec3(a.x, b.y, b.z), vec3(a.x, b.y, a.z), vec3(a.x, a.y, a.z), m)
+    n = add_quad(mut rom, first, n, vec3(b.x, a.y, a.z), vec3(b.x, b.y, a.z), vec3(b.x, b.y, b.z), vec3(b.x, a.y, b.z), m)
+    n = add_quad(mut rom, first, n, vec3(a.x, b.y, a.z), vec3(a.x, b.y, b.z), vec3(b.x, b.y, b.z), vec3(b.x, b.y, a.z), m)
+    add_quad(mut rom, first, n, vec3(a.x, a.y, b.z), vec3(a.x, a.y, a.z), vec3(b.x, a.y, a.z), vec3(b.x, a.y, b.z), m)
+}
+
+/// A ring of quads around the y axis between two radii.
+@no_alloc
+pub fn add_cone(mut rom: [f32], first: u32, n0: u32, c: vec3, y0: f32, r0: f32, y1: f32, r1: f32, seg: u32, m: f32) -> u32 {
+    let mut n = n0
+    for i in 0u32..seg {
+        let a = i.to_f32() * TAU / seg.to_f32()
+        let b = (i + 1u32).to_f32() * TAU / seg.to_f32()
+        let p = vec3(c.x + fsin(a) * r0, c.y + y0, c.z + fcos(a) * r0)
+        let q = vec3(c.x + fsin(b) * r0, c.y + y0, c.z + fcos(b) * r0)
+        let r = vec3(c.x + fsin(b) * r1, c.y + y1, c.z + fcos(b) * r1)
+        let s = vec3(c.x + fsin(a) * r1, c.y + y1, c.z + fcos(a) * r1)
+        n = add_quad(mut rom, first, n, p, q, r, s, m)
+    }
+    n
+}
+
+// ---------------------------------------------------------------- sprites
+
+/// Additive round glow, depth tested against the scene.
+@no_alloc
+pub fn glow_px(v: View, mut px: [u32], mut zb: [f32], cx: f32, cy: f32, z: f32, r: f32, c: vec3, bloom: f32) {
+    if r < 0.4 || cx + r < 0.0 || cx - r > v.wf || cy + r < 0.0 || cy - r > v.hf { return }
+    let x0 = clamp(cx - r, 0.0, v.wf - 1.0).trunc_i32()
+    let x1 = clamp(cx + r, 0.0, v.wf - 1.0).trunc_i32()
+    let y0 = clamp(cy - r, 0.0, v.hf - 1.0).trunc_i32()
+    let y1 = clamp(cy + r, 0.0, v.hf - 1.0).trunc_i32()
+    let ir2 = 1.0 / (r * r)
+    let k = pack(c, bloom)
+    for x in x0..(x1 + 1) {
+        let dx = x.to_f32() + 0.5 - cx
+        let mut o = x.to_u32() * v.h + y0.to_u32()
+        for y in y0..(y1 + 1) {
+            let dy = y.to_f32() + 0.5 - cy
+            let q = 1.0 - (dx * dx + dy * dy) * ir2
+            if q > 0.0 && zb[o] > z {
+                px[o] = addsat(px[o], dim(k, (q * q * 256.0).trunc_i32().to_u32()))
+            }
+            o += 1u32
+        }
+    }
+}
+
+@no_alloc
+pub fn flare(v: View, mut px: [u32], mut zb: [f32], p: vec3, r: f32, c: vec3, bloom: f32) {
+    let q = project(v, p)
+    if q.z > 0.6 {
+        let rr = r * v.f / q.z
+        glow_px(v, mut px, mut zb, q.x, q.y, q.z - r * 0.4, if rr > 260.0 { 260.0 } else { rr }, c, bloom)
+    }
+}
+
+/// Alpha-blended soft puff, roughened with noise.
+@no_alloc
+pub fn puff(v: View, mut px: [u32], mut zb: [f32], rom: [f32], p: vec3, r: f32, c: vec3, alpha: f32, seed: f32) {
+    let q = project(v, p)
+    if q.z < 1.5 { return }
+    let mut rr = r * v.f / q.z
+    if rr > 220.0 { rr = 220.0 }
+    if rr < 0.7 || q.x + rr < 0.0 || q.x - rr > v.wf || q.y + rr < 0.0 || q.y - rr > v.hf { return }
+    let x0 = clamp(q.x - rr, 0.0, v.wf - 1.0).trunc_i32()
+    let x1 = clamp(q.x + rr, 0.0, v.wf - 1.0).trunc_i32()
+    let y0 = clamp(q.y - rr, 0.0, v.hf - 1.0).trunc_i32()
+    let y1 = clamp(q.y + rr, 0.0, v.hf - 1.0).trunc_i32()
+    let ir = 1.0 / rr
+    let near = sat((q.z - 1.5) * 0.25)
+    let zz = q.z - r * 0.3
+    for x in x0..(x1 + 1) {
+        let dx = (x.to_f32() + 0.5 - q.x) * ir
+        let mut o = x.to_u32() * v.h + y0.to_u32()
+        for y in y0..(y1 + 1) {
+            let dy = (y.to_f32() + 0.5 - q.y) * ir
+            let d = 1.0 - (dx * dx + dy * dy)
+            if d > 0.0 && zb[o] > zz {
+                let ni = (fl_i(dx * 22.0 + seed * 200.0) & 255).to_u32() + (fl_i(dy * 22.0 + seed * 90.0) & 255).to_u32() * 256u32
+                let n = rom[ni]
+                let a = sat(d * 1.6 + n * 1.1 - 0.85) * alpha * near
+                let lit = 0.72 + 0.38 * (0.0 - dy) + (n - 0.5) * 0.35
+                px[o] = blend(px[o], pack(c * lit, 0.0), (a * 256.0).trunc_i32().to_u32())
+            }
+            o += 1u32
+        }
+    }
+}
+
+@copy
+pub struct Goop {
+    pub a: vec3,
+    pub b: vec3,
+    pub glow: f32,
+    pub spec: f32,
+    pub flash: f32,
+    pub fog: f32,
+    pub fog_col: vec3,
+}
+
+/// A lit, translucent-looking ball. `sy` squashes it vertically.
+@no_alloc
+pub fn blob(v: View, mut px: [u32], mut zb: [f32], p: vec3, r: f32, sy: f32, g: Goop) {
+    let q = project(v, p)
+    if q.z < r * 0.4 + 0.6 { return }
+    let rx = r * v.f / q.z
+    let ry = rx * sy
+    if rx < 0.35 || rx > 900.0 || q.x + rx < 0.0 || q.x - rx > v.wf || q.y + ry < 0.0 || q.y - ry > v.hf { return }
+    let x0 = clamp(q.x - rx, 0.0, v.wf - 1.0).trunc_i32()
+    let x1 = clamp(q.x + rx, 0.0, v.wf - 1.0).trunc_i32()
+    let y0 = clamp(q.y - ry, 0.0, v.hf - 1.0).trunc_i32()
+    let y1 = clamp(q.y + ry, 0.0, v.hf - 1.0).trunc_i32()
+    let ix = 1.0 / rx
+    let iy = 1.0 / ry
+    let l = v.sun
+    // Half vector between the sun and the eye.
+    let hv = norm3(vec3(l.x, l.y, 0.0 - l.z) + vec3(0.0, 0.0, 1.0))
+    for x in x0..(x1 + 1) {
+        let nx = (x.to_f32() + 0.5 - q.x) * ix
+        let mut o = x.to_u32() * v.h + y0.to_u32()
+        for y in y0..(y1 + 1) {
+            let ny = (q.y - y.to_f32() - 0.5) * iy
+            let d = 1.0 - nx * nx - ny * ny
+            if d > 0.0 {
+                let nz = d.sqrt()
+                let z = q.z - nz * r
+                if zb[o] > z {
+                    zb[o] = z
+                    let nd = nx * l.x + ny * l.y - nz * l.z
+                    let dif = sat(nd * 0.6 + 0.4)
+                    let rim = 1.0 - nz
+                    // Light bleeds through the thin edge.
+                    let thr = rim * rim * (0.45 + 0.55 * sat(0.6 - nd))
+                    let s0 = nx * hv.x + ny * hv.y + nz * hv.z
+                    let mut sp = if s0 > 0.0 { s0 * s0 } else { 0.0 }
+                    sp = sp * sp
+                    sp = sp * sp
+                    sp = sp * sp * g.spec
+                    let mut c = mix3(g.b, g.a, dif) * (0.35 + 0.8 * dif) + g.a * (thr * 0.9) + vec3(sp + g.flash, sp + g.flash, sp + g.flash)
+                    if g.fog > 0.0 { c = mix3(c, g.fog_col, g.fog) }
+                    px[o] = pack(c, (g.glow + sp * 0.4 + g.flash * 0.4) * (1.0 - g.fog))
+                }
+            }
+            o += 1u32
+        }
+    }
+}
+
+/// Additive beam between two world points.
+@no_alloc
+pub fn beam(v: View, mut px: [u32], mut zb: [f32], a: vec3, b: vec3, width: f32, c: vec3, bloom: f32) {
+    let p = project(v, a)
+    let q = project(v, b)
+    if p.z < 0.5 || q.z < 0.5 { return }
+    let wa = width * v.f / p.z
+    let wb = width * v.f / q.z
+    line_px(v, mut px, mut zb, p.x, p.y, p.z, q.x, q.y, q.z, if wa < 0.6 { 0.6 } else { wa }, if wb < 0.6 { 0.6 } else { wb }, c, bloom)
+}
+
+@no_alloc
+pub fn line_px(v: View, mut px: [u32], mut zb: [f32], ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, wa: f32, wb: f32, c: vec3, bloom: f32) {
+    let m = if wa > wb { wa } else { wb }
+    let lx = (if ax < bx { ax } else { bx }) - m
+    let hx = (if ax < bx { bx } else { ax }) + m
+    let ly = (if ay < by { ay } else { by }) - m
+    let hy = (if ay < by { by } else { ay }) + m
+    if hx < 0.0 || lx > v.wf || hy < 0.0 || ly > v.hf { return }
+    let x0 = clamp(lx, 0.0, v.wf - 1.0)
+    let x1 = clamp(hx, 0.0, v.wf - 1.0)
+    let y0 = clamp(ly, 0.0, v.hf - 1.0).trunc_i32()
+    let y1 = clamp(hy, 0.0, v.hf - 1.0).trunc_i32()
+    let ex = bx - ax
+    let ey = by - ay
+    let il = 1.0 / (ex * ex + ey * ey + 0.0001)
+    let k = pack(c, bloom)
+    // Per row, only the part of the box the slanted line can touch.
+    let slope = if ey.abs() > 0.01 { ex / ey } else { 0.0 }
+    let half = m * (1.0 + slope * slope).sqrt() + 1.0
+    for y in y0..(y1 + 1) {
+        let fy = y.to_f32() + 0.5
+        let mut l = x0
+        let mut r = x1
+        if ey.abs() > 0.5 {
+            let xc = ax + (fy - ay) * slope
+            let ends = m + 1.0
+            if fy > (if ay < by { ay } else { by }) + ends && fy < (if ay < by { by } else { ay }) - ends {
+                l = clamp(xc - half, x0, x1)
+                r = clamp(xc + half, x0, x1)
+            }
+        }
+        let xi0 = l.trunc_i32()
+        let xi1 = r.trunc_i32()
+        let mut o = xi0.to_u32() * v.h + y.to_u32()
+        for x in xi0..(xi1 + 1) {
+            let dx = x.to_f32() + 0.5 - ax
+            let dy = fy - ay
+            let t = sat((dx * ex + dy * ey) * il)
+            let qx = dx - ex * t
+            let qy = dy - ey * t
+            let wd = wa + (wb - wa) * t
+            let q = 1.0 - (qx * qx + qy * qy) / (wd * wd)
+            if q > 0.0 && zb[o] > az + (bz - az) * t {
+                px[o] = addsat(px[o], dim(k, (q * 256.0).trunc_i32().to_u32()))
+            }
+            o += v.h
+        }
+    }
+}
+
+/// Stars: fixed directions, drawn only where nothing else has been.
+@no_alloc
+pub fn stars(v: View, mut px: [u32], mut zb: [f32], night: f32) {
+    for i in 0i32..340i32 {
+        let a = hash2(i, 1, 5) * TAU
+        let e = 0.03 + hash2(i, 2, 5) * 1.5
+        let q = project(v, v.pos + vec3(fsin(a), e, fcos(a)) * 300.0)
+        if q.z > 0.0 && q.x >= 1.0 && q.x < v.wf - 1.0 && q.y >= 1.0 && q.y < v.hf - 1.0 {
+            let m = hash2(i, 3, 5)
+            let b = night * (0.25 + 0.75 * m * m) * (0.75 + 0.25 * fsin(v.t * 2.0 + m * 90.0))
+            let tint = mix3(vec3(0.7, 0.8, 1.0), vec3(1.0, 0.85, 0.7), hash2(i, 4, 5))
+            glow_px(v, mut px, mut zb, q.x, q.y, 9000.0, 1.0 + m * m * 1.6, tint * b, 0.3 * b)
+        }
+    }
+}
+
+/// A planet in the sky: big lit ball behind everything, with bands and a ring.
+@no_alloc
+pub fn planet(v: View, mut px: [u32], mut zb: [f32], rom: [f32], dir: vec3, size: f32, ca: vec3, cb: vec3, haze: vec3, ring: f32) {
+    let far = v.pos + dir * 400.0
+    let q = project(v, far)
+    if q.z < 1.0 { return }
+    let r = size * v.f
+    let ro = if ring > 0.0 { r * 2.3 } else { r }
+    if q.x + ro < 0.0 || q.x - ro > v.wf || q.y + ro < 0.0 || q.y - ro > v.hf { return }
+    let x0 = clamp(q.x - ro, 0.0, v.wf - 1.0).trunc_i32()
+    let x1 = clamp(q.x + ro, 0.0, v.wf - 1.0).trunc_i32()
+    let y0 = clamp(q.y - ro, 0.0, v.hf - 1.0).trunc_i32()
+    let y1 = clamp(q.y + ro, 0.0, v.hf - 1.0).trunc_i32()
+    let ir = 1.0 / r
+    let l = norm3(v.sun + vec3(0.25, 0.35, -0.35))
+    for y in y0..(y1 + 1) {
+        let ny = (q.y - y.to_f32() - 0.5) * ir
+        for x in x0..(x1 + 1) {
+            let o = x.to_u32() * v.h + y.to_u32()
+            if zb[o] >= 100000.0 {
+                let nx = (x.to_f32() + 0.5 - q.x) * ir
+                let d = 1.0 - nx * nx - ny * ny
+                let ey = ny * 0.94 - nx * 0.34
+                let ex = nx * 0.94 + ny * 0.34
+                let mut inring = 0.0
+                if ring > 0.0 {
+                    let rr = (ex * ex + ey * ey * 14.0).sqrt()
+                    if rr > 1.35 && rr < 2.25 && (d <= 0.0 || ey < 0.0) {
+                        inring = ring * (0.35 + 0.65 * noise_at(rom, rr * 60.0, 3.0)) * sat((rr - 1.35) * 8.0) * sat((2.25 - rr) * 8.0)
+                    }
+                }
+                let mut c = px[o]
+                if d > 0.0 {
+                    let nz = d.sqrt()
+                    let nd = nx * l.x + ny * l.y - nz * l.z
+                    let lit = sat(nd * 1.25 + 0.08)
+                    let n = noise_at(rom, ex * 26.0 + 30.0, ey * 90.0 + noise_at(rom, ex * 40.0, ey * 40.0) * 12.0)
+                    let s = mix3(ca, cb, n) * lit
+                    let edge = sat(d * 9.0)
+                    let k = sat(0.25 + 0.75 * lit) * edge
+                    c = blend(c, pack(mix3(haze, s, sat(0.35 + lit)), 0.05 * lit), (k * 230.0).trunc_i32().to_u32())
+                }
+                if inring > 0.0 { c = blend(c, pack(cb, 0.1), (sat(inring) * 200.0).trunc_i32().to_u32()) }
+                px[o] = c
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- post
+
+/// Bloom, grade and flash. `bl` holds quarter-size RGB twice over.
+@no_alloc
+pub fn post(v: View, px: [u32], mut out: [u32], mut bl: [f32], strength: f32, flash: vec3, fade: f32) {
+    let w = v.w
+    let h = v.h
+    let bw = (w + 3u32) / 4u32
+    let bh = (h + 3u32) / 4u32
+    let n = bw * bh * 3u32
+    for by in 0u32..bh {
+        for bx in 0u32..bw {
+            let mut r = 0u32
+            let mut g = 0u32
+            let mut b = 0u32
+            for k in 0u32..4u32 {
+                let x = bx * 4u32 + (k & 1u32) * 2u32
+                let y = by * 4u32 + (k >> 1u32) * 2u32
+                if x < w && y < h {
+                    let c = px[x * h + y]
+                    let a = c >> 24u32
+                    if a > 3u32 {
+                        r += (c & 255u32) * a
+                        g += ((c >> 8u32) & 255u32) * a
+                        b += ((c >> 16u32) & 255u32) * a
+                    }
+                }
+            }
+            let o = (by * bw + bx) * 3u32
+            bl[o] = r.to_f32() * 0.00098
+            bl[o + 1u32] = g.to_f32() * 0.00098
+            bl[o + 2u32] = b.to_f32() * 0.00098
+        }
+    }
+    blur(mut bl, 0u32, n, bw, bh, 1u32)
+    blur(mut bl, 0u32, n, bw, bh, 2u32)
+    blur(mut bl, 0u32, n, bw, bh, 4u32)
+    let fl = pack(flash, 0.0)
+    let doflash = flash.x + flash.y + flash.z > 0.004
+    let fd = (sat(1.0 - fade) * 256.0).trunc_i32().to_u32()
+    for by in 0u32..bh {
+        let by1 = if by + 1u32 < bh { by + 1u32 } else { by }
+        let r0 = by * bw * 3u32
+        let r1 = by1 * bw * 3u32
+        let ny = if by * 4u32 + 4u32 <= h { 4u32 } else { h - by * 4u32 }
+        let vy = (by.to_f32() / bh.to_f32() - 0.5)
+        for bx in 0u32..bw {
+            let a = bx * 3u32
+            let b = (if bx + 1u32 < bw { bx + 1u32 } else { bx }) * 3u32
+            let x0 = bx * 4u32
+            let nx = if x0 + 4u32 <= w { 4u32 } else { w - x0 }
+            let vx = (bx.to_f32() / bw.to_f32() - 0.5)
+            let vig = (256.0 * (1.0 - 0.42 * (vx * vx + vy * vy))).trunc_i32().to_u32()
+            // Bloom at the block's corners.
+            let c00 = bloom_px(bl[r0 + a], bl[r0 + a + 1u32], bl[r0 + a + 2u32], strength)
+            let c10 = bloom_px(bl[r0 + b], bl[r0 + b + 1u32], bl[r0 + b + 2u32], strength)
+            let c01 = bloom_px(bl[r1 + a], bl[r1 + a + 1u32], bl[r1 + a + 2u32], strength)
+            let c11 = bloom_px(bl[r1 + b], bl[r1 + b + 1u32], bl[r1 + b + 2u32], strength)
+            let lit = (c00 | c10 | c01 | c11) != 0u32
+            for i in 0u32..nx {
+                let t0 = blend(c00, c10, i * 64u32)
+                let t1 = blend(c01, c11, i * 64u32)
+                let mut o = (x0 + i) * h + by * 4u32
+                let mut d = by * 4u32 * w + x0 + i
+                for j in 0u32..ny {
+                    let mut c = dim(px[o] & 0xFFFFFFu32, vig)
+                    if lit { c = addsat(c, blend(t0, t1, j * 64u32)) }
+                    if doflash { c = addsat(c, fl) }
+                    if fd < 256u32 { c = dim(c, fd) }
+                    out[d] = (c & 0xFFFFFFu32) | 0xFF000000u32
+                    o += 1u32
+                    d += w
+                }
+            }
+        }
+    }
+}
+
+@no_alloc
+fn bloom_px(r: f32, g: f32, b: f32, k: f32) -> u32 {
+    let m = k * 0.0039216
+    pack(vec3(r * m, g * m, b * m), 0.0)
+}
+
+@no_alloc
+fn blur(mut bl: [f32], src: u32, tmp: u32, bw: u32, bh: u32, s: u32) {
+    for y in 0u32..bh {
+        for x in 0u32..bw {
+            let l = if x >= s { x - s } else { 0u32 }
+            let r = if x + s < bw { x + s } else { bw - 1u32 }
+            let a = src + (y * bw + l) * 3u32
+            let b = src + (y * bw + x) * 3u32
+            let c = src + (y * bw + r) * 3u32
+            let o = tmp + (y * bw + x) * 3u32
+            bl[o] = (bl[a] + bl[c]) * 0.27 + bl[b] * 0.46
+            bl[o + 1u32] = (bl[a + 1u32] + bl[c + 1u32]) * 0.27 + bl[b + 1u32] * 0.46
+            bl[o + 2u32] = (bl[a + 2u32] + bl[c + 2u32]) * 0.27 + bl[b + 2u32] * 0.46
+        }
+    }
+    for y in 0u32..bh {
+        let u = if y >= s { y - s } else { 0u32 }
+        let d = if y + s < bh { y + s } else { bh - 1u32 }
+        for x in 0u32..bw {
+            let a = tmp + (u * bw + x) * 3u32
+            let b = tmp + (y * bw + x) * 3u32
+            let c = tmp + (d * bw + x) * 3u32
+            let o = src + (y * bw + x) * 3u32
+            bl[o] = (bl[a] + bl[c]) * 0.27 + bl[b] * 0.46
+            bl[o + 1u32] = (bl[a + 1u32] + bl[c + 1u32]) * 0.27 + bl[b + 1u32] * 0.46
+            bl[o + 2u32] = (bl[a + 2u32] + bl[c + 2u32]) * 0.27 + bl[b + 2u32] * 0.46
+        }
+    }
+}
+
+test "packed blend and saturating add" {
+    assert(blend(0u32, 0xFFFFFFFFu32, 0u32) == 0u32)
+    assert(blend(0x11223344u32, 0u32, 0u32) == 0x11223344u32)
+    assert(addsat(0xFF00FF00u32, 0x01010101u32) == 0xFF01FF01u32)
+    assert(addsat(0x80808080u32, 0x90909090u32) == 0xFFFFFFFFu32)
+}
+
+test "wrapping distances" {
+    assert(wrapd(1000.0) < 0.0)
+    assert(wrapd(-1000.0) > 0.0)
+    assert((wrapd(20.0) - 20.0).abs() < 0.001)
+}
+
+test "fast sine stays close" {
+    let mut worst = 0.0
+    for i in 0i32..400i32 {
+        let x = i.to_f32() * 0.05 - 10.0
+        let e = (fsin(x) - x.sin()).abs()
+        if e > worst { worst = e }
+    }
+    assert(worst < 0.002)
+}

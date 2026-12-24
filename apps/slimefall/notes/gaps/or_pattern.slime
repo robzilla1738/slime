@@ -1,0 +1,24 @@
+@no_alloc
+fn a1(g: u32) -> f32 { match g { 0u32 => 0.62, 9u32 | 37u32 => 0.52, _ => 0.94 } }
+@no_alloc
+fn a2(g: u32) -> f32 { match g { 0u32 => 0.62, 9u32 => 0.52, _ => 0.94 } }
+@no_alloc
+fn a3(g: u32) -> f32 { match g { 0u32 => 0.62f32, 9u32 => 0.52f32, _ => 0.94f32 } }
+@no_alloc
+fn a4(g: u32) -> f32 { let r: f32 = match g { 0u32 => 0.62, _ => 0.94 }
+ r }
+@no_alloc
+fn a5(g: u32) -> f32 { if g == 0u32 { 0.62 } else { 0.94 } }
+@no_alloc
+fn a6(g: u32) -> f32 { match g { 0u32 => 0.5, _ => 1.0 } }
+@no_alloc
+fn a7(g: u32) -> f32 { let k = if g == 0u32 { 0.62 } else { 0.94 }
+ k }
+test "a1" { assert(a1(3u32) > 0.9) }
+test "a2" { assert(a2(3u32) > 0.9) }
+test "a3" { assert(a3(3u32) > 0.9) }
+test "a4" { assert(a4(3u32) > 0.9) }
+test "a5" { assert(a5(3u32) > 0.9) }
+test "a6" { assert(a6(3u32) > 0.9) }
+test "a7" { assert(a7(3u32) > 0.9) }
+test "a1z" { assert(a1(3u32) == 0.0) }

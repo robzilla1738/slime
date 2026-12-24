@@ -1,0 +1,510 @@
+//! SLIMEFALL worlds: six procedural planets, their light, and the living slime.
+use sf_engine.{Env, Rng, rng, hash2, sat, lerpf, sstep, fsin, fl_i, mix3, norm3, pack, blend, fbm, ridged, wrapd, MAP, MIP1, MIP2, HEAT, SCORCH}
+
+pub const WORLDS: u32 = 6u32
+/// Rows of work in a full world build; see `build_rows`.
+pub const BUILD_ROWS: u32 = 3328u32
+
+// ---------------------------------------------------------------- planets
+
+@no_alloc
+pub fn env_for(i: u32) -> Env {
+    match i {
+        0u32 => Env {
+            // Ochre: canyon world at golden hour.
+            zenith: vec3(0.16, 0.30, 0.52), horizon: vec3(0.93, 0.62, 0.40), fog: vec3(0.80, 0.55, 0.42),
+            sun: norm3(vec3(0.55, 0.34, 0.76)), sun_col: vec3(1.0, 0.74, 0.44), cloud: vec3(1.0, 0.86, 0.74),
+            cover: 0.46, night: 0.0, fog_k: 0.0030, water: 9.0, deep: vec3(0.05, 0.24, 0.27), lava: 0.0,
+            goo_a: vec3(0.52, 1.0, 0.16), goo_b: vec3(0.04, 0.36, 0.10), goo_glow: 0.16
+        },
+        1u32 => Env {
+            // Halden: glacier world under a thin sun.
+            zenith: vec3(0.10, 0.27, 0.55), horizon: vec3(0.72, 0.84, 0.94), fog: vec3(0.70, 0.82, 0.93),
+            sun: norm3(vec3(-0.62, 0.42, 0.60)), sun_col: vec3(1.0, 0.90, 0.74), cloud: vec3(1.0, 1.0, 1.0),
+            cover: 0.40, night: 0.0, fog_k: 0.0028, water: 12.0, deep: vec3(0.04, 0.22, 0.36), lava: 0.0,
+            goo_a: vec3(0.50, 1.0, 0.22), goo_b: vec3(0.02, 0.38, 0.24), goo_glow: 0.12
+        },
+        2u32 => Env {
+            // Cinder: volcanic, ash sky, lava seas.
+            zenith: vec3(0.10, 0.06, 0.08), horizon: vec3(0.62, 0.22, 0.10), fog: vec3(0.40, 0.15, 0.09),
+            sun: norm3(vec3(0.40, 0.44, -0.72)), sun_col: vec3(1.0, 0.52, 0.28), cloud: vec3(0.36, 0.20, 0.17),
+            cover: 0.62, night: 0.0, fog_k: 0.0036, water: 11.0, deep: vec3(0.62, 0.10, 0.01), lava: 1.0,
+            goo_a: vec3(0.62, 1.0, 0.20), goo_b: vec3(0.08, 0.30, 0.05), goo_glow: 0.26
+        },
+        3u32 => Env {
+            // Lumen: night world where the plants glow.
+            zenith: vec3(0.015, 0.020, 0.075), horizon: vec3(0.13, 0.17, 0.40), fog: vec3(0.09, 0.13, 0.31),
+            sun: norm3(vec3(-0.50, 0.52, -0.62)), sun_col: vec3(0.44, 0.54, 0.86), cloud: vec3(0.22, 0.27, 0.48),
+            cover: 0.30, night: 1.0, fog_k: 0.0030, water: 14.0, deep: vec3(0.01, 0.05, 0.13), lava: 0.0,
+            goo_a: vec3(0.60, 1.0, 0.20), goo_b: vec3(0.05, 0.42, 0.14), goo_glow: 0.52
+        },
+        4u32 => Env {
+            // Pelagos: islands in a bright shallow sea.
+            zenith: vec3(0.05, 0.32, 0.68), horizon: vec3(0.62, 0.86, 0.94), fog: vec3(0.62, 0.84, 0.92),
+            sun: norm3(vec3(0.42, 0.66, 0.58)), sun_col: vec3(1.0, 0.95, 0.80), cloud: vec3(1.0, 1.0, 1.0),
+            cover: 0.50, night: 0.0, fog_k: 0.0024, water: 22.0, deep: vec3(0.01, 0.34, 0.46), lava: 0.0,
+            goo_a: vec3(0.72, 1.0, 0.12), goo_b: vec3(0.10, 0.44, 0.06), goo_glow: 0.12
+        },
+        _ => Env {
+            // The Source: where the slime comes from.
+            zenith: vec3(0.05, 0.02, 0.10), horizon: vec3(0.42, 0.20, 0.42), fog: vec3(0.25, 0.12, 0.28),
+            sun: norm3(vec3(-0.30, 0.38, 0.84)), sun_col: vec3(1.0, 0.50, 0.62), cloud: vec3(0.46, 0.28, 0.48),
+            cover: 0.52, night: 0.55, fog_k: 0.0034, water: 13.0, deep: vec3(0.10, 0.36, 0.03), lava: 0.0,
+            goo_a: vec3(0.55, 1.0, 0.14), goo_b: vec3(0.10, 0.34, 0.06), goo_glow: 0.38
+        }
+    }
+}
+
+/// Raw ground height before landing sites are cut in.
+@no_alloc
+fn ground(i: u32, x: i32, z: i32) -> f32 {
+    let u = x.to_f32() / 1024.0
+    let v = z.to_f32() / 1024.0
+    let s = 100 + i.to_i32() * 1000
+    let wu = fbm(u, v, 4, 3u32, s + 1) - 0.5
+    let wv = fbm(u, v, 4, 3u32, s + 2) - 0.5
+    match i {
+        0u32 => {
+            let a = fbm(u + wu * 0.16, v + wv * 0.16, 8, 5u32, s + 3)
+            let gorge = ridged(u + wv * 0.10, v + wu * 0.10, 4, 3u32, s + 4)
+            let big = sstep(0.40, 0.62, a)
+            // Mesas: two shelves with steep walls, cut by winding gorges.
+            let m = sstep(0.44, 0.475, a) * 26.0 + sstep(0.545, 0.575, a) * 24.0 + sstep(0.64, 0.66, a) * 16.0
+            let cut = sstep(0.62, 0.80, gorge)
+            let d = fbm(u, v, 64, 3u32, s + 5)
+            let h = 13.0 + big * 6.0 + m + (d - 0.5) * 7.0
+            lerpf(h, 3.0 + d * 6.0, cut)
+        },
+        1u32 => {
+            let r = ridged(u + wu * 0.08, v + wv * 0.08, 4, 7u32, s + 3)
+            let b = fbm(u, v, 4, 4u32, s + 4)
+            let k = sstep(0.34, 0.66, b)
+            6.0 + b * 14.0 + r * r * k * 118.0 + r * 10.0
+        },
+        2u32 => {
+            let r = ridged(u + wu * 0.12, v + wv * 0.12, 8, 6u32, s + 3)
+            let b = fbm(u, v, 4, 4u32, s + 4)
+            let mut h = 4.0 + b * 22.0 + r * r * 46.0 * sstep(0.35, 0.60, b)
+            // Three volcanoes with lava in their throats.
+            for k in 0i32..3i32 {
+                let cx = hash2(k, 3, s) * 1024.0
+                let cz = hash2(k, 7, s) * 1024.0
+                let dx = wrapd(x.to_f32() - cx)
+                let dz = wrapd(z.to_f32() - cz)
+                let d = (dx * dx + dz * dz).sqrt() * (0.92 + r * 0.22)
+                if d < 150.0 {
+                    let q = 1.0 - d / 150.0
+                    let cone = q * q * 118.0
+                    let bowl = if d < 24.0 { (24.0 - d) * 3.6 } else { 0.0 }
+                    h += cone - bowl
+                }
+            }
+            h
+        },
+        3u32 => {
+            let b = fbm(u + wu * 0.10, v + wv * 0.10, 4, 6u32, s + 3)
+            let r = ridged(u, v, 8, 4u32, s + 4)
+            let sp = fbm(u, v, 32, 2u32, s + 5)
+            // Hills, with clusters of stone needles.
+            4.0 + b * 46.0 + r * 9.0 + sstep(0.70, 0.78, sp) * sstep(0.45, 0.6, b) * 44.0
+        },
+        4u32 => {
+            let b = fbm(u + wu * 0.14, v + wv * 0.14, 4, 6u32, s + 3)
+            let r = ridged(u, v, 8, 5u32, s + 4)
+            let k = sstep(0.47, 0.72, b)
+            8.0 + b * 26.0 + k * (r * r * 74.0 + 6.0)
+        },
+        _ => {
+            let r = ridged(u + wu * 0.22, v + wv * 0.22, 8, 5u32, s + 3)
+            let b = fbm(u + wu * 0.12, v, 4, 5u32, s + 4)
+            let sw = fsin((b * 9.0 + r * 1.5) * 6.2831853) * 0.5 + 0.5
+            5.0 + b * 34.0 + r * r * 34.0 + sw * sw * 9.0 * sstep(0.4, 0.6, b)
+        }
+    }
+}
+
+/// Paint for one cell, before lighting. The packed top byte is self-glow.
+@no_alloc
+fn paint(i: u32, x: i32, z: i32, h: f32, steep: f32, wl: f32, curv: f32) -> vec4 {
+    let u = x.to_f32() / 1024.0
+    let v = z.to_f32() / 1024.0
+    let s = 5000 + i.to_i32() * 100
+    let n = fbm(u, v, 32, 4u32, s)
+    let g = hash2(x, z, s + 9)
+    let up = h - wl
+    let shore = 1.0 - sat((up - 0.4) / 2.6)
+    let mut c = vec3(0.5, 0.5, 0.5)
+    let mut e = 0.0
+    match i {
+        0u32 => {
+            let band = fsin(h * 0.92 + n * 5.0) * 0.5 + 0.5
+            let rock = mix3(vec3(0.56, 0.25, 0.14), vec3(0.86, 0.52, 0.31), band)
+            let sand = mix3(vec3(0.80, 0.56, 0.34), vec3(0.67, 0.41, 0.24), n)
+            c = mix3(sand, rock, sstep(0.22, 0.55, steep))
+            let scrub = sstep(0.52, 0.66, n) * (1.0 - sstep(0.15, 0.4, steep)) * (1.0 - sat((up - 6.0) / 26.0))
+            c = mix3(c, vec3(0.36, 0.38, 0.17), scrub * 0.8)
+            if g > 0.985 && scrub > 0.3 { c = vec3(0.17, 0.24, 0.10) }
+            c = mix3(c, vec3(0.88, 0.74, 0.52), shore * 0.7)
+        },
+        1u32 => {
+            let snow = mix3(vec3(0.90, 0.94, 1.0), vec3(0.74, 0.84, 0.96), n)
+            let rock = mix3(vec3(0.26, 0.30, 0.38), vec3(0.42, 0.44, 0.50), g * 0.5 + n * 0.5)
+            c = mix3(snow, rock, sstep(0.50, 0.72, steep + (n - 0.5) * 0.35))
+            let pine = sstep(0.50, 0.58, n) * (1.0 - sstep(20.0, 34.0, up)) * (1.0 - sstep(0.3, 0.55, steep))
+            if g < 0.62 { c = mix3(c, vec3(0.10, 0.22, 0.20), pine) }
+            c = mix3(c, vec3(0.55, 0.78, 0.90), shore)
+        },
+        2u32 => {
+            let ash = mix3(vec3(0.15, 0.13, 0.14), vec3(0.27, 0.22, 0.21), n)
+            let rock = mix3(vec3(0.10, 0.08, 0.09), vec3(0.34, 0.20, 0.15), n)
+            c = mix3(ash, rock, sstep(0.3, 0.6, steep))
+            let vein = 1.0 - ((fbm(u, v, 16, 4u32, s + 5) - 0.5) * 2.0).abs() * 9.0
+            let hot = sat(vein) * sat(1.0 - up / 26.0)
+            c = mix3(c, vec3(1.0, 0.36, 0.05), hot)
+            e = hot * 0.75
+            let rim = sat(1.0 - up / 3.5)
+            c = mix3(c, vec3(0.95, 0.30, 0.04), rim * 0.75)
+            e = if e > rim * 0.4 { e } else { rim * 0.4 }
+        },
+        3u32 => {
+            let moss = mix3(vec3(0.10, 0.17, 0.27), vec3(0.18, 0.22, 0.38), n)
+            let rock = mix3(vec3(0.15, 0.13, 0.23), vec3(0.29, 0.26, 0.40), g * 0.4 + n * 0.6)
+            c = mix3(moss, rock, sstep(0.35, 0.65, steep))
+            let bed = fbm(u, v, 16, 3u32, s + 5)
+            let flora = sstep(0.54, 0.70, bed) * (1.0 - sstep(0.4, 0.7, steep))
+            if g > 0.90 && flora > 0.05 {
+                let hue = fbm(u, v, 8, 2u32, s + 6)
+                c = mix3(vec3(0.10, 0.85, 1.0), vec3(0.95, 0.30, 0.95), sstep(0.40, 0.60, hue)) * (0.45 + flora * 0.55)
+                e = 0.35 + flora * 0.6
+            }
+            if up > 0.0 && up < 2.2 {
+                c = mix3(vec3(0.12, 0.62, 0.72), c, up / 2.2)
+                e = if e > (2.2 - up) * 0.2 { e } else { (2.2 - up) * 0.2 }
+            }
+        },
+        4u32 => {
+            let grass = mix3(vec3(0.20, 0.46, 0.14), vec3(0.40, 0.58, 0.20), n)
+            let rock = mix3(vec3(0.42, 0.38, 0.33), vec3(0.60, 0.55, 0.48), n)
+            c = mix3(grass, rock, sstep(0.50, 0.75, steep))
+            if g > 0.55 && n > 0.46 { c = mix3(c, vec3(0.09, 0.29, 0.10), 0.75 * (1.0 - sstep(0.5, 0.7, steep))) }
+            c = mix3(c, vec3(0.97, 0.90, 0.70), 1.0 - sat((up - 1.4) / 2.2))
+            if up < 0.0 { c = mix3(vec3(0.40, 0.84, 0.74), vec3(0.05, 0.40, 0.55), sat(0.0 - up / 9.0)) }
+        },
+        _ => {
+            let flesh = mix3(vec3(0.30, 0.16, 0.30), vec3(0.50, 0.28, 0.40), n)
+            let bone = mix3(vec3(0.62, 0.54, 0.52), vec3(0.42, 0.33, 0.40), g * 0.4)
+            c = mix3(flesh, bone, sstep(0.42, 0.75, steep))
+            let vein = sat(1.0 - ((fbm(u, v, 16, 4u32, s + 5) - 0.5) * 2.0).abs() * 11.0)
+            c = mix3(c, vec3(0.40, 0.95, 0.20), vein * 0.7)
+            e = vein * 0.45
+            c = mix3(c, vec3(0.35, 0.80, 0.18), shore * 0.7)
+        }
+    }
+    let k = 1.0 + clamp(curv * 0.10, -0.30, 0.20)
+    c = c * (k * (0.93 + g * 0.14))
+    vec4(c.x, c.y, c.z, e)
+}
+
+@copy
+pub struct Site { pub p: vec3, pub r: f32 }
+
+/// Do `n` rows of the build starting at row `r`. The order is heights,
+/// landing sites, height mips, paint and light, colour mips.
+@no_alloc
+pub fn build_rows(i: u32, r: u32, n: u32, sites: [Site], mut hgt: [f32], mut col: [u32]) {
+    let env = env_for(i)
+    for row in r..(r + n) {
+        if row < 1024u32 {
+            let o = row * 1024u32
+            for x in 0u32..1024u32 {
+                hgt[o + x] = ground(i, x.to_i32(), row.to_i32())
+            }
+        } else if row < 1536u32 {
+            // Height mip 1: rows 1024..1535.
+            let y = row - 1024u32
+            for x in 0u32..512u32 {
+                let a = y * 2048u32 + x * 2u32
+                hgt[MIP1 + y * 512u32 + x] = (hgt[a] + hgt[a + 1u32] + hgt[a + 1024u32] + hgt[a + 1025u32]) * 0.25
+            }
+        } else if row < 1792u32 {
+            let y = row - 1536u32
+            for x in 0u32..256u32 {
+                let a = MIP1 + y * 1024u32 + x * 2u32
+                hgt[MIP2 + y * 256u32 + x] = (hgt[a] + hgt[a + 1u32] + hgt[a + 512u32] + hgt[a + 513u32]) * 0.25
+            }
+        } else if row < 2816u32 {
+            light_row(i, env, row - 1792u32, mut hgt, mut col)
+        } else if row < 3072u32 {
+            // Two rows of colour mip 1 per step.
+            let y0 = (row - 2816u32) * 2u32
+            for k in 0u32..2u32 {
+                let y = y0 + k
+                for x in 0u32..512u32 {
+                    let a = y * 2048u32 + x * 2u32
+                    col[MIP1 + y * 512u32 + x] = avg4(col[a], col[a + 1u32], col[a + 1024u32], col[a + 1025u32])
+                }
+            }
+        } else if row < 3328u32 {
+            let y = row - 3072u32
+            for x in 0u32..256u32 {
+                let a = MIP1 + y * 1024u32 + x * 2u32
+                col[MIP2 + y * 256u32 + x] = avg4(col[a], col[a + 1u32], col[a + 512u32], col[a + 513u32])
+            }
+        }
+    }
+}
+
+@no_alloc
+fn avg4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    blend(blend(a, b, 128u32), blend(c, d, 128u32), 128u32)
+}
+
+/// Slope light, marched sun shadows and valley shade, baked into the paint.
+@no_alloc
+fn light_row(i: u32, env: Env, y: u32, mut hgt: [f32], mut col: [u32]) {
+    let s = env.sun
+    let fl = (s.x * s.x + s.z * s.z).sqrt()
+    let sx = s.x / fl
+    let sz = s.z / fl
+    let rise = s.y / fl
+    let amb = env.zenith * 0.46 + env.horizon * 0.30 + vec3(0.13, 0.13, 0.15)
+    let o = y * 1024u32
+    let yu = ((y + 1023u32) & 1023u32) * 1024u32
+    let yd = ((y + 1u32) & 1023u32) * 1024u32
+    for x in 0u32..1024u32 {
+        let h = hgt[o + x]
+        let hl = hgt[o + ((x + 1023u32) & 1023u32)]
+        let hr = hgt[o + ((x + 1u32) & 1023u32)]
+        let hu = hgt[yu + x]
+        let hd = hgt[yd + x]
+        let gx = (hr - hl) * 0.5
+        let gz = (hd - hu) * 0.5
+        let il = 1.0 / (gx * gx + gz * gz + 1.0).sqrt()
+        let nd = (s.y - gx * s.x - gz * s.z) * il
+        let mut sh = 1.0
+        if nd > 0.0 && h > env.water - 6.0 {
+            let xf = x.to_f32()
+            let yf = y.to_f32()
+            let mut d = 1.6
+            for k in 0u32..22u32 {
+                let px = (fl_i(xf + sx * d) & 1023).to_u32()
+                let pz = (fl_i(yf + sz * d) & 1023).to_u32()
+                let over = hgt[pz * 1024u32 + px] - (h + rise * d)
+                if over > 0.0 {
+                    let q = 1.0 - over * 0.55
+                    if q < sh { sh = if q < 0.0 { 0.0 } else { q } }
+                    if sh <= 0.0 { break }
+                }
+                d *= 1.24
+            }
+        }
+        let avg = hgt[MIP2 + (y >> 2u32) * 256u32 + (x >> 2u32)]
+        let ao = clamp(1.0 + (h - avg) * 0.05, 0.62, 1.12)
+        let steep = 1.0 - il
+        let curv = h * 4.0 - hl - hr - hu - hd
+        let p = paint(i, x.to_i32(), y.to_i32(), h, steep, env.water, curv)
+        let dif = if nd > 0.0 { nd * sh } else { 0.0 }
+        let base = vec3(p.x, p.y, p.z)
+        let lit = base * (amb * ao + env.sun_col * (dif * 1.18))
+        let c = mix3(lit, base, p.w)
+        col[o + x] = pack(c, p.w)
+    }
+}
+
+/// Cut a round landing pad (or crater, with depth) into the heightmap.
+@no_alloc
+pub fn flatten(mut hgt: [f32], c: vec3, r: f32, depth: f32) {
+    let n = r.ceil().trunc_i32() + 1
+    let cx = fl_i(c.x)
+    let cz = fl_i(c.z)
+    for dz in (0 - n)..(n + 1) {
+        for dx in (0 - n)..(n + 1) {
+            let d = (dx * dx + dz * dz).to_f32().sqrt() / r
+            if d < 1.0 {
+                let o = ((cz + dz) & 1023).to_u32() * 1024u32 + ((cx + dx) & 1023).to_u32()
+                let k = 1.0 - sstep(0.55, 1.0, d)
+                let lip = sstep(0.45, 0.72, d) * (1.0 - sstep(0.72, 1.0, d)) * depth * 0.6
+                hgt[o] = lerpf(hgt[o], c.y - depth * (1.0 - d * d), k) + lip
+            }
+        }
+    }
+}
+
+// A `mut` slice cannot be lent to a function that only reads, so the build
+// stage has its own nearest-cell lookup beside the engine's `height_at`.
+@no_alloc
+fn cell_height(mut hgt: [f32], x: f32, z: f32) -> f32 {
+    hgt[(fl_i(z) & 1023).to_u32() * 1024u32 + (fl_i(x) & 1023).to_u32()]
+}
+
+/// A random dry, fairly level place at least `gap` from every site so far.
+@no_alloc
+pub fn find_site(mut r: Rng, mut hgt: [f32], water: f32, sites: [Site], used: u32, gap: f32) -> vec3 {
+    let mut best = vec3(512.0, water + 10.0, 512.0)
+    let mut score = -1.0e9
+    for k in 0u32..60u32 {
+        let x = r.range(0.0, 1024.0)
+        let z = r.range(0.0, 1024.0)
+        let h = cell_height(mut hgt, x, z)
+        let a = cell_height(mut hgt, x + 9.0, z)
+        let b = cell_height(mut hgt, x - 9.0, z)
+        let c = cell_height(mut hgt, x, z + 9.0)
+        let d = cell_height(mut hgt, x, z - 9.0)
+        let mut s = 0.0 - ((a - h).abs() + (b - h).abs() + (c - h).abs() + (d - h).abs())
+        if h < water + 3.0 { s -= 200.0 + (water - h) * 4.0 }
+        if h > 70.0 { s -= (h - 70.0) * 2.0 }
+        for j in 0u32..used {
+            let q = sites[j].p
+            let ex = wrapd(q.x - x)
+            let ez = wrapd(q.z - z)
+            let e = (ex * ex + ez * ez).sqrt()
+            if e < gap { s -= (gap - e) * 2.5 }
+        }
+        if s > score {
+            score = s
+            best = vec3(x, if h < water + 3.0 { water + 3.0 } else { h }, z)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------- living slime
+
+@copy
+pub struct GooStep {
+    /// Cells counted in this band.
+    pub land: u32,
+    pub infected: u32,
+    pub burning: u32,
+    /// One burning cell of the band, chosen at random, or 65536.
+    pub ember: u32,
+}
+
+/// Advance rows y0..y1 of the slime grid by one tick.
+///
+/// The slime creeps to its neighbours, faster downhill, and thickens. Fire
+/// eats it and jumps to the next cell, losing reach at every jump, so a bomb
+/// clears a wide patch but not the planet. Burnt ground resists regrowth.
+@no_alloc
+pub fn goo_tick(mut goo: [f32], hgt: [f32], water: f32, wet_ok: bool, y0: u32, y1: u32, growth: f32, mut r: Rng) -> GooStep {
+    let mut land = 0u32
+    let mut inf = 0u32
+    let mut burn = 0u32
+    let mut ember = 65536u32
+    for y in y0..y1 {
+        let row = y * 256u32
+        let up = ((y + 255u32) & 255u32) * 256u32
+        let dn = ((y + 1u32) & 255u32) * 256u32
+        for x in 0u32..256u32 {
+            let i = row + x
+            let xl = (x + 255u32) & 255u32
+            let xr = (x + 1u32) & 255u32
+            let g = goo[i]
+            let h = hgt[MIP2 + i]
+            let dry = h > water - 1.0
+            if dry { land += 1u32 }
+            let heat = goo[HEAT + i]
+            let sc = goo[SCORCH + i]
+            if sc > 0.0 { goo[SCORCH + i] = sc - 0.0022 }
+            if heat > 0.0 {
+                burn += 1u32
+                if r.next() * burn.to_f32() < 1.0 { ember = i }
+                let ng = g - 0.052
+                goo[i] = if ng < 0.0 { 0.0 } else { ng }
+                goo[SCORCH + i] = 1.0
+                if g < 0.06 { goo[HEAT + i] = if heat > 0.12 { sat(heat) - 0.12 } else { 0.0 } }
+            } else {
+                let a = goo[row + xl]
+                let b = goo[row + xr]
+                let c = goo[up + x]
+                let d = goo[dn + x]
+                if g > 0.12 {
+                    // Catch fire from a burning neighbour.
+                    let ha = goo[HEAT + row + xl]
+                    let hb = goo[HEAT + row + xr]
+                    let hc = goo[HEAT + up + x]
+                    let hd = goo[HEAT + dn + x]
+                    let mut m = if ha > hb { ha } else { hb }
+                    if hc > m { m = hc }
+                    if hd > m { m = hd }
+                    if m > 0.35 && r.next() < 0.42 {
+                        goo[HEAT + i] = m - 0.05 - r.next() * 0.11
+                    }
+                }
+                if growth > 0.0 {
+                    if dry || wet_ok {
+                        let hh = hgt[MIP2 + row + xl] * a + hgt[MIP2 + row + xr] * b + hgt[MIP2 + up + x] * c + hgt[MIP2 + dn + x] * d
+                        let n = a + b + c + d
+                        if n > 0.35 || g > 0.0 {
+                            // Slime-weighted height of the neighbours: above us means it flows in.
+                            let fall = if n > 0.01 { clamp((hh / n - h) * 0.07, -0.75, 0.9) } else { 0.0 }
+                            let q = n * 0.25
+                            let mut rate = growth * (1.0 + fall) * (0.35 + 1.3 * r.next()) * (1.0 - sat(sc))
+                            if !dry { rate *= 0.45 }
+                            let nx = g + (if q > g { (q - g) * rate } else { 0.0 }) + g * (1.0 - g) * rate * 0.30
+                            goo[i] = if nx > 1.0 { 1.0 } else { nx }
+                        }
+                    } else if g > 0.0 {
+                        goo[i] = if g > 0.05 { g - 0.05 } else { 0.0 }
+                    }
+                } else if g > 0.0 {
+                    // No hive left to feed it: it withers.
+                    let ng = g + growth * (0.5 + r.next())
+                    goo[i] = if ng < 0.0 { 0.0 } else { ng }
+                }
+            }
+            if g > 0.30 && dry { inf += 1u32 }
+        }
+    }
+    GooStep { land: land, infected: inf, burning: burn, ember: ember }
+}
+
+/// Add slime in a disc (map units).
+@no_alloc
+pub fn goo_pour(mut goo: [f32], x: f32, z: f32, r: f32, amount: f32) {
+    let n = fl_i(r * 0.25) + 1
+    let cx = fl_i(x * 0.25)
+    let cz = fl_i(z * 0.25)
+    for dz in (0 - n)..(n + 1) {
+        for dx in (0 - n)..(n + 1) {
+            let d = (dx * dx + dz * dz).to_f32().sqrt() * 4.0 / r
+            if d < 1.0 {
+                let o = ((cz + dz) & 255).to_u32() * 256u32 + ((cx + dx) & 255).to_u32()
+                let v = goo[o] + amount * (1.0 - d * d)
+                goo[o] = if v > 1.0 { 1.0 } else { v }
+            }
+        }
+    }
+}
+
+/// Set fire to slime in a disc. `reach` is how far the fire can travel on.
+/// Returns how many cells caught.
+@no_alloc
+pub fn goo_ignite(mut goo: [f32], x: f32, z: f32, r: f32, reach: f32) -> u32 {
+    let n = fl_i(r * 0.25) + 1
+    let cx = fl_i(x * 0.25)
+    let cz = fl_i(z * 0.25)
+    let mut hit = 0u32
+    for dz in (0 - n)..(n + 1) {
+        for dx in (0 - n)..(n + 1) {
+            let d = (dx * dx + dz * dz).to_f32().sqrt() * 4.0 / r
+            if d < 1.0 {
+                let o = ((cz + dz) & 255).to_u32() * 256u32 + ((cx + dx) & 255).to_u32()
+                if goo[o] > 0.08 {
+                    if goo[HEAT + o] <= 0.0 { hit += 1u32 }
+                    if goo[HEAT + o] < reach { goo[HEAT + o] = reach }
+                }
+            }
+        }
+    }
+    hit
+}
+
+test "worlds stay inside the height budget" {
+    for w in 0u32..6u32 {
+        for k in 0i32..64i32 {
+            let h = ground(w, k * 97, k * 53)
+            assert(h > -90.0 && h < 190.0)
+        }
+    }
+}

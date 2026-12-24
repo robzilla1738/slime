@@ -1,0 +1,368 @@
+=== split
+@no_alloc @export("f")
+pub fn f(mut mem: [f32]) -> f32 {
+    match mem.split_at_mut(100usize) { Some((mut a, mut b)) => { a[3] = 4.0; b[0] = 2.0; a[3] + b[0] }, None => 0.0 }
+}
+=== splitlet
+@no_alloc @export("f")
+pub fn f(mut mem: [f32]) -> f32 {
+    let Some((mut a, mut b)) = mem.split_at_mut(100usize) else { return 0.0 }
+    a[3] = 4.0
+    b[0] = 2.0
+    a[3] + b[0]
+}
+=== slicerange
+@no_alloc @export("f")
+pub fn f(mem: [f32]) -> f32 { let a = mem[10usize..20usize]; a[1] }
+=== tabget
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@export("f")
+pub fn f(mut w: W) -> f32 { let h = w.ents.insert(Ent { life: 1.0, k: 2u32 }); let k = match w.ents.get(h) { Some(e) => e.life, None => 0.0 }; k }
+=== tabget2
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@export("f")
+pub fn f(mut w: W) -> f32 { let h = w.ents.insert(Ent { life: 1.0, k: 2u32 }); if let Some(e) = w.ents.get(h) { return e.life }; 0.0 }
+=== idx
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@export("f")
+pub fn f(mut w: W) -> f32 { let h = w.ents.insert(Ent { life: 1.0, k: 2u32 }); w.ents[h].life }
+=== handlestore
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent>, pub h: id<Ent>, pub has: bool }
+@export("f")
+pub fn f(mut w: W) -> f32 { let h = w.ents.insert(Ent { life: 1.0, k: 2u32 }); w.h = h; w.has = true; 0.0 }
+=== splat
+@export("f")
+pub fn f(x: f32) -> f32 { let v = vec3(x); v.x }
+=== arrstruct
+@copy pub struct I { pub a: f32, pub b: u32 }
+pub struct W { pub l: [I; 8], pub m: [vec3; 4], pub i: I }
+@export("f")
+pub fn f(mut w: W) -> f32 { w.l[3].a = 5.0; w.l[3].b += 2u32; w.m[2] = vec3(1.0, 2.0, 3.0); w.m[1].x = 4.0; w.i.a += 1.0; w.l[3].a + w.m[1].x }
+@export("g")
+pub fn g() -> W { W { l: [I { a: 0.0, b: 0u32 }; 8], m: [vec3(0.0, 0.0, 0.0); 4], i: I { a: 1.0, b: 1u32 } } }
+=== breakiter
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@export("f")
+pub fn f(w: W) -> f32 { let mut s = 0.0; for id, e in w.ents { if e.k == 9u32 { break }; if e.k == 8u32 { continue }; s += e.life }; s }
+=== enumret
+pub enum K { A, B(f32), C { x: f32 } }
+@no_alloc
+fn mk(i: u32) -> K { if i & 1u32 == 0u32 { K.A } else { K.B(i.to_f32()) } }
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { let mut s = 0.0; for i in 0u32..n { s += match mk(i) { K.A => 1.0, K.B(v) => v * 0.001, K.C { x } => x } }; s }
+=== enuminline
+pub enum K { A, B(f32), C { x: f32 } }
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { let mut s = 0.0; for i in 0u32..n { let k = if i & 1u32 == 0u32 { K.A } else { K.B(i.to_f32()) }; s += match k { K.A => 1.0, K.B(v) => v * 0.001, K.C { x } => x } }; s }
+=== enumfield
+@copy pub enum K { A, B }
+@copy pub struct E { pub k: K, pub v: f32 }
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { let e = E { k: if n == 0u32 { K.A } else { K.B }, v: 1.0 }; if e.k == K.A { 1.0 } else { 2.0 } }
+=== matchint
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { match n { 0u32 => 1.0, 1u32 | 2u32 => 3.0, _ => 4.0 } }
+=== matchtbl
+@no_alloc
+fn m(n: u32) -> vec3 { match n { 0u32 => vec3(1.0, 2.0, 3.0), 1u32 => vec3(1.0, 5.0, 3.0), _ => vec3(1.0, 9.0, 3.0) } }
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { m(n).y }
+=== u8slice
+@no_alloc
+fn sb(s: [u8]) -> u32 { let mut t = 0u32; for i in 0usize..s.len() { t += s[i].to_u32() }; t }
+@no_alloc @export("f")
+pub fn f(n: u32) -> u32 { sb([1u8, 2u8, 3u8]) }
+=== u8slicefor
+@no_alloc
+fn sb(s: [u8]) -> u32 { let mut t = 0u32; for b in s { t += b.to_u32() }; t }
+@no_alloc @export("f")
+pub fn f(n: u32) -> u32 { sb([1u8, 2u8, 3u8]) }
+=== u8mut
+@no_alloc @export("f")
+pub fn f(mut s: [u8], v: u32) { s[2] = v.to_u8() }
+=== i16mut
+@no_alloc @export("f")
+pub fn f(mut s: [i16], v: i32) { s[2] = v.to_i16() }
+=== tupleret
+@no_alloc
+fn p(x: f32) -> (f32, f32) { (x, x * 2.0) }
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let (a, b) = p(x); a + b }
+=== structslice
+@copy pub struct V { pub x: f32, pub y: f32 }
+@no_alloc @export("f")
+pub fn f(mut s: [V], v: f32) { s[2].x = v; s[3] = V { x: 1.0, y: v } }
+=== vec3slice
+@no_alloc @export("f")
+pub fn f(mut s: [vec3], v: f32) -> f32 { s[2] = vec3(v, v, v); s[1].x }
+=== whileloop
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let mut z = 0.0; while z < x { z += 1.0; if z > 100.0 { break } }; loop { z += 1.0; if z > 200.0 { break } }; z }
+=== constfold
+pub const W: u32 = 1024u32
+pub const M: u32 = W - 1u32
+pub const Q: f32 = 2.0 * 3.0
+@no_alloc @export("f")
+pub fn f(x: u32) -> f32 { (x & M).to_f32() * Q }
+=== methods
+@copy pub struct R { pub s: u32 }
+impl R { pub fn next(mut self) -> f32 { self.s = self.s.wrapping_mul(1664525u32).wrapping_add(1013904223u32); (self.s >> 9u32).to_f32() / 8388608.0 } }
+pub struct W { pub r: R }
+@no_alloc @export("f")
+pub fn f(mut w: W) -> f32 { w.r.next() }
+=== math
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.sin() + x.cos() + atan2(x, 1.0) + x.sqrt() + x.exp() + x.floor() + clamp(x, 0.0, 1.0) + mix(1.0, 2.0, x) + smoothstep(0.0, 1.0, x) + x.min(2.0) + pow(x, 2.0) + x.abs() }
+=== vecmath
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let a = vec3(x, 1.0, 2.0); let b = normalize(cross(a, vec3(0.0, 1.0, 0.0))); dot(a, b) + (a * 2.0 - b).len() + (-a).x + (a * b).y }
+=== arrlocal
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { let mut a: [f32; 256] = [0.0; 256]; for i in 0u32..256u32 { a[i] = i.to_f32() }; a[n & 255u32] }
+=== mutslicepass
+@no_alloc
+fn g(mut s: [u32], i: u32) { s[i] = 7u32 }
+@no_alloc @export("f")
+pub fn f(mut s: [u32]) { for i in 0u32..10u32 { g(mut s, i) } }
+=== structofslices
+pub struct Fb { pub w: u32, pub h: u32 }
+@no_alloc
+fn g(fb: Fb, mut s: [u32], i: u32) { s[i * fb.w] = 7u32 }
+@no_alloc @export("f")
+pub fn f(mut s: [u32], w: u32) { let fb = Fb { w: w, h: 10u32 }; for i in 0u32..10u32 { g(fb, mut s, i) } }
+=== retain
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@no_alloc @export("f")
+pub fn f(mut w: W, dt: f32) { w.ents.retain_mut(|mut e| { e.life -= dt; e.life > 0.0 }) }
+=== retaincap
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent>, pub n: u32, pub mem: [f32; 4] }
+@no_alloc @export("f")
+pub fn f(mut w: W, mut px: [f32], dt: f32) -> u32 { let mut c = 0u32; w.ents.retain_mut(|mut e| { e.life -= dt * px[1]; if e.life <= 0.0 { c += 1u32 }; e.life > 0.0 }); c }
+=== nestmut
+@copy pub struct P { pub pos: vec3, pub hp: f32 }
+pub struct W { pub p: P, pub t: f32 }
+@no_alloc
+fn upd(mut p: P, dt: f32) { p.pos += vec3(1.0, 0.0, 0.0) * dt; p.pos.y = 4.0 }
+@no_alloc @export("f")
+pub fn f(mut w: W, dt: f32) { upd(mut w.p, dt) }
+=== sin
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.sin() + x.cos() }
+=== atan2
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { atan2(x, 1.0) }
+=== atan2m
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.atan2(1.0) }
+=== clampf
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+=== clampm
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.clamp(0.0, 1.0) }
+=== mixf
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { mix(1.0, 2.0, x) }
+=== smooth
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { smoothstep(0.0, 1.0, x) }
+=== expf
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.exp() }
+=== powf
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.pow(2.5) }
+=== powff
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { pow(x, 2.5) }
+=== floorr
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.floor() + x.round() + x.ceil() + x.trunc_i32().to_f32() + x.abs() + x.min(1.0) + x.sqrt() }
+=== minfree
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { min(x, 1.0) }
+=== vecops
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let a = vec3(x, 1.0, 2.0); let b = a.normalize(); a.dot(b) + (a * 2.0 - b).len() + (-a).x + (a * b).y + a.len_sq() }
+=== crossf
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let a = vec3(x, 1.0, 2.0); cross(a, a).x + dot(a, a) }
+=== crossm
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let a = vec3(x, 1.0, 2.0); a.cross(a).x }
+=== usemath
+use std.math.{normalize, cross}
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let a = vec3(x, 1.0, 2.0); normalize(cross(a, a)).x }
+=== arrlocsmall
+@no_alloc @export("f")
+pub fn f(n: u32) -> f32 { let mut a: [f32; 12] = [0.0; 12]; for i in 0u32..12u32 { a[i] = i.to_f32() }; a[n] }
+=== arrofstruct
+@copy pub struct I { pub a: f32, pub b: u32 }
+pub struct W { pub l: [I; 8] }
+@export("f")
+pub fn f(mut w: W) -> f32 { w.l[3].a = 5.0; w.l[3].b += 2u32; w.l[3].a }
+=== arrofstruct2
+@copy pub struct I { pub a: f32, pub b: u32 }
+pub struct W { pub l: [I; 8] }
+@export("f")
+pub fn f(mut w: W) -> f32 { let mut i = w.l[3]; i.a = 5.0; w.l[3] = i; w.l[3].a }
+=== arrvec
+pub struct W { pub m: [vec3; 4] }
+@export("f")
+pub fn f(mut w: W) -> f32 { w.m[2] = vec3(1.0, 2.0, 3.0); w.m[1].x = 4.0; w.m[2].y }
+=== arru32
+pub struct W { pub m: [u32; 300], pub v: [f32; 64] }
+@export("f")
+pub fn f(mut w: W, i: u32) -> u32 { w.m[i] += 3u32; w.m[5] }
+@export("g")
+pub fn g() -> W { W { m: [0u32; 300], v: [0.0; 64] } }
+=== refinit
+pub struct W { pub m: [u32; 300], pub v: [f32; 64] }
+@export("f")
+pub fn f(mut w: W) { w = W { m: [0u32; 300], v: [0.0; 64] } }
+=== idfield
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent>, pub h: Id<Ent> }
+@export("f")
+pub fn f(mut w: W) -> f32 { let h = w.ents.insert(Ent { life: 1.0, k: 2u32 }); w.h = h; 0.0 }
+=== boolfield
+pub struct W { pub a: bool, pub b: u8, pub c: i32 }
+@export("f")
+pub fn f(mut w: W) -> f32 { w.a = !w.a; if w.a && w.c > 2 { 1.0 } else { 0.0 } }
+=== twotables
+@copy pub struct A { pub pos: vec3, pub hp: f32 }
+@copy pub struct B { pub pos: vec3, pub dead: bool }
+pub struct W { pub a: table<A>, pub b: table<B>, pub score: u32 }
+@no_alloc @export("f")
+pub fn f(mut w: W) { for i, mut a in w.a { for j, mut b in w.b { if (a.pos - b.pos).len() < 2.0 { a.hp -= 1.0; b.dead = true; w.score += 1u32 } } }; w.b.retain_mut(|mut b| { !b.dead }) }
+=== callinloop
+@copy pub struct A { pub pos: vec3, pub hp: f32 }
+pub struct W { pub a: table<A>, pub score: u32 }
+@no_alloc
+fn hit(mut w: W, p: vec3) -> bool { let mut h = false; for i, mut a in w.a { if (a.pos - p).len() < 2.0 { a.hp -= 1.0; h = true } }; h }
+@copy pub struct B { pub pos: vec3, pub dead: bool }
+pub struct Z { pub w: W, pub b: table<B> }
+@no_alloc @export("f")
+pub fn f(mut z: Z) { for j, mut b in z.b { if hit(mut z.w, b.pos) { b.dead = true } } }
+=== i32sh
+@no_alloc @export("f")
+pub fn f(x: i32) -> i32 { (x >> 3) + (x << 2u32) + (x & 0xFF) + (x ^ 3) + x % 7 }
+=== iflet
+@copy pub struct Ent { pub life: f32, pub k: u32 }
+pub struct W { pub ents: table<Ent> }
+@export("f")
+pub fn f(mut w: W) -> f32 { for i in 0u32..5u32 { match w.ents.try_insert(Ent { life: 1.0, k: i }) { Some(h) => {}, None => { return 5.0 } } }; 0.0 }
+=== strparam
+@no_alloc
+fn sb(s: str) -> u32 { s.len().to_u32() }
+@no_alloc @export("f")
+pub fn f(n: u32) -> u32 { sb("abc") }
+=== strbytes
+@no_alloc
+fn sb(s: str) -> u32 { let mut t = 0u32; for b in s.as_bytes() { t += b.to_u32() }; t }
+@no_alloc @export("f")
+pub fn f(n: u32) -> u32 { sb("abc") }
+=== retstruct
+pub struct R { pub x: f32, pub a: [f32; 4] }
+@no_alloc
+fn mk(x: f32) -> R { R { x: x, a: [x; 4] } }
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { mk(x).a[2] }
+=== casts
+@no_alloc @export("f")
+pub fn f(x: f32, y: f64, u: u32) -> f32 { y.to_f32() + (x.to_f64() * 2.0f64).to_f32() + u.to_i32().to_f32() + u.to_u64().to_f32() }
+=== manyargs
+@no_alloc @export("f")
+pub fn f(mut a: [u32], mut b: [f32], c: [u8], d: f32, e: u32) -> f32 { a[0] = c[1].to_u32(); b[0] = d; b[1] }
+=== opaque
+@copy pub struct A { pub hp: f32 }
+@copy pub struct I { pub a: f32, pub b: u32 }
+pub struct W { pub t: table<A>, pub m: [u32; 300], pub v: [vec3; 64], pub l: [I; 8] }
+@export("f")
+pub fn f(mut w: W, i: u32) -> u32 { w.m[i] += 3u32; w.v[2] = vec3(1.0, 2.0, 3.0); w.v[1].x = 4.0; w.l[3].a = 5.0; w.l[3].b += 2u32; w.m[5] }
+@export("g")
+pub fn g() -> W { W { t: table.<A>.with_capacity(16), m: [0u32; 300], v: [vec3(0.0, 0.0, 0.0); 64], l: [I { a: 0.0, b: 0u32 }; 8] } }
+=== opaqueloc
+@copy pub struct A { pub hp: f32 }
+@copy pub struct I { pub a: f32, pub b: u32 }
+pub struct W { pub t: table<A>, pub l: [I; 8] }
+@export("g")
+pub fn g(n: u32) -> W { let mut a = [0u32; 500]; a[n] = 4u32;  W { t: table.<A>.with_capacity(16), l: [I { a: 0.0, b: a[3] }; 8] } }
+=== ceil
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.ceil() }
+=== round
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.round() }
+=== roundi
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { x.round_i32().to_f32() }
+=== floori
+@no_alloc @export("f")
+pub fn f(x: f32) -> i32 { x.floor().trunc_i32() }
+=== f64
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { (x.to_f64() * 2.0f64).to_f32() }
+=== u2i
+@no_alloc @export("f")
+pub fn f(x: u32) -> i32 { x.to_i32() }
+=== u2iw
+@no_alloc @export("f")
+pub fn f(x: u32) -> f32 { x.to_i64().to_f32() }
+=== usz
+@no_alloc @export("f")
+pub fn f(x: u32) -> u32 { let k = x.to_usize(); k.to_u32() }
+=== sliceidxi32
+@no_alloc @export("f")
+pub fn f(mut a: [f32], x: i32) -> f32 { a[x] = 1.0; a[x + 1] }
+=== elseifexpr
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let c = if x < 1.0 { vec3(1.0, 0.0, 0.0) } else if x < 2.0 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }; c.y }
+=== closureparam
+@no_alloc @export("f")
+pub fn f(mut w: [f32], n: u32) { let k = n; for y in 0u32..k { for x in 0u32..k { let i = y * k + x; w[i] = w[i] * 0.5 + (if x > y { 1.0 } else { 0.0 }) } } }
+=== wildenum
+pub enum K { A, B, C }
+pub struct S { pub k: K }
+@no_alloc
+fn q(k: K) -> u32 { match k { K.A => 1u32, _ => 2u32 } }
+@no_alloc @export("f")
+pub fn f(n: u32) -> u32 { q(if n > 2u32 { K.A } else { K.C }) }
+=== bitcast
+@no_alloc @export("f")
+pub fn f(x: f32) -> u32 { x.to_bits() }
+=== wrapu8
+@no_alloc @export("f")
+pub fn f(x: f32) -> u32 { x.clamp_u8().to_u32() }
+=== assertt
+@no_alloc
+fn a(x: u32) -> u32 { assert(x > 0u32); x }
+@no_alloc @export("f")
+pub fn f(x: u32) -> u32 { a(x) }
+test "a" { assert(a(2u32) == 2u32) }
+=== tabclear
+@copy pub struct A { pub hp: f32 }
+pub struct W { pub t: table<A> }
+@no_alloc @export("f")
+pub fn f(mut w: W) { w.t.clear() }
+=== earlyret
+@no_alloc @export("f")
+pub fn f(mut a: [u32], n: u32) { if n == 0u32 { return }; a[0] = n }
+=== unsafeu
+@no_alloc @export("f")
+pub fn f(mut a: [u32], n: u32) { unsafe { a[0] = n } }
+=== nestedmutself
+@copy pub struct A { pub hp: f32, pub k: u32 }
+pub struct W { pub t: table<A>, pub s: f32, pub n: u32 }
+@no_alloc
+fn spawn(mut t: table<A>, h: f32) { let _ = t.try_insert(A { hp: h, k: 0u32 }) }
+@no_alloc @export("f")
+pub fn f(mut w: W) { spawn(mut w.t, w.s) ; w.n = w.t.len().to_u32() }

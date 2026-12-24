@@ -1,0 +1,144 @@
+//! Low-poly models, built once at start-up into the shared ROM.
+//! The first 64 slots hold (offset, triangle count) per model.
+use sf_engine.{View, Basis, Mat, draw_mesh, add_tri, add_quad, sym_tri, sym_quad, add_box, add_cone, ROM_MESH, TRI, fsin, fcos}
+
+pub const M_SHIP: u32 = 0u32
+pub const M_MISSILE: u32 = 1u32
+pub const M_BOMB: u32 = 2u32
+pub const M_POD: u32 = 3u32
+pub const M_SPIKE: u32 = 4u32
+pub const M_PLATE: u32 = 5u32
+pub const M_CRATE: u32 = 6u32
+pub const M_WING: u32 = 7u32
+pub const M_TOWER: u32 = 8u32
+pub const MODELS: u32 = 9u32
+
+@no_alloc
+fn seal(mut rom: [f32], id: u32, first: u32, n: u32) -> u32 {
+    rom[ROM_MESH + id * 2u32] = first.to_f32()
+    rom[ROM_MESH + id * 2u32 + 1u32] = n.to_f32()
+    first + n * TRI
+}
+
+/// Slots the models need beyond ROM_MESH.
+@no_alloc
+pub fn gen_models(mut rom: [f32]) -> u32 {
+    let mut at = ROM_MESH + 64u32
+    at = seal(mut rom, M_SHIP, at, ship(mut rom, at))
+    let mut n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), -0.9, 0.13, 0.6, 0.13, 5u32, 1.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 0.6, 0.13, 1.0, 0.0, 5u32, 3.0)
+    at = seal(mut rom, M_MISSILE, at, n)
+    n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), -0.6, 0.12, 0.0, 0.55, 7u32, 1.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 0.0, 0.55, 0.7, 0.10, 7u32, 3.0)
+    at = seal(mut rom, M_BOMB, at, n)
+    // Rescue pod: lander legs, a drum, a dome and a beacon mast.
+    n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), 0.7, 1.5, 2.4, 1.3, 8u32, 0.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 2.4, 1.3, 3.2, 0.5, 8u32, 1.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 3.2, 0.5, 3.4, 0.0, 8u32, 4.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 1.35, 1.56, 1.65, 1.53, 8u32, 3.0)
+    for k in 0u32..4u32 {
+        let a = k.to_f32() * 1.5707963 + 0.7854
+        let q = vec3(fsin(a), 0.0, fcos(a))
+        n = add_box(mut rom, at, n, vec3(q.x * 1.8, 0.45, q.z * 1.8), vec3(0.16, 0.55, 0.16), 2.0)
+    }
+    n = add_box(mut rom, at, n, vec3(0.0, 4.2, 0.0), vec3(0.05, 0.9, 0.05), 2.0)
+    at = seal(mut rom, M_POD, at, n)
+    n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), 0.0, 0.22, 1.0, 0.0, 6u32, 0.0)
+    at = seal(mut rom, M_SPIKE, at, n)
+    // Armour plate: a shallow pyramid.
+    let c = vec3(0.0, 0.0, 0.32)
+    let p0 = vec3(-0.9, -0.6, 0.0)
+    let p1 = vec3(-0.6, 0.7, 0.0)
+    let p2 = vec3(0.6, 0.7, 0.0)
+    let p3 = vec3(0.9, -0.6, 0.0)
+    n = add_tri(mut rom, at, 0u32, p1, p0, c, 0.0)
+    n = add_tri(mut rom, at, n, p2, p1, c, 0.0)
+    n = add_tri(mut rom, at, n, p3, p2, c, 0.0)
+    n = add_tri(mut rom, at, n, p0, p3, c, 1.0)
+    at = seal(mut rom, M_PLATE, at, n)
+    n = add_box(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), vec3(0.8, 0.8, 0.8), 1.0)
+    n = add_box(mut rom, at, n, vec3(0.0, 0.0, 0.0), vec3(0.86, 0.3, 0.86), 3.0)
+    at = seal(mut rom, M_CRATE, at, n)
+    // Insect wing, both faces.
+    n = add_quad(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), vec3(0.5, 0.0, 0.5), vec3(2.0, 0.0, 0.3), vec3(1.5, 0.0, -0.5), 3.0)
+    n = add_quad(mut rom, at, n, vec3(1.5, 0.0, -0.5), vec3(2.0, 0.0, 0.3), vec3(0.5, 0.0, 0.5), vec3(0.0, 0.0, 0.0), 3.0)
+    at = seal(mut rom, M_WING, at, n)
+    // Carrier hull segment.
+    n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), -0.5, 0.8, 0.5, 1.0, 9u32, 0.0)
+    n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 0.5, 1.0, 0.62, 0.7, 9u32, 1.0)
+    at = seal(mut rom, M_TOWER, at, n)
+    at
+}
+
+/// The Cinderhawk: a swept interceptor, nose along +z.
+@no_alloc
+fn ship(mut rom: [f32], at: u32) -> u32 {
+    let mut n = 0u32
+    let nose = vec3(0.0, -0.05, 3.4)
+    let top1 = vec3(0.0, 0.42, 1.3)
+    let top2 = vec3(0.0, 0.62, -0.6)
+    let tail = vec3(0.0, 0.42, -2.0)
+    let sh1 = vec3(0.42, 0.05, 1.3)
+    let sh2 = vec3(0.72, 0.12, -0.6)
+    let sh3 = vec3(0.62, 0.10, -2.0)
+    let bl1 = vec3(0.26, -0.30, 1.1)
+    let bl2 = vec3(0.45, -0.42, -0.6)
+    let bl3 = vec3(0.40, -0.28, -2.0)
+    let cb1 = vec3(0.0, -0.32, 1.1)
+    let cb2 = vec3(0.0, -0.45, -0.6)
+    let cb3 = vec3(0.0, -0.30, -2.0)
+    // Top skin.
+    n = sym_tri(mut rom, at, n, nose, top1, sh1, 0.0)
+    n = sym_quad(mut rom, at, n, top1, top2, sh2, sh1, 0.0)
+    n = sym_quad(mut rom, at, n, top2, tail, sh3, sh2, 0.0)
+    // Sides and belly.
+    n = sym_tri(mut rom, at, n, nose, sh1, bl1, 1.0)
+    n = sym_quad(mut rom, at, n, sh1, sh2, bl2, bl1, 1.0)
+    n = sym_quad(mut rom, at, n, sh2, sh3, bl3, bl2, 1.0)
+    n = sym_tri(mut rom, at, n, nose, bl1, cb1, 2.0)
+    n = sym_quad(mut rom, at, n, bl1, bl2, cb2, cb1, 2.0)
+    n = sym_quad(mut rom, at, n, bl2, bl3, cb3, cb2, 2.0)
+    n = sym_quad(mut rom, at, n, tail, cb3, bl3, sh3, 2.0)
+    // Canopy sits just proud of the skin.
+    let ca = vec3(0.0, 0.40, 1.55)
+    let cc = vec3(0.0, 0.88, 0.45)
+    let cd = vec3(0.0, 0.66, -0.75)
+    let ce = vec3(0.34, 0.40, 0.45)
+    n = sym_tri(mut rom, at, n, ca, cc, ce, 4.0)
+    n = sym_tri(mut rom, at, n, cc, cd, ce, 4.0)
+    // Swept wings: inner panel, outer panel with drooped tip.
+    let w0 = vec3(0.62, 0.08, 0.7)
+    let w1 = vec3(0.62, 0.08, -1.6)
+    let w2 = vec3(2.35, -0.05, -1.75)
+    let w3 = vec3(2.15, -0.05, -0.75)
+    let w4 = vec3(3.25, -0.38, -2.35)
+    let w5 = vec3(3.25, -0.38, -1.65)
+    n = sym_quad(mut rom, at, n, w0, w1, w2, w3, 0.0)
+    n = sym_quad(mut rom, at, n, w3, w2, w4, w5, 1.0)
+    n = sym_quad(mut rom, at, n, w3, w2 - vec3(0.0, 0.08, 0.0), w1 - vec3(0.0, 0.12, 0.0), w0, 2.0)
+    n = sym_quad(mut rom, at, n, w5, w4, w2 - vec3(0.0, 0.08, 0.0), w3, 2.0)
+    // Glowing leading edge.
+    n = sym_quad(mut rom, at, n, w0 + vec3(0.0, 0.05, 0.05), w3 + vec3(0.0, 0.04, -0.03), w3 + vec3(0.0, 0.01, 0.10), w0 + vec3(0.0, 0.0, 0.16), 3.0)
+    // Twin fins, canted outward, both faces.
+    let f0 = vec3(0.58, 0.18, -0.95)
+    let f1 = vec3(0.62, 0.18, -2.05)
+    let f2 = vec3(1.05, 1.35, -2.45)
+    let f3 = vec3(1.0, 1.30, -1.95)
+    n = sym_quad(mut rom, at, n, f0, f3, f2, f1, 1.0)
+    n = sym_quad(mut rom, at, n, f0, f1, f2, f3, 0.0)
+    // Engines: housing boxes with glowing exhausts; guns under the wings.
+    for k in 0u32..2u32 {
+        let s = if k == 0u32 { -1.0 } else { 1.0 }
+        n = add_box(mut rom, at, n, vec3(s * 0.72, -0.10, -1.55), vec3(0.28, 0.26, 0.85), 1.0)
+        n = add_box(mut rom, at, n, vec3(s * 0.72, -0.10, -2.42), vec3(0.20, 0.18, 0.04), 3.0)
+        n = add_box(mut rom, at, n, vec3(s * 1.95, -0.16, -0.35), vec3(0.09, 0.09, 0.75), 2.0)
+    }
+    n
+}
+
+@no_alloc
+pub fn model(v: View, mut px: [u32], mut zb: [f32], rom: [f32], id: u32, pos: vec3, b: Basis, s: f32, sun: vec3, m: Mat) {
+    let first = rom[ROM_MESH + id * 2u32].trunc_i32().to_u32()
+    let n = rom[ROM_MESH + id * 2u32 + 1u32].trunc_i32().to_u32()
+    draw_mesh(v, mut px, mut zb, rom, first, n, pos, b, s, sun, m)
+}
