@@ -541,7 +541,7 @@ function _read_{m}(mem, ptr, handles) {{
         out.push_str(r#"  const _live = new WeakMap();
   function _borrow(handle, kind) {
     const entry = _live.get(handle);
-    if (entry?.kind !== kind) throw new TypeError("foreign or disposed " + kind + " handle");
+    if (entry?.kind !== kind || entry.taken) throw new TypeError("foreign or disposed " + kind + " handle");
     return entry.ptr;
   }
 "#);
@@ -557,12 +557,14 @@ function _read_{m}(mem, ptr, handles) {{
             handle_layouts.push((size, align));
             let _ = writeln!(out, r#"    {name}: (ptr) => {{
       const h = new {name}(ptr, () => {{
+        const entry = _live.get(h);
         _live.delete(h);
+        if (!entry.taken) host.call("{}", ptr);
         mem.slabFree(ptr, {size}, {align});
       }});
       _live.set(h, {{kind: "{name}", ptr}});
       return h;
-    }},"#);
+    }},"#, h.destroy_symbol);
         } else {
             let _ = writeln!(out, "    {name}: (id) => new {name}(id, exports.{}),", h.destroy_symbol);
         }
@@ -618,6 +620,7 @@ function _read_{m}(mem, ptr, handles) {{
         let _ = writeln!(out, "      const _scratch = [];");
         let _ = writeln!(out, "      try {{");
 
+        let mut taken = Vec::new();
         let mut wasm_args = Vec::new();
         let mut single_return = None;
         if let Some(id) = owned {
@@ -742,11 +745,15 @@ function _read_{m}(mem, ptr, handles) {{
                 }
                 AbiType::Handle(id) if slime => {
                     for (other, alias) in f.params[..pi].iter().enumerate() {
-                        if p.ty == alias.ty && (mode(pi) == Passing::MutRef || mode(other) == Passing::MutRef) {
+                        if p.ty == alias.ty && (mode(pi) != Passing::ReadRef || mode(other) != Passing::ReadRef) {
                             let _ = writeln!(out, r#"        if ({} === {}) throw new SlimeTrapError(SLIME_TRAP.EXCLUSIVITY, "aliased handle", "{}");"#, p.name, alias.name, f.export_symbol);
                         }
                     }
-                    wasm_args.push(format!(r#"_borrow({}, "{}")"#, p.name, module.handles[id.0].name));
+                    let _ = writeln!(out, r#"        const _owner{pi} = _borrow({}, "{}");"#, p.name, module.handles[id.0].name);
+                    wasm_args.push(format!("_owner{pi}"));
+                    if mode(pi) == Passing::Value {
+                        taken.push(&p.name);
+                    }
                 }
                 t if t.is_indirect_wasm() || mode(pi) != Passing::Value => {
                     let pl = layout_of(t)?;
@@ -784,6 +791,9 @@ function _read_{m}(mem, ptr, handles) {{
             }
         }
 
+        for name in &taken {
+            let _ = writeln!(out, "        _live.get({name}).taken = true;");
+        }
         let call = invoke(wasm_args);
         if owned.is_some() || indirect {
             if let Some((offset, accessor)) = single_return {
@@ -827,6 +837,9 @@ function _read_{m}(mem, ptr, handles) {{
             let _ = writeln!(out, "        {ret_stmt}");
         }
         let _ = writeln!(out, "      }} finally {{");
+        for name in &taken {
+            let _ = writeln!(out, "        if (_live.get({name})?.taken) {name}.dispose();");
+        }
         let _ = writeln!(
             out,
             "        for (let _k = _scratch.length - 1; _k >= 0; _k--) {{ const [p, s, a] = _scratch[_k]; mem.slabFree(p, s, a); }}"

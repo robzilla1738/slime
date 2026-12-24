@@ -38,3 +38,12 @@ pub fn live(b: Box) -> u32 {
     }
     count
 }
+
+@export("consume")
+pub fn consume(take b: Box) -> u32 { live(b) }
+
+@export("transfer")
+pub fn transfer(take first: Box, second: Box) -> Box {
+    assert live(second) == 0u32
+    first
+}

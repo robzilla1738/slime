@@ -992,6 +992,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 wasm_exports.push(f.name.clone());
             }
         }
+        if req.lib || req.target == BuildTarget::C {
+            crate::handles::bind(&mut mir, em, &mut wasm_exports)?;
+        }
     } else if req.target == BuildTarget::Web {
         for f in &mir.functions {
             if f.gpu_stage.is_none() && f.needs.is_empty() && !f.name.starts_with("__test_") {
@@ -1267,7 +1270,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             artifacts.push(archive_out.display().to_string());
 
             if let Some(ref em) = interop_opt {
-                let hdr = emit_slime_c_header(em, &CEmitOptions::default(), passing).map_err(|e| e.to_string())?;
+                let hdr = emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
+                    mir.structs.iter().find(|s| s.name == name).map(|s| {
+                        slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
+                    })
+                }).map_err(|e| e.to_string())?;
                 let hdr_path = out_dir.join(format!("{stem}.h"));
                 fs::write(&hdr_path, hdr)
                     .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;

@@ -3,6 +3,7 @@
 mod args;
 mod commands;
 mod debugging;
+mod handles;
 mod replay;
 mod templates;
 mod upgrade;
