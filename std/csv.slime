@@ -11,6 +11,8 @@
 //!   `InvalidBareCr` unless `allow_bare_cr = true`.
 //! - Trailing newline: optional on the final record; empty input produces zero records.
 //!   A trailing newline after the last record does not produce an empty phantom record.
+//! - Record limits count all raw bytes including both CRLF bytes. Field limits
+//!   count decoded bytes. Quoting and delimiters only contribute to the record.
 //! - Strict rejections:
 //!   - Unescaped `"` inside an unquoted field -> `QuoteInUnquotedField`
 //!   - Any byte other than delimiter/`\r`/`\n` after a closing `"` -> `TrailingDataAfterQuote`
@@ -78,7 +80,8 @@ pub struct CsvError {
 }
 
 /// Decoded CSV field metadata emitted when a field finishes.
-/// The decoded bytes (up to `CSV_FIELD_BUF_CAP`) are accessible in `parser.field_buf[0..field.len]`.
+/// Length and hash cover the entire decoded field. Only the first
+/// `min(len, CSV_FIELD_BUF_CAP)` bytes are retained until the next field starts.
 @copy
 pub struct CsvFieldInfo {
     pub record_idx: u64,
@@ -117,7 +120,7 @@ fn fnv1a_byte(h: u64, b: u8) -> u64 {
 ///
 /// Streaming contract:
 /// 1. For each byte in each input chunk, call `feed_byte(b)`.
-/// 2. After each `feed_byte(b)`, loop while `has_pending()` calling `drain_pending()`.
+/// 2. After each `feed_byte(b)`, loop while `has_pending_byte()` calling `drain_pending()`.
 /// 3. At EOF, loop calling `finish()` until `CsvEvent.Done` or `CsvEvent.Error`.
 @copy
 pub struct CsvParser {
@@ -166,12 +169,15 @@ impl CsvParser {
 
     @no_alloc
     fn fail(mut self, offset: usize, kind: CsvErrorKind) -> CsvEvent {
+        // CR has already emitted the final field. A malformed or oversized
+        // terminator belongs to that field, not to a nonexistent next one.
+        let field = if self.state == ST_PENDING_CR { self.field_idx - 1u32 } else { self.field_idx }
         self.state = ST_ERROR
         self.has_pending = false
         CsvEvent.Error(CsvError {
             offset,
             record_idx: self.record_idx,
-            field_idx: self.field_idx,
+            field_idx: field,
             kind,
         })
     }
@@ -257,6 +263,9 @@ impl CsvParser {
         // Handle pending CR (CRLF split across chunks) before charging new-record bytes.
         if self.state == ST_PENDING_CR {
             if b == 10u8 {
+                if self.record_bytes >= self.config.max_record_bytes {
+                    return self.fail(offset, .RecordTooLarge)
+                }
                 return self.complete_record()
             }
             if !self.config.allow_bare_cr {
@@ -269,10 +278,10 @@ impl CsvParser {
         }
 
         // Track raw bytes belonging to the current record.
-        self.record_bytes = self.record_bytes + 1usize
-        if self.record_bytes > self.config.max_record_bytes {
+        if self.record_bytes >= self.config.max_record_bytes {
             return self.fail(offset, .RecordTooLarge)
         }
+        self.record_bytes += 1usize
 
         let delim = self.config.delimiter
 
@@ -566,4 +575,19 @@ test "csv chunk and slice summaries agree at every split and reject short output
     let mut short = [z; 3]
     let Err(err) = parse_csv_slice_events(data, config, mut short) else { assert false; return }
     match err.kind { .OutputTooSmall => {}, _ => { assert false } }
+}
+
+test "CSV charges both CRLF bytes and reports the terminating field" {
+    let data = [120u8, 44u8, 121u8, 13u8, 10u8]
+    let z = CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+    let mut out = [z; 4]
+    let mut cfg = CsvConfig.rfc4180_default()
+    cfg.max_record_bytes = 4usize
+    let Err(limit) = parse_csv_slice_events(data, cfg, mut out) else { assert false; return }
+    assert limit.kind == .RecordTooLarge && limit.offset == 4usize && limit.field_idx == 1u32
+    let Err(cr) = parse_csv_slice_events(data[0usize..4usize], cfg, mut out) else { assert false; return }
+    assert cr.kind == .InvalidBareCr && cr.offset == 3usize && cr.field_idx == 1u32
+    cfg.max_record_bytes = 5usize
+    let Ok(n) = parse_csv_slice_events(data, cfg, mut out) else { assert false; return }
+    assert n == 4usize && out[2].kind == 2u32 && out[2].field_or_count == 2u32
 }

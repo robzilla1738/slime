@@ -1,0 +1,114 @@
+// Release-mode probe appended to the unmodified standard library sources.
+// A split larger than the input length selects the one-shot API.
+
+@export @no_alloc
+pub fn check_scalars(bytes: [u8], split: u32, replace: bool, mut out: [u32]) -> u64 {
+    let k = split.to_usize()
+    let policy = if replace { Utf8Policy.Replace } else { Utf8Policy.Strict }
+    let result = if k > bytes.len() {
+        decode_utf8_slice(bytes, 0usize, bytes.len(), policy, mut out)
+    } else {
+        decode_pair(bytes, k, policy, mut out)
+    }
+    match result {
+        Ok(n) => n.to_u64(),
+        Err(.InvalidUtf8(err)) => 4294967296u64 + err.byte_offset,
+        Err(.BufferTooSmall) => 8589934592u64,
+    }
+}
+
+@no_alloc
+fn decode_pair(bytes: [u8], k: usize, policy: Utf8Policy, mut out: [u32]) -> Result<usize, SliceUtf8Error> {
+    let mut decoder = Utf8Decoder.new(policy)
+    let n = feed_utf8_chunk(mut decoder, bytes[0usize..k], mut out, 0usize)?
+    let m = feed_utf8_chunk(mut decoder, bytes[k..bytes.len()], mut out, n)?
+    finish_utf8_chunk(mut decoder, mut out, m)
+}
+
+@no_alloc
+fn empty_event() -> CsvSummaryEvent {
+    CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+}
+
+@no_alloc
+fn csv_pair(bytes: [u8], k: usize, config: CsvConfig, mut events: [CsvSummaryEvent]) -> Result<usize, CsvError> {
+    let mut parser = CsvParser.new(config)
+    let n = feed_csv_chunk(mut parser, bytes[0usize..k], mut events, 0usize)?
+    let m = feed_csv_chunk(mut parser, bytes[k..bytes.len()], mut events, n)?
+    finish_csv_events(mut parser, mut events, m)
+}
+
+@export @no_alloc
+pub fn check_records(
+    bytes: [u8], split: u32, field_limit: u32, record_limit: u32, allow_cr: bool, mut out: [u64],
+) -> u32 {
+    let config = CsvConfig {
+        delimiter: 44u8, max_field_bytes: field_limit.to_usize(),
+        max_record_bytes: record_limit.to_usize(), allow_bare_cr: allow_cr,
+    }
+    let k = split.to_usize()
+    let mut events = [empty_event(); 128]
+    let result = if k > bytes.len() {
+        parse_csv_slice_events(bytes, config, mut events)
+    } else {
+        csv_pair(bytes, k, config, mut events)
+    }
+    match result {
+        Ok(n) => {
+            for i in 0usize..n {
+                let e = events[i]
+                let j = 5usize * i
+                out[j] = e.kind.to_u64()
+                out[j + 1usize] = e.record_idx
+                out[j + 2usize] = e.field_or_count.to_u64()
+                out[j + 3usize] = e.len.to_u64()
+                out[j + 4usize] = e.hash
+            }
+            n.to_u32()
+        },
+        Err(e) => {
+            out[0] = match e.kind {
+                .QuoteInUnquotedField => 4u64,
+                .TrailingDataAfterQuote => 5u64,
+                .UnclosedQuote => 6u64,
+                .InvalidBareCr => 7u64,
+                .FieldTooLarge => 8u64,
+                .RecordTooLarge => 9u64,
+                .OutputTooSmall => 10u64,
+                .InvalidConfig => 11u64,
+            }
+            out[1] = e.offset.to_u64()
+            out[2] = e.record_idx
+            out[3] = e.field_idx.to_u64()
+            out[4] = 0u64
+            1u32
+        },
+    }
+}
+
+// Each 512-byte block has 32 two-field records. Split a four-byte scalar
+// and the last CRLF, consume output, then reuse the same bounded storage.
+@export @no_alloc
+pub fn stream_blocks(bytes: [u8], rounds: u32) -> u64 {
+    assert bytes.len() == 512usize
+    let mut decoder = Utf8Decoder.new(Utf8Policy.Strict)
+    let mut parser = CsvParser.new(CsvConfig.rfc4180_default())
+    let mut events = [empty_event(); 128]
+    let mut scalars = [0u32; 513]
+    let mut total = 0u64
+    for round in 0u32..rounds {
+        let Ok(a) = feed_utf8_chunk(mut decoder, bytes[0usize..5usize], mut scalars, 0usize) else { return 0u64 }
+        let Ok(b) = feed_utf8_chunk(mut decoder, bytes[5usize..512usize], mut scalars, 0usize) else { return 0u64 }
+        assert a + b == 384usize && scalars[0] == 128512u32
+        let Ok(n) = feed_csv_chunk(mut parser, bytes[0usize..511usize], mut events, 0usize) else { return 0u64 }
+        assert n == 95usize && events[0].record_idx == round.to_u64() * 32u64
+        let Ok(m) = feed_csv_chunk(mut parser, bytes[511usize..512usize], mut events, 0usize) else { return 0u64 }
+        assert m == 1usize && events[0].kind == 2u32
+        total += (a + b).to_u64()
+    }
+    let Ok(end) = finish_utf8_chunk(mut decoder, mut scalars, 0usize) else { return 0u64 }
+    let Ok(done) = finish_csv_events(mut parser, mut events, 0usize) else { return 0u64 }
+    assert end == 0usize && done == 1usize && events[0].kind == 3u32
+    assert parser.record_idx == 32u64 * rounds.to_u64()
+    total + parser.record_idx
+}
