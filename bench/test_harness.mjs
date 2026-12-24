@@ -146,6 +146,9 @@ function expectProvenanceError(fn, expectedCode, label) {
   assert.deepEqual(b1, b2, "bootstrap CI must be deterministic");
   assert.ok(b1.geomean_ratio < 0.85 && b1.ci95_high < 0.9);
   assert.ok(b1.p_value_raw < 0.01);
+  const precise = bootstrapPairedRatioCI(ratios, { resamples: 10000, margin: 0.1, exactP: true });
+  assert.equal(precise.p_value_exact, 1 / 10001);
+  assert.equal(precise.p_value_raw, 0.0001);
 
   // Holm-Bonferroni step-down correction
   const holm = holmBonferroni(
@@ -161,6 +164,13 @@ function expectProvenanceError(fn, expectedCode, label) {
   assert.equal(holm[1].rejected, true); // 0.02 <= 0.05 / 2 = 0.025
   assert.equal(holm[1].p_value_holm, 0.04);
   assert.equal(holm[2].rejected, false);
+  const exactHolm = holmBonferroni([
+    { id: "near_boundary", p_value_raw: 0.0166666666 },
+    { id: "loss_1", p_value_raw: 0.9 },
+    { id: "loss_2", p_value_raw: 1 },
+  ], 0.05, { exact: true });
+  assert.equal(exactHolm[0].rejected, true);
+  assert.equal(exactHolm[0].p_value_holm, 0.0499999998);
 }
 
 // ============================================================================

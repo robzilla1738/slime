@@ -233,7 +233,8 @@ export function extractPairedBlockRatios(trials, slimeVariant, rivalVariant) {
  */
 export function bootstrapPairedRatioCI(
   ratios,
-  { resamples = 10000, alpha = 0.05, margin = 0.1, seed = DEFAULT_BOOTSTRAP_SEED } = {},
+  { resamples = 10000, alpha = 0.05, margin = 0.1, seed = DEFAULT_BOOTSTRAP_SEED,
+    exactP = false } = {},
 ) {
   if (!Array.isArray(ratios) || ratios.length === 0) {
     throw new Error("bootstrapPairedRatioCI requires at least one paired block ratio");
@@ -279,6 +280,7 @@ export function bootstrapPairedRatioCI(
     ci95_low: roundTo(ciLow, 4),
     ci95_high: roundTo(ciHigh, 4),
     p_value_raw: roundTo(pOneSided, 6),
+    ...(exactP ? { p_value_exact: pOneSided } : {}),
   };
 }
 
@@ -287,7 +289,7 @@ export function bootstrapPairedRatioCI(
  * Input: array of `{ id, p_value_raw }`.
  * Returns array preserving original input order with `p_value_holm` and `rejected`.
  */
-export function holmBonferroni(hypotheses, alpha = 0.05) {
+export function holmBonferroni(hypotheses, alpha = 0.05, { exact = false } = {}) {
   const k = hypotheses.length;
   if (k === 0) return [];
   const indexed = hypotheses.map((h, origIdx) => ({ ...h, origIdx }));
@@ -307,8 +309,8 @@ export function holmBonferroni(hypotheses, alpha = 0.05) {
     results[indexed[i].origIdx] = {
       id: indexed[i].id,
       p_value_raw: indexed[i].p_value_raw,
-      p_value_holm: roundTo(runningMax, 6),
-      alpha_threshold: roundTo(crit, 6),
+      p_value_holm: exact ? runningMax : roundTo(runningMax, 6),
+      alpha_threshold: exact ? crit : roundTo(crit, 6),
       rejected: stillRejecting,
     };
   }
