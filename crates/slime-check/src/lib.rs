@@ -9,5 +9,5 @@ mod checker;
 mod exhaust;
 pub mod ty;
 
-pub use checker::{check_module, check_module_for_target, resolve_hir_type, CheckResult, PointerWidth};
+pub use checker::{check_module, check_module_for_target, check_module_incremental, resolve_hir_type, CheckResult, PointerWidth};
 pub use ty::{FloatTy, InferKind, InferVar, IntTy, Ty, TypeCtx, VecElem};

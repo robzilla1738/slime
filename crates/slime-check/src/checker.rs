@@ -105,8 +105,38 @@ pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> 
     let mut checker = Checker::new(hir, pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
-    checker.check_all_items();
+    checker.check_all_items(&HashSet::new());
     checker.finish()
+}
+
+/// Rechecks a module using previously verified function and test bodies.
+///
+/// The caller must prove the supplied IDs still denote the same definitions, their
+/// bodies and dependencies are unchanged, and resolution and target layout agree.
+/// The old and new ranges are taken from the respective lowered modules. Restore
+/// zonked values only after solving this revision's fresh inference variables.
+pub fn check_module_incremental(
+    hir: &HirModule,
+    previous: &CheckResult,
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+) -> CheckResult {
+    let mut checker = Checker::new(hir, previous.pointer_width);
+    checker.collect_signatures();
+    checker.validate_type_contracts();
+    checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
+    let mut result = checker.finish();
+    for (_, old, new) in reusable {
+        assert_eq!(old.len(), new.len());
+        for (src, dst) in old.clone().zip(new.clone()) {
+            if let Some(ty) = previous.expr_types.get(&HirId(src)) {
+                result.expr_types.insert(HirId(dst), ty.clone());
+            }
+            if let Some(args) = previous.call_type_args.get(&HirId(src)) {
+                result.call_type_args.insert(HirId(dst), args.clone());
+            }
+        }
+    }
+    result
 }
 
 /// Single projection step in a [`PlacePath`].
@@ -821,7 +851,7 @@ impl<'a> Checker<'a> {
     // Top-level item checking
     // -------------------------------------------------------------------------
 
-    fn check_all_items(&mut self) {
+    fn check_all_items(&mut self, reused: &HashSet<DefId>) {
         let consts: Vec<_> = self.hir.consts.values().cloned().collect();
         for c in &consts {
             if let Some(ref val) = c.value {
@@ -836,13 +866,18 @@ impl<'a> Checker<'a> {
         let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
         fn_ids.sort();
         for def_id in fn_ids {
+            if reused.contains(&def_id) {
+                continue;
+            }
             if let Some(f) = self.hir.fns.get(&def_id).cloned() {
                 self.check_fn(&f);
             }
         }
 
-        let tests = self.hir.tests.clone();
-        for t in &tests {
+        for t in &self.hir.tests {
+            if reused.contains(&t.def_id) {
+                continue;
+            }
             self.in_test = true;
             self.cur_ret_ty = None;
             self.current_fn_params.clear();

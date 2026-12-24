@@ -643,6 +643,8 @@ pub enum HirVariantKind {
 /// Resolved function, method, or extern signature/body.
 #[derive(Clone, Debug)]
 pub struct HirFn {
+    /// Module-local node IDs allocated while lowering this definition.
+    pub node_ids: std::ops::Range<u32>,
     /// Function definition ID.
     pub def_id: DefId,
     /// Function name.
@@ -774,6 +776,8 @@ pub struct HirConst {
 /// Resolved `test "name" { ... }` block.
 #[derive(Clone, Debug)]
 pub struct HirTest {
+    /// Module-local node IDs allocated while lowering this definition.
+    pub node_ids: std::ops::Range<u32>,
     /// Definition ID.
     pub def_id: DefId,
     /// Test display name.

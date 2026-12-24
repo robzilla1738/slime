@@ -782,10 +782,12 @@ impl<'a> LowerCtx<'a> {
                         })
                         .unwrap_or_default();
                     self.push_scope();
+                    let first_node = self.next_hir_id;
                     let body = self.lower_block(&t.body);
                     self.pop_scope();
                     let idx = self.tests.len();
                     self.tests.push(HirTest {
+                        node_ids: first_node..self.next_hir_id,
                         def_id,
                         name: t.name.clone(),
                         needs,
@@ -877,6 +879,7 @@ impl<'a> LowerCtx<'a> {
         impl_generics: &[HirGenericParam],
         span: Span,
     ) -> HirFn {
+        let first_node = self.next_hir_id;
         let (fn_generics, tp_map) =
             self.lower_generic_params(&f.generics, impl_generics.len() as u32);
         let mut generics = impl_generics.to_vec();
@@ -934,6 +937,7 @@ impl<'a> LowerCtx<'a> {
         self.type_param_scopes.pop();
 
         HirFn {
+            node_ids: first_node..self.next_hir_id,
             def_id,
             name: f.name.name.clone(),
             vis,
