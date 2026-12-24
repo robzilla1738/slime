@@ -159,6 +159,90 @@ int main(void) {
 }
 
 #[test]
+fn c_record_result_keeps_six_slice_descriptors_and_mutable_slice() {
+    let dir = std::env::temp_dir().join(format!("slime-record-slices-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create slice ABI fixture");
+    fs::write(
+        dir.join("slices.slime"),
+        r#"
+@copy
+pub struct Summary {
+    pub a: u64, pub b: u32, pub c: u32,
+    pub d: u64, pub e: u32, pub f: u64,
+    pub gate: u32, pub other: u32, pub tail: u64,
+}
+@export
+pub fn summarize(a: [u64], b: [u32], c: [u32], d: [u64], e: [u32], f: [u64],
+                 gate: u32, other: u32, lo: u64, hi: u64) -> Summary {
+    Summary { a: a[0usize], b: b[0usize], c: c[0usize],
+              d: d[0usize], e: e[0usize], f: f[0usize],
+              gate: gate, other: other, tail: lo + hi }
+}
+@export
+pub fn copy_first(mut dst: [u32], src: [u32]) -> Summary {
+    dst[0usize] = src[0usize]
+    Summary { a: 0u64, b: dst[0usize], c: 0u32,
+              d: 0u64, e: 0u32, f: 0u64,
+              gate: 0u32, other: 0u32, tail: 0u64 }
+}
+"#,
+    )
+    .expect("write slice exports");
+    fs::write(
+        dir.join("client.c"),
+        r#"
+#include "slices.h"
+#include <assert.h>
+int main(void) {
+    uint64_t a[] = {11}, d[] = {44}, f[] = {66};
+    uint32_t b[] = {22}, c[] = {33}, e[] = {55}, dst[] = {0};
+    Summary s = summarize((SlimeSlice_U64){a,1}, (SlimeSlice_U32){b,1},
+                          (SlimeSlice_U32){c,1}, (SlimeSlice_U64){d,1},
+                          (SlimeSlice_U32){e,1}, (SlimeSlice_U64){f,1},
+                          7, 8, 9, 10);
+    assert(s.a == 11 && s.b == 22 && s.c == 33 && s.d == 44);
+    assert(s.e == 55 && s.f == 66 && s.gate == 7 && s.other == 8 && s.tail == 19);
+    Summary m = copy_first((SlimeMutSlice_U32){dst,1}, (SlimeSlice_U32){b,1});
+    assert(m.b == 22 && dst[0] == 22);
+    return 0;
+}
+"#,
+    )
+    .expect("write C caller");
+    run(Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir)
+        .args([
+            "build",
+            "slices.slime",
+            "--target",
+            "native",
+            "--lib",
+            "--release",
+            "--out",
+            ".",
+        ]));
+    for (compiler, standard, file) in [
+        ("cc", "-std=c11", "client.c"),
+        ("c++", "-std=c++17", "client.cpp"),
+    ] {
+        if file.ends_with(".cpp") {
+            fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
+        }
+        run(Command::new(compiler).current_dir(&dir).args([
+            standard,
+            "-Wall",
+            "-Werror",
+            "-O2",
+            file,
+            "libslices.a",
+            "-o",
+            "client",
+        ]));
+        run(&mut Command::new(dir.join("client")));
+    }
+}
+
+#[test]
 fn c_tagged_values_translate_payloads_and_validate_tags() {
     let dir = std::env::temp_dir().join(format!("slime-tags-{}", std::process::id()));
     fs::create_dir(&dir).expect("create tagged value fixture");

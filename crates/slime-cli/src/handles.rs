@@ -57,11 +57,6 @@ pub fn bind(
         let func = &mir.functions[original];
         let record = |ty: &AbiType| native && is_record(ty);
         let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
-        let takes = |i: usize| {
-            by_value(i)
-                && (matches!(export.params[i].ty, AbiType::Handle(_))
-                    || record(&export.params[i].ty))
-        };
         let indirect_result = record(&export.ret) || matches!(export.ret, AbiType::Handle(_));
         let c_entry = record(&export.ret)
             || export
@@ -69,6 +64,12 @@ pub fn bind(
                 .iter()
                 .enumerate()
                 .any(|(i, p)| record(&p.ty) && (by_value(i) || needs_conversion(api, &p.ty)));
+        let takes = |i: usize| {
+            (c_entry && export.params[i].ty.is_fat_ptr())
+                || (by_value(i)
+                    && (matches!(export.params[i].ty, AbiType::Handle(_))
+                        || record(&export.params[i].ty)))
+        };
         if !c_entry && !indirect_result && !(0..func.param_count).any(takes) {
             continue;
         }
@@ -120,23 +121,54 @@ pub fn bind(
         wrapper.is_pub = true;
         wrapper.needs = func.needs.clone();
         let mut args = Vec::new();
+        let mut borrows = Vec::new();
+        let mut borrowed_args = Vec::new();
         for (i, p) in func.param_locals().iter().enumerate() {
-            let ty = if takes(i) {
+            let fat_ptr_entry = c_entry && export.params[i].ty.is_fat_ptr();
+            let descriptor = match &p.ty {
+                Type::Ref { inner, .. } if fat_ptr_entry => inner.as_ref().clone(),
+                _ => p.ty.clone(),
+            };
+            // A one-field tuple keeps the private descriptor address from
+            // being reclassified as a public by-value slice reference.
+            let ty = if fat_ptr_entry {
+                pointer(Type::Tuple(vec![descriptor.clone()]))
+            } else if takes(i) {
                 pointer(p.ty.clone())
             } else {
                 p.ty.clone()
             };
             let id = wrapper.add_param(&p.name, ty, takes(i) || p.mutable, p.span);
-            args.push(if takes(i) {
+            args.push(if fat_ptr_entry {
+                let place = Place::local(id).deref().field(0);
+                if let Type::Ref { mutable, .. } = &p.ty {
+                    borrowed_args.push((i, p.name.clone(), p.ty.clone(), *mutable, place, p.span));
+                    Operand::Const(ConstValue::Unit)
+                } else {
+                    Operand::Move(place)
+                }
+            } else if takes(i) {
                 Operand::Move(Place::local(id).deref())
             } else {
                 Operand::move_local(id)
             });
         }
+        for (i, name, ty, mutable, place, span) in borrowed_args {
+            let borrowed = wrapper.add_local(&format!("{name}_view"), ty, true, span);
+            borrows.push(Statement::Assign {
+                place: Place::local(borrowed),
+                rvalue: slime_mir::Rvalue::Borrow { mutable, place },
+                span,
+            });
+            args[i] = Operand::move_local(borrowed);
+        }
         let result = (wrapper.ret_ty != Type::Unit)
             .then(|| wrapper.add_local("result", func.ret_ty.clone(), true, span));
         let entry = wrapper.add_block();
         let next = wrapper.add_block();
+        for borrow in borrows {
+            wrapper.block_mut(entry).push(borrow);
+        }
         wrapper.block_mut(entry).set_term(Terminator::Call {
             callee: Operand::FuncRef(func.id),
             args,
@@ -234,6 +266,12 @@ fn c_record_entry(
             }
             private.push("void *".into());
             args.push(bytes);
+        } else if p.ty.is_fat_ptr() {
+            // The public C ABI keeps `(ptr, len)` by value. Pass its address
+            // across the private Slime boundary so platform register packing
+            // cannot disagree with the generated MIR function signature.
+            private.push(format!("{ty} *"));
+            args.push(format!("&a{i}"));
         } else if !matches!(mode, Type::Ref { .. }) && is_record(&p.ty) {
             private.push(format!("{ty} *"));
             args.push(format!("&a{i}"));
