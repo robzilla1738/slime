@@ -58,10 +58,13 @@ static void init_empty_stream(SlimeStream *s) {
 }
 
 int slime_stream_open_fd(SlimeStream *out, int fd, int owns_fd) {
-    if (!out || fd < 0) {
+    if (!out) {
         return SLIME_STREAM_ERR_INVALID;
     }
     init_empty_stream(out);
+    if (fd < 0) {
+        return SLIME_STREAM_ERR_INVALID;
+    }
     out->fd = fd;
     out->owns_fd = owns_fd ? 1 : 0;
     out->closed = 0;
@@ -80,6 +83,10 @@ int slime_stream_cleanup_errno(const SlimeStream *s) {
     return s ? s->cleanup_errno : 0;
 }
 
+int slime_stream_unlink_errno(const SlimeStream *s) {
+    return s ? s->unlink_errno : 0;
+}
+
 int slime_stream_open_stdin(SlimeStream *out) {
     return slime_stream_open_fd(out, STDIN_FILENO, 0);
 }
@@ -93,10 +100,13 @@ int slime_stream_open_stderr(SlimeStream *out) {
 }
 
 int slime_stream_open_read(SlimeStream *out, const char *path) {
-    if (!out || !path || path[0] == '\0') {
+    if (!out) {
         return SLIME_STREAM_ERR_INVALID;
     }
     init_empty_stream(out);
+    if (!path || path[0] == '\0') {
+        return SLIME_STREAM_ERR_INVALID;
+    }
     int fd;
     do {
         fd = open(path, O_RDONLY);
@@ -112,10 +122,13 @@ int slime_stream_open_read(SlimeStream *out, const char *path) {
 }
 
 int slime_stream_open_temp_write(SlimeStream *out, const char *final_path) {
-    if (!out || !final_path || final_path[0] == '\0') {
+    if (!out) {
         return SLIME_STREAM_ERR_INVALID;
     }
     init_empty_stream(out);
+    if (!final_path || final_path[0] == '\0') {
+        return SLIME_STREAM_ERR_INVALID;
+    }
     size_t flen = strlen(final_path);
     if (flen >= SLIME_STREAM_PATH_MAX - 32u) {
         return SLIME_STREAM_ERR_INVALID;
@@ -151,6 +164,9 @@ int slime_stream_read_chunk(SlimeStream *s, uint8_t *buf, size_t cap, size_t *ou
     if (!s || s->closed || s->fd < 0 || (!buf && cap > 0)) {
         return SLIME_STREAM_ERR_INVALID;
     }
+    if (s->is_temp && s->last_errno) {
+        return map_errno(s->last_errno);
+    }
     if (cap == 0) {
         return SLIME_STREAM_OK;
     }
@@ -175,7 +191,16 @@ int slime_stream_write_all(SlimeStream *s, const uint8_t *buf, size_t len, size_
     if (out_written) {
         *out_written = 0;
     }
-    if (!s || s->closed || s->fd < 0 || (!buf && len > 0)) {
+    if (!s || s->closed || s->fd < 0) {
+        return SLIME_STREAM_ERR_INVALID;
+    }
+    if (s->is_temp && s->last_errno) {
+        return map_errno(s->last_errno);
+    }
+    if (!buf && len > 0) {
+        if (s->is_temp) {
+            s->last_errno = EINVAL;
+        }
         return SLIME_STREAM_ERR_INVALID;
     }
     size_t done = 0;
@@ -206,98 +231,68 @@ int slime_stream_write_all(SlimeStream *s, const uint8_t *buf, size_t len, size_
     return SLIME_STREAM_OK;
 }
 
-static int close_fd_raw(int fd) {
-    /* On Linux/POSIX.1-2008, close() always releases the fd even on EINTR;
-     * retrying close() in multithreaded programs risks closing a reused fd. */
-    int rc = close(fd);
-    if (rc < 0 && errno == EINTR) {
-        return 0;
+/* Keep the first failure and the first cleanup failure in occurrence order.
+ * Never replace a failed close with a later failed unlink. */
+static int record_failure(SlimeStream *s, int error) {
+    if (!s->last_errno) {
+        s->last_errno = error;
+        return map_errno(error);
     }
-    return rc;
+    if (!s->cleanup_errno) {
+        s->cleanup_errno = error;
+    }
+    return SLIME_STREAM_ERR_COMBINED;
 }
 
-int slime_stream_commit_and_close(SlimeStream *s, int do_fsync) {
-    if (!s || s->closed || s->fd < 0) {
+static int finish_stream(SlimeStream *s, int commit, int do_fsync) {
+    if (!s) {
         return SLIME_STREAM_ERR_INVALID;
     }
-    int primary = SLIME_STREAM_OK;
-    if (do_fsync) {
-        int frc;
+    if (s->closed) {
+        return commit ? SLIME_STREAM_ERR_INVALID : SLIME_STREAM_OK;
+    }
+    if (s->fd < 0) {
+        return SLIME_STREAM_ERR_INVALID;
+    }
+    int status = commit && s->last_errno ? map_errno(s->last_errno) : SLIME_STREAM_OK;
+    if (commit && do_fsync && status == SLIME_STREAM_OK) {
+        int rc;
         do {
-            frc = fsync(s->fd);
-        } while (frc < 0 && errno == EINTR);
-        if (frc < 0) {
-            s->last_errno = errno;
-            primary = map_errno(errno);
+            rc = fsync(s->fd);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            status = record_failure(s, errno);
         }
     }
-    if (s->owns_fd) {
-        if (close_fd_raw(s->fd) != 0) {
-            int ce = errno;
-            if (primary == SLIME_STREAM_OK) {
-                s->last_errno = ce;
-                primary = map_errno(ce);
-            } else {
-                s->cleanup_errno = ce;
-                primary = SLIME_STREAM_ERR_COMBINED;
-            }
-        }
+    /* Retrying close, even on EINTR, may close an unrelated reused fd.
+     * A close failure still forbids publication. */
+    if (s->owns_fd && close(s->fd) != 0) {
+        status = record_failure(s, errno);
     }
     s->fd = -1;
     s->closed = 1;
 
     if (s->is_temp) {
-        if (primary == SLIME_STREAM_OK) {
-            if (rename(s->temp_path, s->final_path) != 0) {
-                s->last_errno = errno;
-                primary = map_errno(errno);
-                if (unlink(s->temp_path) != 0 && errno != ENOENT) {
-                    s->cleanup_errno = errno;
-                    primary = SLIME_STREAM_ERR_COMBINED;
-                }
-            }
+        if (commit && status == SLIME_STREAM_OK && rename(s->temp_path, s->final_path) != 0) {
+            status = record_failure(s, errno);
+        }
+        if ((!commit || status != SLIME_STREAM_OK) && unlink(s->temp_path) != 0 && errno != ENOENT) {
+            s->unlink_errno = errno;
+            status = record_failure(s, s->unlink_errno);
         } else {
-            if (unlink(s->temp_path) != 0 && errno != ENOENT) {
-                s->cleanup_errno = errno;
-                primary = SLIME_STREAM_ERR_COMBINED;
-            }
+            s->temp_path[0] = '\0';
         }
         s->is_temp = 0;
-        s->temp_path[0] = '\0';
     }
-    return primary;
+    return status;
+}
+
+int slime_stream_commit_and_close(SlimeStream *s, int do_fsync) {
+    return finish_stream(s, 1, do_fsync);
 }
 
 int slime_stream_cancel_and_close(SlimeStream *s) {
-    if (!s) {
-        return SLIME_STREAM_ERR_INVALID;
-    }
-    if (s->closed) {
-        return SLIME_STREAM_OK;
-    }
-    int status = SLIME_STREAM_OK;
-    if (s->owns_fd && s->fd >= 0) {
-        if (close_fd_raw(s->fd) != 0) {
-            s->last_errno = errno;
-            status = map_errno(errno);
-        }
-    }
-    s->fd = -1;
-    s->closed = 1;
-    if (s->is_temp && s->temp_path[0] != '\0') {
-        if (unlink(s->temp_path) != 0 && errno != ENOENT) {
-            if (status == SLIME_STREAM_OK) {
-                s->last_errno = errno;
-                status = map_errno(errno);
-            } else {
-                s->cleanup_errno = errno;
-                status = SLIME_STREAM_ERR_COMBINED;
-            }
-        }
-        s->is_temp = 0;
-        s->temp_path[0] = '\0';
-    }
-    return status;
+    return finish_stream(s, 0, 0);
 }
 
 int slime_stream_close(SlimeStream *s) {

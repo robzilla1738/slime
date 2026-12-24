@@ -41,6 +41,7 @@ typedef struct SlimeStream {
     int  cleanup_errno;
     char temp_path[SLIME_STREAM_PATH_MAX];
     char final_path[SLIME_STREAM_PATH_MAX];
+    int  unlink_errno;
 } SlimeStream;
 
 typedef struct SlimeLineReader {
@@ -79,12 +80,18 @@ int slime_stream_open_temp_write(SlimeStream *out, const char *final_path);
 /* Inspect captured POSIX errno values (0 when none). */
 int slime_stream_last_errno(const SlimeStream *s);
 int slime_stream_cleanup_errno(const SlimeStream *s);
+/* Always records failed temporary-file removal, including a third failure
+ * after a primary error and a close error. temp_path identifies the residue. */
+int slime_stream_unlink_errno(const SlimeStream *s);
 
 /* Bounded chunk read and partial-write loop (handles EINTR & EPIPE). */
 int slime_stream_read_chunk(SlimeStream *s, uint8_t *buf, size_t cap, size_t *out_read);
 int slime_stream_write_all(SlimeStream *s, const uint8_t *buf, size_t len, size_t *out_written);
 
-/* Cleanup / commit lifecycle. Uncommitted temp streams are always unlinked on cancel/close. */
+/* A failed write poisons temporary output. Commit cannot publish it.
+ * Cancel/close report cleanup status, preserving earlier I/O errors for
+ * inspection. COMBINED retains the primary and first cleanup errno values.
+ * A stream is closed exactly once. Repeated cancel/close calls are no-ops. */
 int slime_stream_commit_and_close(SlimeStream *s, int do_fsync);
 int slime_stream_cancel_and_close(SlimeStream *s);
 int slime_stream_close(SlimeStream *s);

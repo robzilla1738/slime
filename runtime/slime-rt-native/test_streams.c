@@ -84,6 +84,68 @@ static void check_failed_sync(const char *path) {
     assert(!file_exists(temp) && !file_exists(path));
 }
 
+/* Preserve the real partial file but force the next write through a
+ * pipe with no reader, so write fails while close can still succeed. */
+static void fail_after_prefix(SlimeStream *out, const char *path) {
+    size_t written;
+    int fds[2];
+    assert(slime_stream_open_temp_write(out, path) == SLIME_STREAM_OK);
+    assert(slime_stream_write_all(out, (const uint8_t *)"prefix", 6, &written) == SLIME_STREAM_OK);
+    assert(written == 6);
+    assert(pipe(fds) == 0);
+    assert(close(fds[0]) == 0);
+    assert(dup2(fds[1], out->fd) == out->fd);
+    assert(close(fds[1]) == 0);
+    assert(slime_stream_write_all(out, (const uint8_t *)"x", 1, &written) == SLIME_STREAM_ERR_BROKEN_PIPE);
+    assert(written == 0 && slime_stream_last_errno(out) == EPIPE);
+}
+
+static void check_failure_order(const char *path) {
+    SlimeStream out;
+    assert(slime_stream_open_fd(&out, -1, 1) == SLIME_STREAM_ERR_INVALID);
+    assert(slime_stream_cancel_and_close(&out) == SLIME_STREAM_OK);
+    assert(slime_stream_open_temp_write(&out, "") == SLIME_STREAM_ERR_INVALID);
+    assert(slime_stream_close(&out) == SLIME_STREAM_OK);
+
+    char temp[SLIME_STREAM_PATH_MAX];
+    assert(slime_stream_open_temp_write(&out, path) == SLIME_STREAM_OK);
+    memcpy(temp, out.temp_path, sizeof(temp));
+    assert(slime_stream_write_all(&out, NULL, 1, NULL) == SLIME_STREAM_ERR_INVALID);
+    assert(slime_stream_commit_and_close(&out, 0) == SLIME_STREAM_ERR_IO);
+    assert(slime_stream_last_errno(&out) == EINVAL && !file_exists(temp) && !file_exists(path));
+
+    fail_after_prefix(&out, path);
+    memcpy(temp, out.temp_path, sizeof(temp));
+    assert(slime_stream_commit_and_close(&out, 0) == SLIME_STREAM_ERR_BROKEN_PIPE);
+    assert(slime_stream_cleanup_errno(&out) == 0 && !file_exists(temp) && !file_exists(path));
+
+    for (int commit = 0; commit <= 1; ++commit) {
+        fail_after_prefix(&out, path);
+        memcpy(temp, out.temp_path, sizeof(temp));
+        assert(close(out.fd) == 0);
+        int status = commit ? slime_stream_commit_and_close(&out, 1) : slime_stream_cancel_and_close(&out);
+        assert(status == SLIME_STREAM_ERR_COMBINED);
+        assert(slime_stream_last_errno(&out) == EPIPE && slime_stream_cleanup_errno(&out) == EBADF);
+        assert(!file_exists(temp) && !file_exists(path));
+        assert(slime_stream_close(&out) == SLIME_STREAM_OK);
+        assert(slime_stream_commit_and_close(&out, 0) == SLIME_STREAM_ERR_INVALID);
+        assert(slime_stream_last_errno(&out) == EPIPE && slime_stream_cleanup_errno(&out) == EBADF);
+    }
+
+    fail_after_prefix(&out, path);
+    memcpy(temp, out.temp_path, sizeof(temp));
+    assert(close(out.fd) == 0);
+    /* A regular file cannot be the parent of another path. */
+    assert(strlen(temp) + sizeof("/child") <= sizeof(out.temp_path));
+    strcat(out.temp_path, "/child");
+    assert(slime_stream_cancel_and_close(&out) == SLIME_STREAM_ERR_COMBINED);
+    assert(slime_stream_last_errno(&out) == EPIPE);
+    assert(slime_stream_cleanup_errno(&out) == EBADF);
+    assert(slime_stream_unlink_errno(&out) == ENOTDIR);
+    assert(out.temp_path[0] && !file_exists(path));
+    assert(unlink(temp) == 0);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "/tmp";
     assert(slime_stream_ignore_sigpipe() == SLIME_STREAM_OK);
@@ -149,6 +211,7 @@ int main(int argc, char **argv) {
     SlimeDirectory missing_dir;
     assert(slime_directory_open(&missing_dir, path_in) == SLIME_STREAM_ERR_NOENT);
     check_failed_sync(path_in);
+    check_failure_order(path_in);
 
     /* 3. Cancel temp-file leaves ZERO temp file and ZERO target file! */
     char path_cancel[1024];
