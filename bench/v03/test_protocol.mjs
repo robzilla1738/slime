@@ -1,6 +1,7 @@
 // Exercise registration and correction on synthetic times. No performance trial.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { parseDspAudit } from "../lib/dsp_audit.mjs";
 import { balancedBlockOrder, blockCycleLength, bootstrapPairedRatioCI } from "../lib/stats.mjs";
 import { summarizeRunData } from "../summarize_run.mjs";
 import { correctPrimaryFamily, protocol, protocolSha256 } from "./protocol.mjs";
@@ -71,3 +72,14 @@ assert.equal(bootstrapPairedRatioCI([0.5], { resamples: 97 }).p_value_raw, 0.010
 rows.at(-1).stratum = "wrong_distribution";
 assert.throws(() => summary(manifest), /incomplete balanced blocks/);
 console.log("schema 5 precision, registered primary slots and negative controls passed");
+
+const historical = [64, 128, 256].map(n =>
+  `DSP 48kHz ${n}f (budget ${(n / 48).toFixed(3)}ms): p50=0.01ms p95=0.02ms p99=0.03ms worst=0.05ms underruns=0`
+).join("\n");
+const complete = [historical, ...[64, 128, 256].map(n => `DSP ${n}f p999_ns=43000 max_ns=50000`),
+  "DSP 900 callbacks: host_allocations=0"].join("\n");
+assert.equal(parseDspAudit(historical)["64f"].p999_ns, undefined);
+assert.equal(parseDspAudit(complete)["64f"].p999_ns, 43000);
+assert.throws(() => parseDspAudit(complete.replace("50000", "1333334")), /invalid DSP tail/);
+assert.throws(() => parseDspAudit(complete.replace("host_allocations=0", "host_allocations=1")), /allocating/);
+assert.throws(() => parseDspAudit(complete.replace("underruns=0", "underruns=1")), /invalid DSP gate/);

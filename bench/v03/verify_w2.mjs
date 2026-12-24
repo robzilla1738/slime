@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseTrialsJsonl, summarizeRunData } from "../summarize_run.mjs";
+import { dspLog, parseDspAudit } from "../lib/dsp_audit.mjs";
 import { sha256File } from "../lib/provenance.mjs";
 import { registeredManifestSha256, verifyContractManifest } from "./evaluate.mjs";
 import { oracleW2StableFilter } from "./oracles/oracles.mjs";
@@ -66,6 +67,11 @@ export function readVerifiedRun(dir) {
   if (manifest.schema_version === 5) {
     verifyProtocolManifest(manifest);
     assert.equal(manifest.base_contract_revision, registration.contract_revision);
+    if (manifest.cranelift_jit_dsp_release || manifest.dsp_log_sha256) {
+      const log = path.join(dir, dspLog);
+      assert.equal(sha256File(log), manifest.dsp_log_sha256, "DSP audit log digest");
+      assert.deepEqual(parseDspAudit(fs.readFileSync(log, "utf8")), manifest.cranelift_jit_dsp_release);
+    }
     const directory = path.join(dir, "artifacts");
     const probes = verifyParserInputs(directory, parserCases());
     assert.deepEqual(manifest.parser_probes, probes, "W4 tuple evidence");

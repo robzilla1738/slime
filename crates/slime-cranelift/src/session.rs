@@ -625,33 +625,35 @@ impl LiveSession {
     }
 
     fn dispatch_host_args(
-        &mut self,
+        host: &mut JitHostState,
+        max_call_depth: u32,
         epoch: &PinnedEpoch,
         func_id: FuncId,
         caps: &mut dyn CapabilityProvider,
         raw_args: &[u64],
         ret_buf: &mut AlignedBuf,
     ) -> Result<(), CraneliftError> {
-        let prev_host_mod = Arc::clone(&self.host.module);
-        self.host.module = Arc::clone(&epoch.inner.module);
-        let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
+        // call_with_host_args pins the current epoch while it exclusively
+        // owns the session. Publishing a swap updates host.module as well.
+        // Explicit older-epoch calls use call_in_epoch and restore the host.
+        debug_assert!(Arc::ptr_eq(&host.module, &epoch.inner.module));
+        let mut caps_slot = std::mem::take(&mut host.caps_slot);
         let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
-            self.host.caps_slot = std::mem::take(installed);
+            host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
                 &epoch.inner.dispatch,
-                &mut self.host,
-                self.options.max_call_depth,
+                host,
+                max_call_depth,
                 |ctx_ptr| {
                     let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf.as_bytes_mut());
                     (st, read_trap_span(ctx_ptr))
                 },
             );
-            *installed = std::mem::take(&mut self.host.caps_slot);
+            *installed = std::mem::take(&mut host.caps_slot);
             res
         });
-        self.host.caps_slot = caps_slot;
-        let flush_res = self.host.end_invocation();
-        self.host.module = prev_host_mod;
+        host.caps_slot = caps_slot;
+        let flush_res = host.end_invocation();
 
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
@@ -682,7 +684,7 @@ impl LiveSession {
         caps: &mut dyn CapabilityProvider,
     ) -> Result<Value, CraneliftError> {
         let epoch = self.pin_epoch();
-        let module = Arc::clone(&epoch.inner.module);
+        let module = epoch.inner.module.as_ref();
         let func = module
             .functions
             .get(func_id.index())
@@ -697,26 +699,22 @@ impl LiveSession {
         }
         if func.is_no_alloc {
             if self.callback.as_ref().is_none_or(|frame| frame.id != func_id) {
-                self.callback = CallbackFrame::new(&module, func_id, func);
+                self.callback = CallbackFrame::new(module, func_id, func);
             }
-            if let Some(mut frame) = self.callback.take() {
-                if frame.prepare(&module, args).is_some() {
-                    let outcome = self.dispatch_host_args(
-                        &epoch, func_id, caps, &frame.raw, &mut frame.result,
-                    );
-                    let result = outcome.and_then(|()| {
-                        frame.finish(&module, &func.ret_ty, args).map_err(|code| {
-                            CraneliftError::Trap {
-                                code,
-                                message: "failed to decode callback result".into(),
-                                span: Span::synthetic(),
-                            }
-                        })
+            if let Some(frame) = self.callback.as_mut() {
+                if frame.prepare(module, args).is_some() {
+                    Self::dispatch_host_args(
+                        &mut self.host, self.options.max_call_depth, &epoch, func_id,
+                        caps, &frame.raw, &mut frame.result,
+                    )?;
+                    return frame.finish(module, &func.ret_ty, args).map_err(|code| {
+                        CraneliftError::Trap {
+                            code,
+                            message: "failed to decode callback result".into(),
+                            span: Span::synthetic(),
+                        }
                     });
-                    self.callback = Some(frame);
-                    return result;
                 }
-                self.callback = Some(frame);
             }
         }
 
@@ -768,7 +766,7 @@ impl LiveSession {
                 };
                 raw_args.push(raw);
             } else {
-                let sz = type_size_abi(&module, ty).map_err(|e| {
+                let sz = type_size_abi(module, ty).map_err(|e| {
                     self.host.release_tables(&arg_table_ids);
                     CraneliftError::Compile(e)
                 })? as usize;
@@ -776,7 +774,7 @@ impl LiveSession {
                 let path = vec![pi];
                 if let Err(err) = marshal_host_arg(
                     &mut self.host,
-                    &module,
+                    module,
                     ty,
                     arg,
                     buf.as_bytes_mut(),
@@ -793,13 +791,16 @@ impl LiveSession {
             }
         }
 
-        let ret_sz = type_size_abi(&module, &ret_ty).map_err(|e| {
+        let ret_sz = type_size_abi(module, &ret_ty).map_err(|e| {
             self.host.release_tables(&arg_table_ids);
             CraneliftError::Compile(e)
         })? as usize;
         let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
 
-        let outcome = self.dispatch_host_args(&epoch, func_id, caps, &raw_args, &mut ret_buf);
+        let outcome = Self::dispatch_host_args(
+            &mut self.host, self.options.max_call_depth, &epoch, func_id,
+            caps, &raw_args, &mut ret_buf,
+        );
         drop(header_bufs);
         if let Err(err) = outcome {
             self.host.release_tables(&arg_table_ids);
@@ -815,11 +816,11 @@ impl LiveSession {
                 continue;
             };
             if let HostArg::Slice { elems, .. } = target {
-                let Some(stride) = array_elem_stride(&module, &elem_ty) else {
+                let Some(stride) = array_elem_stride(module, &elem_ty) else {
                     self.host.release_tables(&arg_table_ids);
                     return Err(CraneliftError::Compile("invalid slice stride".into()));
                 };
-                let esize = type_size_abi(&module, &elem_ty).map_err(|e| {
+                let esize = type_size_abi(module, &elem_ty).map_err(|e| {
                     self.host.release_tables(&arg_table_ids);
                     CraneliftError::Compile(e)
                 })? as usize;
@@ -831,7 +832,7 @@ impl LiveSession {
                         self.host.release_tables(&arg_table_ids);
                         CraneliftError::Compile("slice writeback out of bounds".into())
                     })?;
-                    *slot = unmarshal_value(&module, &elem_ty, slice, &|id| {
+                    *slot = unmarshal_value(module, &elem_ty, slice, &|id| {
                         self.host.fetch_table(id)
                     })
                     .map_err(|code| {

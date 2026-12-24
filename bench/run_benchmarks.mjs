@@ -21,6 +21,7 @@ import {
   ProvenanceError,
   resolveAndVerifySlimeCli,
 } from "./lib/provenance.mjs";
+import { dspLog, recordDspAudit } from "./lib/dsp_audit.mjs";
 import { balancedBlockOrder, blockCycleLength } from "./lib/stats.mjs";
 import { protocol, protocolSha256, verifyProtocol } from "./v03/protocol.mjs";
 import { parserCases, parserWorkloads, verifyParserInputs } from "./v03/w4_inputs.mjs";
@@ -725,27 +726,7 @@ async function main() {
       ];
       invocations.push({ kind: "jit_audit", argv: ["cargo", ...jitCmd] });
       const jitRes = spawnSync("cargo", jitCmd, { cwd: opts.compilerRoot, encoding: "utf8" });
-      if (jitRes.status !== 0) {
-        throw new Error(`Cranelift DSP audit failed:\n${jitRes.stdout}\n${jitRes.stderr}`);
-      }
-      const jitCombined = `${jitRes.stdout}\n${jitRes.stderr}`;
-      jitDsp = {};
-      for (const line of jitCombined.split("\n")) {
-        const m = line.match(
-          /DSP 48kHz (\d+)f \(budget ([\d.]+)ms\): p50=([\d.]+)ms p95=([\d.]+)ms p99=([\d.]+)ms worst=([\d.]+)ms underruns=(\d+)/,
-        );
-        if (m) {
-          jitDsp[`${m[1]}f`] = {
-            frames: Number(m[1]),
-            budget_ms: Number(m[2]),
-            p50_ms: Number(m[3]),
-            p95_ms: Number(m[4]),
-            p99_ms: Number(m[5]),
-            worst_ms: Number(m[6]),
-            underruns: Number(m[7]),
-          };
-        }
-      }
+      jitDsp = recordDspAudit(outDir, jitRes);
     }
 
     trialStream.end();
@@ -811,6 +792,7 @@ async function main() {
       },
       invocations,
       cranelift_jit_dsp_release: jitDsp,
+      ...(jitDsp ? { dsp_log_sha256: sha256File(path.join(outDir, dspLog)) } : {}),
     };
     fs.writeFileSync(path.join(outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   } finally {
@@ -838,7 +820,7 @@ async function main() {
     );
     fs.mkdirSync(path.dirname(archiveDir), { recursive: true });
     fs.mkdirSync(archiveDir);
-    for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
+    for (const fname of ["manifest.json", "trials.jsonl", "summary.json", ...(jitDsp ? [dspLog] : [])]) {
       fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
     }
     if (kernels) fs.cpSync(buildTmp, path.join(archiveDir, "artifacts"), { recursive: true });

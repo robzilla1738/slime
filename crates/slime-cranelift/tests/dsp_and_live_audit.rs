@@ -5,6 +5,16 @@
 
 mod support;
 
+// The two FFI boundaries are restricted to this integration-test executable.
+#[allow(unsafe_code)]
+#[path = "../src/trampoline/allocation_probe.rs"]
+mod allocation_probe;
+#[allow(unsafe_code)]
+#[path = "support/callback_clock.rs"]
+mod callback_clock;
+
+use callback_clock::{thread_cpu, Events};
+
 use std::time::{Duration, Instant};
 
 use slime_cranelift::{CraneliftError, HostArg, JitOptions, LiveSession, VerifyMode};
@@ -361,6 +371,8 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
     // Every measured miss still fails the audit, regardless of block size.
     let mut probe = support::Probe::new();
     let mut total_underruns = 0;
+    let mut host_allocations = 0;
+    let trace_events = std::env::var_os("SLIME_SCHED_TRACE").as_deref() == Some("1".as_ref());
     for frames in [64usize, 128, 256] {
         let budget = Duration::from_secs_f64((frames as f64) / (SAMPLE_RATE as f64));
         let mut args = [
@@ -379,15 +391,24 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
         let mut samples = Vec::with_capacity(300);
         let mut underruns = 0usize;
         let mut last_peak = 0.0f32;
-        let mut slowest = (0, Duration::ZERO, None);
+        let mut details = Vec::with_capacity(300);
+        let mut cpu_samples = Vec::with_capacity(300);
         for index in 0..300 {
             let start = probe.read();
+            let events = trace_events.then(Events::read).flatten();
+            let allocations_before = allocation_probe::calls();
+            let cpu_start = thread_cpu();
             let t0 = Instant::now();
             let peak_v = jit.call_with_host_args(render_id, &mut args, &mut caps).unwrap();
             let dt = t0.elapsed();
+            let cpu = cpu_start.and_then(|before| thread_cpu()?.checked_sub(before));
+            let allocations = allocation_probe::calls().wrapping_sub(allocations_before);
+            host_allocations += allocations;
+            let events = events.and_then(Events::elapsed);
             let scheduling = probe.between(start);
-            if dt > slowest.1 {
-                slowest = (index, dt, scheduling);
+            details.push((index, dt, cpu, scheduling, events, allocations));
+            if let Some(value) = cpu {
+                cpu_samples.push(value);
             }
             if dt > budget {
                 underruns += 1;
@@ -414,12 +435,29 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
             underruns,
             last_peak
         );
-        if let Some((wait, slices)) = slowest.2 {
-            eprintln!("slowest {frames}f callback index={} scheduler wait={wait:?} slices={slices}", slowest.0);
+        // Type 7 interpolation over 300 observations places p99.9 between
+        // the last two samples. Preserve the separate maximum and hard gate.
+        let position = (samples.len() - 1) * 999;
+        let lower = position / 1000;
+        let fraction = (position % 1000) as f64 / 1000.0;
+        let p999 = samples[lower] + (samples[lower + 1] - samples[lower]).mul_f64(fraction);
+        cpu_samples.sort_unstable();
+        let cpu_median = (cpu_samples.len() == samples.len()).then(|| percentile(&cpu_samples, 0.5));
+        eprintln!(
+            "DSP {frames}f p999_ns={} max_ns={} thread_cpu_p50={cpu_median:?}",
+            p999.as_nanos(),
+            worst.as_nanos()
+        );
+        // Keep formatting and stderr writes outside the measured series.
+        for (index, wall, cpu, scheduling, events, allocations) in details {
+            if wall == worst || wall > budget || allocations != 0 {
+                eprintln!("DSP {frames}f callback index={index} wall={wall:?} missed={} thread_cpu={cpu:?} scheduler(wait,slices)={scheduling:?} events={events:?} host_allocations={allocations}", wall > budget);
+            }
         }
         total_underruns += underruns;
         assert!(last_peak > 0.0, "DSP callback produced silent output");
     }
+    eprintln!("DSP 900 callbacks: host_allocations={host_allocations}");
     assert_eq!(jit.alloc_count(), alloc_before, "DSP callbacks must perform zero allocations");
 
     // 2. Differential check of soft_clip against slime-vm.
@@ -510,11 +548,15 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
             elems: vec![Value::F32(0.0); 128],
         },
     ];
+    let before_call = allocation_probe::calls();
+    let heap_before = jit.alloc_count();
     let peak = jit.call_with_host_args(render_id, &mut check_args, &mut caps).unwrap();
+    assert_eq!(allocation_probe::calls(), before_call, "first post-edit call allocated");
+    assert_eq!(jit.alloc_count(), heap_before, "post-edit callback allocated in Slime");
     assert!(matches!(peak, Value::F32(p) if p.is_finite() && p > 0.0));
     assert!(
-        total_underruns == 0 && edit_p95 < Duration::from_millis(20),
-        "DSP underruns: {total_underruns}/900 (required 0), live body edit p95: {edit_p95:?} (required < 20 ms)"
+        total_underruns == 0 && host_allocations == 0 && edit_p95 < Duration::from_millis(20),
+        "DSP underruns: {total_underruns}/900 (required 0), host allocations: {host_allocations} (required 0), live body edit p95: {edit_p95:?} (required < 20 ms)"
     );
 }
 
