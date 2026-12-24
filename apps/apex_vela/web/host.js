@@ -41,10 +41,10 @@ async function run(bytes, shaders) {
   const [vert, index, dyn, cmd, land, echo] = sizes.map(lend);
   const src = [vert, index, dyn];
   const inp = lend(48), wave = lend(4096), save = lend(256);
-  const input = new Float32Array(ram, inp.at, 48), list = new Uint32Array(ram, cmd.at, cmd.n), saved = new Uint32Array(ram, save.at, 256);
+  const input = new Float32Array(ram, inp.at, 48), list = new Uint32Array(ram, cmd.at, cmd.n), saved = new Uint8Array(ram, save.at, 1024);
   const g = take(262144);
   x.start(g, (Date.now() ^ (Math.random() * 1e9)) >>> 0);
-  try { saved.set(Uint8Array.from(atob(localStorage.getItem(SAVE) || ""), c => c.charCodeAt(0)).subarray(0, 256)); } catch {}
+  try { saved.set(Uint8Array.from(atob(localStorage.getItem(SAVE) || ""), c => c.charCodeAt(0)).subarray(0, 1024)); } catch {}
   x.resume(g, save.at, 256);
 
   // ---- the drawing list

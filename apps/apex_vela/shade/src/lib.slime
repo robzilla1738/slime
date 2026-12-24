@@ -916,7 +916,7 @@ pub fn f10_puff(i: Puff, @uniform frame: Frame) -> @location(0) vec4 {
     let nn = (frame.u.xyz.normalize() * i.uv.y + frame.r.xyz.normalize() * i.uv.x - frame.f.xyz * (1.0 - r * 0.6)).normalize()
     let l = s01(dot(nn, frame.sun.xyz) * 0.55 + 0.45)
     let c = i.c.xyz * (frame.sunc.xyz * (0.22 * l) + ambient(frame, nn))
-    vec4(squeeze(haze(frame, c, i.w)), body * i.c.w)
+    vec4(squeeze(haze(frame, c, i.w)), body * ramp(1.0, 0.6, r) * i.c.w)
 }
 
 // ---------------------------------------------------------------- flat drawing: display, liveries, signs

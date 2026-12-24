@@ -93,7 +93,9 @@ fn tv(mut m: Cam, l: [f32], c: Car, wide: f32, shift: f32, dt: f32) {
     let len = lap_len(l)
     let posts = 17u32
     let gap = len / posts.to_f32()
-    let k = fu(c.s / gap) % posts
+    // At the hairpin the wall on the inside hides the way in for a moment.
+    let late = if c.s > 5.0 * gap && c.s < 5.0 * gap + 26.0 { 26.0 } else { 0.0 }
+    let k = fu((c.s - late) / gap) % posts
     if m.cut || k != m.post {
         m.post = k
         m.cut = true

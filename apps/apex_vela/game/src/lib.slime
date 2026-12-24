@@ -164,7 +164,7 @@ pub fn probe(g: Game, k: u32) -> f32 {
     match k {
         0u32 => g.phase_.to_f32(), 1u32 => g.page.to_f32(), 2u32 => g.r.phase.to_f32(), 3u32 => c.v, 4u32 => c.s, 5u32 => c.lap, 6u32 => c.rank.to_f32(), 7u32 => c.o,
         8u32 => g.r.clock, 9u32 => c.best, 10u32 => g.budget, 11u32 => g.sw.to_f32(), 12u32 => g.sh.to_f32(), 13u32 => g.q.focus.to_f32(), 14u32 => g.r.wait, 15u32 => g.r.mode.to_f32(),
-        16u32 => g.v.to_f32(), 17u32 => g.i.to_f32(), 18u32 => c.wear, 19u32 => g.o.team.to_f32(), 20u32 => c.hit, 21u32 => c.slide, 22u32 => g.r.laps.to_f32(), 23u32 => g.o.best, 24u32 => g.slot.to_f32(), 25u32 => c.steer, 26u32 => c.brake, _ => 0.0
+        16u32 => g.v.to_f32(), 17u32 => g.i.to_f32(), 18u32 => c.wear, 19u32 => g.o.team.to_f32(), 20u32 => c.hit, 21u32 => c.slide, 22u32 => g.r.laps.to_f32(), 23u32 => g.o.best, 24u32 => g.slot.to_f32(), 25u32 => c.steer, 26u32 => c.brake, 27u32 => if c.cut { 1.0 } else { 0.0 }, _ => 0.0
     }
 }
 
@@ -188,7 +188,7 @@ fn attract(mut g: Game, l: [f32]) {
     begin(mut g.r, l, M_RACE, g.o.team, 5u32, g.seed)
     g.r.wait = 9.0
     let h = Hands { turn: 0.0, gas: 0.0, brake: 0.0, push: false, up: false, down: false }
-    for i in 0u32..5200u32 { step(mut g.r, l, h, 0.0041666667) }
+    for i in 0u32..6000u32 { step(mut g.r, l, h, 0.0041666667) }
     g.watch = g.r.order[3]
     g.shot = V_TV
     g.m = new_cam()
@@ -358,8 +358,9 @@ fn tell_sound(mut g: Game, l: [f32]) {
     let hush = if away { 0.0 } else if on { 1.0 } else if g.page == RESULT { 0.35 } else { 0.30 }
     let aboard = g.shot < V_TV
     let d0 = len3(c.p - near)
-    let own = if g.shot == V_SHOW { 0.0 } else if aboard { 0.62 } else { 0.8 / (1.0 + d0 * 0.05) }
-    g.s.m[0].rpm = c.rpm * (if aboard { 1.0 } else { doppler(c, near) })
+    let held = g.r.phase < RUN
+    let own = if g.shot == V_SHOW { 0.0 } else if aboard { if held { 0.34 } else { 0.46 } } else { 0.6 / (1.0 + d0 * 0.05) }
+    g.s.m[0].rpm = c.rpm * (if aboard { 1.0 } else { doppler(c, near) }) * blip(g.time, 0.0, held)
     g.s.m[0].gas = c.gas
     g.s.m[0].vol = own * hush
     g.s.m[0].pan = if aboard { 0.0 } else { clamp((c.p - near).dot(g.m.eye.ax.r) / (d0 + 4.0), -1.0, 1.0) }
@@ -381,9 +382,9 @@ fn tell_sound(mut g: Game, l: [f32]) {
         if best < 20usize {
             used[best] = true
             let e = g.r.car[best]
-            g.s.m[k].rpm = e.rpm * doppler(e, near) * (0.96 + 0.02 * k.to_f32())
+            g.s.m[k].rpm = e.rpm * doppler(e, near) * (0.96 + 0.02 * k.to_f32()) * blip(g.time, 1.7 * k.to_f32(), held)
             g.s.m[k].gas = max(e.gas, 0.35)
-            g.s.m[k].vol = 0.55 / (1.0 + bd * bd * 0.006) * hush
+            g.s.m[k].vol = (if held { 0.24 } else { 0.42 }) / (1.0 + bd * bd * 0.006) * hush
             g.s.m[k].pan = clamp((e.p - near).dot(g.m.eye.ax.r) / (bd + 3.0), -1.0, 1.0)
         } else { g.s.m[k].vol = 0.0 }
     }
@@ -398,6 +399,15 @@ fn tell_sound(mut g: Game, l: [f32]) {
     let s = c.s
     let crowd = max(max(around(s, len - 100.0, 260.0, len), around(s, 625.0, 150.0, len)), max(around(s, 1090.0, 150.0, len), max(around(s, 2270.0, 150.0, len), around(s, 3140.0, 150.0, len))))
     g.s.crowd = (0.10 + 0.55 * crowd) * hush * (if g.r.phase < RUN || g.sent { 1.3 } else { 1.0 })
+}
+/// Nobody holds an engine perfectly still: blips on the grid, a flutter on
+/// the road.
+@no_alloc
+fn blip(t: f32, k: f32, held: bool) -> f32 {
+    if !held { return 1.0 + 0.0035 * fsin(t * 71.0 + k) + 0.004 * fsin(t * 23.0 + k * 2.0) }
+    let a = fsin(t * (3.1 + 0.23 * k) + k * 2.1)
+    let b = fsin(t * 1.27 + k)
+    0.86 + 0.20 * max(a * b, 0.0) + 0.012 * fsin(t * 58.0 + k)
 }
 @no_alloc
 fn around(s: f32, at: f32, wide: f32, len: f32) -> f32 {

@@ -180,16 +180,30 @@ fn tick(mut s: Synth) {
     }
     s.step += 1u32
 }
-/// An engine's voice at a place in its two-turn cycle.
+/// Rounds the corner of a falling saw so it does not whistle; `w` is how far
+/// it moves in one sample.
 @no_alloc
-fn fire(ph: f32, gas: f32) -> f32 {
+fn corner(t: f32, w: f32) -> f32 {
+    if t < w {
+        let k = t / w - 1.0
+        return k * k
+    }
+    if t > 1.0 - w {
+        let k = (t - 1.0) / w + 1.0
+        return 0.0 - k * k
+    }
+    0.0
+}
+/// An engine's voice at a place in its two-turn cycle, `w` of it per sample.
+@no_alloc
+fn fire(ph: f32, gas: f32, w: f32) -> f32 {
     // Eight cylinders, each a little different, and the pipes they share.
     let a = ph * 4.0
     let b = a - a.floor()
-    let one = 1.0 - b * 2.0
+    let one = 1.0 - b * 2.0 - corner(b, w * 4.0)
     let c = ph * 8.0
     let d = c - c.floor()
-    let two = 1.0 - d * 2.0
+    let two = 1.0 - d * 2.0 - corner(d, w * 8.0)
     let low = sn(ph) * 0.34 + sn(ph * 2.0 + 0.2) * 0.42 + sn(ph * 3.0) * 0.16
     one * 0.62 + two * (0.26 + 0.34 * gas) + low + sn(ph * 12.0) * 0.22 * gas
 }
@@ -217,7 +231,7 @@ pub fn render(mut s: Synth, mut mem: [f32], mut out: [f32], n: u32, rate: f32) {
                     s.cut *= 1.0 - dt * 26.0
                     g *= 1.0 - s.cut
                 }
-                let x = soft(fire(m.ph, g) * (1.2 + g * 2.6))
+                let x = soft(fire(m.ph, g, m.rpm1 * 0.0083333 * dt) * (1.2 + g * 2.6))
                 // Open throttle is bright, closed is dull.
                 let bright = min((500.0 + m.rpm1 * (0.10 + 0.46 * g)) * dt * 6.283, 0.9)
                 m.lp += (x - m.lp) * bright

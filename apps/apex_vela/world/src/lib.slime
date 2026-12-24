@@ -281,7 +281,7 @@ pub fn lap_speed(mut l: [f32], mut z: [f32]) {
             let k = z[i]
             let g = grip_at(w)
             let side = min(w * w * k, g * 0.98)
-            let brake = (g * g - side * side).sqrt() * 0.86 + 0.0011 * w * w
+            let brake = (g * g - side * side).sqrt() * (0.86 - 0.40 * side / g) + 0.0011 * w * w
             sm_put(mut l, i, S_SPEED, min(v, (w * w + 2.0 * brake * ds).sqrt()))
         }
     }

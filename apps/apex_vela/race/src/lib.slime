@@ -106,7 +106,7 @@ fn talent(man: u32) -> f32 {
 }
 @no_alloc
 fn level_pace(level: u32) -> f32 {
-    match level { 0u32 => 0.86, 1u32 => 0.92, 2u32 => 0.96, _ => 1.0 }
+    match level { 0u32 => 0.88, 1u32 => 0.94, 2u32 => 0.98, _ => 1.02 }
 }
 
 /// Set the cars out. The player is car 0, drives for `team` and starts from
