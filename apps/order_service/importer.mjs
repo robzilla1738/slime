@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { hash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
@@ -23,10 +23,13 @@ export const requestId = /^[a-zA-Z0-9_-]{1,64}$/;
 // exactly two strings. Escape validity is left to the platform JSON parser.
 const envelope = /^\s*\{\s*"(req_id|csv)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"(?!\1")(?:req_id|csv)"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/;
 
+// Non-streaming decode resets UTF-8 state for each complete request.
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
 export function parseImport(api, bytes) {
   let data;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const text = decoder.decode(bytes);
     if (!envelope.test(text)) throw new SyntaxError();
     data = JSON.parse(text);
   } catch {
@@ -37,14 +40,15 @@ export function parseImport(api, bytes) {
   if (lines.at(-1) === "") lines.pop();
   if (!lines.length || lines.length > 256) throw new Problem(400, "invalid_row_count");
   const rows = [];
-  const hash = createHash("sha256");
+  // Bounded by 256 rows of at most two 20-character integers plus separators.
+  let normalized = "";
   const row = { id: 0n, cents: 0n, err_start: 0n, err_end: 0n };
   for (const line of lines) {
     if (line.length > 64 || !api.parse_line_into(Buffer.from(line), rows.length + 1, 0, row)) {
       throw new Problem(400, "invalid_csv");
     }
     rows.push({ id: row.id, cents: row.cents });
-    hash.update(`${row.id},${row.cents}\n`);
+    normalized += `${row.id},${row.cents}\n`;
   }
-  return { reqId: data.req_id, rows, hash: hash.digest("hex") };
+  return { reqId: data.req_id, rows, hash: hash("sha256", normalized, "hex") };
 }

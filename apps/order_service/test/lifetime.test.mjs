@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { startService } from "../server.mjs";
+import { call, paused, snapshot, wasm } from "./driver.mjs";
+
+function request(id) {
+  const body = JSON.stringify({ req_id: id, csv: "7,7" });
+  return "POST /import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
+    `Content-Length: ${body.length}\r\n\r\n${body}`;
+}
+
+async function fixture(t, filename, deadlineMs = 2000) {
+  const database = join(mkdtempSync(join(tmpdir(), "slime-lifetime-")), filename);
+  const server = await startService({
+    database, wasm, deadlineMs, writerUrl: new URL("./hooked_writer.mjs", import.meta.url),
+  });
+  t.after(() => server.close());
+
+  // Fire only the real connection alarm early. Job and SQLite clocks still run.
+  const timeout = globalThis.setTimeout;
+  const alarm = Promise.withResolvers();
+  t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+    if (ms === 30_000) alarm.resolve(callback);
+    return timeout(callback, ms, ...args);
+  });
+  const socket = connect(server.port, "127.0.0.1");
+  const closed = once(socket, "close");
+  let output = "";
+  socket.on("data", bytes => { output += bytes; });
+  await once(socket, "connect");
+  const expire = await alarm.promise;
+  return { server, socket, database, expire, closed, response: () => output };
+}
+
+test("expiry closes idle sockets and partial requests without admitting work", async t => {
+  for (const [name, bytes] of [["idle", ""], ["partial", request("A").slice(0, -1)]]) {
+    await t.test(name, async t => {
+      const { server, socket, database, expire, closed } = await fixture(t, name);
+      if (bytes) {
+        socket.write(bytes.replace("Host:", "Expect: 100-continue\r\nHost:"));
+        const [reply] = await once(socket, "data");
+        assert.match(reply.toString(), /^HTTP\/1.1 100 Continue/);
+      }
+      expire();
+      await closed;
+      assert.deepEqual(server.socketCounters(), { expired: 1, draining: 0, drainTimeout: 0 });
+      assert.deepEqual(snapshot(database).requests, []);
+    });
+  }
+});
+
+test("expiry drains an admitted commit and refuses a pipelined successor", async t => {
+  const { server, socket, database, expire, closed, response } = await fixture(t, "commit.pause");
+  socket.write(request("A"));
+  await paused(database);
+  expire();
+  assert.deepEqual(server.socketCounters(), { expired: 1, draining: 1, drainTimeout: 0 });
+  socket.write(request("B"));
+  writeFileSync(database + ".resume", "");
+  await closed;
+  assert.match(response(), /^HTTP\/1.1 200/);
+  assert.match(response(), /Connection: close/i);
+  assert.match(response(), /"req_id":"A"/);
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+});
+
+test("a draining transaction is still bounded by its original deadline", async t => {
+  const { server, socket, database, expire, closed } = await fixture(t, "timeout.pause", 250);
+  socket.write(request("A"));
+  await paused(database);
+  const started = performance.now();
+  expire();
+  await closed;
+  writeFileSync(database + ".resume", "");
+  assert.ok(performance.now() - started < 1000);
+  assert.equal(server.socketCounters().draining, 1);
+  assert.equal((await call(server.port, "/requests/A"))[0], 404);
+  assert.deepEqual(snapshot(database).requests, []);
+});

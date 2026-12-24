@@ -4,6 +4,7 @@ import https from "node:https";
 import { Worker } from "node:worker_threads";
 import { loadImporter, parseImport, Problem, requestId } from "./importer.mjs";
 import { writerQueue } from "./admission.mjs";
+import { trackConnections } from "./lifetime.mjs";
 import { readBody } from "./body.mjs";
 
 function send(res, status, body) {
@@ -39,6 +40,7 @@ export async function startService({
   writerUrl = new URL("./writer.mjs", import.meta.url),
 }) {
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RangeError("invalid queue capacity");
+  if (!Number.isSafeInteger(deadlineMs) || deadlineMs < 1 || deadlineMs > 2000) throw new RangeError("invalid job deadline");
   const api = await loadImporter(wasm);
   const options = { maxHeaderSize: 4096, requestTimeout: deadlineMs + 250, headersTimeout: deadlineMs, connectionsCheckingInterval: 100 };
   const server = tls
@@ -51,6 +53,8 @@ export async function startService({
   const queue = writerQueue(writer, capacity, cancelled, send);
 
   async function handle(req, res) {
+    const connection = connections.lookup(req.socket);
+    if (!connection?.accepts()) return;
     const deadline = performance.now() + deadlineMs;
     if (req.method === "GET" && req.url === "/health") return send(res, 200, '{"ok":true}');
     const alarm = setTimeout(() => {
@@ -59,13 +63,15 @@ export async function startService({
     }, deadlineMs);
     res.once("close", () => {
       clearTimeout(alarm);
+      connection.finished(res);
       queue.cancel(res);
     });
     try {
       const job = await readJob(req, api);
-      if (res.destroyed || res.writableEnded) return;
+      if (res.destroyed || res.writableEnded || !connection.accepts()) return;
       if (performance.now() >= deadline) return reject(res, 504, "deadline");
       if (!queue.admit(res, { ...job, deadline })) return reject(res, 429, "queue_full");
+      connection.admitted(res, deadline);
     } catch (error) {
       if (error instanceof Problem) return reject(res, error.status, error.message);
       if (!req.aborted) {
@@ -78,11 +84,7 @@ export async function startService({
   server.maxConnections = 128;
   server.maxRequestsPerSocket = 256;
   server.keepAliveTimeout = deadlineMs;
-  server.on("connection", socket => {
-    // Hard lifetime also covers an incomplete header, TLS handshake or stalled reader.
-    const expiry = setTimeout(() => socket.destroy(), 30_000);
-    socket.once("close", () => clearTimeout(expiry));
-  });
+  const connections = trackConnections(server, tls);
   server.listen(port, tls ? tlsHost : "127.0.0.1");
   try {
     await once(server, "listening");
@@ -92,6 +94,16 @@ export async function startService({
   }
   return {
     port: server.address().port,
+    socketCounters: connections.counters,
+    async memoryUsage() {
+      const stats = await writer.getHeapStatistics();
+      return {
+        writerHeapKiB: Math.ceil(stats.used_heap_size / 1024),
+        writerExternalKiB: Math.ceil(stats.external_memory / 1024),
+        writerPhysicalHeapKiB: Math.ceil(stats.total_physical_size / 1024),
+        mainWasmKiB: api.memory.buffer.byteLength / 1024,
+      };
+    },
     async close() {
       await new Promise(resolve => server.close(resolve));
       writer.postMessage(null);

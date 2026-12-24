@@ -89,7 +89,12 @@ The first two responses are identical.
   Transport failures may close a socket before any HTTP response.
 - The host accepts up to 128 connections and 4096 header bytes per request.
   It limits keep-alive to 256 requests, a two-second idle timeout and a
-  30-second hard socket lifetime. The two-second job deadline starts with
+  30-second admission lifetime measured from TCP acceptance, including TLS.
+  At expiry the server closes idle sockets and stops accepting work, even
+  from a partially received body. Requests already admitted may finish only
+  within their original deadlines. The last reply requests connection close.
+  The socket drains for at most two additional seconds.
+  The two-second job deadline starts with
   the parsed header and includes body collection, validation and queue time.
   Slime validates CSV before admission. The host reads contiguous bodies
   in place and allocates one bounded buffer only for fragmented bodies.
@@ -234,4 +239,6 @@ This control bounds the logical database size and client demand. It exercises
 HTTP handling, normalized parsing, transaction replay and response cleanup.
 It cannot characterize indefinite growth under new writes. RSS change
 compares the first and last 30-second medians without forcing garbage
-collection. See [the measured evidence](../../docs/v0.3-order-service.md).
+collection. New samples include V8 heap and external memory from both
+isolates, worker sampling delay, HTTP Wasm capacity and cumulative socket
+expiry, drain and drain-timeout counters. See [the measured evidence](../../docs/v0.3-order-service.md).
