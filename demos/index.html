@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Slime — WebAssembly Playground</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1170px;padding:0 5%;background:#101313;color:#f4f6ee;font:16px/1.5 system-ui;--lime:#c0fe69}
+header,footer,nav,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{padding:24px 0;border-bottom:1px solid #333939}
+strong{font:bold 32px system-ui;letter-spacing:-2px}svg{vertical-align:middle;margin-right:9px}
+small,footer,output{font:14px/1.6 monospace;color:#b1bab9}
+h1{font-size:clamp(34px,5vw,60px);letter-spacing:-.055em;line-height:1.05;margin:36px 0 25px}
+nav{justify-content:start;gap:6px;flex-wrap:wrap;margin-bottom:18px}
+button,input{font:inherit;color:inherit;background:#232828;border:1px solid #3d4342;border-radius:9px;padding:10px 16px;accent-color:var(--lime);max-width:100%}
+button{cursor:pointer;touch-action:none;user-select:none}button:hover{border-color:var(--lime)}button[aria-pressed=true],button:active,.primary{background:var(--lime);color:#101313}
+main{display:grid;grid-template-columns:minmax(0,1fr) 315px;align-items:stretch;background:#191d1d;border:1px solid #353b39;border-radius:20px;overflow:hidden}
+section{padding:26px;display:flex;flex-direction:column;gap:18px}h2,p{margin:0}p{color:#c3cac6}h2{letter-spacing:-1px;font-size:26px}
+canvas{width:100%;height:100%;position:absolute;touch-action:none}article{position:relative;min-height:450px;background:#080c0d}
+output{color:var(--lime);display:block;margin-top:auto;white-space:pre-line}
+label{display:block;margin-bottom:12px}input{display:block;width:100%;margin:5px 0}input[type=range]{padding:0}#controls{display:flex;flex-wrap:wrap;gap:8px}#controls label{width:100%}footer{padding:20px 0}
+@media(max-width:800px){main{grid-template-columns:100%}article{min-height:0;aspect-ratio:1.15}section{padding:18px;gap:12px}button{padding:9px 11px}nav{font-size:14px}h1{margin:22px 0}header{padding:15px 0}footer{flex-wrap:wrap}}
+</style>
+<header><strong><svg width="39" height="34" viewBox="0 0 39 34" aria-hidden="true"><path fill="#c0fe69" d="M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24"/><path stroke="#101313" stroke-width="4" stroke-linecap="round" d="M16 14v4m9-4v4"/></svg>Slime</strong><small>v0.3 dev preview</small></header>
+<h1>WebAssembly playground</h1>
+<nav aria-label="Demos"></nav>
+<main><article><canvas aria-label="Demo visualization"></canvas></article><section><h2>Loading…</h2><p></p><div id="controls"></div><output></output></section></main>
+<footer><span>Compiled with Slime</span><span id="size"></span></footer>
+<script type="module" src="play.js"></script></html>

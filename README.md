@@ -1,5 +1,7 @@
 # Slime
 
+[Open the public WebAssembly playground](https://slime-wasm.frosty-kid-6682.chatgpt.site) · Development preview with physics, Asteroids, a silent synth scope and order policy. Rebuild with `bash demos/build.sh /tmp/slime-playground` after building the debug CLI.
+
 **A fast, memory-safe, zero-GC, data-oriented systems language for building sub-megabyte (`< 1,000,000 B`) native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM or C libraries from one codebase.**
 
 *(Full v0.2 engineering report, matched optimized Rust benchmarks including losses, and safety catalogue in [docs/v0.2-report.md](docs/v0.2-report.md).)*
