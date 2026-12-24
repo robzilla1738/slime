@@ -39,7 +39,7 @@ export async function open({ w = 390, h = 700, dpr = 2, dark = false, calm = fal
     }
   }
   const page = P.page = new El("main"), edge = { get offsetHeight() { return P.h; } };
-  const navigator = g ? { gpu: { requestAdapter: async o => { const a = await g.requestAdapter(o); return a && { requestDevice: async () => { dev = P.dev = await a.requestDevice(); dev.addEventListener("uncapturederror", e => P.errors.push(e.error.message)); return dev; } }; }, getPreferredCanvasFormat: () => "bgra8unorm" } } : {};
+  const navigator = g ? { gpu: { requestAdapter: async o => { const a = await g.requestAdapter(o); return a && { requestDevice: async () => { dev = P.dev = await a.requestDevice(); dev.destroy = () => {}; /* here it locks up */ dev.addEventListener("uncapturederror", e => { P.errors.push(e.error.message); P.failed ??= e.error; if (P.errors.length < 3) process.stderr.write(e.error.message.slice(0, 600) + '\n'); }); return dev; } }; }, getPreferredCanvasFormat: () => "bgra8unorm" } } : {};
   const listen = (t, f) => (P.heard[t] ??= []).push(f);
   class Sound { constructor() { this.state = "running"; this.sampleRate = 48000; } get currentTime() { return P.clock / 1000; } resume() { this.state = "running"; } suspend() { this.state = "suspended"; }
     createBuffer(c, n) { const d = [new Float32Array(n), new Float32Array(n)]; return { getChannelData: i => d[i], d }; } createBufferSource() { return { connect() {}, start() { P.sounds.push(this.buffer.d); } }; } }
@@ -57,8 +57,11 @@ export async function open({ w = 390, h = 700, dpr = 2, dark = false, calm = fal
   globalThis.__ran.catch(e => { P.failed = e; });
   const rest = () => new Promise(r => setTimeout(r, 0));
   P.frame = async (n = 1, dt = 1 / 60) => { for (; n > 0; n--) { if (P.failed) throw P.failed; P.clock += dt * 1000; const q = P.queue; P.queue = []; for (const f of q) f(P.clock); await dev?.queue.onSubmittedWorkDone(); await rest(); } };
+  // The same, but only the last two are drawn: for getting somewhere quickly.
+  P.pass = async n => { const q = dev?.queue, go = q?.submit; if (q) q.submit = () => go.call(q, []); await P.frame(n - 2); if (q) q.submit = go; await P.frame(2); };
   P.fire = (type, e = {}) => { for (const f of P.heard[type] || []) f({ pointerType: "mouse", target: page, ...e }); };
   P.find = words => { const seek = n => { for (const k of n.kids) { const r = seek(k); if (r) return r; } return (n.attrs["aria-label"] || n.textContent) === words ? n : null; }; return seek(page); };
+  P.sections = () => page.kids.map(k => parseFloat(k.style.top));
   for (let i = 0; i < 400 && !(P.queue.length && (!gpu || dev)); i++) { await new Promise(r => setTimeout(r, 5)); if (P.failed) throw P.failed; }
   await P.frame(6);
 
@@ -97,11 +100,11 @@ export async function open({ w = 390, h = 700, dpr = 2, dark = false, calm = fal
     if (s.border) { const b = s.border.match(/([\d.]+)px solid (.*)/); k.strokeStyle = b[2] === "currentColor" ? o.color : b[2]; k.lineWidth = +b[1]; k.beginPath(); k.roundRect(+b[1] / 2, +b[1] / 2, o.w - +b[1], o.h - +b[1], rad); k.stroke(); }
     if (el.tag === "canvas" && (el.shown || el.flat)) k.drawImage(el.shown ? await pixels(el.shown) : el.flat, 0, 0, o.w, o.h);
     if (el.tag === "svg") { const v = (el.attrs.viewBox || `0 0 ${o.w} ${o.h}`).split(" ").map(Number); k.scale(o.w / v[2], o.h / v[3]); }
-    if (el.tag === "path" && el.attrs.d) { const q = new Path2D(el.attrs.d); const pick = (a, d) => { const v = s[a] ?? el.attrs[a] ?? d; return v === "currentColor" ? o.color : v; }; const f = pick("fill", "none"), l = pick("stroke", "none"); if (f !== "none") { k.fillStyle = f; k.fill(q); } if (l !== "none") { k.strokeStyle = l; k.lineWidth = +pick("stroke-width", 1); k.lineCap = "round"; k.lineJoin = "round"; k.stroke(q); } }
+    if (el.tag === "path" && el.attrs.d) { const q = new Path2D(el.attrs.d); const pick = (a, d) => { const v = s[a] ?? el.attrs[a] ?? d; return v === "currentColor" ? o.color : v; }; const f = pick("fill", "none"), l = pick("stroke", "none"); if (f !== "none") { k.save(); k.globalAlpha *= +pick("fill-opacity", 1); k.fillStyle = f; k.fill(q); k.restore(); } if (l !== "none") { k.strokeStyle = l; k.lineWidth = +pick("stroke-width", 1); k.lineCap = "round"; k.lineJoin = "round"; k.stroke(q); } }
     const lead = /px|em/.test(o.lead) ? px(o.lead) * (o.lead.endsWith("em") ? o.size : 1) : px(o.lead) * o.size, track = o.track.endsWith("em") ? px(o.track) * o.size : px(o.track);
     const font = (c, q) => { k.font = `${Math.round(q)} ${o.size}px Face`; k.fontVariationSettings = `"wght" ${q}`; k.letterSpacing = track + "px"; k.fillStyle = c; k.textBaseline = "alphabetic"; };
     const base = lead / 2 + o.size * 0.343;
-    if (el.kids.length && el.kids.every(c => c.tag === "b")) { let cx = 0; for (const c of el.kids) { font(c.style.color || o.color, px(c.style["font-weight"]) || o.weight); k.fillText(c.words, cx, base + px(c.style.top)); cx += k.measureText(c.words).width; } }
+    if (el.kids.length && el.kids.every(c => c.tag === "b")) { let cx = 0; for (const c of el.kids) { font(c.style.color || o.color, px(c.style["font-weight"]) || o.weight); k.fillText(c.words, cx, base + px(c.style.top) * (/em/.test(c.style.top) ? o.size : 1)); cx += k.measureText(c.words).width; } }
     else { if (el.words) { font(o.color, o.weight); el.words.split("\n").forEach((l, i) => { const q = l.replace(/ $/, ""); const wide = k.measureText(q).width; k.fillText(q, o.align === "right" ? o.w - wide : o.align === "center" ? (o.w - wide) / 2 : 0, base + i * lead); }); }
       for (const c of el.kids) await draw(k, c, o, top + px(s.top)); }
     k.restore();

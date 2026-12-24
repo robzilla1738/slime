@@ -1,0 +1,10 @@
+[package]
+name = "nt_stage"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+nt_kit = { path = "../kit" }
+nt_sheet = { path = "../sheet" }
+nt_shade = { path = "../shade" }

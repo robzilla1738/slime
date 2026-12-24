@@ -26,6 +26,10 @@ struct Look {
     fold: vec4,
     /// Pixels wide and high, the bar's height, its depth.
     size: vec4,
+    /// For the bar on its own: which way the eye looks, and how far it is open.
+    r: vec4,
+    u: vec4,
+    f: vec4,
 }
 @copy
 struct Sheet { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1) s: vec4 }
@@ -33,6 +37,7 @@ struct Sheet { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1)
 struct Solid { @builtin(position) clip: vec4, @location(0) p: vec3, @location(1) n: vec3 }
 
 fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+fn sq(x: f32) -> f32 { x * x }
 fn ramp(a: f32, b: f32, x: f32) -> f32 {
     let t = s01((x - a) / (b - a))
     t * t * (3.0 - 2.0 * t)
@@ -58,13 +63,22 @@ pub fn folds(x: f32, z: f32, t: f32) -> f32 {
     0.60 * a * m + 0.31 * b + 0.09 * c * (0.4 + 0.6 * b)
 }
 fn strength(@uniform look: Look, z: f32) -> f32 {
-    ramp(look.fold.y, look.fold.y - 0.20, z) * ramp(look.fold.z, look.fold.z + 2.4, z)
+    // The two waves run along a cut ribbon, so their edges show their shape.
+    if look.paper.w > 0.5 { return step(look.fold.z - 1.5 * look.grid.z, z) * step(z, look.fold.y + 1.5 * look.grid.z) }
+    ramp(look.fold.y, look.fold.y - 0.20, z) * ramp(look.fold.z, look.fold.z + 2.2, z)
+}
+/// Two even waves on top of each other, the second shifted by `apart`: a
+/// half turn apart they are opposites, and nothing is left.
+@no_alloc
+pub fn pair(x: f32, z: f32, t: f32, apart: f32) -> f32 {
+    let p = x * 5.4 - t * 1.5 + 0.30 * (z * 1.3 + 0.6).sin() + 0.12 * z
+    (p.sin() + (p + apart).sin()) * 0.5
 }
 fn height(@uniform look: Look, x: f32, z: f32) -> f32 {
     let kind = look.paper.w
-    if kind < 0.5 {
-        let s = strength(look, z)
-        if s <= 0.0 { 0.0 } else { folds(x * 1.15, z * 1.15, look.eye.w) * s * look.fold.x }
+    if kind < 1.5 {
+        let s = strength(look, z) * look.fold.x
+        if s <= 0.0 { 0.0 } else if kind < 0.5 { folds(x * 1.15, z * 1.15, look.eye.w) * s } else { (pair(x, z, look.eye.w, look.fold.w) + abs(cos(look.fold.w * 0.5))) * s }
     } else { 0.0 }
 }
 
@@ -100,8 +114,11 @@ pub fn f01_sheet(i: Sheet, @uniform look: Look) -> @location(0) vec4 {
     }
     lit = ramp(0.0, 1.0, lit)
     let amp = max(look.fold.x, 0.001)
-    let loud = s01(strength(look, z) * 1.6 * step(look.paper.w, 0.5) + i.s.w)
-    let cave = ramp(-1.1, 0.7, (h + i.s.x) / amp)
+    let left = if look.paper.w < 0.5 { 1.0 } else if look.paper.w < 1.5 { ramp(0.0, 0.40, abs(cos(look.fold.w * 0.5))) } else { 0.0 }
+    let w = max(gpu_fwidth(z), 0.0001)
+    let cut = if look.paper.w < 0.5 || look.paper.w > 1.5 { 1.0 } else { s01((look.fold.y - z) / w) * s01((z - look.fold.z) / w) }
+    let loud = s01(strength(look, z) * 1.6 * left + i.s.w * ramp(0.02, -0.16, z)) * cut
+    let cave = ramp(-1.1, 0.7, (h + i.s.x) / amp - (1.0 - step(look.paper.w, 0.5)) * step(look.paper.w, 1.5) * left)
     let v = (look.eye.xyz - vec3(x, h, z)).normalize()
     let nl = dot(n, l)
     let key = max(nl, 0.0) * lit
@@ -113,9 +130,19 @@ pub fn f01_sheet(i: Sheet, @uniform look: Look) -> @location(0) vec4 {
     // Silk: a broad gleam where the fold turns from the light to the eye.
     let g = max(dot(n, (l + v).normalize()), 0.0)
     c += look.high.xyz * (pow(g, 70.0) * 0.14 * lit + rim * 0.08 * lit)
+    // At night one street lamp is all there is.
+    let lamp = 0.16 + 1.0 * exp(0.0 - (sq(x + 0.9) + sq(z + 2.3) * 0.8) * 0.16)
+    let lamped = look.sun.w * step(1.5, look.paper.w)
+    c = c * (1.0 - look.sun.w * 0.22) * (1.0 + lamped * (lamp - 1.0))
     // The quiet side is lit by the same light, and flat paper is exactly paper.
-    let q = look.paper.xyz * (1.0 + (nl - l.y) * 0.75)
-    let mut out = gpu_mix3(q, c, ramp(0.0, 1.0, loud))
+    let q = look.paper.xyz * (1.0 + (nl - l.y) * 0.75 * cut)
+    let shade = if look.paper.w > 0.5 && look.paper.w < 1.5 { (1.0 - lit) * (0.34 - 0.10 * look.sun.w) * ramp(0.0, 0.3, left) } else { 0.0 }
+    let mut out = gpu_mix3(q * (1.0 - shade), c, ramp(0.0, 1.0, loud))
+    // The motorbike's own light, thrown ahead of it.
+    let ahead = x - look.fold.w
+    let beam = exp(0.0 - sq((ahead - 0.75) * (if ahead < 0.75 { 1.9 } else { 0.8 })) - sq((z + 1.55) / (0.12 + 0.34 * max(ahead, 0.0))) * 1.6)
+    out += vec3(0.62, 0.47, 0.30) * (lamped * beam * 0.55 * max(nl, 0.0) * ramp(-0.05, -0.2, z))
+    out += vec3(0.060, 0.040, 0.024) * (lamped * (1.0 - loud) * max(lamp - 0.18, 0.0) * nl * ramp(-0.1, -0.5, z))
     // The bar's own shade on the paper in front of it.
     let d = z - look.size.w * 0.5
     if look.size.z > 0.0 && d > 0.0 {
@@ -159,3 +186,141 @@ pub fn f02_bar(i: Solid, @uniform look: Look) -> @location(0) vec4 {
     }
     shown(c)
 }
+
+// ---------------------------------------------------------------- the bar, opened
+
+@copy
+struct Flat { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+@gpu(vertex)
+pub fn v03_whole(@builtin(vertex_index) vi: u32) -> Flat {
+    let x = if vi == 1u32 { 3.0 } else { -1.0 }
+    let y = if vi == 2u32 { 3.0 } else { -1.0 }
+    Flat { clip: vec4(x, y, 0.5, 1.0), uv: vec2(x, y) }
+}
+// These two also run on the processor, for the still pictures.
+@no_alloc
+fn gpu_max2(a: vec2, b: vec2) -> vec2 { vec2(max(a.x, b.x), max(a.y, b.y)) }
+@no_alloc
+fn gpu_abs2(v: vec2) -> vec2 { vec2(max(v.x, 0.0 - v.x), max(v.y, 0.0 - v.y)) }
+/// A rounded rectangle, and any flat shape drawn out along x.
+@no_alloc
+fn slab(p: vec2, h: vec2, r: f32) -> f32 {
+    let q = gpu_abs2(p) - h + vec2(r, r)
+    gpu_max2(q, vec2(0.0, 0.0)).len() + min(max(q.x, q.y), 0.0) - r
+}
+@no_alloc
+fn drawn(d: f32, x: f32, half: f32) -> f32 {
+    let e = abs(x) - half
+    gpu_max2(vec2(d, e), vec2(0.0, 0.0)).len() + min(max(d, e), 0.0)
+}
+const LONG: f32 = 2.6
+@no_alloc
+fn nearer(a: vec2, b: vec2) -> vec2 { if a.x < b.x { a } else { b } }
+/// How far the nearest part is, and which one: 1 shell, 2 spine, 3 speaker,
+/// 4 foot, 5 ears.
+@no_alloc
+pub fn parts(p: vec3, o: f32) -> vec2 {
+    let a = vec2(p.y - 0.74 * o, p.z)
+    let skin = abs(slab(a, vec2(0.190, 0.165), 0.075)) - 0.011
+    let mut best = vec2(drawn(max(skin, 0.0 - a.x - 0.150), p.x, LONG), 1.0)
+    best = nearer(best, vec2(drawn(slab(vec2(p.y - 0.27 * o - 0.135, p.z + 0.02), vec2(0.010, 0.085), 0.006), p.x, LONG - 0.05), 5.0))
+    best = nearer(best, vec2(drawn(slab(vec2(p.y, p.z + 0.045), vec2(0.118, 0.014), 0.008), p.x, LONG - 0.05), 2.0))
+    let cell = clamp(floor(p.x / 0.30 + 0.5), -8.0, 8.0)
+    let q = vec3(p.x - cell * 0.30, p.y, p.z - 0.035)
+    let ring = vec2(vec2(q.x, q.y).len() - 0.104, abs(q.z) - 0.045)
+    let cone = 0.030 - 0.34 * abs(vec2(q.x, q.y).len() - 0.045)
+    let solid = gpu_max2(ring, vec2(0.0, 0.0)).len() + min(max(ring.x, ring.y), 0.0) - 0.004
+    let dish = max(solid, (q.z - 0.045 + cone * step(vec2(q.x, q.y).len(), 0.088) * 0.8) * 0.85)
+    best = nearer(best, vec2(dish, 3.0))
+    nearer(best, vec2(drawn(slab(vec2(p.y + 0.29 * o + 0.172, p.z), vec2(0.016, 0.150), 0.012), p.x, LONG - 0.01), 4.0))
+}
+fn soft(p: vec3, l: vec3, o: f32) -> f32 {
+    let mut lit = 1.0
+    let mut t = 0.03
+    for k in 0u32..18u32 {
+        let d = parts(p + l * t, o).x
+        lit = min(lit, d * 9.0 / t)
+        t += clamp(d, 0.025, 0.16)
+        if lit < 0.01 || t > 1.7 { break }
+    }
+    s01(lit)
+}
+@gpu(fragment)
+pub fn f03_open(i: Flat, @uniform look: Look) -> @location(0) vec4 {
+    let nite = look.sun.w
+    let o = look.f.w
+    let eye = look.eye.xyz
+    let d = (look.f.xyz + look.r.xyz * i.uv.x + look.u.xyz * (i.uv.y - look.r.w)).normalize()
+    let px = look.u.w
+    let mut out = look.paper.xyz
+    // The table it stands on is only ever its shade.
+    let floor_y = -0.20 - 0.29 * o
+    if d.y < -0.01 {
+        let t = (floor_y - eye.y) / d.y
+        let g = eye + d * t
+        let ends = ramp(LONG + 0.5, LONG - 0.4, abs(g.x))
+        let wide = 0.20 + 0.32 * o
+        let dark = exp(0.0 - sq((g.z - 0.10) / wide)) * ends * (0.62 - 0.29 * o)
+        out = out * (1.0 - dark * (1.0 - 0.3 * nite))
+    }
+    let mut t = eye.len() - 3.2
+    let end = t + 6.4
+    let mut close = 1.0
+    let mut hit = 0.0
+    for k in 0u32..84u32 {
+        let m = parts(eye + d * t, o)
+        close = min(close, m.x / (t * px))
+        if m.x < t * px * 0.35 {
+            hit = m.y
+            break
+        }
+        t += m.x * 0.92
+        if t > end { break }
+    }
+    if hit > 0.5 {
+        let p = eye + d * t
+        let e = 0.0012
+        let c0 = parts(p, o).x
+        let n = vec3(parts(p + vec3(e, 0.0, 0.0), o).x - c0, parts(p + vec3(0.0, e, 0.0), o).x - c0, parts(p + vec3(0.0, 0.0, e), o).x - c0).normalize()
+        let l = look.sun.xyz
+        let lit = soft(p + n * 0.006, l, o)
+        let nl = s01(dot(n, l)) * lit
+        let r = gpu_reflect(d, n)
+        let shut = 0.45 + 0.55 * s01(parts(p + n * 0.10, o).x / 0.10)
+        let sky = (0.5 + 0.5 * n.y) * shut
+        let day = 1.0 - 0.55 * nite
+        let mut c = vec3(0.0, 0.0, 0.0)
+        if hit < 1.5 {
+            let mut lev = (studio(r, p.x * 1.6 + 1.0) * (0.55 + 0.45 * lit) * 0.92 + nl * 0.16) * shut
+            // At night the metal keeps its gleam and loses the rest.
+            lev = lev + (lev * lev * lev * 1.9 - lev) * nite
+            c = vec3(lev, lev * 0.988, lev * 0.97)
+            let q = vec2(gpu_fract(p.x * 24.0) - 0.5, gpu_fract((p.y - 0.74 * o) * 24.0) - 0.5)
+            let y = p.y - 0.74 * o
+            let grille = s01(n.z) * ramp(0.105, 0.095, abs(y)) * step(abs(p.x), LONG - 0.10)
+            let hole = s01((0.27 - q.len()) / max(24.0 * px * t, 0.02) + 0.5) * grille
+            c = gpu_mix3(c, vec3(0.018, 0.016, 0.015), hole * 0.92)
+            if a_inside(p, o) { c = c * 0.35 }
+        } else if hit < 2.5 {
+            c = look.hot.xyz * (0.16 + 0.24 * sky + 0.85 * nl)
+        } else if hit < 3.5 {
+            let cell = clamp(floor(p.x / 0.30 + 0.5), -8.0, 8.0)
+            let a = vec2(p.x - cell * 0.30, p.y).len()
+            let rim = ramp(0.086, 0.092, a)
+            let k = gpu_mix3(vec3(0.045, 0.042, 0.040), vec3(0.42, 0.41, 0.40), rim)
+            c = k * (0.30 * sky + 1.15 * nl) + vec3(0.20, 0.20, 0.19) * (studio(r, p.x) * (0.18 + 0.5 * rim) * shut)
+        } else if hit < 4.5 {
+            c = vec3(0.060, 0.057, 0.054) * (0.5 * sky + 1.4 * nl) + vec3(0.05, 0.05, 0.05) * studio(r, p.x)
+        } else {
+            let u = gpu_fract(p.x * 6.6667) - 0.5
+            let spot = s01((0.017 - vec2(u / 6.6667, p.z + 0.02).len()) / (px * t) + 0.5) * step(0.5, n.y)
+            c = gpu_mix3(vec3(0.10, 0.098, 0.095) * (0.5 * sky + 1.2 * nl), vec3(0.95, 0.68, 0.34) * (0.3 + 0.9 * nl), spot)
+        }
+        out = c * day
+    } else {
+        // A soft edge where the ray only just missed.
+        out = out * (1.0 - 0.35 * s01(1.0 - close) * (1.0 - nite))
+    }
+    shown(out)
+}
+fn a_inside(p: vec3, o: f32) -> bool { slab(vec2(p.y - 0.74 * o, p.z), vec2(0.190, 0.165), 0.075) < -0.004 }

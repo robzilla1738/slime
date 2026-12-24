@@ -1,0 +1,237 @@
+//! The four pictures: the street, the two waves, the bar, the night. Each has
+//! its own canvas, one screen high. This file aims the cameras, steps the
+//! ripples and writes the drawing list for whichever pictures are in view.
+use nt_shade.{v01_sheet}
+use nt_kit.{M4, sat, lerpf, sstep, fu, norm3, cross3, damp, put, put2, put3, put4, NONE, SCREEN, d_buf, d_tex, d_pipe, d_send, d_pass, d_use, d_from, d_mesh, d_flat, d_end, d_size, vec_at}
+use nt_sheet.{Field, View, sight, spread, press, step, hand_over, weave, bar, CELLS}
+
+pub const STREET: u32 = 0u32
+pub const WAVES: u32 = 1u32
+pub const NIGHT: u32 = 2u32
+pub const OPENED: u32 = 3u32
+const T_SOFT: u32 = 1u32
+const T_DEEP: u32 = 2u32
+const B_UNI: u32 = 1u32
+const B_BAR: u32 = 2u32
+const B_SHEET: u32 = 3u32
+const B_WEAVE: u32 = 6u32
+const WORDS: u32 = 184000u32
+pub const BAR_H: f32 = 0.20
+pub const BAR_D: f32 = 0.17
+const TICK: f32 = 0.0083333
+
+pub struct Stage {
+    pub on: bool, pub w: f32, pub h: f32, pub cw: u32, pub ch: u32, pub pw: u32, pub ph: u32,
+    pub made: [bool; 4], pub v: [View; 3], pub idx: [u32; 3], pub f: [Field; 3],
+    pub node: [u32; 4], pub acc: f32, pub slow: f32, pub size_: f32,
+    pub tx: f32, pub tz: f32, pub at: u32,
+    /// Where the bar sits in the street's and the night's picture.
+    pub sill: f32,
+    /// What each picture was last drawn with, so a still one is drawn once.
+    pub last: [f32; 4],
+}
+/// The colours of the day or of the night.
+@copy
+pub struct Mood { pub night: f32, pub paper: vec3 }
+@no_alloc
+pub fn mood(night: bool) -> Mood { if night { Mood { night: 1.0, paper: vec3(18.0, 16.0, 14.0) } } else { Mood { night: 0.0, paper: vec3(244.0, 242.0, 238.0) } } }
+
+@no_alloc
+fn lin(v: f32) -> f32 {
+    let x = v / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+@no_alloc
+pub fn as_light(c: vec3, w: f32) -> vec4 { vec4(lin(c.x), lin(c.y), lin(c.z), w) }
+
+@no_alloc
+pub fn wake_up(mut s: Stage, mut d: [u32]) {
+    s.on = true
+    d_buf(mut d, B_UNI, 4096u32, 72u32)
+    put4(mut d, 3u32, 1u32, 1u32, 16u32)
+    put4(mut d, 0u32, 1u32, 0u32, 4u32)
+    put(mut d, 0u32)
+    put4(mut d, 3u32, 2u32, 1u32, 20u32)
+    put4(mut d, 0u32, 2u32, 0u32, 3u32)
+    put4(mut d, 0u32, 1u32, 2u32, 12u32)
+    d_pipe(mut d, 1u32, 1u32, 1u32, 4u32)
+    d_pipe(mut d, 2u32, 2u32, 1u32, 4u32)
+    d_pipe(mut d, 3u32, 0u32, 0u32, 1u32)
+    for i in 0u32..4u32 {
+        s.made[i] = false
+        s.last[i] = -99.0
+    }
+}
+/// A new window size: every picture is set up again when it next shows.
+@no_alloc
+pub fn resize(mut s: Stage, w: f32, h: f32, dpr: f32, sill: f32) {
+    s.w = w
+    s.h = h
+    s.sill = sill
+    // Big screens draw fewer dots than they have: 3.2 million at most.
+    let k = min(dpr, (3200000.0 / (w * h)).sqrt())
+    s.cw = fu(w * k)
+    s.ch = fu(h * k)
+    let q = min(max(1.5, dpr), (1900000.0 / (w * h)).sqrt())
+    s.pw = fu(w * q)
+    s.ph = fu(h * q)
+    s.acc = 0.0
+    for i in 0u32..4u32 {
+        s.made[i] = false
+        s.last[i] = -99.0
+    }
+}
+@no_alloc
+pub fn aim(mut s: Stage, k: u32) {
+    let big = s.w > 760.0
+    let a = s.w / s.h
+    if k == WAVES { s.v[1] = sight(a, if big { 9.6 } else { 3.9 }, 0.86, if big { 0.20 } else { 0.30 }, 0.52) }
+    else { s.v[k] = sight(a, if big { 9.0 } else { 3.4 }, 0.80, if big { 0.26 } else { 0.40 }, s.sill) }
+    let v = s.v[k]
+    spread(mut s.f[k], v)
+}
+@no_alloc
+fn prepare(mut s: Stage, k: u32, mut d: [u32], mut u: [f32], mut m: [u32]) {
+    if s.size_ != s.cw.to_f32() * 10000.0 + s.ch.to_f32() {
+        s.size_ = s.cw.to_f32() * 10000.0 + s.ch.to_f32()
+        d_tex(mut d, T_SOFT, s.cw, s.ch, 0u32)
+        d_tex(mut d, T_DEEP, s.cw, s.ch, 1u32)
+        d_buf(mut d, B_BAR, 6000u32, 40u32)
+        let n = bar(mut u, 372000u32, 14.0, BAR_H, BAR_D, 0.028)
+        d_send(mut d, B_BAR, 0u32, 372000u32, n * 5u32)
+    }
+    s.made[k] = true
+    if k == OPENED {
+        d_size(mut d, s.node[k], s.pw, s.ph)
+        return
+    }
+    d_size(mut d, s.node[k], s.cw, s.ch)
+    aim(mut s, k)
+    let n = weave(mut m, s.f[k].nx, s.f[k].nz)
+    s.idx[k] = n
+    d_buf(mut d, B_WEAVE + k, n * 4u32, 24u32)
+    d_send(mut d, B_WEAVE + k, 1u32, 0u32, n)
+    d_buf(mut d, B_SHEET + k, CELLS * 16u32, 40u32)
+}
+/// Draw picture `k`, unless it still has to be set up, which takes a frame.
+/// `top` is where it is on the screen; `num` is what it needs to know: how far
+/// the waves are apart, or how far the bar is open.
+@no_alloc
+pub fn show(mut s: Stage, k: u32, now: f32, dt: f32, m: Mood, num: f32, more: f32, mut d: [u32], mut u: [f32], mut w: [u32]) -> bool {
+    if !s.made[k] {
+        if s.at > 0u32 { return false }
+        s.at = 9u32
+        prepare(mut s, k, mut d, mut u, mut w)
+    }
+    let at = k * 128u32
+    for i in 0u32..80u32 { u[at + i] = 0.0 }
+    vec_at(mut u, at + 24u32, as_light(m.paper, k.to_f32()))
+    vec_at(mut u, at + 28u32, if m.night > 0.5 { as_light(vec3(70.0, 6.0, 8.0), 0.0) } else { as_light(vec3(108.0, 6.0, 10.0), 0.0) })
+    vec_at(mut u, at + 32u32, as_light(vec3(246.0, 58.0, 24.0), 0.0))
+    vec_at(mut u, at + 36u32, as_light(vec3(255.0, 196.0, 160.0), 0.0))
+    if k == OPENED {
+        opened(s, now, m, num, more, mut u, at)
+        put3(mut d, 5u32, B_UNI, at * 4u32)
+        put3(mut d, 0u32, at, 64u32)
+        d_pass(mut d, SCREEN + s.node[k], NONE, NONE, m.paper)
+        d_use(mut d, 3u32, B_UNI, at * 4u32, 256u32)
+        d_flat(mut d, 3u32)
+        d_end(mut d)
+        return true
+    }
+    let v = s.v[k]
+    vec_at(mut u, at, v.m.a)
+    vec_at(mut u, at + 4u32, v.m.b)
+    vec_at(mut u, at + 8u32, v.m.c)
+    vec_at(mut u, at + 12u32, v.m.d)
+    vec_at(mut u, at + 16u32, vec4(v.eye.x, v.eye.y, v.eye.z, now))
+    let l = norm3(if k == WAVES { vec3(-0.55, 0.50, -0.62) } else { vec3(-0.70, 0.44, -0.42) })
+    vec_at(mut u, at + 20u32, vec4(l.x, l.y, l.z, m.night))
+    vec_at(mut u, at + 40u32, vec4(s.f[k].x0, s.f[k].z0, s.f[k].d, s.f[k].nx.to_f32()))
+    let near = if k == WAVES { 0.78 } else { -0.05 }
+    let far = if k == WAVES { -0.78 } else { v.far }
+    vec_at(mut u, at + 44u32, vec4(if k == WAVES { 0.20 } else { 0.21 }, near, far, num))
+    vec_at(mut u, at + 48u32, vec4(s.cw.to_f32(), s.ch.to_f32(), if k == WAVES { 0.0 } else { BAR_H }, BAR_D))
+    let to = 2000u32 + (k % 2u32) * WORDS
+    hand_over(s.f[k], mut u, to)
+    d_send(mut d, B_SHEET + k, 0u32, to, s.f[k].nx * s.f[k].nz * 4u32)
+    put3(mut d, 5u32, B_UNI, at * 4u32)
+    put3(mut d, 0u32, at, 64u32)
+    d_pass(mut d, T_SOFT, SCREEN + s.node[k], T_DEEP, m.paper)
+    d_use(mut d, 1u32, B_UNI, at * 4u32, 256u32)
+    d_from(mut d, 0u32, B_SHEET + k)
+    d_mesh(mut d, B_WEAVE + k, s.idx[k])
+    if k != WAVES {
+        d_use(mut d, 2u32, B_UNI, at * 4u32, 256u32)
+        d_from(mut d, 0u32, B_BAR)
+        d_flat(mut d, 240u32)
+    }
+    d_end(mut d)
+    true
+}
+/// The camera round the opened bar. `turn` goes from 0 to 1 as it is walked by.
+@no_alloc
+fn opened(s: Stage, now: f32, m: Mood, open_: f32, turn: f32, mut u: [f32], at: u32) {
+    let tall = s.h > s.w
+    let yaw = lerpf(1.18, 0.42, turn)
+    let pitch = lerpf(0.30, 0.44, sstep(0.1, 0.6, turn))
+    let back = if tall { 7.0 } else { 6.4 }
+    // Look at the shell, then the ears, then the voice.
+    let look = lerpf(lerpf(0.42, 0.34, sstep(0.36, 0.46, turn)), 0.10, sstep(0.66, 0.76, turn))
+    let mid = vec3(lerpf(1.25, 0.0, sstep(0.0, 0.8, turn)), look * open_, 0.0)
+    let f = vec3(0.0 - yaw.sin() * pitch.cos(), 0.0 - pitch.sin(), 0.0 - yaw.cos() * pitch.cos())
+    let eye = mid - f * back
+    let ty = if tall { 0.235 } else { 0.205 }
+    let r = norm3(cross3(f, vec3(0.0, 1.0, 0.0)))
+    let up = cross3(r, f)
+    let a = s.w / s.h
+    vec_at(mut u, at + 16u32, vec4(eye.x, eye.y, eye.z, now))
+    let l = norm3(vec3(-0.35, 0.80, 0.55))
+    vec_at(mut u, at + 20u32, vec4(l.x, l.y, l.z, m.night))
+    vec_at(mut u, at + 48u32, vec4(s.pw.to_f32(), s.ph.to_f32(), BAR_H, BAR_D))
+    vec_at(mut u, at + 52u32, vec4(r.x * ty * a, r.y * ty * a, r.z * ty * a, if tall { 0.15 } else { lerpf(-0.10, 0.04, sstep(0.05, 0.3, turn)) }))
+    vec_at(mut u, at + 56u32, vec4(up.x * ty, up.y * ty, up.z * ty, 2.0 * ty / s.ph.to_f32()))
+    vec_at(mut u, at + 60u32, vec4(f.x, f.y, f.z, open_))
+}
+/// Move the ripples of picture `k` on by `dt`.
+@no_alloc
+pub fn ripple(mut s: Stage, k: u32, dt: f32) {
+    s.acc = min(s.acc + dt, 0.034)
+    while s.acc > 0.0 {
+        step(mut s.f[k], TICK, if k == NIGHT { 2.1 } else { 1.5 }, if k == NIGHT { 1.5 } else { 0.7 }, if k == WAVES { 1.2 } else { 7.0 })
+        s.acc -= TICK
+    }
+}
+/// The visitor's hand at a place of picture `k`: 0 to 1 from the top left.
+@no_alloc
+pub fn stir(mut s: Stage, k: u32, x: f32, y: f32, fresh: bool) {
+    if !s.made[k] || k == OPENED { return }
+    let v = s.v[k]
+    let q = under(v, x * 2.0 - 1.0, 1.0 - y * 2.0)
+    if q.y < v.far + 0.4 || q.y > v.near || y > 1.0 || y < 0.0 {
+        s.tx = -99.0
+        return
+    }
+    if s.tx > -90.0 {
+        let gone = vec2(q.x - s.tx, q.y - s.tz)
+        let far = gone.len()
+        if far > 0.01 && far < 3.0 { press(mut s.f[k], q.x, q.y, 0.13, 0.0 - min(far * 5.0, 1.3)) }
+    }
+    if fresh { press(mut s.f[k], q.x, q.y, 0.15, -2.4) }
+    s.tx = q.x
+    s.tz = q.y
+}
+/// The place on the sheet under a point of the picture.
+@no_alloc
+fn under(v: View, nx: f32, ny: f32) -> vec2 {
+    // Two rows of the camera, solved for x and z with y = 0.
+    let m = v.m
+    let a = m.a.x - nx * m.a.w
+    let b = m.c.x - nx * m.c.w
+    let e = nx * m.d.w - m.d.x
+    let c = m.a.y - ny * m.a.w
+    let d = m.c.y - ny * m.c.w
+    let f = ny * m.d.w - m.d.y
+    let k = a * d - b * c
+    vec2((e * d - b * f) / k, (a * f - e * c) / k)
+}

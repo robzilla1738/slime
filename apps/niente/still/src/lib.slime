@@ -1,0 +1,125 @@
+//! The same four pictures without a graphics chip: one still of each, worked
+//! out here dot by dot with the shaders' own shapes.
+use nt_kit.{sat, sstep, lerpf, norm3, cross3, fu, d_still}
+use nt_sheet.{View}
+use nt_shade.{folds, pair, parts}
+use nt_stage.{Stage, Mood, aim, as_light, STREET, WAVES, NIGHT, OPENED, BAR_H, BAR_D}
+
+/// Where a point of the picture meets the sheet at height `h`.
+@no_alloc
+fn meet(v: View, nx: f32, ny: f32, h: f32) -> vec2 {
+    let m = v.m
+    let dx = m.d.x + m.b.x * h
+    let dy = m.d.y + m.b.y * h
+    let dw = m.d.w + m.b.w * h
+    let a = m.a.x - nx * m.a.w
+    let b = m.c.x - nx * m.c.w
+    let e = nx * dw - dx
+    let c = m.a.y - ny * m.a.w
+    let d = m.c.y - ny * m.c.w
+    let f = ny * dw - dy
+    let k = a * d - b * c
+    vec2((e * d - b * f) / k, (a * f - e * c) / k)
+}
+@no_alloc
+fn high(k: u32, x: f32, z: f32) -> f32 {
+    if k == STREET { folds(x * 1.15, z * 1.15, 3.0) * 0.21 * sstep(-0.05, -0.25, z) }
+    else if k == WAVES { if z > -0.95 && z < 0.95 { (pair(x, z, 3.0, 0.0) + 1.0) * 0.20 } else { 0.0 } }
+    else { 0.0 }
+}
+@no_alloc
+fn over(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
+@no_alloc
+fn byte(x: f32) -> u32 {
+    let v = if x <= 0.0031308 { max(x, 0.0) * 12.92 } else { 1.055 * x.pow(0.4166667) - 0.055 }
+    fu(min(v, 1.0) * 255.0 + 0.5)
+}
+@no_alloc
+pub fn still(mut s: Stage, k: u32, me: Mood, mut d: [u32], mut out: [u32]) {
+    let scale = min(1.0, (150000.0 / (s.w * s.h)).sqrt())
+    let w = fu(s.w * scale)
+    let h = fu(s.h * scale)
+    d_still(mut d, s.node[k], w, h)
+    if k != OPENED { aim(mut s, k) }
+    let p4 = as_light(me.paper, 1.0)
+    let paper = vec3(p4.x, p4.y, p4.z)
+    let v = if k == OPENED { s.v[0] } else { s.v[k] }
+    let l = norm3(if k == WAVES { vec3(-0.55, 0.50, -0.62) } else { vec3(-0.70, 0.44, -0.42) })
+    for j in 0u32..h {
+        let ny = 1.0 - (j.to_f32() + 0.5) / h.to_f32() * 2.0
+        for i in 0u32..w {
+            let nx = (i.to_f32() + 0.5) / w.to_f32() * 2.0 - 1.0
+            let c = if k == OPENED { object(s, me, nx, ny, paper) } else { sheet(k, v, me, nx, ny, l, paper) }
+            out[j * w + i] = byte(c.x) + byte(c.y) * 256u32 + byte(c.z) * 65536u32 + 4278190080u32
+        }
+    }
+}
+@no_alloc
+fn sheet(k: u32, v: View, me: Mood, nx: f32, ny: f32, l: vec3, paper: vec3) -> vec3 {
+    let hot = vec3(0.923, 0.042, 0.0091)
+    let deep = vec3(0.15, 0.002, 0.003)
+    let pale = vec3(1.0, 0.552, 0.352)
+    if k != WAVES {
+        // The bar: its top, then its front.
+        let back = meet(v, nx, ny, BAR_H)
+        if back.y > 0.0 - BAR_D * 0.5 && back.y < BAR_D * 0.5 {
+            let t = (back.y / BAR_D + 0.5)
+            let m = lerpf(0.42, 0.88, sstep(0.0, 0.5, t)) * (1.0 - 0.80 * me.night)
+            return over(vec3(m, m, m * 0.98), hot * 0.4, 0.4 * (1.0 - sstep(0.0, 0.35, t)))
+        }
+        let foot = meet(v, nx, ny, 0.0)
+        if back.y >= BAR_D * 0.5 && foot.y < BAR_D * 0.5 {
+            let m = 0.30 * (1.0 - 0.80 * me.night)
+            return vec3(m, m, m)
+        }
+    }
+    let mut hh = 0.1
+    let mut q = meet(v, nx, ny, hh)
+    for n in 0u32..5u32 {
+        hh = lerpf(hh, high(k, q.x, q.y), 0.75)
+        q = meet(v, nx, ny, hh)
+    }
+    let e = 0.012
+    let gx = (high(k, q.x + e, q.y) - high(k, q.x - e, q.y)) / (2.0 * e)
+    let gz = if k == WAVES { 0.0 } else { (high(k, q.x, q.y + e) - high(k, q.x, q.y - e)) / (2.0 * e) }
+    let n = norm3(vec3(0.0 - gx, 1.0, 0.0 - gz))
+    let loud = if k == STREET { sstep(0.0, 1.0, sat(sstep(-0.05, -0.25, q.y) * sstep(v.far, v.far + 2.2, q.y) * 1.6)) } else if k == WAVES { if q.y > -0.78 && q.y < 0.78 { 1.0 } else { 0.0 } } else { 0.0 }
+    let t = max(n.dot(l), 0.0)
+    let cave = sstep(-0.23, 0.15, hh)
+    let c = over(over(deep * (0.3 + 0.7 * cave), hot, sstep(-0.05, 0.66, t)), pale, sstep(0.62, 1.02, t) * 0.9)
+    let mut flat = paper
+    if k != WAVES && q.y > 0.0 { flat = flat * (1.0 - 0.42 * (1.0 - sstep(0.0, 0.28, q.y - BAR_D * 0.5))) }
+    if k == NIGHT {
+        let glow = (0.0 - ((q.x + 0.9) * (q.x + 0.9) + (q.y + 2.3) * (q.y + 2.3) * 0.8) * 0.16).exp()
+        flat = flat + vec3(0.030, 0.020, 0.012) * (glow * sstep(-0.1, -0.5, q.y))
+    }
+    over(flat, c * (1.0 - me.night * 0.22), loud)
+}
+@no_alloc
+fn object(s: Stage, me: Mood, nx: f32, ny: f32, paper: vec3) -> vec3 {
+    let yaw: f32 = 0.72
+    let pitch: f32 = 0.42
+    let tall = s.h > s.w
+    let f = vec3(0.0 - yaw.sin() * pitch.cos(), 0.0 - pitch.sin(), 0.0 - yaw.cos() * pitch.cos())
+    let r = norm3(cross3(f, vec3(0.0, 1.0, 0.0)))
+    let up = cross3(r, f)
+    let ty = if tall { 0.235 } else { 0.205 }
+    let eye = vec3(if tall { 0.6 } else { 0.2 }, 0.28, 0.0) - f * 7.0
+    let ray = norm3(f + r * (nx * ty * s.w / s.h) + up * ((ny - 0.08) * ty))
+    let mut t = 4.0
+    for n in 0u32..56u32 {
+        let m = parts(eye + ray * t, 1.0)
+        if m.x < 0.004 {
+            let p = eye + ray * t
+            let e = 0.004
+            let g = norm3(vec3(parts(p + vec3(e, 0.0, 0.0), 1.0).x - m.x, parts(p + vec3(0.0, e, 0.0), 1.0).x - m.x, parts(p + vec3(0.0, 0.0, e), 1.0).x - m.x))
+            let lit = max(g.dot(norm3(vec3(-0.35, 0.80, 0.55))), 0.0)
+            let v = 0.25 + 0.75 * lit
+            let c = if m.y < 1.5 { vec3(0.80, 0.79, 0.77) } else if m.y < 2.5 { vec3(0.923, 0.042, 0.009) } else if m.y < 3.5 { vec3(0.22, 0.21, 0.20) } else { vec3(0.10, 0.095, 0.09) }
+            return c * (v * (1.0 - 0.55 * me.night))
+        }
+        t += m.x
+        if t > 10.0 { return paper }
+    }
+    paper
+}

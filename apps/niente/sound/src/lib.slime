@@ -1,3 +1,183 @@
-//! sound
+//! The four sounds, made here a sample at a time: cars, a leaf blower, rain
+//! and two birds. No recordings.
+use nt_kit.{TAU, Dice, roll, sat, sstep, lerpf}
+
+@copy
+pub struct Bird { on: f32, at: f32, long: f32, from: f32, to: f32, bend: f32, turn: f32, left: u32, pan: f32 }
+pub struct Sound {
+    d: Dice, pub loud: f32, lv: [f32; 4],
+    // filters
+    a: [f32; 12],
+    // the cars: how far through its pass, how fast, how near
+    car: [f32; 3], pace: [f32; 3], near: [f32; 3],
+    saw: f32, saw2: f32, wob: f32,
+    drop: [f32; 4], dropf: [f32; 4], dropt: [f32; 4],
+    bird: [Bird; 2],
+    echo: [f32; 9600], e: u32,
+}
 @no_alloc
-pub fn hush() -> f32 { 0.0 }
+pub fn hush(mut s: Sound) {
+    s.d = Dice { s: 90211u32 }
+    s.loud = 0.0
+    for i in 0u32..4u32 { s.lv[i] = 0.0 }
+    for i in 0u32..12u32 { s.a[i] = 0.0 }
+    for i in 0u32..3u32 {
+        s.car[i] = i.to_f32() * 0.37
+        s.pace[i] = 0.16 + 0.05 * i.to_f32()
+        s.near[i] = 0.8
+    }
+    for i in 0u32..4u32 { s.drop[i] = 0.0 }
+    s.bird[0] = Bird { on: 0.3, at: 1.0, long: 0.1, from: 3000.0, to: 3000.0, bend: 0.0, turn: 0.0, left: 0u32, pan: 0.28 }
+    s.bird[1] = Bird { on: 1.4, at: 1.0, long: 0.1, from: 4000.0, to: 4000.0, bend: 0.0, turn: 0.0, left: 0u32, pan: 0.78 }
+    for i in 0u32..9600u32 { s.echo[i] = 0.0 }
+    s.e = 0u32
+}
+/// One step of a filter that keeps what is slower than `f` turns a second.
+@no_alloc
+fn low(mut s: Sound, i: u32, x: f32, f: f32, dt: f32) -> f32 {
+    let k = min(TAU * f * dt, 0.9)
+    s.a[i] = s.a[i] + (x - s.a[i]) * k
+    s.a[i]
+}
+/// The next note of bird `k`. The first whistles a falling pair and a trill,
+/// the second ticks fast.
+@no_alloc
+fn sing(mut s: Sound, k: u32) {
+    let r = roll(mut s.d)
+    let q = roll(mut s.d)
+    let mut b = s.bird[k]
+    b.at = 0.0
+    if b.left == 0u32 {
+        b.left = if k == 0u32 { 3u32 + (r * 4.0).trunc_i32().to_u32() } else { 5u32 + (r * 6.0).trunc_i32().to_u32() }
+        b.on = if k == 0u32 { 0.9 + q * 1.8 } else { 1.3 + q * 2.6 }
+        b.long = 0.01
+        b.from = 0.0
+        s.bird[k] = b
+        return
+    }
+    b.left -= 1u32
+    if k == 0u32 {
+        b.long = 0.09 + r * 0.11
+        b.from = 2700.0 + q * 900.0
+        b.to = b.from * (if b.left % 2u32 == 0u32 { 0.80 } else { 1.18 })
+        b.bend = (r - 0.5) * 700.0
+        b.on = b.long + 0.05 + q * 0.05
+    } else {
+        b.long = 0.035 + r * 0.02
+        b.from = 5200.0 + q * 300.0
+        b.to = 3900.0
+        b.bend = 0.0
+        b.on = 0.085
+    }
+    s.bird[k] = b
+}
+/// Fill `n` samples for each ear. `want` is how much of each sound is let in.
+@no_alloc
+pub fn play(mut s: Sound, mut out: [f32], n: u32, rate: f32, want: [f32; 4], loud: f32) {
+    let dt = 1.0 / rate
+    let ease = 1.0 - (0.0 - dt * 7.0).exp()
+    for i in 0u32..n {
+        s.loud += (loud - s.loud) * ease
+        for k in 0u32..4u32 { s.lv[k] += (want[k] - s.lv[k]) * ease }
+        let w1 = roll(mut s.d) * 2.0 - 1.0
+        let w2 = roll(mut s.d) * 2.0 - 1.0
+        let mut l = 0.0
+        let mut r = 0.0
+        // Cars go by, each darker the further off it is.
+        if s.lv[0] > 0.001 {
+            let base = low(mut s, 0u32, w1, 95.0, dt) * 2.4
+            l += base * 0.5 * s.lv[0]
+            r += base * 0.5 * s.lv[0]
+            for c in 0u32..3u32 {
+                s.car[c] += s.pace[c] * dt
+                if s.car[c] > 1.0 {
+                    s.car[c] = 0.0
+                    s.pace[c] = 0.13 + roll(mut s.d) * 0.14
+                    s.near[c] = 0.45 + roll(mut s.d) * 0.55
+                }
+                let x = s.car[c] * 2.0 - 1.0
+                let by = (0.0 - x * x * 9.0).exp() * s.near[c]
+                let v = low(mut s, 1u32 + c, if c == 1u32 { w2 } else { w1 }, 130.0 + 900.0 * by, dt) * by * 0.85 * s.lv[0]
+                let side = sat(0.5 + x * 0.5)
+                let go = if c == 1u32 { 1.0 - side } else { side }
+                l += v * (1.0 - go)
+                r += v * go
+            }
+        }
+        // A small two-stroke engine and the air it throws.
+        if s.lv[1] > 0.001 {
+            s.wob = s.wob + dt * 0.23
+            if s.wob > 1.0 { s.wob -= 1.0 }
+            let rev = 172.0 + 26.0 * (s.wob * TAU).sin() + 9.0 * (s.wob * TAU * 3.0).sin()
+            s.saw += rev * dt
+            if s.saw > 1.0 { s.saw -= 1.0 }
+            s.saw2 += rev * 1.507 * dt
+            if s.saw2 > 1.0 { s.saw2 -= 1.0 }
+            let edge = (s.saw * 2.0 - 1.0) * 0.6 + (s.saw2 * 2.0 - 1.0) * 0.4
+            let buzz = low(mut s, 4u32, edge, 1300.0, dt)
+            let air = low(mut s, 5u32, w2, 2600.0, dt) - low(mut s, 6u32, w2, 500.0, dt)
+            let v = (buzz * 0.16 + air * 0.20) * s.lv[1]
+            l += v * 0.55
+            r += v
+        }
+        // Rain is a thin hiss, with a drop here and there on the sill.
+        if s.lv[2] > 0.001 {
+            let a = w1 - low(mut s, 7u32, w1, 1500.0, dt)
+            let b = w2 - low(mut s, 8u32, w2, 1500.0, dt)
+            l += low(mut s, 9u32, a, 7000.0, dt) * 0.055 * s.lv[2]
+            r += low(mut s, 10u32, b, 7000.0, dt) * 0.055 * s.lv[2]
+            if roll(mut s.d) < 9.0 * dt {
+                let k = (roll(mut s.d) * 3.99).trunc_i32().to_u32()
+                s.drop[k] = 0.03 + 0.05 * roll(mut s.d)
+                s.dropf[k] = 900.0 + 1900.0 * roll(mut s.d)
+                s.dropt[k] = 0.0
+            }
+            for k in 0u32..4u32 {
+                if s.drop[k] > 0.0005 {
+                    s.dropt[k] += s.dropf[k] * dt
+                    if s.dropt[k] > 1.0 { s.dropt[k] -= 1.0 }
+                    s.drop[k] = s.drop[k] * (1.0 - 62.0 * dt)
+                    let v = (s.dropt[k] * TAU).sin() * s.drop[k] * s.lv[2]
+                    let side = 0.2 + 0.2 * k.to_f32()
+                    l += v * (1.0 - side)
+                    r += v * side
+                }
+            }
+        }
+        // Two birds, and the yard they sing in.
+        let mut dry = 0.0
+        if s.lv[3] > 0.001 {
+            for k in 0u32..2u32 {
+                s.bird[k].on -= dt
+                if s.bird[k].on <= 0.0 { sing(mut s, k) }
+                let b = s.bird[k]
+                if b.at < b.long && b.from > 0.0 {
+                    let t = b.at / b.long
+                    let f = lerpf(b.from, b.to, t) + b.bend * (t * TAU * 0.5).sin()
+                    let mut turn = b.turn + f * dt
+                    if turn > 1.0 { turn -= 1.0 }
+                    let body = sstep(0.0, 0.18, t) * (1.0 - sstep(0.55, 1.0, t))
+                    let v = ((turn * TAU).sin() + 0.12 * (turn * TAU * 2.0).sin()) * body * (if k == 0u32 { 0.16 } else { 0.07 }) * s.lv[3]
+                    s.bird[k].turn = turn
+                    l += v * (1.0 - b.pan)
+                    r += v * b.pan
+                    dry += v
+                }
+                s.bird[k].at += dt
+            }
+        }
+        let back = s.echo[s.e]
+        let early = s.echo[(s.e + 4100u32) % 9600u32]
+        s.echo[s.e] = low(mut s, 11u32, dry + back * 0.42, 3600.0, dt)
+        s.e = (s.e + 1u32) % 9600u32
+        l += (back * 0.30 + early * 0.18)
+        r += (back * 0.18 + early * 0.30)
+        out[i] = soft(l * 1.5) * s.loud
+        out[n + i] = soft(r * 1.5) * s.loud
+    }
+}
+@no_alloc
+fn soft(x: f32) -> f32 {
+    let y = clamp(x, -1.5, 1.5)
+    y - y * y * y * 0.148148
+}

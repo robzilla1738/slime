@@ -82,7 +82,7 @@ pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, quiet: f32) {
     for j in 1u32..(s.nz - 1u32) {
         let z = s.z0 + j.to_f32() * s.d
         let keep = (0.0 - dt * lerpf(loss, quiet, sstep(-0.12, 0.06, z))).exp()
-        let cool = (0.0 - dt * lerpf(1.5, 5.0, sstep(-0.12, 0.06, z))).exp()
+        let cool = (0.0 - dt * lerpf(loss * 2.1, 5.0, sstep(-0.12, 0.06, z))).exp()
         let row = j * s.nx
         for i in 1u32..(s.nx - 1u32) {
             let a = row + i

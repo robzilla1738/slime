@@ -1,201 +1,959 @@
 //! Niente: the site. This file holds what is said, where it stands and how
 //! it moves. The page only plays the lists written here.
-use nt_shade.{v01_sheet}
-use nt_kit.{TAU, sat, lerpf, sstep, damp, fu, norm3, M4, seen, put, put2, put3, put4, make, words, attr, css, css_n, css_rgb, place, pose, flow, wide, open, add, num, shut, NONE, SCREEN, d_buf, d_tex, d_pipe, d_send, d_pass, d_use, d_from, d_mesh, d_flat, d_end, d_size, vec_at}
-use nt_sheet.{Field, View, sight, spread, press, step, hand_over, weave, bar, CELLS}
+use nt_kit.{TAU, sat, lerpf, sstep, damp, fu, norm3, put, put2, put3, put4, make, words, attr, css, css_n, css_rgb, place, pose, flow, wide, open, add, num, shut, Dice, roll}
+use nt_stage.{Stage, Mood, mood, wake_up, resize, show, ripple, stir, STREET, WAVES, NIGHT, OPENED}
+use nt_still.{still}
+use nt_sound.{Sound, hush, play}
+use nt_sheet.{press}
 
-const N_HERO: u32 = 1u32
-const N_TITLE: u32 = 2u32
-const N_LINE1: u32 = 3u32
-const N_LINE2: u32 = 4u32
-const N_LEDE: u32 = 5u32
+// Every element, by number; 0 is the page itself.
+const S_HERO: u32 = 1u32
+const S_HOW: u32 = 2u32
+const S_HEAR: u32 = 3u32
+const S_SILL: u32 = 4u32
+const S_NIGHT: u32 = 5u32
+const S_YOURS: u32 = 6u32
+const S_END: u32 = 7u32
+const C_HERO: u32 = 8u32
+const C_HOW: u32 = 9u32
+const C_NIGHT: u32 = 10u32
+const C_SILL: u32 = 11u32
+const STUCK: u32 = 12u32
 
-const B_UNI: u32 = 1u32
-const B_SHEET: u32 = 2u32
-const B_WEAVE: u32 = 3u32
-const B_BAR: u32 = 4u32
-const T_SOFT: u32 = 1u32
-const T_DEEP: u32 = 2u32
+const STUCK_T: u32 = 13u32
+
+const LOGO: u32 = 14u32
+const LOGO_ART: u32 = 15u32
+const LOGO_LINE: u32 = 16u32
+const LOGO_NAME: u32 = 17u32
+const NAV1: u32 = 18u32
+const NAV2: u32 = 19u32
+const NAV3: u32 = 20u32
+
+// Blocks of text that settle into place. 22 to 59.
+const FIRST: u32 = 22u32
+const H1: u32 = 22u32
+const H1B: u32 = 23u32
+const HERO_P: u32 = 24u32
+const HOW_T: u32 = 25u32
+const HOW_P: u32 = 26u32
+const HEAR_T: u32 = 27u32
+const HEAR_P: u32 = 28u32
+const NIGHT_T: u32 = 29u32
+const NIGHT_P: u32 = 30u32
+const YOURS_T: u32 = 31u32
+const YOURS_P: u32 = 32u32
+const END_P: u32 = 33u32
+const SILL_T: u32 = 34u32
+const LAST: u32 = 35u32
+
+const ZERO: u32 = 36u32
+const ZERO_P: u32 = 37u32
+const DIAL: u32 = 38u32
+const DIAL_ART: u32 = 39u32
+const DIAL_A: u32 = 40u32
+const DIAL_B: u32 = 41u32
+const DIAL_K: u32 = 42u32
+const TITLE1: u32 = 43u32
+const LISTEN: u32 = 44u32
+const PART1: u32 = 46u32
+const PART1_P: u32 = 47u32
+// and 48 to 51 for the two parts after it
+const WIN_ART: u32 = 52u32
+const WIN_FRAME: u32 = 53u32
+const WIN_PANE: u32 = 54u32
+const WIN_BAR: u32 = 55u32
+const PICK: u32 = 56u32
+// 56 to 59: the four kinds of window
+const TAIL_ART: u32 = 60u32
+const TAIL_LINE: u32 = 61u32
+const TAIL_DOT: u32 = 62u32
+const END_TOP: u32 = 63u32
+const SOUND: u32 = 64u32
+// 64 to 67: the four sounds; their letters from 70 on, twelve each
+const LETTER: u32 = 70u32
+const NODES: u32 = 120u32
 
 struct Site {
-    w: f32, h: f32, dpr: f32, night: f32, now: f32,
-    fresh: bool, gpu: f32,
-    cw: u32, ch: u32, v: View, f: Field, idx: u32, px: f32, pz: f32,
-    acc: f32,
+    w: f32, h: f32, night: f32, now: f32, y: f32, dt: f32,
+    fresh: bool, calm: bool, begun: f32,
+    /// Where each block stands on the page, and since when it is in view.
+    top: [f32; 64], since: [f32; 64], done: [bool; 64],
+    /// The top and height of each of the seven sections.
+    sy: [f32; 8], sh: [f32; 8],
+    dial: f32, dial_at: f32, held: bool, dial_y: f32, dial_w: f32, hint: f32, zero: f32,
+    let_in: [bool; 4], level: [f32; 4], weight_: [f32; 48], size_: f32,
+    pick: u32, ajar: f32, ajar_to: f32, drawn: u32,
+    bike: f32, bike_x: f32, dice: Dice,
+    stills: bool, hung: u32,
+    g: Stage, turn: f32, loud: bool, snd: Sound,
 }
 
 @no_alloc @export("need")
 pub fn need(k: u32) -> u32 {
-    match k { 0u32 => 200000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 4000u32, 5u32 => 420000u32, 6u32 => 600000u32, _ => 4096u32 }
+    match k { 0u32 => 480000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 4000u32, 5u32 => 560000u32, 6u32 => 600000u32, _ => 4096u32 }
 }
 @no_alloc @export("start")
 pub fn start(mut g: Site) {
     g.w = 0.0
     g.now = 0.0
     g.fresh = true
-    g.gpu = 0.0
-    g.cw = 0u32
+    g.g.on = false
+    g.stills = false
+    g.g.size_ = 0.0
+    g.g.cw = 0u32
+    g.g.node[0] = C_HERO
+    g.g.node[1] = C_HOW
+    g.g.node[2] = C_NIGHT
+    g.g.node[3] = C_SILL
+    g.g.tx = -99.0
+    for i in 0u32..64u32 {
+        g.since[i] = -1.0
+        g.done[i] = false
+        g.top[i] = -1.0
+    }
+    g.let_in[0] = false
+    g.let_in[1] = false
+    g.let_in[2] = true
+    g.let_in[3] = true
+    for i in 0u32..4u32 { g.level[i] = if g.let_in[i] { 1.0 } else { 0.0 } }
+    g.dial = 0.0
+    g.dial_at = 0.0
+    g.held = false
+    g.pick = 0u32
+    g.ajar = 0.0
+    g.bike = 7.4
+    hush(mut g.snd)
+    g.dice = Dice { s: 77123u32 }
 }
 
-@no_alloc
-fn light(r: f32, gg: f32, b: f32) -> vec4 { vec4(lin(r), lin(gg), lin(b), 0.0) }
-@no_alloc
-fn lin(v: f32) -> f32 {
-    let x = v / 255.0
-    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
-}
+// ---------------------------------------------------------------- what is there
 
+@no_alloc
+fn section(mut w: [u32], id: u32, name: str, label: str) {
+    make(mut w, id, 0u32, "section")
+    attr(mut w, id, "id", name)
+    attr(mut w, id, "aria-label", label)
+}
+@no_alloc
+fn link(mut w: [u32], id: u32, up: u32, to: str, s: str) {
+    make(mut w, id, up, "a")
+    attr(mut w, id, "href", to)
+    words(mut w, id, s)
+}
+@no_alloc
+fn picture(mut w: [u32], id: u32, up: u32) {
+    make(mut w, id, up, "canvas")
+    attr(mut w, id, "aria-hidden", "true")
+}
+@no_alloc
+fn line_art(mut w: [u32], id: u32, up: u32) {
+    make(mut w, id, up, "svg")
+    attr(mut w, id, "aria-hidden", "true")
+    css(mut w, id, "overflow", "visible")
+}
+@no_alloc
+fn stroke(mut w: [u32], id: u32, up: u32, ink: str, thick: str) {
+    make(mut w, id, up, "path")
+    attr(mut w, id, "fill", "none")
+    attr(mut w, id, "stroke", ink)
+    attr(mut w, id, "stroke-width", thick)
+    attr(mut w, id, "stroke-linecap", "round")
+    attr(mut w, id, "stroke-linejoin", "round")
+}
+@no_alloc
+fn attr_n(mut w: [u32], id: u32, k: str, v: f32) {
+    put2(mut w, 3u32, id)
+    let a = open(mut w)
+    add(mut w, k)
+    shut(mut w, a)
+    let b = open(mut w)
+    num(mut w, v)
+    shut(mut w, b)
+}
 @no_alloc
 fn build(mut w: [u32]) {
-    make(mut w, N_HERO, 0u32, "canvas")
-    attr(mut w, N_HERO, "aria-hidden", "true")
-    make(mut w, N_TITLE, 0u32, "h1")
-    make(mut w, N_LINE1, N_TITLE, "span")
-    make(mut w, N_LINE2, N_TITLE, "span")
-    make(mut w, N_LEDE, 0u32, "p")
+    section(mut w, S_HERO, "top", "Niente")
+    picture(mut w, C_HERO, S_HERO)
+    link(mut w, LOGO, S_HERO, "#top", "")
+    attr(mut w, LOGO, "aria-label", "Niente")
+    line_art(mut w, LOGO_ART, LOGO)
+    stroke(mut w, LOGO_LINE, LOGO_ART, "currentColor", "1.6")
+    make(mut w, LOGO_NAME, LOGO, "span")
+    words(mut w, LOGO_NAME, "Niente")
+    link(mut w, NAV1, S_HERO, "#how", "How it works")
+    link(mut w, NAV2, S_HERO, "#sill", "The Sill")
+    link(mut w, NAV3, S_HERO, "#yours", "Your window")
+    make(mut w, TITLE1, S_HERO, "h1")
+    make(mut w, H1, TITLE1, "span")
+    make(mut w, H1B, TITLE1, "span")
+    make(mut w, HERO_P, S_HERO, "p")
+
+    section(mut w, S_HOW, "how", "How it works")
+    picture(mut w, C_HOW, S_HOW)
+    make(mut w, HOW_T, S_HOW, "h2")
+    make(mut w, HOW_P, S_HOW, "p")
+    make(mut w, ZERO, S_HOW, "p")
+    make(mut w, ZERO_P, S_HOW, "p")
+    line_art(mut w, DIAL_ART, S_HOW)
+    stroke(mut w, DIAL_A, DIAL_ART, "#e23a14", "2")
+    stroke(mut w, DIAL_B, DIAL_ART, "currentColor", "2")
+    stroke(mut w, DIAL_K, DIAL_ART, "currentColor", "2")
+    attr(mut w, DIAL_K, "fill", "currentColor")
+    make(mut w, DIAL, S_HOW, "input")
+    attr(mut w, DIAL, "type", "range")
+    attr(mut w, DIAL, "min", "0")
+    attr(mut w, DIAL, "max", "100")
+    attr(mut w, DIAL, "value", "0")
+    attr(mut w, DIAL, "aria-label", "Slide the Sill\u{2019}s wave over the street\u{2019}s")
+
+    section(mut w, S_HEAR, "hear", "Choose what you hear")
+    make(mut w, HEAR_T, S_HEAR, "h2")
+    make(mut w, HEAR_P, S_HEAR, "p")
+    for i in 0u32..4u32 { make(mut w, SOUND + i, S_HEAR, "button") }
+    spell(mut w, 0u32, "Traffic")
+    spell(mut w, 1u32, "Leaf blower")
+    spell(mut w, 2u32, "Rain")
+    spell(mut w, 3u32, "Birds")
+    make(mut w, LISTEN, S_HEAR, "button")
+    attr(mut w, LISTEN, "data-sound", "")
+    words(mut w, LISTEN, "Listen")
+
+    section(mut w, S_SILL, "sill", "The Sill")
+    make(mut w, STUCK, S_SILL, "div")
+    css(mut w, STUCK, "position", "sticky")
+    picture(mut w, C_SILL, STUCK)
+    make(mut w, STUCK_T, STUCK, "h2")
+    make(mut w, SILL_T, STUCK_T, "span")
+    for i in 0u32..3u32 {
+        make(mut w, PART1 + i * 2u32, STUCK, "h3")
+        make(mut w, PART1_P + i * 2u32, STUCK, "p")
+    }
+
+    section(mut w, S_NIGHT, "night", "At night")
+    picture(mut w, C_NIGHT, S_NIGHT)
+    make(mut w, NIGHT_T, S_NIGHT, "h2")
+    make(mut w, NIGHT_P, S_NIGHT, "p")
+
+    section(mut w, S_YOURS, "yours", "Your window")
+    make(mut w, YOURS_T, S_YOURS, "h2")
+    for i in 0u32..4u32 { make(mut w, PICK + i, S_YOURS, "button") }
+    words(mut w, PICK, "Sash")
+    words(mut w, PICK + 1u32, "Casement")
+    words(mut w, PICK + 2u32, "Tilt")
+    words(mut w, PICK + 3u32, "Sliding")
+    line_art(mut w, WIN_ART, S_YOURS)
+    stroke(mut w, WIN_FRAME, WIN_ART, "currentColor", "1.5")
+    stroke(mut w, WIN_PANE, WIN_ART, "currentColor", "1.5")
+    attr(mut w, WIN_PANE, "fill", "currentColor")
+    attr(mut w, WIN_PANE, "fill-opacity", "0.045")
+    stroke(mut w, WIN_BAR, WIN_ART, "#e23a14", "7")
+    make(mut w, YOURS_P, S_YOURS, "p")
+    attr(mut w, YOURS_P, "aria-live", "polite")
+
+    section(mut w, S_END, "end", "About this page")
+    line_art(mut w, TAIL_ART, S_END)
+    stroke(mut w, TAIL_LINE, TAIL_ART, "#e23a14", "2")
+    stroke(mut w, TAIL_DOT, TAIL_ART, "#e23a14", "2")
+    make(mut w, END_P, S_END, "p")
+    link(mut w, END_TOP, S_END, "#top", "Back to the street")
+}
+/// A sound's name, a letter at a time, so each letter can be moved by it.
+@no_alloc
+fn spell(mut w: [u32], k: u32, s: str) {
+    attr(mut w, SOUND + k, "aria-label", s)
+    for i in 0u32..s.len().to_u32() {
+        let id = LETTER + k * 12u32 + i
+        make(mut w, id, SOUND + k, "b")
+        put3(mut w, 2u32, id, 1u32)
+        put(mut w, s[i])
+        attr(mut w, id, "aria-hidden", "true")
+        css(mut w, id, "position", "relative")
+    }
 }
 @no_alloc
-fn lay(mut g: Site, gl: [f32], mut w: [u32]) {
-    css_n(mut w, 0u32, "height", g.h, "px")
-    place(mut w, N_HERO, 0.0, 0.0, g.w, g.h)
-    let big = g.w > 760.0
-    let size = if big { min(g.w * 0.066, g.h * 0.125) } else { g.w * 0.128 }
-    let left = if big { g.w * 0.055 } else { 22.0 }
-    let y = g.h * 0.60 + (if big { 44.0 } else { 40.0 })
-    place(mut w, N_TITLE, left, y, g.w - left * 2.0, size * 2.1)
-    css_n(mut w, N_TITLE, "font-size", size, "px")
-    css(mut w, N_TITLE, "font-weight", "240")
-    css(mut w, N_TITLE, "letter-spacing", "-0.035em")
-    css(mut w, N_TITLE, "line-height", "1.02")
-    let a = flow(mut w, gl, N_LINE1, "Open the window.", size, 240.0, -0.035, 9999.0)
-    let b = flow(mut w, gl, N_LINE2, "Keep the quiet.", size, 240.0, -0.035, 9999.0)
-    css_n(mut w, N_LINE2, "top", size * 1.02, "px")
-    css_rgb(mut w, N_TITLE, "color", if g.night > 0.5 { vec3(242.0, 236.0, 228.0) } else { vec3(24.0, 20.0, 18.0) })
+fn letters(k: u32) -> u32 { if k == 0u32 { 7u32 } else if k == 1u32 { 11u32 } else if k == 2u32 { 4u32 } else { 5u32 } }
+
+// ---------------------------------------------------------------- where it stands
+
+@copy
+struct Type { size: f32, weight: f32, track: f32, lead: f32 }
+@no_alloc
+fn style(mut w: [u32], id: u32, t: Type, c: vec3) {
+    css_n(mut w, id, "font-size", t.size, "px")
+    css_n(mut w, id, "font-weight", t.weight, "")
+    css_n(mut w, id, "letter-spacing", t.track, "em")
+    css_n(mut w, id, "line-height", t.size * t.lead, "px")
+    css_rgb(mut w, id, "color", c)
 }
+/// Set a block of text; returns where the next thing can start.
+@no_alloc
+fn para(mut g: Site, gl: [f32], mut w: [u32], id: u32, up: f32, x: f32, y: f32, most: f32, t: Type, c: vec3, s: str) -> f32 {
+    style(mut w, id, t, c)
+    let n = flow(mut w, gl, id, s, t.size, t.weight, t.track, most).to_f32()
+    let high = n * t.size * t.lead
+    place(mut w, id, x, y, most + 4.0, high)
+    if id < 64u32 { g.top[id] = up + y }
+    y + high
+}
+@no_alloc
+fn band(mut g: Site, mut w: [u32], id: u32, y: f32, high: f32) {
+    g.sy[id] = y
+    g.sh[id] = high
+    place(mut w, id, 0.0, y, g.w, high)
+}
+
+@no_alloc
+fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
+    let big = g.w > 760.0
+    let wd = g.w
+    let hg = g.h
+    let nite = g.night > 0.5
+    let ink = if nite { vec3(242.0, 236.0, 228.0) } else { vec3(24.0, 20.0, 18.0) }
+    let soft = if nite { vec3(178.0, 168.0, 158.0) } else { vec3(92.0, 85.0, 79.0) }
+    let m = if big { max(wd * 0.055, 48.0) } else { 22.0 }
+    let col = min(wd - m * 2.0, 460.0)
+    let huge = Type { size: if big { min(wd * 0.068, hg * 0.125) } else { min(wd * 0.122, hg * 0.088) }, weight: 240.0, track: -0.035, lead: 1.03 }
+    let head = Type { size: if big { clamp(wd * 0.052, 48.0, 88.0) } else { min(wd * 0.112, 52.0) }, weight: 240.0, track: -0.03, lead: 1.06 }
+    let body = Type { size: if big { clamp(wd * 0.0145, 18.0, 22.0) } else { 17.0 }, weight: 330.0, track: -0.005, lead: 1.45 }
+    let small = Type { size: if big { 16.0 } else { 15.0 }, weight: 380.0, track: 0.0, lead: 1.4 }
+    css_rgb(mut w, 0u32, "color", ink)
+    for i in 0u32..64u32 { g.done[i] = false }
+
+    // The street.
+    band(mut g, mut w, S_HERO, 0.0, hg)
+    place(mut w, C_HERO, 0.0, 0.0, wd, hg)
+    place(mut w, LOGO, m - 6.0, safe + 8.0, 122.0, 44.0)
+    place(mut w, LOGO_ART, 6.0, 10.0, 34.0, 24.0)
+    attr(mut w, LOGO_ART, "viewBox", "0 0 34 24")
+    attr(mut w, LOGO_LINE, "d", "M1 3 L24.6 10.7 M1 21 L24.6 13.3 M31.6 12 A3 3 0 1 1 25.6 12 A3 3 0 1 1 31.6 12")
+    style(mut w, LOGO_NAME, Type { size: 19.0, weight: 380.0, track: -0.02, lead: 1.0 }, ink)
+    place(mut w, LOGO_NAME, 48.0, 13.0, 70.0, 19.0)
+    let mut right = wd - m
+    right = tab(gl, mut w, NAV3, "Your window", right, safe + 8.0, small, ink)
+    if big {
+        right = tab(gl, mut w, NAV2, "The Sill", right, safe + 8.0, small, ink)
+        right = tab(gl, mut w, NAV1, "How it works", right, safe + 8.0, small, ink)
+    }
+    css(mut w, NAV1, "display", if big { "block" } else { "none" })
+    css(mut w, NAV2, "display", if big { "block" } else { "none" })
+    let sill = if big { 0.58 } else { 0.545 }
+    g.g.sill = sill
+    let y0 = hg * sill + (if big { hg * 0.065 } else { 38.0 })
+    place(mut w, TITLE1, 0.0, 0.0, wd, hg)
+    css(mut w, TITLE1, "pointer-events", "none")
+    let y1 = para(mut g, gl, mut w, H1, 0.0, m, y0, 9999.0, huge, ink, "Open the window. ")
+    let y2 = para(mut g, gl, mut w, H1B, 0.0, m, y1, 9999.0, huge, ink, "Keep the quiet.")
+    let lede = "The Sill is a slim bar for your window sill. It hears the street and plays it back upside down. The two cancel out."
+    if big { let _ = para(mut g, gl, mut w, HERO_P, 0.0, wd - m - col * 0.86, y0 + huge.size * 0.20, col * 0.86, body, soft, lede) }
+    else { let _ = para(mut g, gl, mut w, HERO_P, 0.0, m, y2 + 18.0, col, body, soft, lede) }
+
+    // Two waves.
+    band(mut g, mut w, S_HOW, hg, hg)
+    place(mut w, C_HOW, 0.0, 0.0, wd, hg)
+    let how = "The Sill\u{2019}s wave is the street\u{2019}s wave, turned over. Slide one onto the other."
+    let mut y = para(mut g, gl, mut w, HOW_T, hg, m, hg * (if big { 0.12 } else { 0.09 }), if big { head.size * 7.3 } else { wd - m * 2.0 }, head, ink, "Every sound has an opposite.")
+    if big { let _ = para(mut g, gl, mut w, HOW_P, hg, wd - m - col * 0.80, hg * 0.12 + head.size * 0.22, col * 0.80, body, soft, how) }
+    else { let _ = para(mut g, gl, mut w, HOW_P, hg, m, y + 14.0, col, body, soft, how) }
+    g.dial_w = min(wd - m * 2.0, 620.0)
+    g.dial_y = hg * (if big { 0.86 } else { 0.875 })
+    let dx = if big { (wd - g.dial_w) * 0.5 } else { m }
+    place(mut w, DIAL, dx - 32.0, g.dial_y - 44.0, g.dial_w + 64.0, 88.0)
+    place(mut w, DIAL_ART, dx, g.dial_y - 44.0, g.dial_w, 88.0)
+    let zed = Type { size: if big { min(wd * 0.12, 170.0) } else { wd * 0.25 }, weight: 200.0, track: -0.045, lead: 1.1 }
+    let zw = wide(gl, "niente", zed.size, zed.weight, zed.track)
+    let zy = hg * (if big { 0.40 } else { 0.47 })
+    y = para(mut g, gl, mut w, ZERO, 0.0, (wd - zw) * 0.5, zy, zw, zed, ink, "niente")
+    let zp = "It\u{2019}s Italian for nothing."
+    let zpw = wide(gl, zp, body.size, body.weight, body.track)
+    let _ = para(mut g, gl, mut w, ZERO_P, 0.0, (wd - zpw) * 0.5, y + 4.0, zpw + 2.0, body, soft, zp)
+
+    // Four sounds.
+    let top3 = hg * 2.0
+    let gap = if big { hg * 0.16 } else { 104.0 }
+    y = para(mut g, gl, mut w, HEAR_T, top3, m, gap, if big { wd * 0.36 } else { wd - m * 2.0 }, head, ink, "Let the birds in.")
+    y = para(mut g, gl, mut w, HEAR_P, top3, m, y + 14.0, if big { min(col, wd * 0.30) } else { col }, body, soft, "Quiet doesn\u{2019}t have to be silent. Tap what you\u{2019}d like to hear.")
+    let word = if big { min(wd * 0.092, hg * 0.18) } else { (wd - m * 2.0) / 5.35 }
+    g.size_ = word
+    if big { pill(gl, mut w, LISTEN, m, y + 34.0, small, ink) }
+    let wx = if big { max(wd * 0.46, wd - m - word * 5.35) } else { m }
+    y = if big { gap - word * 0.16 } else { y + 34.0 }
+    for i in 0u32..4u32 {
+        let id = SOUND + i
+        css_n(mut w, id, "font-size", word, "px")
+        css(mut w, id, "letter-spacing", "-0.03em")
+        css_n(mut w, id, "line-height", word * 1.12, "px")
+        css(mut w, id, "text-align", "left")
+        css(mut w, id, "cursor", "pointer")
+        place(mut w, id, wx, y, min(wd - m - wx + 8.0, word * 5.6), word * 1.12)
+        y += word * 1.12
+    }
+    for i in 0u32..48u32 { g.weight_[i] = -1.0 }
+    if !big {
+        pill(gl, mut w, LISTEN, m, y + 34.0, small, ink)
+        y += 82.0
+    }
+    y += gap
+    band(mut g, mut w, S_HEAR, top3, y)
+
+    // The object.
+    let top4 = top3 + y
+    band(mut g, mut w, S_SILL, top4, hg * 3.6)
+    place(mut w, STUCK, 0.0, 0.0, wd, hg)
+    place(mut w, C_SILL, 0.0, 0.0, wd, hg)
+    let _ = para(mut g, gl, mut w, SILL_T, top4, m, hg * (if big { 0.12 } else { 0.09 }), wd - m * 2.0, head, ink, "All there is to it.")
+    let title = Type { size: if big { 30.0 } else { 26.0 }, weight: 280.0, track: -0.02, lead: 1.2 }
+    let py = hg - (if big { 190.0 } else { 168.0 })
+    part(mut g, gl, mut w, 0u32, m, py, min(col, 380.0), title, body, ink, soft, "A shell", "One length of aluminium, cut to your window.")
+    part(mut g, gl, mut w, 1u32, m, py, min(col, 380.0), title, body, ink, soft, "Ears", "A row of microphones hears the street first.")
+    part(mut g, gl, mut w, 2u32, m, py, min(col, 380.0), title, body, ink, soft, "A voice", "A row of speakers answers before the sound gets in.")
+
+    // The night, dark whatever the page is.
+    let top5 = top4 + hg * 3.6
+    band(mut g, mut w, S_NIGHT, top5, hg)
+    css(mut w, S_NIGHT, "background-color", "rgb(18 16 14)")
+    place(mut w, C_NIGHT, 0.0, 0.0, wd, hg)
+    let pale = vec3(242.0, 236.0, 228.0)
+    let ny = hg * sill + (if big { hg * 0.065 } else { 38.0 })
+    y = if big { para(mut g, gl, mut w, NIGHT_T, top5, m, ny, wd - m * 2.0, head, pale, "3:12 am. A motorbike.") } else { para(mut g, gl, mut w, NIGHT_T, top5, m, ny, wd - m * 2.0, head, pale, "3:12 am.\nA motorbike.") }
+    let _ = para(mut g, gl, mut w, NIGHT_P, top5, m, y + 14.0, col, body, vec3(178.0, 168.0, 158.0), "You\u{2019}d have to ask the neighbours.")
+
+    // The visitor's own window.
+    let top6 = top5 + hg
+    y = para(mut g, gl, mut w, YOURS_T, top6, m, gap, wd - m * 2.0, head, ink, "Which window is yours?")
+    let art = if big { min(hg * 0.52, 420.0) } else { min(wd - m * 2.0, 300.0) }
+    if big {
+        let ax = wd - m - art * 1.25
+        place(mut w, WIN_ART, ax, gap + head.size * 0.3, art, art * 1.12)
+        y += 40.0
+        for i in 0u32..4u32 {
+            option(mut w, PICK + i, m, y, 260.0, 64.0, 34.0, ink)
+            y += 64.0
+        }
+        y = about(mut g, gl, mut w, top6, m, y + 28.0, 360.0, body, soft)
+        y = max(y, gap + head.size * 0.3 + art * 1.12)
+    } else {
+        y += 26.0
+        for i in 0u32..4u32 {
+            option(mut w, PICK + i, m + (i % 2u32).to_f32() * (wd - m * 2.0) * 0.5, y + (i / 2u32).to_f32() * 54.0, (wd - m * 2.0) * 0.5, 54.0, 25.0, ink)
+        }
+        y += 108.0 + 34.0
+        place(mut w, WIN_ART, (wd - art * 0.9) * 0.5, y, art * 0.9, art)
+        y += art + 30.0
+        y = about(mut g, gl, mut w, top6, m, y, col, body, soft)
+    }
+    let unit = 100.0 / (if big { art } else { art * 0.9 })
+    attr_n(mut w, WIN_FRAME, "stroke-width", 1.5 * unit)
+    attr_n(mut w, WIN_PANE, "stroke-width", 1.5 * unit)
+    attr_n(mut w, WIN_BAR, "stroke-width", (if big { 13.0 } else { 10.0 }) * unit)
+    y += gap
+    band(mut g, mut w, S_YOURS, top6, y)
+    g.drawn = 9u32
+
+    // The end: a hairpin closing to nothing.
+    let top7 = top6 + y
+    let tail = if big { 220.0 } else { 150.0 }
+    place(mut w, TAIL_ART, 0.0, 0.0, wd, tail)
+    y = para(mut g, gl, mut w, END_P, top7, m, tail + (if big { 60.0 } else { 44.0 }), col, body, soft, "Niente isn\u{2019}t a real company, and you can\u{2019}t buy the Sill. The page is real. It\u{2019}s written in Slime.")
+    style(mut w, END_TOP, small, ink)
+    css(mut w, END_TOP, "text-decoration", "underline")
+    css(mut w, END_TOP, "text-underline-offset", "5px")
+    css(mut w, END_TOP, "line-height", "44px")
+    place(mut w, END_TOP, m, y + 12.0, wide(gl, "Back to the street", small.size, small.weight, 0.0) + 4.0, 44.0)
+    y += 56.0 + (if big { 56.0 } else { 44.0 })
+    band(mut g, mut w, S_END, top7, y)
+    css_n(mut w, 0u32, "height", top7 + y, "px")
+}
+
+/// What the Sill does on the window they picked.
+@no_alloc
+fn about(mut g: Site, gl: [f32], mut w: [u32], up: f32, x: f32, y: f32, most: f32, t: Type, c: vec3) -> f32 {
+    let _ = match g.pick {
+        0u32 => para(mut g, gl, mut w, YOURS_P, up, x, y, most, t, c, "Lift it a hand\u{2019}s width. The Sill sits in the gap."),
+        1u32 => para(mut g, gl, mut w, YOURS_P, up, x, y, most, t, c, "Swing it wide. The Sill stays where it is."),
+        2u32 => para(mut g, gl, mut w, YOURS_P, up, x, y, most, t, c, "The gap is at the top, so the Sill goes there too."),
+        _ => para(mut g, gl, mut w, YOURS_P, up, x, y, most, t, c, "Stand it on end. It works upright."),
+    }
+    y + t.size * t.lead * 2.0
+}
+/// A link in the top row, set from the right; returns where the next one ends.
+@no_alloc
+fn tab(gl: [f32], mut w: [u32], id: u32, s: str, right: f32, y: f32, t: Type, c: vec3) -> f32 {
+    let n = wide(gl, s, t.size, t.weight, t.track) + 1.0
+    style(mut w, id, t, c)
+    css(mut w, id, "line-height", "44px")
+    place(mut w, id, right - n, y, n, 44.0)
+    right - n - 32.0
+}
+@no_alloc
+fn pill(gl: [f32], mut w: [u32], id: u32, x: f32, y: f32, t: Type, c: vec3) {
+    style(mut w, id, t, c)
+    css(mut w, id, "line-height", "46px")
+    css(mut w, id, "border", "1.5px solid currentColor")
+    css(mut w, id, "border-radius", "24px")
+    css(mut w, id, "text-align", "center")
+    css(mut w, id, "cursor", "pointer")
+    place(mut w, id, x, y, wide(gl, "Listen", t.size, t.weight, 0.0) + 52.0, 48.0)
+}
+@no_alloc
+fn option(mut w: [u32], id: u32, x: f32, y: f32, wd: f32, high: f32, size: f32, c: vec3) {
+    style(mut w, id, Type { size: size, weight: 260.0, track: -0.02, lead: high / size }, c)
+    css(mut w, id, "text-align", "left")
+    css(mut w, id, "cursor", "pointer")
+    place(mut w, id, x, y, wd, high)
+}
+@no_alloc
+fn part(mut g: Site, gl: [f32], mut w: [u32], k: u32, x: f32, y: f32, most: f32, t: Type, b: Type, c: vec3, c2: vec3, a: str, s: str) {
+    let y1 = para(mut g, gl, mut w, PART1 + k * 2u32, 0.0, x, y, most, t, c, a)
+    let _ = para(mut g, gl, mut w, PART1_P + k * 2u32, 0.0, x, y1 + 6.0, most, b, c2, s)
+}
+
+// ---------------------------------------------------------------- how it moves
+
+/// Text comes to rest the way a float does: up, a little too far, still.
+@no_alloc
+fn settle(mut g: Site, mut w: [u32]) {
+    for id in FIRST..LAST {
+        if g.done[id] { continue }
+        if g.calm {
+            g.done[id] = true
+            pose(mut w, id, 0.0, 0.0, 0.0, 1.0)
+            continue
+        }
+        if g.since[id] < 0.0 {
+            if g.top[id] < g.y + g.h * 0.90 {
+                let wait = if id == H1B || id == HOW_P || id == HEAR_P || id == NIGHT_P { 0.14 } else if id == HERO_P { 0.30 } else { 0.0 }
+                g.since[id] = g.now + wait
+            }
+            pose(mut w, id, 0.0, 26.0, 0.0, 0.0)
+            continue
+        }
+        let t = g.now - g.since[id]
+        if t < 0.0 { continue }
+        if t > 2.4 {
+            g.done[id] = true
+            pose(mut w, id, 0.0, 0.0, 0.0, 1.0)
+            continue
+        }
+        let die = (0.0 - t * 2.9).exp()
+        pose(mut w, id, 0.0, 26.0 * die * (t * 4.6).cos(), 1.1 * die * (t * 4.6 + 0.5).sin(), sstep(0.0, 0.5, t))
+    }
+}
+@no_alloc
+fn seen_(g: Site, id: u32) -> bool { g.sy[id] - g.y < g.h * 1.15 && g.sy[id] + g.sh[id] - g.y > -40.0 }
+
+/// The slider: the street's wave, and the Sill's, which the visitor slides.
+@no_alloc
+fn dial(mut g: Site, mut w: [u32], inp: [f32]) {
+    if inp[17] == DIAL.to_f32() {
+        g.held = true
+        g.dial_at = inp[18] / 100.0
+        if g.dial_at > 0.95 { g.dial_at = 1.0 }
+    }
+    if !g.held && !g.calm {
+        // Nobody has touched it: show once that it moves.
+        if g.hint == 0.0 && g.sy[S_HOW] - g.y < g.h * 0.3 { g.hint = g.now }
+        let t = g.now - g.hint - 1.2
+        g.dial_at = if g.hint > 0.0 && t > 0.0 && t < 2.2 { 0.20 * sstep(0.0, 0.9, t) * (1.0 - sstep(1.2, 2.2, t)) } else { 0.0 }
+    }
+    g.dial = if g.calm { g.dial_at } else { damp(g.dial, g.dial_at, 11.0, g.dt) }
+    if (g.dial - g.dial_at).abs() < 0.0008 { g.dial = g.dial_at }
+    let t = if g.calm { 0.0 } else { g.now }
+    let hush = 1.0 - 0.62 * sstep(0.93, 1.0, g.dial)
+    wave(mut w, DIAL_A, g.dial_w, t, 0.0, 17.0 * hush, 1.0)
+    wave(mut w, DIAL_B, g.dial_w, t, g.dial * TAU * 0.5, 17.0 * hush, 1.0)
+    let x = g.dial * g.dial_w
+    let r = 13.0
+    put2(mut w, 3u32, DIAL_K)
+    let k = open(mut w)
+    add(mut w, "d")
+    shut(mut w, k)
+    let at = open(mut w)
+    let y = 44.0 + swing(x, t, g.dial * TAU * 0.5) * 17.0 * hush
+    add(mut w, "M")
+    num(mut w, x + r)
+    add(mut w, " ")
+    num(mut w, y)
+    for i in 0u32..2u32 {
+        add(mut w, " A13 13 0 1 1 ")
+        num(mut w, if i == 0u32 { x - r } else { x + r })
+        add(mut w, " ")
+        num(mut w, y)
+    }
+    shut(mut w, at)
+    let z = sstep(0.95, 1.0, g.dial)
+    if z != g.zero || g.drawn > 0u32 {
+        g.zero = z
+        pose(mut w, ZERO, 0.0, (1.0 - z) * 16.0, 0.0, z)
+        pose(mut w, ZERO_P, 0.0, (1.0 - z) * 26.0, 0.0, z * z)
+        attr(mut w, ZERO, "aria-hidden", if z > 0.5 { "false" } else { "true" })
+        attr(mut w, ZERO_P, "aria-hidden", if z > 0.5 { "false" } else { "true" })
+    }
+}
+@no_alloc
+fn swing(x: f32, t: f32, apart: f32) -> f32 { (x * 0.052 - t * 1.5 + apart).sin() }
+/// One line of a wave across `most`, from `4` in, fading at neither end.
+@no_alloc
+fn wave(mut w: [u32], id: u32, most: f32, t: f32, apart: f32, amp: f32, end: f32) {
+    put2(mut w, 3u32, id)
+    let k = open(mut w)
+    add(mut w, "d")
+    shut(mut w, k)
+    let at = open(mut w)
+    let n = fu(most / 7.0)
+    for i in 0u32..(n + 1u32) {
+        let x = i.to_f32() * most / n.to_f32()
+        add(mut w, if i == 0u32 { "M" } else { "L" })
+        num(mut w, x)
+        add(mut w, " ")
+        num(mut w, 44.0 + swing(x, t, apart) * amp)
+    }
+    shut(mut w, at)
+}
+@no_alloc
+fn part_of(x: f32) -> f32 { x - x.floor() }
+/// The four words. What is heard moves the way it sounds; what isn't lies thin
+/// and still.
+@no_alloc
+fn sounds(mut g: Site, mut w: [u32], inp: [f32]) {
+    let ink = if g.night > 0.5 { vec3(242.0, 236.0, 228.0) } else { vec3(24.0, 20.0, 18.0) }
+    let off = if g.night > 0.5 { vec3(128.0, 119.0, 110.0) } else { vec3(138.0, 130.0, 122.0) }
+    for k in 0u32..4u32 {
+        let id = SOUND + k
+        let hit = inp[16]
+        if hit == id.to_f32() || (hit >= (LETTER + k * 12u32).to_f32() && hit < (LETTER + k * 12u32 + 12u32).to_f32()) {
+            g.let_in[k] = !g.let_in[k]
+            g.weight_[k * 12u32 + 11u32] = -1.0
+        }
+        if g.weight_[k * 12u32 + 11u32] < 0.0 {
+            attr(mut w, id, "aria-pressed", if g.let_in[k] { "true" } else { "false" })
+            let on = if k == 3u32 { if g.night > 0.5 { vec3(124.0, 178.0, 240.0) } else { vec3(24.0, 92.0, 184.0) } } else if k < 2u32 { if g.night > 0.5 { vec3(255.0, 92.0, 56.0) } else { vec3(206.0, 44.0, 14.0) } } else { ink }
+            css(mut w, id, "transition", "color .5s")
+            css_rgb(mut w, id, "color", if g.let_in[k] { on } else { off })
+            g.weight_[k * 12u32 + 11u32] = 1.0
+        }
+        g.level[k] = if g.calm { if g.let_in[k] { 1.0 } else { 0.0 } } else { damp(g.level[k], if g.let_in[k] { 1.0 } else { 0.0 }, if g.let_in[k] { 5.0 } else { 3.0 }, g.dt) }
+        let a = g.level[k]
+        if !seen_(g, S_HEAR) { continue }
+        let t = if g.calm { 0.7 } else { g.now }
+        for i in 0u32..letters(k) {
+            let f = i.to_f32()
+            let mut s = 0.0
+            let mut y = 0.0
+            match k {
+                0u32 => { s = (t * 1.7 - f * 0.75).sin() * 0.8 + (t * 0.9 - f * 0.4).sin() * 0.2; y = (t * 1.7 - f * 0.75).sin() * 0.035 }
+                1u32 => { s = (t * 23.0 + f * 2.1).sin() * 0.35 + (t * 1.3 + f * 0.3).sin() * 0.4; y = (t * 31.0 + f * 1.7).sin() * 0.008 }
+                2u32 => { let q = part_of(t * 1.9 + f * 0.37 + (f * 12.7).sin()); s = 1.0 - q * 2.0; y = (0.0 - q * 7.0).exp() * 0.05 }
+                _ => { let q = part_of(t * 0.62 - f * 0.09 + 4.0); let hop = if q < 0.2 { (q * 15.708).sin().abs() } else { 0.0 }; s = hop * 1.3 - 0.5; y = 0.0 - hop * 0.13 }
+            }
+            let v = clamp(100.0 + a * (270.0 + 130.0 * s), 100.0, 500.0)
+            let now = (v / 4.0).floor() * 4.0
+            let at = k * 12u32 + min(i, 10u32)
+            let l = LETTER + k * 12u32 + i
+            if now != g.weight_[at] {
+                g.weight_[at] = now
+                css_n(mut w, l, "font-weight", now, "")
+            }
+            if a > 0.004 && !g.calm { css_n(mut w, l, "top", y * a, "em") }
+        }
+    }
+    if inp[16] == LISTEN.to_f32() {
+        g.loud = !g.loud
+        words(mut w, LISTEN, if g.loud { "Stop" } else { "Listen" })
+    }
+}
+/// The bar, shown by scrolling: closed, open, and what is in it.
+@no_alloc
+fn sill(mut g: Site, mut w: [u32]) {
+    let p = sat((g.y - g.sy[S_SILL]) / (g.sh[S_SILL] - g.h))
+    if (p - g.turn).abs() < 0.0002 && g.drawn == 0u32 { return }
+    g.turn = if g.calm || g.drawn > 0u32 { p } else { damp(g.turn, p, 9.0, g.dt) }
+    let q = g.turn
+    css_n(mut w, STUCK_T, "opacity", 1.0 - sstep(0.07, 0.13, q), "")
+    for k in 0u32..3u32 {
+        let a = 0.10 + k.to_f32() * 0.30
+        let on = sstep(a, a + 0.05, q) * (if k == 2u32 { 1.0 } else { 1.0 - sstep(a + 0.22, a + 0.27, q) })
+        let y = (1.0 - sstep(a, a + 0.07, q)) * 22.0 - (if k == 2u32 { 0.0 } else { sstep(a + 0.21, a + 0.28, q) * 22.0 })
+        pose(mut w, PART1 + k * 2u32, 0.0, y, 0.0, on)
+        pose(mut w, PART1_P + k * 2u32, 0.0, y * 1.5, 0.0, on)
+    }
+}
+
+// ---------------------------------------------------------------- the window, in lines
+
+@no_alloc
+fn dot3(mut w: [u32], cmd: str, x: f32, y: f32, z: f32) {
+    // Seen from a little to the right, a little above.
+    let yaw = 0.42
+    let cx = x * yaw.cos() - z * yaw.sin()
+    let cz = x * yaw.sin() + z * yaw.cos()
+    let k = 3.6 / (3.6 - cz)
+    add(mut w, cmd)
+    num(mut w, 50.0 + cx * k * 78.0)
+    add(mut w, " ")
+    num(mut w, 52.0 - (y + cz * 0.10) * k * 78.0)
+}
+@no_alloc
+fn quad(mut w: [u32], a: vec3, b: vec3, c: vec3, d: vec3) {
+    dot3(mut w, "M", a.x, a.y, a.z)
+    dot3(mut w, "L", b.x, b.y, b.z)
+    dot3(mut w, "L", c.x, c.y, c.z)
+    dot3(mut w, "L", d.x, d.y, d.z)
+    add(mut w, "Z")
+}
+/// A pane with its own thin frame. It turns on its left, right or bottom edge.
+@no_alloc
+fn pane(mut w: [u32], x0: f32, y0: f32, x1: f32, y1: f32, z: f32, hinge: u32, a: f32) {
+    for k in 0u32..2u32 {
+        let i = k.to_f32() * 0.045
+        let p = leaf(x0 + i, y0 + i, x0, x1, y0, z, hinge, a)
+        let q = leaf(x1 - i, y0 + i, x0, x1, y0, z, hinge, a)
+        let r = leaf(x1 - i, y1 - i, x0, x1, y0, z, hinge, a)
+        let s = leaf(x0 + i, y1 - i, x0, x1, y0, z, hinge, a)
+        quad(mut w, p, q, r, s)
+    }
+}
+@no_alloc
+fn leaf(x: f32, y: f32, x0: f32, x1: f32, y0: f32, z: f32, hinge: u32, a: f32) -> vec3 {
+    if hinge == 1u32 { vec3(x0 + (x - x0) * a.cos(), y, z + (x - x0) * a.sin()) }
+    else if hinge == 2u32 { vec3(x1 - (x1 - x) * a.cos(), y, z + (x1 - x) * a.sin()) }
+    else if hinge == 3u32 { vec3(x, y0 + (y - y0) * a.cos(), z + (y - y0) * a.sin()) }
+    else { vec3(x, y, z) }
+}
+@no_alloc
+fn d_attr(mut w: [u32], id: u32) -> u32 {
+    put2(mut w, 3u32, id)
+    let k = open(mut w)
+    add(mut w, "d")
+    shut(mut w, k)
+    open(mut w)
+}
+@no_alloc
+fn window(mut g: Site, mut w: [u32], inp: [f32], gl: [f32], safe: f32) {
+    for i in 0u32..4u32 {
+        if inp[16] == (PICK + i).to_f32() && g.pick != i {
+            g.pick = i
+            g.ajar = 0.0
+            g.since[YOURS_P] = -1.0
+            lay(mut g, gl, mut w, safe)
+        }
+    }
+    if g.drawn > 0u32 {
+        let ink = if g.night > 0.5 { vec3(242.0, 236.0, 228.0) } else { vec3(24.0, 20.0, 18.0) }
+        let off = if g.night > 0.5 { vec3(150.0, 140.0, 130.0) } else { vec3(116.0, 108.0, 101.0) }
+        for i in 0u32..4u32 {
+            attr(mut w, PICK + i, "aria-pressed", if g.pick == i { "true" } else { "false" })
+            css_rgb(mut w, PICK + i, "color", if g.pick == i { ink } else { off })
+            css_n(mut w, PICK + i, "font-weight", if g.pick == i { 400.0 } else { 220.0 }, "")
+        }
+        attr(mut w, WIN_ART, "viewBox", "0 0 100 104")
+    }
+    let show_ = g.sy[S_YOURS] - g.y < g.h * 0.45
+    let to = if show_ || g.calm { 1.0 } else { 0.0 }
+    if g.ajar == to && g.drawn == 0u32 { return }
+    g.ajar = if g.calm { to } else { damp(g.ajar, to, 3.2, g.dt) }
+    if (g.ajar - to).abs() < 0.0006 { g.ajar = to }
+    let o = g.ajar
+    let mut at = d_attr(mut w, WIN_FRAME)
+    quad(mut w, vec3(-0.56, -0.56, 0.0), vec3(0.56, -0.56, 0.0), vec3(0.56, 0.60, 0.0), vec3(-0.56, 0.60, 0.0))
+    quad(mut w, vec3(-0.50, -0.50, 0.0), vec3(0.50, -0.50, 0.0), vec3(0.50, 0.54, 0.0), vec3(-0.50, 0.54, 0.0))
+    quad(mut w, vec3(-0.62, -0.56, 0.0), vec3(0.62, -0.56, 0.0), vec3(0.62, -0.56, 0.26), vec3(-0.62, -0.56, 0.26))
+    shut(mut w, at)
+    at = d_attr(mut w, WIN_PANE)
+    match g.pick {
+        0u32 => {
+            pane(mut w, -0.50, 0.02, 0.50, 0.54, -0.05, 0u32, 0.0)
+            pane(mut w, -0.50, -0.50 + o * 0.24, 0.50, 0.05 + o * 0.24, 0.0, 0u32, 0.0)
+        }
+        1u32 => {
+            pane(mut w, -0.50, -0.50, 0.0, 0.54, 0.0, 1u32, o * 1.05)
+            pane(mut w, 0.0, -0.50, 0.50, 0.54, 0.0, 2u32, o * 1.25)
+        }
+        2u32 => { pane(mut w, -0.50, -0.50, 0.50, 0.54, 0.0, 3u32, o * 0.24) }
+        _ => {
+            pane(mut w, -0.50, -0.50, 0.03, 0.54, -0.05, 0u32, 0.0)
+            pane(mut w, -0.03 - o * 0.34, -0.50, 0.50 - o * 0.34, 0.54, 0.0, 0u32, 0.0)
+        }
+    }
+    shut(mut w, at)
+    at = d_attr(mut w, WIN_BAR)
+    let in_ = sstep(0.35, 1.0, o)
+    if in_ > 0.01 {
+        match g.pick {
+            2u32 => { dot3(mut w, "M", -0.44 * in_, 0.57, 0.05); dot3(mut w, "L", 0.44 * in_, 0.57, 0.05) }
+            3u32 => { dot3(mut w, "M", 0.45, -0.46, 0.04); dot3(mut w, "L", 0.45, -0.46 + 0.96 * in_, 0.04) }
+            _ => { dot3(mut w, "M", -0.44 * in_, -0.51, 0.06); dot3(mut w, "L", 0.44 * in_, -0.51, 0.06) }
+        }
+    }
+    shut(mut w, at)
+}
+/// The last drawing: the sign for playing softer until there is nothing.
+@no_alloc
+fn tail(mut g: Site, mut w: [u32]) {
+    let big = g.w > 760.0
+    let m = if big { max(g.w * 0.055, 48.0) } else { 22.0 }
+    let mid = if big { 120.0 } else { 84.0 }
+    let end = g.w - m - 10.0
+    let t = if g.calm { 0.0 } else { g.now }
+    let at = d_attr(mut w, TAIL_LINE)
+    for side in 0u32..2u32 {
+        let s = if side == 0u32 { -1.0 } else { 1.0 }
+        for i in 0u32..121u32 {
+            let k = i.to_f32() / 120.0
+            let x = k * (end - 6.0)
+            let fall = 1.0 - k
+            let y = mid + s * (fall * (if big { 74.0 } else { 46.0 }) + 1.8) + s * fall * fall * (x * 0.021 - t * 1.4).sin() * (if big { 26.0 } else { 17.0 })
+            add(mut w, if i == 0u32 { "M" } else { "L" })
+            num(mut w, x)
+            add(mut w, " ")
+            num(mut w, y)
+        }
+    }
+    shut(mut w, at)
+    if g.drawn > 0u32 {
+        let a = d_attr(mut w, TAIL_DOT)
+        add(mut w, "M")
+        num(mut w, end + 6.0)
+        add(mut w, " ")
+        num(mut w, mid)
+        for i in 0u32..2u32 {
+            add(mut w, " A6 6 0 1 1 ")
+            num(mut w, if i == 0u32 { end - 6.0 } else { end + 6.0 })
+            add(mut w, " ")
+            num(mut w, mid)
+        }
+        shut(mut w, a)
+    }
+}
+
+/// The page asks for the next stretch of sound.
+@no_alloc @export("sound")
+pub fn sound(mut g: Site, mut out: [f32], n: u32, rate: u32) {
+    let want = g.let_in
+    let mut v: [f32; 4] = [0.0; 4]
+    for i in 0u32..4u32 { v[i] = if want[i] { 1.0 } else { 0.0 } }
+    play(mut g.snd, mut out, n, rate.to_f32(), v, if g.loud { 1.0 } else { 0.0 })
+}
+
+// ---------------------------------------------------------------- one frame
 
 @no_alloc @export("frame")
 pub fn frame(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut u: [f32], mut m: [u32]) -> u32 {
-    let dt = clamp(inp[0] - g.now, 0.0, 0.05)
+    g.dt = clamp(inp[0] - g.now, 0.0, 0.05)
     g.now = inp[0]
+    g.y = inp[4]
     if g.fresh {
         build(mut w)
         g.fresh = false
+        g.begun = g.now
     }
-    if g.w != inp[1] || g.h != inp[3] || g.night != inp[6] {
+    let calm = inp[7] > 0.5
+    if g.w != inp[1] || g.h != inp[3] || g.night != inp[6] || g.calm != calm {
         g.w = inp[1]
         g.h = inp[3]
         g.night = inp[6]
-        g.dpr = min(inp[5], 2.0)
-        lay(mut g, gl, mut w)
+        g.calm = calm
+        lay(mut g, gl, mut w, inp[20])
+        let sill_ = g.g.sill
+        resize(mut g.g, g.w, g.h, min(inp[5], 2.0), sill_)
+        g.turn = 0.0
+        g.hung = 0u32
     }
-    if inp[8] > 0.5 {
-        if g.gpu < 0.5 {
-            g.gpu = 1.0
-            d_buf(mut d, B_UNI, 4096u32, 72u32)
-            put4(mut d, 3u32, 1u32, 1u32, 16u32)
-            put4(mut d, 0u32, 1u32, 0u32, 4u32)
-            put(mut d, 0u32)
-            put4(mut d, 3u32, 2u32, 1u32, 20u32)
-            put4(mut d, 0u32, 2u32, 0u32, 3u32)
-            put4(mut d, 0u32, 1u32, 2u32, 12u32)
-            d_pipe(mut d, 1u32, 1u32, 1u32, 4u32)
-            d_pipe(mut d, 2u32, 2u32, 1u32, 4u32)
-            g.cw = 0u32
-        } else if inp[9] < 0.5 && inp[10] < 2.5 { hero(mut g, dt, inp, mut d, mut u, mut m) }
-    }
-    0u32
+    settle(mut g, mut w)
+    if seen_(g, S_HOW) || g.drawn > 0u32 || inp[17] > 0.0 { dial(mut g, mut w, inp) }
+    sounds(mut g, mut w, inp)
+    sill(mut g, mut w)
+    window(mut g, mut w, inp, gl, inp[20])
+    if seen_(g, S_END) || g.drawn > 0u32 { tail(mut g, mut w) }
+    if g.drawn > 0u32 { g.drawn -= 1u32 }
+    // Two and a half seconds without a graphics chip, and the stills are drawn.
+    if g.stills || (inp[8] < 0.5 && g.now - g.begun > 2.5) { hang(mut g, mut d, mut m) }
+    else if inp[8] > 0.5 { pictures(mut g, inp, mut d, mut u, mut m) }
+    // Sound goes on until it has faded out.
+    if g.loud || g.snd.loud > 0.002 { 1u32 } else { 0u32 }
 }
-
+/// One still a frame, the nearest first.
 @no_alloc
-fn hero(mut g: Site, dt: f32, inp: [f32], mut d: [u32], mut u: [f32], mut m: [u32]) {
-    let cw = fu(g.w * g.dpr)
-    let ch = fu(g.h * g.dpr)
-    let big = g.w > 760.0
-    if cw != g.cw || ch != g.ch {
-        g.cw = cw
-        g.ch = ch
-        d_size(mut d, N_HERO, cw, ch)
-        d_tex(mut d, T_SOFT, cw, ch, 0u32)
-        d_tex(mut d, T_DEEP, cw, ch, 1u32)
-        g.v = sight(g.w / g.h, if big { 9.0 } else { 3.4 }, 0.80, if big { 0.26 } else { 0.40 }, 0.60)
-        spread(mut g.f, g.v)
-        g.idx = weave(mut m, g.f.nx, g.f.nz)
-        d_buf(mut d, B_WEAVE, g.idx * 4u32, 24u32)
-        d_send(mut d, B_WEAVE, 1u32, 0u32, g.idx)
-        d_buf(mut d, B_SHEET, CELLS * 16u32, 40u32)
-        d_buf(mut d, B_BAR, 6000u32, 40u32)
-        let n = bar(mut u, 1000u32, 12.0, BAR_H, BAR_D, 0.028)
-        d_send(mut d, B_BAR, 0u32, 1000u32, n * 5u32)
-    }
-    g.acc = min(g.acc + dt, 0.05)
-    while g.acc > 0.0 {
-        step(mut g.f, 0.0083333, 1.5, 0.7, 7.0)
-        g.acc -= 0.0083333
-    }
-    let v = g.v
-    if inp[13] > 0.5 { touch(mut g, inp) } else { g.px = -99.0 }
-    hand_over(g.f, mut u, 2000u32)
-    d_send(mut d, B_SHEET, 0u32, 2000u32, g.f.nx * g.f.nz * 4u32)
-    // What the shaders are told.
-    let nite = g.night > 0.5
-    vec_at(mut u, 0u32, v.m.a)
-    vec_at(mut u, 4u32, v.m.b)
-    vec_at(mut u, 8u32, v.m.c)
-    vec_at(mut u, 12u32, v.m.d)
-    vec_at(mut u, 16u32, vec4(v.eye.x, v.eye.y, v.eye.z, g.now))
-    let s = norm3(vec3(-0.70, 0.44, -0.42))
-    vec_at(mut u, 20u32, vec4(s.x, s.y, s.z, g.night))
-    let paper = if nite { vec3(18.0, 16.0, 14.0) } else { vec3(244.0, 242.0, 238.0) }
-    let p = light(paper.x, paper.y, paper.z)
-    vec_at(mut u, 24u32, vec4(p.x, p.y, p.z, 0.0))
-    vec_at(mut u, 28u32, if nite { light(38.0, 6.0, 4.0) } else { light(108.0, 6.0, 10.0) })
-    vec_at(mut u, 32u32, light(246.0, 58.0, 24.0))
-    vec_at(mut u, 36u32, light(255.0, 196.0, 160.0))
-    vec_at(mut u, 40u32, vec4(g.f.x0, g.f.z0, g.f.d, g.f.nx.to_f32()))
-    vec_at(mut u, 44u32, vec4(0.21, -0.05, v.far, 0.0))
-    vec_at(mut u, 48u32, vec4(cw.to_f32(), ch.to_f32(), BAR_H, BAR_D))
-    d_send(mut d, B_UNI, 0u32, 0u32, 52u32)
-    d_pass(mut d, T_SOFT, SCREEN + N_HERO, T_DEEP, paper)
-    d_use(mut d, 1u32, B_UNI, 0u32, 208u32)
-    d_from(mut d, 0u32, B_SHEET)
-    d_mesh(mut d, B_WEAVE, g.idx)
-    d_use(mut d, 2u32, B_UNI, 0u32, 208u32)
-    d_from(mut d, 0u32, B_BAR)
-    d_flat(mut d, 240u32)
-    d_end(mut d)
+fn hang(mut g: Site, mut d: [u32], mut m: [u32]) {
+    g.stills = true
+    if g.hung > 3u32 { return }
+    let k = g.hung
+    let me = if k == NIGHT { mood(true) } else { mood(g.night > 0.5) }
+    still(mut g.g, k, me, mut d, mut m)
+    g.hung += 1u32
 }
-const BAR_H: f32 = 0.20
-const BAR_D: f32 = 0.17
-
-/// Where on the sheet the visitor points, and a push there as they move.
+/// In a calm page a picture is drawn again only when something about it changed.
 @no_alloc
-fn touch(mut g: Site, inp: [f32]) {
-    let v = g.v
-    let nx = inp[11] / g.w * 2.0 - 1.0
-    let ny = 1.0 - (inp[12] + inp[4]) / g.h * 2.0
-    let q = under(v, nx, ny)
-    if q.y > v.far + 0.4 && q.y < v.near && ny > -1.0 {
-        if g.px > -90.0 {
-            let gone = vec2(q.x - g.px, q.y - g.pz)
-            let far = gone.len()
-            if far > 0.01 { press(mut g.f, q.x, q.y, 0.13, 0.0 - min(far * 5.0, 1.3)) }
+fn stale(mut g: Site, k: u32, num_: f32) -> bool {
+    if !g.calm { return true }
+    if g.g.last[k] == num_ { return false }
+    if g.g.made[k] { g.g.last[k] = num_ }
+    true
+}
+@no_alloc
+fn pictures(mut g: Site, inp: [f32], mut d: [u32], mut u: [f32], mut m: [u32]) {
+    if !g.g.on {
+        wake_up(mut g.g, mut d)
+        return
+    }
+    if inp[9] > 0.5 || inp[10] > 2.5 { return }
+    g.g.at = 0u32
+    let t = if g.calm { 3.0 } else { g.now }
+    let me = mood(g.night > 0.5)
+    let hand = inp[13] > 0.5
+    if !hand { g.g.tx = -99.0 }
+    if seen_(g, S_HERO) && stale(mut g, STREET, 0.0) {
+        let _ = show(mut g.g, STREET, t, g.dt, me, 0.0, 0.0, mut d, mut u, mut m)
+        touch(mut g, STREET, S_HERO, inp)
+    }
+    let apart = g.dial
+    if seen_(g, S_HOW) && stale(mut g, WAVES, apart) {
+        let _ = show(mut g.g, WAVES, t, g.dt, me, g.dial * TAU * 0.5, 0.0, mut d, mut u, mut m)
+        touch(mut g, WAVES, S_HOW, inp)
+    }
+    let q = g.turn
+    if seen_(g, S_SILL) && stale(mut g, OPENED, q) {
+        let _ = show(mut g.g, OPENED, t, g.dt, me, sstep(0.10, 0.42, q), q, mut d, mut u, mut m)
+    }
+    let bike = g.bike_x
+    if seen_(g, S_NIGHT) && stale(mut g, NIGHT, bike) {
+        let ready = show(mut g.g, NIGHT, t, g.dt, mood(true), g.bike_x, 0.0, mut d, mut u, mut m)
+        if ready { ride(mut g) }
+        touch(mut g, NIGHT, S_NIGHT, inp)
+    }
+}
+@no_alloc
+fn touch(mut g: Site, k: u32, id: u32, inp: [f32]) {
+    if g.calm { return }
+    if inp[13] > 0.5 {
+        let y = (inp[12] + g.y - g.sy[id]) / g.h
+        if y >= 0.0 && y <= 1.0 { stir(mut g.g, k, inp[11] / g.w, y, inp[13] > 1.5) }
+    }
+    ripple(mut g.g, k, g.dt)
+}
+/// A motorbike, now and then, from one side to the other.
+@no_alloc
+fn ride(mut g: Site) {
+    let half = if g.w > 760.0 { 6.5 } else { 3.4 }
+    if g.calm {
+        // One still picture of it, half way along.
+        if g.bike < 100.0 {
+            g.bike = 100.0
+            for i in 0u32..100u32 { pass_by(mut g, lerpf(0.0 - half, half * 0.35, i.to_f32() / 99.0)) }
         }
-        if inp[13] > 1.5 { press(mut g.f, q.x, q.y, 0.15, -2.4) }
-        g.px = q.x
-        g.pz = q.y
+        return
     }
+    if g.sy[S_NIGHT] - g.y > g.h * 0.5 { return }
+    g.bike += g.dt
+    let k = g.bike / 3.0
+    if g.bike > 8.0 { g.bike = 0.0 }
+    if k >= 1.0 { g.bike_x = -30.0 }
+    if k < 1.0 { pass_by(mut g, lerpf(0.0 - half, half, k)) }
 }
-/// The place on the sheet under a point of the picture.
 @no_alloc
-fn under(v: View, nx: f32, ny: f32) -> vec2 {
-    // Two rows of the camera, solved for x and z with y = 0.
-    let m = v.m
-    let a = m.a.x - nx * m.a.w
-    let b = m.c.x - nx * m.c.w
-    let e = nx * m.d.w - m.d.x
-    let c = m.a.y - ny * m.a.w
-    let d = m.c.y - ny * m.c.w
-    let f = ny * m.d.w - m.d.y
-    let k = a * d - b * c
-    vec2((e * d - b * f) / k, (a * f - e * c) / k)
+fn pass_by(mut g: Site, x: f32) {
+    g.bike_x = x
+    let z = -1.55 + 0.10 * (x * 0.8).sin()
+    press(mut g.g.f[2], x, z, 0.15, -1.5 * g.dt * 60.0)
+    if g.calm { ripple(mut g.g, NIGHT, 0.0167) }
 }
