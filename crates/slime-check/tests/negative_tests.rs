@@ -165,11 +165,8 @@ fn rejects_exclusivity_overlap_missing_call_site_mut_and_use_after_move() {
         "E0404",
         "Law of Exclusivity",
     );
-    assert_rejected_with(
-        "struct W { a: i32, b: i32 }\nfn u(mut w: W, s: i32) {}\nfn f() { let mut w = W { a: 1, b: 2 }\nu(mut w, w.b) }",
-        "E0404",
-        "overlaps",
-    );
+    let copied_before_loan = "struct W { a: i32, b: i32 }\nfn u(mut w: W, s: i32) { w.b += s }\nfn f() { let mut w = W { a: 1, b: 2 }\nu(mut w, w.b) }";
+    assert!(check_src(copied_before_loan).is_empty(), "scalar values are read before the call loan: {:?}", check_src(copied_before_loan));
     // Disjoint fields MUST be accepted!
     let disjoint = "struct W { a: i32, b: i32 }\nfn bump(mut x: i32, mut y: i32) {}\nfn f() { let mut w = W { a: 1, b: 2 }\nbump(mut w.a, mut w.b) }";
     assert!(check_src(disjoint).is_empty(), "disjoint fields must be allowed");

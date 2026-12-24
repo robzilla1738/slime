@@ -3681,7 +3681,18 @@ impl<'a> Checker<'a> {
                 if idx_i == *idx_j {
                     continue;
                 }
+                // Scalar and vector arguments are evaluated into values before
+                // the exclusive call loan begins. They retain no alias.
                 if p_i.overlaps(p_j) {
+                    let value = &args[*idx_j].value;
+                    if args[*idx_j].mode != ArgMode::Mut
+                        && matches!(value.kind, HirExprKind::Path { .. } | HirExprKind::Field { .. } | HirExprKind::Index { .. }) {
+                        let value_ty = self.check_expr(value, None);
+                        if matches!(self.tctx.resolve(&value_ty),
+                            Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)) {
+                            continue;
+                        }
+                    }
                     let pi_s = p_i.display(self.hir);
                     let pj_s = p_j.display(self.hir);
                     let help = if p_i.has_dynamic_index() || p_j.has_dynamic_index() {
