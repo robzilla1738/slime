@@ -1,0 +1,2 @@
+// Expected: 3. Only `.trunc_i32().to_u32()` works.
+pub fn go(v: f32) -> u32 { v.to_u32() }

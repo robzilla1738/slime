@@ -1,0 +1,176 @@
+//! What flies and what stays behind: tyre smoke, dust, sparks, rubber on the
+//! road, the line to drive painted in light, and the starting lamps.
+use vela_core.{Rng, rng, sat, lerpf, fu, fsin, fcos, norm3, len3, Axes, out_of, dyn_take, dyn_at, dyn4}
+use vela_world.{S_LINE, S_SPEED, along, spot, road_y, heading, lap_len}
+use vela_race.{Car, Race, hold_at}
+
+const PUFFS: usize = 260usize
+const MARKS: usize = 360usize
+@copy
+struct Bit { p: vec3, v: vec3, size: f32, grow: f32, age: f32, long: f32, kind: f32, turn: f32, seed: f32, c: vec4 }
+@copy
+struct Mark { p: vec3, d: vec3, wide: f32, dark: f32 }
+pub struct Fx {
+    bit: [Bit; 260], next_bit: usize,
+    rub: [Mark; 360], next_rub: usize,
+    g: Rng,
+    was0: vec3, was1: vec3, on: f32, due: f32,
+}
+@no_alloc
+pub fn new_fx() -> Fx {
+    let o = vec3(0.0, 0.0, 0.0)
+    Fx {
+        bit: [Bit { p: o, v: o, size: 0.0, grow: 0.0, age: 9.0, long: 1.0, kind: 0.0, turn: 0.0, seed: 0.0, c: vec4(0.0, 0.0, 0.0, 0.0) }; 260], next_bit: 0usize,
+        rub: [Mark { p: o, d: o, wide: 0.0, dark: 0.0 }; 360], next_rub: 0usize,
+        g: rng(99u32), was0: o, was1: o, on: 0.0, due: 0.0
+    }
+}
+@no_alloc
+fn add(mut x: Fx, p: vec3, v: vec3, size: f32, grow: f32, long: f32, kind: f32, c: vec4) {
+    let turn = x.g.next() * 6.28
+    let seed = x.g.next()
+    x.bit[x.next_bit] = Bit { p: p, v: v, size: size, grow: grow, age: 0.0, long: long, kind: kind, turn: turn, seed: seed, c: c }
+    x.next_bit = (x.next_bit + 1usize) % PUFFS
+}
+/// What one car throws up. `ax` is how it stands, `near` how much it matters.
+@no_alloc
+pub fn throw_up(mut x: Fx, c: Car, ax: Axes, near: f32, dt: f32) {
+    let vel = ax.f * c.v + ax.r * c.u
+    let hot = max(max(c.slide * 1.2 - 0.25, c.lock), c.spin * 0.9) * sat(c.v / 8.0 + c.spin)
+    for i in 0u32..2u32 {
+        let side = if i == 0u32 { -0.76 } else { 0.76 }
+        let back = c.p + out_of(ax, vec3(side, 0.12, -1.95))
+        let front = c.p + out_of(ax, vec3(side, 0.10, 1.65))
+        if c.under < 3u32 && hot > 0.12 && x.g.next() < dt * 60.0 * near * min(hot * 1.4, 1.0) {
+            let at = if c.lock > 0.2 { front } else { back }
+            let r = vec3(x.g.sign() * 0.7, 0.8 + x.g.next() * 0.9, x.g.sign() * 0.7)
+            let big = 0.28 + x.g.next() * 0.2
+            add(mut x, at, vel * 0.22 + r, big, 2.4 + hot * 2.2, 0.9 + hot * 0.9, 0.0, vec4(0.86, 0.87, 0.90, 0.12 + 0.34 * sat(hot)))
+        }
+        if c.under >= 3u32 && c.v.abs() > 5.0 && x.g.next() < dt * 60.0 * near * 0.9 {
+            let r = vec3(x.g.sign() * 1.6, 1.2 + x.g.next() * 1.8, x.g.sign() * 1.6)
+            let big = 0.35 + x.g.next() * 0.3
+            let tint = if c.under == 3u32 { vec4(0.72, 0.60, 0.44, 0.50) } else { vec4(0.46, 0.38, 0.24, 0.40) }
+            add(mut x, back, vel * 0.35 + r, big, 3.6, 1.1, 0.0, tint)
+        }
+    }
+    if c.spark > 0.05 && c.v > 12.0 {
+        let n = fu(near * (0.6 + c.spark * 5.0) * dt * 60.0 + x.g.next())
+        for i in 0u32..n {
+            let at = c.p + out_of(ax, vec3(x.g.sign() * 0.55, 0.05, -1.2 - x.g.next() * 1.2))
+            let r = out_of(ax, vec3(x.g.sign() * 3.4, 0.8 + x.g.next() * 3.6, -4.0 - x.g.next() * 12.0))
+            let life = 0.22 + x.g.next() * 0.36
+            let thick = 0.010 + x.g.next() * 0.010
+            let tint = vec4(1.0, 0.52 + x.g.next() * 0.2, 0.16, 1.0)
+            add(mut x, at, vel * 0.86 + r, thick, 0.0, life, 1.0, tint)
+        }
+    }
+}
+/// Rubber behind the player's rear wheels.
+@no_alloc
+pub fn rubber(mut x: Fx, c: Car, ax: Axes, dt: f32) {
+    let dark = sat(max(max(c.slide - 0.30, c.lock), c.spin - 0.25) * 1.6) * (if c.under < 3u32 { 1.0 } else { 0.0 }) * sat(c.v.abs() / 5.0)
+    let z = if c.lock > 0.2 { 1.72 } else { -1.88 }
+    let a = c.p + out_of(ax, vec3(-0.76, 0.022, z))
+    let b = c.p + out_of(ax, vec3(0.76, 0.022, z))
+    x.due -= dt
+    if x.due <= 0.0 {
+        x.due = 0.03
+        if dark > 0.03 && x.on > 0.03 && len3(a - x.was0) < 6.0 {
+            for i in 0u32..2u32 {
+                let q = if i == 0u32 { a } else { b }
+                let w = if i == 0u32 { x.was0 } else { x.was1 }
+                x.rub[x.next_rub] = Mark { p: (q + w) * 0.5, d: (q - w) * 1.04, wide: 0.155, dark: dark * 0.62 }
+                x.next_rub = (x.next_rub + 1usize) % MARKS
+            }
+        }
+        x.was0 = a
+        x.was1 = b
+        x.on = dark
+    }
+}
+@no_alloc
+pub fn move_on(mut x: Fx, dt: f32) {
+    for i in 0usize..260usize {
+        let mut b = x.bit[i]
+        if b.age < b.long {
+            b.age += dt
+            if b.kind == 1.0 {
+                b.v.y -= 9.8 * dt
+                b.p = b.p + b.v * dt
+            } else {
+                b.v = b.v * (1.0 - min(dt * 2.6, 0.9))
+                b.p = b.p + (b.v + vec3(0.5, 0.35, 0.3)) * dt
+                b.size += b.grow * dt * (1.0 - b.age / b.long * 0.6)
+                b.turn += dt * (b.seed - 0.5) * 1.4
+            }
+            x.bit[i] = b
+        }
+    }
+}
+@no_alloc
+pub fn clear_fx(mut x: Fx) {
+    for i in 0usize..260usize { x.bit[i].age = 99.0 }
+    for i in 0usize..360usize { x.rub[i].dark = 0.0 }
+    x.on = 0.0
+}
+@no_alloc
+fn one(mut d: [f32], p: vec3, size: f32, c: vec4, k: vec4) {
+    let at = dyn_take(mut d, 12u32, 12u32)
+    dyn4(mut d, at, vec4(p.x, p.y, p.z, size))
+    dyn4(mut d, at + 4u32, c)
+    dyn4(mut d, at + 8u32, k)
+}
+/// Everything of this kind, as instances from the current place on: rubber,
+/// the line, lamps, then smoke and sparks. Returns how many.
+@no_alloc
+pub fn puffs(mut d: [f32], x: Fx, l: [f32], r: Race, trail: bool, cam: vec3, gantry: vec3, side: vec3, lit: u32) -> u32 {
+    let from = dyn_take(mut d, 0u32, 12u32)
+    for i in 0usize..360usize {
+        let m = x.rub[i]
+        if m.dark > 0.0 { one(mut d, m.p, m.wide, vec4(0.0, 0.0, 0.0, m.dark), vec4(m.d.x, m.d.y, m.d.z, 3.0)) }
+    }
+    if trail {
+        let c = r.car[0]
+        let len = lap_len(l)
+        let gap = 7.0
+        let first = (c.s / gap).floor() + 1.0
+        let grip = hold_at(c.v)
+        for i in 0u32..30u32 {
+            let ahead = (first + i.to_f32()) * gap - c.s
+            let mut s = (first + i.to_f32()) * gap
+            if s >= len { s -= len }
+            let o = along(l, s, S_LINE)
+            let v1 = along(l, s, S_SPEED) * 0.97
+            let need = (c.v * c.v - v1 * v1) / (2.0 * max(ahead, 4.0))
+            let t = sat(need / (grip * 0.80))
+            let hot = if t < 0.35 { lerpf(0.0, 1.0, t / 0.35) } else { 1.0 }
+            let cool = if t < 0.35 { 1.0 } else { 1.0 - sat((t - 0.35) / 0.35) }
+            let mut p = spot(l, s, o)
+            p.y = road_y(l, s, o) + 0.035
+            let mut q = spot(l, s + 2.0, along(l, s + 2.0, S_LINE))
+            q.y = road_y(l, s + 2.0, o) + 0.035
+            let dir = q - p
+            let a = sat((ahead - 5.0) / 8.0) * sat((210.0 - ahead) / 90.0) * 0.72
+            one(mut d, p, 0.62, vec4(0.10 + hot * 1.25, 0.95 * cool + 0.05, 0.42 * cool * (1.0 - hot) + 0.04, a), vec4(dir.x, dir.y, dir.z, 2.0))
+        }
+    }
+    for i in 0u32..5u32 {
+        if i < lit {
+            let at = gantry + side * ((i.to_f32() - 2.0) * 1.3)
+            one(mut d, at, 0.62, vec4(1.0, 0.035, 0.012, 1.0), vec4(0.0, 0.0, 0.0, 4.0))
+        }
+    }
+    for i in 0usize..260usize {
+        let b = x.bit[i]
+        if b.age < b.long {
+            let t = b.age / b.long
+            if b.kind == 1.0 {
+                let f = 1.0 - t
+                let v = b.v * 0.016
+                one(mut d, b.p, b.size, vec4(b.c.x, b.c.y * (0.5 + 0.5 * f), b.c.z * f, f), vec4(v.x, v.y, v.z, 1.0))
+            } else { one(mut d, b.p, b.size, vec4(b.c.x, b.c.y, b.c.z, b.c.w * (1.0 - t) * sat(t * 12.0)), vec4(b.turn, b.seed, 0.0, 0.0)) }
+        }
+    }
+    (dyn_at(d) - from) / 12u32
+}

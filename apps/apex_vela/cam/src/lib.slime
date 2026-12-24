@@ -1,0 +1,162 @@
+//! Where the picture is taken from: behind the car, on it, and from the
+//! cameras that stand around the circuit.
+use vela_core.{sat, lerpf, sstep, fsin, fcos, wrap_angle, toward, damp, signf, norm3, mix3, len3, Axes, axes_look, axes_yaw, out_of, fu}
+use vela_world.{S_HALF, S_GRADE, S_YAW, sm, along, heading, spot, wall_at, road_y, place_at, lap_len, ground}
+use vela_view.{Eye}
+use vela_race.{Car, Race, attitude}
+
+pub const V_CHASE: u32 = 0u32
+pub const V_WIDE: u32 = 1u32
+pub const V_TOP: u32 = 2u32
+pub const V_HELMET: u32 = 3u32
+pub const V_NOSE: u32 = 4u32
+pub const V_TV: u32 = 5u32
+pub const V_GRID: u32 = 6u32
+pub const V_SHOW: u32 = 7u32
+pub struct Cam {
+    pub eye: Eye,
+    /// True when the picture jumps, so that nothing smears between the two.
+    pub cut: bool,
+    mode: u32, yaw: f32, slope: f32, back: f32, side: f32, ty: f32, post: u32, at: vec3, look: vec3, t: f32, fly: bool,
+}
+@no_alloc
+pub fn new_cam() -> Cam {
+    let o = vec3(0.0, 0.0, 0.0)
+    Cam { eye: Eye { p: o, ax: axes_yaw(0.0), ty: 0.4 }, cut: true, mode: 99u32, yaw: 0.0, slope: 0.0, back: 5.6, side: 0.0, ty: 0.42, post: 9999u32, at: o, look: o, t: 0.0, fly: false }
+}
+@no_alloc
+fn aim(p: vec3, to: vec3, ty: f32) -> Eye { Eye { p: p, ax: axes_look(norm3(to - p), vec3(0.0, 1.0, 0.0)), ty: ty } }
+/// Work out this frame's view of car `c`. `aspect` is width over height and
+/// `age` the seconds spent in this kind of view; `show` is 1 beside a menu.
+@no_alloc
+pub fn film(mut m: Cam, l: [f32], c: Car, mode: u32, aspect: f32, age: f32, show: f32, dt: f32) {
+    m.cut = mode != m.mode
+    m.mode = mode
+    m.t += dt
+    // Held upright the picture is narrow, so it opens up.
+    let wide = if aspect < 1.0 { 1.55 } else { 1.0 }
+    let ax = attitude(c, l)
+    let quick = sat(c.v / 88.0)
+    let rattle = c.shake * (0.4 + quick) + sat(c.hit) * 2.0 + quick * quick * 0.16
+    let jx = fsin(m.t * 71.0) * rattle * 0.0055
+    let jy = fsin(m.t * 87.0 + 1.0) * rattle * 0.0070
+    if mode <= V_WIDE {
+        let far = mode == V_WIDE
+        // Follow where the car goes more than where it points.
+        let way = c.yaw + clamp(atan2(c.u, max(c.v.abs(), 9.0)), -0.5, 0.5) * 0.55
+        let grade = ax.f.y + c.pitch
+        if m.cut {
+            m.yaw = way
+            m.slope = grade
+            m.back = 0.0
+            m.ty = 0.40
+            m.side = 0.0
+        }
+        m.yaw += wrap_angle(way - m.yaw) * (1.0 - (0.0 - dt * (7.0 + 5.0 * quick)).exp())
+        m.slope = damp(m.slope, grade, 8.0, dt)
+        m.back = damp(m.back, clamp(c.ax * 0.028, -0.55, 0.65), 5.0, dt)
+        m.ty = damp(m.ty, 0.375 + 0.115 * quick + 0.03 * c.push, 3.0, dt)
+        m.side = damp(m.side, clamp(wrap_angle(c.yaw - m.yaw) * 2.4, -0.7, 0.7), 5.0, dt)
+        let f = norm3(vec3(fsin(m.yaw), m.slope, fcos(m.yaw)))
+        let r = vec3(fcos(m.yaw), 0.0, 0.0 - fsin(m.yaw))
+        let dist = (if far { 8.6 } else { 6.5 }) + m.back
+        let high = if far { 2.95 } else { 2.05 }
+        let mut p = c.p - f * dist + r * m.side + vec3(jx, high + jy, 0.0)
+        p.y = max(p.y, ground(l, p.x, p.z) + 0.6)
+        let to = c.p + f * 6.0 + vec3(jx, (if far { 0.10 } else { 0.16 }) + jy, 0.0)
+        m.eye = aim(p, to, m.ty * wide)
+    } else if mode <= V_NOSE {
+        if m.cut { m.ty = 0.5 }
+        m.ty = damp(m.ty, (if mode == V_TOP { 0.46 } else if mode == V_HELMET { 0.50 } else { 0.50 }) + 0.07 * quick, 3.0, dt)
+        let at = if mode == V_TOP { vec3(0.0, 1.22, -0.72) } else if mode == V_HELMET { vec3(0.0, 0.845, 0.20) } else { vec3(0.0, 0.80, 1.05) }
+        let dip = if mode == V_TOP { -0.095 } else if mode == V_HELMET { -0.035 } else { -0.075 }
+        let mut a = ax
+        // The head keeps some of the lean to itself and turns into the bend.
+        let turn = clamp(c.w * 0.10, -0.12, 0.12) * (if mode == V_NOSE { 0.3 } else { 1.0 })
+        let f = norm3(ax.f + ax.r * (turn + jx * 0.6) + vec3(0.0, dip + jy * 0.6, 0.0))
+        a = axes_look(f, norm3(ax.u + vec3(0.0, 0.6, 0.0)))
+        m.eye = Eye { p: c.p + vec3(0.0, c.sink, 0.0) + out_of(ax, at), ax: a, ty: m.ty * wide }
+    } else if mode == V_TV { tv(mut m, l, c, wide, if show > 0.5 && aspect > 1.0 { 0.30 } else { 0.0 }, dt) } else if mode == V_GRID { grid(mut m, l, c, age, wide) } else {
+        // A slow walk around the car, which stands to the right of the words.
+        let a = -0.42 + fsin(m.t * 0.16) * 0.36
+        let d = if aspect < 1.0 { 10.6 } else { 7.6 }
+        let p = c.p + vec3(fsin(a) * d, 1.0 + 0.35 * fsin(m.t * 0.11 + 1.0), fcos(a) * d)
+        let mid = c.p + vec3(0.0, 0.52, 0.0)
+        let e = aim(p, mid, 0.30 * (if aspect < 1.0 { 1.5 } else { 1.0 }))
+        let shift = if aspect < 1.0 { e.ax.u * 1.0 } else { e.ax.r * -1.72 - e.ax.u * 0.10 }
+        m.eye = aim(p, mid + shift, e.ty)
+    }
+}
+/// The cameras beside the road. Each has its stretch and its manner.
+@no_alloc
+fn tv(mut m: Cam, l: [f32], c: Car, wide: f32, shift: f32, dt: f32) {
+    let len = lap_len(l)
+    let posts = 17u32
+    let gap = len / posts.to_f32()
+    // At the hairpin the wall on the inside hides the way in for a moment.
+    let late = if c.s > 5.0 * gap && c.s < 5.0 * gap + 26.0 { 26.0 } else { 0.0 }
+    let k = fu((c.s - late) / gap) % posts
+    if m.cut || k != m.post {
+        m.post = k
+        m.cut = true
+        let kind = (k * 7u32 + 3u32) % 5u32
+        let s = (k.to_f32() + (if kind == 1u32 { 0.52 } else { 0.66 })) * gap
+        let i = place_at(l, s)
+        // Outside the bend, looking across it.
+        let bend = wrap_angle(heading(l, s + 40.0) - heading(l, s - 40.0))
+        let g = if bend > 0.0 { 0u32 } else { 1u32 }
+        let sg = if g == 0u32 { -1.0 } else { 1.0 }
+        let edge = wall_at(l, i, g).abs()
+        m.fly = kind == 4u32
+        let o = if kind == 1u32 { along(l, s, S_HALF) + 1.6 } else { max(edge - 0.8, along(l, s, S_HALF) + 1.2) }
+        let mut p = spot(l, s, sg * o)
+        p.y = max(road_y(l, s, sg * o), ground(l, p.x, p.z)) + (if kind == 1u32 { 0.42 } else if kind == 2u32 { 5.4 } else if kind == 3u32 { 1.3 } else { 3.0 })
+        m.at = p
+        m.look = c.p
+        m.ty = 0.2
+    }
+    if m.fly {
+        // From the air, ahead and to one side.
+        let h = heading(l, c.s)
+        let f = vec3(fsin(h), 0.0, fcos(h))
+        let r = vec3(f.z, 0.0, 0.0 - f.x)
+        let want = c.p + f * 21.0 + r * 15.0 + vec3(0.0, 11.5, 0.0)
+        if m.cut { m.at = want }
+        m.at = mix3(m.at, want, 1.0 - (0.0 - dt * 2.4).exp())
+        m.eye = aim(m.at, c.p + vec3(0.0, 0.3, 0.0) , 0.26 * wide)
+        return
+    }
+    let lead = c.p + ax_ahead(l, c) * 2.0 + vec3(0.0, 0.5, 0.0)
+    m.look = if m.cut { lead } else { mix3(m.look, lead, 1.0 - (0.0 - dt * 60.0).exp()) }
+    let d = len3(m.look - m.at)
+    let ty = clamp(3.5 / max(d, 5.0), 0.030, 0.42)
+    m.ty = if m.cut { ty } else { damp(m.ty, ty, 5.0, dt) }
+    let e = aim(m.at, m.look, m.ty * wide)
+    // Beside a menu the car keeps to the other half of the picture.
+    m.eye = aim(m.at, m.look - e.ax.r * (d * m.ty * wide * 2.0 * shift), m.ty * wide)
+}
+@no_alloc
+fn ax_ahead(l: [f32], c: Car) -> vec3 { vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) }
+/// Before the start: along the grid, then round to the player's car.
+@no_alloc
+fn grid(mut m: Cam, l: [f32], c: Car, age: f32, wide: f32) {
+    let first = age < 2.7
+    if first != m.fly { m.cut = true }
+    m.fly = first
+    if first {
+        let len = lap_len(l)
+        let s = len - 6.0 + 8.0 - age * 9.5
+        let mut p = spot(l, if s >= len { s - len } else { s }, 6.1)
+        p.y += 0.95 + age * 0.35
+        let mut q = spot(l, len - 34.0 - age * 9.5, -1.6)
+        q.y += 0.5
+        m.eye = aim(p, q, 0.34 * wide)
+    } else {
+        let t = sstep(0.0, 1.0, (age - 2.7) / 2.7)
+        let a = c.yaw + lerpf(0.72, 3.1416, t)
+        let d = lerpf(4.6, 6.5, t)
+        let p = c.p + vec3(fsin(a) * d, lerpf(0.55, 2.05, t), fcos(a) * d)
+        let to = c.p + vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) * lerpf(0.4, 6.0, t * t) + vec3(0.0, lerpf(0.45, 0.16, t), 0.0)
+        m.eye = aim(p, to, lerpf(0.33, 0.375, t) * wide)
+    }
+}

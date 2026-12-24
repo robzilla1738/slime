@@ -1,0 +1,941 @@
+//! What is laid over the picture: the display while driving, the menus, and
+//! the fingers and keys that work them. Everything is placed in points, about
+//! 400 of them from top to bottom of a phone held sideways.
+use vela_core.{fu, sat, lerpf, sstep, fsin, fcos, toward, damp, signf, spow, TAU, PI}
+use vela_paint.{A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, __, D0, D1, D2, D3, D4, D5, D6, D7, D8, D9, DOT, COMMA, DASH, COLON, SLASH, PCT, PLUS, BANG, QUERY, APOS, GT, LT, UP, block, fade, frame_of, glow, dot, arc, line, Type, face_of, text, text_width, digits, clock, gap_text, rgb, alpha, mix4, team_col, brand}
+use vela_world.{LENGTH, S_X, S_Z, sm, lap_len}
+use vela_race.{Race, Car, Hands, GRID, LIGHTS, RUN, OVER, M_RACE, M_TRIAL, M_QUALI, TOP_RPM, number_of}
+
+pub const K_LEFT: u32 = 1u32
+pub const K_RIGHT: u32 = 2u32
+pub const K_UP: u32 = 4u32
+pub const K_DOWN: u32 = 8u32
+pub const K_SPACE: u32 = 16u32
+pub const K_C: u32 = 32u32
+pub const K_E: u32 = 64u32
+pub const K_Q: u32 = 128u32
+pub const K_SHIFT: u32 = 256u32
+pub const K_ENTER: u32 = 512u32
+pub const K_ESC: u32 = 1024u32
+pub const K_R: u32 = 2048u32
+pub const K_AWAY: u32 = 4096u32
+
+@copy
+pub struct Finger { pub id: f32, pub x0: f32, pub y0: f32, pub x: f32, pub y: f32, pub down: bool, pub fresh: bool, pub gone: bool, pub role: u32 }
+/// Fingers, keys and the size of things.
+pub struct Ui {
+    /// Pixels to a point; width and height in points; the safe edges.
+    pub u: f32, pub w: f32, pub h: f32, pub l: f32, pub t: f32, pub r: f32, pub b: f32,
+    pub f: [Finger; 6],
+    pub keys: u32, pub hit: u32, pub touch: bool,
+    /// Which row the keys are on, how many there were, how many so far.
+    pub focus: u32, pub rows: u32, pub n: u32,
+    pub turn: f32, pub show: f32, pub age: f32, pub steer_x: f32, pub steer_y: f32,
+    pub tap_any: bool, pub blip: u32,
+}
+/// What the player has chosen, kept between visits.
+@copy
+pub struct Options {
+    pub team: u32, pub laps: u32, pub level: u32, pub start_at: u32, pub soft: u32,
+    pub help: u32, pub trail: u32, pub manual_gas: u32, pub taps: u32, pub manual_box: u32, pub cam: u32, pub picture: u32, pub mph: u32, pub volume: u32,
+    pub best: f32, pub wins: u32, pub races: u32, pub podiums: u32,
+}
+pub const O_COUNT: u32 = 18u32
+@no_alloc
+pub fn new_options() -> Options {
+    Options { team: 0u32, laps: 1u32, level: 1u32, start_at: 2u32, soft: 0u32, help: 1u32, trail: 1u32, manual_gas: 0u32, taps: 0u32, manual_box: 0u32, cam: 0u32, picture: 0u32, mph: 0u32, volume: 3u32, best: 0.0, wins: 0u32, races: 0u32, podiums: 0u32 }
+}
+@no_alloc
+pub fn laps_of(i: u32) -> u32 { match i { 0u32 => 2u32, 1u32 => 3u32, 2u32 => 5u32, 3u32 => 8u32, _ => 12u32 } }
+@no_alloc
+pub fn new_ui() -> Ui {
+    Ui {
+        u: 1.0, w: 800.0, h: 400.0, l: 0.0, t: 0.0, r: 0.0, b: 0.0,
+        f: [Finger { id: -1.0, x0: 0.0, y0: 0.0, x: 0.0, y: 0.0, down: false, fresh: false, gone: false, role: 0u32 }; 6],
+        keys: 0u32, hit: 0u32, touch: true, focus: 0u32, rows: 1u32, n: 0u32, turn: 0.0, show: 0.0, age: 0.0, steer_x: 0.0, steer_y: 0.0, tap_any: false, blip: 0u32
+    }
+}
+/// Read this frame's input. `cw` and `ch` are the canvas's pixels.
+@no_alloc
+pub fn listen(mut q: Ui, inp: [f32], cw: f32, ch: f32, dt: f32) {
+    let tall = ch > cw
+    q.u = if tall { cw / 430.0 } else { min(ch / 400.0, cw / 700.0) }
+    q.w = cw / q.u
+    q.h = ch / q.u
+    let k = q.w / max(inp[1], 1.0)
+    q.l = max(inp[3] * k, 14.0)
+    q.t = max(inp[4] * k, 10.0)
+    q.r = max(inp[5] * k, 14.0)
+    q.b = max(inp[6] * k, 10.0)
+    let now = fu(inp[7])
+    let fresh = now & (now ^ q.keys)
+    q.hit = fresh
+    q.keys = now
+    q.touch = inp[8] > 0.5
+    q.age += dt
+    q.tap_any = false
+    q.blip = 0u32
+    for i in 0usize..6usize {
+        q.f[i].fresh = false
+        if q.f[i].gone {
+            q.f[i].down = false
+            q.f[i].gone = false
+            q.f[i].id = -1.0
+        }
+    }
+    let n = fu(inp[14])
+    for j in 0u32..n {
+        let at = (16u32 + j * 4u32).to_usize()
+        let id = inp[at]
+        let ph = fu(inp[at + 3usize])
+        let mut slot = 9usize
+        for i in 0usize..6usize { if q.f[i].down && q.f[i].id == id { slot = i } }
+        if slot == 9usize { for i in 0usize..6usize { if slot == 9usize && !q.f[i].down { slot = i } } }
+        if slot < 6usize {
+            let mut f = q.f[slot]
+            f.x = inp[at + 1usize] * k
+            f.y = inp[at + 2usize] * k
+            if ph & 1u32 != 0u32 || !f.down {
+                f.id = id
+                f.x0 = f.x
+                f.y0 = f.y
+                f.down = true
+                f.fresh = true
+                f.role = 0u32
+                q.tap_any = true
+            }
+            if ph & 2u32 != 0u32 { f.gone = true }
+            q.f[slot] = f
+        }
+    }
+    // Fingers the page no longer tells of have gone.
+    for i in 0usize..6usize {
+        if q.f[i].down {
+            let mut there = false
+            for j in 0u32..n { if inp[(16u32 + j * 4u32).to_usize()] == q.f[i].id { there = true } }
+            if !there { q.f[i].down = false }
+        }
+    }
+    if q.hit & K_DOWN != 0u32 { q.focus = (q.focus + 1u32) % max(q.rows, 1u32) }
+    if q.hit & K_UP != 0u32 { q.focus = (q.focus + max(q.rows, 1u32) - 1u32) % max(q.rows, 1u32) }
+    if q.focus >= max(q.rows, 1u32) { q.focus = 0u32 }
+    q.n = 0u32
+}
+@no_alloc
+pub fn done_rows(mut q: Ui) { q.rows = q.n }
+@no_alloc
+fn inside(x: f32, y: f32, bx: f32, by: f32, hx: f32, hy: f32) -> bool { (x - bx).abs() <= hx && (y - by).abs() <= hy }
+/// Was this box pressed and let go?
+@no_alloc
+pub fn tapped(q: Ui, x: f32, y: f32, hx: f32, hy: f32) -> bool {
+    for i in 0usize..6usize {
+        let f = q.f[i]
+        if f.gone && inside(f.x0, f.y0, x, y, hx, hy) && inside(f.x, f.y, x, y, hx + 14.0, hy + 14.0) { return true }
+    }
+    false
+}
+@no_alloc
+pub fn held(q: Ui, x: f32, y: f32, hx: f32, hy: f32) -> bool {
+    for i in 0usize..6usize {
+        let f = q.f[i]
+        if f.down && inside(f.x0, f.y0, x, y, hx, hy) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- drawing in points
+
+@no_alloc
+fn bx(mut d: [f32], q: Ui, x: f32, y: f32, hx: f32, hy: f32, r: f32, sl: f32, c: vec4) { block(mut d, x * q.u, y * q.u, hx * q.u, hy * q.u, r * q.u, sl, c) }
+@no_alloc
+fn fd(mut d: [f32], q: Ui, x: f32, y: f32, hx: f32, hy: f32, r: f32, sl: f32, a: vec4, b: vec4, across: bool) { fade(mut d, x * q.u, y * q.u, hx * q.u, hy * q.u, r * q.u, sl, a, b, across) }
+@no_alloc
+fn fr(mut d: [f32], q: Ui, x: f32, y: f32, hx: f32, hy: f32, r: f32, sl: f32, wide: f32, c: vec4) { frame_of(mut d, x * q.u, y * q.u, hx * q.u, hy * q.u, r * q.u, sl, wide * q.u, c) }
+@no_alloc
+fn gl(mut d: [f32], q: Ui, x: f32, y: f32, hx: f32, hy: f32, r: f32, soft: f32, c: vec4) { glow(mut d, x * q.u, y * q.u, hx * q.u, hy * q.u, r * q.u, soft * q.u, c) }
+@no_alloc
+fn say(mut d: [f32], q: Ui, s: [u8], x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    let e = text(mut d, s, x * q.u, y * q.u, face_of(size * q.u, align), c)
+    e / q.u
+}
+/// Upright, finer letters for small labels.
+@no_alloc
+fn tag(mut d: [f32], q: Ui, s: [u8], x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    let mut t = face_of(size * q.u, align)
+    t.slant = 0.0
+    t.weight = 0.15
+    t.gap = 0.36
+    let e = text(mut d, s, x * q.u, y * q.u, t, c)
+    e / q.u
+}
+@no_alloc
+fn num(mut d: [f32], q: Ui, n: u32, pad: u32, x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    let mut s: [u8; 12] = [255u8; 12]
+    digits(mut s, 0usize, n, pad)
+    let mut t = face_of(size * q.u, align)
+    t.fixed = true
+    let e = text(mut d, s, x * q.u, y * q.u, t, c)
+    e / q.u
+}
+@no_alloc
+fn lap_time(mut d: [f32], q: Ui, secs: f32, x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    let mut s: [u8; 12] = [255u8; 12]
+    clock(mut s, secs)
+    let mut t = face_of(size * q.u, align)
+    t.fixed = true
+    let e = text(mut d, s, x * q.u, y * q.u, t, c)
+    e / q.u
+}
+@no_alloc
+fn gap_of(mut d: [f32], q: Ui, secs: f32, x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    let mut s: [u8; 12] = [255u8; 12]
+    gap_text(mut s, secs)
+    let mut t = face_of(size * q.u, align)
+    t.fixed = true
+    text(mut d, s, x * q.u, y * q.u, t, c)
+}
+@no_alloc
+fn cream() -> vec4 { rgb(1.0, 0.955, 0.88) }
+@no_alloc
+fn dim() -> vec4 { rgb(0.70, 0.74, 0.82) }
+@no_alloc
+fn hot() -> vec4 { rgb(1.0, 0.42, 0.13) }
+@no_alloc
+fn night(a: f32) -> vec4 { vec4(0.030, 0.045, 0.095, a) }
+
+/// The drivers' names, first by number in the entry list.
+@no_alloc
+pub fn driver(mut d: [f32], q: Ui, man: u32, x: f32, y: f32, size: f32, align: f32, c: vec4) -> f32 {
+    match man {
+        0u32 => say(mut d, q, [M, A, R, L, O, W, E], x, y, size, align, c), 1u32 => say(mut d, q, [O, K, O, R, O], x, y, size, align, c),
+        2u32 => say(mut d, q, [V, A, S, S, I, L, I], x, y, size, align, c), 3u32 => say(mut d, q, [T, A, N, A, K, A], x, y, size, align, c),
+        4u32 => say(mut d, q, [L, I, N, D, Q, V, I, S, T], x, y, size, align, c), 5u32 => say(mut d, q, [A, B, A, R, A], x, y, size, align, c),
+        6u32 => say(mut d, q, [C, A, S, S, E, L], x, y, size, align, c), 7u32 => say(mut d, q, [D, U, A, R, T, E], x, y, size, align, c),
+        8u32 => say(mut d, q, [H, O, L, L, I, S], x, y, size, align, c), 9u32 => say(mut d, q, [B, R, A, N, D, T], x, y, size, align, c),
+        10u32 => say(mut d, q, [K, E, M, P], x, y, size, align, c), 11u32 => say(mut d, q, [R, O, S, S, A, N], x, y, size, align, c),
+        12u32 => say(mut d, q, [I, Y, E, R], x, y, size, align, c), 13u32 => say(mut d, q, [S, O, L, V, A, N, G], x, y, size, align, c),
+        14u32 => say(mut d, q, [P, E, N, R, O, S, E], x, y, size, align, c), 15u32 => say(mut d, q, [M, B, A, L, I], x, y, size, align, c),
+        16u32 => say(mut d, q, [Q, U, I, L, L], x, y, size, align, c), 17u32 => say(mut d, q, [A, R, D, E, N, T], x, y, size, align, c),
+        18u32 => say(mut d, q, [V, A, L, E], x, y, size, align, c), _ => say(mut d, q, [F, O, N, T, A, N, E], x, y, size, align, c)
+    }
+}
+/// The first three letters, for the running order.
+@no_alloc
+fn short(mut d: [f32], q: Ui, man: u32, x: f32, y: f32, size: f32, c: vec4) -> f32 {
+    match man {
+        0u32 => say(mut d, q, [M, A, R], x, y, size, 0.0, c), 1u32 => say(mut d, q, [O, K, O], x, y, size, 0.0, c),
+        2u32 => say(mut d, q, [V, A, S], x, y, size, 0.0, c), 3u32 => say(mut d, q, [T, A, N], x, y, size, 0.0, c),
+        4u32 => say(mut d, q, [L, I, N], x, y, size, 0.0, c), 5u32 => say(mut d, q, [A, B, A], x, y, size, 0.0, c),
+        6u32 => say(mut d, q, [C, A, S], x, y, size, 0.0, c), 7u32 => say(mut d, q, [D, U, A], x, y, size, 0.0, c),
+        8u32 => say(mut d, q, [H, O, L], x, y, size, 0.0, c), 9u32 => say(mut d, q, [B, R, A], x, y, size, 0.0, c),
+        10u32 => say(mut d, q, [K, E, M], x, y, size, 0.0, c), 11u32 => say(mut d, q, [R, O, S], x, y, size, 0.0, c),
+        12u32 => say(mut d, q, [I, Y, E], x, y, size, 0.0, c), 13u32 => say(mut d, q, [S, O, L], x, y, size, 0.0, c),
+        14u32 => say(mut d, q, [P, E, N], x, y, size, 0.0, c), 15u32 => say(mut d, q, [M, B, A], x, y, size, 0.0, c),
+        16u32 => say(mut d, q, [Q, U, I], x, y, size, 0.0, c), 17u32 => say(mut d, q, [A, R, D], x, y, size, 0.0, c),
+        18u32 => say(mut d, q, [V, A, L], x, y, size, 0.0, c), _ => say(mut d, q, [F, O, N], x, y, size, 0.0, c)
+    }
+}
+
+// ---------------------------------------------------------------- the hands on the wheel
+
+/// Work out what the player is asking for.
+@no_alloc
+pub fn hands_of(mut q: Ui, o: Options, dt: f32) -> Hands {
+    let mut h = Hands { turn: 0.0, gas: 0.0, brake: 0.0, push: false, up: false, down: false }
+    let k = q.keys
+    let mut aim = 0.0
+    let mut quick = 5.5
+    if k & K_LEFT != 0u32 { aim -= 1.0 }
+    if k & K_RIGHT != 0u32 { aim += 1.0 }
+    if k & K_UP != 0u32 { h.gas = 1.0 }
+    if k & K_DOWN != 0u32 { h.brake = 1.0 }
+    if k & (K_SPACE | K_SHIFT) != 0u32 { h.push = true }
+    if q.hit & K_E != 0u32 { h.up = true }
+    if q.hit & K_Q != 0u32 { h.down = true }
+    if aim == 0.0 { quick = 8.0 }
+    let mid = q.w * 0.47
+    let mut on = false
+    for i in 0usize..6usize {
+        let mut f = q.f[i]
+        if f.down {
+            if f.fresh {
+                f.role = role_at(q, o, f.x, f.y, mid)
+                if f.role == 6u32 { h.up = true }
+                if f.role == 7u32 { h.down = true }
+            }
+            if f.role == 1u32 {
+                on = true
+                quick = 30.0
+                if o.taps == 1u32 {
+                    aim = if f.x < q.l + 88.0 { -1.0 } else { 1.0 }
+                    quick = 7.0
+                } else {
+                    let reach = 62.0
+                    let t = (f.x - f.x0) / reach
+                    if t > 1.15 { f.x0 = f.x - reach * 1.15 }
+                    if t < -1.15 { f.x0 = f.x + reach * 1.15 }
+                    let a = clamp(t, -1.0, 1.0)
+                    aim = signf(a) * spow(a.abs(), 1.35)
+                    q.steer_x = f.x0
+                    q.steer_y = clamp(f.y0, 60.0, q.h - 40.0)
+                }
+            }
+            if f.role == 2u32 { h.brake = 1.0 }
+            if f.role == 3u32 { h.gas = 1.0 }
+            if f.role == 4u32 { h.push = true }
+            q.f[i] = f
+        }
+    }
+    q.show = toward(q.show, if on { 1.0 } else { 0.0 }, dt * 5.0)
+    q.turn = if q.touch && o.taps == 0u32 && on { damp(q.turn, aim, quick, dt) } else { toward(q.turn, aim, dt * quick) }
+    h.turn = clamp(q.turn, -1.0, 1.0)
+    h
+}
+/// Which job a finger put down here gets: 1 steers, 2 brakes, 3 gas, 4 boost,
+/// 5 one of the small buttons, 6 and 7 the gears.
+@no_alloc
+fn role_at(q: Ui, o: Options, x: f32, y: f32, mid: f32) -> u32 {
+    if y < q.t + 56.0 && x > q.w - q.r - 112.0 { return 5u32 }
+    if x < mid { return 1u32 }
+    let e = q.w - q.r
+    let f = q.h - q.b
+    if inside(x, y, boost_x(q, o), f - 36.0, 36.0, 40.0) { return 4u32 }
+    if o.manual_box == 1u32 && x > e - 60.0 && y < f - 128.0 && y > f - 250.0 { return if y < f - 190.0 { 6u32 } else { 7u32 } }
+    if o.manual_gas == 1u32 && x > e - 88.0 { return 3u32 }
+    2u32
+}
+@no_alloc
+fn boost_x(q: Ui, o: Options) -> f32 { q.w - q.r - (if o.manual_gas == 1u32 { 222.0 } else { 158.0 }) }
+/// The pads under the thumbs.
+@no_alloc
+pub fn pads(mut d: [f32], q: Ui, o: Options, c: Car, h: Hands) {
+    let e = q.w - q.r
+    let f = q.h - q.b
+    let line = vec4(1.0, 1.0, 1.0, 0.34)
+    let back = night(0.34)
+    if o.taps == 1u32 {
+        for i in 0u32..2u32 {
+            let x = q.l + 42.0 + i.to_f32() * 92.0
+            let on = if i == 0u32 { h.turn < -0.05 } else { h.turn > 0.05 }
+            bx(mut d, q, x, f - 46.0, 40.0, 40.0, 14.0, 0.0, if on { vec4(1.0, 0.42, 0.13, 0.70) } else { back })
+            fr(mut d, q, x, f - 46.0, 40.0, 40.0, 14.0, 0.0, 1.2, line)
+            say(mut d, q, if i == 0u32 { [LT] } else { [GT] }, x, f - 46.0, 24.0, 0.5, cream())
+        }
+    } else {
+        // A strip that shows how far the wheel is turned.
+        let rest = 1.0 - q.show
+        let x = lerpf(q.l + 92.0, q.steer_x, q.show)
+        let y = lerpf(f - 46.0, q.steer_y, q.show)
+        bx(mut d, q, x, y, 74.0, 21.0, 21.0, 0.0, back)
+        fr(mut d, q, x, y, 74.0, 21.0, 21.0, 0.0, 1.2, line)
+        bx(mut d, q, x, y, 1.0, 8.0, 0.0, 0.0, line)
+        let kx = x + h.turn * 53.0
+        bx(mut d, q, (x + kx) * 0.5, y, (kx - x).abs() * 0.5, 2.0, 0.0, 0.0, hot())
+        bx(mut d, q, kx, y, 16.0, 16.0, 16.0, 0.0, if q.show > 0.1 { hot() } else { vec4(1.0, 1.0, 1.0, 0.55) })
+        if rest > 0.5 && c.v < 1.0 { tag(mut d, q, [S, L, I, D, E, __, T, O, __, S, T, E, E, R], x, y - 34.0, 8.0, 0.5, alpha(cream(), 0.85)) }
+    }
+    let bw = 40.0
+    let bx0 = if o.manual_gas == 1u32 { e - 134.0 } else { e - 56.0 }
+    let bh = if o.manual_gas == 1u32 { 46.0 } else { 52.0 }
+    let b2 = if o.manual_gas == 1u32 { bw } else { 52.0 }
+    let press = h.brake > 0.1
+    fd(mut d, q, bx0, f - bh - 2.0, b2, bh, 16.0, 0.0, if press { vec4(0.96, 0.16, 0.14, 0.85) } else { back }, if press { vec4(0.70, 0.05, 0.08, 0.85) } else { back }, false)
+    fr(mut d, q, bx0, f - bh - 2.0, b2, bh, 16.0, 0.0, 1.4, if press { vec4(1.0, 0.7, 0.6, 0.9) } else { vec4(1.0, 0.50, 0.44, 0.62) })
+    tag(mut d, q, [B, R, A, K, E], bx0, f - bh - 2.0, 11.0, 0.5, cream())
+    if o.manual_gas == 1u32 {
+        let on = h.gas > 0.1
+        bx(mut d, q, e - 44.0, f - 58.0, 38.0, 56.0, 16.0, 0.0, if on { vec4(0.10, 0.66, 0.40, 0.80) } else { back })
+        fr(mut d, q, e - 44.0, f - 58.0, 38.0, 56.0, 16.0, 0.0, 1.4, vec4(0.56, 1.0, 0.76, 0.62))
+        tag(mut d, q, [G, O], e - 44.0, f - 58.0, 13.0, 0.5, cream())
+    }
+    // The boost button wears its charge as a ring.
+    let x = boost_x(q, o)
+    let y = f - 36.0
+    let ok = c.store > 0.03
+    bx(mut d, q, x, y, 30.0, 30.0, 30.0, 0.0, if c.push > 0.5 { vec4(0.02, 0.66, 0.74, 0.85) } else { back })
+    arc(mut d, x * q.u, y * q.u, 32.0 * q.u, -PI * 0.5, TAU, 3.2 * q.u, vec4(1.0, 1.0, 1.0, 0.22))
+    arc(mut d, x * q.u, y * q.u, 32.0 * q.u, -PI * 0.5, TAU * c.store, 3.2 * q.u, if ok { vec4(0.20, 0.92, 0.96, 0.95) } else { vec4(1.0, 0.3, 0.2, 0.9) })
+    tag(mut d, q, [B, O, O, S, T], x, y, 9.0, 0.5, cream())
+    if o.manual_box == 1u32 {
+        for i in 0u32..2u32 {
+            let gy = f - 220.0 + i.to_f32() * 62.0
+            bx(mut d, q, e - 32.0, gy, 27.0, 27.0, 10.0, 0.0, back)
+            fr(mut d, q, e - 32.0, gy, 27.0, 27.0, 10.0, 0.0, 1.2, line)
+            say(mut d, q, if i == 0u32 { [PLUS] } else { [DASH] }, e - 32.0, gy, 18.0, 0.5, cream())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the display
+
+/// The small buttons at the top right: 1 pause, 2 the next camera.
+@no_alloc
+pub fn corner(mut d: [f32], q: Ui) -> u32 {
+    let e = q.w - q.r
+    let y = q.t + 19.0
+    for i in 0u32..2u32 {
+        let x = e - 19.0 - i.to_f32() * 46.0
+        let on = held(q, x, y, 21.0, 21.0)
+        bx(mut d, q, x, y, 18.0, 18.0, 9.0, 0.0, night(if on { 0.8 } else { 0.42 }))
+        fr(mut d, q, x, y, 18.0, 18.0, 9.0, 0.0, 1.0, vec4(1.0, 1.0, 1.0, 0.30))
+        if i == 0u32 {
+            bx(mut d, q, x - 4.0, y, 2.0, 7.0, 0.5, 0.0, cream())
+            bx(mut d, q, x + 4.0, y, 2.0, 7.0, 0.5, 0.0, cream())
+        } else {
+            bx(mut d, q, x - 2.0, y, 7.5, 5.5, 1.5, 0.0, cream())
+            bx(mut d, q, x + 8.0, y, 2.4, 3.6, 0.5, 0.0, cream())
+        }
+    }
+    if tapped(q, e - 19.0, y, 22.0, 24.0) || q.hit & K_ESC != 0u32 { return 1u32 }
+    if tapped(q, e - 65.0, y, 22.0, 24.0) || q.hit & K_C != 0u32 { return 2u32 }
+    0u32
+}
+@no_alloc
+fn gap_ahead(r: Race, a: Car, b: Car) -> f32 {
+    if a.done && b.done { return b.time - a.time }
+    (a.far - b.far) / max(b.v, 14.0)
+}
+/// The running order down the left side.
+@no_alloc
+fn tower(mut d: [f32], q: Ui, r: Race, l: [f32]) {
+    let x = q.l
+    let mut y = q.t + 13.0
+    let c = r.car[0]
+    let lap = clamp(c.lap + 1.0, 1.0, r.laps.to_f32())
+    // Place, large.
+    bx(mut d, q, x + 58.0, y + 6.0, 58.0, 19.0, 3.0, 0.0, night(0.72))
+    bx(mut d, q, x + 1.5, y + 6.0, 1.5, 19.0, 0.0, 0.0, team_col(c.team, 0u32))
+    let e = say(mut d, q, [P], x + 11.0, y + 6.0, 20.0, 0.0, cream())
+    num(mut d, q, c.rank + 1u32, 1u32, e + 2.0, y + 6.0, 20.0, 0.0, cream())
+    tag(mut d, q, [L, A, P], x + 109.0, y - 1.0, 6.5, 1.0, dim())
+    let mut s: [u8; 12] = [255u8; 12]
+    let n = digits(mut s, 0usize, fu(lap), 1u32)
+    s[n] = SLASH
+    digits(mut s, n + 1usize, r.laps, 1u32)
+    text(mut d, s, (x + 110.0) * q.u, (y + 13.0) * q.u, face_of(12.0 * q.u, 1.0), cream())
+    y += 36.0
+    let me = c.rank
+    let mut from = if me > 3u32 { me - 3u32 } else { 0u32 }
+    if from + 6u32 > 20u32 { from = 14u32 }
+    let many = 6u32
+    for i in 0u32..many {
+        let k = from + i
+        let id = r.order[k.to_usize()]
+        let e = r.car[id.to_usize()]
+        let mine = id == 0u32
+        let ry = y + i.to_f32() * 16.5
+        bx(mut d, q, x + 58.0, ry, 58.0, 7.8, 1.5, 0.0, if mine { vec4(1.0, 0.955, 0.88, 0.94) } else { night(0.58) })
+        let ink = if mine { rgb(0.05, 0.06, 0.12) } else { cream() }
+        num(mut d, q, k + 1u32, 1u32, x + 17.0, ry, 8.0, 1.0, if mine { ink } else { dim() })
+        bx(mut d, q, x + 23.5, ry, 1.8, 5.2, 0.5, 0.0, team_col(e.team, 0u32))
+        short(mut d, q, e.man, x + 30.0, ry, 8.2, ink)
+        if k == 0u32 { tag(mut d, q, [L, E, A, D, E, R], x + 112.0, ry, 6.0, 1.0, if mine { ink } else { dim() }) }
+        else if mine { tag(mut d, q, [Y, O, U], x + 112.0, ry, 6.5, 1.0, ink) } else {
+            // Gaps are to the player: they are what matters to them.
+            let g = if k < me { 0.0 - gap_ahead(r, e, c) } else { gap_ahead(r, c, e) }
+            let mut s: [u8; 12] = [255u8; 12]
+            s[0] = if g < 0.0 { DASH } else { PLUS }
+            let t = fu(min(g.abs(), 99.0) * 10.0 + 0.5)
+            let n = digits(mut s, 1usize, t / 10u32, 1u32)
+            s[n] = DOT
+            digits(mut s, n + 1usize, t % 10u32, 1u32)
+            let mut ty = face_of(7.2 * q.u, 1.0)
+            ty.fixed = true
+            ty.slant = 0.0
+            text(mut d, s, (x + 112.0) * q.u, ry * q.u, ty, dim())
+        }
+    }
+}
+/// Lap times in the middle at the top.
+@no_alloc
+fn times(mut d: [f32], q: Ui, r: Race, o: Options) {
+    let x = q.w * 0.5
+    let y = q.t + 15.0
+    let c = r.car[0]
+    let solo = r.mode != M_RACE
+    fd(mut d, q, x, y, 74.0, 13.0, 3.0, 0.18, night(0.72), night(0.56), false)
+    let now = if c.lap < 0.0 && solo { 0.0 } else { max(r.clock - c.from, 0.0) }
+    // For a moment after the line, the lap just done stays up.
+    let fresh = c.lap > 0.0 && r.clock - c.from < 3.0
+    lap_time(mut d, q, if fresh { c.last } else { now }, x - 50.0, y, 15.0, 0.0, if fresh && r.fastest { rgb(0.86, 0.56, 1.0) } else if fresh { hot() } else { cream() })
+    let mut yy = y + 25.0
+    if c.best > 0.0 {
+        tag(mut d, q, [B, E, S, T], x - 8.0, yy, 7.0, 1.0, dim())
+        lap_time(mut d, q, c.best, x - 3.0, yy, 9.0, 0.0, cream())
+        yy += 15.0
+    } else if solo && o.best > 0.0 {
+        tag(mut d, q, [R, E, C, O, R, D], x - 8.0, yy, 7.0, 1.0, dim())
+        lap_time(mut d, q, o.best, x - 3.0, yy, 9.0, 0.0, cream())
+        yy += 15.0
+    }
+    if r.has_top && c.lap >= 0.0 && !fresh && now > 2.0 {
+        let good = r.delta <= 0.0
+        bx(mut d, q, x, yy, 27.0, 8.0, 2.0, 0.18, if good { vec4(0.05, 0.56, 0.32, 0.86) } else { vec4(0.72, 0.12, 0.12, 0.86) })
+        gap_of(mut d, q, r.delta, x, yy, 9.0, 0.5, cream())
+    }
+}
+/// The shape of the lap, and everyone on it.
+@no_alloc
+fn map(mut d: [f32], q: Ui, r: Race, l: [f32], cx: f32, cy: f32, half: f32) {
+    let mut lo = vec2(100000.0, 100000.0)
+    let mut hi = vec2(-100000.0, -100000.0)
+    for i in 0u32..32u32 {
+        let x = sm(l, i * 64u32, S_X)
+        let z = sm(l, i * 64u32, S_Z)
+        lo = vec2(min(lo.x, x), min(lo.y, z))
+        hi = vec2(max(hi.x, x), max(hi.y, z))
+    }
+    let mid = (lo + hi) * 0.5
+    let k = half * 2.0 / max(hi.x - lo.x, hi.y - lo.y)
+    for pass in 0u32..2u32 {
+        let wide = if pass == 0u32 { 6.0 } else { 2.4 }
+        let c = if pass == 0u32 { night(0.50) } else { vec4(1.0, 0.97, 0.92, 0.92) }
+        for i in 0u32..84u32 {
+            let a = i * 2048u32 / 84u32
+            let b = (i + 1u32) * 2048u32 / 84u32 % 2048u32
+            line(mut d, (cx + (sm(l, a, S_X) - mid.x) * k) * q.u, (cy - (sm(l, a, S_Z) - mid.y) * k) * q.u, (cx + (sm(l, b, S_X) - mid.x) * k) * q.u, (cy - (sm(l, b, S_Z) - mid.y) * k) * q.u, wide * q.u, wide * 0.35 * q.u, wide * 0.5 * q.u, c)
+        }
+    }
+    for i in 0usize..20usize {
+        // The player last, on top.
+        let j = 19usize - i
+        if j < r.n {
+            let c = r.car[j]
+            let x = (cx + (c.p.x - mid.x) * k) * q.u
+            let y = (cy - (c.p.z - mid.y) * k) * q.u
+            if j == 0usize { dot(mut d, x, y, 5.2 * q.u, cream()) }
+            dot(mut d, x, y, (if j == 0usize { 3.8 } else { 2.6 }) * q.u, if j == 0usize { hot() } else { team_col(c.team, 0u32) })
+        }
+    }
+}
+/// Speed, gear and revs, low in the middle.
+@no_alloc
+fn dials(mut d: [f32], q: Ui, r: Race, o: Options, low: f32) {
+    let c = r.car[0]
+    let x = q.w * 0.5 - (if q.w < 700.0 { 0.0 } else { 6.0 })
+    let y = low
+    fd(mut d, q, x, y, 78.0, 23.0, 5.0, 0.12, night(0.70), night(0.52), false)
+    // Rev lights.
+    let f = sat((c.rpm - 6000.0) / (TOP_RPM * 0.965 - 6000.0))
+    let flash = f > 0.985 && fsin(q.age * 60.0) > 0.0
+    for i in 0u32..15u32 {
+        let t = (i.to_f32() + 0.5) / 15.0
+        let on = f > t && !flash
+        let c = if i < 6u32 { rgb(0.20, 0.92, 0.42) } else if i < 11u32 { rgb(1.0, 0.24, 0.16) } else { rgb(0.36, 0.52, 1.0) }
+        let px = x + (i.to_f32() - 7.0) * 9.6
+        if on { gl(mut d, q, px, y - 30.0, 3.4, 2.4, 2.0, 5.0, alpha(c, 0.42)) }
+        bx(mut d, q, px, y - 30.0, 3.7, 2.6, 1.0, 0.12, if on { c } else { night(0.62) })
+    }
+    // Gear.
+    let g = if c.v < 0.5 && r.phase < RUN { 0u32 } else { c.gear + 1u32 }
+    if c.v < -0.6 { say(mut d, q, [R], x, y, 28.0, 0.5, cream()) } else if g == 0u32 { say(mut d, q, [N], x, y, 28.0, 0.5, cream()) } else { num(mut d, q, g, 1u32, x, y, 28.0, 0.5, if f > 0.985 { rgb(0.62, 0.74, 1.0) } else { cream() }) }
+    let v = c.v.abs() * (if o.mph == 1u32 { 2.23694 } else { 3.6 })
+    num(mut d, q, fu(v + 0.5), 1u32, x - 22.0, y - 4.0, 17.0, 1.0, cream())
+    if o.mph == 1u32 { tag(mut d, q, [M, P, H], x - 24.0, y + 12.5, 6.2, 1.0, dim()) } else { tag(mut d, q, [K, M, SLASH, H], x - 24.0, y + 12.5, 6.2, 1.0, dim()) }
+    // Tyres and boost.
+    let left = 1.0 - c.wear
+    tag(mut d, q, [T, Y, R, E], x + 21.0, y - 9.0, 6.0, 0.0, dim())
+    bar_of(mut d, q, x + 46.0, y - 2.0, 25.0, left, if left > 0.55 { rgb(0.30, 0.90, 0.46) } else if left > 0.25 { rgb(1.0, 0.76, 0.16) } else { rgb(1.0, 0.24, 0.18) })
+    tag(mut d, q, [B, O, O, S, T], x + 21.0, y + 6.5, 6.0, 0.0, dim())
+    bar_of(mut d, q, x + 46.0, y + 13.5, 25.0, c.store, if c.push > 0.5 { rgb(0.80, 1.0, 1.0) } else { rgb(0.20, 0.86, 0.94) })
+    // A tow pulls you along.
+    if c.tow > 0.12 && c.v > 40.0 {
+        let a = sat(c.tow * 2.4)
+        tag(mut d, q, [S, L, I, P, S, T, R, E, A, M], x, y - 43.0, 7.5, 0.5, vec4(0.62, 0.95, 1.0, a))
+    }
+}
+@no_alloc
+fn bar_of(mut d: [f32], q: Ui, x: f32, y: f32, hx: f32, v: f32, c: vec4) {
+    bx(mut d, q, x, y, hx, 1.9, 1.0, 0.0, vec4(1.0, 1.0, 1.0, 0.18))
+    let w = hx * sat(v)
+    if w > 0.3 { bx(mut d, q, x - hx + w, y, w, 1.9, 1.0, 0.0, c) }
+}
+/// The five red lights, large.
+@no_alloc
+fn lights(mut d: [f32], q: Ui, r: Race) {
+    if r.phase != LIGHTS && !(r.phase == RUN && r.clock < 0.9 && r.mode == M_RACE) { return }
+    let a = if r.phase == RUN { 1.0 - sat((r.clock - 0.35) * 2.0) } else { sat(r.wait * 4.0) }
+    let y = q.h * 0.30
+    let x0 = q.w * 0.5
+    bx(mut d, q, x0, y, 104.0, 21.0, 8.0, 0.0, vec4(0.02, 0.02, 0.03, 0.86 * a))
+    for i in 0u32..5u32 {
+        let x = x0 + (i.to_f32() - 2.0) * 38.0
+        let on = r.phase == LIGHTS && i < r.lit
+        if on { gl(mut d, q, x, y, 13.0, 13.0, 13.0, 14.0, vec4(1.0, 0.08, 0.04, 0.60 * a)) }
+        bx(mut d, q, x, y, 14.0, 14.0, 14.0, 0.0, if on { vec4(1.0, 0.10, 0.06, a) } else { vec4(0.16, 0.06, 0.06, a) })
+        if on { bx(mut d, q, x, y - 2.0, 7.0, 6.0, 6.0, 0.0, vec4(1.0, 0.46, 0.36, 0.8 * a)) }
+    }
+    if r.phase == RUN { say(mut d, q, [G, O, __, G, O, __, G, O], x0, y + 40.0, 18.0, 0.5, vec4(0.40, 1.0, 0.52, a)) }
+}
+/// Short words that matter for a moment.
+pub const W_FINAL: u32 = 1u32
+pub const W_FASTEST: u32 = 2u32
+pub const W_BEST: u32 = 3u32
+pub const W_UP: u32 = 4u32
+pub const W_DOWN: u32 = 5u32
+pub const W_LIMITS: u32 = 6u32
+pub const W_FLYING: u32 = 7u32
+pub const W_FLAG: u32 = 8u32
+@no_alloc
+fn word(mut d: [f32], q: Ui, r: Race, what: u32, age: f32) {
+    if what == 0u32 || age > 2.6 { return }
+    let a = sat(age * 7.0) * sat((2.6 - age) * 3.0)
+    let slip = (1.0 - sstep(0.0, 0.22, age)) * -40.0
+    let x = q.w * 0.5 + slip
+    let y = q.t + 53.0
+    let good = what != W_DOWN && what != W_LIMITS
+    let back = if what == W_FASTEST { vec4(0.44, 0.16, 0.74, 0.88 * a) } else if good { vec4(1.0, 0.40, 0.11, 0.90 * a) } else { night(0.80 * a) }
+    fd(mut d, q, x, y, 80.0, 11.5, 2.0, 0.18, back, vec4(back.x * 0.72, back.y * 0.72, back.z * 0.72, back.w), false)
+    let c = alpha(cream(), a)
+    let done = match what {
+        1u32 => say(mut d, q, [F, I, N, A, L, __, L, A, P], x, y, 11.5, 0.5, c),
+        2u32 => say(mut d, q, [F, A, S, T, E, S, T, __, L, A, P], x, y, 11.5, 0.5, c),
+        3u32 => say(mut d, q, [Y, O, U, R, __, B, E, S, T, __, L, A, P], x, y, 11.0, 0.5, c),
+        4u32 => place_word(mut d, q, r, x, y, c),
+        5u32 => place_word(mut d, q, r, x, y, c),
+        6u32 => say(mut d, q, [T, R, A, C, K, __, L, I, M, I, T, S], x, y, 11.0, 0.5, c),
+        7u32 => say(mut d, q, [F, L, Y, I, N, G, __, L, A, P], x, y, 11.5, 0.5, c),
+        _ => say(mut d, q, [C, H, E, Q, U, E, R, E, D, __, F, L, A, G], x, y, 11.0, 0.5, c)
+    }
+}
+@no_alloc
+fn place_word(mut d: [f32], q: Ui, r: Race, x: f32, y: f32, c: vec4) -> f32 {
+    let e = say(mut d, q, [N, O, W], x - 27.0, y, 11.0, 0.0, c)
+    let g = say(mut d, q, [P], e + 6.0, y, 12.0, 0.0, c)
+    num(mut d, q, r.car[0].rank + 1u32, 1u32, g + 1.5, y, 12.0, 0.0, c)
+}
+/// Everything shown while driving.
+@no_alloc
+pub fn display(mut d: [f32], q: Ui, r: Race, l: [f32], o: Options, h: Hands, what: u32, age: f32) {
+    let c = r.car[0]
+    let tall = q.h > q.w
+    if r.mode == M_RACE { tower(mut d, q, r, l) }
+    if r.mode != M_RACE {
+        bx(mut d, q, q.l + 54.0, q.t + 15.0, 54.0, 13.0, 3.0, 0.0, night(0.70))
+        bx(mut d, q, q.l + 1.5, q.t + 15.0, 1.5, 13.0, 0.0, 0.0, hot())
+        if r.mode == M_QUALI { say(mut d, q, [Q, U, A, L, I, F, Y, I, N, G], q.l + 10.0, q.t + 15.0, 10.5, 0.0, cream()) } else { say(mut d, q, [T, I, M, E, __, T, R, I, A, L], q.l + 10.0, q.t + 15.0, 11.0, 0.0, cream()) }
+    }
+    times(mut d, q, r, o)
+    if tall { map(mut d, q, r, l, q.w - q.r - 52.0, q.t + 100.0, 44.0) } else { map(mut d, q, r, l, q.w - q.r - 54.0, q.t + 98.0, 46.0) }
+    if q.touch { pads(mut d, q, o, c, h) }
+    dials(mut d, q, r, o, if q.touch && (tall || q.w < 760.0) { q.h - q.b - 150.0 } else { q.h - q.b - 27.0 })
+    lights(mut d, q, r)
+    word(mut d, q, r, what, age)
+    if c.stuck > 0.8 { tag(mut d, q, [B, A, C, K, __, O, N, __, T, R, A, C, K, __, I, N, __, A, __, M, O, M, E, N, T], q.w * 0.5, q.h * 0.42, 9.0, 0.5, cream()) }
+}
+
+// ---------------------------------------------------------------- menus
+
+/// The name of the game.
+@no_alloc
+pub fn title(mut d: [f32], q: Ui, x: f32, y: f32, s: f32) {
+    let e = say(mut d, q, [A, P, E, X], x, y, 40.0 * s, 0.0, cream())
+    let v = say(mut d, q, [V, E, L, A], e + 15.0 * s, y, 40.0 * s, 0.0, hot())
+    // A kerb runs under it.
+    let n = 14u32
+    let w = (v - x) / n.to_f32()
+    for i in 0u32..n { bx(mut d, q, x + (i.to_f32() + 0.5) * w - 5.0 * s, y + 29.0 * s, w * 0.5, 3.4 * s, 0.0, 0.18, if i % 2u32 == 0u32 { rgb(0.90, 0.14, 0.12) } else { cream() }) }
+}
+/// A big button. True when it is chosen.
+@no_alloc
+pub fn button(mut d: [f32], mut q: Ui, x: f32, y: f32, hx: f32, hy: f32, s: [u8], main: bool) -> bool {
+    let n = q.n
+    q.n += 1u32
+    let lit = !q.touch && q.focus == n
+    let on = held(q, x, y, hx, hy)
+    let a = if main { hot() } else { night(0.66) }
+    let b = if main { rgb(0.88, 0.22, 0.10) } else { night(0.50) }
+    if lit { gl(mut d, q, x, y, hx, hy, 4.0, 10.0, vec4(1.0, 0.6, 0.3, 0.35)) }
+    fd(mut d, q, x, y, hx, hy, 3.0, 0.18, if on { cream() } else { a }, if on { cream() } else { b }, false)
+    fr(mut d, q, x, y, hx, hy, 3.0, 0.18, if lit { 2.0 } else { 1.0 }, if lit { cream() } else { vec4(1.0, 1.0, 1.0, 0.26) })
+    say(mut d, q, s, x, y, min(hy * 0.86, 17.0), 0.5, if on { rgb(0.05, 0.06, 0.12) } else { cream() })
+    let go = tapped(q, x, y, hx + 4.0, hy + 3.0) || (lit && q.hit & (K_ENTER | K_SPACE) != 0u32)
+    if go { q.blip = 1u32 }
+    go
+}
+/// A line with a choice on it. Returns -1 or 1 when it is moved.
+@no_alloc
+fn row(mut d: [f32], mut q: Ui, x: f32, y: f32, wide: f32, s: [u8]) -> i32 {
+    let n = q.n
+    q.n += 1u32
+    let lit = !q.touch && q.focus == n
+    let hx = wide * 0.5
+    let mid = x + hx
+    bx(mut d, q, mid, y, hx, 14.0, 3.0, 0.0, if lit { vec4(0.10, 0.14, 0.26, 0.90) } else { night(0.62) })
+    if lit { bx(mut d, q, x + 1.5, y, 1.5, 14.0, 0.0, 0.0, hot()) }
+    tag(mut d, q, s, x + 12.0, y, 8.2, 0.0, if lit { cream() } else { dim() })
+    let va = x + wide * 0.40
+    say(mut d, q, [LT], va + 11.0, y, 11.0, 0.5, if held(q, va + 11.0, y, 26.0, 16.0) { cream() } else { hot() })
+    say(mut d, q, [GT], x + wide - 13.0, y, 11.0, 0.5, if held(q, x + wide - 40.0, y, 44.0, 16.0) { cream() } else { hot() })
+    let half = (va + x + wide) * 0.5
+    let mut go = 0i32
+    if tapped(q, (va + half) * 0.5 - 6.0, y, (half - va) * 0.5 + 6.0, 16.0) { go = -1i32 }
+    if tapped(q, (half + x + wide) * 0.5, y, (x + wide - half) * 0.5, 16.0) || tapped(q, (x + va) * 0.5 - 6.0, y, (va - x) * 0.5 - 6.0, 16.0) { go = 1i32 }
+    if lit && q.hit & K_LEFT != 0u32 { go = -1i32 }
+    if lit && q.hit & (K_RIGHT | K_ENTER) != 0u32 { go = 1i32 }
+    if go != 0i32 { q.blip = 2u32 }
+    go
+}
+@no_alloc
+fn moved(v: u32, n: u32, by: i32) -> u32 { ((v.to_i32() + by + n.to_i32()) % n.to_i32()).to_u32() }
+/// Where a row's value is written.
+@no_alloc
+fn value(mut d: [f32], q: Ui, x: f32, y: f32, wide: f32, s: [u8]) { say(mut d, q, s, x + wide * 0.70, y, 10.5, 0.5, cream()) }
+/// Darken one side so that words stand out.
+@no_alloc
+fn shade_left(mut d: [f32], q: Ui, w: f32) { fd(mut d, q, w * 0.5, q.h * 0.5, w * 0.5, q.h * 0.5 + 2.0, 0.0, 0.0, night(0.90), night(0.0), true) }
+
+/// The first screen. 1 race, 2 time trial, 3 options.
+@no_alloc
+pub fn title_page(mut d: [f32], mut q: Ui, o: Options) -> u32 {
+    shade_left(mut d, q, min(q.w * 0.62, 520.0))
+    let x = q.l + 22.0
+    let tall = q.h > q.w
+    let top = if tall { q.t + 90.0 } else { q.h * 0.20 }
+    title(mut d, q, x, top, 1.0)
+    tag(mut d, q, [C, O, S, T, A, __, V, E, L, A, __, S, T, R, E, E, T, __, A, N, D, __, C, O, A, S, T, __, C, I, R, C, U, I, T], x, top + 48.0, 7.6, 0.0, dim())
+    let y = top + 88.0
+    let mut go = 0u32
+    if button(mut d, mut q, x + 96.0, y, 96.0, 20.0, [R, A, C, E], true) { go = 1u32 }
+    if button(mut d, mut q, x + 88.0, y + 48.0, 88.0, 18.0, [T, I, M, E, __, T, R, I, A, L], false) { go = 2u32 }
+    if button(mut d, mut q, x + 80.0, y + 92.0, 80.0, 18.0, [O, P, T, I, O, N, S], false) { go = 3u32 }
+    let yy = q.h - q.b - 16.0
+    if o.best > 0.0 {
+        tag(mut d, q, [Y, O, U, R, __, B, E, S, T, __, L, A, P], x, yy, 7.2, 0.0, dim())
+        lap_time(mut d, q, o.best, x + 98.0, yy, 11.0, 0.0, cream())
+        if o.wins > 0u32 {
+            tag(mut d, q, [W, I, N, S], x + 184.0, yy, 7.2, 0.0, dim())
+            num(mut d, q, o.wins, 1u32, x + 214.0, yy, 11.0, 0.0, cream())
+        }
+    }
+    if o.best <= 0.0 { tag(mut d, q, [M, A, D, E, __, W, I, T, H, __, S, L, I, M, E], x, yy, 7.2, 0.0, dim()) }
+    go
+}
+/// Choosing a race or a trial. 1 go, 2 back.
+@no_alloc
+pub fn setup_page(mut d: [f32], mut q: Ui, mut o: Options, trial: bool) -> u32 {
+    shade_left(mut d, q, min(q.w * 0.56, 480.0))
+    let x = q.l + 14.0
+    let wide = min(300.0, q.w - q.l - q.r - 28.0)
+    let mut y = q.t + 22.0
+    let rows = if trial { 2.0 } else { 5.0 }
+    let gap = 33.0
+    if q.h > q.w { y = q.t + 60.0 }
+    if trial { say(mut d, q, [T, I, M, E, __, T, R, I, A, L], x, y, 22.0, 0.0, cream()) } else { say(mut d, q, [R, A, C, E], x, y, 22.0, 0.0, cream()) }
+    y += 42.0
+    let mut m = row(mut d, mut q, x, y, wide, [T, E, A, M])
+    if m != 0i32 { o.team = moved(o.team, 10u32, m) }
+    bx(mut d, q, x + wide * 0.52, y, 3.0, 7.0, 1.0, 0.18, team_col(o.team, 0u32))
+    brand(mut d, o.team, (x + wide * 0.72) * q.u, y * q.u, face_of(10.5 * q.u, 0.5), cream())
+    y += gap
+    m = row(mut d, mut q, x, y, wide, [T, Y, R, E, S])
+    if m != 0i32 { o.soft = moved(o.soft, 3u32, m) }
+    dot(mut d, (x + wide * 0.54) * q.u, y * q.u, 5.0 * q.u, if o.soft == 0u32 { rgb(0.94, 0.16, 0.14) } else if o.soft == 1u32 { rgb(1.0, 0.82, 0.14) } else { cream() })
+    if o.soft == 0u32 { value(mut d, q, x + 6.0, y, wide, [S, O, F, T]) } else if o.soft == 1u32 { value(mut d, q, x + 6.0, y, wide, [M, E, D, I, U, M]) } else { value(mut d, q, x + 6.0, y, wide, [H, A, R, D]) }
+    y += gap
+    if !trial {
+        m = row(mut d, mut q, x, y, wide, [L, A, P, S])
+        if m != 0i32 { o.laps = moved(o.laps, 5u32, m) }
+        num(mut d, q, laps_of(o.laps), 1u32, x + wide * 0.70, y, 12.0, 0.5, cream())
+        y += gap
+        m = row(mut d, mut q, x, y, wide, [R, I, V, A, L, S])
+        if m != 0i32 { o.level = moved(o.level, 4u32, m) }
+        if o.level == 0u32 { value(mut d, q, x, y, wide, [G, E, N, T, L, E]) } else if o.level == 1u32 { value(mut d, q, x, y, wide, [K, E, E, N]) } else if o.level == 2u32 { value(mut d, q, x, y, wide, [F, I, E, R, C, E]) } else { value(mut d, q, x, y, wide, [M, E, R, C, I, L, E, S, S]) }
+        y += gap
+        m = row(mut d, mut q, x, y, wide, [S, T, A, R, T])
+        if m != 0i32 { o.start_at = moved(o.start_at, 4u32, m) }
+        if o.start_at == 0u32 { value(mut d, q, x, y, wide, [Q, U, A, L, I, F, Y]) } else if o.start_at == 1u32 { value(mut d, q, x, y, wide, [I, N, __, F, R, O, N, T]) } else if o.start_at == 2u32 { value(mut d, q, x, y, wide, [M, I, D, F, I, E, L, D]) } else { value(mut d, q, x, y, wide, [A, T, __, T, H, E, __, B, A, C, K]) }
+        y += gap
+    }
+    y += 12.0
+    let mut go = 0u32
+    if button(mut d, mut q, x + wide - 84.0, y, 80.0, 20.0, if !trial && o.start_at == 0u32 { [Q, U, A, L, I, F, Y] } else { [__, D, R, I, V, E, __] }, true) { go = 1u32 }
+    if button(mut d, mut q, x + 52.0, y, 50.0, 18.0, [B, A, C, K], false) || q.hit & K_ESC != 0u32 { go = 2u32 }
+    // Who you are, across from the choices.
+    if q.w > q.h {
+        let e = q.w - q.r - 12.0
+        let b = q.h - q.b - 20.0
+        fd(mut d, q, e - 100.0, b - 12.0, 130.0, 30.0, 0.0, 0.0, night(0.0), night(0.70), true)
+        driver(mut d, q, o.team * 2u32, e, b - 22.0, 19.0, 1.0, cream())
+        let w = num(mut d, q, number_of(o.team * 2u32), 1u32, e, b + 2.0, 13.0, 1.0, team_col(o.team, if o.team == 4u32 { 1u32 } else { 0u32 }))
+        brand(mut d, o.team, (e - 30.0) * q.u, (b + 2.0) * q.u, face_of(10.0 * q.u, 1.0), dim())
+    }
+    go
+}
+/// How it drives, sounds and looks. True when done.
+@no_alloc
+pub fn options_page(mut d: [f32], mut q: Ui, mut o: Options, playing: bool) -> bool {
+    if playing { bx(mut d, q, q.w * 0.5, q.h * 0.5, q.w * 0.5 + 2.0, q.h * 0.5 + 2.0, 0.0, 0.0, night(0.62)) } else { shade_left(mut d, q, q.w * 0.98) }
+    let x = q.l + 14.0
+    let two = q.w > q.h
+    let wide = if two { min((q.w - q.l - q.r - 44.0) * 0.5, 320.0) } else { q.w - q.l - q.r - 28.0 }
+    let mut y = q.t + (if two { 22.0 } else { 60.0 })
+    say(mut d, q, [O, P, T, I, O, N, S], x, y, 22.0, 0.0, cream())
+    y += 44.0
+    let top = y
+    let gap = 35.0
+    let mut m = row(mut d, mut q, x, y, wide, [H, E, L, P])
+    if m != 0i32 { o.help = moved(o.help, 3u32, m) }
+    if o.help == 0u32 { value(mut d, q, x, y, wide, [N, O, N, E]) } else if o.help == 1u32 { value(mut d, q, x, y, wide, [S, O, M, E]) } else { value(mut d, q, x, y, wide, [P, L, E, N, T, Y]) }
+    y += gap
+    m = row(mut d, mut q, x, y, wide, [R, A, C, I, N, G, __, L, I, N, E])
+    if m != 0i32 { o.trail = moved(o.trail, 2u32, m) }
+    if o.trail == 0u32 { value(mut d, q, x, y, wide, [H, I, D, D, E, N]) } else { value(mut d, q, x, y, wide, [S, H, O, W, N]) }
+    y += gap
+    m = row(mut d, mut q, x, y, wide, [T, H, R, O, T, T, L, E])
+    if m != 0i32 { o.manual_gas = moved(o.manual_gas, 2u32, m) }
+    if o.manual_gas == 0u32 { value(mut d, q, x, y, wide, [A, U, T, O, M, A, T, I, C]) } else { value(mut d, q, x, y, wide, [P, E, D, A, L]) }
+    y += gap
+    m = row(mut d, mut q, x, y, wide, [S, T, E, E, R, I, N, G])
+    if m != 0i32 { o.taps = moved(o.taps, 2u32, m) }
+    if o.taps == 0u32 { value(mut d, q, x, y, wide, [S, L, I, D, E]) } else { value(mut d, q, x, y, wide, [B, U, T, T, O, N, S]) }
+    y += gap
+    m = row(mut d, mut q, x, y, wide, [G, E, A, R, S])
+    if m != 0i32 { o.manual_box = moved(o.manual_box, 2u32, m) }
+    if o.manual_box == 0u32 { value(mut d, q, x, y, wide, [A, U, T, O, M, A, T, I, C]) } else { value(mut d, q, x, y, wide, [M, A, N, U, A, L]) }
+    let mut x2 = x
+    if two {
+        x2 = x + wide + 16.0
+        y = top
+    } else { y += gap }
+    m = row(mut d, mut q, x2, y, wide, [C, A, M, E, R, A])
+    if m != 0i32 { o.cam = moved(o.cam, 5u32, m) }
+    camera_name(mut d, q, o.cam, x2 + wide * 0.70, y, 10.5)
+    y += gap
+    m = row(mut d, mut q, x2, y, wide, [P, I, C, T, U, R, E])
+    if m != 0i32 { o.picture = moved(o.picture, 4u32, m) }
+    if o.picture == 0u32 { value(mut d, q, x2, y, wide, [A, U, T, O, M, A, T, I, C]) } else if o.picture == 1u32 { value(mut d, q, x2, y, wide, [F, A, S, T]) } else if o.picture == 2u32 { value(mut d, q, x2, y, wide, [F, I, N, E]) } else { value(mut d, q, x2, y, wide, [F, I, N, E, S, T]) }
+    y += gap
+    m = row(mut d, mut q, x2, y, wide, [S, P, E, E, D])
+    if m != 0i32 { o.mph = moved(o.mph, 2u32, m) }
+    if o.mph == 0u32 { value(mut d, q, x2, y, wide, [K, M, SLASH, H]) } else { value(mut d, q, x2, y, wide, [M, P, H]) }
+    y += gap
+    m = row(mut d, mut q, x2, y, wide, [S, O, U, N, D])
+    if m != 0i32 { o.volume = moved(o.volume, 5u32, m) }
+    for i in 0u32..4u32 { bx(mut d, q, x2 + wide * 0.70 + (i.to_f32() - 1.5) * 13.0, y + 4.0 - i.to_f32() * 1.4, 4.2, 3.0 + i.to_f32() * 1.4, 0.5, 0.18, if i < o.volume { hot() } else { vec4(1.0, 1.0, 1.0, 0.2) }) }
+    y += gap + 6.0
+    button(mut d, mut q, x2 + wide - 70.0, y, 66.0, 18.0, [D, O, N, E], true) || q.hit & K_ESC != 0u32
+}
+@no_alloc
+pub fn camera_name(mut d: [f32], q: Ui, cam: u32, x: f32, y: f32, size: f32) -> f32 {
+    let c = cream()
+    match cam {
+        0u32 => say(mut d, q, [C, H, A, S, E], x, y, size, 0.5, c),
+        1u32 => say(mut d, q, [W, I, D, E, __, C, H, A, S, E], x, y, size, 0.5, c),
+        2u32 => say(mut d, q, [O, V, E, R, H, E, A, D], x, y, size, 0.5, c),
+        3u32 => say(mut d, q, [H, E, L, M, E, T], x, y, size, 0.5, c),
+        _ => say(mut d, q, [N, O, S, E], x, y, size, 0.5, c)
+    }
+}
+/// Paused. 1 go on, 2 start again, 3 options, 4 leave.
+@no_alloc
+pub fn pause_page(mut d: [f32], mut q: Ui) -> u32 {
+    bx(mut d, q, q.w * 0.5, q.h * 0.5, q.w * 0.5 + 2.0, q.h * 0.5 + 2.0, 0.0, 0.0, night(0.55))
+    let x = q.w * 0.5
+    let mut y = q.h * 0.5 - 104.0
+    say(mut d, q, [P, A, U, S, E, D], x, y, 26.0, 0.5, cream())
+    y += 56.0
+    let mut go = 0u32
+    if button(mut d, mut q, x, y, 96.0, 20.0, [C, A, R, R, Y, __, O, N], true) || q.hit & K_ESC != 0u32 { go = 1u32 }
+    y += 48.0
+    if button(mut d, mut q, x, y, 88.0, 18.0, [S, T, A, R, T, __, A, G, A, I, N], false) { go = 2u32 }
+    y += 44.0
+    if button(mut d, mut q, x, y, 88.0, 18.0, [O, P, T, I, O, N, S], false) { go = 3u32 }
+    y += 44.0
+    if button(mut d, mut q, x, y, 88.0, 18.0, [L, E, A, V, E], false) { go = 4u32 }
+    go
+}
+/// How it ended. 1 on, 2 again, 3 leave.
+@no_alloc
+pub fn result_page(mut d: [f32], mut q: Ui, r: Race, o: Options, age: f32, slot: u32) -> u32 {
+    let k = sstep(0.0, 0.5, age)
+    fd(mut d, q, q.w * 0.5, q.h * 0.5, q.w * 0.5 + 2.0, q.h * 0.5 + 2.0, 0.0, 0.0, night(0.80 * k), night(0.45 * k), false)
+    let c = r.car[0]
+    let x = q.l + 18.0
+    let e = q.w - q.r - 18.0
+    let y = q.t + 24.0
+    let tall = q.h > q.w
+    let mut go = 0u32
+    if r.mode == M_RACE {
+        let p = c.rank
+        if p == 0u32 { say(mut d, q, [V, I, C, T, O, R, Y], x, y, 28.0, 0.0, hot()) } else if p < 3u32 { say(mut d, q, [O, N, __, T, H, E, __, P, O, D, I, U, M], x, y, 24.0, 0.0, hot()) } else if p < 10u32 { say(mut d, q, [A, __, G, O, O, D, __, F, I, N, I, S, H], x, y, 22.0, 0.0, cream()) } else { say(mut d, q, [R, A, C, E, __, R, E, S, U, L, T], x, y, 22.0, 0.0, cream()) }
+        let two = !tall
+        let wide = if two { (e - x - 20.0) * 0.5 } else { e - x }
+        let step = if tall { 24.0 } else { min((q.h - q.t - q.b - 104.0) / 10.0, 26.0) }
+        let y0 = y + 38.0
+        let lead = r.car[r.order[0].to_usize()]
+        for i in 0u32..20u32 {
+            let show = sat(age * 5.0 - i.to_f32() * 0.12)
+            if show > 0.0 {
+                let id = r.order[i.to_usize()]
+                let v = r.car[id.to_usize()]
+                let cx = if two && i >= 10u32 { x + wide + 20.0 } else { x }
+                let cy = y0 + (if two { i % 10u32 } else { i }).to_f32() * step
+                let mine = id == 0u32
+                bx(mut d, q, cx + wide * 0.5, cy, wide * 0.5, step * 0.44, 2.0, 0.0, if mine { vec4(1.0, 0.955, 0.88, 0.95 * show) } else { night(0.60 * show) })
+                let ink = if mine { rgb(0.05, 0.06, 0.12) } else { alpha(cream(), show) }
+                let small = min(step * 0.42, 9.6)
+                num(mut d, q, i + 1u32, 1u32, cx + 22.0, cy, small, 1.0, ink)
+                bx(mut d, q, cx + 31.0, cy, 2.4, step * 0.28, 0.5, 0.18, alpha(team_col(v.team, 0u32), show))
+                driver(mut d, q, v.man, cx + 41.0, cy, small, 0.0, ink)
+                if id == r.best_who { bx(mut d, q, cx + wide - 78.0, cy, 4.0, 4.0, 4.0, 0.0, alpha(rgb(0.70, 0.36, 1.0), show)) }
+                if i == 0u32 && v.done { lap_time(mut d, q, v.time, cx + wide - 8.0, cy, small, 1.0, ink) } else if v.done { gap_of(mut d, q, v.time - lead.time, cx + wide - 8.0, cy, small, 1.0, ink) } else { tag(mut d, q, [R, A, C, I, N, G], cx + wide - 8.0, cy, small * 0.8, 1.0, if mine { ink } else { dim() }) }
+            }
+        }
+        let b = q.h - q.b - 20.0
+        if r.best > 0.0 {
+            bx(mut d, q, x + 5.0, b, 4.0, 4.0, 4.0, 0.0, rgb(0.70, 0.36, 1.0))
+            tag(mut d, q, [F, A, S, T, E, S, T, __, L, A, P], x + 15.0, b, 7.4, 0.0, dim())
+            if !tall { lap_time(mut d, q, r.best, x + 96.0, b, 10.0, 0.0, cream()) }
+        }
+        if button(mut d, mut q, e - 66.0, b, 62.0, 18.0, [A, G, A, I, N], true) { go = 2u32 }
+        if button(mut d, mut q, e - 196.0, b, 58.0, 17.0, [L, E, A, V, E], false) || q.hit & K_ESC != 0u32 { go = 3u32 }
+    } else {
+        say(mut d, q, [Q, U, A, L, I, F, Y, I, N, G], x, y, 22.0, 0.0, cream())
+        let m = q.h * 0.46
+        let w = lap_time(mut d, q, c.last, x, m - 16.0, 34.0, 0.0, hot())
+        let e2 = tag(mut d, q, [Y, O, U, __, S, T, A, R, T], x, m + 32.0, 11.0, 0.0, dim())
+        let f = say(mut d, q, [P], e2 + 14.0, m + 32.0, 22.0, 0.0, cream())
+        num(mut d, q, slot + 1u32, 1u32, f + 2.0, m + 32.0, 22.0, 0.0, cream())
+        let b = q.h - q.b - 20.0
+        if button(mut d, mut q, e - 76.0, b, 72.0, 18.0, [T, O, __, T, H, E, __, G, R, I, D], true) { go = 1u32 }
+        if button(mut d, mut q, e - 222.0, b, 60.0, 17.0, [T, R, Y, __, A, G, A, I, N], false) { go = 2u32 }
+        if q.hit & K_ESC != 0u32 { go = 3u32 }
+    }
+    go
+}
+/// Before the start: where, how far, from which place.
+@no_alloc
+pub fn intro(mut d: [f32], q: Ui, r: Race, age: f32) {
+    let a = sat(age * 2.4) * sat((5.2 - age) * 2.4)
+    if a <= 0.0 { return }
+    let x = q.l + 22.0
+    let y = q.h - q.b - 74.0
+    fd(mut d, q, x + 150.0, y + 12.0, 190.0, 52.0, 0.0, 0.0, night(0.80 * a), night(0.0), true)
+    bx(mut d, q, x - 6.0, y + 12.0, 2.0, 40.0, 0.0, 0.0, alpha(hot(), a))
+    say(mut d, q, [C, O, S, T, A, __, V, E, L, A], x + 8.0, y - 8.0, 26.0, 0.0, alpha(cream(), a))
+    let c = alpha(dim(), a)
+    let e = num(mut d, q, r.laps, 1u32, x + 8.0, y + 24.0, 12.0, 0.0, alpha(cream(), a))
+    let f = tag(mut d, q, [L, A, P, S], e + 7.0, y + 24.0, 9.0, 0.0, c)
+    let g = tag(mut d, q, [Y, O, U, __, S, T, A, R, T], f + 24.0, y + 24.0, 9.0, 0.0, c)
+    let h = say(mut d, q, [P], g + 9.0, y + 24.0, 12.0, 0.0, alpha(cream(), a))
+    num(mut d, q, r.car[0].rank + 1u32, 1u32, h + 1.0, y + 24.0, 12.0, 0.0, alpha(cream(), a))
+}
+/// How far the loading has got, 0 to 1.
+@no_alloc
+pub fn loading(mut d: [f32], q: Ui, f: f32) {
+    bx(mut d, q, q.w * 0.5, q.h * 0.5, q.w * 0.5 + 2.0, q.h * 0.5 + 2.0, 0.0, 0.0, rgb(0.04, 0.05, 0.08))
+    title(mut d, q, q.w * 0.5 - 124.0, q.h * 0.5 - 24.0, 1.0)
+    let w = 122.0
+    bx(mut d, q, q.w * 0.5 - 4.0, q.h * 0.5 + 40.0, w, 2.0, 1.0, 0.0, vec4(1.0, 1.0, 1.0, 0.14))
+    bx(mut d, q, q.w * 0.5 - 4.0 - w + w * f, q.h * 0.5 + 40.0, w * f, 2.0, 1.0, 0.0, hot())
+    tag(mut d, q, [B, U, I, L, D, I, N, G, __, T, H, E, __, C, I, R, C, U, I, T], q.w * 0.5 - 4.0, q.h * 0.5 + 58.0, 7.4, 0.5, dim())
+}
+/// The camera's name, for a moment after changing it.
+@no_alloc
+pub fn camera_word(mut d: [f32], q: Ui, cam: u32, age: f32) {
+    if age > 1.4 { return }
+    let x = q.w - q.r - 54.0
+    bx(mut d, q, x, q.t + 160.0, 52.0, 10.0, 2.0, 0.18, night(0.72))
+    camera_name(mut d, q, cam, x, q.t + 160.0, 9.0)
+}

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Apex Vela</title>
+<meta name="description" content="Apex Vela, a 3D single-seater racing game that runs in the browser with touch or keyboard. Race nineteen rivals around a sunlit coastal circuit, with qualifying grid, start lights, slipstream, tyre wear, lap times and several cameras. Written in the Slime programming language and drawn with WebGPU.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #0a0d14; }
+body { position: fixed; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#edge { position: absolute; visibility: hidden; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+#wait:not([hidden]) { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px 12vw; text-align: center; font: 600 17px/1.5 system-ui, sans-serif; color: #ffd9a8; }
+#note:not([hidden]) { position: absolute; left: 12px; bottom: 6px; right: 12px; margin: 0; font: 10px/1.3 ui-monospace, monospace; color: #ff9d80; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="view" role="img" aria-label="Apex Vela, a racing game"></canvas>
+<div id="edge"></div>
+<p id="wait">Warming the tyres</p>
+<p id="note" hidden></p>
+<script id="shaders" type="text/plain">/*WGSL*/</script>
+<script>
+/*HOST*/
+run(Uint8Array.from(atob("/*WASM*/"), c => c.charCodeAt(0)), document.getElementById("shaders").textContent, /*MANIFEST*/).catch(halt);
+</script>
+</body>
+</html>

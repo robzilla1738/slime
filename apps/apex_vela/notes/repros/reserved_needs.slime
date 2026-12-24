@@ -1,0 +1,5 @@
+// Expected: "`needs` is a reserved word". The message points elsewhere.
+pub fn stop(speed: f32) -> f32 {
+    let needs = speed * 0.5
+    needs
+}

@@ -1,0 +1,4 @@
+// Expected: go(3) is 0. It is 1: the constant's name in an arm matches everything.
+const LAST: u32 = 5u32
+@export("go")
+pub fn go(v: u32) -> u32 { match v { LAST => 1u32, _ => 0u32 } }

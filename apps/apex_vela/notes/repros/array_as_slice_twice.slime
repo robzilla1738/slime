@@ -1,0 +1,7 @@
+// Expected: `swap2(mut a[0], a[1])`-style access to two different places in one array.
+fn pull(mut a: f32, b: f32) { a += b }
+pub fn go(v: f32) -> f32 {
+    let mut a = [v, 2.0]
+    pull(mut a[0], a[1])
+    a[0]
+}

@@ -1,0 +1,396 @@
+//! Every sound, worked out a sample at a time: engines that follow their
+//! revs, tyres, wind, kerbs, the crowd, the starting lights, and a tune for
+//! the menus. There are no recordings.
+
+pub const S_CLICK: u32 = 1u32
+pub const S_MOVE: u32 = 2u32
+pub const S_LAMP: u32 = 3u32
+pub const S_GO: u32 = 4u32
+pub const S_CRASH: u32 = 5u32
+pub const S_SHIFT: u32 = 6u32
+pub const S_CHIME: u32 = 7u32
+pub const S_CHEER: u32 = 8u32
+pub const S_BOOST: u32 = 9u32
+pub const S_DOWN: u32 = 10u32
+
+@copy
+struct Voice { kind: u32, t: f32, dur: f32, pitch: f32, vol: f32, ph: f32, lp: f32 }
+/// One engine: what it is asked to sound like, and where it is.
+@copy
+pub struct Motor { pub rpm: f32, pub gas: f32, pub vol: f32, pub pan: f32, rpm1: f32, gas1: f32, vol1: f32, pan1: f32, ph: f32, lp: f32, lp2: f32 }
+@copy
+struct Note { f: f32, ph: f32, ph2: f32, env: f32, lp: f32, bp: f32 }
+pub struct Synth {
+    v: [Voice; 10],
+    /// The player's own engine first, then the nearest others.
+    pub m: [Motor; 5],
+    /// Asked for by the game, 0 to 1: speed, sliding, kerb, loose ground,
+    /// crowd, boost, music and everything together.
+    pub wind: f32, pub squeal: f32, pub kerb: f32, pub loose: f32, pub crowd: f32, pub push: f32, pub music: f32, pub all: f32,
+    wind1: f32, squeal1: f32, kerb1: f32, loose1: f32, crowd1: f32, push1: f32, music1: f32, all1: f32,
+    seed: u32, n1: f32, n2: f32, n3: f32, n4: f32, s1: f32, s2: f32, kph: f32, tph: f32, wob: f32, cut: f32, pop: f32,
+    pad: [Note; 3], bass: Note, arp: Note, lead: Note,
+    kick: f32, kick_ph: f32, snare: f32, hat: f32, step: u32, wait: f32,
+    hl: f32, hr: f32, pos: u32,
+}
+@no_alloc
+fn motor() -> Motor { Motor { rpm: 4000.0, gas: 0.0, vol: 0.0, pan: 0.0, rpm1: 4000.0, gas1: 0.0, vol1: 0.0, pan1: 0.0, ph: 0.0, lp: 0.0, lp2: 0.0 } }
+@no_alloc
+fn no_note() -> Note { Note { f: 110.0, ph: 0.0, ph2: 0.3, env: 0.0, lp: 0.0, bp: 0.0 } }
+@no_alloc
+pub fn new_synth() -> Synth {
+    Synth {
+        v: [Voice { kind: 0u32, t: 0.0, dur: 1.0, pitch: 1.0, vol: 0.0, ph: 0.0, lp: 0.0 }; 10], m: [motor(); 5],
+        wind: 0.0, squeal: 0.0, kerb: 0.0, loose: 0.0, crowd: 0.0, push: 0.0, music: 0.0, all: 1.0,
+        wind1: 0.0, squeal1: 0.0, kerb1: 0.0, loose1: 0.0, crowd1: 0.0, push1: 0.0, music1: 0.0, all1: 0.0,
+        seed: 0x2545F49u32, n1: 0.0, n2: 0.0, n3: 0.0, n4: 0.0, s1: 0.0, s2: 0.0, kph: 0.0, tph: 0.0, wob: 0.0, cut: 0.0, pop: 0.0,
+        pad: [no_note(); 3], bass: no_note(), arp: no_note(), lead: no_note(),
+        kick: 0.0, kick_ph: 0.0, snare: 0.0, hat: 0.0, step: 0u32, wait: 0.0, hl: 0.0, hr: 0.0, pos: 0u32
+    }
+}
+@no_alloc
+fn length_of(k: u32) -> f32 {
+    match k { 1u32 => 0.09, 2u32 => 0.05, 3u32 => 0.22, 4u32 => 0.9, 5u32 => 0.7, 6u32 => 0.10, 7u32 => 0.9, 8u32 => 3.4, 9u32 => 0.6, _ => 0.16 }
+}
+@no_alloc
+pub fn play(mut s: Synth, kind: u32, vol: f32, pitch: f32) {
+    if vol < 0.01 { return }
+    let mut best = 0usize
+    let mut score = -1.0
+    for i in 0usize..10usize {
+        let v = s.v[i]
+        let q = if v.kind == 0u32 { 9.0 } else { v.t / v.dur }
+        if q > score {
+            score = q
+            best = i
+        }
+    }
+    s.v[best] = Voice { kind: kind, t: 0.0, dur: length_of(kind), pitch: pitch, vol: vol, ph: 0.0, lp: 0.0 }
+    if kind == S_SHIFT { s.cut = 1.0 }
+    if kind == S_DOWN { s.pop = 1.0 }
+}
+/// sin(2 pi x) for any x, by parabola.
+@no_alloc
+fn sn(x: f32) -> f32 {
+    let p = x - x.floor()
+    let y = p * 4.0 - 2.0
+    let a = y * (2.0 - y.abs())
+    0.0 - (0.225 * (a * a.abs() - a) + a)
+}
+@no_alloc
+fn noise(mut seed: u32) -> f32 {
+    let mut x = seed
+    x = x ^ x.wrapping_mul(8192u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ x.wrapping_mul(32u32)
+    seed = x
+    (x >> 8u32).to_f32() * 0.00000011920929 - 1.0
+}
+@no_alloc
+fn soft(x: f32) -> f32 { x / (1.0 + x.abs()) }
+@no_alloc
+fn hz(n: i32) -> f32 { 55.0 * (n.to_f32() * 0.057762265).exp() }
+
+/// One sample of a one-off sound.
+@no_alloc
+fn effect(mut v: Voice, mut seed: u32, dt: f32) -> f32 {
+    let k = v.t / v.dur
+    let env = 1.0 - k
+    let p = v.pitch
+    match v.kind {
+        1u32 => {
+            v.ph += (680.0 + 420.0 * k) * p * dt
+            sn(v.ph) * 0.4 * env * env
+        },
+        2u32 => {
+            v.ph += 900.0 * p * dt
+            sn(v.ph) * 0.24 * env * env
+        },
+        3u32 => {
+            v.ph += 440.0 * p * dt
+            (sn(v.ph) + sn(v.ph * 2.0) * 0.25) * 0.42 * min(env * 6.0, 1.0)
+        },
+        4u32 => {
+            v.ph += 880.0 * p * dt
+            (sn(v.ph) + sn(v.ph * 1.5) * 0.3) * 0.40 * min(env * 2.0, 1.0)
+        },
+        5u32 => {
+            v.lp += (noise(mut seed) - v.lp) * (0.05 + 0.5 * env * env * env)
+            v.ph += (38.0 + 90.0 * env * env) * p * dt
+            (v.lp * 1.7 + sn(v.ph) * 0.8) * env * env
+        },
+        6u32 => {
+            v.lp += (noise(mut seed) - v.lp) * 0.3
+            v.lp * env * env * 0.7
+        },
+        7u32 => {
+            let n = if k < 0.16 { 1.0 } else if k < 0.32 { 1.2599 } else if k < 0.48 { 1.4983 } else { 2.0 }
+            v.ph += 523.25 * n * dt
+            (sn(v.ph) * 0.4 + sn(v.ph * 2.0) * 0.12) * min(env * 2.4, 1.0)
+        },
+        8u32 => {
+            let a = if k < 0.12 { k * 8.3 } else { env * 1.13 }
+            v.lp += (noise(mut seed) - v.lp) * 0.16
+            v.ph += (0.0 - v.lp) * 0.02
+            (v.lp + v.ph * 0.0) * a * 1.5
+        },
+        9u32 => {
+            v.lp += (noise(mut seed) - v.lp) * (0.06 + 0.35 * k)
+            v.ph += (300.0 + 900.0 * k) * dt
+            (v.lp * 0.7 + sn(v.ph) * 0.12) * env * min(k * 8.0, 1.0)
+        },
+        _ => {
+            v.lp += (noise(mut seed) - v.lp) * 0.22
+            v.ph += (90.0 + 60.0 * env) * dt
+            (v.lp * 0.9 + sn(v.ph) * 0.5) * env * env * (if (v.t * 34.0) - (v.t * 34.0).floor() < 0.45 { 1.0 } else { 0.25 })
+        }
+    }
+}
+/// The next sixteenth of the tune in the menus.
+@no_alloc
+fn tick(mut s: Synth) {
+    let st = s.step % 16u32
+    let bar = (s.step / 16u32) % 8u32
+    let half = bar / 2u32
+    // Four chords, two bars each: warm, open, moving on.
+    let root = match half { 0u32 => 9i32, 1u32 => 5i32, 2u32 => 0i32, _ => 7i32 }
+    let third = if half == 0u32 { 3i32 } else { 4i32 }
+    if st == 0u32 && bar % 2u32 == 0u32 {
+        s.pad[0].f = hz(root + 12i32)
+        s.pad[1].f = hz(root + 12i32 + third)
+        s.pad[2].f = hz(root + 26i32)
+    }
+    if st % 4u32 == 0u32 { s.kick = 1.0 }
+    if st == 4u32 || st == 12u32 { s.snare = 0.8 }
+    if st % 4u32 == 2u32 { s.hat = 0.9 } else if st % 2u32 == 1u32 { s.hat = 0.35 }
+    if st % 4u32 != 0u32 {
+        s.bass.f = hz(root + (if st == 14u32 { 7i32 } else { 0i32 }))
+        s.bass.env = 1.0
+    }
+    let k = (st * 3u32 + bar) % 5u32
+    let tone = if k == 0u32 { 0i32 } else if k == 1u32 { third } else if k == 2u32 { 7i32 } else if k == 3u32 { 12i32 } else { 14i32 }
+    if st % 2u32 == 0u32 || k == 3u32 {
+        s.arp.f = hz(root + 24i32 + tone)
+        s.arp.env = 0.9
+    }
+    let sing = match st { 0u32 => 12i32, 3u32 => 14i32, 6u32 => 7i32, 10u32 => 12i32, _ => 99i32 }
+    if sing != 99i32 && bar % 4u32 >= 2u32 {
+        s.lead.f = hz(root + 24i32 + sing + (if bar == 7u32 { 2i32 } else { 0i32 }))
+        s.lead.env = 1.0
+    }
+    s.step += 1u32
+}
+/// Rounds the corner of a falling saw so it does not whistle; `w` is how far
+/// it moves in one sample.
+@no_alloc
+fn corner(t: f32, w: f32) -> f32 {
+    if t < w {
+        let k = t / w - 1.0
+        return k * k
+    }
+    if t > 1.0 - w {
+        let k = (t - 1.0) / w + 1.0
+        return 0.0 - k * k
+    }
+    0.0
+}
+/// An engine's voice at a place in its two-turn cycle, `w` of it per sample.
+@no_alloc
+fn fire(ph: f32, gas: f32, w: f32) -> f32 {
+    // Eight cylinders, each a little different, and the pipes they share.
+    let a = ph * 4.0
+    let b = a - a.floor()
+    let one = 1.0 - b * 2.0 - corner(b, w * 4.0)
+    let c = ph * 8.0
+    let d = c - c.floor()
+    let two = 1.0 - d * 2.0 - corner(d, w * 8.0)
+    let low = sn(ph) * 0.34 + sn(ph * 2.0 + 0.2) * 0.42 + sn(ph * 3.0) * 0.16
+    one * 0.62 + two * (0.26 + 0.34 * gas) + low + sn(ph * 12.0) * 0.22 * gas
+}
+/// Fill `out` with n stereo samples: left first, then right. `mem` holds the
+/// echo, 32768 samples a side.
+@no_alloc
+pub fn render(mut s: Synth, mut mem: [f32], mut out: [f32], n: u32, rate: f32) {
+    let dt = 1.0 / rate
+    let ease = 1.0 - (0.0 - dt * 34.0).exp()
+    let slow = 1.0 - (0.0 - dt * 5.0).exp()
+    for i in 0u32..(n * 2u32) { out[i] = 0.0 }
+    for q in 0usize..5usize {
+        let mut m = s.m[q]
+        if m.vol > 0.002 || m.vol1 > 0.002 {
+            let own = q == 0usize
+            for i in 0u32..n {
+                m.rpm1 += (m.rpm - m.rpm1) * ease
+                m.gas1 += (m.gas - m.gas1) * ease
+                m.vol1 += (m.vol - m.vol1) * ease
+                m.pan1 += (m.pan - m.pan1) * ease
+                m.ph += m.rpm1 * 0.0083333 * dt
+                if m.ph > 64.0 { m.ph -= 64.0 }
+                let mut g = m.gas1
+                if own {
+                    s.cut *= 1.0 - dt * 26.0
+                    g *= 1.0 - s.cut
+                }
+                let x = soft(fire(m.ph, g, m.rpm1 * 0.0083333 * dt) * (1.2 + g * 2.6))
+                // Open throttle is bright, closed is dull.
+                let bright = min((500.0 + m.rpm1 * (0.10 + 0.46 * g)) * dt * 6.283, 0.9)
+                m.lp += (x - m.lp) * bright
+                m.lp2 += (m.lp - m.lp2) * min(bright * 1.5, 0.95)
+                let mut y = m.lp2 * (0.40 + 0.60 * g) * m.vol1
+                if own {
+                    // The turbine's whistle over the top.
+                    s.tph += (m.rpm1 * 0.58 + 900.0) * dt
+                    if s.tph > 512.0 { s.tph -= 512.0 }
+                    y += sn(s.tph) * 0.020 * (0.3 + g) * m.vol1
+                }
+                out[i] += y * (1.0 - max(m.pan1, 0.0) * 0.8)
+                out[n + i] += y * (1.0 + min(m.pan1, 0.0) * 0.8)
+            }
+            s.m[q] = m
+        }
+    }
+    for q in 0usize..10usize {
+        let mut v = s.v[q]
+        if v.kind != 0u32 {
+            let mut seed = s.seed
+            for i in 0u32..n {
+                if v.t < v.dur {
+                    let y = effect(mut v, mut seed, dt) * v.vol
+                    out[i] += y
+                    out[n + i] += y
+                    v.t += dt
+                }
+            }
+            s.seed = seed
+            if v.t >= v.dur { v.kind = 0u32 }
+            s.v[q] = v
+        }
+    }
+    let beat = 60.0 / 116.0 / 4.0
+    for i in 0u32..n {
+        s.wind1 += (s.wind - s.wind1) * slow
+        s.squeal1 += (s.squeal - s.squeal1) * ease
+        s.kerb1 += (s.kerb - s.kerb1) * ease
+        s.loose1 += (s.loose - s.loose1) * ease
+        s.crowd1 += (s.crowd - s.crowd1) * slow
+        s.push1 += (s.push - s.push1) * ease
+        s.music1 += (s.music - s.music1) * slow
+        s.all1 += (s.all - s.all1) * ease
+        let mut seed = s.seed
+        let w1 = noise(mut seed)
+        let w2 = noise(mut seed)
+        s.seed = seed
+        let mut l = 0.0
+        let mut r = 0.0
+        // Air.
+        s.n1 += (w1 - s.n1) * (0.012 + 0.07 * s.wind1)
+        s.n2 += (w2 - s.n2) * (0.012 + 0.07 * s.wind1)
+        l += s.n1 * s.wind1 * s.wind1 * 1.15
+        r += s.n2 * s.wind1 * s.wind1 * 1.15
+        // Tyres crying: noise rung through a narrow band.
+        s.wob += dt * 7.0
+        if s.wob > 64.0 { s.wob -= 64.0 }
+        let f = 0.118 + 0.010 * sn(s.wob) + 0.016 * s.squeal1
+        s.s1 += f * s.s2
+        let hp = w1 * 0.5 - s.s1 - s.s2 * 0.055
+        s.s2 += f * hp
+        let sq = soft(s.s2 * 0.9) * s.squeal1 * 0.22
+        l += sq
+        r += sq
+        // Kerbs drum, gravel hisses.
+        s.kph += dt * (24.0 + 60.0 * s.wind1)
+        if s.kph > 64.0 { s.kph -= 64.0 }
+        let kb = soft(sn(s.kph) * 3.0 + sn(s.kph * 2.0) * 1.4) * s.kerb1 * 0.34
+        l += kb
+        r += kb
+        s.n3 += (w2 - s.n3) * 0.24
+        l += s.n3 * s.loose1 * 0.62
+        r += (s.n3 * 0.7 + w1 * 0.05) * s.loose1 * 0.62
+        // People.
+        s.n4 += (w1 - s.n4) * 0.09
+        let sway = 0.75 + 0.25 * sn(s.wob * 0.11) * sn(s.wob * 0.043 + 0.3)
+        l += s.n4 * s.crowd1 * sway * 0.62
+        r += (s.n4 * 0.6 + s.n2 * 0.4) * s.crowd1 * sway * 0.62
+        // The boost's electric hum.
+        if s.push1 > 0.01 {
+            s.tph += 0.0
+            l += sn(s.wob * 45.0) * 0.03 * s.push1
+            r += sn(s.wob * 46.0) * 0.03 * s.push1
+        }
+        out[i] += l
+        out[n + i] += r
+        if s.music1 > 0.004 {
+            s.wait -= dt
+            if s.wait <= 0.0 {
+                s.wait += beat
+                tick(mut s)
+            }
+            let mut ml = 0.0
+            let mut mr = 0.0
+            for q in 0usize..3usize {
+                let mut p = s.pad[q]
+                p.ph += p.f * dt
+                p.ph2 += p.f * 1.006 * dt
+                p.ph -= p.ph.floor()
+                p.ph2 -= p.ph2.floor()
+                p.lp += ((p.ph + p.ph2 - 1.0) - p.lp) * 0.055
+                p.bp += (p.lp - p.bp) * 0.06
+                ml += p.bp * (0.34 + 0.05 * q.to_f32())
+                mr += p.lp * 0.2 + p.bp * 0.16
+                s.pad[q] = p
+            }
+            let duck = 1.0 - s.kick * 0.55
+            ml *= duck
+            mr *= duck
+            let mut b = s.bass
+            b.ph += b.f * dt
+            b.ph -= b.ph.floor()
+            b.lp += ((b.ph * 2.0 - 1.0) - b.lp) * (0.03 + 0.16 * b.env)
+            b.env *= 1.0 - dt * 7.0
+            let bb = b.lp * 0.42 * duck
+            s.bass = b
+            let mut a = s.arp
+            a.ph += a.f * dt
+            a.ph -= a.ph.floor()
+            a.lp += ((if a.ph < 0.32 { 0.8 } else { -0.4 }) - a.lp) * (0.05 + 0.3 * a.env)
+            a.env *= 1.0 - dt * 9.0
+            let aa = a.lp * a.env * 0.17
+            s.arp = a
+            let mut e = s.lead
+            e.ph += e.f * dt * (1.0 + 0.003 * sn(s.wob * 0.8))
+            e.ph -= e.ph.floor()
+            e.ph2 += e.f * 0.5 * dt
+            e.lp += ((e.ph * 2.0 - 1.0) - e.lp) * 0.16
+            e.env *= 1.0 - dt * 2.0
+            let ee = (e.lp * 0.7 + sn(e.ph2) * 0.4) * e.env * 0.20
+            s.lead = e
+            s.kick *= 1.0 - dt * 9.0
+            s.kick_ph += (44.0 + 130.0 * s.kick * s.kick * s.kick) * dt
+            if s.kick_ph > 64.0 { s.kick_ph -= 64.0 }
+            let kk = sn(s.kick_ph) * s.kick * 0.72
+            s.snare *= 1.0 - dt * 15.0
+            s.hat *= 1.0 - dt * 42.0
+            let nn = (w1 - s.n3) * s.hat * 0.10 + w2 * s.snare * 0.20
+            out[i] += (ml + bb + kk + nn + aa * 0.6 + ee) * s.music1 * 0.62
+            out[n + i] += (mr + bb + kk + nn + aa + ee * 0.8) * s.music1 * 0.62
+        }
+        // A little of the place itself: grandstands and walls send it back.
+        let p = s.pos % 32768u32
+        let da = (s.pos + 32768u32 - fu_(rate * 0.143)) % 32768u32
+        let db = (s.pos + 32768u32 - fu_(rate * 0.217)) % 32768u32
+        let el = mem[db + 32768u32]
+        let er = mem[da]
+        mem[p] = (out[i] * 0.75 + el * 0.34) * 0.86
+        mem[p + 32768u32] = (out[n + i] * 0.75 + er * 0.34) * 0.86
+        s.pos = (s.pos + 1u32) % 32768u32
+        let yl = (out[i] + el * 0.15) * s.all1
+        let yr = (out[n + i] + er * 0.15) * s.all1
+        // Drop the rumble below hearing, then keep it inside the speaker.
+        s.hl += (yl - s.hl) * 0.003
+        s.hr += (yr - s.hr) * 0.003
+        out[i] = soft((yl - s.hl) * 1.35) * 1.15
+        out[n + i] = soft((yr - s.hr) * 1.35) * 1.15
+    }
+}
+@no_alloc
+fn fu_(x: f32) -> u32 { x.trunc_i32().to_u32() }

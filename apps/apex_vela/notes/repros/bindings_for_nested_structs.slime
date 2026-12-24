@@ -1,0 +1,8 @@
+// Expected: builds. The .wasm is written, then the TypeScript writer stops on the
+// array of structs and the command fails.
+@copy struct Car { v: f32 }
+struct Race { car: [Car; 4], n: u32 }
+@export("go")
+pub fn go(r: Race) -> f32 { r.car[0].v }
+@export("speeds")
+pub fn speeds(l: [f32], r: Race) -> f32 { l[0] + r.car[1].v }

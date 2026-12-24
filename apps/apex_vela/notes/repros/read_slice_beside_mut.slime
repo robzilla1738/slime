@@ -1,0 +1,3 @@
+// Expected: the element is read before the slice is lent.
+fn put(mut l: [f32], v: f32) { l[0] = v }
+pub fn go(mut l: [f32]) { put(mut l, l[1]) }

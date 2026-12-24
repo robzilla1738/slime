@@ -1,0 +1,236 @@
+//! Builds the whole scene in memory in short steps, and each frame picks out
+//! what the camera, the sun and the reflections can see of it.
+use vela_core.{NONE, SRC_DYN, c_pass, c_end, c_flat, M4, Axes, Pen, pen, VERT, fu, sat, norm3, len3, dyn_take, dyn_at, dyn_inst, quat_of, axes_yaw, axes_id, c_vtx, c_idx, c_buf, c_upload, B_VERTEX, B_INDEX, SRC_VERT, SRC_INDEX}
+use vela_world.{N, NZ, S_X, S_Y, S_Z, S_OUTL, sm, lap_shape, lap_sides, lap_line, lap_speed, land_rows, patch, PATCHES, sea, road, walls, wire, CHUNKS}
+use vela_view.{Look, uni, look_from, cube_side, cube_pass, cube_blur, T_ENV, T_SKY, PE_SKY, Eye, G_VERT, G_INDEX, G_DYN, T_SIGNS, P_GROUND, P_PROPS, P_CLOTH, P_LEAF, P_SEA, P_FENCE, P_SHADE, P_LEAFSHADE, PE_GROUND, PE_PROPS, PE_SEA, PE_LEAF, bind, mesh, mesh_put, car_step, CAR_STEPS}
+use vela_kit.{FAMILIES, M_KIT, F_HOARD, F_STAND, F_PITS, F_BALLOON, F_HOUSE, F_VILLA, THINGS, THING, has, model, set_out, girth, fades, first_of, count_of}
+
+const M_ROAD: u32 = 16u32
+const M_WALL: u32 = 80u32
+const M_WIRE: u32 = 144u32
+const M_LAND: u32 = 208u32
+const M_SEA: u32 = 310u32
+/// Middle and radius of every patch of land.
+const BOUNDS: u32 = 205000u32
+/// What was picked: for each list, family and detail, where and how many.
+const PICKS: u32 = 206000u32
+/// The detail each thing was picked at in list 0, plus one.
+const SEEN: u32 = 210000u32
+
+// ---------------------------------------------------------------- building
+
+pub const BUILD_STEPS: u32 = 72u32
+/// One step of building the scene. `v` and `i` count what is made so far.
+@no_alloc
+pub fn build(step: u32, mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32], mut l: [f32], mut v: u32, mut i: u32) {
+    let mut p = pen(v, i)
+    if step < CAR_STEPS { car_step(mut vb, mut ib, mut d, mut l, mut p, step) }
+    else if step == 4u32 { lap_shape(mut l, mut d) }
+    else if step == 5u32 { lap_sides(mut l, mut d) }
+    else if step == 6u32 { lap_line(mut l, mut d) }
+    else if step == 7u32 { lap_speed(mut l, mut d) }
+    else if step < 18u32 { land_rows(mut l, NZ * (step - 8u32) / 10u32, NZ * (step - 7u32) / 10u32) }
+    else if step < 28u32 { for k in 0u32..10u32 { one_patch(mut l, mut vb, mut ib, mut p, (step - 18u32) * 10u32 + k) } }
+    else if step < 36u32 {
+        for k in 0u32..8u32 {
+            let id = (step - 28u32) * 8u32 + k
+            let mut from = p.i
+            road(l, mut vb, mut ib, mut p, id)
+            mesh_put(mut l, M_ROAD + id, from, p.i - from)
+            from = p.i
+            walls(l, mut vb, mut ib, mut p, id)
+            mesh_put(mut l, M_WALL + id, from, p.i - from)
+            from = p.i
+            wire(l, mut vb, mut ib, mut p, id)
+            mesh_put(mut l, M_WIRE + id, from, p.i - from)
+        }
+    } else if step == 36u32 {
+        let from = p.i
+        sea(l, mut vb, mut ib, mut p)
+        mesh_put(mut l, M_SEA, from, p.i - from)
+    } else if step < 45u32 {
+        for k in 0u32..3u32 {
+            let f = (step - 37u32) * 3u32 + k
+            for lod in 0u32..3u32 {
+                for part in 0u32..2u32 {
+                    let from = p.i
+                    if has(f, part) { model(mut vb, mut ib, mut p, f, lod, part) }
+                    mesh_put(mut l, M_KIT + f * 6u32 + lod * 2u32 + part, from, p.i - from)
+                }
+            }
+        }
+    } else if step < 69u32 { set_out(mut l, step - 45u32) }
+    else if step == 69u32 {
+        c_buf(mut w, G_VERT, p.v * VERT * 4u32, B_VERTEX)
+        c_buf(mut w, G_INDEX, p.i * 4u32, B_INDEX)
+        c_upload(mut w, G_INDEX, 0u32, SRC_INDEX, 0u32, p.i)
+    } else if step == 70u32 { c_upload(mut w, G_VERT, 0u32, SRC_VERT, 0u32, p.v / 2u32 * VERT) }
+    else { c_upload(mut w, G_VERT, p.v / 2u32 * VERT * 4u32, SRC_VERT, p.v / 2u32 * VERT, (p.v - p.v / 2u32) * VERT) }
+    v = p.v
+    i = p.i
+}
+@no_alloc
+fn one_patch(mut l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
+    let from = p.i
+    let v0 = p.v
+    patch(l, mut vb, mut ib, mut p, id)
+    mesh_put(mut l, M_LAND + id, from, p.i - from)
+    let mut lo = vec3(1000000.0, 1000000.0, 1000000.0)
+    let mut hi = lo * -1.0
+    for k in v0..p.v {
+        let x = vb[k * VERT]
+        let y = vb[k * VERT + 1u32]
+        let z = vb[k * VERT + 2u32]
+        lo = vec3(min(lo.x, x), min(lo.y, y), min(lo.z, z))
+        hi = vec3(max(hi.x, x), max(hi.y, y), max(hi.z, z))
+    }
+    let m = (lo + hi) * 0.5
+    l[BOUNDS + id * 4u32] = m.x
+    l[BOUNDS + id * 4u32 + 1u32] = m.y
+    l[BOUNDS + id * 4u32 + 2u32] = m.z
+    l[BOUNDS + id * 4u32 + 3u32] = len3(hi - lo) * 0.5
+}
+
+// ---------------------------------------------------------------- seeing
+
+/// The four sides of what an eye sees, and how far.
+@copy
+pub struct Sight { pub p: vec3, pub a: vec3, pub b: vec3, pub c: vec3, pub e: vec3, pub far: f32, pub all: bool }
+@no_alloc
+pub fn sight_of(e: Eye, aspect: f32, far: f32) -> Sight {
+    let tx = e.ty * aspect
+    Sight { p: e.p, a: norm3(e.ax.f * tx + e.ax.r), b: norm3(e.ax.f * tx - e.ax.r), c: norm3(e.ax.f * e.ty + e.ax.u), e: norm3(e.ax.f * e.ty - e.ax.u), far: far, all: false }
+}
+/// Everything within `far` of a place, whichever way.
+@no_alloc
+pub fn sight_round(p: vec3, far: f32) -> Sight {
+    let o = vec3(0.0, 0.0, 0.0)
+    Sight { p: p, a: o, b: o, c: o, e: o, far: far, all: true }
+}
+@no_alloc
+fn sees(s: Sight, q: vec3, r: f32) -> bool {
+    let v = q - s.p
+    if v.dot(v) > (s.far + r) * (s.far + r) { return false }
+    if s.all { return true }
+    v.dot(s.a) > 0.0 - r && v.dot(s.b) > 0.0 - r && v.dot(s.c) > 0.0 - r && v.dot(s.e) > 0.0 - r
+}
+/// Pick what `s` sees of everything set out, as instances. `keen` stretches
+/// the distances at which detail drops; `least` is the finest detail wanted.
+@no_alloc
+pub fn pick(mut l: [f32], mut d: [f32], s: Sight, list: u32, keen: f32, least: u32) {
+    for f in 0u32..(FAMILIES) {
+        let a = first_of(l, f)
+        let n = count_of(l, f)
+        let r = girth(f)
+        let q = fades(f)
+        for i in 0u32..n {
+            let at = THINGS + (a + i) * THING
+            let size = l[at + 3u32]
+            let c = vec3(l[at], l[at + 1u32] + r * 0.4, l[at + 2u32])
+            let mut k = 0.0
+            if sees(s, c, r * size) {
+                let m = len3(c - s.p) / (keen * size)
+                if m < q.z * (if keen < 0.8 { 1.3 } else { 1.0 }) { k = if m < q.x { 1.0 } else if m < q.y { 2.0 } else { 3.0 } }
+                if k > 0.0 { k = max(k, least.to_f32() + 1.0) }
+            }
+            l[SEEN + a + i] = k
+        }
+        for lod in 0u32..3u32 {
+            let from = dyn_take(mut d, 0u32, 12u32) / 12u32
+            for i in 0u32..n {
+                if l[SEEN + a + i] == lod.to_f32() + 1.0 {
+                    let at = THINGS + (a + i) * THING
+                    let turn = l[at + 4u32]
+                    dyn_inst(mut d, vec3(l[at], l[at + 1u32], l[at + 2u32]), l[at + 3u32], quat_of(axes_yaw(turn)), vec4(l[at + 5u32], l[at + 6u32], l[at + 7u32], if f == F_HOARD { ((i * 7u32) % 16u32).to_f32() } else if f == F_STAND { ((i / 3u32 * 5u32) % 16u32).to_f32() } else { turn * 0.37 + l[at] * 0.013 }))
+                }
+            }
+            let slot = PICKS + (list * FAMILIES + f) * 8u32 + lod * 2u32
+            l[slot] = from.to_f32()
+            l[slot + 1u32] = (dyn_take(mut d, 0u32, 12u32) / 12u32 - from).to_f32()
+        }
+    }
+}
+/// The instance that puts the ground and walls where they already are.
+@no_alloc
+pub fn plain(mut d: [f32]) -> u32 {
+    let at = dyn_take(mut d, 0u32, 12u32) / 12u32
+    dyn_inst(mut d, vec3(0.0, 0.0, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(0.62, 0.60, 0.57, 0.0))
+    at
+}
+@no_alloc
+fn things(mut w: [u32], l: [f32], list: u32, part: u32, skip_far: bool) {
+    for f in 0u32..(FAMILIES) {
+        if has(f, part) {
+            for lod in 0u32..3u32 {
+                let slot = PICKS + (list * FAMILIES + f) * 8u32 + lod * 2u32
+                let n = fu(l[slot + 1u32])
+                if n > 0u32 { mesh(mut w, l, M_KIT + f * 6u32 + lod * 2u32 + part, n, fu(l[slot])) }
+            }
+        }
+    }
+}
+@no_alloc
+fn chunk_seen(l: [f32], s: Sight, id: u32) -> bool {
+    let i = id * 32u32 + 16u32
+    sees(s, vec3(sm(l, i, S_X), sm(l, i, S_Y), sm(l, i, S_Z)), 78.0)
+}
+@no_alloc
+fn streams(mut w: [u32]) {
+    c_vtx(mut w, 0u32, G_VERT, 0u32)
+    c_vtx(mut w, 1u32, G_DYN, 0u32)
+}
+/// Draw the solid world into an open scene pass. `small` is for reflections.
+@no_alloc
+pub fn draw_world(mut w: [u32], l: [f32], s: Sight, list: u32, uni_at: u32, env: u32, here: u32, small: bool) {
+    c_idx(mut w, G_INDEX)
+    bind(mut w, if small { PE_PROPS } else { P_PROPS }, uni_at, env, T_SIGNS)
+    streams(mut w)
+    for i in 0u32..(CHUNKS) { if chunk_seen(l, s, i) { mesh(mut w, l, M_WALL + i, 1u32, here) } }
+    things(mut w, l, list, 0u32, false)
+    bind(mut w, if small { PE_LEAF } else { P_LEAF }, uni_at, NONE, NONE)
+    streams(mut w)
+    things(mut w, l, list, 1u32, false)
+    bind(mut w, if small { PE_GROUND } else { P_GROUND }, uni_at, env, NONE)
+    streams(mut w)
+    for i in 0u32..(CHUNKS) { if chunk_seen(l, s, i) { mesh(mut w, l, M_ROAD + i, 1u32, here) } }
+    for i in 0u32..(PATCHES) {
+        let b = BOUNDS + i * 4u32
+        if sees(s, vec3(l[b], l[b + 1u32], l[b + 2u32]), l[b + 3u32]) { mesh(mut w, l, M_LAND + i, 1u32, here) }
+    }
+    bind(mut w, if small { PE_SEA } else { P_SEA }, uni_at, NONE, NONE)
+    streams(mut w)
+    mesh(mut w, l, M_SEA, 1u32, here)
+}
+/// Wire fences, after everything solid.
+@no_alloc
+pub fn draw_wire(mut w: [u32], l: [f32], s: Sight, uni_at: u32, here: u32) {
+    bind(mut w, P_FENCE, uni_at, NONE, NONE)
+    streams(mut w)
+    for i in 0u32..(CHUNKS) { if chunk_seen(l, s, i) { mesh(mut w, l, M_WIRE + i, 1u32, here) } }
+}
+/// Walls, buildings and trees into an open shadow pass.
+@no_alloc
+pub fn draw_shade(mut w: [u32], l: [f32], s: Sight, list: u32, uni_at: u32, here: u32) {
+    bind(mut w, P_SHADE, uni_at, NONE, NONE)
+    streams(mut w)
+    c_idx(mut w, G_INDEX)
+    for i in 0u32..(CHUNKS) { if chunk_seen(l, s, i) { mesh(mut w, l, M_WALL + i, 1u32, here) } }
+    things(mut w, l, list, 0u32, false)
+    bind(mut w, P_LEAFSHADE, uni_at, NONE, NONE)
+    streams(mut w)
+    things(mut w, l, list, 1u32, false)
+}
+
+/// One side of what the paintwork at `p` reflects.
+@no_alloc
+pub fn reflect(mut w: [u32], mut d: [f32], l: [f32], k: Look, p: vec3, side: u32, list: u32, here: u32) {
+    let e = Eye { p: p, ax: cube_side(side), ty: 1.0 }
+    let mut q = look_from(k, e, 1.0, 0.3)
+    let at = uni(mut d, q)
+    cube_pass(mut w, T_ENV, side)
+    draw_world(mut w, l, sight_of(e, 1.0, 900.0), list, at, T_SKY, here, true)
+    bind(mut w, PE_SKY, at, NONE, NONE)
+    c_flat(mut w, 3u32, 1u32, 0u32, 0u32)
+    c_end(mut w)
+    cube_blur(mut w, T_ENV, side)
+}

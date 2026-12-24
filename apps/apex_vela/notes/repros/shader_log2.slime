@@ -1,0 +1,3 @@
+// Expected: log2, as WGSL has. exp and pow work.
+@gpu(fragment)
+pub fn main(@location(0) uv: vec2) -> @location(0) vec4 { vec4(log2(uv.x), 0.0, 0.0, 1.0) }

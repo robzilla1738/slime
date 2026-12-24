@@ -1,0 +1,8 @@
+// Expected: `p.x` is copied before `p` is lent, so this is fine.
+struct P { x: f32, y: f32 }
+fn push(mut p: P, by: f32) { p.y += by }
+pub fn go(v: f32) -> f32 {
+    let mut p = P { x: v, y: 0.0 }
+    push(mut p, p.x)
+    p.y
+}

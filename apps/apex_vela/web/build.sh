@@ -1,0 +1,8 @@
+#!/bin/sh
+# Compile the game and put it, whole, into one page: web/dist/index.html
+set -e
+cd "$(dirname "$0")"
+SLIME=${SLIME:-../../../target/release/slime}
+mkdir -p dist
+"$SLIME" build ../game --lib --target web --release --out dist
+node bundle.mjs
