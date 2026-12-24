@@ -143,6 +143,16 @@ pub fn compile_wasm(
     }
 
     cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(out_path);
+    // The wasm32 backend expands i64 overflow intrinsics into __multi3.
+    // Stage the helper for actual calls only, never for declarations alone.
+    if ["smul", "umul"].iter().any(|op| {
+        llvm_ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64("))
+    }) {
+        let helper = tmp.join("wasm_multi3.c");
+        fs::write(&helper, include_bytes!("wasm_multi3.c"))
+            .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
+        cmd.args(["-x", "c", "-ffreestanding"]).arg(helper);
+    }
     let math = crate::wasm_math::prepare(&mut cmd, &tmp, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
 
