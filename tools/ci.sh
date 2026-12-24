@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (10 gates).
+# Unified Slime CI / verification ratchet script (11 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
-#   2. Root Rust workspace tests (`cargo test --workspace`)
+#   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
 #   3. Root Rust workspace strict lint (`cargo clippy --workspace --all-targets -- -D warnings`)
-#   4. runtime/slime-rt-web/ tests (self_test.mjs + test_app_bundle.mjs)
-#   5. runtime/slime-rt-c/ tests (clang, gcc, C++17 header, freestanding, ASan+UBSan)
-#   6. runtime/slime-rt-native/ tests (clang, gcc, ASan+UBSan, PNG/WAV/PPM + POSIX streams)
-#   7. runtime/slime-rt-native/ live X11 4-step native size ladder (tools/measure_native_ladder.sh)
-#   8. importer: 32-config bounded failures on compiled order_policy.wasm + negative checks
-#   9. editor: VS Code extension grammar & syntax check (tools/validate_editor.mjs)
+#   4. Benchmark provenance, statistics and contract evaluator (bench/test_harness.mjs)
+#   5. Web runtime self-tests
+#   6. Web app bundle tests
+#   7. runtime/slime-rt-c/ tests (clang, gcc, C++17 header, freestanding, ASan+UBSan)
+#   8. runtime/slime-rt-native/ tests (clang, gcc, ASan+UBSan, PNG/WAV/PPM + POSIX streams)
+#   9. runtime/slime-rt-native/ live X11 4-step native size ladder (tools/measure_native_ladder.sh)
+#   10. importer: 32-config bounded failures on compiled order_policy.wasm + negative checks
+#   11. editor: VS Code extension grammar & syntax check (tools/validate_editor.mjs)
 
 set -u
 
@@ -18,7 +20,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -228,6 +230,8 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
     run_step "rust workspace: cargo clippy --workspace --all-targets -- -D warnings" \
       cargo clippy --workspace --all-targets -- -D warnings
   fi
+
+  run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
 
   # Detect and verify any standalone [workspace] crates not yet joined into root Cargo.toml.
   for manifest in crates/*/Cargo.toml; do

@@ -9,10 +9,12 @@
 // Plus verifies frozen contract manifest integrity and W1/W2/W3/W4/W6 oracle sanity.
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { developmentGraphs } from "./fixtures/w6_development.mjs";
 import { evaluateSubmission, verifyContractManifest } from "./evaluate.mjs";
 import {
   oracleW1JsonlLog,
@@ -34,9 +36,26 @@ assert.equal(Object.keys(manifest.contracts).length, 7);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "slime-contract-"));
 try {
   const dir = path.join(scratch, "bench/v03");
-  for (const name of ["contracts", "fixtures"]) {
-    fs.cpSync(path.join(__dirname, name), path.join(dir, name), { recursive: true });
+  // Generate from only the registered inputs, with no expected files in
+  // place. A changed generator must not silently rewrite the frozen kit.
+  for (const entry of Object.values(manifest.contracts)) {
+    fs.cpSync(path.join(repoRoot, entry.file), path.join(scratch, entry.file));
   }
+  for (const name of ["fixtures/generate_fixtures.mjs", "oracles/oracles.mjs"]) {
+    fs.cpSync(path.join(__dirname, name), path.join(dir, name));
+  }
+  const generator = await import(pathToFileURL(path.join(dir, "fixtures/generate_fixtures.mjs")));
+  generator.writePublicDevFixturesAndManifest();
+  const outputs = [
+    "bench/v03/contracts/manifest.json",
+    ...Object.values(manifest.public_dev_fixtures).map(entry => entry.file),
+  ];
+  for (const output of outputs) {
+    assert.ok(fs.readFileSync(path.join(repoRoot, output)).equals(
+      fs.readFileSync(path.join(scratch, output)),
+    ), `fixture regeneration differs for ${output}`);
+  }
+  assert.deepEqual(verifyContractManifest(scratch), manifest);
   for (const [mutate, code] of [
     [m => delete m.contracts.W2, "CONTRACT_MISSING"],
     [m => delete m.public_dev_fixtures.expected_oracles, "FIXTURE_MISSING"],
@@ -230,6 +249,61 @@ for (const g of w6File.graphs) {
 assert.equal(expectedDev.w6_dev_families.overflow_edge.overflow_detected, true);
 assert.ok(expectedDev.w6_dev_families.disconnected.unreachable > 0);
 
+
+// A separate Bellman-Ford reference relaxes edges without a queue or a
+// visited set. Check overflow against final distances, not tentative routes.
+function bellmanFord({ v_count: n, source, edges }) {
+  const max = (1n << 63n) - 1n;
+  const d = Array(n).fill(null);
+  d[source] = 0n;
+  for (let pass = 1; pass < n; pass++) {
+    let changed = false;
+    for (const [u, v, weight] of edges) {
+      if (d[u] === null) continue;
+      const next = d[u] + BigInt(weight);
+      if (next <= max && (d[v] === null || d[v] > next)) {
+        d[v] = next;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const reachable = d.filter(x => x !== null).length;
+  const checksum = d.reduce((h, x, i) => h * 31n + (x ?? 1000003n * BigInt(i + 1)), 0n);
+  return {
+    reachable, unreachable: n - reachable,
+    overflow_detected: edges.some(([u, , w]) => d[u] !== null && d[u] + BigInt(w) > max),
+    checksum: String(BigInt.asIntN(64, checksum)),
+  };
+}
+
+const graphs = [...developmentGraphs()];
+assert.equal(graphs.length, 10);
+const serialized = graphs.map(g => JSON.stringify(g) + "\n").join("");
+assert.equal(createHash("sha256").update(serialized).digest("hex"),
+  "e5a52f1026ad145ed5bb2206bf8550e3ed93c2f14f439c13604969d22e01e9d8",
+  "full development graph payloads changed");
+assert.deepEqual(new Set(graphs.map(g => g.seed)), new Set([66001, 66002]));
+const sizes = { sparse_random: 200, dense_grid: 256, disconnected: 120, equal_cost_ties: 100, overflow_edge: 64 };
+for (const seed of [66001, 66002]) {
+  const batch = graphs.filter(g => g.seed === seed);
+  assert.deepEqual(batch.map(g => g.family).sort(), Object.keys(sizes).sort());
+  for (const g of batch) {
+    assert.equal(g.v_count, sizes[g.family]);
+    for (const [u, v, w] of g.edges) {
+      assert.ok(u >= 0 && u < g.v_count && v >= 0 && v < g.v_count && u !== v && BigInt(w) >= 0n);
+    }
+    if (g.family === "sparse_random") {
+      assert.equal(g.edges.length, 800);
+      assert.equal(new Set(g.edges.map(([u,v]) => u * g.v_count + v)).size, 800);
+    }
+    const got = oracleW6Dijkstra(g.v_count, g.edges, g.source);
+    assert.deepEqual(got, bellmanFord(g), g.family);
+    assert.equal(got.overflow_detected, g.family === "overflow_edge");
+    if (g.family === "disconnected") assert.equal(got.unreachable, 80);
+  }
+}
+
 console.log(
-  "PASS: bench/v03/test_evaluator.mjs (contract manifest SHA-256 + positive + 5/5 negative rejections + W1/W2/W3/W4/W6 oracles)",
+  "PASS: bench/v03/test_evaluator.mjs (byte-identical fixture regeneration + contract manifest SHA-256 + positive + 5/5 negative rejections + W1/W2/W3/W4/W6 oracles)",
 );
