@@ -1,0 +1,11 @@
+[package]
+name = "debug_case"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+arithmetic = { path = "../arithmetic" }
+
+[[bin]]
+name = "debug_case"
+path = "src/main.slime"

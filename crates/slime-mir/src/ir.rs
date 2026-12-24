@@ -324,6 +324,7 @@ impl Function {
             name: name.into(),
             ty,
             mutable,
+            is_temporary: false,
             span,
         });
         self.param_count += 1;
@@ -337,6 +338,7 @@ impl Function {
             name: name.into(),
             ty,
             mutable,
+            is_temporary: false,
             span,
         });
         id
@@ -366,6 +368,8 @@ impl Function {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalDecl {
     pub id: LocalId,
+    /// Compiler storage with no user-visible binding.
+    pub is_temporary: bool,
     pub name: String,
     pub ty: Type,
     pub mutable: bool,

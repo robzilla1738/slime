@@ -4354,7 +4354,9 @@ impl BodyCtx {
     fn new_temp(&mut self, ty: Type, span: MirSpan) -> LocalId {
         let name = format!("_t{}", self.temp_counter);
         self.temp_counter += 1;
-        self.func.add_local(name, ty, true, span)
+        let id = self.func.add_local(name, ty, true, span);
+        self.func.locals[id.index()].is_temporary = true;
+        id
     }
 
     fn value(&mut self, ty: Type, rvalue: Rvalue, span: MirSpan) -> Operand {

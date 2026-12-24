@@ -9,6 +9,8 @@ use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
 pub struct CompileArtifact {
     pub path: PathBuf,
     pub bytes: usize,
+    /// Source retained for debugger frames in the generated entry and trap functions.
+    pub debug_harness: Option<PathBuf>,
 }
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -34,7 +36,12 @@ pub fn compile_native(
     }
     let tmp = unique_temp_dir("slime_native");
     let ll_path = tmp.join("module.ll");
-    let shim_path = tmp.join("shim.c");
+    let debug = llvm_ir.contains("!llvm.dbg.cu = ");
+    let shim_path = if debug {
+        out_path.with_extension("shim.c")
+    } else {
+        tmp.join("shim.c")
+    };
     fs::write(&ll_path, llvm_ir)
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
@@ -59,6 +66,7 @@ pub fn compile_native(
     }
 
     let mut cmd = Command::new("clang");
+    if debug { cmd.arg("-g"); }
     cmd.arg(options.opt_level.as_flag())
         .arg("-x")
         .arg("ir")
@@ -82,6 +90,7 @@ pub fn compile_native(
     Ok(CompileArtifact {
         path: out_path.to_path_buf(),
         bytes,
+        debug_harness: (debug && has_shim).then_some(shim_path),
     })
 }
 
@@ -177,5 +186,6 @@ pub fn compile_wasm(
     Ok(CompileArtifact {
         path: out_path.to_path_buf(),
         bytes,
+        debug_harness: None,
     })
 }

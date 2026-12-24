@@ -1,0 +1,13 @@
+fn surcharge(amount: u32) -> u32 {
+    amount + 4294967280u32
+}
+
+pub fn invoice(offset: u32) -> u32 {
+    let credit = (offset & 255u32) + 2u32
+    if credit > 0u32 {
+        let subtotal = credit * 3u32
+        surcharge(subtotal)
+    } else {
+        0u32
+    }
+}

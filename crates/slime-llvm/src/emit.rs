@@ -1,5 +1,9 @@
 use std::fmt::Write as _;
 
+#[path = "abi.rs"]
+mod abi;
+use crate::debug::DebugInfo;
+
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
 
 use slime_mir::{
@@ -69,7 +73,13 @@ impl Default for CodegenOptions {
             trap_mode: TrapMode::TrapCode,
             tree_shake: true,
             strip_wasm: true,
-            native_triple: "x86_64-pc-linux-gnu".to_string(),
+            native_triple: match (std::env::consts::ARCH, std::env::consts::OS) {
+                ("aarch64", "macos") => "arm64-apple-darwin",
+                ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+                ("x86_64", "macos") => "x86_64-apple-darwin",
+                ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+                _ => "x86_64-pc-linux-gnu",
+            }.to_string(),
             wasm_exports: Vec::new(),
             export_aliases: Vec::new(),
             profile: BuildProfile::Dev,
@@ -111,6 +121,15 @@ pub struct EmittedModule {
 /// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
 /// Runs whole-program reachability tree-shaking first when `options.tree_shake` is set.
 pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedModule, CodegenError> {
+    emit_module_with_sources(module, options, None)
+}
+
+/// Attaches debug metadata only when a matching compilation source map is supplied.
+pub fn emit_module_with_sources(
+    module: &Module,
+    options: &CodegenOptions,
+    sources: Option<&slime_diagnostics::SourceMap>,
+) -> Result<EmittedModule, CodegenError> {
     let mut explicit_roots: Vec<_> = options
         .wasm_exports
         .iter()
@@ -331,12 +350,13 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     }
 
     // Emit functions.
+    let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
     let mut exported = Vec::new();
     for func in &m.functions {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
-        emit_function(&mut out, m, func, options)?;
+        emit_function(&mut out, m, func, options, debug.as_mut())?;
     }
 
     // Emit external symbol aliases for `@export("custom_sym")`, skipping any symbol owned by `app_adapter`.
@@ -358,22 +378,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
         };
         let ret_lty = llvm_type(m, &func.ret_ty);
         let ret_hdr = if ret_lty == "{}" { "void" } else { &ret_lty };
-        let sig_params: Vec<String> = func
-            .param_locals()
-            .iter()
-            .enumerate()
-            .map(|(i, l)| {
-                let lty = llvm_type(m, &l.ty);
-                if native_slice_ref(&l.ty, options.target) {
-                    format!("%slime.Slice %p{i}")
-                } else if is_native_byval(m, &l.ty, options.target) {
-                    let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
-                    format!("ptr byval({}) align({}) %p{}", lty, al, i)
-                } else {
-                    format!("{} %p{}", lty, i)
-                }
-            })
-            .collect();
+        let sig_params = abi::signature(m, func, options);
         let call_args = sig_params.clone();
         let _ = writeln!(
             out,
@@ -422,6 +427,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
             }
         }
     }
+    if let Some(debug) = debug { debug.finish(&mut out); }
     Ok(EmittedModule {
         llvm_ir: out,
         target: options.target,
@@ -4227,20 +4233,31 @@ impl<'a> FnEmitter<'a> {
                 next,
                 ..
             } => {
-                let (callee_str, ret_ty) = match callee {
+                let (callee_str, ret_ty, param_tys): (_, _, Vec<&Type>) = match callee {
                     Operand::FuncRef(fid) => {
                         let target = &self.m.functions[fid.index()];
-                        (format!("@{}", target.name), target.ret_ty.clone())
+                        let params = target.param_locals().iter().map(|l| &l.ty).collect();
+                        (format!("@{}", target.name), &target.ret_ty, params)
                     }
                     other => {
                         let (v, Type::Func(sid)) = self.eval_operand(other)? else {
                             return Err(CodegenError::new("indirect call expects Func type"));
                         };
-                        (v, self.m.func_sigs[sid.index()].ret.clone())
+                        let sig = &self.m.func_sigs[sid.index()];
+                        (v, &sig.ret, sig.params.iter().collect())
                     }
                 };
                 let mut arg_strs = Vec::with_capacity(args.len());
-                for a in args {
+                let mut params = abi::Parameters::new(self.m, self.opts, ret_ty);
+                for (a, ty) in args.iter().zip(param_tys) {
+                    if params.stack_slice(self.m, ty) {
+                        let ptr = match a {
+                            Operand::Copy(p) | Operand::Move(p) if ty.is_slice() => self.emit_place_ptr(p)?.0,
+                            _ => self.eval_operand(a)?.0,
+                        };
+                        arg_strs.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
+                        continue;
+                    }
                     let (v, t) = self.eval_operand(a)?;
                     let lty = llvm_type(self.m, &t);
                     if native_slice_ref(&t, self.opts.target) {
@@ -4257,7 +4274,7 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.push(format!("{} {}", lty, v));
                     }
                 }
-                let ret_lty = llvm_type(self.m, &ret_ty);
+                let ret_lty = llvm_type(self.m, ret_ty);
                 if ret_lty == "{}" {
                     let _ = writeln!(
                         self.out,
@@ -4313,25 +4330,11 @@ fn emit_function(
     m: &Module,
     f: &Function,
     options: &CodegenOptions,
+    mut debug: Option<&mut DebugInfo<'_>>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = if ret_lty == "{}" { "void" } else { &ret_lty };
-    let params: Vec<String> = f
-        .param_locals()
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let lty = llvm_type(m, &l.ty);
-            if native_slice_ref(&l.ty, options.target) {
-                format!("%slime.Slice %p{i}")
-            } else if is_native_byval(m, &l.ty, options.target) {
-                let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
-                format!("ptr byval({}) align({}) %p{}", lty, al, i)
-            } else {
-                format!("{} %p{}", lty, i)
-            }
-        })
-        .collect();
+    let params = abi::signature(m, f, options);
 
     let is_exported = f.is_pub
         || f.name == "main"
@@ -4342,9 +4345,13 @@ fn emit_function(
     } else {
         ""
     };
+    let annotation = match &mut debug {
+        Some(info) => info.begin_function(f)?,
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind {{",
+        "define {}{} @{}({}) nounwind{annotation} {{",
         linkage,
         ret_hdr,
         f.name,
@@ -4358,10 +4365,18 @@ fn emit_function(
             let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
         }
     }
-    for (i, local) in f.locals.iter().enumerate().take(f.param_count) {
+    if let Some(info) = &mut debug { info.declare_locals(f, &mut em.out); }
+    let mut params = abi::Parameters::new(m, options, &f.ret_ty);
+    for (i, local) in f.param_locals().iter().enumerate() {
         let lty = llvm_type(m, &local.ty);
+        let stack_slice = params.stack_slice(m, &local.ty);
         if lty != "{}" {
-            if native_slice_ref(&local.ty, options.target) {
+            if stack_slice && native_slice_ref(&local.ty, options.target) {
+                let _ = writeln!(em.out, "  store ptr %p{i}, ptr %l{i}");
+            } else if stack_slice {
+                let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
+                let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
+            } else if native_slice_ref(&local.ty, options.target) {
                 let _ = writeln!(em.out, "  %slice{i} = alloca %slime.Slice");
                 let _ = writeln!(em.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
@@ -4379,9 +4394,13 @@ fn emit_function(
     for block in &f.blocks {
         let _ = writeln!(em.out, "bb{}:", block.id.0);
         for stmt in &block.stmts {
+            let start = em.out.len();
             em.emit_stmt(stmt)?;
+            if let Some(info) = &mut debug { info.annotate(&mut em.out, start, stmt.span()); }
         }
+        let start = em.out.len();
         em.emit_term(&block.terminator)?;
+        if let Some(info) = &mut debug { info.annotate(&mut em.out, start, block.terminator.span()); }
     }
 
     out.push_str(&em.out);

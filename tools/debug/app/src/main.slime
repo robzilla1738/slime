@@ -1,0 +1,10 @@
+use arithmetic.{invoice}
+
+@export("probe")
+pub fn probe(offset: u32) -> u32 {
+    invoice(offset)
+}
+
+pub fn main() -> u32 {
+    probe(5u32)
+}

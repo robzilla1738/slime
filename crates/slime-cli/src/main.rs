@@ -2,6 +2,7 @@
 
 mod args;
 mod commands;
+mod debugging;
 mod replay;
 mod templates;
 mod upgrade;
@@ -99,6 +100,7 @@ fn main() {
             lib,
             window,
             release,
+            debug,
             locked,
             offline,
             emit_iface,
@@ -117,6 +119,7 @@ fn main() {
             lib,
             window,
             release,
+            debug,
             locked,
             offline,
             emit_iface,

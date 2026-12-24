@@ -51,6 +51,8 @@ pub struct BuildRequest<'a> {
     pub window: bool,
     /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
     pub release: bool,
+    /// Attach native symbols or emit a WebAssembly source map.
+    pub debug: bool,
     /// Verify `slime.lock` for package inputs.
     pub locked: bool,
     /// Forbid non-local package fetches.
@@ -159,19 +161,23 @@ fn resolve_package_dir(input: &str) -> Option<PathBuf> {
     None
 }
 
+// Installed resources belong to the executable, never the caller's project.
+// Source builds use the checked-out resources next to the CLI manifest.
+fn resource_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(Path::parent) {
+            let installed = prefix.join("share/slime");
+            if installed.is_dir() {
+                return installed;
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
 fn find_repo_runtime_dir() -> Option<PathBuf> {
-    let local = PathBuf::from("runtime");
-    if local.join("slime-rt-native/slime_window_x11.c").is_file() {
-        return Some(local);
-    }
-    let rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("runtime");
-    if rel.join("slime-rt-native/slime_window_x11.c").is_file() {
-        return Some(rel);
-    }
-    None
+    let path = resource_root().join("runtime");
+    path.join("slime-rt-native/slime_window_x11.c").is_file().then_some(path)
 }
 
 fn detect_app_adapter(
@@ -473,19 +479,8 @@ fn rename_llvm_main(llvm_ir: &str) -> String {
 }
 
 fn find_repo_bundler() -> Option<PathBuf> {
-    let local = PathBuf::from("tools/bundle_web.mjs");
-    if local.exists() {
-        return Some(local);
-    }
-    let manifest_rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("tools")
-        .join("bundle_web.mjs");
-    if manifest_rel.exists() {
-        return Some(manifest_rel);
-    }
-    None
+    let path = resource_root().join("tools/bundle_web.mjs");
+    path.is_file().then_some(path)
 }
 
 /// `slime new <name> [--template app|game|lib]`
@@ -914,10 +909,10 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         BuildTarget::Native | BuildTarget::C => TargetKind::Native,
     };
 
+    let mut sources = SourceMap::new();
     let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
-            let mut sources = SourceMap::new();
             let pkg = compile_package_with_sources(
                 pkg_dir,
                 &CompilePkgOptions {
@@ -929,6 +924,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 &mut sources,
             )
             .map_err(|diags| render_mapped_diags(&sources, &diags, req.json))?;
+            if req.debug { sources = crate::debugging::package_sources(&sources, &pkg.graph); }
             let m = pkg.mir;
             if !req.locked {
                 let lock_path = pkg_dir.join("slime.lock");
@@ -946,6 +942,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             (stem, None, pkg.gpu, m, interop, Some(pkg.interfaces))
         } else {
             let src = read_source(req.file)?;
+            if req.debug { sources.add_file(req.file, src.clone()); }
             let stem = module_stem(req.file);
             let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
             let interop = try_compile_interop(req.file, &src)?;
@@ -1088,18 +1085,25 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     // Keep MIR unused warnings quiet for mut.
     let _ = &mut mir;
 
+    let mut debug_bytes = 0u64;
+    let profile_name = if req.debug && !req.release { "debug" } else { profile.as_str() };
+    let emit_build = |options: &CodegenOptions| {
+        slime_llvm::emit_module_with_sources(&mir, options, req.debug.then_some(&sources))
+            .map_err(|error| error.to_string())
+    };
     let primary_path = match (req.target, req.lib, req.window) {
         (BuildTarget::Web, _, _) => {
             let opts = CodegenOptions {
                 target: Target::Wasm32,
-                opt_level: OptLevel::Oz,
+                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::Oz },
+                strip_wasm: !req.debug,
                 profile: mir_profile,
                 wasm_exports,
                 export_aliases,
                 app_adapter: app_adapter.clone(),
                 ..CodegenOptions::default()
             };
-            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let emitted = emit_build(&opts)?;
             if req.emit_llvm {
                 let ll = out_dir.join(format!("{stem}.ll"));
                 fs::write(&ll, &emitted.llvm_ir)
@@ -1108,6 +1112,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             let wasm_out = out_dir.join(format!("{stem}.wasm"));
             let _ = compile_wasm(&emitted.llvm_ir, &wasm_out, &opts).map_err(|e| e.to_string())?;
+            if req.debug {
+                debug_bytes = crate::debugging::web_map(&wasm_out, &mut artifacts, (!req.release).then_some(&sources))?;
+            }
             artifacts.push(wasm_out.display().to_string());
 
             if req.lib {
@@ -1185,12 +1192,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: OptLevel::O3,
+                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::O3 },
                 profile: mir_profile,
                 export_aliases,
                 ..CodegenOptions::default()
             };
-            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let emitted = emit_build(&opts)?;
             let lib_ir = {
                 let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
                 let mut replaced = false;
@@ -1217,7 +1224,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
             let obj_out = out_dir.join(format!("lib{stem}.o"));
             let output = ProcessCommand::new("clang")
-                .args(["-O3", "-fPIC", "-c", "-x", "ir"])
+                .args([opts.opt_level.as_flag(), "-fPIC", "-c", "-x", "ir"])
                 .arg(&ll)
                 .arg("-o")
                 .arg(&obj_out)
@@ -1236,6 +1243,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             artifacts.push(obj_out.display().to_string());
 
+            if req.release && req.debug {
+                debug_bytes = crate::debugging::split_symbols(&obj_out, &mut artifacts)?;
+            }
             let archive_out = out_dir.join(format!("lib{stem}.a"));
             let ar_out = ProcessCommand::new("ar")
                 .arg("rcs")
@@ -1285,13 +1295,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: if req.release { OptLevel::Oz } else { OptLevel::O3 },
+                opt_level: if req.release { OptLevel::Oz } else if req.debug { OptLevel::O0 } else { OptLevel::O3 },
                 profile: mir_profile,
                 export_aliases,
                 app_adapter: Some(ad),
                 ..CodegenOptions::default()
             };
-            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let emitted = emit_build(&opts)?;
             let lib_ir = {
                 let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
                 let mut replaced = false;
@@ -1319,7 +1329,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             let bin_out = out_dir.join(&stem);
 
             let mut cmd = ProcessCommand::new("clang");
-            cmd.arg(if req.release { "-Oz" } else { "-O2" })
+            if req.debug { cmd.arg("-g"); }
+            cmd.arg(if req.release { "-Oz" } else if req.debug { "-O0" } else { "-O2" })
                 .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                 .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
             if has_obs {
@@ -1343,7 +1354,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
-            if req.release {
+            if req.release && !req.debug {
                 let _ = ProcessCommand::new("strip").arg(&bin_out).output();
             }
             if !req.emit_llvm {
@@ -1357,13 +1368,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         (BuildTarget::Native, false, false) => {
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: OptLevel::O3,
+                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::O3 },
                 profile: mir_profile,
                 export_aliases,
                 app_adapter,
                 ..CodegenOptions::default()
             };
-            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let emitted = emit_build(&opts)?;
             let bin_out = out_dir.join(&stem);
 
             let cli_main = pkg_dir_opt
@@ -1401,7 +1412,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 fs::write(&ll, &ir_final)
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
-                cmd.arg(if req.release { "-O3" } else { "-O2" })
+                if req.debug { cmd.arg("-g"); }
+                cmd.arg(if req.release { "-O3" } else if req.debug { "-O0" } else { "-O2" })
                     .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                     .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()))
@@ -1430,7 +1442,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                         String::from_utf8_lossy(&output.stderr)
                     ));
                 }
-                if req.release {
+                if req.release && !req.debug {
                     let _ = ProcessCommand::new("strip").arg(&bin_out).output();
                 }
                 if !req.emit_llvm {
@@ -1461,14 +1473,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 } else {
                     (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
                 };
-                let _ = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
+                let compiled = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
                     .map_err(|e| e.to_string())?;
+                if let Some(source) = compiled.debug_harness {
+                    debug_bytes += source.metadata().map_err(|e| e.to_string())?.len();
+                    artifacts.push(source.display().to_string());
+                }
             }
             artifacts.push(bin_out.display().to_string());
             bin_out
         }
     };
 
+    if req.debug && req.target == BuildTarget::Native && !req.lib && (req.release || cfg!(target_os = "macos")) {
+        debug_bytes += crate::debugging::split_symbols(&primary_path, &mut artifacts)?;
+    }
     let size_rep = load_size_report(&primary_path)?;
     if size_rep.gzip_bytes.is_none() && req.gzip_budget_kb.is_none() {
         budget.max_gzip_kb = None;
@@ -1489,17 +1508,18 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"artifacts\":[{arts}],\"raw_bytes\":{},\"size\":{size_json}}}",
-            profile.as_str(),
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"size\":{size_json}}}",
+            profile_name,
             size_rep.raw_bytes
         );
     } else {
-        println!("Built {} artifact(s) ({}):", artifacts.len(), profile.as_str());
+        println!("Built {} artifact(s) ({}):", artifacts.len(), profile_name);
         for a in &artifacts {
             println!("  {a}");
         }
         println!();
         print!("{}", format_size_table_with_checks(&size_rep, &checks));
+        if debug_bytes > 0 { println!("Debug sidecars: {debug_bytes} B"); }
     }
     Ok(if all_passed { 0 } else { 1 })
 }

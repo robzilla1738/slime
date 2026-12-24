@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Self-contained LLVM 18 IR codegen backend targeting native x86-64 (-O3) and freestanding wasm32"
 
 [dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
 slime-mir = { path = "../slime-mir" }
 
 [dev-dependencies]

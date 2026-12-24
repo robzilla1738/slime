@@ -536,6 +536,7 @@ dependencies = [
 name = "slime-cli"
 version = "0.2.0"
 dependencies = [
+ "gimli",
  "slime-check",
  "slime-cranelift",
  "slime-db",
@@ -610,6 +611,7 @@ dependencies = [
 name = "slime-llvm"
 version = "0.2.0"
 dependencies = [
+ "slime-diagnostics",
  "slime-mir",
  "slime-vm",
 ]

@@ -111,6 +111,8 @@ pub enum Command {
         window: bool,
         /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
         release: bool,
+        /// Emit native DWARF or a WebAssembly source map.
+        debug: bool,
         /// Enforce `slime.lock` verification.
         locked: bool,
         /// Forbid non-local fetches.
@@ -503,6 +505,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut lib = false;
     let mut window = false;
     let mut release = false;
+    let mut debug = false;
     let mut locked = false;
     let mut offline = false;
     let mut emit_iface = false;
@@ -530,6 +533,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
+            "--debug" => debug = true,
             "--dev" => release = false,
             "--locked" => locked = true,
             "--offline" => offline = true,
@@ -571,6 +575,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         lib,
         window,
         release,
+        debug,
         locked,
         offline,
         emit_iface,
@@ -978,7 +983,7 @@ Commands:
                                                  Compile and execute a Slime function
   test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                  Run all `test \"name\" { ... }` blocks in VM
-  build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev]
+  build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev] [--debug]
                    [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
                    [--emit-shaders] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]

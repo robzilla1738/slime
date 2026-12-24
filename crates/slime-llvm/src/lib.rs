@@ -2,10 +2,11 @@
 #![allow(missing_docs)]
 
 pub mod app_adapter;
+mod debug;
 pub mod driver;
 pub mod emit;
 mod wasm_math;
 
 pub use app_adapter::{AppAdapterObserver, AppAdapterSpec};
 pub use driver::{compile_native, compile_wasm, CompileArtifact};
-pub use emit::{emit_module, CodegenError, CodegenOptions, EmittedModule, OptLevel, Target, TrapMode};
+pub use emit::{emit_module, emit_module_with_sources, CodegenError, CodegenOptions, EmittedModule, OptLevel, Target, TrapMode};
