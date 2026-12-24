@@ -16,5 +16,8 @@ slime-hir = { path = "../slime-hir" }
 slime-check = { path = "../slime-check" }
 slime-pkg = { path = "../slime-pkg" }
 
+[dev-dependencies]
+slime-vm = { path = "../slime-vm" }
+
 [lints]
 workspace = true

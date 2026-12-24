@@ -14,7 +14,7 @@ use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{DefHash, Hasher, HirModule};
 use slime_pkg::{
     resolve_package_graph, ImportDecl, Manifest, OverlayBindings, PackageInterface,
-    ResolvedPackage, TargetKind,
+    PackageGraph, ResolvedPackage, TargetKind,
 };
 
 use crate::db::{SlimeDb, UpdateReport};
@@ -114,103 +114,47 @@ impl SlimeDb {
         let dir = normalize_pkg_dir(manifest_or_dir);
         let graph = resolve_package_graph(&dir, target)?;
 
+        Ok(self.install_graphs(dir, target, vec![graph]))
+    }
+
+    fn install_graphs(
+        &mut self,
+        dir: PathBuf,
+        target: TargetKind,
+        graphs: Vec<PackageGraph>,
+    ) -> Vec<String> {
+        // Resolve all graphs before changing the live database. A failed
+        // reload must not discard unsaved edits or mix two target layouts.
+        let mut overlays = Vec::new();
         let mut ws = WorkspaceState {
             root_dir: dir,
             target,
             ..WorkspaceState::default()
         };
-
-        let mut loaded_names = Vec::with_capacity(graph.topo_order.len());
-        for pkg_name in &graph.topo_order {
-            let rp = &graph.packages[pkg_name];
-            let entry_canon = canonical_path_string(&rp.entry_file);
-            let text = rp.entry_source.as_str();
-            let report = self.set_file(entry_canon.clone(), text);
-            let (pub_hash, body_hash) = self.compute_pkg_hashes(&rp.name, &rp.version, target, report.file, &rp.public_items);
-            ws.path_to_pkg.insert(entry_canon.clone(), rp.name.clone());
-            for dep_canon in rp.deps.values() {
-                ws.rev_deps
-                    .entry(dep_canon.clone())
-                    .or_default()
-                    .insert(rp.name.clone());
-            }
-            ws.packages.insert(
-                rp.name.clone(),
-                LoadedPackage {
-                    snapshot: rp.clone(),
-                    name: rp.name.clone(),
-                    version: rp.version.clone(),
-                    root: rp.root.clone(),
-                    entry_file: rp.entry_file.clone(),
-                    deps: rp.deps.clone(),
-                    pub_iface_hash: pub_hash,
-                    body_hash,
-                    public_items: rp.public_items.clone(),
-                    private_items: rp.private_items.clone(),
-                    imports: rp.imports.clone(),
-                    cross_diagnostics: Vec::new(),
-                },
-            );
-            loaded_names.push(rp.name.clone());
-        }
-
-        self.workspace = Some(ws);
-        self.recheck_cross_pkg_set(&loaded_names);
-        Ok(loaded_names)
-    }
-
-    /// Loads either a virtual `[workspace]` root or a single package directory containing `slime.toml`.
-    pub fn load_workspace(
-        &mut self,
-        root_dir: &Path,
-        target: TargetKind,
-    ) -> Result<Vec<String>, Vec<Diagnostic>> {
-        let dir = normalize_pkg_dir(root_dir);
-        let manifest_path = dir.join("slime.toml");
-        let manifest = Manifest::load(&manifest_path)
-            .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
-
-        if manifest.workspace_members.is_empty() {
-            return self.load_package(&dir, target);
-        }
-
-        let mut ws = WorkspaceState {
-            root_dir: dir.clone(),
-            target,
-            ..WorkspaceState::default()
-        };
         let mut loaded = Vec::new();
-        let mut all_errors: Vec<Diagnostic> = Vec::new();
-        let mut seen_errs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
-        for member in &manifest.workspace_members {
-            let member_dir = dir.join(member);
-            let graph = match resolve_package_graph(&member_dir, target) {
-                Ok(g) => g,
-                Err(errs) => {
-                    for e in errs {
-                        let key = (e.code.map(|c| c.as_str().to_string()), e.message.clone());
-                        if seen_errs.insert(key) {
-                            all_errors.push(e);
-                        }
-                    }
-                    continue;
-                }
-            };
+        for graph in graphs {
             for pkg_name in &graph.topo_order {
                 if ws.packages.contains_key(pkg_name) {
                     continue;
                 }
                 let rp = &graph.packages[pkg_name];
-                let entry_canon = canonical_path_string(&rp.entry_file);
-                let text = rp.entry_source.as_str();
-                let report = self.set_file(entry_canon.clone(), text);
-                let (pub_hash, body_hash) = self.compute_pkg_hashes(&rp.name, &rp.version, target, report.file, &rp.public_items);
-                ws.path_to_pkg.insert(entry_canon, rp.name.clone());
-                for dep_canon in rp.deps.values() {
-                    ws.rev_deps
-                        .entry(dep_canon.clone())
-                        .or_default()
-                        .insert(rp.name.clone());
+                let entry = canonical_path_string(&rp.entry_file);
+                let source = self.workspace.as_ref()
+                    .filter(|old| old.overlays.contains(&entry))
+                    .and_then(|_| self.file_id(&entry))
+                    .and_then(|file| self.source(file))
+                    .map(str::to_owned);
+                let text = source.as_deref().unwrap_or(&rp.entry_source);
+                let report = self.set_file_for_target(entry.clone(), text, target);
+                if let Some(text) = source {
+                    overlays.push((rp.entry_file.clone(), text));
+                }
+                let (pub_hash, body_hash) = self.compute_pkg_hashes(
+                    &rp.name, &rp.version, target, report.file, &rp.public_items,
+                );
+                ws.path_to_pkg.insert(entry, rp.name.clone());
+                for dep in rp.deps.values() {
+                    ws.rev_deps.entry(dep.clone()).or_default().insert(rp.name.clone());
                 }
                 ws.packages.insert(
                     rp.name.clone(),
@@ -232,13 +176,53 @@ impl SlimeDb {
                 loaded.push(rp.name.clone());
             }
         }
+        self.workspace = Some(ws);
+        for (path, text) in overlays {
+            self.update_overlay(&path, text);
+        }
+        self.recheck_cross_pkg_set(&loaded);
+        loaded
+    }
+
+    /// Loads either a virtual `[workspace]` root or a single package directory containing `slime.toml`.
+    pub fn load_workspace(
+        &mut self,
+        root_dir: &Path,
+        target: TargetKind,
+    ) -> Result<Vec<String>, Vec<Diagnostic>> {
+        let dir = normalize_pkg_dir(root_dir);
+        let manifest_path = dir.join("slime.toml");
+        let manifest = Manifest::load(&manifest_path)
+            .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
+
+        if manifest.workspace_members.is_empty() {
+            return self.load_package(&dir, target);
+        }
+
+        let mut graphs = Vec::new();
+        let mut all_errors: Vec<Diagnostic> = Vec::new();
+        let mut seen_errs: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+        for member in &manifest.workspace_members {
+            let member_dir = dir.join(member);
+            let graph = match resolve_package_graph(&member_dir, target) {
+                Ok(g) => g,
+                Err(errs) => {
+                    for e in errs {
+                        let key = (e.code.map(|c| c.as_str().to_string()), e.message.clone());
+                        if seen_errs.insert(key) {
+                            all_errors.push(e);
+                        }
+                    }
+                    continue;
+                }
+            };
+            graphs.push(graph);
+        }
         if !all_errors.is_empty() {
             return Err(all_errors);
         }
 
-        self.workspace = Some(ws);
-        self.recheck_cross_pkg_set(&loaded);
-        Ok(loaded)
+        Ok(self.install_graphs(dir, target, graphs))
     }
 
     /// Updates a file strictly in memory (unsaved editor overlay) and incrementally propagates
@@ -250,7 +234,8 @@ impl SlimeDb {
     ) -> PackageUpdateReport {
         let key = canonical_path_string(path);
         let text = text.into();
-        let file_report = self.set_file(key.clone(), &text);
+        let target = self.workspace.as_ref().map(|ws| ws.target).unwrap_or_default();
+        let file_report = self.set_file_for_target(key.clone(), &text, target);
         let fid = file_report.file;
 
         let Some(pkg_name) = self
@@ -266,19 +251,10 @@ impl SlimeDb {
                 private_body_changed: false,
                 invalidated_dependents: Vec::new(),
                 reused_dependents: Vec::new(),
-                target: self
-                    .workspace
-                    .as_ref()
-                    .map(|w| w.target)
-                    .unwrap_or(TargetKind::Native),
+                target,
             };
         };
 
-        let target = self
-            .workspace
-            .as_ref()
-            .map(|w| w.target)
-            .unwrap_or(TargetKind::Native);
         let version = self
             .workspace
             .as_ref()

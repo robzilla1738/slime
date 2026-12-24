@@ -1,7 +1,9 @@
 //! Per-file semantic index powering hover, go-to-definition, references, symbols,
 //! completions, and incremental dependency/test-impact tracking.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+mod relocate;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use slime_check::{CheckResult, Ty};
 use slime_diagnostics::{FileId, Span};
@@ -173,7 +175,28 @@ pub struct FileIndex {
 impl FileIndex {
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
+        Self::refresh(hir, check, "", None, &BTreeSet::new())
+    }
+
+    /// Relocate cached source ranges for unchanged functions, retaining
+    /// dependency edges independently of source trivia.
+    pub(crate) fn refresh(
+        hir: &HirModule,
+        check: &CheckResult,
+        text: &str,
+        previous: Option<(Self, &HirModule, &str)>,
+        reused: &BTreeSet<String>,
+    ) -> Self {
         let mut idx = Self::default();
+        let mut restored = HashSet::new();
+        if let Some((mut previous, old, old_text)) = previous.filter(|_| !reused.is_empty()) {
+            restored = relocate::restore(&mut previous, old, old_text, hir, text, reused);
+            idx.hovers = previous.hovers;
+            idx.occurrences = previous.occurrences;
+            idx.scopes = previous.scopes;
+            idx.deps = previous.deps;
+            idx.deps.retain(|key, _| reused.contains(key));
+        }
         idx.collect_struct_and_method_tables(hir, check);
         idx.collect_document_symbols(hir);
 
@@ -182,6 +205,8 @@ impl FileIndex {
             check,
             idx: &mut idx,
             cur_def_key: None,
+            restored,
+            reused,
             scope_stack: Vec::new(),
         };
         builder.visit_all();
@@ -646,6 +671,8 @@ struct IndexBuilder<'a> {
     check: &'a CheckResult,
     idx: &'a mut FileIndex,
     cur_def_key: Option<String>,
+    restored: HashSet<DefId>,
+    reused: &'a BTreeSet<String>,
     scope_stack: Vec<Vec<(String, String)>>,
 }
 
@@ -723,6 +750,9 @@ impl<'a> IndexBuilder<'a> {
         }
 
         for f in self.hir.fns.values() {
+            if self.restored.contains(&f.def_id) {
+                continue;
+            }
             let key = fn_key(self.hir, f);
             self.cur_def_key = Some(key.clone());
             self.idx.occurrences.push(SymbolOccurrence {
@@ -1117,7 +1147,7 @@ impl<'a> IndexBuilder<'a> {
             Resolution::Def(def_id) => {
                 if let Some(info) = self.hir.def(*def_id) {
                     if let Some(key) = def_key(self.hir, *def_id) {
-                        if let Some(cur) = &self.cur_def_key {
+                        if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
                             if cur != &key {
                                 self.idx
                                     .deps
@@ -1153,7 +1183,7 @@ impl<'a> IndexBuilder<'a> {
                 if let Some(e) = self.hir.enums.get(enum_def) {
                     if let Some(v) = e.variants.get(*vidx) {
                         let ekey = format!("enum:{}", e.name);
-                        if let Some(cur) = &self.cur_def_key {
+                        if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
                             self.idx
                                 .deps
                                 .entry(cur.clone())
@@ -1212,7 +1242,7 @@ impl<'a> IndexBuilder<'a> {
         if let Some(mid) = target_def {
             if let Some(info) = self.hir.def(mid) {
                 if let Some(key) = def_key(self.hir, mid) {
-                    if let Some(cur) = &self.cur_def_key {
+                    if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
                         if cur != &key {
                             self.idx
                                 .deps

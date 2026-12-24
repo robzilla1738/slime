@@ -1,5 +1,6 @@
 //! LSP 3.17 JSON-RPC request/notification server backed by [`slime_db::SlimeDb`].
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::transport::{read_message, write_message, TransportError};
 /// Stateful LSP 3.17 language server powered directly by [`SlimeDb`].
 pub struct LspServer {
     db: SlimeDb,
+    open_versions: BTreeMap<String, Option<i32>>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -29,6 +31,7 @@ impl LspServer {
     pub fn new() -> Self {
         Self {
             db: SlimeDb::new(),
+            open_versions: BTreeMap::new(),
             initialized: false,
             shutdown_requested: false,
         }
@@ -156,6 +159,7 @@ impl LspServer {
                     .and_then(|td| td.get("uri"))
                     .and_then(JsonValue::as_str)
                 {
+                    self.open_versions.remove(uri);
                     if let Some(path) = self.workspace_path_for_uri(uri) {
                         if let Ok(rep) = self.db.revert_overlay(&path) {
                             let mut out = vec![self.publish_diagnostics_for_uri(uri)];
@@ -196,7 +200,11 @@ impl LspServer {
                 {
                     if let Some(text) = params.and_then(|p| p.get("text")).and_then(JsonValue::as_str)
                     {
-                        return (self.apply_text_update(uri, text), false);
+                        // didSave has no version. A delayed save must never overwrite
+                        // a newer unsaved buffer supplied through didChange.
+                        if !self.open_versions.contains_key(uri) {
+                            return (self.apply_text_update(uri, text), false);
+                        }
                     }
                     return (vec![self.publish_diagnostics_for_uri(uri)], false);
                 }
@@ -326,44 +334,59 @@ impl LspServer {
         let Some(text) = td.get("text").and_then(JsonValue::as_str) else {
             return Vec::new();
         };
+        let Ok(version) = document_version(td) else { return Vec::new() };
+        if self.open_versions.contains_key(uri) {
+            return Vec::new();
+        }
+        self.open_versions.insert(uri.to_owned(), version);
         self.apply_text_update(uri, text)
     }
 
     fn on_did_change(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
-        let Some(uri) = params
-            .and_then(|p| p.get("textDocument"))
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonValue::as_str)
-        else {
+        let Some(td) = params.and_then(|p| p.get("textDocument")) else {
             return Vec::new();
         };
+        let Some(uri) = td.get("uri").and_then(JsonValue::as_str) else {
+            return Vec::new();
+        };
+        let Ok(version) = document_version(td) else { return Vec::new() };
+        match self.open_versions.get(uri) {
+            Some(Some(old)) if version <= Some(*old) => return Vec::new(),
+            None if version.is_some() => return Vec::new(),
+            _ => {}
+        }
         let Some(changes) = params
             .and_then(|p| p.get("contentChanges"))
             .and_then(JsonValue::as_array)
+            .filter(|list| !list.is_empty())
         else {
             return Vec::new();
         };
-        let mut text = self
-            .file_id_for_uri(uri)
-            .and_then(|fid| self.db.source(fid))
-            .unwrap_or("")
-            .to_string();
 
-        for ch in changes {
-            let Some(new_part) = ch.get("text").and_then(JsonValue::as_str) else {
-                continue;
+        // Changes are sequential within a notification. Commit text and version
+        // together only after every range resolves against the staged buffer.
+        let mut text = self.file_id_for_uri(uri)
+            .and_then(|fid| self.db.source(fid)).unwrap_or_default().to_owned();
+        for change in changes {
+            let Some(new_part) = change.get("text").and_then(JsonValue::as_str) else {
+                return Vec::new();
             };
-            if let Some(range) = ch.get("range") {
-                if let (Some(s), Some(e)) = (
-                    extract_pos(range.get("start")).and_then(|(l, c)| lsp_pos_to_offset(&text, l, c)),
-                    extract_pos(range.get("end")).and_then(|(l, c)| lsp_pos_to_offset(&text, l, c)),
-                ) {
-                    let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
-                    text.replace_range(lo..hi, new_part);
-                    continue;
+            if let Some(range) = change.get("range") {
+                let offset = |key| extract_pos(range.get(key))
+                    .and_then(|(line, col)| lsp_pos_to_offset(&text, line, col));
+                let (Some(start), Some(end)) = (offset("start"), offset("end")) else {
+                    return Vec::new();
+                };
+                if end < start {
+                    return Vec::new();
                 }
+                text.replace_range(start..end, new_part);
+            } else {
+                text = new_part.to_owned();
             }
-            text = new_part.to_string();
+        }
+        if let Some(current) = self.open_versions.get_mut(uri) {
+            *current = version;
         }
         self.apply_text_update(uri, &text)
     }
@@ -553,20 +576,26 @@ impl LspServer {
         } else {
             Vec::new()
         };
+        let mut params = BTreeMap::from([
+            ("uri".to_owned(), JsonValue::String(uri.to_owned())),
+            ("diagnostics".to_owned(), JsonValue::Array(diags)),
+        ]);
+        if let Some(Some(version)) = self.open_versions.get(uri) {
+            params.insert("version".to_owned(), JsonValue::Number(f64::from(*version)));
+        }
         obj([
-            ("jsonrpc", JsonValue::String("2.0".to_string())),
-            (
-                "method",
-                JsonValue::String("textDocument/publishDiagnostics".to_string()),
-            ),
-            (
-                "params",
-                obj([
-                    ("uri", JsonValue::String(uri.to_string())),
-                    ("diagnostics", JsonValue::Array(diags)),
-                ]),
-            ),
+            ("jsonrpc", JsonValue::String("2.0".to_owned())),
+            ("method", JsonValue::String("textDocument/publishDiagnostics".to_owned())),
+            ("params", JsonValue::Object(params)),
         ])
+    }
+}
+
+fn document_version(td: &JsonValue) -> Result<Option<i32>, ()> {
+    match td.get("version") {
+        None => Ok(None),
+        Some(JsonValue::Number(n)) if f64::from(*n as i32) == *n => Ok(Some(*n as i32)),
+        _ => Err(()),
     }
 }
 
@@ -699,35 +728,22 @@ pub fn offset_to_lsp_pos(text: &str, byte_offset: usize) -> (usize, usize) {
 
 /// Converts a 0-based `(line, utf16_col)` LSP position into a UTF-8 byte offset.
 pub fn lsp_pos_to_offset(text: &str, target_line: usize, target_utf16: usize) -> Option<usize> {
-    let mut cur_line = 0usize;
-    let mut line_start = 0usize;
-    for (idx, ch) in text.char_indices() {
-        if cur_line == target_line {
-            let mut col = 0usize;
-            for (rel, lch) in text[line_start..].char_indices() {
-                if lch == '\n' || lch == '\r' || col >= target_utf16 {
-                    return Some(line_start + rel);
-                }
-                col += lch.len_utf16();
-            }
-            return Some(text.len());
+    let start = if target_line == 0 {
+        0
+    } else {
+        text.match_indices('\n').nth(target_line - 1)?.0 + 1
+    };
+    let mut col = 0;
+    for (rel, ch) in text[start..].char_indices() {
+        if col == target_utf16 || matches!(ch, '\r' | '\n') {
+            return Some(start + rel);
         }
-        if ch == '\n' {
-            cur_line += 1;
-            line_start = idx + 1;
+        col += ch.len_utf16();
+        if col > target_utf16 {
+            return None; // Middle of a UTF-16 surrogate pair.
         }
     }
-    if cur_line == target_line {
-        let mut col = 0usize;
-        for (rel, lch) in text[line_start..].char_indices() {
-            if lch == '\n' || lch == '\r' || col >= target_utf16 {
-                return Some(line_start + rel);
-            }
-            col += lch.len_utf16();
-        }
-        return Some(text.len());
-    }
-    None
+    Some(text.len())
 }
 
 fn extract_workspace_root(params: Option<&JsonValue>) -> Option<PathBuf> {

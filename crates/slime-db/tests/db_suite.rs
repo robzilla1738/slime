@@ -225,3 +225,59 @@ fn remove_file_preserves_remaining_file_ids_in_source_map() {
     let rendered = db.diagnostics_human(f1);
     assert!(rendered.contains("b.slime"), "rendered: {rendered}");
 }
+
+#[test]
+fn distinct_expression_shapes_do_not_alias_in_the_cache() {
+    let mut db = SlimeDb::new();
+    let tuple = "fn pair() -> (i32, i32) { (1, 2) }";
+    let array = tuple.replace("(1, 2)", "[1, 2]");
+    let file = db.set_file("pair", tuple).file;
+    assert!(db.diagnostics(file).is_empty());
+    let report = db.set_file("pair", &array);
+    assert_eq!(report.rechecked_defs, ["fn:pair"]);
+    assert!(!db.diagnostics(file).is_empty());
+    assert!(db.verified_mir(file).is_none());
+    let mut cold = SlimeDb::new();
+    let clean = cold.set_file("pair", &array).file;
+    assert_eq!(db.diagnostics_json(file), cold.diagnostics_json(clean));
+}
+
+#[test]
+fn imported_context_and_module_contracts_invalidate_cached_results() {
+    let mut db = SlimeDb::new();
+    let source = "fn twice(x: i32) -> i32 { x + x }\ntest \"math\" { assert twice(2) == 4 }";
+    db.set_file("math", source);
+    let update = db.set_file("math", format!("use library.{{twice_external}}\n{source}"));
+    assert!(update.config_changed);
+    assert!(update.reused_defs.is_empty());
+    assert_eq!(update.affected_tests, ["math"]);
+}
+
+#[test]
+fn a_new_local_before_a_reused_function_relocates_local_and_external_references() {
+    let source = r#"fn seed() -> i32 { 3 }
+fn use_seed(units: i32) -> i32 {
+    let cost = units * seed()
+    cost + 1
+}
+test "positive" { assert use_seed(2) > 0 }
+"#;
+    let edited = source.replace("{ 3 }", "{ let rate = 3\n    rate }");
+    let mut db = SlimeDb::new();
+    db.set_file("orders", source);
+    let report = db.set_file("orders", &edited);
+    let mut cold = SlimeDb::new();
+    let id = cold.set_file("orders", &edited).file;
+    assert_eq!(report.rechecked_defs, ["fn:seed"]);
+    assert_eq!(report.reused_callers, ["fn:use_seed"]);
+    assert!(db.diagnostics(id).is_empty(), "{}", db.diagnostics_human(id));
+    let index = db.file_index(id).unwrap();
+    let reference = cold.file_index(id).unwrap();
+    assert_eq!(index.hovers, reference.hovers);
+    assert_eq!(index.occurrences, reference.occurrences);
+    for needle in ["cost +", "units *", "seed()\n"] {
+        let pos = edited.rfind(needle).unwrap() as u32;
+        assert_eq!(db.goto_definition(id, pos), cold.goto_definition(id, pos));
+        assert_eq!(db.references(id, pos), cold.references(id, pos));
+    }
+}

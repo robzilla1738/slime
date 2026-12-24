@@ -879,6 +879,7 @@ impl<'a> LowerCtx<'a> {
         impl_generics: &[HirGenericParam],
         span: Span,
     ) -> HirFn {
+        let first_local = self.locals.len() as u32;
         let first_node = self.next_hir_id;
         let (fn_generics, tp_map) =
             self.lower_generic_params(&f.generics, impl_generics.len() as u32);
@@ -937,6 +938,7 @@ impl<'a> LowerCtx<'a> {
         self.type_param_scopes.pop();
 
         HirFn {
+            local_ids: first_local..self.locals.len() as u32,
             node_ids: first_node..self.next_hir_id,
             def_id,
             name: f.name.name.clone(),

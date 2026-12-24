@@ -342,3 +342,28 @@ fn overlay_imports_share_module_visibility_aliases_and_diagnostics_with_clean_bu
     db.revert_overlay(&policy).unwrap();
     assert!(db.cross_pkg_diagnostics_for_file(file).is_empty());
 }
+
+#[test]
+fn reload_preserves_unsaved_sources_and_switches_pointer_layout() {
+    let tmp = TempDir::new("target");
+    let (_, _, client) = setup_workspace(&tmp);
+    let disk = fs::read_to_string(&client).unwrap();
+    let mut db = SlimeDb::new();
+    db.load_workspace(tmp.path(), TargetKind::Native).unwrap();
+    let unsaved = "pub fn max_index() -> usize { 4294967296 }";
+    let file = db.update_overlay(&client, unsaved).file;
+    assert!(db.diagnostics(file).is_empty(), "{}", db.diagnostics_human(file));
+
+    db.load_workspace(tmp.path(), TargetKind::Web).unwrap();
+    assert_eq!(db.source(file), Some(unsaved));
+    assert!(db.diagnostics_human(file).contains("E0319"));
+    assert!(db.verified_mir(file).is_none());
+
+    db.load_workspace(tmp.path(), TargetKind::Native).unwrap();
+    assert_eq!(db.source(file), Some(unsaved));
+    assert!(db.diagnostics(file).is_empty());
+    assert!(db.verified_mir(file).is_some());
+    assert_eq!(fs::read_to_string(&client).unwrap(), disk);
+    db.revert_overlay(&client).unwrap();
+    assert_eq!(db.source(file), Some(disk.as_str()));
+}

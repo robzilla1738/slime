@@ -645,6 +645,8 @@ pub enum HirVariantKind {
 pub struct HirFn {
     /// Module-local node IDs allocated while lowering this definition.
     pub node_ids: std::ops::Range<u32>,
+    /// Module-local bindings allocated within this function.
+    pub local_ids: std::ops::Range<u32>,
     /// Function definition ID.
     pub def_id: DefId,
     /// Function name.

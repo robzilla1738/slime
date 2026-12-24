@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::time::Instant;
 
-use slime_check::{check_module, CheckResult};
+mod reuse;
+
+use slime_check::{check_module_for_target, check_module_incremental, CheckResult};
+use slime_pkg::TargetKind;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap, Span,
 };
-use slime_hir::{lower_module, DefHash, DefId, Hasher, HirModule, ModuleId};
+use slime_hir::{lower_module_for_target, DefHash, DefId, Hasher, HirModule, ModuleId};
 use slime_syntax::{format_source, parse};
 
 use crate::hash::{compute_def_fingerprints, FileFingerprints};
@@ -32,8 +35,19 @@ pub struct UpdateReport {
     pub changed_sigs: Vec<String>,
     /// Definitions whose **body** hash changed while signature stayed identical.
     pub changed_bodies: Vec<String>,
-    /// Definitions requiring rechecking (`changed_sigs` + `changed_bodies` + callers of `changed_sigs`).
+    /// Definitions checked from scratch in the current revision.
+    /// The module signature and type contract passes run on every semantic change.
     pub rechecked_defs: Vec<String>,
+    /// Definitions whose checked results were retained.
+    pub reused_defs: Vec<String>,
+    /// Changes to generic parameters and constraints.
+    pub changed_generics: Vec<String>,
+    /// Changes to function or test capability and allocation contracts.
+    pub changed_effects: Vec<String>,
+    /// Whether this revision switched layout.
+    pub target_changed: bool,
+    /// Whether module attributes, imports or implementation context changed.
+    pub config_changed: bool,
     /// Direct callers safely reused because only a callee's body changed.
     pub reused_callers: Vec<String>,
     /// Minimal test names transitively impacted by this edit.
@@ -67,6 +81,8 @@ struct FileEntry {
     text: String,
     revision: u64,
     content_hash: DefHash,
+    target: TargetKind,
+    verified: Option<slime_mir::Module>,
     fingerprints: FileFingerprints,
     parse_diags: Vec<Diagnostic>,
     hir: HirModule,
@@ -116,6 +132,16 @@ impl SlimeDb {
 
     /// Inserts or updates a source file and returns an exact incremental [`UpdateReport`].
     pub fn set_file(&mut self, path: impl Into<String>, text: impl Into<String>) -> UpdateReport {
+        self.set_file_for_target(path, text, TargetKind::Native)
+    }
+
+    /// Updates an in-memory source buffer for a particular target layout.
+    pub fn set_file_for_target(
+        &mut self,
+        path: impl Into<String>,
+        text: impl Into<String>,
+        target: TargetKind,
+    ) -> UpdateReport {
         let start = Instant::now();
         let path = path.into();
         let text = text.into();
@@ -127,7 +153,7 @@ impl SlimeDb {
         // Fast path 1: byte-identical content — zero parse, zero lower, zero check.
         if let Some(fid) = existing_id {
             if let Some(entry) = self.files.get_mut(&fid) {
-                if entry.content_hash == content_hash {
+                if entry.content_hash == content_hash && entry.text == text && entry.target == target {
                     entry.revision += 1;
                     self.total_cache_hits += 1;
                     return UpdateReport {
@@ -138,6 +164,11 @@ impl SlimeDb {
                         changed_sigs: Vec::new(),
                         changed_bodies: Vec::new(),
                         rechecked_defs: Vec::new(),
+                        reused_defs: entry.fingerprints.defs.keys().cloned().collect(),
+                        changed_generics: Vec::new(),
+                        changed_effects: Vec::new(),
+                        target_changed: false,
+                        config_changed: false,
                         reused_callers: Vec::new(),
                         affected_tests: Vec::new(),
                         elapsed_us: start.elapsed().as_micros() as u64,
@@ -156,125 +187,99 @@ impl SlimeDb {
 
         let parsed = parse(fid, &text);
         let parse_diags: Vec<Diagnostic> = parsed.diagnostics.as_slice().to_vec();
-        let hir = lower_module(ModuleId(fid.0), &parsed.module);
+        let hir = lower_module_for_target(ModuleId(fid.0), &parsed.module, target.pointer_width());
+        drop(parsed);
         let fingerprints = compute_def_fingerprints(&hir);
-
-        if let Some(prev) = self.files.get(&fid) {
-            // Fast path 2: whitespace / comment-only edit — identical semantic hashes!
-            // Skip `slime-check` entirely while refreshing spans in HIR and index.
-            if prev.fingerprints.combined_hash == fingerprints.combined_hash
-                && prev.parse_diags.len() == parse_diags.len()
-                && prev.check.diagnostics.as_slice().is_empty()
-                && prev.parse_diags.is_empty()
-                && parse_diags.is_empty()
-            {
-                let check = prev.check.clone();
-                let index = FileIndex::build(&hir, &check);
-                let revision = prev.revision + 1;
-                self.total_cache_hits += 1;
-                self.files.insert(
-                    fid,
-                    FileEntry {
-                        path,
-                        text,
-                        revision,
-                        content_hash,
-                        fingerprints,
-                        parse_diags,
-                        hir,
-                        check,
-                        index,
-                    },
-                );
-                return UpdateReport {
-                    file: fid,
-                    revision,
-                    cache_hit: true,
-                    check_skipped: true,
-                    changed_sigs: Vec::new(),
-                    changed_bodies: Vec::new(),
-                    rechecked_defs: Vec::new(),
-                    reused_callers: Vec::new(),
-                    affected_tests: Vec::new(),
-                    elapsed_us: start.elapsed().as_micros() as u64,
-                };
-            }
-        }
-
-        // Semantic change (or initial load): diff signature vs body hashes against previous state.
-        let (changed_sigs_set, changed_bodies_set) = match self.files.get(&fid) {
-            Some(prev) => diff_fingerprints(&prev.fingerprints, &fingerprints),
-            None => (
-                fingerprints.defs.keys().cloned().collect::<BTreeSet<_>>(),
-                BTreeSet::new(),
-            ),
+        let mut prior = self.files.remove(&fid);
+        let prev = prior.as_ref();
+        let target_changed = prev.is_some_and(|old| old.target != target);
+        let config_changed = prev.is_some_and(|old| old.fingerprints.config != fingerprints.config);
+        let (signatures, bodies) = match prev {
+            Some(old) => diff_fingerprints(&old.fingerprints, &fingerprints),
+            None => (fingerprints.defs.keys().cloned().collect(), BTreeSet::new()),
         };
 
-        let mut check = check_module(&hir);
+        let reuse = prev
+            .filter(|_| !target_changed && !config_changed && parse_diags.is_empty())
+            .map(|old| reuse::plan(old, &hir, &fingerprints, &signatures, &bodies))
+            .unwrap_or_default();
+        let mut check = match prev {
+            Some(old) if reuse.skip_module => old.check.clone(),
+            Some(old) if !reuse.ranges.is_empty() => {
+                check_module_incremental(&hir, &old.check, &reuse.ranges)
+            }
+            _ => check_module_for_target(&hir, target.pointer_width()),
+        };
+        if reuse.skip_module {
+            self.total_cache_hits += 1;
+        } else {
+            self.total_checks_run += 1;
+        }
+        let mut verified = None;
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
+            // MIR includes source spans and whole-program contracts. Rebuild it
+            // even after trivia edits so the saved artifact always matches.
             let result = slime_lower::lower_to_mir_with_profile(
                 &path, &hir, &check, slime_lower::BuildProfile::Dev,
-            ).and_then(|mut module| slime_lower::verify_mir(&mut module));
+            ).and_then(|mut module| {
+                slime_lower::verify_mir(&mut module)?;
+                Ok(module)
+            });
             if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
                 if let Err(errors) = slime_lower::lower_to_gpu(&path, &hir, &check) {
                     check.diagnostics.extend(errors);
                 }
             }
-            if let Err(errors) = result {
-                check.diagnostics.extend(errors);
+            match result {
+                Ok(module) if !check.diagnostics.has_errors() => verified = Some(module),
+                Ok(_) => {}
+                Err(errors) => check.diagnostics.extend(errors),
             }
         }
-        self.total_checks_run += 1;
-        let index = FileIndex::build(&hir, &check);
-
-        // Determine invalidated callers vs reused callers.
-        let mut rechecked_set: BTreeSet<String> = changed_sigs_set
-            .union(&changed_bodies_set)
-            .cloned()
-            .collect();
-        let sig_callers = index.direct_callers_of(&changed_sigs_set);
-        rechecked_set.extend(sig_callers);
-
-        let body_only_callers = index.direct_callers_of(&changed_bodies_set);
-        let reused_callers: Vec<String> = body_only_callers
-            .difference(&rechecked_set)
-            .cloned()
-            .collect();
-
-        let all_changed: BTreeSet<String> = changed_sigs_set
-            .union(&changed_bodies_set)
-            .cloned()
-            .collect();
-        let affected_tests = index.affected_tests_for(&all_changed);
-
-        let revision = self.files.get(&fid).map(|e| e.revision + 1).unwrap_or(1);
-        self.files.insert(
-            fid,
-            FileEntry {
-                path,
-                text,
-                revision,
-                content_hash,
-                fingerprints,
-                parse_diags,
-                hir,
-                check,
-                index,
-            },
-        );
-
-        UpdateReport {
+        let changed: BTreeSet<_> = signatures.union(&bodies).cloned().collect();
+        let mut affected = BTreeSet::new();
+        if let Some(old) = prev {
+            affected.extend(old.index.affected_tests_for(&changed));
+        }
+        let previous_index = prior.as_mut().map(|old| {
+            (std::mem::take(&mut old.index), &old.hir, old.text.as_str())
+        });
+        let index = FileIndex::refresh(&hir, &check, &text, previous_index, &reuse.keys);
+        affected.extend(index.affected_tests_for(&changed));
+        let prev = prior.as_ref();
+        if target_changed || config_changed {
+            affected.extend(index.tests.values().cloned());
+        }
+        let revision = prev.map_or(1, |old| old.revision + 1);
+        let mut report = UpdateReport {
             file: fid,
             revision,
-            cache_hit: false,
-            check_skipped: false,
-            changed_sigs: changed_sigs_set.into_iter().collect(),
-            changed_bodies: changed_bodies_set.into_iter().collect(),
-            rechecked_defs: rechecked_set.into_iter().collect(),
-            reused_callers,
-            affected_tests,
-            elapsed_us: start.elapsed().as_micros() as u64,
-        }
+            cache_hit: reuse.skip_module,
+            check_skipped: reuse.skip_module,
+            changed_generics: changed_contracts(prev.map(|e| &e.fingerprints.generics), &fingerprints.generics),
+            changed_effects: changed_contracts(prev.map(|e| &e.fingerprints.effects), &fingerprints.effects),
+            target_changed,
+            config_changed,
+            changed_sigs: signatures.into_iter().collect(),
+            reused_callers: index.direct_callers_of(&bodies).intersection(&reuse.keys).cloned().collect(),
+            changed_bodies: bodies.into_iter().collect(),
+            rechecked_defs: fingerprints.defs.keys().filter(|k| !reuse.keys.contains(*k)).cloned().collect(),
+            reused_defs: reuse.keys.into_iter().collect(),
+            affected_tests: affected.into_iter().collect(),
+            elapsed_us: 0,
+        };
+        self.files.insert(fid, FileEntry {
+            path, text, revision, content_hash, target, verified, fingerprints, parse_diags,
+            hir, check, index,
+        });
+        drop(prior);
+        report.elapsed_us = start.elapsed().as_micros() as u64;
+        report
+    }
+
+    /// Verified development MIR of the latest buffer, absent on compile errors.
+    pub fn verified_mir(&self, file: FileId) -> Option<&slime_mir::Module> {
+        self.files.get(&file)?.verified.as_ref()
     }
 
     /// Removes a file from the database.
@@ -283,6 +288,7 @@ impl SlimeDb {
             return false;
         };
         self.files.remove(&fid);
+        self.rebuild_source_map("", "", fid);
         true
     }
 
@@ -535,6 +541,18 @@ impl SlimeDb {
         let (s, e) = sf.span_line_cols(span);
         Some(((s.line, s.column), (e.line, e.column)))
     }
+}
+
+fn changed_contracts(
+    previous: Option<&BTreeMap<String, DefHash>>,
+    current: &BTreeMap<String, DefHash>,
+) -> Vec<String> {
+    let Some(previous) = previous else {
+        return current.keys().cloned().collect();
+    };
+    previous.keys().chain(current.keys())
+        .filter(|key| previous.get(*key) != current.get(*key))
+        .cloned().collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 fn diff_fingerprints(

@@ -24,6 +24,12 @@ pub struct DefFingerprint {
 pub struct FileFingerprints {
     /// Map from canonical definition key (e.g., `fn:step_arena`, `struct:Particle`) to hashes.
     pub defs: BTreeMap<String, DefFingerprint>,
+    /// Generic parameter and constraint hashes, independent of the body.
+    pub generics: BTreeMap<String, DefHash>,
+    /// Capability and allocation contracts of functions and tests.
+    pub effects: BTreeMap<String, DefHash>,
+    /// Module attributes, imports and implementation context.
+    pub config: DefHash,
     /// Combined semantic hash across every definition and module attribute.
     pub combined_hash: DefHash,
 }
@@ -34,14 +40,27 @@ pub struct FileFingerprints {
 /// edits produce identical fingerprints.
 pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
     let mut defs = BTreeMap::new();
+    let mut generics = BTreeMap::new();
+    let mut effects = BTreeMap::new();
+    let mut record_generics = |key: String, params: &[HirGenericParam]| {
+        if !params.is_empty() {
+            let mut h = Hasher::new();
+            hash_generics(&mut h, params);
+            generics.insert(key, h.finish());
+        }
+    };
 
     for s in hir.structs.values() {
         let mut h = Hasher::new();
         h.write_str("struct");
         h.write_str(&s.name);
         hash_attrs(&mut h, &s.attrs);
+        record_generics(format!("struct:{}", s.name), &s.generics);
+        if let Some(info) = hir.def(s.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
         hash_generics(&mut h, &s.generics);
-        hash_fields(&mut h, &s.fields);
+        hash_fields(&mut h, hir, &s.fields);
         let sig_hash = h.finish();
         defs.insert(
             format!("struct:{}", s.name),
@@ -57,6 +76,10 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
         h.write_str("enum");
         h.write_str(&e.name);
         hash_attrs(&mut h, &e.attrs);
+        record_generics(format!("enum:{}", e.name), &e.generics);
+        if let Some(info) = hir.def(e.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
         hash_generics(&mut h, &e.generics);
         h.write_u64(e.variants.len() as u64);
         for v in &e.variants {
@@ -72,7 +95,7 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
                 }
                 HirVariantKind::Struct(fields) => {
                     h.write_u64(2);
-                    hash_fields(&mut h, fields);
+                    hash_fields(&mut h, hir, fields);
                 }
             }
         }
@@ -88,6 +111,8 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
 
     for f in hir.fns.values() {
         let key = fn_key(hir, f);
+        record_generics(key.clone(), &f.generics);
+        effects.insert(key.clone(), effect_hash(&f.needs, f.attrs.is_no_alloc));
         let sig_hash = hash_fn_sig(hir, f);
         let body_hash = match &f.body {
             Some(b) => {
@@ -105,6 +130,10 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
         let mut h = Hasher::new();
         h.write_str("trait");
         h.write_str(&t.name);
+        record_generics(format!("trait:{}", t.name), &t.generics);
+        if let Some(info) = hir.def(t.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
         hash_generics(&mut h, &t.generics);
         h.write_u64(t.methods.len() as u64);
         for mid in &t.methods {
@@ -123,6 +152,7 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
     }
 
     for ta in hir.type_aliases.values() {
+        record_generics(format!("type:{}", ta.name), &ta.generics);
         let sig_hash = hash_type_alias(hir, ta);
         defs.insert(
             format!("type:{}", ta.name),
@@ -142,6 +172,7 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
     }
 
     for t in &hir.tests {
+        effects.insert(format!("test:{}", t.name), effect_hash(&t.needs, false));
         let (sig_hash, body_hash) = hash_test(hir, t);
         defs.insert(
             format!("test:{}", t.name),
@@ -151,6 +182,29 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
 
     let mut ch = Hasher::new();
     hash_attrs(&mut ch, &hir.attrs);
+    for import in &hir.imports {
+        ch.write_u64(import.path.len() as u64);
+        for segment in &import.path {
+            ch.write_str(segment);
+        }
+        ch.write_bool(import.is_glob);
+        ch.write_u64(import.items.len() as u64);
+        for item in &import.items {
+            ch.write_str(item);
+        }
+    }
+    for imp in &hir.impls {
+        hash_generics(&mut ch, &imp.generics);
+        hash_type(&mut ch, hir, &imp.target);
+        ch.write_u64(imp.trait_id.map_or(u64::MAX, |id| u64::from(id.0)));
+    }
+    for info in &hir.defs {
+        if matches!(info.kind, slime_hir::DefKind::Capability | slime_hir::DefKind::Mod) {
+            ch.write_str(&info.name);
+            ch.write_u64(info.hash.0);
+        }
+    }
+    let config = ch.clone().finish();
     ch.write_u64(defs.len() as u64);
     for (k, fp) in &defs {
         ch.write_str(k);
@@ -160,6 +214,9 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
 
     FileFingerprints {
         defs,
+        generics,
+        effects,
+        config,
         combined_hash: ch.finish(),
     }
 }
@@ -253,16 +310,28 @@ fn hash_param(h: &mut Hasher, hir: &HirModule, p: &HirParam) {
     }
 }
 
-fn hash_fields(h: &mut Hasher, fields: &[HirField]) {
+fn effect_hash(needs: &[String], no_alloc: bool) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_bool(no_alloc);
+    for cap in needs {
+        h.write_str(cap);
+    }
+    h.finish()
+}
+
+fn hash_fields(h: &mut Hasher, hir: &HirModule, fields: &[HirField]) {
     h.write_u64(fields.len() as u64);
     for f in fields {
         h.write_str(&f.name);
         hash_vis(h, f.vis);
         hash_attrs(h, &f.attrs);
-        // Hash field type shape without needing full HirModule lookup for primitives.
-        hash_type_shallow(h, &f.ty);
-        h.write_bool(f.refinement.is_some());
-        h.write_bool(f.default.is_some());
+        hash_type(h, hir, &f.ty);
+        for expr in [&f.refinement, &f.default] {
+            h.write_bool(expr.is_some());
+            if let Some(expr) = expr {
+                hash_expr(h, hir, expr);
+            }
+        }
     }
 }
 
@@ -270,6 +339,7 @@ fn hash_type_alias(hir: &HirModule, ta: &HirTypeAlias) -> DefHash {
     let mut h = Hasher::new();
     h.write_str("type_alias");
     h.write_str(&ta.name);
+    if let Some(info) = hir.def(ta.def_id) { hash_vis(&mut h, info.vis); }
     hash_generics(&mut h, &ta.generics);
     if let Some(t) = &ta.target {
         h.write_bool(true);
@@ -284,6 +354,7 @@ fn hash_const(hir: &HirModule, c: &HirConst) -> (DefHash, DefHash) {
     let mut sh = Hasher::new();
     sh.write_str("const_sig");
     sh.write_str(&c.name);
+    if let Some(info) = hir.def(c.def_id) { hash_vis(&mut sh, info.vis); }
     hash_type(&mut sh, hir, &c.ty);
     let mut bh = Hasher::new();
     bh.write_str("const_body");
@@ -402,50 +473,6 @@ fn hash_arg_mode(h: &mut Hasher, mode: ArgMode) {
     });
 }
 
-fn hash_type_shallow(h: &mut Hasher, ty: &HirType) {
-    hash_attrs(h, &ty.attrs);
-    match &ty.kind {
-        HirTypeKind::Named { name, args, .. } => {
-            h.write_u64(1);
-            h.write_str(name);
-            h.write_u64(args.len() as u64);
-            for a in args {
-                hash_type_shallow(h, a);
-            }
-        }
-        HirTypeKind::Tuple(elems) => {
-            h.write_u64(2);
-            h.write_u64(elems.len() as u64);
-            for e in elems {
-                hash_type_shallow(h, e);
-            }
-        }
-        HirTypeKind::Array { elem, len } => {
-            h.write_u64(3);
-            hash_type_shallow(h, elem);
-            h.write_u64(len.unwrap_or(usize::MAX) as u64);
-        }
-        HirTypeKind::Slice(elem) => {
-            h.write_u64(4);
-            hash_type_shallow(h, elem);
-        }
-        HirTypeKind::Fn { params, ret, needs } => {
-            h.write_u64(5);
-            h.write_u64(params.len() as u64);
-            for (m, t) in params {
-                hash_param_mode(h, *m);
-                hash_type_shallow(h, t);
-            }
-            hash_type_shallow(h, ret);
-            for n in needs {
-                h.write_str(n);
-            }
-        }
-        HirTypeKind::Infer => h.write_u64(6),
-        HirTypeKind::Error => h.write_u64(7),
-    }
-}
-
 fn hash_type(h: &mut Hasher, hir: &HirModule, ty: &HirType) {
     hash_attrs(h, &ty.attrs);
     match &ty.kind {
@@ -482,6 +509,7 @@ fn hash_type(h: &mut Hasher, hir: &HirModule, ty: &HirType) {
                 hash_type(h, hir, t);
             }
             hash_type(h, hir, ret);
+            h.write_u64(needs.len() as u64);
             for n in needs {
                 h.write_str(n);
             }
@@ -570,8 +598,8 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
                 h.write_bool(false);
             }
             hash_expr(h, hir, init);
+            h.write_bool(else_branch.is_some());
             if let Some(fallback) = else_branch {
-                h.write_bool(true);
                 hash_block(h, hir, fallback);
             }
         }
@@ -615,7 +643,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             }
         }
         HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
-            h.write_u64(4);
+            h.write_u64(if matches!(e.kind, HirExprKind::Tuple(_)) { 4 } else { 30 });
             h.write_u64(es.len() as u64);
             for x in es {
                 hash_expr(h, hir, x);
@@ -673,6 +701,8 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         } => {
             h.write_u64(10);
             h.write_bool(*inclusive);
+            h.write_bool(start.is_some());
+            h.write_bool(end.is_some());
             if let Some(s) = start {
                 hash_expr(h, hir, s);
             }
@@ -699,6 +729,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             h.write_u64(13);
             hash_expr(h, hir, base);
             h.write_str(method);
+            h.write_u64(type_args.len() as u64);
             for t in type_args {
                 hash_type(h, hir, t);
             }
@@ -707,6 +738,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         HirExprKind::TypeApply { expr, type_args } => {
             h.write_u64(14);
             hash_expr(h, hir, expr);
+            h.write_u64(type_args.len() as u64);
             for t in type_args {
                 hash_type(h, hir, t);
             }
@@ -718,6 +750,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         } => {
             h.write_u64(15);
             hash_expr(h, hir, callee);
+            h.write_u64(type_args.len() as u64);
             for t in type_args {
                 hash_type(h, hir, t);
             }
@@ -761,6 +794,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
             body,
         } => {
             h.write_u64(20);
+            h.write_u64(binders.len() as u64);
             for (is_mut, pat) in binders {
                 h.write_bool(*is_mut);
                 hash_pattern(h, hir, pat);
@@ -779,6 +813,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         }
         HirExprKind::Break(v) => {
             h.write_u64(23);
+            h.write_bool(v.is_some());
             if let Some(x) = v {
                 hash_expr(h, hir, x);
             }
@@ -786,6 +821,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         HirExprKind::Continue => h.write_u64(24),
         HirExprKind::Return(v) => {
             h.write_u64(25);
+            h.write_bool(v.is_some());
             if let Some(x) = v {
                 hash_expr(h, hir, x);
             }
@@ -793,19 +829,23 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         HirExprKind::Assert { cond, message } => {
             h.write_u64(26);
             hash_expr(h, hir, cond);
+            h.write_bool(message.is_some());
             if let Some(m) = message {
                 hash_expr(h, hir, m);
             }
         }
         HirExprKind::Closure { params, ret, body } => {
             h.write_u64(27);
+            h.write_u64(params.len() as u64);
             for (mode, pat, ty) in params {
                 hash_param_mode(h, *mode);
                 hash_pattern(h, hir, pat);
+                h.write_bool(ty.is_some());
                 if let Some(t) = ty {
                     hash_type(h, hir, t);
                 }
             }
+            h.write_bool(ret.is_some());
             if let Some(r) = ret {
                 hash_type(h, hir, r);
             }
@@ -813,6 +853,7 @@ fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
         }
         HirExprKind::Provide { providers, body } => {
             h.write_u64(28);
+            h.write_u64(providers.len() as u64);
             for p in providers {
                 hash_expr(h, hir, p);
             }
@@ -859,6 +900,7 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
             h.write_u64(2);
             h.write_str(name);
             h.write_bool(*is_mut);
+            h.write_bool(subpattern.is_some());
             if let Some(sp) = subpattern {
                 hash_pattern(h, hir, sp);
             }
@@ -875,6 +917,8 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
         } => {
             h.write_u64(4);
             h.write_bool(*inclusive);
+            h.write_bool(start.is_some());
+            h.write_bool(end.is_some());
             if let Some(s) = start {
                 hash_pattern(h, hir, s);
             }
@@ -885,6 +929,7 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
         HirPatternKind::Path(res, segs) => {
             h.write_u64(5);
             hash_res(h, hir, res);
+            h.write_u64(segs.len() as u64);
             for s in segs {
                 h.write_str(s);
             }
@@ -896,6 +941,7 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
                 HirEnumPatPayload::Unit => h.write_u64(0),
                 HirEnumPatPayload::Tuple(ps) => {
                     h.write_u64(1);
+                    h.write_u64(ps.len() as u64);
                     for x in ps {
                         hash_pattern(h, hir, x);
                     }
@@ -914,9 +960,11 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
         } => {
             h.write_u64(7);
             hash_res(h, hir, res);
+            h.write_u64(segments.len() as u64);
             for s in segments {
                 h.write_str(s);
             }
+            h.write_u64(fields.len() as u64);
             for x in fields {
                 hash_pattern(h, hir, x);
             }
@@ -929,6 +977,7 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
         } => {
             h.write_u64(8);
             hash_res(h, hir, res);
+            h.write_u64(segments.len() as u64);
             for s in segments {
                 h.write_str(s);
             }
@@ -936,7 +985,12 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
             hash_pat_fields(h, hir, fields);
         }
         HirPatternKind::Tuple(ps) | HirPatternKind::Slice(ps) | HirPatternKind::Or(ps) => {
-            h.write_u64(9);
+            h.write_u64(match &p.kind {
+                HirPatternKind::Tuple(_) => 9,
+                HirPatternKind::Slice(_) => 11,
+                _ => 12,
+            });
+            h.write_u64(ps.len() as u64);
             for x in ps {
                 hash_pattern(h, hir, x);
             }
@@ -946,6 +1000,7 @@ fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
 }
 
 fn hash_pat_fields(h: &mut Hasher, hir: &HirModule, fields: &[HirStructPatField]) {
+    h.write_u64(fields.len() as u64);
     for f in fields {
         h.write_str(&f.name);
         h.write_bool(f.is_mut);
