@@ -1867,7 +1867,11 @@ impl<'a> Checker<'a> {
     ) {
         let mut provided = HashSet::new();
         for (fname, fexpr, fspan) in inits {
-            provided.insert(fname.as_str());
+            if !provided.insert(fname.as_str()) {
+                self.diagnostics.push(Diagnostic::error(format!("field `{fname}` initialized more than once"))
+                    .with_code("E0306").with_primary(*fspan, "duplicate field initializer")
+                    .with_help("supply each field exactly once"));
+            }
             if let Some(fdef) = declared.iter().find(|f| f.name == *fname) {
                 let raw_exp = self.lower_hir_type(&fdef.ty);
                 let exp_ty = if g_vars.is_empty() {

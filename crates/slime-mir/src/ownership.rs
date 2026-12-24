@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    BasicBlock, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
+    BasicBlock, ConstValue, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
 };
 use crate::span::{MirDiagnostic, Span};
 use crate::types::{BlockId, LocalId, Type};
@@ -72,20 +72,52 @@ struct ActiveBorrow {
     span: Span,
 }
 
+// A borrow captures its index at creation. A fact at the point of use is
+// insufficient if an assignment or mutable alias could have changed that
+// index in between. Collect only whole-function, single-definition facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexFact {
+    Unseen,
+    Constant(u32),
+    Dynamic,
+}
+
+impl IndexFact {
+    fn define(&mut self, stmt: &Statement) {
+        let value = match (*self, stmt) {
+            (Self::Unseen, Statement::Assign { rvalue: Rvalue::Use(Operand::Const(c)), .. }) => match c {
+                ConstValue::U32(n) => Some(*n),
+                ConstValue::U64(n) => u32::try_from(*n).ok(),
+                ConstValue::I32(n) => u32::try_from(*n).ok(),
+                ConstValue::I64(n) => u32::try_from(*n).ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        *self = value.map_or(Self::Dynamic, Self::Constant);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FlowState {
+struct FlowState<'a> {
+    indices: &'a [IndexFact],
     moves: Vec<MoveState>,
     borrows: BTreeMap<LocalId, ActiveBorrow>,
     heap_allocs: BTreeSet<LocalId>,
 }
 
-impl FlowState {
-    fn entry_for(func: &Function) -> Self {
+impl<'a> FlowState<'a> {
+    fn conflicts(&self, a: &Place, b: &Place) -> bool {
+        places_conflict_with_indices(a, b, self.indices)
+    }
+
+    fn entry_for(func: &Function, indices: &'a [IndexFact]) -> Self {
         let mut moves = vec![MoveState::Uninit; func.locals.len()];
         for m in moves.iter_mut().take(func.param_count) {
             *m = MoveState::Init;
         }
         Self {
+            indices,
             moves,
             borrows: BTreeMap::new(),
             heap_allocs: BTreeSet::new(),
@@ -109,6 +141,7 @@ impl FlowState {
             .copied()
             .collect();
         Self {
+            indices: self.indices,
             moves,
             borrows,
             heap_allocs,
@@ -120,6 +153,10 @@ impl FlowState {
 /// Distinct static struct/tuple fields and distinct enum downcast variants are disjoint.
 /// Dynamic array indices conservatively overlap.
 pub fn places_conflict(a: &Place, b: &Place) -> bool {
+    places_conflict_with_indices(a, b, &[])
+}
+
+fn places_conflict_with_indices(a: &Place, b: &Place, indices: &[IndexFact]) -> bool {
     if a.local != b.local {
         return false;
     }
@@ -130,7 +167,15 @@ pub fn places_conflict(a: &Place, b: &Place) -> bool {
             (Projection::Field(i), Projection::Field(j)) if i == j => {}
             (Projection::Downcast(v1), Projection::Downcast(v2)) if v1 == v2 => {}
             (Projection::Deref, Projection::Deref) => {}
-            (Projection::Index(_), Projection::Index(_)) => return true,
+            (Projection::Index(i), Projection::Index(j)) => {
+                if let (Some(IndexFact::Constant(a)), Some(IndexFact::Constant(b))) =
+                    (indices.get(i.index()), indices.get(j.index()))
+                {
+                    if a != b { return false; }
+                }
+                // Even for a possibly equal index, distinct fields below it
+                // (e.g. rows[i].x and rows[j].y) still cannot overlap.
+            }
             _ => return true,
         }
     }
@@ -335,6 +380,7 @@ fn term_uses_and_def(term: &Terminator) -> (BTreeSet<LocalId>, Option<LocalId>) 
 }
 
 struct Liveness {
+    indices: Vec<IndexFact>,
     live_in: Vec<BTreeSet<LocalId>>,
     live_after_stmt: Vec<Vec<BTreeSet<LocalId>>>,
     live_before_term: Vec<BTreeSet<LocalId>>,
@@ -376,12 +422,15 @@ fn compute_liveness(func: &Function) -> Liveness {
         }
     }
 
+    let mut indices = vec![IndexFact::Unseen; func.locals.len()];
+    indices[..func.param_count].fill(IndexFact::Dynamic);
     let mut live_after_stmt = Vec::with_capacity(n);
     let mut live_before_term = Vec::with_capacity(n);
     for b in 0..n {
         let mut cur = live_out[b].clone();
         let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
         if let Some(d) = t_def {
+            indices[d.index()] = IndexFact::Dynamic;
             cur.remove(&d);
         }
         cur.extend(t_uses);
@@ -393,7 +442,11 @@ fn compute_liveness(func: &Function) -> Liveness {
             after[i] = cur.clone();
             let (s_uses, s_def) = stmt_uses_and_def(&stmts[i]);
             if let Some(d) = s_def {
+                indices[d.index()].define(&stmts[i]);
                 cur.remove(&d);
+            }
+            if let Statement::Assign { rvalue: Rvalue::Borrow { mutable: true, place }, .. } = &stmts[i] {
+                indices[place.local.index()] = IndexFact::Dynamic;
             }
             cur.extend(s_uses);
         }
@@ -401,6 +454,7 @@ fn compute_liveness(func: &Function) -> Liveness {
     }
 
     Liveness {
+        indices,
         live_in,
         live_after_stmt,
         live_before_term,
@@ -509,7 +563,7 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
     let n = func.blocks.len();
     let mut in_states: Vec<Option<FlowState>> = vec![None; n];
     let mut out_states: Vec<Option<FlowState>> = vec![None; n];
-    in_states[func.entry_block.index()] = Some(FlowState::entry_for(func));
+    in_states[func.entry_block.index()] = Some(FlowState::entry_for(func, &liveness.indices));
 
     // Fixpoint dataflow without emitting duplicates (emit diagnostics on final pass!).
     let mut worklist = vec![func.entry_block.index()];
@@ -895,7 +949,7 @@ fn check_stmt(
                 operand_places(ea, &mut ps);
                 for p in ps {
                     if let Some(brw) = state.borrows.get(&p.local) {
-                        if places_conflict(&brw.target, table) {
+                        if state.conflicts(&brw.target, table) {
                             diags.push(err(
                                 "E_ALIAS_CONFLICT",
                                 format!(
@@ -905,7 +959,7 @@ fn check_stmt(
                                 *span,
                             ));
                         }
-                    } else if places_conflict(&p, table) {
+                    } else if state.conflicts(&p, table) {
                         diags.push(err(
                             "E_ALIAS_CONFLICT",
                             "table callback extra arg aliases exclusively borrowed table".to_string(),
@@ -933,7 +987,7 @@ fn check_stmt(
                 operand_places(ea, &mut ps);
                 for p in ps {
                     if let Some(brw) = state.borrows.get(&p.local) {
-                        if places_conflict(&brw.target, table) {
+                        if state.conflicts(&brw.target, table) {
                             diags.push(err(
                                 "E_ALIAS_CONFLICT",
                                 format!(
@@ -943,7 +997,7 @@ fn check_stmt(
                                 *span,
                             ));
                         }
-                    } else if places_conflict(&p, table) {
+                    } else if state.conflicts(&p, table) {
                         diags.push(err(
                             "E_ALIAS_CONFLICT",
                             "table pair_mut extra arg aliases exclusively borrowed table".to_string(),
@@ -1183,7 +1237,7 @@ fn check_borrow_exclusivity(
     diags: &mut Vec<MirDiagnostic>,
 ) {
     for brw in state.borrows.values() {
-        if places_conflict(&brw.target, target) && (mutable || brw.mutable) {
+        if state.conflicts(&brw.target, target) && (mutable || brw.mutable) {
             let kind = if mutable { "mutable" } else { "shared" };
             let other = if brw.mutable { "mutable" } else { "shared" };
             diags.push(
@@ -1220,7 +1274,7 @@ fn check_read_exclusivity(
         if brw.borrower == place.local && place.is_plain_local() {
             continue;
         }
-        if brw.mutable && places_conflict(&brw.target, place) {
+        if brw.mutable && state.conflicts(&brw.target, place) {
             diags.push(
                 MirDiagnostic::error(
                     "E_ALIAS_CONFLICT",
@@ -1249,7 +1303,7 @@ fn check_write_exclusivity(
         return;
     }
     for brw in state.borrows.values() {
-        if places_conflict(&brw.target, place) {
+        if state.conflicts(&brw.target, place) {
             let kind = if brw.mutable { "mutable" } else { "shared" };
             diags.push(
                 MirDiagnostic::error(
@@ -1294,7 +1348,7 @@ fn check_call_arg_aliasing(
     for i in 0..resolved.len() {
         for j in (i + 1)..resolved.len() {
             if let (Some((ref pi, mi)), Some((ref pj, mj))) = (&resolved[i], &resolved[j]) {
-                if (*mi || *mj) && places_conflict(pi, pj) {
+                if (*mi || *mj) && state.conflicts(pi, pj) {
                     diags.push(
                         MirDiagnostic::error(
                             "E_ALIAS_CONFLICT",

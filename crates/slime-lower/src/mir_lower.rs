@@ -1249,6 +1249,52 @@ impl<'a> MirLowerCtx<'a> {
         op
     }
 
+    // Evaluate explicit initializers in source order. Only the final
+    // aggregate uses declaration order. A failed `?` must leave later fields
+    // untouched and the already-evaluated owners visible to MIR drop planning.
+    fn named_operands(
+        &mut self,
+        bc: &mut BodyCtx,
+        declared: &[slime_hir::HirField],
+        fields: &[(String, HirExpr, SrcSpan)],
+        record: Option<StructId>,
+    ) -> Vec<Operand> {
+        let mut slots = vec![None; declared.len()];
+        for (name, expr, _) in fields {
+            let Some(index) = declared.iter().position(|f| f.name == *name) else { continue };
+            let mut value = self.lower_expr(bc, expr);
+            if bc.terminated { return Vec::new(); }
+            // Place operands are lazy reads. Freeze the value before a later
+            // initializer can mutate its source or move another field.
+            if matches!(&value, Operand::Copy(p) | Operand::Move(p)
+                if !p.is_plain_local() || !bc.func.locals[p.local.index()].is_temporary)
+            {
+                let span = Self::mir_span(expr.span);
+                let temp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(temp), rvalue: Rvalue::Use(value), span,
+                });
+                value = self.read_place_op(&bc.func, Place::local(temp));
+            }
+            slots[index] = Some(value);
+        }
+        let mut operands = Vec::with_capacity(slots.len());
+        for (index, (field, slot)) in declared.iter().zip(slots).enumerate() {
+            let value = if let Some(value) = slot {
+                value
+            } else if let Some(expr) = &field.default {
+                self.lower_expr(bc, expr)
+            } else if let Some(sid) = record {
+                default_const_for_type(&self.module.structs[sid.index()].fields[index].ty)
+            } else {
+                default_const_for_type(&self.lower_hir_type(&field.ty))
+            };
+            if bc.terminated { return Vec::new(); }
+            operands.push(value);
+        }
+        operands
+    }
+
     fn lower_expr_inner(&mut self, bc: &mut BodyCtx, expr: &HirExpr) -> Operand {
         let span = Self::mir_span(expr.span);
         match &expr.kind {
@@ -1440,18 +1486,9 @@ impl<'a> MirLowerCtx<'a> {
                     } else {
                         return self.unsupported_value(span, "missing concrete struct type");
                     };
-                    let sdef = self.hir.structs[did].clone();
-                    let mut ops = Vec::new();
-                    for fdef in &sdef.fields {
-                        if let Some((_, val, _)) = fields.iter().find(|(n, _, _)| n == &fdef.name) {
-                            ops.push(self.lower_expr(bc, val));
-                        } else if let Some(ref def_expr) = fdef.default {
-                            ops.push(self.lower_expr(bc, def_expr));
-                        } else {
-                            let field = &self.module.structs[sid.index()].fields[ops.len()];
-                            ops.push(default_const_for_type(&field.ty));
-                        }
-                    }
+                    let declared = self.hir.structs[did].fields.clone();
+                    let ops = self.named_operands(bc, &declared, fields, Some(sid));
+                    if bc.terminated { return Operand::Const(ConstValue::Unit); }
                     let tmp = bc.new_temp(Type::Struct(sid), span);
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),
@@ -1467,21 +1504,11 @@ impl<'a> MirLowerCtx<'a> {
                     let Some(&eid) = self.enum_map.get(enum_did) else {
                         return Operand::Const(ConstValue::Unit);
                     };
-                    let mut ops = Vec::new();
-                    if let Some(v) = self.hir.enums[enum_did].variants.get(*vidx).cloned() {
-                        if let HirVariantKind::Struct(vfields) = v.kind {
-                            for fdef in &vfields {
-                                if let Some((_, val, _)) =
-                                    fields.iter().find(|(n, _, _)| n == &fdef.name)
-                                {
-                                    ops.push(self.lower_expr(bc, val));
-                                } else {
-                                    let fty = self.lower_hir_type(&fdef.ty);
-                                    ops.push(default_const_for_type(&fty));
-                                }
-                            }
-                        }
-                    }
+                    let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
+                        HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None),
+                        _ => Vec::new(),
+                    };
+                    if bc.terminated { return Operand::Const(ConstValue::Unit); }
                     let tmp = bc.new_temp(Type::Enum(eid), span);
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp),

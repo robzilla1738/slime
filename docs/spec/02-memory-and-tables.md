@@ -27,6 +27,8 @@ Method receiver rules:
 ### 1.3 Deterministic RAII Drops
 - At scope exit, early `return`, loop `break`/`continue`, or variable overwrite, MIR drop insertion emits deterministic destructors in reverse declaration order.
 - Moving a value suppresses its drop at the source location; partial moves track exact initialized fields and drop only the remaining live fields.
+- Explicit field initializers in records and named enum variants evaluate in written order. The completed value uses declaration order for storage. A failing `?` skips later initializers and drops only initialized owners.
+- Returning a cancellation error follows the ordinary return path. Fatal traps do not guarantee unwinding. Resources with fallible cleanup must expose an explicit operation to report failure.
 
 ---
 
@@ -34,8 +36,8 @@ Method receiver rules:
 
 At every program point, an **exclusive mutable access** (`mut`) to a memory place must not overlap with **any other live read or write** to the same place or any aliasing prefix/descendant:
 
-1. **Same root conflict:** `swap(mut a, mut a)` and `update(mut world, world.score)` are compile-time errors.
-2. **Disjoint struct fields are allowed:** `step(mut world.players, mut world.particles)` is **valid** because `.players` and `.particles` are provably disjoint projections.
+1. **Same root conflict:** `swap(mut a, mut a)` and `update(mut world, mut world.score)` are compile-time errors.
+2. **Disjoint struct fields are allowed:** `step(mut world.players, mut world.particles)` is **valid** because `.players` and `.particles` are provably disjoint projections. Distinct fields such as `rows[i].x` and `rows[j].y` remain disjoint even when the indices coincide. Distinct literal array indices such as `a[0]` and `a[2]` also prove disjointness. Bounds checks still apply.
 3. **Dynamic indices and tables:** The compiler treats `xs[i]` and `xs[j]` (or `table.get_mut(a)` and `table.get_mut(b)`) as potentially aliasing unless separated sequentially or accessed through checked pair APIs (`pair_mut`, `for_each_pair_mut`).
 4. **No structural mutation during iteration:** Calling `table.remove(id)`, `table.insert(...)`, or `vec.push(...)` while iterating mutably over that same collection is a **compile-time error**:
 
