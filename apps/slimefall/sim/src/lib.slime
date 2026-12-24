@@ -1,0 +1,2221 @@
+//! SLIMEFALL rules: the ship, the slime's creatures, weapons, missions and
+//! progress. Nothing here draws; `sf_show` reads this state and paints it.
+use sf_engine.{Rng, rng, sat, lerpf, sstep, fsin, fcos, fl_i, wrap_angle, wrapd, mix3, norm3, cross3, height_at, goo_at, basis, Env, HEAT, TAU, PI}
+use sf_world.{env_for, Site, build_rows, flatten, find_site, goo_tick, goo_pour, goo_ignite, GooStep}
+use sf_audio.{Synth, new_synth, play, S_LASER, S_SPLAT, S_BOOM, S_BIGBOOM, S_MISSILE, S_DROP, S_WHOOMP, S_PICKUP, S_CLICK, S_BACK, S_HURT, S_ALARM, S_LOCK, S_ROAR, S_GLOB, S_RESCUE, S_WIN, S_LOSE, S_ROLL, S_CHAIN}
+
+// Creatures and things standing in the world.
+pub const HIVE: u32 = 1u32
+pub const SPITTER: u32 = 2u32
+pub const DRONE: u32 = 3u32
+pub const LEAPER: u32 = 4u32
+pub const POD: u32 = 5u32
+pub const CARRIER: u32 = 6u32
+pub const WYRM: u32 = 7u32
+pub const QUEEN: u32 = 8u32
+pub const CRATE: u32 = 9u32
+
+// Shots.
+pub const BOLT: u32 = 1u32
+pub const ROCKET: u32 = 2u32
+pub const FIREBOMB: u32 = 3u32
+pub const GLOB: u32 = 4u32
+pub const ORB: u32 = 5u32
+
+// Particles.
+pub const SPARK: u32 = 1u32
+pub const SMOKE: u32 = 2u32
+pub const DROP: u32 = 3u32
+pub const FLAME: u32 = 4u32
+pub const RING: u32 = 5u32
+
+// Screens.
+pub const TITLE: u32 = 0u32
+pub const MAPS: u32 = 1u32
+pub const BRIEF: u32 = 2u32
+pub const PLAY: u32 = 3u32
+pub const RESULT: u32 = 4u32
+pub const HANGAR: u32 = 5u32
+pub const OPTIONS: u32 = 6u32
+pub const ENDING: u32 = 7u32
+pub const HOWTO: u32 = 8u32
+
+// Phases of a mission.
+pub const ARRIVE: u32 = 0u32
+pub const FIGHT: u32 = 1u32
+pub const WON: u32 = 2u32
+pub const DEAD: u32 = 3u32
+pub const LOST: u32 = 4u32
+
+// Mission kinds.
+pub const CAMPAIGN: u32 = 0u32
+pub const OUTBREAK: u32 = 1u32
+pub const DEMO: u32 = 2u32
+
+@copy
+pub struct Ent {
+    pub kind: u32,
+    pub p: vec3,
+    pub v: vec3,
+    pub hp: f32,
+    pub max: f32,
+    pub r: f32,
+    pub t: f32,
+    pub a: f32,
+    pub b: f32,
+    pub yaw: f32,
+    pub flash: f32,
+    pub seed: f32,
+    pub st: u32,
+    pub fire: f32,
+}
+
+@copy
+pub struct Shot {
+    pub kind: u32,
+    pub p: vec3,
+    pub v: vec3,
+    pub t: f32,
+    pub dmg: f32,
+    pub tgt: Option<Id<Ent>>,
+    pub seed: f32,
+}
+
+@copy
+pub struct Part {
+    pub kind: u32,
+    pub p: vec3,
+    pub v: vec3,
+    pub t: f32,
+    pub life: f32,
+    pub r0: f32,
+    pub r1: f32,
+    pub c: vec3,
+    pub seed: f32,
+}
+
+/// A score that floats up from where it was earned.
+@copy
+pub struct Pop { pub p: vec3, pub t: f32, pub n: u32 }
+
+/// A creature that wants to exist by the end of the frame.
+@copy
+pub struct Birth { pub kind: u32, pub p: vec3, pub v: vec3, pub seed: f32 }
+
+/// Effects, sound and side effects that anything in the world may cause.
+pub struct Fx {
+    pub parts: table<Part>,
+    pub syn: Synth,
+    pub r: Rng,
+    pub pops: [Pop; 10],
+    pub popi: u32,
+    pub births: [Birth; 12],
+    pub nbirth: u32,
+    pub ear: vec3,
+    pub ear_r: vec3,
+    pub shake: f32,
+    pub flash: vec3,
+    pub hurt: f32,
+    pub score: u32,
+    pub chain: f32,
+    pub chain_t: f32,
+    pub kills: u32,
+    pub crystals: u32,
+    /// Fresh light from the last big blast.
+    pub lamp: vec3,
+    pub lamp_t: f32,
+    pub slow: f32,
+    pub beam_on: f32,
+    pub beam_a: vec3,
+    pub beam_b: vec3,
+}
+
+@copy
+pub struct Player {
+    pub p: vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub yr: f32,
+    pub speed: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub hull: f32,
+    pub hull_max: f32,
+    pub shield: f32,
+    pub shield_max: f32,
+    pub wait: f32,
+    pub boost: f32,
+    pub boosting: bool,
+    pub spin: f32,
+    pub spin_dir: f32,
+    pub gun: f32,
+    pub side: f32,
+    pub rockets: f32,
+    pub rocket_max: f32,
+    pub rocket_cd: f32,
+    pub bombs: f32,
+    pub bomb_max: f32,
+    pub bomb_cd: f32,
+    pub hit: f32,
+    pub scrape: f32,
+    pub firing: f32,
+}
+
+@copy
+pub struct Cam {
+    pub p: vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub fov: f32,
+}
+
+/// What is kept between visits.
+@copy
+pub struct Profile {
+    pub open: u32,
+    pub credits: u32,
+    pub best: [u32; 6],
+    pub medal: [u32; 6],
+    pub up: [u32; 6],
+    pub outbreak: u32,
+    pub invert: bool,
+    pub music: u32,
+    pub effects: u32,
+    pub auto_fire: bool,
+    pub quality: u32,
+    pub seen: bool,
+}
+
+@copy
+pub struct Ptr {
+    pub id: f32,
+    pub x: f32,
+    pub y: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub on: bool,
+    pub began: bool,
+    pub ended: bool,
+    /// 0 free, 1 stick, 2 and up a button.
+    pub role: u32,
+}
+
+pub struct Game {
+    pub ents: table<Ent>,
+    pub shots: table<Shot>,
+    pub fx: Fx,
+    pub p: Player,
+    pub cam: Cam,
+    pub prof: Profile,
+    pub time: f32,
+    pub dt: f32,
+    pub screen: u32,
+    pub came_from: u32,
+    pub fade: f32,
+    pub screen_t: f32,
+    // Mission.
+    pub world: u32,
+    pub mode: u32,
+    pub paused: bool,
+    pub phase: u32,
+    pub phase_t: f32,
+    pub stage: u32,
+    pub goal: u32,
+    pub left: u32,
+    pub total: u32,
+    pub clock: f32,
+    pub growth: f32,
+    pub spread: f32,
+    pub limit: f32,
+    pub burnt: f32,
+    pub burning: f32,
+    pub land_acc: u32,
+    pub inf_acc: u32,
+    pub burn_acc: u32,
+    pub band: u32,
+    pub ember: vec3,
+    pub ember_t: f32,
+    pub lost_pods: u32,
+    pub saved: u32,
+    pub wave: u32,
+    pub spawn_t: f32,
+    pub leap_t: f32,
+    pub alarm_t: f32,
+    pub msg: u32,
+    pub msg_t: f32,
+    pub tip: u32,
+    pub tip_t: f32,
+    pub tips_done: u32,
+    pub boss: Option<Id<Ent>>,
+    pub boss_hp: f32,
+    pub trail: [vec3; 96],
+    pub trail_n: u32,
+    pub trail_d: f32,
+    pub boss_dmg: f32,
+    pub goo_t: f32,
+    pub hives: u32,
+    pub drones: u32,
+    pub pass_t: f32,
+    pub peak: f32,
+    pub pilot: bool,
+    pub launch: bool,
+    pub clouds: u32,
+    pub tether: f32,
+    pub tether_p: vec3,
+    pub lock: Option<Id<Ent>>,
+    pub lock_p: vec3,
+    pub lock_t: f32,
+    pub lock_r: f32,
+    pub lead_p: vec3,
+    pub in_cone: bool,
+    // World build.
+    pub sites: [Site; 12],
+    pub nsite: u32,
+    pub row: u32,
+    pub built: u32,
+    pub seed: u32,
+    // Results.
+    pub r_score: u32,
+    pub r_medal: u32,
+    pub r_credits: u32,
+    pub r_best: bool,
+    pub r_won: bool,
+    // Input.
+    pub ptr: [Ptr; 6],
+    pub keys: u32,
+    pub hit: u32,
+    pub touch: bool,
+    pub mx: f32,
+    pub my: f32,
+    pub mb: u32,
+    pub mouse_t: f32,
+    pub focus: u32,
+    pub items: u32,
+    pub stick_x: f32,
+    pub stick_y: f32,
+    pub want_fire: bool,
+    pub want_rocket: bool,
+    pub want_bomb: bool,
+    pub want_boost: bool,
+    pub want_spin: f32,
+    pub save_now: bool,
+    // Picture.
+    pub w: u32,
+    pub h: u32,
+    pub s: f32,
+    pub il: f32,
+    pub it: f32,
+    pub ir: f32,
+    pub ib: f32,
+    pub res: u32,
+    pub cap: u32,
+    pub cap_t: f32,
+    pub cost: f32,
+    pub calm: f32,
+}
+
+@no_alloc
+pub fn blank_profile() -> Profile {
+    Profile {
+        open: 1u32, credits: 0u32, best: [0u32; 6], medal: [0u32; 6], up: [0u32; 6], outbreak: 0u32,
+        invert: false, music: 7u32, effects: 8u32, auto_fire: true, quality: 0u32, seen: false
+    }
+}
+
+@no_alloc
+fn fresh_player(up: [u32; 6]) -> Player {
+    let hull = 100.0 + up[3].to_f32() * 25.0
+    let shield = 60.0 + up[4].to_f32() * 20.0
+    let rk = 4.0 + up[1].to_f32()
+    let bm = 3.0 + up[2].to_f32()
+    Player {
+        p: vec3(512.0, 90.0, 512.0), yaw: 0.0, pitch: 0.0, roll: 0.0, yr: 0.0, speed: 42.0, sx: 0.0, sy: 0.0,
+        hull: hull, hull_max: hull, shield: shield, shield_max: shield, wait: 0.0, boost: 1.0, boosting: false,
+        spin: 0.0, spin_dir: 1.0, gun: 0.0, side: 1.0, rockets: rk, rocket_max: rk, rocket_cd: 0.0,
+        bombs: bm, bomb_max: bm, bomb_cd: 0.0, hit: 0.0, scrape: 0.0, firing: 0.0
+    }
+}
+
+pub fn new_game(seed: u32) -> Game {
+    let z = vec3(0.0, 0.0, 0.0)
+    Game {
+        ents: table.<Ent>.with_capacity(64), shots: table.<Shot>.with_capacity(256),
+        fx: Fx {
+            parts: table.<Part>.with_capacity(640), syn: new_synth(), r: rng(seed),
+            pops: [Pop { p: z, t: 0.0, n: 0u32 }; 10], popi: 0u32,
+            births: [Birth { kind: 0u32, p: z, v: z, seed: 0.0 }; 12], nbirth: 0u32,
+            ear: z, ear_r: vec3(1.0, 0.0, 0.0), shake: 0.0, flash: z, hurt: 0.0,
+            score: 0u32, chain: 1.0, chain_t: 0.0, kills: 0u32, crystals: 0u32, lamp: z, lamp_t: 0.0, slow: 0.0, beam_on: 0.0, beam_a: z, beam_b: z
+        },
+        p: fresh_player([0u32; 6]),
+        cam: Cam { p: vec3(512.0, 100.0, 490.0), yaw: 0.0, pitch: 0.0, roll: 0.0, fov: 1.0 },
+        prof: blank_profile(), time: 0.0, dt: 0.016, screen: TITLE, came_from: TITLE, fade: 1.0, screen_t: 0.0,
+        world: 0u32, mode: DEMO, paused: false, phase: ARRIVE, phase_t: 0.0, stage: 0u32, goal: 0u32, left: 0u32, total: 0u32,
+        clock: 0.0, growth: 0.0, spread: 0.0, limit: 0.5, burnt: 0.0, burning: 0.0, land_acc: 0u32, inf_acc: 0u32, burn_acc: 0u32,
+        band: 0u32, ember: z, ember_t: 0.0, lost_pods: 0u32, saved: 0u32, wave: 0u32, spawn_t: 5.0, leap_t: 4.0, alarm_t: 0.0,
+        msg: 0u32, msg_t: 0.0, tip: 0u32, tip_t: 0.0, tips_done: 0u32, boss: None, boss_hp: 0.0,
+        trail: [z; 96], trail_n: 0u32, trail_d: 0.0, boss_dmg: 0.0, goo_t: 0.0, hives: 0u32, drones: 0u32, pass_t: 0.0, peak: 0.0, pilot: false, launch: false, clouds: 0u32, tether: 0.0, tether_p: z,
+        lock: None, lock_p: z, lock_t: 0.0, lock_r: 1.0, lead_p: z, in_cone: false,
+        sites: [Site { p: z, r: 0.0 }; 12], nsite: 0u32, row: 0u32, built: 99u32, seed: seed,
+        r_score: 0u32, r_medal: 0u32, r_credits: 0u32, r_best: false, r_won: false,
+        ptr: [Ptr { id: -1.0, x: 0.0, y: 0.0, sx: 0.0, sy: 0.0, on: false, began: false, ended: false, role: 0u32 }; 6],
+        keys: 0u32, hit: 0u32, touch: false, mx: 0.0, my: 0.0, mb: 0u32, mouse_t: 0.0, focus: 0u32, items: 0u32,
+        stick_x: 0.0, stick_y: 0.0, want_fire: false, want_rocket: false, want_bomb: false, want_boost: false, want_spin: 0.0,
+        save_now: false, w: 390u32, h: 844u32, s: 1.0, il: 0.0, it: 0.0, ir: 0.0, ib: 0.0,
+        res: 5u32, cap: 7u32, cap_t: 0.0, cost: 10.0, calm: 0.0
+    }
+}
+
+// ---------------------------------------------------------------- small helpers
+
+/// Shortest vector from a to b on the wrapping map.
+@no_alloc
+pub fn to_vec(a: vec3, b: vec3) -> vec3 { vec3(wrapd(b.x - a.x), b.y - a.y, wrapd(b.z - a.z)) }
+
+@no_alloc
+pub fn wrap_pos(p: vec3) -> vec3 {
+    let mut x = p.x
+    let mut z = p.z
+    if x < 0.0 { x += 1024.0 }
+    if x >= 1024.0 { x -= 1024.0 }
+    if z < 0.0 { z += 1024.0 }
+    if z >= 1024.0 { z -= 1024.0 }
+    vec3(x, p.y, z)
+}
+
+@no_alloc
+fn sound(mut f: Fx, kind: u32, p: vec3, vol: f32, pitch: f32) {
+    let d = to_vec(f.ear, p)
+    let q = d.len()
+    let g = 1.0 / (1.0 + q * q * 0.00016)
+    let pan = if q > 1.0 { d.dot(f.ear_r) / q * 0.8 } else { 0.0 }
+    play(mut f.syn, kind, vol * g, pan, pitch)
+}
+
+@no_alloc
+pub fn blip(mut f: Fx, kind: u32) { play(mut f.syn, kind, 0.6, 0.0, 1.0) }
+
+@no_alloc
+fn part(mut f: Fx, kind: u32, p: vec3, v: vec3, life: f32, r0: f32, r1: f32, c: vec3) {
+    let s = f.r.next()
+    let _ = f.parts.try_insert(Part { kind: kind, p: p, v: v, t: 0.0, life: life, r0: r0, r1: r1, c: c, seed: s })
+}
+
+@no_alloc
+fn rdir(mut r: Rng) -> vec3 { norm3(vec3(r.sign(), r.sign(), r.sign()) + vec3(0.0, 0.001, 0.0)) }
+
+/// Fireball: sparks, flame puffs, smoke and a ring.
+@no_alloc
+pub fn blast(mut f: Fx, p: vec3, size: f32) {
+    let n = (6.0 + size * 2.2).trunc_i32()
+    let k = if n > 22 { 22i32 } else { n }
+    for i in 0i32..k {
+        let d = rdir(mut f.r)
+        let u = f.r.next()
+        part(mut f, FLAME, p + d * (size * 0.3), d * (size * (1.0 + 2.2 * u)), 0.45 + 0.5 * u, size * 0.35, size * (0.7 + 0.5 * u), vec3(1.0, 0.55, 0.16))
+        if i % 2i32 == 0i32 {
+            part(mut f, SPARK, p, d * (size * 5.0 + 12.0 * u), 0.4 + 0.5 * u, 0.5 + size * 0.06, 0.05, vec3(1.0, 0.75, 0.35))
+        }
+        if i % 3i32 == 0i32 {
+            part(mut f, SMOKE, p + d * (size * 0.5), d * (size * 0.6) + vec3(0.0, 3.0 + size * 0.3, 0.0), 1.2 + u, size * 0.5, size * 1.3, vec3(0.20, 0.17, 0.16))
+        }
+    }
+    part(mut f, SPARK, p, vec3(0.0, 0.0, 0.0), 0.22, size * 1.7, size * 2.6, vec3(1.0, 0.85, 0.6))
+    if size > 4.0 { part(mut f, RING, p, vec3(0.0, 0.0, 0.0), 0.6, size * 0.4, size * 4.0, vec3(1.0, 0.7, 0.35)) }
+    let d = to_vec(f.ear, p).len()
+    let s = size * 0.05 / (1.0 + d * 0.02)
+    if s > f.shake { f.shake = s }
+    if size > 3.0 {
+        f.lamp = p
+        f.lamp_t = 1.0
+    }
+    sound(mut f, if size > 7.0 { S_BIGBOOM } else { S_BOOM }, p, 0.35 + size * 0.05, 1.25 - sat(size * 0.05) * 0.5)
+}
+
+/// Slime splatter.
+@no_alloc
+pub fn splat(mut f: Fx, p: vec3, size: f32, n: u32) {
+    for i in 0u32..n {
+        let d = rdir(mut f.r)
+        let u = f.r.next()
+        part(mut f, DROP, p + d * (size * 0.4), d * (6.0 + size * 2.5 * u) + vec3(0.0, 5.0 + 4.0 * u, 0.0), 0.8 + 0.7 * u, size * (0.12 + 0.18 * u), 0.05, vec3(0.4, 1.0, 0.2))
+    }
+}
+
+/// Add to the score, growing the chain.
+@no_alloc
+pub fn award(mut f: Fx, p: vec3, points: u32) {
+    let n = points * f.chain.trunc_i32().to_u32()
+    f.score += n
+    f.chain_t = 5.0
+    let old = f.chain.trunc_i32()
+    f.chain = clamp(f.chain + 0.34, 1.0, 9.9)
+    if f.chain.trunc_i32() > old { play(mut f.syn, S_CHAIN, 0.4, 0.0, 0.8 + f.chain * 0.08) }
+    f.pops[f.popi % 10u32] = Pop { p: p, t: 1.3, n: n }
+    f.popi = (f.popi + 1u32) % 10u32
+}
+
+@no_alloc
+fn bear(mut f: Fx, kind: u32, p: vec3, v: vec3, seed: f32) {
+    if f.nbirth < 12u32 {
+        f.births[f.nbirth] = Birth { kind: kind, p: p, v: v, seed: seed }
+        f.nbirth += 1u32
+    }
+}
+
+@no_alloc
+fn floor_y(hgt: [f32], water: f32, p: vec3) -> f32 {
+    let h = height_at(hgt, p.x + 1024.0, p.z + 1024.0)
+    if h < water { water } else { h }
+}
+
+// ---------------------------------------------------------------- missions
+
+/// What a stage of a world asks for: (goal kind, how many).
+@no_alloc
+pub fn stage_of(world: u32, stage: u32) -> (u32, u32) {
+    match world * 4u32 + stage {
+        0u32 => (HIVE, 3u32),
+        4u32 => (POD, 3u32),
+        5u32 => (HIVE, 3u32),
+        8u32 => (HIVE, 3u32),
+        9u32 => (WYRM, 1u32),
+        12u32 => (POD, 3u32),
+        13u32 => (HIVE, 4u32),
+        16u32 => (CARRIER, 3u32),
+        17u32 => (HIVE, 3u32),
+        20u32 => (HIVE, 4u32),
+        21u32 => (QUEEN, 1u32),
+        _ => (0u32, 0u32)
+    }
+}
+
+@no_alloc
+pub fn set_screen(mut g: Game, s: u32) {
+    g.came_from = g.screen
+    g.screen = s
+    g.screen_t = 0.0
+    g.focus = 0u32
+    g.paused = false
+    if s != PLAY { g.fx.syn.want_song = 6u32 }
+}
+
+/// Leave the mission; the world lives on behind the menus.
+@no_alloc
+pub fn quit(mut g: Game) {
+    g.mode = DEMO
+    g.goal = 0u32
+    g.boss = None
+    set_screen(mut g, TITLE)
+}
+
+/// Ask for a world. The build then runs a few rows a frame.
+@no_alloc
+pub fn begin_world(mut g: Game, world: u32, mode: u32) {
+    g.world = world
+    g.mode = mode
+    g.row = 0u32
+    g.nsite = 0u32
+    g.built = 99u32
+    g.total = 0u32
+    g.stage = 0u32
+    g.ents.retain_mut(|mut e| false)
+    g.shots.retain_mut(|mut s| false)
+    g.fx.parts.retain_mut(|mut s| false)
+    g.phase = ARRIVE
+    g.phase_t = 0.0
+}
+
+/// How much of the world is ready, 0 to 1.
+@no_alloc
+pub fn progress(g: Game) -> f32 { g.row.to_f32() / 3328.0 }
+
+/// Build `n` more rows of the current world.
+@no_alloc
+pub fn build_more(mut g: Game, n: u32, mut hgt: [f32], mut col: [u32], mut goo: [f32]) {
+    if g.row >= 3328u32 { return }
+    if g.row == 0u32 { for i in 0usize..goo.len() { goo[i] = 0.0 } }
+    let mut m = n
+    // Stop at the end of the heights so the sites can be cut into them.
+    if g.row < 1024u32 && g.row + m > 1024u32 { m = 1024u32 - g.row }
+    if g.row + m > 3328u32 { m = 3328u32 - g.row }
+    build_rows(g.world, g.row, m, g.sites, mut hgt, mut col)
+    g.row += m
+    if g.row == 1024u32 {
+        g.seed = g.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let mut r = rng(g.seed)
+        let water = env_for(g.world).water
+        g.nsite = 0u32
+        while g.nsite < 10u32 {
+            let q = find_site(mut r, mut hgt, water, g.sites, g.nsite, 190.0)
+            g.sites[g.nsite] = Site { p: q, r: 26.0 }
+            g.nsite += 1u32
+            flatten(mut hgt, q, 26.0, 0.0)
+        }
+    }
+    if g.row >= 3328u32 { g.built = g.world }
+}
+
+/// Put the ship on the finished world and start.
+@no_alloc
+pub fn begin_mission(mut g: Game, mut goo: [f32], hgt: [f32]) {
+    let e = env_for(g.world)
+    g.p = fresh_player(g.prof.up)
+    g.p.p = vec3(g.sites[0].p.x - 210.0, 0.0, g.sites[0].p.z - 170.0)
+    g.p.p = wrap_pos(g.p.p)
+    g.p.p.y = floor_y(hgt, e.water, g.p.p) + 44.0
+    let d = to_vec(g.p.p, g.sites[0].p)
+    g.p.yaw = atan2(d.x, d.z)
+    g.cam.p = g.p.p - vec3(fsin(g.p.yaw) * 60.0, -30.0, fcos(g.p.yaw) * 60.0)
+    g.cam.yaw = g.p.yaw
+    g.cam.pitch = -0.2
+    g.cam.roll = 0.0
+    g.phase = ARRIVE
+    g.phase_t = 0.0
+    g.stage = 0u32
+    g.clock = 0.0
+    g.spread = 0.0
+    g.burnt = 0.0
+    g.burning = 0.0
+    g.band = 0u32
+    g.lost_pods = 0u32
+    g.saved = 0u32
+    g.wave = 0u32
+    g.spawn_t = 7.0
+    g.leap_t = 6.0
+    g.alarm_t = 0.0
+    g.boss = None
+    g.fx.beam_on = 0.0
+    g.tether = 0.0
+    g.lock = None
+    g.lock_t = 0.0
+    g.ember_t = 0.0
+    g.tip_t = 0.0
+    g.tips_done = 0u32
+    g.trail_n = 0u32
+    g.fx.score = 0u32
+    g.fx.chain = 1.0
+    g.fx.chain_t = 0.0
+    g.fx.kills = 0u32
+    g.fx.crystals = 0u32
+    g.fx.hurt = 0.0
+    g.fx.shake = 0.0
+    g.fx.nbirth = 0u32
+    g.fx.slow = 0.0
+    for i in 0u32..10u32 { g.fx.pops[i].t = 0.0 }
+    g.limit = if g.mode == OUTBREAK { 0.45 } else { 0.42 }
+    g.fx.syn.want_song = g.world
+    for i in 0u32..65536u32 {
+        goo[i] = 0.0
+        goo[65536u32 + i] = 0.0
+        goo[131072u32 + i] = 0.0
+    }
+    open_stage(mut g, mut goo, hgt)
+}
+
+@no_alloc
+fn open_stage(mut g: Game, mut goo: [f32], hgt: [f32]) {
+    let (kind, n) = if g.mode == CAMPAIGN { stage_of(g.world, g.stage) } else { (HIVE, 3u32) }
+    g.goal = kind
+    g.left = n
+    g.total = n
+    let base = g.stage * 4u32
+    let water = env_for(g.world).water
+    for i in 0u32..n {
+        let s = g.sites[(base + i) % 10u32].p
+        let p = vec3(s.x, floor_y(hgt, water, s), s.z)
+        if kind == HIVE { plant_hive(mut g, mut goo, p, i) }
+        if kind == POD {
+            add_ent(mut g, POD, p, vec3(0.0, 0.0, 0.0), i.to_f32())
+            goo_pour(mut goo, p.x + 58.0, p.z + 20.0, 26.0, 1.0)
+        }
+        if kind == CARRIER { add_ent(mut g, CARRIER, p + vec3(0.0, 46.0, 0.0), vec3(0.0, 0.0, 0.0), i.to_f32()) }
+        if kind == QUEEN {
+            goo_pour(mut goo, p.x, p.z, 90.0, 1.0)
+            g.boss = add_ent(mut g, QUEEN, p, vec3(0.0, 0.0, 0.0), 0.5)
+        }
+        if kind == WYRM {
+            let q = p - vec3(0.0, 30.0, 0.0)
+            g.boss = add_ent(mut g, WYRM, q, vec3(0.0, 30.0, 0.0), 0.5)
+            for k in 0u32..96u32 { g.trail[k] = q - vec3(0.0, k.to_f32() * 1.5, 0.0) }
+        }
+    }
+    // Worlds with pods or carriers first still have slime to burn.
+    if kind == QUEEN || kind == WYRM {
+        g.fx.syn.want_song = 7u32
+        sound(mut g.fx, S_ROAR, g.p.p, 1.0, 0.8)
+        g.fx.shake = 0.8
+    }
+    g.growth = 0.05 + 0.012 * g.world.to_f32()
+    if g.mode == OUTBREAK { g.growth = 0.06 + 0.008 * g.wave.to_f32() }
+    g.msg = kind
+    g.msg_t = 4.0
+}
+
+@no_alloc
+fn plant_hive(mut g: Game, mut goo: [f32], p: vec3, i: u32) {
+    let _ = add_ent(mut g, HIVE, p, vec3(0.0, 0.0, 0.0), 0.13 + 0.21 * i.to_f32())
+    goo_pour(mut goo, p.x, p.z, 34.0 + 3.0 * g.world.to_f32(), 1.0)
+    let guns = if g.mode == DEMO { 1u32 } else if g.world == 0u32 && g.mode == CAMPAIGN { i } else { 2u32 + g.world / 3u32 }
+    for k in 0u32..guns {
+        let a = k.to_f32() * 2.3 + p.x
+        let _ = add_ent(mut g, SPITTER, vec3(p.x + fsin(a) * 25.0, p.y, p.z + fcos(a) * 25.0), vec3(0.0, 0.0, 0.0), a)
+    }
+}
+
+@no_alloc
+fn add_ent(mut g: Game, kind: u32, p: vec3, v: vec3, seed: f32) -> Option<Id<Ent>> {
+    let hard = 1.0 + 0.16 * g.world.to_f32() + 0.10 * g.wave.to_f32()
+    let (hp, r) = match kind {
+        1u32 => (150.0 * hard, 12.0),
+        2u32 => (26.0 * hard, 4.0),
+        3u32 => (16.0 * hard, 3.0),
+        4u32 => (12.0 * hard, 3.2),
+        5u32 => (100.0, 4.0),
+        6u32 => (240.0 * hard, 12.0),
+        7u32 => (820.0, 7.0),
+        8u32 => (1500.0, 20.0),
+        _ => (1.0, 5.0)
+    }
+    let made = g.ents.try_insert(Ent {
+        kind: kind, p: wrap_pos(p), v: v, hp: hp, max: hp, r: r, t: 0.0, a: seed * 7.0 % 3.0, b: 0.0,
+        yaw: seed * 6.28, flash: 0.0, seed: seed, st: 0u32, fire: 0.0
+    })
+    match made {
+        Ok(id) => Some(id),
+        Err(e) => None
+    }
+}
+
+// ---------------------------------------------------------------- creatures
+
+/// The point worth shooting at.
+@no_alloc
+pub fn centre(e: Ent) -> vec3 {
+    match e.kind {
+        1u32 => e.p + vec3(0.0, 7.0, 0.0),
+        2u32 => e.p + vec3(0.0, 6.5, 0.0),
+        5u32 => e.p + vec3(0.0, 2.0, 0.0),
+        8u32 => e.p + vec3(0.0, 17.0, 0.0),
+        _ => e.p
+    }
+}
+
+@no_alloc
+pub fn hostile(kind: u32) -> bool { kind != POD && kind != CRATE }
+
+@no_alloc
+fn shoot(mut shots: table<Shot>, kind: u32, p: vec3, v: vec3, life: f32, dmg: f32, seed: f32) {
+    let _ = shots.try_insert(Shot { kind: kind, p: p, v: v, t: life, dmg: dmg, tgt: None, seed: seed })
+}
+
+/// Lob a glob so that it lands where the ship is going.
+@no_alloc
+fn lob(mut f: Fx, mut shots: table<Shot>, from: vec3, pl: Player, dmg: f32) {
+    let d0 = to_vec(from, pl.p)
+    let q = clamp(d0.len() / 78.0, 0.7, 2.6)
+    let fw = vec3(fsin(pl.yaw) * fcos(pl.pitch), fsin(pl.pitch), fcos(pl.yaw) * fcos(pl.pitch))
+    let miss = 5.0 + 5.0 * f.r.next()
+    let d = d0 + fw * (pl.speed * q * 0.85) + vec3(f.r.sign(), f.r.sign() * 0.6, f.r.sign()) * miss
+    shoot(mut shots, GLOB, from, d * (1.0 / q) + vec3(0.0, 11.0 * q, 0.0), 4.5, dmg, f.r.next())
+    let u1 = f.r.next()
+    sound(mut f, S_GLOB, from, 0.6, 0.8 + 0.4 * u1)
+}
+
+@no_alloc
+fn aim_orb(mut f: Fx, mut shots: table<Shot>, from: vec3, pl: Player, speed: f32, spread: f32, dmg: f32) {
+    let d0 = to_vec(from, pl.p)
+    let q = d0.len() / speed
+    let fw = vec3(fsin(pl.yaw) * fcos(pl.pitch), fsin(pl.pitch), fcos(pl.yaw) * fcos(pl.pitch))
+    let d = norm3(d0 + fw * (pl.speed * q * 0.7)) + vec3(f.r.sign(), f.r.sign(), f.r.sign()) * spread
+    shoot(mut shots, ORB, from, norm3(d) * speed, 4.0, dmg, f.r.next())
+}
+
+/// One frame of a creature's life.
+@no_alloc
+fn think(mut e: Ent, mut f: Fx, mut shots: table<Shot>, pl: Player, world: u32, calm: bool, hgt: [f32], water: f32, mut goo: [f32], dt: f32) {
+    e.t += dt
+    if e.flash > 0.0 { e.flash -= dt * 6.0 }
+    e.fire -= dt
+    let d = to_vec(e.p, pl.p)
+    let dist = d.len()
+    let hard = 1.0 + 0.10 * world.to_f32()
+    match e.kind {
+        1u32 => {
+            goo_pour(mut goo, e.p.x, e.p.z, 15.0, 0.6 * dt)
+            let gi = ((fl_i(e.p.z * 0.25)) & 255).to_u32() * 256u32 + ((fl_i(e.p.x * 0.25)) & 255).to_u32()
+            if goo[65536u32 + gi] > 0.05 {
+                e.hp -= 16.0 * dt
+                e.b = 1.0
+            } else if e.b > 0.0 { e.b -= dt }
+            e.a -= dt
+            if e.a <= 0.0 && !calm {
+                e.a = 8.5 / hard
+                let u2 = f.r.next()
+                if dist < 420.0 { bear(mut f, DRONE, e.p + vec3(0.0, 18.0, 0.0), vec3(0.0, 22.0, 0.0), u2) }
+            }
+            if e.fire <= 0.0 && dist < 190.0 && !calm {
+                e.fire = 3.4 / hard
+                lob(mut f, mut shots, e.p + vec3(0.0, 15.0, 0.0), pl, 13.0)
+            }
+        },
+        2u32 => {
+            e.yaw = e.yaw + wrap_angle(atan2(d.x, d.z) - e.yaw) * sat(dt * 3.0)
+            if e.fire <= 0.0 && dist < 170.0 && !calm {
+                e.fire = (2.6 + e.a * 0.4) / hard
+                e.b = 1.0
+                lob(mut f, mut shots, e.p + vec3(0.0, 8.0, 0.0), pl, 10.0)
+            }
+            if e.b > 0.0 { e.b -= dt * 2.5 }
+        },
+        3u32 => {
+            // Weave around a point just ahead of the ship.
+            let fw = vec3(fsin(pl.yaw), 0.0, fcos(pl.yaw))
+            let side = vec3(fw.z, 0.0, 0.0 - fw.x)
+            let ph = e.t * 0.9 + e.seed * TAU
+            let want = d + fw * (46.0 + 26.0 * fsin(ph * 0.7)) + side * (30.0 * fsin(ph)) + vec3(0.0, 5.0 + 9.0 * fsin(ph * 1.3), 0.0)
+            let far = want.len()
+            let vmax = if far > 90.0 { 74.0 } else { 40.0 + 4.0 * hard }
+            let goal = norm3(want) * vmax
+            e.v = e.v + (goal - e.v) * sat(dt * 1.6)
+            e.p = wrap_pos(e.p + e.v * dt)
+            let g = floor_y(hgt, water, e.p) + 6.0
+            if e.p.y < g {
+                e.p.y = g
+                if e.v.y < 0.0 { e.v.y = 8.0 }
+            }
+            e.yaw = atan2(d.x, d.z)
+            if e.fire <= 0.0 && e.t > 1.5 && dist < 150.0 && dist > 14.0 && !calm {
+                e.fire = (2.8 + 1.4 * f.r.next()) / hard
+                aim_orb(mut f, mut shots, e.p, pl, 88.0, 0.05, 8.0)
+                sound(mut f, S_GLOB, e.p, 0.4, 1.5)
+            }
+        },
+        4u32 => {
+            e.v.y -= 34.0 * dt
+            e.p = wrap_pos(e.p + e.v * dt)
+            if e.v.y < 0.0 && e.p.y < floor_y(hgt, water, e.p) {
+                e.hp = -1000.0
+                splat(mut f, e.p, 3.0, 7u32)
+                goo_pour(mut goo, e.p.x, e.p.z, 9.0, 0.8)
+            }
+        },
+        5u32 => {
+            let gi = ((fl_i(e.p.z * 0.25)) & 255).to_u32() * 256u32 + ((fl_i(e.p.x * 0.25)) & 255).to_u32()
+            if goo[gi] > 0.35 {
+                e.hp -= 3.2 * dt
+                e.b = 1.0
+            } else { e.b = 0.0 }
+        },
+        6u32 => {
+            e.yaw += dt * 0.11
+            let fw = vec3(fsin(e.yaw), 0.0, fcos(e.yaw))
+            e.p = wrap_pos(e.p + fw * (15.0 * dt))
+            let g = floor_y(hgt, water, e.p) + 44.0 + 6.0 * fsin(e.t * 0.5)
+            e.p.y += (g - e.p.y) * sat(dt * 0.8)
+            e.a -= dt
+            if e.a <= 0.0 {
+                e.a = 2.4
+                shoot(mut shots, GLOB, e.p - vec3(0.0, 12.0, 0.0), fw * 10.0, 6.0, 12.0, 3.0)
+            }
+            if e.fire <= 0.0 && dist < 210.0 && !calm {
+                e.st += 1u32
+                e.fire = if e.st % 5u32 == 0u32 { 3.0 } else { 0.28 }
+                aim_orb(mut f, mut shots, e.p + vec3(0.0, 4.0, 0.0), pl, 92.0, 0.09, 8.0)
+                sound(mut f, S_GLOB, e.p, 0.5, 1.2)
+            }
+        },
+        7u32 => {
+            // Hunt, overshoot, dive, come back.
+            e.a -= dt
+            if e.a <= 0.0 {
+                e.st = (e.st + 1u32) % 3u32
+                e.a = if e.st == 0u32 { 4.5 } else { 3.2 }
+                if e.st == 0u32 { sound(mut f, S_ROAR, e.p, 1.2, 1.0) }
+            }
+            let fw = vec3(fsin(pl.yaw), 0.0, fcos(pl.yaw))
+            let mut want = d + fw * 40.0
+            if e.st == 1u32 { want = d + fw * 90.0 + vec3(fw.z * 60.0, 34.0, 0.0 - fw.x * 60.0) }
+            if e.st == 2u32 { want = d + fw * 70.0 + vec3(0.0 - fw.z * 50.0, floor_y(hgt, water, e.p) - 26.0 - pl.p.y, fw.x * 50.0) }
+            let sp = (if dist > 160.0 { 82.0 } else { 54.0 }) + (1.0 - e.hp / e.max) * 14.0
+            let dir = norm3(e.v)
+            let nd = norm3(dir + norm3(want) * (dt * 1.7))
+            e.v = nd * sp
+            let old = e.p
+            e.p = wrap_pos(e.p + e.v * dt)
+            let g0 = floor_y(hgt, water, old)
+            let g1 = floor_y(hgt, water, e.p)
+            if (old.y < g0) != (e.p.y < g1) {
+                splat(mut f, vec3(e.p.x, g1, e.p.z), 7.0, 14u32)
+                goo_pour(mut goo, e.p.x, e.p.z, 16.0, 0.9)
+                sound(mut f, S_SPLAT, e.p, 1.2, 0.5)
+                f.shake = 0.4
+            }
+            e.yaw = atan2(e.v.x, e.v.z)
+            if e.fire <= 0.0 && e.p.y > g1 && dist < 190.0 && dist > 20.0 && !calm {
+                e.fire = 1.7 - 0.6 * (1.0 - e.hp / e.max)
+                for k in 0i32..4i32 { aim_orb(mut f, mut shots, e.p + nd * 8.0, pl, 100.0, 0.10, 9.0) }
+                sound(mut f, S_GLOB, e.p, 1.0, 0.6)
+                e.b = 1.0
+            }
+            if e.b > 0.0 { e.b -= dt * 1.6 }
+        },
+        8u32 => {
+            goo_pour(mut goo, e.p.x, e.p.z, 30.0, 0.5 * dt)
+            let rage = 1.0 - e.hp / e.max
+            let mouth = e.p + vec3(0.0, 20.0, 0.0)
+            e.yaw = e.yaw + wrap_angle(atan2(d.x, d.z) - e.yaw) * sat(dt * 1.4)
+            e.a -= dt
+            if e.a <= 0.0 && !calm {
+                e.st = (e.st + 1u32) % 8u32
+                let k = e.st % 4u32
+                e.a = if k == 0u32 { 1.6 } else if k == 2u32 { 3.6 } else { 2.8 }
+                e.fire = 0.5
+                if k == 2u32 {
+                    e.v = norm3(d + vec3(d.z, 0.0, 0.0 - d.x) * 0.5)
+                    sound(mut f, S_ROAR, mouth, 1.3, 0.7)
+                }
+                if k == 3u32 {
+                    let n = 2i32 + (rage * 3.0).trunc_i32()
+                    for j in 0i32..n {
+                        let an = j.to_f32() * 1.9 + e.t
+                        let u3 = f.r.next()
+                        bear(mut f, DRONE, mouth, vec3(fsin(an) * 26.0, 24.0, fcos(an) * 26.0), u3)
+                    }
+                    sound(mut f, S_SPLAT, mouth, 1.2, 0.5)
+                }
+            }
+            let k = e.st % 4u32
+            let open = k == 2u32 || k == 1u32
+            e.b += ((if open { 1.0 } else { 0.15 }) - e.b) * sat(dt * 4.0)
+            f.beam_on = 0.0
+            if calm { return }
+            if k == 1u32 && e.fire <= 0.0 && dist < 420.0 {
+                // A spinning fan of orbs.
+                e.fire = 0.16 - 0.06 * rage
+                let an = e.t * 2.6
+                for j in 0i32..3i32 {
+                    let q = an + j.to_f32() * TAU / 3.0
+                    let up = d.y / (dist + 1.0)
+                    shoot(mut shots, ORB, mouth, norm3(vec3(fsin(q), up, fcos(q))) * 74.0, 5.0, 9.0, f.r.next())
+                }
+                if fl_i(e.t * 6.0) % 2i32 == 0i32 { sound(mut f, S_GLOB, mouth, 0.6, 0.7) }
+            }
+            if k == 2u32 && dist < 420.0 {
+                if e.a < 2.7 {
+                    // The beam sweeps after the ship, a little too slowly.
+                    e.v = norm3(e.v + norm3(d + vec3(0.0, -1.0, 0.0)) * (dt * (1.25 + 0.6 * rage)))
+                    f.beam_on = 1.0
+                    f.beam_a = mouth
+                    f.beam_b = mouth + e.v * 460.0
+                    let along = d.dot(e.v) - 4.0
+                    let off = (d - vec3(0.0, 20.0, 0.0) - e.v * along).len()
+                    if along > 0.0 && off < 7.0 { f.hurt += 42.0 * dt }
+                } else { f.beam_on = 0.3
+                    f.beam_a = mouth
+                    f.beam_b = mouth + e.v * 460.0 }
+            }
+            if k == 0u32 && e.fire <= 0.0 && dist < 300.0 {
+                e.fire = 0.55 - 0.2 * rage
+                lob(mut f, mut shots, mouth, pl, 13.0)
+            }
+        },
+        _ => {
+            // Crates bob, then drift to the ship.
+            let g = floor_y(hgt, water, e.p) + 5.0
+            e.v = e.v * (1.0 - sat(dt * 1.5))
+            if e.p.y < g { e.p.y += (g - e.p.y) * sat(dt * 5.0) }
+            if dist < 62.0 { e.v = e.v + norm3(d) * (dt * 320.0) }
+            e.p = wrap_pos(e.p + e.v * dt)
+            if e.t > 16.0 { e.hp = -1000.0 }
+        }
+    }
+}
+
+/// Apply damage from the player's side.
+@no_alloc
+fn wound(mut e: Ent, mut f: Fx, dmg: f32, at: vec3) {
+    let mut k = dmg
+    if e.kind == QUEEN && e.b < 0.6 { k = dmg * 0.3 }
+    e.hp -= k
+    e.flash = 1.0
+    if dmg > 5.0 || f.r.next() < 0.4 { splat(mut f, at, 1.6, 2u32) }
+}
+
+/// Everything that happens when a creature dies.
+@no_alloc
+fn demise(e: Ent, mut f: Fx, mut goo: [f32]) {
+    if e.hp < -900.0 { return }
+    let c = centre(e)
+    f.kills += 1u32
+    match e.kind {
+        1u32 => {
+            blast(mut f, c, 15.0)
+            splat(mut f, c, 9.0, 22u32)
+            let _ = goo_ignite(mut goo, e.p.x, e.p.z, 46.0, 1.5)
+            award(mut f, c, 1000u32)
+            f.slow = 0.55
+            let u4 = f.r.sign()
+            let u5 = f.r.sign()
+            for k in 0i32..4i32 { bear(mut f, CRATE, c, vec3(u4 * 22.0, 14.0, u5 * 22.0), (k % 4i32).to_f32()) }
+        },
+        2u32 => {
+            blast(mut f, c, 4.0)
+            splat(mut f, c, 4.0, 8u32)
+            let _ = goo_ignite(mut goo, e.p.x, e.p.z, 12.0, 0.7)
+            award(mut f, c, 150u32)
+            let u6 = f.r.next()
+            if f.r.next() < 0.5 { bear(mut f, CRATE, c, vec3(0.0, 10.0, 0.0), fl_i(u6 * 3.9).to_f32()) }
+        },
+        3u32 => {
+            blast(mut f, c, 3.2)
+            splat(mut f, c, 3.5, 6u32)
+            award(mut f, c, 100u32)
+            let u7 = f.r.next()
+            if f.r.next() < 0.45 { bear(mut f, CRATE, c, e.v * 0.4, fl_i(u7 * 3.9).to_f32()) }
+        },
+        4u32 => {
+            splat(mut f, c, 5.0, 12u32)
+            sound(mut f, S_SPLAT, c, 0.9, 0.9)
+            award(mut f, c, 80u32)
+        },
+        6u32 => {
+            blast(mut f, c, 14.0)
+            blast(mut f, c + vec3(6.0, -4.0, 4.0), 8.0)
+            splat(mut f, c, 10.0, 24u32)
+            award(mut f, c, 1200u32)
+            f.slow = 0.55
+            let u8 = f.r.sign()
+            let u9 = f.r.sign()
+            for k in 0i32..4i32 { bear(mut f, CRATE, c, vec3(u8 * 22.0, 8.0, u9 * 22.0), (k % 4i32).to_f32()) }
+        },
+        _ => {}
+    }
+    if e.kind == WYRM || e.kind == QUEEN {
+        blast(mut f, c, 22.0)
+        blast(mut f, c + vec3(9.0, 6.0, 0.0), 12.0)
+        blast(mut f, c - vec3(9.0, -3.0, 4.0), 12.0)
+        splat(mut f, c, 16.0, 40u32)
+        let _ = goo_ignite(mut goo, e.p.x, e.p.z, 80.0, 3.0)
+        award(mut f, c, 5000u32)
+        f.slow = 1.4
+        f.flash = vec3(1.0, 1.0, 1.0)
+        f.beam_on = 0.0
+    }
+}
+
+// ---------------------------------------------------------------- input
+
+pub const K_LEFT: u32 = 1u32
+pub const K_RIGHT: u32 = 2u32
+pub const K_UP: u32 = 4u32
+pub const K_DOWN: u32 = 8u32
+pub const K_FIRE: u32 = 16u32
+pub const K_ROCKET: u32 = 32u32
+pub const K_BOMB: u32 = 64u32
+pub const K_BOOST: u32 = 128u32
+pub const K_SPIN_L: u32 = 256u32
+pub const K_SPIN_R: u32 = 512u32
+pub const K_OK: u32 = 1024u32
+pub const K_BACK: u32 = 2048u32
+pub const K_PAUSE: u32 = 4096u32
+
+/// Touch buttons: 0 rocket, 1 bomb, 2 boost, 3 roll, 4 pause.
+/// Gives the centre and radius on the canvas.
+@no_alloc
+pub fn pad_spot(g: Game, k: u32) -> vec3 {
+    let s = g.s
+    let x = g.w.to_f32() - g.ir
+    let y = g.h.to_f32() - g.ib
+    match k {
+        0u32 => vec3(x - 50.0 * s, y - 128.0 * s, 32.0 * s),
+        1u32 => vec3(x - 122.0 * s, y - 62.0 * s, 32.0 * s),
+        2u32 => vec3(x - 46.0 * s, y - 50.0 * s, 32.0 * s),
+        3u32 => vec3(x - 128.0 * s, y - 136.0 * s, 25.0 * s),
+        _ => vec3(x - 26.0 * s, g.it + 26.0 * s, 17.0 * s)
+    }
+}
+
+@no_alloc
+fn read_input(mut g: Game, inp: [f32]) {
+    g.dt = clamp(inp[0], 0.001, 0.05)
+    g.il = inp[3]
+    g.it = inp[4]
+    g.ir = inp[5]
+    g.ib = inp[6]
+    let k = inp[7].trunc_i32().to_u32()
+    g.hit = k & (k ^ g.keys)
+    g.keys = k
+    g.touch = inp[8] > 0.5
+    g.mx = inp[9]
+    g.my = inp[10]
+    g.mb = inp[11].trunc_i32().to_u32()
+    if inp[12] > 0.5 { g.mouse_t = 4.0 }
+    if g.mouse_t > 0.0 { g.mouse_t -= g.dt }
+    let n = inp[14].trunc_i32().to_u32()
+    for i in 0u32..6u32 {
+        if g.ptr[i].ended { g.ptr[i].on = false }
+        g.ptr[i].began = false
+        g.ptr[i].ended = false
+    }
+    let mut live = 0u32
+    for j in 0u32..n {
+        let o = 16u32 + j * 4u32
+        let id = inp[o]
+        let phase = inp[o + 3u32].trunc_i32()
+        let mut at = 99u32
+        for i in 0u32..6u32 { if g.ptr[i].on && g.ptr[i].id == id { at = i } }
+        if at == 99u32 && (phase & 1i32) == 1i32 {
+            for i in 0u32..6u32 { if !g.ptr[i].on && at == 99u32 { at = i } }
+            if at != 99u32 {
+                g.ptr[at] = Ptr { id: id, x: inp[o + 1u32], y: inp[o + 2u32], sx: inp[o + 1u32], sy: inp[o + 2u32], on: true, began: true, ended: false, role: 0u32 }
+            }
+        }
+        if at != 99u32 {
+            g.ptr[at].x = inp[o + 1u32]
+            g.ptr[at].y = inp[o + 2u32]
+            if (phase & 2i32) == 2i32 { g.ptr[at].ended = true }
+            live = live | bit(at)
+        }
+    }
+    // A pointer the host no longer reports is gone.
+    for i in 0u32..6u32 { if g.ptr[i].on && (live & bit(i)) == 0u32 { g.ptr[i].on = false } }
+}
+
+@no_alloc
+fn bit(i: u32) -> u32 {
+    let mut b = 1u32
+    for k in 0u32..i { b = b * 2u32 }
+    b
+}
+
+/// Turn pointers, mouse and keys into flying.
+@no_alloc
+fn controls(mut g: Game) {
+    g.want_fire = false
+    g.want_rocket = false
+    g.want_bomb = false
+    g.want_boost = false
+    g.want_spin = 0.0
+    let mut x = 0.0
+    let mut y = 0.0
+    let reach = 54.0 * g.s
+    let mut held = false
+    for i in 0u32..6u32 {
+        let mut q = g.ptr[i]
+        if q.on && g.touch {
+            if q.began {
+                q.role = 1u32
+                for k in 0u32..5u32 {
+                    let c = pad_spot(g, k)
+                    let dx = q.x - c.x
+                    let dy = q.y - c.y
+                    let r = c.z * 1.28
+                    if dx * dx + dy * dy < r * r { q.role = 2u32 + k }
+                }
+            }
+            if q.role == 1u32 {
+                let dx = q.x - q.sx
+                let dy = q.y - q.sy
+                let m = (dx * dx + dy * dy).sqrt()
+                // The stick's centre trails a long drag.
+                if m > reach {
+                    q.sx += dx * (1.0 - reach / m)
+                    q.sy += dy * (1.0 - reach / m)
+                }
+                x = (q.x - q.sx) / reach
+                y = (q.sy - q.y) / reach
+                held = true
+            }
+            if q.role == 2u32 && q.began { g.want_rocket = true }
+            if q.role == 3u32 && q.began { g.want_bomb = true }
+            if q.role == 4u32 { g.want_boost = true }
+            if q.role == 5u32 && q.began { g.want_spin = if g.p.sx < 0.0 { -1.0 } else { 1.0 } }
+            g.ptr[i] = q
+        }
+    }
+    if !g.touch && g.mouse_t > 0.0 {
+        let hw = g.w.to_f32() * 0.5
+        let hh = g.h.to_f32() * 0.46
+        let m = (if hw < hh { hw } else { hh }) * 0.8
+        x = clamp((g.mx - hw) / m, -1.0, 1.0)
+        y = clamp((hh - g.my) / m, -1.0, 1.0)
+        held = true
+    }
+    if (g.mb & 1u32) != 0u32 { g.want_fire = true }
+    if (g.keys & K_LEFT) != 0u32 { x = -1.0 }
+    if (g.keys & K_RIGHT) != 0u32 { x = 1.0 }
+    if (g.keys & K_UP) != 0u32 { y = 1.0 }
+    if (g.keys & K_DOWN) != 0u32 { y = -1.0 }
+    if (g.keys & (K_LEFT | K_RIGHT | K_UP | K_DOWN)) != 0u32 { g.mouse_t = 0.0 }
+    if (g.keys & K_FIRE) != 0u32 { g.want_fire = true }
+    if (g.hit & K_ROCKET) != 0u32 { g.want_rocket = true }
+    if (g.hit & K_BOMB) != 0u32 { g.want_bomb = true }
+    if (g.keys & K_BOOST) != 0u32 { g.want_boost = true }
+    if (g.hit & K_SPIN_L) != 0u32 { g.want_spin = -1.0 }
+    if (g.hit & K_SPIN_R) != 0u32 { g.want_spin = 1.0 }
+    if g.prof.invert { y = 0.0 - y }
+    // A soft centre makes small corrections easy.
+    g.stick_x = x * (0.45 + 0.55 * x.abs())
+    g.stick_y = y * (0.45 + 0.55 * y.abs())
+}
+
+// ---------------------------------------------------------------- autopilot
+
+@no_alloc
+fn goal_kind(g: Game) -> u32 { if g.goal == 0u32 { HIVE } else { g.goal } }
+
+/// Flies the title screen, and plays the whole game in the tests.
+@no_alloc
+fn autopilot(mut g: Game, hgt: [f32], water: f32) {
+    let pl = g.p
+    let want = goal_kind(g)
+    let mut best = 1.0e9
+    let mut to = vec3(fsin(pl.yaw) * 100.0, 0.0, fcos(pl.yaw) * 100.0)
+    let mut kind = 0u32
+    for id, e in g.ents {
+        let d = to_vec(pl.p, e.p)
+        let mut q = d.len()
+        if e.kind != want { q += if e.kind == CRATE && q < 60.0 { 0.0 } else { 700.0 } }
+        if hostile(e.kind) || e.kind == want || e.kind == CRATE {
+            if q < best {
+                best = q
+                to = d + (centre(e) - e.p)
+                kind = e.kind
+            }
+        }
+    }
+    let flat = (to.x * to.x + to.z * to.z).sqrt()
+    let off = wrap_angle(atan2(to.x, to.z) - pl.yaw)
+    g.pass_t -= g.dt
+    if flat < 34.0 && kind != CRATE && kind != POD && g.pass_t < 0.0 { g.pass_t = 2.6 }
+    let mut x = clamp(off * 1.7, -1.0, 1.0)
+    let mut climb = to.y / (flat + 1.0)
+    if kind == HIVE || kind == QUEEN || kind == SPITTER { climb = (to.y + 12.0 + flat * 0.10) / (flat + 1.0) }
+    if g.pass_t > 0.0 && kind != POD {
+        x = 0.25 * fsin(g.time * 0.7)
+        climb = 0.12
+    }
+    let fw = vec3(fsin(pl.yaw), 0.0, fcos(pl.yaw))
+    let mut lift = -1.0
+    for k in 1i32..6i32 {
+        let a = k.to_f32() * 15.0
+        let q = pl.p + fw * a
+        let need = (floor_y(hgt, water, q) + 11.0 - pl.p.y) / a
+        if need > lift { lift = need }
+    }
+    if climb < lift { climb = lift }
+    if pl.p.y > 135.0 && climb > -0.1 { climb = -0.1 }
+    let y = clamp((climb - pl.pitch) * 3.0 + climb * 1.6, -1.0, 1.0)
+    g.stick_x = x
+    g.stick_y = y
+    g.want_fire = g.in_cone
+    g.want_rocket = g.lock_t > 0.7 && g.fx.r.next() < 0.03
+    g.want_boost = flat > 260.0 && off.abs() < 0.4
+    g.want_spin = 0.0
+    if pl.hit > 0.8 && g.fx.r.next() < 0.1 { g.want_spin = if x < 0.0 { -1.0 } else { 1.0 } }
+    // Let a bomb go when it would land on the target.
+    g.want_bomb = false
+    if (kind == HIVE || kind == QUEEN || kind == SPITTER) && off.abs() < 0.25 {
+        let drop = (pl.p.y - (pl.p.y + to.y)) + 6.0
+        if drop > 4.0 {
+            let fall = (2.0 * drop / 34.0).sqrt()
+            let miss = flat - fall * (pl.speed + 14.0)
+            if miss.abs() < 9.0 && g.fx.r.next() < 0.5 { g.want_bomb = true }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the ship
+
+@no_alloc
+pub fn forward(p: Player) -> vec3 {
+    vec3(fsin(p.yaw) * fcos(p.pitch), fsin(p.pitch), fcos(p.yaw) * fcos(p.pitch))
+}
+
+@no_alloc
+fn fly(mut g: Game, hgt: [f32], water: f32, dt: f32) {
+    let mut p = g.p
+    let e2 = 1.0 + g.prof.up[5].to_f32() * 0.12
+    p.sx += (g.stick_x - p.sx) * sat(dt * 9.0)
+    p.sy += (g.stick_y - p.sy) * sat(dt * 9.0)
+    // Boost drains and refills.
+    p.boosting = g.want_boost && p.boost > (if p.boosting { 0.0 } else { 0.15 })
+    if p.boosting { p.boost -= dt * 0.34 / e2 } else { p.boost = sat(p.boost + dt * 0.17 * e2) }
+    let top = if p.boosting { 88.0 * e2 } else { 43.0 }
+    p.speed += (top - p.speed) * sat(dt * (if p.boosting { 2.4 } else { 1.3 }))
+    if g.want_spin != 0.0 && p.spin <= 0.0 {
+        p.spin = 0.62
+        p.spin_dir = g.want_spin
+        play(mut g.fx.syn, S_ROLL, 0.7, 0.0, 1.0)
+    }
+    let turn = if p.boosting { 0.95 } else { 1.32 }
+    p.yr += (p.sx * turn - p.yr) * sat(dt * 5.0)
+    p.yaw = wrap_angle(p.yaw + p.yr * dt)
+    let mut aim = p.sy * 0.72
+    // Terrain assist: ease the nose up when a wall is coming.
+    let fw0 = vec3(fsin(p.yaw), 0.0, fcos(p.yaw))
+    let ahead = p.speed * 0.55
+    let need = floor_y(hgt, water, p.p + fw0 * ahead) + 5.0 - p.p.y
+    if need > 0.0 {
+        let up = clamp(need / ahead * 1.15, 0.0, 0.85)
+        if up > aim { aim = up }
+    }
+    if p.p.y > 150.0 && aim > 0.0 { aim = aim * sat((172.0 - p.p.y) / 22.0) }
+    p.pitch += (aim - p.pitch) * sat(dt * 3.4)
+    p.roll += (p.yr * 0.78 - p.roll) * sat(dt * 6.0)
+    let mut f = forward(p)
+    let mut step = f * (p.speed * dt)
+    if p.spin > 0.0 {
+        p.spin -= dt
+        step = step + vec3(fw0.z, 0.0, 0.0 - fw0.x) * (p.spin_dir * 34.0 * dt)
+        if p.spin < 0.0 { p.spin = 0.0 }
+    }
+    p.p = wrap_pos(p.p + step)
+    let ground = floor_y(hgt, water, p.p) + 2.6
+    if p.scrape > 0.0 { p.scrape -= dt }
+    if p.p.y < ground {
+        let deep = ground - p.p.y
+        p.p.y = ground
+        if p.pitch < 0.12 { p.pitch = 0.12 }
+        if p.scrape <= 0.0 {
+            p.scrape = 0.5
+            let wet = height_at(hgt, p.p.x + 1024.0, p.p.z + 1024.0) < water
+            if !wet || deep > 1.2 { g.fx.hurt += 5.0 + clamp(deep * 3.0, 0.0, 14.0) }
+            for i in 0i32..7i32 {
+                let d = rdir(mut g.fx.r)
+                let c = if wet { vec3(0.7, 0.85, 0.95) } else { vec3(1.0, 0.7, 0.3) }
+                part(mut g.fx, SPARK, p.p - vec3(0.0, 1.5, 0.0), f * 20.0 + d * 14.0 + vec3(0.0, 10.0, 0.0), 0.5, 0.6, 0.1, c)
+            }
+        }
+    }
+    // Damage: shields first, and none while rolling.
+    if g.fx.hurt > 0.0 {
+        if p.spin <= 0.0 && g.phase == FIGHT {
+            let mut h = g.fx.hurt
+            p.wait = 3.2
+            p.hit = 1.0
+            if p.shield > 0.0 {
+                let k = if h < p.shield { h } else { p.shield }
+                p.shield -= k
+                h -= k
+            }
+            p.hull -= h
+            let q = 0.10 + sat(g.fx.hurt / 30.0) * 0.5
+            if q > g.fx.shake { g.fx.shake = q }
+            if g.fx.hurt > 2.0 { play(mut g.fx.syn, S_HURT, 0.8, 0.0, if p.shield > 0.0 { 1.5 } else { 0.9 }) }
+            if h > 0.5 && g.fx.chain > 1.5 { g.fx.chain = g.fx.chain * 0.7 }
+        }
+        g.fx.hurt = 0.0
+    }
+    if p.hit > 0.0 { p.hit -= dt * 1.8 }
+    if p.wait > 0.0 { p.wait -= dt } else if p.shield < p.shield_max { p.shield += dt * 16.0 }
+    // Magazines refill by themselves.
+    p.rocket_cd += dt * (0.16 + 0.03 * g.prof.up[1].to_f32())
+    if p.rocket_cd >= 1.0 {
+        p.rocket_cd = 0.0
+        if p.rockets < p.rocket_max { p.rockets += 1.0 }
+    }
+    p.bomb_cd += dt * (0.115 + 0.025 * g.prof.up[2].to_f32())
+    if p.bomb_cd >= 1.0 {
+        p.bomb_cd = 0.0
+        if p.bombs < p.bomb_max { p.bombs += 1.0 }
+    }
+    // Exhaust.
+    f = forward(p)
+    if g.fx.r.next() < dt * 40.0 {
+        let c = if p.boosting { vec3(0.5, 0.8, 1.0) } else { vec3(0.25, 0.55, 0.9) }
+        part(mut g.fx, SPARK, p.p - f * 3.6, f * 6.0, if p.boosting { 0.5 } else { 0.28 }, if p.boosting { 1.1 } else { 0.6 }, 0.1, c)
+    }
+    if p.hull < p.hull_max * 0.35 && g.fx.r.next() < dt * 14.0 {
+        part(mut g.fx, SMOKE, p.p - f * 2.0, vec3(0.0, 3.0, 0.0), 0.9, 0.7, 2.4, vec3(0.16, 0.15, 0.16))
+    }
+    g.p = p
+}
+
+/// Find what the ship is looking at.
+@no_alloc
+fn seek(mut g: Game, dt: f32) {
+    let p = g.p
+    let f = forward(p)
+    let mut best = 0.0
+    let mut who: Option<Id<Ent>> = None
+    let mut at = vec3(0.0, 0.0, 0.0)
+    let mut vel = at
+    let mut dist = 1.0
+    let mut rad = 1.0
+    let mut hot = false
+    for id, e in g.ents {
+        if hostile(e.kind) {
+            let c = centre(e)
+            let d = to_vec(p.p, c)
+            let q = d.len()
+            if q < 340.0 && q > 3.0 {
+                let dot = d.dot(f) / q
+                // Big things count from their edge.
+                let edge = clamp(e.r / q, 0.0, 0.25)
+                let mut score = dot + edge * 0.6 - q * 0.00035
+                if e.kind == WYRM || e.kind == QUEEN { score += 0.03 }
+                if dot + edge > 0.90 && score > best {
+                    best = score
+                    who = Some(id)
+                    at = c
+                    vel = e.v
+                    dist = q
+                    rad = e.r
+                    hot = dot + edge * 0.8 > 0.968 && q < 250.0
+                    if e.kind == HIVE || e.kind == QUEEN { vel = vec3(0.0, 0.0, 0.0) }
+                }
+            }
+        }
+    }
+    let same = match who {
+        Some(a) => match g.lock {
+            Some(b) => a == b,
+            None => false
+        },
+        None => false
+    }
+    if best > 0.0 {
+        if same { g.lock_t += dt } else {
+            g.lock_t = 0.0
+            g.lock_p = at
+        }
+        if g.lock_t >= 0.4 && g.lock_t - dt < 0.4 && g.mode != DEMO { play(mut g.fx.syn, S_LOCK, 0.35, 0.0, 1.0) }
+        g.lock_p = at
+        g.lock_r = rad
+        let q = dist / 270.0
+        g.lead_p = at + vel * q
+    } else { g.lock_t = 0.0 }
+    g.lock = who
+    g.in_cone = hot
+}
+
+@no_alloc
+fn weapons(mut g: Game, dt: f32) {
+    let mut p = g.p
+    let f = forward(p)
+    let b = basis(p.yaw, p.pitch, 0.0 - p.roll)
+    p.gun -= dt
+    p.firing -= dt * 4.0
+    let shoot_now = g.want_fire || (g.prof.auto_fire && g.in_cone) || g.pilot && g.in_cone
+    if shoot_now && p.gun <= 0.0 && p.spin <= 0.0 {
+        p.gun = 0.095
+        p.side = 0.0 - p.side
+        p.firing = 1.0
+        let from = p.p + b.r * (p.side * 1.95) + f * 2.6 - b.u * 0.2
+        let mut d = f
+        if g.in_cone { d = norm3(to_vec(from, g.lead_p)) }
+        d = norm3(d + vec3(g.fx.r.sign(), g.fx.r.sign(), g.fx.r.sign()) * 0.006)
+        let dmg = 4.2 * (1.0 + 0.28 * g.prof.up[0].to_f32())
+        let _ = g.shots.try_insert(Shot { kind: BOLT, p: from, v: d * 270.0, t: 1.1, dmg: dmg, tgt: None, seed: 0.0 })
+        part(mut g.fx, SPARK, from, f * p.speed, 0.06, 0.9, 0.4, vec3(1.0, 0.7, 0.3))
+        play(mut g.fx.syn, S_LASER, if g.mode == DEMO { 0.07 } else { 0.20 }, p.side * 0.2, 0.9 + 0.1 * g.fx.r.next())
+    }
+    if g.want_rocket {
+        if p.rockets >= 1.0 {
+            p.rockets -= 1.0
+            let n = if g.prof.up[1] >= 3u32 { 2i32 } else { 1i32 }
+            for k in 0i32..n {
+                let s = if k == 0i32 { p.side } else { 0.0 - p.side }
+                let _ = g.shots.try_insert(Shot {
+                    kind: ROCKET, p: p.p + b.r * (s * 1.4) - b.u * 0.7,
+                    v: f * (p.speed + 18.0) + b.r * (s * 16.0) - b.u * 7.0,
+                    t: 5.0, dmg: 36.0 * (1.0 + 0.25 * g.prof.up[1].to_f32()),
+                    tgt: if g.lock_t > 0.15 { g.lock } else { None }, seed: g.fx.r.next()
+                })
+            }
+            play(mut g.fx.syn, S_MISSILE, 0.7, p.side * 0.3, 1.0)
+        } else { play(mut g.fx.syn, S_BACK, 0.4, 0.0, 0.6) }
+    }
+    if g.want_bomb {
+        if p.bombs >= 1.0 {
+            p.bombs -= 1.0
+            let _ = g.shots.try_insert(Shot { kind: FIREBOMB, p: p.p - b.u * 1.2, v: f * (p.speed + 14.0) - vec3(0.0, 2.0, 0.0), t: 8.0, dmg: 62.0, tgt: None, seed: 0.0 })
+            play(mut g.fx.syn, S_DROP, 0.6, 0.0, 1.0)
+        } else { play(mut g.fx.syn, S_BACK, 0.4, 0.0, 0.6) }
+    }
+    g.p = p
+}
+
+// ---------------------------------------------------------------- shots
+
+@no_alloc
+fn splash(mut ents: table<Ent>, mut f: Fx, at: vec3, r: f32, dmg: f32) {
+    for id, mut e in ents {
+        if hostile(e.kind) {
+            let q = to_vec(at, centre(e)).len() - e.r * 0.7
+            let c = centre(e)
+            if q < r { wound(mut e, mut f, dmg * (1.0 - 0.5 * sat(q / r)), c) }
+        }
+    }
+}
+
+@no_alloc
+fn fire_at(mut f: Fx, mut goo: [f32], at: vec3, r: f32, reach: f32) -> u32 {
+    let n = goo_ignite(mut goo, at.x, at.z, r, reach)
+    if n > 3u32 { sound(mut f, S_WHOOMP, at, 1.0, 1.0) }
+    n
+}
+
+@no_alloc
+fn move_shots(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
+    let up = g.prof.up
+    let me = g.p.p
+    let rolling = g.p.spin > 0.0
+    let alive = g.phase == FIGHT
+    let mut serpent = false
+    match g.boss {
+        Some(id) => { serpent = g.goal == WYRM },
+        None => {}
+    }
+    for si, mut s in g.shots {
+        s.t -= dt
+        let mut gone = s.t <= 0.0
+        if s.kind == ROCKET {
+            let mut sp = s.v.len()
+            sp += (150.0 - sp) * sat(dt * 2.2)
+            let mut dir = norm3(s.v)
+            match s.tgt {
+                Some(id) => {
+                    match g.ents.get(id) {
+                        Some(e) => {
+                            let w = norm3(to_vec(s.p, centre(e)))
+                            dir = norm3(dir + w * (dt * (4.0 + (5.0 - s.t) * 6.0)))
+                        },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+            s.v = dir * sp
+            if g.fx.r.next() < dt * 55.0 { part(mut g.fx, SMOKE, s.p, dir * 4.0, 0.7, 0.35, 1.3, vec3(0.55, 0.52, 0.50)) }
+        }
+        if s.kind == FIREBOMB { s.v.y -= 34.0 * dt }
+        if s.kind == GLOB { s.v.y -= 22.0 * dt }
+        s.p = wrap_pos(s.p + s.v * dt)
+        let gy = floor_y(hgt, water, s.p)
+        let land = s.p.y < gy
+        if s.kind == GLOB || s.kind == ORB {
+            let d = to_vec(me, s.p)
+            let q = d.len()
+            if alive && q < 3.4 {
+                if rolling {
+                    // A roll throws it back.
+                    s.v = norm3(d) * 160.0
+                    s.kind = BOLT
+                    s.dmg = 30.0
+                    s.t = 2.0
+                    award(mut g.fx, s.p, 50u32)
+                    play(mut g.fx.syn, S_PICKUP, 0.6, 0.0, 1.6)
+                } else {
+                    g.fx.hurt += s.dmg
+                    splat(mut g.fx, s.p, 2.5, 6u32)
+                    gone = true
+                }
+            } else if land {
+                gone = true
+                if s.kind == GLOB {
+                    splat(mut g.fx, s.p, 2.6, 5u32)
+                    goo_pour(mut goo, s.p.x, s.p.z, if s.seed > 2.0 { 17.0 } else { 8.0 }, 0.8)
+                    if g.fx.r.next() < 0.5 { sound(mut g.fx, S_SPLAT, s.p, 0.6, 1.0) }
+                }
+            }
+        } else {
+            let mut struck = false
+            for id, mut e in g.ents {
+                if !struck && hostile(e.kind) {
+                    let c = centre(e)
+                    let q = to_vec(s.p, c).len()
+                    if q < e.r + (if s.kind == BOLT { 1.6 } else { 2.4 }) {
+                        struck = true
+                        wound(mut e, mut g.fx, s.dmg, s.p)
+                    }
+                }
+            }
+            if serpent && !struck {
+                // The Wyrm's body is armoured but not proof.
+                for k in 1u32..16u32 {
+                    if !struck {
+                        let c = g.trail[k * 4u32]
+                        if to_vec(s.p, c).len() < 6.5 - k.to_f32() * 0.22 {
+                            struck = true
+                            g.boss_dmg += s.dmg * 0.4
+                            splat(mut g.fx, s.p, 1.4, 2u32)
+                        }
+                    }
+                }
+            }
+            if struck || land || gone {
+                gone = true
+                if s.kind == BOLT {
+                    if struck || land { part(mut g.fx, SPARK, s.p, vec3(0.0, 4.0, 0.0), 0.16, 1.6, 0.4, vec3(1.0, 0.6, 0.2)) }
+                    if struck && g.fx.r.next() < 0.35 { sound(mut g.fx, S_SPLAT, s.p, 0.35, 1.5) }
+                    if land && g.fx.r.next() < 0.4 { g.burnt += goo_ignite(mut goo, s.p.x, s.p.z, 5.0, 0.55).to_f32() }
+                }
+                if s.kind == ROCKET {
+                    blast(mut g.fx, s.p, 5.5)
+                    g.burnt += fire_at(mut g.fx, mut goo, s.p, 13.0, 0.85).to_f32()
+                    if !struck { s.kind = 99u32 }
+                }
+                if s.kind == FIREBOMB {
+                    blast(mut g.fx, s.p, 9.5)
+                    g.burnt += fire_at(mut g.fx, mut goo, s.p, 26.0 + 4.0 * up[2].to_f32(), 1.55 + 0.30 * up[2].to_f32()).to_f32()
+                    s.kind = 98u32
+                }
+            }
+        }
+        if gone { s.t = -1.0 }
+    }
+    // Blast damage, now that the shots are no longer borrowed.
+    let mut hits: [vec4; 8] = [vec4(0.0, 0.0, 0.0, 0.0); 8]
+    let mut n = 0u32
+    for si, s in g.shots {
+        if s.t < 0.0 && n < 8u32 {
+            if s.kind == 99u32 {
+                hits[n] = vec4(s.p.x, s.p.y, s.p.z, 1.0)
+                n += 1u32
+            } else if s.kind == 98u32 {
+                hits[n] = vec4(s.p.x, s.p.y, s.p.z, 2.0)
+                n += 1u32
+            }
+        }
+    }
+    for i in 0u32..n {
+        let q = hits[i]
+        let big = q.w > 1.5
+        splash(mut g.ents, mut g.fx, vec3(q.x, q.y, q.z), if big { 26.0 } else { 9.0 }, if big { 58.0 + 12.0 * up[2].to_f32() } else { 24.0 })
+    }
+    g.shots.retain_mut(|mut s| s.t > 0.0)
+}
+
+// ---------------------------------------------------------------- the world turns
+
+@no_alloc
+fn move_ents(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
+    let pl = g.p
+    let calm = g.phase != FIGHT || g.mode == DEMO
+    let world = g.world + g.wave / 2u32
+    let mut rammed = 0.0
+    let mut head = vec3(0.0, 0.0, 0.0)
+    let mut snake = false
+    let mut hives = 0u32
+    let mut drones = 0u32
+    let mut goal_left = 0u32
+    let mut saved = 0u32
+    let mut lost = 0u32
+    let mut boss_hp = 0.0
+    let mut tether = false
+    for id, mut e in g.ents {
+        think(mut e, mut g.fx, mut g.shots, pl, world, calm, hgt, water, mut goo, dt)
+        if e.kind == HIVE { hives += 1u32 }
+        if e.kind == DRONE { drones += 1u32 }
+        if e.kind == WYRM {
+            e.hp -= g.boss_dmg
+            if g.boss_dmg > 0.0 { e.flash = 0.7 }
+            head = e.p
+            snake = true
+            boss_hp = e.hp / e.max
+        }
+        if e.kind == QUEEN { boss_hp = e.hp / e.max }
+        let d = to_vec(pl.p, centre(e))
+        let q = d.len()
+        if g.phase == FIGHT {
+            if e.kind == CRATE && q < 7.5 && e.hp > 0.0 {
+                e.hp = -1000.0
+                let k = e.seed.round_i32()
+                play(mut g.fx.syn, S_PICKUP, 0.7, 0.0, 1.0 + 0.12 * k.to_f32())
+                if k == 0i32 { g.p.hull = clamp(g.p.hull + 18.0, 0.0, g.p.hull_max) }
+                if k == 1i32 { g.p.rockets = clamp(g.p.rockets + 2.0, 0.0, g.p.rocket_max) }
+                if k == 2i32 { g.p.bombs = clamp(g.p.bombs + 1.0, 0.0, g.p.bomb_max) }
+                if k == 3i32 { g.fx.crystals += 1u32 }
+                g.fx.score += 25u32
+            } else if e.kind == POD {
+                if q < 30.0 && !tether {
+                    tether = true
+                    e.a += dt
+                    g.tether_p = centre(e)
+                    if e.a > 3.75 {
+                        e.hp = -1000.0
+                        saved += 1u32
+                        award(mut g.fx, e.p, 800u32)
+                        play(mut g.fx.syn, S_RESCUE, 0.8, 0.0, 1.0)
+                    }
+                } else { e.a = 3.0 }
+            } else if hostile(e.kind) && q < e.r * 0.75 + 1.8 && e.hp > 0.0 {
+                rammed = if e.kind == DRONE || e.kind == LEAPER { 14.0 } else { 22.0 }
+                if e.kind == DRONE || e.kind == LEAPER { e.hp = 0.0 } else if g.p.spin > 0.0 { e.hp -= 40.0 * dt }
+            }
+        }
+        if e.kind == g.goal && e.hp > 0.0 { goal_left += 1u32 }
+        if e.kind == POD && e.hp <= 0.0 && e.hp > -900.0 {
+            lost += 1u32
+            blast(mut g.fx, centre(e), 6.0)
+        } else if e.hp <= 0.0 { demise(e, mut g.fx, mut goo) }
+    }
+    g.boss_dmg = 0.0
+    g.boss_hp = boss_hp
+    g.hives = hives
+    g.drones = drones
+    g.tether = if tether { 1.0 } else { 0.0 }
+    g.ents.retain_mut(|mut e| e.hp > 0.0)
+    if saved > 0u32 {
+        g.saved += saved
+        g.tip = 20u32
+        g.tip_t = 3.0
+    }
+    if lost > 0u32 {
+        g.lost_pods += lost
+        g.tip = 21u32
+        g.tip_t = 3.5
+        play(mut g.fx.syn, S_LOSE, 0.5, 0.0, 1.2)
+    }
+    if goal_left != g.left { g.left = goal_left }
+    if rammed > 0.0 && g.p.scrape <= 0.0 {
+        g.fx.hurt += rammed
+        g.p.scrape = 0.6
+    }
+    if snake {
+        // The body follows the path the head took.
+        g.trail_d += to_vec(g.trail[0], head).len()
+        let hop = to_vec(g.trail[0], head)
+        let far = hop.len()
+        if far > 1.5 {
+            let mut k = 95u32
+            while k > 0u32 {
+                g.trail[k] = g.trail[k - 1u32]
+                k -= 1u32
+            }
+            g.trail[0] = head
+        }
+        if g.phase == FIGHT && g.p.scrape <= 0.0 {
+            for k in 1u32..16u32 {
+                if to_vec(pl.p, g.trail[k * 4u32]).len() < 6.0 && g.p.scrape <= 0.0 {
+                    g.fx.hurt += 12.0
+                    g.p.scrape = 0.6
+                }
+            }
+        }
+    }
+    // Births asked for during the loop.
+    let n = g.fx.nbirth
+    g.fx.nbirth = 0u32
+    let cap = 5u32 + g.world + g.wave
+    for i in 0u32..n {
+        let q = g.fx.births[i]
+        if q.kind != DRONE || g.drones < cap {
+            if q.kind == DRONE { g.drones += 1u32 }
+            let _ = add_ent(mut g, q.kind, q.p, q.v, q.seed)
+        }
+    }
+}
+
+/// Slime and fire, a few bands of the grid per frame at a fixed rate.
+@no_alloc
+fn grow(mut g: Game, mut goo: [f32], hgt: [f32], env: Env, dt: f32) {
+    g.goo_t += dt * 64.0
+    let mut spent = 0u32
+    while g.goo_t >= 1.0 && spent < 4u32 {
+        g.goo_t -= 1.0
+        spent += 1u32
+        let y0 = g.band * 32u32
+        let mut k = g.growth
+        if g.goal == HIVE && g.total > 0u32 { k = k * (0.45 + 0.55 * g.hives.to_f32() / g.total.to_f32()) }
+        if g.mode == DEMO { k = if g.spread < 0.10 { 0.05 } else { 0.0001 } }
+        if g.phase == WON { k = -0.07 }
+        if g.phase == LOST { k = 0.35 }
+        let st = goo_tick(mut goo, hgt, env.water, false, y0, y0 + 32u32, k, mut g.fx.r)
+        g.land_acc += st.land
+        g.inf_acc += st.infected
+        g.burn_acc += st.burning
+        if st.ember < 65536u32 {
+            let x = (st.ember % 256u32).to_f32() * 4.0 + 4.0 * g.fx.r.next()
+            let z = (st.ember / 256u32).to_f32() * 4.0 + 4.0 * g.fx.r.next()
+            let p = vec3(x, floor_y(hgt, env.water, vec3(x, 0.0, z)), z)
+            if to_vec(g.cam.p, p).len() < 330.0 {
+                let u = g.fx.r.next()
+                part(mut g.fx, FLAME, p + vec3(0.0, 1.5, 0.0), vec3(1.0, 9.0 + 5.0 * u, 0.5), 0.7 + 0.4 * u, 2.4, 0.6, vec3(1.0, 0.5, 0.12))
+                part(mut g.fx, SMOKE, p + vec3(0.0, 6.0, 0.0), vec3(2.5, 9.0, 1.0), 2.6, 2.2, 7.5, vec3(0.15, 0.13, 0.13))
+                g.ember = p
+                g.ember_t = 1.0
+            }
+        }
+        g.band += 1u32
+        if g.band >= 8u32 {
+            g.band = 0u32
+            g.spread = if g.land_acc > 0u32 { g.inf_acc.to_f32() / g.land_acc.to_f32() } else { 0.0 }
+            g.burning = g.burn_acc.to_f32()
+            g.land_acc = 0u32
+            g.inf_acc = 0u32
+            g.burn_acc = 0u32
+            if g.phase == FIGHT && g.spread > g.peak { g.peak = g.spread }
+        }
+    }
+}
+
+@no_alloc
+fn move_parts(mut g: Game, dt: f32) {
+    for id, mut q in g.fx.parts {
+        q.t += dt
+        if q.kind == DROP { q.v.y -= 26.0 * dt }
+        if q.kind == SMOKE || q.kind == FLAME { q.v = q.v * (1.0 - sat(dt * 1.4)) }
+        if q.kind == SPARK { q.v = q.v * (1.0 - sat(dt * 0.8)) }
+        q.p = q.p + q.v * dt
+    }
+    g.fx.parts.retain_mut(|mut q| q.t < q.life)
+    for i in 0u32..10u32 {
+        if g.fx.pops[i].t > 0.0 {
+            g.fx.pops[i].t -= dt
+            g.fx.pops[i].p.y += dt * 7.0
+        }
+    }
+}
+
+/// Extra creatures, so that the sky is never empty for long.
+@no_alloc
+fn direct(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
+    if g.phase != FIGHT || g.mode == DEMO { return }
+    let f = forward(g.p)
+    g.spawn_t -= dt
+    let cap = 1u32 + (g.world + 1u32) / 2u32 + g.wave
+    if g.spawn_t <= 0.0 {
+        g.spawn_t = 9.0 - 0.7 * g.world.to_f32()
+        if g.drones < cap {
+            let q = g.p.p + f * 190.0 + vec3(g.fx.r.sign() * 80.0, 20.0, g.fx.r.sign() * 80.0)
+            let s = g.fx.r.next()
+            let _ = add_ent(mut g, DRONE, q, f * -20.0, s)
+        }
+    }
+    g.leap_t -= dt
+    if g.leap_t <= 0.0 {
+        g.leap_t = 1.2
+        // Leapers rise from slime just ahead of a low pass.
+        let low = g.p.p.y - floor_y(hgt, water, g.p.p)
+        let q = g.p.p + f * 62.0 + vec3(g.fx.r.sign() * 22.0, 0.0, g.fx.r.sign() * 22.0)
+        let gi = ((fl_i(q.z * 0.25)) & 255).to_u32() * 256u32 + ((fl_i(q.x * 0.25)) & 255).to_u32()
+        if low < 42.0 && goo[gi] > 0.45 && goo[65536u32 + gi] <= 0.0 {
+            g.leap_t = 3.6 - 0.3 * g.world.to_f32()
+            let y = floor_y(hgt, water, q)
+            let up = clamp((g.p.p.y - y + 6.0) * 1.1 + 14.0, 18.0, 44.0)
+            let at = vec3(q.x, y + 1.0, q.z)
+            let back = to_vec(at, g.p.p + f * 24.0)
+            let u10 = g.fx.r.next()
+            let _ = add_ent(mut g, LEAPER, at, vec3(back.x * 0.55, up, back.z * 0.55), u10)
+            splat(mut g.fx, at, 3.5, 8u32)
+            sound(mut g.fx, S_SPLAT, at, 0.9, 0.7)
+        }
+    }
+    // The alarm, when the planet is close to lost.
+    if g.spread > g.limit * 0.75 {
+        g.alarm_t -= dt
+        if g.alarm_t <= 0.0 {
+            g.alarm_t = 2.2
+            play(mut g.fx.syn, S_ALARM, 0.45, 0.0, 1.0)
+        }
+    }
+}
+
+/// Short advice from the carrier, each once a mission.
+@no_alloc
+fn advise(mut g: Game, dt: f32) {
+    if g.tip_t > 0.0 {
+        g.tip_t -= dt
+        return
+    }
+    if g.mode != CAMPAIGN || g.phase != FIGHT { return }
+    if g.world == 0u32 {
+        if g.tips_done == 0u32 && g.clock > 1.0 { say(mut g, 1u32) }
+        else if g.tips_done == 1u32 && g.clock > 7.5 { say(mut g, 2u32) }
+        else if g.tips_done == 2u32 && g.clock > 14.0 { say(mut g, 3u32) }
+        else if g.tips_done == 3u32 && g.clock > 20.5 { say(mut g, 4u32) }
+        else if g.tips_done == 4u32 && g.clock > 34.0 { say(mut g, 5u32) }
+    } else if g.tips_done == 0u32 && g.clock > 1.5 {
+        let k = 9u32 + g.world
+        say(mut g, k)
+    }
+}
+
+@no_alloc
+fn say(mut g: Game, k: u32) {
+    g.tips_done += 1u32
+    g.tip = k
+    g.tip_t = 5.0
+}
+
+@no_alloc
+fn camera(mut g: Game, hgt: [f32], water: f32, dt: f32) {
+    let p = g.p
+    let mut c = g.cam
+    let f = forward(p)
+    let mut want = p.p - f * 13.5 + vec3(0.0, 4.1, 0.0)
+    let mut yaw = p.yaw
+    let mut pitch = p.pitch * 0.78 - 0.045
+    let mut roll = (0.0 - p.roll) * 0.30
+    let mut k = 9.0
+    let orbit = g.mode == DEMO || g.phase == WON || g.phase == DEAD || g.phase == LOST
+    if orbit {
+        let a = if g.mode == DEMO { p.yaw + 0.8 * fsin(g.time * 0.13) } else { p.yaw + PI + g.phase_t * 0.42 }
+        let r = if g.phase == DEAD { 30.0 } else if g.mode == DEMO { 17.0 } else { 19.0 + g.phase_t * 1.5 }
+        want = p.p - vec3(fsin(a), 0.0, fcos(a)) * r + vec3(0.0, if g.mode == DEMO { 4.5 } else { 5.0 + g.phase_t }, 0.0)
+        yaw = a
+        pitch = if g.mode == DEMO { p.pitch * 0.6 - 0.05 } else { -0.16 }
+        roll = if g.mode == DEMO { (0.0 - p.roll) * 0.3 } else { 0.0 }
+        k = if g.mode == DEMO { 5.0 } else { 3.0 }
+    }
+    if g.phase == ARRIVE && g.mode != DEMO { k = 1.0 + g.phase_t * 2.6 }
+    let d = to_vec(c.p, want)
+    if d.len() > 160.0 { c.p = want } else { c.p = c.p + d * sat(dt * k) }
+    // Never fall far behind a boost.
+    c.yaw = wrap_angle(c.yaw + wrap_angle(yaw - c.yaw) * sat(dt * (if k > 6.0 { 6.5 } else { k })))
+    c.pitch += (pitch - c.pitch) * sat(dt * 6.0)
+    c.roll += (roll - c.roll) * sat(dt * 5.0)
+    let fov = if p.boosting { 0.80 } else { 0.95 }
+    c.fov += (fov - c.fov) * sat(dt * 3.0)
+    c.p = wrap_pos(c.p)
+    let low = floor_y(hgt, water, c.p) + 2.4
+    if c.p.y < low { c.p.y = low }
+    g.cam = c
+    g.fx.ear = c.p
+    g.fx.ear_r = vec3(fcos(c.yaw), 0.0, 0.0 - fsin(c.yaw))
+}
+
+@no_alloc
+fn set_phase(mut g: Game, k: u32) {
+    g.phase = k
+    g.phase_t = 0.0
+}
+
+@no_alloc
+pub fn par_time(world: u32) -> f32 {
+    match world {
+        0u32 => 130.0,
+        1u32 => 200.0,
+        2u32 => 210.0,
+        3u32 => 230.0,
+        4u32 => 240.0,
+        _ => 270.0
+    }
+}
+
+/// Settle the score at the end of a mission.
+@no_alloc
+fn finish(mut g: Game, won: bool) {
+    g.r_won = won
+    let mut medal = 0u32
+    if won {
+        medal = 1u32
+        if g.clock < par_time(g.world) { medal += 1u32 }
+        if g.p.hull > g.p.hull_max * 0.5 && g.lost_pods == 0u32 { medal += 1u32 }
+        g.fx.score += 1500u32 + (g.p.hull * 10.0).trunc_i32().to_u32()
+        let left = par_time(g.world) - g.clock
+        if left > 0.0 { g.fx.score += (left * 20.0).trunc_i32().to_u32() }
+    }
+    let score = g.fx.score
+    g.r_score = score
+    g.r_medal = medal
+    let old = if g.mode == OUTBREAK { g.prof.outbreak } else { g.prof.best[g.world] }
+    g.r_best = score > old && (won || g.mode == OUTBREAK)
+    g.r_credits = g.fx.crystals * 12u32 + score / 60u32 + medal * 60u32
+    g.prof.credits += g.r_credits
+    if g.mode == OUTBREAK {
+        if g.r_best { g.prof.outbreak = score }
+    } else if won {
+        if g.r_best { g.prof.best[g.world] = score }
+        if medal > g.prof.medal[g.world] { g.prof.medal[g.world] = medal }
+        if g.world + 2u32 > g.prof.open && g.prof.open < 6u32 { g.prof.open = g.world + 2u32 }
+    }
+    g.prof.seen = true
+    g.save_now = true
+    let last = won && g.world == 5u32 && g.mode == CAMPAIGN
+    set_screen(mut g, if last { ENDING } else { RESULT })
+    g.mode = DEMO
+    g.goal = 0u32
+}
+
+@no_alloc
+fn referee(mut g: Game, mut goo: [f32], hgt: [f32], dt: f32) {
+    g.phase_t += dt
+    if g.mode == DEMO {
+        g.phase = FIGHT
+        if g.left == 0u32 && g.hives == 0u32 {
+            g.stage = (g.stage + 1u32) % 2u32
+            open_stage(mut g, mut goo, hgt)
+        }
+        return
+    }
+    match g.phase {
+        0u32 => { if g.phase_t > 3.0 { set_phase(mut g, FIGHT) } },
+        1u32 => {
+            g.clock += dt
+            if g.p.hull <= 0.0 {
+                set_phase(mut g, DEAD)
+                blast(mut g.fx, g.p.p, 13.0)
+                g.fx.shake = 1.2
+                g.fx.slow = 1.0
+            } else if g.spread > g.limit {
+                set_phase(mut g, LOST)
+                play(mut g.fx.syn, S_LOSE, 0.9, 0.0, 1.0)
+            } else if g.left == 0u32 {
+                if g.mode == OUTBREAK {
+                    g.wave += 1u32
+                    g.stage += 1u32
+                    g.fx.score += 500u32 * g.wave
+                    g.p.hull = clamp(g.p.hull + 25.0, 0.0, g.p.hull_max)
+                    g.p.rockets = g.p.rocket_max
+                    g.p.bombs = g.p.bomb_max
+                    play(mut g.fx.syn, S_RESCUE, 0.8, 0.0, 1.0)
+                    open_stage(mut g, mut goo, hgt)
+                } else {
+                    let (k, n) = stage_of(g.world, g.stage + 1u32)
+                    if g.stage < 3u32 && k != 0u32 {
+                        g.stage += 1u32
+                        open_stage(mut g, mut goo, hgt)
+                    } else {
+                        set_phase(mut g, WON)
+                        g.msg = 30u32
+                        g.msg_t = 5.0
+                        play(mut g.fx.syn, S_WIN, 0.9, 0.0, 1.0)
+                        // With no source left, everything dies back.
+                        for id, mut e in g.ents { if e.kind != CRATE { e.hp = 0.0 } }
+                    }
+                }
+            }
+        },
+        2u32 => { if g.phase_t > 6.0 { finish(mut g, true) } },
+        3u32 => { if g.phase_t > 3.4 { finish(mut g, false) } },
+        _ => { if g.phase_t > 4.5 { finish(mut g, false) } }
+    }
+}
+
+/// One frame of the living world.
+@no_alloc
+fn run(mut g: Game, mut goo: [f32], hgt: [f32], real: f32) {
+    let env = env_for(g.world)
+    let water = env.water
+    let mut dt = real
+    if g.fx.slow > 0.0 {
+        g.fx.slow -= real
+        dt = real * 0.42
+    }
+    if g.mode == DEMO || g.pilot || g.phase == WON {
+        autopilot(mut g, hgt, water)
+        if g.phase == WON {
+            g.stick_x = 0.25
+            g.stick_y = 0.35
+            g.want_fire = false
+            g.want_rocket = false
+            g.want_bomb = false
+        }
+    } else if g.phase == ARRIVE && g.phase_t < 1.6 {
+        g.stick_x = 0.0
+        g.stick_y = 0.0
+        g.want_fire = false
+    } else { controls(mut g) }
+    if g.phase != DEAD {
+        fly(mut g, hgt, water, dt)
+        seek(mut g, dt)
+        if g.phase == FIGHT { weapons(mut g, dt) }
+    }
+    move_shots(mut g, mut goo, hgt, water, dt)
+    move_ents(mut g, mut goo, hgt, water, dt)
+    grow(mut g, mut goo, hgt, env, dt)
+    direct(mut g, mut goo, hgt, water, dt)
+    advise(mut g, real)
+    camera(mut g, hgt, water, dt)
+    referee(mut g, mut goo, hgt, real)
+    move_parts(mut g, dt)
+    if g.fx.chain_t > 0.0 {
+        g.fx.chain_t -= dt
+        if g.fx.chain_t <= 0.0 { g.fx.chain = 1.0 }
+    }
+    if g.msg_t > 0.0 { g.msg_t -= real }
+    if g.fx.lamp_t > 0.0 { g.fx.lamp_t -= dt * 1.6 }
+    if g.ember_t > 0.0 { g.ember_t -= dt * 0.7 }
+}
+
+/// Advance everything by one frame. `goo` is the slime grid, `hgt` the land.
+@no_alloc
+pub fn advance_frame(mut g: Game, inp: [f32], mut goo: [f32], hgt: [f32]) {
+    read_input(mut g, inp)
+    let dt = g.dt
+    g.time += dt
+    g.screen_t += dt
+    if g.fade > 0.0 { g.fade -= dt * 1.6 }
+    let calm = 1.0 - sat(dt * 3.0)
+    g.fx.shake = g.fx.shake * calm
+    g.fx.flash = g.fx.flash * calm
+    let ready = g.built == g.world
+    if g.launch && ready {
+        g.launch = false
+        begin_mission(mut g, mut goo, hgt)
+        set_screen(mut g, PLAY)
+        g.fx.syn.want_song = g.world
+        g.fade = 1.0
+    }
+    if g.screen == PLAY {
+        if (g.hit & (K_PAUSE | K_BACK)) != 0u32 && g.phase == FIGHT { g.paused = !g.paused }
+        if g.touch && !g.paused && g.phase == FIGHT {
+            for i in 0u32..6u32 {
+                let q = g.ptr[i]
+                let c = pad_spot(g, 4u32)
+                if q.on && q.began && (q.x - c.x).abs() < c.z * 1.5 && (q.y - c.y).abs() < c.z * 1.5 { g.paused = true }
+            }
+        }
+        if !g.paused { run(mut g, mut goo, hgt, dt) }
+    } else if ready && g.mode == DEMO && g.screen != BRIEF {
+        if g.stage == 0u32 && g.total == 0u32 {
+            begin_mission(mut g, mut goo, hgt)
+            g.fx.syn.want_song = 6u32
+        }
+        run(mut g, mut goo, hgt, dt)
+    }
+    // Sound follows the action.
+    let live = g.screen == PLAY && !g.paused
+    let near = if g.lock_t > 0.0 { 0.25 } else { 0.0 }
+    let boss = g.goal == WYRM || g.goal == QUEEN
+    let tense = 0.34 + near + 0.10 * g.drones.to_f32() + (if boss { 0.35 } else { 0.0 }) + sat(g.spread / g.limit) * 0.2
+    g.fx.syn.heat = if live { sat(tense) } else { 0.12 }
+    g.fx.syn.level += (g.fx.syn.heat - g.fx.syn.level) * sat(dt * 0.8)
+    g.fx.syn.engine = if live && g.phase != DEAD { 1.0 } else { 0.0 }
+    g.fx.syn.speed = sat((g.p.speed - 30.0) / 60.0)
+    let far = to_vec(g.fx.ear, g.ember).len()
+    g.fx.syn.fire = if live && g.burning > 0.0 { sat(g.ember_t) * sat(1.3 - far / 240.0) } else { 0.0 }
+    g.fx.syn.music = g.prof.music.to_f32() * 0.125
+    g.fx.syn.effects = g.prof.effects.to_f32() * 0.11
+}
+
+// ---------------------------------------------------------------- upgrades
+
+@no_alloc
+pub fn price(level: u32) -> u32 {
+    match level {
+        0u32 => 120u32,
+        1u32 => 260u32,
+        2u32 => 480u32,
+        3u32 => 800u32,
+        _ => 0u32
+    }
+}
+
+@no_alloc
+pub fn buy(mut g: Game, k: u32) -> bool {
+    let l = g.prof.up[k]
+    if l >= 4u32 || g.prof.credits < price(l) { return false }
+    g.prof.credits -= price(l)
+    g.prof.up[k] = l + 1u32
+    g.save_now = true
+    true
+}
+
+// ---------------------------------------------------------------- saving
+
+@no_alloc
+fn put32(mut b: [u8], o: u32, v: u32) {
+    b[o] = (v & 255u32).to_u8()
+    b[o + 1u32] = ((v >> 8u32) & 255u32).to_u8()
+    b[o + 2u32] = ((v >> 16u32) & 255u32).to_u8()
+    b[o + 3u32] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+@no_alloc
+fn get32(b: [u8], o: u32) -> u32 {
+    b[o].to_u32() + b[o + 1u32].to_u32() * 256u32 + b[o + 2u32].to_u32() * 65536u32 + (b[o + 3u32].to_u32() & 127u32) * 16777216u32
+}
+
+@no_alloc
+fn mix_sum(h: u32, v: u32) -> u32 { (h ^ v).wrapping_mul(16777619u32) & 0x7FFFFFFFu32 }
+
+@no_alloc
+fn onoff(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+
+/// Write the profile as 112 bytes: a mark, 25 numbers and a checksum.
+@no_alloc
+pub fn store(p: Profile, mut b: [u8]) -> u32 {
+    let mut v: [u32; 27] = [0u32; 27]
+    v[0] = 0x534C4D31u32
+    v[1] = p.open
+    v[2] = p.credits
+    for i in 0u32..6u32 {
+        v[3u32 + i] = p.best[i]
+        v[9u32 + i] = p.medal[i]
+        v[15u32 + i] = p.up[i]
+    }
+    v[21] = p.outbreak
+    v[22] = onoff(p.invert) + onoff(p.auto_fire) * 2u32 + onoff(p.seen) * 4u32
+    v[23] = p.music
+    v[24] = p.effects
+    v[25] = p.quality
+    let mut h = 0x1234567u32
+    for i in 0u32..27u32 {
+        put32(mut b, i * 4u32, v[i])
+        h = mix_sum(h, v[i])
+    }
+    put32(mut b, 108u32, h)
+    112u32
+}
+
+/// Read a profile back; anything damaged gives a blank one.
+@no_alloc
+pub fn load(b: [u8]) -> Profile {
+    let mut p = blank_profile()
+    if b.len() < 112usize { return p }
+    if get32(b, 0u32) != 0x534C4D31u32 { return p }
+    let mut h = 0x1234567u32
+    for i in 0u32..27u32 { h = mix_sum(h, get32(b, i * 4u32)) }
+    if h != get32(b, 108u32) { return p }
+    p.open = get32(b, 4u32)
+    if p.open < 1u32 || p.open > 6u32 { p.open = 1u32 }
+    p.credits = get32(b, 8u32)
+    for i in 0u32..6u32 {
+        p.best[i] = get32(b, 12u32 + i * 4u32)
+        p.medal[i] = get32(b, 36u32 + i * 4u32)
+        let u = get32(b, 60u32 + i * 4u32)
+        p.up[i] = if u > 4u32 { 4u32 } else { u }
+    }
+    p.outbreak = get32(b, 84u32)
+    let k = get32(b, 88u32)
+    p.invert = (k & 1u32) != 0u32
+    p.auto_fire = (k & 2u32) != 0u32
+    p.seen = (k & 4u32) != 0u32
+    p.music = get32(b, 92u32) % 9u32
+    p.effects = get32(b, 96u32) % 9u32
+    p.quality = get32(b, 100u32) % 4u32
+    p
+}
+
+test "profiles survive a round trip and reject damage" {
+    let mut p = blank_profile()
+    p.credits = 70123u32
+    p.open = 4u32
+    p.best[2] = 98765u32
+    p.up[5] = 3u32
+    p.invert = true
+    let mut b: [u8; 112] = [0u8; 112]
+    let n = store(p, mut b)
+    assert(n == 112u32)
+    let q = load(b)
+    assert(q.credits == 70123u32 && q.open == 4u32 && q.best[2] == 98765u32 && q.up[5] == 3u32)
+    assert(q.invert && q.auto_fire && !q.seen)
+    b[13] = 77u8
+    let r = load(b)
+    assert(r.credits == 0u32 && r.open == 1u32)
+}
+
+test "every world has a mission that ends" {
+    for w in 0u32..6u32 {
+        let (k, n) = stage_of(w, 0u32)
+        assert(k != 0u32 && n > 0u32)
+        let (k2, n2) = stage_of(w, 3u32)
+        assert(k2 == 0u32)
+    }
+}
+
+test "chain raises awards" {
+    let mut g = new_game(5u32)
+    award(mut g.fx, vec3(0.0, 0.0, 0.0), 100u32)
+    assert(g.fx.score == 100u32)
+    for i in 0u32..3u32 { award(mut g.fx, vec3(0.0, 0.0, 0.0), 100u32) }
+    assert(g.fx.score >= 500u32)
+}

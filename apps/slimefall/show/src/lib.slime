@@ -1,0 +1,480 @@
+//! The 3D side of SLIMEFALL: reads the game state and paints the scene.
+use sf_engine.{View, Env, Light, Basis, Mat, Goop, make_view, project, draw_world, stars, planet, basis, blob, flare, puff, beam, glow_px, sat, lerpf, sstep, mix3, norm3, cross3, fsin, fcos, wrapd, pack, hash2, height_at, SKYZ, TAU, PI}
+use sf_world.{env_for}
+use sf_models.{model, M_SHIP, M_MISSILE, M_BOMB, M_POD, M_SPIKE, M_PLATE, M_CRATE, M_WING}
+use sf_sim.{Game, Ent, Player, to_vec, centre, forward, HIVE, SPITTER, DRONE, LEAPER, POD, CARRIER, WYRM, QUEEN, CRATE, BOLT, ROCKET, FIREBOMB, GLOB, ORB, SPARK, SMOKE, DROP, FLAME, RING, DEMO, FIGHT, DEAD, WON, PLAY}
+
+const WHITE_: f32 = 1.0
+
+@no_alloc
+fn haze(env: Env, d: f32) -> f32 {
+    let q = d * env.fog_k
+    let e = sat((d - 460.0) / 172.0)
+    1.0 - exp(0.0 - q * q - e * e * 6.0)
+}
+
+@no_alloc
+fn metal(env: Env, base: vec3, trim: vec3, lit: vec3, flash: f32, fog: f32) -> Mat {
+    let amb = (env.zenith * 0.4 + env.horizon * 0.45) + vec3(0.14, 0.15, 0.18)
+    Mat { base: base, trim: trim, glow: lit, amb: amb, sun_col: env.sun_col * 0.95, flash: flash, fog: fog, fog_col: env.fog }
+}
+
+@no_alloc
+fn goop(env: Env, a: vec3, b: vec3, lum: f32, flash: f32, fog: f32) -> Goop {
+    let k = 0.62 + 0.38 * (1.0 - env.night)
+    Goop { a: a * k, b: b * k, glow: lum, spec: 0.75, flash: flash, fog: fog, fog_col: env.fog }
+}
+
+/// An eyeball that looks along `dir`.
+@no_alloc
+fn eye(v: View, mut px: [u32], mut zb: [f32], env: Env, p: vec3, r: f32, dir: vec3, iris: vec3, flash: f32, fog: f32) {
+    let w = Goop { a: vec3(0.98, 0.97, 0.86), b: vec3(0.55, 0.45, 0.35), glow: 0.06, spec: 0.9, flash: flash, fog: fog, fog_col: env.fog }
+    let i = Goop { a: iris, b: iris * 0.4, glow: 0.45, spec: 0.6, flash: flash, fog: fog, fog_col: env.fog }
+    let d = Goop { a: vec3(0.05, 0.03, 0.05), b: vec3(0.01, 0.01, 0.02), glow: 0.0, spec: 1.0, flash: flash, fog: fog, fog_col: env.fog }
+    blob(v, mut px, mut zb, p, r, 1.0, w)
+    blob(v, mut px, mut zb, p + dir * (r * 0.52), r * 0.62, 1.0, i)
+    blob(v, mut px, mut zb, p + dir * (r * 0.86), r * 0.36, 1.0, d)
+}
+
+@no_alloc
+fn spike(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, p: vec3, up: vec3, len: f32, c: vec3, fog: f32) {
+    // Any two axes square to `up` will do.
+    let side = norm3(cross3(up, vec3(0.31, 0.2, 0.93)))
+    let b = Basis { r: side, u: up, f: cross3(side, up) }
+    model(v, mut px, mut zb, rom, M_SPIKE, p, b, len, env.sun, metal(env, c, c, c, 0.0, fog))
+}
+
+@no_alloc
+fn draw_ent(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent, pl: Player, t: f32) {
+    let c = centre(e)
+    let d = to_vec(v.pos, c)
+    let dist = d.len()
+    if dist > 610.0 { return }
+    let q = project(v, c)
+    let size = e.r * 3.0 * v.f / (if q.z > 1.0 { q.z } else { 1.0 })
+    if q.z < 0.0 && dist > e.r * 4.0 { return }
+    if q.z > 0.0 && (q.x < 0.0 - size || q.x > v.wf + size || q.y < 0.0 - size || q.y > v.hf + size) { return }
+    let fog = haze(env, dist)
+    let fl = sat(e.flash) * 0.55
+    let look = norm3(to_vec(c, pl.p))
+    let ga = env.goo_a
+    let gb = env.goo_b
+    let hot = vec3(1.0, 0.25, 0.42)
+    let detail = dist < 260.0
+    match e.kind {
+        1u32 => {
+            let hurt = 1.0 - e.hp / e.max
+            let beat = 1.0 + 0.045 * fsin(e.t * (3.0 + hurt * 6.0))
+            let g1 = goop(env, mix3(ga, vec3(0.75, 1.0, 0.25), 0.3), mix3(gb, vec3(0.30, 0.05, 0.25), 0.45), 0.10 + env.goo_glow * 0.5, fl, fog)
+            let g2 = goop(env, mix3(ga, hot, 0.62), mix3(gb, vec3(0.45, 0.02, 0.20), 0.7), 0.22, fl, fog)
+            blob(v, mut px, mut zb, e.p + vec3(0.0, 5.0, 0.0), 12.0 * beat, 0.92, g1)
+            blob(v, mut px, mut zb, e.p + vec3(0.0, 15.5, 0.0), 6.6 * (2.0 - beat), 1.0, g1)
+            for k in 0i32..7i32 {
+                let a = k.to_f32() * 0.8976 + e.seed * 9.0
+                let w = 1.0 + 0.13 * fsin(e.t * 2.4 + k.to_f32() * 1.7)
+                let o = vec3(fsin(a), 0.0, fcos(a))
+                blob(v, mut px, mut zb, e.p + o * 11.5 + vec3(0.0, 1.5, 0.0), 5.0 * w, 0.85, g1)
+                if detail {
+                    blob(v, mut px, mut zb, e.p + o * 9.8 + vec3(0.0, 9.5 + fsin(a * 3.0), 0.0), 2.5 * w, 1.0, g2)
+                    spike(v, mut px, mut zb, rom, env, e.p + o * 9.5 + vec3(0.0, 4.0, 0.0), norm3(o + vec3(0.0, 0.55, 0.0)), 10.0, vec3(0.62, 0.55, 0.42), fog)
+                }
+            }
+            eye(v, mut px, mut zb, env, e.p + vec3(0.0, 13.5, 0.0) + look * 5.6, 3.6, look, vec3(1.0, 0.72, 0.10), fl, fog)
+            flare(v, mut px, mut zb, e.p + vec3(0.0, 23.0, 0.0), 7.0 + 2.0 * fsin(e.t * 4.0), mix3(ga, hot, 0.4) * (0.5 * (1.0 - fog)), 0.5)
+        },
+        2u32 => {
+            let g1 = goop(env, ga, gb, 0.08 + env.goo_glow * 0.4, fl, fog)
+            let g2 = goop(env, mix3(ga, hot, 0.5), mix3(gb, hot, 0.4), 0.2, fl, fog)
+            let kick = sat(e.b)
+            for k in 0i32..5i32 {
+                let u = k.to_f32() * 0.25
+                let sway = fsin(e.t * 1.8 + u * 2.0) * u * 1.3 - kick * u * 1.6
+                blob(v, mut px, mut zb, e.p + vec3(look.x * sway, u * 6.0, look.z * sway), 2.5 - u * 1.2, 1.0, g1)
+            }
+            let hd = e.p + vec3(look.x * (1.0 - kick * 1.5), 7.6, look.z * (1.0 - kick * 1.5))
+            blob(v, mut px, mut zb, hd, 2.7 + kick * 0.7, 1.0, g2)
+            eye(v, mut px, mut zb, env, hd + look * 1.7, 1.45, look, vec3(1.0, 0.85, 0.2), fl, fog)
+        },
+        3u32 => {
+            let g1 = goop(env, mix3(ga, hot, 0.35), mix3(gb, hot, 0.25), 0.16, fl, fog)
+            blob(v, mut px, mut zb, e.p, 2.3, 0.9, g1)
+            let back = norm3(e.v)
+            blob(v, mut px, mut zb, e.p - back * 2.2, 1.6, 0.9, g1)
+            blob(v, mut px, mut zb, e.p - back * 3.8, 1.0, 0.9, g1)
+            eye(v, mut px, mut zb, env, e.p + look * 1.5, 1.3, look, vec3(1.0, 0.35, 0.15), fl, fog)
+            if detail {
+                let beat = fsin(e.t * 26.0) * 0.8
+                let m = metal(env, ga, ga, mix3(ga, vec3(1.0, 1.0, 1.0), 0.35) * 0.8, fl, fog)
+                let b1 = basis(e.yaw, 0.0, beat)
+                let b2 = basis(e.yaw, 0.0, 0.0 - beat)
+                model(v, mut px, mut zb, rom, M_WING, e.p + b1.u * 1.2, b1, 2.4, env.sun, m)
+                model(v, mut px, mut zb, rom, M_WING, e.p + b2.u * 1.2, Basis { r: b2.r * -1.0, u: b2.u, f: b2.f }, 2.4, env.sun, m)
+            }
+        },
+        4u32 => {
+            let g1 = goop(env, ga, gb, 0.12 + env.goo_glow * 0.4, fl, fog)
+            let dir = norm3(e.v)
+            for k in 0i32..5i32 {
+                let u = k.to_f32()
+                blob(v, mut px, mut zb, e.p - dir * (u * 2.1), 2.6 - u * 0.42, 1.0, g1)
+            }
+            eye(v, mut px, mut zb, env, e.p + look * 1.7 + vec3(0.0, 0.8, 0.0), 1.2, look, vec3(1.0, 0.3, 0.1), fl, fog)
+        },
+        5u32 => {
+            let bad = e.b > 0.5
+            let lamp = if bad { vec3(1.0, 0.15, 0.08) } else { vec3(0.25, 0.75, 1.0) }
+            let on = fsin(t * (if bad { 14.0 } else { 5.0 })) > 0.0
+            model(v, mut px, mut zb, rom, M_POD, e.p, basis(e.yaw, 0.0, 0.0), 1.55, env.sun, metal(env, vec3(0.86, 0.87, 0.90), vec3(0.95, 0.52, 0.12), lamp, 0.0, fog))
+            if on { flare(v, mut px, mut zb, e.p + vec3(0.0, 8.2, 0.0), 5.0, lamp * (1.0 - fog * 0.6), 0.8) }
+            // A tall light finds the pod from far away.
+            beam(v, mut px, mut zb, e.p + vec3(0.0, 9.0, 0.0), e.p + vec3(0.0, 95.0, 0.0), 0.9, lamp * 0.30, 0.3)
+        },
+        6u32 => {
+            let g1 = goop(env, mix3(ga, vec3(0.6, 1.0, 0.4), 0.25), gb, 0.10, fl, fog)
+            let g2 = goop(env, mix3(ga, hot, 0.6), mix3(gb, hot, 0.4), 0.25, fl, fog)
+            let fw = vec3(fsin(e.yaw), 0.0, fcos(e.yaw))
+            let sd = vec3(fw.z, 0.0, 0.0 - fw.x)
+            for k in 0i32..6i32 {
+                let u = k.to_f32() - 2.5
+                let r = 9.8 - u * u * 0.72
+                let bob = fsin(e.t * 1.3 + u) * 1.0
+                let o = e.p + fw * (u * 7.4) + vec3(0.0, bob, 0.0)
+                blob(v, mut px, mut zb, o, r, 0.9, g1)
+                if detail {
+                    let b0 = Basis { r: fw * -1.0, u: vec3(0.0, 0.7, 0.0) + sd * 0.7, f: norm3(vec3(0.0, 0.7, 0.0) - sd * 0.7) }
+                    let b1 = Basis { r: fw, u: vec3(0.0, 0.7, 0.0) - sd * 0.7, f: norm3(vec3(0.0, 0.7, 0.0) + sd * 0.7) }
+                    let m = metal(env, vec3(0.42, 0.34, 0.36), vec3(0.30, 0.22, 0.26), hot, fl, fog)
+                    model(v, mut px, mut zb, rom, M_PLATE, o + b0.f * (r * 0.96), b0, r * 0.5, env.sun, m)
+                    model(v, mut px, mut zb, rom, M_PLATE, o + b1.f * (r * 0.96), b1, r * 0.5, env.sun, m)
+                }
+                for j in 1i32..5i32 {
+                    let w = j.to_f32()
+                    blob(v, mut px, mut zb, o + vec3(0.0, 0.0 - r * 0.8 - w * 2.4, 0.0) + sd * (fsin(e.t * 1.7 + u * 2.0 + w * 0.6) * w * 0.8), 1.7 - w * 0.26, 1.0, g1)
+                }
+            }
+            blob(v, mut px, mut zb, e.p - vec3(0.0, 8.0, 0.0), 5.0, 0.8, g2)
+            for k in 0i32..2i32 {
+                let s = if k == 0i32 { 1.0 } else { -1.0 }
+                eye(v, mut px, mut zb, env, e.p + fw * 21.0 + sd * (s * 4.5) + vec3(0.0, 2.0, 0.0), 2.7, look, vec3(1.0, 0.5, 0.1), fl, fog)
+            }
+        },
+        8u32 => { queen(v, mut px, mut zb, rom, env, e, look, fl, fog) },
+        9u32 => {
+            let k = e.seed.round_i32()
+            let c1 = if k == 0i32 { vec3(0.25, 1.0, 0.45) } else if k == 1i32 { vec3(1.0, 0.55, 0.15) } else if k == 2i32 { vec3(1.0, 0.22, 0.12) } else { vec3(0.55, 0.65, 1.0) }
+            model(v, mut px, mut zb, rom, M_CRATE, e.p, basis(e.t * 2.2, 0.5, 0.4), 1.5, env.sun, metal(env, vec3(0.8, 0.8, 0.84), vec3(0.32, 0.34, 0.40), c1, 0.0, fog))
+            flare(v, mut px, mut zb, e.p, 5.0, c1 * 0.4, 0.5)
+        },
+        _ => {}
+    }
+}
+
+@no_alloc
+fn queen(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent, look: vec3, fl: f32, fog: f32) {
+    let hot = vec3(1.0, 0.18, 0.40)
+    let rage = 1.0 - e.hp / e.max
+    let g1 = goop(env, mix3(env.goo_a, hot, 0.25 + 0.35 * rage), mix3(env.goo_b, vec3(0.35, 0.0, 0.25), 0.6), 0.12, fl, fog)
+    let g2 = goop(env, mix3(env.goo_a, hot, 0.75), vec3(0.45, 0.02, 0.20), 0.28, fl, fog)
+    let fw = vec3(fsin(e.yaw), 0.0, fcos(e.yaw))
+    let sd = vec3(fw.z, 0.0, 0.0 - fw.x)
+    let br = 1.0 + 0.03 * fsin(e.t * 2.0)
+    blob(v, mut px, mut zb, e.p + vec3(0.0, 5.0, 0.0), 23.0 * br, 0.75, g1)
+    blob(v, mut px, mut zb, e.p + vec3(0.0, 17.0, 0.0), 15.5, 1.0, g1)
+    blob(v, mut px, mut zb, e.p + vec3(0.0, 30.0, 0.0), 11.0 * br, 1.0, g1)
+    for k in 0i32..10i32 {
+        let a = k.to_f32() * 0.6283 + e.yaw
+        let o = vec3(fsin(a), 0.0, fcos(a))
+        blob(v, mut px, mut zb, e.p + o * 18.5 + vec3(0.0, 11.0 + 2.0 * fsin(a * 3.0 + e.t), 0.0), 4.2 + 0.7 * fsin(e.t * 3.0 + a * 2.0), 1.0, g2)
+        spike(v, mut px, mut zb, rom, env, e.p + o * 7.0 + vec3(0.0, 35.0, 0.0), norm3(o * 0.75 + vec3(0.0, 1.0, 0.0)), 17.0, vec3(0.75, 0.62, 0.45), fog)
+    }
+    // Arms.
+    for k in 0i32..7i32 {
+        let a = k.to_f32() * 0.8976 + 0.3
+        let o = vec3(fsin(a), 0.0, fcos(a))
+        let s = vec3(o.z, 0.0, 0.0 - o.x)
+        for j in 0i32..11i32 {
+            let u = j.to_f32()
+            let curl = fsin(e.t * 1.5 + a * 2.0 + u * 0.42)
+            blob(v, mut px, mut zb, e.p + o * (20.0 + u * 3.1) + s * (curl * u * 0.75) + vec3(0.0, 3.0 + u * (2.0 + 1.3 * fsin(e.t * 1.1 + a)) - u * u * 0.05, 0.0), 4.4 - u * 0.30, 1.0, g1)
+        }
+    }
+    // Mouth: the only soft spot when it opens.
+    let open = e.b
+    let m = e.p + vec3(0.0, 18.0, 0.0) + fw * 13.0
+    let dark = Goop { a: mix3(vec3(0.12, 0.0, 0.05), vec3(1.0, 0.6, 0.2), open), b: mix3(vec3(0.05, 0.0, 0.02), vec3(1.0, 0.15, 0.05), open), glow: open * 0.9, spec: 0.3, flash: fl, fog: fog, fog_col: env.fog }
+    blob(v, mut px, mut zb, m, 3.5 + 3.5 * open, 0.5 + 0.5 * open, dark)
+    if open > 0.4 { flare(v, mut px, mut zb, m + fw * 4.0, 16.0 * open, vec3(1.0, 0.45, 0.15) * (0.6 * (1.0 - fog)), 0.9) }
+    for k in 0i32..8i32 {
+        let a = k.to_f32() * 0.7854
+        let o = sd * fcos(a) + vec3(0.0, fsin(a), 0.0)
+        spike(v, mut px, mut zb, rom, env, m + o * (4.2 + 3.4 * open), norm3(fw - o * 0.7), 5.0, vec3(0.92, 0.88, 0.74), fog)
+    }
+    for k in 0i32..5i32 {
+        let a = (k.to_f32() - 2.0) * 0.42
+        let o = fw * fcos(a) + sd * fsin(a)
+        let y = 32.0 - (k.to_f32() - 2.0).abs() * 2.2
+        eye(v, mut px, mut zb, env, e.p + vec3(0.0, y, 0.0) + o * 9.6, if k == 2i32 { 3.6 } else { 2.3 }, look, vec3(1.0, 0.75, 0.1), fl, fog)
+    }
+}
+
+@no_alloc
+fn wyrm(g: Game, v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent) {
+    let fl = sat(e.flash) * 0.5
+    let hot = vec3(1.0, 0.35, 0.10)
+    let rage = 1.0 - e.hp / e.max
+    let dir = norm3(e.v)
+    let mut prev = e.p
+    for k in 1u32..23u32 {
+        let c = g.trail[k * 4u32]
+        let u = k.to_f32()
+        let fog = haze(env, to_vec(v.pos, c).len())
+        let r = 6.4 - u * 0.24
+        let g1 = goop(env, mix3(env.goo_a, hot, 0.15 + 0.4 * rage), env.goo_b, 0.10, fl, fog)
+        blob(v, mut px, mut zb, c, r, 1.0, g1)
+        let fw = norm3(to_vec(c, prev))
+        let sd = norm3(cross3(vec3(0.0, 1.0, 0.01), fw))
+        let up = cross3(fw, sd)
+        let m = metal(env, vec3(0.44, 0.36, 0.34), vec3(0.30, 0.22, 0.24), hot, fl, fog)
+        model(v, mut px, mut zb, rom, M_PLATE, c + up * (r * 0.88), Basis { r: sd * -1.0, u: fw, f: up }, r * 0.95, env.sun, m)
+        if k % 2u32 == 0u32 { spike(v, mut px, mut zb, rom, env, c + up * (r * 0.9), norm3(up - fw * 0.5), 5.0, vec3(0.8, 0.7, 0.5), fog) }
+        prev = c
+    }
+    let fog = haze(env, to_vec(v.pos, e.p).len())
+    let sd = norm3(cross3(vec3(0.0, 1.0, 0.01), dir))
+    let up = cross3(dir, sd)
+    let g1 = goop(env, mix3(env.goo_a, hot, 0.3 + 0.4 * rage), env.goo_b, 0.14, fl, fog)
+    let gape = 1.2 + 2.4 * sat(e.b)
+    blob(v, mut px, mut zb, e.p, 7.4, 1.0, g1)
+    blob(v, mut px, mut zb, e.p + dir * 5.5 + up * gape, 4.8, 0.8, g1)
+    blob(v, mut px, mut zb, e.p + dir * 5.0 - up * gape, 4.3, 0.8, g1)
+    flare(v, mut px, mut zb, e.p + dir * 9.0, 6.0 + 6.0 * sat(e.b), hot * (0.7 * (1.0 - fog)), 0.8)
+    for k in 0i32..6i32 {
+        let s = (k.to_f32() - 2.5) * 1.35
+        spike(v, mut px, mut zb, rom, env, e.p + dir * 8.4 + up * (gape + 0.6) + sd * s, norm3(dir * 0.3 - up), 3.4, vec3(0.95, 0.9, 0.78), fog)
+        spike(v, mut px, mut zb, rom, env, e.p + dir * 7.8 - up * (gape + 0.6) + sd * s, norm3(dir * 0.3 + up), 3.0, vec3(0.95, 0.9, 0.78), fog)
+    }
+    for k in 0i32..2i32 {
+        let s = if k == 0i32 { 1.0 } else { -1.0 }
+        eye(v, mut px, mut zb, env, e.p + dir * 4.0 + up * 5.0 + sd * (s * 3.8), 2.1, norm3(dir + sd * (s * 0.5)), vec3(1.0, 0.8, 0.1), fl, fog)
+        spike(v, mut px, mut zb, rom, env, e.p + up * 5.0 + sd * (s * 5.0), norm3(up + sd * (s * 0.8) - dir * 0.9), 11.0, vec3(0.75, 0.62, 0.45), fog)
+    }
+}
+
+@no_alloc
+fn draw_ship(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, p: Player, t: f32) {
+    let turn = if p.spin > 0.0 { p.spin_dir * (1.0 - p.spin / 0.62) * TAU } else { 0.0 }
+    let b = basis(p.yaw, p.pitch * 1.05, 0.0 - p.roll - turn)
+    let c = if p.boosting { vec3(0.55, 0.85, 1.0) } else { vec3(0.30, 0.72, 1.0) }
+    let m = metal(env, vec3(0.88, 0.89, 0.93), vec3(0.92, 0.36, 0.10), c, sat(p.hit) * 0.5, 0.0)
+    model(v, mut px, mut zb, rom, M_SHIP, p.p, b, 1.0, env.sun, m)
+    let pulse = 1.0 + 0.12 * fsin(t * 47.0)
+    let len = (if p.boosting { 7.5 } else { 2.6 }) * pulse
+    for k in 0i32..2i32 {
+        let s = if k == 0i32 { 0.72 } else { -0.72 }
+        let e = p.p + b.r * s - b.u * 0.10 - b.f * 2.5
+        beam(v, mut px, mut zb, e, e - b.f * len, 0.42, c * 0.9, 1.0)
+        flare(v, mut px, mut zb, e - b.f * 0.4, if p.boosting { 2.6 } else { 1.5 }, c * 0.8, 1.0)
+    }
+    if p.hit > 0.0 && p.shield > 0.0 { flare(v, mut px, mut zb, p.p, 6.5, vec3(0.25, 0.55, 1.0) * (p.hit * 0.8), 0.6) }
+}
+
+/// Snow, ash, spores or spray drifting past the canopy.
+@no_alloc
+fn weather(v: View, mut px: [u32], mut zb: [f32], world: u32, t: f32) {
+    let (n, fall, c, r) = match world {
+        0u32 => (26i32, 1.5, vec3(0.55, 0.38, 0.22), 0.10),
+        1u32 => (110i32, 9.0, vec3(0.80, 0.86, 0.95), 0.13),
+        2u32 => (70i32, -4.0, vec3(1.0, 0.42, 0.10), 0.11),
+        3u32 => (70i32, -1.2, vec3(0.25, 0.95, 0.85), 0.13),
+        4u32 => (20i32, 1.0, vec3(0.7, 0.75, 0.75), 0.08),
+        _ => (80i32, -3.0, vec3(0.95, 0.30, 0.75), 0.12)
+    }
+    for i in 0i32..n {
+        let hx = hash2(i, 1i32, 77i32) * 80.0 + t * 1.7
+        let hy = hash2(i, 2i32, 77i32) * 80.0 - t * fall
+        let hz = hash2(i, 3i32, 77i32) * 80.0 + fsin(t * 0.8 + i.to_f32()) * 1.5
+        let fx = (hx - v.pos.x) * 0.0125
+        let fy = (hy - v.pos.y) * 0.0125
+        let fz = (hz - v.pos.z) * 0.0125
+        let p = v.pos + vec3((fx - fx.floor()) * 80.0 - 40.0, (fy - fy.floor()) * 80.0 - 40.0, (fz - fz.floor()) * 80.0 - 40.0)
+        let q = project(v, p)
+        if q.z > 3.0 {
+            let k = sat((42.0 - q.z) * 0.06) * sat((q.z - 3.0) * 0.3)
+            let w = r * v.f / q.z
+            glow_px(v, mut px, mut zb, q.x, q.y, q.z, if w < 0.9 { 0.9 } else { w }, c * (k * 0.8), if world == 2u32 || world == 3u32 { 0.8 } else { 0.1 })
+        }
+    }
+}
+
+/// The view the scene was drawn with, for the display's markers.
+@no_alloc
+pub fn scene_view(g: Game) -> View {
+    let env = env_for(g.world)
+    let c = g.cam
+    let k = g.fx.shake
+    let sx = fsin(g.time * 61.0) * k * 0.9
+    let sy = fsin(g.time * 53.0 + 1.0) * k * 0.9
+    make_view(g.w, g.h, c.fov, c.p + vec3(sx * fcos(c.yaw), sy, 0.0 - sx * fsin(c.yaw)), c.yaw, c.pitch + sy * 0.006, c.roll + sx * 0.01, env.sun, g.time)
+}
+
+@no_alloc
+pub fn draw_scene(g: Game, mut px: [u32], mut zb: [f32], hgt: [f32], col: [u32], goo: [f32], rom: [f32]) {
+    let env = env_for(g.world)
+    let v = scene_view(g)
+    let k = sat(g.fx.lamp_t)
+    let l0 = Light { p: g.fx.lamp, r: 70.0 * k, c: vec3(1.0, 0.55, 0.22) * (1.5 * k) }
+    let gun = sat(g.p.firing)
+    let l1 = Light { p: g.p.p, r: if env.night > 0.3 { 46.0 } else { 26.0 * gun }, c: vec3(0.7, 0.8, 1.0) * (0.5 * env.night) + vec3(1.0, 0.6, 0.25) * (gun * 0.35) }
+    draw_world(v, env, l0, l1, g.p.p, 150.0, if g.w * g.h > 420000u32 { 0.0125 } else { 0.0140 }, mut px, mut zb, hgt, col, goo, rom)
+    if env.night > 0.0 { stars(v, mut px, mut zb, env.night) }
+    backdrop(v, mut px, mut zb, rom, g.world, env)
+    for id, e in g.ents {
+        if e.kind == WYRM { wyrm(g, v, mut px, mut zb, rom, env, e) } else { draw_ent(v, mut px, mut zb, rom, env, e, g.p, g.time) }
+    }
+    for id, s in g.shots {
+        let fog = haze(env, to_vec(v.pos, s.p).len())
+        if s.kind == BOLT { beam(v, mut px, mut zb, s.p, s.p - norm3(s.v) * 6.5, 0.34, vec3(1.0, 0.62, 0.22) * (1.0 - fog * 0.5), 1.0) }
+        if s.kind == ROCKET || s.kind == FIREBOMB {
+            let d = norm3(s.v)
+            let sd = norm3(cross3(d, vec3(0.1, 0.2, 0.97)))
+            let b = Basis { r: sd, u: d, f: cross3(sd, d) }
+            let m = metal(env, vec3(0.9, 0.9, 0.9), vec3(0.75, 0.77, 0.8), vec3(1.0, 0.45, 0.12), 0.0, fog)
+            model(v, mut px, mut zb, rom, if s.kind == ROCKET { M_MISSILE } else { M_BOMB }, s.p, b, 1.5, env.sun, m)
+            flare(v, mut px, mut zb, s.p - d * 1.6, if s.kind == ROCKET { 2.6 } else { 3.4 }, vec3(1.0, 0.5, 0.15), 1.0)
+        }
+        if s.kind == GLOB {
+            let gg = goop(env, env.goo_a, env.goo_b, 0.3, 0.0, fog)
+            let r = if s.seed > 2.0 { 2.6 } else { 1.5 }
+            blob(v, mut px, mut zb, s.p, r, 1.0, gg)
+            blob(v, mut px, mut zb, s.p - norm3(s.v) * (r * 1.1), r * 0.6, 1.0, gg)
+            flare(v, mut px, mut zb, s.p, r * 2.6, env.goo_a * (0.35 * (1.0 - fog)), 0.5)
+        }
+        if s.kind == ORB {
+            let c = vec3(1.0, 0.22, 0.50)
+            flare(v, mut px, mut zb, s.p, 3.6 + 0.6 * fsin(g.time * 30.0 + s.seed * 9.0), c * (0.9 - fog * 0.5), 1.0)
+            flare(v, mut px, mut zb, s.p, 1.5, vec3(1.0, 0.85, 0.9), 1.0)
+        }
+    }
+    let show_ship = !(g.phase == DEAD && g.mode != DEMO)
+    if show_ship { draw_ship(v, mut px, mut zb, rom, env, g.p, g.time) }
+    for id, q in g.fx.parts {
+        let u = q.t / q.life
+        let r = lerpf(q.r0, q.r1, u)
+        let far = to_vec(v.pos, q.p).len()
+        if far < 520.0 {
+            let fog = haze(env, far)
+            let fade = 1.0 - u
+            if q.kind == SPARK { flare(v, mut px, mut zb, q.p, r, q.c * (fade * (1.0 - fog)), 0.9) }
+            if q.kind == FLAME {
+                flare(v, mut px, mut zb, q.p, r * 1.3, mix3(q.c, vec3(0.9, 0.12, 0.02), u) * (fade * 0.75 * (1.0 - fog)), 0.8)
+                puff(v, mut px, mut zb, rom, q.p, r, mix3(vec3(1.15, 0.72, 0.28), vec3(0.42, 0.10, 0.05), u), sat(fade * 1.4) * (1.0 - fog) * 0.85, q.seed)
+            }
+            if q.kind == SMOKE { puff(v, mut px, mut zb, rom, q.p, r, mix3(q.c, env.fog, 0.25 + fog * 0.75), sat(fade * 1.2) * 0.55, q.seed) }
+            if q.kind == DROP { blob(v, mut px, mut zb, q.p, r, 1.0, goop(env, env.goo_a, env.goo_b, 0.15, 0.0, fog)) }
+            if q.kind == RING { ripple(v, mut px, mut zb, q.p, r, q.c * (fade * fade * 0.8 * (1.0 - fog))) }
+        }
+    }
+    if g.fx.beam_on > 0.0 {
+        let c = vec3(1.0, 0.30, 0.42)
+        if g.fx.beam_on > 0.9 {
+            beam(v, mut px, mut zb, g.fx.beam_a, g.fx.beam_b, 5.0, c * 0.6, 0.9)
+            beam(v, mut px, mut zb, g.fx.beam_a, g.fx.beam_b, 2.0, vec3(1.0, 0.85, 0.8), 1.0)
+        } else { beam(v, mut px, mut zb, g.fx.beam_a, g.fx.beam_b, 0.5, c * 0.7, 0.6) }
+    }
+    if g.tether > 0.0 {
+        beam(v, mut px, mut zb, g.p.p, g.tether_p, 0.9 + 0.3 * fsin(g.time * 40.0), vec3(0.25, 0.75, 1.0) * 0.8, 0.9)
+    }
+    weather(v, mut px, mut zb, g.world, g.time)
+    if g.p.boosting && show_ship { streaks(g, v, mut px, mut zb) }
+}
+
+@no_alloc
+fn ripple(v: View, mut px: [u32], mut zb: [f32], p: vec3, r: f32, c: vec3) {
+    let mut a = p + vec3(0.0, 0.0, r)
+    for k in 1i32..19i32 {
+        let q = k.to_f32() * 0.349066
+        let b = p + vec3(fsin(q) * r, 0.0, fcos(q) * r)
+        beam(v, mut px, mut zb, a, b, 0.7, c, 0.5)
+        a = b
+    }
+}
+
+@no_alloc
+fn streaks(g: Game, v: View, mut px: [u32], mut zb: [f32]) {
+    let f = forward(g.p)
+    let b = basis(g.p.yaw, g.p.pitch, 0.0)
+    for i in 0i32..16i32 {
+        let u = g.time * 2.4 + hash2(i, 5i32, 3i32)
+        let n = u.floor().trunc_i32()
+        let k = u - u.floor()
+        let a = hash2(i, n, 11i32) * TAU
+        let r = 9.0 + 16.0 * hash2(i, n, 12i32)
+        let p = g.cam.p + b.r * (fsin(a) * r) + b.u * (fcos(a) * r) + f * (95.0 - k * 110.0)
+        beam(v, mut px, mut zb, p, p + f * 9.0, 0.10, vec3(0.55, 0.65, 0.75) * 0.6, 0.2)
+    }
+}
+
+/// Moons and neighbours in each world's sky.
+@no_alloc
+fn backdrop(v: View, mut px: [u32], mut zb: [f32], rom: [f32], world: u32, env: Env) {
+    match world {
+        0u32 => { planet(v, mut px, mut zb, rom, norm3(vec3(-0.5, 0.34, 0.8)), 0.17, vec3(0.80, 0.52, 0.42), vec3(0.95, 0.80, 0.62), env.horizon, 1.0) },
+        1u32 => { planet(v, mut px, mut zb, rom, norm3(vec3(0.7, 0.42, -0.5)), 0.10, vec3(0.75, 0.80, 0.92), vec3(0.45, 0.52, 0.70), env.horizon, 0.0) },
+        2u32 => { planet(v, mut px, mut zb, rom, norm3(vec3(-0.6, 0.40, -0.6)), 0.13, vec3(0.45, 0.16, 0.12), vec3(0.80, 0.35, 0.18), env.horizon, 0.0) },
+        3u32 => {
+            planet(v, mut px, mut zb, rom, norm3(vec3(0.5, 0.45, 0.75)), 0.21, vec3(0.32, 0.36, 0.75), vec3(0.60, 0.70, 1.0), env.horizon, 1.0)
+            planet(v, mut px, mut zb, rom, norm3(vec3(-0.8, 0.30, 0.3)), 0.05, vec3(0.8, 0.75, 0.7), vec3(0.5, 0.45, 0.4), env.horizon, 0.0)
+        },
+        4u32 => { planet(v, mut px, mut zb, rom, norm3(vec3(0.6, 0.46, 0.7)), 0.12, vec3(0.82, 0.86, 0.92), vec3(0.6, 0.68, 0.78), env.horizon, 0.0) },
+        _ => { planet(v, mut px, mut zb, rom, norm3(vec3(-0.3, 0.45, 0.85)), 0.24, vec3(0.45, 0.12, 0.40), vec3(0.95, 0.45, 0.70), env.horizon, 1.0) }
+    }
+}
+
+/// How each world looks from orbit.
+@no_alloc
+pub fn globe(world: u32) -> (vec3, vec3) {
+    match world {
+        0u32 => (vec3(0.78, 0.42, 0.20), vec3(0.95, 0.72, 0.42)),
+        1u32 => (vec3(0.55, 0.70, 0.88), vec3(0.96, 0.98, 1.0)),
+        2u32 => (vec3(0.20, 0.08, 0.07), vec3(0.95, 0.32, 0.08)),
+        3u32 => (vec3(0.12, 0.14, 0.42), vec3(0.15, 0.75, 0.75)),
+        4u32 => (vec3(0.08, 0.36, 0.62), vec3(0.45, 0.72, 0.35)),
+        _ => (vec3(0.28, 0.05, 0.28), vec3(0.45, 0.95, 0.25))
+    }
+}
+
+/// The approach from orbit, shown while a world is being built.
+@no_alloc
+pub fn draw_space(g: Game, mut px: [u32], mut zb: [f32], rom: [f32], near: f32) {
+    let n = (g.w * g.h).to_usize()
+    let mut env = env_for(3u32)
+    env.sun = norm3(vec3(-0.65, 0.45, -0.55))
+    env.sun_col = vec3(1.0, 0.95, 0.88)
+    env.zenith = vec3(0.10, 0.11, 0.18)
+    env.horizon = vec3(0.12, 0.10, 0.20)
+    env.night = 1.0
+    let t = g.time
+    let v = make_view(g.w, g.h, 0.95, vec3(0.0, 1.0e3, 0.0), 0.05 * fsin(t * 0.2), 0.03 * fsin(t * 0.17), 0.05 * fsin(t * 0.23), env.sun, t)
+    for x in 0u32..g.w {
+        for y in 0u32..g.h {
+            let i = x * g.h + y
+            let a = y.to_f32() / v.hf
+            px[i] = ((4.0 + 12.0 * a).trunc_i32().to_u32()) * 65536u32 + ((4.0 + 6.0 * a).trunc_i32().to_u32()) * 256u32 + (14.0 + 20.0 * a).trunc_i32().to_u32()
+            zb[i] = SKYZ
+        }
+    }
+    stars(v, mut px, mut zb, 1.0)
+    let (ca, cb) = globe(g.world)
+    let wide = v.wf > v.hf
+    let at = if wide { vec3(0.42, 0.06, 1.0) } else { vec3(0.05, 0.42, 1.0) }
+    planet(v, mut px, mut zb, rom, norm3(at), 0.20 + 0.10 * near, ca, cb, mix3(ca, vec3(1.0, 1.0, 1.0), 0.25), if g.world == 0u32 || g.world == 5u32 { 1.0 } else { 0.0 })
+    let mut p = g.p
+    p.p = v.pos + vec3(if wide { -3.2 } else { 0.0 } + 0.7 * fsin(t * 0.6), if wide { -1.4 } else { -4.6 } + 0.5 * fsin(t * 0.83), 15.0)
+    p.yaw = 0.35 + 0.10 * fsin(t * 0.4)
+    p.pitch = 0.10 + 0.05 * fsin(t * 0.5)
+    p.roll = 0.18 * fsin(t * 0.45)
+    p.spin = 0.0
+    p.hit = 0.0
+    p.boosting = near > 0.02 && near < 0.99
+    draw_ship(v, mut px, mut zb, rom, env, p, t)
+}

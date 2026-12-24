@@ -1,0 +1,568 @@
+//! SLIMEFALL sound: a small synthesiser with a step sequencer for the music
+//! and a voice pool for the effects. No samples; every sound is worked out
+//! here, one buffer at a time.
+
+pub const S_LASER: u32 = 1u32
+pub const S_SPLAT: u32 = 2u32
+pub const S_BOOM: u32 = 3u32
+pub const S_BIGBOOM: u32 = 4u32
+pub const S_MISSILE: u32 = 5u32
+pub const S_DROP: u32 = 6u32
+pub const S_WHOOMP: u32 = 7u32
+pub const S_PICKUP: u32 = 8u32
+pub const S_CLICK: u32 = 9u32
+pub const S_BACK: u32 = 10u32
+pub const S_HURT: u32 = 11u32
+pub const S_ALARM: u32 = 12u32
+pub const S_LOCK: u32 = 13u32
+pub const S_ROAR: u32 = 14u32
+pub const S_GLOB: u32 = 15u32
+pub const S_RESCUE: u32 = 16u32
+pub const S_WIN: u32 = 17u32
+pub const S_LOSE: u32 = 18u32
+pub const S_ROLL: u32 = 19u32
+pub const S_CHAIN: u32 = 20u32
+
+
+
+/// Song 0..5 are the worlds; 6 is the title and hangar theme; 7 is the boss.
+pub const SONG_TITLE: u32 = 6u32
+pub const SONG_BOSS: u32 = 7u32
+
+@copy
+pub struct Voice {
+    pub kind: u32,
+    pub t: f32,
+    pub dur: f32,
+    pub pitch: f32,
+    pub vol: f32,
+    pub pan: f32,
+    pub ph: f32,
+    pub lp: f32,
+    pub bp: f32,
+}
+
+@copy
+pub struct Note { pub f: f32, pub ph: f32, pub ph2: f32, pub env: f32, pub lp: f32, pub bp: f32 }
+
+pub struct Synth {
+    pub v: [Voice; 16],
+    pub pad: [Note; 4],
+    pub bass: Note,
+    pub arp: Note,
+    pub lead: Note,
+    pub kick: f32,
+    pub kick_ph: f32,
+    pub snare: f32,
+    pub hat: f32,
+    pub seed: u32,
+    pub step: u32,
+    pub wait: f32,
+    pub song: u32,
+    pub want_song: u32,
+    pub level: f32,
+    /// What the game asks for.
+    pub heat: f32,
+    pub speed: f32,
+    pub fire: f32,
+    pub engine: f32,
+    pub music: f32,
+    pub effects: f32,
+    pub duck: f32,
+    pub eng_ph: f32,
+    pub eng_lp: f32,
+    pub fire_lp: f32,
+    pub eng_now: f32,
+    pub pos: u32,
+    pub hp_l: f32,
+    pub hp_r: f32,
+}
+
+@no_alloc
+fn quiet() -> Voice { Voice { kind: 0u32, t: 0.0, dur: 0.0, pitch: 1.0, vol: 0.0, pan: 0.0, ph: 0.0, lp: 0.0, bp: 0.0 } }
+
+@no_alloc
+fn no_note() -> Note { Note { f: 110.0, ph: 0.0, ph2: 0.3, env: 0.0, lp: 0.0, bp: 0.0 } }
+
+@no_alloc
+pub fn new_synth() -> Synth {
+    Synth {
+        v: [quiet(); 16], pad: [no_note(); 4], bass: no_note(), arp: no_note(), lead: no_note(),
+        kick: 0.0, kick_ph: 0.0, snare: 0.0, hat: 0.0, seed: 0x1234567u32, step: 0u32, wait: 0.0,
+        song: 6u32, want_song: 6u32, level: 0.0, heat: 0.0, speed: 0.0, fire: 0.0, engine: 0.0,
+        music: 1.0, effects: 1.0, duck: 0.0, eng_ph: 0.0, eng_lp: 0.0, fire_lp: 0.0, eng_now: 0.0,
+        pos: 0u32, hp_l: 0.0, hp_r: 0.0
+    }
+}
+
+@no_alloc
+fn length_of(kind: u32) -> f32 {
+    match kind {
+        1u32 => 0.14,
+        2u32 => 0.26,
+        3u32 => 0.9,
+        4u32 => 2.2,
+        5u32 => 0.8,
+        6u32 => 0.5,
+        7u32 => 1.3,
+        8u32 => 0.32,
+        9u32 => 0.07,
+        10u32 => 0.12,
+        11u32 => 0.35,
+        12u32 => 0.5,
+        13u32 => 0.10,
+        14u32 => 1.8,
+        15u32 => 0.30,
+        16u32 => 0.7,
+        17u32 => 1.6,
+        18u32 => 2.0,
+        19u32 => 0.45,
+        _ => 0.16
+    }
+}
+
+/// Start an effect. The pool steals the voice nearest its end when full.
+@no_alloc
+pub fn play(mut s: Synth, kind: u32, vol: f32, pan: f32, pitch: f32) {
+    if vol < 0.01 { return }
+    let mut best = 0usize
+    let mut score = -1.0
+    for i in 0usize..16usize {
+        let v = s.v[i]
+        let q = if v.kind == 0u32 { 9.0 } else { v.t / v.dur }
+        if q > score {
+            score = q
+            best = i
+        }
+    }
+    s.v[best] = Voice { kind: kind, t: 0.0, dur: length_of(kind), pitch: pitch, vol: vol, pan: clamp(pan, -1.0, 1.0), ph: 0.0, lp: 0.0, bp: 0.0 }
+}
+
+/// sin(2 pi x) for any x, by parabola.
+@no_alloc
+fn sn(x: f32) -> f32 {
+    let p = x - x.floor()
+    let y = p * 4.0 - 2.0
+    let a = y * (2.0 - y.abs())
+    0.0 - (0.225 * (a * a.abs() - a) + a)
+}
+
+@no_alloc
+fn saw(p: f32) -> f32 { p * 2.0 - 1.0 }
+
+@no_alloc
+fn noise(mut seed: u32) -> f32 {
+    let mut x = seed
+    x = x ^ x.wrapping_mul(8192u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ x.wrapping_mul(32u32)
+    seed = x
+    (x >> 8u32).to_f32() * 0.00000011920929 - 1.0
+}
+
+/// Semitones above A1 to hertz.
+@no_alloc
+fn hz(n: i32) -> f32 { 55.0 * exp(n.to_f32() * 0.057762265) }
+
+@no_alloc
+fn tempo(song: u32) -> f32 {
+    match song {
+        0u32 => 104.0,
+        1u32 => 88.0,
+        2u32 => 122.0,
+        3u32 => 96.0,
+        4u32 => 112.0,
+        5u32 => 128.0,
+        6u32 => 80.0,
+        _ => 138.0
+    }
+}
+
+/// Chord for a bar: root in semitones, and 3 or 4 for a minor or major third.
+@no_alloc
+fn chord(song: u32, bar: u32) -> (i32, i32) {
+    let k = (bar / 2u32) & 3u32
+    let r: u32 = match song {
+        0u32 => 0x0A380u32,
+        1u32 => 0x05870u32,
+        2u32 => 0x0A010u32,
+        3u32 => 0x08050u32,
+        4u32 => 0x05970u32,
+        5u32 => 0x07180u32,
+        6u32 => 0x0A580u32,
+        _ => 0x06510u32
+    }
+    // One hex digit per chord, first chord lowest.
+    let root = ((r >> (k * 4u32)) & 15u32).to_i32()
+    let mut major = root == 8i32 || root == 3i32 || root == 10i32 || root == 1i32
+    if song == 4u32 { major = root != 9i32 }
+    if song == 5u32 && root == 7i32 { major = true }
+    (root, if major { 4i32 } else { 3i32 })
+}
+
+@no_alloc
+fn hash(a: u32) -> u32 {
+    let mut x = a.wrapping_mul(0x9E3779B1u32)
+    x = (x ^ (x >> 15u32)).wrapping_mul(0x85EBCA77u32)
+    x ^ (x >> 13u32)
+}
+
+/// Advance the sequencer by one sixteenth note.
+@no_alloc
+fn tick(mut s: Synth) {
+    if s.step % 16u32 == 0u32 && s.song != s.want_song {
+        s.song = s.want_song
+        s.step = 0u32
+    }
+    let song = s.song
+    let st = s.step % 16u32
+    let bar = s.step / 16u32
+    let (root, third) = chord(song, bar)
+    let base = if root > 7i32 { root - 12i32 } else { root }
+    let lv = s.level
+    let fast = song == 2u32 || song == 5u32 || song == 7u32
+    if st == 0u32 && bar % 2u32 == 0u32 {
+        s.pad[0].f = hz(base + 24i32)
+        s.pad[1].f = hz(base + 24i32 + third)
+        s.pad[2].f = hz(base + 31i32)
+        s.pad[3].f = hz(base + 36i32 + (if song == 3u32 || song == 6u32 { 2i32 } else { 0i32 }))
+    }
+    // Drums.
+    if lv > 0.34 {
+        let four = st % 4u32 == 0u32
+        let broken = st == 0u32 || st == 7u32 || st == 10u32
+        if (fast || lv > 0.8) && four { s.kick = 1.0 }
+        if !fast && lv <= 0.8 && broken { s.kick = 1.0 }
+        if st == 4u32 || st == 12u32 { s.snare = 1.0 }
+        if lv > 0.7 && st == 15u32 && bar % 2u32 == 1u32 { s.snare = 0.5 }
+    }
+    if lv > 0.2 {
+        if st % 4u32 == 2u32 { s.hat = 0.8 }
+        if lv > 0.55 && st % 2u32 == 0u32 { s.hat = 0.55 }
+        if lv > 0.85 { s.hat = if st % 2u32 == 0u32 { 0.7 } else { 0.35 } }
+    }
+    // Bass.
+    let play_bass = if fast { st % 2u32 == 0u32 } else { st == 0u32 || st == 3u32 || st == 6u32 || st == 8u32 || st == 11u32 || st == 14u32 }
+    if lv > 0.12 && play_bass {
+        let up = if st == 6u32 || st == 14u32 { 12i32 } else { 0i32 }
+        s.bass.f = hz(base + up)
+        s.bass.env = 1.0
+    }
+    // Arpeggio: chord tones in a rolling pattern.
+    let pat = hash(song * 31u32 + st + (bar % 2u32) * 16u32)
+    if song != 1u32 || st % 2u32 == 0u32 {
+        if pat % 8u32 < 6u32 {
+            let k = (st + pat % 3u32) % 4u32
+            let tone = if k == 0u32 { 0i32 } else if k == 1u32 { third } else if k == 2u32 { 7i32 } else { 12i32 }
+            let oct = if pat % 5u32 == 0u32 { 48i32 } else { 36i32 }
+            s.arp.f = hz(base + oct + tone)
+            s.arp.env = 1.0
+        }
+    }
+    // Lead: a motif that repeats every four bars, only when things heat up
+    // (or, slowly, on the title).
+    let calm = song == 6u32 || song == 1u32
+    if lv > 0.58 || calm {
+        let m = hash(song * 977u32 + st + (bar % 4u32) * 16u32 + 5u32)
+        let slot = if calm { st % 8u32 == 0u32 && m % 4u32 != 0u32 } else { st % 2u32 == 0u32 && m % 8u32 < 3u32 }
+        if slot {
+            let k = (m >> 8u32) % 6u32
+            let tone = match k {
+                0u32 => 0i32,
+                1u32 => third,
+                2u32 => 7i32,
+                3u32 => 10i32,
+                4u32 => 12i32,
+                _ => 5i32
+            }
+            s.lead.f = hz(base + 48i32 + tone)
+            s.lead.env = 1.0
+        }
+    }
+    s.step += 1u32
+}
+
+/// One sample of an effect at time t (seconds).
+@no_alloc
+fn effect(mut v: Voice, mut seed: u32, dt: f32) -> f32 {
+    let t = v.t
+    let k = t / v.dur
+    let env = 1.0 - k
+    let p = v.pitch
+    match v.kind {
+        1u32 => {
+            v.ph += (240.0 + 1500.0 * env * env) * p * dt
+            v.ph -= v.ph.floor()
+            (if v.ph < 0.3 { 0.5 } else { -0.5 }) * env * env + sn(v.ph) * env * 0.3
+        },
+        2u32 => {
+            v.ph += (90.0 + 340.0 * env * env + 60.0 * sn(t * 21.0)) * p * dt
+            v.lp += (noise(mut seed) - v.lp) * (0.08 + 0.3 * env)
+            (sn(v.ph) * 0.7 + v.lp * 0.9) * env * env
+        },
+        5u32 => {
+            let c = 0.05 + 0.4 * sn(k * 0.5)
+            v.lp += (noise(mut seed) - v.lp) * c
+            v.ph += (180.0 + 500.0 * k) * p * dt
+            (v.lp * 0.9 + saw(v.ph - v.ph.floor()) * 0.12) * env
+        },
+        6u32 => {
+            v.ph += (900.0 - 650.0 * k) * p * dt
+            sn(v.ph + 0.2 * sn(t * 9.0)) * 0.35 * env
+        },
+        7u32 => {
+            let a = if k < 0.12 { k * 8.3 } else { 1.0 - (k - 0.12) * 1.136 }
+            v.lp += (noise(mut seed) - v.lp) * (0.03 + 0.10 * a)
+            v.ph += (38.0 + 70.0 * env * env) * dt
+            (v.lp * 2.4 + sn(v.ph) * 0.8) * a * a
+        },
+        8u32 => {
+            let n = if k < 0.25 { 1.0 } else if k < 0.5 { 1.26 } else { 1.5 }
+            v.ph += 780.0 * n * p * dt
+            sn(v.ph) * 0.45 * env
+        },
+        9u32 => {
+            v.ph += 1150.0 * p * dt
+            sn(v.ph) * 0.35 * env * env
+        },
+        10u32 => {
+            v.ph += (700.0 - 300.0 * k) * p * dt
+            sn(v.ph) * 0.35 * env
+        },
+        11u32 => {
+            v.ph += (170.0 - 90.0 * k) * p * dt
+            v.lp += (noise(mut seed) - v.lp) * 0.3
+            ((if v.ph - v.ph.floor() < 0.5 { 0.6 } else { -0.6 }) + v.lp) * env
+        },
+        12u32 => {
+            v.ph += (if k < 0.5 { 620.0 } else { 470.0 }) * dt
+            (if v.ph - v.ph.floor() < 0.5 { 0.28 } else { -0.28 }) * (if k < 0.92 { 1.0 } else { 0.0 })
+        },
+        13u32 => {
+            v.ph += 1750.0 * p * dt
+            sn(v.ph) * 0.30 * (if k < 0.5 { 1.0 } else { 2.0 - 2.0 * k })
+        },
+        14u32 => {
+            let a = if k < 0.15 { k * 6.6 } else { env * 1.17 }
+            v.ph += (62.0 + 38.0 * sn(k * 0.5) + 9.0 * sn(t * 27.0)) * p * dt
+            v.lp += (noise(mut seed) - v.lp) * 0.12
+            let q = saw(v.ph - v.ph.floor()) + v.lp * 1.6
+            v.bp += (q - v.bp) * (0.05 + 0.10 * a)
+            v.bp * 1.7 * a
+        },
+        15u32 => {
+            v.ph += (420.0 * env + 130.0 + 130.0 * sn(t * 17.0)) * p * dt
+            sn(v.ph) * 0.6 * env
+        },
+        16u32 => {
+            let n = if k < 0.2 { 1.0 } else if k < 0.4 { 1.25 } else if k < 0.6 { 1.5 } else { 2.0 }
+            v.ph += 520.0 * n * dt
+            (sn(v.ph) + sn(v.ph * 2.0) * 0.3) * 0.4 * (if k < 0.6 { 1.0 } else { env * 2.5 })
+        },
+        17u32 => {
+            let n = if k < 0.12 { 1.0 } else if k < 0.24 { 1.26 } else if k < 0.36 { 1.5 } else { 2.0 }
+            v.ph += 392.0 * n * dt
+            let f = v.ph - v.ph.floor()
+            (saw(f) * 0.25 + sn(v.ph) * 0.4 + sn(v.ph * 1.5) * 0.2) * (if k < 0.36 { 1.0 } else { env * 1.56 })
+        },
+        18u32 => {
+            v.ph += (196.0 - 110.0 * k) * dt
+            (saw(v.ph - v.ph.floor()) * 0.3 + sn(v.ph * 0.5) * 0.5) * env
+        },
+        19u32 => {
+            let a = sn(k * 0.5)
+            v.lp += (noise(mut seed) - v.lp) * (0.05 + 0.3 * a)
+            v.lp * a * 1.1
+        },
+        _ => {
+            v.ph += 660.0 * p * dt
+            sn(v.ph) * 0.4 * env
+        }
+    }
+}
+
+@no_alloc
+fn boom(mut v: Voice, mut seed: u32, dt: f32, big: bool) -> f32 {
+    let k = v.t / v.dur
+    let env = 1.0 - k
+    v.lp += (noise(mut seed) - v.lp) * ((if big { 0.05 } else { 0.10 }) + 0.35 * env * env * env)
+    v.ph += ((if big { 28.0 } else { 40.0 }) + 120.0 * env * env * env * env) * v.pitch * dt
+    let e2 = env * env
+    (v.lp * 1.9 + sn(v.ph) * 0.9) * e2 * (if big { 1.25 } else { 0.9 })
+}
+
+/// Fill `out` with n stereo samples: left channel first, then right.
+/// `mem` holds the echo lines, 32768 samples per side.
+@no_alloc
+pub fn render(mut s: Synth, mut mem: [f32], mut out: [f32], n: u32, rate: f32) {
+    let dt = 1.0 / rate
+    for i in 0u32..(n * 2u32) { out[i] = 0.0 }
+    // Effects, one voice at a time.
+    let mut seed = s.seed
+    for i in 0usize..16usize {
+        let mut v = s.v[i]
+        if v.kind != 0u32 {
+            let gl = v.vol * s.effects * (0.5 - 0.42 * v.pan)
+            let gr = v.vol * s.effects * (0.5 + 0.42 * v.pan)
+            let exploding = v.kind == 3u32 || v.kind == 4u32
+            let big = v.kind == 4u32
+            let mut j = 0u32
+            while j < n && v.t < v.dur {
+                let x = if exploding { boom(mut v, mut seed, dt, big) } else { effect(mut v, mut seed, dt) }
+                out[j] += x * gl
+                out[n + j] += x * gr
+                v.t += dt
+                j += 1u32
+            }
+            if v.t >= v.dur { v.kind = 0u32 }
+            s.v[i] = v
+        }
+    }
+    // Music, engine and fire bed.
+    let spb = rate * 60.0 / tempo(s.song) / 4.0
+    let echo = (spb * 3.0).trunc_i32().to_u32()
+    let pad_g = 0.028
+    for j in 0u32..n {
+        if s.wait <= 0.0 {
+            tick(mut s)
+            s.wait += spb
+        }
+        s.wait -= 1.0
+        s.level += (s.heat - s.level) * 0.00001
+        s.eng_now += (s.engine - s.eng_now) * 0.0002
+        let mut l = 0.0
+        let mut r = 0.0
+        // Pad: four detuned saw pairs through a slow filter.
+        let bright = 0.018 + 0.05 * s.level
+        for q in 0usize..4usize {
+            let f = s.pad[q].f * dt
+            let mut a = s.pad[q].ph + f * 1.003
+            let mut b = s.pad[q].ph2 + f * 0.997
+            if a >= 1.0 { a -= 1.0 }
+            if b >= 1.0 { b -= 1.0 }
+            s.pad[q].ph = a
+            s.pad[q].ph2 = b
+            s.pad[q].lp += (saw(a) - s.pad[q].lp) * bright
+            s.pad[q].bp += (saw(b) - s.pad[q].bp) * bright
+            l += s.pad[q].lp + s.pad[q].bp * 0.4
+            r += s.pad[q].bp + s.pad[q].lp * 0.4
+        }
+        let pump = 1.0 - s.kick * 0.55
+        l = l * pad_g * 2.6 * pump
+        r = r * pad_g * 2.6 * pump
+        // Bass.
+        s.bass.ph += s.bass.f * dt
+        if s.bass.ph >= 1.0 { s.bass.ph -= 1.0 }
+        s.bass.env -= s.bass.env * 0.00010
+        let bw = (if s.bass.ph < 0.5 { 0.6 } else { -0.6 }) + saw(s.bass.ph) * 0.5
+        s.bass.lp += (bw - s.bass.lp) * (0.012 + 0.10 * s.bass.env * s.bass.env)
+        s.bass.bp += (s.bass.lp - s.bass.bp) * 0.25
+        let bs = s.bass.bp * s.bass.env * 0.30 * sat1(s.level * 5.0) * pump
+        l += bs
+        r += bs
+        // Arpeggio, sent to the echo.
+        s.arp.ph += s.arp.f * dt
+        if s.arp.ph >= 1.0 { s.arp.ph -= 1.0 }
+        s.arp.env -= s.arp.env * 0.00028
+        s.arp.lp += ((if s.arp.ph < 0.25 { 1.0 } else { -0.35 }) - s.arp.lp) * (0.05 + 0.25 * s.arp.env)
+        let ar = s.arp.lp * s.arp.env * s.arp.env * (0.075 + 0.08 * s.level)
+        // Lead.
+        s.lead.ph += s.lead.f * dt * (1.0 + 0.004 * sn(s.wait * 0.0006))
+        if s.lead.ph >= 1.0 { s.lead.ph -= 1.0 }
+        s.lead.env -= s.lead.env * 0.00006
+        s.lead.lp += (saw(s.lead.ph) - s.lead.lp) * (0.04 + 0.10 * s.lead.env)
+        let ld = s.lead.lp * s.lead.env * 0.15
+        l += ar * 0.9 + ld * 0.8
+        r += ar * 0.5 + ld
+        // Drums.
+        if s.kick > 0.001 {
+            s.kick -= s.kick * 0.00022
+            s.kick_ph += (42.0 + 130.0 * s.kick * s.kick * s.kick) * dt
+            let kk = sn(s.kick_ph) * s.kick * 0.42
+            l += kk
+            r += kk
+        } else { s.kick_ph = 0.0 }
+        let nz = noise(mut seed)
+        if s.snare > 0.001 {
+            s.snare -= s.snare * 0.00032
+            let sn1 = nz * s.snare * s.snare * 0.17 + sn(s.wait * dt * 190.0) * s.snare * s.snare * s.snare * 0.10
+            l += sn1
+            r += sn1
+        }
+        if s.hat > 0.001 {
+            s.hat -= s.hat * 0.0011
+            let hh = (nz - s.eng_lp) * s.hat * 0.045
+            l += hh * 0.6
+            r += hh
+        }
+        // Echo.
+        let rd = (s.pos + 32768u32 - echo) & 32767u32
+        let el = mem[rd]
+        let er = mem[32768u32 + rd]
+        mem[s.pos] = ar + ld * 0.45 + er * 0.42
+        mem[32768u32 + s.pos] = ar * 0.4 + ld * 0.45 + el * 0.42
+        s.pos = (s.pos + 1u32) & 32767u32
+        l += el * 0.55
+        r += er * 0.55
+        l *= s.music
+        r *= s.music
+        // Engine rumble and burning slime.
+        s.eng_lp += (nz - s.eng_lp) * (0.02 + 0.05 * s.speed)
+        s.eng_ph += (44.0 + 34.0 * s.speed) * dt
+        if s.eng_ph >= 1.0 { s.eng_ph -= 1.0 }
+        let en = (s.eng_lp * (0.35 + 0.8 * s.speed) + sn(s.eng_ph) * 0.18) * s.eng_now * 0.22 * s.effects
+        s.fire_lp += (nz - s.fire_lp) * 0.035
+        let crackle = if nz > 0.9994 { 0.5 } else { 0.0 }
+        let fr = (s.fire_lp * 1.1 + crackle) * s.fire * 0.20 * s.effects
+        let a = out[j] + l + en + fr
+        let b = out[n + j] + r + en + fr * 0.8
+        out[j] = soft(a * 0.95)
+        out[n + j] = soft(b * 0.95)
+    }
+    s.seed = seed
+}
+
+@no_alloc
+fn sat1(x: f32) -> f32 { if x > 1.0 { 1.0 } else { x } }
+
+/// Gentle limiter.
+@no_alloc
+fn soft(x: f32) -> f32 {
+    let c = clamp(x, -1.5, 1.5)
+    c - c * c * c * 0.148
+}
+
+test "notes are in tune" {
+    assert((hz(12i32) - 110.0).abs() < 0.01)
+    assert((hz(24i32) - 220.0).abs() < 0.03)
+}
+
+test "fast sine" {
+    assert(sn(0.25) > 0.99 && sn(0.75) < -0.99 && sn(0.5).abs() < 0.01)
+}
+
+test "limiter keeps range" {
+    assert(soft(9.0) <= 1.01 && soft(-9.0) >= -1.01)
+}
+
+test "every song and effect renders cleanly" {
+    let mut s = new_synth()
+    let mut k = 0u32
+    while k < 200u32 {
+        tick(mut s)
+        if k % 16u32 == 0u32 { s.want_song = (k / 16u32) % 8u32 }
+        s.level = 1.0
+        k += 1u32
+    }
+    let mut seed = 7u32
+    for kind in 1u32..21u32 {
+        let mut v = quiet()
+        v.kind = kind
+        v.dur = length_of(kind)
+        for i in 0u32..200u32 {
+            let x = effect(mut v, mut seed, 0.002)
+            assert(x > -3.0 && x < 3.0)
+            v.t += 0.0004
+        }
+    }
+}

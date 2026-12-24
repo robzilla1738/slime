@@ -1,0 +1,11 @@
+[package]
+name = "sf_show"
+version = "0.1.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+sf_engine = { path = "../engine" }
+sf_world = { path = "../world" }
+sf_models = { path = "../models" }
+sf_sim = { path = "../sim" }

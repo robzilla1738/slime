@@ -1,0 +1,10 @@
+[package]
+name = "sf_sim"
+version = "0.1.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+sf_engine = { path = "../engine" }
+sf_world = { path = "../world" }
+sf_audio = { path = "../audio" }
