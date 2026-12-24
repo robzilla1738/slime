@@ -1321,11 +1321,13 @@ fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipRe
 
     // A return projection has to be evaluated before destroying its owner.
     // Stage it before *all* return drops, including any index dependencies.
-    for &(b, lid, span) in &plan.before_term {
+    // A projection through a slice can reference a different local from
+    // its backing owner. Stage once whenever this exit performs cleanup.
+    for &(b, _, span) in &plan.before_term {
         if let Terminator::Return { value: Operand::Move(p) | Operand::Copy(p), .. } =
             &func.blocks[b].terminator
         {
-            if p.local == lid && !p.is_plain_local() {
+            if !p.is_plain_local() {
                 let tmp = func.add_local("return_value", func.ret_ty.clone(), false, span);
                 let block = &mut func.blocks[b];
                 if let Terminator::Return { value, .. } = &mut block.terminator {

@@ -419,3 +419,26 @@ define i32 @probe() {
 fn moving_an_active_enum_payload_clears_only_that_slot() {
     check_drops(owners(true), "payload", 44);
 }
+
+#[test]
+fn return_through_buffer_view_precedes_owner_cleanup() {
+    let source = r#"
+        pub fn pick(i: usize) -> u32 {
+            let mut values: Vec<u32> = Vec.new()
+            values.push(17u32)
+            values.push(29u32)
+            values[i]
+        }
+    "#;
+    let mut module = slime_lower::compile_to_mir("return_view", source).unwrap();
+    verify_all(&mut module).unwrap();
+    let mut vm = Vm::new(&module);
+    let mut jit = LiveSession::new(module.clone(), JitOptions::default()).unwrap();
+    for (i, expected) in [17, 29].into_iter().enumerate() {
+        let args = vec![Value::U64(i as u64)];
+        assert_eq!(vm.call_by_name("pick", args.clone()).unwrap(), Value::U32(expected));
+        assert_eq!(jit.call_by_name("pick", args).unwrap(), Value::U32(expected));
+    }
+    assert_eq!(vm.drop_count, 2);
+    assert_eq!(jit.drop_count(), 2);
+}
