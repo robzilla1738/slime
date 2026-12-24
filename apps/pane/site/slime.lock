@@ -7,7 +7,7 @@ target = "web"
 name = "pane"
 version = "1.0.0"
 source = "path:site"
-sha256 = "a0a428ba2087aacd3610662a0c3a6e4e43dc32e7d72c19d0c159d30ffec66631"
+sha256 = "fbbfc1018c2648528f6911e5fb3364be0800350c5eb142e63d8778ff8fc249e5"
 dependencies = ["pn_kit", "pn_shade", "pn_type"]
 
 [[package]]
@@ -21,12 +21,12 @@ dependencies = []
 name = "pn_shade"
 version = "1.0.0"
 source = "path:shade"
-sha256 = "74156888d1206517af8f0d7d382d5249183836f6cc4f0b82834076ae1cac12c1"
+sha256 = "06cb3e3755d740fa2ab69f732eeee66c175759e72e4a31d986bfb89df2bc20bf"
 dependencies = []
 
 [[package]]
 name = "pn_type"
 version = "1.0.0"
 source = "path:type"
-sha256 = "d59ed04f3e7482363096b481a9a15e8a33817f246ecfb12a8b0808d8fe71f95b"
+sha256 = "9a9e9dd5c7e8a5d2d3d16616ce7b81f595d986684d69a52e826706ffe1875860"
 dependencies = ["pn_kit"]

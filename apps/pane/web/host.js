@@ -98,7 +98,7 @@ async function run(bytes, shaders) {
         k.fillStyle = "#000"; k.fillRect(0, 0, w, h); k.globalCompositeOperation = "lighter";
         for (let n = next(); n > 0; n--) {
           const x = signed(), y = signed(), size = signed() / 10, weight = signed(), track = signed() / 1000 * size;
-          k.fillStyle = ["#f00", "#0f0", "#00f"][next()];
+          k.fillStyle = ["#f00", "#0f0", "#00f", "#ff0"][next()];
           k.font = `${weight} ${size}px Face`;
           const c = Array.from({ length: next() }, () => String.fromCodePoint(next()));
           c.forEach((s, j) => k.fillText(s, x + (j ? k.measureText(c.slice(0, j + 1).join("")).width - k.measureText(s).width : 0) + j * track, y));

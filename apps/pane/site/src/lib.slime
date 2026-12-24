@@ -3,6 +3,8 @@ use pn_kit.{TAU, sat, lerpf, sstep, damp, fu, put, put2, make, words, attr, css,
 use pn_type.{Foundry, pour, T_ONE, T_TWO}
 use pn_shade.{v01_pane}
 
+// ---------------------------------------------------------------- the page's parts
+
 const S_HERO: u32 = 1u32
 const C_HERO: u32 = 2u32
 const N_NAME: u32 = 3u32
@@ -10,25 +12,87 @@ const N_TRY: u32 = 4u32
 const H_HEAD: u32 = 5u32
 const H_LEDE: u32 = 6u32
 const H_DROP: u32 = 7u32
+const H_WALL: u32 = 200u32
+
+const S_SAY: u32 = 10u32
+const C_SAY: u32 = 11u32
+const Y_HEAD: u32 = 12u32
+const Y_ROW: u32 = 20u32
+const ROWS: u32 = 8u32
+
+const S_LAY: u32 = 60u32
+const C_LAY: u32 = 61u32
+const L_HEAD: u32 = 62u32
+const L_PANE: u32 = 63u32
+const L_TAB: u32 = 64u32
+const L_LINE: u32 = 70u32
+
+const S_TWO: u32 = 80u32
+const C_TWO: u32 = 81u32
+const W_HEAD: u32 = 82u32
+const W_HINT: u32 = 83u32
+const W_ONE: u32 = 84u32
+const W_OTHER: u32 = 85u32
+const W_TALK: u32 = 86u32
+
+const S_END: u32 = 90u32
+const C_END: u32 = 91u32
+const E_HEAD: u32 = 92u32
+const E_SMALL: u32 = 93u32
+const E_DROP: u32 = 94u32
+const E_LINK: u32 = 95u32
+const E_PANE: u32 = 96u32
+const E_BREAD: u32 = 97u32
 
 const T_HERO: u32 = 3u32
+const T_SAY: u32 = 4u32
+const T_LAY: u32 = 5u32
+const T_END: u32 = 6u32
 
-/// A drop of glass on a spring: where it is, how fast, where it wants to be.
+/// Which ink a line is printed in: seen outside the glass, in it, faintly
+/// outside it, or both outside and in.
+const OUTSIDE: u32 = 0u32
+const INSIDE: u32 = 1u32
+const FAINT: u32 = 2u32
+const EITHER: u32 = 3u32
+/// How many numbers one picture takes.
+const LOOK: u32 = 80u32
+
+/// A drop on a spring: where it is and how fast it goes.
 @copy
 struct Drop { x: f32, y: f32, u: f32, v: f32, r: f32 }
+/// Something the visitor can hold: where they have put it, and how they have it.
+@copy
+struct Grip { x: f32, y: f32, gx: f32, gy: f32, held: bool, last: f32, press: f32 }
 
 struct Site {
-    w: f32, h: f32, night: f32, now: f32, y: f32, dt: f32, fresh: bool, calm: bool, begun: f32, dpr: f32,
-    on: bool, cast: bool, f: Foundry,
-    big: bool, t: f32,
-    a: Drop, b: Drop, c: Drop,
-    /// Where the visitor has put the drop, and how they hold it.
-    hx: f32, hy: f32, held: bool, gx: f32, gy: f32, touched: f32,
-    press: f32,
+    w: f32, h: f32, night: f32, now: f32, y: f32, dt: f32, fresh: bool, calm: bool, dpr: f32,
+    lit: f32, on: bool, cast: bool, f: Foundry,
+    big: bool, low: bool, t: f32, m: f32,
+    // Where each part starts, and how tall it is.
+    y1: f32, y2: f32, y3: f32, y4: f32, h1: f32,
+    // The drop in the first screen, its tail, and a small one that wanders.
+    a: Drop, b: Drop, c: Drop, hand: Grip,
+    // The bar that says what is meant.
+    row0: f32, pitch: f32, tall: f32, bar: Drop, was: f32,
+    // The pane, and what lies under it.
+    p: Drop, pane: Grip, knob: Drop, under: u32, sheet: f32, seen: f32,
+    // Two drops that can become one.
+    j: Drop, k: Drop, one: Grip, other: Grip, met: f32, joined: bool, wait: f32,
+    // The last drop.
+    e: Drop, last: Grip,
+    // How long nothing has happened, for those who asked for less motion.
+    rest: f32, sign: f32,
 }
 @no_alloc @export("need")
 pub fn need(k: u32) -> u32 {
-    match k { 0u32 => 8000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 8000u32, 5u32 => 500000u32, _ => 500000u32 }
+    match k { 0u32 => 8000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 12000u32, 5u32 => 500000u32, _ => 500000u32 }
+}
+@no_alloc
+fn let_go(mut p: Grip) {
+    p.held = false
+    p.last = -1.0
+    p.press = 0.0
 }
 @no_alloc @export("start")
 pub fn start(mut g: Site) {
@@ -39,67 +103,105 @@ pub fn start(mut g: Site) {
     g.cast = false
     g.f.stage = 0u32
     g.t = 0.0
-    g.touched = -1.0
-    g.press = 0.0
-    g.held = false
+    g.lit = -1.0
+    g.under = 0u32
+    g.seen = -1.0
+    g.met = 0.0
+    g.joined = false
+    g.wait = 0.0
+    g.was = 0.0
+    g.rest = 0.0
+    g.sign = 0.0
+    let_go(mut g.hand)
+    let_go(mut g.pane)
+    let_go(mut g.one)
+    let_go(mut g.other)
+    let_go(mut g.last)
+}
+
+// ---------------------------------------------------------------- building
+
+@no_alloc
+fn handle(mut w: [u32], id: u32, up: u32, name: str) {
+    make(mut w, id, up, "div")
+    attr(mut w, id, "data-grab", "")
+    attr(mut w, id, "tabindex", "0")
+    attr(mut w, id, "role", "group")
+    attr(mut w, id, "aria-label", name)
+}
+@no_alloc
+fn section(mut w: [u32], id: u32, canvas: u32, name: str) {
+    make(mut w, id, 0u32, "section")
+    attr(mut w, id, "id", name)
+    make(mut w, canvas, id, "canvas")
+    attr(mut w, canvas, "aria-hidden", "true")
 }
 @no_alloc
 fn build(mut w: [u32]) {
-    make(mut w, S_HERO, 0u32, "section")
-    make(mut w, C_HERO, S_HERO, "canvas")
-    attr(mut w, C_HERO, "aria-hidden", "true")
+    section(mut w, S_HERO, C_HERO, "top")
+    for i in 0u32..4u32 {
+        make(mut w, H_WALL + i, S_HERO, "span")
+        attr(mut w, H_WALL + i, "aria-hidden", "true")
+    }
     make(mut w, H_HEAD, S_HERO, "h1")
     make(mut w, H_LEDE, S_HERO, "p")
-    make(mut w, H_DROP, S_HERO, "div")
-    attr(mut w, H_DROP, "data-grab", "")
-    attr(mut w, H_DROP, "tabindex", "0")
-    attr(mut w, H_DROP, "role", "application")
-    attr(mut w, H_DROP, "aria-label", "A drop of glass. Drag it, or move it with the arrow keys. Every greeting under it reads hello.")
+    handle(mut w, H_DROP, S_HERO, "A drop of glass over greetings in many languages. Drag it, or move it with the arrow keys: every one of them reads hello.")
     make(mut w, N_NAME, S_HERO, "a")
     attr(mut w, N_NAME, "href", "#top")
     words(mut w, N_NAME, "Pane")
     make(mut w, N_TRY, S_HERO, "a")
     attr(mut w, N_TRY, "href", "#try")
     words(mut w, N_TRY, "Try it")
-}
-@no_alloc
-fn layout(mut g: Site, gl: [f32], mut w: [u32], mut d: [u32]) {
-    css_n(mut w, 0u32, "height", g.h, "px")
-    place(mut w, S_HERO, 0.0, 0.0, g.w, g.h)
-    place(mut w, C_HERO, 0.0, 0.0, g.w, g.h)
-    d_size(mut d, C_HERO, fu(g.w * g.dpr), fu(g.h * g.dpr))
-    let m = if g.big { 48.0 } else { 24.0 }
-    let sheet = print(mut d, T_HERO, fu(g.w * g.dpr), fu(g.h * g.dpr))
-    let hs = if g.big { min(g.w * 0.052, 84.0) } else { min(g.w * 0.122, 56.0) }
-    let ls = if g.big { 20.0 } else { 18.0 }
-    let lw = if g.big { 270.0 } else { g.w - m * 2.0 }
-    let dpr = g.dpr
-    if g.big {
-        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, g.h - m - hs * 2.0, hs, 350.0, -0.045, 1.0, g.w * 0.6, 0u32, dpr)
-        both(mut w, gl, mut d, sheet, H_LEDE, "Pane is a piece of glass\nfor words you can’t read.\nLay it on top and read them.", g.w - m - lw, g.h - m - ls * 1.4 * 3.0, ls, 400.0, -0.012, 1.4, lw, 0u32, dpr)
-    } else {
-        let y = g.h - 28.0 - ls * 1.4 * 2.0
-        both(mut w, gl, mut d, sheet, H_LEDE, "A piece of glass for words you can’t read. Lay it on top and read them.", m, y, ls, 400.0, -0.012, 1.4, lw, 0u32, dpr)
-        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, y - 16.0 - hs * 2.04, hs, 350.0, -0.045, 1.02, g.w - m, 0u32, dpr)
+
+    section(mut w, S_SAY, C_SAY, "meaning")
+    make(mut w, Y_HEAD, S_SAY, "h2")
+    let tongue = ["it", "de", "es", "sv", "nl", "fr", "pl", "da"]
+    for i in 0u32..ROWS {
+        let at = Y_ROW + i * 4u32
+        make(mut w, at, S_SAY, "p")
+        attr(mut w, at, "lang", tongue[i])
+        make(mut w, at + 1u32, S_SAY, "p")
+        make(mut w, at + 2u32, S_SAY, "p")
+        make(mut w, at + 3u32, S_SAY, "p")
     }
-    css(mut w, H_HEAD, "color", "transparent")
-    css(mut w, H_LEDE, "color", "transparent")
-    pill(mut w, N_NAME, 16.0, 16.0, 84.0)
-    pill(mut w, N_TRY, g.w - 16.0 - 88.0, 16.0, 88.0)
-    let r = if g.big { min(g.h * 0.20, 190.0) } else { min(g.w * 0.30, 150.0) }
-    g.a.r = r
-    g.b.r = r * 0.42
-    g.c.r = r * 0.27
-    g.hx = g.w * (if g.big { 0.60 } else { 0.58 })
-    g.hy = g.h * (if g.big { 0.53 } else { 0.377 })
-    let tab = r * 2.0
-    place(mut w, H_DROP, 0.0 - r, 0.0 - r, tab, tab)
-    g.a.x = g.hx
-    g.a.y = g.hy
-    g.b.x = g.hx
-    g.b.y = g.hy
-    g.c.x = g.hx - r * 1.2
-    g.c.y = g.hy + r * 1.1
+
+    section(mut w, S_LAY, C_LAY, "try")
+    make(mut w, L_HEAD, S_LAY, "h2")
+    for i in 0u32..8u32 { make(mut w, L_LINE + i, S_LAY, "p") }
+    handle(mut w, L_PANE, S_LAY, "A pane of glass. Drag it over the lines, or move it with the arrow keys, to read them in English.")
+    let tab = ["Menu", "Train", "Door"]
+    for i in 0u32..3u32 {
+        make(mut w, L_TAB + i, S_LAY, "button")
+        attr(mut w, L_TAB + i, "type", "button")
+        words(mut w, L_TAB + i, tab[i])
+    }
+
+    section(mut w, S_TWO, C_TWO, "together")
+    make(mut w, W_HEAD, S_TWO, "h2")
+    make(mut w, W_HINT, S_TWO, "p")
+    handle(mut w, W_ONE, S_TWO, "You, a drop of metal. Drag it to the other one, or move it with the arrow keys.")
+    handle(mut w, W_OTHER, S_TWO, "Someone else, a drop of metal. Drag it to the first one, or move it with the arrow keys.")
+    make(mut w, W_TALK, S_TWO, "p")
+
+    section(mut w, S_END, C_END, "end")
+    make(mut w, E_PANE, S_END, "p")
+    attr(mut w, E_PANE, "lang", "it")
+    make(mut w, E_BREAD, S_END, "p")
+    make(mut w, E_HEAD, S_END, "h2")
+    make(mut w, E_SMALL, S_END, "p")
+    handle(mut w, E_DROP, S_END, "A drop of glass over the word pane. In Italian it means bread.")
+    make(mut w, E_LINK, S_END, "a")
+    attr(mut w, E_LINK, "href", "#top")
+    words(mut w, E_LINK, "Back to the top")
+}
+
+// ---------------------------------------------------------------- setting
+
+@no_alloc
+fn part(mut w: [u32], id: u32, canvas: u32, y: f32, wide_: f32, high: f32, see: f32) {
+    place(mut w, id, 0.0, y, wide_, high)
+    css(mut w, id, "overflow", "clip")
+    place(mut w, canvas, 0.0, 0.0, wide_, see)
 }
 @no_alloc
 fn pill(mut w: [u32], id: u32, x: f32, y: f32, wide_: f32) {
@@ -110,6 +212,382 @@ fn pill(mut w: [u32], id: u32, x: f32, y: f32, wide_: f32) {
     css(mut w, id, "text-align", "center")
     css(mut w, id, "letter-spacing", "-0.015em")
 }
+@no_alloc
+fn size_h2(g: Site) -> f32 { if g.big { min(g.w * 0.056, 88.0) } else { min(g.w * 0.122, 60.0) } }
+/// How far down the first row of the wall starts, and how wide a word's cell is.
+@no_alloc
+fn cell(g: Site) -> f32 { if g.big { g.w * 0.5 } else { g.w * 1.15 } }
+@no_alloc
+fn wall_top(g: Site) -> f32 { 0.0 - cell(g) * 0.3625 * (if g.big { 0.56 } else { 0.50 }) }
+@no_alloc
+fn wall_rows(g: Site) -> f32 {
+    let room = g.h - (if g.big { 60.0 + size_h2(g) * 2.0 } else { 110.0 + size_h2(g) * 2.0 }) - wall_top(g)
+    max((room / (cell(g) * 0.3625) + 0.12).floor(), 1.0)
+}
+
+@no_alloc
+fn layout(mut g: Site, gl: [f32], mut w: [u32], mut d: [u32]) {
+    let w0 = g.w
+    let h = g.h
+    let m = if g.big { 48.0 } else { 24.0 }
+    g.m = m
+    let gpu = g.lit > 0.5
+    let hs = size_h2(g)
+    let dpr = g.dpr
+    // ---- the first screen
+    part(mut w, S_HERO, C_HERO, 0.0, w0, h, h)
+    if gpu { d_size(mut d, C_HERO, fu(w0 * dpr), fu(h * dpr)) }
+    let sheet = print(mut d, T_HERO, fu(w0 * dpr), fu(h * dpr))
+    let ls = if g.big { 20.0 } else { 18.0 }
+    if g.big {
+        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, h - m - hs * 2.0, hs, 350.0, -0.045, 1.0, w0 * 0.6, EITHER, dpr)
+        both(mut w, gl, mut d, sheet, H_LEDE, "Pane is a piece of glass\nfor words you can’t read.\nLay it on top and read them.", w0 - m - 270.0, h - m - ls * 1.4 * 3.0, ls, 400.0, -0.012, 1.4, 270.0, EITHER, dpr)
+    } else {
+        let y = h - 28.0 - ls * 1.4 * 2.0
+        both(mut w, gl, mut d, sheet, H_LEDE, "A piece of glass for words you can’t read. Lay it on top and read them.", m, y, ls, 400.0, -0.012, 1.4, w0 - m * 2.0, EITHER, dpr)
+        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, y - 16.0 - hs * 2.04, hs, 350.0, -0.045, 1.02, w0 - m, EITHER, dpr)
+    }
+    pill(mut w, N_NAME, 16.0, 16.0, 84.0)
+    pill(mut w, N_TRY, w0 - 16.0 - 88.0, 16.0, 88.0)
+    let ch = cell(g) * 0.3625
+    let rows = wall_rows(g)
+    let r = min(if g.big { min(h * 0.20, 190.0) } else { min(w0 * 0.30, 150.0) }, h * 0.24)
+    g.a.r = r
+    g.b.r = r * 0.42
+    g.c.r = r * 0.27
+    g.hand.x = w0 * (if g.big { 0.62 } else { 0.56 })
+    g.hand.y = wall_top(g) + ch * (max(rows, 2.0) - 0.98 - (if g.big { 0.0 } else { 0.5 }))
+    if rows >= 3.0 { g.hand.y = wall_top(g) + ch * (rows - 1.48) }
+    let hx = g.hand.x
+    let hy = g.hand.y
+    set_at(mut g.a, hx, hy)
+    set_at(mut g.b, hx, hy)
+    set_at(mut g.c, hx - r * 1.2, hy + r * 1.1)
+    place(mut w, H_DROP, 0.0 - r, 0.0 - r, r * 2.0, r * 2.0)
+    let old = ["ciao", "hola", "hallo", "salut"]
+    for i in 0u32..4u32 {
+        let id = H_WALL + i
+        css(mut w, id, "display", if gpu { "none" } else { "block" })
+        if !gpu {
+            words(mut w, id, old[i])
+            let fs = cell(g) * 0.3625
+            place(mut w, id, m * 0.8 + (if g.big { (i % 2u32).to_f32() * w0 * 0.5 } else { 0.0 }), 60.0 + (if g.big { (i / 2u32).to_f32() } else { i.to_f32() }) * fs * 0.92 - fs * 0.1, w0, fs)
+            css_n(mut w, id, "font-size", fs * 0.92, "px")
+            css(mut w, id, "font-weight", "500")
+            css(mut w, id, "line-height", "1")
+            css(mut w, id, "letter-spacing", "-0.035em")
+            css(mut w, id, "opacity", if i == 3u32 && !g.big { "0" } else { "0.16" })
+        }
+    }
+    // ---- what is meant
+    g.y1 = h
+    say(mut g, gl, mut w, mut d)
+    // ---- lay it on anything
+    g.y2 = g.y1 + g.h1
+    lay(mut g, gl, mut w, mut d)
+    // ---- two become one
+    g.y3 = g.y2 + h
+    part(mut w, S_TWO, C_TWO, g.y3, w0, h, h)
+    if gpu { d_size(mut d, C_TWO, fu(w0 * dpr), fu(h * dpr)) }
+    if gpu { d_size(mut d, C_END, fu(w0 * dpr), fu(h * dpr)) }
+    // These words are not drawn by the glass; their print goes nowhere.
+    let idle = print(mut d, 9999u32, 1u32, 1u32)
+    let top = if g.big { 56.0 } else { 44.0 }
+    both(mut w, gl, mut d, idle, W_HEAD, "Between two\npeople.", m, top, hs, 350.0, -0.045, 1.02, w0 - m, EITHER, 1.0)
+    let hint = both(mut w, gl, mut d, idle, W_HINT, "One pane, both ways.\nPush the drops together.", m, 0.0, ls, 400.0, -0.012, 1.4, if g.big { 240.0 } else { w0 - m * 2.0 }, EITHER, 1.0)
+    css_n(mut w, W_HINT, "top", h - hint - (if g.big { m } else { 28.0 }), "px")
+    let tr = min(min(w0 * 0.255, h * 0.20), 180.0)
+    g.j.r = tr
+    g.k.r = tr
+    let ts = tr * 0.38
+    both(mut w, gl, mut d, idle, W_TALK, "Now you’re\ntalking.", 0.0, 0.0, ts, 450.0, -0.04, 1.02, tr * 3.0, EITHER, 1.0)
+    css(mut w, W_TALK, "text-align", "center")
+    css(mut w, W_TALK, "color", "#1a0410")
+    css(mut w, W_TALK, "pointer-events", "none")
+    place(mut w, W_TALK, 0.0 - tr * 1.5, 0.0 - ts * 1.02, tr * 3.0, ts * 2.04)
+    place(mut w, W_ONE, 0.0 - tr, 0.0 - tr, tr * 2.0, tr * 2.0)
+    place(mut w, W_OTHER, 0.0 - tr, 0.0 - tr, tr * 2.0, tr * 2.0)
+    apart(mut g)
+    // ---- the end
+    g.y4 = g.y3 + h
+    part(mut w, S_END, C_END, g.y4, w0, h, h)
+    let cw = end_card(g)
+    let ex = if g.big { w0 - m - cw.z * 2.0 } else { 16.0 }
+    let es = if g.big { 30.0 } else { min(w0 * 0.066, 28.0) }
+    both(mut w, gl, mut d, idle, E_HEAD, "Pane is Italian for bread.\nWe make the other kind.", ex + 24.0, cw.y - cw.w + 22.0, es, 400.0, -0.03, 1.16, cw.z * 2.0 - 40.0, EITHER, 1.0)
+    both(mut w, gl, mut d, idle, E_SMALL, "Pane isn’t a real company. This page, its glass and its metal are written in Slime.", ex + 24.0, cw.y - cw.w + 22.0 + es * 2.32 + 12.0, 16.0, 400.0, -0.008, 1.4, cw.z * 2.0 - 48.0, EITHER, 1.0)
+    let last = print(mut d, T_END, fu(w0 * dpr), fu(h * dpr))
+    let ew = end_x(g)
+    let room = if g.low && g.big { ew * 2.0 - m * 1.5 } else if g.big { min(w0 * 0.80, h * 1.45) } else { w0 - 40.0 }
+    let ps = room / wide(gl, "pane", 1.0, 380.0, -0.055)
+    let er = min(w0 * (if g.big { 0.17 } else { 0.31 }), h * 0.25)
+    let bs = er * 1.36 / wide(gl, "bread", 1.0, 400.0, -0.045)
+    both(mut w, gl, mut d, last, E_PANE, "pane", ew - room * 0.5, end_word(g) - ps * 0.5, ps, 380.0, -0.055, 1.0, w0, OUTSIDE, dpr)
+    both(mut w, gl, mut d, last, E_BREAD, "bread", ew - er * 0.68, end_word(g) - bs * 0.5, bs, 400.0, -0.045, 1.0, w0 * 0.5, INSIDE, dpr)
+    css(mut w, E_BREAD, "display", if gpu { "block" } else { "none" })
+    place(mut w, E_LINK, ex + 24.0, cw.y + cw.w - 54.0, 130.0, 44.0)
+    css(mut w, E_LINK, "font-size", "16px")
+    css(mut w, E_LINK, "font-weight", "500")
+    css(mut w, E_LINK, "line-height", "44px")
+    css(mut w, E_LINK, "text-decoration", "underline")
+    css(mut w, E_LINK, "text-underline-offset", "4px")
+    g.e.r = er
+    g.last.x = ew
+    g.last.y = end_word(g) + er * 0.2
+    let lx = g.last.x
+    let ly = g.last.y
+    set_at(mut g.e, lx, ly)
+    place(mut w, E_DROP, 0.0 - er, 0.0 - er, er * 2.0, er * 2.0)
+    css_n(mut w, 0u32, "height", g.y4 + h, "px")
+}
+@no_alloc
+fn set_at(mut p: Drop, x: f32, y: f32) {
+    p.x = x
+    p.y = y
+    p.u = 0.0
+    p.v = 0.0
+}
+/// Where the last word stands, and the card of glass below it.
+@no_alloc
+fn end_x(g: Site) -> f32 { if g.low && g.big { (g.w - 440.0 - g.m) * 0.5 } else { g.w * 0.5 } }
+@no_alloc
+fn end_word(g: Site) -> f32 { g.h * (if g.low { 0.46 } else if g.big { 0.37 } else { 0.34 }) }
+@no_alloc
+fn end_card(g: Site) -> vec4 {
+    let hw = if g.big { 220.0 } else { (g.w - 32.0) * 0.5 }
+    let es = if g.big { 30.0 } else { min(g.w * 0.066, 28.0) }
+    let hh = (22.0 + es * 2.32 + 12.0 + 67.2 + 58.0) * 0.5
+    vec4(if g.big { g.w - g.m - hw } else { g.w * 0.5 }, g.h - (if g.big { g.m } else { 16.0 }) - hh, hw, hh)
+}
+@no_alloc
+fn apart(mut g: Site) {
+    let r = g.j.r
+    let mid = g.h * 0.53
+    if g.big {
+        let cx = g.w * (if g.low { 0.62 } else { 0.5 })
+        let off = min(r * 1.9, g.w - cx - g.m - r)
+        g.one.x = cx - off
+        g.other.x = cx + off
+        g.one.y = mid + r * 0.3
+        g.other.y = mid - r * 0.3
+    } else {
+        g.one.x = g.m + r
+        g.other.x = g.w - g.m - r
+        g.one.y = mid + r * 0.98
+        g.other.y = mid - r * 0.72
+    }
+    let ax = g.one.x
+    let ay = g.one.y
+    let bx = g.other.x
+    let by = g.other.y
+    set_at(mut g.j, ax, ay)
+    set_at(mut g.k, bx, by)
+    g.joined = false
+    g.met = 0.0
+    g.wait = 0.0
+    let_go(mut g.one)
+    let_go(mut g.other)
+}
+
+/// Eight sayings, what they say word for word, and what they mean.
+@no_alloc
+fn say(mut g: Site, gl: [f32], mut w: [u32], mut d: [u32]) {
+    let old = ["In bocca al lupo", "Ich verstehe nur Bahnhof", "Me importa un pepino", "Ingen ko på isen", "Helaas, pindakaas", "J’ai le cafard", "Nie mój cyrk", "Ugler i mosen"]
+    let from = ["Italian", "German", "Spanish", "Swedish", "Dutch", "French", "Polish", "Danish"]
+    let new_ = ["Good luck.", "I don’t understand a thing.", "I couldn’t care less.", "There’s no rush.", "Too bad.", "I’m feeling low.", "Not my problem.", "Something’s fishy."]
+    let not = ["Not: in the wolf’s mouth", "Not: I only understand station", "Not: I care one cucumber", "Not: no cow on the ice", "Not: sadly, peanut butter", "Not: I have the cockroach", "Not: not my circus", "Not: owls in the bog"]
+    let m = g.m
+    let gpu = g.lit > 0.5
+    let hs = size_h2(g)
+    let fs = if g.big { min(g.w * 0.05, 72.0) } else { min(g.w * 0.105, 52.0) }
+    let ss = if g.big { 19.0 } else { 16.0 }
+    let bar = bar_half(g)
+    g.pitch = bar * 2.0 + (if g.big { 40.0 } else { 30.0 })
+    let head = g.h * 0.16
+    g.row0 = head + hs * 2.04 + g.pitch * 0.5 + (if g.big { 70.0 } else { 60.0 })
+    let last = g.row0 + g.pitch * (ROWS - 1u32).to_f32()
+    let see = window(g)
+    g.h1 = last + see - g.h * 0.5 + g.pitch * 0.6
+    part(mut w, S_SAY, C_SAY, g.y1, g.w, g.h1, see)
+    css(mut w, C_SAY, "position", "sticky")
+    let dots = min(g.dpr, 8000.0 / g.h1)
+    g.tall = g.h1
+    if gpu { d_size(mut d, C_SAY, fu(g.w * g.dpr), fu(see * g.dpr)) }
+    let sheet = print(mut d, T_SAY, fu(g.w * dots), fu(g.h1 * dots))
+    both(mut w, gl, mut d, sheet, Y_HEAD, "Meaning,\nnot words.", m, head, hs, 350.0, -0.045, 1.02, g.w - m, EITHER, dots)
+    let x = if g.big { m + 40.0 } else { m + 6.0 }
+    let most = g.w - x * 2.0
+    for i in 0u32..ROWS {
+        let id = Y_ROW + i * 4u32
+        let yc = g.row0 + g.pitch * i.to_f32()
+        pair(mut w, gl, mut d, sheet, id, old[i], from[i], x, yc, fs, ss, most, FAINT, dots)
+        pair(mut w, gl, mut d, sheet, id + 2u32, new_[i], not[i], x, yc, fs, ss, most, INSIDE, dots)
+        if !gpu {
+            // With no glass the meaning stands under the saying.
+            css(mut w, id + 1u32, "display", "none")
+            css(mut w, id + 3u32, "display", "none")
+            css_n(mut w, id, "font-size", fs * 0.62, "px")
+            css_n(mut w, id + 2u32, "font-size", fs * 0.62, "px")
+            css_n(mut w, id, "top", yc - fs * 1.25, "px")
+            css_n(mut w, id + 2u32, "top", yc, "px")
+        }
+    }
+    set_at(mut g.bar, g.w * 0.5, 0.0)
+}
+/// How tall the picture that stands still has to be: on a phone the browser's
+/// own bars slide away while one reads, and the window grows.
+@no_alloc
+fn window(g: Site) -> f32 { if g.big { g.h } else { g.h + 110.0 } }
+@no_alloc
+fn bar_half(g: Site) -> f32 { if g.big { 88.0 } else { min(g.w * 0.105, 52.0) * 1.04 + 36.0 } }
+/// A line and a smaller one under it, together centred on `yc`.
+@no_alloc
+fn pair(mut w: [u32], gl: [f32], mut d: [u32], sheet: u32, id: u32, a: str, b: str, x: f32, yc: f32, fs: f32, ss: f32, most: f32, ink: u32, dots: f32) {
+    let n = if wide(gl, a, fs, 400.0, -0.04) > most { 2.0 } else { 1.0 }
+    let high = n * fs * 1.04 + ss * 1.5
+    let y = yc - high * 0.5
+    both(mut w, gl, mut d, sheet, id, a, x, y, fs, 400.0, -0.04, 1.04, most, ink, dots)
+    both(mut w, gl, mut d, sheet, id + 1u32, b, x + 2.0, y + n * fs * 1.04 + ss * 0.1, ss, 400.0, -0.01, 1.4, most, ink, dots)
+}
+
+/// The printed page under the pane: a menu, a platform or a door.
+@no_alloc
+fn lay(mut g: Site, gl: [f32], mut w: [u32], mut d: [u32]) {
+    part(mut w, S_LAY, C_LAY, g.y2, g.w, g.h, g.h)
+    let gpu = g.lit > 0.5
+    if gpu && g.seen < 0.0 { d_size(mut d, C_LAY, fu(g.w * g.dpr), fu(g.h * g.dpr)) }
+    let hs = size_h2(g)
+    let dots = g.dpr
+    let sheet = print(mut d, T_LAY, fu(g.w * dots), fu(g.h * dots))
+    let c = card(g)
+    let top = if g.big && !g.low { 56.0 } else if g.low { 20.0 } else { 44.0 }
+    both(mut w, gl, mut d, sheet, L_HEAD, if g.low { "Lay it on anything." } else { "Lay it on\nanything." }, g.m, top, hs, 350.0, -0.045, 1.02, g.w - g.m, EITHER, dots)
+    let i = g.under
+    let a0 = ["Cacio e pepe", "Zug fällt aus", "Fermé le lundi"]
+    let b0 = ["Cheese and pepper", "This train is cancelled", "Closed on Mondays"]
+    let a1 = ["Vongole veraci", "Ersatz mit Bus", "Sonnez fort"]
+    let b1 = ["Clams, the good ones", "A bus runs instead", "Ring like you mean it"]
+    let a2 = ["Carciofi fritti", "Gleis 7", "Chien gentil"]
+    let b2 = ["Fried artichokes", "Platform 7", "The dog is friendly"]
+    let a3 = ["Vino della casa", "Bitte warten", "Je reviens vite"]
+    let b3 = ["House wine", "Please wait", "Back in a minute"]
+    let x = c.x - c.z + (if g.big { 44.0 } else { 26.0 })
+    let fs0 = min(if g.big { 56.0 } else { min(g.w * 0.092, 44.0) }, c.w * 2.0 / 7.4)
+    let pad = if g.big { 88.0 } else { 52.0 }
+    let fs = min(fs0, (c.z * 2.0 - pad) / (wide(gl, b0[1], 1.0, 450.0, -0.045) * (if g.big { 1.0 } else { 0.86 })))
+    let gap = c.w * 2.0 / 4.35
+    let y = c.y - gap * 1.5 - fs * 0.53
+    let most = c.z * 2.0
+    let k = if g.big { 1.0 } else { 0.86 }
+    let up = fs * (1.0 - k) * 0.5
+    let lang = ["it", "de", "fr"]
+    for n in 0u32..4u32 { attr(mut w, L_LINE + n * 2u32, "lang", lang[i]) }
+    both(mut w, gl, mut d, sheet, L_LINE, a0[i], x, y, fs, 450.0, -0.04, 1.06, most, OUTSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 1u32, b0[i], x, y + up, fs * k, 450.0, -0.045, 1.06, most, INSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 2u32, a1[i], x, y + gap, fs, 450.0, -0.04, 1.06, most, OUTSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 3u32, b1[i], x, y + gap + up, fs * k, 450.0, -0.045, 1.06, most, INSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 4u32, a2[i], x, y + gap * 2.0, fs, 450.0, -0.04, 1.06, most, OUTSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 5u32, b2[i], x, y + gap * 2.0 + up, fs * k, 450.0, -0.045, 1.06, most, INSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 6u32, a3[i], x, y + gap * 3.0, fs, 450.0, -0.04, 1.06, most, OUTSIDE, dots)
+    both(mut w, gl, mut d, sheet, L_LINE + 7u32, b3[i], x, y + gap * 3.0 + up, fs * k, 450.0, -0.045, 1.06, most, INSIDE, dots)
+    let t = tabs(g)
+    for n in 0u32..3u32 {
+        pill(mut w, L_TAB + n, t.x - t.z + 4.0 + n.to_f32() * (t.z * 2.0 - 8.0) / 3.0, t.y - 22.0, (t.z * 2.0 - 8.0) / 3.0)
+        attr(mut w, L_TAB + n, "aria-pressed", if n == i { "true" } else { "false" })
+        if !gpu {
+            css(mut w, L_TAB + n, "border-radius", "22px")
+            css(mut w, L_TAB + n, "color", if n == i { "#0b0b0d" } else { "inherit" })
+            css(mut w, L_TAB + n, "background-color", if n == i { "#ff9a3d" } else { "transparent" })
+        }
+    }
+    for n in 0u32..4u32 {
+        css(mut w, L_LINE + n * 2u32 + 1u32, "display", if gpu { "block" } else { "none" })
+    }
+    if !gpu {
+        // With no glass to move, the page simply reads in English.
+        for n in 0u32..4u32 {
+            css(mut w, L_LINE + n * 2u32, "display", "none")
+            css(mut w, L_LINE + n * 2u32 + 1u32, "display", "block")
+        }
+    }
+    if g.seen < 0.0 {
+        g.pane.x = c.x
+        g.pane.y = y + fs * 0.53
+        let px = g.pane.x
+        let py = g.pane.y
+        set_at(mut g.p, px, py - 60.0)
+        g.sheet = gap
+        set_at(mut g.knob, t.x - t.z + 4.0 + (i.to_f32() + 0.5) * (t.z * 2.0 - 8.0) / 3.0, t.y)
+        let s = pane_half(g)
+        place(mut w, L_PANE, 0.0 - s.x, 0.0 - s.y, s.x * 2.0, s.y * 2.0)
+        css(mut w, L_PANE, "border-radius", "34px")
+    }
+}
+@no_alloc
+fn card(g: Site) -> vec4 {
+    if g.big && !g.low {
+        let hw = min(g.w * 0.25, 400.0)
+        return vec4(g.w - g.m - hw, g.h * 0.5 - 34.0, hw, g.h * 0.5 - 34.0 - 40.0)
+    }
+    let top = if g.low { 20.0 + size_h2(g) * 1.2 } else { 44.0 + size_h2(g) * 2.04 + 26.0 }
+    let foot = g.h - (if g.low { 72.0 } else { 100.0 })
+    vec4(g.w * 0.5, (top + foot) * 0.5, g.w * 0.5 - (if g.low { g.m } else { 16.0 }), (foot - top) * 0.5)
+}
+@no_alloc
+fn tabs(g: Site) -> vec4 {
+    let c = card(g)
+    vec4(c.x, g.h - (if g.low { 38.0 } else { 54.0 }), min(c.z, 160.0), 26.0)
+}
+@no_alloc
+fn pane_half(g: Site) -> vec2 {
+    let c = card(g)
+    vec2(c.z + (if g.big { 22.0 } else { 4.0 }), clamp(c.w * 0.27, 34.0, 78.0))
+}
+
+/// Words that the glass draws are kept in the page, unseen, to be read out,
+/// found and copied; without the glass they are simply shown.
+@no_alloc
+fn colours(g: Site, mut w: [u32]) {
+    let dark = g.night > 0.5
+    let ink = if dark { "#f5f5f7" } else { "#0b0b0d" }
+    let gpu = g.lit > 0.5
+    css(mut w, 0u32, "color", ink)
+    let drawn = if gpu { "transparent" } else { ink }
+    css(mut w, H_HEAD, "color", drawn)
+    css(mut w, H_LEDE, "color", drawn)
+    css(mut w, Y_HEAD, "color", drawn)
+    css(mut w, L_HEAD, "color", drawn)
+    css(mut w, E_PANE, "color", drawn)
+    css(mut w, E_BREAD, "color", drawn)
+    for i in 0u32..(ROWS * 4u32) { css(mut w, Y_ROW + i, "color", drawn) }
+    for i in 0u32..8u32 { css(mut w, L_LINE + i, "color", drawn) }
+    let ids = [H_DROP, L_PANE, W_ONE, W_OTHER, E_DROP]
+    let flat = ["#ccff29", "#ff9a3d", "#ff7ab8", "#ff7ab8", "#ccff29"]
+    for i in 0u32..5u32 { css(mut w, ids[i], "background-color", if gpu { "transparent" } else { flat[i] }) }
+    // Without the glass's own words, plain ones are written on the drops.
+    flat_word(mut w, H_DROP, if gpu { "" } else { "hello" }, g.a.r)
+    flat_word(mut w, E_DROP, if gpu { "" } else { "bread" }, g.e.r)
+    css(mut w, L_PANE, "opacity", if gpu { "1" } else { "0" })
+    if !gpu {
+        for i in 0u32..ROWS {
+            css(mut w, Y_ROW + i * 4u32, "opacity", "0.62")
+            css(mut w, Y_ROW + i * 4u32 + 2u32, "font-weight", "500")
+        }
+    }
+}
+
+@no_alloc
+fn flat_word(mut w: [u32], id: u32, s: str, r: f32) {
+    words(mut w, id, s)
+    css(mut w, id, "color", "#0b0b0d")
+    css(mut w, id, "text-align", "center")
+    css(mut w, id, "letter-spacing", "-0.04em")
+    css_n(mut w, id, "font-size", r * 0.62, "px")
+    css_n(mut w, id, "line-height", r * 1.94, "px")
+}
+
+// ---------------------------------------------------------------- moving
+
 /// Pull a drop towards a place: `k` is how stiff, `z` how soon it settles.
 @no_alloc
 fn spring(mut p: Drop, x: f32, y: f32, k: f32, z: f32, dt: f32) {
@@ -120,12 +598,36 @@ fn spring(mut p: Drop, x: f32, y: f32, k: f32, z: f32, dt: f32) {
     p.x = p.x + p.u * dt
     p.y = p.y + p.v * dt
 }
+/// The visitor's hand on something: by touch, by mouse or with the arrow keys.
+/// `top` is where its part of the page starts; it stays inside `box`.
 @no_alloc
-fn send_drop(mut u: [f32], at: u32, p: Drop, r: f32) {
-    vec_at(mut u, at, vec4(p.x, p.y, r, 0.0))
-    let v = max((p.u * p.u + p.v * p.v).sqrt(), 0.001)
-    vec_at(mut u, at + 12u32, vec4(p.u / v, p.v / v, min(v / 2600.0, 0.34), 0.0))
+fn grip(mut p: Grip, id: u32, at: Drop, inp: [f32], top: f32, box: vec4, now: f32, dt: f32) {
+    let px = inp[11]
+    let py = inp[12] + inp[4] - top
+    let hold = inp[19] == id.to_f32()
+    if hold && !p.held {
+        p.gx = at.x - px
+        p.gy = at.y - py
+    }
+    p.held = hold
+    if hold {
+        p.x = px + p.gx
+        p.y = py + p.gy
+        p.last = now
+    }
+    if inp[15] == id.to_f32() && (inp[24] != 0.0 || inp[25] != 0.0) {
+        p.x = p.x + inp[24] * 28.0
+        p.y = p.y + inp[25] * 28.0
+        p.last = now
+    }
+    p.x = clamp(p.x, box.x, box.z)
+    p.y = clamp(p.y, box.y, box.w)
+    p.press = damp(p.press, if hold { 1.0 } else { 0.0 }, 12.0, dt)
 }
+/// How much something left alone goes for a walk of its own.
+@no_alloc
+fn idle(p: Grip, now: f32) -> f32 { if p.last < 0.0 { 1.0 } else { sstep(3.0, 6.0, now - p.last) * 0.3 } }
+
 @no_alloc @export("frame")
 pub fn frame(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut u: [f32], mut m: [u32]) -> u32 {
     g.dt = clamp(inp[0] - g.now, 0.0, 0.05)
@@ -136,64 +638,155 @@ pub fn frame(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut
     if g.fresh {
         build(mut w)
         g.fresh = false
-        g.begun = g.now
     }
-    if inp[8] < 0.5 { return 0u32 }
-    if g.w != inp[1] || g.h != inp[3] || g.night != inp[6] {
+    let relit = g.lit != inp[8]
+    if g.w != inp[1] || g.h != inp[3] || relit {
         g.w = inp[1]
-        g.h = inp[3]
-        g.night = inp[6]
+        g.h = max(inp[3], 330.0)
+        g.lit = inp[8]
         g.big = g.w > 760.0
+        g.low = g.h < 560.0
+        g.seen = -1.0
         g.dpr = min(min(inp[5], 3.0), (1900000.0 / (g.w * g.h)).sqrt())
+        g.night = -1.0
         layout(mut g, gl, mut w, mut d)
-        css(mut w, N_NAME, "color", if g.night > 0.5 { "#fff" } else { "#0b0b0d" })
-        css(mut w, N_TRY, "color", if g.night > 0.5 { "#fff" } else { "#0b0b0d" })
+        if g.lit < 0.5 { d[0] = 0u32 }
+    }
+    if g.night != inp[6] {
+        g.night = inp[6]
+        g.rest = 0.0
+        colours(g, mut w)
+    }
+    if g.lit < 0.5 {
+        g.on = false
+        still(mut g, inp, gl, mut w, mut d)
+        d[0] = 0u32
+        return 0u32
     }
     if !g.on {
         g.on = true
+        g.cast = false
+        g.f.stage = 0u32
         d_buf(mut d, 1u32, 4096u32, 72u32)
         d_pipe(mut d, 1u32)
+        d_pipe(mut d, 2u32)
         return 0u32
     }
     if inp[9] > 0.5 || inp[10] > 2.5 { return 0u32 }
     if !g.cast {
         g.cast = pour(mut g.f, mut d, mut u, mut m)
+        g.rest = 0.0
         return 0u32
     }
-    hero(mut g, inp, mut w, mut d, mut u)
+    if g.calm {
+        // Nothing moves by itself here, so nothing is drawn once all is still.
+        let sign = g.y + inp[11] * 3.1 + inp[12] * 7.3 + inp[13] * 17.0 + inp[19] * 29.0 + inp[16] * 31.0 + inp[24] * 37.0 + inp[25] * 41.0
+        g.rest = if sign == g.sign { g.rest + g.dt } else { 0.0 }
+        g.sign = sign
+        if g.rest > 2.5 { return 0u32 }
+    }
+    if near(g, 0.0, g.h) { hero(mut g, inp, mut w, mut d, mut u) }
+    if near(g, g.y1, g.h1) { meaning(mut g, inp, mut d, mut u) }
+    if near(g, g.y2, g.h) { try_it(mut g, inp, gl, mut w, mut d, mut u) }
+    if near(g, g.y3, g.h) { together(mut g, inp, mut w, mut d, mut u) }
+    if near(g, g.y4, g.h) { ending(mut g, inp, mut w, mut d, mut u) }
     0u32
 }
 @no_alloc
-fn hero(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
-    let t = g.t
-    let dark = g.night > 0.5
-    let px = inp[11]
-    let py = inp[12] + g.y
-    // ---- the hand
-    let hold = inp[19] == H_DROP.to_f32()
-    if hold && !g.held {
-        g.gx = g.a.x - px
-        g.gy = g.a.y - py
-    }
-    g.held = hold
-    if hold {
-        g.hx = px + g.gx
-        g.hy = py + g.gy
-        g.touched = g.now
-    }
-    if inp[24] != 0.0 || inp[25] != 0.0 {
-        g.hx = g.hx + inp[24] * 28.0
-        g.hy = g.hy + inp[25] * 28.0
-        g.touched = g.now
+fn near(g: Site, y: f32, h: f32) -> bool { g.y < y + h && g.y + g.h * 1.25 > y }
+
+/// Without a graphics chip: flat colour, and everything can still be held.
+@no_alloc
+fn still(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32]) {
+    for i in 0u32..3u32 {
+        if inp[16] == (L_TAB + i).to_f32() {
+            g.under = i
+            lay(mut g, gl, mut w, mut d)
+            colours(g, mut w)
+        }
     }
     let r = g.a.r
-    g.hx = clamp(g.hx, r * 0.35, g.w - r * 0.35)
-    g.hy = clamp(g.hy, r * 0.5, g.h - r * 0.5)
-    g.press = damp(g.press, if hold { 1.0 } else { 0.0 }, 12.0, g.dt)
+    let all = vec4(r * 0.35, r * 0.5, g.w - r * 0.35, g.h - r * 0.5)
+    grip(mut g.hand, H_DROP, g.a, inp, 0.0, all, g.now, g.dt)
+    spring(mut g.a, g.hand.x, g.hand.y, 200.0, 24.0, min(g.dt, 0.03))
+    pose(mut w, H_DROP, g.a.x, g.a.y, 0.0, 1.0)
+    grip(mut g.last, E_DROP, g.e, inp, g.y4, all, g.now, g.dt)
+    spring(mut g.e, g.last.x, g.last.y, 200.0, 24.0, min(g.dt, 0.03))
+    pose(mut w, E_DROP, g.e.x, g.e.y, 0.0, 1.0)
+    let q = g.j.r
+    pose(mut w, W_ONE, g.w * 0.5 - q * 0.42, g.h * 0.53, 0.0, 1.0)
+    pose(mut w, W_OTHER, g.w * 0.5 + q * 0.42, g.h * 0.53, 0.0, 1.0)
+    pose(mut w, W_TALK, g.w * 0.5, g.h * 0.53, 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------- drawing
+
+@no_alloc
+fn send_drop(mut u: [f32], at: u32, p: Drop, r: f32) {
+    vec_at(mut u, at, vec4(p.x, p.y, r, 0.0))
+    let v = max((p.u * p.u + p.v * p.v).sqrt(), 0.001)
+    vec_at(mut u, at + 12u32, vec4(p.u / v, p.v / v, min(v / 2600.0, 0.34), 0.0))
+}
+/// A pane with corners: half as wide as `hw`, half as high as `hh`.
+@no_alloc
+fn send_pane(mut u: [f32], at: u32, x: f32, y: f32, hw: f32, hh: f32, round_: f32) {
+    vec_at(mut u, at, vec4(x, y, hw, round_))
+    vec_at(mut u, at + 12u32, vec4(1.0, 0.0, 0.0, hh))
+}
+@no_alloc
+fn nowhere(mut u: [f32], at: u32) {
+    vec_at(mut u, at, vec4(-900.0, -900.0, 10.0, 0.0))
+    vec_at(mut u, at + 12u32, vec4(1.0, 0.0, 0.0, 0.0))
+}
+/// What every picture starts from: `hue` is the colour of its glass, and `ink`
+/// what is written in it, by day and by night.
+@no_alloc
+fn begin(g: Site, inp: [f32], top: f32, mut u: [f32], hue: vec4, day: vec3, night: vec3) {
+    let dark = g.night > 0.5
+    vec_at(mut u, 0u32, vec4(g.w, g.h, g.dpr, g.t))
+    vec_at(mut u, 4u32, vec4(0.0, 0.0, cell(g), 0.0))
+    vec_at(mut u, 8u32, vec4(0.40, g.t * 0.13, 0.016, g.y * 0.0009))
+    if dark {
+        vec_at(mut u, 12u32, vec4(0.043, 0.043, 0.051, 1.0))
+        vec_at(mut u, 20u32, vec4(0.96, 0.96, 0.97, 0.0))
+        vec_at(mut u, 24u32, vec4(night.x, night.y, night.z, 0.0))
+    } else {
+        vec_at(mut u, 12u32, vec4(0.906, 0.914, 0.922, 0.0))
+        vec_at(mut u, 20u32, vec4(0.043, 0.043, 0.051, 0.0))
+        vec_at(mut u, 24u32, vec4(day.x, day.y, day.z, 0.0))
+    }
+    vec_at(mut u, 16u32, hue)
+    nowhere(mut u, 28u32)
+    nowhere(mut u, 32u32)
+    nowhere(mut u, 36u32)
+    for i in 0u32..3u32 { vec_at(mut u, 52u32 + i * 4u32, vec4(-900.0, -900.0, 40.0, 22.0)) }
+    vec_at(mut u, 64u32, vec4(inp[11], inp[12] + g.y - top, if inp[13] > 0.5 && inp[19] == 0.0 { 1.0 } else { 0.0 }, 0.0))
+    vec_at(mut u, 68u32, vec4(0.0, 0.0, 1.0, 0.0))
+    vec_at(mut u, 72u32, vec4(0.0, g.h, 0.0, 0.0))
+    vec_at(mut u, 76u32, vec4(0.0, 0.0, 0.0, 0.0))
+}
+/// Send the numbers for picture `n` and draw it.
+@no_alloc
+fn finish(mut d: [u32], n: u32, canvas: u32, pipe: u32, a: u32, b: u32, c: u32) {
+    // The list is played once this frame is written, so each picture's numbers
+    // need their own place: they were made at 0 and are moved there by `keep`.
+    d_send(mut d, 1u32, n * 512u32, 1000u32 + n * LOOK, LOOK)
+    d_draw(mut d, canvas, pipe, 1u32, n * 512u32, LOOK * 4u32, a, b, c)
+}
+@no_alloc
+fn keep(mut u: [f32], n: u32) { for i in 0u32..LOOK { u[1000u32 + n * LOOK + i] = u[i] } }
+
+@no_alloc
+fn hero(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
+    let t = g.t
+    let r = g.a.r
+    let all = vec4(r * 0.35, r * 0.5, g.w - r * 0.35, g.h - r * 0.5)
+    grip(mut g.hand, H_DROP, g.a, inp, 0.0, all, g.now, g.dt)
+    let hold = g.hand.held
     // Left alone, it goes for a slow walk over the words.
-    let idle = if g.touched < 0.0 { 1.0 } else { sstep(3.0, 6.0, g.now - g.touched) * 0.25 }
-    let wx = g.hx + idle * (t * 0.42).sin() * g.w * 0.07
-    let wy = g.hy + idle * (t * 0.31 + 0.6).sin() * r * 0.16
+    let walk = idle(g.hand, g.now)
+    let wx = g.hand.x + walk * (t * 0.42).sin() * g.w * 0.09
+    let wy = g.hand.y + walk * (t * 0.31 + 0.6).sin() * r * 0.16
     let step = g.dt * 0.25
     for i in 0u32..4u32 {
         spring(mut g.a, wx, wy, if hold { 420.0 } else { 120.0 }, if hold { 30.0 } else { 14.0 }, step)
@@ -206,35 +799,183 @@ fn hero(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
         spring(mut g.c, cx, cy, 12.0, 5.0, step)
     }
     pose(mut w, H_DROP, g.a.x, g.a.y, 0.0, 1.0)
-    // ---- the picture
-    vec_at(mut u, 0u32, vec4(g.w, g.h, g.dpr, t))
-    let cw = if g.big { g.w * 0.5 } else { g.w * 1.15 }
-    vec_at(mut u, 4u32, vec4(if g.big { 32.0 } else { 6.0 }, if g.big { 84.0 } else { 74.0 }, cw, if g.big { 2.0 } else { 3.0 }))
-    vec_at(mut u, 8u32, vec4(0.40, t * 0.13, 0.016, g.y * 0.0009))
-    if dark {
-        vec_at(mut u, 12u32, vec4(0.043, 0.043, 0.051, 1.0))
-        vec_at(mut u, 20u32, vec4(0.96, 0.96, 0.97, 0.0))
-    } else {
-        vec_at(mut u, 12u32, vec4(0.906, 0.914, 0.922, 0.0))
-        vec_at(mut u, 20u32, vec4(0.043, 0.043, 0.051, 0.0))
-    }
-    vec_at(mut u, 16u32, vec4(0.80, 1.0, 0.16, 0.0))
-    vec_at(mut u, 24u32, vec4(0.03, 0.04, 0.02, sstep(0.0, 0.0 - g.a.r * 0.5, g.a.y - (if g.big { 84.0 + g.w * 0.3625 } else { 74.0 + g.w * 1.25 }))))
+    begin(g, inp, 0.0, mut u, vec4(0.80, 1.0, 0.16, 0.22), vec3(0.03, 0.04, 0.02), vec3(0.86, 1.0, 0.30))
+    let cw = cell(g)
+    let top = wall_top(g)
+    let rows = wall_rows(g)
+    vec_at(mut u, 4u32, vec4(if g.big { 32.0 } else { 6.0 }, top, cw, rows))
     let a = g.a
     let b = g.b
     let c = g.c
-    send_drop(mut u, 28u32, a, r * (1.0 + 0.05 * g.press))
+    u[27] = sstep(0.0, 0.0 - r * 0.5, a.y - (top + cw * 0.3625 * rows - 10.0))
+    send_drop(mut u, 28u32, a, r * (1.0 + 0.05 * g.hand.press))
     send_drop(mut u, 32u32, b, b.r)
     send_drop(mut u, 36u32, c, c.r)
     vec_at(mut u, 52u32, vec4(16.0 + 42.0, 38.0, 42.0, 22.0))
     vec_at(mut u, 56u32, vec4(g.w - 16.0 - 44.0, 38.0, 44.0, 22.0))
-    vec_at(mut u, 60u32, vec4(-900.0, -900.0, 40.0, 22.0))
-    vec_at(mut u, 64u32, vec4(px, py, if inp[13] > 0.5 && !hold { 1.0 } else { 0.0 }, 0.0))
     // The word under the glass keeps to the middle of it, and rows click past.
-    let row = (a.y - (if g.big { 84.0 } else { 74.0 })) / (cw * 0.3625)
+    let row = (a.y - top) / (cw * 0.3625)
     let q = row - row.floor()
-    let s = r * 1.75
-    vec_at(mut u, 68u32, vec4(lerpf(a.x, g.w * 0.5, 0.03), a.y, s, row.floor() + sstep(0.80, 1.20, q) + sstep(-0.20, 0.20, q) - 1.0))
-    d_send(mut d, 1u32, 0u32, 0u32, 72u32)
-    d_draw(mut d, C_HERO, 1u32, 1u32, 0u32, 288u32, T_ONE, T_TWO, T_HERO)
+    vec_at(mut u, 68u32, vec4(lerpf(a.x, g.w * 0.5, 0.03), a.y, r * 1.75, row.floor() + sstep(0.80, 1.20, q) + sstep(-0.20, 0.20, q) - 1.0))
+    keep(mut u, 0u32)
+    finish(mut d, 0u32, C_HERO, 1u32, T_ONE, T_TWO, T_HERO)
+}
+
+@no_alloc
+fn meaning(mut g: Site, inp: [f32], mut d: [u32], mut u: [f32]) {
+    let into = g.y - g.y1
+    // The page stands still in the window while the sayings run through it.
+    let run = clamp(into, 0.0, g.h1 - window(g))
+    let v = if g.dt > 0.0 { clamp((into - g.was) / g.dt, -4000.0, 4000.0) } else { 0.0 }
+    g.was = into
+    // The bar hangs back a little when the page moves, and swings.
+    let step = g.dt * 0.25
+    for i in 0u32..4u32 { spring(mut g.bar, g.w * 0.5, 0.0 - v * 0.012, 150.0, 13.0, step) }
+    begin(g, inp, g.y1 + run, mut u, vec4(0.36, 0.76, 1.0, 0.30), vec3(0.0, 0.05, 0.10), vec3(0.93, 0.98, 1.0))
+    u[1] = window(g)
+    // It starts as a drop, and lies down as the section comes up.
+    let lie = if g.calm { 1.0 } else { sstep(-0.42, 0.02, into / g.h) }
+    let hh = bar_half(g)
+    let sag = clamp(g.bar.y, -40.0, 40.0)
+    let hw = lerpf(hh * 0.62, g.w * 0.5 - (if g.big { g.m } else { 10.0 }), lie)
+    let squash = hh * lerpf(0.62, 1.0, lie) * (1.0 - min(g.bar.v.abs() / 3000.0, 0.14))
+    send_pane(mut u, 28u32, g.w * 0.5, g.h * 0.5 + sag + (1.0 - lie) * g.h * 0.16, hw, squash, if g.big { 60.0 } else { 46.0 })
+    // What it says stays in the middle of it, and slides on between two sayings.
+    let at = clamp((g.h * 0.5 + run - g.row0) / g.pitch, 0.0, (ROWS - 1u32).to_f32())
+    let n = at.floor()
+    let q = n + sstep(0.36, 0.64, at - n)
+    vec_at(mut u, 68u32, vec4(0.0, g.h * 0.5 + sag + (1.0 - lie) * g.h * 0.16 + run - g.row0 - g.pitch * q, 1.0, 0.0))
+    vec_at(mut u, 72u32, vec4(run, g.tall, 0.62, 1.0))
+    keep(mut u, 1u32)
+    finish(mut d, 1u32, C_SAY, 1u32, T_ONE, T_TWO, T_SAY)
+}
+
+@no_alloc
+fn try_it(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
+    for i in 0u32..3u32 {
+        if inp[16] == (L_TAB + i).to_f32() && g.under != i {
+            g.under = i
+            lay(mut g, gl, mut w, mut d)
+        }
+    }
+    if g.seen < 0.0 { g.seen = 0.0 }
+    let into = g.y - g.y2
+    if into.abs() < g.h * 0.4 { g.seen = g.seen + g.dt }
+    let c = card(g)
+    let s = pane_half(g)
+    let t = tabs(g)
+    let all = vec4(c.x - c.z * 0.5, c.y - c.w, c.x + c.z * 0.5, c.y + c.w)
+    grip(mut g.pane, L_PANE, g.p, inp, g.y2, all, g.now, g.dt)
+    let hold = g.pane.held
+    // Until someone takes it, it reads the page itself, a line at a time.
+    let mut wx = g.pane.x
+    let mut wy = g.pane.y
+    if g.pane.last < 0.0 && !g.calm {
+        let q = g.seen * 0.42
+        let n = q.floor()
+        let k = n - (n / 6.0).floor() * 6.0
+        let line = if k > 3.0 { 6.0 - k } else { k }
+        wy = c.y + g.sheet * (line - 1.5)
+    }
+    let step = g.dt * 0.25
+    let kx = t.x - t.z + 4.0 + (g.under.to_f32() + 0.5) * (t.z * 2.0 - 8.0) / 3.0
+    for i in 0u32..4u32 {
+        spring(mut g.p, wx, wy, if hold { 420.0 } else { 110.0 }, if hold { 30.0 } else { 15.0 }, step)
+        spring(mut g.knob, kx, t.y, 210.0, 19.0, step)
+    }
+    pose(mut w, L_PANE, g.p.x, g.p.y, 0.0, 1.0)
+    begin(g, inp, g.y2, mut u, vec4(1.0, 0.58, 0.20, 0.30), vec3(0.10, 0.03, 0.0), vec3(1.0, 0.95, 0.90))
+    let vy = min(g.p.v.abs() / 2600.0, 0.22)
+    let vx = min(g.p.u.abs() / 2600.0, 0.14)
+    let lift = 1.0 + 0.03 * g.pane.press
+    send_pane(mut u, 28u32, g.p.x, g.p.y, s.x * lift * (1.0 - vy * 0.4 + vx), s.y * lift * (1.0 + vy - vx * 0.5), 34.0)
+    let kv = min(g.knob.u.abs() / 1500.0, 0.34)
+    send_pane(mut u, 36u32, g.knob.x, g.knob.y, (t.z - 4.0) / 3.0 * (1.0 + kv), 22.0 * (1.0 - kv * 0.4), 22.0)
+    vec_at(mut u, 52u32, vec4(t.x, t.y, t.z, t.w))
+    vec_at(mut u, 72u32, vec4(0.0, g.h, 0.0, 1.0))
+    vec_at(mut u, 76u32, c)
+    keep(mut u, 2u32)
+    finish(mut d, 2u32, C_LAY, 1u32, T_ONE, T_TWO, T_LAY)
+}
+
+@no_alloc
+fn together(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
+    let t = g.t
+    let r = g.j.r
+    let into = g.y - g.y3
+    let all = vec4(r * 0.6, r * 0.8, g.w - r * 0.6, g.h - r * 0.7)
+    let was = g.one.held || g.other.held
+    grip(mut g.one, W_ONE, g.j, inp, g.y3, all, g.now, g.dt)
+    grip(mut g.other, W_OTHER, g.k, inp, g.y3, all, g.now, g.dt)
+    let held = g.one.held || g.other.held
+    let free = g.one.last < 0.0 && g.other.last < 0.0
+    // Left alone for a while, they find each other.
+    if free && into.abs() < g.h * 0.35 { g.wait = g.wait + g.dt }
+    let dx = g.k.x - g.j.x
+    let dy = g.k.y - g.j.y
+    let gap = max((dx * dx + dy * dy).sqrt(), 1.0)
+    if gap < r * 1.86 { g.joined = true }
+    if gap > r * 2.25 { g.joined = false }
+    if g.joined && (!held || free) {
+        // One now: they settle side by side round the middle of the two.
+        let mx = clamp((g.j.x + g.k.x) * 0.5, r * 1.52, g.w - r * 1.52)
+        let my = (g.j.y + g.k.y) * 0.5
+        let s = if dx < 0.0 { -1.0 } else { 1.0 }
+        g.one.x = mx - s * r * 0.50
+        g.other.x = mx + s * r * 0.50
+        g.one.y = lerpf(g.one.y, my, sat(g.dt * 6.0))
+        g.other.y = lerpf(g.other.y, my, sat(g.dt * 6.0))
+    } else if free && (g.wait > 2.2 || g.calm) {
+        let k = if g.calm { 1.0 } else { sat(g.dt * 1.1) }
+        let ox = g.one.x
+        let oy = g.one.y
+        g.one.x = lerpf(ox, g.other.x, k * 0.5)
+        g.one.y = lerpf(oy, g.other.y, k * 0.5)
+        g.other.x = lerpf(g.other.x, ox, k * 0.5)
+        g.other.y = lerpf(g.other.y, oy, k * 0.5)
+    }
+    let bob = if g.joined { 0.25 } else { 1.0 }
+    let step = g.dt * 0.25
+    for i in 0u32..4u32 {
+        spring(mut g.j, g.one.x, g.one.y + (t * 0.9).sin() * r * 0.05 * bob, if g.one.held { 420.0 } else { 70.0 }, if g.one.held { 30.0 } else { 11.0 }, step)
+        spring(mut g.k, g.other.x, g.other.y + (t * 0.8 + 2.0).sin() * r * 0.05 * bob, if g.other.held { 420.0 } else { 70.0 }, if g.other.held { 30.0 } else { 11.0 }, step)
+    }
+    g.met = if g.joined { min(g.met + g.dt * 1.15, 1.0) } else { max(g.met - g.dt * 2.6, 0.0) }
+    if g.calm && g.joined { g.met = 1.0 }
+    pose(mut w, W_ONE, g.j.x, g.j.y, 0.0, 1.0)
+    pose(mut w, W_OTHER, g.k.x, g.k.y, 0.0, 1.0)
+    pose(mut w, W_TALK, (g.j.x + g.k.x) * 0.5, (g.j.y + g.k.y) * 0.5, 0.0, sstep(0.45, 0.85, g.met))
+    begin(g, inp, g.y3, mut u, vec4(1.0, 0.46, 0.72, 0.30), vec3(0.1, 0.0, 0.05), vec3(0.1, 0.0, 0.05))
+    vec_at(mut u, 4u32, vec4(r * 0.95, 0.0, 0.0, 0.0))
+    u[8] = sstep(0.0, 1.0, g.met)
+    let j = g.j
+    let k = g.k
+    send_drop(mut u, 28u32, j, r * (1.0 + 0.04 * g.one.press))
+    send_drop(mut u, 32u32, k, r * (1.0 + 0.04 * g.other.press))
+    keep(mut u, 3u32)
+    finish(mut d, 3u32, C_TWO, 2u32, 0u32, 0u32, 0u32)
+}
+
+@no_alloc
+fn ending(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
+    let t = g.t
+    let r = g.e.r
+    let all = vec4(r * 0.35, r * 0.5, g.w - r * 0.35, g.h - r * 0.5)
+    grip(mut g.last, E_DROP, g.e, inp, g.y4, all, g.now, g.dt)
+    let hold = g.last.held
+    let walk = idle(g.last, g.now)
+    let wx = g.last.x + walk * (t * 0.36).sin() * end_x(g) * 0.40
+    let wy = g.last.y + walk * (t * 0.5 + 0.6).sin() * r * 0.10
+    let step = g.dt * 0.25
+    for i in 0u32..4u32 { spring(mut g.e, wx, wy, if hold { 420.0 } else { 120.0 }, if hold { 30.0 } else { 14.0 }, step) }
+    pose(mut w, E_DROP, g.e.x, g.e.y, 0.0, 1.0)
+    begin(g, inp, g.y4, mut u, vec4(0.80, 1.0, 0.16, if g.night > 0.5 { 0.20 } else { 0.46 }), vec3(0.03, 0.04, 0.02), vec3(0.88, 1.0, 0.36))
+    vec_at(mut u, 4u32, vec4(0.0, 0.0, if g.big { min(g.w * 0.8, 1200.0) } else { g.w * 1.3 }, 1.0))
+    let e = g.e
+    send_drop(mut u, 28u32, e, r * (1.0 + 0.05 * g.last.press))
+    vec_at(mut u, 52u32, end_card(g))
+    vec_at(mut u, 68u32, vec4(e.x - end_x(g), e.y - end_word(g), 1.0, 0.0))
+    vec_at(mut u, 72u32, vec4(0.0, g.h, 0.0, 2.0))
+    keep(mut u, 4u32)
+    finish(mut d, 4u32, C_END, 1u32, T_ONE, T_TWO, T_END)
 }

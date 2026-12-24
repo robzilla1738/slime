@@ -99,7 +99,7 @@ export async function open({ w = 390, h = 700, dpr = 2, dark = false, calm = fal
     const t = s.transform || "", m = t.match(/translate3d\(([-\d.]+)px,\s*([-\d.]+)px/), r = t.match(/rotate\(([-\d.]+)deg/), z = t.match(/scale\(([-\d.]+)(?:,\s*([-\d.]+))?\)/);
     if (m) k.translate(+m[1], +m[2]);
     if (r || z) { const [ox, oy] = (s["transform-origin"] || "50% 50%").split(" ").map((v, i) => v.endsWith("%") ? px(v) / 100 * (i ? o.h : o.w) : px(v)); k.translate(ox, oy); if (r) k.rotate(+r[1] * Math.PI / 180); if (z) k.scale(+z[1], +(z[2] ?? z[1])); k.translate(-ox, -oy); }
-    const rad = px(s["border-radius"]);
+    const rad = px(s["border-radius"]) || (el.attrs["data-grab"] !== undefined ? o.w / 2 : 0);
     if (s.overflow === "hidden") { k.beginPath(); k.roundRect(0, 0, o.w, o.h, rad); k.clip(); }
     if (s["background-color"] && el !== page) { k.fillStyle = s["background-color"]; k.beginPath(); k.roundRect(0, 0, o.w, o.h, rad); k.fill(); }
     if (s.border) { const b = s.border.match(/([\d.]+)px solid (.*)/); k.strokeStyle = b[2] === "currentColor" ? o.color : b[2]; k.lineWidth = +b[1]; k.beginPath(); k.roundRect(+b[1] / 2, +b[1] / 2, o.w - +b[1], o.h - +b[1], rad); k.stroke(); }

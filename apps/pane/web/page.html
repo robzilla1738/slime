@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>Pane</title>
-<meta name="claude:search" content="Website for Niente, an invented company whose product, the Sill, keeps a room quiet with the window open. A showcase site designed and written in the Slime programming language: layout, text, motion, sound and WebGPU shaders. With sections on how it works, choosing what to hear, the object, the night and window types.">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:search" content="Website for Pane, an invented company that makes a piece of glass you lay on words you cannot read. A showcase site in liquid glass and liquid metal, written in the Slime programming language with WebGPU shaders. You can drag the glass over greetings, a menu, a train platform and a door sign, and push two drops of metal together.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 @font-face { font-family: Face; src: url(data:font/woff2;base64,/*FONT*/) format("woff2"); font-weight: 100 500; }
 html { color-scheme: light dark; -webkit-text-size-adjust: 100%; scroll-behavior: smooth; background: #e7e9eb; }
@@ -14,7 +14,7 @@ html[data-theme="light"] { background: #e7e9eb; } html[data-theme="dark"] { back
 body { margin: 0; overflow-x: clip; }
 #page { position: relative; overflow-x: clip; font-family: Face, system-ui, sans-serif; font-kerning: normal; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
 #page * { position: absolute; margin: 0; padding: 0; border: 0; box-sizing: border-box; font: inherit; color: inherit; background: none; text-decoration: none; appearance: none; -webkit-appearance: none; white-space: pre; outline-offset: 6px; }
-#page b { position: static; } #page canvas, #page svg { display: block; } #page :focus-visible { outline: 2px solid currentColor; } [data-grab] { cursor: grab; touch-action: none; border-radius: 50%; } [data-grab]:active { cursor: grabbing; }
+#page b { position: static; } #page canvas, #page svg { display: block; } #page :focus-visible { outline: 2px solid currentColor; } [data-grab] { cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; border-radius: 50%; } [data-grab]:active { cursor: grabbing; }
 #edge { position: fixed; visibility: hidden; height: 100svh; width: 0; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 noscript { display: block; padding: 20vh 24px; font: 300 28px/1.3 system-ui, sans-serif; }
 </style>
@@ -22,7 +22,7 @@ noscript { display: block; padding: 20vh 24px; font: 300 28px/1.3 system-ui, san
 <body>
 <main id="page"></main>
 <div id="edge"></div>
-<noscript>Niente. Open the window. Keep the quiet. This page is written in Slime and needs JavaScript to start.</noscript>
+<noscript>Pane. See through any language. This page is written in Slime and needs JavaScript to start.</noscript>
 <script id="shaders" type="text/plain">/*WGSL*/</script>
 <script>
 /*HOST*/

@@ -14,29 +14,22 @@ pub const T_TWO: u32 = 2u32
 pub struct Foundry { pub stage: u32 }
 
 /// Print the next words, or work out the next height. True once all are done.
-/// Texture one holds ciao, hola, hallo, ol\u{e1}; two holds hello, pane, bread, salut.
+/// Texture one holds ciao, hola, hallo, hei; two holds hello and salut.
 @no_alloc
 pub fn pour(mut f: Foundry, mut d: [u32], mut u: [f32], mut m: [u32]) -> bool {
     let s = f.stage
-    if s > 10u32 { return true }
+    if s > 7u32 { return true }
     f.stage = s + 1u32
-    let foot = 192.0
-    let size = 232.0
     if s == 0u32 {
         let p = print(mut d, MEMORY, TW, TH)
-        set(mut d, p, foot, size, 0u32, "ciao")
-        set(mut d, p, foot, size, 1u32, "hola")
-        set(mut d, p, foot, size, 2u32, "hallo")
+        set(mut d, p, 0u32, "ciao")
+        set(mut d, p, 1u32, "hola")
+        set(mut d, p, 2u32, "hallo")
     } else if s == 4u32 {
         let p = print(mut d, MEMORY, TW, TH)
-        set(mut d, p, foot, size, 0u32, "ol\u{e1}")
-        set(mut d, p, foot, size, 1u32, "hello")
-        set(mut d, p, foot - 24.0, size, 2u32, "pane")
-    } else if s == 8u32 {
-        d_fill(mut d, T_TWO, TW, TH, OUT)
-        let p = print(mut d, MEMORY, TW, TH)
-        set(mut d, p, foot, size * 0.94, 0u32, "bread")
-        set(mut d, p, foot, size, 1u32, "salut")
+        set(mut d, p, 0u32, "hei")
+        set(mut d, p, 1u32, "hello")
+        set(mut d, p, 2u32, "salut")
     }
     if s >= 1u32 && s <= 3u32 { heights(mut u, mut m, s - 1u32, s - 1u32) }
     if s == 5u32 {
@@ -44,17 +37,15 @@ pub fn pour(mut f: Foundry, mut d: [u32], mut u: [f32], mut m: [u32]) -> bool {
         d_fill(mut d, T_ONE, TW, TH, OUT)
     }
     if s == 6u32 { heights(mut u, mut m, 1u32, 0u32) }
-    if s == 7u32 { heights(mut u, mut m, 2u32, 1u32) }
-    if s == 9u32 { heights(mut u, mut m, 0u32, 2u32) }
-    if s == 10u32 {
-        heights(mut u, mut m, 1u32, 3u32)
+    if s == 7u32 {
+        heights(mut u, mut m, 2u32, 3u32)
         d_fill(mut d, T_TWO, TW, TH, OUT)
     }
-    s == 10u32
+    s == 7u32
 }
 @no_alloc
-fn set(mut d: [u32], sheet: u32, foot: f32, size: f32, ink: u32, s: str) {
-    line(mut d, sheet, 24.0, foot, size, 500.0, -0.035, ink, s)
+fn set(mut d: [u32], sheet: u32, ink: u32, s: str) {
+    line(mut d, sheet, 24.0, 192.0, 232.0, 500.0, -0.035, ink, s)
 }
 /// Ink `ink` of the print, as a height, into channel `to` of the texture.
 @no_alloc
