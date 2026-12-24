@@ -1,0 +1,30 @@
+// A two-pixel image probes filtering, exact fetches, depth comparison and alpha.
+@copy
+struct Pixel {
+    @builtin(position) position: vec4,
+    @location(0) uv: vec2,
+}
+
+@gpu(vertex)
+pub fn cover(@builtin(vertex_index) i: u32) -> Pixel {
+    let x = if i == 1u32 { 3.0 } else { -1.0 }
+    let y = if i == 2u32 { 3.0 } else { -1.0 }
+    Pixel { position: vec4(x, y, 0.0, 1.0), uv: vec2(x, y) * 0.5 + vec2(0.5) }
+}
+
+fn filtered(image: texture2d<f32>, nearest: sampler, uv: vec2) -> vec4 {
+    image.sample_grad(nearest, uv, dpdx(uv), dpdy(uv))
+}
+
+@gpu(fragment)
+pub fn readback(i: Pixel,
+    @binding(1, 5) image: texture2d<f32>,
+    @binding(0, 2) nearest: sampler,
+    @binding(0, 7) depth: depth_texture2d,
+    @binding(1, 1) compare_depth: comparison_sampler) -> @location(0) vec4 {
+    let color = filtered(image, nearest, i.uv)
+    let alpha = image.sample(nearest, i.uv).w
+    let green = image.load(vec2i(1, 0), 0).y
+    let lit = depth.compare(compare_depth, i.uv, i.uv.x)
+    vec4(color.x, green, lit, alpha)
+}
