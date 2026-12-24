@@ -1003,6 +1003,17 @@ pub unsafe extern "C" fn rust_w3_scalar_soa_field_bits(w: *const RustW3ScalarSoa
 #[no_mangle]
 pub unsafe extern "C" fn rust_w3_id_soa_field_bits(w: *const RustW3IdSoa, out: *mut u32, capacity: u32) -> u32 {
     let w = &*w;
+    assert_eq!(w.pos.len(), w.dense_to_slot.len());
+    assert_eq!(w.pos.len(), w.slots.len());
+    for (dense, &slot_index) in w.dense_to_slot.iter().enumerate() {
+        // W3 never removes or reorders particles: each original ID must still
+        // resolve to the same dense row after reset and every update.
+        assert_eq!(slot_index as usize, dense);
+        let slot = &w.slots[slot_index as usize];
+        assert!(slot.alive);
+        assert_eq!(slot.gen_id, 1);
+        assert_eq!(slot.dense_idx as usize, dense);
+    }
     write_field_bits((0..w.life.len()).map(|i| [w.pos[i][0], w.pos[i][1], w.vel[i][0], w.vel[i][1], w.life[i]]), out, capacity)
 }
 

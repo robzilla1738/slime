@@ -94,8 +94,7 @@ pub fn w2_init_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern: u32,
     w.probes = probes
 }
 
-@export
-pub fn w2_init_plain_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern: u32, seed: u32) {
+fn w2_make_plain(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> table<Particle> {
     let mut particles = table.<Particle>.with_capacity(n)
     let mut rng = seed
     if rng == 0u32 {
@@ -119,25 +118,36 @@ pub fn w2_init_plain_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern
             life: life,
         })
     }
-    w.particles = particles
+    particles
 }
 
+
 @export
+pub fn w2_init_plain_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern: u32, seed: u32) {
+    w.particles = w2_make_plain(n, survival_pct, pattern, seed)
+}
+
 @no_alloc
-pub fn w2_filter_only(mut w: FilterWorld) {
+fn w2_filter_table(mut particles: table<Particle>) {
     let dt = 0.25
-    w.particles.retain_mut(|mut p| {
+    particles.retain_mut(|mut p| {
         p.pos = p.pos + p.vel * dt
         p.life = p.life - dt
         p.life > 0.0
     })
 }
 
+
 @export
 @no_alloc
-pub fn w2_checksum_plain(mut w: FilterWorld) -> i32 {
-    let mut checksum = w.particles.len().to_i32()
-    for _, p in w.particles {
+pub fn w2_filter_only(mut w: FilterWorld) {
+    w2_filter_table(mut w.particles)
+}
+
+@no_alloc
+fn w2_checksum_table(mut particles: table<Particle>) -> i32 {
+    let mut checksum = particles.len().to_i32()
+    for _, p in particles {
         let qpx = (p.pos.x * 16.0).trunc_i32()
         let qpy = (p.pos.y * 16.0).trunc_i32()
         let qvx = (p.vel.x * 16.0).trunc_i32()
@@ -150,6 +160,13 @@ pub fn w2_checksum_plain(mut w: FilterWorld) -> i32 {
         checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
     }
     checksum
+}
+
+
+@export
+@no_alloc
+pub fn w2_checksum_plain(mut w: FilterWorld) -> i32 {
+    w2_checksum_table(mut w.particles)
 }
 
 // Verification only. Includes every surviving row and field in stable order.
@@ -230,11 +247,7 @@ pub fn w2_checksum_handles(mut w: FilterWorld) -> i32 {
 
 @export
 pub fn w2_combined(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> i32 {
-    let mut w = FilterWorld {
-        particles: table.<Particle>.with_capacity(0u32),
-        probes: table.<HandleProbe>.with_capacity(0u32),
-    }
-    w2_init_plain_into(mut w, n, survival_pct, pattern, seed)
-    w2_filter_only(mut w)
-    w2_checksum_plain(mut w)
+    let mut particles = w2_make_plain(n, survival_pct, pattern, seed)
+    w2_filter_table(mut particles)
+    w2_checksum_table(mut particles)
 }

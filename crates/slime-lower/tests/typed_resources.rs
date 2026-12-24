@@ -133,5 +133,7 @@ pub fn shade(@location(0) uv: vec2) -> @location(0) vec4 {
     let bundle = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
         .expect("short-circuit helper reaches shader backends");
     let entry_body = bundle.shaders.wgsl.split("@fragment").nth(1).expect("fragment entry");
-    assert!(entry_body.find("if ").unwrap() < entry_body.find("tap(").unwrap(), "{entry_body}");
+    let branch = entry_body.find("if ").expect("short-circuit branch");
+    let helper = entry_body.find("tap(").expect("helper call");
+    assert!(branch < helper, "{entry_body}");
 }

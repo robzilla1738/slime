@@ -27,8 +27,7 @@ fn unit_f32(state: u32) -> f32 {
     (state & 65535u32).to_f32() * (1.0 / 65536.0)
 }
 
-@export
-pub fn w3_init_into(mut w: ParticleWorld, n: u32, seed: u32) {
+fn w3_make(n: u32, seed: u32) -> table<Particle> {
     let mut particles = table.<Particle>.with_capacity(n)
     let mut rng = seed
     if rng == 0u32 {
@@ -49,7 +48,13 @@ pub fn w3_init_into(mut w: ParticleWorld, n: u32, seed: u32) {
             life: 10.0,
         })
     }
-    w.particles = particles
+    particles
+}
+
+
+@export
+pub fn w3_init_into(mut w: ParticleWorld, n: u32, seed: u32) {
+    w.particles = w3_make(n, seed)
 }
 
 @export
@@ -74,13 +79,12 @@ pub fn w3_reset_in_place(mut w: ParticleWorld, seed: u32) {
     }
 }
 
-@export
 @no_alloc
-pub fn w3_update(mut w: ParticleWorld, ticks: u32) {
+fn w3_update_table(mut particles: table<Particle>, ticks: u32) {
     let dt = 0.016
     let gravity = -9.81
     for _ in 0u32..ticks {
-        for _, mut p in w.particles {
+        for _, mut p in particles {
             let mut vx = p.vel.x
             let mut vy = p.vel.y + gravity * dt
             let mut px = p.pos.x + vx * dt
@@ -108,11 +112,17 @@ pub fn w3_update(mut w: ParticleWorld, ticks: u32) {
     }
 }
 
+
 @export
 @no_alloc
-pub fn w3_checksum(mut w: ParticleWorld) -> i32 {
+pub fn w3_update(mut w: ParticleWorld, ticks: u32) {
+    w3_update_table(mut w.particles, ticks)
+}
+
+@no_alloc
+fn w3_checksum_table(mut particles: table<Particle>) -> i32 {
     let mut checksum = 0i32
-    for _, p in w.particles {
+    for _, p in particles {
         let qpx = (p.pos.x * 16.0).trunc_i32()
         let qpy = (p.pos.y * 16.0).trunc_i32()
         let qvx = (p.vel.x * 16.0).trunc_i32()
@@ -125,6 +135,13 @@ pub fn w3_checksum(mut w: ParticleWorld) -> i32 {
         checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
     }
     checksum
+}
+
+
+@export
+@no_alloc
+pub fn w3_checksum(mut w: ParticleWorld) -> i32 {
+    w3_checksum_table(mut w.particles)
 }
 
 // Verification only. Writes every live f32 field in stable row order as its
@@ -146,8 +163,7 @@ pub fn w3_field_bits(mut w: ParticleWorld, mut out: [u32]) -> u32 {
 
 @export
 pub fn w3_combined(n: u32, ticks: u32, seed: u32) -> i32 {
-    let mut w = ParticleWorld { particles: table.<Particle>.with_capacity(0u32) }
-    w3_init_into(mut w, n, seed)
-    w3_update(mut w, ticks)
-    w3_checksum(mut w)
+    let mut particles = w3_make(n, seed)
+    w3_update_table(mut particles, ticks)
+    w3_checksum_table(mut particles)
 }

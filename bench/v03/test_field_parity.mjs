@@ -8,8 +8,10 @@ import path from "node:path";
 import { w2FieldBits, w2ProbeBits, w3FieldBits } from "./oracles/field_bits.mjs";
 import { oracleW2StableFilter, oracleW3Particles } from "./oracles/oracles.mjs";
 import { verifyProtocol } from "./protocol.mjs";
+import { verifyContractManifest } from "./evaluate.mjs";
 
 verifyProtocol();
+verifyContractManifest(process.cwd());
 const full = process.argv.includes("--full");
 const prebuilt = process.env.FIELD_PARITY_BIN_DIR;
 mkdirSync("target", { recursive: true });
@@ -109,6 +111,13 @@ assert.throws(() => assertExactWords(lowBitChange, Uint32Array.of(0x4454edf6), "
   /control row 0 pos\.x/);
 const digest = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 console.log(JSON.stringify({ cases, words, full, field_parity: "exact", negative_control: "rejected",
+  build_mode: prebuilt ? "prebuilt" : "fresh",
+  toolchain: {
+    node: process.version,
+    rustc: run("rustc", ["--version"]).toString().trim(),
+    clang: run("clang", ["--version"]).toString().split("\n")[0],
+    slime_sha256: digest(slime),
+  },
   source_sha256: {
     w2_contract: digest("bench/v03/contracts/w2_stable_filter.json"),
     w3_contract: digest("bench/v03/contracts/w3_particles.json"),
@@ -116,6 +125,9 @@ console.log(JSON.stringify({ cases, words, full, field_parity: "exact", negative
     slime_w2: digest("bench/v03/slime/w2_stable_filter.slime"),
     slime_w3: digest("bench/v03/slime/w3_particles.slime"),
     rust: digest("bench/v03/rust/v03_benches.rs"),
+    test_driver: digest("bench/v03/test_field_parity.mjs"),
+    field_harness: digest("bench/v03/field_parity.c"),
+    timed_harness: digest("bench/v03/harness_v03.c"),
   }, executable_sha256: Object.fromEntries(["w2", "w3"].flatMap(workload =>
     ["field-parity", "harness_v03"].map(name => {
       const file = path.join(out, name === "field-parity" ? `${name}-${workload}` : `${name}_${workload}`);
