@@ -13,11 +13,12 @@ pub use ir::{
     GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuConst, GpuConstId, GpuExpr, GpuFuncId,
     GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule,
     GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn,
-    GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId, GpuType, GpuUnaryOp, GpuVecSize,
+    GpuSampleMode, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId, GpuTextureKind,
+    GpuType, GpuUnaryOp, GpuVecSize,
 };
 pub use layout::{
     align_up, build_binding_manifest, compute_struct_layout, compute_type_layout, BindingManifest,
-    FieldLayout, LayoutRule, StorageColumnEntry, StructLayout, TypeLayout, UniformBindingEntry,
+    FieldLayout, LayoutRule, MetalBindingEntry, ResourceBindingEntry, ShaderEntryName, StorageColumnEntry, StructLayout, TypeLayout, UniformBindingEntry,
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
@@ -35,9 +36,9 @@ pub struct CompiledGpuBundle {
 impl CompiledGpuBundle {
     /// Names of the actual validated draw stages in the emitted module.
     pub fn draw_entries(&self) -> (Option<&str>, Option<&str>) {
-        let entry = |stage| self.shaders.naga_module.entry_points.iter()
-            .find(|f| f.stage == stage).map(|f| f.name.as_str());
-        (entry(naga::ShaderStage::Vertex), entry(naga::ShaderStage::Fragment))
+        let entry = |stage| self.manifest.entry_points.iter()
+            .find(|f| f.stage == stage).map(|f| f.shader_name.as_str());
+        (entry("vertex"), entry("fragment"))
     }
 }
 
@@ -49,7 +50,51 @@ pub fn compile_gpu_module(
     options: &CompileOptions,
 ) -> Result<CompiledGpuBundle, GpuError> {
     validate_gpu_module(module, limits)?;
-    let manifest = build_binding_manifest(module)?;
+    let mut manifest = build_binding_manifest(module)?;
     let shaders = lower_and_emit(module, options)?;
+    let wgsl = naga::front::wgsl::parse_str(&shaders.wgsl).map_err(|error|
+        GpuError::with_context(GpuErrorKind::WgslRoundTrip, &module.name,
+            error.emit_to_string(&shaders.wgsl)))?;
+    let count = manifest.entry_points.len();
+    if wgsl.entry_points.len() != count || shaders.msl_entry_names.len() != count
+        || shaders.hlsl_entry_names.len() != count {
+        return Err(GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
+            "shader backends emitted different entry point counts"));
+    }
+    let mut names = std::collections::HashMap::new();
+    let mut metal_names = std::collections::HashMap::new();
+    for (index, entry) in manifest.entry_points.iter_mut().enumerate() {
+        let wgsl_entry = &wgsl.entry_points[index];
+        let stage = match wgsl_entry.stage {
+            naga::ShaderStage::Vertex => "vertex",
+            naga::ShaderStage::Fragment => "fragment",
+            naga::ShaderStage::Compute => "compute",
+        };
+        if stage != entry.stage {
+            return Err(GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
+                "shader backend changed entry point order or stage"));
+        }
+        entry.shader_name.clone_from(&wgsl_entry.name);
+        entry.msl_name.clone_from(&shaders.msl_entry_names[index]);
+        entry.hlsl_name.clone_from(&shaders.hlsl_entry_names[index]);
+        if names.insert(entry.source_name.clone(), entry.shader_name.clone()).is_some() {
+            return Err(GpuError::with_context(GpuErrorKind::Validation, &module.name,
+                "duplicate shader entry point names"));
+        }
+        metal_names.insert(entry.source_name.clone(), entry.msl_name.clone());
+    }
+    for resource in &mut manifest.resources {
+        for name in &mut resource.entries {
+            *name = names.get(name).cloned().ok_or_else(||
+                GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
+                    "resource references an unknown shader entry point"))?;
+        }
+    }
+    manifest.metal_bindings = shaders.msl_bindings.clone();
+    for binding in &mut manifest.metal_bindings {
+        binding.entry = metal_names.get(&binding.entry).cloned().ok_or_else(||
+            GpuError::with_context(GpuErrorKind::BackendEmit, &module.name,
+                "Metal binding references an unknown shader entry point"))?;
+    }
     Ok(CompiledGpuBundle { manifest, shaders })
 }

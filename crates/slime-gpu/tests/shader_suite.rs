@@ -1313,3 +1313,111 @@ fn external_spirv_val_validates_graphics_and_compute_shaders() {
 
 
 
+
+#[test]
+fn typed_texture_bindings_are_manifested_and_validated() {
+    let mut module = GpuModule::new("typed_textures");
+    let texture = module.add_global(GpuGlobalVar {
+        name: "albedo".into(), group: 1, binding: 2,
+        space: GpuAddressSpace::Handle,
+        ty: GpuType::Texture(GpuTextureKind::Float2d),
+        source_table: None, source_column: None,
+    });
+    let sampler = module.add_global(GpuGlobalVar {
+        name: "linear".into(), group: 1, binding: 3,
+        space: GpuAddressSpace::Handle,
+        ty: GpuType::Sampler { comparison: false },
+        source_table: None, source_column: None,
+    });
+    module.add_function(GpuFunction {
+        name: "shade".into(),
+        params: vec![GpuParam { mutable: false, name: "uv".into(),
+            ty: GpuType::vec2(), binding: Some(GpuIoBinding::Location(0)) }],
+        ret: GpuReturn { ty: GpuType::vec4(), binding: Some(GpuIoBinding::Location(0)) },
+        stage: Some(GpuStage::Fragment), workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::Sample {
+            texture: Box::new(GpuExpr::Global(texture)), sampler: Box::new(GpuExpr::Global(sampler)),
+            mode: GpuSampleMode::Auto, args: vec![GpuExpr::Param(0)],
+        }))],
+    });
+    let output = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+        .expect("typed resource shader");
+    assert!(output.shaders.wgsl.contains("textureSample("));
+    assert_eq!(output.manifest.resources.len(), 2);
+    let json = output.manifest.to_json();
+    assert!(json.contains("\"kind\":\"texture2d<float>\""));
+    assert!(json.contains("\"stages\":[\"fragment\"]"));
+
+    module.globals[sampler.0 as usize].binding = 2;
+    assert!(validate_gpu_module(&module, &BackendLimits::default())
+        .expect_err("duplicate texture/sampler slot")
+        .message.contains("duplicate"));
+}
+
+#[test]
+fn typed_handles_forward_through_shader_helpers() {
+    let mut module = GpuModule::new("handle_helper");
+    let texture = module.add_global(GpuGlobalVar { name: "tex".into(), group: 1, binding: 0,
+        space: GpuAddressSpace::Handle, ty: GpuType::Texture(GpuTextureKind::Float2d),
+        source_table: None, source_column: None });
+    let sampler = module.add_global(GpuGlobalVar { name: "smp".into(), group: 1, binding: 1,
+        space: GpuAddressSpace::Handle, ty: GpuType::Sampler { comparison: false },
+        source_table: None, source_column: None });
+    let helper = module.add_function(GpuFunction {
+        name: "lookup".into(),
+        params: vec![
+            GpuParam { name: "texture".into(), mutable: false,
+                ty: GpuType::Texture(GpuTextureKind::Float2d), binding: None },
+            GpuParam { name: "sampler".into(), mutable: false,
+                ty: GpuType::Sampler { comparison: false }, binding: None },
+            GpuParam { name: "uv".into(), mutable: false, ty: GpuType::vec2(), binding: None },
+        ],
+        ret: GpuReturn { ty: GpuType::vec4(), binding: None },
+        stage: None, workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::Sample {
+            texture: Box::new(GpuExpr::Param(0)), sampler: Box::new(GpuExpr::Param(1)),
+            mode: GpuSampleMode::Auto, args: vec![GpuExpr::Param(2)],
+        }))],
+    });
+    module.add_function(GpuFunction {
+        name: "shade".into(),
+        params: vec![GpuParam { name: "uv".into(), mutable: false,
+            ty: GpuType::vec2(), binding: Some(GpuIoBinding::Location(0)) }],
+        ret: GpuReturn { ty: GpuType::vec4(), binding: Some(GpuIoBinding::Location(0)) },
+        stage: Some(GpuStage::Fragment), workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::Call { func: helper,
+            args: vec![GpuExpr::Global(texture), GpuExpr::Global(sampler), GpuExpr::Param(0)] }))],
+    });
+    let output = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+        .expect("forwarded typed handles");
+    assert!(output.shaders.wgsl.contains("textureSample("));
+    assert_eq!(output.manifest.entry_points[0].source_name, "shade");
+    let shader_name = &output.manifest.entry_points[0].shader_name;
+    assert_eq!(output.manifest.resources[0].entries, vec![shader_name.clone()]);
+    assert_eq!(output.manifest.resources[1].entries, vec![shader_name.clone()]);
+    assert!(output.shaders.wgsl.contains(&format!("fn {shader_name}(")));
+}
+
+#[test]
+fn disjoint_entries_have_independent_metal_and_stage_limits() {
+    let mut module = GpuModule::new("disjoint_bindings");
+    for index in 0..31 {
+        let global = module.add_global(GpuGlobalVar {
+            name: format!("color_{index}"), group: 0, binding: index,
+            space: GpuAddressSpace::Uniform, ty: GpuType::vec4(),
+            source_table: None, source_column: None,
+        });
+        module.add_function(GpuFunction {
+            name: format!("pass_{index}"), params: Vec::new(),
+            ret: GpuReturn { ty: GpuType::vec4(), binding: Some(GpuIoBinding::Location(0)) },
+            stage: Some(GpuStage::Fragment), workgroup_size: None,
+            body: vec![GpuStmt::Return(Some(GpuExpr::Global(global)))],
+        });
+    }
+    let output = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+        .expect("each entry reaches only its own binding");
+    assert_eq!(output.manifest.entry_points.len(), 31);
+    assert_eq!(output.manifest.metal_bindings.len(), 31);
+    assert!(output.manifest.metal_bindings.iter().all(|binding|
+        binding.namespace == "buffer" && binding.slot == 0));
+}

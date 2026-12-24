@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuIoBinding, GpuModule,
-    GpuStage, GpuStmt, GpuStructId, GpuType,
+    GpuSampleMode, GpuStage, GpuStmt, GpuStructId, GpuTextureKind, GpuType,
 };
-use crate::layout::{compute_struct_layout, compute_type_layout, LayoutRule};
+use crate::layout::{compute_struct_layout, compute_type_layout, referenced_globals_from, LayoutRule};
 
 /// Target GPU capability/limit baseline enforced during validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,10 @@ pub struct BackendLimits {
     pub max_uniform_buffers: usize,
     /// Max `@storage` buffer bindings per module (WebGPU baseline: 8 per stage).
     pub max_storage_buffers: usize,
+    /// Max sampled textures visible to one shader stage (WebGPU baseline: 16).
+    pub max_sampled_textures: usize,
+    /// Max samplers visible to one shader stage (WebGPU baseline: 16).
+    pub max_samplers: usize,
 }
 
 impl Default for BackendLimits {
@@ -43,6 +47,8 @@ impl Default for BackendLimits {
             max_workgroup_invocations: 256,
             max_uniform_buffers: 12,
             max_storage_buffers: 8,
+            max_sampled_textures: 16,
+            max_samplers: 16,
         }
     }
 }
@@ -90,23 +96,26 @@ fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
 
 fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
     let mut seen_bindings: HashMap<(u32, u32), &str> = HashMap::new();
-    let mut uniform_count = 0usize;
-    let mut storage_count = 0usize;
-
     for g in &module.globals {
         if let Some(prev) = seen_bindings.insert((g.group, g.binding), g.name.as_str()) {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
                 &g.name,
-                format!(
-                    "duplicate @group({}) @binding({}) conflicts with `{prev}`",
-                    g.group, g.binding
-                ),
+                format!("duplicate @group({}) @binding({}) conflicts with `{prev}`", g.group, g.binding),
             ));
+        }
+        if g.space == GpuAddressSpace::Handle {
+            if !matches!(g.ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &g.name,
+                    "handle binding must be a texture or a sampler",
+                ));
+            }
+            continue;
         }
         match g.space {
             GpuAddressSpace::Uniform => {
-                uniform_count += 1;
                 if matches!(g.ty, GpuType::RuntimeArray { .. }) {
                     return Err(GpuError::with_context(
                         GpuErrorKind::Validation,
@@ -116,30 +125,36 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 }
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
             }
+            GpuAddressSpace::Handle => {}
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
-                storage_count += 1;
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
             }
         }
     }
 
-    if uniform_count > limits.max_uniform_buffers {
-        return Err(GpuError::new(
-            GpuErrorKind::Validation,
-            format!(
-                "module uses {uniform_count} @uniform bindings, exceeding limit {}",
-                limits.max_uniform_buffers
-            ),
-        ));
-    }
-    if storage_count > limits.max_storage_buffers {
-        return Err(GpuError::new(
-            GpuErrorKind::Validation,
-            format!(
-                "module uses {storage_count} @storage bindings, exceeding limit {}",
-                limits.max_storage_buffers
-            ),
-        ));
+    for (index, function) in module.functions.iter().enumerate().filter(|(_, f)| f.stage.is_some()) {
+        let mut counts = [0usize; 4];
+        for gid in referenced_globals_from(module, vec![GpuFuncId(index as u32)]) {
+            let Some(g) = module.globals.get(gid.0 as usize) else { continue };
+            let bucket = match g.space {
+                GpuAddressSpace::Uniform => 0,
+                GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => 1,
+                GpuAddressSpace::Handle if matches!(g.ty, GpuType::Texture(_)) => 2,
+                GpuAddressSpace::Handle => 3,
+            };
+            counts[bucket] += 1;
+        }
+        for (count, limit, kind) in [
+            (counts[0], limits.max_uniform_buffers, "uniform buffers"),
+            (counts[1], limits.max_storage_buffers, "storage buffers"),
+            (counts[2], limits.max_sampled_textures, "textures"),
+            (counts[3], limits.max_samplers, "samplers"),
+        ] {
+            if count > limit {
+                return Err(GpuError::new(GpuErrorKind::Validation,
+                    format!("shader `{}` uses {count} {kind}, exceeding per-entry limit {limit}", function.name)));
+            }
+        }
     }
     Ok(())
 }
@@ -489,7 +504,7 @@ fn validate_stmts(
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => {
                 validate_expr(module, func, expr)?;
             }
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
     Ok(())
@@ -541,6 +556,49 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
                 validate_expr(module, func, a)?;
             }
         }
+        GpuExpr::Sample { texture, sampler, mode, args } => {
+            let kind = match resource_handle_type(module, func, texture)? {
+                GpuType::Texture(kind) => kind,
+                _ => return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
+                    "texture sample requires a texture handle")),
+            };
+            let comparison = match resource_handle_type(module, func, sampler)? {
+                GpuType::Sampler { comparison } => comparison,
+                _ => return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
+                    "texture sample requires a sampler handle")),
+            };
+            let expected = match mode {
+                GpuSampleMode::Auto => 1,
+                GpuSampleMode::Level | GpuSampleMode::Compare => 2,
+                GpuSampleMode::Gradient => 3,
+            };
+            if args.len() != expected {
+                return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
+                    format!("texture sample expects {expected} argument(s), got {}", args.len())));
+            }
+            if (*mode == GpuSampleMode::Compare) != comparison
+                || (*mode == GpuSampleMode::Compare) != (kind == GpuTextureKind::Depth2d)
+            {
+                return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
+                    "depth comparison requires a depth texture and comparison sampler; color sampling requires a regular sampler"));
+            }
+            for a in args { validate_expr(module, func, a)?; }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            if !matches!(resource_handle_type(module, func, texture)?, GpuType::Texture(GpuTextureKind::Float2d | GpuTextureKind::Depth2d)) {
+                return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
+                    "texture load requires a 2D texture handle"));
+            }
+            validate_expr(module, func, coord)?;
+            validate_expr(module, func, level)?;
+        }
+        GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            validate_expr(module, func, cond)?;
+            validate_stmts(module, func, then_body)?;
+            validate_expr(module, func, then_value)?;
+            validate_stmts(module, func, else_body)?;
+            validate_expr(module, func, else_value)?;
+        }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
                 validate_expr(module, func, c)?;
@@ -575,6 +633,20 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
     Ok(())
 }
 
+fn resource_handle_type(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Result<GpuType, GpuError> {
+    let invalid = || GpuError::with_context(GpuErrorKind::Validation, &func.name,
+        "resource handle must be a shader binding or forwarded parameter");
+    match expr {
+        GpuExpr::Global(gid) => {
+            let g = module.globals.get(gid.0 as usize).ok_or_else(invalid)?;
+            if g.space != GpuAddressSpace::Handle { return Err(invalid()); }
+            Ok(g.ty.clone())
+        }
+        GpuExpr::Param(index) => func.params.get(*index as usize).map(|p| p.ty.clone()).ok_or_else(invalid),
+        _ => Err(invalid()),
+    }
+}
+
 fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
     match expr {
         GpuExpr::Call { func, args } => {
@@ -586,10 +658,23 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 direct_callees_expr(a, out);
             }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            direct_callees_expr(texture, out);
+            direct_callees_expr(coord, out);
+            direct_callees_expr(level, out);
+        }
+            GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            direct_callees_expr(cond, out);
+            direct_callees_stmts(then_body, out);
+            direct_callees_expr(then_value, out);
+            direct_callees_stmts(else_body, out);
+            direct_callees_expr(else_value, out);
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
@@ -666,7 +751,7 @@ fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 direct_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => direct_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }

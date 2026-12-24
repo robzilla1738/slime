@@ -15,10 +15,10 @@ use slime_gpu::{
     GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId,
     GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuPlaceProj,
     GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn, GpuStage, GpuStmt, GpuStructDef,
-    GpuStructField, GpuStructId, GpuType, GpuUnaryOp, GpuVecSize,
+    GpuStructField, GpuStructId, GpuTextureKind, GpuSampleMode, GpuType, GpuUnaryOp, GpuVecSize,
 };
 use slime_hir::{
-    BuiltinSym, DefId, GpuStage as HirGpuStage, HirBlock, HirExpr, HirExprKind, HirFn, HirId,
+    BuiltinSym, DefId, GpuResource, GpuStage as HirGpuStage, HirBlock, HirExpr, HirExprKind, HirFn, HirId,
     HirModule, HirPatternKind, HirStmt, HirStmtKind, HirType, HirTypeKind, LocalId, Resolution,
     StorageAccess,
 };
@@ -40,6 +40,7 @@ pub fn lower_to_gpu(
         global_by_param: HashMap::new(),
         diagnostics: Vec::new(),
         next_binding: 0,
+        reserved_bindings: hir.fns.values().flat_map(|f| f.params.iter().filter_map(|p| p.attrs.binding)).collect(),
         soa_seen: HashSet::new(),
     };
 
@@ -68,6 +69,7 @@ struct GpuLowerer<'a> {
     global_by_param: HashMap<LocalId, GpuGlobalId>,
     diagnostics: Vec<Diagnostic>,
     next_binding: u32,
+    reserved_bindings: HashSet<(u32, u32)>,
     soa_seen: HashSet<(String, String)>,
 }
 
@@ -210,9 +212,12 @@ impl<'a> GpuLowerer<'a> {
                 continue;
             };
 
-            // `@uniform` and `@storage(...)` become module-level resource bindings in group 0.
-            if p.attrs.is_uniform || p.attrs.storage.is_some() {
-                let space = if p.attrs.is_uniform {
+            // Bound resources are module globals. Shader helpers forward handles as arguments.
+            if p.attrs.is_uniform || p.attrs.storage.is_some()
+                || matches!(ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
+                let space = if matches!(ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
+                    GpuAddressSpace::Handle
+                } else if p.attrs.is_uniform {
                     GpuAddressSpace::Uniform
                 } else if p.attrs.storage == Some(StorageAccess::ReadWrite) {
                     GpuAddressSpace::StorageReadWrite
@@ -229,18 +234,29 @@ impl<'a> GpuLowerer<'a> {
                 if let Some((index, existing)) = self.module.globals.iter().enumerate()
                     .find(|(_, g)| g.name == p.name) {
                     if existing.space != space || existing.ty != ty
-                        || existing.source_column != source_column {
+                        || existing.source_column != source_column
+                        || p.attrs.binding.is_some_and(|(group, binding)|
+                            existing.group != group || existing.binding != binding) {
                         self.unsupported(p.span, "resource name is reused with an incompatible type or access");
                     } else {
                         self.global_by_param.insert(p.local, GpuGlobalId(index as u32));
                     }
                     continue;
                 }
-                let binding = self.next_binding;
-                self.next_binding += 1;
+                let (group, binding) = if let Some(explicit) = p.attrs.binding {
+                    explicit
+                } else {
+                    while self.reserved_bindings.contains(&(0, self.next_binding))
+                        || self.module.globals.iter().any(|g| g.group == 0 && g.binding == self.next_binding) {
+                        self.next_binding += 1;
+                    }
+                    let slot = self.next_binding;
+                    self.next_binding += 1;
+                    (0, slot)
+                };
                 let gid = self.module.add_global(GpuGlobalVar {
                     name: p.name.clone(),
-                    group: 0,
+                    group,
                     binding,
                     space,
                     ty,
@@ -571,6 +587,11 @@ impl<'a> GpuLowerer<'a> {
             out.push(GpuStmt::Break);
         } else if let HirExprKind::Continue = &expr.kind {
             out.push(GpuStmt::Continue);
+        } else if matches!(&expr.kind,
+            HirExprKind::Call { callee, args, .. }
+                if args.is_empty() && matches!(&callee.kind,
+                    HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Discard), .. })) {
+            out.push(GpuStmt::Discard);
         } else if let HirExprKind::While { cond, body } = &expr.kind {
             let c = self.lower_expr(cond, ctx);
             let b = self.lower_block_body(body, ctx, false);
@@ -639,6 +660,31 @@ impl<'a> GpuLowerer<'a> {
 
     fn lower_expr(&mut self, expr: &HirExpr, ctx: &mut FnCtx) -> GpuExpr {
         match &expr.kind {
+            HirExprKind::If { cond, then_branch, else_branch } => {
+                let Some(ty) = self.check.expr_types.get(&expr.id)
+                    .and_then(|checked| self.lower_checked_ty(checked)) else {
+                    return self.invalid_expr(expr, "invalid value-producing `if` type");
+                };
+                let condition = self.lower_expr(cond, ctx);
+                let Some((then_body, then_value)) = self.lower_value_branch(then_branch, ctx) else {
+                    return self.invalid_expr(expr, "value-producing `if` needs a then value");
+                };
+                let Some(else_expr) = else_branch else {
+                    return self.invalid_expr(expr, "value-producing `if` needs an else branch");
+                };
+                let (else_body, else_value) = match &else_expr.kind {
+                    HirExprKind::Block(block) => {
+                        let Some(value) = self.lower_value_branch(block, ctx) else {
+                            return self.invalid_expr(expr, "value-producing `if` needs an else value");
+                        };
+                        value
+                    }
+                    _ => (Vec::new(), self.lower_expr(else_expr, ctx)),
+                };
+                GpuExpr::IfElse { ty, cond: Box::new(condition), then_body,
+                    then_value: Box::new(then_value), else_body,
+                    else_value: Box::new(else_value) }
+            }
             HirExprKind::Literal(lit) => match lit {
                 Literal::Bool(b) => GpuExpr::Literal(GpuLiteral::Bool(*b)),
                 Literal::Int { text, suffix, base } => {
@@ -814,10 +860,36 @@ impl<'a> GpuLowerer<'a> {
                     return GpuExpr::MatrixCompose { cols: size, rows: size, columns };
                 }
                 let base_e = self.lower_expr(base, ctx);
+                let sample_mode = match method.as_str() {
+                    "sample" => Some(GpuSampleMode::Auto),
+                    "sample_level" => Some(GpuSampleMode::Level),
+                    "sample_grad" => Some(GpuSampleMode::Gradient),
+                    "compare" => Some(GpuSampleMode::Compare),
+                    _ => None,
+                };
+                if let Some(mode) = sample_mode {
+                    if !matches!(self.check.expr_types.get(&base.id), Some(Ty::GpuResource(_))) {
+                        return self.invalid_expr(expr, "texture operation needs a texture handle");
+                    }
+                    let Some(first) = args.first() else {
+                        return self.invalid_expr(expr, "texture operation needs a sampler");
+                    };
+                    let sampler = self.lower_expr(&first.value, ctx);
+                    let coordinates = args.iter().skip(1).map(|a| self.lower_expr(&a.value, ctx)).collect();
+                    return GpuExpr::Sample { texture: Box::new(base_e), sampler: Box::new(sampler),
+                        mode, args: coordinates };
+                }
+                if method == "load" && matches!(self.check.expr_types.get(&base.id), Some(Ty::GpuResource(_))) {
+                    if args.len() != 2 { return self.invalid_expr(expr, "texture load needs coordinates and level"); }
+                    let coord = self.lower_expr(&args[0].value, ctx);
+                    let level = self.lower_expr(&args[1].value, ctx);
+                    return GpuExpr::Load { texture: Box::new(base_e), coord: Box::new(coord),
+                        level: Box::new(level) };
+                }
                 if args.is_empty() {
                     let to = match method.as_str() {
                         "to_f32" => Some(GpuScalar::F32),
-                        "to_i32" => Some(GpuScalar::I32),
+                        "to_i32" | "trunc_i32" => Some(GpuScalar::I32),
                         "to_u32" => Some(GpuScalar::U32),
                         _ => None,
                     };
@@ -900,6 +972,13 @@ impl<'a> GpuLowerer<'a> {
         }
     }
 
+    fn lower_value_branch(&mut self, block: &HirBlock, ctx: &mut FnCtx) -> Option<(Vec<GpuStmt>, GpuExpr)> {
+        let mut body = Vec::new();
+        for stmt in &block.stmts { self.lower_stmt(stmt, ctx, &mut body); }
+        let value = self.lower_expr(block.tail.as_ref()?, ctx);
+        Some((body, value))
+    }
+
     fn field_index_for_expr(&self, base_hir_id: HirId, field: &str) -> Option<u32> {
         let Ty::Named(def_id, _) = self.check.expr_types.get(&base_hir_id)? else {
             return None;
@@ -931,6 +1010,13 @@ impl<'a> GpuLowerer<'a> {
                     BuiltinSym::Mat2 => GpuType::mat2(),
                     BuiltinSym::Mat3 => GpuType::mat3(),
                     BuiltinSym::Mat4 => GpuType::mat4(),
+                    BuiltinSym::GpuResource(kind) => match kind {
+                        GpuResource::Texture2d => GpuType::Texture(GpuTextureKind::Float2d),
+                        GpuResource::TextureCube => GpuType::Texture(GpuTextureKind::FloatCube),
+                        GpuResource::DepthTexture2d => GpuType::Texture(GpuTextureKind::Depth2d),
+                        GpuResource::Sampler => GpuType::Sampler { comparison: false },
+                        GpuResource::ComparisonSampler => GpuType::Sampler { comparison: true },
+                    },
                     _ => {
                         self.diagnostics.push(
                             Diagnostic::error(format!("type `{name}` is not legal in `@gpu` code"))
@@ -1043,6 +1129,11 @@ fn map_math_fn(name: &str) -> Option<GpuMathFn> {
         "floor" => GpuMathFn::Floor,
         "ceil" => GpuMathFn::Ceil,
         "round" => GpuMathFn::Round,
+        "fract" => GpuMathFn::Fract,
+        "reflect" => GpuMathFn::Reflect,
+        "dpdx" => GpuMathFn::Dpdx,
+        "dpdy" => GpuMathFn::Dpdy,
+        "fwidth" => GpuMathFn::Fwidth,
         _ => return None,
     })
 }
@@ -1101,7 +1192,7 @@ fn remap_param_to_local(stmts: &mut [GpuStmt], param_idx: u32, local_id: u32) {
                 remap_param_to_local(body, param_idx, local_id);
             }
             GpuStmt::Return(Some(e)) => remap_expr_param_to_local(e, param_idx, local_id),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
@@ -1125,6 +1216,23 @@ fn remap_expr_param_to_local(expr: &mut GpuExpr, param_idx: u32, local_id: u32) 
             for a in args {
                 remap_expr_param_to_local(a, param_idx, local_id);
             }
+        }
+        GpuExpr::Sample { texture, sampler, args, .. } => {
+            remap_expr_param_to_local(texture, param_idx, local_id);
+            remap_expr_param_to_local(sampler, param_idx, local_id);
+            for a in args { remap_expr_param_to_local(a, param_idx, local_id); }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            remap_expr_param_to_local(texture, param_idx, local_id);
+            remap_expr_param_to_local(coord, param_idx, local_id);
+            remap_expr_param_to_local(level, param_idx, local_id);
+        }
+        GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            remap_expr_param_to_local(cond, param_idx, local_id);
+            remap_param_to_local(then_body, param_idx, local_id);
+            remap_expr_param_to_local(then_value, param_idx, local_id);
+            remap_param_to_local(else_body, param_idx, local_id);
+            remap_expr_param_to_local(else_value, param_idx, local_id);
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
@@ -1207,7 +1315,7 @@ fn remap_params_stmt(stmt: &mut GpuStmt, map: &HashMap<u32, u32>) {
             }
         }
         GpuStmt::Return(Some(e)) => remap_params_expr(e, map),
-        GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+        GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
     }
 }
 
@@ -1226,6 +1334,23 @@ fn remap_params_expr(expr: &mut GpuExpr, map: &HashMap<u32, u32>) {
             for a in args {
                 remap_params_expr(a, map);
             }
+        }
+        GpuExpr::Sample { texture, sampler, args, .. } => {
+            remap_params_expr(texture, map);
+            remap_params_expr(sampler, map);
+            for a in args { remap_params_expr(a, map); }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            remap_params_expr(texture, map);
+            remap_params_expr(coord, map);
+            remap_params_expr(level, map);
+        }
+            GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            remap_params_expr(cond, map);
+            for stmt in then_body { remap_params_stmt(stmt, map); }
+            remap_params_expr(then_value, map);
+            for stmt in else_body { remap_params_stmt(stmt, map); }
+            remap_params_expr(else_value, map);
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {

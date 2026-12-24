@@ -99,6 +99,37 @@ pub enum GpuType {
     },
     /// Named `@copy` struct.
     Struct(GpuStructId),
+    /// Sampled texture (legal only as the type of a [`GpuAddressSpace::Handle`] global).
+    Texture(GpuTextureKind),
+    /// Texture sampler (legal only as the type of a [`GpuAddressSpace::Handle`] global).
+    Sampler {
+        /// Depth-comparison sampler.
+        comparison: bool,
+    },
+}
+
+/// Shapes of texture a shader can sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuTextureKind {
+    /// `texture_2d<f32>`
+    Float2d,
+    /// `texture_cube<f32>`
+    FloatCube,
+    /// `texture_depth_2d`
+    Depth2d,
+}
+
+/// How a [`GpuExpr::Sample`] chooses its mip level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuSampleMode {
+    /// From screen-space derivatives (fragment stage only). `args = [coord]`.
+    Auto,
+    /// Explicit level. `args = [coord, level]`.
+    Level,
+    /// Explicit coordinate gradients. `args = [coord, ddx, ddy]`.
+    Gradient,
+    /// Depth comparison at level 0, yielding `f32`. `args = [coord, reference]`.
+    Compare,
 }
 
 impl GpuType {
@@ -325,6 +356,8 @@ pub enum GpuAddressSpace {
     StorageRead,
     /// Read-write `@storage(read_write)` buffer (`std430` layout rules).
     StorageReadWrite,
+    /// Texture or sampler handle.
+    Handle,
 }
 
 /// Module-level resource binding (`@uniform` or `@storage` SoA column view).
@@ -495,6 +528,20 @@ pub enum GpuMathFn {
     Ceil,
     /// `round(x)`
     Round,
+    /// `fract(x)`
+    Fract,
+    /// `sign(x)`
+    Sign,
+    /// `reflect(incident, normal)`
+    Reflect,
+    /// `inverseSqrt(x)`
+    InverseSqrt,
+    /// `dpdx(x)` (fragment stage only)
+    Dpdx,
+    /// `dpdy(x)` (fragment stage only)
+    Dpdy,
+    /// `fwidth(x)` (fragment stage only)
+    Fwidth,
 }
 
 /// Pure GPU expression tree node.
@@ -585,6 +632,41 @@ pub enum GpuExpr {
         func: GpuMathFn,
         /// Arguments.
         args: Vec<GpuExpr>,
+    },
+    /// A value-producing conditional that evaluates only its selected branch.
+    IfElse {
+        /// Checked result type, available before branch-local statements are lowered.
+        ty: GpuType,
+        /// Boolean condition.
+        cond: Box<GpuExpr>,
+        /// Statements before the then value.
+        then_body: Vec<GpuStmt>,
+        /// Value from the then branch.
+        then_value: Box<GpuExpr>,
+        /// Statements before the else value.
+        else_body: Vec<GpuStmt>,
+        /// Value from the else branch.
+        else_value: Box<GpuExpr>,
+    },
+    /// Texture sample.
+    Sample {
+        /// Texture handle from a binding or shader helper parameter.
+        texture: Box<GpuExpr>,
+        /// Sampler handle from a binding or shader helper parameter.
+        sampler: Box<GpuExpr>,
+        /// Level selection; decides what `args` holds.
+        mode: GpuSampleMode,
+        /// Coordinate, then level, depth reference, or gradient pair.
+        args: Vec<GpuExpr>,
+    },
+    /// Read a texel without filtering at an integer coordinate and mip level.
+    Load {
+        /// Texture handle.
+        texture: Box<GpuExpr>,
+        /// Integer texture coordinate.
+        coord: Box<GpuExpr>,
+        /// Integer mip level.
+        level: Box<GpuExpr>,
     },
     /// Call to a pure helper [`GpuFunction`] in the same module.
     Call {
@@ -721,6 +803,8 @@ pub enum GpuStmt {
     Break,
     /// Jump to innermost loop's continuing block.
     Continue,
+    /// Discard the current fragment.
+    Discard,
     /// Return from the current function.
     Return(Option<GpuExpr>),
     /// Side-effect/discarded expression (e.g. void helper call).

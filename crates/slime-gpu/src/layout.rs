@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuExpr, GpuFuncId, GpuGlobalId, GpuModule, GpuPlaceRoot, GpuStmt,
-    GpuStructId, GpuType, GpuVecSize,
+    GpuStage, GpuStructId, GpuTextureKind, GpuType, GpuVecSize,
 };
 
 /// Buffer layout rule set.
@@ -107,6 +107,10 @@ fn compute_type_layout_inner(
         GpuType::Unit => Err(GpuError::new(
             GpuErrorKind::Layout,
             "unit type `()` has no GPU buffer layout",
+        )),
+        GpuType::Texture(_) | GpuType::Sampler { .. } => Err(GpuError::new(
+            GpuErrorKind::Layout,
+            "textures and samplers have no buffer layout",
         )),
         GpuType::Scalar(_) => Ok(TypeLayout {
             size: Some(4),
@@ -342,6 +346,53 @@ pub struct StorageColumnEntry {
     pub referenced: bool,
 }
 
+/// Texture or sampler binding required by a shader entry point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceBindingEntry {
+    /// Source-level binding name.
+    pub name: String,
+    /// WebGPU bind group.
+    pub group: u32,
+    /// Slot within the bind group.
+    pub binding: u32,
+    /// Canonical resource type spelling.
+    pub kind: &'static str,
+    /// Entry stages that use this resource, including calls through helpers.
+    pub stages: Vec<&'static str>,
+    /// Entry point names that require this binding.
+    pub entries: Vec<String>,
+}
+
+/// Source declaration and emitted shader symbol for an entry point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderEntryName {
+    /// Source or package-linker name used by compiler diagnostics.
+    pub source_name: String,
+    /// Exact entry point symbol used by generated WGSL.
+    pub shader_name: String,
+    /// Exact entry point symbol used by generated Metal source.
+    pub msl_name: String,
+    /// Exact entry point symbol used by generated HLSL.
+    pub hlsl_name: String,
+    /// Shader stage.
+    pub stage: &'static str,
+}
+
+/// Metal's packed index for one resource in one entry point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalBindingEntry {
+    /// Exact Metal entry point symbol.
+    pub entry: String,
+    /// Original WebGPU bind group.
+    pub group: u32,
+    /// Original WebGPU binding slot.
+    pub binding: u32,
+    /// Metal resource namespace: `buffer`, `texture`, or `sampler`.
+    pub namespace: &'static str,
+    /// Index within that Metal namespace.
+    pub slot: u8,
+}
+
 /// Zero-copy vertex-buffer SoA column descriptor for `slime inspect draw`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VertexColumnEntry {
@@ -368,6 +419,12 @@ pub struct BindingManifest {
     pub uniforms: Vec<UniformBindingEntry>,
     /// `@storage` bindings (`std430`), including SoA compute columns.
     pub storage_columns: Vec<StorageColumnEntry>,
+    /// Opaque texture and sampler handles.
+    pub resources: Vec<ResourceBindingEntry>,
+    /// Stable mapping from source names to emitted shader entry points.
+    pub entry_points: Vec<ShaderEntryName>,
+    /// Per-entry Metal binding map used by native hosts.
+    pub metal_bindings: Vec<MetalBindingEntry>,
     /// Vertex-stage SoA table columns (pruned + active).
     pub vertex_columns: Vec<VertexColumnEntry>,
 }
@@ -479,6 +536,56 @@ impl BindingManifest {
         }
         out.push(']');
 
+        let _ = write!(out, ",\"resources\":[");
+        for (i, r) in self.resources.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str("{\"name\":");
+            push_json_str(&mut out, &r.name);
+            let _ = write!(out, ",\"group\":{},\"binding\":{},\"kind\":", r.group, r.binding);
+            push_json_str(&mut out, r.kind);
+            out.push_str(",\"stages\":[");
+            for (j, stage) in r.stages.iter().enumerate() {
+                if j > 0 { out.push(','); }
+                push_json_str(&mut out, stage);
+            }
+            out.push_str("],\"entries\":[");
+            for (j, entry) in r.entries.iter().enumerate() {
+                if j > 0 { out.push(','); }
+                push_json_str(&mut out, entry);
+            }
+            out.push_str("]}");
+        }
+        out.push(']');
+
+        let _ = write!(out, ",\"entry_points\":[");
+        for (i, entry) in self.entry_points.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str("{\"source_name\":");
+            push_json_str(&mut out, &entry.source_name);
+            out.push_str(",\"shader_name\":");
+            push_json_str(&mut out, &entry.shader_name);
+            out.push_str(",\"msl_name\":");
+            push_json_str(&mut out, &entry.msl_name);
+            out.push_str(",\"hlsl_name\":");
+            push_json_str(&mut out, &entry.hlsl_name);
+            out.push_str(",\"stage\":");
+            push_json_str(&mut out, entry.stage);
+            out.push('}');
+        }
+        out.push(']');
+
+        let _ = write!(out, ",\"metal_bindings\":[");
+        for (i, binding) in self.metal_bindings.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str("{\"entry\":");
+            push_json_str(&mut out, &binding.entry);
+            let _ = write!(out, ",\"group\":{},\"binding\":{},\"namespace\":",
+                binding.group, binding.binding);
+            push_json_str(&mut out, binding.namespace);
+            let _ = write!(out, ",\"slot\":{}}}", binding.slot);
+        }
+        out.push(']');
+
         let _ = write!(out, ",\"vertex_columns\":[");
         for (i, v) in self.vertex_columns.iter().enumerate() {
             if i > 0 {
@@ -561,6 +668,23 @@ fn collect_globals_expr(expr: &GpuExpr, out: &mut HashSet<GpuGlobalId>) {
                 collect_globals_expr(a, out);
             }
         }
+        GpuExpr::Sample { texture, sampler, args, .. } => {
+            collect_globals_expr(texture, out);
+            collect_globals_expr(sampler, out);
+            for a in args { collect_globals_expr(a, out); }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            collect_globals_expr(texture, out);
+            collect_globals_expr(coord, out);
+            collect_globals_expr(level, out);
+        }
+        GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            collect_globals_expr(cond, out);
+            collect_globals_stmts(then_body, out);
+            collect_globals_expr(then_value, out);
+            collect_globals_stmts(else_body, out);
+            collect_globals_expr(else_value, out);
+        }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
                 collect_globals_expr(c, out);
@@ -635,7 +759,7 @@ fn collect_globals_stmts(stmts: &[GpuStmt], out: &mut HashSet<GpuGlobalId>) {
                 collect_globals_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_globals_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
@@ -651,10 +775,23 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 collect_callees_expr(a, out);
             }
+        }
+        GpuExpr::Load { texture, coord, level } => {
+            collect_callees_expr(texture, out);
+            collect_callees_expr(coord, out);
+            collect_callees_expr(level, out);
+        }
+            GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
+            collect_callees_expr(cond, out);
+            collect_callees_stmts(then_body, out);
+            collect_callees_expr(then_value, out);
+            collect_callees_stmts(else_body, out);
+            collect_callees_expr(else_value, out);
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
@@ -731,21 +868,29 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
 
 /// Find all globals transitively referenced by any `@gpu` entry point in `module`.
 pub(crate) fn referenced_globals(module: &GpuModule) -> HashSet<GpuGlobalId> {
-    let mut visited_fns = HashSet::new();
-    let mut stack: Vec<GpuFuncId> = module
+    referenced_globals_for_stage(module, None)
+}
+
+pub(crate) fn referenced_globals_for_stage(module: &GpuModule, stage: Option<GpuStage>) -> HashSet<GpuGlobalId> {
+    let stack: Vec<GpuFuncId> = module
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.stage.is_some())
+        .filter(|(_, f)| f.stage.is_some() && (stage.is_none() || f.stage == stage))
         .map(|(i, _)| GpuFuncId(i as u32))
         .collect();
+    referenced_globals_from(module, stack)
+}
+
+pub(crate) fn referenced_globals_from(module: &GpuModule, mut stack: Vec<GpuFuncId>) -> HashSet<GpuGlobalId> {
+    let mut visited_fns = HashSet::new();
     let mut globals = HashSet::new();
     let mut callees = Vec::new();
 
@@ -768,8 +913,15 @@ pub(crate) fn referenced_globals(module: &GpuModule) -> HashSet<GpuGlobalId> {
 /// Build the complete `std140`/`std430` and zero-copy SoA column binding manifest for `module`.
 pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, GpuError> {
     let used_globals = referenced_globals(module);
+    let stage_globals = [GpuStage::Vertex, GpuStage::Fragment, GpuStage::Compute]
+        .map(|stage| referenced_globals_for_stage(module, Some(stage)));
+    let entry_globals: Vec<_> = module.functions.iter().enumerate()
+        .filter(|(_, f)| f.stage.is_some())
+        .map(|(index, f)| (f.name.clone(), referenced_globals_from(module, vec![GpuFuncId(index as u32)])))
+        .collect();
     let mut uniforms = Vec::new();
     let mut storage_columns = Vec::new();
+    let mut resources = Vec::new();
 
     for (idx, g) in module.globals.iter().enumerate() {
         let gid = GpuGlobalId(idx as u32);
@@ -795,6 +947,22 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     align: tl.align,
                     struct_layout,
                 });
+            }
+            GpuAddressSpace::Handle => {
+                let kind = match g.ty {
+                    GpuType::Texture(GpuTextureKind::Float2d) => "texture2d<float>",
+                    GpuType::Texture(GpuTextureKind::FloatCube) => "texturecube<float>",
+                    GpuType::Texture(GpuTextureKind::Depth2d) => "depth_texture2d",
+                    GpuType::Sampler { comparison: false } => "sampler",
+                    GpuType::Sampler { comparison: true } => "comparison_sampler",
+                    _ => return Err(GpuError::with_context(GpuErrorKind::Layout, &g.name, "invalid resource handle type")),
+                };
+                let stages = ["vertex", "fragment", "compute"].into_iter()
+                    .zip(&stage_globals).filter_map(|(stage, used)| used.contains(&gid).then_some(stage)).collect();
+                let entries = entry_globals.iter().filter_map(|(name, used)|
+                    used.contains(&gid).then_some(name.clone())).collect();
+                resources.push(ResourceBindingEntry { name: g.name.clone(), group: g.group,
+                    binding: g.binding, kind, stages, entries });
             }
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
                 let elem_ty = match &g.ty {
@@ -850,6 +1018,14 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         module_name: module.name.clone(),
         uniforms,
         storage_columns,
+        resources,
+        entry_points: module.functions.iter().filter_map(|f| f.stage.map(|stage| ShaderEntryName {
+            source_name: f.name.clone(), shader_name: f.name.clone(),
+            msl_name: f.name.clone(), hlsl_name: f.name.clone(),
+            stage: match stage { GpuStage::Vertex => "vertex", GpuStage::Fragment => "fragment",
+                GpuStage::Compute => "compute" },
+        })).collect(),
+        metal_bindings: Vec::new(),
         vertex_columns,
     })
 }
