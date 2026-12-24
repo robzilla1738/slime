@@ -3197,6 +3197,13 @@ impl<'a> Checker<'a> {
                 collect_pat_locals(&arm.pattern, &mut locals);
                 if mutable && !locals.is_empty() {
                     self.split_owners.push((owner, scrutinee.span));
+                    // A split of a borrowed view also borrows its backing collection.
+                    // Growing that collection can relocate both halves.
+                    if let Some(backing) = self.borrowed_views.get(&owner).map(|view| view.owner) {
+                        if backing != owner {
+                            self.split_owners.push((backing, scrutinee.span));
+                        }
+                    }
                 }
                 for local in locals {
                     // Mutable halves are distinct owners until the arm ends.

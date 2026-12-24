@@ -117,6 +117,7 @@ fn reject_aliases_and_illegal_writes() {
             "E0404",
         ),
         ("a.copy_from(a)", "E0404"),
+        ("let mut v: Vec<u32> = Vec.new(); v.push(1u32); let mut view = v.as_mut_slice(); match view.split_at_mut(1usize) { Some((mut left, mut right)) => { v.push(2u32); left[0usize] }, None => 0u32 }", "E0404"),
         ("match a.split_at_mut(1usize) { Some((mut x, mut y)) => { let z = x[0usize..1usize]; x.fill(2u32); z[0] }, None => 0u32 }", "E0409"),
         ("let mut v = vec2(1.0, 2.0); v.xx = v", "E0306"),
     ] {
