@@ -27,7 +27,10 @@ mkdir -p "$root/bin" "$data/tools" "$data/runtime"/{slime-rt-native,slime-rt-web
 install -m755 "$compiler" "$root/bin/"
 install -m755 tools/dist/verify.sh "$root/bin/slime-verify"
 install -m755 tools/dist/smoke.sh "$root/bin/slime-smoke"
-cp LICENSE docs/v0.3-install.md docs/v0.3-debugging.md docs/errors.md "$root/"
+install -m755 tools/dist/check-upgrade.sh "$root/bin/slime-check-upgrade"
+cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
+    node tools/dist/notices.mjs "$root/NOTICES.txt"
+cp LICENSE docs/v0.3-{upgrade,offline-packages,mesh,wasm-memory,web-rendering}.md docs/v0.3-install.md docs/v0.3-debugging.md docs/errors.md "$root/"
 cp -R tools/debug "$data/tools/"
 ldd "$root/bin/slime" | sed -E 's/ \(0x[0-9a-f]+\)//g' > "$root/dependencies.txt"
 cp tools/bundle_web.mjs "$data/tools/"

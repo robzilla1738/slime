@@ -1,7 +1,7 @@
 //! Read-only package upgrade checks for local and vendored consumers.
 
 use crate::commands::json_escape;
-use slime_pkg::{compare_upgrade, UpgradeReport};
+use slime_pkg::{compare_upgrade_with_repin, UpgradeReport};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -9,6 +9,7 @@ pub(crate) struct UpgradeArgs {
     old: PathBuf,
     new: PathBuf,
     consumers: Vec<PathBuf>,
+    repin: bool,
     json: bool,
 }
 
@@ -17,9 +18,11 @@ impl UpgradeArgs {
         let mut args = args.iter();
         let mut paths = Vec::new();
         let mut consumers = Vec::new();
+        let mut repin = false;
         let mut json = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--repin" => repin = true,
                 "--json" => json = true,
                 "--consumer" => {
                     let path = args
@@ -36,17 +39,18 @@ impl UpgradeArgs {
         }
         let [old, new] = paths
             .try_into()
-            .map_err(|_| "expected upgrade-diff OLD NEW [--consumer DIR]... [--json]")?;
+            .map_err(|_| "expected upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]")?;
         Ok(Self {
             old,
             new,
             consumers,
+            repin,
             json,
         })
     }
 
     pub(crate) fn run(self) -> Result<i32, String> {
-        let report = compare_upgrade(&self.old, &self.new, &self.consumers)?;
+        let report = compare_upgrade_with_repin(&self.old, &self.new, &self.consumers, self.repin)?;
         if self.json {
             println!("{}", as_json(&report));
         } else {

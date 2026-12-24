@@ -997,7 +997,7 @@ Commands:
   new <name> [--template app|game|lib]           Scaffold a new Slime project
   check <file|pkg> [--locked] [--offline] [--json]
                                                  Parse, resolve, and type-check source or package
-  upgrade-diff OLD NEW [--consumer DIR]... [--json]
+  upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file> [--check]                           Format source (or verify formatting)
   run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]

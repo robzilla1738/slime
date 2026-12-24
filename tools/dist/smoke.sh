@@ -43,4 +43,5 @@ if "$slime" check broken.slime >diagnostic.log 2>&1; then
     exit 1
 fi
 grep -F 'broken.slime:1:' diagnostic.log
+SLIME="$slime" "$prefix/bin/slime-check-upgrade"
 echo "Installed toolchain smoke test passed"

@@ -91,7 +91,13 @@ impl PackageGraph {
             packages.push(LockedPackage {
                 name: pkg.name.clone(),
                 version: pkg.version.clone(),
-                source: format!("path:{}", pkg.root.file_name().unwrap_or_default().to_string_lossy()),
+                // The checkout directory is not part of the root package identity.
+                // Imported paths remain pinned by their declaring manifests.
+                source: if pkg.name == self.root_name {
+                    format!("path:{}", pkg.name)
+                } else {
+                    format!("path:{}", pkg.root.file_name().unwrap_or_default().to_string_lossy())
+                },
                 sha256: pkg.sha256.clone(),
                 dependencies: deps,
             });
@@ -116,10 +122,18 @@ pub fn resolve_package_graph(
     resolve_with_replacement(root_dir, target, None, &mut SourceMap::new()).map(|(graph, _)| graph)
 }
 
+/// The comparison models a new vendor pin without writing the manifest.
+#[derive(Clone, Copy)]
+pub(crate) struct Replacement<'a> {
+    pub installed: &'a Path,
+    pub candidate: &'a Path,
+    pub proposed_pin: Option<&'a semver::Version>,
+}
+
 pub(crate) fn resolve_with_replacement(
     root_dir: &Path,
     target: TargetKind,
-    replacement: Option<(&Path, &Path)>,
+    replacement: Option<Replacement<'_>>,
     sources: &mut SourceMap,
 ) -> Result<(PackageGraph, LinkedSource), Vec<Diagnostic>> {
     let canonical_root = canonicalize_dir(root_dir).map_err(|msg| {
@@ -170,7 +184,7 @@ pub(crate) fn resolve_with_replacement(
 }
 
 struct Resolver<'a> {
-    replacement: Option<(&'a Path, &'a Path)>,
+    replacement: Option<Replacement<'a>>,
     vendor_root: PathBuf,
     target: TargetKind,
 }
@@ -287,10 +301,8 @@ fn load_recursive(
             }
         };
         // Substitute every edge to the same canonical package, including diamonds.
-        let dep_root = match resolver.replacement {
-            Some((old, new)) if old == dep_canon => new,
-            _ => dep_canon.as_path(),
-        };
+        let replacement = resolver.replacement.filter(|r| r.installed == dep_canon);
+        let dep_root = replacement.map_or(dep_canon.as_path(), |r| r.candidate);
         let dep_name = match load_recursive(
             dep_root,
             resolver,
@@ -306,6 +318,7 @@ fn load_recursive(
             }
         };
         if let crate::DepSource::Vendor(version) = &spec.source {
+            let version = replacement.and_then(|r| r.proposed_pin).unwrap_or(version);
             let found = &packages[&dep_name].version;
             if dep_alias != dep_name || *found != version.to_string() {
                 diagnostics.push(Diagnostic::error(format!(

@@ -517,7 +517,7 @@ fn offline_vendor_upgrade_downgrade_and_cache_integrity() {
         ..Default::default()
     });
     let client = ws.join("first/client");
-    let fresh = ws.join("second/client");
+    let fresh = ws.join("second/renamed-checkout");
     pin(&client, "1.0.0");
     assert!(build(&client, false).is_err());
     release(&client, "1.0.0", 1);

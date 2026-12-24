@@ -273,3 +273,52 @@ fn nested_package_interfaces_match_standalone_builds() {
     assert_eq!(middle.types[0].fields[0].stable_id, "middle.Batch.row");
     assert!(!middle.to_json().contains("__pkg_"));
 }
+
+#[test]
+fn vendor_comparison_changes_only_the_hypothetical_pin() {
+    let old = package(
+        "vendor_diff",
+        "old",
+        "math",
+        "1.0.0",
+        "",
+        "pub fn val() -> i32 { 1 }",
+    );
+    let new = package(
+        "vendor_diff",
+        "new",
+        "math",
+        "1.1.0",
+        "",
+        "pub fn val() -> i32 { 2 }",
+    );
+    let next = package(
+        "vendor_diff",
+        "next",
+        "math",
+        "2.0.0",
+        "",
+        "pub fn val() -> i32 { 3 }",
+    );
+    let app = package(
+        "vendor_diff",
+        "client",
+        "client",
+        "1.0.0",
+        "[dependencies]\nmath = { vendor = \"1.0.0\", version = \"^1\" }",
+        "use math.val\npub fn main() -> i32 { val() }",
+    );
+    slime_pkg::vendor_package(&old, &app).expect("install baseline");
+    let clients = std::slice::from_ref(&app);
+    let compatible = slime_pkg::compare_upgrade_with_repin(&old, &new, clients, true)
+        .expect("compare compatible version");
+    assert!(!compatible.breaking(), "{compatible:?}");
+    let incompatible = slime_pkg::compare_upgrade_with_repin(&old, &next, clients, true)
+        .expect("compare incompatible version");
+    assert!(incompatible
+        .consumers
+        .iter()
+        .all(|c| c.errors.iter().any(|e| e.contains("E0213"))));
+    let original = compile_package(&app, &CompilePkgOptions::default()).expect("reload");
+    assert_eq!(original.graph.packages["math"].version, "1.0.0");
+}

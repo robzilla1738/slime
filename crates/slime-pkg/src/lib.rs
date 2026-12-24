@@ -29,4 +29,4 @@ pub use iface::{
 pub use lockfile::{verify_lockfile, LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
 pub use manifest::{BinTarget, DepSource, DepSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
-pub use upgrade::{compare_upgrade, ConsumerImpact, ContractChange, UpgradeReport};
+pub use upgrade::{compare_upgrade, compare_upgrade_with_repin, ConsumerImpact, ContractChange, UpgradeReport};

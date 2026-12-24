@@ -6,7 +6,7 @@ use slime_diagnostics::{Diagnostic, SourceMap};
 use slime_interop::{AbiType, EnumId, StructId, TargetAbi};
 
 use crate::compile::compile_graph;
-use crate::graph::resolve_with_replacement;
+use crate::graph::{resolve_with_replacement, Replacement};
 use crate::iface::{format_generics, format_hir_ty};
 use crate::{
     compile_package_with_sources, CompilePkgOptions, CompiledPackage, Manifest, PackageMeta,
@@ -103,6 +103,17 @@ pub fn compare_upgrade(
     old: &Path,
     new: &Path,
     consumers: &[PathBuf],
+) -> Result<UpgradeReport, String> {
+    compare_upgrade_with_repin(old, new, consumers, false)
+}
+
+/// Preview a candidate with the consumer's exact vendor pin updated in memory.
+/// Separate semantic version requirements always remain in force.
+pub fn compare_upgrade_with_repin(
+    old: &Path,
+    new: &Path,
+    consumers: &[PathBuf],
+    repin: bool,
 ) -> Result<UpgradeReport, String> {
     let baseline = metadata(old)?;
     let candidate = metadata(new)?;
@@ -214,7 +225,12 @@ pub fn compare_upgrade(
             }
             matched = true;
             let mut sources = SourceMap::new();
-            let result = resolve_with_replacement(root, target, Some((&dep.root, &replacement)), &mut sources)
+            let edge = Replacement {
+                installed: &dep.root,
+                candidate: &replacement,
+                proposed_pin: repin.then_some(&candidate.version),
+            };
+            let result = resolve_with_replacement(root, target, Some(edge), &mut sources)
                 .and_then(|(graph, linked)| compile_graph(graph, linked, &options, &sources));
             report.consumers.push(ConsumerImpact {
                 name: consumer.name.clone(),
