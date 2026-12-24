@@ -6,10 +6,12 @@
 
 pub mod ast;
 mod format;
+mod incremental;
 mod lexer;
 mod parser;
 pub mod token;
 
 pub use format::{format_module, format_source};
+pub use incremental::reparse_module;
 pub use lexer::{lex, LexResult};
 pub use parser::{parse, ParseResult};

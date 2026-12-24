@@ -311,3 +311,31 @@ fn cpu() -> u32 { 7u32 }
     db.set_file("gpu", cpu_edit);
     assert!(db.diagnostics(id).is_empty());
 }
+
+#[test]
+fn malformed_edits_and_repairs_match_clean_source_locations() {
+    let head = "fn first() -> i32 { 4 }\n";
+    let tail = "\n/// Consumer\nfn last() -> i32 { edited() + first() }";
+    let mut db = SlimeDb::new();
+    for body in [
+        "1",
+        "/* } */ 1",
+        "/* comment spanning declarations",
+        "22",
+        "r#\"unterminated",
+        "first() + 1",
+        "1 +",
+        "1 } fn inserted() -> i32 { 0",
+        "7",
+    ] {
+        let text = format!("{head}fn edited() -> i32 {{ {body} }}{tail}");
+        let mut clean = SlimeDb::new();
+        let id = db.set_file("input", &text).file;
+        let cold = clean.set_file("input", &text).file;
+        assert_eq!(db.diagnostics_json(id), clean.diagnostics_json(cold), "{body}");
+        assert_eq!(db.verified_mir(id).is_some(), clean.verified_mir(cold).is_some());
+        let offset = text.rfind("first()").unwrap() as u32;
+        assert_eq!(db.goto_definition(id, offset), clean.goto_definition(cold, offset));
+        assert_eq!(db.hover(id, offset), clean.hover(cold, offset));
+    }
+}

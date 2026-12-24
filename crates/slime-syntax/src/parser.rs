@@ -12,7 +12,7 @@ use crate::ast::{
     StructLitField, StructPatField, TestItem, TraitItem, TupleField, TypeAliasItem, TypeExpr,
     TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility, WhereClause, WherePredicate,
 };
-use crate::lexer::lex;
+use crate::lexer::lex_from;
 use crate::token::{Token, TokenKind, TriviaKind};
 
 const MAX_PARSE_DEPTH: usize = 96;
@@ -32,7 +32,11 @@ pub struct ParseResult {
 ///
 /// Guarantees zero panics on arbitrary or malformed UTF-8 input.
 pub fn parse(file: FileId, source: &str) -> ParseResult {
-    let lex_result = lex(file, source);
+    parse_from(file, source, 0)
+}
+
+pub(crate) fn parse_from(file: FileId, source: &str, start: usize) -> ParseResult {
+    let lex_result = lex_from(file, source, start);
     let mut parser = Parser::new(file, &lex_result.tokens, lex_result.diagnostics);
     let module = parser.parse_module();
     let diagnostics = parser.diagnostics;

@@ -125,15 +125,26 @@ pub fn check_module_incremental(
     checker.validate_type_contracts();
     checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
     let mut result = checker.finish();
+    // HIR IDs are dense. Map only the reused ranges, then visit each
+    // populated type entry once. Most nodes have no generic call arguments.
+    let extent = reusable.iter().map(|(_, old, _)| old.end).max().unwrap_or(0);
+    let mut relocated = vec![None; extent as usize];
     for (_, old, new) in reusable {
         assert_eq!(old.len(), new.len());
         for (src, dst) in old.clone().zip(new.clone()) {
-            if let Some(ty) = previous.expr_types.get(&HirId(src)) {
-                result.expr_types.insert(HirId(dst), ty.clone());
-            }
-            if let Some(args) = previous.call_type_args.get(&HirId(src)) {
-                result.call_type_args.insert(HirId(dst), args.clone());
-            }
+            relocated[src as usize] = Some(HirId(dst));
+        }
+    }
+    let destination = |id: HirId| relocated.get(id.0 as usize).copied().flatten();
+    result.expr_types.reserve(previous.expr_types.len());
+    for (&id, ty) in &previous.expr_types {
+        if let Some(dst) = destination(id) {
+            result.expr_types.insert(dst, ty.clone());
+        }
+    }
+    for (&id, args) in &previous.call_type_args {
+        if let Some(dst) = destination(id) {
+            result.call_type_args.insert(dst, args.clone());
         }
     }
     result

@@ -16,7 +16,13 @@ pub struct LexResult {
 
 /// Lexes a Slime source string into tokens with exact spans and preserved trivia.
 pub fn lex(file: FileId, source: &str) -> LexResult {
+    lex_from(file, source, 0)
+}
+
+/// Start at a known token boundary, retaining absolute source offsets.
+pub(crate) fn lex_from(file: FileId, source: &str, start: usize) -> LexResult {
     let mut lexer = Lexer::new(file, source);
+    lexer.pos = start;
     let tokens = lexer.run();
     LexResult {
         tokens,

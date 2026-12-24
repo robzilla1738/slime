@@ -14,7 +14,7 @@ use slime_diagnostics::{
     SourceMap, Span,
 };
 use slime_hir::{lower_module_for_target, DefHash, DefId, HirModule, ModuleId};
-use slime_syntax::{format_source, parse};
+use slime_syntax::{ast, format_source, parse, reparse_module};
 
 use crate::hash::{compute_def_fingerprints, fn_key, FileFingerprints};
 use crate::index::{CompletionItem, DocumentSymbol, FileIndex, HoverInfo, Location};
@@ -85,6 +85,7 @@ struct FileEntry {
     target: TargetKind,
     verified: Option<slime_mir::Module>,
     fingerprints: FileFingerprints,
+    syntax: Option<ast::Module>,
     parse_diags: Vec<Diagnostic>,
     hir: HirModule,
     check: CheckResult,
@@ -185,12 +186,21 @@ impl SlimeDb {
         });
         self.source_map.take();
 
-        let parsed = parse(fid, &text);
-        let parse_diags: Vec<Diagnostic> = parsed.diagnostics.as_slice().to_vec();
-        let hir = lower_module_for_target(ModuleId(fid.0), &parsed.module, target.pointer_width());
-        drop(parsed);
-        let fingerprints = compute_def_fingerprints(&hir);
         let mut prior = self.files.remove(&fid);
+        let reparsed = prior.as_mut().and_then(|old| {
+            let mut module = old.syntax.take()?;
+            reparse_module(&mut module, &old.text, &text).then_some(module)
+        });
+        let (module, parse_diags) = match reparsed {
+            Some(module) => (module, Vec::new()),
+            None => {
+                let parsed = parse(fid, &text);
+                (parsed.module, parsed.diagnostics.as_slice().to_vec())
+            }
+        };
+        let hir = lower_module_for_target(ModuleId(fid.0), &module, target.pointer_width());
+        let syntax = parse_diags.is_empty().then_some(module);
+        let fingerprints = compute_def_fingerprints(&hir);
         let prev = prior.as_ref();
         let target_changed = prev.is_some_and(|old| old.target != target);
         let config_changed = prev.is_some_and(|old| old.fingerprints.config != fingerprints.config);
@@ -291,7 +301,7 @@ impl SlimeDb {
             elapsed_us: 0,
         };
         self.files.insert(fid, FileEntry {
-            path, text, revision, gpu_functions, target, verified, fingerprints, parse_diags,
+            path, text, revision, gpu_functions, target, verified, fingerprints, syntax, parse_diags,
             hir, check, index,
         });
         drop(prior);
