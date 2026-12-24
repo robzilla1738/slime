@@ -666,7 +666,10 @@ dependencies = [
  "slime-check",
  "slime-diagnostics",
  "slime-hir",
+ "slime-lower",
+ "slime-mir",
  "slime-syntax",
+ "slime-vm",
 ]
 
 [[package]]

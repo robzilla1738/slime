@@ -1,0 +1,233 @@
+//! W2 · Stable Table Filtering (Ticket 03 / Ticket 06 Frozen Contract `v0.3-contract-1`).
+//! Supports survival fractions {0, 1, 10, 50, 90, 99, 100}%, patterns {alternating=0, clustered=1, seeded_random=2},
+//! phase separation (`setup`, `predicate_and_compact`, `checksum`, `combined`), full-field consumption,
+//! and complete live + stale handle validity verification.
+
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    life: f32,
+}
+
+@copy
+struct HandleProbe {
+    h: Id<Particle>,
+    expected_alive: u32,
+}
+
+struct FilterWorld {
+    particles: table<Particle>,
+    probes: table<HandleProbe>,
+}
+
+@no_alloc
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0 / 65536.0)
+}
+
+@no_alloc
+fn should_survive(i: u32, survival_pct: u32, pattern: u32, draw: u32) -> bool {
+    if survival_pct == 0u32 {
+        return false
+    }
+    if survival_pct >= 100u32 {
+        return true
+    }
+    if pattern == 0u32 {
+        // Periodic alternating Bresenham distribution hitting exact survival_pct.
+        let cur = (i + 1u32) * survival_pct / 100u32
+        let prev = i * survival_pct / 100u32
+        return cur > prev
+    }
+    if pattern == 1u32 {
+        // Clustered runs of alive/dead rows in 100-row blocks.
+        return (i % 100u32) < survival_pct
+    }
+    // Seeded random Bernoulli draw.
+    (draw % 100u32) < survival_pct
+}
+
+@export
+pub fn w2_init_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern: u32, seed: u32) {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut probes = table.<HandleProbe>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let alive = should_survive(i, survival_pct, pattern, rng)
+        let life = if alive { 2.0 } else { 0.05 }
+        let res = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: life,
+        })
+        match res {
+            .Ok(h) => {
+                let flag = if alive { 1u32 } else { 0u32 }
+                let _ = probes.try_insert(HandleProbe { h: h, expected_alive: flag })
+            }
+            .Err(_) => {}
+        }
+    }
+    w.particles = particles
+    w.probes = probes
+}
+
+@export
+pub fn w2_init_plain_into(mut w: FilterWorld, n: u32, survival_pct: u32, pattern: u32, seed: u32) {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let alive = should_survive(i, survival_pct, pattern, rng)
+        let life = if alive { 2.0 } else { 0.05 }
+        let _ = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: life,
+        })
+    }
+    w.particles = particles
+}
+
+@export
+@no_alloc
+pub fn w2_filter_only(mut w: FilterWorld) {
+    let dt = 0.25
+    w.particles.retain_mut(|mut p| {
+        p.pos = p.pos + p.vel * dt
+        p.life = p.life - dt
+        p.life > 0.0
+    })
+}
+
+@export
+@no_alloc
+pub fn w2_checksum_plain(mut w: FilterWorld) -> i32 {
+    let mut checksum = w.particles.len().to_i32()
+    for _, p in w.particles {
+        let qpx = (p.pos.x * 16.0).trunc_i32()
+        let qpy = (p.pos.y * 16.0).trunc_i32()
+        let qvx = (p.vel.x * 16.0).trunc_i32()
+        let qvy = (p.vel.y * 16.0).trunc_i32()
+        let qlf = (p.life * 256.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
+    }
+    checksum
+}
+
+@export
+@no_alloc
+pub fn w2_checksum_handles(mut w: FilterWorld) -> i32 {
+    let mut checksum = w2_checksum_plain(mut w)
+    let mut live_ok = 0i32
+    let mut stale_ok = 0i32
+    for _, pr in w.probes {
+        match w.particles.get(pr.h) {
+            .Some(row) => {
+                if pr.expected_alive == 1u32 {
+                    let qx = (row.pos.x * 16.0).trunc_i32()
+                    live_ok = live_ok.wrapping_add(1)
+                    checksum = checksum.wrapping_mul(31).wrapping_add(qx)
+                } else {
+                    // Force unmistakable checksum mismatch if removed handle remained valid.
+                    checksum = checksum.wrapping_add(2000003)
+                }
+            }
+            .None => {
+                if pr.expected_alive == 0u32 {
+                    stale_ok = stale_ok.wrapping_add(1)
+                } else {
+                    // Force unmistakable checksum mismatch if live handle went missing.
+                    checksum = checksum.wrapping_add(1000003)
+                }
+            }
+        }
+    }
+    checksum.wrapping_mul(31).wrapping_add(live_ok).wrapping_mul(31).wrapping_add(stale_ok)
+}
+
+@export
+pub fn w2_combined(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> i32 {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let alive = should_survive(i, survival_pct, pattern, rng)
+        let life = if alive { 2.0 } else { 0.05 }
+        let _ = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: life,
+        })
+    }
+
+    let dt = 0.25
+    particles.retain_mut(|mut p| {
+        p.pos = p.pos + p.vel * dt
+        p.life = p.life - dt
+        p.life > 0.0
+    })
+
+    let mut checksum = particles.len().to_i32()
+    for _, p in particles {
+        let qpx = (p.pos.x * 16.0).trunc_i32()
+        let qpy = (p.pos.y * 16.0).trunc_i32()
+        let qvx = (p.vel.x * 16.0).trunc_i32()
+        let qvy = (p.vel.y * 16.0).trunc_i32()
+        let qlf = (p.life * 256.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
+    }
+    checksum
+}

@@ -494,11 +494,15 @@ impl<'m> Vm<'m> {
                     self.write_place(frame_idx, d, res, *span, tracer)?;
                 }
             }
-            Statement::Drop { place, .. } => {
+            Statement::Drop { place, span } => {
                 if place.is_plain_local() {
                     if let Some(val) = self.frames[frame_idx].locals[place.local.index()].take() {
                         self.drop_value(val);
                     }
+                } else if let Ok(val) = self.read_place(frame_idx, place, *span) {
+                    let mut no_trace = None;
+                    let _ = self.write_place(frame_idx, place, Value::Unit, *span, &mut no_trace);
+                    self.drop_value(val);
                 }
             }
             Statement::StorageLive { local, .. } => {
@@ -884,7 +888,10 @@ impl<'m> Vm<'m> {
                         .ok_or_else(|| VmError::Runtime("reading uninitialized/moved local".into()))?;
                     Ok(val)
                 } else {
-                    self.read_place(frame_idx, p, span)
+                    let val = self.read_place(frame_idx, p, span)?;
+                    let mut no_trace = None;
+                    let _ = self.write_place(frame_idx, p, Value::Unit, span, &mut no_trace);
+                    Ok(val)
                 }
             }
         }
@@ -1518,6 +1525,22 @@ fn default_value(module: &Module, ty: &Type) -> Value {
                             .unwrap_or_else(|| default_value(module, &f.ty))
                     })
                     .collect(),
+            }
+        }
+        Type::Enum(eid) => {
+            if let Some(e) = module.enums.get(eid.index()) {
+                let payload = e
+                    .variants
+                    .first()
+                    .map(|v| v.payload.iter().map(|p| default_value(module, p)).collect())
+                    .unwrap_or_default();
+                Value::Enum {
+                    id: *eid,
+                    variant: 0,
+                    payload,
+                }
+            } else {
+                Value::Unit
             }
         }
         _ => Value::Unit,

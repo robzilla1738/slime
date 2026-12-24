@@ -1,0 +1,113 @@
+/*
+ * Opt-in POSIX OS stream, bounded line-reader, atomic temp-file, and RSS helper
+ * for native Slime CLI applications (Tickets 11, 13, 20).
+ *
+ * Strictly separate from freestanding `slime_rt.c` and minimal binaries —
+ * programs that do not link `slime_streams.c` pay zero bytes.
+ */
+
+#ifndef SLIME_STREAMS_H
+#define SLIME_STREAMS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum SlimeStreamStatus {
+    SLIME_STREAM_OK              =  0,
+    SLIME_STREAM_EOF             =  1,
+    SLIME_STREAM_ERR_INVALID     = -1,
+    SLIME_STREAM_ERR_IO          = -2,
+    SLIME_STREAM_ERR_BROKEN_PIPE = -3,
+    SLIME_STREAM_ERR_NOENT       = -4,
+    SLIME_STREAM_ERR_PERM        = -5,
+    SLIME_STREAM_ERR_NOSPC       = -6,
+    SLIME_STREAM_ERR_TOO_LONG    = -7,
+    SLIME_STREAM_ERR_CANCELLED   = -8,
+    SLIME_STREAM_ERR_COMBINED    = -9
+} SlimeStreamStatus;
+
+#define SLIME_STREAM_PATH_MAX 4096u
+
+typedef struct SlimeStream {
+    int  fd;
+    int  owns_fd;
+    int  is_temp;
+    int  closed;
+    int  last_errno;
+    int  cleanup_errno;
+    char temp_path[SLIME_STREAM_PATH_MAX];
+    char final_path[SLIME_STREAM_PATH_MAX];
+} SlimeStream;
+
+typedef struct SlimeLineReader {
+    SlimeStream *stream;
+    uint8_t     *chunk_buf;
+    size_t       chunk_cap;
+    size_t       chunk_pos;
+    size_t       chunk_len;
+    uint8_t     *line_buf;
+    size_t       line_cap;
+    uint64_t     byte_offset;
+    uint64_t     line_num;
+    int          eof_reached;
+} SlimeLineReader;
+
+typedef struct SlimeLineView {
+    const uint8_t *data;       /* Line bytes without trailing LF / CRLF. */
+    size_t         len;
+    uint64_t       line_num;   /* 1-based line number. */
+    uint64_t       byte_start; /* 0-based inclusive start byte offset in stream. */
+    uint64_t       byte_end;   /* 0-based exclusive end byte offset (excluding delimiter). */
+} SlimeLineView;
+
+/* Ignore SIGPIPE process-wide so writes to closed pipes return SLIME_STREAM_ERR_BROKEN_PIPE. */
+int slime_stream_ignore_sigpipe(void);
+
+/* Open streams (fd-backed; caller must close/commit/cancel). */
+int slime_stream_open_fd(SlimeStream *out, int fd, int owns_fd);
+int slime_stream_open_fd_read(SlimeStream *out, int fd, int owns_fd);
+int slime_stream_open_stdin(SlimeStream *out);
+int slime_stream_open_stdout(SlimeStream *out);
+int slime_stream_open_stderr(SlimeStream *out);
+int slime_stream_open_read(SlimeStream *out, const char *path);
+int slime_stream_open_temp_write(SlimeStream *out, const char *final_path);
+
+/* Inspect captured POSIX errno values (0 when none). */
+int slime_stream_last_errno(const SlimeStream *s);
+int slime_stream_cleanup_errno(const SlimeStream *s);
+
+/* Bounded chunk read and partial-write loop (handles EINTR & EPIPE). */
+int slime_stream_read_chunk(SlimeStream *s, uint8_t *buf, size_t cap, size_t *out_read);
+int slime_stream_write_all(SlimeStream *s, const uint8_t *buf, size_t len, size_t *out_written);
+
+/* Cleanup / commit lifecycle. Uncommitted temp streams are always unlinked on cancel/close. */
+int slime_stream_commit_and_close(SlimeStream *s, int do_fsync);
+int slime_stream_cancel_and_close(SlimeStream *s);
+int slime_stream_close(SlimeStream *s);
+
+/* Bounded streaming line reader (zero per-line allocation, handles split CRLF & UTF-8). */
+int slime_line_reader_init(
+    SlimeLineReader *r,
+    SlimeStream     *stream,
+    uint8_t         *chunk_buf,
+    size_t           chunk_cap,
+    uint8_t         *line_buf,
+    size_t           line_cap
+);
+int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out);
+
+/* Process peak resident set size in decimal bytes (0 if unavailable). */
+uint64_t slime_process_peak_rss_bytes(void);
+
+/* Stable human-readable status string. */
+const char *slime_stream_status_str(int status);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SLIME_STREAMS_H */

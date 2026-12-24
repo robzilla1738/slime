@@ -10,6 +10,7 @@
 
 pub mod abi;
 pub mod c_emit;
+pub mod cost_report;
 pub mod elf_size;
 pub mod fixtures;
 pub mod size_report;
@@ -22,6 +23,14 @@ pub use abi::{
     TargetAbi, TrapCode, TypeLayout, VariantLayout,
 };
 pub use c_emit::{emit_c_header, CEmitOptions};
+pub use cost_report::{
+    build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
+    build_struct_layout_report, format_allocation_report_human, format_allocation_report_json,
+    format_size_why_human, format_size_why_json, format_type_layout_human, format_type_layout_json,
+    suggested_alternative_for, AllocationChain, AllocationReport, ByteCategory, CallHop,
+    CategoryBytes, ControlledRelinkDelta, ExportedAbiSummary, FieldCostEntry, GpuLayoutSummary,
+    InclusionReason, InspectTarget, SizeWhyReport, TypeLayoutReport, COST_REPORT_SCHEMA_VERSION,
+};
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
 pub use size_report::{
     build_byte_ledger, diff_size_reports, evaluate_budgets, evaluate_byte_budgets,

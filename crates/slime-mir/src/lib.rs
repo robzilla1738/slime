@@ -7,6 +7,7 @@ pub mod layout;
 pub mod no_alloc;
 pub mod ownership;
 pub mod release;
+pub mod semantics;
 pub mod shake;
 pub mod span;
 pub mod types;
@@ -21,6 +22,10 @@ pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_alig
 pub use no_alloc::check_no_alloc;
 pub use ownership::{check_and_insert_drops, places_conflict, OwnershipReport};
 pub use release::{check_release_invariants, is_test_or_dev_fn, release_roots};
+pub use semantics::{
+    format_matrix_markdown, BackendKind, SemanticsMatrixEntry, SupportLevel,
+    CROSS_BACKEND_SEMANTICS_MATRIX,
+};
 pub use shake::{tree_shake, ShakeStats};
 pub use span::{DiagSeverity, MirDiagnostic, Span};
 pub use types::{

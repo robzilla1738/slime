@@ -396,10 +396,28 @@ pub struct HirModule {
     pub inherent_methods: HashMap<(DefId, String), DefId>,
     /// Trait impl methods indexed by `(target_def_id, method_name) -> (trait_def_id, fn_def_id)`.
     pub trait_impl_methods: HashMap<(DefId, String), (DefId, DefId)>,
+    /// All trait impl candidates indexed by `(target_def_id, method_name)`
+    /// so ambiguous trait method calls can report every candidate location.
+    pub all_trait_impl_methods: HashMap<(DefId, String), Vec<TraitMethodCandidate>>,
+    /// All `impl Trait for Type` spans indexed by `(target_def_id, trait_def_id)` for conflict detection.
+    pub trait_impls_by_pair: HashMap<(DefId, DefId), Vec<Span>>,
+    /// Duplicate inherent method definitions `(target_def_id, method_name, first_span, dup_span)`.
+    pub duplicate_inherent_methods: Vec<(DefId, String, Span, Span)>,
     /// Metadata for all locals indexed by `LocalId.0`.
     pub locals: Vec<LocalInfo>,
     /// Lowering and attribute validation diagnostics.
     pub diagnostics: DiagnosticBag,
+}
+
+/// Candidate method implementation from a `impl Trait for Type` block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraitMethodCandidate {
+    /// Trait definition ID.
+    pub trait_id: DefId,
+    /// Implementing method function `DefId`.
+    pub fn_id: DefId,
+    /// Span of the implementing method definition.
+    pub span: Span,
 }
 
 impl HirModule {
@@ -627,8 +645,10 @@ pub struct HirFn {
     pub vis: Visibility,
     /// Validated attributes (`@no_alloc`, `@gpu(...)`, `@step`, `@render`, `@export`, etc.).
     pub attrs: ValidatedAttrs,
-    /// Generic parameters.
+    /// Generic parameters (enclosing `impl` generics followed by the function's own generics).
     pub generics: Vec<HirGenericParam>,
+    /// Number of leading entries in `generics` inherited from the enclosing `impl` block.
+    pub impl_generics_count: usize,
     /// Parameters in declaration order.
     pub params: Vec<HirParam>,
     /// Explicit return type (defaults to unit `()` when omitted).
@@ -686,6 +706,8 @@ pub struct HirTrait {
 /// Resolved `impl` block.
 #[derive(Clone, Debug)]
 pub struct HirImpl {
+    /// Generic parameters declared on the `impl<...>` block.
+    pub generics: Vec<HirGenericParam>,
     /// Optional implemented trait `DefId`.
     pub trait_id: Option<DefId>,
     /// Target type.

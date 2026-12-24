@@ -1,0 +1,197 @@
+//! W3 · Dense Particles (Ticket 03 / Ticket 05 Frozen Contract `v0.3-contract-1`).
+//! Phase-separated (`combined`, `construction_only`, `update_only`, `checksum_only`),
+//! consuming ALL updated fields (`pos.x`, `pos.y`, `vel.x`, `vel.y`, `life`).
+
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    life: f32,
+}
+
+struct ParticleWorld {
+    particles: table<Particle>,
+}
+
+@no_alloc
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0 / 65536.0)
+}
+
+@export
+pub fn w3_init_into(mut w: ParticleWorld, n: u32, seed: u32) {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for _ in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 120.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 120.0
+        let _ = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: 10.0,
+        })
+    }
+    w.particles = particles
+}
+
+@export
+@no_alloc
+pub fn w3_reset_in_place(mut w: ParticleWorld, seed: u32) {
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for _, mut p in w.particles {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 120.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 120.0
+        p.pos = vec2(px, py)
+        p.vel = vec2(vx, vy)
+        p.life = 10.0
+    }
+}
+
+@export
+@no_alloc
+pub fn w3_update(mut w: ParticleWorld, ticks: u32) {
+    let dt = 0.016
+    let gravity = -9.81
+    for _ in 0u32..ticks {
+        for _, mut p in w.particles {
+            let mut vx = p.vel.x
+            let mut vy = p.vel.y + gravity * dt
+            let mut px = p.pos.x + vx * dt
+            let mut py = p.pos.y + vy * dt
+            if px < 0.0 {
+                px = -px
+                vx = -vx
+            }
+            if px > 1000.0 {
+                px = 2000.0 - px
+                vx = -vx
+            }
+            if py < 0.0 {
+                py = -py
+                vy = -vy
+            }
+            if py > 1000.0 {
+                py = 2000.0 - py
+                vy = -vy
+            }
+            p.pos = vec2(px, py)
+            p.vel = vec2(vx, vy)
+            p.life = p.life - dt
+        }
+    }
+}
+
+@export
+@no_alloc
+pub fn w3_checksum(mut w: ParticleWorld) -> i32 {
+    let mut checksum = 0i32
+    for _, p in w.particles {
+        let qpx = (p.pos.x * 16.0).trunc_i32()
+        let qpy = (p.pos.y * 16.0).trunc_i32()
+        let qvx = (p.vel.x * 16.0).trunc_i32()
+        let qvy = (p.vel.y * 16.0).trunc_i32()
+        let qlf = (p.life * 256.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
+    }
+    checksum
+}
+
+@export
+pub fn w3_combined(n: u32, ticks: u32, seed: u32) -> i32 {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for _ in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 1000.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 120.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 120.0
+        let _ = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: 10.0,
+        })
+    }
+
+    let dt = 0.016
+    let gravity = -9.81
+    for _ in 0u32..ticks {
+        for _, mut p in particles {
+            let mut vx = p.vel.x
+            let mut vy = p.vel.y + gravity * dt
+            let mut px = p.pos.x + vx * dt
+            let mut py = p.pos.y + vy * dt
+            if px < 0.0 {
+                px = -px
+                vx = -vx
+            }
+            if px > 1000.0 {
+                px = 2000.0 - px
+                vx = -vx
+            }
+            if py < 0.0 {
+                py = -py
+                vy = -vy
+            }
+            if py > 1000.0 {
+                py = 2000.0 - py
+                vy = -vy
+            }
+            p.pos = vec2(px, py)
+            p.vel = vec2(vx, vy)
+            p.life = p.life - dt
+        }
+    }
+
+    let mut checksum = 0i32
+    for _, p in particles {
+        let qpx = (p.pos.x * 16.0).trunc_i32()
+        let qpy = (p.pos.y * 16.0).trunc_i32()
+        let qvx = (p.vel.x * 16.0).trunc_i32()
+        let qvy = (p.vel.y * 16.0).trunc_i32()
+        let qlf = (p.life * 256.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
+    }
+    checksum
+}

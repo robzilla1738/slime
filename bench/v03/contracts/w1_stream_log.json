@@ -1,0 +1,39 @@
+{
+  "contract_revision": "v0.3-contract-1",
+  "workload_id": "W1",
+  "name": "Stream and filter 1 GiB JSONL log",
+  "primary_metric": "seconds_per_gib_useful_input",
+  "direction": "lower_is_better",
+  "practical_margin": 0.1,
+  "comparators_available": ["slime", "rust"],
+  "comparators_unavailable": ["blood"],
+  "matched_semantics": {
+    "overflow_policy": "checked_integers",
+    "encoding": "strict_utf8_with_split_chunks_and_crlf_lf",
+    "memory_cap_bytes": 67108864,
+    "memory_cap_label": "64 MiB RSS excluding OS page cache",
+    "broken_pipe": "clean_exit_without_panic",
+    "streaming_requirement": "first_filtered_row_emitted_before_eof"
+  },
+  "required_features": [
+    "exact_record_order",
+    "byte_and_line_error_offsets",
+    "severity_and_component_filter",
+    "fixed_bucket_histogram",
+    "split_multibyte_utf8_across_chunks",
+    "crlf_and_lf_handling",
+    "sigpipe_graceful_exit",
+    "bounded_rss_le_64_mib"
+  ],
+  "public_dev_fixtures": {
+    "sample_file": "bench/v03/fixtures/w1_dev_sample.jsonl",
+    "min_level": 2,
+    "bucket_ms": 1000
+  },
+  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W1')",
+  "timing_boundaries": {
+    "measured_window": "process_start_to_flush_complete",
+    "target_input_bytes": 1073741824
+  },
+  "oracle": "bench/v03/oracles/oracles.mjs#oracleW1JsonlLog"
+}

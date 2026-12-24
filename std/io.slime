@@ -1,5 +1,51 @@
-//! Bounded byte stream primitives, typed stream errors (`ShortRead`, `BrokenPipe`,
-//! `Cancelled`, `CloseFailed`), and RAII-style primary+cleanup error preservation.
+//! Layer 1 (Freestanding, `@no_alloc`) byte slices, bounded byte cursors,
+//! explicit total comparisons, checked numeric conversions, and checked
+//! integer/float parsing & formatting into caller-owned `[u8]` buffers.
+//!
+//! Zero filesystem, OS, scheduler, GUI, or allocator dependencies.
+
+/// Explicit total ordering result for freestanding comparisons.
+@copy
+pub enum Ord {
+    Less,
+    Equal,
+    Greater,
+}
+
+/// Checked numeric conversion failure reason.
+@copy
+pub enum ConvertError {
+    NegativeToUnsigned,
+    Overflow,
+    Underflow,
+    NonFinite,
+}
+
+/// Checked numeric parsing failure reason.
+@copy
+pub enum NumParseErrorKind {
+    Empty,
+    InvalidDigit,
+    Overflow,
+    Underflow,
+    InvalidExponent,
+}
+
+/// Checked numeric parsing failure with exact byte offset in the input slice.
+@copy
+pub struct NumParseError {
+    pub offset: usize,
+    pub kind: NumParseErrorKind,
+}
+
+/// Checked numeric formatting failure into a caller-owned buffer.
+@copy
+pub enum FmtError {
+    BufferTooSmall,
+    NonFinite,
+    PrecisionOutOfRange,
+    MagnitudeTooLarge,
+}
 
 @copy
 pub enum StreamErrorKind {
@@ -35,6 +81,341 @@ pub fn combine_errors(primary: Option<StreamErrorKind>, cleanup: Option<StreamEr
     }
 }
 
+// ---------------------------------------------------------------------------
+// Explicit comparisons (including IEEE 754 total ordering with -0.0 < +0.0)
+// ---------------------------------------------------------------------------
+
+@no_alloc
+pub fn cmp_u8(a: u8, b: u8) -> Ord {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@no_alloc
+pub fn cmp_u32(a: u32, b: u32) -> Ord {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@no_alloc
+pub fn cmp_i64(a: i64, b: i64) -> Ord {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@no_alloc
+pub fn cmp_u64(a: u64, b: u64) -> Ord {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Returns `true` iff `x` is IEEE 754 negative zero (`-0.0`).
+@no_alloc
+pub fn is_neg_zero_f64(x: f64) -> bool {
+    x == 0.0f64 && (1.0f64 / x) < 0.0f64
+}
+
+/// Returns `true` iff `x` is NaN.
+@no_alloc
+pub fn is_nan_f64(x: f64) -> bool {
+    !(x == x)
+}
+
+/// Returns `true` iff `x` is finite (neither NaN nor +/-infinity).
+@no_alloc
+pub fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0f64
+}
+
+/// Deterministic total ordering over `f64`:
+/// `-inf < negative < -0.0 < +0.0 < positive < +inf < NaN` (`NaN == NaN`).
+@no_alloc
+pub fn cmp_f64_total(a: f64, b: f64) -> Ord {
+    let a_nan = is_nan_f64(a)
+    let b_nan = is_nan_f64(b)
+    if a_nan && b_nan {
+        return .Equal
+    }
+    if a_nan {
+        return .Greater
+    }
+    if b_nan {
+        return .Less
+    }
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    // Equal numerically: distinguish -0.0 < +0.0.
+    let a_nz = is_neg_zero_f64(a)
+    let b_nz = is_neg_zero_f64(b)
+    if a_nz && !b_nz {
+        .Less
+    } else if !a_nz && b_nz {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked numeric conversions
+// ---------------------------------------------------------------------------
+
+@no_alloc
+fn nibble_to_u8(n: u32) -> u8 {
+    match n & 15u32 {
+        0u32 => 0u8,
+        1u32 => 1u8,
+        2u32 => 2u8,
+        3u32 => 3u8,
+        4u32 => 4u8,
+        5u32 => 5u8,
+        6u32 => 6u8,
+        7u32 => 7u8,
+        8u32 => 8u8,
+        9u32 => 9u8,
+        10u32 => 10u8,
+        11u32 => 11u8,
+        12u32 => 12u8,
+        13u32 => 13u8,
+        14u32 => 14u8,
+        _ => 15u8,
+    }
+}
+
+/// Checked conversion from `u32` to `u8` (`0..=255`).
+@no_alloc
+pub fn u32_to_u8_checked(v: u32) -> Result<u8, ConvertError> {
+    if v > 255u32 {
+        return Err(ConvertError.Overflow)
+    }
+    let hi = nibble_to_u8(v >> 4u32)
+    let lo = nibble_to_u8(v & 15u32)
+    Ok((hi << 4u32) | lo)
+}
+
+/// Checked conversion from `i32` to `u8` (`0..=255`).
+@no_alloc
+pub fn i32_to_u8_checked(v: i32) -> Result<u8, ConvertError> {
+    if v < 0 {
+        return Err(ConvertError.NegativeToUnsigned)
+    }
+    if v > 255 {
+        return Err(ConvertError.Overflow)
+    }
+    u32_to_u8_checked(v.to_u32())
+}
+
+/// Checked conversion from `i64` to `u64` (fails on negative inputs).
+@no_alloc
+pub fn i64_to_u64_checked(v: i64) -> Result<u64, ConvertError> {
+    if v < 0i64 {
+        return Err(ConvertError.NegativeToUnsigned)
+    }
+    let mut rem = v
+    let mut out = 0u64
+    let mut mul = 1u64
+    while rem > 0i64 {
+        let d = (rem % 16i64)
+        let du: u64 = match d {
+            0i64 => 0u64,
+            1i64 => 1u64,
+            2i64 => 2u64,
+            3i64 => 3u64,
+            4i64 => 4u64,
+            5i64 => 5u64,
+            6i64 => 6u64,
+            7i64 => 7u64,
+            8i64 => 8u64,
+            9i64 => 9u64,
+            10i64 => 10u64,
+            11i64 => 11u64,
+            12i64 => 12u64,
+            13i64 => 13u64,
+            14i64 => 14u64,
+            _ => 15u64,
+        }
+        out = out + du * mul
+        rem = rem / 16i64
+        if rem > 0i64 {
+            mul = mul * 16u64
+        }
+    }
+    Ok(out)
+}
+
+/// Checked conversion from `u64` to `i64` (fails above `i64::MAX`).
+@no_alloc
+pub fn u64_to_i64_checked(v: u64) -> Result<i64, ConvertError> {
+    if v > 9223372036854775807u64 {
+        return Err(ConvertError.Overflow)
+    }
+    let mut rem = v
+    let mut out = 0i64
+    let mut mul = 1i64
+    while rem > 0u64 {
+        let d = rem % 16u64
+        let di: i64 = match d {
+            0u64 => 0i64,
+            1u64 => 1i64,
+            2u64 => 2i64,
+            3u64 => 3i64,
+            4u64 => 4i64,
+            5u64 => 5i64,
+            6u64 => 6i64,
+            7u64 => 7i64,
+            8u64 => 8i64,
+            9u64 => 9i64,
+            10u64 => 10i64,
+            11u64 => 11i64,
+            12u64 => 12i64,
+            13u64 => 13i64,
+            14u64 => 14i64,
+            _ => 15i64,
+        }
+        out = out + di * mul
+        rem = rem / 16u64
+        if rem > 0u64 {
+            mul = mul * 16i64
+        }
+    }
+    Ok(out)
+}
+
+/// Checked conversion from `i64` to `i32` (`-2147483648..=2147483647`).
+@no_alloc
+pub fn i64_to_i32_checked(v: i64) -> Result<i32, ConvertError> {
+    if v > 2147483647i64 {
+        return Err(ConvertError.Overflow)
+    }
+    if v < -2147483648i64 {
+        return Err(ConvertError.Underflow)
+    }
+    if v == -2147483648i64 {
+        return Ok(-2147483647 - 1)
+    }
+    let neg = v < 0i64
+    let mut rem = if neg { -v } else { v }
+    let mut mag = 0
+    let mut mul = 1
+    while rem > 0i64 {
+        let d = rem % 16i64
+        let di: i32 = match d {
+            0i64 => 0,
+            1i64 => 1,
+            2i64 => 2,
+            3i64 => 3,
+            4i64 => 4,
+            5i64 => 5,
+            6i64 => 6,
+            7i64 => 7,
+            8i64 => 8,
+            9i64 => 9,
+            10i64 => 10,
+            11i64 => 11,
+            12i64 => 12,
+            13i64 => 13,
+            14i64 => 14,
+            _ => 15,
+        }
+        mag = mag + di * mul
+        rem = rem / 16i64
+        if rem > 0i64 {
+            mul = mul * 16
+        }
+    }
+    if neg {
+        Ok(-mag)
+    } else {
+        Ok(mag)
+    }
+}
+
+/// Checked conversion from `u64` to `u32` (`0..=4294967295`).
+@no_alloc
+pub fn u64_to_u32_checked(v: u64) -> Result<u32, ConvertError> {
+    if v > 4294967295u64 {
+        return Err(ConvertError.Overflow)
+    }
+    let mut rem = v
+    let mut out = 0u32
+    let mut mul = 1u32
+    while rem > 0u64 {
+        let d = rem % 16u64
+        let du: u32 = match d {
+            0u64 => 0u32,
+            1u64 => 1u32,
+            2u64 => 2u32,
+            3u64 => 3u32,
+            4u64 => 4u32,
+            5u64 => 5u32,
+            6u64 => 6u32,
+            7u64 => 7u32,
+            8u64 => 8u32,
+            9u64 => 9u32,
+            10u64 => 10u32,
+            11u64 => 11u32,
+            12u64 => 12u32,
+            13u64 => 13u32,
+            14u64 => 14u32,
+            _ => 15u32,
+        }
+        out = out + du * mul
+        rem = rem / 16u64
+        if rem > 0u64 {
+            mul = mul * 16u32
+        }
+    }
+    Ok(out)
+}
+
+/// Converts a `u64` to `f64` using exact 16-bit limbs (no precision loss for `<= 2^53`).
+@no_alloc
+pub fn u64_to_f64(v: u64) -> f64 {
+    let mut rem = v
+    let mut acc = 0.0f64
+    let mut scale = 1.0f64
+    while rem > 0u64 {
+        let limb_u64 = rem & 65535u64
+        let limb_u32 = match u64_to_u32_checked(limb_u64) {
+            Ok(x) => x,
+            Err(_) => 0u32,
+        }
+        acc = acc + limb_u32.to_f32().to_f64() * scale
+        rem = rem >> 16u32
+        scale = scale * 65536.0f64
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Bounded byte cursors & freestanding `[u8]` slice primitives
+// ---------------------------------------------------------------------------
+
+/// Bounded read/write cursor over caller-owned `[u32]` word buffers (v0.2 API).
 @copy
 pub struct ByteCursor {
     pub pos: usize,
@@ -77,7 +458,7 @@ impl ByteCursor {
         self.cap.saturating_sub(self.len)
     }
 
-    /// Reads up to `want` bytes from a caller-owned slice into `dst`, returning bytes copied.
+    /// Reads up to `want` elements from a caller-owned slice into `dst`, returning count copied.
     /// Fails with `Cancelled`, `BrokenPipe`, or `ShortRead` when `want > remaining()`.
     @no_alloc
     pub fn read_exact(mut self, src: [u32], mut dst: [u32], want: usize) -> Result<usize, StreamError> {
@@ -99,7 +480,7 @@ impl ByteCursor {
         Ok(want)
     }
 
-    /// Appends `count` bytes from `src` into caller-owned buffer `dst`.
+    /// Appends `count` elements from `src` into caller-owned buffer `dst`.
     /// Checks cancellation, broken pipe, and capacity strictly before mutating `dst`.
     @no_alloc
     pub fn write_all(mut self, src: [u32], mut dst: [u32], count: usize) -> Result<usize, StreamError> {
@@ -124,13 +505,786 @@ impl ByteCursor {
     /// Closes a stream and preserves both primary operation failure and close failure.
     @no_alloc
     pub fn close_with_status(self, primary: Option<StreamErrorKind>, close_failed: bool) -> Option<StreamError> {
-        let cleanup = if close_failed {
-            .Some(StreamErrorKind.CloseFailed)
+        let cleanup: Option<StreamErrorKind> = if close_failed {
+            Some(StreamErrorKind.CloseFailed)
         } else {
-            .None
+            None
         }
         combine_errors(primary, cleanup)
     }
+}
+
+/// Freestanding byte-native (`[u8]`) read/write cursor over caller-owned storage.
+@copy
+pub struct ByteSliceCursor {
+    pub pos: usize,
+    pub len: usize,
+    pub cap: usize,
+    pub cancelled: bool,
+    pub broken_pipe: bool,
+}
+
+impl ByteSliceCursor {
+    @no_alloc
+    pub fn for_read(len: usize) -> ByteSliceCursor {
+        ByteSliceCursor {
+            pos: 0usize,
+            len,
+            cap: len,
+            cancelled: false,
+            broken_pipe: false,
+        }
+    }
+
+    @no_alloc
+    pub fn for_write(cap: usize) -> ByteSliceCursor {
+        ByteSliceCursor {
+            pos: 0usize,
+            len: 0usize,
+            cap,
+            cancelled: false,
+            broken_pipe: false,
+        }
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> usize {
+        self.len.saturating_sub(self.pos)
+    }
+
+    @no_alloc
+    pub fn free_space(self) -> usize {
+        self.cap.saturating_sub(self.len)
+    }
+
+    @no_alloc
+    pub fn is_eof(self) -> bool {
+        self.pos >= self.len
+    }
+
+    @no_alloc
+    pub fn peek_u8(self, src: [u8]) -> Option<u8> {
+        if self.pos >= self.len || self.pos >= src.len() {
+            return .None
+        }
+        Some(src[self.pos])
+    }
+
+    @no_alloc
+    pub fn read_u8(mut self, src: [u8]) -> Result<u8, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if self.pos >= self.len || self.pos >= src.len() {
+            return Err(StreamError.Single(StreamErrorKind.ShortRead))
+        }
+        let b = src[self.pos]
+        self.pos = self.pos + 1usize
+        Ok(b)
+    }
+
+    @no_alloc
+    pub fn read_exact_bytes(mut self, src: [u8], mut dst: [u8], want: usize) -> Result<usize, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if want > self.remaining() || want > dst.len() || self.pos.saturating_add(want) > src.len() {
+            return Err(StreamError.Single(StreamErrorKind.ShortRead))
+        }
+        let mut i = 0usize
+        while i < want {
+            dst[i] = src[self.pos + i]
+            i = i + 1usize
+        }
+        self.pos = self.pos + want
+        Ok(want)
+    }
+
+    @no_alloc
+    pub fn write_u8(mut self, mut dst: [u8], byte: u8) -> Result<usize, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if self.free_space() == 0usize || self.len >= dst.len() {
+            return Err(StreamError.Single(StreamErrorKind.BufferFull))
+        }
+        dst[self.len] = byte
+        self.len = self.len + 1usize
+        Ok(1usize)
+    }
+
+    @no_alloc
+    pub fn write_all_bytes(mut self, src: [u8], mut dst: [u8], count: usize) -> Result<usize, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if count > self.free_space() || count > src.len() || self.len.saturating_add(count) > dst.len() {
+            return Err(StreamError.Single(StreamErrorKind.BufferFull))
+        }
+        let mut i = 0usize
+        while i < count {
+            dst[self.len + i] = src[i]
+            i = i + 1usize
+        }
+        self.len = self.len + count
+        Ok(count)
+    }
+}
+
+/// Checks byte-for-byte equality of `a[a_start..a_end]` and `b[b_start..b_end]`.
+/// Returns `false` if either range is out of bounds.
+@no_alloc
+pub fn bytes_eq(a: [u8], a_start: usize, a_end: usize, b: [u8], b_start: usize, b_end: usize) -> bool {
+    if a_start > a_end || b_start > b_end || a_end > a.len() || b_end > b.len() {
+        return false
+    }
+    let len_a = a_end - a_start
+    let len_b = b_end - b_start
+    if len_a != len_b {
+        return false
+    }
+    let mut i = 0usize
+    while i < len_a {
+        if a[a_start + i] != b[b_start + i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+/// Lexicographical comparison of byte sub-slices `a[a_start..a_end]` and `b[b_start..b_end]`.
+@no_alloc
+pub fn bytes_cmp(a: [u8], a_start: usize, a_end: usize, b: [u8], b_start: usize, b_end: usize) -> Ord {
+    let ae = if a_end > a.len() { a.len() } else { a_end }
+    let be = if b_end > b.len() { b.len() } else { b_end }
+    let la = ae.saturating_sub(a_start)
+    let lb = be.saturating_sub(b_start)
+    let common = if la < lb { la } else { lb }
+    let mut i = 0usize
+    while i < common {
+        let ba = a[a_start + i]
+        let bb = b[b_start + i]
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+        i = i + 1usize
+    }
+    if la < lb {
+        .Less
+    } else if la > lb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Finds the first index `i` in `start..end` where `haystack[i] == needle`.
+@no_alloc
+pub fn bytes_find_byte(haystack: [u8], start: usize, end: usize, needle: u8) -> Option<usize> {
+    let lim = if end > haystack.len() { haystack.len() } else { end }
+    let mut i = start
+    while i < lim {
+        if haystack[i] == needle {
+            return Some(i)
+        }
+        i = i + 1usize
+    }
+    None
+}
+
+/// Returns `true` iff `haystack[start..end]` begins with all bytes of `prefix`.
+@no_alloc
+pub fn bytes_starts_with(haystack: [u8], start: usize, end: usize, prefix: [u8]) -> bool {
+    if start > end || end > haystack.len() {
+        return false
+    }
+    let plen = prefix.len()
+    if end - start < plen {
+        return false
+    }
+    let mut i = 0usize
+    while i < plen {
+        if haystack[start + i] != prefix[i] {
+            return false
+        }
+        i = i + 1usize
+    }
+    true
+}
+
+/// Checked copy of `count` bytes from `src[src_start..]` into `dst[dst_start..]`.
+/// Performs all bounds checks before mutating `dst`.
+@no_alloc
+pub fn bytes_copy_checked(
+    src: [u8],
+    src_start: usize,
+    count: usize,
+    mut dst: [u8],
+    dst_start: usize,
+) -> Result<usize, StreamErrorKind> {
+    if src_start > src.len() || count > src.len() - src_start {
+        return Err(StreamErrorKind.ShortRead)
+    }
+    if dst_start > dst.len() || count > dst.len() - dst_start {
+        return Err(StreamErrorKind.BufferFull)
+    }
+    let mut i = 0usize
+    while i < count {
+        dst[dst_start + i] = src[src_start + i]
+        i = i + 1usize
+    }
+    Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// Checked integer and float parsing from caller byte slices (`@no_alloc`)
+// ---------------------------------------------------------------------------
+
+@no_alloc
+fn ascii_digit_u64(b: u8) -> u64 {
+    match b {
+        48u8 => 0u64,
+        49u8 => 1u64,
+        50u8 => 2u64,
+        51u8 => 3u64,
+        52u8 => 4u64,
+        53u8 => 5u64,
+        54u8 => 6u64,
+        55u8 => 7u64,
+        56u8 => 8u64,
+        57u8 => 9u64,
+        _ => 10u64,
+    }
+}
+
+@no_alloc
+fn ascii_digit_i64(b: u8) -> i64 {
+    match b {
+        48u8 => 0i64,
+        49u8 => 1i64,
+        50u8 => 2i64,
+        51u8 => 3i64,
+        52u8 => 4i64,
+        53u8 => 5i64,
+        54u8 => 6i64,
+        55u8 => 7i64,
+        56u8 => 8i64,
+        57u8 => 9i64,
+        _ => -1i64,
+    }
+}
+
+@no_alloc
+fn digit_u64_to_ascii(d: u64) -> u8 {
+    match d {
+        0u64 => 48u8,
+        1u64 => 49u8,
+        2u64 => 50u8,
+        3u64 => 51u8,
+        4u64 => 52u8,
+        5u64 => 53u8,
+        6u64 => 54u8,
+        7u64 => 55u8,
+        8u64 => 56u8,
+        _ => 57u8,
+    }
+}
+
+@no_alloc
+fn digit_i64_to_ascii(d: i64) -> u8 {
+    match d {
+        0i64 => 48u8,
+        1i64 => 49u8,
+        2i64 => 50u8,
+        3i64 => 51u8,
+        4i64 => 52u8,
+        5i64 => 53u8,
+        6i64 => 54u8,
+        7i64 => 55u8,
+        8i64 => 56u8,
+        _ => 57u8,
+    }
+}
+
+/// Parses an unsigned base-10 integer from `bytes[start..end]`.
+/// Rejects empty slices, signs, whitespace, non-digits, and values above `u64::MAX`.
+@no_alloc
+pub fn parse_u64_slice(bytes: [u8], start: usize, end: usize) -> Result<u64, NumParseError> {
+    if start >= end || end > bytes.len() {
+        return Err(NumParseError { offset: start, kind: .Empty })
+    }
+    let max_u64 = 18446744073709551615u64
+    let mut acc = 0u64
+    let mut i = start
+    while i < end {
+        let d = ascii_digit_u64(bytes[i])
+        if d >= 10u64 {
+            return Err(NumParseError { offset: i, kind: .InvalidDigit })
+        }
+        if acc > (max_u64 - d) / 10u64 {
+            return Err(NumParseError { offset: i, kind: .Overflow })
+        }
+        acc = acc * 10u64 + d
+        i = i + 1usize
+    }
+    Ok(acc)
+}
+
+/// Parses a signed base-10 integer from `bytes[start..end]`, including exact `i64::MIN`
+/// (`-9223372036854775808`). Rejects empty slices, bare `"-"`, leading `"+"`, and overflow/underflow.
+@no_alloc
+pub fn parse_i64_slice(bytes: [u8], start: usize, end: usize) -> Result<i64, NumParseError> {
+    if start >= end || end > bytes.len() {
+        return Err(NumParseError { offset: start, kind: .Empty })
+    }
+    let mut pos = start
+    let mut neg = false
+    if bytes[pos] == 45u8 {
+        neg = true
+        pos = pos + 1usize
+    }
+    if pos >= end {
+        return Err(NumParseError { offset: start, kind: .InvalidDigit })
+    }
+    let max_i64 = 9223372036854775807i64
+    let min_i64 = -9223372036854775807i64 - 1i64
+    let mut acc = 0i64
+    let mut i = pos
+    while i < end {
+        let d = ascii_digit_i64(bytes[i])
+        if d < 0i64 {
+            return Err(NumParseError { offset: i, kind: .InvalidDigit })
+        }
+        if neg {
+            if acc < (min_i64 + d) / 10i64 {
+                return Err(NumParseError { offset: i, kind: .Underflow })
+            }
+            acc = acc * 10i64 - d
+        } else {
+            if acc > (max_i64 - d) / 10i64 {
+                return Err(NumParseError { offset: i, kind: .Overflow })
+            }
+            acc = acc * 10i64 + d
+        }
+        i = i + 1usize
+    }
+    Ok(acc)
+}
+
+/// Exact IEEE 754 `f64` powers of 10 for `0 <= k <= 22` (`5^22 < 2^53`).
+@no_alloc
+fn pow10_exact_f64(k: i32) -> f64 {
+    match k {
+        0 => 1.0f64,
+        1 => 10.0f64,
+        2 => 100.0f64,
+        3 => 1000.0f64,
+        4 => 10000.0f64,
+        5 => 100000.0f64,
+        6 => 1000000.0f64,
+        7 => 10000000.0f64,
+        8 => 100000000.0f64,
+        9 => 1000000000.0f64,
+        10 => 10000000000.0f64,
+        11 => 100000000000.0f64,
+        12 => 1000000000000.0f64,
+        13 => 10000000000000.0f64,
+        14 => 100000000000000.0f64,
+        15 => 1000000000000000.0f64,
+        16 => 10000000000000000.0f64,
+        17 => 100000000000000000.0f64,
+        18 => 1000000000000000000.0f64,
+        19 => 10000000000000000000.0f64,
+        20 => 100000000000000000000.0f64,
+        21 => 1000000000000000000000.0f64,
+        _ => 10000000000000000000000.0f64,
+    }
+}
+
+/// Parses a strict finite decimal floating-point number (`-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?`)
+/// from `bytes[start..end]`. Preserves negative zero (`-0.0`, `-0`, `-0e0`).
+/// Rejects empty slices, leading `"+"`, bare `"."`, trailing `"."`, `"NaN"`, `"inf"`,
+/// malformed exponents, and finite overflow to infinity.
+@no_alloc
+pub fn parse_f64_slice(bytes: [u8], start: usize, end: usize) -> Result<f64, NumParseError> {
+    if start >= end || end > bytes.len() {
+        return Err(NumParseError { offset: start, kind: .Empty })
+    }
+    let mut pos = start
+    let mut neg = false
+    if bytes[pos] == 45u8 {
+        neg = true
+        pos = pos + 1usize
+    }
+    if pos >= end {
+        return Err(NumParseError { offset: start, kind: .InvalidDigit })
+    }
+
+    // Must have at least one integer digit.
+    let first_d = ascii_digit_u64(bytes[pos])
+    if first_d >= 10u64 {
+        return Err(NumParseError { offset: pos, kind: .InvalidDigit })
+    }
+
+    let mut mantissa = 0u64
+    let mut sig_digits = 0u32
+    let mut rounded_extra = false
+    let mut dec_exp = 0
+
+    // Integer digits.
+    while pos < end {
+        let d = ascii_digit_u64(bytes[pos])
+        if d >= 10u64 {
+            break
+        }
+        if sig_digits == 0u32 && d == 0u64 {
+            // Skip leading zeros.
+            pos = pos + 1usize
+            continue
+        }
+        if sig_digits < 18u32 {
+            mantissa = mantissa * 10u64 + d
+            sig_digits = sig_digits + 1u32
+        } else {
+            if !rounded_extra {
+                if d >= 5u64 {
+                    mantissa = mantissa + 1u64
+                }
+                rounded_extra = true
+            }
+            if dec_exp < 10000 {
+                dec_exp = dec_exp + 1
+            }
+        }
+        pos = pos + 1usize
+    }
+
+    // Optional fractional part.
+    if pos < end && bytes[pos] == 46u8 {
+        pos = pos + 1usize
+        if pos >= end || ascii_digit_u64(bytes[pos]) >= 10u64 {
+            return Err(NumParseError { offset: pos, kind: .InvalidDigit })
+        }
+        while pos < end {
+            let d = ascii_digit_u64(bytes[pos])
+            if d >= 10u64 {
+                break
+            }
+            if sig_digits == 0u32 && d == 0u64 {
+                if dec_exp > -10000 {
+                    dec_exp = dec_exp - 1
+                }
+                pos = pos + 1usize
+                continue
+            }
+            if sig_digits < 18u32 {
+                mantissa = mantissa * 10u64 + d
+                sig_digits = sig_digits + 1u32
+                if dec_exp > -10000 {
+                    dec_exp = dec_exp - 1
+                }
+            } else if !rounded_extra {
+                if d >= 5u64 {
+                    mantissa = mantissa + 1u64
+                }
+                rounded_extra = true
+            }
+            pos = pos + 1usize
+        }
+    }
+
+    // Optional exponent part.
+    if pos < end && (bytes[pos] == 101u8 || bytes[pos] == 69u8) {
+        pos = pos + 1usize
+        if pos >= end {
+            return Err(NumParseError { offset: pos, kind: .InvalidExponent })
+        }
+        let mut exp_neg = false
+        if bytes[pos] == 45u8 {
+            exp_neg = true
+            pos = pos + 1usize
+        } else if bytes[pos] == 43u8 {
+            pos = pos + 1usize
+        }
+        if pos >= end || ascii_digit_u64(bytes[pos]) >= 10u64 {
+            return Err(NumParseError { offset: pos, kind: .InvalidExponent })
+        }
+        let mut exp_val = 0
+        while pos < end {
+            let d = ascii_digit_i64(bytes[pos])
+            if d < 0i64 {
+                break
+            }
+            if exp_val < 10000 {
+                let d32 = match i64_to_i32_checked(d) {
+                    Ok(x) => x,
+                    Err(_) => 0,
+                }
+                exp_val = exp_val * 10 + d32
+            }
+            pos = pos + 1usize
+        }
+        if exp_neg {
+            dec_exp = dec_exp - exp_val
+        } else {
+            dec_exp = dec_exp + exp_val
+        }
+    }
+
+    // Must consume the entire slice.
+    if pos != end {
+        return Err(NumParseError { offset: pos, kind: .InvalidDigit })
+    }
+
+    // Zero preserves negative zero sign.
+    if mantissa == 0u64 {
+        let z = 0.0f64
+        if neg {
+            return Ok(-z)
+        }
+        return Ok(z)
+    }
+
+    let mut val = u64_to_f64(mantissa)
+    if dec_exp > 0 {
+        let mut rem_exp = dec_exp
+        while rem_exp >= 22 {
+            val = val * 10000000000000000000000.0f64
+            if !is_finite_f64(val) {
+                return Err(NumParseError { offset: start, kind: .Overflow })
+            }
+            rem_exp = rem_exp - 22
+        }
+        if rem_exp > 0 {
+            val = val * pow10_exact_f64(rem_exp)
+            if !is_finite_f64(val) {
+                return Err(NumParseError { offset: start, kind: .Overflow })
+            }
+        }
+    } else if dec_exp < 0 {
+        let mut rem_exp = -dec_exp
+        while rem_exp >= 22 {
+            val = val / 10000000000000000000000.0f64
+            if val == 0.0f64 {
+                break
+            }
+            rem_exp = rem_exp - 22
+        }
+        if rem_exp > 0 && val != 0.0f64 {
+            val = val / pow10_exact_f64(rem_exp)
+        }
+    }
+
+    if neg {
+        Ok(-val)
+    } else {
+        Ok(val)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked integer and float formatting into caller `[u8]` buffers (`@no_alloc`)
+// ---------------------------------------------------------------------------
+
+@no_alloc
+fn u64_decimal_len(v: u64) -> usize {
+    if v == 0u64 {
+        return 1usize
+    }
+    let mut rem = v
+    let mut n = 0usize
+    while rem > 0u64 {
+        rem = rem / 10u64
+        n = n + 1usize
+    }
+    n
+}
+
+/// Formats `value` in base 10 into `dst[dst_start..]`, returning exact byte count written.
+/// Never mutates `dst` on `FmtError.BufferTooSmall`.
+@no_alloc
+pub fn fmt_u64(value: u64, mut dst: [u8], dst_start: usize) -> Result<usize, FmtError> {
+    let needed = u64_decimal_len(value)
+    if dst_start > dst.len() || dst.len() - dst_start < needed {
+        return Err(FmtError.BufferTooSmall)
+    }
+    if value == 0u64 {
+        dst[dst_start] = 48u8
+        return Ok(1usize)
+    }
+    let mut rem = value
+    let mut write_pos = dst_start + needed
+    while rem > 0u64 {
+        write_pos = write_pos - 1usize
+        dst[write_pos] = digit_u64_to_ascii(rem % 10u64)
+        rem = rem / 10u64
+    }
+    Ok(needed)
+}
+
+/// Formats `value` in base 10 into `dst[dst_start..]`, handling `i64::MIN`
+/// (`-9223372036854775808`) without negation overflow.
+/// Never mutates `dst` on `FmtError.BufferTooSmall`.
+@no_alloc
+pub fn fmt_i64(value: i64, mut dst: [u8], dst_start: usize) -> Result<usize, FmtError> {
+    if value >= 0i64 {
+        let u = match i64_to_u64_checked(value) {
+            Ok(x) => x,
+            Err(_) => 0u64,
+        }
+        return fmt_u64(u, mut dst, dst_start)
+    }
+    // Negative value: peel the least-significant digit first so `- (value / 10)`
+    // is guaranteed strictly in `0..=922337203685477580` even for `i64::MIN`.
+    let last_d = -(value % 10i64)
+    let high_part = -(value / 10i64)
+    let high_digits = if high_part == 0i64 {
+        0usize
+    } else {
+        let mut t = high_part
+        let mut c = 0usize
+        while t > 0i64 {
+            t = t / 10i64
+            c = c + 1usize
+        }
+        c
+    }
+    // '-' + high_digits + last_d
+    let needed = 1usize + high_digits + 1usize
+    if dst_start > dst.len() || dst.len() - dst_start < needed {
+        return Err(FmtError.BufferTooSmall)
+    }
+    dst[dst_start] = 45u8
+    let mut write_pos = dst_start + needed - 1usize
+    dst[write_pos] = digit_i64_to_ascii(last_d)
+    let mut rem = high_part
+    while rem > 0i64 {
+        write_pos = write_pos - 1usize
+        dst[write_pos] = digit_i64_to_ascii(rem % 10i64)
+        rem = rem / 10i64
+    }
+    Ok(needed)
+}
+
+/// Extracts exact `floor(x)` as `u64` for `0.0 <= x < 2^53` via exact power-of-two decomposition.
+@no_alloc
+fn f64_floor_to_u64(x: f64) -> u64 {
+    let mut rem = x
+    let mut res = 0u64
+    let mut bit = 4503599627370496u64 // 2^52
+    let mut p2 = 4503599627370496.0f64
+    while bit > 0u64 {
+        if rem >= p2 {
+            rem = rem - p2
+            res = res + bit
+        }
+        bit = bit >> 1u32
+        p2 = p2 * 0.5f64
+    }
+    res
+}
+
+@no_alloc
+fn pow10_u64_small(n: u32) -> u64 {
+    match n {
+        0u32 => 1u64,
+        1u32 => 10u64,
+        2u32 => 100u64,
+        3u32 => 1000u64,
+        4u32 => 10000u64,
+        5u32 => 100000u64,
+        6u32 => 1000000u64,
+        7u32 => 10000000u64,
+        8u32 => 100000000u64,
+        _ => 1000000000u64,
+    }
+}
+
+/// Formats finite `value` in fixed-point decimal with `frac_digits` (`0..=9`) places
+/// into `dst[dst_start..]`. Preserves `-0.0` (formats `"-0.0"` for `frac_digits == 1`).
+/// Rejects NaN/Infinity (`NonFinite`), `frac_digits > 9` (`PrecisionOutOfRange`),
+/// `|value| >= 4.5e15` (`MagnitudeTooLarge`), and insufficient buffer (`BufferTooSmall`)
+/// strictly before mutating `dst`.
+@no_alloc
+pub fn fmt_f64_fixed(
+    value: f64,
+    frac_digits: u32,
+    mut dst: [u8],
+    dst_start: usize,
+) -> Result<usize, FmtError> {
+    if !is_finite_f64(value) {
+        return Err(FmtError.NonFinite)
+    }
+    if frac_digits > 9u32 {
+        return Err(FmtError.PrecisionOutOfRange)
+    }
+    let neg = value < 0.0f64 || is_neg_zero_f64(value)
+    let mag = if value < 0.0f64 { -value } else if is_neg_zero_f64(value) { 0.0f64 } else { value }
+    if mag >= 4503599627370496.0f64 {
+        return Err(FmtError.MagnitudeTooLarge)
+    }
+
+    let mut int_part = f64_floor_to_u64(mag)
+    let frac_rem = mag - u64_to_f64(int_part)
+    let scale_u64 = pow10_u64_small(frac_digits)
+    let scale_f64 = u64_to_f64(scale_u64)
+    let mut frac_int = f64_floor_to_u64(frac_rem * scale_f64 + 0.5f64)
+    if frac_int >= scale_u64 {
+        frac_int = frac_int - scale_u64
+        int_part = int_part + 1u64
+    }
+
+    let sign_len = if neg { 1usize } else { 0usize }
+    let int_len = u64_decimal_len(int_part)
+    let frac_total = if frac_digits > 0u32 {
+        1usize + frac_digits.to_usize()
+    } else {
+        0usize
+    }
+    let needed = sign_len + int_len + frac_total
+    if dst_start > dst.len() || dst.len() - dst_start < needed {
+        return Err(FmtError.BufferTooSmall)
+    }
+
+    let mut cursor = dst_start
+    if neg {
+        dst[cursor] = 45u8
+        cursor = cursor + 1usize
+    }
+    let _ = fmt_u64(int_part, mut dst, cursor)
+    cursor = cursor + int_len
+
+    if frac_digits > 0u32 {
+        dst[cursor] = 46u8
+        cursor = cursor + 1usize
+        let fd = frac_digits.to_usize()
+        let mut f_rem = frac_int
+        let mut w = cursor + fd
+        let mut k = 0usize
+        while k < fd {
+            w = w - 1usize
+            dst[w] = digit_u64_to_ascii(f_rem % 10u64)
+            f_rem = f_rem / 10u64
+            k = k + 1usize
+        }
+    }
+    Ok(needed)
 }
 
 test "bounded read_exact and short read failure" {
@@ -163,5 +1317,75 @@ test "write_all handles broken pipe and combines primary with close failure" {
             assert cleanup == StreamErrorKind.CloseFailed
         },
         _ => { assert false },
+    }
+}
+
+test "parse and format i64::MIN, u64::MAX, empty slice, invalid digit, and capacity boundary" {
+    // "-9223372036854775808"
+    let min_bytes = [
+        45u8, 57u8, 50u8, 50u8, 51u8, 51u8, 55u8, 50u8, 48u8, 51u8,
+        54u8, 56u8, 53u8, 52u8, 55u8, 55u8, 53u8, 56u8, 48u8, 56u8,
+    ]
+    let i64_min = -9223372036854775807i64 - 1i64
+    match parse_i64_slice(min_bytes, 0usize, 20usize) {
+        Ok(v) => { assert v == i64_min },
+        Err(_) => { assert false },
+    }
+    // Format i64::MIN into exact 20-byte buffer succeeds, 19-byte buffer fails without mutating.
+    let mut exact = [0u8; 20]
+    match fmt_i64(i64_min, mut exact, 0usize) {
+        Ok(n) => {
+            assert n == 20usize
+            assert bytes_eq(exact, 0usize, 20usize, min_bytes, 0usize, 20usize)
+        },
+        Err(_) => { assert false },
+    }
+    let mut too_small = [99u8; 19]
+    match fmt_i64(i64_min, mut too_small, 0usize) {
+        Err(.BufferTooSmall) => { assert too_small[0] == 99u8 },
+        _ => { assert false },
+    }
+    // Empty slice and invalid digit.
+    match parse_i64_slice(min_bytes, 0usize, 0usize) {
+        Err(e) => { assert e.kind == .Empty },
+        Ok(_) => { assert false },
+    }
+    let bad = [49u8, 120u8, 50u8] // "1x2"
+    match parse_u64_slice(bad, 0usize, 3usize) {
+        Err(e) => { assert e.kind == .InvalidDigit && e.offset == 1usize },
+        Ok(_) => { assert false },
+    }
+}
+
+test "parse and format -0.0 and total float ordering" {
+    let nz_bytes = [45u8, 48u8, 46u8, 48u8] // "-0.0"
+    let pz_bytes = [48u8, 46u8, 48u8] // "0.0"
+    let nz = match parse_f64_slice(nz_bytes, 0usize, 4usize) {
+        Ok(v) => v,
+        Err(_) => {
+            assert false
+            0.0f64
+        },
+    }
+    let pz = match parse_f64_slice(pz_bytes, 0usize, 3usize) {
+        Ok(v) => v,
+        Err(_) => {
+            assert false
+            0.0f64
+        },
+    }
+    assert is_neg_zero_f64(nz)
+    assert !is_neg_zero_f64(pz)
+    assert cmp_f64_total(nz, pz) == .Less
+    assert cmp_f64_total(pz, nz) == .Greater
+    assert cmp_f64_total(nz, nz) == .Equal
+
+    let mut out = [0u8; 4]
+    match fmt_f64_fixed(nz, 1u32, mut out, 0usize) {
+        Ok(n) => {
+            assert n == 4usize
+            assert bytes_eq(out, 0usize, 4usize, nz_bytes, 0usize, 4usize)
+        },
+        Err(_) => { assert false },
     }
 }

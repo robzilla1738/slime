@@ -1,0 +1,377 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use slime_interop::{
+    build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
+    build_struct_layout_report, emit_c_header, format_allocation_report_human,
+    format_allocation_report_json, format_size_why_human, format_size_why_json,
+    format_type_layout_human, format_type_layout_json, suggested_alternative_for, AbiEnum,
+    AbiEnumVariant, AbiField, AbiFunc, AbiParam, AbiStruct, AbiType, AllocationChain,
+    AllocationReport, ByteCategory, CEmitOptions, CallHop, ControlledRelinkDelta, ExportModule,
+    InclusionReason, InspectTarget, SectionEntry, SizeKind, SizeReport, SymbolSize, TargetAbi,
+    COST_REPORT_SCHEMA_VERSION,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slime_cost_test_{tag}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_valid_json(payload: &str) {
+    let mut child = Command::new("python3")
+        .args(["-c", "import json, sys; json.loads(sys.stdin.read())"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "invalid JSON:\n{payload}");
+}
+
+#[test]
+fn type_layout_report_matches_c11_and_wasm32_offsets_and_rejects_wrong_offset() {
+    let mut m = ExportModule::new("layout_probe");
+    let rec = m.add_struct(AbiStruct {
+        name: "Record".to_string(),
+        fields: vec![
+            AbiField { name: "tag".to_string(), ty: AbiType::U8, doc: None },
+            AbiField { name: "pos".to_string(), ty: AbiType::Vec3, doc: None },
+            AbiField {
+                name: "weights".to_string(),
+                ty: AbiType::Slice { elem: Box::new(AbiType::F32), mutable: false },
+                doc: None,
+            },
+            AbiField { name: "score".to_string(), ty: AbiType::U32, doc: None },
+        ],
+        doc: None,
+    });
+    let particle = m.add_struct(AbiStruct {
+        name: "GpuParticle".to_string(),
+        fields: vec![
+            AbiField { name: "pos".to_string(), ty: AbiType::Vec3, doc: None },
+            AbiField { name: "vel".to_string(), ty: AbiType::Vec2, doc: None },
+            AbiField { name: "life".to_string(), ty: AbiType::F32, doc: None },
+        ],
+        doc: None,
+    });
+    let status_enum = m.add_enum(AbiEnum {
+        name: "Status".to_string(),
+        variants: vec![
+            AbiEnumVariant { name: "Ok".to_string(), payload: None, tag: 0 },
+            AbiEnumVariant { name: "ErrCode".to_string(), payload: Some(AbiType::U64), tag: 1 },
+        ],
+        doc: None,
+    });
+    m.add_function(AbiFunc {
+        name: "inspect_me".to_string(),
+        export_symbol: "inspect_me".to_string(),
+        params: vec![
+            AbiParam { name: "r".to_string(), ty: AbiType::Struct(rec) },
+            AbiParam { name: "p".to_string(), ty: AbiType::Struct(particle) },
+        ],
+        ret: AbiType::Enum(status_enum),
+        no_alloc: true,
+        doc: None,
+    });
+    m.validate().unwrap();
+
+    // Native64: tag@0(1B) + pad(3) + pos@4(12B) + weights@16(16B, align 8) + score@32(4B) + tail(4) = 40 B, align 8, pad=7 B.
+    let rep64 = build_struct_layout_report(
+        &m,
+        rec,
+        InspectTarget::Native,
+        "layout_probe",
+        "src/main.slime",
+        (10, 120),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rep64.schema_version, COST_REPORT_SCHEMA_VERSION);
+    assert_eq!((rep64.cpu_size_bytes, rep64.cpu_align_bytes, rep64.total_padding_bytes), (40, 8, 7));
+    assert_eq!(rep64.fields[0].cpu_offset, 0);
+    assert_eq!(rep64.fields[1].cpu_offset, 4);
+    assert_eq!(rep64.fields[1].padding_before, 3);
+    assert_eq!(rep64.fields[2].cpu_offset, 16);
+    assert_eq!(rep64.fields[2].cpu_size, 16);
+    assert_eq!(rep64.fields[3].cpu_offset, 32);
+    assert_eq!(rep64.exported_abi.as_ref().unwrap().passing_mode, "sysv_byval_ptr");
+    assert!(rep64.gpu_std140.is_none()); // contains slice => non-GPU
+    assert!(rep64.fields.iter().all(|f| f.observed_upload_bytes_per_row.is_none()));
+
+    // WASM32: tag@0(1B) + pad(3) + pos@4(12B) + weights@16(8B, align 4) + score@24(4B) = 28 B, align 4, pad=3 B.
+    let rep32 = build_struct_layout_report(
+        &m,
+        rec,
+        InspectTarget::Web,
+        "layout_probe",
+        "src/main.slime",
+        (10, 120),
+        None,
+    )
+    .unwrap();
+    assert_eq!((rep32.cpu_size_bytes, rep32.cpu_align_bytes, rep32.total_padding_bytes), (28, 4, 3));
+    assert_eq!(rep32.fields[2].cpu_size, 8);
+    assert_eq!(rep32.fields[3].cpu_offset, 24);
+    assert_eq!(rep32.exported_abi.as_ref().unwrap().passing_mode, "indirect_wasm_ptr");
+
+    // Verify generated C11 & WASM32 headers agree byte-for-byte with TypeLayoutReport!
+    let tmp = TempDir::new("c11_check");
+    let h64 = emit_c_header(&m, &CEmitOptions {
+        target: TargetAbi::NATIVE64,
+        include_runtime_header: false,
+        emit_static_asserts: true,
+    })
+    .unwrap();
+    let h32 = emit_c_header(&m, &CEmitOptions {
+        target: TargetAbi::WASM32,
+        include_runtime_header: false,
+        emit_static_asserts: true,
+    })
+    .unwrap();
+    fs::write(tmp.0.join("r64.h"), &h64).unwrap();
+    fs::write(tmp.0.join("r32.h"), &h32).unwrap();
+
+    let mut checks64 = String::from("#include \"r64.h\"\n");
+    checks64.push_str(&format!(
+        "_Static_assert(sizeof(Record) == {}, \"size\");\n_Static_assert(_Alignof(Record) == {}, \"align\");\n",
+        rep64.cpu_size_bytes, rep64.cpu_align_bytes
+    ));
+    for f in &rep64.fields {
+        checks64.push_str(&format!(
+            "_Static_assert(offsetof(Record, {}) == {}, \"off\");\n",
+            f.name, f.cpu_offset
+        ));
+    }
+    checks64.push_str("int main(void) { return 0; }\n");
+    let c64 = tmp.0.join("check64.c");
+    fs::write(&c64, &checks64).unwrap();
+    assert!(Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only"])
+        .arg(format!("-I{}", tmp.0.display()))
+        .arg(&c64)
+        .status()
+        .unwrap()
+        .success());
+
+    // Negative fixture: deliberately wrong offset MUST fail C11 compilation!
+    let bad_c = tmp.0.join("bad64.c");
+    fs::write(
+        &bad_c,
+        format!(
+            "#include \"r64.h\"\n_Static_assert(offsetof(Record, score) == {}, \"deliberately wrong\");\n",
+            rep64.fields[3].cpu_offset + 4
+        ),
+    )
+    .unwrap();
+    assert!(!Command::new("clang")
+        .args(["-std=c11", "-fsyntax-only"])
+        .arg(format!("-I{}", tmp.0.display()))
+        .arg(&bad_c)
+        .status()
+        .unwrap()
+        .success());
+
+    // Verify WASM32 offsets via clang --target=wasm32-unknown-unknown!
+    let mut checks32 = String::from("#include \"r32.h\"\n");
+    checks32.push_str(&format!(
+        "_Static_assert(sizeof(Record) == {}, \"size32\");\n_Static_assert(offsetof(Record, score) == {}, \"off32\");\n",
+        rep32.cpu_size_bytes, rep32.fields[3].cpu_offset
+    ));
+    let c32 = tmp.0.join("check32.c");
+    fs::write(&c32, &checks32).unwrap();
+    assert!(Command::new("clang")
+        .args(["--target=wasm32-unknown-unknown", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-fsyntax-only"])
+        .arg(format!("-I{}", tmp.0.display()))
+        .arg(&c32)
+        .status()
+        .unwrap()
+        .success());
+
+    // GPU struct with SoA column pruning & std140/std430 conversion notice (`vec3` align 16 vs CPU align 4).
+    let mut active = BTreeMap::new();
+    active.insert("pos".to_string(), "@location(0) float32x3 (direct)".to_string());
+    active.insert("life".to_string(), "@location(1) float32 (direct)".to_string());
+    let prep = build_struct_layout_report(
+        &m,
+        particle,
+        InspectTarget::Native,
+        "layout_probe",
+        "src/main.slime",
+        (130, 220),
+        Some(&active),
+    )
+    .unwrap();
+    assert_eq!(prep.soa_row_stride_bytes, Some(24));
+    assert!(prep.fields[1].shader_status.starts_with("PRUNED"));
+    assert!(prep.gpu_std140.as_ref().unwrap().requires_conversion);
+    assert_eq!(prep.gpu_std140.as_ref().unwrap().size_bytes, 32);
+
+    // Enum layout report.
+    let erep = build_enum_layout_report(
+        &m,
+        status_enum,
+        InspectTarget::Native,
+        "layout_probe",
+        "src/main.slime",
+        (230, 290),
+    )
+    .unwrap();
+    assert_eq!((erep.cpu_size_bytes, erep.cpu_align_bytes), (16, 8));
+    assert_eq!(erep.total_padding_bytes, 4);
+
+    // Human & JSON output validity.
+    assert!(format_type_layout_human(&rep64).contains("CPU size: 40 B"));
+    assert_valid_json(&format_type_layout_json(&rep64));
+    assert_valid_json(&format_type_layout_json(&prep));
+    assert_valid_json(&format_type_layout_json(&erep));
+}
+
+#[test]
+fn size_why_report_enforces_exact_partition_and_rejects_double_counting() {
+    let report = SizeReport {
+        artifact: "main.wasm".to_string(),
+        kind: SizeKind::Wasm,
+        raw_bytes: 10_702,
+        gzip_bytes: Some(5_215),
+        code_bytes: 10_008,
+        sections: vec![
+            SectionEntry { name: "type".to_string(), bytes: 199 },
+            SectionEntry { name: "export".to_string(), bytes: 382 },
+            SectionEntry { name: "code".to_string(), bytes: 10_008 },
+        ],
+        functions: vec![
+            SymbolSize { name: "slime_app_step".to_string(), bytes: 3_575 },
+            SymbolSize { name: "order_policy__decide".to_string(), bytes: 1_200 },
+            SymbolSize { name: "__slime_alloc".to_string(), bytes: 420 },
+            SymbolSize { name: "step_game".to_string(), bytes: 3_200 },
+            SymbolSize { name: "func[9]".to_string(), bytes: 1_613 },
+        ],
+    };
+
+    let why = build_size_why_report(
+        &report,
+        "release",
+        Some(42_000), // debug sidecar excluded from shipping total!
+        vec![InclusionReason {
+            subject: "order_policy__decide".to_string(),
+            category: ByteCategory::PrivateDependency,
+            linked_bytes: 1_200,
+            root_export: "@export(\"slime_app_step\")".to_string(),
+            first_path: vec!["slime_app_step".into(), "step_game".into(), "order_policy__decide".into()],
+        }],
+        vec![ControlledRelinkDelta {
+            hypothesis: "remove order_policy import".to_string(),
+            baseline_bytes: 10_702,
+            without_subject_bytes: 9_450,
+            verified_delta_bytes: -1_252,
+        }],
+        &BTreeMap::new(),
+    );
+
+    why.verify_invariants().unwrap();
+    assert_eq!(why.total_raw_bytes, 10_702);
+    assert_eq!(why.debug_sidecar_bytes, Some(42_000));
+    let sum: u64 = why.category_totals.iter().map(|c| c.bytes).sum();
+    assert_eq!(sum, 10_702);
+
+    let human = format_size_why_human(&why);
+    assert!(human.contains("Debug sidecar:      42000 B"));
+    let json = format_size_why_json(&why);
+    assert_valid_json(&json);
+
+    // HTML bundle zero-double-counting check: valid bundle passes, double-counted bundle fails loudly!
+    let html_ok = build_html_bundle_why_report(
+        "main.html",
+        "release",
+        52_819,
+        Some(18_402),
+        10_702,
+        3_568,
+        11_170,
+        2_822,
+        24_500,
+        None,
+        Vec::new(),
+    )
+    .unwrap();
+    html_ok.verify_invariants().unwrap();
+    assert_eq!(html_ok.unassigned_bytes, 57);
+    assert_valid_json(&format_size_why_json(&html_ok));
+
+    let double_counted = build_html_bundle_why_report(
+        "main.html",
+        "release",
+        52_819,
+        Some(18_402),
+        52_819, // bug: counting full HTML AND WASM again!
+        10_702,
+        11_170,
+        0,
+        0,
+        None,
+        Vec::new(),
+    );
+    assert!(double_counted.is_err());
+}
+
+#[test]
+fn allocation_report_formats_valid_json_and_bounded_alternatives() {
+    let rep = AllocationReport {
+        schema_version: COST_REPORT_SCHEMA_VERSION,
+        source_file: "src/hot.slime".to_string(),
+        target_fn: Some("audio_cb".to_string()),
+        allocation_free: false,
+        chains: vec![AllocationChain {
+            root_fn: "audio_cb".to_string(),
+            violates_no_alloc: true,
+            alloc_kind: "TableInsert".to_string(),
+            call_chain: vec![
+                CallHop {
+                    func_name: "audio_cb".to_string(),
+                    package: "synth".to_string(),
+                    file: "src/hot.slime".to_string(),
+                    line: 12,
+                    col: 1,
+                    span: (100, 140),
+                },
+                CallHop {
+                    func_name: "spawn_voice".to_string(),
+                    package: "synth".to_string(),
+                    file: "src/hot.slime".to_string(),
+                    line: 30,
+                    col: 5,
+                    span: (310, 355),
+                },
+            ],
+            generic_specialization: Some("spawn_voice<Voice>".to_string()),
+            suggested_alternative: suggested_alternative_for("TableInsert").to_string(),
+        }],
+    };
+    let human = format_allocation_report_human(&rep);
+    assert!(human.contains("[VIOLATION]"));
+    assert!(human.contains("try_insert"));
+    let json = format_allocation_report_json(&rep);
+    assert_valid_json(&json);
+}

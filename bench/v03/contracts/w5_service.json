@@ -1,0 +1,27 @@
+{
+  "contract_revision": "v0.3-contract-1",
+  "workload_id": "W5",
+  "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
+  "primary_metric": "seconds_per_successful_committed_request",
+  "direction": "lower_is_better",
+  "practical_margin": 0.1,
+  "comparators_available": ["slime", "rust"],
+  "comparators_unavailable": ["blood"],
+  "matched_semantics": {
+    "storage": "sqlite_wal_synchronous_full",
+    "endpoints": ["POST /import", "GET /orders/:id", "GET /health"],
+    "idempotency": "single_transaction_req_id_payload_hash_outcome_mutation",
+    "conflict_rule": "same_req_id_different_payload_returns_409",
+    "crash_recovery": "kill_after_commit_before_reply_then_retry_returns_committed_outcome_once"
+  },
+  "required_features": [
+    "bounded_request_bytes_and_concurrency",
+    "parameterized_sql_only",
+    "single_tx_idempotency",
+    "crash_after_commit_recovery",
+    "graceful_shutdown_and_buffer_release"
+  ],
+  "sampling_unit": "independent_steady_state_run",
+  "public_dev_seeds": [55001, 55002],
+  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W5')"
+}

@@ -1,0 +1,1230 @@
+//! Layer 3 (Text & Data, `@no_alloc`) strict RFC 8259 streaming & slice JSON parser.
+//!
+//! Features:
+//! - Configurable nesting depth limit (`max_depth`, hard-bounded to `64`).
+//! - Configurable maximum record bytes (`max_record_bytes`) and decoded string bytes (`max_string_bytes`).
+//! - Duplicate-key detection per object level with explicit `DuplicateKeyPolicy`
+//!   (`Reject`, `AllowLastWins`, `AllowFirstWins`), comparing unescaped UTF-8 keys
+//!   (so `{"a":1,"\u0061":2}` is detected as a duplicate key).
+//! - Strict string validation: rejects unescaped control chars `< 0x20`, validates
+//!   raw UTF-8 across arbitrary chunk splits, decodes `\uXXXX` + UTF-16 surrogate pairs,
+//!   and rejects lone surrogates and invalid escapes.
+//! - Strict RFC 8259 numbers: rejects leading `+`, leading zeros (`01`), `.5`, `1.`, `1e+`,
+//!   `NaN`, `Infinity`, and trailing garbage.
+//! - Zero filesystem, OS, scheduler, GUI, or allocator dependencies.
+
+pub const JSON_MAX_HARD_DEPTH: u32 = 64u32
+pub const JSON_TOKEN_BUF_CAP: usize = 256usize
+pub const JSON_KEY_TABLE_CAP: usize = 64usize
+pub const JSON_KEY_ARENA_CAP: usize = 512usize
+
+const FNV1_OFFSET: u64 = 14695981039346656037u64
+const FNV1_PRIME: u64 = 1099511628211u64
+const HASH2_OFFSET: u64 = 11400714819323198485u64
+const HASH2_PRIME: u64 = 1099511628211u64
+
+const CTX_OBJECT: u32 = 1u32
+const CTX_ARRAY: u32 = 2u32
+
+const EXP_VALUE: u32 = 0u32
+const EXP_OBJ_KEY_OR_END: u32 = 1u32
+const EXP_OBJ_KEY: u32 = 2u32
+const EXP_OBJ_COLON: u32 = 3u32
+const EXP_OBJ_COMMA_OR_END: u32 = 4u32
+const EXP_ARR_VAL_OR_END: u32 = 5u32
+const EXP_ARR_COMMA_OR_END: u32 = 6u32
+const EXP_EOF: u32 = 7u32
+
+const MODE_STRUCTURAL: u32 = 0u32
+const MODE_STRING: u32 = 1u32
+const MODE_LITERAL: u32 = 2u32
+const MODE_NUMBER: u32 = 3u32
+const MODE_DONE: u32 = 4u32
+const MODE_ERROR: u32 = 5u32
+
+const NP_AFTER_MINUS: u32 = 0u32
+const NP_ZERO: u32 = 1u32
+const NP_INT: u32 = 2u32
+const NP_DOT: u32 = 3u32
+const NP_FRAC: u32 = 4u32
+const NP_EXP_SIGN: u32 = 5u32
+const NP_EXP_NEED_DIGIT: u32 = 6u32
+const NP_EXP_DIGITS: u32 = 7u32
+
+/// Policy when an object contains a repeated key at the same nesting level.
+@copy
+pub enum DuplicateKeyPolicy {
+    Reject,
+    AllowLastWins,
+    AllowFirstWins,
+}
+
+/// Resource limits and duplicate-key policy for strict JSON parsing.
+@copy
+pub struct JsonLimits {
+    pub max_depth: u32,
+    pub max_record_bytes: usize,
+    pub max_string_bytes: usize,
+    pub dup_key_policy: DuplicateKeyPolicy,
+}
+
+impl JsonLimits {
+    @no_alloc
+    pub fn strict_default() -> JsonLimits {
+        JsonLimits {
+            max_depth: 32u32,
+            max_record_bytes: 8192usize,
+            max_string_bytes: JSON_TOKEN_BUF_CAP,
+            dup_key_policy: .Reject,
+        }
+    }
+}
+
+/// Typed RFC 8259 JSON error classification.
+@copy
+pub enum JsonErrorKind {
+    UnexpectedByte,
+    UnexpectedEof,
+    TrailingData,
+    InvalidLiteral,
+    InvalidNumber,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    UnescapedControlChar,
+    InvalidUtf8,
+    NestingLimitExceeded,
+    RecordTooLarge,
+    StringTooLarge,
+    DuplicateKey,
+    KeyTableFull,
+}
+
+/// JSON error carrying exact 0-based byte offset in the input stream.
+@copy
+pub struct JsonError {
+    pub offset: usize,
+    pub kind: JsonErrorKind,
+}
+
+/// Event emitted by streaming `JsonParser.feed_byte`, `drain_pending`, and `finish`.
+@copy
+pub enum JsonEvent {
+    NeedMore,
+    Null,
+    Bool(bool),
+    Number { start: usize, len: usize, hash: u64 },
+    StringVal { len: usize, hash: u64 },
+    ObjectKey { len: usize, hash: u64, is_duplicate: bool },
+    StartObject { depth: u32 },
+    EndObject { depth: u32 },
+    StartArray { depth: u32 },
+    EndArray { depth: u32 },
+    Done,
+    Error(JsonError),
+}
+
+/// Compact summary event for slice-vs-stream equivalence verification.
+@copy
+pub struct JsonSummaryEvent {
+    pub kind: u32, // 1=Null, 2=False, 3=True, 4=Number, 5=String, 6=Key, 7=StartObj, 8=EndObj, 9=StartArr, 10=EndArr, 11=Done
+    pub aux: u32,  // depth or is_duplicate (0/1)
+    pub len: usize,
+    pub hash: u64,
+}
+
+@copy
+struct KeySlot {
+    pub len: usize,
+    pub hash1: u64,
+    pub hash2: u64,
+    pub arena_start: usize,
+    pub arena_stored: bool,
+}
+
+@no_alloc
+fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+@no_alloc
+fn is_json_delim(b: u8) -> bool {
+    is_json_ws(b) || b == 44u8 || b == 93u8 || b == 125u8
+}
+
+@no_alloc
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@no_alloc
+fn parse_hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        return b.to_u32() - 48u32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return b.to_u32() - 55u32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b.to_u32() - 87u32
+    }
+    16u32
+}
+
+@no_alloc
+fn nibble_to_u8(n: u32) -> u8 {
+    match n & 15u32 {
+        0u32 => 0u8,
+        1u32 => 1u8,
+        2u32 => 2u8,
+        3u32 => 3u8,
+        4u32 => 4u8,
+        5u32 => 5u8,
+        6u32 => 6u8,
+        7u32 => 7u8,
+        8u32 => 8u8,
+        9u32 => 9u8,
+        10u32 => 10u8,
+        11u32 => 11u8,
+        12u32 => 12u8,
+        13u32 => 13u8,
+        14u32 => 14u8,
+        _ => 15u8,
+    }
+}
+
+@no_alloc
+fn u32_low_byte(v: u32) -> u8 {
+    let hi = nibble_to_u8((v >> 4u32) & 15u32)
+    let lo = nibble_to_u8(v & 15u32)
+    (hi << 4u32) | lo
+}
+
+@no_alloc
+fn h1_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV1_PRIME)
+}
+
+@no_alloc
+fn h2_byte(h: u64, b: u8) -> u64 {
+    (h.wrapping_mul(HASH2_PRIME)) ^ (b.to_u64().wrapping_add(157u64))
+}
+
+/// Incremental, chunk-safe `@no_alloc` strict RFC 8259 JSON parser.
+///
+/// Streaming contract:
+/// 1. For each byte in each input chunk, call `feed_byte(b)`.
+/// 2. After each `feed_byte(b)`, loop while `has_pending_byte()` calling `drain_pending()`.
+/// 3. At EOF, loop calling `finish()` until `JsonEvent.Done` or `JsonEvent.Error`.
+@copy
+pub struct JsonParser {
+    pub limits: JsonLimits,
+    pub mode: u32,
+    pub expect: u32,
+    pub total_bytes: usize,
+    pub depth: u32,
+    pub stack: [u32; 64],
+    pub tok_start: usize,
+    pub tok_len: usize,
+    pub tok_hash1: u64,
+    pub tok_hash2: u64,
+    pub tok_buf: [u8; 256],
+    // String state
+    pub str_is_key: bool,
+    pub str_esc: u32,
+    pub hex_acc: u32,
+    pub has_hi_surr: bool,
+    pub hi_surr: u32,
+    pub hi_surr_off: usize,
+    pub utf8_exp: u32,
+    pub utf8_seen: u32,
+    pub utf8_cp: u32,
+    pub utf8_start: usize,
+    // Literal / Number state
+    pub lit_kind: u32,
+    pub lit_pos: u32,
+    pub num_phase: u32,
+    // Pending lookahead pushback
+    pub has_pending: bool,
+    pub pending_byte: u8,
+    // Per-object duplicate key tracking
+    pub key_count: usize,
+    pub key_arena_len: usize,
+    pub key_depth_marks: [usize; 65],
+    pub arena_depth_marks: [usize; 65],
+    pub key_slots: [KeySlot; 64],
+    pub key_arena: [u8; 512],
+}
+
+impl JsonParser {
+    @no_alloc
+    pub fn new(limits: JsonLimits) -> JsonParser {
+        let zero_slot = KeySlot {
+            len: 0usize,
+            hash1: 0u64,
+            hash2: 0u64,
+            arena_start: 0usize,
+            arena_stored: false,
+        }
+        JsonParser {
+            limits,
+            mode: MODE_STRUCTURAL,
+            expect: EXP_VALUE,
+            total_bytes: 0usize,
+            depth: 0u32,
+            stack: [0u32; 64],
+            tok_start: 0usize,
+            tok_len: 0usize,
+            tok_hash1: FNV1_OFFSET,
+            tok_hash2: HASH2_OFFSET,
+            tok_buf: [0u8; 256],
+            str_is_key: false,
+            str_esc: 0u32,
+            hex_acc: 0u32,
+            has_hi_surr: false,
+            hi_surr: 0u32,
+            hi_surr_off: 0usize,
+            utf8_exp: 0u32,
+            utf8_seen: 0u32,
+            utf8_cp: 0u32,
+            utf8_start: 0usize,
+            lit_kind: 0u32,
+            lit_pos: 0u32,
+            num_phase: 0u32,
+            has_pending: false,
+            pending_byte: 0u8,
+            key_count: 0usize,
+            key_arena_len: 0usize,
+            key_depth_marks: [0usize; 65],
+            arena_depth_marks: [0usize; 65],
+            key_slots: [zero_slot; 64],
+            key_arena: [0u8; 512],
+        }
+    }
+
+    @no_alloc
+    pub fn has_pending_byte(self) -> bool {
+        self.has_pending
+    }
+
+    @no_alloc
+    fn fail(mut self, offset: usize, kind: JsonErrorKind) -> JsonEvent {
+        self.mode = MODE_ERROR
+        self.has_pending = false
+        JsonEvent.Error(JsonError { offset, kind })
+    }
+
+    @no_alloc
+    fn after_value_expect(self) -> u32 {
+        if self.depth == 0u32 {
+            return EXP_EOF
+        }
+        let top = self.stack[(self.depth - 1u32).to_usize()]
+        if top == CTX_OBJECT {
+            EXP_OBJ_COMMA_OR_END
+        } else {
+            EXP_ARR_COMMA_OR_END
+        }
+    }
+
+    @no_alloc
+    fn reset_token(mut self, start_off: usize) {
+        self.tok_start = start_off
+        self.tok_len = 0usize
+        self.tok_hash1 = FNV1_OFFSET
+        self.tok_hash2 = HASH2_OFFSET
+    }
+
+    @no_alloc
+    fn push_str_byte(mut self, b: u8, offset: usize) -> Option<JsonEvent> {
+        if self.tok_len >= self.limits.max_string_bytes {
+            return Some(self.fail(offset, .StringTooLarge))
+        }
+        if self.tok_len < JSON_TOKEN_BUF_CAP {
+            self.tok_buf[self.tok_len] = b
+        }
+        self.tok_len = self.tok_len + 1usize
+        self.tok_hash1 = h1_byte(self.tok_hash1, b)
+        self.tok_hash2 = h2_byte(self.tok_hash2, b)
+        None
+    }
+
+    @no_alloc
+    fn push_num_byte(mut self, b: u8) {
+        if self.tok_len < JSON_TOKEN_BUF_CAP {
+            self.tok_buf[self.tok_len] = b
+        }
+        self.tok_len = self.tok_len + 1usize
+        self.tok_hash1 = h1_byte(self.tok_hash1, b)
+        self.tok_hash2 = h2_byte(self.tok_hash2, b)
+    }
+
+    @no_alloc
+    fn emit_utf8_scalar_to_str(mut self, cp: u32, offset: usize) -> Option<JsonEvent> {
+        if cp <= 127u32 {
+            return self.push_str_byte(u32_low_byte(cp), offset)
+        }
+        if cp <= 2047u32 {
+            match self.push_str_byte(u32_low_byte(192u32 | (cp >> 6u32)), offset) {
+                .Some(e) => return Some(e),
+                .None => {},
+            }
+            return self.push_str_byte(u32_low_byte(128u32 | (cp & 63u32)), offset)
+        }
+        if cp <= 65535u32 {
+            match self.push_str_byte(u32_low_byte(224u32 | (cp >> 12u32)), offset) {
+                .Some(e) => return Some(e),
+                .None => {},
+            }
+            match self.push_str_byte(u32_low_byte(128u32 | ((cp >> 6u32) & 63u32)), offset) {
+                .Some(e) => return Some(e),
+                .None => {},
+            }
+            return self.push_str_byte(u32_low_byte(128u32 | (cp & 63u32)), offset)
+        }
+        match self.push_str_byte(u32_low_byte(240u32 | (cp >> 18u32)), offset) {
+            .Some(e) => return Some(e),
+            .None => {},
+        }
+        match self.push_str_byte(u32_low_byte(128u32 | ((cp >> 12u32) & 63u32)), offset) {
+            .Some(e) => return Some(e),
+            .None => {},
+        }
+        match self.push_str_byte(u32_low_byte(128u32 | ((cp >> 6u32) & 63u32)), offset) {
+            .Some(e) => return Some(e),
+            .None => {},
+        }
+        self.push_str_byte(u32_low_byte(128u32 | (cp & 63u32)), offset)
+    }
+
+    @no_alloc
+    fn check_and_record_key(mut self) -> JsonEvent {
+        let d_idx = self.depth.to_usize()
+        let mark = self.key_depth_marks[d_idx]
+        let klen = self.tok_len
+        let kh1 = self.tok_hash1
+        let kh2 = self.tok_hash2
+        let mut is_dup = false
+        let mut j = mark
+        while j < self.key_count {
+            let slot = self.key_slots[j]
+            if slot.len == klen && slot.hash1 == kh1 && slot.hash2 == kh2 {
+                if slot.arena_stored && klen <= JSON_TOKEN_BUF_CAP {
+                    let mut eq = true
+                    let mut m = 0usize
+                    while m < klen {
+                        if self.key_arena[slot.arena_start + m] != self.tok_buf[m] {
+                            eq = false
+                            break
+                        }
+                        m = m + 1usize
+                    }
+                    if eq {
+                        is_dup = true
+                        break
+                    }
+                } else {
+                    is_dup = true
+                    break
+                }
+            }
+            j = j + 1usize
+        }
+
+        let key_start = self.tok_start
+        if is_dup {
+            match self.limits.dup_key_policy {
+                .Reject => return self.fail(key_start, .DuplicateKey),
+                .AllowLastWins | .AllowFirstWins => {
+                    return JsonEvent.ObjectKey { len: klen, hash: kh1, is_duplicate: true }
+                },
+            }
+        }
+
+        if self.key_count >= JSON_KEY_TABLE_CAP {
+            match self.limits.dup_key_policy {
+                .Reject => return self.fail(key_start, .KeyTableFull),
+                .AllowLastWins | .AllowFirstWins => {
+                    return JsonEvent.ObjectKey { len: klen, hash: kh1, is_duplicate: false }
+                },
+            }
+        }
+
+        let mut arena_start = self.key_arena_len
+        let mut arena_stored = false
+        if klen <= JSON_TOKEN_BUF_CAP && self.key_arena_len + klen <= JSON_KEY_ARENA_CAP {
+            let mut m = 0usize
+            while m < klen {
+                self.key_arena[arena_start + m] = self.tok_buf[m]
+                m = m + 1usize
+            }
+            self.key_arena_len = self.key_arena_len + klen
+            arena_stored = true
+        } else {
+            arena_start = 0usize
+        }
+        self.key_slots[self.key_count] = KeySlot {
+            len: klen,
+            hash1: kh1,
+            hash2: kh2,
+            arena_start,
+            arena_stored,
+        }
+        self.key_count = self.key_count + 1usize
+        JsonEvent.ObjectKey { len: klen, hash: kh1, is_duplicate: false }
+    }
+
+    @no_alloc
+    fn step_string(mut self, b: u8, offset: usize) -> JsonEvent {
+        // If mid multi-byte UTF-8 sequence, byte must be valid continuation 0x80..=0xBF.
+        if self.utf8_exp > 0u32 {
+            let bu = b.to_u32()
+            if bu < 128u32 || bu > 191u32 {
+                let u_off = self.utf8_start
+                return self.fail(u_off, .InvalidUtf8)
+            }
+            self.utf8_cp = (self.utf8_cp << 6u32) | (bu & 63u32)
+            self.utf8_seen = self.utf8_seen + 1u32
+            if self.utf8_seen == self.utf8_exp {
+                let cp = self.utf8_cp
+                let exp = self.utf8_exp
+                let s_off = self.utf8_start
+                self.utf8_exp = 0u32
+                self.utf8_seen = 0u32
+                self.utf8_cp = 0u32
+                let ok = if exp == 2u32 {
+                    cp >= 128u32
+                } else if exp == 3u32 {
+                    cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
+                } else {
+                    cp >= 65536u32 && cp <= 1114111u32
+                }
+                if !ok {
+                    return self.fail(s_off, .InvalidUtf8)
+                }
+            }
+            match self.push_str_byte(b, offset) {
+                .Some(err) => return err,
+                .None => return JsonEvent.NeedMore,
+            }
+        }
+
+        // Escape sequence states.
+        if self.str_esc == 1u32 {
+            if self.has_hi_surr && b != 117u8 {
+                let hs_off = self.hi_surr_off
+                return self.fail(hs_off, .InvalidUnicodeEscape)
+            }
+            if b == 34u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(34u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 92u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(92u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 47u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(47u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 98u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(8u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 102u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(12u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 110u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(10u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 114u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(13u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 116u8 {
+                self.str_esc = 0u32
+                match self.push_str_byte(9u8, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if b == 117u8 {
+                self.str_esc = 2u32
+                self.hex_acc = 0u32
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .InvalidEscape)
+        }
+
+        if self.str_esc >= 2u32 {
+            let d = parse_hex_digit(b)
+            if d >= 16u32 {
+                return self.fail(offset, .InvalidUnicodeEscape)
+            }
+            self.hex_acc = (self.hex_acc << 4u32) | d
+            self.str_esc = self.str_esc + 1u32
+            if self.str_esc < 6u32 {
+                return JsonEvent.NeedMore
+            }
+            let u = self.hex_acc
+            self.str_esc = 0u32
+            self.hex_acc = 0u32
+            if self.has_hi_surr {
+                if u < 56320u32 || u > 57343u32 {
+                    let hs_off = self.hi_surr_off
+                    return self.fail(hs_off, .InvalidUnicodeEscape)
+                }
+                let cp = 65536u32 + ((self.hi_surr - 55296u32) << 10u32) + (u - 56320u32)
+                self.has_hi_surr = false
+                self.hi_surr = 0u32
+                match self.emit_utf8_scalar_to_str(cp, offset) {
+                    .Some(e) => return e,
+                    .None => return JsonEvent.NeedMore,
+                }
+            }
+            if u >= 55296u32 && u <= 56319u32 {
+                self.has_hi_surr = true
+                self.hi_surr = u
+                self.hi_surr_off = offset
+                return JsonEvent.NeedMore
+            }
+            if u >= 56320u32 && u <= 57343u32 {
+                return self.fail(offset, .InvalidUnicodeEscape)
+            }
+            match self.emit_utf8_scalar_to_str(u, offset) {
+                .Some(e) => return e,
+                .None => return JsonEvent.NeedMore,
+            }
+        }
+
+        // If a high surrogate was just parsed, the next byte MUST be `\` to begin `\uDC00..`.
+        if self.has_hi_surr {
+            if b == 92u8 {
+                self.str_esc = 1u32
+                return JsonEvent.NeedMore
+            }
+            let hs_off = self.hi_surr_off
+            return self.fail(hs_off, .InvalidUnicodeEscape)
+        }
+
+        // Normal string character.
+        if b == 34u8 {
+            self.mode = MODE_STRUCTURAL
+            if self.str_is_key {
+                self.expect = EXP_OBJ_COLON
+                return self.check_and_record_key()
+            }
+            self.expect = self.after_value_expect()
+            return JsonEvent.StringVal { len: self.tok_len, hash: self.tok_hash1 }
+        }
+        if b == 92u8 {
+            self.str_esc = 1u32
+            return JsonEvent.NeedMore
+        }
+        if b < 32u8 {
+            return self.fail(offset, .UnescapedControlChar)
+        }
+        let bu = b.to_u32()
+        if bu <= 127u32 {
+            match self.push_str_byte(b, offset) {
+                .Some(e) => return e,
+                .None => return JsonEvent.NeedMore,
+            }
+        }
+        if bu >= 194u32 && bu <= 223u32 {
+            self.utf8_exp = 2u32
+            self.utf8_seen = 1u32
+            self.utf8_cp = bu & 31u32
+            self.utf8_start = offset
+        } else if bu >= 224u32 && bu <= 239u32 {
+            self.utf8_exp = 3u32
+            self.utf8_seen = 1u32
+            self.utf8_cp = bu & 15u32
+            self.utf8_start = offset
+        } else if bu >= 240u32 && bu <= 244u32 {
+            self.utf8_exp = 4u32
+            self.utf8_seen = 1u32
+            self.utf8_cp = bu & 7u32
+            self.utf8_start = offset
+        } else {
+            return self.fail(offset, .InvalidUtf8)
+        }
+        match self.push_str_byte(b, offset) {
+            .Some(e) => return e,
+            .None => return JsonEvent.NeedMore,
+        }
+    }
+
+    @no_alloc
+    fn step_literal(mut self, b: u8, offset: usize) -> JsonEvent {
+        // lit_kind: 1 = null (u,l,l), 2 = true (r,u,e), 3 = false (a,l,s,e)
+        if self.lit_kind == 1u32 {
+            let exp_b = if self.lit_pos == 1u32 { 117u8 } else { 108u8 }
+            if b != exp_b {
+                return self.fail(offset, .InvalidLiteral)
+            }
+            self.lit_pos = self.lit_pos + 1u32
+            if self.lit_pos == 4u32 {
+                self.mode = MODE_STRUCTURAL
+                self.expect = self.after_value_expect()
+                return JsonEvent.Null
+            }
+            return JsonEvent.NeedMore
+        }
+        if self.lit_kind == 2u32 {
+            let exp_b = if self.lit_pos == 1u32 {
+                114u8
+            } else if self.lit_pos == 2u32 {
+                117u8
+            } else {
+                101u8
+            }
+            if b != exp_b {
+                return self.fail(offset, .InvalidLiteral)
+            }
+            self.lit_pos = self.lit_pos + 1u32
+            if self.lit_pos == 4u32 {
+                self.mode = MODE_STRUCTURAL
+                self.expect = self.after_value_expect()
+                return JsonEvent.Bool(true)
+            }
+            return JsonEvent.NeedMore
+        }
+        let exp_b = if self.lit_pos == 1u32 {
+            97u8
+        } else if self.lit_pos == 2u32 {
+            108u8
+        } else if self.lit_pos == 3u32 {
+            115u8
+        } else {
+            101u8
+        }
+        if b != exp_b {
+            return self.fail(offset, .InvalidLiteral)
+        }
+        self.lit_pos = self.lit_pos + 1u32
+        if self.lit_pos == 5u32 {
+            self.mode = MODE_STRUCTURAL
+            self.expect = self.after_value_expect()
+            return JsonEvent.Bool(false)
+        }
+        JsonEvent.NeedMore
+    }
+
+    @no_alloc
+    fn step_number(mut self, b: u8, offset: usize) -> JsonEvent {
+        if self.num_phase == NP_AFTER_MINUS {
+            if b == 48u8 {
+                self.num_phase = NP_ZERO
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if b >= 49u8 && b <= 57u8 {
+                self.num_phase = NP_INT
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_ZERO {
+            if b == 46u8 {
+                self.num_phase = NP_DOT
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if b == 101u8 || b == 69u8 {
+                self.num_phase = NP_EXP_SIGN
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if is_json_delim(b) {
+                self.mode = MODE_STRUCTURAL
+                self.expect = self.after_value_expect()
+                self.has_pending = true
+                self.pending_byte = b
+                return JsonEvent.Number { start: self.tok_start, len: self.tok_len, hash: self.tok_hash1 }
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_INT {
+            if is_ascii_digit(b) {
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if b == 46u8 {
+                self.num_phase = NP_DOT
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if b == 101u8 || b == 69u8 {
+                self.num_phase = NP_EXP_SIGN
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if is_json_delim(b) {
+                self.mode = MODE_STRUCTURAL
+                self.expect = self.after_value_expect()
+                self.has_pending = true
+                self.pending_byte = b
+                return JsonEvent.Number { start: self.tok_start, len: self.tok_len, hash: self.tok_hash1 }
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_DOT {
+            if is_ascii_digit(b) {
+                self.num_phase = NP_FRAC
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_FRAC {
+            if is_ascii_digit(b) {
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if b == 101u8 || b == 69u8 {
+                self.num_phase = NP_EXP_SIGN
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if is_json_delim(b) {
+                self.mode = MODE_STRUCTURAL
+                self.expect = self.after_value_expect()
+                self.has_pending = true
+                self.pending_byte = b
+                return JsonEvent.Number { start: self.tok_start, len: self.tok_len, hash: self.tok_hash1 }
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_EXP_SIGN {
+            if b == 43u8 || b == 45u8 {
+                self.num_phase = NP_EXP_NEED_DIGIT
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            if is_ascii_digit(b) {
+                self.num_phase = NP_EXP_DIGITS
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        if self.num_phase == NP_EXP_NEED_DIGIT {
+            if is_ascii_digit(b) {
+                self.num_phase = NP_EXP_DIGITS
+                self.push_num_byte(b)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .InvalidNumber)
+        }
+        // NP_EXP_DIGITS
+        if is_ascii_digit(b) {
+            self.push_num_byte(b)
+            return JsonEvent.NeedMore
+        }
+        if is_json_delim(b) {
+            self.mode = MODE_STRUCTURAL
+            self.expect = self.after_value_expect()
+            self.has_pending = true
+            self.pending_byte = b
+            return JsonEvent.Number { start: self.tok_start, len: self.tok_len, hash: self.tok_hash1 }
+        }
+        self.fail(offset, .InvalidNumber)
+    }
+
+    @no_alloc
+    fn start_value(mut self, b: u8, offset: usize) -> JsonEvent {
+        let max_d = if self.limits.max_depth < JSON_MAX_HARD_DEPTH {
+            self.limits.max_depth
+        } else {
+            JSON_MAX_HARD_DEPTH
+        }
+        if b == 123u8 {
+            // '{'
+            if self.depth >= max_d {
+                return self.fail(offset, .NestingLimitExceeded)
+            }
+            self.stack[self.depth.to_usize()] = CTX_OBJECT
+            self.depth = self.depth + 1u32
+            let d_idx = self.depth.to_usize()
+            self.key_depth_marks[d_idx] = self.key_count
+            self.arena_depth_marks[d_idx] = self.key_arena_len
+            self.expect = EXP_OBJ_KEY_OR_END
+            return JsonEvent.StartObject { depth: self.depth }
+        }
+        if b == 91u8 {
+            // '['
+            if self.depth >= max_d {
+                return self.fail(offset, .NestingLimitExceeded)
+            }
+            self.stack[self.depth.to_usize()] = CTX_ARRAY
+            self.depth = self.depth + 1u32
+            self.expect = EXP_ARR_VAL_OR_END
+            return JsonEvent.StartArray { depth: self.depth }
+        }
+        if b == 34u8 {
+            // '"'
+            self.mode = MODE_STRING
+            self.str_is_key = false
+            self.str_esc = 0u32
+            self.has_hi_surr = false
+            self.utf8_exp = 0u32
+            self.reset_token(offset)
+            return JsonEvent.NeedMore
+        }
+        if b == 110u8 {
+            // 'n' -> null
+            self.mode = MODE_LITERAL
+            self.lit_kind = 1u32
+            self.lit_pos = 1u32
+            return JsonEvent.NeedMore
+        }
+        if b == 116u8 {
+            // 't' -> true
+            self.mode = MODE_LITERAL
+            self.lit_kind = 2u32
+            self.lit_pos = 1u32
+            return JsonEvent.NeedMore
+        }
+        if b == 102u8 {
+            // 'f' -> false
+            self.mode = MODE_LITERAL
+            self.lit_kind = 3u32
+            self.lit_pos = 1u32
+            return JsonEvent.NeedMore
+        }
+        if b == 45u8 {
+            // '-'
+            self.mode = MODE_NUMBER
+            self.num_phase = NP_AFTER_MINUS
+            self.reset_token(offset)
+            self.push_num_byte(b)
+            return JsonEvent.NeedMore
+        }
+        if b == 48u8 {
+            // '0'
+            self.mode = MODE_NUMBER
+            self.num_phase = NP_ZERO
+            self.reset_token(offset)
+            self.push_num_byte(b)
+            return JsonEvent.NeedMore
+        }
+        if b >= 49u8 && b <= 57u8 {
+            self.mode = MODE_NUMBER
+            self.num_phase = NP_INT
+            self.reset_token(offset)
+            self.push_num_byte(b)
+            return JsonEvent.NeedMore
+        }
+        self.fail(offset, .UnexpectedByte)
+    }
+
+    @no_alloc
+    fn step_structural(mut self, b: u8, offset: usize) -> JsonEvent {
+        if is_json_ws(b) {
+            return JsonEvent.NeedMore
+        }
+        if self.expect == EXP_EOF {
+            return self.fail(offset, .TrailingData)
+        }
+        if self.expect == EXP_VALUE {
+            return self.start_value(b, offset)
+        }
+        if self.expect == EXP_ARR_VAL_OR_END {
+            if b == 93u8 {
+                let d = self.depth
+                self.depth = self.depth - 1u32
+                self.expect = self.after_value_expect()
+                return JsonEvent.EndArray { depth: d }
+            }
+            return self.start_value(b, offset)
+        }
+        if self.expect == EXP_ARR_COMMA_OR_END {
+            if b == 44u8 {
+                self.expect = EXP_VALUE
+                return JsonEvent.NeedMore
+            }
+            if b == 93u8 {
+                let d = self.depth
+                self.depth = self.depth - 1u32
+                self.expect = self.after_value_expect()
+                return JsonEvent.EndArray { depth: d }
+            }
+            return self.fail(offset, .UnexpectedByte)
+        }
+        if self.expect == EXP_OBJ_KEY_OR_END {
+            if b == 125u8 {
+                let d = self.depth
+                let d_idx = d.to_usize()
+                self.key_count = self.key_depth_marks[d_idx]
+                self.key_arena_len = self.arena_depth_marks[d_idx]
+                self.depth = self.depth - 1u32
+                self.expect = self.after_value_expect()
+                return JsonEvent.EndObject { depth: d }
+            }
+            if b == 34u8 {
+                self.mode = MODE_STRING
+                self.str_is_key = true
+                self.str_esc = 0u32
+                self.has_hi_surr = false
+                self.utf8_exp = 0u32
+                self.reset_token(offset)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .UnexpectedByte)
+        }
+        if self.expect == EXP_OBJ_KEY {
+            if b == 34u8 {
+                self.mode = MODE_STRING
+                self.str_is_key = true
+                self.str_esc = 0u32
+                self.has_hi_surr = false
+                self.utf8_exp = 0u32
+                self.reset_token(offset)
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .UnexpectedByte)
+        }
+        if self.expect == EXP_OBJ_COLON {
+            if b == 58u8 {
+                self.expect = EXP_VALUE
+                return JsonEvent.NeedMore
+            }
+            return self.fail(offset, .UnexpectedByte)
+        }
+        // EXP_OBJ_COMMA_OR_END
+        if b == 44u8 {
+            self.expect = EXP_OBJ_KEY
+            return JsonEvent.NeedMore
+        }
+        if b == 125u8 {
+            let d = self.depth
+            let d_idx = d.to_usize()
+            self.key_count = self.key_depth_marks[d_idx]
+            self.key_arena_len = self.arena_depth_marks[d_idx]
+            self.depth = self.depth - 1u32
+            self.expect = self.after_value_expect()
+            return JsonEvent.EndObject { depth: d }
+        }
+        self.fail(offset, .UnexpectedByte)
+    }
+
+    /// Re-feeds a pushed-back delimiter byte after a number terminates.
+    @no_alloc
+    pub fn drain_pending(mut self) -> JsonEvent {
+        if !self.has_pending {
+            return JsonEvent.NeedMore
+        }
+        let b = self.pending_byte
+        self.has_pending = false
+        self.pending_byte = 0u8
+        let offset = self.total_bytes.saturating_sub(1usize)
+        self.step_structural(b, offset)
+    }
+
+    /// Feeds one byte from any chunk boundary.
+    @no_alloc
+    pub fn feed_byte(mut self, b: u8) -> JsonEvent {
+        if self.mode == MODE_ERROR {
+            return JsonEvent.Error(JsonError { offset: self.total_bytes, kind: .UnexpectedByte })
+        }
+        if self.mode == MODE_DONE {
+            return JsonEvent.Done
+        }
+        let offset = self.total_bytes
+        self.total_bytes = self.total_bytes + 1usize
+        if self.total_bytes > self.limits.max_record_bytes {
+            return self.fail(offset, .RecordTooLarge)
+        }
+        if self.mode == MODE_STRING {
+            return self.step_string(b, offset)
+        }
+        if self.mode == MODE_LITERAL {
+            return self.step_literal(b, offset)
+        }
+        if self.mode == MODE_NUMBER {
+            return self.step_number(b, offset)
+        }
+        self.step_structural(b, offset)
+    }
+
+    /// Signals EOF. Call repeatedly until `JsonEvent.Done` or `JsonEvent.Error`.
+    @no_alloc
+    pub fn finish(mut self) -> JsonEvent {
+        if self.has_pending {
+            return self.drain_pending()
+        }
+        if self.mode == MODE_DONE {
+            return JsonEvent.Done
+        }
+        if self.mode == MODE_ERROR {
+            return JsonEvent.Error(JsonError { offset: self.total_bytes, kind: .UnexpectedEof })
+        }
+        let end_off = self.total_bytes
+        if self.mode == MODE_NUMBER {
+            let ok = self.num_phase == NP_ZERO
+                || self.num_phase == NP_INT
+                || self.num_phase == NP_FRAC
+                || self.num_phase == NP_EXP_DIGITS
+            if !ok {
+                return self.fail(end_off, .InvalidNumber)
+            }
+            self.mode = MODE_STRUCTURAL
+            self.expect = self.after_value_expect()
+            return JsonEvent.Number { start: self.tok_start, len: self.tok_len, hash: self.tok_hash1 }
+        }
+        if self.mode == MODE_STRING || self.mode == MODE_LITERAL {
+            return self.fail(end_off, .UnexpectedEof)
+        }
+        if self.depth == 0u32 && self.expect == EXP_EOF {
+            self.mode = MODE_DONE
+            return JsonEvent.Done
+        }
+        self.fail(end_off, .UnexpectedEof)
+    }
+}
+
+@no_alloc
+fn push_summary(ev: JsonEvent, mut out_events: [JsonSummaryEvent], out_len: usize) -> Result<usize, JsonError> {
+    let entry = match ev {
+        .NeedMore => return Ok(out_len),
+        .Null => JsonSummaryEvent { kind: 1u32, aux: 0u32, len: 0usize, hash: 0u64 },
+        .Bool(v) => JsonSummaryEvent { kind: if v { 3u32 } else { 2u32 }, aux: 0u32, len: 0usize, hash: 0u64 },
+        .Number { start: _, len, hash } => JsonSummaryEvent { kind: 4u32, aux: 0u32, len, hash },
+        .StringVal { len, hash } => JsonSummaryEvent { kind: 5u32, aux: 0u32, len, hash },
+        .ObjectKey { len, hash, is_duplicate } => JsonSummaryEvent { kind: 6u32, aux: if is_duplicate { 1u32 } else { 0u32 }, len, hash },
+        .StartObject { depth } => JsonSummaryEvent { kind: 7u32, aux: depth, len: 0usize, hash: 0u64 },
+        .EndObject { depth } => JsonSummaryEvent { kind: 8u32, aux: depth, len: 0usize, hash: 0u64 },
+        .StartArray { depth } => JsonSummaryEvent { kind: 9u32, aux: depth, len: 0usize, hash: 0u64 },
+        .EndArray { depth } => JsonSummaryEvent { kind: 10u32, aux: depth, len: 0usize, hash: 0u64 },
+        .Done => JsonSummaryEvent { kind: 11u32, aux: 0u32, len: 0usize, hash: 0u64 },
+        .Error(err) => return Err(err),
+    }
+    if out_len < out_events.len() {
+        out_events[out_len] = entry
+        return Ok(out_len + 1usize)
+    }
+    Ok(out_len)
+}
+
+/// Whole-slice strict JSON parser emitting summary events into `out_events`.
+/// Produces the exact same sequence of events (or error) as streaming `JsonParser`
+/// across any chunk split.
+@no_alloc
+pub fn parse_json_slice_events(
+    bytes: [u8],
+    limits: JsonLimits,
+    mut out_events: [JsonSummaryEvent],
+) -> Result<usize, JsonError> {
+    let mut p = JsonParser.new(limits)
+    let mut out_len = 0usize
+    let mut i = 0usize
+    while i < bytes.len() {
+        let ev = p.feed_byte(bytes[i])
+        out_len = push_summary(ev, mut out_events, out_len)?
+        while p.has_pending_byte() {
+            let pev = p.drain_pending()
+            out_len = push_summary(pev, mut out_events, out_len)?
+        }
+        i = i + 1usize
+    }
+    loop {
+        let fev = p.finish()
+        let is_done = match fev {
+            .Done => true,
+            _ => false,
+        }
+        out_len = push_summary(fev, mut out_events, out_len)?
+        if is_done {
+            break
+        }
+    }
+    Ok(out_len)
+}
+
+test "strict json parses nested object with escapes and rejects duplicate keys" {
+    // {"a":1,"b":[true,null,-0.5]}
+    let ok_json = [
+        123u8, 34u8, 97u8, 34u8, 58u8, 49u8, 44u8,
+        34u8, 98u8, 34u8, 58u8, 91u8,
+        116u8, 114u8, 117u8, 101u8, 44u8,
+        110u8, 117u8, 108u8, 108u8, 44u8,
+        45u8, 48u8, 46u8, 53u8, 93u8, 125u8,
+    ]
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [z; 16]
+    match parse_json_slice_events(ok_json, JsonLimits.strict_default(), mut events) {
+        Ok(n) => {
+            assert n == 11usize
+            assert events[0].kind == 7u32 // StartObject
+            assert events[1].kind == 6u32 && events[1].aux == 0u32 // Key "a"
+            assert events[2].kind == 4u32 // Number 1
+            assert events[10].kind == 11u32 // Done
+        },
+        Err(_) => { assert false },
+    }
+
+    // Duplicate key via unicode escape: {"a":1,"\u0061":2}
+    let dup_json = [
+        123u8, 34u8, 97u8, 34u8, 58u8, 49u8, 44u8,
+        34u8, 92u8, 117u8, 48u8, 48u8, 54u8, 49u8, 34u8, 58u8, 50u8, 125u8,
+    ]
+    match parse_json_slice_events(dup_json, JsonLimits.strict_default(), mut events) {
+        Err(e) => { assert e.kind == .DuplicateKey },
+        Ok(_) => { assert false },
+    }
+}
+
+test "strict json enforces nesting limit and record byte limit" {
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [z; 16]
+
+    // [[[0]]] with max_depth = 2 -> NestingLimitExceeded at byte 2
+    let deep = [91u8, 91u8, 91u8, 48u8, 93u8, 93u8, 93u8]
+    let lim = JsonLimits {
+        max_depth: 2u32,
+        max_record_bytes: 128usize,
+        max_string_bytes: 64usize,
+        dup_key_policy: .Reject,
+    }
+    match parse_json_slice_events(deep, lim, mut events) {
+        Err(e) => { assert e.kind == .NestingLimitExceeded && e.offset == 2usize },
+        Ok(_) => { assert false },
+    }
+
+    // Oversized record: max_record_bytes = 3 on "[1,2]"
+    let rec_lim = JsonLimits {
+        max_depth: 8u32,
+        max_record_bytes: 3usize,
+        max_string_bytes: 64usize,
+        dup_key_policy: .Reject,
+    }
+    let arr = [91u8, 49u8, 44u8, 50u8, 93u8]
+    match parse_json_slice_events(arr, rec_lim, mut events) {
+        Err(e) => { assert e.kind == .RecordTooLarge && e.offset == 3usize },
+        Ok(_) => { assert false },
+    }
+}

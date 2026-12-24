@@ -1,8 +1,10 @@
-//! Incremental, chunk-safe UTF-8 decoder (`@no_alloc`) supporting multi-byte
-//! sequences split across arbitrary chunk boundaries, strict error offsets,
-//! and explicit `U+FFFD` replacement mode.
+//! Layer 3 (Text & Data, `@no_alloc`) incremental chunk-safe UTF-8 decoder,
+//! UTF-8 encoder, byte/scalar slice iterators, and strict JSON/ASCII escaping
+//! & unescaping into caller-owned `[u8]` buffers.
+//!
+//! Zero filesystem, OS, scheduler, GUI, or allocator dependencies.
 
-pub const REPLACEMENT_CHAR: u32 = 0xfffdu32
+pub const REPLACEMENT_CHAR: u32 = 65533u32
 
 @copy
 pub enum Utf8Policy {
@@ -22,6 +24,104 @@ pub enum DecodeStep {
     Codepoint(u32),
     Invalid(Utf8Error),
 }
+
+@copy
+pub enum EncodeUtf8Error {
+    InvalidScalar,
+    BufferTooSmall,
+}
+
+@copy
+pub enum SliceUtf8Error {
+    InvalidUtf8(Utf8Error),
+    BufferTooSmall,
+}
+
+@copy
+pub enum EscapeErrorKind {
+    BufferTooSmall,
+    UnescapedControl,
+    InvalidEscape,
+    IncompleteEscape,
+    InvalidHex,
+    LoneSurrogate,
+    InvalidUtf8,
+}
+
+@copy
+pub struct EscapeError {
+    pub offset: usize,
+    pub kind: EscapeErrorKind,
+}
+
+@no_alloc
+fn nibble_to_u8(n: u32) -> u8 {
+    match n & 15u32 {
+        0u32 => 0u8,
+        1u32 => 1u8,
+        2u32 => 2u8,
+        3u32 => 3u8,
+        4u32 => 4u8,
+        5u32 => 5u8,
+        6u32 => 6u8,
+        7u32 => 7u8,
+        8u32 => 8u8,
+        9u32 => 9u8,
+        10u32 => 10u8,
+        11u32 => 11u8,
+        12u32 => 12u8,
+        13u32 => 13u8,
+        14u32 => 14u8,
+        _ => 15u8,
+    }
+}
+
+@no_alloc
+fn u32_low_byte(v: u32) -> u8 {
+    let hi = nibble_to_u8((v >> 4u32) & 15u32)
+    let lo = nibble_to_u8(v & 15u32)
+    (hi << 4u32) | lo
+}
+
+@no_alloc
+fn hex_nibble_lower(n: u32) -> u8 {
+    match n & 15u32 {
+        0u32 => 48u8,
+        1u32 => 49u8,
+        2u32 => 50u8,
+        3u32 => 51u8,
+        4u32 => 52u8,
+        5u32 => 53u8,
+        6u32 => 54u8,
+        7u32 => 55u8,
+        8u32 => 56u8,
+        9u32 => 57u8,
+        10u32 => 97u8,
+        11u32 => 98u8,
+        12u32 => 99u8,
+        13u32 => 100u8,
+        14u32 => 101u8,
+        _ => 102u8,
+    }
+}
+
+@no_alloc
+fn parse_hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        return b.to_u32() - 48u32
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return b.to_u32() - 55u32
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return b.to_u32() - 87u32
+    }
+    16u32
+}
+
+// ---------------------------------------------------------------------------
+// Incremental chunk-safe UTF-8 decoder
+// ---------------------------------------------------------------------------
 
 @copy
 pub struct Utf8Decoder {
@@ -92,6 +192,12 @@ impl Utf8Decoder {
         }
     }
 
+    /// Convenience wrapper feeding a `u8` byte into `feed_byte`.
+    @no_alloc
+    pub fn feed_u8(mut self, byte: u8) -> DecodeStep {
+        self.feed_byte(byte.to_u32())
+    }
+
     /// Feeds one byte (masked to `0..=255`) from any chunk boundary.
     /// Returns `NeedMore`, a decoded Unicode scalar `Codepoint`, or `Invalid`
     /// carrying the exact starting byte offset of the malformed sequence.
@@ -99,33 +205,33 @@ impl Utf8Decoder {
     /// `pending_byte` so callers can invoke `drain_pending()` to resync without dropping it.
     @no_alloc
     pub fn feed_byte(mut self, raw_byte: u32) -> DecodeStep {
-        let b = raw_byte & 0xffu32
+        let b = raw_byte & 255u32
         let offset = self.total_bytes
         self.total_bytes = self.total_bytes.saturating_add(1u64)
 
         if self.expected_len == 0u32 {
             // Leading byte of a new scalar sequence.
-            if b <= 0x7fu32 {
+            if b <= 127u32 {
                 return DecodeStep.Codepoint(b)
             }
-            if b >= 0xc2u32 && b <= 0xdfu32 {
+            if b >= 194u32 && b <= 223u32 {
                 self.expected_len = 2u32
                 self.seen_len = 1u32
-                self.codepoint = b & 0x1fu32
+                self.codepoint = b & 31u32
                 self.start_offset = offset
                 return DecodeStep.NeedMore
             }
-            if b >= 0xe0u32 && b <= 0xefu32 {
+            if b >= 224u32 && b <= 239u32 {
                 self.expected_len = 3u32
                 self.seen_len = 1u32
-                self.codepoint = b & 0x0fu32
+                self.codepoint = b & 15u32
                 self.start_offset = offset
                 return DecodeStep.NeedMore
             }
-            if b >= 0xf0u32 && b <= 0xf4u32 {
+            if b >= 240u32 && b <= 244u32 {
                 self.expected_len = 4u32
                 self.seen_len = 1u32
-                self.codepoint = b & 0x07u32
+                self.codepoint = b & 7u32
                 self.start_offset = offset
                 return DecodeStep.NeedMore
             }
@@ -136,7 +242,7 @@ impl Utf8Decoder {
         // Must be a valid continuation byte 10xxxxxx (0x80..=0xBF).
         // Per WHATWG/Unicode resync rules, emit the error/U+FFFD for the aborted sequence
         // and queue `b` as a pushed-back byte so `drain_pending()` re-processes it as a starter.
-        if b < 0x80u32 || b > 0xbfu32 {
+        if b < 128u32 || b > 191u32 {
             let err_start = self.start_offset
             self.reset_seq()
             self.has_pending = true
@@ -149,7 +255,7 @@ impl Utf8Decoder {
                 .Replace => DecodeStep.Codepoint(REPLACEMENT_CHAR),
             }
         }
-        self.codepoint = (self.codepoint << 6u32) | (b & 0x3fu32)
+        self.codepoint = (self.codepoint << 6u32) | (b & 63u32)
         self.seen_len = self.seen_len + 1u32
         if self.seen_len < self.expected_len {
             return DecodeStep.NeedMore
@@ -162,11 +268,11 @@ impl Utf8Decoder {
 
         // Reject overlong encodings, UTF-16 surrogates, and > U+10FFFF.
         let valid = if len == 2u32 {
-            cp >= 0x80u32
+            cp >= 128u32
         } else if len == 3u32 {
-            cp >= 0x800u32 && (cp < 0xd800u32 || cp > 0xdfffu32)
+            cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
         } else {
-            cp >= 0x10000u32 && cp <= 0x10ffffu32
+            cp >= 65536u32 && cp <= 1114111u32
         }
         if !valid {
             return self.fail_or_replace(seq_start, b)
@@ -180,28 +286,685 @@ impl Utf8Decoder {
         if self.expected_len == 0u32 {
             return DecodeStep.NeedMore
         }
-        self.fail_or_replace(self.start_offset, 0u32)
+        let start_off = self.start_offset
+        self.fail_or_replace(start_off, 0u32)
     }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 encoding into caller buffers
+// ---------------------------------------------------------------------------
+
+/// Returns the encoded UTF-8 byte length (`1..=4`) for a valid Unicode scalar value,
+/// or `None` for UTF-16 surrogates (`0xD800..=0xDFFF`) and values above `0x10FFFF`.
+@no_alloc
+pub fn utf8_encoded_len(cp: u32) -> Option<usize> {
+    if cp <= 127u32 {
+        return Some(1usize)
+    }
+    if cp <= 2047u32 {
+        return Some(2usize)
+    }
+    if cp >= 55296u32 && cp <= 57343u32 {
+        return None
+    }
+    if cp <= 65535u32 {
+        return Some(3usize)
+    }
+    if cp <= 1114111u32 {
+        return Some(4usize)
+    }
+    None
+}
+
+/// Encodes a Unicode scalar `cp` into `dst[dst_start..]`, returning bytes written (`1..=4`).
+/// Rejects invalid scalars and insufficient buffer capacity without mutating `dst`.
+@no_alloc
+pub fn encode_utf8_scalar(cp: u32, mut dst: [u8], dst_start: usize) -> Result<usize, EncodeUtf8Error> {
+    let needed = match utf8_encoded_len(cp) {
+        .Some(n) => n,
+        .None => return Err(EncodeUtf8Error.InvalidScalar),
+    }
+    if dst_start > dst.len() || dst.len() - dst_start < needed {
+        return Err(EncodeUtf8Error.BufferTooSmall)
+    }
+    if needed == 1usize {
+        dst[dst_start] = u32_low_byte(cp)
+    } else if needed == 2usize {
+        dst[dst_start] = u32_low_byte(192u32 | (cp >> 6u32))
+        dst[dst_start + 1usize] = u32_low_byte(128u32 | (cp & 63u32))
+    } else if needed == 3usize {
+        dst[dst_start] = u32_low_byte(224u32 | (cp >> 12u32))
+        dst[dst_start + 1usize] = u32_low_byte(128u32 | ((cp >> 6u32) & 63u32))
+        dst[dst_start + 2usize] = u32_low_byte(128u32 | (cp & 63u32))
+    } else {
+        dst[dst_start] = u32_low_byte(240u32 | (cp >> 18u32))
+        dst[dst_start + 1usize] = u32_low_byte(128u32 | ((cp >> 12u32) & 63u32))
+        dst[dst_start + 2usize] = u32_low_byte(128u32 | ((cp >> 6u32) & 63u32))
+        dst[dst_start + 3usize] = u32_low_byte(128u32 | (cp & 63u32))
+    }
+    Ok(needed)
+}
+
+// ---------------------------------------------------------------------------
+// Byte and scalar slice iterators & slice validation/decoding
+// ---------------------------------------------------------------------------
+
+/// Freestanding byte-by-byte iterator over a sub-slice `[start..end]`.
+@copy
+pub struct ByteSliceIter {
+    pub pos: usize,
+    pub end: usize,
+}
+
+impl ByteSliceIter {
+    @no_alloc
+    pub fn new(start: usize, end: usize) -> ByteSliceIter {
+        let clamped_end = if end < start { start } else { end }
+        ByteSliceIter { pos: start, end: clamped_end }
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    @no_alloc
+    pub fn peek(self, src: [u8]) -> Option<u8> {
+        if self.pos >= self.end || self.pos >= src.len() {
+            return None
+        }
+        Some(src[self.pos])
+    }
+
+    @no_alloc
+    pub fn next(mut self, src: [u8]) -> Option<u8> {
+        if self.pos >= self.end || self.pos >= src.len() {
+            return None
+        }
+        let b = src[self.pos]
+        self.pos = self.pos + 1usize
+        Some(b)
+    }
+}
+
+/// Freestanding Unicode scalar iterator over a `[u8]` slice `[start..end]`.
+/// Uses the exact same state transitions as incremental `Utf8Decoder` so slice
+/// iteration and arbitrary chunk streaming are guaranteed equivalent.
+@copy
+pub struct Utf8SliceIter {
+    pub pos: usize,
+    pub end: usize,
+    pub dec: Utf8Decoder,
+    pub finished: bool,
+}
+
+impl Utf8SliceIter {
+    @no_alloc
+    pub fn new(start: usize, end: usize, policy: Utf8Policy) -> Utf8SliceIter {
+        let clamped_end = if end < start { start } else { end }
+        Utf8SliceIter {
+            pos: start,
+            end: clamped_end,
+            dec: Utf8Decoder.new(policy),
+            finished: false,
+        }
+    }
+
+    /// Advances to the next decoded scalar or strict UTF-8 error, or `None` at EOF.
+    @no_alloc
+    pub fn next_scalar(mut self, src: [u8]) -> Option<Result<u32, Utf8Error>> {
+        let lim = if self.end > src.len() { src.len() } else { self.end }
+        loop {
+            if self.dec.has_pending {
+                match self.dec.drain_pending() {
+                    .Codepoint(cp) => return Some(Ok(cp)),
+                    .Invalid(err) => return Some(Err(err)),
+                    .NeedMore => {},
+                }
+            }
+            if self.pos < lim {
+                let b = src[self.pos]
+                self.pos = self.pos + 1usize
+                match self.dec.feed_byte(b.to_u32()) {
+                    .Codepoint(cp) => return Some(Ok(cp)),
+                    .Invalid(err) => return Some(Err(err)),
+                    .NeedMore => {},
+                }
+            } else {
+                if self.finished {
+                    return None
+                }
+                self.finished = true
+                match self.dec.finish() {
+                    .Codepoint(cp) => return Some(Ok(cp)),
+                    .Invalid(err) => return Some(Err(err)),
+                    .NeedMore => return None,
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Validates `bytes[start..end]` as strict UTF-8 and returns the exact scalar count.
+@no_alloc
+pub fn validate_utf8_slice(bytes: [u8], start: usize, end: usize) -> Result<usize, Utf8Error> {
+    let lim = if end > bytes.len() { bytes.len() } else { end }
+    if start >= lim {
+        return Ok(0usize)
+    }
+    let mut expected = 0u32
+    let mut seen = 0u32
+    let mut cp = 0u32
+    let mut seq_start = 0u64
+    let mut scalars = 0usize
+    let mut i = start
+    while i < lim {
+        let b = bytes[i].to_u32()
+        let rel_off = (i - start).to_u64()
+        if expected == 0u32 {
+            if b <= 127u32 {
+                scalars = scalars + 1usize
+            } else if b >= 194u32 && b <= 223u32 {
+                expected = 2u32
+                seen = 1u32
+                cp = b & 31u32
+                seq_start = rel_off
+            } else if b >= 224u32 && b <= 239u32 {
+                expected = 3u32
+                seen = 1u32
+                cp = b & 15u32
+                seq_start = rel_off
+            } else if b >= 240u32 && b <= 244u32 {
+                expected = 4u32
+                seen = 1u32
+                cp = b & 7u32
+                seq_start = rel_off
+            } else {
+                return Err(Utf8Error { byte_offset: rel_off, invalid_byte: b })
+            }
+        } else {
+            if b < 128u32 || b > 191u32 {
+                return Err(Utf8Error { byte_offset: seq_start, invalid_byte: b })
+            }
+            cp = (cp << 6u32) | (b & 63u32)
+            seen = seen + 1u32
+            if seen == expected {
+                let valid = if expected == 2u32 {
+                    cp >= 128u32
+                } else if expected == 3u32 {
+                    cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
+                } else {
+                    cp >= 65536u32 && cp <= 1114111u32
+                }
+                if !valid {
+                    return Err(Utf8Error { byte_offset: seq_start, invalid_byte: b })
+                }
+                expected = 0u32
+                seen = 0u32
+                cp = 0u32
+                scalars = scalars + 1usize
+            }
+        }
+        i = i + 1usize
+    }
+    if expected > 0u32 {
+        return Err(Utf8Error { byte_offset: seq_start, invalid_byte: 0u32 })
+    }
+    Ok(scalars)
+}
+
+/// Decodes `bytes[start..end]` into caller scalar buffer `out` under `policy` (`Strict` or `Replace`).
+/// Exact slice counterpart to streaming `Utf8Decoder`.
+@no_alloc
+pub fn decode_utf8_slice(
+    bytes: [u8],
+    start: usize,
+    end: usize,
+    policy: Utf8Policy,
+    mut out: [u32],
+) -> Result<usize, SliceUtf8Error> {
+    let lim = if end > bytes.len() { bytes.len() } else { end }
+    if start >= lim {
+        return Ok(0usize)
+    }
+    let mut expected = 0u32
+    let mut seen = 0u32
+    let mut cp = 0u32
+    let mut seq_start = 0u64
+    let mut out_len = 0usize
+    let mut i = start
+    let mut has_pending = false
+    let mut pending_byte = 0u32
+    let mut pending_off = 0u64
+
+    while i < lim || has_pending {
+        let b = if has_pending {
+            has_pending = false
+            pending_byte
+        } else {
+            let v = bytes[i].to_u32()
+            pending_off = (i - start).to_u64()
+            i = i + 1usize
+            v
+        }
+        let rel_off = pending_off
+
+        if expected == 0u32 {
+            if b <= 127u32 {
+                if out_len >= out.len() {
+                    return Err(SliceUtf8Error.BufferTooSmall)
+                }
+                out[out_len] = b
+                out_len = out_len + 1usize
+            } else if b >= 194u32 && b <= 223u32 {
+                expected = 2u32
+                seen = 1u32
+                cp = b & 31u32
+                seq_start = rel_off
+            } else if b >= 224u32 && b <= 239u32 {
+                expected = 3u32
+                seen = 1u32
+                cp = b & 15u32
+                seq_start = rel_off
+            } else if b >= 240u32 && b <= 244u32 {
+                expected = 4u32
+                seen = 1u32
+                cp = b & 7u32
+                seq_start = rel_off
+            } else {
+                match policy {
+                    .Strict => return Err(SliceUtf8Error.InvalidUtf8(Utf8Error { byte_offset: rel_off, invalid_byte: b })),
+                    .Replace => {
+                        if out_len >= out.len() {
+                            return Err(SliceUtf8Error.BufferTooSmall)
+                        }
+                        out[out_len] = REPLACEMENT_CHAR
+                        out_len = out_len + 1usize
+                    },
+                }
+            }
+        } else if b < 128u32 || b > 191u32 {
+            let err_off = seq_start
+            expected = 0u32
+            seen = 0u32
+            cp = 0u32
+            has_pending = true
+            pending_byte = b
+            pending_off = rel_off
+            match policy {
+                .Strict => return Err(SliceUtf8Error.InvalidUtf8(Utf8Error { byte_offset: err_off, invalid_byte: b })),
+                .Replace => {
+                    if out_len >= out.len() {
+                        return Err(SliceUtf8Error.BufferTooSmall)
+                    }
+                    out[out_len] = REPLACEMENT_CHAR
+                    out_len = out_len + 1usize
+                },
+            }
+        } else {
+            cp = (cp << 6u32) | (b & 63u32)
+            seen = seen + 1u32
+            if seen == expected {
+                let valid = if expected == 2u32 {
+                    cp >= 128u32
+                } else if expected == 3u32 {
+                    cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
+                } else {
+                    cp >= 65536u32 && cp <= 1114111u32
+                }
+                let final_cp = cp
+                let err_off = seq_start
+                expected = 0u32
+                seen = 0u32
+                cp = 0u32
+                if !valid {
+                    match policy {
+                        .Strict => return Err(SliceUtf8Error.InvalidUtf8(Utf8Error { byte_offset: err_off, invalid_byte: b })),
+                        .Replace => {
+                            if out_len >= out.len() {
+                                return Err(SliceUtf8Error.BufferTooSmall)
+                            }
+                            out[out_len] = REPLACEMENT_CHAR
+                            out_len = out_len + 1usize
+                        },
+                    }
+                } else {
+                    if out_len >= out.len() {
+                        return Err(SliceUtf8Error.BufferTooSmall)
+                    }
+                    out[out_len] = final_cp
+                    out_len = out_len + 1usize
+                }
+            }
+        }
+    }
+
+    if expected > 0u32 {
+        match policy {
+            .Strict => return Err(SliceUtf8Error.InvalidUtf8(Utf8Error { byte_offset: seq_start, invalid_byte: 0u32 })),
+            .Replace => {
+                if out_len >= out.len() {
+                    return Err(SliceUtf8Error.BufferTooSmall)
+                }
+                out[out_len] = REPLACEMENT_CHAR
+                out_len = out_len + 1usize
+            },
+        }
+    }
+    Ok(out_len)
+}
+
+// ---------------------------------------------------------------------------
+// Escaping & unescaping into caller-owned `[u8]` buffers (`@no_alloc`)
+// ---------------------------------------------------------------------------
+
+@no_alloc
+fn push_out(mut dst: [u8], pos: usize, b: u8) -> Result<usize, EscapeError> {
+    if pos >= dst.len() {
+        return Err(EscapeError { offset: pos, kind: .BufferTooSmall })
+    }
+    dst[pos] = b
+    Ok(pos + 1usize)
+}
+
+@no_alloc
+fn validate_utf8_offset_usize(src: [u8], start: usize, lim: usize) -> Option<usize> {
+    let mut expected = 0u32
+    let mut seen = 0u32
+    let mut cp = 0u32
+    let mut seq_start = start
+    let mut i = start
+    while i < lim {
+        let b = src[i].to_u32()
+        if expected == 0u32 {
+            if b <= 127u32 {
+            } else if b >= 194u32 && b <= 223u32 {
+                expected = 2u32
+                seen = 1u32
+                cp = b & 31u32
+                seq_start = i
+            } else if b >= 224u32 && b <= 239u32 {
+                expected = 3u32
+                seen = 1u32
+                cp = b & 15u32
+                seq_start = i
+            } else if b >= 240u32 && b <= 244u32 {
+                expected = 4u32
+                seen = 1u32
+                cp = b & 7u32
+                seq_start = i
+            } else {
+                return Some(i)
+            }
+        } else {
+            if b < 128u32 || b > 191u32 {
+                return Some(seq_start)
+            }
+            cp = (cp << 6u32) | (b & 63u32)
+            seen = seen + 1u32
+            if seen == expected {
+                let valid = if expected == 2u32 {
+                    cp >= 128u32
+                } else if expected == 3u32 {
+                    cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
+                } else {
+                    cp >= 65536u32 && cp <= 1114111u32
+                }
+                if !valid {
+                    return Some(seq_start)
+                }
+                expected = 0u32
+                seen = 0u32
+                cp = 0u32
+            }
+        }
+        i = i + 1usize
+    }
+    if expected > 0u32 {
+        return Some(seq_start)
+    }
+    None
+}
+
+/// Escapes valid UTF-8 `src[start..end]` as a JSON string body (without surrounding quotes)
+/// into `dst[dst_start..]`. Escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all other
+/// control chars `< 0x20` as `\u00XX`. Rejects invalid UTF-8 and buffer overflow.
+@no_alloc
+pub fn escape_json_bytes(
+    src: [u8],
+    start: usize,
+    end: usize,
+    mut dst: [u8],
+    dst_start: usize,
+) -> Result<usize, EscapeError> {
+    let lim = if end > src.len() { src.len() } else { end }
+    if start >= lim {
+        return Ok(0usize)
+    }
+    match validate_utf8_offset_usize(src, start, lim) {
+        .Some(off) => return Err(EscapeError { offset: off, kind: .InvalidUtf8 }),
+        .None => {},
+    }
+    let mut out_pos = dst_start
+    let mut i = start
+    while i < lim {
+        let b = src[i]
+        if b == 34u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 34u8)?
+        } else if b == 92u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+        } else if b == 8u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 98u8)?
+        } else if b == 12u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 102u8)?
+        } else if b == 10u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 110u8)?
+        } else if b == 13u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 114u8)?
+        } else if b == 9u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 116u8)?
+        } else if b < 32u8 {
+            let bu = b.to_u32()
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 117u8)?
+            out_pos = push_out(mut dst, out_pos, 48u8)?
+            out_pos = push_out(mut dst, out_pos, 48u8)?
+            out_pos = push_out(mut dst, out_pos, hex_nibble_lower(bu >> 4u32))?
+            out_pos = push_out(mut dst, out_pos, hex_nibble_lower(bu & 15u32))?
+        } else {
+            out_pos = push_out(mut dst, out_pos, b)?
+        }
+        i = i + 1usize
+    }
+    Ok(out_pos - dst_start)
+}
+
+@no_alloc
+fn parse_hex4(src: [u8], pos: usize, lim: usize) -> Result<u32, EscapeError> {
+    if pos + 4usize > lim {
+        return Err(EscapeError { offset: pos, kind: .IncompleteEscape })
+    }
+    let d0 = parse_hex_digit(src[pos])
+    if d0 >= 16u32 {
+        return Err(EscapeError { offset: pos, kind: .InvalidHex })
+    }
+    let d1 = parse_hex_digit(src[pos + 1usize])
+    if d1 >= 16u32 {
+        return Err(EscapeError { offset: pos + 1usize, kind: .InvalidHex })
+    }
+    let d2 = parse_hex_digit(src[pos + 2usize])
+    if d2 >= 16u32 {
+        return Err(EscapeError { offset: pos + 2usize, kind: .InvalidHex })
+    }
+    let d3 = parse_hex_digit(src[pos + 3usize])
+    if d3 >= 16u32 {
+        return Err(EscapeError { offset: pos + 3usize, kind: .InvalidHex })
+    }
+    Ok((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+/// Strictly unescapes a JSON string body `src[start..end]` (without surrounding quotes)
+/// into `dst[dst_start..]`. Supports `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`,
+/// `\uXXXX`, and UTF-16 surrogate pairs (`\uD800..=\uDBFF` followed by `\uDC00..=\uDFFF`).
+/// Rejects unescaped control chars `< 0x20`, unknown escapes, invalid hex, lone surrogates,
+/// and invalid raw UTF-8.
+@no_alloc
+pub fn unescape_json_bytes(
+    src: [u8],
+    start: usize,
+    end: usize,
+    mut dst: [u8],
+    dst_start: usize,
+) -> Result<usize, EscapeError> {
+    let lim = if end > src.len() { src.len() } else { end }
+    if start >= lim {
+        return Ok(0usize)
+    }
+    match validate_utf8_offset_usize(src, start, lim) {
+        .Some(off) => return Err(EscapeError { offset: off, kind: .InvalidUtf8 }),
+        .None => {},
+    }
+    let mut out_pos = dst_start
+    let mut i = start
+    while i < lim {
+        let b = src[i]
+        if b < 32u8 {
+            return Err(EscapeError { offset: i, kind: .UnescapedControl })
+        }
+        if b != 92u8 {
+            out_pos = push_out(mut dst, out_pos, b)?
+            i = i + 1usize
+            continue
+        }
+        if i + 1usize >= lim {
+            return Err(EscapeError { offset: i, kind: .IncompleteEscape })
+        }
+        let esc = src[i + 1usize]
+        if esc == 34u8 {
+            out_pos = push_out(mut dst, out_pos, 34u8)?
+            i = i + 2usize
+        } else if esc == 92u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            i = i + 2usize
+        } else if esc == 47u8 {
+            out_pos = push_out(mut dst, out_pos, 47u8)?
+            i = i + 2usize
+        } else if esc == 98u8 {
+            out_pos = push_out(mut dst, out_pos, 8u8)?
+            i = i + 2usize
+        } else if esc == 102u8 {
+            out_pos = push_out(mut dst, out_pos, 12u8)?
+            i = i + 2usize
+        } else if esc == 110u8 {
+            out_pos = push_out(mut dst, out_pos, 10u8)?
+            i = i + 2usize
+        } else if esc == 114u8 {
+            out_pos = push_out(mut dst, out_pos, 13u8)?
+            i = i + 2usize
+        } else if esc == 116u8 {
+            out_pos = push_out(mut dst, out_pos, 9u8)?
+            i = i + 2usize
+        } else if esc == 117u8 {
+            let u1 = parse_hex4(src, i + 2usize, lim)?
+            i = i + 6usize
+            let scalar = if u1 >= 55296u32 && u1 <= 56319u32 {
+                // High surrogate: must be immediately followed by `\u` + low surrogate.
+                if i + 6usize > lim || src[i] != 92u8 || src[i + 1usize] != 117u8 {
+                    return Err(EscapeError { offset: i - 6usize, kind: .LoneSurrogate })
+                }
+                let u2 = parse_hex4(src, i + 2usize, lim)?
+                if u2 < 56320u32 || u2 > 57343u32 {
+                    return Err(EscapeError { offset: i, kind: .LoneSurrogate })
+                }
+                i = i + 6usize
+                65536u32 + ((u1 - 55296u32) << 10u32) + (u2 - 56320u32)
+            } else if u1 >= 56320u32 && u1 <= 57343u32 {
+                return Err(EscapeError { offset: i - 6usize, kind: .LoneSurrogate })
+            } else {
+                u1
+            }
+            match encode_utf8_scalar(scalar, mut dst, out_pos) {
+                Ok(n) => { out_pos = out_pos + n },
+                Err(_) => return Err(EscapeError { offset: out_pos, kind: .BufferTooSmall }),
+            }
+        } else {
+            return Err(EscapeError { offset: i + 1usize, kind: .InvalidEscape })
+        }
+    }
+    Ok(out_pos - dst_start)
+}
+
+/// Escapes arbitrary raw bytes (even invalid UTF-8) into printable ASCII (`\n`, `\r`, `\t`,
+/// `\"`, `\\`, or `\xHH`) into `dst[dst_start..]`.
+@no_alloc
+pub fn escape_ascii_bytes(
+    src: [u8],
+    start: usize,
+    end: usize,
+    mut dst: [u8],
+    dst_start: usize,
+) -> Result<usize, EscapeError> {
+    let lim = if end > src.len() { src.len() } else { end }
+    let mut out_pos = dst_start
+    let mut i = start
+    while i < lim {
+        let b = src[i]
+        if b == 34u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 34u8)?
+        } else if b == 92u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+        } else if b == 10u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 110u8)?
+        } else if b == 13u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 114u8)?
+        } else if b == 9u8 {
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 116u8)?
+        } else if b >= 32u8 && b <= 126u8 {
+            out_pos = push_out(mut dst, out_pos, b)?
+        } else {
+            let bu = b.to_u32()
+            out_pos = push_out(mut dst, out_pos, 92u8)?
+            out_pos = push_out(mut dst, out_pos, 120u8)?
+            out_pos = push_out(mut dst, out_pos, hex_nibble_lower(bu >> 4u32))?
+            out_pos = push_out(mut dst, out_pos, hex_nibble_lower(bu & 15u32))?
+        }
+        i = i + 1usize
+    }
+    Ok(out_pos - dst_start)
 }
 
 test "decodes split 4-byte emoji across 1-byte chunks" {
     // U+1F600 (😀) = F0 9F 98 80
     let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
-    match dec.feed_byte(0xf0u32) {
+    match dec.feed_byte(240u32) {
         .NeedMore => {},
         _ => { assert false },
     }
-    match dec.feed_byte(0x9fu32) {
+    match dec.feed_byte(159u32) {
         .NeedMore => {},
         _ => { assert false },
     }
     assert dec.is_mid_sequence()
-    match dec.feed_byte(0x98u32) {
+    match dec.feed_byte(152u32) {
         .NeedMore => {},
         _ => { assert false },
     }
-    match dec.feed_byte(0x80u32) {
-        .Codepoint(cp) => { assert cp == 0x1f600u32 },
+    match dec.feed_byte(128u32) {
+        .Codepoint(cp) => { assert cp == 128512u32 },
         _ => { assert false },
     }
     assert !dec.is_mid_sequence()
@@ -209,17 +972,17 @@ test "decodes split 4-byte emoji across 1-byte chunks" {
 
 test "strict mode reports exact byte offset and rejects overlong/surrogates" {
     let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
-    let _ = dec.feed_byte(0x61u32) // 'a' at offset 0
-    match dec.feed_byte(0xc0u32) {
-        .Invalid(err) => { assert err.byte_offset == 1u64 && err.invalid_byte == 0xc0u32 },
+    let _ = dec.feed_byte(97u32) // 'a' at offset 0
+    match dec.feed_byte(192u32) {
+        .Invalid(err) => { assert err.byte_offset == 1u64 && err.invalid_byte == 192u32 },
         _ => { assert false },
     }
 
     // Surrogate U+D800 = ED A0 80
     let mut sd = Utf8Decoder.new(Utf8Policy.Strict)
-    let _ = sd.feed_byte(0xedu32)
-    let _ = sd.feed_byte(0xa0u32)
-    match sd.feed_byte(0x80u32) {
+    let _ = sd.feed_byte(237u32)
+    let _ = sd.feed_byte(160u32)
+    match sd.feed_byte(128u32) {
         .Invalid(err) => { assert err.byte_offset == 0u64 },
         _ => { assert false },
     }
@@ -227,10 +990,42 @@ test "strict mode reports exact byte offset and rejects overlong/surrogates" {
 
 test "replacement policy emits U+FFFD on truncated EOF sequence" {
     let mut dec = Utf8Decoder.new(Utf8Policy.Replace)
-    let _ = dec.feed_byte(0xe2u32)
-    let _ = dec.feed_byte(0x82u32)
+    let _ = dec.feed_byte(226u32)
+    let _ = dec.feed_byte(130u32)
     match dec.finish() {
         .Codepoint(cp) => { assert cp == REPLACEMENT_CHAR },
         _ => { assert false },
+    }
+}
+
+test "encode_utf8_scalar and json escape/unescape surrogate pair round-trip" {
+    let mut enc = [0u8; 4]
+    match encode_utf8_scalar(128512u32, mut enc, 0usize) {
+        Ok(n) => {
+            assert n == 4usize
+            assert enc[0] == 240u8 && enc[1] == 159u8 && enc[2] == 152u8 && enc[3] == 128u8
+        },
+        Err(_) => { assert false },
+    }
+    // Surrogate rejected by encoder.
+    match encode_utf8_scalar(55296u32, mut enc, 0usize) {
+        Err(.InvalidScalar) => {},
+        _ => { assert false },
+    }
+    // Unescape "\uD83D\uDE00" -> F0 9F 98 80
+    let sur = [92u8, 117u8, 68u8, 56u8, 51u8, 68u8, 92u8, 117u8, 68u8, 69u8, 48u8, 48u8]
+    let mut out = [0u8; 8]
+    match unescape_json_bytes(sur, 0usize, 12usize, mut out, 0usize) {
+        Ok(n) => {
+            assert n == 4usize
+            assert out[0] == 240u8 && out[1] == 159u8 && out[2] == 152u8 && out[3] == 128u8
+        },
+        Err(_) => { assert false },
+    }
+    // Lone high surrogate rejected.
+    let lone = [92u8, 117u8, 68u8, 56u8, 51u8, 68u8]
+    match unescape_json_bytes(lone, 0usize, 6usize, mut out, 0usize) {
+        Err(e) => { assert e.kind == .LoneSurrogate },
+        Ok(_) => { assert false },
     }
 }

@@ -1,0 +1,2187 @@
+//! Shared Lens Local Log Inspector Core Library (`packages/lens_core`).
+//! Implements the frozen `lens-contract-v1` specification (`packages/lens_core/CONTRACT.md`):
+//! - Strict RFC 3629 UTF-8 + RFC 8259 JSON Lines record parser with exact line/byte offsets,
+//!   duplicate top-level key rejection, bounded nesting (depth <= 16), and 64 KiB record limit
+//! - Deterministic FNV-1a-32 non-zero `component_id` hashing
+//! - SoA `table<LogRow>` hot numeric columns keeping raw message bytes out of the hot scan
+//! - Severity bitmask, component, and inclusive time-window filter predicates
+//! - Fixed-bucket time histogram bins with exact bin-to-window selection invariants
+//! - Deterministic ascending selection pagination and FNV-1a-64 selection digest
+//! - Unified `@export` C11/C++17 and freestanding WASM32/TypeScript ABI surface
+
+@!budget(gzip_kb <= 50)
+
+pub const LENS_CONTRACT_VERSION: u32 = 1u32
+pub const LENS_MAX_RECORD_BYTES: u32 = 65536u32
+pub const LENS_MAX_JSON_DEPTH: u32 = 16u32
+pub const LENS_MAX_OBJECT_KEYS: u32 = 64u32
+pub const LENS_MAX_TS_MS: u64 = 9223372036854775807u64
+
+pub const LEVEL_DEBUG: u32 = 0u32
+pub const LEVEL_INFO: u32 = 1u32
+pub const LEVEL_WARN: u32 = 2u32
+pub const LEVEL_ERROR: u32 = 3u32
+
+pub const LEVEL_MASK_DEBUG: u32 = 1u32
+pub const LEVEL_MASK_INFO: u32 = 2u32
+pub const LEVEL_MASK_WARN: u32 = 4u32
+pub const LEVEL_MASK_ERROR: u32 = 8u32
+pub const LEVEL_MASK_ALL: u32 = 15u32
+
+pub const STATUS_OK: u32 = 0u32
+pub const ERR_EMPTY_LINE: u32 = 1u32
+pub const ERR_RECORD_TOO_LONG: u32 = 2u32
+pub const ERR_INVALID_UTF8: u32 = 3u32
+pub const ERR_NOT_OBJECT: u32 = 4u32
+pub const ERR_MALFORMED_JSON: u32 = 5u32
+pub const ERR_NESTING_TOO_DEEP: u32 = 6u32
+pub const ERR_DUPLICATE_KEY: u32 = 7u32
+pub const ERR_MISSING_FIELD: u32 = 8u32
+pub const ERR_INVALID_TS: u32 = 9u32
+pub const ERR_INVALID_LEVEL: u32 = 10u32
+pub const ERR_INVALID_COMPONENT: u32 = 11u32
+pub const ERR_INVALID_MSG: u32 = 12u32
+pub const ERR_TRAILING_DATA: u32 = 13u32
+pub const ERR_BUFFER_TOO_SHORT: u32 = 14u32
+
+pub const FIELD_RECORD: u32 = 0u32
+pub const FIELD_TS_MS: u32 = 1u32
+pub const FIELD_LEVEL: u32 = 2u32
+pub const FIELD_COMPONENT: u32 = 3u32
+pub const FIELD_MSG: u32 = 4u32
+pub const FIELD_EXTRA: u32 = 5u32
+
+const FNV32_OFFSET_BASIS: u32 = 2166136261u32
+const FNV32_PRIME: u32 = 16777619u32
+const FNV64_OFFSET_BASIS: u64 = 14695981039346656037u64
+const FNV64_PRIME: u64 = 1099511628211u64
+
+/// Hot numeric row stored in SoA `table<LogRow>` columns.
+/// Raw message and component bytes stay outside the hot scan, referenced by byte offsets.
+@copy
+pub struct LogRow {
+    pub ts_ms: u64,
+    pub byte_offset: u64,
+    pub line_num: u64,
+    pub level: u32,
+    pub component_id: u32,
+    pub byte_len: u32,
+    pub comp_offset: u32,
+    pub comp_len: u32,
+    pub msg_offset: u32,
+    pub msg_len: u32,
+}
+
+/// Complete parse outcome (record fields on `status == STATUS_OK`, or exact diagnostic span).
+@copy
+pub struct ParseRecordResult {
+    pub ts_ms: u64,
+    pub byte_offset: u64,
+    pub line_num: u64,
+    pub error_byte_offset: u64,
+    pub status: u32,
+    pub error_field: u32,
+    pub level: u32,
+    pub component_id: u32,
+    pub byte_len: u32,
+    pub comp_offset: u32,
+    pub comp_len: u32,
+    pub msg_offset: u32,
+    pub msg_len: u32,
+    pub reserved: u32,
+}
+
+/// Aggregate summary over matching rows in a query window.
+@copy
+pub struct QuerySummary {
+    pub matched_payload_bytes: u64,
+    pub matched_export_bytes: u64,
+    pub min_ts_ms: u64,
+    pub max_ts_ms: u64,
+    pub selection_digest: u64,
+    pub total_rows: u32,
+    pub matched_rows: u32,
+    pub debug_count: u32,
+    pub info_count: u32,
+    pub warn_count: u32,
+    pub error_count: u32,
+}
+
+/// 16-bin slice of a fixed-bucket time histogram starting at `bin_offset`.
+@copy
+pub struct HistogramBlock16 {
+    pub bin_offset: u32,
+    pub bin_count: u32,
+    pub total_matched: u32,
+    pub out_of_range: u32,
+    pub b0: u32,
+    pub b1: u32,
+    pub b2: u32,
+    pub b3: u32,
+    pub b4: u32,
+    pub b5: u32,
+    pub b6: u32,
+    pub b7: u32,
+    pub b8: u32,
+    pub b9: u32,
+    pub b10: u32,
+    pub b11: u32,
+    pub b12: u32,
+    pub b13: u32,
+    pub b14: u32,
+    pub b15: u32,
+}
+
+/// Paginated deterministic row indices (0-based dense indices in ascending order).
+@copy
+pub struct SelectionPage16 {
+    pub match_offset: u32,
+    pub page_count: u32,
+    pub total_matched: u32,
+    pub reserved: u32,
+    pub i0: u32,
+    pub i1: u32,
+    pub i2: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+    pub i8: u32,
+    pub i9: u32,
+    pub i10: u32,
+    pub i11: u32,
+    pub i12: u32,
+    pub i13: u32,
+    pub i14: u32,
+    pub i15: u32,
+}
+
+/// Slime-native filter configuration for `LogStore` queries.
+@copy
+pub struct FilterSpec {
+    pub level_mask: u32,
+    pub component_id: u32,
+    pub win_start_ms: u64,
+    pub win_end_ms: u64,
+}
+
+impl FilterSpec {
+    @no_alloc
+    pub fn all() -> FilterSpec {
+        FilterSpec {
+            level_mask: LEVEL_MASK_ALL,
+            component_id: 0u32,
+            win_start_ms: 0u64,
+            win_end_ms: LENS_MAX_TS_MS,
+        }
+    }
+}
+
+/// Slime-native SoA log store wrapping `table<LogRow>`.
+pub struct LogStore {
+    pub rows: table<LogRow>,
+    pub error_count: u32,
+    pub max_capacity: u32,
+}
+
+pub fn log_store_new(cap: u32) -> LogStore {
+    LogStore {
+        rows: table.<LogRow>.with_capacity(cap),
+        error_count: 0u32,
+        max_capacity: cap,
+    }
+}
+
+pub fn log_store_ingest(mut store: LogStore, rec: ParseRecordResult) -> bool {
+    if rec.status != STATUS_OK {
+        store.error_count = store.error_count.saturating_add(1u32)
+        return false
+    }
+    let row = LogRow {
+        ts_ms: rec.ts_ms,
+        byte_offset: rec.byte_offset,
+        line_num: rec.line_num,
+        level: rec.level,
+        component_id: rec.component_id,
+        byte_len: rec.byte_len,
+        comp_offset: rec.comp_offset,
+        comp_len: rec.comp_len,
+        msg_offset: rec.msg_offset,
+        msg_len: rec.msg_len,
+    }
+    match store.rows.try_insert(row) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// Applies the active filter in-place via stable SoA `retain_mut` compaction.
+pub fn log_store_filter_in_place(mut store: LogStore, filter: FilterSpec) {
+    let mask = filter.level_mask
+    let cid = filter.component_id
+    let ws = filter.win_start_ms
+    let we = filter.win_end_ms
+    store.rows.retain_mut(|mut r| {
+        matches_filter(r.ts_ms, r.level, r.component_id, mask, cid, ws, we)
+    })
+}
+
+/// Computes aggregate summary and deterministic FNV-1a-64 digest over SoA rows.
+pub fn log_store_summary(mut store: LogStore, filter: FilterSpec) -> QuerySummary {
+    let mut total_rows = 0u32
+    let mut matched_rows = 0u32
+    let mut debug_count = 0u32
+    let mut info_count = 0u32
+    let mut warn_count = 0u32
+    let mut error_count = 0u32
+    let mut matched_payload_bytes = 0u64
+    let mut matched_export_bytes = 0u64
+    let mut min_ts = 0u64
+    let mut max_ts = 0u64
+    let mut digest = FNV64_OFFSET_BASIS
+
+    for _, r in store.rows {
+        total_rows = total_rows.saturating_add(1u32)
+        if matches_filter(r.ts_ms, r.level, r.component_id, filter.level_mask, filter.component_id, filter.win_start_ms, filter.win_end_ms) {
+            if matched_rows == 0u32 {
+                min_ts = r.ts_ms
+                max_ts = r.ts_ms
+            } else {
+                if r.ts_ms < min_ts {
+                    min_ts = r.ts_ms
+                }
+                if r.ts_ms > max_ts {
+                    max_ts = r.ts_ms
+                }
+            }
+            matched_rows = matched_rows.saturating_add(1u32)
+            if r.level == LEVEL_DEBUG {
+                debug_count = debug_count.saturating_add(1u32)
+            } else if r.level == LEVEL_INFO {
+                info_count = info_count.saturating_add(1u32)
+            } else if r.level == LEVEL_WARN {
+                warn_count = warn_count.saturating_add(1u32)
+            } else if r.level == LEVEL_ERROR {
+                error_count = error_count.saturating_add(1u32)
+            }
+            let bl = r.byte_len.to_u64()
+            matched_payload_bytes = matched_payload_bytes.saturating_add(bl)
+            matched_export_bytes = matched_export_bytes.saturating_add(bl.saturating_add(1u64))
+            digest = digest_row(digest, r.line_num, r.ts_ms, r.level, r.component_id, r.byte_offset, r.byte_len)
+        }
+    }
+
+    QuerySummary {
+        matched_payload_bytes,
+        matched_export_bytes,
+        min_ts_ms: min_ts,
+        max_ts_ms: max_ts,
+        selection_digest: digest,
+        total_rows,
+        matched_rows,
+        debug_count,
+        info_count,
+        warn_count,
+        error_count,
+    }
+}
+
+/// Computes a 16-bin histogram block over matching SoA rows.
+pub fn log_store_histogram_block16(
+    mut store: LogStore,
+    filter: FilterSpec,
+    hist_start_ms: u64,
+    bucket_width_ms: u64,
+    bin_count: u32,
+    bin_offset: u32,
+) -> HistogramBlock16 {
+    let mut bins = [0u32; 16]
+    let mut total_matched = 0u32
+    let mut out_of_range = 0u32
+    for _, r in store.rows {
+        if matches_filter(r.ts_ms, r.level, r.component_id, filter.level_mask, filter.component_id, filter.win_start_ms, filter.win_end_ms) {
+            total_matched = total_matched.saturating_add(1u32)
+            let idx = histogram_bin_index(r.ts_ms, hist_start_ms, bucket_width_ms, bin_count)
+            if idx < 0 {
+                out_of_range = out_of_range.saturating_add(1u32)
+            } else {
+                let uidx = idx.to_u32()
+                if uidx >= bin_offset {
+                    let rel = uidx - bin_offset
+                    if rel < 16u32 {
+                        let ri = rel.to_usize()
+                        bins[ri] = bins[ri].saturating_add(1u32)
+                    }
+                }
+            }
+        }
+    }
+    make_hist_block16(bin_offset, bin_count, total_matched, out_of_range, bins)
+}
+
+/// Returns up to 16 dense row indices matching `filter` starting at `match_offset`.
+pub fn log_store_select_page16(mut store: LogStore, filter: FilterSpec, match_offset: u32) -> SelectionPage16 {
+    let mut out = [0u32; 16]
+    let mut page_count = 0u32
+    let mut total_matched = 0u32
+    let mut dense_idx = 0u32
+    for _, r in store.rows {
+        if matches_filter(r.ts_ms, r.level, r.component_id, filter.level_mask, filter.component_id, filter.win_start_ms, filter.win_end_ms) {
+            if total_matched >= match_offset && page_count < 16u32 {
+                out[page_count.to_usize()] = dense_idx
+                page_count = page_count + 1u32
+            }
+            total_matched = total_matched.saturating_add(1u32)
+        }
+        dense_idx = dense_idx.saturating_add(1u32)
+    }
+    make_selection_page16(match_offset, page_count, total_matched, out)
+}
+
+// ============================================================================
+// Internal Byte Access, UTF-8 Validation & Hash Helpers (`@no_alloc`)
+// ============================================================================
+
+@no_alloc
+fn packed_words_needed(byte_len: u32) -> u32 {
+    if byte_len == 0u32 {
+        return 0u32
+    }
+    ((byte_len - 1u32) >> 2u32) + 1u32
+}
+
+@no_alloc
+fn read_byte(data: [u32], idx: u32, packed: bool) -> u32 {
+    if packed {
+        let word_idx = (idx >> 2u32).to_usize()
+        let shift = (idx & 3u32) << 3u32
+        (data[word_idx] >> shift) & 255u32
+    } else {
+        data[idx.to_usize()] & 255u32
+    }
+}
+
+@no_alloc
+fn fnv32_byte(h: u32, b: u32) -> u32 {
+    (h ^ (b & 255u32)).wrapping_mul(FNV32_PRIME)
+}
+
+@no_alloc
+fn fnv32_finalize_component(h: u32) -> u32 {
+    if h == 0u32 {
+        1u32
+    } else {
+        h
+    }
+}
+
+@no_alloc
+fn fnv64_byte(h: u64, b: u64) -> u64 {
+    (h ^ (b & 255u64)).wrapping_mul(FNV64_PRIME)
+}
+
+@no_alloc
+fn fnv64_u32_le(h: u64, v: u32) -> u64 {
+    let mut x = h
+    x = fnv64_byte(x, (v & 255u32).to_u64())
+    x = fnv64_byte(x, ((v >> 8u32) & 255u32).to_u64())
+    x = fnv64_byte(x, ((v >> 16u32) & 255u32).to_u64())
+    x = fnv64_byte(x, ((v >> 24u32) & 255u32).to_u64())
+    x
+}
+
+@no_alloc
+fn fnv64_u64_le(h: u64, v: u64) -> u64 {
+    let mut x = h
+    x = fnv64_byte(x, v)
+    x = fnv64_byte(x, v.wrapping_shr(8u32))
+    x = fnv64_byte(x, v.wrapping_shr(16u32))
+    x = fnv64_byte(x, v.wrapping_shr(24u32))
+    x = fnv64_byte(x, v.wrapping_shr(32u32))
+    x = fnv64_byte(x, v.wrapping_shr(40u32))
+    x = fnv64_byte(x, v.wrapping_shr(48u32))
+    x = fnv64_byte(x, v.wrapping_shr(56u32))
+    x
+}
+
+/// Validates strict RFC 3629 UTF-8 over `0..len`.
+/// Returns `-1` when valid, or the exact 0-based byte offset of the first invalid sequence.
+@no_alloc
+fn validate_utf8_impl(data: [u32], len: u32, packed: bool) -> i32 {
+    let mut i = 0u32
+    while i < len {
+        if !packed && data[i.to_usize()] > 255u32 {
+            return i.to_i32()
+        }
+        let b0 = read_byte(data, i, packed)
+        if b0 <= 127u32 {
+            i = i + 1u32
+        } else if b0 >= 194u32 && b0 <= 223u32 {
+            if i + 1u32 >= len {
+                return i.to_i32()
+            }
+            if !packed && data[(i + 1u32).to_usize()] > 255u32 {
+                return i.to_i32()
+            }
+            let b1 = read_byte(data, i + 1u32, packed)
+            if b1 < 128u32 || b1 > 191u32 {
+                return i.to_i32()
+            }
+            i = i + 2u32
+        } else if b0 >= 224u32 && b0 <= 239u32 {
+            if i + 2u32 >= len {
+                return i.to_i32()
+            }
+            if !packed && (data[(i + 1u32).to_usize()] > 255u32 || data[(i + 2u32).to_usize()] > 255u32) {
+                return i.to_i32()
+            }
+            let b1 = read_byte(data, i + 1u32, packed)
+            let b2 = read_byte(data, i + 2u32, packed)
+            if b1 < 128u32 || b1 > 191u32 || b2 < 128u32 || b2 > 191u32 {
+                return i.to_i32()
+            }
+            let cp = ((b0 & 15u32) << 12u32) | ((b1 & 63u32) << 6u32) | (b2 & 63u32)
+            // Reject overlong (< U+0800) and UTF-16 surrogates (U+D800..=U+DFFF).
+            if cp < 2048u32 || (cp >= 55296u32 && cp <= 57343u32) {
+                return i.to_i32()
+            }
+            i = i + 3u32
+        } else if b0 >= 240u32 && b0 <= 244u32 {
+            if i + 3u32 >= len {
+                return i.to_i32()
+            }
+            if !packed && (data[(i + 1u32).to_usize()] > 255u32 || data[(i + 2u32).to_usize()] > 255u32 || data[(i + 3u32).to_usize()] > 255u32) {
+                return i.to_i32()
+            }
+            let b1 = read_byte(data, i + 1u32, packed)
+            let b2 = read_byte(data, i + 2u32, packed)
+            let b3 = read_byte(data, i + 3u32, packed)
+            if b1 < 128u32 || b1 > 191u32 || b2 < 128u32 || b2 > 191u32 || b3 < 128u32 || b3 > 191u32 {
+                return i.to_i32()
+            }
+            let cp = ((b0 & 7u32) << 18u32) | ((b1 & 63u32) << 12u32) | ((b2 & 63u32) << 6u32) | (b3 & 63u32)
+            if cp < 65536u32 || cp > 1114111u32 {
+                return i.to_i32()
+            }
+            i = i + 4u32
+        } else {
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+@no_alloc
+fn is_json_ws(b: u32) -> bool {
+    b == 32u32 || b == 9u32 || b == 13u32
+}
+
+@no_alloc
+fn is_ascii_digit(b: u32) -> bool {
+    b >= 48u32 && b <= 57u32
+}
+
+@no_alloc
+fn hex_nibble(b: u32) -> u32 {
+    if b >= 48u32 && b <= 57u32 {
+        return b - 48u32
+    }
+    if b >= 65u32 && b <= 70u32 {
+        return b - 55u32
+    }
+    if b >= 97u32 && b <= 102u32 {
+        return b - 87u32
+    }
+    16u32
+}
+
+@no_alloc
+fn parse_hex4(data: [u32], len: u32, packed: bool, pos: u32) -> u32 {
+    if pos + 4u32 > len {
+        return 65536u32
+    }
+    let h0 = hex_nibble(read_byte(data, pos, packed))
+    let h1 = hex_nibble(read_byte(data, pos + 1u32, packed))
+    let h2 = hex_nibble(read_byte(data, pos + 2u32, packed))
+    let h3 = hex_nibble(read_byte(data, pos + 3u32, packed))
+    if h0 >= 16u32 || h1 >= 16u32 || h2 >= 16u32 || h3 >= 16u32 {
+        return 65536u32
+    }
+    (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+}
+
+@no_alloc
+fn skip_ws(data: [u32], len: u32, packed: bool, start: u32) -> u32 {
+    let mut pos = start
+    while pos < len && is_json_ws(read_byte(data, pos, packed)) {
+        pos = pos + 1u32
+    }
+    pos
+}
+
+// ============================================================================
+// Unified RFC 8259 JSON String Unit Decoder (`@no_alloc`)
+// ============================================================================
+
+@copy
+struct StrStep {
+    pub kind: u32,      // 0 = decoded bytes, 1 = end quote reached, 5 = ERR_MALFORMED_JSON
+    pub next_pos: u32,  // next byte offset (or exact error byte offset when kind == 5)
+    pub count: u32,     // 1..4 UTF-8 bytes in b0..b3 when kind == 0
+    pub b0: u32,
+    pub b1: u32,
+    pub b2: u32,
+    pub b3: u32,
+}
+
+@no_alloc
+fn str_step_err(err_pos: u32) -> StrStep {
+    StrStep { kind: ERR_MALFORMED_JSON, next_pos: err_pos, count: 0u32, b0: 0u32, b1: 0u32, b2: 0u32, b3: 0u32 }
+}
+
+@no_alloc
+fn str_step_end(next_pos: u32) -> StrStep {
+    StrStep { kind: 1u32, next_pos, count: 0u32, b0: 0u32, b1: 0u32, b2: 0u32, b3: 0u32 }
+}
+
+@no_alloc
+fn str_step_b1(next_pos: u32, b0: u32) -> StrStep {
+    StrStep { kind: 0u32, next_pos, count: 1u32, b0, b1: 0u32, b2: 0u32, b3: 0u32 }
+}
+
+@no_alloc
+fn str_step_codepoint(next_pos: u32, cp: u32) -> StrStep {
+    if cp <= 127u32 {
+        return StrStep { kind: 0u32, next_pos, count: 1u32, b0: cp, b1: 0u32, b2: 0u32, b3: 0u32 }
+    }
+    if cp <= 2047u32 {
+        return StrStep {
+            kind: 0u32,
+            next_pos,
+            count: 2u32,
+            b0: 192u32 | (cp >> 6u32),
+            b1: 128u32 | (cp & 63u32),
+            b2: 0u32,
+            b3: 0u32,
+        }
+    }
+    if cp <= 65535u32 {
+        return StrStep {
+            kind: 0u32,
+            next_pos,
+            count: 3u32,
+            b0: 224u32 | (cp >> 12u32),
+            b1: 128u32 | ((cp >> 6u32) & 63u32),
+            b2: 128u32 | (cp & 63u32),
+            b3: 0u32,
+        }
+    }
+    StrStep {
+        kind: 0u32,
+        next_pos,
+        count: 4u32,
+        b0: 240u32 | (cp >> 18u32),
+        b1: 128u32 | ((cp >> 12u32) & 63u32),
+        b2: 128u32 | ((cp >> 6u32) & 63u32),
+        b3: 128u32 | (cp & 63u32),
+    }
+}
+
+/// Decodes one JSON string unit starting at `pos` inside a string opened at `quote_pos`.
+/// Assumes strict UTF-8 has already been validated on `0..len`.
+@no_alloc
+fn decode_json_str_unit(data: [u32], len: u32, packed: bool, pos: u32, quote_pos: u32) -> StrStep {
+    if pos >= len {
+        return str_step_err(quote_pos)
+    }
+    let b = read_byte(data, pos, packed)
+    if b == 34u32 {
+        return str_step_end(pos + 1u32)
+    }
+    if b < 32u32 {
+        return str_step_err(pos)
+    }
+    if b != 92u32 {
+        return str_step_b1(pos + 1u32, b)
+    }
+    // Escape sequence starting at `pos`.
+    if pos + 1u32 >= len {
+        return str_step_err(pos)
+    }
+    let esc = read_byte(data, pos + 1u32, packed)
+    if esc == 34u32 {
+        return str_step_b1(pos + 2u32, 34u32)
+    }
+    if esc == 92u32 {
+        return str_step_b1(pos + 2u32, 92u32)
+    }
+    if esc == 47u32 {
+        return str_step_b1(pos + 2u32, 47u32)
+    }
+    if esc == 98u32 {
+        return str_step_b1(pos + 2u32, 8u32)
+    }
+    if esc == 102u32 {
+        return str_step_b1(pos + 2u32, 12u32)
+    }
+    if esc == 110u32 {
+        return str_step_b1(pos + 2u32, 10u32)
+    }
+    if esc == 114u32 {
+        return str_step_b1(pos + 2u32, 13u32)
+    }
+    if esc == 116u32 {
+        return str_step_b1(pos + 2u32, 9u32)
+    }
+    if esc == 117u32 {
+        let u1 = parse_hex4(data, len, packed, pos + 2u32)
+        if u1 >= 65536u32 {
+            return str_step_err(pos)
+        }
+        // Unpaired low surrogate U+DC00..=U+DFFF is invalid.
+        if u1 >= 56320u32 && u1 <= 57343u32 {
+            return str_step_err(pos)
+        }
+        // High surrogate U+D800..=U+DBFF must pair with `\uDC00`..`\uDFFF`.
+        if u1 >= 55296u32 && u1 <= 56319u32 {
+            let p2 = pos + 6u32
+            if p2 + 6u32 > len {
+                return str_step_err(pos)
+            }
+            if read_byte(data, p2, packed) != 92u32 || read_byte(data, p2 + 1u32, packed) != 117u32 {
+                return str_step_err(pos)
+            }
+            let u2 = parse_hex4(data, len, packed, p2 + 2u32)
+            if u2 < 56320u32 || u2 > 57343u32 {
+                return str_step_err(pos)
+            }
+            let cp = 65536u32 + ((u1 - 55296u32) << 10u32) + (u2 - 56320u32)
+            return str_step_codepoint(p2 + 6u32, cp)
+        }
+        return str_step_codepoint(pos + 6u32, u1)
+    }
+    str_step_err(pos)
+}
+
+/// Exact decoded UTF-8 byte-for-byte equality between two validated JSON strings
+/// whose opening `"` quotes sit at `quote_a` and `quote_b`.
+@no_alloc
+fn json_strings_equal(data: [u32], len: u32, packed: bool, quote_a: u32, quote_b: u32) -> bool {
+    let mut pa = quote_a + 1u32
+    let mut pb = quote_b + 1u32
+    let mut ba = [0u32; 4]
+    let mut bb = [0u32; 4]
+    let mut ha = 0u32
+    let mut la = 0u32
+    let mut hb = 0u32
+    let mut lb = 0u32
+    let mut done_a = false
+    let mut done_b = false
+
+    loop {
+        if ha == la && !done_a {
+            let sa = decode_json_str_unit(data, len, packed, pa, quote_a)
+            if sa.kind == 1u32 {
+                done_a = true
+            } else if sa.kind != 0u32 {
+                return false
+            } else {
+                pa = sa.next_pos
+                ba[0] = sa.b0
+                ba[1] = sa.b1
+                ba[2] = sa.b2
+                ba[3] = sa.b3
+                ha = 0u32
+                la = sa.count
+            }
+        }
+        if hb == lb && !done_b {
+            let sb = decode_json_str_unit(data, len, packed, pb, quote_b)
+            if sb.kind == 1u32 {
+                done_b = true
+            } else if sb.kind != 0u32 {
+                return false
+            } else {
+                pb = sb.next_pos
+                bb[0] = sb.b0
+                bb[1] = sb.b1
+                bb[2] = sb.b2
+                bb[3] = sb.b3
+                hb = 0u32
+                lb = sb.count
+            }
+        }
+        if done_a && done_b {
+            return true
+        }
+        if done_a != done_b {
+            return false
+        }
+        if ba[ha.to_usize()] != bb[hb.to_usize()] {
+            return false
+        }
+        ha = ha + 1u32
+        hb = hb + 1u32
+    }
+    false
+}
+
+// ============================================================================
+// JSON String / Number / Extra-Value Parsers (`@no_alloc`)
+// ============================================================================
+
+@copy
+struct ParsePosResult {
+    pub status: u32,
+    pub pos: u32, // next position on STATUS_OK, or exact local error offset on error
+}
+
+@no_alloc
+fn skip_json_string(data: [u32], len: u32, packed: bool, quote_pos: u32) -> ParsePosResult {
+    if quote_pos >= len || read_byte(data, quote_pos, packed) != 34u32 {
+        return ParsePosResult { status: ERR_MALFORMED_JSON, pos: quote_pos }
+    }
+    let mut pos = quote_pos + 1u32
+    loop {
+        let st = decode_json_str_unit(data, len, packed, pos, quote_pos)
+        if st.kind == 1u32 {
+            return ParsePosResult { status: STATUS_OK, pos: st.next_pos }
+        }
+        if st.kind != 0u32 {
+            return ParsePosResult { status: ERR_MALFORMED_JSON, pos: st.next_pos }
+        }
+        pos = st.next_pos
+    }
+    ParsePosResult { status: ERR_MALFORMED_JSON, pos: quote_pos }
+}
+
+@no_alloc
+fn skip_json_number(data: [u32], len: u32, packed: bool, start: u32) -> ParsePosResult {
+    let mut pos = start
+    if pos < len && read_byte(data, pos, packed) == 45u32 {
+        pos = pos + 1u32
+    }
+    if pos >= len {
+        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+    }
+    let d0 = read_byte(data, pos, packed)
+    if d0 == 48u32 {
+        pos = pos + 1u32
+        if pos < len && is_ascii_digit(read_byte(data, pos, packed)) {
+            return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+        }
+    } else if d0 >= 49u32 && d0 <= 57u32 {
+        pos = pos + 1u32
+        while pos < len && is_ascii_digit(read_byte(data, pos, packed)) {
+            pos = pos + 1u32
+        }
+    } else {
+        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+    }
+    if pos < len && read_byte(data, pos, packed) == 46u32 {
+        pos = pos + 1u32
+        if pos >= len || !is_ascii_digit(read_byte(data, pos, packed)) {
+            return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+        }
+        while pos < len && is_ascii_digit(read_byte(data, pos, packed)) {
+            pos = pos + 1u32
+        }
+    }
+    if pos < len {
+        let eb = read_byte(data, pos, packed)
+        if eb == 101u32 || eb == 69u32 {
+            pos = pos + 1u32
+            if pos < len {
+                let sb = read_byte(data, pos, packed)
+                if sb == 43u32 || sb == 45u32 {
+                    pos = pos + 1u32
+                }
+            }
+            if pos >= len || !is_ascii_digit(read_byte(data, pos, packed)) {
+                return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+            }
+            while pos < len && is_ascii_digit(read_byte(data, pos, packed)) {
+                pos = pos + 1u32
+            }
+        }
+    }
+    ParsePosResult { status: STATUS_OK, pos }
+}
+
+/// Strictly validates and skips an arbitrary RFC 8259 JSON value using an explicit
+/// iterative stack enforcing `LENS_MAX_JSON_DEPTH = 16` (top-level object is depth 1).
+@no_alloc
+fn skip_json_value(data: [u32], len: u32, packed: bool, start: u32) -> ParsePosResult {
+    // 1 = inside array, 2 = inside object
+    let mut stack = [0u32; 16]
+    let mut sp = 0usize
+    let mut pos = start
+    let mut expecting_value = true
+
+    loop {
+        pos = skip_ws(data, len, packed, pos)
+        if expecting_value {
+            if pos >= len {
+                return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+            }
+            let b = read_byte(data, pos, packed)
+            if b == 123u32 {
+                // `{`: total depth would become 1 + sp + 1; max allowed is 16 => sp must be < 15.
+                if sp >= 15usize {
+                    return ParsePosResult { status: ERR_NESTING_TOO_DEEP, pos }
+                }
+                pos = skip_ws(data, len, packed, pos + 1u32)
+                if pos < len && read_byte(data, pos, packed) == 125u32 {
+                    pos = pos + 1u32
+                    expecting_value = false
+                } else {
+                    if pos >= len || read_byte(data, pos, packed) != 34u32 {
+                        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                    }
+                    let ks = skip_json_string(data, len, packed, pos)
+                    if ks.status != STATUS_OK {
+                        return ks
+                    }
+                    pos = skip_ws(data, len, packed, ks.pos)
+                    if pos >= len || read_byte(data, pos, packed) != 58u32 {
+                        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                    }
+                    pos = pos + 1u32
+                    stack[sp] = 2u32
+                    sp = sp + 1usize
+                    expecting_value = true
+                }
+            } else if b == 91u32 {
+                // `[`
+                if sp >= 15usize {
+                    return ParsePosResult { status: ERR_NESTING_TOO_DEEP, pos }
+                }
+                pos = skip_ws(data, len, packed, pos + 1u32)
+                if pos < len && read_byte(data, pos, packed) == 93u32 {
+                    pos = pos + 1u32
+                    expecting_value = false
+                } else {
+                    stack[sp] = 1u32
+                    sp = sp + 1usize
+                    expecting_value = true
+                }
+            } else if b == 34u32 {
+                let sr = skip_json_string(data, len, packed, pos)
+                if sr.status != STATUS_OK {
+                    return sr
+                }
+                pos = sr.pos
+                expecting_value = false
+            } else if b == 116u32 {
+                // "true"
+                if pos + 4u32 > len || read_byte(data, pos + 1u32, packed) != 114u32 || read_byte(data, pos + 2u32, packed) != 117u32 || read_byte(data, pos + 3u32, packed) != 101u32 {
+                    return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                }
+                pos = pos + 4u32
+                expecting_value = false
+            } else if b == 102u32 {
+                // "false"
+                if pos + 5u32 > len || read_byte(data, pos + 1u32, packed) != 97u32 || read_byte(data, pos + 2u32, packed) != 108u32 || read_byte(data, pos + 3u32, packed) != 115u32 || read_byte(data, pos + 4u32, packed) != 101u32 {
+                    return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                }
+                pos = pos + 5u32
+                expecting_value = false
+            } else if b == 110u32 {
+                // "null"
+                if pos + 4u32 > len || read_byte(data, pos + 1u32, packed) != 117u32 || read_byte(data, pos + 2u32, packed) != 108u32 || read_byte(data, pos + 3u32, packed) != 108u32 {
+                    return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                }
+                pos = pos + 4u32
+                expecting_value = false
+            } else if b == 45u32 || is_ascii_digit(b) {
+                let nr = skip_json_number(data, len, packed, pos)
+                if nr.status != STATUS_OK {
+                    return nr
+                }
+                pos = nr.pos
+                expecting_value = false
+            } else {
+                return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+            }
+        } else {
+            if sp == 0usize {
+                return ParsePosResult { status: STATUS_OK, pos }
+            }
+            if pos >= len {
+                return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+            }
+            let top = stack[sp - 1usize]
+            let b = read_byte(data, pos, packed)
+            if top == 1u32 {
+                if b == 93u32 {
+                    pos = pos + 1u32
+                    sp = sp - 1usize
+                } else if b == 44u32 {
+                    pos = pos + 1u32
+                    expecting_value = true
+                } else {
+                    return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                }
+            } else {
+                if b == 125u32 {
+                    pos = pos + 1u32
+                    sp = sp - 1usize
+                } else if b == 44u32 {
+                    pos = skip_ws(data, len, packed, pos + 1u32)
+                    if pos >= len || read_byte(data, pos, packed) != 34u32 {
+                        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                    }
+                    let ks = skip_json_string(data, len, packed, pos)
+                    if ks.status != STATUS_OK {
+                        return ks
+                    }
+                    pos = skip_ws(data, len, packed, ks.pos)
+                    if pos >= len || read_byte(data, pos, packed) != 58u32 {
+                        return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                    }
+                    pos = pos + 1u32
+                    expecting_value = true
+                } else {
+                    return ParsePosResult { status: ERR_MALFORMED_JSON, pos }
+                }
+            }
+        }
+    }
+    ParsePosResult { status: ERR_MALFORMED_JSON, pos: start }
+}
+
+@copy
+struct KeyParseResult {
+    pub status: u32,
+    pub next_pos: u32,
+    pub field_code: u32,
+    pub key_hash: u64,
+}
+
+@no_alloc
+fn parse_top_level_key(data: [u32], len: u32, packed: bool, quote_pos: u32) -> KeyParseResult {
+    let mut kbuf = [0u32; 12]
+    let mut dlen = 0u32
+    let mut khash = FNV64_OFFSET_BASIS
+    let mut pos = quote_pos + 1u32
+
+    loop {
+        let st = decode_json_str_unit(data, len, packed, pos, quote_pos)
+        if st.kind == 1u32 {
+            let mut fc = FIELD_EXTRA
+            if dlen == 5u32 && kbuf[0] == 116u32 && kbuf[1] == 115u32 && kbuf[2] == 95u32 && kbuf[3] == 109u32 && kbuf[4] == 115u32 {
+                fc = FIELD_TS_MS
+            } else if dlen == 5u32 && kbuf[0] == 108u32 && kbuf[1] == 101u32 && kbuf[2] == 118u32 && kbuf[3] == 101u32 && kbuf[4] == 108u32 {
+                fc = FIELD_LEVEL
+            } else if dlen == 9u32 && kbuf[0] == 99u32 && kbuf[1] == 111u32 && kbuf[2] == 109u32 && kbuf[3] == 112u32 && kbuf[4] == 111u32 && kbuf[5] == 110u32 && kbuf[6] == 101u32 && kbuf[7] == 110u32 && kbuf[8] == 116u32 {
+                fc = FIELD_COMPONENT
+            } else if dlen == 3u32 && kbuf[0] == 109u32 && kbuf[1] == 115u32 && kbuf[2] == 103u32 {
+                fc = FIELD_MSG
+            }
+            return KeyParseResult { status: STATUS_OK, next_pos: st.next_pos, field_code: fc, key_hash: khash }
+        }
+        if st.kind != 0u32 {
+            return KeyParseResult { status: ERR_MALFORMED_JSON, next_pos: st.next_pos, field_code: FIELD_RECORD, key_hash: 0u64 }
+        }
+        let mut bi = 0u32
+        while bi < st.count {
+            let bv = if bi == 0u32 {
+                st.b0
+            } else if bi == 1u32 {
+                st.b1
+            } else if bi == 2u32 {
+                st.b2
+            } else {
+                st.b3
+            }
+            khash = fnv64_byte(khash, bv.to_u64())
+            if dlen < 12u32 {
+                kbuf[dlen.to_usize()] = bv
+            }
+            dlen = dlen.saturating_add(1u32)
+            bi = bi + 1u32
+        }
+        pos = st.next_pos
+    }
+    KeyParseResult { status: ERR_MALFORMED_JSON, next_pos: quote_pos, field_code: FIELD_RECORD, key_hash: 0u64 }
+}
+
+@copy
+struct TsParseResult {
+    pub status: u32,
+    pub pos: u32,
+    pub value: u64,
+}
+
+@no_alloc
+fn parse_ts_ms_value(data: [u32], len: u32, packed: bool, start: u32) -> TsParseResult {
+    if start >= len {
+        return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+    }
+    let d0 = read_byte(data, start, packed)
+    if !is_ascii_digit(d0) {
+        return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+    }
+    let mut pos = start
+    let mut acc = 0u64
+    if d0 == 48u32 {
+        pos = pos + 1u32
+        if pos < len {
+            let nx = read_byte(data, pos, packed)
+            if is_ascii_digit(nx) || nx == 46u32 || nx == 101u32 || nx == 69u32 {
+                return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+            }
+        }
+    } else {
+        while pos < len && is_ascii_digit(read_byte(data, pos, packed)) {
+            let digit = (read_byte(data, pos, packed) - 48u32).to_u64()
+            if acc > (LENS_MAX_TS_MS - digit) / 10u64 {
+                return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+            }
+            acc = acc.wrapping_mul(10u64) + digit
+            pos = pos + 1u32
+        }
+        if pos < len {
+            let nx = read_byte(data, pos, packed)
+            if nx == 46u32 || nx == 101u32 || nx == 69u32 {
+                return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+            }
+        }
+    }
+    if pos < len {
+        let term = read_byte(data, pos, packed)
+        if !is_json_ws(term) && term != 44u32 && term != 125u32 {
+            return TsParseResult { status: ERR_INVALID_TS, pos: start, value: 0u64 }
+        }
+    }
+    TsParseResult { status: STATUS_OK, pos, value: acc }
+}
+
+@copy
+struct LevelParseResult {
+    pub status: u32,
+    pub pos: u32,
+    pub level: u32,
+}
+
+@no_alloc
+fn parse_level_value(data: [u32], len: u32, packed: bool, start: u32) -> LevelParseResult {
+    if start >= len || read_byte(data, start, packed) != 34u32 {
+        return LevelParseResult { status: ERR_INVALID_LEVEL, pos: start, level: 0u32 }
+    }
+    let mut lbuf = [0u32; 8]
+    let mut dlen = 0u32
+    let mut pos = start + 1u32
+    loop {
+        let st = decode_json_str_unit(data, len, packed, pos, start)
+        if st.kind == 1u32 {
+            if dlen == 5u32 && lbuf[0] == 68u32 && lbuf[1] == 69u32 && lbuf[2] == 66u32 && lbuf[3] == 85u32 && lbuf[4] == 71u32 {
+                return LevelParseResult { status: STATUS_OK, pos: st.next_pos, level: LEVEL_DEBUG }
+            }
+            if dlen == 4u32 && lbuf[0] == 73u32 && lbuf[1] == 78u32 && lbuf[2] == 70u32 && lbuf[3] == 79u32 {
+                return LevelParseResult { status: STATUS_OK, pos: st.next_pos, level: LEVEL_INFO }
+            }
+            if dlen == 4u32 && lbuf[0] == 87u32 && lbuf[1] == 65u32 && lbuf[2] == 82u32 && lbuf[3] == 78u32 {
+                return LevelParseResult { status: STATUS_OK, pos: st.next_pos, level: LEVEL_WARN }
+            }
+            if dlen == 5u32 && lbuf[0] == 69u32 && lbuf[1] == 82u32 && lbuf[2] == 82u32 && lbuf[3] == 79u32 && lbuf[4] == 82u32 {
+                return LevelParseResult { status: STATUS_OK, pos: st.next_pos, level: LEVEL_ERROR }
+            }
+            return LevelParseResult { status: ERR_INVALID_LEVEL, pos: start, level: 0u32 }
+        }
+        if st.kind != 0u32 {
+            return LevelParseResult { status: ERR_MALFORMED_JSON, pos: st.next_pos, level: 0u32 }
+        }
+        let mut bi = 0u32
+        while bi < st.count {
+            let bv = if bi == 0u32 {
+                st.b0
+            } else if bi == 1u32 {
+                st.b1
+            } else if bi == 2u32 {
+                st.b2
+            } else {
+                st.b3
+            }
+            if dlen < 8u32 {
+                lbuf[dlen.to_usize()] = bv
+            }
+            dlen = dlen.saturating_add(1u32)
+            bi = bi + 1u32
+        }
+        pos = st.next_pos
+    }
+    LevelParseResult { status: ERR_MALFORMED_JSON, pos: start, level: 0u32 }
+}
+
+@copy
+struct CompParseResult {
+    pub status: u32,
+    pub pos: u32,
+    pub component_id: u32,
+    pub comp_offset: u32,
+    pub comp_len: u32,
+}
+
+@no_alloc
+fn parse_component_value(data: [u32], len: u32, packed: bool, start: u32) -> CompParseResult {
+    if start >= len || read_byte(data, start, packed) != 34u32 {
+        return CompParseResult { status: ERR_INVALID_COMPONENT, pos: start, component_id: 0u32, comp_offset: 0u32, comp_len: 0u32 }
+    }
+    let content_start = start + 1u32
+    let mut pos = content_start
+    let mut h = FNV32_OFFSET_BASIS
+    let mut decoded_len = 0u32
+    loop {
+        let st = decode_json_str_unit(data, len, packed, pos, start)
+        if st.kind == 1u32 {
+            if decoded_len == 0u32 {
+                return CompParseResult { status: ERR_INVALID_COMPONENT, pos: start, component_id: 0u32, comp_offset: 0u32, comp_len: 0u32 }
+            }
+            let raw_len = (st.next_pos - 1u32) - content_start
+            return CompParseResult {
+                status: STATUS_OK,
+                pos: st.next_pos,
+                component_id: fnv32_finalize_component(h),
+                comp_offset: content_start,
+                comp_len: raw_len,
+            }
+        }
+        if st.kind != 0u32 {
+            return CompParseResult { status: ERR_MALFORMED_JSON, pos: st.next_pos, component_id: 0u32, comp_offset: 0u32, comp_len: 0u32 }
+        }
+        let mut bi = 0u32
+        while bi < st.count {
+            let bv = if bi == 0u32 {
+                st.b0
+            } else if bi == 1u32 {
+                st.b1
+            } else if bi == 2u32 {
+                st.b2
+            } else {
+                st.b3
+            }
+            h = fnv32_byte(h, bv)
+            decoded_len = decoded_len.saturating_add(1u32)
+            bi = bi + 1u32
+        }
+        pos = st.next_pos
+    }
+    CompParseResult { status: ERR_MALFORMED_JSON, pos: start, component_id: 0u32, comp_offset: 0u32, comp_len: 0u32 }
+}
+
+@no_alloc
+fn make_parse_err(
+    line_num: u64,
+    byte_offset: u64,
+    byte_len: u32,
+    status: u32,
+    error_field: u32,
+    error_byte_offset: u64,
+) -> ParseRecordResult {
+    ParseRecordResult {
+        ts_ms: 0u64,
+        byte_offset,
+        line_num,
+        error_byte_offset,
+        status,
+        error_field,
+        level: 0u32,
+        component_id: 0u32,
+        byte_len,
+        comp_offset: 0u32,
+        comp_len: 0u32,
+        msg_offset: 0u32,
+        msg_len: 0u32,
+        reserved: 0u32,
+    }
+}
+
+@no_alloc
+fn parse_record_impl(
+    data: [u32],
+    raw_byte_len: u32,
+    packed: bool,
+    line_num: u64,
+    byte_offset: u64,
+) -> ParseRecordResult {
+    // 1. Oversized pre-check (permits bounded-memory callers to reject without full buffering).
+    if raw_byte_len > LENS_MAX_RECORD_BYTES + 1u32 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            raw_byte_len,
+            ERR_RECORD_TOO_LONG,
+            FIELD_RECORD,
+            byte_offset.saturating_add(LENS_MAX_RECORD_BYTES.to_u64()),
+        )
+    }
+
+    // 2. Buffer bounds check.
+    if packed {
+        let needed = packed_words_needed(raw_byte_len)
+        if data.len().to_u32() < needed {
+            return make_parse_err(line_num, byte_offset, raw_byte_len, ERR_BUFFER_TOO_SHORT, FIELD_RECORD, byte_offset)
+        }
+    } else {
+        if data.len().to_u32() < raw_byte_len {
+            return make_parse_err(line_num, byte_offset, raw_byte_len, ERR_BUFFER_TOO_SHORT, FIELD_RECORD, byte_offset)
+        }
+    }
+
+    // 3. Strip at most one trailing CR (`\r`) and enforce exact 65,536-byte limit.
+    let mut eff_len = raw_byte_len
+    if eff_len > 0u32 {
+        let last_ok = if packed { true } else { data[(eff_len - 1u32).to_usize()] <= 255u32 }
+        if last_ok && read_byte(data, eff_len - 1u32, packed) == 13u32 {
+            eff_len = eff_len - 1u32
+        }
+    }
+    if eff_len > LENS_MAX_RECORD_BYTES {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_RECORD_TOO_LONG,
+            FIELD_RECORD,
+            byte_offset.saturating_add(LENS_MAX_RECORD_BYTES.to_u64()),
+        )
+    }
+    if eff_len == 0u32 {
+        return make_parse_err(line_num, byte_offset, 0u32, ERR_EMPTY_LINE, FIELD_RECORD, byte_offset)
+    }
+
+    // 4. Strict RFC 3629 UTF-8 validation across full line.
+    let bad_utf8 = validate_utf8_impl(data, eff_len, packed)
+    if bad_utf8 >= 0 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_INVALID_UTF8,
+            FIELD_RECORD,
+            byte_offset.saturating_add(bad_utf8.to_u64()),
+        )
+    }
+
+    // 5. Whitespace-only & top-level object check.
+    let mut pos = skip_ws(data, eff_len, packed, 0u32)
+    if pos >= eff_len {
+        return make_parse_err(line_num, byte_offset, eff_len, ERR_EMPTY_LINE, FIELD_RECORD, byte_offset)
+    }
+    let first = read_byte(data, pos, packed)
+    if first != 123u32 {
+        let is_other_json = first == 91u32 || first == 34u32 || first == 45u32 || is_ascii_digit(first) || first == 116u32 || first == 102u32 || first == 110u32
+        let code = if is_other_json { ERR_NOT_OBJECT } else { ERR_MALFORMED_JSON }
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            code,
+            FIELD_RECORD,
+            byte_offset.saturating_add(pos.to_u64()),
+        )
+    }
+    pos = skip_ws(data, eff_len, packed, pos + 1u32)
+
+    // 6. Top-level JSON object member loop.
+    let mut seen_key_quotes = [0u32; 64]
+    let mut seen_key_hashes = [0u64; 64]
+    let mut seen_key_count = 0usize
+    let mut req_mask = 0u32
+
+    let mut ts_ms = 0u64
+    let mut level = 0u32
+    let mut component_id = 0u32
+    let mut comp_offset = 0u32
+    let mut comp_len = 0u32
+    let mut msg_offset = 0u32
+    let mut msg_len = 0u32
+    let mut close_brace_pos = 0u32
+
+    if pos < eff_len && read_byte(data, pos, packed) == 125u32 {
+        close_brace_pos = pos
+        pos = pos + 1u32
+    } else {
+        loop {
+            pos = skip_ws(data, eff_len, packed, pos)
+            if pos >= eff_len || read_byte(data, pos, packed) != 34u32 {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    ERR_MALFORMED_JSON,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(pos.to_u64()),
+                )
+            }
+            let key_quote = pos
+            let kr = parse_top_level_key(data, eff_len, packed, key_quote)
+            if kr.status != STATUS_OK {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    kr.status,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(kr.next_pos.to_u64()),
+                )
+            }
+            // Exact duplicate top-level key detection (hash prefilter + exact decoded equality).
+            let mut ki = 0usize
+            while ki < seen_key_count {
+                if seen_key_hashes[ki] == kr.key_hash {
+                    if json_strings_equal(data, eff_len, packed, seen_key_quotes[ki], key_quote) {
+                        return make_parse_err(
+                            line_num,
+                            byte_offset,
+                            eff_len,
+                            ERR_DUPLICATE_KEY,
+                            kr.field_code,
+                            byte_offset.saturating_add(key_quote.to_u64()),
+                        )
+                    }
+                }
+                ki = ki + 1usize
+            }
+            if seen_key_count >= 64usize {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    ERR_MALFORMED_JSON,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(key_quote.to_u64()),
+                )
+            }
+            seen_key_quotes[seen_key_count] = key_quote
+            seen_key_hashes[seen_key_count] = kr.key_hash
+            seen_key_count = seen_key_count + 1usize
+
+            // Expect `:`
+            pos = skip_ws(data, eff_len, packed, kr.next_pos)
+            if pos >= eff_len || read_byte(data, pos, packed) != 58u32 {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    ERR_MALFORMED_JSON,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(pos.to_u64()),
+                )
+            }
+            pos = skip_ws(data, eff_len, packed, pos + 1u32)
+
+            // Parse field value by schema field code.
+            if kr.field_code == FIELD_TS_MS {
+                let tr = parse_ts_ms_value(data, eff_len, packed, pos)
+                if tr.status != STATUS_OK {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        tr.status,
+                        FIELD_TS_MS,
+                        byte_offset.saturating_add(tr.pos.to_u64()),
+                    )
+                }
+                ts_ms = tr.value
+                req_mask = req_mask | 1u32
+                pos = tr.pos
+            } else if kr.field_code == FIELD_LEVEL {
+                let lr = parse_level_value(data, eff_len, packed, pos)
+                if lr.status != STATUS_OK {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        lr.status,
+                        FIELD_LEVEL,
+                        byte_offset.saturating_add(lr.pos.to_u64()),
+                    )
+                }
+                level = lr.level
+                req_mask = req_mask | 2u32
+                pos = lr.pos
+            } else if kr.field_code == FIELD_COMPONENT {
+                let cr = parse_component_value(data, eff_len, packed, pos)
+                if cr.status != STATUS_OK {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        cr.status,
+                        FIELD_COMPONENT,
+                        byte_offset.saturating_add(cr.pos.to_u64()),
+                    )
+                }
+                component_id = cr.component_id
+                comp_offset = cr.comp_offset
+                comp_len = cr.comp_len
+                req_mask = req_mask | 4u32
+                pos = cr.pos
+            } else if kr.field_code == FIELD_MSG {
+                if pos >= eff_len || read_byte(data, pos, packed) != 34u32 {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        ERR_INVALID_MSG,
+                        FIELD_MSG,
+                        byte_offset.saturating_add(pos.to_u64()),
+                    )
+                }
+                let mstart = pos + 1u32
+                let ms = skip_json_string(data, eff_len, packed, pos)
+                if ms.status != STATUS_OK {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        ms.status,
+                        FIELD_MSG,
+                        byte_offset.saturating_add(ms.pos.to_u64()),
+                    )
+                }
+                msg_offset = mstart
+                msg_len = (ms.pos - 1u32) - mstart
+                req_mask = req_mask | 8u32
+                pos = ms.pos
+            } else {
+                let ev = skip_json_value(data, eff_len, packed, pos)
+                if ev.status != STATUS_OK {
+                    return make_parse_err(
+                        line_num,
+                        byte_offset,
+                        eff_len,
+                        ev.status,
+                        FIELD_EXTRA,
+                        byte_offset.saturating_add(ev.pos.to_u64()),
+                    )
+                }
+                pos = ev.pos
+            }
+
+            // Expect `,` or `}`
+            pos = skip_ws(data, eff_len, packed, pos)
+            if pos >= eff_len {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    ERR_MALFORMED_JSON,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(pos.to_u64()),
+                )
+            }
+            let sep = read_byte(data, pos, packed)
+            if sep == 125u32 {
+                close_brace_pos = pos
+                pos = pos + 1u32
+                break
+            } else if sep == 44u32 {
+                pos = pos + 1u32
+            } else {
+                return make_parse_err(
+                    line_num,
+                    byte_offset,
+                    eff_len,
+                    ERR_MALFORMED_JSON,
+                    FIELD_RECORD,
+                    byte_offset.saturating_add(pos.to_u64()),
+                )
+            }
+        }
+    }
+
+    // 7. Trailing data check after closing `}`.
+    pos = skip_ws(data, eff_len, packed, pos)
+    if pos < eff_len {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_TRAILING_DATA,
+            FIELD_RECORD,
+            byte_offset.saturating_add(pos.to_u64()),
+        )
+    }
+
+    // 8. Missing required fields check in canonical order: ts_ms, level, component, msg.
+    if (req_mask & 1u32) == 0u32 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_MISSING_FIELD,
+            FIELD_TS_MS,
+            byte_offset.saturating_add(close_brace_pos.to_u64()),
+        )
+    }
+    if (req_mask & 2u32) == 0u32 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_MISSING_FIELD,
+            FIELD_LEVEL,
+            byte_offset.saturating_add(close_brace_pos.to_u64()),
+        )
+    }
+    if (req_mask & 4u32) == 0u32 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_MISSING_FIELD,
+            FIELD_COMPONENT,
+            byte_offset.saturating_add(close_brace_pos.to_u64()),
+        )
+    }
+    if (req_mask & 8u32) == 0u32 {
+        return make_parse_err(
+            line_num,
+            byte_offset,
+            eff_len,
+            ERR_MISSING_FIELD,
+            FIELD_MSG,
+            byte_offset.saturating_add(close_brace_pos.to_u64()),
+        )
+    }
+
+    ParseRecordResult {
+        ts_ms,
+        byte_offset,
+        line_num,
+        error_byte_offset: 0u64,
+        status: STATUS_OK,
+        error_field: FIELD_RECORD,
+        level,
+        component_id,
+        byte_len: eff_len,
+        comp_offset,
+        comp_len,
+        msg_offset,
+        msg_len,
+        reserved: 0u32,
+    }
+}
+
+@no_alloc
+fn make_hist_block16(
+    bin_offset: u32,
+    bin_count: u32,
+    total_matched: u32,
+    out_of_range: u32,
+    bins: [u32; 16],
+) -> HistogramBlock16 {
+    HistogramBlock16 {
+        bin_offset,
+        bin_count,
+        total_matched,
+        out_of_range,
+        b0: bins[0],
+        b1: bins[1],
+        b2: bins[2],
+        b3: bins[3],
+        b4: bins[4],
+        b5: bins[5],
+        b6: bins[6],
+        b7: bins[7],
+        b8: bins[8],
+        b9: bins[9],
+        b10: bins[10],
+        b11: bins[11],
+        b12: bins[12],
+        b13: bins[13],
+        b14: bins[14],
+        b15: bins[15],
+    }
+}
+
+@no_alloc
+fn make_selection_page16(
+    match_offset: u32,
+    page_count: u32,
+    total_matched: u32,
+    out: [u32; 16],
+) -> SelectionPage16 {
+    SelectionPage16 {
+        match_offset,
+        page_count,
+        total_matched,
+        reserved: 0u32,
+        i0: out[0],
+        i1: out[1],
+        i2: out[2],
+        i3: out[3],
+        i4: out[4],
+        i5: out[5],
+        i6: out[6],
+        i7: out[7],
+        i8: out[8],
+        i9: out[9],
+        i10: out[10],
+        i11: out[11],
+        i12: out[12],
+        i13: out[13],
+        i14: out[14],
+        i15: out[15],
+    }
+}
+
+@no_alloc
+fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+// ============================================================================
+// Public Exported C11 / C++17 / WASM32 / TypeScript ABI Surface
+// ============================================================================
+
+/// Returns the frozen Lens contract version (`1`).
+@no_alloc
+@export("lens_contract_version")
+pub fn contract_version() -> u32 {
+    LENS_CONTRACT_VERSION
+}
+
+/// Returns the hard maximum JSONL record payload length in bytes (`65536`).
+@no_alloc
+@export("lens_max_record_bytes")
+pub fn max_record_bytes() -> u32 {
+    LENS_MAX_RECORD_BYTES
+}
+
+/// Validates strict UTF-8 on a packed little-endian `[u32]` buffer of `byte_len` bytes.
+/// Returns `-1` if valid, `-2` if buffer is too short, or `>= 0` exact byte offset of error.
+@no_alloc
+@export("lens_validate_utf8_packed")
+pub fn validate_utf8_packed(words: [u32], byte_len: u32) -> i32 {
+    if words.len().to_u32() < packed_words_needed(byte_len) {
+        return -2
+    }
+    validate_utf8_impl(words, byte_len, true)
+}
+
+/// Computes deterministic non-zero FNV-1a-32 `component_id` from a 1-byte-per-`u32` UTF-8 slice.
+/// Returns `0` if empty or invalid UTF-8.
+@no_alloc
+@export("lens_component_id_u32")
+pub fn component_id_u32(bytes: [u32]) -> u32 {
+    let n = bytes.len().to_u32()
+    if n == 0u32 {
+        return 0u32
+    }
+    if validate_utf8_impl(bytes, n, false) >= 0 {
+        return 0u32
+    }
+    let mut h = FNV32_OFFSET_BASIS
+    let mut i = 0u32
+    while i < n {
+        h = fnv32_byte(h, read_byte(bytes, i, false))
+        i = i + 1u32
+    }
+    fnv32_finalize_component(h)
+}
+
+/// Computes deterministic non-zero FNV-1a-32 `component_id` from packed LE `[u32]` UTF-8 bytes.
+/// Returns `0` if `byte_len == 0`, buffer too short, or invalid UTF-8.
+@no_alloc
+@export("lens_component_id_packed")
+pub fn component_id_packed(words: [u32], byte_len: u32) -> u32 {
+    if byte_len == 0u32 {
+        return 0u32
+    }
+    if words.len().to_u32() < packed_words_needed(byte_len) {
+        return 0u32
+    }
+    if validate_utf8_impl(words, byte_len, true) >= 0 {
+        return 0u32
+    }
+    let mut h = FNV32_OFFSET_BASIS
+    let mut i = 0u32
+    while i < byte_len {
+        h = fnv32_byte(h, read_byte(words, i, true))
+        i = i + 1u32
+    }
+    fnv32_finalize_component(h)
+}
+
+/// Parses one JSONL record from packed little-endian `[u32]` bytes (zero-expansion streaming ABI).
+@no_alloc
+@export("lens_parse_record_packed")
+pub fn parse_record_packed(words: [u32], byte_len: u32, line_num: u64, byte_offset: u64) -> ParseRecordResult {
+    parse_record_impl(words, byte_len, true, line_num, byte_offset)
+}
+
+/// Parses one JSONL record from a 1-byte-per-`u32` slice (matching `std/io.slime` & `std/utf8.slime`).
+@no_alloc
+@export("lens_parse_record_u32")
+pub fn parse_record_u32(bytes: [u32], line_num: u64, byte_offset: u64) -> ParseRecordResult {
+    parse_record_impl(bytes, bytes.len().to_u32(), false, line_num, byte_offset)
+}
+
+/// Authoritative row filter predicate (severity bitmask + component ID + inclusive time window).
+@no_alloc
+@export("lens_matches_filter")
+pub fn matches_filter(
+    ts_ms: u64,
+    level: u32,
+    component_id: u32,
+    level_mask: u32,
+    filter_component_id: u32,
+    win_start_ms: u64,
+    win_end_ms: u64,
+) -> bool {
+    if level > LEVEL_ERROR {
+        return false
+    }
+    let bit = 1u32 << level
+    if (level_mask & bit) == 0u32 {
+        return false
+    }
+    if filter_component_id != 0u32 && component_id != filter_component_id {
+        return false
+    }
+    if win_start_ms > win_end_ms {
+        return false
+    }
+    ts_ms >= win_start_ms && ts_ms <= win_end_ms
+}
+
+/// Maps `ts_ms` to its fixed histogram bin index (`0 .. bin_count - 1`), or `-1` if out of range.
+@no_alloc
+@export("lens_histogram_bin_index")
+pub fn histogram_bin_index(
+    ts_ms: u64,
+    hist_start_ms: u64,
+    bucket_width_ms: u64,
+    bin_count: u32,
+) -> i32 {
+    if bucket_width_ms == 0u64 || bin_count == 0u32 || ts_ms < hist_start_ms {
+        return -1
+    }
+    let delta = ts_ms - hist_start_ms
+    let bin_u64 = delta / bucket_width_ms
+    if bin_u64 >= bin_count.to_u64() {
+        return -1
+    }
+    // Safe bounded binary search / linear-free exact conversion via bit extraction (bin_u64 < bin_count <= 2^31-1).
+    let mut lo = 0u32
+    let mut hi = bin_count - 1u32
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u32)
+        if mid.to_u64() < bin_u64 {
+            lo = mid + 1u32
+        } else {
+            hi = mid
+        }
+    }
+    lo.to_i32()
+}
+
+/// Inclusive start timestamp (ms) of fixed histogram bin `bin_index`.
+@no_alloc
+@export("lens_bin_window_start")
+pub fn bin_window_start(hist_start_ms: u64, bucket_width_ms: u64, bin_index: u32) -> u64 {
+    let idx = bin_index.to_u64()
+    if bucket_width_ms == 0u64 || idx == 0u64 {
+        return if hist_start_ms > LENS_MAX_TS_MS { LENS_MAX_TS_MS } else { hist_start_ms }
+    }
+    if bucket_width_ms > LENS_MAX_TS_MS / idx {
+        return LENS_MAX_TS_MS
+    }
+    let off = idx.wrapping_mul(bucket_width_ms)
+    let res = hist_start_ms.saturating_add(off)
+    if res > LENS_MAX_TS_MS { LENS_MAX_TS_MS } else { res }
+}
+
+/// Inclusive end timestamp (ms) of fixed histogram bin `bin_index` (`start + bucket_width_ms - 1`).
+@no_alloc
+@export("lens_bin_window_end")
+pub fn bin_window_end(hist_start_ms: u64, bucket_width_ms: u64, bin_index: u32) -> u64 {
+    let s = bin_window_start(hist_start_ms, bucket_width_ms, bin_index)
+    if bucket_width_ms <= 1u64 {
+        return s
+    }
+    let res = s.saturating_add(bucket_width_ms - 1u64)
+    if res > LENS_MAX_TS_MS { LENS_MAX_TS_MS } else { res }
+}
+
+/// Initial seed for deterministic FNV-1a-64 selection digest.
+@no_alloc
+@export("lens_digest_init")
+pub fn digest_init() -> u64 {
+    FNV64_OFFSET_BASIS
+}
+
+/// Folds one matched row's canonical 36-byte key/header tuple into the FNV-1a-64 digest.
+@no_alloc
+@export("lens_digest_row")
+pub fn digest_row(
+    acc: u64,
+    line_num: u64,
+    ts_ms: u64,
+    level: u32,
+    component_id: u32,
+    byte_offset: u64,
+    byte_len: u32,
+) -> u64 {
+    let mut h = acc
+    h = fnv64_u64_le(h, line_num)
+    h = fnv64_u64_le(h, ts_ms)
+    h = fnv64_u32_le(h, level)
+    h = fnv64_u32_le(h, component_id)
+    h = fnv64_u64_le(h, byte_offset)
+    h = fnv64_u32_le(h, byte_len)
+    h
+}
+
+/// `@no_alloc` hot-column scan computing exact `QuerySummary` over SoA column slices.
+@no_alloc
+@export("lens_query_summary")
+pub fn query_summary(
+    ts_col: [u64],
+    lvl_col: [u32],
+    comp_col: [u32],
+    off_col: [u64],
+    len_col: [u32],
+    line_col: [u64],
+    level_mask: u32,
+    filter_component_id: u32,
+    win_start_ms: u64,
+    win_end_ms: u64,
+) -> QuerySummary {
+    let n0 = min_usize(ts_col.len(), lvl_col.len())
+    let n1 = min_usize(comp_col.len(), off_col.len())
+    let n2 = min_usize(len_col.len(), line_col.len())
+    let n = min_usize(min_usize(n0, n1), n2)
+
+    let mut matched_rows = 0u32
+    let mut debug_count = 0u32
+    let mut info_count = 0u32
+    let mut warn_count = 0u32
+    let mut error_count = 0u32
+    let mut matched_payload_bytes = 0u64
+    let mut matched_export_bytes = 0u64
+    let mut min_ts = 0u64
+    let mut max_ts = 0u64
+    let mut digest = FNV64_OFFSET_BASIS
+
+    let mut i = 0usize
+    while i < n {
+        let ts = ts_col[i]
+        let lv = lvl_col[i]
+        let cid = comp_col[i]
+        if matches_filter(ts, lv, cid, level_mask, filter_component_id, win_start_ms, win_end_ms) {
+            if matched_rows == 0u32 {
+                min_ts = ts
+                max_ts = ts
+            } else {
+                if ts < min_ts {
+                    min_ts = ts
+                }
+                if ts > max_ts {
+                    max_ts = ts
+                }
+            }
+            matched_rows = matched_rows.saturating_add(1u32)
+            if lv == LEVEL_DEBUG {
+                debug_count = debug_count.saturating_add(1u32)
+            } else if lv == LEVEL_INFO {
+                info_count = info_count.saturating_add(1u32)
+            } else if lv == LEVEL_WARN {
+                warn_count = warn_count.saturating_add(1u32)
+            } else if lv == LEVEL_ERROR {
+                error_count = error_count.saturating_add(1u32)
+            }
+            let bl = len_col[i].to_u64()
+            matched_payload_bytes = matched_payload_bytes.saturating_add(bl)
+            matched_export_bytes = matched_export_bytes.saturating_add(bl.saturating_add(1u64))
+            digest = digest_row(digest, line_col[i], ts, lv, cid, off_col[i], len_col[i])
+        }
+        i = i + 1usize
+    }
+
+    QuerySummary {
+        matched_payload_bytes,
+        matched_export_bytes,
+        min_ts_ms: min_ts,
+        max_ts_ms: max_ts,
+        selection_digest: digest,
+        total_rows: n.to_u32(),
+        matched_rows,
+        debug_count,
+        info_count,
+        warn_count,
+        error_count,
+    }
+}
+
+/// First-class SoA `table<LogRow>` + `retain_mut` query summary export.
+/// Proves bit-for-bit parity between Slime's SoA `table<LogRow>` and `@no_alloc` column slices.
+@export("lens_soa_query_summary")
+pub fn soa_query_summary(
+    ts_col: [u64],
+    lvl_col: [u32],
+    comp_col: [u32],
+    off_col: [u64],
+    len_col: [u32],
+    line_col: [u64],
+    level_mask: u32,
+    filter_component_id: u32,
+    win_start_ms: u64,
+    win_end_ms: u64,
+) -> QuerySummary {
+    let n0 = min_usize(ts_col.len(), lvl_col.len())
+    let n1 = min_usize(comp_col.len(), off_col.len())
+    let n2 = min_usize(len_col.len(), line_col.len())
+    let n = min_usize(min_usize(n0, n1), n2)
+
+    let mut store = log_store_new(n.to_u32())
+    let mut i = 0usize
+    while i < n {
+        let _ = store.rows.try_insert(LogRow {
+            ts_ms: ts_col[i],
+            byte_offset: off_col[i],
+            line_num: line_col[i],
+            level: lvl_col[i],
+            component_id: comp_col[i],
+            byte_len: len_col[i],
+            comp_offset: 0u32,
+            comp_len: 0u32,
+            msg_offset: 0u32,
+            msg_len: 0u32,
+        })
+        i = i + 1usize
+    }
+    let filter = FilterSpec {
+        level_mask,
+        component_id: filter_component_id,
+        win_start_ms,
+        win_end_ms,
+    }
+    log_store_filter_in_place(mut store, filter)
+    let mut out = log_store_summary(mut store, FilterSpec.all())
+    out.total_rows = n.to_u32()
+    out
+}
+
+/// `@no_alloc` fixed-bucket histogram scan returning 16 bins starting at `bin_offset`.
+@no_alloc
+@export("lens_histogram_block16")
+pub fn histogram_block16(
+    ts_col: [u64],
+    lvl_col: [u32],
+    comp_col: [u32],
+    level_mask: u32,
+    filter_component_id: u32,
+    win_start_ms: u64,
+    win_end_ms: u64,
+    hist_start_ms: u64,
+    bucket_width_ms: u64,
+    bin_count: u32,
+    bin_offset: u32,
+) -> HistogramBlock16 {
+    let n = min_usize(min_usize(ts_col.len(), lvl_col.len()), comp_col.len())
+    let mut bins = [0u32; 16]
+    let mut total_matched = 0u32
+    let mut out_of_range = 0u32
+
+    let mut i = 0usize
+    while i < n {
+        let ts = ts_col[i]
+        if matches_filter(ts, lvl_col[i], comp_col[i], level_mask, filter_component_id, win_start_ms, win_end_ms) {
+            total_matched = total_matched.saturating_add(1u32)
+            let idx = histogram_bin_index(ts, hist_start_ms, bucket_width_ms, bin_count)
+            if idx < 0 {
+                out_of_range = out_of_range.saturating_add(1u32)
+            } else {
+                let uidx = idx.to_u32()
+                if uidx >= bin_offset {
+                    let rel = uidx - bin_offset
+                    if rel < 16u32 {
+                        let ri = rel.to_usize()
+                        bins[ri] = bins[ri].saturating_add(1u32)
+                    }
+                }
+            }
+        }
+        i = i + 1usize
+    }
+    make_hist_block16(bin_offset, bin_count, total_matched, out_of_range, bins)
+}
+
+/// `@no_alloc` paginated deterministic row selector for virtualized UI viewports and export loops.
+@no_alloc
+@export("lens_select_page16")
+pub fn select_page16(
+    ts_col: [u64],
+    lvl_col: [u32],
+    comp_col: [u32],
+    level_mask: u32,
+    filter_component_id: u32,
+    win_start_ms: u64,
+    win_end_ms: u64,
+    match_offset: u32,
+) -> SelectionPage16 {
+    let n = min_usize(min_usize(ts_col.len(), lvl_col.len()), comp_col.len())
+    let mut out = [0u32; 16]
+    let mut page_count = 0u32
+    let mut total_matched = 0u32
+
+    let mut i = 0usize
+    while i < n {
+        if matches_filter(ts_col[i], lvl_col[i], comp_col[i], level_mask, filter_component_id, win_start_ms, win_end_ms) {
+            if total_matched >= match_offset && page_count < 16u32 {
+                out[page_count.to_usize()] = i.to_u32()
+                page_count = page_count + 1u32
+            }
+            total_matched = total_matched.saturating_add(1u32)
+        }
+        i = i + 1usize
+    }
+    make_selection_page16(match_offset, page_count, total_matched, out)
+}
+
+// ============================================================================
+// Unit Tests (`slime test packages/lens_core`)
+// ============================================================================
+
+test "component_id matches canonical FNV-1a-32 and rejects empty or invalid UTF-8" {
+    // "http" = [104, 116, 116, 112] -> FNV-1a-32 = 0xc96448a5 = 3378792613
+    let http_u32 = [104u32, 116u32, 116u32, 112u32]
+    let http_packed = [104u32 | (116u32 << 8u32) | (116u32 << 16u32) | (112u32 << 24u32)]
+    let id1 = component_id_u32(http_u32)
+    let id2 = component_id_packed(http_packed, 4u32)
+    assert id1 == id2 && id1 == 3378792613u32
+    // Empty and invalid UTF-8 return 0
+    assert component_id_packed(http_packed, 0u32) == 0u32
+    assert component_id_u32([255u32]) == 0u32
+    assert component_id_u32([256u32]) == 0u32
+}
+
+test "parse_record parses valid JSONL with non-ASCII UTF-8, escapes, and CRLF" {
+    // {"ts_ms":1700000001000,"level":"\u0049NFO","component":"caf\u00e9","msg":"ok 🚀"}\r
+    let raw = [
+        123u32, 34u32, 116u32, 115u32, 95u32, 109u32, 115u32, 34u32, 58u32,
+        49u32, 55u32, 48u32, 48u32, 48u32, 48u32, 48u32, 48u32, 48u32, 49u32, 48u32, 48u32, 48u32, 44u32,
+        34u32, 108u32, 101u32, 118u32, 101u32, 108u32, 34u32, 58u32,
+        34u32, 92u32, 117u32, 48u32, 48u32, 52u32, 57u32, 78u32, 70u32, 79u32, 34u32, 44u32,
+        34u32, 99u32, 111u32, 109u32, 112u32, 111u32, 110u32, 101u32, 110u32, 116u32, 34u32, 58u32,
+        34u32, 99u32, 97u32, 102u32, 92u32, 117u32, 48u32, 48u32, 101u32, 57u32, 34u32, 44u32,
+        34u32, 109u32, 115u32, 103u32, 34u32, 58u32,
+        34u32, 111u32, 107u32, 32u32, 240u32, 159u32, 154u32, 128u32, 34u32, 125u32, 13u32,
+    ]
+    let r = parse_record_u32(raw, 7u64, 512u64)
+    assert r.status == STATUS_OK
+    assert r.ts_ms == 1700000001000u64
+    assert r.level == LEVEL_INFO
+    // "café" decoded UTF-8 = [99, 97, 102, 195, 169]
+    let expected_cid = component_id_u32([99u32, 97u32, 102u32, 195u32, 169u32])
+    assert r.component_id == expected_cid
+    assert r.line_num == 7u64
+    assert r.byte_offset == 512u64
+    assert r.byte_len == 83u32
+    assert r.msg_offset == 74u32
+    assert r.msg_len == 7u32
+}
+
+test "parse_record rejects empty, invalid UTF-8, duplicate key, missing field, invalid ts, trailing data, and oversized" {
+    // Empty / whitespace-only
+    let e1 = parse_record_u32([32u32, 9u32], 1u64, 10u64)
+    assert e1.status == ERR_EMPTY_LINE && e1.error_byte_offset == 10u64
+
+    // Invalid UTF-8 (overlong 0xC0 0xAF at index 1)
+    let e2 = parse_record_u32([123u32, 192u32, 175u32, 125u32], 2u64, 100u64)
+    assert e2.status == ERR_INVALID_UTF8 && e2.error_byte_offset == 101u64
+
+    // Oversized (bounded buffer pre-check)
+    let dummy_words = [0u32; 1]
+    let e3 = parse_record_packed(dummy_words, 70000u32, 3u64, 200u64)
+    assert e3.status == ERR_RECORD_TOO_LONG && e3.error_byte_offset == 65736u64
+
+    // Buffer too short (packed API)
+    let e_short = parse_record_packed(dummy_words, 16u32, 3u64, 250u64)
+    assert e_short.status == ERR_BUFFER_TOO_SHORT && e_short.error_byte_offset == 250u64
+
+    // Non-object `[1]`
+    let e4 = parse_record_u32([91u32, 49u32, 93u32], 4u64, 300u64)
+    assert e4.status == ERR_NOT_OBJECT && e4.error_byte_offset == 300u64
+
+    // Missing field `{}` -> missing ts_ms at `}` (offset 1)
+    let e5 = parse_record_u32([123u32, 125u32], 5u64, 400u64)
+    assert e5.status == ERR_MISSING_FIELD && e5.error_field == FIELD_TS_MS && e5.error_byte_offset == 401u64
+
+    // Duplicate key `{"k":1,"\u006b":2}` (escaped duplicate!)
+    let dup = [123u32, 34u32, 107u32, 34u32, 58u32, 49u32, 44u32, 34u32, 92u32, 117u32, 48u32, 48u32, 54u32, 98u32, 34u32, 58u32, 50u32, 125u32]
+    let e6 = parse_record_u32(dup, 6u64, 500u64)
+    assert e6.status == ERR_DUPLICATE_KEY && e6.error_field == FIELD_EXTRA && e6.error_byte_offset == 507u64
+
+    // Invalid ts_ms (`{"ts_ms":-1}`)
+    let bad_ts = [123u32, 34u32, 116u32, 115u32, 95u32, 109u32, 115u32, 34u32, 58u32, 45u32, 49u32, 125u32]
+    let e7 = parse_record_u32(bad_ts, 7u64, 600u64)
+    assert e7.status == ERR_INVALID_TS && e7.error_field == FIELD_TS_MS && e7.error_byte_offset == 609u64
+
+    // Trailing data (`{} x`)
+    let e8 = parse_record_u32([123u32, 125u32, 32u32, 120u32], 8u64, 700u64)
+    assert e8.status == ERR_TRAILING_DATA && e8.error_byte_offset == 703u64
+}
+
+test "SoA LogStore, query_summary, histogram bins, and bin-to-window invariant agree bit-for-bit" {
+    let cid_a = component_id_u32([97u32]) // "a"
+    let cid_b = component_id_u32([98u32]) // "b"
+    let ts = [1000u64, 1500u64, 2100u64, 2999u64, 5500u64]
+    let lv = [LEVEL_INFO, LEVEL_ERROR, LEVEL_WARN, LEVEL_ERROR, LEVEL_ERROR]
+    let cp = [cid_a, cid_a, cid_b, cid_a, cid_a]
+    let off = [0u64, 60u64, 120u64, 180u64, 240u64]
+    let bl = [59u32, 59u32, 59u32, 59u32, 59u32]
+    let ln = [1u64, 2u64, 3u64, 4u64, 5u64]
+
+    let mask = LEVEL_MASK_WARN | LEVEL_MASK_ERROR
+    let s1 = query_summary(ts, lv, cp, off, bl, ln, mask, 0u32, 0u64, LENS_MAX_TS_MS)
+    let s2 = soa_query_summary(ts, lv, cp, off, bl, ln, mask, 0u32, 0u64, LENS_MAX_TS_MS)
+    assert s1.total_rows == 5u32 && s1.matched_rows == 4u32
+    assert s1.warn_count == 1u32 && s1.error_count == 3u32
+    assert s1.min_ts_ms == 1500u64 && s1.max_ts_ms == 5500u64
+    assert s1.matched_payload_bytes == 236u64 && s1.matched_export_bytes == 240u64
+    assert s1.selection_digest == s2.selection_digest
+    assert s1.matched_rows == s2.matched_rows
+
+    // Direct LogStore ingest + histogram + pagination parity
+    let mut st = log_store_new(8u32)
+    let ok_rec = ParseRecordResult {
+        ts_ms: 2100u64, byte_offset: 120u64, line_num: 3u64, error_byte_offset: 0u64,
+        status: STATUS_OK, error_field: FIELD_RECORD, level: LEVEL_WARN, component_id: cid_b,
+        byte_len: 59u32, comp_offset: 0u32, comp_len: 1u32, msg_offset: 10u32, msg_len: 5u32, reserved: 0u32,
+    }
+    let bad_rec = make_parse_err(9u64, 0u64, 0u32, ERR_EMPTY_LINE, FIELD_RECORD, 0u64)
+    assert log_store_ingest(mut st, ok_rec)
+    assert !log_store_ingest(mut st, bad_rec)
+    assert st.error_count == 1u32
+    let st_hb = log_store_histogram_block16(mut st, FilterSpec.all(), 1000u64, 1000u64, 4u32, 0u32)
+    assert st_hb.total_matched == 1u32 && st_hb.b1 == 1u32
+    let st_pg = log_store_select_page16(mut st, FilterSpec.all(), 0u32)
+    assert st_pg.page_count == 1u32 && st_pg.i0 == 0u32
+
+    // Fixed histogram: start=1000, width=1000, 4 bins => [1000..1999], [2000..2999], [3000..3999], [4000..4999]; 5500 is out_of_range!
+    let hb = histogram_block16(ts, lv, cp, mask, 0u32, 0u64, LENS_MAX_TS_MS, 1000u64, 1000u64, 4u32, 0u32)
+    assert hb.total_matched == 4u32
+    assert hb.b0 == 1u32 // 1500
+    assert hb.b1 == 2u32 // 2100, 2999
+    assert hb.b2 == 0u32
+    assert hb.b3 == 0u32
+    assert hb.out_of_range == 1u32 // 5500
+
+    // Bin-to-window invariant on bin 1:
+    let w_start = bin_window_start(1000u64, 1000u64, 1u32)
+    let w_end = bin_window_end(1000u64, 1000u64, 1u32)
+    assert w_start == 2000u64 && w_end == 2999u64
+    let spike = query_summary(ts, lv, cp, off, bl, ln, mask, 0u32, w_start, w_end)
+    assert spike.matched_rows == hb.b1
+    let page = select_page16(ts, lv, cp, mask, 0u32, w_start, w_end, 0u32)
+    assert page.page_count == 2u32 && page.total_matched == 2u32 && page.i0 == 2u32 && page.i1 == 3u32
+}
+

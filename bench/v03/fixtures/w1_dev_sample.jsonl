@@ -1,0 +1,10 @@
+{"ts_ms":1000,"level":"INFO","component":"net","msg":"listener started"}
+{"ts_ms":1120,"level":"WARN","component":"auth","msg":"token near expiry: café-α"}
+
+{"ts_ms": 1250, "level": "ERROR", "component": "db", "msg": "broken json
+{"ts_ms":1500,"level":"ERROR","component":"db","msg":"retry committed ✓"}
+{"ts_ms":1999,"level":"DEBUG","component":"net","msg":"keepalive ping"}
+{"ts_ms":2100,"level":"ERROR","component":"auth","msg":"rejected invalid signature"}
+{"ts_ms":-5,"level":"WARN","component":"bad","msg":"negative timestamp"}
+{"ts_ms":2400,"level":"WARN","component":"worker","msg":"queue watermark 80%"}
+{"ts_ms":3050,"level":"ERROR","component":"storage","msg":"short read at offset 4096 — 🚀"}

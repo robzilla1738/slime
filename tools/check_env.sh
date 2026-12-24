@@ -112,6 +112,8 @@ check_opt opt         "${PKG} llvm"
 check_opt wasm-opt    "${PKG} binaryen (for aggressive wasm size optimization)"
 check_opt wasm-objdump "${PKG} wabt"
 check_opt wat2wasm    "${PKG} wabt"
+check_opt spirv-val   "${PKG} spirv-tools (for external Khronos SPIR-V shader validation)"
+check_opt gdb         "${PKG} gdb (for DWARF native source debugging)"
 check_opt gzip        "${PKG} gzip"
 
 # Report installed rustc wasm target status (informational).

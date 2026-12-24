@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script.
+# Unified Slime CI / verification ratchet script (10 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
-#   2. Root Rust workspace tests + strict clippy (-D warnings)
-#   3. Any standalone [workspace] crates under crates/*/Cargo.toml
+#   2. Root Rust workspace tests (`cargo test --workspace`)
+#   3. Root Rust workspace strict lint (`cargo clippy --workspace --all-targets -- -D warnings`)
 #   4. runtime/slime-rt-web/ tests (self_test.mjs + test_app_bundle.mjs)
 #   5. runtime/slime-rt-c/ tests (clang, gcc, C++17 header, freestanding, ASan+UBSan)
-#   6. runtime/slime-rt-native/ tests (clang, gcc, ASan+UBSan, PNG/WAV/PPM artifact check)
+#   6. runtime/slime-rt-native/ tests (clang, gcc, ASan+UBSan, PNG/WAV/PPM + POSIX streams)
+#   7. runtime/slime-rt-native/ live X11 4-step native size ladder (tools/measure_native_ladder.sh)
+#   8. importer: 32-config bounded failures on compiled order_policy.wasm + negative checks
+#   9. editor: VS Code extension grammar & syntax check (tools/validate_editor.mjs)
 
 set -u
 
@@ -15,7 +18,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -96,8 +99,18 @@ run_native_suite() {
       -o "$tmp/n_asan" && "$tmp/n_asan" || exit 1
     clang++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -Iruntime/slime-rt-native -x c++ - << 'EOF' || exit 1
 #include "slime_native_host.h"
-int main() { return SLIME_TRAP_OK; }
+#include "slime_streams.h"
+int main() { return SLIME_TRAP_OK + SLIME_STREAM_OK; }
 EOF
+    clang -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+      runtime/slime-rt-native/slime_streams.c runtime/slime-rt-native/test_streams.c \
+      -o "$tmp/s_clang" && "$tmp/s_clang" "$tmp" || exit 1
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic \
+      runtime/slime-rt-native/slime_streams.c runtime/slime-rt-native/test_streams.c \
+      -o "$tmp/s_gcc" && "$tmp/s_gcc" "$tmp" || exit 1
+    clang -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer \
+      runtime/slime-rt-native/slime_streams.c runtime/slime-rt-native/test_streams.c \
+      -o "$tmp/s_asan" && "$tmp/s_asan" "$tmp" || exit 1
 
     python3 - "$tmp" << 'EOF' || exit 1
 import os, struct, sys, wave, zlib
@@ -153,6 +166,60 @@ EOF
   return "$rc"
 }
 
+run_importer_compiled_gate() {
+  local tmp rc=0
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/slime-ci-importer.XXXXXX")" || return 1
+
+  if ! (
+    # Always ensure an up-to-date slime CLI binary exists (rebuild unless --runtime-only with existing bin).
+    if [ "$RUNTIME_ONLY" -eq 0 ] || [ ! -x target/debug/slime ]; then
+      cargo build --quiet -p slime-cli --bin slime || exit 1
+    fi
+
+    # Build a fresh copy of packages/order_policy inside /tmp so slime.lock never dirties git status.
+    cp -r packages/order_policy "$tmp/order_policy" || exit 1
+    rm -f "$tmp/order_policy/slime.lock"
+    ./target/debug/slime build "$tmp/order_policy" --lib --target web --release -o "$tmp/out" || exit 1
+
+    local wasm="$tmp/out/order_policy.wasm"
+    if [ ! -f "$wasm" ]; then
+      echo "ERROR: expected compiled order_policy.wasm at $wasm" >&2
+      exit 1
+    fi
+
+    # 1. Compiled 32-config bounded-failure gate (strictly requires compiled WASM, prints backend + SHA-256).
+    local out
+    out="$(node apps/slime_importer/clients/test_bounded_failures.mjs --compiled --wasm "$wasm")" || exit 1
+    echo "$out"
+    echo "$out" | grep -q "backend=compiled-wasm" || { echo "ERROR: missing backend=compiled-wasm marker" >&2; exit 1; }
+    echo "$out" | grep -q "configs_backend=32/32" || { echo "ERROR: not all 32 configs used compiled backend" >&2; exit 1; }
+    echo "$out" | grep -qE "sha256=[0-9a-f]{64}" || { echo "ERROR: missing compiled WASM SHA-256" >&2; exit 1; }
+
+    # 2. Browser/Node client fixture against the same compiled WASM.
+    node apps/slime_importer/clients/web_client.mjs "$wasm" || exit 1
+
+    # 3. Full negative self-test suite (10 checks: missing/malformed/truncated WASM + wrong/mutated policy).
+    node apps/slime_importer/clients/test_bounded_failures.mjs --test-negative --wasm "$wasm" || exit 1
+
+    # 4. Direct shell proof that missing or malformed WASM fails the compiled gate loudly.
+    if node apps/slime_importer/clients/test_bounded_failures.mjs --compiled --wasm "$tmp/does_not_exist.wasm" >/dev/null 2>&1; then
+      echo "ERROR: missing WASM unexpectedly succeeded!" >&2
+      exit 1
+    fi
+    printf 'NOT_A_VALID_WASM_MODULE' > "$tmp/malformed.wasm"
+    if node apps/slime_importer/clients/test_bounded_failures.mjs --compiled --wasm "$tmp/malformed.wasm" >/dev/null 2>&1; then
+      echo "ERROR: malformed WASM unexpectedly succeeded!" >&2
+      exit 1
+    fi
+    echo "Compiled-WASM negative checks verified (missing + malformed rejected)."
+  ); then
+    rc=1
+  fi
+
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 run_step "toolchain: tools/check_env.sh --verify" ./tools/check_env.sh --verify
 
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
@@ -177,9 +244,9 @@ fi
 run_step "runtime-web: self_test.mjs" node runtime/slime-rt-web/self_test.mjs
 run_step "runtime-web: test_app_bundle.mjs" node runtime/slime-rt-web/test_app_bundle.mjs
 run_step "runtime-c: clang/gcc/C++17/freestanding/ASan+UBSan" run_c_suite
-run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV" run_native_suite
+run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV/streams" run_native_suite
 run_step "runtime-native-x11: tools/measure_native_ladder.sh" ./tools/measure_native_ladder.sh
-run_step "importer: 32-config bounded failures" node apps/slime_importer/clients/test_bounded_failures.mjs
+run_step "importer: 32-config bounded failures (compiled order_policy.wasm)" run_importer_compiled_gate
 run_step "editor: tools/validate_editor.mjs" node tools/validate_editor.mjs
 
 echo ""

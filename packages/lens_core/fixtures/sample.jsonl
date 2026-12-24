@@ -1,0 +1,20 @@
+{"ts_ms":1700000000000,"level":"INFO","component":"http","msg":"server listening on :8080"}
+{"ts_ms":1700000000450,"level":"DEBUG","component":"auth","msg":"loaded 12 signing keys","meta":{"region":"us-west","cached":true}}
+{"level":"INFO","msg":"GET /v1/health 200","component":"http","ts_ms":1700000001200,"latency_ms":1.5}
+{"ts_ms":1700000002300,"level":"WARN","component":"storage","msg":"wal segment rotation slow","wal":{"seg":41,"tags":["disk","io"],"retry":false,"err":null}}
+{"ts_ms":1700000003100,"level":"\u0049NFO","component":"caf\u00e9-api","msg":"menu sync \uD83D\uDE80 ok"}
+{"ts_ms":1700000004800,"level":"DEBUG","component":"worker","msg":"dequeued batch #104"}
+{"ts_ms":1700000005000,"level":"ERROR","component":"storage","msg":"fsync timeout on shard-03 (\"/var/data/s3\")"}
+{"ts_ms":1700000005120,"level":"WARN","component":"http","msg":"upstream retry 1/3 for /v1/orders"}
+{"ts_ms":1700000005250,"level":"ERROR","component":"storage","msg":"write stalled: 日本語エラー 🔥"}
+{"ts_ms":1700000005410,"level":"ERROR","component":"café-api","msg":"checkout failed: storage timeout\nretryable=true"}
+{"ts_ms":1700000005780,"level":"WARN","component":"auth","msg":"token verification jitter 180ms"}
+{"ts_ms":1700000005999,"level":"ERROR","component":"http","msg":"503 Service Unavailable after 3 retries"}
+{"ts_ms":1700000006000,"level":"INFO","component":"storage","msg":"shard-03 recovered"}
+{"ts_ms":1700000007500,"level":"DEBUG","component":"worker","msg":"compaction finished","stats":[10,20,30]}
+{"ts_ms":1700000009100,"level":"INFO","component":"café-api","msg":"normal latency restored: café prêt"}
+{"ts_ms":1700000011250,"level":"WARN","component":"worker","msg":"queue depth 85%"}
+{"ts_ms":1700000013400,"level":"ERROR","component":"auth","msg":"invalid HMAC signature from 198.51.100.7"}
+{"ts_ms":1700000014900,"level":"INFO","component":"http","msg":"POST /v1/orders 201"}
+{"ts_ms":1700000015999,"level":"DEBUG","component":"storage","msg":"checkpoint complete at bin 15 boundary"}
+{"ts_ms":1700000020500,"level":"ERROR","component":"worker","msg":"late straggler outside 16s histogram window"}

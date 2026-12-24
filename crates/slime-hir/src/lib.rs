@@ -15,7 +15,7 @@ pub use hir::{
     HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl, HirImport,
     HirItem, HirMatchArm, HirModule, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
     HirStruct, HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind,
-    HirVariant, HirVariantKind, LocalInfo, Resolution,
+    HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 pub use ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 pub use lower::lower_module;

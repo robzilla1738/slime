@@ -1,0 +1,593 @@
+//! Layer 3 (Text & Data, `@no_alloc`) documented strict CSV streaming & slice parser.
+//!
+//! ## Dialect Specification (`slime-csv/1`)
+//! - Delimiter: configurable `delimiter` byte (default `,` / `0x2C`).
+//! - Quoting: ASCII double quote `"` (`0x22`), valid only as the first byte of a field.
+//! - Escaped quotes: inside a quoted field, `""` decodes to a single literal `"`.
+//! - Embedded separators: delimiter, `\n`, `\r`, and `\r\n` inside a quoted field are
+//!   preserved verbatim as field bytes (never treated as field/record terminators).
+//! - Record terminators outside quotes: LF (`\n`) and CRLF (`\r\n`, including when `\r`
+//!   and `\n` arrive in different input chunks). Bare `\r` outside quotes is rejected with
+//!   `InvalidBareCr` unless `allow_bare_cr = true`.
+//! - Trailing newline: optional on the final record; empty input produces zero records.
+//!   A trailing newline after the last record does not produce an empty phantom record.
+//! - Strict rejections:
+//!   - Unescaped `"` inside an unquoted field -> `QuoteInUnquotedField`
+//!   - Any byte other than delimiter/`\r`/`\n` after a closing `"` -> `TrailingDataAfterQuote`
+//!   - Unterminated quoted field at EOF -> `UnclosedQuote` (with opening-quote byte offset)
+//!   - Record or field exceeding configured bounds -> `RecordTooLarge` / `FieldTooLarge`
+//!
+//! Zero filesystem, OS, scheduler, GUI, or allocator dependencies.
+
+pub const CSV_FIELD_BUF_CAP: usize = 256usize
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037u64
+const FNV_PRIME: u64 = 1099511628211u64
+
+const ST_START_OF_RECORD: u32 = 0u32
+const ST_START_OF_FIELD: u32 = 1u32
+const ST_UNQUOTED: u32 = 2u32
+const ST_QUOTED: u32 = 3u32
+const ST_QUOTE_IN_QUOTED: u32 = 4u32
+const ST_AFTER_FIELD_EOL: u32 = 5u32
+const ST_PENDING_CR: u32 = 6u32
+const ST_FINISH_RECORD_END: u32 = 7u32
+const ST_DONE: u32 = 8u32
+const ST_ERROR: u32 = 9u32
+
+/// Configuration and explicit memory/record bounds for `CsvParser`.
+@copy
+pub struct CsvConfig {
+    pub delimiter: u8,
+    pub max_field_bytes: usize,
+    pub max_record_bytes: usize,
+    pub allow_bare_cr: bool,
+}
+
+impl CsvConfig {
+    @no_alloc
+    pub fn rfc4180_default() -> CsvConfig {
+        CsvConfig {
+            delimiter: 44u8,
+            max_field_bytes: CSV_FIELD_BUF_CAP,
+            max_record_bytes: 4096usize,
+            allow_bare_cr: false,
+        }
+    }
+}
+
+/// Typed CSV syntax or bound violation kind.
+@copy
+pub enum CsvErrorKind {
+    QuoteInUnquotedField,
+    TrailingDataAfterQuote,
+    UnclosedQuote,
+    InvalidBareCr,
+    FieldTooLarge,
+    RecordTooLarge,
+    InvalidConfig,
+}
+
+/// CSV error with exact byte offset and 0-based record/field coordinates.
+@copy
+pub struct CsvError {
+    pub offset: usize,
+    pub record_idx: u64,
+    pub field_idx: u32,
+    pub kind: CsvErrorKind,
+}
+
+/// Decoded CSV field metadata emitted when a field finishes.
+/// The decoded bytes (up to `CSV_FIELD_BUF_CAP`) are accessible in `parser.field_buf[0..field.len]`.
+@copy
+pub struct CsvFieldInfo {
+    pub record_idx: u64,
+    pub field_idx: u32,
+    pub len: usize,
+    pub hash: u64,
+    pub was_quoted: bool,
+}
+
+/// Streaming event produced by `CsvParser.feed_byte`, `drain_pending`, and `finish`.
+@copy
+pub enum CsvEvent {
+    NeedMore,
+    Field(CsvFieldInfo),
+    RecordEnd { record_idx: u64, field_count: u32 },
+    Done,
+    Error(CsvError),
+}
+
+/// Compact summary event for slice-vs-stream equivalence verification.
+@copy
+pub struct CsvSummaryEvent {
+    pub kind: u32, // 1 = Field, 2 = RecordEnd, 3 = Done
+    pub record_idx: u64,
+    pub field_or_count: u32,
+    pub len: usize,
+    pub hash: u64,
+}
+
+@no_alloc
+fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FNV_PRIME)
+}
+
+/// Incremental, chunk-safe `@no_alloc` CSV parser implementing `slime-csv/1`.
+///
+/// Streaming contract:
+/// 1. For each byte in each input chunk, call `feed_byte(b)`.
+/// 2. After each `feed_byte(b)`, loop while `has_pending()` calling `drain_pending()`.
+/// 3. At EOF, loop calling `finish()` until `CsvEvent.Done` or `CsvEvent.Error`.
+@copy
+pub struct CsvParser {
+    pub config: CsvConfig,
+    pub state: u32,
+    pub total_bytes: usize,
+    pub record_bytes: usize,
+    pub record_idx: u64,
+    pub field_idx: u32,
+    pub field_len: usize,
+    pub field_hash: u64,
+    pub field_was_quoted: bool,
+    pub quote_start_offset: usize,
+    pub cr_offset: usize,
+    pub has_pending: bool,
+    pub pending_byte: u8,
+    pub field_buf: [u8; 256],
+}
+
+impl CsvParser {
+    @no_alloc
+    pub fn new(config: CsvConfig) -> CsvParser {
+        let bad_cfg = config.delimiter == 34u8 || config.delimiter == 10u8 || config.delimiter == 13u8
+        CsvParser {
+            config,
+            state: if bad_cfg { ST_ERROR } else { ST_START_OF_RECORD },
+            total_bytes: 0usize,
+            record_bytes: 0usize,
+            record_idx: 0u64,
+            field_idx: 0u32,
+            field_len: 0usize,
+            field_hash: FNV_OFFSET_BASIS,
+            field_was_quoted: false,
+            quote_start_offset: 0usize,
+            cr_offset: 0usize,
+            has_pending: false,
+            pending_byte: 0u8,
+            field_buf: [0u8; 256],
+        }
+    }
+
+    @no_alloc
+    pub fn has_pending_byte(self) -> bool {
+        self.has_pending
+    }
+
+    @no_alloc
+    fn fail(mut self, offset: usize, kind: CsvErrorKind) -> CsvEvent {
+        self.state = ST_ERROR
+        self.has_pending = false
+        CsvEvent.Error(CsvError {
+            offset,
+            record_idx: self.record_idx,
+            field_idx: self.field_idx,
+            kind,
+        })
+    }
+
+    @no_alloc
+    fn push_field_byte(mut self, b: u8, offset: usize) -> Option<CsvEvent> {
+        if self.field_len >= self.config.max_field_bytes {
+            return Some(self.fail(offset, .FieldTooLarge))
+        }
+        if self.field_len < CSV_FIELD_BUF_CAP {
+            self.field_buf[self.field_len] = b
+        }
+        self.field_len = self.field_len + 1usize
+        self.field_hash = fnv1a_byte(self.field_hash, b)
+        None
+    }
+
+    @no_alloc
+    fn take_field_event(mut self) -> CsvEvent {
+        let info = CsvFieldInfo {
+            record_idx: self.record_idx,
+            field_idx: self.field_idx,
+            len: self.field_len,
+            hash: self.field_hash,
+            was_quoted: self.field_was_quoted,
+        }
+        self.field_idx = self.field_idx + 1u32
+        self.field_len = 0usize
+        self.field_hash = FNV_OFFSET_BASIS
+        self.field_was_quoted = false
+        CsvEvent.Field(info)
+    }
+
+    @no_alloc
+    fn complete_record(mut self) -> CsvEvent {
+        let rec = self.record_idx
+        let cnt = self.field_idx
+        self.record_idx = self.record_idx + 1u64
+        self.field_idx = 0u32
+        self.record_bytes = 0usize
+        self.field_len = 0usize
+        self.field_hash = FNV_OFFSET_BASIS
+        self.field_was_quoted = false
+        self.state = ST_START_OF_RECORD
+        CsvEvent.RecordEnd { record_idx: rec, field_count: cnt }
+    }
+
+    /// Processes a queued byte after an emitted field/record boundary.
+    @no_alloc
+    pub fn drain_pending(mut self) -> CsvEvent {
+        if !self.has_pending {
+            return CsvEvent.NeedMore
+        }
+        let b = self.pending_byte
+        self.has_pending = false
+        self.pending_byte = 0u8
+        if self.state == ST_AFTER_FIELD_EOL {
+            return self.complete_record()
+        }
+        // Re-feed pushed-back byte (e.g. start of next record after bare CR when allowed).
+        self.total_bytes = self.total_bytes.saturating_sub(1usize)
+        self.feed_byte(b)
+    }
+
+    /// Feeds one byte from any chunk boundary.
+    @no_alloc
+    pub fn feed_byte(mut self, b: u8) -> CsvEvent {
+        if self.state == ST_ERROR {
+            return CsvEvent.Error(CsvError {
+                offset: self.total_bytes,
+                record_idx: self.record_idx,
+                field_idx: self.field_idx,
+                kind: .InvalidConfig,
+            })
+        }
+        if self.state == ST_DONE {
+            return CsvEvent.Done
+        }
+
+        let offset = self.total_bytes
+        self.total_bytes = self.total_bytes + 1usize
+
+        // Handle pending CR (CRLF split across chunks) before charging new-record bytes.
+        if self.state == ST_PENDING_CR {
+            if b == 10u8 {
+                return self.complete_record()
+            }
+            if !self.config.allow_bare_cr {
+                let cr_off = self.cr_offset
+                return self.fail(cr_off, .InvalidBareCr)
+            }
+            self.has_pending = true
+            self.pending_byte = b
+            return self.complete_record()
+        }
+
+        // Track raw bytes belonging to the current record.
+        self.record_bytes = self.record_bytes + 1usize
+        if self.record_bytes > self.config.max_record_bytes {
+            return self.fail(offset, .RecordTooLarge)
+        }
+
+        let delim = self.config.delimiter
+
+        if self.state == ST_START_OF_RECORD || self.state == ST_START_OF_FIELD {
+            if b == 34u8 {
+                self.field_was_quoted = true
+                self.quote_start_offset = offset
+                self.state = ST_QUOTED
+                return CsvEvent.NeedMore
+            }
+            if b == delim {
+                let ev = self.take_field_event()
+                self.state = ST_START_OF_FIELD
+                return ev
+            }
+            if b == 10u8 {
+                let ev = self.take_field_event()
+                self.state = ST_AFTER_FIELD_EOL
+                self.has_pending = true
+                self.pending_byte = 10u8
+                return ev
+            }
+            if b == 13u8 {
+                let ev = self.take_field_event()
+                self.cr_offset = offset
+                self.state = ST_PENDING_CR
+                return ev
+            }
+            self.state = ST_UNQUOTED
+            match self.push_field_byte(b, offset) {
+                .Some(err) => return err,
+                .None => return CsvEvent.NeedMore,
+            }
+        }
+
+        if self.state == ST_UNQUOTED {
+            if b == delim {
+                let ev = self.take_field_event()
+                self.state = ST_START_OF_FIELD
+                return ev
+            }
+            if b == 10u8 {
+                let ev = self.take_field_event()
+                self.state = ST_AFTER_FIELD_EOL
+                self.has_pending = true
+                self.pending_byte = 10u8
+                return ev
+            }
+            if b == 13u8 {
+                let ev = self.take_field_event()
+                self.cr_offset = offset
+                self.state = ST_PENDING_CR
+                return ev
+            }
+            if b == 34u8 {
+                return self.fail(offset, .QuoteInUnquotedField)
+            }
+            match self.push_field_byte(b, offset) {
+                .Some(err) => return err,
+                .None => return CsvEvent.NeedMore,
+            }
+        }
+
+        if self.state == ST_QUOTED {
+            if b == 34u8 {
+                self.state = ST_QUOTE_IN_QUOTED
+                return CsvEvent.NeedMore
+            }
+            match self.push_field_byte(b, offset) {
+                .Some(err) => return err,
+                .None => return CsvEvent.NeedMore,
+            }
+        }
+
+        if self.state == ST_QUOTE_IN_QUOTED {
+            if b == 34u8 {
+                // Escaped double quote `""` -> single literal `"`.
+                self.state = ST_QUOTED
+                match self.push_field_byte(34u8, offset) {
+                    .Some(err) => return err,
+                    .None => return CsvEvent.NeedMore,
+                }
+            }
+            if b == delim {
+                let ev = self.take_field_event()
+                self.state = ST_START_OF_FIELD
+                return ev
+            }
+            if b == 10u8 {
+                let ev = self.take_field_event()
+                self.state = ST_AFTER_FIELD_EOL
+                self.has_pending = true
+                self.pending_byte = 10u8
+                return ev
+            }
+            if b == 13u8 {
+                let ev = self.take_field_event()
+                self.cr_offset = offset
+                self.state = ST_PENDING_CR
+                return ev
+            }
+            return self.fail(offset, .TrailingDataAfterQuote)
+        }
+
+        self.fail(offset, .InvalidConfig)
+    }
+
+    /// Signals EOF. Call repeatedly until `CsvEvent.Done` or `CsvEvent.Error` is returned.
+    @no_alloc
+    pub fn finish(mut self) -> CsvEvent {
+        if self.has_pending {
+            return self.drain_pending()
+        }
+        if self.state == ST_DONE {
+            return CsvEvent.Done
+        }
+        if self.state == ST_ERROR {
+            return CsvEvent.Error(CsvError {
+                offset: self.total_bytes,
+                record_idx: self.record_idx,
+                field_idx: self.field_idx,
+                kind: .InvalidConfig,
+            })
+        }
+        if self.state == ST_START_OF_RECORD {
+            self.state = ST_DONE
+            return CsvEvent.Done
+        }
+        if self.state == ST_FINISH_RECORD_END {
+            let ev = self.complete_record()
+            self.state = ST_DONE
+            return ev
+        }
+        if self.state == ST_PENDING_CR {
+            if !self.config.allow_bare_cr {
+                let cr_off = self.cr_offset
+                return self.fail(cr_off, .InvalidBareCr)
+            }
+            let ev = self.complete_record()
+            self.state = ST_DONE
+            return ev
+        }
+        if self.state == ST_QUOTED {
+            let q_off = self.quote_start_offset
+            return self.fail(q_off, .UnclosedQuote)
+        }
+        // ST_START_OF_FIELD, ST_UNQUOTED, ST_QUOTE_IN_QUOTED all have a pending final field.
+        let ev = self.take_field_event()
+        self.state = ST_FINISH_RECORD_END
+        ev
+    }
+}
+
+/// Whole-slice CSV parser emitting summary events into `out_events`.
+/// Produces the exact same sequence of field & record-end events as streaming `CsvParser`
+/// across any chunk split.
+@no_alloc
+pub fn parse_csv_slice_events(
+    bytes: [u8],
+    config: CsvConfig,
+    mut out_events: [CsvSummaryEvent],
+) -> Result<usize, CsvError> {
+    let mut p = CsvParser.new(config)
+    let mut out_len = 0usize
+    let mut i = 0usize
+    while i < bytes.len() {
+        let ev = p.feed_byte(bytes[i])
+        match ev {
+            .NeedMore => {},
+            .Field(f) => {
+                if out_len < out_events.len() {
+                    out_events[out_len] = CsvSummaryEvent {
+                        kind: 1u32,
+                        record_idx: f.record_idx,
+                        field_or_count: f.field_idx,
+                        len: f.len,
+                        hash: f.hash,
+                    }
+                    out_len = out_len + 1usize
+                }
+            },
+            .RecordEnd { record_idx, field_count } => {
+                if out_len < out_events.len() {
+                    out_events[out_len] = CsvSummaryEvent {
+                        kind: 2u32,
+                        record_idx,
+                        field_or_count: field_count,
+                        len: 0usize,
+                        hash: 0u64,
+                    }
+                    out_len = out_len + 1usize
+                }
+            },
+            .Done => {},
+            .Error(err) => return Err(err),
+        }
+        while p.has_pending_byte() {
+            match p.drain_pending() {
+                .NeedMore => {},
+                .Field(f) => {
+                    if out_len < out_events.len() {
+                        out_events[out_len] = CsvSummaryEvent {
+                            kind: 1u32,
+                            record_idx: f.record_idx,
+                            field_or_count: f.field_idx,
+                            len: f.len,
+                            hash: f.hash,
+                        }
+                        out_len = out_len + 1usize
+                    }
+                },
+                .RecordEnd { record_idx, field_count } => {
+                    if out_len < out_events.len() {
+                        out_events[out_len] = CsvSummaryEvent {
+                            kind: 2u32,
+                            record_idx,
+                            field_or_count: field_count,
+                            len: 0usize,
+                            hash: 0u64,
+                        }
+                        out_len = out_len + 1usize
+                    }
+                },
+                .Done => {},
+                .Error(err) => return Err(err),
+            }
+        }
+        i = i + 1usize
+    }
+    loop {
+        match p.finish() {
+            .NeedMore => {},
+            .Field(f) => {
+                if out_len < out_events.len() {
+                    out_events[out_len] = CsvSummaryEvent {
+                        kind: 1u32,
+                        record_idx: f.record_idx,
+                        field_or_count: f.field_idx,
+                        len: f.len,
+                        hash: f.hash,
+                    }
+                    out_len = out_len + 1usize
+                }
+            },
+            .RecordEnd { record_idx, field_count } => {
+                if out_len < out_events.len() {
+                    out_events[out_len] = CsvSummaryEvent {
+                        kind: 2u32,
+                        record_idx,
+                        field_or_count: field_count,
+                        len: 0usize,
+                        hash: 0u64,
+                    }
+                    out_len = out_len + 1usize
+                }
+            },
+            .Done => {
+                if out_len < out_events.len() {
+                    out_events[out_len] = CsvSummaryEvent {
+                        kind: 3u32,
+                        record_idx: p.record_idx,
+                        field_or_count: 0u32,
+                        len: 0usize,
+                        hash: 0u64,
+                    }
+                    out_len = out_len + 1usize
+                }
+                break
+            },
+            .Error(err) => return Err(err),
+        }
+    }
+    Ok(out_len)
+}
+
+test "csv handles CRLF, embedded newline, and escaped quotes" {
+    // "a\r\n""b""",1\r\n
+    let data = [
+        34u8, 97u8, 13u8, 10u8, 34u8, 34u8, 98u8, 34u8, 34u8, 34u8,
+        44u8, 49u8, 13u8, 10u8,
+    ]
+    let zero_ev = CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [zero_ev; 8]
+    match parse_csv_slice_events(data, CsvConfig.rfc4180_default(), mut events) {
+        Ok(n) => {
+            // Field 0 ("a\r\n\"b\"" -> len 6), Field 1 ("1" -> len 1), RecordEnd (count 2), Done
+            assert n == 4usize
+            assert events[0].kind == 1u32 && events[0].len == 6usize
+            assert events[1].kind == 1u32 && events[1].len == 1usize
+            assert events[2].kind == 2u32 && events[2].field_or_count == 2u32
+            assert events[3].kind == 3u32
+        },
+        Err(_) => { assert false },
+    }
+}
+
+test "csv rejects unclosed quote, quote in unquoted field, and oversized record" {
+    let zero_ev = CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [zero_ev; 8]
+
+    let unclosed = [34u8, 97u8, 98u8] // "\"ab"
+    match parse_csv_slice_events(unclosed, CsvConfig.rfc4180_default(), mut events) {
+        Err(e) => { assert e.kind == .UnclosedQuote && e.offset == 0usize },
+        Ok(_) => { assert false },
+    }
+
+    let bad_q = [97u8, 34u8, 98u8] // "a\"b"
+    match parse_csv_slice_events(bad_q, CsvConfig.rfc4180_default(), mut events) {
+        Err(e) => { assert e.kind == .QuoteInUnquotedField && e.offset == 1usize },
+        Ok(_) => { assert false },
+    }
+
+    let cfg = CsvConfig { delimiter: 44u8, max_field_bytes: 16usize, max_record_bytes: 4usize, allow_bare_cr: false }
+    let long_rec = [97u8, 98u8, 99u8, 100u8, 101u8] // "abcde"
+    match parse_csv_slice_events(long_rec, cfg, mut events) {
+        Err(e) => { assert e.kind == .RecordTooLarge && e.offset == 4usize },
+        Ok(_) => { assert false },
+    }
+}

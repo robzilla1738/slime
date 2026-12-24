@@ -1,0 +1,34 @@
+{
+  "contract_revision": "v0.3-contract-1",
+  "workload_id": "W6",
+  "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
+  "primary_metric": "elapsed_ns_geomean_across_5_graph_families",
+  "direction": "lower_is_better",
+  "practical_margin": 0.1,
+  "comparators_available": ["slime", "rust"],
+  "comparators_unavailable": ["blood"],
+  "matched_semantics": {
+    "overflow_policy": "checked_i64_distance_overflow_guard",
+    "tie_breaking": "deterministic_lowest_node_id",
+    "unreachable_handling": "distinct_unreachable_count_and_sentinel_hash"
+  },
+  "required_features": [
+    "family_sparse_random",
+    "family_dense_grid",
+    "family_disconnected",
+    "family_equal_cost_ties",
+    "family_overflow_edge",
+    "independent_dijkstra_oracle_parity"
+  ],
+  "graph_families": [
+    { "name": "sparse_random", "dev_v": 200, "dev_e": 800, "eval_v": 10000, "eval_e": 40000 },
+    { "name": "dense_grid", "dev_side": 16, "eval_side": 100 },
+    { "name": "disconnected", "dev_v": 120, "eval_v": 4000 },
+    { "name": "equal_cost_ties", "dev_v": 100, "eval_v": 2000 },
+    { "name": "overflow_edge", "dev_v": 64, "eval_v": 1000 }
+  ],
+  "public_dev_fixtures": "bench/v03/fixtures/w6_dev_graphs.json",
+  "public_dev_seeds": [66001, 66002],
+  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W6')",
+  "oracle": "bench/v03/oracles/oracles.mjs#oracleW6Dijkstra"
+}

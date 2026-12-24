@@ -1,277 +1,767 @@
 #!/usr/bin/env node
-// Reproducible, honest matched optimized Rust vs. Slime CPU benchmark runner.
-// - Compiles all scratch outputs into /tmp (keeps bench/ clean of build artifacts).
-// - Verifies exact bit-identical consumed checksums BEFORE timing.
-// - Runs interleaved ABBA order across >= 16 independent trials after warm-up.
-// - Captures release-mode Cranelift JIT DSP timings (128f & 256f) via `slime-cranelift`.
-// - Writes machine-readable `bench/results.json`.
+// Slime v0.3 Pinned, Reproducible Benchmark Runner (Ticket 01 & Ticket 03).
+// - Preserves historical `bench/results.json` untouched.
+// - Rebuilds or strictly validates `slime` CLI source-to-binary provenance.
+// - Emits raw chronological paired JSONL trials OUTSIDE the source tree by default
+//   (`/tmp/slime_v03_runs/<run_id>/`), with manifest + independently regenerable summary.
+// - Supports balanced 6-permutation 3-way blocks, AB/BA 2-way blocks, Williams 4-way blocks,
+//   separate `cold_process` and `warm_process` series, and independent JS oracle checks.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  collectHostEnvironment,
+  ProvenanceError,
+  resolveAndVerifySlimeCli,
+} from "./lib/provenance.mjs";
+import { balancedBlockOrder, blockCycleLength } from "./lib/stats.mjs";
+import { summarizeRunDir } from "./summarize_run.mjs";
+import { verifyContractManifest } from "./v03/evaluate.mjs";
+import {
+  oracleW2StableFilter,
+  oracleW3Particles,
+  oracleW4Legacy,
+  oracleW4OrderPolicy,
+} from "./v03/oracles/oracles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_"));
+const CONTRACT_REVISION = "v0.3-contract-1";
 
-const TRIALS = 16; // Even count for exact ABBA interleaving.
-const WARMUP = 2;
+function parseCliArgs(argv) {
+  const opts = {
+    suite: "legacy", // legacy | v03 | all
+    profile: "release", // release | debug
+    rebuild: true,
+    slimeBin: null,
+    expectedRev: null,
+    expectedTreeSha: null,
+    expectedSha256: null,
+    publish: false,
+    archive: false,
+    allowDirty: false,
+    blocks: null, // default: 30 on --publish, 6 otherwise
+    warmup: 2,
+    warmReps: 6,
+    timeoutMs: 60_000,
+    outDir: null,
+    skipJit: false,
+    resamples: 10000,
+    v03FullStrata: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--suite" && i + 1 < argv.length) opts.suite = argv[++i];
+    else if (a === "--profile" && i + 1 < argv.length) opts.profile = argv[++i];
+    else if (a === "--rebuild") opts.rebuild = true;
+    else if (a === "--no-rebuild") opts.rebuild = false;
+    else if (a === "--slime-bin" && i + 1 < argv.length) {
+      opts.slimeBin = argv[++i];
+      opts.rebuild = false;
+    } else if (a === "--expected-rev" && i + 1 < argv.length) opts.expectedRev = argv[++i];
+    else if (a === "--expected-tree" && i + 1 < argv.length) opts.expectedTreeSha = argv[++i];
+    else if (a === "--expected-sha256" && i + 1 < argv.length) opts.expectedSha256 = argv[++i];
+    else if (a === "--publish") opts.publish = true;
+    else if (a === "--archive") {
+      opts.publish = true;
+      opts.archive = true;
+    } else if (a === "--allow-dirty" || a === "--dev-scratch") opts.allowDirty = true;
+    else if (a === "--blocks" && i + 1 < argv.length) opts.blocks = Number(argv[++i]);
+    else if (a === "--warmup" && i + 1 < argv.length) opts.warmup = Number(argv[++i]);
+    else if (a === "--warm-reps" && i + 1 < argv.length) opts.warmReps = Number(argv[++i]);
+    else if (a === "--timeout-ms" && i + 1 < argv.length) opts.timeoutMs = Number(argv[++i]);
+    else if (a === "--out-dir" && i + 1 < argv.length) opts.outDir = argv[++i];
+    else if (a === "--resamples" && i + 1 < argv.length) opts.resamples = Number(argv[++i]);
+    else if (a === "--skip-jit") opts.skipJit = true;
+    else if (a === "--full-strata") opts.v03FullStrata = true;
+    else if (a === "--help" || a === "-h") {
+      console.log(
+        "Usage: node bench/run_benchmarks.mjs [--suite legacy|v03|all] [--profile release|debug] " +
+          "[--rebuild|--no-rebuild] [--slime-bin PATH] [--expected-rev SHA] [--expected-sha256 HEX] " +
+          "[--publish] [--archive] [--dev-scratch] [--blocks N] [--warmup N] [--warm-reps N] " +
+          "[--out-dir DIR] [--full-strata] [--skip-jit]",
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`unknown option: ${a}`);
+    }
+  }
+  if (!["legacy", "v03", "all"].includes(opts.suite)) {
+    throw new Error(`invalid --suite '${opts.suite}'; expected legacy, v03, or all`);
+  }
+  if (opts.blocks === null) {
+    opts.blocks = opts.publish ? 30 : 6;
+  }
+  if (!Number.isInteger(opts.blocks) || opts.blocks < 2) {
+    throw new Error(`--blocks must be an integer >= 2, got ${opts.blocks}`);
+  }
+  if (opts.publish && opts.allowDirty) {
+    throw new ProvenanceError(
+      "INVALID_MODE",
+      "--publish / --archive cannot be combined with --allow-dirty / --dev-scratch",
+    );
+  }
+  return opts;
+}
 
-function run(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, {
-    cwd: repoRoot,
+function execStrict(cmd, args, { cwd = repoRoot, timeoutMs = 120_000 } = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    ...opts,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.error?.code === "ETIMEDOUT" || res.signal === "SIGKILL") {
+    throw new ProvenanceError("TIMEOUT", `command timed out after ${timeoutMs}ms: ${cmd} ${args.join(" ")}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(
+      `command failed (exit ${res.status}): ${cmd} ${args.join(" ")}\n${res.stderr || res.stdout}`,
+    );
+  }
+  return res.stdout;
+}
+
+function invokeHarnessLines(exe, args, timeoutMs) {
+  const out = execStrict(exe, args, { timeoutMs }).trim();
+  if (!out) {
+    throw new Error(`empty output from ${exe} ${args.join(" ")}`);
+  }
+  return out.split("\n").map((line) => {
+    const [chkStr, nsStr, rssStr] = line.trim().split(/\s+/);
+    return {
+      checksum: chkStr,
+      elapsed_ns: Number(nsStr),
+      peak_rss_kb: Number(rssStr ?? 0),
+    };
   });
 }
 
-function stats(samplesNs) {
-  const sorted = [...samplesNs].sort((a, b) => a - b);
-  const pick = (p) => sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))];
-  const nsToMs = (x) => Number((x / 1e6).toFixed(4));
-  return {
-    n: sorted.length,
-    min_ms: nsToMs(sorted[0]),
-    p50_ms: nsToMs(pick(0.5)),
-    p95_ms: nsToMs(pick(0.95)),
-    max_ms: nsToMs(sorted[sorted.length - 1]),
-    raw_ns: sorted,
-  };
-}
+function runBalancedWorkload({
+  trialStream,
+  meta,
+  exe,
+  buildArgs,
+  workloadId,
+  phase,
+  stratum,
+  variants,
+  seed,
+  altBuildArgs,
+  expectedOracleChecksum,
+  altExpectedOracleChecksum,
+  blocks,
+  warmup,
+  warmReps,
+  timeoutMs,
+  invocations,
+}) {
+  const cycle = blockCycleLength(variants.length);
+  const actualBlocks = blocks % cycle === 0 ? blocks : Math.ceil(blocks / cycle) * cycle;
 
-function callHarness(exe, variant, args) {
-  const out = run(exe, [variant, ...args.map(String)]).trim();
-  const [chkStr, nsStr] = out.split(/\s+/);
-  return { checksum: chkStr, elapsedNs: Number(nsStr) };
-}
-
-function benchGroup(exe, cfg) {
-  // 1. Verify exact consumed checksums BEFORE timing (using two distinct runtime seeds/inputs).
-  const refA = callHarness(exe, cfg.variants[0], cfg.args);
-  for (const v of cfg.variants.slice(1)) {
-    const got = callHarness(exe, v, cfg.args);
-    if (got.checksum !== refA.checksum) {
-      throw new Error(
-        `Checksum mismatch on ${cfg.id}: ${cfg.variants[0]}=${refA.checksum} vs ${v}=${got.checksum}`,
-      );
-    }
-  }
-  const refAlt = callHarness(exe, cfg.variants[0], cfg.altArgs);
-  for (const v of cfg.variants.slice(1)) {
-    const got = callHarness(exe, v, cfg.altArgs);
-    if (got.checksum !== refAlt.checksum) {
-      throw new Error(
-        `Alt-seed checksum mismatch on ${cfg.id}: ${cfg.variants[0]}=${refAlt.checksum} vs ${v}=${got.checksum}`,
-      );
-    }
-  }
-
-  // 2. Warm-up runs.
-  for (let w = 0; w < WARMUP; w++) {
-    for (const v of cfg.variants) {
-      callHarness(exe, v, cfg.args);
-    }
-  }
-
-  // 3. Interleaved ABBA independent process trials.
-  const buckets = Object.fromEntries(cfg.variants.map((v) => [v, []]));
-  for (let t = 0; t < TRIALS; t++) {
-    const order = t % 2 === 0 ? cfg.variants : [...cfg.variants].reverse();
-    for (const v of order) {
-      const { checksum, elapsedNs } = callHarness(exe, v, cfg.args);
-      if (checksum !== refA.checksum) {
-        throw new Error(`Checksum drift during timing on ${cfg.id}/${v}`);
-      }
-      buckets[v].push(elapsedNs);
-    }
-  }
-
-  const results = {};
-  for (const v of cfg.variants) {
-    results[v] = stats(buckets[v]);
-  }
-  const ratios = {};
-  const slimeKey = cfg.variants[0];
-  for (const v of cfg.variants.slice(1)) {
-    ratios[`${slimeKey}_vs_${v}_p50`] = Number(
-      (results[slimeKey].p50_ms / Math.max(results[v].p50_ms, 1e-9)).toFixed(3),
+  // 1. Pre-timing correctness & oracle parity check across TWO distinct seeds.
+  const refPrimary = invokeHarnessLines(exe, buildArgs(variants[0]), timeoutMs)[0];
+  if (expectedOracleChecksum !== undefined && refPrimary.checksum !== String(expectedOracleChecksum)) {
+    throw new ProvenanceError(
+      "CHECKSUM_MISMATCH",
+      `${workloadId}/${phase}/${stratum} (${variants[0]}) checksum ${refPrimary.checksum} != oracle ${expectedOracleChecksum}`,
     );
   }
-  return {
-    id: cfg.id,
-    description: cfg.description,
-    args: cfg.args,
-    checksum: refA.checksum,
-    alt_checksum: refAlt.checksum,
-    variants: results,
-    ratios,
-  };
+  for (const v of variants.slice(1)) {
+    const got = invokeHarnessLines(exe, buildArgs(v), timeoutMs)[0];
+    if (got.checksum !== refPrimary.checksum) {
+      throw new ProvenanceError(
+        "CHECKSUM_MISMATCH",
+        `${workloadId}/${phase}/${stratum}: ${variants[0]}=${refPrimary.checksum} vs ${v}=${got.checksum}`,
+      );
+    }
+  }
+  if (altBuildArgs) {
+    const refAlt = invokeHarnessLines(exe, altBuildArgs(variants[0]), timeoutMs)[0];
+    if (
+      altExpectedOracleChecksum !== undefined &&
+      refAlt.checksum !== String(altExpectedOracleChecksum)
+    ) {
+      throw new ProvenanceError(
+        "CHECKSUM_MISMATCH",
+        `${workloadId}/${phase}/${stratum} alt-seed (${variants[0]}) checksum ${refAlt.checksum} != oracle ${altExpectedOracleChecksum}`,
+      );
+    }
+    for (const v of variants.slice(1)) {
+      const got = invokeHarnessLines(exe, altBuildArgs(v), timeoutMs)[0];
+      if (got.checksum !== refAlt.checksum) {
+        throw new ProvenanceError(
+          "CHECKSUM_MISMATCH",
+          `${workloadId}/${phase}/${stratum} alt-seed: ${variants[0]}=${refAlt.checksum} vs ${v}=${got.checksum}`,
+        );
+      }
+    }
+  }
+
+  for (const v of variants) {
+    invocations.push({
+      kind: "trial",
+      workload_id: workloadId,
+      phase,
+      stratum,
+      variant: v,
+      argv: [path.basename(exe), ...buildArgs(v)],
+    });
+  }
+
+  // 2. Excluded warm-up blocks.
+  for (let w = 0; w < warmup; w++) {
+    const order = balancedBlockOrder(variants, w);
+    for (const v of order) {
+      invokeHarnessLines(exe, buildArgs(v), timeoutMs);
+    }
+  }
+
+  // 3. Primary series: independent cold OS processes in balanced permutation blocks.
+  for (let b = 0; b < actualBlocks; b++) {
+    const perm = balancedBlockOrder(variants, b);
+    for (let pos = 0; pos < perm.length; pos++) {
+      const v = perm[pos];
+      const rec = invokeHarnessLines(exe, buildArgs(v), timeoutMs)[0];
+      if (rec.checksum !== refPrimary.checksum) {
+        throw new ProvenanceError(
+          "CHECKSUM_MISMATCH",
+          `checksum drift during timed cold trial on ${workloadId}/${v} block ${b}: ${rec.checksum} != ${refPrimary.checksum}`,
+        );
+      }
+      trialStream.write(
+        `${JSON.stringify({
+          contract_revision: CONTRACT_REVISION,
+          run_id: meta.run_id,
+          host_id: meta.host_id,
+          workload_id: workloadId,
+          phase,
+          stratum,
+          seed,
+          block_idx: b,
+          order_perm: perm,
+          pos_in_block: pos,
+          variant: v,
+          process_mode: "cold_process",
+          checksum: rec.checksum,
+          elapsed_ns: rec.elapsed_ns,
+          exit_code: 0,
+          peak_rss_kb: rec.peak_rss_kb,
+          timestamp_ns: Number(process.hrtime.bigint()),
+        })}\n`,
+      );
+    }
+  }
+
+  // 4. Separate warm-process series (if warmReps > 0 and phase supports --repeat).
+  if (warmReps > 0) {
+    for (let b = 0; b < Math.min(cycle, actualBlocks); b++) {
+      const perm = balancedBlockOrder(variants, b);
+      for (let pos = 0; pos < perm.length; pos++) {
+        const v = perm[pos];
+        const lines = invokeHarnessLines(exe, ["--repeat", String(warmReps), ...buildArgs(v)], timeoutMs);
+        // Drop first warm-up iteration inside the process if warmReps > 1, record remaining.
+        for (let r = 0; r < lines.length; r++) {
+          const rec = lines[r];
+          if (rec.checksum !== refPrimary.checksum) {
+            throw new ProvenanceError(
+              "CHECKSUM_MISMATCH",
+              `checksum drift during warm trial on ${workloadId}/${v}: ${rec.checksum} != ${refPrimary.checksum}`,
+            );
+          }
+          trialStream.write(
+            `${JSON.stringify({
+              contract_revision: CONTRACT_REVISION,
+              run_id: meta.run_id,
+              host_id: meta.host_id,
+              workload_id: workloadId,
+              phase,
+              stratum,
+              seed,
+              block_idx: b * warmReps + r,
+              order_perm: perm,
+              pos_in_block: pos,
+              variant: v,
+              process_mode: "warm_process",
+              checksum: rec.checksum,
+              elapsed_ns: rec.elapsed_ns,
+              exit_code: 0,
+              peak_rss_kb: rec.peak_rss_kb,
+              timestamp_ns: Number(process.hrtime.bigint()),
+            })}\n`,
+          );
+        }
+      }
+    }
+  }
+
+  return { checksum: refPrimary.checksum, blocks: actualBlocks };
+}
+
+function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+
+  // Verify frozen Ticket 03 contracts before running v03 suite.
+  const contractManifest = verifyContractManifest(repoRoot);
+
+  // Enforce Ticket 01 provenance gates.
+  const provenance = resolveAndVerifySlimeCli(repoRoot, {
+    profile: opts.profile,
+    rebuild: opts.rebuild,
+    slimeBin: opts.slimeBin,
+    expectedRev: opts.expectedRev,
+    expectedTreeSha: opts.expectedTreeSha,
+    expectedSha256: opts.expectedSha256,
+    publish: opts.publish,
+    allowDirty: opts.allowDirty,
+  });
+
+  const host = collectHostEnvironment(repoRoot);
+  const tsStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const runId = `${tsStamp}-${provenance.git.git_rev_short}`;
+
+  // Output lives OUTSIDE the source tree by default (never mutates bench/results.json!).
+  const outDir = opts.outDir
+    ? path.resolve(opts.outDir)
+    : path.join(os.tmpdir(), "slime_v03_runs", runId);
+
+  // Refuse writing directly inside repo unless --archive & publishable.
+  const relOut = path.relative(repoRoot, outDir);
+  const insideRepo = !relOut.startsWith("..") && !path.isAbsolute(relOut);
+  if (insideRepo && !provenance.publishable) {
+    throw new ProvenanceError(
+      "UNPUBLISHABLE_IN_TREE",
+      `refusing to write non-publishable output inside source tree (${outDir}); use /tmp/slime_v03_runs/...`,
+    );
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const buildTmp = fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_build_"));
+  const invocations = [];
+  const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on"];
+  const clangBaseFlags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"];
+  const trialsPath = path.join(outDir, "trials.jsonl");
+  const trialStream = fs.createWriteStream(trialsPath, { encoding: "utf8" });
+
+  const meta = { run_id: runId, host_id: host.host_id };
+  let jitDsp = null;
+
+  try {
+    const slimeBin = provenance.cli.path;
+
+    // ------------------------------------------------------------------------
+    // Legacy v0.2 suite (exact apples-to-apples continuity under corrected harness)
+    // ------------------------------------------------------------------------
+    if (opts.suite === "legacy" || opts.suite === "all") {
+      const rustLib = path.join(buildTmp, "librust_legacy.a");
+      const rustCmd = [...rustFlags, path.join(__dirname, "rust", "benches.rs"), "-o", rustLib];
+      invocations.push({ kind: "compile", target: "rust_legacy", argv: ["rustc", ...rustCmd] });
+      execStrict("rustc", rustCmd);
+
+      const defs = {
+        particles: { file: "particles", macro: "WL_PARTICLES" },
+        retain: { file: "retain_filter", macro: "WL_RETAIN" },
+        dsp: { file: "dsp", macro: "WL_DSP" },
+        order_policy: { file: "order_policy", macro: "WL_ORDER_POLICY" },
+      };
+      const exes = {};
+      for (const [wl, d] of Object.entries(defs)) {
+        const src = path.join(__dirname, "slime", `${d.file}.slime`);
+        const slimeCmd = ["build", src, "--lib", "--target", "c", "--release", "--out", buildTmp];
+        invocations.push({ kind: "compile", target: `slime_legacy_${wl}`, argv: [slimeBin, ...slimeCmd] });
+        execStrict(slimeBin, slimeCmd);
+
+        const obj = path.join(buildTmp, `lib${d.file}.o`);
+        const exe = path.join(buildTmp, `harness_${wl}`);
+        const ccCmd = [
+          ...clangBaseFlags,
+          `-D${d.macro}`,
+          path.join(__dirname, "harness.c"),
+          obj,
+          rustLib,
+          "-lm",
+          "-lpthread",
+          "-ldl",
+          "-o",
+          exe,
+        ];
+        invocations.push({ kind: "link", target: `harness_${wl}`, argv: ["clang", ...ccCmd] });
+        execStrict("clang", ccCmd);
+        exes[wl] = exe;
+      }
+
+      const legacyConfigs = [
+        {
+          workloadId: "legacy_particles_100k_40ticks",
+          exe: exes.particles,
+          phase: "combined",
+          stratum: "n=100000_ticks=40",
+          variants: ["slime_soa", "rust_aos", "rust_soa"],
+          seed: 1234567,
+          buildArgs: (v) => [v, "100000", "40", "1234567"],
+          altBuildArgs: (v) => [v, "10000", "5", "9876543"],
+        },
+        {
+          workloadId: "legacy_retain_filter_50k",
+          exe: exes.retain,
+          phase: "combined",
+          stratum: "n=50000_pct=50_alt",
+          variants: ["slime_soa", "rust_aos", "rust_soa"],
+          seed: 424242,
+          buildArgs: (v) => [v, "50000", "424242"],
+          altBuildArgs: (v) => [v, "5000", "77777"],
+        },
+        {
+          workloadId: "legacy_dsp_48khz_128f_200blk",
+          exe: exes.dsp,
+          phase: "combined",
+          stratum: "frames=128_blocks=200",
+          variants: ["slime_native", "rust_native"],
+          seed: 220,
+          buildArgs: (v) => [v, "128", "200", "220"],
+          altBuildArgs: (v) => [v, "64", "50", "330"],
+        },
+        {
+          workloadId: "legacy_dsp_48khz_256f_200blk",
+          exe: exes.dsp,
+          phase: "combined",
+          stratum: "frames=256_blocks=200",
+          variants: ["slime_native", "rust_native"],
+          seed: 220,
+          buildArgs: (v) => [v, "256", "200", "220"],
+          altBuildArgs: (v) => [v, "64", "50", "330"],
+        },
+        {
+          workloadId: "legacy_order_policy_100k",
+          exe: exes.order_policy,
+          phase: "combined_legacy",
+          stratum: "n=100000",
+          variants: ["slime_native", "rust_native"],
+          seed: 314159,
+          buildArgs: (v) => [v, "100000", "314159"],
+          altBuildArgs: (v) => [v, "10000", "271828"],
+        },
+      ];
+
+      for (const cfg of legacyConfigs) {
+        process.stdout.write(`[legacy] ${cfg.workloadId} (${opts.blocks} blocks) ... `);
+        const res = runBalancedWorkload({
+          trialStream,
+          meta,
+          ...cfg,
+          blocks: opts.blocks,
+          warmup: opts.warmup,
+          warmReps: opts.warmReps,
+          timeoutMs: opts.timeoutMs,
+          invocations,
+        });
+        console.log(`OK chk=${res.checksum} (${res.blocks} blocks)`);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // v0.3 Frozen Contract suite (phase-separated W2, W3, W4 with independent oracles)
+    // ------------------------------------------------------------------------
+    if (opts.suite === "v03" || opts.suite === "all") {
+      const rustV03Lib = path.join(buildTmp, "libv03_rust.a");
+      const rustV03Cmd = [
+        ...rustFlags,
+        path.join(__dirname, "v03", "rust", "v03_benches.rs"),
+        "-o",
+        rustV03Lib,
+      ];
+      invocations.push({ kind: "compile", target: "rust_v03", argv: ["rustc", ...rustV03Cmd] });
+      execStrict("rustc", rustV03Cmd);
+
+      const v03Defs = {
+        w3: { file: "w3_particles", macro: "V03_W3" },
+        w2: { file: "w2_stable_filter", macro: "V03_W2" },
+        w4: { file: "w4_order_policy", macro: "V03_W4" },
+      };
+      const v03Exes = {};
+      for (const [k, d] of Object.entries(v03Defs)) {
+        const src = path.join(__dirname, "v03", "slime", `${d.file}.slime`);
+        const slimeCmd = ["build", src, "--lib", "--target", "c", "--release", "--out", buildTmp];
+        invocations.push({ kind: "compile", target: `slime_v03_${k}`, argv: [slimeBin, ...slimeCmd] });
+        execStrict(slimeBin, slimeCmd);
+
+        const obj = path.join(buildTmp, `lib${d.file}.o`);
+        const exe = path.join(buildTmp, `harness_v03_${k}`);
+        const ccCmd = [
+          ...clangBaseFlags,
+          `-D${d.macro}`,
+          path.join(__dirname, "v03", "harness_v03.c"),
+          obj,
+          rustV03Lib,
+          "-lm",
+          "-lpthread",
+          "-ldl",
+          "-o",
+          exe,
+        ];
+        invocations.push({ kind: "link", target: `harness_v03_${k}`, argv: ["clang", ...ccCmd] });
+        execStrict("clang", ccCmd);
+        v03Exes[k] = exe;
+      }
+
+      // W3: Particles — combined, update_only, construction_only, checksum_only
+      const w3RowStrata = opts.v03FullStrata ? [63, 64, 65, 1023, 1024, 16384, 100000] : [100000];
+      for (const n of w3RowStrata) {
+        const ticks = 40;
+        const oMain = oracleW3Particles(n, ticks, 1234567);
+        const oAlt = oracleW3Particles(Math.min(n, 256), 5, 9876543);
+        const w3Arms4 = ["slime_soa", "rust_aos", "rust_vec_soa", "rust_scalar_soa"];
+        for (const phase of ["combined", "update_only", "construction_only", "checksum_only"]) {
+          const expMain = phase === "construction_only" ? oMain.construction_checksum : oMain.checksum;
+          const expAlt = phase === "construction_only" ? oAlt.construction_checksum : oAlt.checksum;
+          const warm = phase === "construction_only" ? 0 : opts.warmReps;
+          process.stdout.write(`[v03] W3_particles ${phase} n=${n} ... `);
+          const res = runBalancedWorkload({
+            trialStream,
+            meta,
+            exe: v03Exes.w3,
+            workloadId: "W3_particles",
+            phase,
+            stratum: `n=${n}_ticks=${ticks}`,
+            variants: w3Arms4,
+            seed: 1234567,
+            buildArgs: (v) => [phase, v, String(n), String(ticks), "1234567"],
+            altBuildArgs: (v) => [phase, v, String(Math.min(n, 256)), "5", "9876543"],
+            expectedOracleChecksum: expMain,
+            altExpectedOracleChecksum: expAlt,
+            blocks: opts.blocks,
+            warmup: opts.warmup,
+            warmReps: warm,
+            timeoutMs: opts.timeoutMs,
+            invocations,
+          });
+          console.log(`OK chk=${res.checksum} (${res.blocks} blocks)`);
+        }
+      }
+
+      // W2: Stable Table Filtering — all 7 survival fractions, plain + identity-preserving arms
+      const w2Survivals = [0, 1, 10, 50, 90, 99, 100];
+      const w2Patterns = opts.v03FullStrata
+        ? [
+            { id: 0, name: "alternating" },
+            { id: 1, name: "clustered" },
+            { id: 2, name: "seeded_random" },
+          ]
+        : [{ id: 0, name: "alternating" }];
+      const w2N = 50000;
+      for (const pat of w2Patterns) {
+        for (const pct of w2Survivals) {
+          const oMain = oracleW2StableFilter(w2N, pct, pat.id, 424242);
+          const oAlt = oracleW2StableFilter(503, pct, pat.id, 77777);
+
+          // Pre-verify 100% live & stale handle validity against independent oracle!
+          for (const hv of ["slime_soa", "rust_handle_soa"]) {
+            const got = invokeHarnessLines(
+              v03Exes.w2,
+              ["verify_handles", hv, String(w2N), String(pct), String(pat.id), "424242"],
+              opts.timeoutMs,
+            )[0];
+            if (got.checksum !== oMain.handle_checksum) {
+              throw new ProvenanceError(
+                "CHECKSUM_MISMATCH",
+                `W2 handle oracle failure (${hv}, pct=${pct}, pat=${pat.name}): ${got.checksum} != ${oMain.handle_checksum}`,
+              );
+            }
+          }
+
+          process.stdout.write(`[v03] W2_stable_filter predicate_and_compact pct=${pct}% (${pat.name}) ... `);
+          const res = runBalancedWorkload({
+            trialStream,
+            meta,
+            exe: v03Exes.w2,
+            workloadId: "W2_stable_filter",
+            phase: "predicate_and_compact",
+            stratum: `n=${w2N}_pct=${pct}_pat=${pat.name}`,
+            variants: ["slime_soa", "rust_aos", "rust_scalar_soa", "rust_handle_soa"],
+            seed: 424242,
+            buildArgs: (v) => ["predicate_and_compact", v, String(w2N), String(pct), String(pat.id), "424242"],
+            altBuildArgs: (v) => ["predicate_and_compact", v, "503", String(pct), String(pat.id), "77777"],
+            expectedOracleChecksum: oMain.plain_checksum,
+            altExpectedOracleChecksum: oAlt.plain_checksum,
+            blocks: opts.blocks,
+            warmup: opts.warmup,
+            warmReps: 0, // single-shot per preallocated table
+            timeoutMs: opts.timeoutMs,
+            invocations,
+          });
+          console.log(`OK chk=${res.checksum} (${res.blocks} blocks, handles=VERIFIED)`);
+        }
+      }
+
+      // W4: Order Policy — decision_kernel_only (balanced + skewed_90_10) + combined_legacy
+      for (const sk of [
+        { id: 0, name: "balanced" },
+        { id: 1, name: "skewed_90_10" },
+      ]) {
+        const oMain = oracleW4OrderPolicy(100000, sk.id, 314159);
+        const oAlt = oracleW4OrderPolicy(10000, sk.id, 271828);
+        process.stdout.write(`[v03] W4_order_policy decision_kernel_only (${sk.name}) ... `);
+        const res = runBalancedWorkload({
+          trialStream,
+          meta,
+          exe: v03Exes.w4,
+          workloadId: "W4_order_policy",
+          phase: "decision_kernel_only",
+          stratum: `n=100000_${sk.name}`,
+          variants: ["slime_native", "rust_native"],
+          seed: 314159,
+          buildArgs: (v) => ["decision_kernel_only", v, "100000", String(sk.id), "314159"],
+          altBuildArgs: (v) => ["decision_kernel_only", v, "10000", String(sk.id), "271828"],
+          expectedOracleChecksum: oMain.checksum,
+          altExpectedOracleChecksum: oAlt.checksum,
+          blocks: opts.blocks,
+          warmup: opts.warmup,
+          warmReps: opts.warmReps,
+          timeoutMs: opts.timeoutMs,
+          invocations,
+        });
+        console.log(`OK chk=${res.checksum} (${res.blocks} blocks)`);
+      }
+
+      const oLeg = oracleW4Legacy(100000, 314159);
+      const oLegAlt = oracleW4Legacy(10000, 271828);
+      process.stdout.write(`[v03] W4_order_policy combined_legacy ... `);
+      const resLeg = runBalancedWorkload({
+        trialStream,
+        meta,
+        exe: v03Exes.w4,
+        workloadId: "W4_order_policy",
+        phase: "combined_legacy",
+        stratum: "n=100000_legacy",
+        variants: ["slime_native", "rust_native"],
+        seed: 314159,
+        buildArgs: (v) => ["combined_legacy", v, "100000", "0", "314159"],
+        altBuildArgs: (v) => ["combined_legacy", v, "10000", "0", "271828"],
+        expectedOracleChecksum: oLeg.checksum,
+        altExpectedOracleChecksum: oLegAlt.checksum,
+        blocks: opts.blocks,
+        warmup: opts.warmup,
+        warmReps: opts.warmReps,
+        timeoutMs: opts.timeoutMs,
+        invocations,
+      });
+      console.log(`OK chk=${resLeg.checksum} (${resLeg.blocks} blocks)`);
+    }
+
+    // Optional release-mode Cranelift JIT 48 kHz DSP audit
+    if (!opts.skipJit) {
+      console.log("Running Cranelift JIT (--release) 48 kHz DSP audit ...");
+      const jitCmd = [
+        "test",
+        "--release",
+        "-p",
+        "slime-cranelift",
+        "--test",
+        "dsp_and_live_audit",
+        "--",
+        "--nocapture",
+      ];
+      invocations.push({ kind: "jit_audit", argv: ["cargo", ...jitCmd] });
+      const jitRes = spawnSync("cargo", jitCmd, { cwd: repoRoot, encoding: "utf8" });
+      if (jitRes.status !== 0) {
+        throw new Error(`Cranelift DSP audit failed:\n${jitRes.stdout}\n${jitRes.stderr}`);
+      }
+      const jitCombined = `${jitRes.stdout}\n${jitRes.stderr}`;
+      jitDsp = {};
+      for (const line of jitCombined.split("\n")) {
+        const m = line.match(
+          /DSP 48kHz (\d+)f \(budget ([\d.]+)ms\): p50=([\d.]+)ms p95=([\d.]+)ms p99=([\d.]+)ms worst=([\d.]+)ms underruns=(\d+)/,
+        );
+        if (m) {
+          jitDsp[`${m[1]}f`] = {
+            frames: Number(m[1]),
+            budget_ms: Number(m[2]),
+            p50_ms: Number(m[3]),
+            p95_ms: Number(m[4]),
+            p99_ms: Number(m[5]),
+            worst_ms: Number(m[6]),
+            underruns: Number(m[7]),
+          };
+        }
+      }
+    }
+
+    trialStream.end();
+    // Ensure stream is flushed synchronously via fs.fsyncSync/close check; writeFileSync for manifest.
+    const manifest = {
+      schema_version: 2,
+      contract_revision: CONTRACT_REVISION,
+      contract_manifest_sha256: contractManifest.contracts,
+      run_id: runId,
+      timestamp_utc: new Date().toISOString(),
+      suite: opts.suite,
+      publishable: provenance.publishable,
+      run_class: opts.publish
+        ? opts.blocks >= 30
+          ? "formal_publication"
+          : "clean_verified"
+        : "dev_scratch",
+      provenance,
+      host,
+      config: {
+        blocks_requested: opts.blocks,
+        warmup_blocks: opts.warmup,
+        warm_process_reps: opts.warmReps,
+        rust_flags: rustFlags,
+        clang_flags: clangBaseFlags,
+        slime_flags: ["build", "<file>", "--lib", "--target", "c", "--release"],
+      },
+      invocations,
+      cranelift_jit_dsp_release: jitDsp,
+    };
+    fs.writeFileSync(path.join(outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  } finally {
+    fs.rmSync(buildTmp, { recursive: true, force: true });
+  }
+
+  // Wait for trialStream flush cleanly before independent summarization.
+  trialStream.on("finish", () => {
+    const { summary, outPath: summaryPath } = summarizeRunDir(outDir, { resamples: opts.resamples });
+    console.log(`\nRun directory: ${outDir}`);
+    console.log(`  manifest:    ${path.join(outDir, "manifest.json")}`);
+    console.log(`  trials:      ${trialsPath} (${summary.total_trials} raw chronological trials)`);
+    console.log(`  summary:     ${summaryPath}`);
+    console.log(`  publishable: ${summary.publishable} (run_class=${summary.run_class})`);
+
+    if (opts.archive) {
+      if (!provenance.publishable) {
+        throw new ProvenanceError("UNPUBLISHABLE", "refusing to archive non-publishable run");
+      }
+      const archiveDir = path.join(
+        __dirname,
+        "v03",
+        "runs",
+        provenance.git.git_rev_short,
+        host.host_id,
+      );
+      fs.mkdirSync(archiveDir, { recursive: true });
+      for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
+        fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
+      }
+      console.log(`  archived:    ${archiveDir}`);
+    }
+  });
 }
 
 try {
-  const slimeBin = path.join(repoRoot, "target", "debug", "slime");
-  if (!fs.existsSync(slimeBin)) {
-    run("cargo", ["build", "-p", "slime-cli"]);
-  }
-
-  const rustLib = path.join(tmpDir, "librust_benches.a");
-  const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on", "-O"];
-  run("rustc", [...rustFlags, path.join(__dirname, "rust", "benches.rs"), "-o", rustLib]);
-
-  const defs = {
-    particles: { file: "particles", macro: "WL_PARTICLES" },
-    retain: { file: "retain_filter", macro: "WL_RETAIN" },
-    dsp: { file: "dsp", macro: "WL_DSP" },
-    order_policy: { file: "order_policy", macro: "WL_ORDER_POLICY" },
-  };
-  const exes = {};
-  for (const [wl, d] of Object.entries(defs)) {
-    const src = path.join(__dirname, "slime", `${d.file}.slime`);
-    run(slimeBin, ["build", src, "--lib", "--target", "c", "--out", tmpDir]);
-    const obj = path.join(tmpDir, `lib${d.file}.o`);
-    const exe = path.join(tmpDir, `harness_${wl}`);
-    run("clang", [
-      "-std=c11",
-      "-O2",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      `-D${d.macro}`,
-      path.join(__dirname, "harness.c"),
-      obj,
-      rustLib,
-      "-lm",
-      "-lpthread",
-      "-ldl",
-      "-o",
-      exe,
-    ]);
-    exes[wl] = exe;
-  }
-
-  const workloads = [
-    {
-      id: "particles_100k_40ticks",
-      workload: "particles",
-      description: "Dense particle physics (100,000 rows x 40 ticks, incl. alloc+init+4M integrations+checksum)",
-      variants: ["slime_soa", "rust_aos", "rust_soa"],
-      args: [100000, 40, 1234567],
-      altArgs: [10000, 5, 9876543],
-    },
-    {
-      id: "retain_filter_50k",
-      workload: "retain",
-      description: "Stable table filtering retain_mut (50,000 rows, 50% survival, incl. alloc+init+compact+checksum)",
-      variants: ["slime_soa", "rust_aos", "rust_soa"],
-      args: [50000, 424242],
-      altArgs: [5000, 77777],
-    },
-    {
-      id: "dsp_48khz_128f_200blk",
-      workload: "dsp",
-      description: "48 kHz 4-voice polyphonic DSP (@no_alloc, 128 frames x 200 blocks = 25,600 samples)",
-      variants: ["slime_native", "rust_native"],
-      args: [128, 200, 220],
-      altArgs: [64, 50, 330],
-    },
-    {
-      id: "dsp_48khz_256f_200blk",
-      workload: "dsp",
-      description: "48 kHz 4-voice polyphonic DSP (@no_alloc, 256 frames x 200 blocks = 51,200 samples)",
-      variants: ["slime_native", "rust_native"],
-      args: [256, 200, 220],
-      altArgs: [64, 50, 330],
-    },
-    {
-      id: "order_policy_100k",
-      workload: "order_policy",
-      description: "Order policy batch decision (100,000 orders, checked i64 totals, @no_alloc)",
-      variants: ["slime_native", "rust_native"],
-      args: [100000, 314159],
-      altArgs: [10000, 271828],
-    },
-  ];
-
-  const results = [];
-  for (const cfg of workloads) {
-    process.stdout.write(`Running ${cfg.id} ... `);
-    const r = benchGroup(exes[cfg.workload], cfg);
-    results.push(r);
-    const summary = cfg.variants
-      .map((v) => `${v}=${r.variants[v].p50_ms.toFixed(3)}ms (p95 ${r.variants[v].p95_ms.toFixed(3)}ms)`)
-      .join(" | ");
-    console.log(`OK [chk=${r.checksum}] ${summary}`);
-    console.log(`  ratios: ${JSON.stringify(r.ratios)}`);
-  }
-
-  // Also capture release-mode Cranelift JIT 48 kHz DSP callback timings (includes host slice marshalling).
-  console.log("Running Cranelift JIT (--release) 48 kHz DSP audit ...");
-  const jitRes = spawnSync(
-    "cargo",
-    ["test", "--release", "-p", "slime-cranelift", "--test", "dsp_and_live_audit", "--", "--nocapture"],
-    { cwd: repoRoot, encoding: "utf8" },
-  );
-  if (jitRes.status !== 0) {
-    throw new Error(`Cranelift DSP audit failed:\n${jitRes.stdout}\n${jitRes.stderr}`);
-  }
-  const jitCombined = `${jitRes.stdout}\n${jitRes.stderr}`;
-  const jitDsp = {};
-  for (const line of jitCombined.split("\n")) {
-    const m = line.match(
-      /DSP 48kHz (\d+)f \(budget ([\d.]+)ms\): p50=([\d.]+)ms p95=([\d.]+)ms p99=([\d.]+)ms worst=([\d.]+)ms underruns=(\d+)/,
-    );
-    if (m) {
-      jitDsp[`${m[1]}f`] = {
-        frames: Number(m[1]),
-        budget_ms: Number(m[2]),
-        p50_ms: Number(m[3]),
-        p95_ms: Number(m[4]),
-        p99_ms: Number(m[5]),
-        worst_ms: Number(m[6]),
-        underruns: Number(m[7]),
-        note: "per-callback in release-mode LiveSession::call_with_host_args (includes HostArg slice marshalling)",
-      };
-      console.log(`  cranelift_jit ${m[1]}f: p50=${m[3]}ms p95=${m[4]}ms p99=${m[5]}ms worst=${m[6]}ms underruns=${m[7]}`);
+  main();
+} catch (err) {
+  if (err instanceof ProvenanceError) {
+    console.error(`PROVENANCE GATE REJECTED: ${err.message}`);
+    if (Object.keys(err.details).length > 0) {
+      console.error(JSON.stringify(err.details, null, 2));
     }
-    if (line.includes("Live body edit") || line.includes("Live rejected ABI edit")) {
-      console.log(`  ${line.trim()}`);
-    }
+    process.exit(3);
   }
-
-  const report = {
-    schema_version: 1,
-    timestamp_utc: new Date().toISOString(),
-    git_rev: run("git", ["rev-parse", "--short", "HEAD"]).trim(),
-    host: {
-      platform: os.platform(),
-      arch: os.arch(),
-      release: os.release(),
-      cpus: os.cpus().length,
-      cpu_model: os.cpus()[0]?.model ?? "unknown",
-    },
-    toolchains: {
-      rustc: run("rustc", ["--version"]).trim(),
-      clang: run("clang", ["--version"]).split("\n")[0].trim(),
-      slime: run(slimeBin, ["--version"]).trim(),
-    },
-    flags: {
-      slime_native: "slime build --lib --target c (LLVM 18 -O3, checked integer overflow enabled)",
-      rust_native: rustFlags.join(" "),
-      harness: "clang -std=c11 -O2 -Wall -Wextra -Werror (CLOCK_MONOTONIC)",
-      trials: TRIALS,
-      warmup: WARMUP,
-      order: "interleaved ABBA across independent process invocations",
-    },
-    workloads: results,
-    cranelift_jit_dsp_release: jitDsp,
-  };
-
-  const outPath = path.join(__dirname, "results.json");
-  fs.writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
-  console.log(`\nSaved ${outPath}`);
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  console.error(err?.stack || String(err));
+  process.exit(1);
 }

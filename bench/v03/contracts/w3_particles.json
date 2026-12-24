@@ -1,0 +1,46 @@
+{
+  "contract_revision": "v0.3-contract-1",
+  "workload_id": "W3",
+  "name": "Dense particle physics (100k x 40 updates + SIMD/cache/phase strata)",
+  "primary_metric": "elapsed_ns_combined_full_and_update_only",
+  "direction": "lower_is_better",
+  "practical_margin": 0.1,
+  "comparators_available": ["slime", "rust"],
+  "comparators_unavailable": ["blood"],
+  "matched_semantics": {
+    "overflow_policy": "checked_integers",
+    "float_policy": "ieee754_f32_no_fast_math_fp_contract_off",
+    "consumed_fields": ["pos.x", "pos.y", "vel.x", "vel.y", "life"],
+    "checksum_formula": "init=0; per row fold sequential wrapping_mul(31).wrapping_add over trunc_i32(pos.x*16, pos.y*16, vel.x*16, vel.y*16, life*256)",
+    "legacy_compat_note": "combined_v02_compat uses legacy pos-only checksum (909872088) for v0.2 continuity only; formal v0.3 scoring uses combined_full and update_only",
+    "dt": 0.016,
+    "gravity": -9.81,
+    "bounds": [0.0, 1000.0]
+  },
+  "required_features": [
+    "phase_combined_full",
+    "phase_update_only",
+    "phase_construction_only",
+    "phase_checksum_only",
+    "row_strata_simd_tail_and_cache",
+    "full_pos_vel_life_checksum",
+    "matched_aos_vec_soa_scalar_soa_id_soa_arms"
+  ],
+  "row_count_strata": [63, 64, 65, 1023, 1024, 16384, 100000],
+  "default_ticks": 40,
+  "phases": ["combined_v02_compat", "combined_full", "update_only", "construction_only", "checksum_only"],
+  "arms": {
+    "primary_3way": ["slime_soa", "rust_aos", "rust_scalar_soa"],
+    "layout_4way": ["slime_soa", "rust_aos", "rust_vec_soa", "rust_scalar_soa"],
+    "identity_2way": ["slime_soa", "rust_id_soa"]
+  },
+  "public_dev_seeds": [1234567, 9876543],
+  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W3')",
+  "timing_boundaries": {
+    "combined_full": "alloc + init + 40 ticks + full 5-scalar checksum + teardown",
+    "update_only": "preallocated table, 40 ticks only",
+    "construction_only": "alloc + deterministic init only",
+    "checksum_only": "full 5-scalar checksum scan only"
+  },
+  "oracle": "bench/v03/oracles/oracles.mjs#oracleW3Particles"
+}

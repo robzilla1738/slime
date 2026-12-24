@@ -1,9 +1,10 @@
 //! Order Importer CLI (`apps/slime_importer`).
-//! Multi-package client consuming `order_policy` with bounded batch state,
-//! checked totals, old-vs-new policy diff review (IDs 70..=73, -25 cents delta),
-//! and idempotent retry semantics.
+//! Multi-package client consuming `order_policy` with bounded streaming state,
+//! incremental chunk-safe UTF-8 validation, checked totals, old-vs-new policy
+//! diff review (IDs 70..=73, -25 cents delta), and C-ABI exports for the native
+//! streaming CLI utility (Roadmap Ticket 11).
 
-use order_policy.{Order, Decision, PolicyDiff, decide, diff_policy, decision_code, checked_add_total}
+use order_policy.{Order, Decision, PolicyDiff, ParseField, ParseErrorKind, decide, diff_policy, decision_code, checked_add_total, parse_order_line}
 
 @copy
 pub struct ImportSummary {
@@ -15,6 +16,54 @@ pub struct ImportSummary {
     pub total_cents: i64,
     pub legacy_cents_delta: i64,
     pub overflowed: bool,
+}
+
+/// Fixed-layout C-ABI result for `slime_importer_parse_line`.
+/// Layout (48 bytes, align 8):
+///   0: id (u64), 8: cents (i64), 16: err_start (u64), 24: err_end (u64),
+///   32: err_field (u32), 36: err_kind (u32), 40: ok (u32), 44: _pad (u32).
+@copy
+pub struct ParsedLineOut {
+    pub id: u64,
+    pub cents: i64,
+    pub err_start: u64,
+    pub err_end: u64,
+    pub err_field: u32,
+    pub err_kind: u32,
+    pub ok: u32,
+    pub _pad: u32,
+}
+
+/// Fixed-layout C-ABI incremental UTF-8 validator state (48 bytes, align 8).
+/// Preserves multi-byte scalar state across arbitrary read chunk boundaries.
+@copy
+pub struct Utf8StreamState {
+    pub start_offset: u64,
+    pub total_bytes: u64,
+    pub err_offset: u64,
+    pub expected_len: u32,
+    pub seen_len: u32,
+    pub codepoint: u32,
+    pub err_byte: u32,
+    pub has_error: u32,
+    pub _pad: u32,
+}
+
+/// Fixed-layout C-ABI 64-bit streaming summary (88 bytes, align 8).
+/// Uses 64-bit counters so multi-gigabyte streams (>4B records) never saturate.
+@copy
+pub struct StreamSummary {
+    pub records_total: u64,
+    pub inserted: u64,
+    pub unchanged: u64,
+    pub rejected_negative: u64,
+    pub review_conflicts: u64,
+    pub policy_changes: u64,
+    pub total_cents: i64,
+    pub legacy_cents_delta: i64,
+    pub last_cents_delta: i64,
+    pub total_overflowed: u32,
+    pub delta_overflowed: u32,
 }
 
 @no_alloc
@@ -71,6 +120,395 @@ pub fn run_section6_fixture() -> ImportSummary {
     s
 }
 
+/// Probes `[u8]` slice element stride at the native C-ABI boundary.
+/// Returns `bytes[1]` so a C host passing `{ 1, 2, 3, 4, 5, 0, 0, 0 }` with len=2
+/// detects whether `[u8]` elements are 1-byte (`2`) or 4-byte (`5`).
+@no_alloc
+@export("slime_importer_probe_u8_stride")
+pub fn probe_u8_stride(bytes: [u8]) -> u32 {
+    if bytes.len() < 2usize {
+        return 0u32
+    }
+    bytes[1usize].to_u32()
+}
+
+@no_alloc
+fn parse_field_code(f: ParseField) -> u32 {
+    match f {
+        .Record => 0u32,
+        .Id => 1u32,
+        .Cents => 2u32,
+    }
+}
+
+@no_alloc
+fn parse_error_kind_code(k: ParseErrorKind) -> u32 {
+    match k {
+        .EmptyRecord => 1u32,
+        .MissingComma => 2u32,
+        .ExtraField => 3u32,
+        .InvalidDigit => 4u32,
+        .Overflow => 5u32,
+    }
+}
+
+/// Parses one bounded CSV order line (`id,cents`) via `order_policy.parse_order_line`,
+/// promoting line-relative byte spans to full 64-bit stream byte offsets.
+/// Returns `1` on success, `0` on parse error.
+@no_alloc
+@export("slime_importer_parse_line")
+pub fn parse_line_into(bytes: [u8], record_num: u64, line_byte_offset: u64, mut out: ParsedLineOut) -> u32 {
+    match parse_order_line(bytes, record_num, 0usize) {
+        .Ok(ord) => {
+            out.id = ord.id
+            out.cents = ord.cents
+            out.err_start = 0u64
+            out.err_end = 0u64
+            out.err_field = 0u32
+            out.err_kind = 0u32
+            out.ok = 1u32
+            out._pad = 0u32
+            1u32
+        },
+        .Err(err) => {
+            out.id = 0u64
+            out.cents = 0i64
+            out.err_start = line_byte_offset.saturating_add(err.byte_start.to_u64())
+            out.err_end = line_byte_offset.saturating_add(err.byte_end.to_u64())
+            out.err_field = parse_field_code(err.field)
+            out.err_kind = parse_error_kind_code(err.kind)
+            out.ok = 0u32
+            out._pad = 0u32
+            0u32
+        },
+    }
+}
+
+/// Initializes a zero-allocation `StreamSummary`.
+@no_alloc
+@export("slime_importer_summary_init")
+pub fn stream_summary_init(mut s: StreamSummary) {
+    s.records_total = 0u64
+    s.inserted = 0u64
+    s.unchanged = 0u64
+    s.rejected_negative = 0u64
+    s.review_conflicts = 0u64
+    s.policy_changes = 0u64
+    s.total_cents = 0i64
+    s.legacy_cents_delta = 0i64
+    s.last_cents_delta = 0i64
+    s.total_overflowed = 0u32
+    s.delta_overflowed = 0u32
+}
+
+/// Applies one parsed order to `summary` using `order_policy.{decide, diff_policy, checked_add_total}`.
+/// Returns the `Decision` code (`1=Insert, 2=Unchanged, 3=RejectNegative, 4=ReviewConflict`).
+@no_alloc
+@export("slime_importer_apply_row")
+pub fn apply_stream_row(mut summary: StreamSummary, id: u64, cents: i64, has_existing: u32, existing_cents: i64) -> u32 {
+    let incoming = Order { id, cents }
+    let existing: Option<Order> = if has_existing != 0u32 {
+        .Some(Order { id, cents: existing_cents })
+    } else {
+        .None
+    }
+    let d = decide(incoming, existing)
+    let diff = diff_policy(incoming, existing)
+    let code = decision_code(d)
+    summary.records_total = summary.records_total.saturating_add(1u64)
+    summary.last_cents_delta = diff.cents_delta
+    if diff.changed {
+        summary.policy_changes = summary.policy_changes.saturating_add(1u64)
+    }
+    if summary.delta_overflowed == 0u32 {
+        match checked_add_total(summary.legacy_cents_delta, diff.cents_delta) {
+            .Some(v) => {
+                summary.legacy_cents_delta = v
+            },
+            .None => {
+                summary.delta_overflowed = 1u32
+            },
+        }
+    }
+    match d {
+        .Insert(ord) => {
+            summary.inserted = summary.inserted.saturating_add(1u64)
+            if summary.total_overflowed == 0u32 {
+                match checked_add_total(summary.total_cents, ord.cents) {
+                    .Some(v) => {
+                        summary.total_cents = v
+                    },
+                    .None => {
+                        summary.total_overflowed = 1u32
+                    },
+                }
+            }
+        },
+        .Unchanged => {
+            summary.unchanged = summary.unchanged.saturating_add(1u64)
+        },
+        .RejectNegative => {
+            summary.rejected_negative = summary.rejected_negative.saturating_add(1u64)
+        },
+        .ReviewConflict => {
+            summary.review_conflicts = summary.review_conflicts.saturating_add(1u64)
+        },
+    }
+    code
+}
+
+/// Fused stateless parse + policy + checked-total step for high-throughput streaming
+/// (`--dedup=none`). Returns `0` on parse error (details in `out`) or decision code `1..=4`.
+@no_alloc
+@export("slime_importer_process_stateless")
+pub fn process_stateless_line(bytes: [u8], record_num: u64, line_byte_offset: u64, mut summary: StreamSummary, mut out: ParsedLineOut) -> u32 {
+    match parse_order_line(bytes, record_num, 0usize) {
+        .Err(err) => {
+            out.id = 0u64
+            out.cents = 0i64
+            out.err_start = line_byte_offset.saturating_add(err.byte_start.to_u64())
+            out.err_end = line_byte_offset.saturating_add(err.byte_end.to_u64())
+            out.err_field = parse_field_code(err.field)
+            out.err_kind = parse_error_kind_code(err.kind)
+            out.ok = 0u32
+            out._pad = 0u32
+            0u32
+        },
+        .Ok(ord) => {
+            out.id = ord.id
+            out.cents = ord.cents
+            out.err_start = 0u64
+            out.err_end = 0u64
+            out.err_field = 0u32
+            out.err_kind = 0u32
+            out.ok = 1u32
+            out._pad = 0u32
+            let d = decide(ord, .None)
+            let diff = diff_policy(ord, .None)
+            let code = decision_code(d)
+            summary.records_total = summary.records_total.saturating_add(1u64)
+            summary.last_cents_delta = diff.cents_delta
+            if diff.changed {
+                summary.policy_changes = summary.policy_changes.saturating_add(1u64)
+            }
+            if summary.delta_overflowed == 0u32 {
+                match checked_add_total(summary.legacy_cents_delta, diff.cents_delta) {
+                    .Some(v) => {
+                        summary.legacy_cents_delta = v
+                    },
+                    .None => {
+                        summary.delta_overflowed = 1u32
+                    },
+                }
+            }
+            match d {
+                .Insert(ins) => {
+                    summary.inserted = summary.inserted.saturating_add(1u64)
+                    if summary.total_overflowed == 0u32 {
+                        match checked_add_total(summary.total_cents, ins.cents) {
+                            .Some(v) => {
+                                summary.total_cents = v
+                            },
+                            .None => {
+                                summary.total_overflowed = 1u32
+                            },
+                        }
+                    }
+                },
+                .Unchanged => {
+                    summary.unchanged = summary.unchanged.saturating_add(1u64)
+                },
+                .RejectNegative => {
+                    summary.rejected_negative = summary.rejected_negative.saturating_add(1u64)
+                },
+                .ReviewConflict => {
+                    summary.review_conflicts = summary.review_conflicts.saturating_add(1u64)
+                },
+            }
+            code
+        },
+    }
+}
+
+/// Runs the canonical Section 6 4-order fixture into a `StreamSummary` (used by `--fixture`).
+@no_alloc
+@export("slime_importer_run_fixture")
+pub fn run_fixture_into(mut out: StreamSummary) -> u32 {
+    let s = run_section6_fixture()
+    out.records_total = 4u64
+    out.inserted = s.inserted.to_u64()
+    out.unchanged = s.unchanged.to_u64()
+    out.rejected_negative = s.rejected_negative.to_u64()
+    out.review_conflicts = s.review_conflicts.to_u64()
+    out.policy_changes = s.policy_changes.to_u64()
+    out.total_cents = s.total_cents
+    out.legacy_cents_delta = s.legacy_cents_delta
+    out.last_cents_delta = 0i64
+    out.total_overflowed = if s.overflowed { 1u32 } else { 0u32 }
+    out.delta_overflowed = 0u32
+    if !s.overflowed && s.inserted == 1u32 && s.unchanged == 1u32 && s.rejected_negative == 1u32 && s.review_conflicts == 1u32 && s.policy_changes == 1u32 && s.total_cents == 500i64 && s.legacy_cents_delta == -25i64 {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// Initializes an incremental UTF-8 stream validator.
+@no_alloc
+@export("slime_importer_utf8_init")
+pub fn utf8_stream_init(mut st: Utf8StreamState) {
+    st.start_offset = 0u64
+    st.total_bytes = 0u64
+    st.err_offset = 0u64
+    st.expected_len = 0u32
+    st.seen_len = 0u32
+    st.codepoint = 0u32
+    st.err_byte = 0u32
+    st.has_error = 0u32
+    st._pad = 0u32
+}
+
+/// Validates an arbitrary chunk of bytes incrementally, preserving multi-byte state
+/// across chunk boundaries. Strictly rejects overlong encodings, UTF-16 surrogates,
+/// codepoints > U+10FFFF, stray continuations, and missing continuations.
+/// Returns `0` if valid so far, or the count of UTF-8 errors found (with the first
+/// error's exact starting byte offset stored in `st.err_offset`).
+@no_alloc
+@export("slime_importer_utf8_feed_chunk")
+pub fn utf8_stream_feed_chunk(mut st: Utf8StreamState, bytes: [u8]) -> u32 {
+    let mut errors = 0u32
+    let mut first_err_off = 0u64
+    let mut first_err_byte = 0u32
+    let n = bytes.len()
+    let mut i = 0usize
+    while i < n {
+        let b = bytes[i].to_u32() & 255u32
+        let offset = st.total_bytes
+        st.total_bytes = st.total_bytes.saturating_add(1u64)
+
+        if st.expected_len == 0u32 {
+            if b <= 127u32 {
+                i = i + 1usize
+                continue
+            }
+            if b >= 194u32 && b <= 223u32 {
+                st.expected_len = 2u32
+                st.seen_len = 1u32
+                st.codepoint = b & 31u32
+                st.start_offset = offset
+                i = i + 1usize
+                continue
+            }
+            if b >= 224u32 && b <= 239u32 {
+                st.expected_len = 3u32
+                st.seen_len = 1u32
+                st.codepoint = b & 15u32
+                st.start_offset = offset
+                i = i + 1usize
+                continue
+            }
+            if b >= 240u32 && b <= 244u32 {
+                st.expected_len = 4u32
+                st.seen_len = 1u32
+                st.codepoint = b & 7u32
+                st.start_offset = offset
+                i = i + 1usize
+                continue
+            }
+            if errors == 0u32 {
+                first_err_off = offset
+                first_err_byte = b
+            }
+            errors = errors.saturating_add(1u32)
+            i = i + 1usize
+            continue
+        }
+
+        if b < 128u32 || b > 191u32 {
+            let err_start = st.start_offset
+            st.expected_len = 0u32
+            st.seen_len = 0u32
+            st.codepoint = 0u32
+            if errors == 0u32 {
+                first_err_off = err_start
+                first_err_byte = b
+            }
+            errors = errors.saturating_add(1u32)
+            if b >= 194u32 && b <= 223u32 {
+                st.expected_len = 2u32
+                st.seen_len = 1u32
+                st.codepoint = b & 31u32
+                st.start_offset = offset
+            } else if b >= 224u32 && b <= 239u32 {
+                st.expected_len = 3u32
+                st.seen_len = 1u32
+                st.codepoint = b & 15u32
+                st.start_offset = offset
+            } else if b >= 240u32 && b <= 244u32 {
+                st.expected_len = 4u32
+                st.seen_len = 1u32
+                st.codepoint = b & 7u32
+                st.start_offset = offset
+            }
+            i = i + 1usize
+            continue
+        }
+
+        st.codepoint = (st.codepoint << 6u32) | (b & 63u32)
+        st.seen_len = st.seen_len + 1u32
+        if st.seen_len < st.expected_len {
+            i = i + 1usize
+            continue
+        }
+
+        let cp = st.codepoint
+        let len = st.expected_len
+        let seq_start = st.start_offset
+        st.expected_len = 0u32
+        st.seen_len = 0u32
+        st.codepoint = 0u32
+
+        let valid = if len == 2u32 {
+            cp >= 128u32
+        } else if len == 3u32 {
+            cp >= 2048u32 && (cp < 55296u32 || cp > 57343u32)
+        } else {
+            cp >= 65536u32 && cp <= 1114111u32
+        }
+        if !valid {
+            if errors == 0u32 {
+                first_err_off = seq_start
+                first_err_byte = b
+            }
+            errors = errors.saturating_add(1u32)
+        }
+        i = i + 1usize
+    }
+    if errors > 0u32 {
+        st.has_error = 1u32
+        st.err_offset = first_err_off
+        st.err_byte = first_err_byte
+    }
+    errors
+}
+
+/// Signals EOF to the incremental UTF-8 validator. Returns `1` if a multi-byte sequence
+/// was truncated at EOF (with exact starting byte offset in `st.err_offset`), else `0`.
+@no_alloc
+@export("slime_importer_utf8_finish")
+pub fn utf8_stream_finish(mut st: Utf8StreamState) -> u32 {
+    if st.expected_len == 0u32 {
+        return 0u32
+    }
+    st.has_error = 1u32
+    st.err_offset = st.start_offset
+    st.err_byte = 0u32
+    st.expected_len = 0u32
+    st.seen_len = 0u32
+    st.codepoint = 0u32
+    1u32
+}
+
 test "section 6 importer fixture tallies decisions and -25 cents policy delta" {
     let s = run_section6_fixture()
     assert !s.overflowed
@@ -82,4 +520,67 @@ test "section 6 importer fixture tallies decisions and -25 cents policy delta" {
     assert s.total_cents == 500i64
     assert s.legacy_cents_delta == -25i64
     assert decision_code(decide(Order { id: 70u64, cents: 500i64 }, .None)) == 1u32
+
+    let mut out = StreamSummary { records_total: 0u64, inserted: 0u64, unchanged: 0u64, rejected_negative: 0u64, review_conflicts: 0u64, policy_changes: 0u64, total_cents: 0i64, legacy_cents_delta: 0i64, last_cents_delta: 0i64, total_overflowed: 0u32, delta_overflowed: 0u32 }
+    assert run_fixture_into(mut out) == 1u32
+    assert out.records_total == 4u64 && out.total_cents == 500i64 && out.legacy_cents_delta == -25i64
+}
+
+test "streaming parse_line_into and process_stateless_line preserve exact 64-bit byte offsets" {
+    let mut out = ParsedLineOut { id: 0u64, cents: 0i64, err_start: 0u64, err_end: 0u64, err_field: 0u32, err_kind: 0u32, ok: 0u32, _pad: 0u32 }
+    // Valid CRLF line: "71,1275\r"
+    let rc_ok = parse_line_into([55u8, 49u8, 44u8, 49u8, 50u8, 55u8, 53u8, 13u8], 2u64, 5000000000u64, mut out)
+    assert rc_ok == 1u32 && out.ok == 1u32 && out.id == 71u64 && out.cents == 1275i64
+
+    // Malformed cents beyond 4 GiB offset: "70,5x" -> byte offset 5000000004..5000000005
+    let rc_err = parse_line_into([55u8, 48u8, 44u8, 53u8, 120u8], 3u64, 5000000000u64, mut out)
+    assert rc_err == 0u32 && out.ok == 0u32
+    assert out.err_start == 5000000004u64 && out.err_end == 5000000005u64
+    assert out.err_field == 2u32 && out.err_kind == 4u32
+
+    // Fused stateless processing: "70,500" -> Insert(1), "73,-50" -> RejectNegative(3)
+    let mut sum = StreamSummary { records_total: 0u64, inserted: 0u64, unchanged: 0u64, rejected_negative: 0u64, review_conflicts: 0u64, policy_changes: 0u64, total_cents: 0i64, legacy_cents_delta: 0i64, last_cents_delta: 0i64, total_overflowed: 0u32, delta_overflowed: 0u32 }
+    stream_summary_init(mut sum)
+    assert process_stateless_line([55u8, 48u8, 44u8, 53u8, 48u8, 48u8], 1u64, 0u64, mut sum, mut out) == 1u32
+    assert process_stateless_line([55u8, 51u8, 44u8, 45u8, 53u8, 48u8], 2u64, 7u64, mut sum, mut out) == 3u32
+    assert sum.records_total == 2u64 && sum.inserted == 1u64 && sum.rejected_negative == 1u64 && sum.total_cents == 500i64
+}
+
+test "streaming summary detects checked total overflow without wrapping" {
+    let mut s = StreamSummary { records_total: 0u64, inserted: 0u64, unchanged: 0u64, rejected_negative: 0u64, review_conflicts: 0u64, policy_changes: 0u64, total_cents: 0i64, legacy_cents_delta: 0i64, last_cents_delta: 0i64, total_overflowed: 0u32, delta_overflowed: 0u32 }
+    stream_summary_init(mut s)
+    let c1 = apply_stream_row(mut s, 1u64, 9223372036854775800i64, 0u32, 0i64)
+    assert c1 == 1u32 && s.total_overflowed == 0u32 && s.total_cents == 9223372036854775800i64
+    let c2 = apply_stream_row(mut s, 2u64, 100i64, 0u32, 0i64)
+    assert c2 == 1u32 && s.total_overflowed == 1u32 && s.total_cents == 9223372036854775800i64
+}
+
+test "incremental UTF-8 stream validator handles split multi-byte chunks and rejects invalid sequences" {
+    let mut st = Utf8StreamState { start_offset: 0u64, total_bytes: 0u64, err_offset: 0u64, expected_len: 0u32, seen_len: 0u32, codepoint: 0u32, err_byte: 0u32, has_error: 0u32, _pad: 0u32 }
+    utf8_stream_init(mut st)
+    // Split "café€😀" across awkward 2-byte and 3-byte chunks:
+    // 'c'=99 'a'=97 'f'=102 'é'=195 169 '€'=226 130 172 '😀'=240 159 152 128
+    assert utf8_stream_feed_chunk(mut st, [99u8, 97u8, 102u8, 195u8]) == 0u32
+    assert st.expected_len == 2u32
+    assert utf8_stream_feed_chunk(mut st, [169u8, 226u8]) == 0u32
+    assert st.expected_len == 3u32
+    assert utf8_stream_feed_chunk(mut st, [130u8, 172u8, 240u8, 159u8]) == 0u32
+    assert st.expected_len == 4u32
+    assert utf8_stream_feed_chunk(mut st, [152u8, 128u8]) == 0u32
+    assert st.expected_len == 0u32
+    assert utf8_stream_finish(mut st) == 0u32
+    assert st.total_bytes == 12u64 && st.has_error == 0u32
+
+    // Truncated 4-byte emoji split across EOF -> exact err_offset = 2
+    utf8_stream_init(mut st)
+    assert utf8_stream_feed_chunk(mut st, [97u8, 98u8, 240u8]) == 0u32
+    assert utf8_stream_feed_chunk(mut st, [159u8]) == 0u32
+    assert utf8_stream_finish(mut st) == 1u32
+    assert st.has_error == 1u32 && st.err_offset == 2u64
+
+    // Surrogate U+D800 (237 160 128) split across chunks -> exact err_offset = 1
+    utf8_stream_init(mut st)
+    assert utf8_stream_feed_chunk(mut st, [97u8, 237u8]) == 0u32
+    assert utf8_stream_feed_chunk(mut st, [160u8, 128u8]) == 1u32
+    assert st.has_error == 1u32 && st.err_offset == 1u64
 }

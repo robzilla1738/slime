@@ -4,6 +4,7 @@
  * Usage: node apps/slime_importer/clients/web_client.mjs <path-to-order_policy.wasm>
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +19,9 @@ if (!wasmPath) {
   process.exit(2);
 }
 
-const host = await loadSlimeWasm(fs.readFileSync(wasmPath));
+const rawBytes = fs.readFileSync(wasmPath);
+const sha256 = crypto.createHash("sha256").update(rawBytes).digest("hex");
+const host = await loadSlimeWasm(rawBytes);
 assert.equal(typeof host.exports.order_policy_decide_code, "function");
 assert.equal(typeof host.exports.order_policy_diff_cents, "function");
 
@@ -35,4 +38,6 @@ assert.equal(host.exports.order_policy_diff_cents(72n, 900n, 1, 900n), 0n);
 assert.equal(host.exports.order_policy_decide_code(73n, -50n, 0, 0n), 3);
 assert.equal(host.exports.order_policy_diff_cents(73n, -50n, 0, 0n), 0n);
 
-console.log(`order_policy web client: ok (${host.rawBytes.byteLength} B raw)`);
+console.log(
+  `order_policy web client: ok (backend=compiled-wasm, ${host.rawBytes.byteLength} B raw, sha256=${sha256})`
+);

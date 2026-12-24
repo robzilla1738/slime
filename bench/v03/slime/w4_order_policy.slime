@@ -1,0 +1,213 @@
+//! W4 · Split Order Policy (Ticket 03 / Ticket 07 Frozen Contract `v0.3-contract-1`).
+//! Separates pre-generated input arrays (`decision_kernel_only`) from inline RNG (`combined_legacy`),
+//! covering valid inserts, unchanged retries, amount conflicts, negative amounts, invalid records,
+//! and checked `i64` overflow boundaries across balanced & skewed (90/10) distributions.
+
+@copy
+struct Order {
+    id: u64,
+    cents: i64,
+}
+
+@copy
+enum Decision {
+    Insert,
+    Unchanged,
+    RejectNegative,
+    ReviewConflict,
+    RejectMalformed,
+}
+
+@copy
+struct OrderInput {
+    id: u64,
+    cents: i64,
+    old_cents: i64,
+    flags: u32, // bit 0 = has_existing, bit 1 = malformed_record
+}
+
+struct OrderBatch {
+    rows: table<OrderInput>,
+}
+
+@no_alloc
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn decide_v03(row: Order, flags: u32, old_cents: i64) -> Decision {
+    if (flags & 2u32) != 0u32 {
+        return .RejectMalformed
+    }
+    if row.cents < 0i64 {
+        return .RejectNegative
+    }
+    let has_existing = (flags & 1u32) != 0u32
+    if !has_existing {
+        .Insert
+    } else if old_cents == row.cents {
+        .Unchanged
+    } else {
+        .ReviewConflict
+    }
+}
+
+/// Pre-generates `n` realistic order inputs outside the timed decision window.
+/// `skewed`: 0 = balanced distribution, 1 = skewed 90% valid / 10% error+conflict.
+@export
+pub fn w4_generate_into(mut batch: OrderBatch, n: u32, skewed: u32, seed: u32) {
+    let mut rows = table.<OrderInput>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let bucket = rng % 100u32
+        rng = xorshift32(rng)
+        let mag = (rng & 16383u32).to_i32().to_i64()
+        let mut cents = mag
+        let mut old_cents = 0i64
+        let mut flags = 0u32
+
+        if skewed == 1u32 {
+            // 90% valid (70% insert, 20% unchanged), 10% error/conflict (4% conflict, 4% neg, 2% malformed)
+            if bucket < 70u32 {
+                flags = 0u32
+            } else if bucket < 90u32 {
+                flags = 1u32
+                old_cents = cents
+            } else if bucket < 94u32 {
+                flags = 1u32
+                old_cents = cents + 25i64
+            } else if bucket < 98u32 {
+                flags = 0u32
+                cents = -(mag + 1i64)
+            } else {
+                flags = 2u32
+            }
+        } else {
+            // Balanced distribution across all 5 outcomes
+            if bucket < 30u32 {
+                flags = 0u32
+            } else if bucket < 50u32 {
+                flags = 1u32
+                old_cents = cents
+            } else if bucket < 70u32 {
+                flags = 1u32
+                old_cents = cents + 25i64
+            } else if bucket < 90u32 {
+                flags = 0u32
+                cents = -(mag + 1i64)
+            } else {
+                flags = 2u32
+            }
+        }
+
+        let _ = rows.try_insert(OrderInput {
+            id: i.to_u64(),
+            cents: cents,
+            old_cents: old_cents,
+            flags: flags,
+        })
+    }
+    batch.rows = rows
+}
+
+/// Pure decision kernel over pre-generated records (zero RNG inside timed window).
+@export
+@no_alloc
+pub fn w4_decide_only(mut batch: OrderBatch) -> i64 {
+    let mut inserted = 0i64
+    let mut unchanged = 0i64
+    let mut rejected = 0i64
+    let mut conflicts = 0i64
+    let mut malformed = 0i64
+    let mut total_cents = 0i64
+    let mut legacy_delta_cents = 0i64
+
+    for _, inp in batch.rows {
+        let row = Order { id: inp.id, cents: inp.cents }
+        match decide_v03(row, inp.flags, inp.old_cents) {
+            .Insert => {
+                inserted = inserted + 1i64
+                total_cents = total_cents + row.cents
+            }
+            .Unchanged => {
+                unchanged = unchanged + 1i64
+            }
+            .RejectNegative => {
+                rejected = rejected + 1i64
+            }
+            .ReviewConflict => {
+                conflicts = conflicts + 1i64
+                // Legacy policy replaced old_cents with row.cents; candidate withholds the delta.
+                legacy_delta_cents = legacy_delta_cents + (inp.old_cents - row.cents)
+            }
+            .RejectMalformed => {
+                malformed = malformed + 1i64
+            }
+        }
+    }
+
+    inserted
+        .wrapping_mul(3i64)
+        .wrapping_add(unchanged.wrapping_mul(5i64))
+        .wrapping_add(rejected.wrapping_mul(7i64))
+        .wrapping_add(conflicts.wrapping_mul(11i64))
+        .wrapping_add(malformed.wrapping_mul(13i64))
+        .wrapping_add(total_cents)
+        .wrapping_add(legacy_delta_cents.wrapping_mul(17i64))
+}
+
+/// Combined legacy-style inline RNG + decision kernel for v0.2 continuity.
+@export
+@no_alloc
+pub fn w4_combined_legacy(n: u32, seed: u32) -> i64 {
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    let mut inserted = 0i64
+    let mut unchanged = 0i64
+    let mut rejected = 0i64
+    let mut conflicts = 0i64
+    let mut total_cents = 0i64
+
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let raw = (rng & 16383u32).to_i32() - 2000
+        let cents = raw.to_i64()
+        let flags = if (i & 1u32) == 1u32 { 1u32 } else { 0u32 }
+        let old_cents = if (i & 3u32) == 3u32 { cents } else { cents + 25i64 }
+        let row = Order { id: i.to_u64(), cents: cents }
+        match decide_v03(row, flags, old_cents) {
+            .Insert => {
+                inserted = inserted + 1i64
+                total_cents = total_cents + row.cents
+            }
+            .Unchanged => {
+                unchanged = unchanged + 1i64
+            }
+            .RejectNegative => {
+                rejected = rejected + 1i64
+            }
+            .ReviewConflict => {
+                conflicts = conflicts + 1i64
+            }
+            .RejectMalformed => {}
+        }
+    }
+
+    inserted
+        .wrapping_mul(3i64)
+        .wrapping_add(unchanged.wrapping_mul(5i64))
+        .wrapping_add(rejected.wrapping_mul(7i64))
+        .wrapping_add(conflicts.wrapping_mul(11i64))
+        .wrapping_add(total_cents)
+}

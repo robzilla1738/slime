@@ -3,9 +3,9 @@ use std::fmt::Write as _;
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
 
 use slime_mir::{
-    align_up, check_release_invariants, release_roots, tree_shake, AggregateKind, BinOp,
-    BuildProfile, CastKind, ConstValue, Function, LocalId, Module, Operand, Place, Projection,
-    Rvalue, Statement, Terminator, TrapCode, Type, UnOp,
+    align_up, check_release_invariants, place_type, release_roots, tree_shake, AggregateKind,
+    BinOp, BuildProfile, CastKind, ConstValue, Function, LocalId, Module, Operand, Place,
+    Projection, Rvalue, Statement, Terminator, TrapCode, Type, UnOp,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -918,6 +918,7 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out, "  %fl_p = getelementptr %slime.Table, ptr %t, i32 0, i32 8");
     let _ = writeln!(out, "  %fl = load ptr, ptr %fl_p");
     let _ = writeln!(out, "  call void @__slime_free(ptr %fl)");
+    let _ = writeln!(out, "  store %slime.Table zeroinitializer, ptr %t");
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -1606,6 +1607,11 @@ pub(crate) fn is_native_byval(m: &Module, ty: &Type, target: Target) -> bool {
         && llvm_type_size_align(m, ty, target).0 > 16
 }
 
+/// Returns `true` when `ty` occupies zero bytes (e.g. `Unit`, empty struct/tuple, `[Unit; N]`).
+fn is_zst(m: &Module, ty: &Type, target: Target) -> bool {
+    llvm_type_size_align(m, ty, target).0 == 0
+}
+
 fn fmt_f32(v: f32) -> String {
     let f = v as f64;
     format!("0x{:016X}", f.to_bits())
@@ -1687,6 +1693,184 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  unreachable");
     }
 
+    /// Validates a host-supplied or internal `%slime.Slice` header:
+    /// - Native 64-bit: `len > u32::MAX` -> `TrapCode::IntegerOverflow`
+    /// - `len * elem_stride` overflow / exceeds address-space limit -> `TrapCode::OutOfBounds`
+    /// - `len > 0` (non-ZST elem) with `ptr == null` -> `TrapCode::OutOfBounds`
+    /// - `len > 0` (non-ZST elem, align > 1) with `(ptr % align) != 0` -> `TrapCode::Alignment`
+    ///
+    /// Returns `(data_ptr, len_i64, len_i32)`.
+    fn emit_validate_slice(
+        &mut self,
+        slice_ptr: &str,
+        elem_ty: &Type,
+    ) -> (String, String, String) {
+        let len_p = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
+            len_p, slice_ptr
+        );
+        let (len_i64, len_i32) = match self.opts.target {
+            Target::Native => {
+                let l64 = self.next_tmp();
+                let ovf = self.next_tmp();
+                let bad = self.next_lbl("slen_ovf");
+                let ok = self.next_lbl("slen_ok");
+                let l32 = self.next_tmp();
+                let _ = writeln!(self.out, "  {} = load i64, ptr {}", l64, len_p);
+                let _ = writeln!(self.out, "  {} = icmp ugt i64 {}, 4294967295", ovf, l64);
+                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, bad, ok);
+                let _ = writeln!(self.out, "{}:", bad);
+                self.emit_trap(TrapCode::IntegerOverflow);
+                let _ = writeln!(self.out, "{}:", ok);
+                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", l32, l64);
+                (l64, l32)
+            }
+            Target::Wasm32 => {
+                let l32 = self.next_tmp();
+                let l64 = self.next_tmp();
+                let _ = writeln!(self.out, "  {} = load i32, ptr {}", l32, len_p);
+                let _ = writeln!(self.out, "  {} = zext i32 {} to i64", l64, l32);
+                (l64, l32)
+            }
+        };
+
+        let (elem_sz, elem_align) = llvm_type_size_align(self.m, elem_ty, self.opts.target);
+        let stride = align_up(elem_sz, elem_align);
+
+        if stride > 0 {
+            match self.opts.target {
+                Target::Native => {
+                    let pair = self.next_tmp();
+                    let bytes = self.next_tmp();
+                    let mul_ovf = self.next_tmp();
+                    let too_big = self.next_tmp();
+                    let bad_c = self.next_tmp();
+                    let bad = self.next_lbl("slice_span_bad");
+                    let ok = self.next_lbl("slice_span_ok");
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {}, i64 {})",
+                        pair, len_i64, stride
+                    );
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 0", bytes, pair);
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 1", mul_ovf, pair);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = icmp ugt i64 {}, 9223372036854775807",
+                        too_big, bytes
+                    );
+                    let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad_c, mul_ovf, too_big);
+                    let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad_c, bad, ok);
+                    let _ = writeln!(self.out, "{}:", bad);
+                    self.emit_trap(TrapCode::OutOfBounds);
+                    let _ = writeln!(self.out, "{}:", ok);
+                }
+                Target::Wasm32 => {
+                    let pair = self.next_tmp();
+                    let bytes = self.next_tmp();
+                    let mul_ovf = self.next_tmp();
+                    let too_big = self.next_tmp();
+                    let bad_c = self.next_tmp();
+                    let bad = self.next_lbl("slice_span_bad");
+                    let ok = self.next_lbl("slice_span_ok");
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call {{ i32, i1 }} @llvm.umul.with.overflow.i32(i32 {}, i32 {})",
+                        pair, len_i32, stride
+                    );
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ i32, i1 }} {}, 0", bytes, pair);
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ i32, i1 }} {}, 1", mul_ovf, pair);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = icmp ugt i32 {}, 2147483647",
+                        too_big, bytes
+                    );
+                    let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad_c, mul_ovf, too_big);
+                    let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad_c, bad, ok);
+                    let _ = writeln!(self.out, "{}:", bad);
+                    self.emit_trap(TrapCode::OutOfBounds);
+                    let _ = writeln!(self.out, "{}:", ok);
+                }
+            }
+        }
+
+        let data_pp = self.next_tmp();
+        let data_p = self.next_tmp();
+        let _ = writeln!(
+            self.out,
+            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 0",
+            data_pp, slice_ptr
+        );
+        let _ = writeln!(self.out, "  {} = load ptr, ptr {}", data_p, data_pp);
+
+        if elem_sz > 0 {
+            let nz = self.next_tmp();
+            let chk_ptr = self.next_lbl("slice_chk_ptr");
+            let ptr_done = self.next_lbl("slice_ptr_ok");
+            let _ = writeln!(self.out, "  {} = icmp ne i64 {}, 0", nz, len_i64);
+            let _ = writeln!(
+                self.out,
+                "  br i1 {}, label %{}, label %{}",
+                nz, chk_ptr, ptr_done
+            );
+            let _ = writeln!(self.out, "{}:", chk_ptr);
+
+            // Null-pointer check on non-empty slice
+            let is_null = self.next_tmp();
+            let null_bad = self.next_lbl("slice_null");
+            let null_ok = self.next_lbl("slice_nonnull");
+            let _ = writeln!(self.out, "  {} = icmp eq ptr {}, null", is_null, data_p);
+            let _ = writeln!(
+                self.out,
+                "  br i1 {}, label %{}, label %{}",
+                is_null, null_bad, null_ok
+            );
+            let _ = writeln!(self.out, "{}:", null_bad);
+            self.emit_trap(TrapCode::OutOfBounds);
+            let _ = writeln!(self.out, "{}:", null_ok);
+
+            // Alignment check on non-empty slice when elem_align > 1
+            if elem_align > 1 {
+                let p_int_ty = match self.opts.target {
+                    Target::Native => "i64",
+                    Target::Wasm32 => "i32",
+                };
+                let pi = self.next_tmp();
+                let rem = self.next_tmp();
+                let mis = self.next_tmp();
+                let align_bad = self.next_lbl("slice_misaligned");
+                let _ = writeln!(
+                    self.out,
+                    "  {} = ptrtoint ptr {} to {}",
+                    pi, data_p, p_int_ty
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {} = and {} {}, {}",
+                    rem,
+                    p_int_ty,
+                    pi,
+                    elem_align - 1
+                );
+                let _ = writeln!(self.out, "  {} = icmp ne {} {}, 0", mis, p_int_ty, rem);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    mis, align_bad, ptr_done
+                );
+                let _ = writeln!(self.out, "{}:", align_bad);
+                self.emit_trap(TrapCode::Alignment);
+            } else {
+                let _ = writeln!(self.out, "  br label %{}", ptr_done);
+            }
+            let _ = writeln!(self.out, "{}:", ptr_done);
+        }
+
+        (data_p, len_i64, len_i32)
+    }
+
     fn emit_place_ptr(&mut self, place: &Place) -> Result<(String, Type), CodegenError> {
         let mut ptr = format!("%l{}", place.local.0);
         let mut ty = self.f.locals[place.local.index()].ty.clone();
@@ -1746,29 +1930,34 @@ impl<'a> FnEmitter<'a> {
                             })?;
                             let e = &self.m.enums[eid.index()];
                             let v = &e.variants[variant as usize];
-                            let mut off = 0u32;
-                            for p_ty in v.payload.iter().take(i) {
-                                let (sz, al) = llvm_type_size_align(self.m, p_ty, self.opts.target);
+                            if is_zst(self.m, &v.payload[i], self.opts.target) {
+                                ty = v.payload[i].clone();
+                                downcast = None;
+                            } else {
+                                let mut off = 0u32;
+                                for p_ty in v.payload.iter().take(i) {
+                                    let (sz, al) = llvm_type_size_align(self.m, p_ty, self.opts.target);
+                                    off = align_up(off, al);
+                                    off += sz;
+                                }
+                                let (_, al) = llvm_type_size_align(self.m, &v.payload[i], self.opts.target);
                                 off = align_up(off, al);
-                                off += sz;
+                                let pay_base = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {} = getelementptr %enum.E{}, ptr {}, i32 0, i32 1",
+                                    pay_base, eid.0, ptr
+                                );
+                                let fptr = self.next_tmp();
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {} = getelementptr i8, ptr {}, i32 {}",
+                                    fptr, pay_base, off
+                                );
+                                ptr = fptr;
+                                ty = v.payload[i].clone();
+                                downcast = None;
                             }
-                            let (_, al) = llvm_type_size_align(self.m, &v.payload[i], self.opts.target);
-                            off = align_up(off, al);
-                            let pay_base = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {} = getelementptr %enum.E{}, ptr {}, i32 0, i32 1",
-                                pay_base, eid.0, ptr
-                            );
-                            let fptr = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {} = getelementptr i8, ptr {}, i32 {}",
-                                fptr, pay_base, off
-                            );
-                            ptr = fptr;
-                            ty = v.payload[i].clone();
-                            downcast = None;
                         }
                         other => {
                             return Err(CodegenError::new(format!(
@@ -1855,31 +2044,7 @@ impl<'a> FnEmitter<'a> {
                             ty = Type::F32;
                         }
                         Type::Slice { ref elem, .. } => {
-                            let len_p = self.next_tmp();
-                            let len_i64 = match self.opts.target {
-                                Target::Native => {
-                                    let li = self.next_tmp();
-                                    let _ = writeln!(
-                                        self.out,
-                                        "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
-                                        len_p, ptr
-                                    );
-                                    let _ = writeln!(self.out, "  {} = load i64, ptr {}", li, len_p);
-                                    li
-                                }
-                                Target::Wasm32 => {
-                                    let len_i32 = self.next_tmp();
-                                    let li = self.next_tmp();
-                                    let _ = writeln!(
-                                        self.out,
-                                        "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
-                                        len_p, ptr
-                                    );
-                                    let _ = writeln!(self.out, "  {} = load i32, ptr {}", len_i32, len_p);
-                                    let _ = writeln!(self.out, "  {} = zext i32 {} to i64", li, len_i32);
-                                    li
-                                }
-                            };
+                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem);
                             let oob = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -1896,16 +2061,8 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
                             let _ = writeln!(self.out, "{}:", ok);
-                            let data_pp = self.next_tmp();
-                            let data_p = self.next_tmp();
                             let elty = llvm_type(self.m, elem);
                             let np = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 0",
-                                data_pp, ptr
-                            );
-                            let _ = writeln!(self.out, "  {} = load ptr, ptr {}", data_p, data_pp);
                             let _ = writeln!(
                                 self.out,
                                 "  {} = getelementptr {}, ptr {}, i64 {}",
@@ -1923,6 +2080,33 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 Projection::Downcast(variant) => {
+                    let Type::Enum(eid) = ty else {
+                        return Err(CodegenError::new("Downcast expects Enum"));
+                    };
+                    let tp = self.next_tmp();
+                    let tv = self.next_tmp();
+                    let mismatch = self.next_tmp();
+                    let bad = self.next_lbl("downcast_bad");
+                    let ok = self.next_lbl("downcast_ok");
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = getelementptr %enum.E{}, ptr {}, i32 0, i32 0",
+                        tp, eid.0, ptr
+                    );
+                    let _ = writeln!(self.out, "  {} = load i32, ptr {}", tv, tp);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = icmp ne i32 {}, {}",
+                        mismatch, tv, variant
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}",
+                        mismatch, bad, ok
+                    );
+                    let _ = writeln!(self.out, "{}:", bad);
+                    self.emit_trap(TrapCode::InvalidEnumTag);
+                    let _ = writeln!(self.out, "{}:", ok);
                     downcast = Some(*variant);
                 }
             }
@@ -1931,10 +2115,11 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn load_local(&mut self, l: LocalId) -> String {
-        let lty = llvm_type(self.m, &self.f.locals[l.index()].ty);
-        if lty == "{}" {
+        let ty = &self.f.locals[l.index()].ty;
+        if is_zst(self.m, ty, self.opts.target) {
             return "zeroinitializer".into();
         }
+        let lty = llvm_type(self.m, ty);
         let t = self.next_tmp();
         let _ = writeln!(self.out, "  {} = load {}, ptr %l{}", t, lty, l.0);
         t
@@ -1955,38 +2140,55 @@ impl<'a> FnEmitter<'a> {
                     .unwrap_or(slime_mir::FuncSigId(0));
                 Ok((format!("@{}", target.name), Type::Func(sig_id)))
             }
-            Operand::Copy(p) | Operand::Move(p) => {
+            Operand::Copy(p) => {
                 let (ptr, ty) = self.emit_place_ptr(p)?;
-                let lty = llvm_type(self.m, &ty);
-                if lty == "{}" {
+                if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
                 }
+                let lty = llvm_type(self.m, &ty);
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = load {}, ptr {}", t, lty, ptr);
+                Ok((t, ty))
+            }
+            Operand::Move(p) => {
+                let (ptr, ty) = self.emit_place_ptr(p)?;
+                if is_zst(self.m, &ty, self.opts.target) {
+                    return Ok(("zeroinitializer".into(), ty));
+                }
+                let lty = llvm_type(self.m, &ty);
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {} = load {}, ptr {}", t, lty, ptr);
+                if matches!(ty, Type::Table(_)) {
+                    let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {}", ptr);
+                }
                 Ok((t, ty))
             }
         }
     }
 
     fn store_value(&mut self, ptr: &str, ty: &Type, val: &str) {
-        let lty = llvm_type(self.m, ty);
-        if lty == "{}" {
+        if is_zst(self.m, ty, self.opts.target) {
             return;
         }
+        let lty = llvm_type(self.m, ty);
         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, val, ptr);
     }
 
     fn emit_stmt(&mut self, stmt: &Statement) -> Result<(), CodegenError> {
         match stmt {
             Statement::Assign { place, rvalue, .. } => {
-                let (lhs_ptr, lhs_ty) = self.emit_place_ptr(place)?;
+                // Canonical cross-backend evaluation order (matches VM & Cranelift):
+                // evaluate `rvalue` BEFORE resolving `place` so traps on the RHS precede LHS traps.
+                let (lhs_ty, _) = place_type(self.m, self.f, place)
+                    .map_err(CodegenError::new)?;
+                let val = self.emit_rvalue(rvalue, &lhs_ty)?;
+                let (lhs_ptr, actual_ty) = self.emit_place_ptr(place)?;
                 if let Rvalue::Alloc { .. } = rvalue {
                     if place.is_plain_local() {
                         self.alloc_locals[place.local.index()] = true;
                     }
                 }
-                let val = self.emit_rvalue(rvalue, &lhs_ty)?;
-                self.store_value(&lhs_ptr, &lhs_ty, &val);
+                self.store_value(&lhs_ptr, &actual_ty, &val);
             }
             Statement::WriteGlobal { global, value, .. } => {
                 let (v, ty) = self.eval_operand(value)?;
@@ -2392,17 +2594,23 @@ impl<'a> FnEmitter<'a> {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
                 match ty {
                     Type::Table(etid) => {
-                        let col_count = self.m.soa_columns_for(&self.m.table_types[etid.index()].elem_ty).len();
+                        let col_count = self
+                            .m
+                            .soa_columns_for(&self.m.table_types[etid.index()].elem_ty)
+                            .len();
                         let _ = writeln!(
                             self.out,
                             "  call void @__slime_tbl_drop(ptr {}, i32 {})",
                             ptr, col_count
                         );
                     }
-                    Type::Ref { .. } if place.is_plain_local() && self.alloc_locals[place.local.index()] => {
+                    Type::Ref { .. }
+                        if place.is_plain_local() && self.alloc_locals[place.local.index()] =>
+                    {
                         let p = self.next_tmp();
                         let _ = writeln!(self.out, "  {} = load ptr, ptr {}", p, ptr);
                         let _ = writeln!(self.out, "  call void @__slime_free(ptr {})", p);
+                        let _ = writeln!(self.out, "  store ptr null, ptr {}", ptr);
                         self.alloc_locals[place.local.index()] = false;
                     }
                     _ => {}
@@ -2537,7 +2745,8 @@ impl<'a> FnEmitter<'a> {
                             tag_p, ety, buf
                         );
                         let _ = writeln!(self.out, "  store i32 {}, ptr {}", variant, tag_p);
-                        if !vals.is_empty() {
+                        let max_pay = enum_max_payload_bytes(self.m, enum_id.0, self.opts.target);
+                        if max_pay > 0 && !vals.is_empty() {
                             let pay_p = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -2547,6 +2756,9 @@ impl<'a> FnEmitter<'a> {
                             let mut off = 0u32;
                             for (v, vt) in &vals {
                                 let (sz, al) = llvm_type_size_align(self.m, vt, self.opts.target);
+                                if sz == 0 {
+                                    continue;
+                                }
                                 off = align_up(off, al);
                                 let fp = self.next_tmp();
                                 let _ = writeln!(
@@ -2568,14 +2780,23 @@ impl<'a> FnEmitter<'a> {
                 let (ptr, Type::Enum(eid)) = self.emit_place_ptr(place)? else {
                     return Err(CodegenError::new("EnumTag expects Enum"));
                 };
+                let n_vars = self.m.enums[eid.index()].variants.len() as u32;
                 let tp = self.next_tmp();
                 let tv = self.next_tmp();
+                let bad_c = self.next_tmp();
+                let bad = self.next_lbl("etag_bad");
+                let ok = self.next_lbl("etag_ok");
                 let _ = writeln!(
                     self.out,
                     "  {} = getelementptr %enum.E{}, ptr {}, i32 0, i32 0",
                     tp, eid.0, ptr
                 );
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}", tv, tp);
+                let _ = writeln!(self.out, "  {} = icmp uge i32 {}, {}", bad_c, tv, n_vars);
+                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad_c, bad, ok);
+                let _ = writeln!(self.out, "{}:", bad);
+                self.emit_trap(TrapCode::InvalidEnumTag);
+                let _ = writeln!(self.out, "{}:", ok);
                 Ok(tv)
             }
             Rvalue::Len(place) => {
@@ -2593,43 +2814,9 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
                         Ok(lv)
                     }
-                    Type::Slice { .. } => {
-                        let lp = self.next_tmp();
-                        let _ = writeln!(
-                            self.out,
-                            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
-                            lp, ptr
-                        );
-                        match self.opts.target {
-                            Target::Native => {
-                                let l64 = self.next_tmp();
-                                let ovf = self.next_tmp();
-                                let bad = self.next_lbl("slen_ovf");
-                                let ok = self.next_lbl("slen_ok");
-                                let lv = self.next_tmp();
-                                let _ = writeln!(self.out, "  {} = load i64, ptr {}", l64, lp);
-                                let _ = writeln!(
-                                    self.out,
-                                    "  {} = icmp ugt i64 {}, 4294967295",
-                                    ovf, l64
-                                );
-                                let _ = writeln!(
-                                    self.out,
-                                    "  br i1 {}, label %{}, label %{}",
-                                    ovf, bad, ok
-                                );
-                                let _ = writeln!(self.out, "{}:", bad);
-                                self.emit_trap(TrapCode::IntegerOverflow);
-                                let _ = writeln!(self.out, "{}:", ok);
-                                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", lv, l64);
-                                Ok(lv)
-                            }
-                            Target::Wasm32 => {
-                                let lv = self.next_tmp();
-                                let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
-                                Ok(lv)
-                            }
-                        }
+                    Type::Slice { ref elem, .. } => {
+                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem);
+                        Ok(len_i32)
                     }
                     _ => Err(CodegenError::new("Len on unsupported type")),
                 }
@@ -2855,10 +3042,26 @@ impl<'a> FnEmitter<'a> {
                 let (c, _) = self.eval_operand(count)?;
                 let (sz, _) = llvm_type_size_align(self.m, ty, self.opts.target);
                 let c64 = self.next_tmp();
+                let pair = self.next_tmp();
                 let bytes = self.next_tmp();
+                let ovf = self.next_tmp();
+                let bad = self.next_lbl("alloc_ovf");
+                let ok = self.next_lbl("alloc_ok");
                 let p = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = zext i32 {} to i64", c64, c);
-                let _ = writeln!(self.out, "  {} = mul i64 {}, {}", bytes, c64, sz.max(1));
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {}, i64 {})",
+                    pair,
+                    c64,
+                    sz.max(1)
+                );
+                let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 0", bytes, pair);
+                let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 1", ovf, pair);
+                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, bad, ok);
+                let _ = writeln!(self.out, "{}:", bad);
+                self.emit_trap(TrapCode::OutOfMemory);
+                let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = call ptr @__slime_alloc(i64 {})", p, bytes);
                 Ok(p)
             }
@@ -3051,16 +3254,30 @@ impl<'a> FnEmitter<'a> {
             }
             BinOp::FMin | BinOp::FMax => {
                 let pred = if op == BinOp::FMin { "olt" } else { "ogt" };
+                let ity = if *lt == Type::F32 { "i32" } else { "i64" };
+                let tie_op = if op == BinOp::FMin { "or" } else { "and" };
                 let a_nan = self.next_tmp();
                 let b_nan = self.next_tmp();
                 let cmp = self.next_tmp();
+                let eq_v = self.next_tmp();
+                let li = self.next_tmp();
+                let ri = self.next_tmp();
+                let ti = self.next_tmp();
+                let tf = self.next_tmp();
                 let s1 = self.next_tmp();
+                let s_eq = self.next_tmp();
                 let s2 = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = fcmp uno {} {}, {}", a_nan, lty, l, l);
                 let _ = writeln!(self.out, "  {} = fcmp uno {} {}, {}", b_nan, lty, r, r);
                 let _ = writeln!(self.out, "  {} = fcmp {} {} {}, {}", cmp, pred, lty, l, r);
+                let _ = writeln!(self.out, "  {} = fcmp oeq {} {}, {}", eq_v, lty, l, r);
+                let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", li, lty, l, ity);
+                let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", ri, lty, r, ity);
+                let _ = writeln!(self.out, "  {} = {} {} {}, {}", ti, tie_op, ity, li, ri);
+                let _ = writeln!(self.out, "  {} = bitcast {} {} to {}", tf, ity, ti, lty);
                 let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s1, cmp, lty, l, lty, r);
-                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s2, a_nan, lty, r, lty, s1);
+                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s_eq, eq_v, lty, tf, lty, s1);
+                let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", s2, a_nan, lty, r, lty, s_eq);
                 let _ = writeln!(self.out, "  {} = select i1 {}, {} {}, {} {}", out, b_nan, lty, l, lty, s2);
                 out
             }
@@ -3626,10 +3843,10 @@ impl<'a> FnEmitter<'a> {
             }
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
+                let (v, _) = self.eval_operand(value)?;
                 if ret_lty == "{}" {
                     let _ = writeln!(self.out, "  ret void");
                 } else {
-                    let (v, _) = self.eval_operand(value)?;
                     let _ = writeln!(self.out, "  ret {} {}", ret_lty, v);
                 }
             }

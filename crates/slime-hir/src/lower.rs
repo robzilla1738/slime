@@ -16,7 +16,7 @@ use crate::hir::{
     HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl, HirImport,
     HirItem, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct,
     HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind, HirVariant,
-    HirVariantKind, LocalInfo, Resolution,
+    HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 use crate::ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 
@@ -46,6 +46,9 @@ struct LowerCtx {
     tests: Vec<HirTest>,
     inherent_methods: HashMap<(DefId, String), DefId>,
     trait_impl_methods: HashMap<(DefId, String), (DefId, DefId)>,
+    all_trait_impl_methods: HashMap<(DefId, String), Vec<TraitMethodCandidate>>,
+    trait_impls_by_pair: HashMap<(DefId, DefId), Vec<Span>>,
+    duplicate_inherent_methods: Vec<(DefId, String, Span, Span)>,
     enum_variant_ids: HashMap<(DefId, String), (DefId, usize)>,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -77,6 +80,9 @@ impl LowerCtx {
             tests: Vec::new(),
             inherent_methods: HashMap::new(),
             trait_impl_methods: HashMap::new(),
+            all_trait_impl_methods: HashMap::new(),
+            trait_impls_by_pair: HashMap::new(),
+            duplicate_inherent_methods: Vec::new(),
             enum_variant_ids: HashMap::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
@@ -372,6 +378,12 @@ impl LowerCtx {
                             .and_then(|s| self.symbols.get(&s.ident.name).copied()),
                         _ => None,
                     });
+                    if let (Some(tdef), Some(tid)) = (target_def, trait_id) {
+                        self.trait_impls_by_pair
+                            .entry((tdef, tid))
+                            .or_default()
+                            .push(item.span);
+                    }
                     let mut mids = Vec::new();
                     for ii in &imp.items {
                         if let ItemKind::Fn(f) = &ii.kind {
@@ -386,8 +398,31 @@ impl LowerCtx {
                             );
                             if let Some(tdef) = target_def {
                                 if let Some(tid) = trait_id {
+                                    self.all_trait_impl_methods
+                                        .entry((tdef, f.name.name.clone()))
+                                        .or_default()
+                                        .push(TraitMethodCandidate {
+                                            trait_id: tid,
+                                            fn_id: mid,
+                                            span: ii.span,
+                                        });
                                     self.trait_impl_methods
-                                        .insert((tdef, f.name.name.clone()), (tid, mid));
+                                        .entry((tdef, f.name.name.clone()))
+                                        .or_insert((tid, mid));
+                                } else if let Some(&prev_mid) =
+                                    self.inherent_methods.get(&(tdef, f.name.name.clone()))
+                                {
+                                    let prev_span = self
+                                        .defs
+                                        .get(prev_mid.0 as usize)
+                                        .map(|d| d.span)
+                                        .unwrap_or(ii.span);
+                                    self.duplicate_inherent_methods.push((
+                                        tdef,
+                                        f.name.name.clone(),
+                                        prev_span,
+                                        ii.span,
+                                    ));
                                 } else {
                                     self.inherent_methods
                                         .insert((tdef, f.name.name.clone()), mid);
@@ -414,7 +449,7 @@ impl LowerCtx {
                 ItemKind::Struct(s) => {
                     if let Some(&def_id) = self.symbols.get(&s.name.name) {
                         let attrs = self.def_attrs(def_id);
-                        let (generics, tp_map) = self.lower_generic_params(&s.generics);
+                        let (generics, tp_map) = self.lower_generic_params(&s.generics, 0);
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let fields = match &s.body {
@@ -440,7 +475,7 @@ impl LowerCtx {
                 ItemKind::Enum(e) => {
                     if let Some(&def_id) = self.symbols.get(&e.name.name) {
                         let attrs = self.def_attrs(def_id);
-                        let (generics, tp_map) = self.lower_generic_params(&e.generics);
+                        let (generics, tp_map) = self.lower_generic_params(&e.generics, 0);
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mut variants = Vec::new();
@@ -486,14 +521,15 @@ impl LowerCtx {
                 ItemKind::Fn(f) => {
                     if let Some(&def_id) = self.symbols.get(&f.name.name) {
                         let attrs = self.def_attrs(def_id);
-                        let hir_fn = self.lower_fn(def_id, f, item.vis, attrs, None, None, item.span);
+                        let hir_fn =
+                            self.lower_fn(def_id, f, item.vis, attrs, None, None, &[], item.span);
                         self.fns.insert(def_id, hir_fn);
                         self.items.push(HirItem::Fn(def_id));
                     }
                 }
                 ItemKind::Trait(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
-                        let (generics, tp_map) = self.lower_generic_params(&t.generics);
+                        let (generics, tp_map) = self.lower_generic_params(&t.generics, 0);
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mids = trait_method_ids.remove(&def_id).unwrap_or_default();
@@ -509,6 +545,7 @@ impl LowerCtx {
                                         mattrs,
                                         None,
                                         Some(def_id),
+                                        &generics,
                                         ti.span,
                                     );
                                     self.fns.insert(mid, hir_fn);
@@ -532,7 +569,7 @@ impl LowerCtx {
                     }
                 }
                 ItemKind::Impl(imp) => {
-                    let (_, tp_map) = self.lower_generic_params(&imp.generics);
+                    let (impl_generics, tp_map) = self.lower_generic_params(&imp.generics, 0);
                     self.type_param_scopes.push(tp_map);
                     let target = self.lower_type(&imp.target);
                     let target_def = match &target.kind {
@@ -573,6 +610,7 @@ impl LowerCtx {
                                     mattrs,
                                     target_def,
                                     trait_id,
+                                    &impl_generics,
                                     ii.span,
                                 );
                                 self.fns.insert(mid, hir_fn);
@@ -585,6 +623,7 @@ impl LowerCtx {
                     self.type_param_scopes.pop();
                     let impl_idx = self.impls.len();
                     self.impls.push(HirImpl {
+                        generics: impl_generics,
                         trait_id,
                         target,
                         target_def,
@@ -607,8 +646,16 @@ impl LowerCtx {
                                     ci.span,
                                     hash_item(ci),
                                 );
-                                let hir_fn =
-                                    self.lower_fn(oid, f, ci.vis, attrs, None, None, ci.span);
+                                let hir_fn = self.lower_fn(
+                                    oid,
+                                    f,
+                                    ci.vis,
+                                    attrs,
+                                    None,
+                                    None,
+                                    &[],
+                                    ci.span,
+                                );
                                 self.fns.insert(oid, hir_fn);
                                 ops.insert(f.name.name.clone(), oid);
                             }
@@ -627,7 +674,7 @@ impl LowerCtx {
                 }
                 ItemKind::TypeAlias(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
-                        let (generics, tp_map) = self.lower_generic_params(&t.generics);
+                        let (generics, tp_map) = self.lower_generic_params(&t.generics, 0);
                         self.type_param_scopes.push(tp_map);
                         let target = t.ty.as_ref().map(|ty| self.lower_type(ty));
                         self.type_param_scopes.pop();
@@ -675,6 +722,7 @@ impl LowerCtx {
                                     attrs,
                                     None,
                                     None,
+                                    &[],
                                     sub.span,
                                 );
                                 self.fns.insert(def_id, hir_fn);
@@ -731,6 +779,7 @@ impl LowerCtx {
     fn lower_generic_params(
         &mut self,
         params: &[GenericParam],
+        base_index: u32,
     ) -> (Vec<HirGenericParam>, HashMap<String, u32>) {
         let mut out = Vec::new();
         let mut map = HashMap::new();
@@ -739,7 +788,7 @@ impl LowerCtx {
                 name, bounds, span, ..
             } = gp
             {
-                let idx = i as u32;
+                let idx = base_index + i as u32;
                 let bound_names = bounds
                     .iter()
                     .filter_map(|b| match &b.kind {
@@ -795,9 +844,13 @@ impl LowerCtx {
         attrs: ValidatedAttrs,
         owner: Option<DefId>,
         trait_id: Option<DefId>,
+        impl_generics: &[HirGenericParam],
         span: Span,
     ) -> HirFn {
-        let (generics, tp_map) = self.lower_generic_params(&f.generics);
+        let (fn_generics, tp_map) =
+            self.lower_generic_params(&f.generics, impl_generics.len() as u32);
+        let mut generics = impl_generics.to_vec();
+        generics.extend(fn_generics);
         self.type_param_scopes.push(tp_map);
         self.push_scope();
 
@@ -856,6 +909,7 @@ impl LowerCtx {
             vis,
             attrs,
             generics,
+            impl_generics_count: impl_generics.len(),
             params,
             ret,
             needs,
@@ -1560,6 +1614,9 @@ impl LowerCtx {
             tests: self.tests,
             inherent_methods: self.inherent_methods,
             trait_impl_methods: self.trait_impl_methods,
+            all_trait_impl_methods: self.all_trait_impl_methods,
+            trait_impls_by_pair: self.trait_impls_by_pair,
+            duplicate_inherent_methods: self.duplicate_inherent_methods,
             locals: self.locals,
             diagnostics: self.diagnostics,
         }

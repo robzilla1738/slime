@@ -1190,4 +1190,113 @@ fn serde_free_json_check(json: &str) -> bool {
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
+fn run_spirv_val(spv_bytes: &[u8]) -> Option<Result<(), String>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = match Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.1", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("failed to spawn spirv-val: {e}"),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(spv_bytes)
+            .expect("write spirv bytes to spirv-val");
+    }
+    let out = child.wait_with_output().expect("wait spirv-val");
+    if out.status.success() {
+        Some(Ok(()))
+    } else {
+        Some(Err(format!(
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
+}
+
+#[test]
+fn external_spirv_val_validates_graphics_and_compute_shaders() {
+    let (gfx_mod, _, _) = make_particle_arena_graphics_module();
+    let gfx = compile_gpu_module(&gfx_mod, &BackendLimits::default(), &CompileOptions::default())
+        .expect("compile graphics module");
+    if let Some(res) = run_spirv_val(&gfx.shaders.spirv_bytes()) {
+        res.expect("spirv-val must accept particle_arena_gfx SPIR-V");
+    }
+
+    let mut cm = GpuModule::new("spirv_compute_check");
+    let buf = cm.add_global(GpuGlobalVar {
+        name: "data".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::f32()),
+        source_table: Some("buf".into()),
+        source_column: Some("val".into()),
+    });
+    cm.add_function(GpuFunction {
+        name: "double_elems".into(),
+        params: vec![GpuParam {
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([64, 1, 1]),
+        body: vec![
+            GpuStmt::Let {
+                id: 0,
+                name: "i".into(),
+                ty: GpuType::u32(),
+                mutable: false,
+                init: GpuExpr::Swizzle {
+                    base: Box::new(GpuExpr::Param(0)),
+                    components: vec![0],
+                },
+            },
+            GpuStmt::Assign {
+                target: GpuPlace {
+                    root: GpuPlaceRoot::Global(buf),
+                    projections: vec![GpuPlaceProj::Index(GpuExpr::Local(0))],
+                },
+                value: GpuExpr::Binary {
+                    op: GpuBinaryOp::Mul,
+                    lhs: Box::new(GpuExpr::Index {
+                        base: Box::new(GpuExpr::Global(buf)),
+                        index: Box::new(GpuExpr::Local(0)),
+                    }),
+                    rhs: Box::new(GpuExpr::Literal(GpuLiteral::F32(2.0))),
+                },
+            },
+        ],
+    });
+    let cmp = compile_gpu_module(&cm, &BackendLimits::default(), &CompileOptions::default())
+        .expect("compile compute module");
+    if let Some(res) = run_spirv_val(&cmp.shaders.spirv_bytes()) {
+        res.expect("spirv-val must accept compute SPIR-V");
+        // Non-vacuous check: corrupted SPIR-V magic/stream must be rejected.
+        let mut bad = cmp.shaders.spirv_bytes();
+        bad[0] ^= 0xFF;
+        assert!(
+            run_spirv_val(&bad)
+                .expect("spirv-val available")
+                .is_err(),
+            "spirv-val must reject corrupted SPIR-V"
+        );
+    }
+}
+
+
+
 

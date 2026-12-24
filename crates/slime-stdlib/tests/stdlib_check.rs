@@ -2,6 +2,9 @@
 //! 1. Parses with zero diagnostics in `slime-syntax`.
 //! 2. Round-trips idempotently through `slime-syntax::format_module`.
 //! 3. Resolves and type-checks with zero errors in `slime-hir` + `slime-check`.
+//! 4. Preserves strict layer isolation (Layer 1/2/3 pull zero fs/GUI/scheduler/GPU capabilities).
+//! 5. Executes Layer 1 (`io`) & Layer 3 (`utf8`) freestanding functions live in `slime-vm`
+//!    with zero heap allocations (`vm.alloc_count == 0`) on adversarial edge cases.
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,8 +12,10 @@ use std::path::PathBuf;
 use slime_check::check_module;
 use slime_diagnostics::{render_diagnostics_human, RenderConfig, SourceMap};
 use slime_hir::{lower_module, ModuleId};
-use slime_stdlib::{get_module, ALL_MODULES};
+use slime_lower::compile_to_mir;
+use slime_stdlib::{get_module, modules_in_layer, StdLayer, ALL_MODULES};
 use slime_syntax::{format_module, parse};
+use slime_vm::{Value, Vm};
 
 fn repo_std_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -21,12 +26,19 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 8, "expected 8 std modules");
+    assert_eq!(ALL_MODULES.len(), 10, "expected 10 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
+    assert!(get_module("json").is_some());
+    assert!(get_module("csv").is_some());
     assert!(get_module("collections").is_some());
     assert!(get_module("nonexistent").is_none());
+
+    assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 1);
+    assert_eq!(modules_in_layer(StdLayer::TextData).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
 
     // Ensure disk `std/*.slime` matches embedded modules exactly (no orphaned files).
     let mut disk_files: Vec<String> = fs::read_dir(repo_std_dir())
@@ -48,7 +60,9 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "audio.slime",
             "collections.slime",
             "color.slime",
+            "csv.slime",
             "io.slime",
+            "json.slime",
             "math.slime",
             "physics2d.slime",
             "ui.slime",
@@ -98,6 +112,35 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         if !errors.is_empty() {
             let rendered = render_diagnostics_human(&errors, &sm, RenderConfig::default());
             failures.push(format!("=== {} (check) ===\n{}", m.path, rendered));
+            continue;
+        }
+
+        // 4. Layer isolation: Layer 1 (Freestanding), Layer 2 (Collections), and Layer 3 (TextData)
+        //    must never require host capabilities (fs/GUI/scheduler/GPU) or emit `@gpu` shaders.
+        if m.layer != StdLayer::Domain {
+            for f in hir.fns.values() {
+                assert!(
+                    f.needs.is_empty(),
+                    "{}::{}: non-domain std module must not require host capabilities {:?}",
+                    m.path,
+                    f.name,
+                    f.needs
+                );
+                assert!(
+                    f.attrs.gpu_stage.is_none(),
+                    "{}::{}: non-domain std module must not define @gpu stages",
+                    m.path,
+                    f.name
+                );
+                if matches!(m.layer, StdLayer::Freestanding | StdLayer::TextData) {
+                    assert!(
+                        f.attrs.is_no_alloc,
+                        "{}::{}: freestanding/text-data function must be @no_alloc",
+                        m.path,
+                        f.name
+                    );
+                }
+            }
         }
     }
 
@@ -108,4 +151,127 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             failures.join("\n\n")
         );
     }
+}
+
+fn bytes_val(s: &[u8]) -> Value {
+    Value::Array(s.iter().map(|&b| Value::U32(u32::from(b))).collect())
+}
+
+#[test]
+fn freestanding_io_adversarial_vm_execution_zero_alloc() {
+    let io = get_module("io").expect("io module");
+    let mir = compile_to_mir("std_io", io.source).expect("io compiles to MIR");
+    let mut vm = Vm::new(&mir);
+
+    // 1. Exact i64::MIN parse.
+    let min_str = b"-9223372036854775808";
+    let res = vm
+        .call_by_name(
+            "parse_i64_slice",
+            vec![bytes_val(min_str), Value::U32(0), Value::U32(min_str.len() as u32)],
+        )
+        .expect("parse_i64_slice executes");
+    match res {
+        Value::Enum { variant: 0, payload, .. } => {
+            assert_eq!(payload, vec![Value::I64(i64::MIN)]);
+        }
+        other => panic!("expected Ok(i64::MIN), got {other:?}"),
+    }
+
+    // 2. i64::MIN - 1 underflow rejection.
+    let under_str = b"-9223372036854775809";
+    let res = vm
+        .call_by_name(
+            "parse_i64_slice",
+            vec![bytes_val(under_str), Value::U32(0), Value::U32(under_str.len() as u32)],
+        )
+        .expect("parse_i64_slice underflow executes");
+    assert!(matches!(res, Value::Enum { variant: 1, .. }), "expected Err on underflow, got {res:?}");
+
+    // 3. Empty slice and invalid digit rejection.
+    let res = vm
+        .call_by_name("parse_i64_slice", vec![bytes_val(b""), Value::U32(0), Value::U32(0)])
+        .expect("empty parse executes");
+    assert!(matches!(res, Value::Enum { variant: 1, .. }));
+
+    let res = vm
+        .call_by_name("parse_u64_slice", vec![bytes_val(b"12x4"), Value::U32(0), Value::U32(4)])
+        .expect("invalid digit parse executes");
+    assert!(matches!(res, Value::Enum { variant: 1, .. }));
+
+    // 4. Negative zero `-0.0` sign bit preservation in parse_f64_slice + cmp_f64_total.
+    let nz = vm
+        .call_by_name("parse_f64_slice", vec![bytes_val(b"-0.0"), Value::U32(0), Value::U32(4)])
+        .expect("parse -0.0 executes");
+    match nz {
+        Value::Enum { variant: 0, payload, .. } => match payload.as_slice() {
+            [Value::F64(v)] => {
+                assert_eq!(*v, 0.0f64);
+                assert!(v.is_sign_negative(), "expected -0.0 negative sign bit");
+            }
+            other => panic!("unexpected payload {other:?}"),
+        },
+        other => panic!("expected Ok(-0.0), got {other:?}"),
+    }
+
+    // 5. Execute io's two freestanding numeric test functions live in VM.
+    for test_fn in mir.functions.iter().filter(|f| {
+        f.name.starts_with("__test_")
+            && (f.name.contains("i64") || f.name.contains("0_0"))
+    }) {
+        let mut tvm = Vm::new(&mir);
+        tvm.call_by_name(&test_fn.name, Vec::new())
+            .unwrap_or_else(|e| panic!("VM test {} failed: {e}", test_fn.name));
+        assert_eq!(tvm.alloc_count, 0, "freestanding test {} allocated!", test_fn.name);
+    }
+
+    assert_eq!(vm.alloc_count, 0, "freestanding std/io must perform zero heap allocations");
+}
+
+#[test]
+fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
+    let utf8 = get_module("utf8").expect("utf8 module");
+    let mir = compile_to_mir("std_utf8", utf8.source).expect("utf8 compiles to MIR");
+    let mut vm = Vm::new(&mir);
+
+    // Valid mixed 1/2/3/4-byte UTF-8: "aé€😀" -> 4 scalars.
+    let mixed = "aé€😀".as_bytes();
+    let res = vm
+        .call_by_name(
+            "validate_utf8_slice",
+            vec![bytes_val(mixed), Value::U32(0), Value::U32(mixed.len() as u32)],
+        )
+        .expect("validate_utf8_slice executes");
+    match res {
+        Value::Enum { variant: 0, payload, .. } => assert_eq!(payload, vec![Value::U32(4)]),
+        other => panic!("expected Ok(4), got {other:?}"),
+    }
+
+    // Invalid UTF-8 (overlong 0xC0 0xAF and surrogate ED A0 80) rejected.
+    for bad in [&[0xc0u8, 0xaf][..], &[0xedu8, 0xa0, 0x80][..], &[0xf0u8, 0x9f, 0x98][..]] {
+        let res = vm
+            .call_by_name(
+                "validate_utf8_slice",
+                vec![bytes_val(bad), Value::U32(0), Value::U32(bad.len() as u32)],
+            )
+            .expect("invalid utf8 executes");
+        assert!(matches!(res, Value::Enum { variant: 1, .. }), "expected Err for {bad:02x?}");
+    }
+
+    // Execute utf8's encode + json surrogate-pair round-trip test live in VM.
+    let mut ran_utf8_tests = 0usize;
+    for test_fn in mir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__test_") && f.name.contains("encode_utf8_scalar"))
+    {
+        let mut tvm = Vm::new(&mir);
+        tvm.call_by_name(&test_fn.name, Vec::new())
+            .unwrap_or_else(|e| panic!("VM test {} failed: {e}", test_fn.name));
+        assert_eq!(tvm.alloc_count, 0, "utf8 test {} allocated!", test_fn.name);
+        ran_utf8_tests += 1;
+    }
+    assert!(ran_utf8_tests >= 1, "expected at least one utf8 VM test to run");
+
+    assert_eq!(vm.alloc_count, 0, "std/utf8 must perform zero heap allocations");
 }

@@ -941,10 +941,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         BuildTarget::Native | BuildTarget::C => TargetKind::Native,
     };
 
+    let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, mut mir, interop_opt, pkg_ifaces) =
-        if let Some(pkg_dir) = resolve_package_dir(req.file) {
+        if let Some(ref pkg_dir) = pkg_dir_opt {
             let pkg = compile_package(
-                &pkg_dir,
+                pkg_dir,
                 &CompilePkgOptions {
                     target: target_kind,
                     profile,
@@ -1352,31 +1353,106 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 ..CodegenOptions::default()
             };
             let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
-            if req.emit_llvm {
-                let ll = out_dir.join(format!("{stem}.ll"));
-                fs::write(&ll, &emitted.llvm_ir)
-                    .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
-                artifacts.push(ll.display().to_string());
-            }
             let bin_out = out_dir.join(&stem);
-            let (ir_for_link, harness) = if let Some(main_fn) = mir.func_by_name("main") {
-                if main_fn.param_count == 0 {
-                    let ptys: Vec<MirType> = Vec::new();
-                    (
-                        rename_llvm_main(&emitted.llvm_ir),
-                        build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[])?,
-                    )
+
+            let cli_main = pkg_dir_opt
+                .as_ref()
+                .map(|d| d.join("src/cli_main.c"))
+                .filter(|p| p.is_file());
+
+            if let Some(cli_main_path) = cli_main {
+                let rt_dir = find_repo_runtime_dir()
+                    .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_streams.c".to_owned())?;
+                let mut lib_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
+                let mut replaced = false;
+                for line in emitted.llvm_ir.lines() {
+                    if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
+                        lib_ir.push_str(
+                            "declare void @_exit(i32) noreturn nounwind\n\
+                             define weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
+                             entry:\n\
+                               call void @_exit(i32 %code)\n\
+                               unreachable\n\
+                             }\n",
+                        );
+                        replaced = true;
+                    } else {
+                        lib_ir.push_str(line);
+                        lib_ir.push('\n');
+                    }
+                }
+                let ir_final = if mir.func_by_name("main").is_some() {
+                    rename_llvm_main(&lib_ir)
                 } else {
-                    (
-                        rename_llvm_main(&emitted.llvm_ir),
-                        "int main(void) { return 0; }\n".to_owned(),
-                    )
+                    lib_ir
+                };
+                let ll = out_dir.join(format!("{stem}.ll"));
+                fs::write(&ll, &ir_final)
+                    .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+                let mut cmd = ProcessCommand::new("clang");
+                cmd.arg(if req.release { "-O3" } else { "-O2" })
+                    .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+                    .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
+                    .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()))
+                    .args(["-x", "ir"])
+                    .arg(&ll)
+                    .args(["-x", "c"])
+                    .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
+                    .arg(rt_dir.join("slime-rt-native/slime_streams.c"))
+                    .arg(&cli_main_path)
+                    .args(["-lm", "-o"])
+                    .arg(&bin_out);
+                let output = cmd
+                    .output()
+                    .map_err(|e| {
+                        if !req.emit_llvm {
+                            let _ = fs::remove_file(&ll);
+                        }
+                        format!("failed to invoke clang for CLI host build: {e}")
+                    })?;
+                if !output.status.success() {
+                    if !req.emit_llvm {
+                        let _ = fs::remove_file(&ll);
+                    }
+                    return Err(format!(
+                        "native CLI host build failed:\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+                if req.release {
+                    let _ = ProcessCommand::new("strip").arg(&bin_out).output();
+                }
+                if !req.emit_llvm {
+                    let _ = fs::remove_file(&ll);
+                } else {
+                    artifacts.push(ll.display().to_string());
                 }
             } else {
-                (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
-            };
-            let _ = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
-                .map_err(|e| e.to_string())?;
+                if req.emit_llvm {
+                    let ll = out_dir.join(format!("{stem}.ll"));
+                    fs::write(&ll, &emitted.llvm_ir)
+                        .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+                    artifacts.push(ll.display().to_string());
+                }
+                let (ir_for_link, harness) = if let Some(main_fn) = mir.func_by_name("main") {
+                    if main_fn.param_count == 0 {
+                        let ptys: Vec<MirType> = Vec::new();
+                        (
+                            rename_llvm_main(&emitted.llvm_ir),
+                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[])?,
+                        )
+                    } else {
+                        (
+                            rename_llvm_main(&emitted.llvm_ir),
+                            "int main(void) { return 0; }\n".to_owned(),
+                        )
+                    }
+                } else {
+                    (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
+                };
+                let _ = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
+                    .map_err(|e| e.to_string())?;
+            }
             artifacts.push(bin_out.display().to_string());
             bin_out
         }

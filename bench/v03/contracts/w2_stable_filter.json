@@ -1,0 +1,53 @@
+{
+  "contract_revision": "v0.3-contract-1",
+  "workload_id": "W2",
+  "name": "Stable table filtering with in-place updates",
+  "primary_metric": "ns_per_input_row_two_stage_geomean_across_7_survival_fractions",
+  "direction": "lower_is_better",
+  "practical_margin": 0.1,
+  "comparators_available": ["slime", "rust"],
+  "comparators_unavailable": ["blood"],
+  "matched_semantics": {
+    "overflow_policy": "checked_integers",
+    "float_policy": "ieee754_f32_no_fast_math_fp_contract_off",
+    "survivor_order": "strict_original_insertion_order_no_swap_remove",
+    "predicate_invocations": "strictly_once_per_input_row",
+    "consumed_fields": ["pos.x", "pos.y", "vel.x", "vel.y", "life", "survivor_count"],
+    "checksum_formula": "init=alive_count; per row fold sequential wrapping_mul(31).wrapping_add over trunc_i32(pos.x*16, pos.y*16, vel.x*16, vel.y*16, life*256)",
+    "handle_verification": "all_surviving_handles_resolve_to_updated_row_and_all_removed_handles_rejected"
+  },
+  "required_features": [
+    "survival_strata_0_1_10_50_90_99_100",
+    "patterns_all_dead_all_alive_alternating_clustered_seeded_random",
+    "two_stage_equal_survival_fraction_weighting",
+    "phase_separation_setup_filter_combined",
+    "plain_and_handle_preserving_arms",
+    "full_field_consumed_checksum",
+    "live_and_stale_handle_oracle_parity"
+  ],
+  "survival_pct_strata": [0, 1, 10, 50, 90, 99, 100],
+  "strata_count": 17,
+  "patterns_by_survival_pct": {
+    "0": [{ "id": 0, "name": "all_dead" }],
+    "1": [{ "id": 0, "name": "alternating" }, { "id": 1, "name": "clustered" }, { "id": 2, "name": "seeded_random" }],
+    "10": [{ "id": 0, "name": "alternating" }, { "id": 1, "name": "clustered" }, { "id": 2, "name": "seeded_random" }],
+    "50": [{ "id": 0, "name": "alternating" }, { "id": 1, "name": "clustered" }, { "id": 2, "name": "seeded_random" }],
+    "90": [{ "id": 0, "name": "alternating" }, { "id": 1, "name": "clustered" }, { "id": 2, "name": "seeded_random" }],
+    "99": [{ "id": 0, "name": "alternating" }, { "id": 1, "name": "clustered" }, { "id": 2, "name": "seeded_random" }],
+    "100": [{ "id": 0, "name": "all_alive" }]
+  },
+  "phases": ["combined", "setup", "predicate_and_compact", "verify_handles"],
+  "arms": {
+    "plain": ["slime_soa", "rust_aos", "rust_scalar_soa"],
+    "identity_preserving": ["slime_soa", "rust_handle_soa"]
+  },
+  "default_n": 50000,
+  "public_dev_seeds": [424242, 77777],
+  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W2')",
+  "timing_boundaries": {
+    "combined": "table_alloc + init + retain_mut + full_field_checksum + teardown",
+    "setup": "table_alloc + init only",
+    "predicate_and_compact": "preallocated table, retain_mut only (predicate + moves + handle repair)"
+  },
+  "oracle": "bench/v03/oracles/oracles.mjs#oracleW2StableFilter"
+}

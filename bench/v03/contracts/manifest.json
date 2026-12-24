@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "contract_revision": "v0.3-contract-1",
+  "frozen_status": "frozen_prior_to_tickets_05_07",
+  "methodology_doc": "docs/v0.3-method.md",
+  "byte_accounting_unit": "decimal_bytes (1 MB = 1,000,000 B; count embedded resources once)",
+  "statistical_protocol": {
+    "three_way_blocking": "6-permutation Latin-complete blocks",
+    "two_way_blocking": "balanced AB/BA blocks",
+    "formal_min_blocks": 30,
+    "dev_pilot_min_blocks": 6,
+    "bootstrap_resamples": 10000,
+    "family_correction": "Holm-Bonferroni (alpha = 0.05)"
+  },
+  "comparators_available": [
+    "slime",
+    "rust"
+  ],
+  "comparators_unavailable": [
+    "blood"
+  ],
+  "contracts": {
+    "W1": {
+      "file": "bench/v03/contracts/w1_stream_log.json",
+      "name": "Stream and filter 1 GiB JSONL log",
+      "sha256": "f07dd87965c57a5ac5a5f806c20ab9b913463a113cdefcfde022e687dfc46840"
+    },
+    "W2": {
+      "file": "bench/v03/contracts/w2_stable_filter.json",
+      "name": "Stable table filtering with in-place updates",
+      "sha256": "18b11a8e78c202dbe2705e5416d569780b0e278fd24b3c510676f3662d49fbca"
+    },
+    "W3": {
+      "file": "bench/v03/contracts/w3_particles.json",
+      "name": "Dense particle physics (100k x 40 updates + SIMD/cache/phase strata)",
+      "sha256": "51b2ba07420f129b78437e2e9ebc2fa51ce642e852edbc5d0c55c3f89f4bb593"
+    },
+    "W4": {
+      "file": "bench/v03/contracts/w4_order_policy.json",
+      "name": "Parse, decide, and aggregate orders (split kernel + legacy continuity)",
+      "sha256": "41b5fc2beba93e9bce9cadce4a431c41fe5b8b33ac2cb84aab375be8fc39c4c3"
+    },
+    "W5": {
+      "file": "bench/v03/contracts/w5_service.json",
+      "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
+      "sha256": "2d6bc86e40f3f9be0906ef0d9a9a03a27f02ba9ca51cfc2f76fca5c1420927fe"
+    },
+    "W6": {
+      "file": "bench/v03/contracts/w6_graph_pq.json",
+      "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
+      "sha256": "4c31e23d0b0ea85e50ea70c6063bce180615b7747cf0a2094c79c44da423c231"
+    },
+    "W10": {
+      "file": "bench/v03/contracts/w10_dsp.json",
+      "name": "Real-time 48 kHz 4-voice polyphonic DSP under load",
+      "sha256": "a9dd7af924cf59b6733eac5c9ab9647e5c37381ce38ef8b640111d6ce40b217c"
+    }
+  },
+  "public_dev_fixtures": {
+    "w1_sample": {
+      "file": "bench/v03/fixtures/w1_dev_sample.jsonl",
+      "sha256": "fd4d7f81e3c1aad72e2ee55e8af02909919328268c6dc85d54bba5aca6b5d45f"
+    },
+    "w6_graphs": {
+      "file": "bench/v03/fixtures/w6_dev_graphs.json",
+      "sha256": "80e780269cb4888db76870096f41b7cc90a5498049b08ca57f08df7c751e9bb0"
+    },
+    "expected_oracles": {
+      "file": "bench/v03/fixtures/expected_dev_oracles.json",
+      "sha256": "30cf5dcaf131391b5cb668bda370f072a14c69fd1579afb7184aeed3fad0fbf9"
+    }
+  }
+}
