@@ -1,0 +1,75 @@
+// Reconstruct the expected coverage independently of the runner. Only read
+// recorded data and registered inputs. Never execute the recorded commands.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseTrialsJsonl, summarizeRunData } from "../summarize_run.mjs";
+import { sha256File } from "../lib/provenance.mjs";
+import { registeredManifestSha256, verifyContractManifest } from "./evaluate.mjs";
+import { oracleW2StableFilter } from "./oracles/oracles.mjs";
+
+export function verifyFilterCoverage(w2, manifest, summary) {
+  const config = manifest.config;
+  if (manifest.publishable) assert.equal(config.full_strata, true, "incomplete W2 publication");
+  const groups = summary.groups.filter(g => g.workload_id === "W2_stable_filter");
+  const probes = manifest.invocations.filter(i => i.kind === "verify_handles");
+  const [mainSeed, altSeed] = w2.public_dev_seeds;
+  const n = w2.default_n;
+  const arms = [...new Set([...w2.arms.plain, ...w2.arms.identity_preserving])].sort();
+  const seen = new Set(), checked = new Set();
+  for (const pct of w2.survival_pct_strata) {
+    const patterns = w2.patterns_by_survival_pct[pct];
+    for (const pat of config.full_strata ? patterns : patterns.slice(0, 1)) {
+      const stratum = `n=${n}_pct=${pct}_pat=${pat.name}`;
+      const main = oracleW2StableFilter(n, pct, pat.id, mainSeed);
+      for (const phase of ["setup", "predicate_and_compact", "combined"]) {
+        const modes = phase === "combined" && config.warm_process_reps > 0
+          ? ["cold_process", "warm_process"] : ["cold_process"];
+        for (const mode of modes) {
+          const group = groups.find(g => g.stratum === stratum && g.phase === phase && g.process_mode === mode);
+          assert.ok(group, `missing W2 ${phase} ${mode} ${stratum}`);
+          assert.equal(group.seed, mainSeed);
+          assert.deepEqual(Object.keys(group.variants).sort(), arms, "incorrect W2 arms");
+          assert.equal(group.checksum, phase === "setup" ? main.setup_checksum : main.plain_checksum,
+            `incorrect W2 checksum for ${phase} ${stratum}`);
+          seen.add(group);
+        }
+      }
+      for (const [rows, seed] of [[n, mainSeed], [503, altSeed]]) {
+        const oracle = seed === mainSeed ? main : oracleW2StableFilter(rows, pct, pat.id, seed);
+        for (const variant of w2.arms.identity_preserving) {
+          const record = probes.find(p => p.stratum === stratum && p.seed === seed && p.variant === variant);
+          assert.ok(record, `missing W2 handle probe ${variant} ${seed} ${stratum}`);
+          assert.equal(record.workload_id, "W2_stable_filter");
+          assert.deepEqual(record.argv, ["harness_v03_w2", "verify_handles", variant,
+            String(rows), String(pct), String(pat.id), String(seed)], "incorrect W2 handle probe command");
+          assert.equal(record.checksum, oracle.handle_checksum, "incorrect W2 handle checksum");
+          checked.add(record);
+        }
+      }
+    }
+  }
+  assert.equal(seen.size, groups.length, "unexpected or duplicate W2 group");
+  assert.equal(checked.size, probes.length, "unexpected or duplicate W2 probe");
+  return { groups: seen.size, handle_probes: checked.size };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const dir = process.argv[2];
+  assert.ok(dir, "usage: node bench/v03/verify_w2.mjs RUN_DIR");
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const registration = verifyContractManifest(root);
+  const w2 = JSON.parse(fs.readFileSync(path.join(root, registration.contracts.W2.file), "utf8"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
+  assert.equal(manifest.schema_version, 4);
+  assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
+  assert.equal(manifest.contract_revision, registration.contract_revision);
+  assert.deepEqual(manifest.contracts.W2, registration.contracts.W2);
+  const trials = path.join(dir, "trials.jsonl");
+  assert.equal(sha256File(trials), manifest.trials_sha256);
+  const summary = summarizeRunData(manifest, parseTrialsJsonl(fs.readFileSync(trials, "utf8")),
+    { resamples: manifest.config.bootstrap_resamples });
+  assert.equal(fs.readFileSync(path.join(dir, "summary.json"), "utf8"), JSON.stringify(summary, null, 2) + "\n");
+  console.log(JSON.stringify(verifyFilterCoverage(w2, manifest, summary)));
+}

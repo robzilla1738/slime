@@ -97,6 +97,8 @@ function parseCliArgs(argv) {
   if (!["legacy", "v03", "all"].includes(opts.suite)) {
     throw new Error(`invalid --suite '${opts.suite}'; expected legacy, v03, or all`);
   }
+  // A publishable v0.3 run must include every registered pattern and size.
+  if (opts.publish && opts.suite !== "legacy") opts.v03FullStrata = true;
   if (opts.blocks === null) {
     opts.blocks = opts.publish ? 30 : 6;
   }
@@ -593,49 +595,53 @@ async function main() {
       const w2 = JSON.parse(fs.readFileSync(
         path.join(__dirname, "v03/contracts/w2_stable_filter.json"), "utf8",
       ));
+      const [seed, altSeed] = w2.public_dev_seeds;
       const w2N = w2.default_n;
+      const altN = 503;
+      const variants = [...new Set([...w2.arms.plain, ...w2.arms.identity_preserving])];
       for (const pct of w2.survival_pct_strata) {
         const patterns = w2.patterns_by_survival_pct[pct];
         for (const pat of opts.v03FullStrata ? patterns : patterns.slice(0, 1)) {
-          const oMain = oracleW2StableFilter(w2N, pct, pat.id, 424242);
-          const oAlt = oracleW2StableFilter(503, pct, pat.id, 77777);
+          const main = oracleW2StableFilter(w2N, pct, pat.id, seed);
+          const alt = oracleW2StableFilter(altN, pct, pat.id, altSeed);
+          const stratum = `n=${w2N}_pct=${pct}_pat=${pat.name}`;
+          const args = (phase, arm, n, s) => [phase, arm, String(n), String(pct), String(pat.id), String(s)];
 
-          // Pre-verify 100% live & stale handle validity against independent oracle!
-          for (const hv of ["slime_soa", "rust_handle_soa"]) {
-            const got = invokeHarnessLines(
-              v03Exes.w2,
-              ["verify_handles", hv, String(w2N), String(pct), String(pat.id), "424242"],
-              opts.timeoutMs,
-            )[0];
-            if (got.checksum !== oMain.handle_checksum) {
-              throw new ProvenanceError(
-                "CHECKSUM_MISMATCH",
-                `W2 handle oracle failure (${hv}, pct=${pct}, pat=${pat.name}): ${got.checksum} != ${oMain.handle_checksum}`,
-              );
+          // Keep handle probes out of the timed series, but retain evidence
+          // for both seeds and both identity-preserving implementations.
+          for (const [n, s, oracle] of [[w2N, seed, main], [altN, altSeed, alt]]) {
+            for (const variant of w2.arms.identity_preserving) {
+              const argv = args("verify_handles", variant, n, s);
+              const [got] = invokeHarnessLines(v03Exes.w2, argv, opts.timeoutMs);
+              if (got.checksum !== oracle.handle_checksum) {
+                throw new ProvenanceError("CHECKSUM_MISMATCH",
+                  `W2 handle oracle failure (${variant}, pct=${pct}, pat=${pat.name}, seed=${s}): ${got.checksum} != ${oracle.handle_checksum}`);
+              }
+              invocations.push({
+                kind: "verify_handles", workload_id: "W2_stable_filter", stratum,
+                variant, seed: s, checksum: got.checksum, argv: [path.basename(v03Exes.w2), ...argv],
+              });
             }
           }
 
-          process.stdout.write(`[v03] W2_stable_filter predicate_and_compact pct=${pct}% (${pat.name}) ... `);
-          const res = runBalancedWorkload({
-            trialStream,
-            meta,
-            exe: v03Exes.w2,
-            workloadId: "W2_stable_filter",
-            phase: "predicate_and_compact",
-            stratum: `n=${w2N}_pct=${pct}_pat=${pat.name}`,
-            variants: ["slime_soa", "rust_aos", "rust_scalar_soa", "rust_handle_soa"],
-            seed: 424242,
-            buildArgs: (v) => ["predicate_and_compact", v, String(w2N), String(pct), String(pat.id), "424242"],
-            altBuildArgs: (v) => ["predicate_and_compact", v, "503", String(pct), String(pat.id), "77777"],
-            expectedOracleChecksum: oMain.plain_checksum,
-            altExpectedOracleChecksum: oAlt.plain_checksum,
-            blocks: opts.blocks,
-            warmup: opts.warmup,
-            warmReps: 0, // single-shot per preallocated table
-            timeoutMs: opts.timeoutMs,
-            invocations,
-          });
-          console.log(`OK chk=${res.checksum} (${res.blocks} blocks, handles=VERIFIED)`);
+          for (const phase of Object.keys(w2.timing_boundaries)) {
+            const field = phase === "setup" ? "setup_checksum" : "plain_checksum";
+            process.stdout.write(`[v03] W2_stable_filter ${phase} pct=${pct}% (${pat.name}) ... `);
+            const res = runBalancedWorkload({
+              trialStream, meta, exe: v03Exes.w2, workloadId: "W2_stable_filter",
+              phase, stratum, variants, seed,
+              buildArgs: v => args(phase, v, w2N, seed),
+              altBuildArgs: v => args(phase, v, altN, altSeed),
+              expectedOracleChecksum: main[field],
+              altExpectedOracleChecksum: alt[field],
+              blocks: opts.blocks, warmup: opts.warmup,
+              // Only the combined entry point creates and frees a fresh
+              // table per invocation inside a repeated process.
+              warmReps: phase === "combined" ? opts.warmReps : 0,
+              timeoutMs: opts.timeoutMs, invocations,
+            });
+            console.log(`OK chk=${res.checksum} (${res.blocks} blocks, handles=VERIFIED)`);
+          }
         }
       }
 

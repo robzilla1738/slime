@@ -41,6 +41,8 @@ import {
   rowsPerSec,
   summarizeSeries,
 } from "./lib/stats.mjs";
+import { verifyFilterCoverage } from "./v03/verify_w2.mjs";
+import { oracleW2StableFilter } from "./v03/oracles/oracles.mjs";
 import { parseTrialsJsonl, summarizeRunData, summarizeRunDir } from "./summarize_run.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -469,6 +471,8 @@ try {
   assert.equal(comparison.equal_weight_geomean_ratio, Number((4 ** (2 / 7)).toFixed(4)));
   assert.throws(() => summarizeRunData(full, filterRows.slice(rows.length), { resamples: 10 }), /incomplete W2/);
 
+  testFilterCoverage(w2);
+
   // Schema 4 binds the exact trial bytes and records the resampling settings.
   const rawPath = path.join(tmpRun, "trials.jsonl");
   const v4Rows = rows.map(row => ({
@@ -539,3 +543,37 @@ assert.equal(
 console.log(
   "PASS: bench/test_harness.mjs (quantiles/units/6-perm/Williams-4/bootstrap/Holm + 4/4 Ticket 01 provenance blockers + byte-identical regeneration + historical results.json preserved + 5/5 Ticket 03 evaluator negative checks)",
 );
+
+function testFilterCoverage(w2) {
+  // Coverage checks must catch whole missing groups, including when every
+  // remaining trial is balanced and all remaining arms agree.
+  const small = { ...w2, default_n: 8, survival_pct_strata: [100] };
+  const stratum = "n=8_pct=100_pat=all_alive";
+  const workload_id = "W2_stable_filter";
+  const variants = { slime_soa: {}, rust_aos: {}, rust_scalar_soa: {}, rust_handle_soa: {} };
+  const sample = oracleW2StableFilter(8, 100, 0, 424242);
+  const groups = ["setup", "predicate_and_compact", "combined", "combined"].map((phase, i) => ({
+    workload_id, phase, stratum, seed: 424242, variants,
+    process_mode: i === 3 ? "warm_process" : "cold_process",
+    checksum: phase === "setup" ? sample.setup_checksum : sample.plain_checksum,
+  }));
+  const probes = [[8, 424242], [503, 77777]].flatMap(([n, seed]) =>
+    ["slime_soa", "rust_handle_soa"].map(variant => ({
+      kind: "verify_handles", workload_id, variant, seed, stratum,
+      checksum: oracleW2StableFilter(n, 100, 0, seed).handle_checksum,
+      argv: ["harness_v03_w2", "verify_handles", variant, String(n), "100", "0", String(seed)],
+    })));
+  const verify = (series, invocations = probes) => verifyFilterCoverage(small,
+    { config: { full_strata: true, warm_process_reps: 2 }, invocations }, { groups: series });
+  assert.deepEqual(verify(groups), { groups: 4, handle_probes: 4 });
+  for (let i = 0; i < groups.length; i++) {
+    assert.throws(() => verify(groups.filter((_, j) => i !== j)), /missing W2/);
+    assert.throws(() => verify(groups, probes.filter((_, j) => i !== j)), /missing W2 handle/);
+  }
+  assert.throws(() => verify([...groups, groups[0]]), /duplicate W2 group/);
+  assert.throws(() => verify(groups, [...probes, probes[0]]), /duplicate W2 probe/);
+  assert.throws(() => verify([{ ...groups[0], checksum: sample.plain_checksum }, ...groups.slice(1)]),
+    /incorrect W2 checksum/);
+  assert.throws(() => verify(groups, [{ ...probes[0], checksum: "bad" }, ...probes.slice(1)]),
+    /incorrect W2 handle checksum/);
+}
