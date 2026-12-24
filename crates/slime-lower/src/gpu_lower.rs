@@ -219,8 +219,6 @@ impl<'a> GpuLowerer<'a> {
                 } else {
                     GpuAddressSpace::StorageRead
                 };
-                let binding = self.next_binding;
-                self.next_binding += 1;
                 // Storage bindings are independent of any particular host table.
                 let source_table = None;
                 let source_column = if p.attrs.storage.is_some() {
@@ -228,6 +226,18 @@ impl<'a> GpuLowerer<'a> {
                 } else {
                     None
                 };
+                if let Some((index, existing)) = self.module.globals.iter().enumerate()
+                    .find(|(_, g)| g.name == p.name) {
+                    if existing.space != space || existing.ty != ty
+                        || existing.source_column != source_column {
+                        self.unsupported(p.span, "resource name is reused with an incompatible type or access");
+                    } else {
+                        self.global_by_param.insert(p.local, GpuGlobalId(index as u32));
+                    }
+                    continue;
+                }
+                let binding = self.next_binding;
+                self.next_binding += 1;
                 let gid = self.module.add_global(GpuGlobalVar {
                     name: p.name.clone(),
                     group: 0,
@@ -429,8 +439,19 @@ impl<'a> GpuLowerer<'a> {
         }
         if let Some(ref tail) = block.tail {
             if return_tail && !matches!(tail.kind, HirExprKind::Return(_)) {
-                let expr = self.lower_expr(tail, ctx);
-                out.push(GpuStmt::Return(Some(expr)));
+                if matches!(tail.kind, HirExprKind::If { .. } | HirExprKind::Match { .. } | HirExprKind::Block(_)) {
+                    let Some(ty) = self.check.expr_types.get(&tail.id).and_then(|t| self.lower_checked_ty(t)) else {
+                        self.unsupported(tail.span, "unsupported shader return type");
+                        return out;
+                    };
+                    let id = ctx.alloc_synth_local();
+                    out.push(GpuStmt::Let { id, name: "result".into(), init: zero_expr_for_type(&ty), ty, mutable: true });
+                    self.lower_value_into(tail, id, ctx, &mut out);
+                    out.push(GpuStmt::Return(Some(GpuExpr::Local(id))));
+                } else {
+                    let expr = self.lower_expr(tail, ctx);
+                    out.push(GpuStmt::Return(Some(expr)));
+                }
             } else {
                 self.lower_effect(tail, ctx, &mut out);
             }
