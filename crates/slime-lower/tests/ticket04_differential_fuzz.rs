@@ -8,12 +8,13 @@ use slime_vm::{Value, Vm};
 use std::{fmt::Write, fs, process::Command};
 
 const PROGRAMS: usize = 64;
-const OPS: [(&str, BinOp); 5] = [
+const OPS: [(&str, BinOp); 6] = [
     ("wrapping_add", BinOp::WrapAdd),
     ("wrapping_sub", BinOp::WrapSub),
     ("wrapping_mul", BinOp::WrapMul),
     ("saturating_add", BinOp::SatAdd),
     ("saturating_sub", BinOp::SatSub),
+    ("saturating_mul", BinOp::SatMul),
 ];
 
 fn next(state: &mut u32) -> u32 {
@@ -32,6 +33,7 @@ fn oracle(program: &Program, input: i32) -> i32 {
         2 => x.wrapping_mul(y),
         3 => x.saturating_add(y),
         4 => x.saturating_sub(y),
+        5 => x.saturating_mul(y),
         _ => unreachable!(),
     })
 }
@@ -78,16 +80,25 @@ fn generate(programs: &[Program]) -> Module {
 
 #[test]
 fn differential_pipelines() {
-    let count =
-        std::env::var("SLIME_FUZZ_CASES").map_or(10_000, |s| s.parse::<usize>().expect("case count"));
+    // Keep the original seed, operations and case ordering intact.
+    campaign("integers", 0x51_1d_e0_03, 5);
+}
+
+#[test]
+fn differential_with_saturating_multiply() {
+    campaign("multiply", 0x51_1d_e0_04, OPS.len());
+}
+
+fn campaign(label: &str, mut seed: u32, op_count: usize) {
+    let count = std::env::var("SLIME_FUZZ_CASES")
+        .map_or(10_000, |s| s.parse::<usize>().expect("case count"));
     assert!(count > 0);
-    let mut seed = 0x51_1d_e0_03;
     let programs: Vec<Program> = (0..PROGRAMS)
         .map(|i| {
             (0..1 + i % 9)
                 .map(|_| {
                     (
-                        (next(&mut seed) as usize) % OPS.len(),
+                        (next(&mut seed) as usize) % op_count,
                         (next(&mut seed) >> 1) as i32,
                     )
                 })
@@ -110,7 +121,85 @@ fn differential_pipelines() {
             (i, x, y)
         })
         .collect();
-    compare("integers", m, names, cases, 0);
+    if let Err(failure) = compare(label, m, names, cases, 0) {
+        let (i, x) = (failure.program, failure.input);
+        let reduced = shrink(programs[i].clone(), |candidate| {
+            // Keep the frontend choice and replay only this input. A failure
+            // from a different backend is not evidence for this reduction.
+            let slot = i % 2;
+            let mut pair = [Vec::new(), Vec::new()];
+            pair[slot] = candidate.clone();
+            let result = compare(
+                label,
+                generate(&pair),
+                vec!["p0".into(), "p1".into()],
+                vec![(slot, x, oracle(candidate, x))],
+                0,
+            );
+            result.is_err_and(|e| e.backend == failure.backend)
+        });
+        let ops: Vec<_> = reduced.iter().map(|&(op, k)| (OPS[op].0, k)).collect();
+        panic!(
+            "{label}: {failure}, original {:?}, reduced {ops:?} expected {}",
+            programs[i],
+            oracle(&reduced, x)
+        );
+    }
+}
+
+// Delete contiguous chunks down to one instruction. Restart after each
+// successful deletion since it can make an earlier instruction redundant.
+fn shrink(mut program: Program, mut fails: impl FnMut(&Program) -> bool) -> Program {
+    let mut width = program.len();
+    while width > 0 {
+        let mut removed = false;
+        for start in 0..=program.len() - width {
+            let mut candidate = program.clone();
+            candidate.drain(start..start + width);
+            if fails(&candidate) {
+                program = candidate;
+                removed = true;
+                break;
+            }
+        }
+        width = if removed { program.len() } else { width / 2 };
+    }
+    program
+}
+
+#[test]
+fn reducer_isolates_saturating_multiply_from_wrapping_fault() {
+    // Synthetic backend fault: saturation replaced by wrapping multiplication.
+    let input = i32::MAX;
+    let reduced = shrink(vec![(0, 0), (1, 1), (5, 2), (2, 1)], |candidate| {
+        let wrong = candidate
+            .iter()
+            .map(|&(op, k)| (if op == 5 { 2 } else { op }, k))
+            .collect();
+        oracle(candidate, input) != oracle(&wrong, input)
+    });
+    assert_eq!(reduced, [(5, 2)]);
+    assert_eq!(oracle(&reduced, input), i32::MAX);
+}
+
+#[derive(Debug)]
+struct Mismatch {
+    backend: &'static str,
+    case: usize,
+    program: usize,
+    input: i32,
+    expected: i32,
+    actual: i32,
+}
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} case {} p{}({}): expected {}, got {}",
+            self.backend, self.case, self.program, self.input, self.expected, self.actual
+        )
+    }
 }
 
 #[test]
@@ -147,10 +236,16 @@ pub fn p0(mask: i32) -> i32 {
             (0, mask, expected)
         })
         .collect();
-    compare("survivors", m, vec!["p0".to_owned()], cases, 1);
+    compare("survivors", m, vec!["p0".to_owned()], cases, 1).expect("survivors");
 }
 
-fn compare(label: &str, m: Module, names: Vec<String>, cases: Vec<(usize, i32, i32)>, drops: u64) {
+fn compare(
+    label: &str,
+    m: Module,
+    names: Vec<String>,
+    cases: Vec<(usize, i32, i32)>,
+    drops: u64,
+) -> Result<(), Mismatch> {
     let mut vm = Vm::new(&m);
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
     let dir = std::env::temp_dir().join(format!("slime-fuzz-{label}-{}", std::process::id()));
@@ -160,16 +255,24 @@ fn compare(label: &str, m: Module, names: Vec<String>, cases: Vec<(usize, i32, i
         let before = (vm.drop_count, jit.drop_count());
         writeln!(inputs, "{i} {x}").expect("string");
         let args = vec![Value::I32(x)];
-        assert_eq!(
-            vm.call_by_name(&names[i], args.clone()).expect("VM"),
-            Value::I32(y),
-            "VM case {n}: p{i}({x})"
-        );
-        assert_eq!(
-            jit.call_by_name(&names[i], args).expect("JIT"),
-            Value::I32(y),
-            "JIT case {n}: p{i}({x})"
-        );
+        for (backend, result) in [
+            ("VM", vm.call_by_name(&names[i], args.clone()).expect("VM")),
+            ("JIT", jit.call_by_name(&names[i], args).expect("JIT")),
+        ] {
+            let Value::I32(actual) = result else {
+                panic!("{backend} returned {result:?}")
+            };
+            if actual != y {
+                return Err(Mismatch {
+                    backend,
+                    case: n,
+                    program: i,
+                    input: x,
+                    expected: y,
+                    actual,
+                });
+            }
+        }
         assert_eq!(vm.drop_count - before.0, drops, "VM drops case {n}");
         assert_eq!(jit.drop_count() - before.1, drops, "JIT drops case {n}");
     }
@@ -192,10 +295,10 @@ fn compare(label: &str, m: Module, names: Vec<String>, cases: Vec<(usize, i32, i
         return ferror(stdin) || ferror(stdout);
     }"#,
     );
-    for (target, opt_level) in [
-        (Target::Native, OptLevel::O0),
-        (Target::Native, OptLevel::O3),
-        (Target::Wasm32, OptLevel::O3),
+    for (backend, target, opt_level) in [
+        ("O0", Target::Native, OptLevel::O0),
+        ("O3", Target::Native, OptLevel::O3),
+        ("wasm", Target::Wasm32, OptLevel::O3),
     ] {
         let opts = CodegenOptions {
             target,
@@ -234,12 +337,19 @@ fn compare(label: &str, m: Module, names: Vec<String>, cases: Vec<(usize, i32, i
         let stdout = String::from_utf8(output.stdout).expect("utf8");
         assert_eq!(stdout.lines().count(), cases.len());
         for (n, (line, &(i, x, y))) in stdout.lines().zip(&cases).enumerate() {
-            assert_eq!(
-                line.parse::<i32>().expect("integer"),
-                y,
-                "{target:?} {opt_level:?} case {n}: p{i}({x})"
-            );
+            let actual = line.parse::<i32>().expect("integer");
+            if actual != y {
+                return Err(Mismatch {
+                    backend,
+                    case: n,
+                    program: i,
+                    input: x,
+                    expected: y,
+                    actual,
+                });
+            }
         }
     }
     fs::remove_dir_all(dir).expect("clean scratch");
+    Ok(())
 }
