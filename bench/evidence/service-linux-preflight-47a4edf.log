@@ -1,0 +1,4 @@
+error: codegen error: clang wasm32 build failed:
+clang: error: unable to execute command: Executable "wasm-ld-18" doesn't exist!
+clang: error: linker command failed with exit code 1 (use -v to see invocation)
+
