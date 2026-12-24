@@ -345,3 +345,19 @@ fn rejects_out_of_range_integer_literals_after_inference() {
         assert_rejected_with(src, "E0319", "out of range");
     }
 }
+
+#[test]
+fn range_bounds_match_the_element_type() {
+    for src in [
+        "fn f(x: u8) -> bool { match x { 0..=256 => true, _ => false, } }",
+        "fn f(x: i8) -> bool { match x { -129..2 => true, _ => false, } }",
+    ] {
+        assert_rejected_with(src, "E0319", "out of range");
+    }
+    for src in [
+        "fn f(x: i32) { for i in x..5u32 { } }",
+        "fn f(x: u8) -> bool { match x { 0..=25u32 => true, _ => false, } }",
+    ] {
+        assert_rejected_with(src, "E0301", "type mismatch");
+    }
+}

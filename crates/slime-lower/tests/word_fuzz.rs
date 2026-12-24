@@ -397,13 +397,7 @@ fn fallible_methods_return_none_instead_of_trapping() {
     let mut src = String::new();
     let mut names = Vec::new();
     let mut cases = Vec::new();
-    let narrow = [
-        (Type::I32, "i8"),
-        (Type::I32, "i16"),
-        (Type::U32, "u8"),
-        (Type::U32, "u16"),
-    ];
-    for (ty, t) in TYPES.into_iter().chain(narrow) {
+    for (ty, t) in TYPES.into_iter().chain(NARROW_TYPES) {
         let w = t[1..].parse::<u32>().expect("width");
         let min = 1u64 << (w - 1);
         let edges = [
@@ -542,12 +536,7 @@ fn narrow_operators_respect_declared_width() {
     let mut src = String::new();
     let mut names = Vec::new();
     let mut cases = Vec::new();
-    for (ty, t) in [
-        (Type::I32, "i8"),
-        (Type::U32, "u8"),
-        (Type::I32, "i16"),
-        (Type::U32, "u16"),
-    ] {
+    for (ty, t) in NARROW_TYPES {
         let w = t[1..].parse::<u32>().expect("width");
         let sign = 1u64 << (w - 1);
         let edges = [
@@ -607,8 +596,14 @@ fn narrow_operators_respect_declared_width() {
             }
         }
     }
-    let mut m = compile_to_mir("narrow", &src).expect("lower narrow");
-    verify_all(&mut m).expect("verify narrow");
+    check_source_cases("narrow", &src, &names, cases);
+}
+
+type SourceCase = (usize, Value, Value, Result<u64, TrapCode>);
+
+fn check_source_cases(label: &str, src: &str, names: &[String], cases: Vec<SourceCase>) {
+    let mut m = compile_to_mir(label, src).expect("lower");
+    verify_all(&mut m).expect("verify");
     let mut vm = Vm::new(&m);
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
     let mut inputs = String::new();
@@ -631,10 +626,19 @@ fn narrow_operators_respect_declared_width() {
             Ok(v) => (0, v),
             Err(code) => (code as u32, 0),
         };
-        writeln!(inputs, "{i} {} {} {trap} {value} 32 32", bits(x), bits(y)).expect("write");
+        let f = m.func_by_name(name).expect("fn");
+        writeln!(
+            inputs,
+            "{i} {} {} {trap} {value} {} {}",
+            bits(x),
+            bits(y),
+            width(&f.locals[0].ty),
+            width(&f.locals[1].ty)
+        )
+        .expect("inputs");
     }
-    eprintln!("narrow: {} cases", inputs.lines().count());
-    run_compiled("narrow", &m, &names, &inputs);
+    eprintln!("{label}: {} cases", inputs.lines().count());
+    run_compiled(label, &m, names, &inputs);
 }
 
 #[test]
@@ -676,26 +680,106 @@ fn integer_literal_extrema_across_backends() {
             }
         }
     }
-    let mut m = compile_to_mir("extrema", &src).expect("lower literals");
-    verify_all(&mut m).expect("verify literals");
-    let mut vm = Vm::new(&m);
-    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
-    let mut inputs = String::new();
-    for (i, (ty, value)) in rows.into_iter().enumerate() {
-        let name = &names[i];
-        let args = vec![typed(&ty, 0); 2];
-        assert_eq!(
-            vm.call_by_name(name, args.clone()).map(bits),
-            Ok(value),
-            "VM {name}"
-        );
-        assert_eq!(
-            jit.call_by_name(name, args).map(bits).expect("JIT"),
-            value,
-            "JIT {name}"
-        );
-        let w = width(&ty);
-        writeln!(inputs, "{i} 0 0 0 {value} {w} {w}").expect("inputs");
+    let cases = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ty, value))| (i, typed(&ty, 0), typed(&ty, 0), Ok(value)))
+        .collect();
+    check_source_cases("literal", &src, &names, cases);
+}
+
+const NARROW_TYPES: [(Type, &str); 4] = [
+    (Type::I32, "i8"),
+    (Type::U32, "u8"),
+    (Type::I32, "i16"),
+    (Type::U32, "u16"),
+];
+
+#[test]
+fn range_iteration_stops_at_the_maximum() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (ty, t) in TYPES.into_iter().chain(NARROW_TYPES) {
+        let w = t[1..].parse::<u32>().expect("width");
+        let max = u64::MAX >> (64 - w + u32::from(ty.is_signed_int()));
+        for (range, step, inclusive) in [
+            ("..", "", false),
+            ("..=", "", true),
+            ("..=", "if i == y { continue }", true),
+        ] {
+            let i = names.len();
+            let name = format!("p{i}");
+            writeln!(
+                src,
+                "pub fn {name}(x: {t}, y: {t}) -> {t} {{
+                let mut count = 0{t}
+                for i in x{range}y {{
+                    count += 1{t}
+                    {step}
+                }}
+                count
+            }}"
+            )
+            .expect("source");
+            names.push(name);
+            for (x, y) in [
+                (0, 0),
+                (1, 0),
+                (max, max - 1),
+                (max, max),
+                (max - 2, max),
+                (1, 5),
+            ] {
+                let want = if x > y {
+                    0
+                } else {
+                    y - x + u64::from(inclusive)
+                };
+                cases.push((i, typed(&ty, x), typed(&ty, y), Ok(want)));
+            }
+        }
     }
-    run_compiled("literal", &m, &names, &inputs);
+    check_source_cases("iteration", &src, &names, cases);
+}
+
+#[test]
+fn range_patterns_and_guards_choose_the_first_matching_arm() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (ty, t) in TYPES.into_iter().chain(NARROW_TYPES) {
+        let w = t[1..].parse::<u32>().expect("width");
+        let max = u64::MAX >> (64 - w + u32::from(ty.is_signed_int()));
+        let lo = max - 2;
+        let i = names.len();
+        let name = format!("p{i}");
+        writeln!(
+            src,
+            "pub fn {name}(x: {t}, y: {t}) -> {t} {{
+            match x {{
+                1..3 if y == 0{t} => 1{t},
+                2..=3 => 2{t},
+                {lo}..={max} => 3{t},
+                z if z == y => 4{t},
+                _ => 5{t},
+            }}
+        }}"
+        )
+        .expect("source");
+        names.push(name);
+        for x in [0, 1, 2, 3, 4, lo - 1, lo, max] {
+            for y in [0, 1, 4] {
+                let want = match x {
+                    1 | 2 if y == 0 => 1,
+                    2..=3 => 2,
+                    _ if x >= lo => 3,
+                    z if z == y => 4,
+                    _ => 5,
+                };
+                cases.push((i, typed(&ty, x), typed(&ty, y), Ok(want)));
+            }
+        }
+    }
+    check_source_cases("patterns", &src, &names, cases);
 }
