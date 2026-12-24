@@ -124,6 +124,32 @@ pub fn compile_wasm_with_map(
     simd128: bool,
     symbols: Option<&mut std::collections::BTreeMap<String, u64>>,
 ) -> Result<CompileArtifact, CodegenError> {
+    let mut entries = Vec::new();
+    let artifact = compile_wasm_with_symbols(
+        llvm_ir, out_path, options, simd128, symbols.as_ref().map(|_| &mut entries),
+    )?;
+    if let Some(symbols) = symbols {
+        symbols.extend(entries.into_iter().map(|entry| (entry.name, entry.bytes)));
+    }
+    Ok(artifact)
+}
+
+/// A linked function extent measured from the start of the CODE payload.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WasmLinkSymbol {
+    pub offset: u64,
+    pub bytes: u64,
+    pub name: String,
+}
+
+/// Retain individual extents, including distinct bodies sharing a symbol name.
+pub fn compile_wasm_with_symbols(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    simd128: bool,
+    symbols: Option<&mut Vec<WasmLinkSymbol>>,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Wasm32 {
         return Err(CodegenError::new("compile_wasm requires Target::Wasm32"));
     }
@@ -255,21 +281,35 @@ fn wasm_stack_size(usage: &str) -> Result<u32, CodegenError> {
         .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))
 }
 
-/// wasm-ld emits a section row, then input and symbol rows. Only function
-/// symbols in CODE have both a missing address and an unqualified name.
-fn read_wasm_map(map: &str, symbols: &mut std::collections::BTreeMap<String, u64>) {
-    let mut code = false;
+/// wasm-ld prints section offsets at the section header, but nested CODE
+/// offsets exclude that header. Subtracting gives the offset in the payload.
+fn read_wasm_map(map: &str, symbols: &mut Vec<WasmLinkSymbol>) {
+    let mut code_base = None;
+    let mut columns = None;
     for line in map.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(addr), Some(_), Some(size), Some(name)) =
+        let (Some(addr), Some(off), Some(size), Some(name)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else { continue };
-        if matches!(name, "CODE" | "DATA" | "CUSTOM") {
-            code = name == "CODE";
-        } else if code && addr == "-" && !name.contains(':') && fields.next().is_none() {
-            if let Ok(bytes) = u64::from_str_radix(size, 16) {
-                symbols.insert(name.to_owned(), bytes);
-            }
+        if addr == "Addr" && name == "Out" {
+            columns = line.find("Out").zip(line.find("Symbol"));
+            continue;
+        }
+        let Some((section_col, symbol_col)) = columns else { continue };
+        let Ok(offset) = u64::from_str_radix(off, 16) else { continue };
+        let starts_at = |col: usize| line.get(col..).is_some_and(|tail| tail.starts_with(name));
+        if starts_at(section_col) {
+            code_base = (name == "CODE").then_some(offset);
+            continue;
+        }
+        if !starts_at(symbol_col) || addr != "-" || fields.next().is_some() {
+            continue;
+        }
+        if let (Some(offset), Ok(bytes)) = (
+            code_base.and_then(|base| offset.checked_sub(base)),
+            u64::from_str_radix(size, 16),
+        ) {
+            symbols.push(WasmLinkSymbol { offset, bytes, name: name.to_owned() });
         }
     }
 }

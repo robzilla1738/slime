@@ -52,7 +52,7 @@ fn main() -> u32 { probe(97u32) }
 }
 
 function role(name, app) {
-  if (name === "slime.lock" || /\.(ll|d\.ts|d\.mts)$/.test(name)) return "build";
+  if (name === "slime.lock" || /\.(ll|d\.ts|d\.mts|wasm\.sym)$/.test(name)) return "build";
   if (app && /\.(wasm|wgsl|manifest\.json|descriptor\.json)$/.test(name)) return "embedded-source";
   return "ship";
 }

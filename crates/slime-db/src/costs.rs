@@ -1,4 +1,7 @@
 //! Shared source-based queries for the command line and language server.
+mod wasm_symbols;
+pub use wasm_symbols::write_wasm_symbols;
+
 use slime_diagnostics::{Diagnostic, FileId, SourceMap};
 use slime_hir::HirModule;
 use slime_interop::*;
@@ -18,7 +21,8 @@ pub fn load_size_report(path: &Path) -> Result<SizeReport, String> {
     let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let label = path.display().to_string();
     if bytes.starts_with(b"\0asm") {
-        let rep = parse_wasm_size(&bytes).map_err(|e| format!("wasm size parse failed: {e}"))?;
+        let mut rep = parse_wasm_size(&bytes).map_err(|e| format!("wasm size parse failed: {e}"))?;
+        wasm_symbols::resolve(path, &bytes, &mut rep)?;
         Ok(SizeReport::from_wasm(label, &rep))
     } else if bytes.starts_with(b"\x7fELF") {
         let rep = parse_elf_size(&bytes).map_err(|e| format!("elf size parse failed: {e}"))?;
@@ -54,6 +58,11 @@ fn errors(ds: Vec<Diagnostic>) -> String {
 pub fn target(name: &str) -> Result<InspectTarget, String> {
     InspectTarget::parse(name)
         .ok_or_else(|| format!("unknown target `{name}`, expected native or web"))
+}
+
+struct SymbolPath {
+    chain: Vec<String>,
+    category: ByteCategory,
 }
 
 impl Program {
@@ -220,7 +229,7 @@ impl Program {
         })
     }
 
-    fn paths(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
+    fn paths(&self) -> Result<BTreeMap<String, SymbolPath>, String> {
         let m = self.mir()?;
         let mut queue = VecDeque::new();
         let mut paths = BTreeMap::new();
@@ -255,7 +264,16 @@ impl Program {
                 }
             }
         }
-        Ok(paths)
+        Ok(paths.into_iter().map(|(name, chain)| {
+            let owner = m.specializations.get(&name)
+                .map_or(name.as_str(), |cost| cost.template.as_str());
+            let category = if owner.starts_with("__pkg_") {
+                ByteCategory::PrivateDependency
+            } else {
+                ByteCategory::Application
+            };
+            (name, SymbolPath { chain, category })
+        }).collect())
     }
 }
 
@@ -282,19 +300,15 @@ pub fn explain_size(
     if let Some((path, text)) = source {
         let paths = Program::load(path, text, actual.as_str())?.paths()?;
         for symbol in &report.functions {
-            if let Some(chain) = paths.get(&symbol.name) {
-                let category = if symbol.name.starts_with("__pkg_") {
-                    ByteCategory::PrivateDependency
-                } else {
-                    ByteCategory::Application
-                };
+            if let Some(path) = paths.get(&symbol.name) {
+                let category = path.category;
                 categories.insert(symbol.name.clone(), category);
                 reasons.push(InclusionReason {
                     subject: symbol.name.clone(),
                     category,
                     linked_bytes: symbol.bytes,
-                    root_export: chain[0].clone(),
-                    first_path: chain.clone(),
+                    root_export: path.chain[0].clone(),
+                    first_path: path.chain.clone(),
                 });
             }
         }

@@ -1128,13 +1128,22 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 artifacts.push(ll.display().to_string());
             }
             let wasm_out = out_dir.join(format!("{stem}.wasm"));
-            let map = (req.json && !mir.specializations.is_empty()).then_some(&mut costs.wasm);
-            slime_llvm::driver::compile_wasm_with_map(&emitted.llvm_ir, &wasm_out, &opts, req.simd128, map)
-                .map_err(|e| e.to_string())?;
+            let mut symbols = Vec::new();
+            slime_llvm::driver::compile_wasm_with_symbols(
+                &emitted.llvm_ir, &wasm_out, &opts, req.simd128, Some(&mut symbols),
+            ).map_err(|e| e.to_string())?;
+            if req.json && !mir.specializations.is_empty() {
+                costs.wasm.extend(symbols.iter().map(|s| (s.name.clone(), s.bytes)));
+            }
             if req.debug {
                 debug_bytes = crate::debugging::web_map(&wasm_out, &mut artifacts, (!req.release).then_some(&sources))?;
             }
             artifacts.push(wasm_out.display().to_string());
+            let sidecar = slime_db::costs::write_wasm_symbols(
+                &wasm_out,
+                symbols.iter().map(|s| (s.offset, s.bytes, s.name.as_str())),
+            ).map_err(|e| format!("cannot write Wasm symbol map: {e}"))?;
+            artifacts.push(sidecar.display().to_string());
 
             if req.lib {
                 if let Some(ref em) = interop_opt {

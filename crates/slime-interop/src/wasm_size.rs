@@ -29,6 +29,8 @@ pub struct WasmFunctionSize {
     pub func_index: u32,
     /// Resolved symbol name from the `export` section or `name` custom section, if present.
     pub name: Option<String>,
+    /// Offset of the body-size prefix relative to the CODE section payload.
+    pub code_offset: usize,
     /// Function body size in bytes (including its body-size varint prefix).
     pub total_bytes: usize,
     /// Function body payload size in bytes (locals + bytecode).
@@ -128,7 +130,7 @@ pub fn parse_wasm_size(bytes: &[u8]) -> Result<WasmSizeReport, WasmSizeError> {
     let mut sections = Vec::new();
     let mut imported_funcs = 0u32;
     let mut func_names: BTreeMap<u32, String> = BTreeMap::new();
-    let mut raw_bodies: Vec<(usize, usize)> = Vec::new(); // (total_bytes, body_bytes)
+    let mut raw_bodies = Vec::new();
     let mut code_bytes = 0usize;
     let mut data_bytes = 0usize;
     let mut custom_bytes = 0usize;
@@ -201,11 +203,12 @@ pub fn parse_wasm_size(bytes: &[u8]) -> Result<WasmSizeReport, WasmSizeError> {
 
     let defined_funcs = raw_bodies.len() as u32;
     let mut functions = Vec::with_capacity(raw_bodies.len());
-    for (i, (total_bytes, body_bytes)) in raw_bodies.into_iter().enumerate() {
+    for (i, (code_offset, total_bytes, body_bytes)) in raw_bodies.into_iter().enumerate() {
         let func_index = imported_funcs.saturating_add(i as u32);
         functions.push(WasmFunctionSize {
             func_index,
             name: func_names.get(&func_index).cloned(),
+            code_offset,
             total_bytes,
             body_bytes,
         });
@@ -374,7 +377,7 @@ fn parse_name_section_funcs(payload: &[u8], names: &mut BTreeMap<u32, String>) {
     }
 }
 
-fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, WasmSizeError> {
+fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize, usize)>, WasmSizeError> {
     let (count, mut pos) = read_leb_u32(payload, 0)?;
     let mut bodies = Vec::with_capacity((count as usize).min(payload.len()));
     for _ in 0..count {
@@ -387,7 +390,7 @@ fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, WasmSizeErro
         if end > payload.len() {
             return Err(WasmSizeError::UnexpectedEof);
         }
-        bodies.push((end - start, body_len));
+        bodies.push((start, end - start, body_len));
         pos = end;
     }
     Ok(bodies)
