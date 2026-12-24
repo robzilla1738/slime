@@ -140,3 +140,47 @@ fn split_result_cannot_outlive_local_storage() {
         .iter()
         .any(|d| d.code.is_some_and(|c| c.as_str() == "E0409")));
 }
+
+#[test]
+fn slice_context_coerces_each_selected_array_before_joining() {
+    let source = concat!(
+        include_str!("../../../apps/apex_vela/notes/repros/one_glyph_array_length.slime"),
+        r#"
+        pub fn selected(on: bool) -> u32 {
+            let a = [1u8, 255u8]
+            let b = [3u8, 4u8, 5u8]
+            let s: [u8] = if on { a } else { b }
+            s[s.len() - 1usize].to_u32()
+        }
+        pub fn empty(on: bool) -> u32 { width(if on { [] } else { [2u8] }) }
+        "#
+    );
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("views", source, BuildProfile::Release, width)
+            .expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+        for (name, left, right) in [("go", 2, 3), ("selected", 255, 5), ("empty", 0, 1)] {
+            for (on, result) in [(true, left), (false, right)] {
+                let args = vec![Value::Bool(on)];
+                assert_eq!(vm.call_by_name(name, args.clone()), Ok(Value::U32(result)), "{name}");
+                assert_eq!(jit.call_by_name(name, args).expect(name), Value::U32(result));
+            }
+        }
+    }
+}
+
+#[test]
+fn conditional_views_require_a_shared_slice_context_and_live_storage() {
+    for source in [
+        "fn bad(b: bool) { let x = if b { [1u8] } else { [2u8, 3u8] } }",
+        "fn bad(b: bool) { let x: [u8] = if b { [1u8] } else { [2u32] } }",
+        "fn bad(b: bool) -> [u8] { if b { [1u8] } else { [2u8, 3u8] } }",
+        "fn bad(b: bool) -> u8 { let mut a = [1u8]; let v: [u8] = if b { [1u8, 2u8] } else { a }; a[0] = 4u8; v[0] }",
+        "fn use_both(x: [u8], mut a: [u8]) {} fn bad(b: bool) { let mut a = [1u8]; use_both(if b { a } else { [2u8, 3u8] }, mut a) }",
+        "fn write(mut a: [u8]) { a[0] = 5u8 } fn bad(b: bool) { write(mut if b { [1u8] } else { [1u8, 2u8] }) }",
+    ] {
+        slime_lower::compile_source(source).expect_err(source);
+    }
+}

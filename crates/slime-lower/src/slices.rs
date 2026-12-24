@@ -28,6 +28,41 @@ impl MirLowerCtx<'_> {
         })
     }
 
+    /// Build a shared view in the block that owns the selected storage. The
+    /// merge point receives a slice header, never an array of the wrong size.
+    pub(super) fn shared_slice_operand(
+        &mut self,
+        bc: &mut BodyCtx,
+        value: Operand,
+        expected: &Type,
+        span: MirSpan,
+    ) -> Operand {
+        if !matches!(expected, Type::Slice { mutable: false, .. }) {
+            return value;
+        }
+        let source = self.operand_ty(&bc.func, &value);
+        let place = match &value {
+            Operand::Move(p) | Operand::Copy(p) => p.clone(),
+            _ => return value,
+        };
+        let end = match source {
+            Type::Array(_, n) => Operand::Const(ConstValue::U64(n.into())),
+            Type::Slice { mutable: true, .. } => slice_len(bc, &place, span),
+            Type::Table(_) => return Operand::copy_local(self.buffer_view(bc, place, false, span)),
+            _ => return value,
+        };
+        bc.value(
+            expected.clone(),
+            Rvalue::Subslice {
+                place,
+                start: Operand::Const(ConstValue::U64(0)),
+                end,
+                mutable: false,
+            },
+            span,
+        )
+    }
+
     pub(super) fn lower_range_view(
         &mut self,
         bc: &mut BodyCtx,

@@ -223,8 +223,9 @@ struct ActiveMutIter {
 
 #[derive(Clone, Debug)]
 struct BorrowedViewInfo {
-    owner: LocalId,
-    invalidated_at: Option<Span>,
+    // A conditional borrow can have more than one possible backing allocation.
+    owners: Vec<LocalId>,
+    invalidated_at: Option<(LocalId, Span)>,
 }
 
 #[derive(Clone)]
@@ -1046,8 +1047,9 @@ impl<'a> Checker<'a> {
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety.
                 let resolved_final = self.tctx.resolve(&final_ty);
                 if resolved_final == Ty::Str || contains_view(&self.tctx.zonk(&resolved_final, false)) {
-                    if let Some(owner) = self.extract_view_owner(init) {
-                        self.record_borrowed_view_pattern(pattern, owner);
+                    let owners = self.view_owners(init);
+                    if !owners.is_empty() {
+                        self.record_borrowed_view_pattern(pattern, &owners);
                     }
                 }
             }
@@ -1459,10 +1461,21 @@ impl<'a> Checker<'a> {
                 let then_ty = self.check_block(then_branch, expected);
                 if let Some(ref eb) = else_branch {
                     let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
-                    if !self.tctx.unify(&then_ty, &else_ty) {
-                        self.type_mismatch(eb.span, &then_ty, &else_ty);
+                    // In a slice context both branches must agree on the element
+                    // type, but their backing arrays need not have the same length.
+                    if let Some(slice @ Ty::Slice(_)) = expected.map(|ty| self.tctx.resolve(ty)) {
+                        for (ty, span) in [(&then_ty, then_branch.span), (&else_ty, eb.span)] {
+                            if !self.tctx.unify_coerce(ty, &slice) {
+                                self.type_mismatch(span, &slice, ty);
+                            }
+                        }
+                        if then_ty == Ty::Never && else_ty == Ty::Never { Ty::Never } else { slice }
+                    } else {
+                        if !self.tctx.unify(&then_ty, &else_ty) {
+                            self.type_mismatch(eb.span, &then_ty, &else_ty);
+                        }
+                        if then_ty == Ty::Never { else_ty } else { then_ty }
                     }
-                    if then_ty == Ty::Never { else_ty } else { then_ty }
                 } else {
                     Ty::Unit
                 }
@@ -1596,12 +1609,12 @@ impl<'a> Checker<'a> {
                             .with_help("use the value before moving it, or mark the type @copy if its fields support copying"),
                     );
                 }
-                if let Some(vinfo) = self.borrowed_views.get(lid).cloned() {
-                    if let Some(inv_span) = vinfo.invalidated_at {
+                if let Some(vinfo) = self.borrowed_views.get(lid) {
+                    if let Some((owner, inv_span)) = vinfo.invalidated_at {
                         let view_name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
                         let owner_name = self
                             .hir
-                            .local(vinfo.owner)
+                            .local(owner)
                             .map(|l| l.name.as_str())
                             .unwrap_or("?");
                         self.diagnostics.push(
@@ -2201,6 +2214,23 @@ impl<'a> Checker<'a> {
             let pty = subst_ty(raw_pty, g_vars);
             let got = self.check_expr(&arg.value, Some(&pty));
 
+            if matches!(self.tctx.resolve(&pty), Ty::Slice(_)) {
+                let computed = matches!(arg.value.kind, HirExprKind::If { .. } | HirExprKind::Block(_));
+                if pmode == ParamMode::Mut && computed {
+                    self.diagnostics.push(Diagnostic::error("a conditional slice is a shared view")
+                        .with_code("E0405").with_primary(arg.span, "cannot borrow this result mutably"));
+                } else if pmode == ParamMode::Read && (computed || self.is_shared_view(&arg.value)) {
+                    for other in args.iter().filter(|a| a.mode == ArgMode::Mut) {
+                        if let Some(place) = self.extract_place_path(&other.value) {
+                            if self.view_overlaps(&arg.value, &place) {
+                                self.diagnostics.push(Diagnostic::error("shared slice overlaps a mutable argument")
+                                    .with_code("E0404").with_primary(arg.span, "slice may reference this storage")
+                                    .with_secondary(other.span, "exclusive access here"));
+                            }
+                        }
+                    }
+                }
+            }
             if pmode == ParamMode::Mut {
                 if arg.mode != ArgMode::Mut {
                     self.diagnostics.push(
@@ -2511,7 +2541,7 @@ impl<'a> Checker<'a> {
                     if let Some(owner) = self.place_root_local(base).filter(|id|
                         !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
                     ) {
-                        if method == "copy_from" && self.extract_view_owner(&args[0].value) == Some(owner) {
+                        if method == "copy_from" && self.view_owners(&args[0].value).contains(&owner) {
                             self.diagnostics.push(Diagnostic::error("copy source overlaps destination")
                                 .with_code("E0404").with_primary(call_span, "overlapping slice copy")
                                 .with_help("use split_at_mut for disjoint views"));
@@ -3215,9 +3245,11 @@ impl<'a> Checker<'a> {
                     self.split_owners.push((owner, scrutinee.span));
                     // A split of a borrowed view also borrows its backing collection.
                     // Growing that collection can relocate both halves.
-                    if let Some(backing) = self.borrowed_views.get(&owner).map(|view| view.owner) {
-                        if backing != owner {
-                            self.split_owners.push((backing, scrutinee.span));
+                    if let Some(view) = self.borrowed_views.get(&owner) {
+                        for &backing in &view.owners {
+                            if backing != owner {
+                                self.split_owners.push((backing, scrutinee.span));
+                            }
                         }
                     }
                 }
@@ -3226,7 +3258,7 @@ impl<'a> Checker<'a> {
                     // A nested view must be invalidated only by writes to its own half.
                     if !mutable {
                         self.shared_slices.insert(local);
-                        self.borrowed_views.insert(local, BorrowedViewInfo { owner, invalidated_at: None });
+                        self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], invalidated_at: None });
                     }
                 }
             }
@@ -3912,56 +3944,88 @@ impl<'a> Checker<'a> {
 
     fn invalidate_borrowed_views(&mut self, owner: LocalId, mut_span: Span) {
         for info in self.borrowed_views.values_mut() {
-            if info.owner == owner && info.invalidated_at.is_none() {
-                info.invalidated_at = Some(mut_span);
+            if info.owners.contains(&owner) && info.invalidated_at.is_none() {
+                info.invalidated_at = Some((owner, mut_span));
             }
         }
     }
 
-    fn record_borrowed_view_pattern(&mut self, pat: &HirPattern, owner: LocalId) {
+    fn record_borrowed_view_pattern(&mut self, pat: &HirPattern, owners: &[LocalId]) {
         match &pat.kind {
             HirPatternKind::Binding { local, .. } => {
                 self.borrowed_views.insert(
                     *local,
                     BorrowedViewInfo {
-                        owner,
+                        owners: owners.to_vec(),
                         invalidated_at: None,
                     },
                 );
             }
             HirPatternKind::Tuple(elems) => {
                 for e in elems {
-                    self.record_borrowed_view_pattern(e, owner);
+                    self.record_borrowed_view_pattern(e, owners);
                 }
             }
             _ => {}
         }
     }
 
-    fn extract_view_owner(&self, expr: &HirExpr) -> Option<LocalId> {
+    fn view_overlaps(&self, expr: &HirExpr, other: &PlacePath) -> bool {
         match &expr.kind {
-            HirExprKind::Path {
-                segments,
-                res: Resolution::Local(lid),
-            } if segments.len() == 1 => {
-                if let Some(vinfo) = self.borrowed_views.get(lid) {
-                    Some(vinfo.owner)
-                } else {
-                    Some(*lid)
-                }
+            HirExprKind::If { then_branch, else_branch, .. } =>
+                then_branch.tail.as_ref().is_some_and(|e| self.view_overlaps(e, other))
+                    || else_branch.as_ref().is_some_and(|e| self.view_overlaps(e, other)),
+            HirExprKind::Block(block) => block.tail.as_ref().is_some_and(|e| self.view_overlaps(e, other)),
+            _ => match self.extract_place_path(expr) {
+                Some(place) if !self.borrowed_views.contains_key(&place.root) => place.overlaps(other),
+                _ => self.view_owners(expr).contains(&other.root),
             }
+        }
+    }
+
+    fn view_owners(&self, expr: &HirExpr) -> Vec<LocalId> {
+        match &expr.kind {
+            HirExprKind::Path { segments, res: Resolution::Local(lid) } if segments.len() == 1 =>
+                self.borrowed_views.get(lid).map_or_else(|| vec![*lid], |view| view.owners.clone()),
             HirExprKind::Field { base, .. }
             | HirExprKind::Index { base, .. }
             | HirExprKind::MethodCall { base, .. }
-            | HirExprKind::Try(base) => self.extract_view_owner(base),
-            _ => None,
+            | HirExprKind::Try(base) => self.view_owners(base),
+            HirExprKind::Block(block) => block.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e)),
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                let mut owners = then_branch.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e));
+                if let Some(other) = else_branch {
+                    for id in self.view_owners(other) {
+                        if !owners.contains(&id) { owners.push(id); }
+                    }
+                }
+                owners
+            }
+            _ => Vec::new(),
         }
     }
 
     fn check_escaping_return(&mut self, expr: &HirExpr, ret_ty: &Ty) {
         let resolved = self.tctx.resolve(ret_ty);
         if matches!(resolved, Ty::Slice(_)) {
-            if let Some(owner) = self.extract_view_owner(expr) {
+            if matches!(self.expr_types.get(&expr.id), Some(Ty::Array(..) | Ty::VecList(_))) {
+                self.diagnostics.push(Diagnostic::error("a view of temporary array or vector storage cannot escape this function")
+                    .with_code("E0409").with_primary(expr.span, "borrowed storage expires on return"));
+                return;
+            }
+            match &expr.kind {
+                HirExprKind::If { then_branch, else_branch, .. } => {
+                    if let Some(tail) = &then_branch.tail { self.check_escaping_return(tail, &resolved); }
+                    if let Some(other) = else_branch { self.check_escaping_return(other, &resolved); }
+                    return;
+                }
+                HirExprKind::Block(block) => {
+                    if let Some(tail) = &block.tail { self.check_escaping_return(tail, &resolved); }
+                    return;
+                }
+                _ => {}
+            }
+            for owner in self.view_owners(expr) {
                 if !self.current_fn_params.contains(&owner) {
                     let owner_name = self.hir.local(owner).map(|l| l.name.as_str()).unwrap_or("?");
                     let owner_span = self.hir.local(owner).map(|l| l.span);

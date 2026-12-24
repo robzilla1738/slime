@@ -206,6 +206,7 @@ Notes:
 - `(T,)` is a 1-element tuple; `(T)` is grouping.
 - `[T; N]` is a fixed-size inline array of compile-time length `N`.
 - `[T]` is a borrowed contiguous slice view (valid in non-escaping parameter/view positions and `@storage` shader parameters). Passing `[T; N]` or `mut [T; N]` (or a `Vec<T>`) to a `[T]` / `mut [T]` parameter creates a zero-copy scoped slice view.
+- When a shared slice is expected, the arms of an `if` may supply arrays with different lengths and the same element type. Only the selected arm runs. The resulting slice borrows its storage, so every possible owner must remain valid for the lifetime of the view. Without a slice context, array lengths remain part of the type.
 - `fn(T, U) -> R` is a non-escaping callable parameter type.
 
 ### 2.3 Statements & Blocks

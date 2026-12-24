@@ -769,6 +769,7 @@ impl<'a> MirLowerCtx<'a> {
                 } else {
                     self.operand_ty(&bc.func, &init_op)
                 };
+                let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
                 if let Some(fallback) = else_branch {
                     let tmp = bc.new_temp(init_ty.clone(), span);
                     bc.emit(Statement::Assign {
@@ -1649,6 +1650,7 @@ impl<'a> MirLowerCtx<'a> {
                 let tv = self.lower_block(bc, then_branch);
                 if !bc.terminated {
                     if let (Some(ol), Some(op)) = (out, tv) {
+                        let op = self.shared_slice_operand(bc, op, &out_ty, span);
                         bc.emit(Statement::Assign {
                             place: Place::local(ol),
                             rvalue: Rvalue::Use(op),
@@ -1664,6 +1666,7 @@ impl<'a> MirLowerCtx<'a> {
                 let ev = else_branch.as_ref().map(|e| self.lower_expr(bc, e));
                 if !bc.terminated {
                     if let (Some(ol), Some(op)) = (out, ev) {
+                        let op = self.shared_slice_operand(bc, op, &out_ty, span);
                         bc.emit(Statement::Assign {
                             place: Place::local(ol),
                             rvalue: Rvalue::Use(op),
