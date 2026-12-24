@@ -472,7 +472,15 @@ impl LiveSession {
             slot_owners: new_slot_owners,
         });
         self.epoch = new_epoch;
-        self.callback = None;
+        // Body swaps preserve every parameter and return type, and cannot
+        // change aggregate layouts. A frame owns its buffers and has no code
+        // pointers. Each call refreshes values, addresses and lengths. Keep
+        // that storage warm unless the edited function is no longer eligible.
+        if !module_arc.functions[fid.index()].is_no_alloc
+            && self.callback.as_ref().is_some_and(|frame| frame.id == fid)
+        {
+            self.callback = None;
+        }
         self.host.module = module_arc;
         let swap_time = swap_start.elapsed();
         let total_time = total_start.elapsed();
@@ -1132,6 +1140,9 @@ mod tests {
         };
         let mut m = Module::new("host_allocations");
         let id = m.add_function(render(1));
+        let mut other = render(20);
+        other.name = "unrelated".into();
+        let other_id = m.add_function(other.clone());
         let mut session = LiveSession::new(m, JitOptions {
             verify_mode: VerifyMode::Full,
             ..Default::default()
@@ -1148,12 +1159,22 @@ mod tests {
         };
         assert!(call(&mut session, 1) > 0, "first use must allocate the host frame");
         assert_eq!(call(&mut session, 1), 0, "warm call allocated");
+        other.id = other_id;
+        other.is_no_alloc = false;
+        session.hot_swap_function(other).expect("edit unrelated function");
+        assert_eq!(call(&mut session, 1), 0, "unrelated edit discarded storage");
         for result in 2..=5 {
             let mut edit = render(result);
             edit.id = id;
             session.hot_swap_function(edit).expect("compatible body edit");
             assert_eq!(call(&mut session, result), 0, "first call after edit allocated");
         }
+        let mut ordinary = render(6);
+        ordinary.id = id;
+        ordinary.is_no_alloc = false;
+        session.hot_swap_function(ordinary).expect("remove no-alloc annotation");
+        assert!(session.callback.is_none(), "ineligible callback still cached");
+        assert!(call(&mut session, 6) > 0, "ordinary path must marshal new arguments");
     }
 
     #[test]
