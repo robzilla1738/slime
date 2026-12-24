@@ -534,3 +534,105 @@ fn fallible_methods_return_none_instead_of_trapping() {
     }
     run_compiled("methods", &m, &names, &inputs);
 }
+
+/// Narrow source words are represented by signed or unsigned 32-bit MIR
+/// values. Test expressions and writes independently, including trap codes.
+#[test]
+fn narrow_operators_respect_declared_width() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (ty, t) in [
+        (Type::I32, "i8"),
+        (Type::U32, "u8"),
+        (Type::I32, "i16"),
+        (Type::U32, "u16"),
+    ] {
+        let w = t[1..].parse::<u32>().expect("width");
+        let sign = 1u64 << (w - 1);
+        let edges = [
+            0,
+            1,
+            2,
+            3,
+            sign - 1,
+            sign,
+            sign + 1,
+            2 * sign - 2,
+            2 * sign - 1,
+            1u64 << (w / 2),
+        ]
+        .map(|x| expected(t, BinOp::WrapAdd, x, 0).expect("wrapped word"));
+        for &(op, token) in OPS[..7].iter().chain(&OPS[13..]) {
+            let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+            let rhs = if shift { "u32" } else { t };
+            let counts = [0, 1, w - 1, w, w + 1, 31, 32, u32::MAX].map(u64::from);
+            let ys: &[u64] = if shift { &counts } else { &edges };
+            for body in [
+                format!("x {token} y"),
+                format!("let mut z = x\nz {token}= y\nz"),
+            ] {
+                let i = names.len();
+                let name = format!("p{i}");
+                writeln!(src, "pub fn {name}(x: {t}, y: {rhs}) -> {t} {{ {body} }}")
+                    .expect("write");
+                names.push(name);
+                for x in edges {
+                    for &y in ys {
+                        cases.push((
+                            i,
+                            typed(&ty, x),
+                            typed(&rhs_type(&ty, op), y),
+                            expected(t, op, x, y),
+                        ));
+                    }
+                }
+            }
+        }
+        for body in ["-x", "~x", "x.abs()", "abs(x)"] {
+            let i = names.len();
+            let name = format!("p{i}");
+            writeln!(src, "pub fn {name}(x: {t}, y: {t}) -> {t} {{ {body} }}").expect("write");
+            names.push(name);
+            for x in edges {
+                let want = match body {
+                    "~x" => expected(t, BinOp::BitXor, x, u64::MAX),
+                    "-x" => expected(t, BinOp::CheckedSub, 0, x),
+                    _ if ty.is_signed_int() && (x as i32) < 0 => {
+                        expected(t, BinOp::CheckedSub, 0, x)
+                    }
+                    _ => Ok(x),
+                };
+                cases.push((i, typed(&ty, x), typed(&ty, 0), want));
+            }
+        }
+    }
+    let mut m = compile_to_mir("narrow", &src).expect("lower narrow");
+    verify_all(&mut m).expect("verify narrow");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
+    let mut inputs = String::new();
+    for (i, x, y, want) in cases {
+        let name = &names[i];
+        let args = vec![x.clone(), y.clone()];
+        let v = match vm.call_by_name(name, args.clone()) {
+            Ok(value) => Ok(bits(value)),
+            Err(VmError::Trap { code, .. }) => Err(code),
+            Err(e) => panic!("{e}"),
+        };
+        let j = match jit.call_by_name(name, args) {
+            Ok(value) => Ok(bits(value)),
+            Err(CraneliftError::Trap { code, .. }) => Err(code),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(v, want, "VM {name}({x:?},{y:?})");
+        assert_eq!(j, want, "JIT {name}({x:?},{y:?})");
+        let (trap, value) = match want {
+            Ok(v) => (0, v),
+            Err(code) => (code as u32, 0),
+        };
+        writeln!(inputs, "{i} {} {} {trap} {value} 32 32", bits(x), bits(y)).expect("write");
+    }
+    eprintln!("narrow: {} cases", inputs.lines().count());
+    run_compiled("narrow", &m, &names, &inputs);
+}
