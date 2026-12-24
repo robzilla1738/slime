@@ -1,0 +1,148 @@
+cases/00_arithmetic_shift              ok
+cases/00_array_copy_semantics          ok
+cases/00_deep_field_assign             ok
+cases/00_disjoint_fields               ok
+cases/00_float_match                   ok
+cases/00_guard_falls_through           ok
+cases/00_inclusive_to_type_max         ok
+cases/00_literal_match                 ok
+cases/00_mat4_from_cols                ok
+cases/00_mat4_mul                      ok
+cases/00_method_mut                    ok
+cases/00_mut_slice                     ok
+cases/00_negative_remainder            ok
+cases/00_precedence                    ok
+cases/00_question_mark                 ok
+cases/00_range_guard                   ok
+cases/00_range_neg                     ok
+cases/00_shift_and_bit_assign          ok
+cases/00_struct_defaults               ok
+cases/00_trait_call                    ok
+cases/00_u8_wrapping                   ok
+cases/00_vec_compound                  ok
+cases/00_vec_eq                        ok
+cases/00_where_param                   ok
+cases/01_nested_enum                   wrong     want 0, got 1
+cases/01_nested_err                    wrong     want 0, got 1
+cases/01_nested_literal                wrong     want 0, got 1
+cases/01_nested_none_traps             wrong     want 0, got unreachable
+cases/01_nested_range                  wrong     want 0, got 1
+cases/01_nested_variant                wrong     want 0, got 1
+cases/01_nested_variant_struct         wrong     want 0, got 1
+cases/01_or_enum                       wrong     want 0, got 1
+cases/01_or_guard                      wrong     want 0, got 1
+cases/01_or_int                        wrong     want 0, got 1
+cases/01_or_range                      wrong     want 0, got 1
+cases/01_struct_literal                wrong     want 0, got 1
+cases/01_tuple_literal                 wrong     want 0, got 1
+cases/02_enum_eq                       wrong     want 0, got 1
+cases/02_option_eq                     wrong     want 0, got 1
+cases/02_option_ne                     wrong     want 1, got 0
+cases/02_result_eq                     wrong     want 0, got 1
+cases/05_char_const                    wrong     want 0, got 1
+cases/05_char_match                    wrong     want 0, got 1
+cases/05_str_eq                        wrong     want 0, got 1
+cases/05_str_match                     wrong     want 0, got 1
+cases/06_array_field_const             wrong     want 2, got unreachable
+cases/06_array_len_const               wrong     want 1, got unreachable
+cases/06_array_len_expr                wrong     want 8, got 0
+cases/06_array_len_sum                 wrong     want 8, got 0
+cases/06_array_param_const             wrong     want 8, got 0
+cases/07_const_arm                     wrong     want 0, got 1
+cases/08_for_array_literal             wrong     want 6, got 0
+cases/08_for_call_result               wrong     want 3, got 0
+cases/08_for_option                    wrong     want 1, got 0
+cases/08_for_stored_range              wrong     want 3, got 0
+cases/08_for_str                       wrong     want 3, got 0
+cases/09_swizzle_assign                wrong     want 5, got 3
+cases/09_swizzle_compound_assign       wrong     want 5, got 3
+cases/09_swizzle_field_assign          wrong     want 5, got 3
+cases/11_array_eq                      late      no location: Eq expects matching comparable operands, got Array(U32, 2) and Array(U32, 2)
+cases/11_array_get                     late      no location: EnumTag expects Enum, got Unit
+cases/11_bind_tuple_in_some            late      no location: CheckedAdd expects matching integer operands, got Unit and Unit
+cases/11_bool_xor                      late      no location: BitXor expects matching integer operands, got Bool and Bool
+cases/11_closure_argument              late      no location: return expects U32, got Unit
+cases/11_closure_capture               late      no location: return expects U32, got Unit
+cases/11_const_array                   late      no location: cannot index type Unit
+cases/11_const_expression              late      no location: BitAnd expects matching integer operands, got U32 and Unit
+cases/11_const_float_expression        late      no location: CheckedMul expects matching integer operands, got Unit and F32
+cases/11_const_from_const              late      no location: CheckedAdd expects matching integer operands, got Unit and U32
+cases/11_const_vec3                    late      no location: return expects I32, got Unit
+cases/11_for_two_binders               late      no location: CheckedMul expects matching integer operands, got Unit and Unit
+cases/11_generic_struct                late      no location: struct `B` field 0 (`v`) expects Unit, got U32
+cases/11_i64_to_u32                    late      no location: return expects U32, got Unit
+cases/11_let_struct_pattern            late      no location: CheckedSub expects matching integer operands, got Unit and Unit
+cases/11_mat3_from_cols                late      no location: CheckedMul expects matching integer operands, got Unit and Vec3
+cases/11_match_mut_binding             late      no location: use of moved value `e`
+cases/11_match_struct_pattern          late      no location: CheckedSub expects matching integer operands, got Unit and Unit
+cases/11_mut_slice_as_shared           late      no location: call arg 0 expects Slice { mutable: false, elem: U32 }, got Slice { mutable: true, elem: U32 }
+cases/11_option_is_some                late      no location: Branch condition expects Bool, got Unit
+cases/11_option_unwrap_or              late      no location: return expects U32, got Unit
+cases/11_read_beside_mut_lend          late      no location: call arguments 0 and 1 violate Law of Exclusivity (overlapping mutable access to `a`)
+cases/11_repeat_non_copy               late      no location: use of moved value `_t0`
+cases/11_slice_get                     late      no location: EnumTag expects Enum, got Unit
+cases/11_split_at                      late      no location: EnumTag expects Enum, got Unit
+cases/11_split_at_mut                  late      no location: EnumTag expects Enum, got Unit
+cases/11_str_len                       late      no location: return expects U32, got Unit
+cases/11_str_param                     late      no location: return expects U32, got Unit
+cases/11_string_new                    late      no location: return expects U32, got Unit
+cases/11_struct_eq                     late      no location: Eq expects matching comparable operands, got Struct(StructId(0)) and Struct(StructId(0))
+cases/11_try_from                      late      no location: EnumTag expects Enum, got Unit
+cases/11_tuple_eq                      late      no location: Eq expects matching comparable operands, got Tuple([U32, U32]) and Tuple([U32, U32])
+cases/11_vec3_from_vec2                late      no location: Vec3 expects 3 f32 components, got 2
+cases/11_vec3u                         late      no location: Vec3 component expects F32, got U32
+cases/11_vec4_splat                    late      no location: Vec4 expects 4 f32 components, got 1
+cases/11_vec_abs                       late      no location: FAbs expects float, got Vec3
+cases/11_vec_clamp                     late      no location: Lt expects matching ordered scalars, got Vec3 and Vec3
+cases/11_vec_floor                     late      no location: FFloor expects float, got Vec3
+cases/11_vec_lerp                      late      no location: FSub expects matching float operands, got Vec3 and Vec3
+cases/11_vec_min                       late      no location: Lt expects matching ordered scalars, got Vec3 and Vec3
+cases/11_vec_mix                       late      no location: FSub expects matching float operands, got Vec3 and Vec3
+cases/11_vec_push                      late      no location: cannot index type Unit
+cases/11_vec_sin                       late      no location: FSin expects float, got Vec3
+cases/11_vec_sqrt                      late      no location: FSqrt expects float, got Vec3
+cases/13_nested_option                 rejected  error[E0312]: non-exhaustive `match`: missing pattern(s) Some(_)
+cases/13_nested_result                 rejected  error[E0312]: non-exhaustive `match`: missing pattern(s) Err(_)
+cases/13_tuple_of_bools                rejected  error[E0312]: non-exhaustive `match`: missing pattern(s) _
+cases/14_assert_msg_parens             rejected  error[E0301]: type mismatch: expected `bool`, found `(bool, str)`
+cases/14_const_range_bound             rejected  error[E0101]: expected literal in pattern, found identifier
+cases/14_if_let                        rejected  error[E0101]: expected expression, found `let`
+cases/14_let_else                      rejected  error[E0101]: expected expression, found `else`
+cases/14_local_const                   rejected  error[E0211]: cannot find value `K` in this scope
+cases/14_local_fn                      rejected  error[E0211]: cannot find value `h` in this scope
+cases/14_loop_break_value              rejected  error[E0301]: type mismatch: expected `u32`, found `()`
+cases/14_loop_only_returns             rejected  error[E0301]: type mismatch: expected `u32`, found `()`
+cases/14_open_range_pattern            rejected  error[E0101]: expected literal in pattern, found `=>`
+cases/14_slice_range                   rejected  error[E0304]: index must be an integer, found `Range<{integer}>`
+cases/14_while_let                     rejected  error[E0101]: expected expression, found `let`
+cases/15_bool_to_u32                   rejected  error[E0310]: no method named `to_u32` found for type `bool`
+cases/15_char_to_u32                   rejected  error[E0310]: no method named `to_u32` found for type `char`
+cases/15_clamp_u8                      rejected  error[E0310]: no method named `clamp_u8` found for type `i32`
+cases/15_count_ones                    rejected  error[E0310]: no method named `count_ones` found for type `u32`
+cases/15_enum_to_u32                   rejected  error[E0310]: no method named `to_u32` found for type `E`
+cases/15_f32_to_bits                   rejected  error[E0310]: no method named `to_bits` found for type `f32`
+cases/15_leading_zeros                 rejected  error[E0310]: no method named `leading_zeros` found for type `u32`
+cases/15_map_insert                    rejected  error[E0310]: no method named `insert` found for type `Map<u32, u32>`
+cases/15_normalize                     rejected  error[E0211]: cannot find value `normalize` in this scope
+cases/15_range_rev                     rejected  error[E0310]: no method named `rev` found for type `Range<{integer}>`
+cases/15_range_step_by                 rejected  error[E0310]: no method named `step_by` found for type `Range<{integer}>`
+cases/15_rotate_left                   rejected  error[E0310]: no method named `rotate_left` found for type `u32`
+cases/15_slice_copy_from               rejected  error[E0310]: no method named `copy_from` found for type `[u32]`
+cases/15_slice_fill                    rejected  error[E0310]: no method named `fill` found for type `[u32]`
+cases/15_slice_swap                    rejected  error[E0310]: no method named `swap` found for type `[_0; 2]`
+cases/15_str_as_bytes                  rejected  error[E0310]: no method named `as_bytes` found for type `str`
+cases/15_str_index                     rejected  error[E0304]: cannot index value of type `str`
+cases/15_vec_index                     rejected  error[E0304]: cannot index value of type `vec3`
+cases/15_wrap_u8                       rejected  error[E0310]: no method named `wrap_u8` found for type `i32`
+packages/field_named_like_import       rejected  error[E0306]: struct `Lamp` has no field `heat`
+packages/field_named_like_own_fn       rejected  error[E0306]: struct `__pkg_liba__Lamp` has no field `heat`
+packages/import_after_range            rejected  error[E0211]: cannot find value `M` in this scope
+packages/multiline_use                 rejected  error[E0101]: expected item declaration, found identifier
+packages/same_name_two_packages        ok
+packages/undeclared_module             late      no location: return expects U32, got Unit
+interop/c_mut_slice                    wrong     want 7 7 7 7, got 0 0 0 0
+interop/c_u8_field                     wrong     want 642, got 51846
+interop/c_u8_slice                     wrong     want 10, got 67305985
+interop/link_memset                    late      error: codegen error: clang wasm32 build failed:
+interop/web_array_field                late      error: unsupported slice element type `nested fat pointer Slice { elem: F32, mutable: false } inside indirect
+interop/web_host_heap                  wrong     want 60000 each time, got 60000, memory access out of bounds

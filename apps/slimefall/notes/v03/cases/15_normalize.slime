@@ -1,0 +1,5 @@
+// finding 15
+// expect f(3) = 1
+@export("f") pub fn f(i: u32) -> u32 { let a = normalize(vec3(0.0, 0.0, 9.0))
+ a.z.round_i32().to_u32() }
+test "v" { assert f(3u32) == 1u32 }

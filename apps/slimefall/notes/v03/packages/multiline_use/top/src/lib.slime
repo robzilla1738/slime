@@ -1,0 +1,7 @@
+use liba.{
+    one,
+    two,
+}
+
+@export("f")
+pub fn f(x: u32) -> u32 { x + one() + two() }

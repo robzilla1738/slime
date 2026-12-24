@@ -1,0 +1,7 @@
+// finding 15
+// expect f(3) = 1065353216
+@export("f")
+pub fn f(i: u32) -> u32 {
+ (1.0f32).to_bits()
+}
+test "v" { assert(f(3u32) == 1065353216u32) }

@@ -1,0 +1,12 @@
+// finding 6
+// expect f(3) = 8
+const N: usize = 8usize
+fn g(mut a: [u32; N]) -> u32 { let mut s = 0u32
+ for x in a { s += x }
+ s }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let mut a = [1u32; N]
+ g(mut a)
+}
+test "v" { assert(f(3u32) == 8u32) }

@@ -1,0 +1,8 @@
+// finding none: this works today, keep it working
+// expect f(3) = 3
+fn g(x: u32 where self < 10u32) -> u32 { x }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ g(i)
+}
+test "v" { assert(f(3u32) == 3u32) }

@@ -1,0 +1,8 @@
+// finding 14
+// expect f(3) = 4
+@export("f")
+pub fn f(i: u32) -> u32 {
+ fn h(x: u32) -> u32 { x + 1u32 }
+ h(i)
+}
+test "v" { assert(f(3u32) == 4u32) }

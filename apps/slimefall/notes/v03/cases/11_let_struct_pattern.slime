@@ -1,0 +1,10 @@
+// finding 11
+// expect f(3) = 2
+@copy struct P { x: u32, y: u32 }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let p = P { x: i, y: 1u32 }
+ let P { x, y } = p
+ x - y
+}
+test "v" { assert(f(3u32) == 2u32) }

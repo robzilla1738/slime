@@ -1,0 +1,10 @@
+// finding 11
+// expect f(3) = 8
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let a = [1u32, 2u32, 3u32]
+ let mut n = 0u32
+ for k, x in a { n += k.to_u32() * x }
+ n
+}
+test "v" { assert(f(3u32) == 8u32) }

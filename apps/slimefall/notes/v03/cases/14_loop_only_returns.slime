@@ -1,0 +1,6 @@
+// finding 14
+// expect f(3) = 3
+@export("f") pub fn f(i: u32) -> u32 { let mut n = 0u32
+ loop { n += 1u32
+ if n == i { return n } } }
+test "v" { assert f(3u32) == 3u32 }

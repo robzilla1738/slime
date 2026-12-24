@@ -1,0 +1,10 @@
+// finding none: this works today, keep it working
+// expect f(3) = 6
+@copy struct P { x: u32 }
+trait D { fn dbl(self) -> u32 }
+impl D for P { fn dbl(self) -> u32 { self.x * 2u32 } }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ P { x: i }.dbl()
+}
+test "v" { assert(f(3u32) == 6u32) }

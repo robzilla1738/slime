@@ -1,5 +1,0 @@
-// A const may only be a literal.
-const W: u32 = 1024u32
-const LAST: u32 = W - 1u32
-@no_alloc @export("f")
-pub fn f(i: u32) -> u32 { i & LAST }

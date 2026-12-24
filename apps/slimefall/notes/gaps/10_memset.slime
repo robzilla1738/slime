@@ -1,3 +1,0 @@
-// A zeroed local array needs memset, which is only linked in beside tables.
-@no_alloc @export("f")
-pub fn f(i: u32) -> f32 { let mut a: [f32; 400] = [0.0; 400]; a[i] = 2.0; a[i] + a[7] }

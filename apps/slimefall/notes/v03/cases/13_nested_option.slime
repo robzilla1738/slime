@@ -1,0 +1,8 @@
+// finding 13
+// expect f(3) = 7
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let o: Option<Option<u32>> = Some(None)
+ match o { Some(Some(x)) => 1u32, Some(None) => 7u32, None => 8u32 }
+}
+test "v" { assert(f(3u32) == 7u32) }

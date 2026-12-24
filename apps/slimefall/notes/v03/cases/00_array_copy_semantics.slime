@@ -1,0 +1,7 @@
+// finding none: this works today, keep it working
+// expect f(3) = 1
+@export("f") pub fn f(i: u32) -> u32 { let mut a = [1u32, 2u32]
+ let b = a
+ a[0usize] = 9u32
+ b[0usize] }
+test "v" { assert f(3u32) == 1u32 }

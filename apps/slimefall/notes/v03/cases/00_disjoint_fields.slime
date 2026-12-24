@@ -1,0 +1,11 @@
+// finding none: this works today, keep it working
+// expect f(3) = 4
+@copy struct P { x: u32, y: u32 }
+fn g(mut a: u32, b: u32) { a += b }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let mut p = P { x: 1u32, y: i }
+ g(mut p.x, p.y)
+ p.x
+}
+test "v" { assert(f(3u32) == 4u32) }

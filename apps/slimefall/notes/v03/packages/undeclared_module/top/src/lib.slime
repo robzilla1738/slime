@@ -1,0 +1,5 @@
+// No such module anywhere, yet `slime check` passes. As a plain statement the call vanishes.
+mod nothere
+
+@export("f")
+pub fn f(x: u32) -> u32 { nothere.twice(x) }

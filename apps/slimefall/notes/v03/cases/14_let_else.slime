@@ -1,0 +1,9 @@
+// finding 14
+// expect f(3) = 3
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let o = Some(i)
+ let Some(x) = o else { return 0u32 }
+ x
+}
+test "v" { assert(f(3u32) == 3u32) }

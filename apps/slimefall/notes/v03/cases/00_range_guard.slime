@@ -1,0 +1,7 @@
+// finding none: this works today, keep it working
+// expect f(3) = 0
+@export("f")
+pub fn f(i: u32) -> u32 {
+ match i { x if x > 5u32 => 1u32, 3u32 => 0u32, _ => 2u32 }
+}
+test "v" { assert(f(3u32) == 0u32) }

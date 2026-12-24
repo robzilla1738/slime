@@ -1,0 +1,2 @@
+fn half(x: u32) -> u32 { x / 2u32 }
+pub fn quarter(x: u32) -> u32 { half(half(x)) }

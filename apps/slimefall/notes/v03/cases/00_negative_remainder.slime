@@ -1,0 +1,5 @@
+// finding none: this works today, keep it working
+// expect f(3) = 1
+@export("f") pub fn f(i: u32) -> u32 { let a = -7i32 % 3i32
+ if a == -1i32 { 1u32 } else { 0u32 } }
+test "v" { assert f(3u32) == 1u32 }

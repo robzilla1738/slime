@@ -1,0 +1,9 @@
+// finding 11
+// expect f(3) = 6
+fn g(mut m: [u32]) -> u32 {
+ match m.split_at_mut(1usize) { Some((mut a, mut b)) => { a[0usize] = 4u32
+ b[0usize] = 2u32
+ a[0usize] + b[0usize] }, None => 0u32 } }
+@export("f") pub fn f(i: u32) -> u32 { let mut a = [i, i]
+ g(mut a) }
+test "v" { assert f(3u32) == 6u32 }

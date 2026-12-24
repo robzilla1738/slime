@@ -1,0 +1,8 @@
+// finding 11
+// expect f(3) = 3
+@export("f")
+pub fn f(i: u32) -> i32 {
+ let a = vec3(vec2(1.0,2.0), 3.0)
+ a.z.trunc_i32()
+}
+test "v" { assert(f(3u32) == 3i32) }

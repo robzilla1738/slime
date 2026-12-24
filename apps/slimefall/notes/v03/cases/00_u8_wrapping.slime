@@ -1,0 +1,5 @@
+// finding none: this works today, keep it working
+// expect f(3) = 44
+fn a(x: u8) -> u8 { x.wrapping_add(100u8) }
+@export("f") pub fn f(i: u32) -> u32 { a(200u8).to_u32() }
+test "v" { assert f(3u32) == 44u32 }

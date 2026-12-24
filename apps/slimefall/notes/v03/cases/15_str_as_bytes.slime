@@ -1,0 +1,8 @@
+// finding 15
+// expect f(3) = 76
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let s = "SLIME"
+ s.as_bytes()[1usize].to_u32()
+}
+test "v" { assert(f(3u32) == 76u32) }

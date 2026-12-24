@@ -1,0 +1,9 @@
+// finding 15
+// expect f(3) = 3210
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let mut n = 0u32
+ for k in (0u32..4u32).rev() { n = n * 10u32 + k }
+ n
+}
+test "v" { assert(f(3u32) == 3210u32) }

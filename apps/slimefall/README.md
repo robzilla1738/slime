@@ -5,7 +5,7 @@ out before it covers the land. It runs in a browser, by touch, mouse or keys.
 
     web/build.sh          # makes web/dist/index.html, the whole game in one page
     node web/test.mjs     # runs that page against a stand-in browser
-    notes/gaps/run.sh     # shows each compiler gap found on the way
+    node notes/v03/run.mjs  # reruns each compiler gap found on the way
 
 ## What is in it
 
@@ -89,42 +89,25 @@ Options shows the live figure on whatever device it runs on.
 
 ## Where it fought back
 
-Each of these has a small program in `notes/gaps`, all rerun on this build.
+[notes/v03/FINDINGS.md](notes/v03/FINDINGS.md) has the full list, in order of
+impact, with a small program for each and the cause in the compiler where it was
+found. `node notes/v03/run.mjs` reruns them all. In short:
 
-**Fix first, because nothing warns you:**
-
-1. **Integer or-patterns always match.** `match g { 9u32 | 37u32 => a, _ => b }`
-   gives `a` for every `g`. `lower_pattern_test` in
-   `crates/slime-lower/src/mir_lower.rs` has no arm for `Or`, so it falls
-   through to a constant `true`. (`01_or_pattern`)
-2. **The generated JavaScript bindings can overwrite tables.** The module's
-   allocator starts at `__heap_base`, but that isn't exported, so the host
-   allocator falls back to the end of the first pages. Tables that outgrow those
-   pages then share memory with the host's arrays. (`host_heap` crashes with
-   "memory access out of bounds".)
-
-**Passes `slime check`, then fails in `slime build`:** `Vec`, const arrays,
-const expressions such as `W - 1u32`, `split_at_mut`, the `vec3(x)` splat, and
-passing a `mut` slice to a function that only reads it (`02` to `05`, `07`,
-`09`). The last one shaped the game most: one frame is five exported calls, so
-that each can borrow the buffers differently. These errors name no function or
-line, which cost more time than the gaps themselves. A zeroed local array also
-fails to link without `memset` unless the program uses a table (`10`).
-
-**Missing, and felt often:** `if let`, slices by range, and reading a `str` as
-bytes (`06`, `08`, `11`). Without the last one, every label in the game is an
-array of letters.
-
-**Seen once and worked around, no small repro yet:** a `pub const` used as a
-range end or array length did not always resolve from another package; two
-packages with a clashing name gave a misleading error; type errors in
-a package that has dependencies print an empty line at `.:1:1`.
-
-**Speed:** every slice access checks the slice's header again. In an early,
-terrain-only build, removing that by hand from the compiler's output cut the
-file from 45,916 to 34,095 bytes and the best frame from about 41 to 30 ms.
-Checking once per function would keep the safety. There is also no switch for
-WebAssembly SIMD, and `[u8]` slices use four bytes an item.
+- **Wrong results with no warning.** Patterns joined with `|` or nested inside
+  `Some(..)` match too much, `==` on `Option` ignores the value inside, an array
+  length taken from a `const` becomes 0, some `for` loops never run, and strings
+  always compare equal.
+- **Memory shared by accident.** The generated JavaScript bindings can overwrite
+  tables, and the generated C header does not match the compiled code for `mut`
+  slices or for `u8` and `u16`.
+- **Passes `slime check`, then fails in the build** with no line number: `Vec`,
+  `const` expressions, vector maths, passing a `mut` slice on for reading, and
+  more. The missing location cost more time than the gaps did.
+- **Packages** are joined by text replacement, so some names and layouts break,
+  and errors lose their place.
+- **Missing, and felt often:** `if let`, slices by range, and reading a `str` as
+  bytes.
+- **Speed:** every slice access checks the whole slice again.
 
 No compiler or library file was changed for this game.
 

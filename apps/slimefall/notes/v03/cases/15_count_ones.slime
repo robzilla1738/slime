@@ -1,0 +1,7 @@
+// finding 15
+// expect f(3) = 2
+@export("f")
+pub fn f(i: u32) -> u32 {
+ i.count_ones()
+}
+test "v" { assert(f(3u32) == 2u32) }

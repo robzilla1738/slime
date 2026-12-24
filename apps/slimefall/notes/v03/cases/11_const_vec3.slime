@@ -1,0 +1,8 @@
+// finding 11
+// expect f(3) = 2
+const C: vec3 = vec3(1.0, 2.0, 3.0)
+@export("f")
+pub fn f(i: u32) -> i32 {
+ C.y.trunc_i32()
+}
+test "v" { assert(f(3u32) == 2i32) }

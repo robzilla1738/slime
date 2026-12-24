@@ -1,0 +1,8 @@
+// finding 15
+// expect f(3) = 2
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let a = vec3(1.0, 2.0, 3.0)
+ a[1usize].trunc_i32().to_u32()
+}
+test "v" { assert(f(3u32) == 2u32) }

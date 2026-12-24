@@ -1,0 +1,7 @@
+// finding 11
+// expect f(3) = 3
+@export("f")
+pub fn f(i: u32) -> u32 {
+ Some(i).unwrap_or(1u32)
+}
+test "v" { assert(f(3u32) == 3u32) }

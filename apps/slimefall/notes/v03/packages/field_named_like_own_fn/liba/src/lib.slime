@@ -1,0 +1,9 @@
+// `slime check` on this package alone passes. It fails once another package uses it.
+fn heat(x: u32) -> u32 { x * 2u32 }
+
+pub struct Lamp { heat: u32 }
+
+pub fn lamp(x: u32) -> u32 {
+    let l = Lamp { heat: x }
+    heat(l.heat)
+}

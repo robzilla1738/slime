@@ -1,3 +1,0 @@
-// No way to walk the letters of a str, so all text in the game is [u8; N].
-@no_alloc @export("f")
-pub fn f(i: u32) -> u32 { let s = "SLIME"; s[i].to_u32() }

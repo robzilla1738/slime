@@ -1,0 +1,7 @@
+@copy
+pub struct Px { r: u8, g: u8, n: u32 }
+
+@no_alloc @export("total")
+pub fn total(ps: [Px]) -> u32 { let mut s = 0u32
+ for i in 0usize..ps.len() { s += ps[i].r.to_u32() + ps[i].g.to_u32() * 10u32 + ps[i].n * 100u32 }
+ s }
