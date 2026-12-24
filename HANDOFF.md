@@ -2,7 +2,7 @@
 
 **Branch** `main`
 
-**Local development kit** `0.3.0-dev.2` at `c36e196`
+**Local development kit** `0.3.0-dev.2` at `ef12b32`
 
 **Stable release** `v0.2.0` at `70c5170`
 
@@ -19,15 +19,15 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 01 | Implemented, independent audit open | Reproduce clean v0.2 versus candidate benchmarks with pinned binaries and raw replay. |
 | 02 | Completed compiled-WASM gate | Keep its 32 cases in CI. |
 | 03 | Development contracts and evaluator implemented, freeze open | Independent review of manifests, exposed seeds, W7–W9 definitions and matched comparison rules. |
-| 04 | Corpus and historical reductions implemented, review open | Independent unsafe-boundary audit, address unresolved pointer-width and real-time findings. |
+| 04 | Corpus and historical reductions implemented, review open | Review the [trust inventory](docs/v0.3-trust-inventory.md) independently and verify timing on a dedicated host. |
 | 05–07 | Waiting for independent benchmark and safety review | Preserve the preregistered comparison and isolate each optimization. |
 | 08 | [Release ledgers and reachability controls](docs/v0.3-release-size.md) | Reconcile remaining unattributed bytes and repeat across platforms. |
-| 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Check cleanup failures, disjoint borrows and specialization costs. |
+| 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Check cleanup failures and disjoint borrows. Build JSON now reports specialization costs. |
 | 11, 13 | [Bounded native importer](docs/v0.3-native-importer.md) | Repeat worker, memory and throughput trials on independent hosts. |
 | 12 | [Vendoring](docs/v0.3-offline-packages.md) and [upgrades](docs/v0.3-upgrade.md) | Independent package compatibility trials. |
 | 14–15 | [Service and failure model](docs/v0.3-order-service.md) | Repeat latency trials and validate sustained load and power loss. |
 | 16–17 | [Editing](docs/v0.3-incremental.md) and [debugging](docs/v0.3-debugging.md) | Reduce large-file latency and extend debugger coverage. |
-| 18 | Shared CLI and editor [cost queries](docs/v0.3-cost-api.md) | Verify attribution against linked output. |
+| 18 | Compiled [CLI and editor parity](docs/v0.3-cost-api.md), ELF and WebAssembly body sizes | Inlining and missing symbol extents still limit attribution. |
 | 19 | [Offline Linux kit](docs/v0.3-install.md) | Two independent install and shipping exercises. |
 | 20 | [Lens native clients](docs/v0.3-lens-native.md) and offline browser | Repeat full workload and deployment comparisons. |
 | 21 | [GPU readbacks](docs/v0.3-metal.md) and [DSP trials](docs/v0.3-dsp-review.md) | Physical presentation and sustained 48 kHz output. Deadline misses remain open. |
