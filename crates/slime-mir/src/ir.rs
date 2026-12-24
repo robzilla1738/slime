@@ -261,7 +261,7 @@ pub struct GlobalDef {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub id: FuncId,
     pub name: String,
@@ -797,7 +797,7 @@ impl Terminator {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<Statement>,

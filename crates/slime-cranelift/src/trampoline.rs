@@ -144,7 +144,11 @@ pub struct JitContext {
     pub max_call_depth: u32,
     /// Scoped pointer to the active [`JitHostState`], non-null only inside [`with_scoped_host`].
     host_ptr: *mut JitHostState,
+    /// Read-only scalar inputs retained alongside this epoch's dispatch slots.
+    edit_words: *const usize,
 }
+
+pub(crate) const CTX_EDIT_WORDS_OFF: i32 = std::mem::offset_of!(JitContext, edit_words) as i32;
 
 /// Pinned indirect function dispatch table enabling atomic O(1) hot-swapping.
 ///
@@ -152,6 +156,8 @@ pub struct JitContext {
 /// stable across moves of `LiveSession` or `JitModule`.
 pub struct DispatchTable {
     slots: Box<[AtomicUsize]>,
+    edits: Box<[Option<std::sync::Arc<crate::edit::Edit>>]>,
+    edit_words: Box<[usize]>,
 }
 
 impl DispatchTable {
@@ -163,7 +169,20 @@ impl DispatchTable {
         }
         Self {
             slots: v.into_boxed_slice(),
+            edits: vec![None; count].into_boxed_slice(),
+            edit_words: vec![0; count].into_boxed_slice(),
         }
+    }
+
+    pub(crate) fn edit(&self, id: FuncId) -> Option<&std::sync::Arc<crate::edit::Edit>> {
+        self.edits[id.index()].as_ref()
+    }
+
+    // No entry can be rebound after publication. The Arc pins both the
+    // normalized function and its aligned data until the last reader exits.
+    pub(crate) fn bind(&mut self, id: FuncId, edit: std::sync::Arc<crate::edit::Edit>) {
+        self.edit_words[id.index()] = edit.words.as_ptr() as usize;
+        self.edits[id.index()] = Some(edit);
     }
 
     /// Returns the number of function slots in the table.
@@ -276,6 +295,7 @@ pub(crate) fn with_scoped_host<R>(
         call_depth: 0,
         max_call_depth,
         host_ptr: ptr::from_mut(host),
+        edit_words: dispatch.edit_words.as_ptr(),
     };
     f(ptr::from_mut(&mut ctx))
 }

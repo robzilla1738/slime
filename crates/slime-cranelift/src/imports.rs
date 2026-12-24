@@ -1,0 +1,143 @@
+//! Each module declares its runtime dependencies once. A function only
+//! imports the helpers actually referenced by the instructions it emits.
+use super::*;
+use cranelift_codegen::ir::{FuncRef, Inst};
+use std::cell::OnceCell;
+
+macro_rules! runtime_api {
+    ($ptr:ident; $($id:ident => $name:ident($($arg:ident),*) -> $ret:ident,)*) => {
+        #[derive(Copy,Clone)]
+        pub(super) enum Helper { $($id,)* }
+        const ALL: &[Helper] = &[$(Helper::$id,)*];
+
+        impl Helper {
+            fn declare(self,jit:&mut JITModule)->Result<ClFuncId,String>{
+                let $ptr = jit.target_config().pointer_type();
+                use types::{I32,I64,F32,F64};
+                let (name,params,ret):(&str,&[ClType],ClType)=match self {
+                    $(Self::$id => (concat!("slime_rt_",stringify!($name)), &[$($arg),*], $ret),)*
+                };
+                let mut sig = jit.make_signature();
+                sig.params.extend(params.iter().copied().map(AbiParam::new));
+                sig.returns.push(AbiParam::new(ret));
+                jit.declare_function(name,Linkage::Import,&sig).map_err(|err|format!("failed to declare {name}: {err}"))
+            }
+        }
+    };
+}
+
+runtime_api! {
+    ptr;
+    ReadGlobal => read_global(ptr, I32, ptr, I32) -> I32,
+    WriteGlobal => write_global(ptr, I32, ptr, I32) -> I32,
+    F32Min => f32_min(F32, F32) -> F32,
+    F32Max => f32_max(F32, F32) -> F32,
+    F32Pow => f32_pow(F32, F32) -> F32,
+    F32Round => f32_round(F32) -> F32,
+    F32Sin => f32_sin(F32) -> F32,
+    F32Cos => f32_cos(F32) -> F32,
+    F32Exp => f32_exp(F32) -> F32,
+    F32Log => f32_log(F32) -> F32,
+    F32Tan => f32_tan(F32) -> F32,
+    F32Atan2 => f32_atan2(F32, F32) -> F32,
+    F64Min => f64_min(F64, F64) -> F64,
+    F64Max => f64_max(F64, F64) -> F64,
+    F64Pow => f64_pow(F64, F64) -> F64,
+    F64Round => f64_round(F64) -> F64,
+    F64Sin => f64_sin(F64) -> F64,
+    F64Cos => f64_cos(F64) -> F64,
+    F64Exp => f64_exp(F64) -> F64,
+    F64Log => f64_log(F64) -> F64,
+    F64Tan => f64_tan(F64) -> F64,
+    F64Atan2 => f64_atan2(F64, F64) -> F64,
+    Alloc => alloc(ptr, I32, I32, ptr) -> I32,
+    DropTable => drop_table(ptr, I64) -> I32,
+    DropHeapPtr => drop_heap_ptr(ptr, I64) -> I32,
+    TableNew => table_new(ptr, I32, I32, ptr) -> I32,
+    TableLen => table_len(ptr, I64, ptr) -> I32,
+    BufferView => buffer_view(ptr, I64, ptr) -> I32,
+    TableReserve => table_reserve(ptr, I64, I32) -> I32,
+    TableContains => table_contains(ptr, I64, ptr, ptr) -> I32,
+    TableInsert => table_insert(ptr, I64, ptr, I32, ptr) -> I32,
+    TableTryInsert => table_try_insert(ptr, I64, ptr, I32, I32, ptr, I32) -> I32,
+    TableGet => table_get(ptr, I64, ptr, ptr, I32) -> I32,
+    TableGetMut => table_get_mut(ptr, I64, ptr, ptr) -> I32,
+    TableGetAt => table_get_at(ptr, I64, I32, ptr, I32) -> I32,
+    TableHandleAt => table_handle_at(ptr, I64, I32, ptr) -> I32,
+    TableSet => table_set(ptr, I64, ptr, ptr, I32) -> I32,
+    TableSetAt => table_set_at(ptr, I64, I32, ptr, I32) -> I32,
+    TableRemove => table_remove(ptr, I64, ptr, ptr) -> I32,
+    TableSwapRemove => table_swap_remove(ptr, I64, ptr, ptr) -> I32,
+    TableRetainMut => table_retain_mut(ptr, I64, I32, ptr, I32) -> I32,
+    TablePairMut => table_pair_mut(ptr, I64, ptr, ptr, I32, ptr, I32) -> I32,
+    TableForEachPairMut => table_for_each_pair_mut(ptr, I64, I32, ptr, I32) -> I32,
+    CapabilityCall => capability_call(ptr, ptr, I32, ptr, I32, ptr, ptr, I32, I32, ptr, I32) -> I32,
+}
+
+/// Imported runtime helper function IDs owned by a single JIT module.
+pub struct RuntimeImports {
+    ids: [OnceCell<ClFuncId>; ALL.len()],
+}
+
+impl RuntimeImports {
+    pub(crate) fn lazy() -> Self {
+        Self {
+            ids: std::array::from_fn(|_| OnceCell::new()),
+        }
+    }
+
+    /// Declare the complete runtime API for clients that need the full set.
+    pub fn declare(jit: &mut JITModule) -> Result<Self, String> {
+        let imports = Self::lazy();
+        for &helper in ALL {
+            imports.id(jit, helper)?;
+        }
+        Ok(imports)
+    }
+
+    fn id(&self, jit: &mut JITModule, helper: Helper) -> Result<ClFuncId, String> {
+        let cell = &self.ids[helper as usize];
+        if let Some(id) = cell.get() {
+            return Ok(*id);
+        }
+        let id = helper.declare(jit)?;
+        let _ = cell.set(id);
+        Ok(id)
+    }
+}
+
+pub(super) struct Calls<'a> {
+    jit: &'a mut JITModule,
+    imports: &'a RuntimeImports,
+    refs: [Option<FuncRef>; ALL.len()],
+}
+
+impl<'a> Calls<'a> {
+    pub(super) fn new(jit: &'a mut JITModule, imports: &'a RuntimeImports) -> Self {
+        Self {
+            jit,
+            imports,
+            refs: [None; ALL.len()],
+        }
+    }
+}
+
+impl FnLowerer<'_, '_> {
+    pub(super) fn runtime_call(
+        &mut self,
+        helper: Helper,
+        args: &[ClValue],
+    ) -> Result<Inst, String> {
+        let calls = &mut self.calls;
+        let slot = &mut calls.refs[helper as usize];
+        let f = if let Some(f) = *slot {
+            f
+        } else {
+            let id = calls.imports.id(calls.jit, helper)?;
+            let f = calls.jit.declare_func_in_func(id, self.builder.func);
+            *slot = Some(f);
+            f
+        };
+        Ok(self.builder.ins().call(f, args))
+    }
+}

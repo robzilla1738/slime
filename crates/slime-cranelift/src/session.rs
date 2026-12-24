@@ -125,7 +125,10 @@ pub struct SwapReport {
     pub generation: u64,
     /// Time spent validating the candidate MIR module.
     pub verify_time: Duration,
-    /// Time spent lowering, compiling, and finalizing native code with Cranelift.
+    /// Whether the exact verified body matched existing code and only the
+    /// immutable per-generation inputs needed rebinding.
+    pub reused_code: bool,
+    /// Time spent planning input bindings and compiling any new native code.
     pub compile_time: Duration,
     /// Time spent publishing the new epoch snapshot.
     pub swap_time: Duration,
@@ -260,7 +263,7 @@ impl LiveSession {
         let mut owner = new_jit_module(isa.clone());
         let jit = owner.building();
         let mut literals = Vec::new();
-        let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
+        let imports = RuntimeImports::lazy();
         let mut fb_ctx = FunctionBuilderContext::new();
 
         let func_count = module_arc.functions.len();
@@ -440,35 +443,46 @@ impl LiveSession {
         verify_module_with_mode(&mut candidate_mod, self.options.verify_mode)?;
         let verify_time = verify_start.elapsed();
 
-        // Compile ONLY the single candidate function reusing the cached TargetIsa.
         let compile_start = Instant::now();
-        let mut owner = new_jit_module(self.isa.clone());
-        let jit = owner.building();
-        let mut literals = Vec::new();
-        let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
-        let cl_fid = compile_function(
-            jit,
-            &imports,
-            &mut self.fb_ctx,
-            &candidate_mod,
-            &candidate_mod.functions[fid.index()],
-            &mut |ty| self.host.intern_type(ty),
-            &mut literals,
-        )
-        .map_err(CraneliftError::Compile)?;
-        jit.finalize_definitions()
-            .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {}", e)))?;
-        let code_ptr = jit.get_finalized_function(cl_fid);
+        let next_gen = self.epoch.generation + 1;
+        let edit = Arc::new(crate::edit::Edit::new(&candidate_mod.functions[fid.index()]));
+        let reused_code = self.epoch.dispatch.edit(fid).is_some_and(|old| edit.matches(old));
+        let (code_ptr, bundle) = if reused_code {
+            // The full candidate passed verification. Code and trap locations
+            // are identical. Only this generation's immutable inputs change.
+            let owner = self.epoch.slot_owners[fid.index()];
+            (self.epoch.dispatch.load(fid) as *const u8, Arc::clone(&self.epoch.modules[owner]))
+        } else {
+            let mut owner = new_jit_module(self.isa.clone());
+            let jit = owner.building();
+            let mut literals = Vec::new();
+            let imports = RuntimeImports::lazy();
+            let cl_fid = crate::lower::compile_body(
+                jit,
+                &imports,
+                &mut self.fb_ctx,
+                &candidate_mod,
+                &edit.body,
+                &mut |ty| self.host.intern_type(ty),
+                &mut literals,
+                edit.words.len(),
+            )
+            .map_err(CraneliftError::Compile)?;
+            jit.finalize_definitions()
+                .map_err(|e| CraneliftError::Compile(format!("finalize_definitions failed: {}", e)))?;
+            let ptr = jit.get_finalized_function(cl_fid);
+            (ptr, Arc::new(PinnedCodeGen::new(owner, next_gen, literals)))
+        };
         let compile_time = compile_start.elapsed();
 
         // Build a brand-new immutable epoch retaining only still-referenced code bundles.
         let swap_start = Instant::now();
-        let next_gen = self.epoch.generation + 1;
         let func_name = candidate_mod.functions[fid.index()].name.clone();
         let module_arc = Arc::new(candidate_mod);
 
         let func_count = module_arc.functions.len();
-        let new_dispatch = DispatchTable::new(func_count);
+        let mut new_dispatch = DispatchTable::new(func_count);
+        new_dispatch.bind(fid, edit);
         let mut new_modules: Vec<Arc<PinnedCodeGen>> = Vec::new();
         let mut old_to_new: Vec<Option<usize>> = vec![None; self.epoch.modules.len()];
         let mut new_slot_owners = Vec::with_capacity(func_count);
@@ -478,6 +492,10 @@ impl LiveSession {
                 new_dispatch.store(FuncId(i as u32), code_ptr);
                 new_slot_owners.push(usize::MAX); // Patched right below.
             } else {
+                let id = FuncId(i as u32);
+                if let Some(previous) = self.epoch.dispatch.edit(id) {
+                    new_dispatch.bind(id, Arc::clone(previous));
+                }
                 let prev_ptr = self.epoch.dispatch.load(FuncId(i as u32)) as *const u8;
                 new_dispatch.store(FuncId(i as u32), prev_ptr);
                 let old_owner = self.epoch.slot_owners[i];
@@ -494,7 +512,7 @@ impl LiveSession {
             }
         }
         let fresh_idx = new_modules.len();
-        new_modules.push(Arc::new(PinnedCodeGen::new(owner, next_gen, literals)));
+        new_modules.push(bundle);
         new_slot_owners[fid.index()] = fresh_idx;
 
         let new_epoch = Arc::new(CodeEpoch {
@@ -523,6 +541,7 @@ impl LiveSession {
             func_name,
             generation: next_gen,
             verify_time,
+            reused_code,
             compile_time,
             swap_time,
             total_time,
@@ -1139,9 +1158,9 @@ fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError
 
 fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    for &(name, ptr) in JitHostState::symbol_table() {
-        builder.symbol(name, ptr);
-    }
+    builder.symbol_lookup_fn(Box::new(|symbol| {
+        JitHostState::symbol_table().iter().find(|(name, _)| *name == symbol).map(|(_, ptr)| *ptr)
+    }));
     OwnedJitModule::new(builder)
 }
 

@@ -45,13 +45,14 @@ impl Probe {
 
 pub fn report_swap(report: &SwapReport, scheduling: Option<(Duration, u64)>) {
     eprintln!(
-        "swap {} generation={} total={:?} verify={:?} compile={:?} publish={:?} scheduler(wait,slices)={:?}",
+        "swap {} generation={} total={:?} verify={:?} compile={:?} publish={:?} reused_code={} scheduler(wait,slices)={:?}",
         report.func_name,
         report.generation,
         report.total_time,
         report.verify_time,
         report.compile_time,
         report.swap_time,
+        report.reused_code,
         scheduling
     );
 }

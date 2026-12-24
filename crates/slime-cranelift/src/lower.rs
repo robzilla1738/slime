@@ -30,137 +30,10 @@ use crate::trampoline::{
     CTX_TRAP_CODE_OFF, CTX_TRAP_SPAN_END_OFF, CTX_TRAP_SPAN_FILE_OFF, CTX_TRAP_SPAN_START_OFF,
 };
 
-/// Imported runtime helper function IDs declared inside a `JITModule`.
-pub struct RuntimeImports {
-    read_global: ClFuncId,
-    write_global: ClFuncId,
-    f32_min: ClFuncId,
-    f32_max: ClFuncId,
-    f32_pow: ClFuncId,
-    f32_round: ClFuncId,
-    f32_sin: ClFuncId,
-    f32_cos: ClFuncId,
-    f32_exp: ClFuncId,
-    f32_log: ClFuncId,
-    f32_tan: ClFuncId,
-    f32_atan2: ClFuncId,
-    f64_min: ClFuncId,
-    f64_max: ClFuncId,
-    f64_pow: ClFuncId,
-    f64_round: ClFuncId,
-    f64_sin: ClFuncId,
-    f64_cos: ClFuncId,
-    f64_exp: ClFuncId,
-    f64_log: ClFuncId,
-    f64_tan: ClFuncId,
-    f64_atan2: ClFuncId,
-    alloc: ClFuncId,
-    drop_table: ClFuncId,
-    drop_heap_ptr: ClFuncId,
-    table_new: ClFuncId,
-    table_len: ClFuncId,
-    buffer_view: ClFuncId,
-    table_reserve: ClFuncId,
-    table_contains: ClFuncId,
-    table_insert: ClFuncId,
-    table_try_insert: ClFuncId,
-    table_get: ClFuncId,
-    table_get_mut: ClFuncId,
-    table_get_at: ClFuncId,
-    table_handle_at: ClFuncId,
-    table_set: ClFuncId,
-    table_set_at: ClFuncId,
-    table_remove: ClFuncId,
-    table_swap_remove: ClFuncId,
-    table_retain_mut: ClFuncId,
-    table_pair_mut: ClFuncId,
-    table_for_each_pair_mut: ClFuncId,
-    capability_call: ClFuncId,
-}
-
-impl RuntimeImports {
-    /// Declares all `slime_rt_*` runtime symbols in `jit`.
-    pub fn declare(jit: &mut JITModule) -> Result<Self, String> {
-        let ptr_ty = jit.target_config().pointer_type();
-        let make_sig = |jit: &JITModule, params: &[ClType], ret: Option<ClType>| {
-            let mut sig = jit.make_signature();
-            for &p in params {
-                sig.params.push(AbiParam::new(p));
-            }
-            if let Some(r) = ret {
-                sig.returns.push(AbiParam::new(r));
-            }
-            sig
-        };
-        let decl = |jit: &mut JITModule, name: &str, params: &[ClType], ret: Option<ClType>| {
-            let sig = make_sig(jit, params, ret);
-            jit.declare_function(name, Linkage::Import, &sig)
-                .map_err(|e| format!("failed to declare `{}`: {}", name, e))
-        };
-
-        let i32_t = types::I32;
-        let i64_t = types::I64;
-        let f32_t = types::F32;
-        let f64_t = types::F64;
-
-        Ok(Self {
-            read_global: decl(jit, "slime_rt_read_global", &[ptr_ty, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            write_global: decl(jit, "slime_rt_write_global", &[ptr_ty, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            f32_min: decl(jit, "slime_rt_f32_min", &[f32_t, f32_t], Some(f32_t))?,
-            f32_max: decl(jit, "slime_rt_f32_max", &[f32_t, f32_t], Some(f32_t))?,
-            f32_pow: decl(jit, "slime_rt_f32_pow", &[f32_t, f32_t], Some(f32_t))?,
-            f32_round: decl(jit, "slime_rt_f32_round", &[f32_t], Some(f32_t))?,
-            f32_sin: decl(jit, "slime_rt_f32_sin", &[f32_t], Some(f32_t))?,
-            f32_cos: decl(jit, "slime_rt_f32_cos", &[f32_t], Some(f32_t))?,
-            f32_exp: decl(jit, "slime_rt_f32_exp", &[f32_t], Some(f32_t))?,
-            f32_log: decl(jit, "slime_rt_f32_log", &[f32_t], Some(f32_t))?,
-            f32_tan: decl(jit, "slime_rt_f32_tan", &[f32_t], Some(f32_t))?,
-            f32_atan2: decl(jit, "slime_rt_f32_atan2", &[f32_t, f32_t], Some(f32_t))?,
-            f64_min: decl(jit, "slime_rt_f64_min", &[f64_t, f64_t], Some(f64_t))?,
-            f64_max: decl(jit, "slime_rt_f64_max", &[f64_t, f64_t], Some(f64_t))?,
-            f64_pow: decl(jit, "slime_rt_f64_pow", &[f64_t, f64_t], Some(f64_t))?,
-            f64_round: decl(jit, "slime_rt_f64_round", &[f64_t], Some(f64_t))?,
-            f64_sin: decl(jit, "slime_rt_f64_sin", &[f64_t], Some(f64_t))?,
-            f64_cos: decl(jit, "slime_rt_f64_cos", &[f64_t], Some(f64_t))?,
-            f64_exp: decl(jit, "slime_rt_f64_exp", &[f64_t], Some(f64_t))?,
-            f64_log: decl(jit, "slime_rt_f64_log", &[f64_t], Some(f64_t))?,
-            f64_tan: decl(jit, "slime_rt_f64_tan", &[f64_t], Some(f64_t))?,
-            f64_atan2: decl(jit, "slime_rt_f64_atan2", &[f64_t, f64_t], Some(f64_t))?,
-            alloc: decl(jit, "slime_rt_alloc", &[ptr_ty, i32_t, i32_t, ptr_ty], Some(i32_t))?,
-            drop_table: decl(jit, "slime_rt_drop_table", &[ptr_ty, i64_t], Some(i32_t))?,
-            drop_heap_ptr: decl(jit, "slime_rt_drop_heap_ptr", &[ptr_ty, i64_t], Some(i32_t))?,
-            table_new: decl(jit, "slime_rt_table_new", &[ptr_ty, i32_t, i32_t, ptr_ty], Some(i32_t))?,
-            table_len: decl(jit, "slime_rt_table_len", &[ptr_ty, i64_t, ptr_ty], Some(i32_t))?,
-            buffer_view: decl(jit, "slime_rt_buffer_view", &[ptr_ty, i64_t, ptr_ty], Some(i32_t))?,
-            table_reserve: decl(jit, "slime_rt_table_reserve", &[ptr_ty, i64_t, i32_t], Some(i32_t))?,
-            table_contains: decl(jit, "slime_rt_table_contains", &[ptr_ty, i64_t, ptr_ty, ptr_ty], Some(i32_t))?,
-            table_insert: decl(jit, "slime_rt_table_insert", &[ptr_ty, i64_t, ptr_ty, i32_t, ptr_ty], Some(i32_t))?,
-            table_try_insert: decl(
-                jit,
-                "slime_rt_table_try_insert",
-                &[ptr_ty, i64_t, ptr_ty, i32_t, i32_t, ptr_ty, i32_t],
-                Some(i32_t),
-            )?,
-            table_get: decl(jit, "slime_rt_table_get", &[ptr_ty, i64_t, ptr_ty, ptr_ty, i32_t], Some(i32_t))?,
-            table_get_mut: decl(jit, "slime_rt_table_get_mut", &[ptr_ty, i64_t, ptr_ty, ptr_ty], Some(i32_t))?,
-            table_get_at: decl(jit, "slime_rt_table_get_at", &[ptr_ty, i64_t, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            table_handle_at: decl(jit, "slime_rt_table_handle_at", &[ptr_ty, i64_t, i32_t, ptr_ty], Some(i32_t))?,
-            table_set: decl(jit, "slime_rt_table_set", &[ptr_ty, i64_t, ptr_ty, ptr_ty, i32_t], Some(i32_t))?,
-            table_set_at: decl(jit, "slime_rt_table_set_at", &[ptr_ty, i64_t, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            table_remove: decl(jit, "slime_rt_table_remove", &[ptr_ty, i64_t, ptr_ty, ptr_ty], Some(i32_t))?,
-            table_swap_remove: decl(jit, "slime_rt_table_swap_remove", &[ptr_ty, i64_t, ptr_ty, ptr_ty], Some(i32_t))?,
-            table_retain_mut: decl(jit, "slime_rt_table_retain_mut", &[ptr_ty, i64_t, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            table_pair_mut: decl(jit, "slime_rt_table_pair_mut", &[ptr_ty, i64_t, ptr_ty, ptr_ty, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            table_for_each_pair_mut: decl(jit, "slime_rt_table_for_each_pair_mut", &[ptr_ty, i64_t, i32_t, ptr_ty, i32_t], Some(i32_t))?,
-            capability_call: decl(
-                jit,
-                "slime_rt_capability_call",
-                &[ptr_ty, ptr_ty, i32_t, ptr_ty, i32_t, ptr_ty, ptr_ty, i32_t, i32_t, ptr_ty, i32_t],
-                Some(i32_t),
-            )?,
-        })
-    }
-}
+#[path = "imports.rs"]
+mod imports;
+use imports::{Calls, Helper};
+pub use imports::RuntimeImports;
 
 /// Builds the uniform Cranelift signature matching [`crate::trampoline::JitFn`].
 pub fn unified_signature(jit: &JITModule) -> Signature {
@@ -182,6 +55,20 @@ pub fn compile_function(
     mir_func: &Function,
     intern_type: &mut impl FnMut(&Type) -> u32,
     literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+) -> Result<ClFuncId, String> {
+    compile_body(jit, imports, fb_ctx, mir_module, mir_func, intern_type, literals, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_body(
+    jit: &mut JITModule,
+    imports: &RuntimeImports,
+    fb_ctx: &mut FunctionBuilderContext,
+    mir_module: &Module,
+    mir_func: &Function,
+    intern_type: &mut impl FnMut(&Type) -> u32,
+    literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+    edit_words: usize,
 ) -> Result<ClFuncId, String> {
     let sig = unified_signature(jit);
     let sym_name = format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name));
@@ -282,53 +169,6 @@ pub fn compile_function(
 
     // Import runtime functions into this Cranelift function.
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let import_refs = FnRuntimeRefs {
-        read_global: jit.declare_func_in_func(imports.read_global, builder.func),
-        write_global: jit.declare_func_in_func(imports.write_global, builder.func),
-        f32_min: jit.declare_func_in_func(imports.f32_min, builder.func),
-        f32_max: jit.declare_func_in_func(imports.f32_max, builder.func),
-        f32_pow: jit.declare_func_in_func(imports.f32_pow, builder.func),
-        f32_round: jit.declare_func_in_func(imports.f32_round, builder.func),
-        f32_sin: jit.declare_func_in_func(imports.f32_sin, builder.func),
-        f32_cos: jit.declare_func_in_func(imports.f32_cos, builder.func),
-        f32_exp: jit.declare_func_in_func(imports.f32_exp, builder.func),
-        f32_log: jit.declare_func_in_func(imports.f32_log, builder.func),
-        f32_tan: jit.declare_func_in_func(imports.f32_tan, builder.func),
-        f32_atan2: jit.declare_func_in_func(imports.f32_atan2, builder.func),
-        f64_min: jit.declare_func_in_func(imports.f64_min, builder.func),
-        f64_max: jit.declare_func_in_func(imports.f64_max, builder.func),
-        f64_pow: jit.declare_func_in_func(imports.f64_pow, builder.func),
-        f64_round: jit.declare_func_in_func(imports.f64_round, builder.func),
-        f64_sin: jit.declare_func_in_func(imports.f64_sin, builder.func),
-        f64_cos: jit.declare_func_in_func(imports.f64_cos, builder.func),
-        f64_exp: jit.declare_func_in_func(imports.f64_exp, builder.func),
-        f64_log: jit.declare_func_in_func(imports.f64_log, builder.func),
-        f64_tan: jit.declare_func_in_func(imports.f64_tan, builder.func),
-        f64_atan2: jit.declare_func_in_func(imports.f64_atan2, builder.func),
-        alloc: jit.declare_func_in_func(imports.alloc, builder.func),
-        drop_table: jit.declare_func_in_func(imports.drop_table, builder.func),
-        drop_heap_ptr: jit.declare_func_in_func(imports.drop_heap_ptr, builder.func),
-        table_new: jit.declare_func_in_func(imports.table_new, builder.func),
-        table_len: jit.declare_func_in_func(imports.table_len, builder.func),
-        buffer_view: jit.declare_func_in_func(imports.buffer_view, builder.func),
-        table_reserve: jit.declare_func_in_func(imports.table_reserve, builder.func),
-        table_contains: jit.declare_func_in_func(imports.table_contains, builder.func),
-        table_insert: jit.declare_func_in_func(imports.table_insert, builder.func),
-        table_try_insert: jit.declare_func_in_func(imports.table_try_insert, builder.func),
-        table_get: jit.declare_func_in_func(imports.table_get, builder.func),
-        table_get_mut: jit.declare_func_in_func(imports.table_get_mut, builder.func),
-        table_get_at: jit.declare_func_in_func(imports.table_get_at, builder.func),
-        table_handle_at: jit.declare_func_in_func(imports.table_handle_at, builder.func),
-        table_set: jit.declare_func_in_func(imports.table_set, builder.func),
-        table_set_at: jit.declare_func_in_func(imports.table_set_at, builder.func),
-        table_remove: jit.declare_func_in_func(imports.table_remove, builder.func),
-        table_swap_remove: jit.declare_func_in_func(imports.table_swap_remove, builder.func),
-        table_retain_mut: jit.declare_func_in_func(imports.table_retain_mut, builder.func),
-        table_pair_mut: jit.declare_func_in_func(imports.table_pair_mut, builder.func),
-        table_for_each_pair_mut: jit.declare_func_in_func(imports.table_for_each_pair_mut, builder.func),
-        capability_call: jit.declare_func_in_func(imports.capability_call, builder.func),
-    };
-
     let mut ro_globals: HashMap<String, cranelift_codegen::ir::GlobalValue> = HashMap::new();
     for (s, did) in &ro_strings {
         ro_globals.insert(s.clone(), jit.declare_data_in_func(*did, builder.func));
@@ -380,10 +220,19 @@ pub fn compile_function(
     let next_depth = builder.ins().iadd_imm_s(saved_depth, 1);
     builder.ins().store(MemFlagsData::new(), next_depth, ctx_ptr, CTX_CALL_DEPTH_OFF);
 
-    // Allocate stack slots for every MIR local.
-    let mut local_slots: Vec<StackSlot> = Vec::with_capacity(mir_func.locals.len());
-    let mut local_sizes: Vec<u32> = Vec::with_capacity(mir_func.locals.len());
-    for local in &mir_func.locals {
+    // Live-edit literals are read-only operands backed by this epoch, never
+    // stack destinations. Their layout is fixed by the normalized function.
+    let edit_base = if edit_words == 0 {
+        None
+    } else {
+        let roots = builder.ins().load(ptr_ty, MemFlagsData::new(), ctx_ptr, crate::trampoline::CTX_EDIT_WORDS_OFF);
+        let offset = i32::try_from(mir_func.id.index() * 8).map_err(|_| "too many JIT functions")?;
+        Some(builder.ins().load(ptr_ty, MemFlagsData::new(), roots, offset))
+    };
+    let locals = &mir_func.locals[..mir_func.locals.len() - edit_words];
+    let mut local_slots: Vec<StackSlot> = Vec::with_capacity(locals.len());
+    let mut local_sizes: Vec<u32> = Vec::with_capacity(locals.len());
+    for local in locals {
         let sz = type_size_abi(mir_module, &local.ty)?;
         let alloc_sz = stack_slot_size(mir_module, &local.ty)?;
         let ss = builder.create_sized_stack_slot(StackSlotData::new(
@@ -408,7 +257,7 @@ pub fn compile_function(
         }
     }
     // Zero-initialize non-parameter locals so drops on uninitialized/moved slots are safe.
-    for i in mir_func.param_count..mir_func.locals.len() {
+    for i in mir_func.param_count..locals.len() {
         let sz = local_sizes[i];
         if sz > 0 {
             let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
@@ -428,6 +277,7 @@ pub fn compile_function(
         .ok_or_else(|| format!("invalid entry block {:?} in `{}`", mir_func.entry_block, mir_func.name))?;
     builder.ins().jump(entry_target, &[]);
 
+    let config = jit.target_config();
     let mut lowerer = FnLowerer {
         builder,
         module: mir_module,
@@ -436,10 +286,11 @@ pub fn compile_function(
         ctx_ptr,
         ret_ptr,
         saved_depth,
+        edit_base,
         local_slots,
         local_sizes,
         mir_blocks,
-        imports: import_refs,
+        calls: Calls::new(jit, imports),
         indirect_sig_ref,
         ro_globals,
         literal_globals,
@@ -464,60 +315,13 @@ pub fn compile_function(
     }
 
     lowerer.builder.seal_all_blocks();
-    lowerer.builder.finalize(jit.target_config());
+    lowerer.builder.finalize(config);
 
     jit.define_function(cl_fid, &mut ctx)
         .map_err(|e| format!("Cranelift compile failed for `{}`: {:?}", mir_func.name, e))?;
     jit.clear_context(&mut ctx);
 
     Ok(cl_fid)
-}
-
-struct FnRuntimeRefs {
-    read_global: cranelift_codegen::ir::FuncRef,
-    write_global: cranelift_codegen::ir::FuncRef,
-    f32_min: cranelift_codegen::ir::FuncRef,
-    f32_max: cranelift_codegen::ir::FuncRef,
-    f32_pow: cranelift_codegen::ir::FuncRef,
-    f32_round: cranelift_codegen::ir::FuncRef,
-    f32_sin: cranelift_codegen::ir::FuncRef,
-    f32_cos: cranelift_codegen::ir::FuncRef,
-    f32_exp: cranelift_codegen::ir::FuncRef,
-    f32_log: cranelift_codegen::ir::FuncRef,
-    f32_tan: cranelift_codegen::ir::FuncRef,
-    f32_atan2: cranelift_codegen::ir::FuncRef,
-    f64_min: cranelift_codegen::ir::FuncRef,
-    f64_max: cranelift_codegen::ir::FuncRef,
-    f64_pow: cranelift_codegen::ir::FuncRef,
-    f64_round: cranelift_codegen::ir::FuncRef,
-    f64_sin: cranelift_codegen::ir::FuncRef,
-    f64_cos: cranelift_codegen::ir::FuncRef,
-    f64_exp: cranelift_codegen::ir::FuncRef,
-    f64_log: cranelift_codegen::ir::FuncRef,
-    f64_tan: cranelift_codegen::ir::FuncRef,
-    f64_atan2: cranelift_codegen::ir::FuncRef,
-    alloc: cranelift_codegen::ir::FuncRef,
-    drop_table: cranelift_codegen::ir::FuncRef,
-    drop_heap_ptr: cranelift_codegen::ir::FuncRef,
-    table_new: cranelift_codegen::ir::FuncRef,
-    table_len: cranelift_codegen::ir::FuncRef,
-    buffer_view: cranelift_codegen::ir::FuncRef,
-    table_reserve: cranelift_codegen::ir::FuncRef,
-    table_contains: cranelift_codegen::ir::FuncRef,
-    table_insert: cranelift_codegen::ir::FuncRef,
-    table_try_insert: cranelift_codegen::ir::FuncRef,
-    table_get: cranelift_codegen::ir::FuncRef,
-    table_get_mut: cranelift_codegen::ir::FuncRef,
-    table_get_at: cranelift_codegen::ir::FuncRef,
-    table_handle_at: cranelift_codegen::ir::FuncRef,
-    table_set: cranelift_codegen::ir::FuncRef,
-    table_set_at: cranelift_codegen::ir::FuncRef,
-    table_remove: cranelift_codegen::ir::FuncRef,
-    table_swap_remove: cranelift_codegen::ir::FuncRef,
-    table_retain_mut: cranelift_codegen::ir::FuncRef,
-    table_pair_mut: cranelift_codegen::ir::FuncRef,
-    table_for_each_pair_mut: cranelift_codegen::ir::FuncRef,
-    capability_call: cranelift_codegen::ir::FuncRef,
 }
 
 struct FnLowerer<'a, 'f> {
@@ -528,10 +332,11 @@ struct FnLowerer<'a, 'f> {
     ctx_ptr: ClValue,
     ret_ptr: ClValue,
     saved_depth: ClValue,
+    edit_base: Option<ClValue>,
     local_slots: Vec<StackSlot>,
     local_sizes: Vec<u32>,
     mir_blocks: Vec<Block>,
-    imports: FnRuntimeRefs,
+    calls: Calls<'a>,
     indirect_sig_ref: SigRef,
     literal_globals: HashMap<Vec<u8>, cranelift_codegen::ir::GlobalValue>,
     ro_globals: HashMap<String, cranelift_codegen::ir::GlobalValue>,
@@ -622,6 +427,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             .get(place.local.index())
             .ok_or_else(|| format!("invalid local {:?}", place.local))?;
         let mut cur_ty = local_decl.ty.clone();
+        if let Some(index) = place.local.index().checked_sub(self.local_slots.len()) {
+            let base = self.edit_base.ok_or("missing edit input block")?;
+            let offset = (index as i64) * 8;
+            let addr = self.builder.ins().iadd_imm_s(base, offset);
+            return Ok((addr, cur_ty));
+        }
         let mut addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[place.local.index()], 0);
         let mut active_variant: Option<u32> = None;
 
@@ -869,7 +680,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     emit_memcpy(&mut self.builder, dst_addr, src_addr, sz);
                 }
                 if matches!(op, Operand::Move(_)) {
-                    self.emit_zero_moved_at(src_addr, &ty);
+                    self.emit_zero_moved_at(src_addr, &ty)?;
                 }
                 Ok(ty)
             }
@@ -901,7 +712,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (addr, ty) = self.compute_place_addr(p, span)?;
                 let v = self.load_scalar(addr, &ty);
                 if matches!(op, Operand::Move(_)) {
-                    self.emit_zero_moved_at(addr, &ty);
+                    self.emit_zero_moved_at(addr, &ty)?;
                 }
                 Ok((v, ty))
             }
@@ -909,36 +720,33 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     /// Clears owned `Table` handles and mutable `Ref` slots at `addr` after a move.
-    fn emit_zero_moved_at(&mut self, addr: ClValue, ty: &Type) {
-        self.emit_table_action_at(addr, ty, None);
+    fn emit_zero_moved_at(&mut self, addr: ClValue, ty: &Type) -> Result<(), String> {
+        self.emit_table_action_at(addr, ty, None)
     }
 
-    fn emit_drop_at(&mut self, addr: ClValue, ty: &Type, span: Span) {
-        self.emit_table_action_at(addr, ty, Some(span));
+    fn emit_drop_at(&mut self, addr: ClValue, ty: &Type, span: Span) -> Result<(), String> {
+        self.emit_table_action_at(addr, ty, Some(span))
     }
 
     /// Recursively clears (`drop_span == None`) or drops (`drop_span == Some(span)`)
     /// owned `Table` handles (including arbitrarily nested `Struct`/`Tuple`/`Array`/`Enum`
     /// fields) and mutable `Ref` slots at `addr`.
-    fn emit_table_action_at(&mut self, addr: ClValue, ty: &Type, drop_span: Option<Span>) {
+    fn emit_table_action_at(&mut self, addr: ClValue, ty: &Type, drop_span: Option<Span>) -> Result<(), String> {
         if matches!(ty, Type::Ref { mutable: true, .. }) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             if let Some(span) = drop_span {
                 let ptr_val = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                 self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.imports.drop_heap_ptr, &[self.ctx_ptr, ptr_val]);
+                let call = self.runtime_call(Helper::DropHeapPtr, &[self.ctx_ptr, ptr_val])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
             } else {
                 self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
             }
-            return;
+            return Ok(());
         }
         if !type_contains_table(self.module, ty) {
-            return;
+            return Ok(());
         }
         match ty {
             Type::Table(_) => {
@@ -946,10 +754,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 if let Some(span) = drop_span {
                     let h = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
-                    let call = self
-                        .builder
-                        .ins()
-                        .call(self.imports.drop_table, &[self.ctx_ptr, h]);
+                    let call = self.runtime_call(Helper::DropTable, &[self.ctx_ptr, h])?;
                     let status = self.builder.inst_results(call)[0];
                     self.emit_check_status(status, span);
                 } else {
@@ -961,7 +766,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.module.structs.get(sid.index()).cloned(),
                     compute_struct_layout(self.module, *sid, LayoutRule::Abi),
                 ) else {
-                    return;
+                    return Ok(());
                 };
                 for (field, fl) in def.fields.iter().zip(layout.fields.iter()) {
                     if type_contains_table(self.module, &field.ty) {
@@ -970,7 +775,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         } else {
                             self.builder.ins().iadd_imm_s(addr, fl.offset as i64)
                         };
-                        self.emit_table_action_at(faddr, &field.ty, drop_span);
+                        self.emit_table_action_at(faddr, &field.ty, drop_span)?;
                     }
                 }
             }
@@ -985,7 +790,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             } else {
                                 self.builder.ins().iadd_imm_s(addr, off as i64)
                             };
-                            self.emit_table_action_at(eaddr, elem, drop_span);
+                            self.emit_table_action_at(eaddr, elem, drop_span)?;
                         }
                         off = off.saturating_add(s);
                     }
@@ -1000,7 +805,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         } else {
                             self.builder.ins().iadd_imm_s(addr, off as i64)
                         };
-                        self.emit_table_action_at(eaddr, elem, drop_span);
+                        self.emit_table_action_at(eaddr, elem, drop_span)?;
                     }
                 }
             }
@@ -1009,7 +814,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.module.enums.get(eid.index()).cloned(),
                     compute_enum_layout(self.module, *eid),
                 ) else {
-                    return;
+                    return Ok(());
                 };
                 let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 let tag64 = self.builder.ins().uextend(types::I64, tag);
@@ -1029,7 +834,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     for (pty, off) in payload.iter().zip(offsets.iter()) {
                         if type_contains_table(self.module, pty) {
                             let paddr = self.builder.ins().iadd_imm_s(addr, *off as i64);
-                            self.emit_table_action_at(paddr, pty, drop_span);
+                            self.emit_table_action_at(paddr, pty, drop_span)?;
                         }
                     }
                     self.builder.ins().jump(done_blk, &[]);
@@ -1038,6 +843,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Lowers a statement; returns `true` if execution definitely trapped/terminated early.
@@ -1055,7 +861,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Statement::StorageDead { local, span } => {
                 let ty = self.func.locals[local.index()].ty.clone();
                 let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
-                self.emit_drop_at(addr, &ty, *span);
+                self.emit_drop_at(addr, &ty, *span)?;
                 let sz = self.local_sizes[local.index()];
                 if sz > 0 {
                     emit_memzero(&mut self.builder, addr, sz);
@@ -1064,7 +870,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Statement::Drop { place, span } => {
                 let (addr, ty) = self.compute_place_addr(place, *span)?;
-                self.emit_drop_at(addr, &ty, *span);
+                self.emit_drop_at(addr, &ty, *span)?;
                 Ok(false)
             }
             Statement::Assert { cond, code, span } => {
@@ -1097,10 +903,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let sz = type_size_abi(self.module, &ty)?;
                 let gid_val = self.builder.ins().iconst(types::I32, global.0 as i64);
                 let sz_val = self.builder.ins().iconst(types::I32, sz as i64);
-                let call = self.builder.ins().call(
-                    self.imports.write_global,
+                let call = self.runtime_call(
+                    Helper::WriteGlobal,
                     &[self.ctx_ptr, gid_val, tmp_addr, sz_val],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1108,10 +914,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Statement::TableReserve { table, additional, span } => {
                 let tbl_handle = self.load_table_handle(table, *span)?;
                 let (add_val, _) = self.eval_operand_scalar(additional, *span)?;
-                let call = self.builder.ins().call(
-                    self.imports.table_reserve,
+                let call = self.runtime_call(
+                    Helper::TableReserve,
                     &[self.ctx_ptr, tbl_handle, add_val],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1121,10 +927,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (h_addr, _) = self.eval_operand_temp(handle, *span)?;
                 let (v_addr, v_ty) = self.eval_operand_temp(value, *span)?;
                 let v_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, &v_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_set,
+                let call = self.runtime_call(
+                    Helper::TableSet,
                     &[self.ctx_ptr, tbl_handle, h_addr, v_addr, v_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1134,10 +940,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (idx_val, _) = self.eval_operand_scalar(dense_index, *span)?;
                 let (v_addr, v_ty) = self.eval_operand_temp(value, *span)?;
                 let v_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, &v_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_set_at,
+                let call = self.runtime_call(
+                    Helper::TableSetAt,
                     &[self.ctx_ptr, tbl_handle, idx_val, v_addr, v_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1154,10 +960,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let tbl_handle = self.load_table_handle(table, *span)?;
                 let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
                 let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_retain_mut,
+                let call = self.runtime_call(
+                    Helper::TableRetainMut,
                     &[self.ctx_ptr, tbl_handle, cb_id, extra_ptr, extra_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1168,10 +974,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (hb_addr, _) = self.eval_operand_temp(handle_b, *span)?;
                 let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
                 let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_pair_mut,
+                let call = self.runtime_call(
+                    Helper::TablePairMut,
                     &[self.ctx_ptr, tbl_handle, ha_addr, hb_addr, cb_id, extra_ptr, extra_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1180,10 +986,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let tbl_handle = self.load_table_handle(table, *span)?;
                 let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
                 let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_for_each_pair_mut,
+                let call = self.runtime_call(
+                    Helper::TableForEachPairMut,
                     &[self.ctx_ptr, tbl_handle, cb_id, extra_ptr, extra_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
                 Ok(false)
@@ -1220,8 +1026,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     )
                 };
 
-                let call = self.builder.ins().call(
-                    self.imports.capability_call,
+                let call = self.runtime_call(
+                    Helper::CapabilityCall,
                     &[
                         self.ctx_ptr,
                         cap_ptr,
@@ -1235,7 +1041,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         out_ptr,
                         out_len,
                     ],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, *span);
 
@@ -1262,14 +1068,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         let (h_addr, _) = self.eval_operand_temp(handle, span)?;
         let (_, out_bool) = self.temp_slot(1);
         let func_ref = if is_swap {
-            self.imports.table_swap_remove
+            Helper::TableSwapRemove
         } else {
-            self.imports.table_remove
+            Helper::TableRemove
         };
-        let call = self
-            .builder
-            .ins()
-            .call(func_ref, &[self.ctx_ptr, tbl_handle, h_addr, out_bool]);
+        let call = self.runtime_call(func_ref, &[self.ctx_ptr, tbl_handle, h_addr, out_bool])?;
         let status = self.builder.inst_results(call)[0];
         self.emit_check_status(status, span);
         if let Some(d) = dst {
@@ -1544,7 +1347,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     }
                     Type::Table(_) => {
                         let th = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
-                        let call = self.builder.ins().call(self.imports.table_len, &[self.ctx_ptr, th, dst_addr]);
+                        let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
                         let status = self.builder.inst_results(call)[0];
                         self.emit_check_status(status, span);
                     }
@@ -1556,10 +1359,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let sz = type_size_abi(self.module, dst_ty)?;
                 let gid_val = self.builder.ins().iconst(types::I32, gid.0 as i64);
                 let sz_val = self.builder.ins().iconst(types::I32, sz as i64);
-                let call = self.builder.ins().call(
-                    self.imports.read_global,
+                let call = self.runtime_call(
+                    Helper::ReadGlobal,
                     &[self.ctx_ptr, gid_val, dst_addr, sz_val],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1568,30 +1371,24 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
                 let (cap_val, _) = self.eval_operand_scalar(capacity, span)?;
                 let tid_val = self.builder.ins().iconst(types::I32, table_id.0 as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_new,
+                let call = self.runtime_call(
+                    Helper::TableNew,
                     &[self.ctx_ptr, tid_val, cap_val, dst_addr],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
             }
             Rvalue::BufferView { table, .. } => {
                 let th = self.load_table_handle(table, span)?;
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.imports.buffer_view, &[self.ctx_ptr, th, dst_addr]);
+                let call = self.runtime_call(Helper::BufferView, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
             }
             Rvalue::TableLen { table } => {
                 let th = self.load_table_handle(table, span)?;
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.imports.table_len, &[self.ctx_ptr, th, dst_addr]);
+                let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1599,10 +1396,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::TableContains { table, handle } => {
                 let th = self.load_table_handle(table, span)?;
                 let (h_addr, _) = self.eval_operand_temp(handle, span)?;
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.imports.table_contains, &[self.ctx_ptr, th, h_addr, dst_addr]);
+                let call = self.runtime_call(Helper::TableContains, &[self.ctx_ptr, th, h_addr, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1611,10 +1405,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let th = self.load_table_handle(table, span)?;
                 let (v_addr, v_ty) = self.eval_operand_temp(value, span)?;
                 let v_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, &v_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_insert,
+                let call = self.runtime_call(
+                    Helper::TableInsert,
                     &[self.ctx_ptr, th, v_addr, v_len, dst_addr],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1625,10 +1419,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let v_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, &v_ty)? as i64);
                 let eid = self.builder.ins().iconst(types::I32, result_enum.0 as i64);
                 let out_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, dst_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_try_insert,
+                let call = self.runtime_call(
+                    Helper::TableTryInsert,
                     &[self.ctx_ptr, th, v_addr, v_len, eid, dst_addr, out_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1637,10 +1431,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let th = self.load_table_handle(table, span)?;
                 let (h_addr, _) = self.eval_operand_temp(handle, span)?;
                 let out_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, dst_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_get,
+                let call = self.runtime_call(
+                    Helper::TableGet,
                     &[self.ctx_ptr, th, h_addr, dst_addr, out_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1648,10 +1442,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::TableGetMut { table, handle } => {
                 let th = self.load_table_handle(table, span)?;
                 let (h_addr, _) = self.eval_operand_temp(handle, span)?;
-                let call = self.builder.ins().call(
-                    self.imports.table_get_mut,
+                let call = self.runtime_call(
+                    Helper::TableGetMut,
                     &[self.ctx_ptr, th, h_addr, dst_addr],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1660,10 +1454,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let th = self.load_table_handle(table, span)?;
                 let (idx_val, _) = self.eval_operand_scalar(dense_index, span)?;
                 let out_len = self.builder.ins().iconst(types::I32, type_size_abi(self.module, dst_ty)? as i64);
-                let call = self.builder.ins().call(
-                    self.imports.table_get_at,
+                let call = self.runtime_call(
+                    Helper::TableGetAt,
                     &[self.ctx_ptr, th, idx_val, dst_addr, out_len],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1671,10 +1465,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::TableHandleAt { table, dense_index } => {
                 let th = self.load_table_handle(table, span)?;
                 let (idx_val, _) = self.eval_operand_scalar(dense_index, span)?;
-                let call = self.builder.ins().call(
-                    self.imports.table_handle_at,
+                let call = self.runtime_call(
+                    Helper::TableHandleAt,
                     &[self.ctx_ptr, th, idx_val, dst_addr],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -1683,10 +1477,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let tid = *self.alloc_type_ids.get(ty).ok_or("missing alloc type id")?;
                 let tid_val = self.builder.ins().iconst(types::I32, tid as i64);
                 let (cnt_val, _) = self.eval_operand_scalar(count, span)?;
-                let call = self.builder.ins().call(
-                    self.imports.alloc,
+                let call = self.runtime_call(
+                    Helper::Alloc,
                     &[self.ctx_ptr, tid_val, cnt_val, dst_addr],
-                );
+                )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())
@@ -2157,29 +1951,29 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
 
                 self.builder.switch_to_block(nan);
                 let fref = match (op, ty) {
-                    (BinOp::FMin, Type::F32) => self.imports.f32_min,
-                    (BinOp::FMin, _) => self.imports.f64_min,
-                    (BinOp::FMax, Type::F32) => self.imports.f32_max,
-                    _ => self.imports.f64_max,
+                    (BinOp::FMin, Type::F32) => Helper::F32Min,
+                    (BinOp::FMin, _) => Helper::F64Min,
+                    (BinOp::FMax, Type::F32) => Helper::F32Max,
+                    _ => Helper::F64Max,
                 };
-                let call = self.builder.ins().call(fref, &[l, r]);
+                let call = self.runtime_call(fref, &[l, r])?;
                 let value = self.builder.inst_results(call)[0];
                 self.builder.ins().jump(done, &[value.into()]);
                 self.builder.switch_to_block(done);
                 (result, ty.clone())
             }
             BinOp::FAtan2 => {
-                let fref = if *ty == Type::F32 { self.imports.f32_atan2 } else { self.imports.f64_atan2 };
-                let call = self.builder.ins().call(fref, &[l, r]);
+                let fref = if *ty == Type::F32 { Helper::F32Atan2 } else { Helper::F64Atan2 };
+                let call = self.runtime_call(fref, &[l, r])?;
                 (self.builder.inst_results(call)[0], ty.clone())
             }
             BinOp::FPow => {
                 let fref = if *ty == Type::F32 {
-                    self.imports.f32_pow
+                    Helper::F32Pow
                 } else {
-                    self.imports.f64_pow
+                    Helper::F64Pow
                 };
-                let call = self.builder.ins().call(fref, &[l, r]);
+                let call = self.runtime_call(fref, &[l, r])?;
                 (self.builder.inst_results(call)[0], ty.clone())
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -2281,21 +2075,21 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     UnOp::FCeil => self.builder.ins().ceil(v),
                     UnOp::FExp | UnOp::FLog | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
                         let fref = match (op, &ty) {
-                            (UnOp::FExp, Type::F32) => self.imports.f32_exp,
-                            (UnOp::FExp, Type::F64) => self.imports.f64_exp,
-                            (UnOp::FLog, Type::F32) => self.imports.f32_log,
-                            (UnOp::FLog, Type::F64) => self.imports.f64_log,
-                            (UnOp::FTan, Type::F32) => self.imports.f32_tan,
-                            (UnOp::FTan, Type::F64) => self.imports.f64_tan,
-                            (UnOp::FRound, Type::F32) => self.imports.f32_round,
-                            (UnOp::FRound, Type::F64) => self.imports.f64_round,
-                            (UnOp::FSin, Type::F32) => self.imports.f32_sin,
-                            (UnOp::FSin, Type::F64) => self.imports.f64_sin,
-                            (UnOp::FCos, Type::F32) => self.imports.f32_cos,
-                            (UnOp::FCos, Type::F64) => self.imports.f64_cos,
+                            (UnOp::FExp, Type::F32) => Helper::F32Exp,
+                            (UnOp::FExp, Type::F64) => Helper::F64Exp,
+                            (UnOp::FLog, Type::F32) => Helper::F32Log,
+                            (UnOp::FLog, Type::F64) => Helper::F64Log,
+                            (UnOp::FTan, Type::F32) => Helper::F32Tan,
+                            (UnOp::FTan, Type::F64) => Helper::F64Tan,
+                            (UnOp::FRound, Type::F32) => Helper::F32Round,
+                            (UnOp::FRound, Type::F64) => Helper::F64Round,
+                            (UnOp::FSin, Type::F32) => Helper::F32Sin,
+                            (UnOp::FSin, Type::F64) => Helper::F64Sin,
+                            (UnOp::FCos, Type::F32) => Helper::F32Cos,
+                            (UnOp::FCos, Type::F64) => Helper::F64Cos,
                             _ => unreachable!("verified float operand"),
                         };
-                        let call = self.builder.ins().call(fref, &[v]);
+                        let call = self.runtime_call(fref, &[v])?;
                         self.builder.inst_results(call)[0]
                     }
                     UnOp::Not => self.builder.ins().bxor_imm_s(v, 1),
