@@ -18,7 +18,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | --- | --- | --- |
 | 01 | Implemented, independent audit open | Reproduce clean v0.2 versus candidate benchmarks with pinned binaries and raw replay. Schema 5 preserves exact primary probabilities and explicit unavailable slots; formal comparisons still need approval and fresh baselines. |
 | 02 | Completed compiled-WASM gate | Keep its 32 cases in CI. |
-| 03 | Development contracts, evaluator and exact W2/W3 field parity implemented; freeze open | The [full field sweep](docs/v0.3-field-parity-evidence.json) matched 550 cases and 55,569,504 words, including handle lookups and a rejected one-bit control. Complete independent method review, W7–W9 registration and fresh matched baselines before formal trials. |
+| 03 | Development contracts, evaluator and exact W2/W3 field parity implemented; freeze open | The [full field sweep](docs/v0.3-field-parity-evidence.json) matched 550 cases and 55,569,504 words, including handle lookups and a rejected one-bit control. The [scoped independent review](docs/v0.3-field-parity-review.md) covers this parity method. Complete W7–W9 registration, external method approval and fresh matched baselines before formal trials. |
 | 04 | Corpus and historical reductions implemented, review open | Review the [trust inventory](docs/v0.3-trust-inventory.md) independently and verify timing on a dedicated host. |
 | 05–07 | Waiting for independent benchmark and safety review | Preserve the preregistered comparison and isolate each optimization. |
 | 08 | [Release ledgers and reachability controls](docs/v0.3-release-size.md) | Reconcile remaining unattributed bytes and repeat across platforms. |
@@ -26,7 +26,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 11, 13 | [Bounded native importer](docs/v0.3-native-importer.md) | Repeat worker, memory and throughput trials on independent hosts. |
 | 12 | [Vendoring](docs/v0.3-offline-packages.md) and [upgrades](docs/v0.3-upgrade.md) | Independent package compatibility trials. |
 | 14–15 | [Service and failure model](docs/v0.3-order-service.md) verified fixed-identity replies on both hosts. Only 11/40 Mac and 21/40 Linux runs met both original gates. No complete pair set qualified. A focused allocation and cancellation fix is committed. | Investigate rising Linux RSS and socket disconnects. Repeat on an isolated host after method registration. Physical power loss remains untested. |
-| 16–17 | [Editing](docs/v0.3-incremental.md) and [debugging](docs/v0.3-debugging.md) | Reduce large-file latency and extend debugger coverage. |
+| 16–17 | [Verified MIR reuse](docs/v0.3-incremental.md) and [source debugging](docs/v0.3-debugging.md) implemented | Run the 1,000-edit candidate trial, overlapping-edit/LSP comparison, isolated peak-memory measurement and final debugger gate. |
 | 18 | Compiled [CLI and editor parity](docs/v0.3-cost-api.md), ELF and WebAssembly body sizes | Inlining and missing symbol extents still limit attribution. |
 | 19 | [Offline Linux kit](docs/v0.3-install.md) | Two independent install and shipping exercises. |
 | 20 | [Lens native clients](docs/v0.3-lens-native.md) and offline browser | Repeat full workload and deployment comparisons. |
