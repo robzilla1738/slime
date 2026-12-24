@@ -1,7 +1,7 @@
 //! Matched optimized Rust reference kernels for Slime v0.3 Frozen Contracts (`v0.3-contract-1`):
 //! - W3 · Dense Particles (`rust_aos`, `rust_vec_soa`, `rust_scalar_soa`, `rust_id_soa`)
 //! - W2 · Stable Table Filtering (`rust_aos`, `rust_scalar_soa`, `rust_handle_soa`)
-//! - W4 · Split Order Policy (`rust_w4_decide_only`, `rust_w4_combined_legacy`)
+//! - W4 · Split Order Policy (decision kernel, legacy, CSV parser)
 //!
 //! Compiled strictly with: `rustc --crate-type=staticlib -C opt-level=3 -C overflow-checks=on`
 //! (zero redundant `-O`, matching Slime's checked integer arithmetic & IEEE-754 float semantics).
@@ -967,4 +967,140 @@ pub extern "C" fn rust_w2_handle_soa_combined(n: u32, pct: u32, pattern: u32, se
         rust_w2_handle_soa_free(world);
         checksum
     }
+}
+
+#[repr(C)]
+pub struct W4Slice<T> {
+    data: *const T,
+    len: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct W4Parsed {
+    inserted: i64,
+    unchanged: i64,
+    rejected: i64,
+    conflicts: i64,
+    parse_errors: i64,
+    overflow_flags: i64,
+    total_cents: i64,
+    legacy_delta_cents: i64,
+    record_num: u64,
+    byte_start: u64,
+    byte_end: u64,
+    field: u64,
+    kind: u64,
+}
+
+struct CsvError {
+    range: std::ops::Range<usize>,
+    field: u64,
+    kind: u64,
+}
+
+fn magnitude(bytes: &[u8], start: usize, field: u64, limit: u64) -> Result<u64, CsvError> {
+    let range = start..start + bytes.len();
+    if bytes.is_empty() {
+        return Err(CsvError { range, field, kind: 1 });
+    }
+    let mut value = 0u64;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if !byte.is_ascii_digit() {
+            return Err(CsvError { range: start+i..start+i+1, field, kind: 4 });
+        }
+        let digit = u64::from(byte - b'0');
+        if value > (limit - digit) / 10 {
+            return Err(CsvError { range, field, kind: 5 });
+        }
+        value = value * 10 + digit;
+    }
+    Ok(value)
+}
+
+fn parse_order(line: &[u8]) -> Result<Order, CsvError> {
+    let record_error = |kind, start| CsvError { range: start..line.len(), field: 0, kind };
+    if line.is_empty() {
+        return Err(record_error(1, 0));
+    }
+    if line.len() > 64 {
+        return Err(record_error(6, 0));
+    }
+    let mut commas = line.iter().enumerate().filter(|(_, byte)| **byte == b',');
+    let (comma, _) = commas.next().ok_or_else(|| record_error(2, 0))?;
+    if let Some((second, _)) = commas.next() {
+        return Err(record_error(3, second));
+    }
+    let id = magnitude(&line[..comma], 0, 1, u64::MAX)?;
+    let amount = &line[comma + 1..];
+    let cents = if let Some(digits) = amount.strip_prefix(b"-") {
+        if digits.is_empty() {
+            return Err(CsvError { range: comma + 1..line.len(), field: 2, kind: 4 });
+        }
+        let value = magnitude(digits, comma + 2, 2, i64::MIN.unsigned_abs())?;
+        (value as i64).wrapping_neg()
+    } else {
+        magnitude(amount, comma + 1, 2, i64::MAX as u64)? as i64
+    };
+    Ok(Order { _id: id, cents })
+}
+
+fn accumulate(sum: &mut i64, value: i64, flags: &mut i64, bit: i64) {
+    if *flags & bit == 0 {
+        match sum.checked_add(value) {
+            Some(next) => *sum = next,
+            None => *flags |= bit,
+        }
+    }
+}
+
+/// # Safety
+/// Both slices must be valid, aligned and readable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn rust_w4_parse_and_decide(
+    bytes: W4Slice<u8>,
+    prior: W4Slice<i64>,
+) -> W4Parsed {
+    let bytes = std::slice::from_raw_parts(bytes.data, bytes.len);
+    let prior = std::slice::from_raw_parts(prior.data, prior.len);
+    let mut out = W4Parsed::default();
+    let mut start = 0;
+    for (index, raw) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        let line = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
+        match parse_order(line) {
+            Ok(row) => {
+                let old = if row._id < prior.len() as u64 {
+                    prior[row._id as usize]
+                } else {
+                    -1
+                };
+                let cents = row.cents;
+                match decide_v03(row, u32::from(old >= 0), old) {
+                    DecisionV03::Insert => {
+                        out.inserted += 1;
+                        accumulate(&mut out.total_cents, cents, &mut out.overflow_flags, 1);
+                    }
+                    DecisionV03::Unchanged => out.unchanged += 1,
+                    DecisionV03::RejectNegative => out.rejected += 1,
+                    DecisionV03::ReviewConflict => {
+                        out.conflicts += 1;
+                        accumulate(&mut out.legacy_delta_cents, old - cents, &mut out.overflow_flags, 2);
+                    }
+                    DecisionV03::RejectMalformed => out.parse_errors += 1,
+                }
+            }
+            Err(err) => {
+                out.parse_errors += 1;
+                if out.record_num == 0 {
+                    out.record_num = index as u64 + 1;
+                    out.byte_start = (start + err.range.start) as u64;
+                    out.byte_end = (start + err.range.end) as u64;
+                    out.field = err.field;
+                    out.kind = err.kind;
+                }
+            }
+        }
+        start += raw.len();
+    }
+    out
 }

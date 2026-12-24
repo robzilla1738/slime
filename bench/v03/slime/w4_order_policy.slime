@@ -211,3 +211,153 @@ pub fn w4_combined_legacy(n: u32, seed: u32) -> i64 {
         .wrapping_add(conflicts.wrapping_mul(11i64))
         .wrapping_add(total_cents)
 }
+
+/// The first eight fields form the registered tuple. Error coordinates use
+/// one-based record numbers and zero-based, half-open absolute byte ranges.
+/// Field codes: 0 record, 1 ID, 2 cents. Kind codes: 1 empty, 2 missing comma,
+/// 3 extra field, 4 invalid digit, 5 numeric overflow, 6 over 64 bytes.
+@copy
+pub struct W4Parsed {
+    pub inserted: i64,
+    pub unchanged: i64,
+    pub rejected: i64,
+    pub conflicts: i64,
+    pub parse_errors: i64,
+    pub overflow_flags: i64,
+    pub total_cents: i64,
+    pub legacy_delta_cents: i64,
+    pub record_num: u64,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub field: u64,
+    pub kind: u64,
+}
+
+@copy
+struct CsvError {
+    start: usize,
+    end: usize,
+    field: u64,
+    kind: u64,
+}
+
+@no_alloc
+fn magnitude(bytes: [u8], start: usize, end: usize, field: u64, limit: u64) -> Result<u64, CsvError> {
+    if start == end {
+        return Err(CsvError { start, end, field, kind: 1u64 })
+    }
+    let mut value = 0u64
+    for i in start..end {
+        let b = bytes[i].to_u32()
+        if b < 48u32 || b > 57u32 {
+            return Err(CsvError { start: i, end: i + 1usize, field, kind: 4u64 })
+        }
+        let digit = (b - 48u32).to_u64()
+        if value > (limit - digit) / 10u64 {
+            return Err(CsvError { start, end, field, kind: 5u64 })
+        }
+        value = value * 10u64 + digit
+    }
+    Ok(value)
+}
+
+@no_alloc
+fn read_order(bytes: [u8], start: usize, end: usize) -> Result<Order, CsvError> {
+    if end == start { return Err(CsvError { start, end, field: 0u64, kind: 1u64 }) }
+    if end - start > 64usize { return Err(CsvError { start, end, field: 0u64, kind: 6u64 }) }
+    let mut comma = end
+    for i in start..end {
+        if bytes[i] == 44u8 {
+            if comma != end { return Err(CsvError { start: i, end, field: 0u64, kind: 3u64 }) }
+            comma = i
+        }
+    }
+    if comma == end { return Err(CsvError { start, end, field: 0u64, kind: 2u64 }) }
+    let id = magnitude(bytes, start, comma, 1u64, 18446744073709551615u64)?
+    let amount = comma + 1usize
+    let negative = amount < end && bytes[amount] == 45u8
+    let digits = if negative { amount + 1usize } else { amount }
+    if negative && digits == end {
+        return Err(CsvError { start: amount, end, field: 2u64, kind: 4u64 })
+    }
+    let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let mag = magnitude(bytes, digits, end, 2u64, limit)?
+    let cents = if mag == 9223372036854775808u64 {
+        -9223372036854775807i64 - 1i64
+    } else if negative {
+        -mag.to_i64()
+    } else {
+        mag.to_i64()
+    }
+    Ok(Order { id, cents })
+}
+
+@no_alloc
+fn checked_total(total: i64, increment: i64) -> Option<i64> {
+    if increment > 0i64 && total > 9223372036854775807i64 - increment { return None }
+    if increment < 0i64 && total < -9223372036854775807i64 - 1i64 - increment { return None }
+    Some(total + increment)
+}
+
+/// Parse LF/CRLF orders against an immutable dense ID snapshot. Negative
+/// snapshot entries and absent IDs mean no existing order. On overflow, freeze
+/// just the affected accumulator (bit 0 total, bit 1 delta) and keep counting.
+@export
+@no_alloc
+pub fn w4_parse_and_decide(bytes: [u8], prior: [i64]) -> W4Parsed {
+    let mut out = W4Parsed {
+        inserted: 0i64, unchanged: 0i64, rejected: 0i64, conflicts: 0i64,
+        parse_errors: 0i64, overflow_flags: 0i64, total_cents: 0i64, legacy_delta_cents: 0i64,
+        record_num: 0u64, byte_start: 0u64, byte_end: 0u64, field: 0u64, kind: 0u64,
+    }
+    let mut start = 0usize
+    let mut record = 0u64
+    while start < bytes.len() {
+        record += 1u64
+        let mut next = start
+        while next < bytes.len() && bytes[next] != 10u8 { next += 1usize }
+        let mut end = next
+        if next < bytes.len() && end > start && bytes[end - 1usize] == 13u8 { end -= 1usize }
+        match read_order(bytes, start, end) {
+            Err(error) => {
+                out.parse_errors += 1i64
+                if out.record_num == 0u64 {
+                    out.record_num = record
+                    out.byte_start = error.start.to_u64()
+                    out.byte_end = error.end.to_u64()
+                    out.field = error.field
+                    out.kind = error.kind
+                }
+            },
+            Ok(row) => {
+                let old = if row.id < prior.len().to_u64() { prior[row.id.to_usize()] } else { -1i64 }
+                let flags = if old >= 0i64 { 1u32 } else { 0u32 }
+                match decide_v03(row, flags, old) {
+                    .Insert => {
+                        out.inserted += 1i64
+                        if (out.overflow_flags & 1i64) == 0i64 {
+                            match checked_total(out.total_cents, row.cents) {
+                                Some(v) => { out.total_cents = v },
+                                None => { out.overflow_flags = out.overflow_flags | 1i64 },
+                            }
+                        }
+                    },
+                    .Unchanged => { out.unchanged += 1i64 },
+                    .RejectNegative => { out.rejected += 1i64 },
+                    .ReviewConflict => {
+                        out.conflicts += 1i64
+                        if (out.overflow_flags & 2i64) == 0i64 {
+                            match checked_total(out.legacy_delta_cents, old - row.cents) {
+                                Some(v) => { out.legacy_delta_cents = v },
+                                None => { out.overflow_flags = out.overflow_flags | 2i64 },
+                            }
+                        }
+                    },
+                    .RejectMalformed => { out.parse_errors += 1i64 },
+                }
+            },
+        }
+        start = if next < bytes.len() { next + 1usize } else { next }
+    }
+    out
+}

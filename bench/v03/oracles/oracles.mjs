@@ -426,3 +426,120 @@ export function oracleW6Dijkstra(vCount, edges, source) {
     checksum: hash.toString(),
   };
 }
+
+// The parser oracle uses a one-byte text encoding and arbitrary precision so
+// neither UTF-8 replacement nor machine arithmetic can hide an offset or carry.
+const I64_MAX = (1n << 63n) - 1n;
+const I64_MIN = -1n - I64_MAX;
+const U64_MAX = (1n << 64n) - 1n;
+
+function decimalField(text, start, field, limit) {
+  if (!text.length) return { error: [start, start, field, 1] };
+  const prefix = text.match(/^[0-9]*/)[0];
+  const value = BigInt(prefix);
+  if (value > limit) return { error: [start, start + text.length, field, 5] };
+  if (prefix.length !== text.length) {
+    const pos = start + prefix.length;
+    return { error: [pos, pos + 1, field, 4] };
+  }
+  return { value };
+}
+
+function decodeOrder(line) {
+  if (line.length === 0) return { error: [0, 0, 0, 1] };
+  if (line.length > 64) return { error: [0, line.length, 0, 6] };
+  const [key, amount, extra] = line.split(",");
+  if (amount === undefined) return { error: [0, line.length, 0, 2] };
+  const pos = key.length + 1;
+  if (extra !== undefined) return { error: [pos + amount.length, line.length, 0, 3] };
+  const id = decimalField(key, 0, 1, U64_MAX);
+  if (id.error) return id;
+  if (amount === "-") return { error: [pos, pos + 1, 2, 4] };
+  const negative = amount.startsWith("-");
+  const cents = negative ? decimalField(amount.slice(1), pos + 1, 2, -I64_MIN)
+                         : decimalField(amount, pos, 2, I64_MAX);
+  if (cents.error) return cents;
+  return { id: id.value, cents: negative ? -cents.value : cents.value };
+}
+
+export function oracleW4ParseAndDecide(csv, prior) {
+  if (prior.length % 8 !== 0) throw new Error("invalid W4 i64 snapshot");
+  const lines = csv.toString("latin1").split("\n");
+  const tuple = Array(8).fill(0n);
+  let firstError;
+  let offset = 0;
+  function add(index, increment, bit) {
+    if (tuple[5] & bit) return;
+    const next = tuple[index] + increment;
+    if (next < I64_MIN || next > I64_MAX) tuple[5] |= bit;
+    else tuple[index] = next;
+  }
+  for (let i = 0; i < lines.length && offset < csv.length; i++) {
+    const raw = lines[i];
+    const line = i + 1 < lines.length && raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const { id, cents, error } = decodeOrder(line);
+    if (error) {
+      tuple[4]++;
+      const [start, end, field, kind] = error;
+      firstError ??= [i + 1, offset + start, offset + end, field, kind];
+    } else if (cents < 0n) {
+      tuple[2]++;
+    } else {
+      const old = id < prior.length / 8 ? prior.readBigInt64LE(Number(id) * 8) : -1n;
+      if (old < 0n) {
+        tuple[0]++;
+        add(6, cents, 1n);
+      } else if (old === cents) {
+        tuple[1]++;
+      } else {
+        tuple[3]++;
+        add(7, old - cents, 2n);
+      }
+    }
+    offset += raw.length + 1;
+  }
+  const coordinates = firstError ?? [0, 0, 0, 0, 0];
+  const hash = [...tuple, ...coordinates].reduce((acc, v) => acc * 31n + BigInt(v), 0n);
+  return {
+    tuple: tuple.map(String),
+    first_error: coordinates.map(String),
+    checksum: BigInt.asIntN(64, hash).toString(),
+  };
+}
+
+export function oracleW4ParseFixture(n, skewed, seed) {
+  const thresholds = skewed === 1 ? [70, 90, 94, 98] : [30, 50, 70, 90];
+  let rng = (seed >>> 0) || 2463534242;
+  const lines = [];
+  const prior = Buffer.alloc(n * 8, 255);
+  let bad = 0, bigInserts = 0, bigConflicts = 0;
+  const invalid = ["x,1", "3,4,5", "0", "", "1,9223372036854775808",
+                   ",2", "4,-", "1," + "0".repeat(63), "18446744073709551616,0"];
+  for (let i = 0; i < n; i++) {
+    rng = xorshift32(rng);
+    const bucket = rng % 100;
+    rng = xorshift32(rng);
+    let cents = BigInt(rng & 16383);
+    let old = -1n;
+    // Preserve decision classes while exercising both checked accumulators.
+    const boundary = n >= 4096 && i >= n - 256;
+    if (bucket < thresholds[0]) {
+      if (boundary && bigInserts++ === 0) cents = I64_MAX;
+    } else if (bucket < thresholds[1]) {
+      old = cents;
+    } else if (bucket < thresholds[2]) {
+      old = cents + 25n;
+      if (boundary && bigConflicts++ < 2) {
+        old = 0n;
+        cents = I64_MAX;
+      }
+    } else if (bucket < thresholds[3]) {
+      cents = -cents - 1n;
+    }
+    prior.writeBigInt64LE(old, 8 * i);
+    const row = bucket >= thresholds[3] ? invalid[bad++ % invalid.length] : i + "," + cents;
+    lines.push(row + (i + 1 < n ? (i % 7 === 0 ? "\r\n" : "\n") : ""));
+  }
+  const csv = Buffer.from(lines.join(""));
+  return { csv, prior, ...oracleW4ParseAndDecide(csv, prior) };
+}

@@ -4,6 +4,9 @@
  * Uses `clock_gettime(CLOCK_MONOTONIC)` + `getrusage(RUSAGE_SELF)` (`peak_rss_kb`).
  * Output (K lines for --repeat K): "<checksum_i64> <elapsed_ns_u64> <peak_rss_kb_u64>\n"
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
@@ -15,7 +18,6 @@
 typedef struct { uint64_t words[9]; } SlimeTable72;
 typedef struct { SlimeTable72 t0; } SlimeW3World;
 typedef struct { SlimeTable72 t0; SlimeTable72 t1; } SlimeW2World;
-typedef struct { SlimeTable72 t0; } SlimeW4Batch;
 
 #if defined(V03_W3)
 extern void w3_init_into(SlimeW3World *w, uint32_t n, uint32_t seed);
@@ -78,10 +80,8 @@ extern int32_t rust_w2_handle_soa_checksum_plain(const void *w);
 extern int32_t rust_w2_handle_soa_checksum_handles(const void *w);
 extern void rust_w2_handle_soa_free(void *w);
 #elif defined(V03_W4)
-extern void w4_generate_into(SlimeW4Batch *b, uint32_t n, uint32_t skewed, uint32_t seed);
-extern int64_t w4_decide_only(SlimeW4Batch *b);
-extern int64_t w4_combined_legacy(uint32_t n, uint32_t seed);
-
+#include "w4_order_policy.h"
+extern W4Parsed rust_w4_parse_and_decide(SlimeSlice_U8 bytes, SlimeSlice_I64 prior);
 extern void *rust_w4_generate(uint32_t n, uint32_t skewed, uint32_t seed);
 extern int64_t rust_w4_decide_only(const void *b);
 extern void rust_w4_free(void *b);
@@ -99,8 +99,85 @@ static uint64_t now_ns(void) {
 static uint64_t peak_rss_kb(void) {
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
-    return ru.ru_maxrss > 0 ? (uint64_t)ru.ru_maxrss : 0;
+    uint64_t peak = ru.ru_maxrss > 0 ? (uint64_t)ru.ru_maxrss : 0;
+#ifdef __APPLE__
+    return (peak + 1023) / 1024;
+#else
+    return peak;
+#endif
 }
+
+#if defined(V03_W4)
+static void *read_fixture(const char *path, size_t *size) {
+    FILE *input = fopen(path, "rb");
+    if (!input) return NULL;
+    void *data = NULL;
+    if (fseek(input, 0, SEEK_END) == 0) {
+        long bytes = ftell(input);
+        if (bytes >= 0 && fseek(input, 0, SEEK_SET) == 0) {
+            *size = (size_t)bytes;
+            data = malloc(*size ? *size : 1);
+            if (data && fread(data, 1, *size, input) != *size) {
+                free(data);
+                data = NULL;
+            }
+        }
+    }
+    fclose(input);
+    return data;
+}
+
+static void print_tuple(const int64_t *tuple, const uint64_t *error) {
+    printf("{\"tuple\":[");
+    for (int i = 0; i < 8; i++) printf("%s\"%lld\"", i ? "," : "", (long long)tuple[i]);
+    printf("],\"first_error\":[");
+    for (int i = 0; i < 5; i++) printf("%s\"%llu\"", i ? "," : "", (unsigned long long)error[i]);
+    puts("]}");
+}
+
+static int run_parser(const char *variant, const char *csv, const char *snapshot,
+                      uint32_t repeat, int verify) {
+    W4Parsed (*parse)(SlimeSlice_U8, SlimeSlice_I64);
+    if (strcmp(variant, "slime_native") == 0) parse = w4_parse_and_decide;
+    else if (strcmp(variant, "rust_native") == 0) parse = rust_w4_parse_and_decide;
+    else return 2;
+
+    size_t bytes = 0, prior_bytes = 0;
+    uint8_t *data = read_fixture(csv, &bytes);
+    int64_t *prior = read_fixture(snapshot, &prior_bytes);
+    if (!data || !prior || prior_bytes % sizeof(int64_t)) {
+        fprintf(stderr, "unreadable CSV or invalid i64 snapshot\n");
+        free(data);
+        free(prior);
+        return 2;
+    }
+    SlimeSlice_U8 orders = {data, bytes};
+    SlimeSlice_I64 old = {prior, prior_bytes / sizeof(int64_t)};
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    for (size_t i = 0; i < old.len; i++) prior[i] = (int64_t)__builtin_bswap64((uint64_t)prior[i]);
+#endif
+    for (uint32_t k = 0; k < repeat; k++) {
+        uint64_t start = now_ns();
+        W4Parsed out = parse(orders, old);
+        uint64_t elapsed = now_ns() - start;
+        int64_t tuple[] = {out.inserted, out.unchanged, out.rejected, out.conflicts,
+                           out.parse_errors, out.overflow_flags, out.total_cents, out.legacy_delta_cents};
+        uint64_t error[] = {out.record_num, out.byte_start, out.byte_end, out.field, out.kind};
+        if (verify) {
+            print_tuple(tuple, error);
+        } else {
+            uint64_t checksum = 0;
+            for (int i = 0; i < 8; i++) checksum = checksum * 31 + (uint64_t)tuple[i];
+            for (int i = 0; i < 5; i++) checksum = checksum * 31 + error[i];
+            printf("%lld %llu %llu\n", (long long)checksum, (unsigned long long)elapsed,
+                   (unsigned long long)peak_rss_kb());
+        }
+    }
+    free(data);
+    free(prior);
+    return 0;
+}
+#endif
 
 int main(int argc, char **argv) {
     int argi = 1;
@@ -120,6 +197,13 @@ int main(int argc, char **argv) {
     }
     const char *phase = argv[argi];
     const char *var = argv[argi + 1];
+#if defined(V03_W4)
+    int verify = strcmp(phase, "verify_parse_tuple") == 0;
+    if (verify || strcmp(phase, "parse_and_decide") == 0) {
+        if (argc - argi != 4) return 2;
+        return run_parser(var, argv[argi + 2], argv[argi + 3], repeat, verify);
+    }
+#endif
     uint32_t a0 = (uint32_t)strtoul(argv[argi + 2], NULL, 10);
     uint32_t a1 = (uint32_t)strtoul(argv[argi + 3], NULL, 10);
     uint32_t a2 = (argc - argi >= 5) ? (uint32_t)strtoul(argv[argi + 4], NULL, 10) : 0;
@@ -401,7 +485,7 @@ int main(int argc, char **argv) {
     uint32_t n = a0, skewed = a1, seed = a2;
     if (strcmp(phase, "decision_kernel_only") == 0) {
         if (strcmp(var, "slime_native") == 0) {
-            SlimeW4Batch b; memset(&b, 0, sizeof(b));
+            OrderBatch b; memset(&b, 0, sizeof(b));
             w4_generate_into(&b, n, skewed, seed);
             for (uint32_t k = 0; k < repeat; k++) {
                 uint64_t t0 = now_ns();
