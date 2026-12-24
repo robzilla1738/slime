@@ -10,14 +10,15 @@ struct Manifest: Decodable {
     struct Entry: Decodable {
         let source_name: String
         let shader_name: String
+        let msl_name: String
         let stage: String
     }
     let entry_points: [Entry]
 
-    func entry(_ source: String, stage: String) throws -> String {
+    func entry(_ source: String, stage: String) throws -> Entry {
         let matches = entry_points.filter { $0.source_name == source && $0.stage == stage }
         guard matches.count == 1 else { throw ProbeError("Expected one entry for \(source)") }
-        return matches[0].shader_name
+        return matches[0]
     }
 
     struct Resource: Decodable {
@@ -28,6 +29,35 @@ struct Manifest: Decodable {
         let entries: [String]
     }
     let resources: [Resource]
+
+    struct MetalBinding: Decodable {
+        let entry: String
+        let group: Int
+        let binding: Int
+        let namespace: String
+        let slot: Int
+    }
+    let metal_bindings: [MetalBinding]
+
+    func fragmentSlots(_ fragment: Entry) throws -> [String: Int] {
+        let active = metal_bindings.filter { $0.entry == fragment.msl_name }
+        guard active.count == resources.count, resources.count == 4 else {
+            throw ProbeError("Incomplete fragment binding manifest")
+        }
+        var used = Set<String>()
+        var slots = [String: Int]()
+        for resource in resources {
+            let matches = active.filter { $0.group == resource.group && $0.binding == resource.binding }
+            let namespace = resource.kind.hasSuffix("sampler") ? "sampler" : "texture"
+            guard resource.entries == [fragment.shader_name], slots[resource.name] == nil,
+                  matches.count == 1, let mapping = matches.first, mapping.namespace == namespace,
+                  (0..<2).contains(mapping.slot), used.insert("\(namespace)/\(mapping.slot)").inserted else {
+                throw ProbeError("Invalid Metal mapping for \(resource.name)")
+            }
+            slots[resource.name] = mapping.slot
+        }
+        return slots
+    }
 }
 
 func probe(_ directory: String) throws {
@@ -42,10 +72,11 @@ func probe(_ directory: String) throws {
     }
     let library = try device.makeLibrary(source: source, options: nil)
     let descriptor = MTLRenderPipelineDescriptor()
-    let vertexName = try manifest.entry("cover", stage: "vertex")
-    let fragmentName = try manifest.entry("readback", stage: "fragment")
-    descriptor.vertexFunction = library.makeFunction(name: vertexName)
-    descriptor.fragmentFunction = library.makeFunction(name: fragmentName)
+    let vertexEntry = try manifest.entry("cover", stage: "vertex")
+    let fragmentEntry = try manifest.entry("readback", stage: "fragment")
+    let slots = try manifest.fragmentSlots(fragmentEntry)
+    descriptor.vertexFunction = library.makeFunction(name: vertexEntry.msl_name)
+    descriptor.fragmentFunction = library.makeFunction(name: fragmentEntry.msl_name)
     descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
     let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
     func texture(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> MTLTexture {
@@ -81,27 +112,21 @@ func probe(_ directory: String) throws {
         throw ProbeError("Cannot encode the readback pass")
     }
     draw.setRenderPipelineState(pipeline)
-    // Metal flattens groups independently for each resource namespace.
-    let ordered = manifest.resources.sorted { ($0.group, $0.binding) < ($1.group, $1.binding) }
-    var ti = 0, si = 0
-    for r in ordered {
-        guard r.entries == [fragmentName] else { throw ProbeError("Unexpected use of \(r.name)") }
+    for r in manifest.resources {
+        guard let slot = slots[r.name] else { throw ProbeError("Missing slot for \(r.name)") }
         switch (r.name, r.kind) {
         case ("image", "texture2d<float>"), ("depth", "depth_texture2d"):
-            draw.setFragmentTexture(r.name == "image" ? image : depth, index: ti)
-            ti += 1
+            draw.setFragmentTexture(r.name == "image" ? image : depth, index: slot)
         case ("nearest", "sampler"), ("compare_depth", "comparison_sampler"):
             let desc = MTLSamplerDescriptor()
             if r.kind == "comparison_sampler" { desc.compareFunction = .lessEqual }
             guard let sampler = device.makeSamplerState(descriptor: desc) else {
                 throw ProbeError("Cannot create \(r.name)")
             }
-            draw.setFragmentSamplerState(sampler, index: si)
-            si += 1
+            draw.setFragmentSamplerState(sampler, index: slot)
         default: throw ProbeError("Unexpected resource \(r.name) of type \(r.kind)")
         }
     }
-    guard ti == 2 && si == 2 else { throw ProbeError("Incomplete binding manifest") }
     draw.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     draw.endEncoding()
     commands.commit()
