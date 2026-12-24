@@ -1354,6 +1354,12 @@ fn step_mut<'a>(
     span: Span,
 ) -> Result<&'a mut Value, VmError> {
     for step in steps {
+        // Downcasting validates the tag without changing the base address.
+        // The next field projection selects the active payload slot.
+        if matches!(step, RefStep::Downcast(_)) {
+            step_ref(cur, std::slice::from_ref(step), span)?;
+            continue;
+        }
         match (cur, step) {
             (Value::Struct { fields, .. }, RefStep::Field(i)) => {
                 cur = fields
@@ -1364,16 +1370,6 @@ fn step_mut<'a>(
                 cur = elems
                     .get_mut(*i as usize)
                     .ok_or_else(|| VmError::Runtime("tuple field OOB".into()))?;
-            }
-            (Value::Enum { variant, .. }, RefStep::Downcast(v)) => {
-                if *variant != *v {
-                    return Err(VmError::Trap {
-                        code: TrapCode::InvalidEnumTag,
-                        message: format!("expected variant {}, got {}", v, variant),
-                        span,
-                    });
-                }
-                return Err(VmError::Runtime("unexpected mutable downcast".into()));
             }
             (Value::Enum { payload, .. }, RefStep::Field(i)) => {
                 cur = payload

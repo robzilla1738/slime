@@ -5,7 +5,7 @@ use slime_mir::*;
 use slime_vm::{Value, Vm};
 use std::{fs, process::Command};
 
-fn owners() -> Module {
+fn owners(extract: bool) -> Module {
     let mut m = Module::new("aggregate_drops");
     let span = Span::synthetic();
     let elem = m.add_table_type("items", Type::I32);
@@ -88,6 +88,22 @@ fn owners() -> Module {
             operands: entries,
         },
     });
+    if extract {
+        let idx = f.add_local("idx", Type::U32, false, span);
+        let dst = f.add_local("extracted", Type::Table(elem), false, span);
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(idx),
+            span,
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        });
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(dst),
+            span,
+            rvalue: Rvalue::Use(Operand::Move(
+                Place::local(array).index(idx).downcast(1).field(1),
+            )),
+        });
+    }
     f.block_mut(b).set_term(Terminator::Return {
         value: Operand::Const(ConstValue::I32(0)),
         span,
@@ -100,7 +116,7 @@ fn owners() -> Module {
 
 #[test]
 fn array_of_alternating_enum_payloads_drops_exactly_twice() {
-    check_drops(owners(), "owners", 44);
+    check_drops(owners(false), "owners", 44);
 }
 
 #[test]
@@ -397,4 +413,9 @@ define i32 @probe() {
         );
     }
     fs::remove_dir_all(dir).expect("remove scratch directory");
+}
+
+#[test]
+fn moving_an_active_enum_payload_clears_only_that_slot() {
+    check_drops(owners(true), "payload", 44);
 }
