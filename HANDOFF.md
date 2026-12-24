@@ -2,7 +2,7 @@
 
 **Branch** `main`
 
-**Latest code reviewed for this handoff** `b67e7e8`
+**Latest development checkpoint** `3c15716`
 
 **Stable release** `v0.2.0` at `70c5170`
 
@@ -10,7 +10,14 @@
 
 Start with the [roadmap](docs/v0.3-roadmap.md), [dev.1 verification log](docs/v0.3-dev1-verification.md), [safety evidence](docs/v0.3-safety.md), [benchmark method](docs/v0.3-method.md) and [cost API design](docs/v0.3-cost-api.md). The verification log records test counts, revisions, limits and failed runs. This file is the current work queue. Historical results in the verification log are labeled by revision and must not be treated as a green release result.
 
-## Current result and constraints
+## Current development work
+
+- The [revision 2 benchmark review](docs/v0.3-benchmark-review.md) records the new contracts and pinned replay of v0.2 and dev.1. The matched runs cover five legacy kernels. Approval, held-out inputs and the full W2–W4 candidate comparison remain open.
+- [Target-width review](docs/v0.3-semantics-review.md) and [DSP review](docs/v0.3-dsp-review.md) cover the compiler changes. Revision `a3fa2fa` passed 11 Linux gates and 200 Rust tests. Five of ten extra timing runs failed. This remains a release blocker.
+- Checkpoint `3c15716` adds [generic priority queue and graph traversal](docs/v0.3-generics.md), [offline packages](docs/v0.3-offline-packages.md), [upgrade checks](docs/v0.3-upgrade.md), mapped package diagnostics and Mach-O size accounting. The graph oracle is now the twelfth CI gate. Record full CI for this revision separately.
+- The earlier ticket table below is historical. The library exercises, service, tooling, Lens, hardware, distribution and release requirements in the [roadmap](docs/v0.3-roadmap.md) remain in scope.
+
+## Earlier dev.1 result and constraints
 
 - Ticket 02's 32 compiled WebAssembly importer configurations pass. Ticket 01 provenance and Ticket 03 benchmark contracts have implementation and development replays, but the **joint independent audit and freeze remain open**. The development seed audit found seven evaluation seeds in the tracked development fixture. A reviewer needs to resolve that disclosure and the W7–W9 prose-only contract scope before approving the freeze. Do not begin Tickets 05–07 performance patches before this review.
 - Ticket 04 has a five-path VM, Cranelift, LLVM native `-O0` and `-O3`, and LLVM WASM32 corpus. Two seeds passed 100,000 valid program/input pairs each. The checker rejected 2,000 invalid source mutations with corrected controls. Integer, table, ownership, math, range and guard reductions are detailed in the verification log. The four original handoff bug groups have fixes and regressions. Independent safety review remains open.
