@@ -552,9 +552,6 @@ pub fn build_enum_layout_report(
     let total_padding_bytes = cpu_size.saturating_sub(data_bytes);
     let passing_mode = if e.is_unit_only() {
         "scalar"
-    } else if target == InspectTarget::Native {
-        // Native tagged enums take the direct enum path in LLVM lowering.
-        "by_value"
     } else {
         aggregate_passing(module, &AbiType::Enum(enum_id), target, cpu_size)
     };

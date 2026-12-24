@@ -1,4 +1,5 @@
 //! Adapt owned and by-value Slime records at the foreign library boundary.
+use crate::native_values::{needs_conversion, Conversion};
 use slime_interop::{AbiType, ExportModule};
 use slime_mir::{ConstValue, Function, Module, Operand, Place, Statement, Terminator, Type};
 
@@ -67,8 +68,8 @@ pub fn bind(
                 .params
                 .iter()
                 .enumerate()
-                .any(|(i, p)| by_value(i) && record(&p.ty));
-        if !indirect_result && !(0..func.param_count).any(takes) {
+                .any(|(i, p)| record(&p.ty) && (by_value(i) || needs_conversion(api, &p.ty)));
+        if !c_entry && !indirect_result && !(0..func.param_count).any(takes) {
             continue;
         }
         // Foreign callers own an address. Move from that address exactly once,
@@ -98,11 +99,12 @@ pub fn bind(
             }
             c.push_str(&c_record_entry(
                 api,
+                mir,
                 export,
                 func,
                 &symbol,
                 record(&export.ret),
-            ));
+            )?);
             exports.retain(|name| name != &export.name);
             aliases.retain(|(name, _)| name != &export.name);
             exports.push(symbol.clone());
@@ -161,21 +163,45 @@ pub fn bind(
 /// entry has explicit addresses for records, independent of register packing.
 fn c_record_entry(
     api: &ExportModule,
+    mir: &Module,
     f: &slime_interop::AbiFunc,
     func: &Function,
     symbol: &str,
     record_result: bool,
-) -> String {
+) -> Result<String, String> {
     let spelling = |ty| slime_interop::c_emit::c_type_name(api, ty);
     let mut params = Vec::new();
     let mut private = Vec::new();
     let mut args = Vec::new();
     let mut ret = spelling(&f.ret);
     let mut body = String::new();
+    let mut finish = String::new();
+    let mut writeback = String::new();
+    let decode = Conversion {
+        api,
+        mir,
+        encode: false,
+    };
+    let encode = Conversion {
+        api,
+        mir,
+        encode: true,
+    };
+    let size = |t| slime_llvm::emit::llvm_type_size_align(mir, t, slime_llvm::Target::Native).0;
     if record_result {
-        body = format!("{ret} result; ");
-        private.push(format!("{ret} *"));
-        args.push("&result".to_owned());
+        body = format!("{ret} result = {{0}}; ");
+        if needs_conversion(api, &f.ret) {
+            body.push_str(&format!(
+                "_Alignas(8) unsigned char output[{}] = {{0}}; ",
+                size(&func.ret_ty)
+            ));
+            private.push("void *".into());
+            args.push("output".into());
+            finish = decode.transfer(&f.ret, &func.ret_ty, "result", "output")?;
+        } else {
+            private.push(format!("{ret} *"));
+            args.push("&result".to_owned());
+        }
     } else if matches!(f.ret, AbiType::Handle(_)) {
         params.push(format!("{ret} *out"));
         private.push(format!("{ret} *"));
@@ -192,7 +218,23 @@ fn c_record_entry(
             _ => ty.clone(),
         };
         params.push(format!("{pointer} a{i}"));
-        if !matches!(mode, Type::Ref { .. }) && is_record(&p.ty) {
+        if needs_conversion(api, &p.ty) {
+            let (value, repr, mutable) = match mode {
+                Type::Ref { inner, mutable } => (format!("(*a{i})"), inner.as_ref(), *mutable),
+                _ => (format!("a{i}"), mode, false),
+            };
+            let bytes = format!("buf{i}");
+            body.push_str(&format!(
+                "_Alignas(8) unsigned char {bytes}[{}] = {{0}}; ",
+                size(repr)
+            ));
+            body.push_str(&encode.transfer(&p.ty, repr, &value, &bytes)?);
+            if mutable {
+                writeback.push_str(&decode.transfer(&p.ty, repr, &value, &bytes)?);
+            }
+            private.push("void *".into());
+            args.push(bytes);
+        } else if !matches!(mode, Type::Ref { .. }) && is_record(&p.ty) {
             private.push(format!("{ty} *"));
             args.push(format!("&a{i}"));
         } else {
@@ -202,27 +244,32 @@ fn c_record_entry(
     }
     let inner_ret = if record_result { "void" } else { &ret };
     if inner_ret != "void" {
-        body.push_str("return ");
+        body.push_str(&format!("{ret} result = "));
     }
     body.push_str(&format!("{symbol}({});", args.join(", ")));
-    if record_result {
+    body.push_str(&writeback);
+    body.push_str(&finish);
+    if ret != "void" {
         body.push_str(" return result;");
     }
     if params.is_empty() {
         params.push("void".into());
     }
-    format!(
-        "extern {inner_ret} {symbol}({});\n{ret} {}({}) {{ {body} }}\n",
+    Ok(format!(
+        "extern void __slime_trap(int32_t);\nextern {inner_ret} {symbol}({});\n{ret} {}({}) {{ {body} }}\n",
         private.join(", "),
         f.export_symbol,
         params.join(", ")
-    )
+    ))
 }
 
 fn is_record(ty: &AbiType) -> bool {
     matches!(
         ty,
         AbiType::Struct(_)
+            | AbiType::Enum(_)
+            | AbiType::Option(_)
+            | AbiType::Result { .. }
             | AbiType::Tuple(_)
             | AbiType::Vec2
             | AbiType::Vec3

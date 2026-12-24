@@ -4,6 +4,7 @@ mod args;
 mod commands;
 mod debugging;
 mod handles;
+mod native_values;
 mod replay;
 mod specializations;
 mod templates;

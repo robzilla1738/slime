@@ -232,7 +232,7 @@ fn emit_header(
 
     // 4. Composite helper types (`Tuple`, `Option`, `Result`).
     for ty in module.collect_helper_types() {
-        emit_helper_type(layouts, &ty, options, &mut out)?;
+        emit_type_deps(layouts, &ty, options, &mut emitted_types, &mut out)?;
     }
 
     // 6. Static assertions for built-in math types.
@@ -469,7 +469,8 @@ fn emit_type_deps(
             emit_type_deps(layouts, err, options, emitted, out)
         }
         _ => Ok(()),
-    }
+    }?;
+    emit_helper_type(layouts, ty, options, out)
 }
 
 fn emit_helper_type(

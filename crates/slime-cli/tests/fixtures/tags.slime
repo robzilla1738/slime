@@ -1,0 +1,28 @@
+@copy
+pub struct Point { x: u64, y: u64, z: u64 }
+@copy
+pub enum Shape { Empty, Position(Point), Pair(u32,u64) }
+@copy
+pub struct Boxed { id: u8, shape: Shape }
+@export
+pub fn advance(s: Shape) -> Shape {
+    match s {
+        .Empty => .Pair(7u32, 12u64),
+        .Position(p) => .Position(Point { x: p.z, y: p.y, z: p.x }),
+        .Pair(a,b) => .Pair(a + 1u32,b + 1u64),
+    }
+}
+@export
+pub fn unpack(b: Boxed) -> Shape { advance(b.shape) }
+@export
+pub fn step(mut x: Option<u32>) {
+    x = match x { Some(v) => Some(v + 1u32), None => Some(2u32) }
+}
+@export
+pub fn lift(x: Option<u32>) -> Result<u32,u32> {
+    match x { Some(v) => Ok(v + 4u32), None => Err(33u32) }
+}
+@export
+pub fn down(x: Result<u32,u32>) -> Option<u32> {
+    match x { Ok(v) => Some(v), Err(_) => None }
+}

@@ -1591,7 +1591,7 @@ fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
     }
 }
 
-fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> (u32, u32) {
+pub fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> (u32, u32) {
     match (width, ty) {
         (Some(bits), Type::Array(_, n)) => (n.saturating_mul(bits / 8), bits / 8),
         (Some(bits), ty) if ty.is_int() => (bits / 8, bits / 8),
