@@ -1,0 +1,3094 @@
+//! Bidirectional type checker, capability/effect verifier, `@copy`/`@world` validator,
+//! refinement checker, and static Law of Exclusivity pass for Slime v0.1.
+
+use std::collections::{HashMap, HashSet};
+
+use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
+use slime_hir::{
+    BuiltinSym, DefId, HirBlock, HirCallArg, HirEnumPatPayload, HirExpr, HirExprKind, HirField,
+    HirFn, HirId, HirMatchArm, HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
+    HirType, HirTypeKind, HirVariantKind, LocalId, Resolution,
+};
+use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp};
+
+use crate::exhaust::check_match_exhaustiveness;
+use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
+
+/// Output of checking an [`HirModule`].
+#[derive(Clone, Debug)]
+pub struct CheckResult {
+    /// Resolved, zonked type assigned to each HIR node ID.
+    pub expr_types: HashMap<HirId, Ty>,
+    /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
+    pub diagnostics: DiagnosticBag,
+}
+
+/// Runs all static semantic checks on a lowered [`HirModule`].
+pub fn check_module(hir: &HirModule) -> CheckResult {
+    let mut checker = Checker::new(hir);
+    checker.collect_signatures();
+    checker.validate_type_contracts();
+    checker.check_all_items();
+    checker.finish()
+}
+
+/// Canonical root-and-field projection used for static exclusivity and mutable-iteration checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlacePath {
+    root: LocalId,
+    fields: Vec<String>,
+}
+
+impl PlacePath {
+    fn overlaps(&self, other: &Self) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        // Two projections conflict if one is a prefix of (or equal to) the other.
+        self.fields
+            .iter()
+            .zip(other.fields.iter())
+            .all(|(a, b)| a == b)
+    }
+
+    fn display(&self, hir: &HirModule) -> String {
+        let base = hir
+            .local(self.root)
+            .map(|l| l.name.as_str())
+            .unwrap_or("?");
+        if self.fields.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}.{}", self.fields.join("."))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveMutIter {
+    place: PlacePath,
+    binder: String,
+    for_span: Span,
+}
+
+#[derive(Clone)]
+struct FnSigInfo {
+    params: Vec<(String, ParamMode, Ty, bool /* has_default */, Option<HirExpr>)>,
+    ret: Ty,
+    needs: Vec<String>,
+    num_generics: usize,
+}
+
+struct Checker<'a> {
+    hir: &'a HirModule,
+    tctx: TypeCtx,
+    diagnostics: DiagnosticBag,
+    expr_types: HashMap<HirId, Ty>,
+    local_types: HashMap<LocalId, Ty>,
+    fn_sigs: HashMap<DefId, FnSigInfo>,
+    const_types: HashMap<DefId, Ty>,
+    /// Current enclosing function return type (for `return` and `?`).
+    cur_ret_ty: Option<Ty>,
+    /// Whether inside a `test` block (`?` allowed for any `Result`/`Option`).
+    in_test: bool,
+    /// Capabilities available in the current scope (`needs` + active `provide`).
+    active_caps: HashSet<String>,
+    /// Whether inside a `@step` function (forbids presentation/IO capabilities).
+    in_step: bool,
+    /// Active mutable loop iterations (Law of Exclusivity §2.4).
+    active_mut_iters: Vec<ActiveMutIter>,
+    /// Straight-line moved non-Copy locals.
+    moved_locals: HashMap<LocalId, Span>,
+    /// Whether inside a loop (for `break`/`continue`).
+    loop_depth: usize,
+}
+
+impl<'a> Checker<'a> {
+    fn new(hir: &'a HirModule) -> Self {
+        Self {
+            hir,
+            tctx: TypeCtx::new(),
+            diagnostics: DiagnosticBag::new(),
+            expr_types: HashMap::new(),
+            local_types: HashMap::new(),
+            fn_sigs: HashMap::new(),
+            const_types: HashMap::new(),
+            cur_ret_ty: None,
+            in_test: false,
+            active_caps: HashSet::new(),
+            in_step: false,
+            active_mut_iters: Vec::new(),
+            moved_locals: HashMap::new(),
+            loop_depth: 0,
+        }
+    }
+
+    fn finish(mut self) -> CheckResult {
+        for ty in self.expr_types.values_mut() {
+            *ty = self.tctx.zonk(ty, true);
+        }
+        CheckResult {
+            expr_types: self.expr_types,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    fn lower_hir_type(&self, hty: &HirType) -> Ty {
+        match &hty.kind {
+            HirTypeKind::Named { res, args, .. } => {
+                let lowered_args: Vec<Ty> = args.iter().map(|a| self.lower_hir_type(a)).collect();
+                match res {
+                    Resolution::Def(def_id) => {
+                        if let Some(alias) = self.hir.type_aliases.get(def_id) {
+                            if let Some(target) = &alias.target {
+                                return subst_ty(&self.lower_hir_type(target), &lowered_args);
+                            }
+                        }
+                        Ty::Named(*def_id, lowered_args)
+                    }
+                    Resolution::TypeParam(idx, name) => Ty::TypeParam(*idx, name.clone()),
+                    Resolution::SelfType(Some(def_id)) => Ty::Named(*def_id, Vec::new()),
+                    Resolution::Builtin(b) => {
+                        if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
+                            ty
+                        } else if let Some(cap) = b.capability_name() {
+                            Ty::Capability(cap.to_owned())
+                        } else {
+                            Ty::Error
+                        }
+                    }
+                    _ => Ty::Error,
+                }
+            }
+            HirTypeKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
+            HirTypeKind::Tuple(elems) => {
+                Ty::Tuple(elems.iter().map(|e| self.lower_hir_type(e)).collect())
+            }
+            HirTypeKind::Array { elem, len } => {
+                Ty::Array(Box::new(self.lower_hir_type(elem)), *len)
+            }
+            HirTypeKind::Slice(elem) => Ty::Slice(Box::new(self.lower_hir_type(elem))),
+            HirTypeKind::Fn { params, ret, needs } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|(m, t)| (*m, self.lower_hir_type(t)))
+                    .collect(),
+                ret: Box::new(self.lower_hir_type(ret)),
+                needs: needs.clone(),
+            },
+            HirTypeKind::Infer | HirTypeKind::Error => Ty::Error,
+        }
+    }
+
+    fn collect_signatures(&mut self) {
+        for (&def_id, f) in &self.hir.fns {
+            let mut params = Vec::new();
+            for p in &f.params {
+                let ty = if let Some(t) = &p.ty {
+                    self.lower_hir_type(t)
+                } else if p.is_self {
+                    f.owner
+                        .map(|o| Ty::Named(o, Vec::new()))
+                        .unwrap_or(Ty::Error)
+                } else {
+                    Ty::Error
+                };
+                self.local_types.insert(p.local, ty.clone());
+                params.push((
+                    p.name.clone(),
+                    p.mode,
+                    ty,
+                    p.default.is_some(),
+                    p.refinement.clone(),
+                ));
+            }
+            let ret = f
+                .ret
+                .as_ref()
+                .map(|t| self.lower_hir_type(t))
+                .unwrap_or(Ty::Unit);
+            self.fn_sigs.insert(
+                def_id,
+                FnSigInfo {
+                    params,
+                    ret,
+                    needs: f.needs.clone(),
+                    num_generics: f.generics.len(),
+                },
+            );
+        }
+        for (&def_id, c) in &self.hir.consts {
+            self.const_types.insert(def_id, self.lower_hir_type(&c.ty));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // @copy, @world, and field/param refinement contract validation
+    // -------------------------------------------------------------------------
+
+    fn validate_type_contracts(&mut self) {
+        let structs: Vec<_> = self.hir.structs.values().cloned().collect();
+        for s in &structs {
+            if let Some(cycle_path) = self.find_recursive_value_cycle(s.def_id) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "recursive value type `{}` has infinite size (`{cycle_path}`)",
+                        s.name
+                    ))
+                    .with_code("E0408")
+                    .with_primary(s.span, "direct value-type cycle without indirection")
+                    .with_help("break the cycle using `Id<T>` into a `table<T>`, or `Vec<T>`"),
+                );
+            }
+            if s.attrs.is_copy {
+                for field in &s.fields {
+                    let fty = self.lower_hir_type(&field.ty);
+                    let mut visiting = HashSet::new();
+                    visiting.insert(s.def_id);
+                    if let Some(reason) = self.find_non_copy_path(&fty, &field.name, &mut visiting)
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@copy` struct `{}` cannot contain non-`Copy` field `{}`",
+                                s.name, reason.0
+                            ))
+                            .with_code("E0401")
+                            .with_primary(field.span, reason.1)
+                            .with_help("remove `@copy` or replace the field with a `Copy` type (e.g., `Id<T>`, fixed array, or scalar)"),
+                        );
+                    }
+                }
+            }
+            if s.attrs.is_world {
+                for field in &s.fields {
+                    let fty = self.lower_hir_type(&field.ty);
+                    let mut visiting = HashSet::new();
+                    visiting.insert(s.def_id);
+                    if let Some((path, why)) =
+                        self.find_non_world_path(&fty, &field.name, &mut visiting)
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "`@world` struct `{}` contains non-world field `{path}`",
+                                s.name
+                            ))
+                            .with_code("E0402")
+                            .with_primary(field.span, why)
+                            .with_help("store owned values or stable handle keys (`Id<T>`) inside `@world` structs"),
+                        );
+                    }
+                }
+            }
+            for field in &s.fields {
+                let fty = self.lower_hir_type(&field.ty);
+                if let Some(ref pred) = field.refinement {
+                    self.check_refinement_pred(pred, &fty);
+                }
+                if let Some(ref def_expr) = field.default {
+                    let dty = self.check_expr(def_expr, Some(&fty));
+                    if !self.tctx.unify_coerce(&dty, &fty) {
+                        self.type_mismatch(def_expr.span, &fty, &dty);
+                    }
+                    if let Some(ref pred) = field.refinement {
+                        self.check_literal_refinement(pred, def_expr, &field.name);
+                    }
+                }
+            }
+        }
+
+        let enums: Vec<_> = self.hir.enums.values().cloned().collect();
+        for e in &enums {
+            if e.attrs.is_copy {
+                for v in &e.variants {
+                    let mut visiting = HashSet::new();
+                    visiting.insert(e.def_id);
+                    match &v.kind {
+                        HirVariantKind::Unit => {}
+                        HirVariantKind::Tuple(ts) => {
+                            for (i, t) in ts.iter().enumerate() {
+                                let ty = self.lower_hir_type(t);
+                                let path = format!("{}.{i}", v.name);
+                                if let Some((p, why)) =
+                                    self.find_non_copy_path(&ty, &path, &mut visiting)
+                                {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "`@copy` enum `{}` cannot contain non-`Copy` payload `{p}`",
+                                            e.name
+                                        ))
+                                        .with_code("E0401")
+                                        .with_primary(t.span, why),
+                                    );
+                                }
+                            }
+                        }
+                        HirVariantKind::Struct(fs) => {
+                            for f in fs {
+                                let ty = self.lower_hir_type(&f.ty);
+                                let path = format!("{}.{}", v.name, f.name);
+                                if let Some((p, why)) =
+                                    self.find_non_copy_path(&ty, &path, &mut visiting)
+                                {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(format!(
+                                            "`@copy` enum `{}` cannot contain non-`Copy` field `{p}`",
+                                            e.name
+                                        ))
+                                        .with_code("E0401")
+                                        .with_primary(f.span, why),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_recursive_value_cycle(&self, root: DefId) -> Option<String> {
+        let root_name = self
+            .hir
+            .def(root)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "?".to_owned());
+        let mut stack = vec![root];
+        let mut path = vec![root_name];
+        let s = self.hir.structs.get(&root)?;
+        for field in &s.fields {
+            let fty = self.lower_hir_type(&field.ty);
+            path.push(field.name.clone());
+            if let Some(found) = self.walk_value_cycle(&fty, root, &mut stack, &mut path) {
+                return Some(found);
+            }
+            let _ = path.pop();
+        }
+        None
+    }
+
+    fn walk_value_cycle(
+        &self,
+        ty: &Ty,
+        root: DefId,
+        stack: &mut Vec<DefId>,
+        path: &mut Vec<String>,
+    ) -> Option<String> {
+        match ty {
+            // Indirection breaks infinite value size (heap collections and generational handles).
+            Ty::VecList(_) | Ty::Table(_) | Ty::Id(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Slice(_) => {
+                None
+            }
+            Ty::Array(elem, _) | Ty::Option(elem) => self.walk_value_cycle(elem, root, stack, path),
+            Ty::Result(a, b) => self
+                .walk_value_cycle(a, root, stack, path)
+                .or_else(|| self.walk_value_cycle(b, root, stack, path)),
+            Ty::Tuple(elems) => elems
+                .iter()
+                .find_map(|e| self.walk_value_cycle(e, root, stack, path)),
+            Ty::Named(id, _) => {
+                if *id == root {
+                    let next_name = self.hir.def(*id).map(|d| d.name.as_str()).unwrap_or("?");
+                    path.push(next_name.to_owned());
+                    let desc = path.join(" -> ");
+                    let _ = path.pop();
+                    return Some(desc);
+                }
+                if stack.contains(id) {
+                    return None;
+                }
+                stack.push(*id);
+                let found = if let Some(s) = self.hir.structs.get(id) {
+                    s.fields.iter().find_map(|f| {
+                        let fty = self.lower_hir_type(&f.ty);
+                        path.push(f.name.clone());
+                        let res = self.walk_value_cycle(&fty, root, stack, path);
+                        let _ = path.pop();
+                        res
+                    })
+                } else if let Some(e) = self.hir.enums.get(id) {
+                    e.variants.iter().find_map(|v| match &v.kind {
+                        HirVariantKind::Unit => None,
+                        HirVariantKind::Tuple(ts) => ts.iter().find_map(|t| {
+                            let fty = self.lower_hir_type(t);
+                            self.walk_value_cycle(&fty, root, stack, path)
+                        }),
+                        HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                            let fty = self.lower_hir_type(&f.ty);
+                            self.walk_value_cycle(&fty, root, stack, path)
+                        }),
+                    })
+                } else {
+                    None
+                };
+                let _ = stack.pop();
+                found
+            }
+            _ => None,
+        }
+    }
+
+    fn find_non_copy_path(
+        &self,
+        ty: &Ty,
+        path: &str,
+        visiting: &mut HashSet<DefId>,
+    ) -> Option<(String, String)> {
+        match ty {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Map(_, _) | Ty::Set(_) => {
+                Some((
+                    path.to_owned(),
+                    format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
+                ))
+            }
+            Ty::Slice(_) | Ty::Fn { .. } | Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => {
+                Some((
+                    path.to_owned(),
+                    format!("type `{}` is not `Copy`", ty.display(self.hir)),
+                ))
+            }
+            Ty::Array(elem, _) => self.find_non_copy_path(elem, &format!("{path}[]"), visiting),
+            Ty::Option(inner) => self.find_non_copy_path(inner, path, visiting),
+            Ty::Result(ok, err) => self
+                .find_non_copy_path(ok, path, visiting)
+                .or_else(|| self.find_non_copy_path(err, path, visiting)),
+            Ty::Tuple(elems) => {
+                for (i, e) in elems.iter().enumerate() {
+                    if let Some(bad) = self.find_non_copy_path(e, &format!("{path}.{i}"), visiting) {
+                        return Some(bad);
+                    }
+                }
+                None
+            }
+            Ty::Named(id, _) => {
+                let def = self.hir.def(*id)?;
+                if !def.attrs.is_copy {
+                    return Some((
+                        path.to_owned(),
+                        format!("`{}` is not marked `@copy`", def.name),
+                    ));
+                }
+                if !visiting.insert(*id) {
+                    return None;
+                }
+                let bad = if let Some(s) = self.hir.structs.get(id) {
+                    s.fields.iter().find_map(|f| {
+                        let fty = self.lower_hir_type(&f.ty);
+                        self.find_non_copy_path(&fty, &format!("{path}.{}", f.name), visiting)
+                    })
+                } else {
+                    None
+                };
+                visiting.remove(id);
+                bad
+            }
+            _ => None,
+        }
+    }
+
+    fn find_non_world_path(
+        &self,
+        ty: &Ty,
+        path: &str,
+        visiting: &mut HashSet<DefId>,
+    ) -> Option<(String, String)> {
+        match ty {
+            Ty::Slice(_) => Some((
+                path.to_owned(),
+                "borrowed slice views cannot be stored in `@world` state".to_owned(),
+            )),
+            Ty::Str => Some((
+                path.to_owned(),
+                "borrowed `str` views cannot be stored in `@world` state; use owned `String`".to_owned(),
+            )),
+            Ty::Fn { .. } => Some((
+                path.to_owned(),
+                "closures and function values cannot be stored in `@world` state".to_owned(),
+            )),
+            Ty::Capability(name) => Some((
+                path.to_owned(),
+                format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
+            )),
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Set(elem) | Ty::Option(elem) => {
+                self.find_non_world_path(elem, path, visiting)
+            }
+            Ty::Map(k, v) | Ty::Result(k, v) => self
+                .find_non_world_path(k, path, visiting)
+                .or_else(|| self.find_non_world_path(v, path, visiting)),
+            Ty::Tuple(elems) => {
+                for (i, e) in elems.iter().enumerate() {
+                    if let Some(bad) = self.find_non_world_path(e, &format!("{path}.{i}"), visiting) {
+                        return Some(bad);
+                    }
+                }
+                None
+            }
+            Ty::Named(id, _) => {
+                if !visiting.insert(*id) {
+                    return None;
+                }
+                let bad = if let Some(s) = self.hir.structs.get(id) {
+                    s.fields.iter().find_map(|f| {
+                        let fty = self.lower_hir_type(&f.ty);
+                        self.find_non_world_path(&fty, &format!("{path}.{}", f.name), visiting)
+                    })
+                } else if let Some(e) = self.hir.enums.get(id) {
+                    e.variants.iter().find_map(|v| match &v.kind {
+                        HirVariantKind::Unit => None,
+                        HirVariantKind::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
+                            let fty = self.lower_hir_type(t);
+                            self.find_non_world_path(&fty, &format!("{path}.{}.{i}", v.name), visiting)
+                        }),
+                        HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
+                            let fty = self.lower_hir_type(&f.ty);
+                            self.find_non_world_path(&fty, &format!("{path}.{}.{}", v.name, f.name), visiting)
+                        }),
+                    })
+                } else {
+                    None
+                };
+                visiting.remove(id);
+                bad
+            }
+            _ => None,
+        }
+    }
+
+    fn check_refinement_pred(&mut self, pred: &HirExpr, field_ty: &Ty) {
+        // Bind `self` local introduced during lowering.
+        self.bind_self_in_expr(pred, field_ty);
+        let pty = self.check_expr(pred, Some(&Ty::Bool));
+        if !self.tctx.unify(&pty, &Ty::Bool) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "`where` refinement predicate must have type `bool`, found `{}`",
+                    self.tctx.zonk(&pty, true).display(self.hir)
+                ))
+                .with_code("E0501")
+                .with_primary(pred.span, "expected boolean predicate"),
+            );
+        }
+    }
+
+    fn bind_self_in_expr(&mut self, expr: &HirExpr, ty: &Ty) {
+        match &expr.kind {
+            HirExprKind::Path {
+                segments,
+                res: Resolution::Local(lid),
+            } if segments.len() == 1 && segments[0] == "self" => {
+                self.local_types.insert(*lid, ty.clone());
+            }
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                self.bind_self_in_expr(lhs, ty);
+                self.bind_self_in_expr(rhs, ty);
+            }
+            HirExprKind::Unary { expr, .. } | HirExprKind::Try(expr) => {
+                self.bind_self_in_expr(expr, ty);
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                self.bind_self_in_expr(callee, ty);
+                for a in args {
+                    self.bind_self_in_expr(&a.value, ty);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_literal_refinement(&mut self, pred: &HirExpr, value: &HirExpr, target_name: &str) {
+        let Some(num) = eval_const_f64(value) else {
+            return;
+        };
+        if let Some(false) = eval_refinement_on_f64(pred, num) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "refinement violation for `{target_name}`: literal value `{num}` violates `where` predicate"
+                ))
+                .with_code("E0501")
+                .with_primary(value.span, "violates refinement constraint")
+                .with_secondary(pred.span, "declared `where` invariant"),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Top-level item checking
+    // -------------------------------------------------------------------------
+
+    fn check_all_items(&mut self) {
+        let consts: Vec<_> = self.hir.consts.values().cloned().collect();
+        for c in &consts {
+            if let Some(ref val) = c.value {
+                let expected = self.const_types.get(&c.def_id).cloned().unwrap_or(Ty::Error);
+                let got = self.check_expr(val, Some(&expected));
+                if !self.tctx.unify_coerce(&got, &expected) {
+                    self.type_mismatch(val.span, &expected, &got);
+                }
+            }
+        }
+
+        let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
+        fn_ids.sort();
+        for def_id in fn_ids {
+            if let Some(f) = self.hir.fns.get(&def_id).cloned() {
+                self.check_fn(&f);
+            }
+        }
+
+        let tests = self.hir.tests.clone();
+        for t in &tests {
+            self.in_test = true;
+            self.cur_ret_ty = None;
+            self.active_caps = t.needs.iter().cloned().collect();
+            self.active_mut_iters.clear();
+            self.moved_locals.clear();
+            let _ = self.check_block(&t.body, None);
+            self.in_test = false;
+            self.active_caps.clear();
+        }
+    }
+
+    fn check_fn(&mut self, f: &HirFn) {
+        let Some(ref body) = f.body else {
+            return;
+        };
+        let sig = self.fn_sigs.get(&f.def_id).cloned();
+        let ret_ty = sig.map(|s| s.ret).unwrap_or(Ty::Unit);
+
+        if f.attrs.is_step {
+            for cap in &f.needs {
+                if matches!(cap.as_str(), "Gpu" | "Window" | "Fs" | "Net" | "Audio") {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`@step` function `{}` cannot require capability `{cap}`",
+                            f.name
+                        ))
+                        .with_code("E0315")
+                        .with_primary(f.span, "presentation/IO capabilities are forbidden in `@step`")
+                        .with_help("move rendering, window, audio, and file I/O outside `@step`"),
+                    );
+                }
+            }
+        }
+
+        for p in &f.params {
+            if let Some(ref pred) = p.refinement {
+                let pty = self.local_types.get(&p.local).cloned().unwrap_or(Ty::Error);
+                self.check_refinement_pred(pred, &pty);
+            }
+        }
+
+        self.cur_ret_ty = Some(ret_ty.clone());
+        self.in_test = false;
+        self.in_step = f.attrs.is_step;
+        self.active_caps = f.needs.iter().cloned().collect();
+        self.active_mut_iters.clear();
+        self.moved_locals.clear();
+
+        let body_ty = self.check_block(body, Some(&ret_ty));
+        if ret_ty != Ty::Unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
+            let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
+            self.type_mismatch(tail_span, &ret_ty, &body_ty);
+        }
+
+        self.cur_ret_ty = None;
+        self.in_step = false;
+        self.active_caps.clear();
+        self.active_mut_iters.clear();
+        self.moved_locals.clear();
+    }
+
+    // -------------------------------------------------------------------------
+    // Blocks & statements
+    // -------------------------------------------------------------------------
+
+    fn check_block(&mut self, block: &HirBlock, expected: Option<&Ty>) -> Ty {
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        if let Some(ref tail) = block.tail {
+            self.check_expr(tail, expected)
+        } else {
+            Ty::Unit
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &HirStmt) {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                pattern, ty, init, ..
+            } => {
+                let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
+                let init_ty = self.check_expr(init, ann_ty.as_ref());
+                let final_ty = if let Some(ref ann) = ann_ty {
+                    if !self.tctx.unify_coerce(&init_ty, ann) {
+                        self.type_mismatch(init.span, ann, &init_ty);
+                    }
+                    ann.clone()
+                } else {
+                    init_ty
+                };
+                // Moving a non-Copy local into a new `let` binding marks the source moved.
+                if let HirExprKind::Path {
+                    segments,
+                    res: Resolution::Local(src_id),
+                } = &init.kind
+                {
+                    if segments.len() == 1 && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
+                        self.moved_locals.insert(*src_id, init.span);
+                    }
+                }
+                self.bind_pattern(pattern, &final_ty);
+            }
+            HirStmtKind::Assign { target, op, value } => {
+                // Reject assigning to duplicate swizzle lanes (`p.xx = ...`).
+                if let HirExprKind::Field {
+                    base,
+                    field,
+                    field_span,
+                } = &target.kind
+                {
+                    let bty = self.check_expr(base, None);
+                    if let Ty::Vec(_, _) = self.tctx.resolve(&bty) {
+                        if has_duplicate_chars(field) && is_swizzle_name(field) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot assign to swizzle `.{field}` with duplicate components"
+                                ))
+                                .with_code("E0306")
+                                .with_primary(*field_span, "duplicate swizzle lane"),
+                            );
+                        }
+                    }
+                }
+                if let Some(root) = self.place_root_local(target) {
+                    if let Some(info) = self.hir.local(root) {
+                        if !info.is_mut {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot mutate immutable binding `{}`",
+                                    info.name
+                                ))
+                                .with_code("E0405")
+                                .with_primary(target.span, "binding was not declared `mut`")
+                                .with_help(format!("declare `let mut {}` or `mut {}: ...`", info.name, info.name)),
+                            );
+                        }
+                    }
+                    // Direct reassignment restores a previously moved local.
+                    if *op == AssignOp::Assign && self.is_bare_local(target) {
+                        self.moved_locals.remove(&root);
+                    }
+                }
+                let t_ty = self.check_expr(target, None);
+                let v_ty = self.check_expr(value, Some(&t_ty));
+                let _ = op;
+                if matches!(op, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign) {
+                    let res = self.check_binary_types(op_to_bin(*op), &t_ty, &v_ty, stmt.span);
+                    if !self.tctx.unify(&t_ty, &res) {
+                        self.type_mismatch(value.span, &t_ty, &v_ty);
+                    }
+                } else if !self.tctx.unify_coerce(&v_ty, &t_ty) {
+                    self.type_mismatch(value.span, &t_ty, &v_ty);
+                }
+            }
+            HirStmtKind::Expr { expr, .. } => {
+                let _ = self.check_expr(expr, None);
+            }
+            HirStmtKind::Item => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Expressions
+    // -------------------------------------------------------------------------
+
+    fn check_expr(&mut self, expr: &HirExpr, expected: Option<&Ty>) -> Ty {
+        let ty = self.check_expr_inner(expr, expected);
+        self.expr_types.insert(expr.id, ty.clone());
+        ty
+    }
+
+    fn check_expr_inner(&mut self, expr: &HirExpr, expected: Option<&Ty>) -> Ty {
+        match &expr.kind {
+            HirExprKind::Literal(lit) => match lit {
+                Literal::Int { suffix, .. } => match suffix.as_deref() {
+                    Some(s) => IntTy::from_suffix(s)
+                        .map(Ty::Int)
+                        .unwrap_or(Ty::Error),
+                    None => self.tctx.fresh(InferKind::Int),
+                },
+                Literal::Float { suffix, .. } => match suffix.as_deref() {
+                    Some(s) => FloatTy::from_suffix(s)
+                        .map(Ty::Float)
+                        .unwrap_or(Ty::Error),
+                    None => self.tctx.fresh(InferKind::Float),
+                },
+                Literal::String(_) | Literal::RawString { .. } => Ty::Str,
+                Literal::Char(_) => Ty::Char,
+                Literal::Bool(_) => Ty::Bool,
+            },
+            HirExprKind::Path { segments, res } => {
+                self.check_path_res(segments, res, expr.span)
+            }
+            HirExprKind::EnumShorthand { name, args } => {
+                self.check_enum_shorthand(name, args.as_deref(), expected, expr.span)
+            }
+            HirExprKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
+            HirExprKind::Tuple(elems) => {
+                let exp_elems = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Tuple(ts) if ts.len() == elems.len() => Some(ts),
+                    _ => None,
+                });
+                let tys = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        self.check_expr(e, exp_elems.as_ref().and_then(|ts| ts.get(i)))
+                    })
+                    .collect();
+                Ty::Tuple(tys)
+            }
+            HirExprKind::Array(elems) => {
+                let exp_elem = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) => Some(*t),
+                    _ => None,
+                });
+                let elem_ty = exp_elem.unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                for e in elems {
+                    let et = self.check_expr(e, Some(&elem_ty));
+                    if !self.tctx.unify(&et, &elem_ty) {
+                        self.type_mismatch(e.span, &elem_ty, &et);
+                    }
+                }
+                Ty::Array(Box::new(elem_ty), Some(elems.len()))
+            }
+            HirExprKind::ArrayRepeat {
+                value,
+                count,
+                const_len,
+            } => {
+                let exp_elem = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Array(t, _) | Ty::Slice(t) => Some(*t),
+                    _ => None,
+                });
+                let vt = self.check_expr(value, exp_elem.as_ref());
+                let ct = self.check_expr(count, Some(&Ty::Int(IntTy::Usize)));
+                let _ = self.tctx.unify(&ct, &Ty::Int(IntTy::Usize));
+                Ty::Array(Box::new(vt), *const_len)
+            }
+            HirExprKind::MapLit(entries) => {
+                let kty = self.tctx.fresh(InferKind::General);
+                let vty = self.tctx.fresh(InferKind::General);
+                for (k, v) in entries {
+                    let kt = self.check_expr(k, Some(&kty));
+                    let vt = self.check_expr(v, Some(&vty));
+                    let _ = self.tctx.unify(&kt, &kty);
+                    let _ = self.tctx.unify(&vt, &vty);
+                }
+                Ty::Map(Box::new(kty), Box::new(vty))
+            }
+            HirExprKind::StructLit {
+                res,
+                name,
+                fields,
+                rest,
+            } => self.check_struct_lit(res, name, fields, rest.as_deref(), expr.span),
+            HirExprKind::Unary { op, expr: inner } => {
+                let inner_ty = self.check_expr(inner, expected);
+                match op {
+                    UnaryOp::Neg => {
+                        let r = self.tctx.resolve(&inner_ty);
+                        match r {
+                            Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Error | Ty::Never => r,
+                            Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::Float | InferKind::General) => r,
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!("cannot negate type `{}`", r.display(self.hir)))
+                                        .with_code("E0302")
+                                        .with_primary(expr.span, "invalid operand for unary `-`"),
+                                );
+                                Ty::Error
+                            }
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if !self.tctx.unify(&inner_ty, &Ty::Bool) {
+                            self.type_mismatch(inner.span, &Ty::Bool, &inner_ty);
+                        }
+                        Ty::Bool
+                    }
+                    UnaryOp::BitNot => inner_ty,
+                }
+            }
+            HirExprKind::Binary { op, lhs, rhs } => {
+                let l_ty = self.check_expr(lhs, None);
+                let r_ty = self.check_expr(rhs, Some(&l_ty));
+                self.check_binary_types(*op, &l_ty, &r_ty, expr.span)
+            }
+            HirExprKind::Range { start, end, .. } => {
+                let elem = self.tctx.fresh(InferKind::Int);
+                if let Some(s) = start {
+                    let st = self.check_expr(s, Some(&elem));
+                    let _ = self.tctx.unify(&st, &elem);
+                }
+                if let Some(e) = end {
+                    let et = self.check_expr(e, Some(&elem));
+                    let _ = self.tctx.unify(&et, &elem);
+                }
+                Ty::Range(Box::new(elem))
+            }
+            HirExprKind::Try(inner) => {
+                let inner_ty = self.check_expr(inner, None);
+                match self.tctx.resolve(&inner_ty) {
+                    Ty::Result(ok, err) => {
+                        if !self.in_test {
+                            match self.cur_ret_ty.clone().map(|r| self.tctx.resolve(&r)) {
+                                Some(Ty::Result(_, ret_err)) => {
+                                    if !self.tctx.unify(&err, &ret_err) {
+                                        self.diagnostics.push(
+                                            Diagnostic::error(format!(
+                                                "`?` cannot convert error type `{}` to `{}`",
+                                                err.display(self.hir),
+                                                ret_err.display(self.hir)
+                                            ))
+                                            .with_code("E0313")
+                                            .with_primary(expr.span, "incompatible error type"),
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    self.diagnostics.push(
+                                        Diagnostic::error("`?` on `Result` requires enclosing function returning `Result<_, E>` (or a `test` block)")
+                                            .with_code("E0313")
+                                            .with_primary(expr.span, "cannot propagate `Result` here"),
+                                    );
+                                }
+                            }
+                        }
+                        *ok
+                    }
+                    Ty::Option(some) => {
+                        if !self.in_test
+                            && !matches!(
+                                self.cur_ret_ty.clone().map(|r| self.tctx.resolve(&r)),
+                                Some(Ty::Option(_))
+                            )
+                        {
+                            self.diagnostics.push(
+                                Diagnostic::error("`?` on `Option` requires enclosing function returning `Option<_>` (or a `test` block)")
+                                    .with_code("E0313")
+                                    .with_primary(expr.span, "cannot propagate `Option` here"),
+                            );
+                        }
+                        *some
+                    }
+                    Ty::Error | Ty::Never => Ty::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot apply `?` operator to type `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0313")
+                            .with_primary(expr.span, "expected `Result` or `Option`"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            HirExprKind::Field {
+                base,
+                field,
+                field_span,
+            } => self.check_field_access(base, field, *field_span),
+            HirExprKind::MethodCall {
+                base,
+                method,
+                method_span,
+                type_args,
+                args,
+            } => self.check_method_call(base, method, *method_span, type_args, args, expr.span),
+            HirExprKind::TypeApply { expr: inner, type_args } => {
+                let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
+                if let HirExprKind::Path {
+                    res: Resolution::Builtin(BuiltinSym::Table),
+                    ..
+                } = &inner.kind
+                {
+                    let elem = lowered.into_iter().next().unwrap_or(Ty::Error);
+                    return Ty::TypeRef(Box::new(Ty::Table(Box::new(elem))));
+                }
+                self.check_expr(inner, None)
+            }
+            HirExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call(callee, type_args, args, expected, expr.span),
+            HirExprKind::Index { base, index } => {
+                let bty = self.check_expr(base, None);
+                let ity = self.check_expr(index, None);
+                let ir = self.tctx.resolve(&ity);
+                if !matches!(
+                    ir,
+                    Ty::Int(IntTy::Usize | IntTy::U32 | IntTy::I32)
+                        | Ty::Infer(crate::ty::InferVar {
+                            kind: InferKind::Int | InferKind::General,
+                            ..
+                        })
+                        | Ty::Error
+                        | Ty::Never
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "index must be an integer, found `{}`",
+                            ir.display(self.hir)
+                        ))
+                        .with_code("E0304")
+                        .with_primary(index.span, "invalid index type"),
+                    );
+                }
+                match self.tctx.resolve(&bty) {
+                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => *elem,
+                    Ty::Error | Ty::Never => Ty::Error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot index value of type `{}`",
+                                other.display(self.hir)
+                            ))
+                            .with_code("E0304")
+                            .with_primary(expr.span, "not indexable"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
+            HirExprKind::Block(b) => self.check_block(b, expected),
+            HirExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cty = self.check_expr(cond, Some(&Ty::Bool));
+                if !self.tctx.unify(&cty, &Ty::Bool) {
+                    self.type_mismatch(cond.span, &Ty::Bool, &cty);
+                }
+                let then_ty = self.check_block(then_branch, expected);
+                if let Some(ref eb) = else_branch {
+                    let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    if !self.tctx.unify(&then_ty, &else_ty) {
+                        self.type_mismatch(eb.span, &then_ty, &else_ty);
+                    }
+                    then_ty
+                } else {
+                    Ty::Unit
+                }
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                self.check_match(scrutinee, arms, expected, expr.span)
+            }
+            HirExprKind::For {
+                binders,
+                iter,
+                body,
+            } => self.check_for(binders, iter, body, expr.span),
+            HirExprKind::While { cond, body } => {
+                let cty = self.check_expr(cond, Some(&Ty::Bool));
+                if !self.tctx.unify(&cty, &Ty::Bool) {
+                    self.type_mismatch(cond.span, &Ty::Bool, &cty);
+                }
+                self.loop_depth += 1;
+                let _ = self.check_block(body, Some(&Ty::Unit));
+                self.loop_depth -= 1;
+                Ty::Unit
+            }
+            HirExprKind::Loop(body) => {
+                self.loop_depth += 1;
+                let _ = self.check_block(body, None);
+                self.loop_depth -= 1;
+                Ty::Unit
+            }
+            HirExprKind::Break(val) => {
+                if self.loop_depth == 0 {
+                    self.diagnostics.push(
+                        Diagnostic::error("`break` outside of a loop")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "not inside a loop"),
+                    );
+                }
+                if let Some(v) = val {
+                    let _ = self.check_expr(v, None);
+                }
+                Ty::Never
+            }
+            HirExprKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.diagnostics.push(
+                        Diagnostic::error("`continue` outside of a loop")
+                            .with_code("E0314")
+                            .with_primary(expr.span, "not inside a loop"),
+                    );
+                }
+                Ty::Never
+            }
+            HirExprKind::Return(val) => {
+                let ret_exp = self.cur_ret_ty.clone();
+                if let Some(v) = val {
+                    let vt = self.check_expr(v, ret_exp.as_ref());
+                    if let Some(ref re) = ret_exp {
+                        if !self.tctx.unify_coerce(&vt, re) {
+                            self.type_mismatch(v.span, re, &vt);
+                        }
+                    }
+                } else if let Some(ref re) = ret_exp {
+                    if !self.tctx.unify(&Ty::Unit, re) {
+                        self.type_mismatch(expr.span, re, &Ty::Unit);
+                    }
+                }
+                Ty::Never
+            }
+            HirExprKind::Assert { cond, message } => {
+                let cty = self.check_expr(cond, Some(&Ty::Bool));
+                if !self.tctx.unify(&cty, &Ty::Bool) {
+                    self.type_mismatch(cond.span, &Ty::Bool, &cty);
+                }
+                if let Some(m) = message {
+                    let mty = self.check_expr(m, Some(&Ty::Str));
+                    let _ = self.tctx.unify_coerce(&mty, &Ty::Str);
+                }
+                Ty::Unit
+            }
+            HirExprKind::Closure { params, ret, body } => {
+                self.check_closure(params, ret.as_ref(), body, expected)
+            }
+            HirExprKind::Provide { providers, body } => {
+                let prev_caps = self.active_caps.clone();
+                for p in providers {
+                    let _ = self.check_expr(p, None);
+                    if let Some(cap_name) = extract_provider_cap(p) {
+                        self.active_caps.insert(cap_name);
+                    }
+                }
+                let ty = self.check_block(body, expected);
+                self.active_caps = prev_caps;
+                ty
+            }
+            HirExprKind::Error => Ty::Error,
+        }
+    }
+
+    fn check_path_res(&mut self, segments: &[String], res: &Resolution, span: Span) -> Ty {
+        match res {
+            Resolution::Local(lid) => {
+                if let Some(&moved_at) = self.moved_locals.get(lid) {
+                    let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("use of moved value `{name}`"))
+                            .with_code("E0407")
+                            .with_primary(span, "value used here after move")
+                            .with_secondary(moved_at, "value moved here"),
+                    );
+                }
+                self.local_types.get(lid).cloned().unwrap_or(Ty::Error)
+            }
+            Resolution::Def(def_id) => {
+                if let Some(sig) = self.fn_sigs.get(def_id) {
+                    let g_vars: Vec<Ty> = (0..sig.num_generics)
+                        .map(|_| self.tctx.fresh(InferKind::General))
+                        .collect();
+                    let params = sig
+                        .params
+                        .iter()
+                        .map(|(_, m, t, _, _)| (*m, subst_ty(t, &g_vars)))
+                        .collect();
+                    let ret = subst_ty(&sig.ret, &g_vars);
+                    return Ty::Fn {
+                        params,
+                        ret: Box::new(ret),
+                        needs: sig.needs.clone(),
+                    };
+                }
+                if let Some(cty) = self.const_types.get(def_id) {
+                    return cty.clone();
+                }
+                if self.hir.structs.contains_key(def_id) || self.hir.enums.contains_key(def_id) {
+                    return Ty::TypeRef(Box::new(Ty::Named(*def_id, Vec::new())));
+                }
+                if let Some(cap) = self.hir.def(*def_id) {
+                    if self.hir.capabilities.contains_key(&cap.name) {
+                        return Ty::Capability(cap.name.clone());
+                    }
+                }
+                Ty::Error
+            }
+            Resolution::Variant(enum_id, vidx) => {
+                if let Some(e) = self.hir.enums.get(enum_id) {
+                    if let Some(v) = e.variants.get(*vidx) {
+                        let ret = Ty::Named(*enum_id, Vec::new());
+                        return match &v.kind {
+                            HirVariantKind::Unit => ret,
+                            HirVariantKind::Tuple(ts) => Ty::Fn {
+                                params: ts
+                                    .iter()
+                                    .map(|t| (ParamMode::Read, self.lower_hir_type(t)))
+                                    .collect(),
+                                ret: Box::new(ret),
+                                needs: Vec::new(),
+                            },
+                            HirVariantKind::Struct(_) => Ty::TypeRef(Box::new(ret)),
+                        };
+                    }
+                }
+                Ty::Error
+            }
+            Resolution::Builtin(b) => {
+                if let Some(cap) = b.capability_name() {
+                    return Ty::Capability(cap.to_owned());
+                }
+                match b {
+                    BuiltinSym::None => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
+                    BuiltinSym::Some => {
+                        let t = self.tctx.fresh(InferKind::General);
+                        Ty::Fn {
+                            params: vec![(ParamMode::Read, t.clone())],
+                            ret: Box::new(Ty::Option(Box::new(t))),
+                            needs: Vec::new(),
+                        }
+                    }
+                    BuiltinSym::Ok => {
+                        let t = self.tctx.fresh(InferKind::General);
+                        let e = self.tctx.fresh(InferKind::General);
+                        Ty::Fn {
+                            params: vec![(ParamMode::Read, t.clone())],
+                            ret: Box::new(Ty::Result(Box::new(t), Box::new(e))),
+                            needs: Vec::new(),
+                        }
+                    }
+                    BuiltinSym::Err => {
+                        let t = self.tctx.fresh(InferKind::General);
+                        let e = self.tctx.fresh(InferKind::General);
+                        Ty::Fn {
+                            params: vec![(ParamMode::Read, e.clone())],
+                            ret: Box::new(Ty::Result(Box::new(t), Box::new(e))),
+                            needs: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        if let Some(ty) = Ty::from_builtin(*b, Vec::new()) {
+                            Ty::TypeRef(Box::new(ty))
+                        } else {
+                            Ty::Error
+                        }
+                    }
+                }
+            }
+            Resolution::SelfType(Some(id)) => Ty::TypeRef(Box::new(Ty::Named(*id, Vec::new()))),
+            Resolution::SelfType(None) | Resolution::TypeParam(_, _) | Resolution::Error => {
+                if !segments.is_empty() && matches!(res, Resolution::Error) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("cannot find value `{}` in this scope", segments.join(".")))
+                            .with_code("E0211")
+                            .with_primary(span, "not found in scope"),
+                    );
+                }
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_enum_shorthand(
+        &mut self,
+        name: &str,
+        args: Option<&[HirCallArg]>,
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Ty {
+        let resolved_exp = expected.map(|e| self.tctx.resolve(e));
+        if let Some(Ty::Named(enum_id, _)) = &resolved_exp {
+            if let Some(enum_def) = self.hir.enums.get(enum_id).cloned() {
+                if let Some(v) = enum_def.variants.iter().find(|v| v.name == name) {
+                    match (&v.kind, args) {
+                        (HirVariantKind::Unit, None) => return Ty::Named(*enum_id, Vec::new()),
+                        (HirVariantKind::Tuple(ts), Some(call_args)) => {
+                            for (arg, t) in call_args.iter().zip(ts.iter()) {
+                                let exp_t = self.lower_hir_type(t);
+                                let at = self.check_expr(&arg.value, Some(&exp_t));
+                                if !self.tctx.unify_coerce(&at, &exp_t) {
+                                    self.type_mismatch(arg.span, &exp_t, &at);
+                                }
+                            }
+                            return Ty::Named(*enum_id, Vec::new());
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "enum `{}` has no variant `.{name}`",
+                            enum_def.name
+                        ))
+                        .with_code("E0305")
+                        .with_primary(span, "unknown variant"),
+                    );
+                    return Ty::Error;
+                }
+            }
+        }
+        if let Some(call_args) = args {
+            for a in call_args {
+                let _ = self.check_expr(&a.value, None);
+            }
+        }
+        resolved_exp.unwrap_or(Ty::Error)
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        res: &Resolution,
+        name: &str,
+        fields: &[(String, HirExpr, Span)],
+        rest: Option<&HirExpr>,
+        span: Span,
+    ) -> Ty {
+        if let Some(r) = rest {
+            let _ = self.check_expr(r, None);
+        }
+        match res {
+            Resolution::Def(def_id) => {
+                let Some(sdef) = self.hir.structs.get(def_id).cloned() else {
+                    for (_, e, _) in fields {
+                        let _ = self.check_expr(e, None);
+                    }
+                    return Ty::Named(*def_id, Vec::new());
+                };
+                self.check_named_fields(&sdef.name, &sdef.fields, fields, rest.is_some(), span);
+                Ty::Named(*def_id, Vec::new())
+            }
+            Resolution::Variant(enum_id, vidx) => {
+                if let Some(edef) = self.hir.enums.get(enum_id).cloned() {
+                    if let Some(v) = edef.variants.get(*vidx) {
+                        if let HirVariantKind::Struct(vfields) = &v.kind {
+                            let label = format!("{}.{}", edef.name, v.name);
+                            self.check_named_fields(&label, vfields, fields, rest.is_some(), span);
+                        }
+                    }
+                }
+                Ty::Named(*enum_id, Vec::new())
+            }
+            _ => {
+                for (_, e, _) in fields {
+                    let _ = self.check_expr(e, None);
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(format!("cannot find struct `{name}` in this scope"))
+                        .with_code("E0211")
+                        .with_primary(span, "unknown struct"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_named_fields(
+        &mut self,
+        owner_name: &str,
+        declared: &[HirField],
+        inits: &[(String, HirExpr, Span)],
+        has_rest: bool,
+        lit_span: Span,
+    ) {
+        let mut provided = HashSet::new();
+        for (fname, fexpr, fspan) in inits {
+            provided.insert(fname.as_str());
+            if let Some(fdef) = declared.iter().find(|f| f.name == *fname) {
+                let exp_ty = self.lower_hir_type(&fdef.ty);
+                let got_ty = self.check_expr(fexpr, Some(&exp_ty));
+                if !self.tctx.unify_coerce(&got_ty, &exp_ty) {
+                    self.type_mismatch(fexpr.span, &exp_ty, &got_ty);
+                }
+                if let Some(ref pred) = fdef.refinement {
+                    self.check_literal_refinement(pred, fexpr, &format!("{owner_name}.{fname}"));
+                }
+            } else {
+                let _ = self.check_expr(fexpr, None);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("struct `{owner_name}` has no field `{fname}`"))
+                        .with_code("E0306")
+                        .with_primary(*fspan, "unknown field"),
+                );
+            }
+        }
+        if !has_rest {
+            for fdef in declared {
+                if fdef.default.is_none() && !provided.contains(fdef.name.as_str()) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "missing required field `{}` in `{owner_name}` literal",
+                            fdef.name
+                        ))
+                        .with_code("E0307")
+                        .with_primary(lit_span, format!("missing field `{}`", fdef.name)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_binary_types(&mut self, op: BinaryOp, lhs: &Ty, rhs: &Ty, span: Span) -> Ty {
+        let l = self.tctx.resolve(lhs);
+        let r = self.tctx.resolve(rhs);
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                let _ = self.tctx.unify(&l, &Ty::Bool);
+                let _ = self.tctx.unify(&r, &Ty::Bool);
+                Ty::Bool
+            }
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if !self.tctx.unify(&l, &r) {
+                    self.type_mismatch(span, &l, &r);
+                }
+                Ty::Bool
+            }
+            BinaryOp::Mul => {
+                // mat * vec -> vec, vec * scalar -> vec, scalar * vec -> vec
+                match (&l, &r) {
+                    (Ty::Mat(m), Ty::Vec(VecElem::F32, v)) if m == v => Ty::Vec(VecElem::F32, *v),
+                    (Ty::Vec(el, n), s) | (s, Ty::Vec(el, n))
+                        if matches!(s, Ty::Float(FloatTy::F32) | Ty::Infer(_)) && *el == VecElem::F32 =>
+                    {
+                        let _ = self.tctx.unify(s, &Ty::Float(FloatTy::F32));
+                        Ty::Vec(*el, *n)
+                    }
+                    (Ty::Vec(el, n), s) | (s, Ty::Vec(el, n))
+                        if matches!(s, Ty::Int(IntTy::I32) | Ty::Infer(_)) && *el == VecElem::I32 =>
+                    {
+                        let _ = self.tctx.unify(s, &Ty::Int(IntTy::I32));
+                        Ty::Vec(*el, *n)
+                    }
+                    _ => {
+                        if !self.tctx.unify(&l, &r) {
+                            self.type_mismatch(span, &l, &r);
+                        }
+                        self.tctx.resolve(&l)
+                    }
+                }
+            }
+            BinaryOp::Div => match (&l, &r) {
+                (Ty::Vec(VecElem::F32, n), s)
+                    if matches!(s, Ty::Float(FloatTy::F32) | Ty::Infer(_)) =>
+                {
+                    let _ = self.tctx.unify(s, &Ty::Float(FloatTy::F32));
+                    Ty::Vec(VecElem::F32, *n)
+                }
+                _ => {
+                    if !self.tctx.unify(&l, &r) {
+                        self.type_mismatch(span, &l, &r);
+                    }
+                    self.tctx.resolve(&l)
+                }
+            },
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Rem
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor => {
+                if !self.tctx.unify(&l, &r) {
+                    self.type_mismatch(span, &l, &r);
+                }
+                self.tctx.resolve(&l)
+            }
+            BinaryOp::Shl | BinaryOp::Shr => l,
+        }
+    }
+
+    fn check_field_access(&mut self, base: &HirExpr, field: &str, field_span: Span) -> Ty {
+        let base_ty = self.check_expr(base, None);
+        let resolved = self.tctx.resolve(&base_ty);
+        match resolved {
+            Ty::Named(def_id, _) => {
+                if let Some(s) = self.hir.structs.get(&def_id) {
+                    if let Some(f) = s.fields.iter().find(|f| f.name == field) {
+                        return self.lower_hir_type(&f.ty);
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("struct `{}` has no field `{field}`", s.name))
+                            .with_code("E0306")
+                            .with_primary(field_span, "unknown field"),
+                    );
+                    return Ty::Error;
+                }
+                Ty::Error
+            }
+            Ty::Vec(el, dim) => {
+                if let Some(out) = check_swizzle(el, dim, field) {
+                    out
+                } else {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "invalid vector swizzle `.{field}` on `{}`",
+                            Ty::Vec(el, dim).display(self.hir)
+                        ))
+                        .with_code("E0306")
+                        .with_primary(field_span, "invalid component or mixed swizzle set"),
+                    );
+                    Ty::Error
+                }
+            }
+            Ty::Tuple(elems) => {
+                if let Ok(idx) = field.parse::<usize>() {
+                    if let Some(t) = elems.get(idx) {
+                        return t.clone();
+                    }
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "tuple index `.{field}` out of range for tuple of length {}",
+                        elems.len()
+                    ))
+                    .with_code("E0306")
+                    .with_primary(field_span, "invalid tuple index"),
+                );
+                Ty::Error
+            }
+            Ty::DiffWitness(inner) => match field {
+                "tick" => Ty::Int(IntTy::U32),
+                "left" | "right" => *inner,
+                _ => Ty::Error,
+            },
+            Ty::TableStats => match field {
+                "len" | "capacity" | "holes" | "retired_slots" | "growth_count" | "bytes_used" => {
+                    Ty::Int(IntTy::Usize)
+                }
+                _ => Ty::Error,
+            },
+            Ty::TypeRef(inner) => {
+                if let Ty::Named(enum_id, _) = *inner {
+                    if let Some(e) = self.hir.enums.get(&enum_id) {
+                        if e.variants.iter().any(|v| v.name == field) {
+                            return Ty::Named(enum_id, Vec::new());
+                        }
+                    }
+                }
+                Ty::Error
+            }
+            Ty::Capability(cap) => {
+                // e.g. `Gpu.Null`, `Audio.Capture`
+                let _ = cap;
+                Ty::Capability(cap)
+            }
+            Ty::Error | Ty::Never => Ty::Error,
+            other => {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "type `{}` has no field `{field}`",
+                        other.display(self.hir)
+                    ))
+                    .with_code("E0306")
+                    .with_primary(field_span, "field not found"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        callee: &HirExpr,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        call_span: Span,
+    ) -> Ty {
+        // Check Law of Exclusivity across all call arguments!
+        self.check_exclusivity_in_args(args);
+
+        // Built-in free functions & constructors.
+        if let HirExprKind::Path {
+            res: Resolution::Builtin(sym),
+            ..
+        } = &callee.kind
+        {
+            if let Some(ret) = self.check_builtin_call(*sym, args, expected, call_span) {
+                return ret;
+            }
+        }
+
+        // Direct user function call (allows capability checking, named args, defaults, refinements, and mut-mode checks!).
+        if let HirExprKind::Path {
+            res: Resolution::Def(def_id),
+            ..
+        } = &callee.kind
+        {
+            if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
+                self.require_capabilities(&sig.needs, call_span);
+                let g_vars: Vec<Ty> = (0..sig.num_generics)
+                    .map(|i| {
+                        type_args
+                            .get(i)
+                            .map(|t| self.lower_hir_type(t))
+                            .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                    })
+                    .collect();
+                let fn_name = self
+                    .hir
+                    .def(*def_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "fn".to_owned());
+                self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
+                let ret = subst_ty(&sig.ret, &g_vars);
+                return ret;
+            }
+        }
+
+        let callee_ty = self.check_expr(callee, None);
+        let resolved_callee = self.tctx.resolve(&callee_ty);
+        match resolved_callee {
+            Ty::Fn {
+                params,
+                ret,
+                needs,
+            } => {
+                self.require_capabilities(&needs, call_span);
+                for (i, arg) in args.iter().enumerate() {
+                    let exp_p = params.get(i).map(|(_, t)| t);
+                    let got = self.check_expr(&arg.value, exp_p);
+                    if let Some((pmode, pty)) = params.get(i) {
+                        if *pmode == ParamMode::Mut && arg.mode != ArgMode::Mut {
+                            self.diagnostics.push(
+                                Diagnostic::error("mutable parameter requires `mut` at call site")
+                                    .with_code("E0406")
+                                    .with_primary(arg.span, "prefix argument with `mut`"),
+                            );
+                        }
+                        if !self.tctx.unify_coerce(&got, pty) {
+                            self.type_mismatch(arg.span, pty, &got);
+                        }
+                    }
+                    if arg.mode == ArgMode::Take {
+                        self.mark_moved_if_non_copy(&arg.value, &got);
+                    }
+                }
+                *ret
+            }
+            Ty::Error => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                Ty::Error
+            }
+            other => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot call value of type `{}`",
+                        other.display(self.hir)
+                    ))
+                    .with_code("E0308")
+                    .with_primary(callee.span, "not callable"),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_call_against_sig(
+        &mut self,
+        fn_name: &str,
+        sig: &FnSigInfo,
+        g_vars: &[Ty],
+        args: &[HirCallArg],
+        skip_self: bool,
+        call_span: Span,
+    ) {
+        let params = if skip_self && !sig.params.is_empty() {
+            &sig.params[1..]
+        } else {
+            &sig.params[..]
+        };
+
+        let mut pos_idx = 0usize;
+        let mut satisfied = vec![false; params.len()];
+        for arg in args {
+            let slot = if let Some(ref label) = arg.label {
+                params.iter().position(|(n, _, _, _, _)| n == label)
+            } else {
+                let s = pos_idx;
+                pos_idx += 1;
+                Some(s)
+            };
+            let Some(idx) = slot.filter(|&i| i < params.len()) else {
+                let _ = self.check_expr(&arg.value, None);
+                self.diagnostics.push(
+                    Diagnostic::error(format!("unexpected argument passed to `{fn_name}`"))
+                        .with_code("E0309")
+                        .with_primary(arg.span, "no matching parameter"),
+                );
+                continue;
+            };
+            satisfied[idx] = true;
+            let (ref pname, pmode, ref raw_pty, _, ref pref) = params[idx];
+            let pty = subst_ty(raw_pty, g_vars);
+            let got = self.check_expr(&arg.value, Some(&pty));
+
+            if pmode == ParamMode::Mut {
+                if arg.mode != ArgMode::Mut {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "parameter `{pname}` of `{fn_name}` is `mut`; write `mut` at the call site"
+                        ))
+                        .with_code("E0406")
+                        .with_primary(arg.span, "missing `mut` at call site"),
+                    );
+                }
+                if let Some(root) = self.place_root_local(&arg.value) {
+                    if let Some(linfo) = self.hir.local(root) {
+                        if !linfo.is_mut {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot pass immutable binding `{}` as `mut`",
+                                    linfo.name
+                                ))
+                                .with_code("E0405")
+                                .with_primary(arg.span, "binding is not mutable"),
+                            );
+                        }
+                    }
+                }
+            }
+            if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
+                self.mark_moved_if_non_copy(&arg.value, &got);
+            }
+            if !self.tctx.unify_coerce(&got, &pty) {
+                self.type_mismatch(arg.span, &pty, &got);
+            }
+            if let Some(pred) = pref {
+                self.check_literal_refinement(pred, &arg.value, pname);
+            }
+        }
+        for (i, (pname, _, _, has_default, _)) in params.iter().enumerate() {
+            if !satisfied[i] && !*has_default {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "missing required argument `{pname}` in call to `{fn_name}`"
+                    ))
+                    .with_code("E0309")
+                    .with_primary(call_span, format!("missing `{pname}`")),
+                );
+            }
+        }
+    }
+
+    fn check_builtin_call(
+        &mut self,
+        sym: BuiltinSym,
+        args: &[HirCallArg],
+        expected: Option<&Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        match sym {
+            BuiltinSym::Vec2f | BuiltinSym::Vec3f | BuiltinSym::Vec4f => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                let dim = match sym {
+                    BuiltinSym::Vec2f => 2,
+                    BuiltinSym::Vec3f => 3,
+                    _ => 4,
+                };
+                Some(Ty::Vec(VecElem::F32, dim))
+            }
+            BuiltinSym::Vec2i | BuiltinSym::Vec3i | BuiltinSym::Vec4i => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                let dim = match sym {
+                    BuiltinSym::Vec2i => 2,
+                    BuiltinSym::Vec3i => 3,
+                    _ => 4,
+                };
+                Some(Ty::Vec(VecElem::I32, dim))
+            }
+            BuiltinSym::Vec2u | BuiltinSym::Vec3u | BuiltinSym::Vec4u => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                let dim = match sym {
+                    BuiltinSym::Vec2u => 2,
+                    BuiltinSym::Vec3u => 3,
+                    _ => 4,
+                };
+                Some(Ty::Vec(VecElem::U32, dim))
+            }
+            BuiltinSym::Some => {
+                let inner_exp = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Option(t) => Some(*t),
+                    _ => None,
+                });
+                let inner = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, inner_exp.as_ref()))
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                Some(Ty::Option(Box::new(inner)))
+            }
+            BuiltinSym::Ok => {
+                let ok_exp = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Result(t, _) => Some(*t),
+                    _ => None,
+                });
+                let ok = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, ok_exp.as_ref()))
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                let err = expected
+                    .and_then(|e| match self.tctx.resolve(e) {
+                        Ty::Result(_, er) => Some(*er),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                Some(Ty::Result(Box::new(ok), Box::new(err)))
+            }
+            BuiltinSym::Err => {
+                let err_exp = expected.and_then(|e| match self.tctx.resolve(e) {
+                    Ty::Result(_, er) => Some(*er),
+                    _ => None,
+                });
+                let err = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, err_exp.as_ref()))
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                let ok = expected
+                    .and_then(|e| match self.tctx.resolve(e) {
+                        Ty::Result(o, _) => Some(*o),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                Some(Ty::Result(Box::new(ok), Box::new(err)))
+            }
+            BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
+                let first_ty = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, None))
+                    .unwrap_or(Ty::Float(FloatTy::F32));
+                for a in args.iter().skip(1) {
+                    let at = self.check_expr(&a.value, Some(&first_ty));
+                    let _ = self.tctx.unify(&at, &first_ty);
+                }
+                Some(first_ty)
+            }
+            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnTan | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnPow | BuiltinSym::FnAtan2 => {
+                let first_ty = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, Some(&Ty::Float(FloatTy::F32))))
+                    .unwrap_or(Ty::Float(FloatTy::F32));
+                for a in args.iter().skip(1) {
+                    let _ = self.check_expr(&a.value, Some(&first_ty));
+                }
+                Some(first_ty)
+            }
+            BuiltinSym::FnDot => {
+                let _a = args.first().map(|a| self.check_expr(&a.value, None));
+                let _b = args.get(1).map(|a| self.check_expr(&a.value, None));
+                Some(Ty::Float(FloatTy::F32))
+            }
+            BuiltinSym::FnCross => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                Some(Ty::Vec(VecElem::F32, 3))
+            }
+            BuiltinSym::FnSimulate => {
+                let w_ty = args
+                    .first()
+                    .map(|a| self.check_expr(&a.value, None))
+                    .unwrap_or(Ty::Error);
+                let i_ty = if let Some(tape_arg) = args.get(1) {
+                    let tt = self.check_expr(&tape_arg.value, None);
+                    match self.tctx.resolve(&tt) {
+                        Ty::Tape(i) => *i,
+                        _ => self.tctx.fresh(InferKind::General),
+                    }
+                } else {
+                    self.tctx.fresh(InferKind::General)
+                };
+                for a in args.iter().skip(2) {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                let _ = span;
+                Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
+            }
+            BuiltinSym::FnReplay | BuiltinSym::FnLoadTape => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                Some(Ty::Result(
+                    Box::new(self.tctx.fresh(InferKind::General)),
+                    Box::new(Ty::HistoryError),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        base: &HirExpr,
+        method: &str,
+        method_span: Span,
+        type_args: &[HirType],
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Ty {
+        // Check Law of Exclusivity across call args (and check mutable iteration structural mutation!).
+        self.check_exclusivity_in_args(args);
+        self.check_mut_iter_structural_op(base, method, method_span);
+
+        let base_ty = self.check_expr(base, None);
+        let resolved = self.tctx.resolve(&base_ty);
+
+        // Capability calls: `Clock.delta_secs()`, `Input.held(.Space)`, `Gpu.draw_instanced(...)`, `Gpu.Null`, etc.
+        if let Ty::Capability(cap_name) = &resolved {
+            self.require_capabilities(std::slice::from_ref(cap_name), call_span);
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            return match (cap_name.as_str(), method) {
+                ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
+                ("Input", "pressed" | "held" | "released") => Ty::Bool,
+                ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
+                (_, "Fixed" | "Scripted" | "Virtual" | "Seeded" | "Memory" | "Mock") => {
+                    Ty::Capability(cap_name.clone())
+                }
+                _ => {
+                    if let Some(cdef) = self.hir.capabilities.get(cap_name) {
+                        if let Some(&oid) = cdef.ops.get(method) {
+                            if let Some(sig) = self.fn_sigs.get(&oid) {
+                                return sig.ret.clone();
+                            }
+                        }
+                    }
+                    Ty::Unit
+                }
+            };
+        }
+
+        // Static associated calls on TypeRef (`Arena.new(...)`, `table.<Particle>.with_capacity(...)`, `Tape.generate(...)`, `mat4.identity()`).
+        if let Ty::TypeRef(inner) = resolved {
+            match (*inner, method) {
+                (Ty::Table(elem), "new" | "with_capacity") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
+                    }
+                    return Ty::Table(elem);
+                }
+                (Ty::Tape(_), "generate") => {
+                    let i_ty = self.tctx.fresh(InferKind::General);
+                    if let Some(len_arg) = args.first() {
+                        let _ = self.check_expr(&len_arg.value, Some(&Ty::Int(IntTy::U32)));
+                    }
+                    if let Some(cb) = args.get(1) {
+                        let exp_cb = Ty::Fn {
+                            params: vec![(ParamMode::Read, Ty::Int(IntTy::U32))],
+                            ret: Box::new(i_ty.clone()),
+                            needs: Vec::new(),
+                        };
+                        let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                        let _ = self.tctx.unify(&ct, &exp_cb);
+                    }
+                    return Ty::Tape(Box::new(i_ty));
+                }
+                (Ty::Mat(n), "identity" | "from_cols") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Mat(n);
+                }
+                (Ty::Int(ity), "try_from") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Option(Box::new(Ty::Int(ity)));
+                }
+                (Ty::Named(def_id, _), m) => {
+                    if m == "check" {
+                        for a in args {
+                            let _ = self.check_expr(&a.value, None);
+                        }
+                        return Ty::Result(
+                            Box::new(Ty::Named(def_id, Vec::new())),
+                            Box::new(Ty::CheckError),
+                        );
+                    }
+                    // Enum tuple-variant constructor `Shape.Circle(2.0)`.
+                    if let Some(edef) = self.hir.enums.get(&def_id).cloned() {
+                        if let Some(v) = edef.variants.iter().find(|v| v.name == m) {
+                            if let HirVariantKind::Tuple(ts) = &v.kind {
+                                for (a, t) in args.iter().zip(ts.iter()) {
+                                    let exp = self.lower_hir_type(t);
+                                    let got = self.check_expr(&a.value, Some(&exp));
+                                    if !self.tctx.unify_coerce(&got, &exp) {
+                                        self.type_mismatch(a.span, &exp, &got);
+                                    }
+                                }
+                                return Ty::Named(def_id, Vec::new());
+                            }
+                        }
+                    }
+                    if let Some(&mid) = self
+                        .hir
+                        .inherent_methods
+                        .get(&(def_id, m.to_owned()))
+                        .or_else(|| {
+                            self.hir
+                                .trait_impl_methods
+                                .get(&(def_id, m.to_owned()))
+                                .map(|(_, f)| f)
+                        })
+                    {
+                        if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.require_capabilities(&sig.needs, call_span);
+                            let g_vars: Vec<Ty> = (0..sig.num_generics)
+                                .map(|i| {
+                                    type_args
+                                        .get(i)
+                                        .map(|t| self.lower_hir_type(t))
+                                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                                })
+                                .collect();
+                            self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
+                            return subst_ty(&sig.ret, &g_vars);
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("no associated function `{m}` found"))
+                            .with_code("E0310")
+                            .with_primary(method_span, "unknown associated function"),
+                    );
+                    return Ty::Error;
+                }
+                (Ty::VecList(_), "new" | "with_capacity") => {
+                    let elem = self.tctx.fresh(InferKind::General);
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::VecList(Box::new(elem));
+                }
+                (Ty::Map(_, _), "new" | "with_random_seed") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Map(
+                        Box::new(self.tctx.fresh(InferKind::General)),
+                        Box::new(self.tctx.fresh(InferKind::General)),
+                    );
+                }
+                (Ty::String, "new" | "from") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, Some(&Ty::Str));
+                    }
+                    return Ty::String;
+                }
+                (Ty::Set(_), "new") => {
+                    return Ty::Set(Box::new(self.tctx.fresh(InferKind::General)));
+                }
+                _ => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, None);
+                    }
+                    return Ty::Error;
+                }
+            }
+        }
+
+        // User-defined inherent and trait methods on structs/enums.
+        if let Ty::Named(def_id, _) = &resolved {
+            if let Some(&mid) = self
+                .hir
+                .inherent_methods
+                .get(&(*def_id, method.to_owned()))
+                .or_else(|| {
+                    self.hir
+                        .trait_impl_methods
+                        .get(&(*def_id, method.to_owned()))
+                        .map(|(_, f)| f)
+                })
+            {
+                if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    self.require_capabilities(&sig.needs, call_span);
+                    let g_vars: Vec<Ty> = (0..sig.num_generics)
+                        .map(|i| {
+                            type_args
+                                .get(i)
+                                .map(|t| self.lower_hir_type(t))
+                                .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                        })
+                        .collect();
+                    self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
+                    return subst_ty(&sig.ret, &g_vars);
+                }
+            }
+        }
+
+        // Built-in instance methods.
+        if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
+            return ret;
+        }
+
+        for a in args {
+            let _ = self.check_expr(&a.value, None);
+        }
+        if !matches!(resolved, Ty::Error | Ty::Never) {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "no method named `{method}` found for type `{}`",
+                    resolved.display(self.hir)
+                ))
+                .with_code("E0310")
+                .with_primary(method_span, "unknown method"),
+            );
+        }
+        Ty::Error
+    }
+
+    fn check_builtin_method(&mut self, recv: &Ty, method: &str, args: &[HirCallArg]) -> Option<Ty> {
+        match (recv, method) {
+            // Option<T>
+            (Ty::Option(t), "expect" | "unwrap") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Str));
+                }
+                Some((**t).clone())
+            }
+            (Ty::Option(t), "unwrap_or") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(t));
+                }
+                Some((**t).clone())
+            }
+            (Ty::Option(_), "is_some" | "is_none") => Some(Ty::Bool),
+
+            // Result<T, E>
+            (Ty::Result(t, _), "expect" | "unwrap") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Str));
+                }
+                Some((**t).clone())
+            }
+            (Ty::Result(t, _), "unwrap_or") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(t));
+                }
+                Some((**t).clone())
+            }
+            (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
+
+            // Integer methods (wrapping / saturating / checked / conversions)
+            (Ty::Int(ity), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul" | "abs") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(*ity)));
+                }
+                Some(Ty::Int(*ity))
+            }
+            (Ty::Int(ity), "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(*ity)));
+                }
+                Some(Ty::Option(Box::new(Ty::Int(*ity))))
+            }
+            (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
+            (Ty::Int(_), "to_u64") => Some(Ty::Int(IntTy::U64)),
+            (Ty::Int(_), "to_i32") => Some(Ty::Int(IntTy::I32)),
+            (Ty::Int(_), "to_u32") => Some(Ty::Int(IntTy::U32)),
+            (Ty::Int(_), "to_usize") => Some(Ty::Int(IntTy::Usize)),
+            (Ty::Int(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
+            (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
+
+            // Float methods
+            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "exp" | "log" | "pow" | "min" | "max" | "clamp") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
+                }
+                Some(Ty::Float(*fty))
+            }
+            (Ty::Float(_), "round_i32" | "trunc_i32") => Some(Ty::Int(IntTy::I32)),
+            (Ty::Float(_), "clamp_u8" | "wrap_u8") => Some(Ty::Int(IntTy::U8)),
+            (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
+            (Ty::Float(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
+
+            // Vector methods
+            (Ty::Vec(VecElem::F32, _), "len" | "len_sq") => Some(Ty::Float(FloatTy::F32)),
+            (Ty::Vec(el, n), "normalize") => Some(Ty::Vec(*el, *n)),
+            (Ty::Vec(_, _), "dot") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(recv));
+                }
+                Some(Ty::Float(FloatTy::F32))
+            }
+
+            // SoA table<T> methods
+            (Ty::Table(_), "len" | "capacity") => Some(Ty::Int(IntTy::Usize)),
+            (Ty::Table(_), "is_empty") => Some(Ty::Bool),
+            (Ty::Table(_), "reserve" | "clear") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
+                }
+                Some(Ty::Unit)
+            }
+            (Ty::Table(elem), "insert") => {
+                if let Some(v) = args.first() {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                Some(Ty::Id(elem.clone()))
+            }
+            (Ty::Table(elem), "try_insert") => {
+                if let Some(v) = args.first() {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                Some(Ty::Result(
+                    Box::new(Ty::Id(elem.clone())),
+                    Box::new(Ty::CapacityError),
+                ))
+            }
+            (Ty::Table(elem), "get" | "remove" | "swap_remove") => {
+                if let Some(id_arg) = args.first() {
+                    let it = self.check_expr(&id_arg.value, Some(&Ty::Id(elem.clone())));
+                    let _ = self.tctx.unify(&it, &Ty::Id(elem.clone()));
+                }
+                Some(Ty::Option(elem.clone()))
+            }
+            (Ty::Table(elem), "retain_mut") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![(ParamMode::Mut, (**elem).clone())],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                    let _ = self.tctx.unify(&ct, &exp_cb);
+                }
+                Some(Ty::Unit)
+            }
+            (Ty::Table(elem), "retain_id_mut") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![
+                            (ParamMode::Read, Ty::Id(elem.clone())),
+                            (ParamMode::Mut, (**elem).clone()),
+                        ],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                    let _ = self.tctx.unify(&ct, &exp_cb);
+                }
+                Some(Ty::Unit)
+            }
+            (Ty::Table(elem), "for_each_pair_mut") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![
+                            (ParamMode::Mut, (**elem).clone()),
+                            (ParamMode::Mut, (**elem).clone()),
+                        ],
+                        ret: Box::new(Ty::Unit),
+                        needs: Vec::new(),
+                    };
+                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                    let _ = self.tctx.unify(&ct, &exp_cb);
+                }
+                Some(Ty::Unit)
+            }
+            (Ty::Table(elem), "pair_mut") => {
+                let r_ty = self.tctx.fresh(InferKind::General);
+                if let Some(a) = args.first() {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Id(elem.clone())));
+                }
+                if let Some(b) = args.get(1) {
+                    let _ = self.check_expr(&b.value, Some(&Ty::Id(elem.clone())));
+                }
+                if let Some(cb) = args.get(2) {
+                    let exp_cb = Ty::Fn {
+                        params: vec![
+                            (ParamMode::Mut, (**elem).clone()),
+                            (ParamMode::Mut, (**elem).clone()),
+                        ],
+                        ret: Box::new(r_ty.clone()),
+                        needs: Vec::new(),
+                    };
+                    let _ = self.check_expr(&cb.value, Some(&exp_cb));
+                }
+                Some(Ty::Option(Box::new(r_ty)))
+            }
+            (Ty::Table(_), "stats") => Some(Ty::TableStats),
+
+            // Arrays, Slices, Vec<T>, String/str
+            (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "len") => {
+                Some(Ty::Int(IntTy::Usize))
+            }
+            (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "is_empty") => {
+                Some(Ty::Bool)
+            }
+            (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "get") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
+                }
+                Some(Ty::Option(elem.clone()))
+            }
+            (Ty::VecList(elem), "push") => {
+                if let Some(v) = args.first() {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                Some(Ty::Unit)
+            }
+            (Ty::VecList(elem), "pop") => Some(Ty::Option(elem.clone())),
+            (Ty::VecList(_), "clear" | "reserve") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
+                }
+                Some(Ty::Unit)
+            }
+
+            // Tape<I>, Run<W, I>, Branch<W, I, P>
+            (Ty::Tape(_), "len") => Some(Ty::Int(IntTy::Usize)),
+            (Ty::Tape(i), "get") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                }
+                Some(Ty::Option(i.clone()))
+            }
+            (Ty::Tape(i), "shift") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                Some(Ty::Result(
+                    Box::new(Ty::Tape(i.clone())),
+                    Box::new(Ty::TapeError),
+                ))
+            }
+            (Ty::Run(w, _), "at") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                }
+                Some(Ty::Result(w.clone(), Box::new(Ty::HistoryError)))
+            }
+            (Ty::Run(w, _), "final_state") => Some((**w).clone()),
+            (Ty::Run(w, i), "branch") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                }
+                let p = self.tctx.fresh(InferKind::General);
+                Some(Ty::Result(
+                    Box::new(Ty::Branch(w.clone(), i.clone(), Box::new(p))),
+                    Box::new(Ty::HistoryError),
+                ))
+            }
+            (Ty::Run(w, _), "first") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![(ParamMode::Read, (**w).clone())],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let _ = self.check_expr(&cb.value, Some(&exp_cb));
+                }
+                Some(Ty::Option(Box::new(Ty::Tuple(vec![
+                    Ty::Int(IntTy::U32),
+                    (**w).clone(),
+                ]))))
+            }
+            (Ty::Run(w, _), "contains") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![(ParamMode::Read, (**w).clone())],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let _ = self.check_expr(&cb.value, Some(&exp_cb));
+                }
+                Some(Ty::Bool)
+            }
+            (Ty::Run(w, i), "diff") => {
+                let obs_ty = self.tctx.fresh(InferKind::General);
+                if let Some(other) = args.first() {
+                    let _ = self.check_expr(&other.value, Some(&Ty::Run(w.clone(), i.clone())));
+                }
+                if let Some(cb) = args.get(1) {
+                    let exp_cb = Ty::Fn {
+                        params: vec![(ParamMode::Read, (**w).clone())],
+                        ret: Box::new(obs_ty.clone()),
+                        needs: Vec::new(),
+                    };
+                    let _ = self.check_expr(&cb.value, Some(&exp_cb));
+                }
+                Some(Ty::Result(
+                    Box::new(Ty::Option(Box::new(Ty::DiffWitness(Box::new(obs_ty))))),
+                    Box::new(Ty::HistoryError),
+                ))
+            }
+            (Ty::Branch(_, _, p), "set_params") => {
+                if let Some(arg) = args.first() {
+                    let pt = self.check_expr(&arg.value, Some(p));
+                    let _ = self.tctx.unify(&pt, p);
+                }
+                Some(Ty::Result(Box::new(Ty::Unit), Box::new(Ty::HistoryError)))
+            }
+            (Ty::Branch(_, _, _), "set_step") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, None);
+                }
+                Some(Ty::Result(Box::new(Ty::Unit), Box::new(Ty::HistoryError)))
+            }
+            (Ty::Branch(w, i, _), "run") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::U32)));
+                }
+                Some(Ty::Result(
+                    Box::new(Ty::Run(w.clone(), i.clone())),
+                    Box::new(Ty::HistoryError),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        scrutinee: &HirExpr,
+        arms: &[HirMatchArm],
+        expected: Option<&Ty>,
+        match_span: Span,
+    ) -> Ty {
+        let sc_ty = self.check_expr(scrutinee, None);
+        let sc_resolved = self.tctx.resolve(&sc_ty);
+        let mut out_ty = expected
+            .cloned()
+            .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+        for arm in arms {
+            self.bind_pattern(&arm.pattern, &sc_resolved);
+            if let Some(ref g) = arm.guard {
+                let gty = self.check_expr(g, Some(&Ty::Bool));
+                if !self.tctx.unify(&gty, &Ty::Bool) {
+                    self.type_mismatch(g.span, &Ty::Bool, &gty);
+                }
+            }
+            let bty = self.check_expr(&arm.body, Some(&out_ty));
+            if !self.tctx.unify(&out_ty, &bty) {
+                self.type_mismatch(arm.body.span, &out_ty, &bty);
+            }
+            if matches!(self.tctx.resolve(&out_ty), Ty::Infer(_)) && !matches!(bty, Ty::Never) {
+                out_ty = bty;
+            }
+        }
+        check_match_exhaustiveness(self.hir, &sc_resolved, arms, match_span, &mut self.diagnostics);
+        out_ty
+    }
+
+    fn check_for(
+        &mut self,
+        binders: &[(bool, HirPattern)],
+        iter: &HirExpr,
+        body: &HirBlock,
+        for_span: Span,
+    ) -> Ty {
+        let iter_ty = self.check_expr(iter, None);
+        let iter_res = self.tctx.resolve(&iter_ty);
+        let mut pushed_mut_iter = false;
+
+        match (&iter_res, binders.len()) {
+            (Ty::Table(elem), 2) => {
+                self.bind_pattern(&binders[0].1, &Ty::Id(elem.clone()));
+                self.bind_pattern(&binders[1].1, elem);
+                if binders[1].0 {
+                    if let Some(place) = self.extract_place_path(iter) {
+                        let binder = pattern_name(&binders[1].1).unwrap_or("row").to_owned();
+                        self.active_mut_iters.push(ActiveMutIter {
+                            place,
+                            binder,
+                            for_span,
+                        });
+                        pushed_mut_iter = true;
+                    }
+                }
+            }
+            (Ty::Table(elem), 1) => {
+                self.bind_pattern(&binders[0].1, elem);
+                if binders[0].0 {
+                    if let Some(place) = self.extract_place_path(iter) {
+                        let binder = pattern_name(&binders[0].1).unwrap_or("row").to_owned();
+                        self.active_mut_iters.push(ActiveMutIter {
+                            place,
+                            binder,
+                            for_span,
+                        });
+                        pushed_mut_iter = true;
+                    }
+                }
+            }
+            (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), n) => {
+                if n > 1 {
+                    if let Ty::Tuple(ts) = self.tctx.resolve(elem) {
+                        for ((_, pat), t) in binders.iter().zip(ts.iter()) {
+                            self.bind_pattern(pat, t);
+                        }
+                    }
+                } else if let Some((_, pat)) = binders.first() {
+                    self.bind_pattern(pat, elem);
+                }
+            }
+            (Ty::Range(elem), 1) => {
+                self.bind_pattern(&binders[0].1, elem);
+            }
+            (Ty::Map(k, v), 2) => {
+                self.bind_pattern(&binders[0].1, k);
+                self.bind_pattern(&binders[1].1, v);
+            }
+            _ => {
+                let err = if matches!(iter_res, Ty::Error) {
+                    Ty::Error
+                } else {
+                    self.tctx.fresh(InferKind::General)
+                };
+                for (_, pat) in binders {
+                    self.bind_pattern(pat, &err);
+                }
+            }
+        }
+
+        self.loop_depth += 1;
+        let _ = self.check_block(body, Some(&Ty::Unit));
+        self.loop_depth -= 1;
+        if pushed_mut_iter {
+            let _ = self.active_mut_iters.pop();
+        }
+        Ty::Unit
+    }
+
+    fn check_closure(
+        &mut self,
+        params: &[(ParamMode, HirPattern, Option<HirType>)],
+        ret_ann: Option<&HirType>,
+        body: &HirExpr,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let exp_fn = expected.and_then(|e| match self.tctx.resolve(e) {
+            Ty::Fn { params, ret, needs } => Some((params, *ret, needs)),
+            _ => None,
+        });
+        let mut param_tys = Vec::new();
+        for (i, (mode, pat, ann)) in params.iter().enumerate() {
+            let pty = if let Some(t) = ann {
+                self.lower_hir_type(t)
+            } else if let Some((ref eps, _, _)) = exp_fn {
+                eps.get(i)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+            } else {
+                self.tctx.fresh(InferKind::General)
+            };
+            self.bind_pattern(pat, &pty);
+            param_tys.push((*mode, pty));
+        }
+        let exp_ret = ret_ann
+            .map(|r| self.lower_hir_type(r))
+            .or_else(|| exp_fn.map(|(_, r, _)| r));
+        let body_ty = self.check_expr(body, exp_ret.as_ref());
+        let ret_ty = if let Some(ref er) = exp_ret {
+            let _ = self.tctx.unify_coerce(&body_ty, er);
+            er.clone()
+        } else {
+            body_ty
+        };
+        Ty::Fn {
+            params: param_tys,
+            ret: Box::new(ret_ty),
+            needs: Vec::new(),
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &HirPattern, ty: &Ty) {
+        let resolved = self.tctx.resolve(ty);
+        match &pat.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Error => {}
+            HirPatternKind::Binding {
+                local, subpattern, ..
+            } => {
+                self.local_types.insert(*local, resolved.clone());
+                if let Some(sub) = subpattern {
+                    self.bind_pattern(sub, &resolved);
+                }
+            }
+            HirPatternKind::Tuple(elems) => {
+                if let Ty::Tuple(ts) = resolved {
+                    for (p, t) in elems.iter().zip(ts.iter()) {
+                        self.bind_pattern(p, t);
+                    }
+                } else {
+                    for p in elems {
+                        self.bind_pattern(p, &Ty::Error);
+                    }
+                }
+            }
+            HirPatternKind::Slice(elems) => {
+                let elem_ty = match resolved {
+                    Ty::Array(t, _) | Ty::Slice(t) | Ty::VecList(t) => *t,
+                    _ => Ty::Error,
+                };
+                for p in elems {
+                    self.bind_pattern(p, &elem_ty);
+                }
+            }
+            HirPatternKind::TupleStruct { res, fields, .. } => match (res, &resolved) {
+                (Resolution::Builtin(BuiltinSym::Some), Ty::Option(t)) => {
+                    if let Some(p) = fields.first() {
+                        self.bind_pattern(p, t);
+                    }
+                }
+                (Resolution::Builtin(BuiltinSym::Ok), Ty::Result(t, _)) => {
+                    if let Some(p) = fields.first() {
+                        self.bind_pattern(p, t);
+                    }
+                }
+                (Resolution::Builtin(BuiltinSym::Err), Ty::Result(_, e)) => {
+                    if let Some(p) = fields.first() {
+                        self.bind_pattern(p, e);
+                    }
+                }
+                (Resolution::Variant(enum_id, vidx), _) => {
+                    if let Ty::Named(exp_id, _) = resolved {
+                        if *enum_id != exp_id {
+                            self.type_mismatch(
+                                pat.span,
+                                &Ty::Named(exp_id, Vec::new()),
+                                &Ty::Named(*enum_id, Vec::new()),
+                            );
+                        }
+                    }
+                    if let Some(e) = self.hir.enums.get(enum_id) {
+                        if let Some(v) = e.variants.get(*vidx) {
+                            if let HirVariantKind::Tuple(ts) = &v.kind {
+                                for (p, t) in fields.iter().zip(ts.iter()) {
+                                    self.bind_pattern(p, &self.lower_hir_type(t));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for p in fields {
+                        self.bind_pattern(p, &Ty::Error);
+                    }
+                }
+            },
+            HirPatternKind::EnumShorthand { name, payload } => {
+                if let Ty::Named(enum_id, _) = resolved {
+                    if let Some(edef) = self.hir.enums.get(&enum_id).cloned() {
+                        if let Some(v) = edef.variants.iter().find(|v| v.name == *name) {
+                            match (&v.kind, payload) {
+                                (HirVariantKind::Tuple(ts), HirEnumPatPayload::Tuple(ps)) => {
+                                    for (p, t) in ps.iter().zip(ts.iter()) {
+                                        self.bind_pattern(p, &self.lower_hir_type(t));
+                                    }
+                                }
+                                (HirVariantKind::Struct(fs), HirEnumPatPayload::Struct { fields, .. }) => {
+                                    for f in fields {
+                                        let fty = fs
+                                            .iter()
+                                            .find(|df| df.name == f.name)
+                                            .map(|df| self.lower_hir_type(&df.ty))
+                                            .unwrap_or(Ty::Error);
+                                        if let Some(lid) = f.shorthand_local {
+                                            self.local_types.insert(lid, fty.clone());
+                                        }
+                                        if let Some(ref sub) = f.pattern {
+                                            self.bind_pattern(sub, &fty);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            HirPatternKind::Struct { res, fields, .. } => {
+                if let (Resolution::Variant(enum_id, _) | Resolution::Def(enum_id), Ty::Named(exp_id, _)) =
+                    (res, &resolved)
+                {
+                    if enum_id != exp_id {
+                        self.type_mismatch(
+                            pat.span,
+                            &Ty::Named(*exp_id, Vec::new()),
+                            &Ty::Named(*enum_id, Vec::new()),
+                        );
+                    }
+                }
+                let decl_fields = match res {
+                    Resolution::Def(def_id) => self
+                        .hir
+                        .structs
+                        .get(def_id)
+                        .map(|s| s.fields.clone())
+                        .unwrap_or_default(),
+                    Resolution::Variant(eid, vidx) => self
+                        .hir
+                        .enums
+                        .get(eid)
+                        .and_then(|e| e.variants.get(*vidx))
+                        .and_then(|v| match &v.kind {
+                            HirVariantKind::Struct(fs) => Some(fs.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for f in fields {
+                    let fty = decl_fields
+                        .iter()
+                        .find(|df| df.name == f.name)
+                        .map(|df| self.lower_hir_type(&df.ty))
+                        .unwrap_or(Ty::Error);
+                    if let Some(lid) = f.shorthand_local {
+                        self.local_types.insert(lid, fty.clone());
+                    }
+                    if let Some(ref sub) = f.pattern {
+                        self.bind_pattern(sub, &fty);
+                    }
+                }
+            }
+            HirPatternKind::Or(alts) => {
+                for a in alts {
+                    self.bind_pattern(a, &resolved);
+                }
+            }
+            HirPatternKind::Path(res, _) => {
+                if let (Resolution::Variant(enum_id, _), Ty::Named(exp_id, _)) = (res, &resolved) {
+                    if enum_id != exp_id {
+                        self.type_mismatch(
+                            pat.span,
+                            &Ty::Named(*exp_id, Vec::new()),
+                            &Ty::Named(*enum_id, Vec::new()),
+                        );
+                    }
+                }
+            }
+            HirPatternKind::Literal { .. } | HirPatternKind::Range { .. } => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exclusivity, Mutable Iteration, Move, and Capability Helpers
+    // -------------------------------------------------------------------------
+
+    fn require_capabilities(&mut self, required: &[String], span: Span) {
+        for cap in required {
+            if !self.active_caps.contains(cap) {
+                let msg = if self.in_step {
+                    format!("`@step` function cannot call operation requiring capability `{cap}`")
+                } else {
+                    format!("missing capability `{cap}` required by this call")
+                };
+                self.diagnostics.push(
+                    Diagnostic::error(msg)
+                        .with_code("E0315")
+                        .with_primary(span, format!("requires capability `{cap}`"))
+                        .with_help(format!(
+                            "add `needs {{ {cap} }}` to the enclosing function or wrap the call in `provide {{ ... }} {{ ... }}`"
+                        )),
+                );
+            }
+        }
+    }
+
+    fn check_exclusivity_in_args(&mut self, args: &[HirCallArg]) {
+        let mut places: Vec<(usize, ArgMode, PlacePath, Span)> = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if let Some(place) = self.extract_place_path(&a.value) {
+                places.push((i, a.mode, place, a.span));
+            }
+        }
+        for i in 0..places.len() {
+            let (idx_i, mode_i, ref p_i, span_i) = places[i];
+            if mode_i != ArgMode::Mut {
+                continue;
+            }
+            for (idx_j, _, ref p_j, span_j) in &places {
+                if idx_i == *idx_j {
+                    continue;
+                }
+                if p_i.overlaps(p_j) {
+                    let pi_s = p_i.display(self.hir);
+                    let pj_s = p_j.display(self.hir);
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "Law of Exclusivity violation: mutable access to `{pi_s}` overlaps with `{pj_s}`"
+                        ))
+                        .with_code("E0404")
+                        .with_primary(span_i, "exclusive mutable access here")
+                        .with_secondary(*span_j, "conflicting access in the same call")
+                        .with_help("split disjoint struct fields or copy scalar values into temporaries before the call"),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    fn check_mut_iter_structural_op(&mut self, base: &HirExpr, method: &str, method_span: Span) {
+        let is_structural = matches!(
+            method,
+            "remove"
+                | "swap_remove"
+                | "insert"
+                | "try_insert"
+                | "clear"
+                | "reserve"
+                | "retain_mut"
+                | "retain_id_mut"
+                | "push"
+                | "pop"
+        );
+        if !is_structural {
+            return;
+        }
+        let Some(place) = self.extract_place_path(base) else {
+            return;
+        };
+        if let Some(iter) = self
+            .active_mut_iters
+            .iter()
+            .find(|it| it.place.overlaps(&place))
+        {
+            let name = place.display(self.hir);
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "Cannot call `{method}` on `{name}` during mutable iteration."
+                ))
+                .with_code("E0403")
+                .with_primary(
+                    method_span,
+                    format!("table is exclusively borrowed by loop iterator `{}`", iter.binder),
+                )
+                .with_secondary(iter.for_span, "mutable iteration started here")
+                .with_help(format!(
+                    "use `{name}.retain_mut(|mut {}| ...)` to filter in place, or collect IDs into a buffer and remove them after the loop.",
+                    iter.binder
+                )),
+            );
+        }
+    }
+
+    fn mark_moved_if_non_copy(&mut self, expr: &HirExpr, ty: &Ty) {
+        if let HirExprKind::Path {
+            segments,
+            res: Resolution::Local(lid),
+        } = &expr.kind
+        {
+            if segments.len() == 1 && !self.tctx.zonk(ty, true).is_copy(self.hir) {
+                self.moved_locals.insert(*lid, expr.span);
+            }
+        }
+    }
+
+    fn extract_place_path(&self, expr: &HirExpr) -> Option<PlacePath> {
+        let mut fields = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                HirExprKind::Path {
+                    segments,
+                    res: Resolution::Local(lid),
+                } if segments.len() == 1 => {
+                    fields.reverse();
+                    return Some(PlacePath { root: *lid, fields });
+                }
+                HirExprKind::Field { base, field, .. } => {
+                    fields.push(field.clone());
+                    cur = base;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn place_root_local(&self, expr: &HirExpr) -> Option<LocalId> {
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                HirExprKind::Path {
+                    res: Resolution::Local(lid),
+                    ..
+                } => return Some(*lid),
+                HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => cur = base,
+                _ => return None,
+            }
+        }
+    }
+
+    fn is_bare_local(&self, expr: &HirExpr) -> bool {
+        matches!(
+            &expr.kind,
+            HirExprKind::Path {
+                segments,
+                res: Resolution::Local(_),
+            } if segments.len() == 1
+        )
+    }
+
+    fn type_mismatch(&mut self, span: Span, expected: &Ty, found: &Ty) {
+        let e = self.tctx.zonk(expected, true);
+        let f = self.tctx.zonk(found, true);
+        if matches!(e, Ty::Error) || matches!(f, Ty::Error) {
+            return;
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "type mismatch: expected `{}`, found `{}`",
+                e.display(self.hir),
+                f.display(self.hir)
+            ))
+            .with_code("E0301")
+            .with_primary(span, format!("expected `{}`", e.display(self.hir))),
+        );
+    }
+}
+
+fn pattern_name(pat: &HirPattern) -> Option<&str> {
+    match &pat.kind {
+        HirPatternKind::Binding { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn op_to_bin(op: AssignOp) -> BinaryOp {
+    match op {
+        AssignOp::AddAssign => BinaryOp::Add,
+        AssignOp::SubAssign => BinaryOp::Sub,
+        AssignOp::MulAssign => BinaryOp::Mul,
+        AssignOp::DivAssign => BinaryOp::Div,
+        AssignOp::RemAssign => BinaryOp::Rem,
+        AssignOp::BitAndAssign => BinaryOp::BitAnd,
+        AssignOp::BitOrAssign => BinaryOp::BitOr,
+        AssignOp::BitXorAssign => BinaryOp::BitXor,
+        AssignOp::ShlAssign => BinaryOp::Shl,
+        AssignOp::ShrAssign => BinaryOp::Shr,
+        AssignOp::Assign => BinaryOp::Eq,
+    }
+}
+
+fn is_swizzle_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 4
+        && (s.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'w'))
+            || s.chars().all(|c| matches!(c, 'r' | 'g' | 'b' | 'a')))
+}
+
+fn has_duplicate_chars(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        for j in (i + 1)..bytes.len() {
+            if bytes[i] == bytes[j] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_swizzle(el: VecElem, dim: u8, s: &str) -> Option<Ty> {
+    if !is_swizzle_name(s) {
+        return None;
+    }
+    for ch in s.chars() {
+        let idx = match ch {
+            'x' | 'r' => 0u8,
+            'y' | 'g' => 1u8,
+            'z' | 'b' => 2u8,
+            'w' | 'a' => 3u8,
+            _ => return None,
+        };
+        if idx >= dim {
+            return None;
+        }
+    }
+    if s.len() == 1 {
+        Some(el.scalar_ty())
+    } else {
+        Some(Ty::Vec(el, s.len() as u8))
+    }
+}
+
+fn extract_provider_cap(expr: &HirExpr) -> Option<String> {
+    match &expr.kind {
+        HirExprKind::Field { base, .. } | HirExprKind::MethodCall { base, .. } => {
+            extract_provider_cap(base)
+        }
+        HirExprKind::Path {
+            res: Resolution::Builtin(b),
+            ..
+        } => b.capability_name().map(str::to_owned),
+        HirExprKind::Path { segments, .. } => segments.first().cloned(),
+        _ => None,
+    }
+}
+
+fn eval_const_f64(expr: &HirExpr) -> Option<f64> {
+    match &expr.kind {
+        HirExprKind::Literal(Literal::Int { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        HirExprKind::Literal(Literal::Float { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        HirExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => eval_const_f64(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn eval_refinement_on_f64(pred: &HirExpr, val: f64) -> Option<bool> {
+    match &pred.kind {
+        HirExprKind::Binary { op, lhs, rhs } => {
+            if *op == BinaryOp::And {
+                let l = eval_refinement_on_f64(lhs, val)?;
+                let r = eval_refinement_on_f64(rhs, val)?;
+                return Some(l && r);
+            }
+            if *op == BinaryOp::Or {
+                let l = eval_refinement_on_f64(lhs, val)?;
+                let r = eval_refinement_on_f64(rhs, val)?;
+                return Some(l || r);
+            }
+            let l = if is_self_expr(lhs) {
+                val
+            } else {
+                eval_const_f64(lhs)?
+            };
+            let r = if is_self_expr(rhs) {
+                val
+            } else {
+                eval_const_f64(rhs)?
+            };
+            Some(match op {
+                BinaryOp::Lt => l < r,
+                BinaryOp::Le => l <= r,
+                BinaryOp::Gt => l > r,
+                BinaryOp::Ge => l >= r,
+                BinaryOp::Eq => (l - r).abs() == 0.0,
+                BinaryOp::Ne => (l - r).abs() != 0.0,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_self_expr(expr: &HirExpr) -> bool {
+    matches!(
+        &expr.kind,
+        HirExprKind::Path { segments, .. } if segments.len() == 1 && segments[0] == "self"
+    )
+}

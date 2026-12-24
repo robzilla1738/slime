@@ -1,0 +1,152 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
+
+#[derive(Clone, Debug)]
+pub struct CompileArtifact {
+    pub path: PathBuf,
+    pub bytes: usize,
+}
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Compiles emitted LLVM IR to a native executable linked against a minimal trap shim
+/// and an optional C driver `harness_c` (which can define `main` and call exported Slime functions).
+pub fn compile_native(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    harness_c: Option<&str>,
+) -> Result<CompileArtifact, CodegenError> {
+    if options.target != Target::Native {
+        return Err(CodegenError::new("compile_native requires Target::Native"));
+    }
+    let tmp = unique_temp_dir("slime_native");
+    let ll_path = tmp.join("module.ll");
+    let shim_path = tmp.join("shim.c");
+    fs::write(&ll_path, llvm_ir)
+        .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
+
+    let mut shim = String::new();
+    if options.trap_mode == TrapMode::TrapCode {
+        shim.push_str(
+            "#include <stdlib.h>\n\
+             #include <stdint.h>\n\
+             void __slime_trap(int32_t code) { _Exit(100 + code); }\n",
+        );
+    }
+    if let Some(h) = harness_c {
+        shim.push('\n');
+        shim.push_str(h);
+        shim.push('\n');
+    }
+    let has_shim = !shim.is_empty();
+    if has_shim {
+        fs::write(&shim_path, shim).map_err(|e| {
+            CodegenError::new(format!("failed to write {}: {}", shim_path.display(), e))
+        })?;
+    }
+
+    let mut cmd = Command::new("clang");
+    cmd.arg(options.opt_level.as_flag())
+        .arg("-x")
+        .arg("ir")
+        .arg(&ll_path);
+    if has_shim {
+        cmd.arg("-x").arg("c").arg(&shim_path);
+    }
+    cmd.arg("-o").arg(out_path).arg("-lm");
+
+    let output = cmd
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke clang: {}", e)))?;
+    let _ = fs::remove_dir_all(&tmp);
+    if !output.status.success() {
+        return Err(CodegenError::new(format!(
+            "clang native build failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let bytes = fs::metadata(out_path).map(|m| m.len() as usize).unwrap_or(0);
+    Ok(CompileArtifact {
+        path: out_path.to_path_buf(),
+        bytes,
+    })
+}
+
+/// Compiles emitted LLVM IR to a freestanding `wasm32-unknown-unknown` module
+/// with zero libc, stripped and garbage-collected sections.
+pub fn compile_wasm(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+) -> Result<CompileArtifact, CodegenError> {
+    if options.target != Target::Wasm32 {
+        return Err(CodegenError::new("compile_wasm requires Target::Wasm32"));
+    }
+    let tmp = unique_temp_dir("slime_wasm");
+    let ll_path = tmp.join("module.ll");
+    fs::write(&ll_path, llvm_ir)
+        .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
+
+    let mut cmd = Command::new("clang");
+    cmd.arg("--target=wasm32-unknown-unknown")
+        .arg(options.opt_level.as_flag())
+        .arg("-nostdlib")
+        .arg("-Wl,--no-entry")
+        .arg("-Wl,--gc-sections");
+
+    if options.strip_wasm {
+        cmd.arg("-Wl,--strip-all");
+    }
+    let mut explicit_exports: Vec<&str> = Vec::new();
+    for exp in &options.wasm_exports {
+        if !explicit_exports.contains(&exp.as_str()) {
+            explicit_exports.push(exp.as_str());
+        }
+    }
+    for (_, sym) in &options.export_aliases {
+        if !explicit_exports.contains(&sym.as_str()) {
+            explicit_exports.push(sym.as_str());
+        }
+    }
+    if explicit_exports.is_empty() {
+        cmd.arg("-Wl,--export-all");
+    } else {
+        for exp in explicit_exports {
+            cmd.arg(format!("-Wl,--export={}", exp));
+        }
+        if options.trap_mode == TrapMode::TrapCode {
+            cmd.arg("-Wl,--export=__slime_trap_code");
+        }
+    }
+
+    cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(out_path);
+
+    let output = cmd
+        .output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke clang wasm32: {}", e)))?;
+    let _ = fs::remove_dir_all(&tmp);
+    if !output.status.success() {
+        return Err(CodegenError::new(format!(
+            "clang wasm32 build failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let bytes = fs::metadata(out_path).map(|m| m.len() as usize).unwrap_or(0);
+    Ok(CompileArtifact {
+        path: out_path.to_path_buf(),
+        bytes,
+    })
+}

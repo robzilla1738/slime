@@ -1,0 +1,703 @@
+//! Semantic type representation and union-find inference table for Slime v0.1.
+
+use std::collections::{HashMap, HashSet};
+
+use slime_hir::{BuiltinSym, DefId, HirModule};
+use slime_syntax::ast::ParamMode;
+
+/// Integer primitive widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntTy {
+    /// `i8`
+    I8,
+    /// `i16`
+    I16,
+    /// `i32`
+    I32,
+    /// `i64`
+    I64,
+    /// `isize`
+    Isize,
+    /// `u8`
+    U8,
+    /// `u16`
+    U16,
+    /// `u32`
+    U32,
+    /// `u64`
+    U64,
+    /// `usize`
+    Usize,
+}
+
+impl IntTy {
+    /// Returns the Slime surface name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::Isize => "isize",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::Usize => "usize",
+        }
+    }
+
+    /// Returns `true` if this integer type is signed.
+    pub const fn is_signed(self) -> bool {
+        matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize)
+    }
+
+    /// Parses an integer literal suffix.
+    pub fn from_suffix(s: &str) -> Option<Self> {
+        Some(match s {
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "isize" => Self::Isize,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "usize" => Self::Usize,
+            _ => return None,
+        })
+    }
+}
+
+/// Floating-point primitive widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatTy {
+    /// `f32`
+    F32,
+    /// `f64`
+    F64,
+}
+
+impl FloatTy {
+    /// Returns the Slime surface name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    /// Parses a float literal suffix.
+    pub fn from_suffix(s: &str) -> Option<Self> {
+        match s {
+            "f32" => Some(Self::F32),
+            "f64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+}
+
+/// Scalar element type of a SIMD/GPU vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VecElem {
+    /// `f32`
+    F32,
+    /// `i32`
+    I32,
+    /// `u32`
+    U32,
+}
+
+impl VecElem {
+    /// Scalar type of one component.
+    pub fn scalar_ty(self) -> Ty {
+        match self {
+            Self::F32 => Ty::Float(FloatTy::F32),
+            Self::I32 => Ty::Int(IntTy::I32),
+            Self::U32 => Ty::Int(IntTy::U32),
+        }
+    }
+
+    /// Suffix used in vector names (`vec2` / `vec2i` / `vec2u`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::F32 => "",
+            Self::I32 => "i",
+            Self::U32 => "u",
+        }
+    }
+}
+
+/// Kind of type inference variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InferKind {
+    /// General unconstrained type variable.
+    General,
+    /// Un-suffixed integer literal (defaults to `i32`).
+    Int,
+    /// Un-suffixed floating-point literal (defaults to `f32`).
+    Float,
+}
+
+/// Identifier of an inference variable in [`TypeCtx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InferVar {
+    /// Unique variable index.
+    pub id: u32,
+    /// Variable constraint class.
+    pub kind: InferKind,
+}
+
+/// Semantic type representation used throughout `slime-check`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    /// Unit `()`.
+    Unit,
+    /// `bool`
+    Bool,
+    /// Integer scalar.
+    Int(IntTy),
+    /// Float scalar.
+    Float(FloatTy),
+    /// `char`
+    Char,
+    /// Borrowed UTF-8 slice `str`.
+    Str,
+    /// Owned heap `String`.
+    String,
+    /// Math vector `vec2`/`vec3`/`vec4` (with `f32`, `i32`, or `u32` lanes).
+    Vec(VecElem, u8),
+    /// Square column-major matrix `mat2`/`mat3`/`mat4`.
+    Mat(u8),
+    /// User-defined struct or enum (`DefId`, instantiated type args).
+    Named(DefId, Vec<Ty>),
+    /// `Option<T>`
+    Option(Box<Ty>),
+    /// `Result<T, E>`
+    Result(Box<Ty>, Box<Ty>),
+    /// `Vec<T>`
+    VecList(Box<Ty>),
+    /// SoA `table<T>`
+    Table(Box<Ty>),
+    /// Generational handle `Id<T>`
+    Id(Box<Ty>),
+    /// Insertion-ordered `Map<K, V>`
+    Map(Box<Ty>, Box<Ty>),
+    /// Insertion-ordered `Set<T>`
+    Set(Box<Ty>),
+    /// `Tape<I>`
+    Tape(Box<Ty>),
+    /// `Run<W, I>`
+    Run(Box<Ty>, Box<Ty>),
+    /// `Branch<W, I, P>`
+    Branch(Box<Ty>, Box<Ty>, Box<Ty>),
+    /// `DiffWitness<T>`
+    DiffWitness(Box<Ty>),
+    /// `TableStats`
+    TableStats,
+    /// `CapacityError`
+    CapacityError,
+    /// `HistoryError`
+    HistoryError,
+    /// `TapeError`
+    TapeError,
+    /// `CheckError`
+    CheckError,
+    /// Fixed-length inline array `[T; N]`.
+    Array(Box<Ty>, Option<usize>),
+    /// Borrowed contiguous slice view `[T]`.
+    Slice(Box<Ty>),
+    /// Tuple `(T0, T1, ...)`.
+    Tuple(Vec<Ty>),
+    /// Range `start..end` / `start..=end`.
+    Range(Box<Ty>),
+    /// Function/closure signature.
+    Fn {
+        /// Parameter modes and types.
+        params: Vec<(ParamMode, Ty)>,
+        /// Return type.
+        ret: Box<Ty>,
+        /// Required capability names.
+        needs: Vec<String>,
+    },
+    /// Active generic type parameter inside a polymorphic declaration.
+    TypeParam(u32, String),
+    /// First-class type value when a type name appears as a static call receiver (`Arena.new()`, `Clock.delta_secs()`).
+    TypeRef(Box<Ty>),
+    /// Standard or user capability receiver (`Gpu`, `Clock`, `Input`, ...).
+    Capability(String),
+    /// Inference variable.
+    Infer(InferVar),
+    /// Diverging type (`return`, `break`, `continue`).
+    Never,
+    /// Error recovery type (unifies silently with anything).
+    Error,
+}
+
+impl Ty {
+    /// Converts a built-in type symbol to its uninstantiated [`Ty`].
+    pub fn from_builtin(sym: BuiltinSym, args: Vec<Ty>) -> Option<Self> {
+        let arg0 = |d: Ty| args.first().cloned().unwrap_or(d);
+        let arg1 = |d: Ty| args.get(1).cloned().unwrap_or(d);
+        let arg2 = |d: Ty| args.get(2).cloned().unwrap_or(d);
+        Some(match sym {
+            BuiltinSym::Bool => Self::Bool,
+            BuiltinSym::I8 => Self::Int(IntTy::I8),
+            BuiltinSym::I16 => Self::Int(IntTy::I16),
+            BuiltinSym::I32 => Self::Int(IntTy::I32),
+            BuiltinSym::I64 => Self::Int(IntTy::I64),
+            BuiltinSym::Isize => Self::Int(IntTy::Isize),
+            BuiltinSym::U8 => Self::Int(IntTy::U8),
+            BuiltinSym::U16 => Self::Int(IntTy::U16),
+            BuiltinSym::U32 => Self::Int(IntTy::U32),
+            BuiltinSym::U64 => Self::Int(IntTy::U64),
+            BuiltinSym::Usize => Self::Int(IntTy::Usize),
+            BuiltinSym::F32 => Self::Float(FloatTy::F32),
+            BuiltinSym::F64 => Self::Float(FloatTy::F64),
+            BuiltinSym::Char => Self::Char,
+            BuiltinSym::Str => Self::Str,
+            BuiltinSym::String => Self::String,
+            BuiltinSym::Vec2f => Self::Vec(VecElem::F32, 2),
+            BuiltinSym::Vec3f => Self::Vec(VecElem::F32, 3),
+            BuiltinSym::Vec4f => Self::Vec(VecElem::F32, 4),
+            BuiltinSym::Vec2i => Self::Vec(VecElem::I32, 2),
+            BuiltinSym::Vec3i => Self::Vec(VecElem::I32, 3),
+            BuiltinSym::Vec4i => Self::Vec(VecElem::I32, 4),
+            BuiltinSym::Vec2u => Self::Vec(VecElem::U32, 2),
+            BuiltinSym::Vec3u => Self::Vec(VecElem::U32, 3),
+            BuiltinSym::Vec4u => Self::Vec(VecElem::U32, 4),
+            BuiltinSym::Mat2 => Self::Mat(2),
+            BuiltinSym::Mat3 => Self::Mat(3),
+            BuiltinSym::Mat4 => Self::Mat(4),
+            BuiltinSym::Option => Self::Option(Box::new(arg0(Self::Error))),
+            BuiltinSym::Result => Self::Result(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
+            BuiltinSym::Vec => Self::VecList(Box::new(arg0(Self::Error))),
+            BuiltinSym::Table => Self::Table(Box::new(arg0(Self::Error))),
+            BuiltinSym::Id => Self::Id(Box::new(arg0(Self::Error))),
+            BuiltinSym::Map => Self::Map(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
+            BuiltinSym::Set => Self::Set(Box::new(arg0(Self::Error))),
+            BuiltinSym::Tape => Self::Tape(Box::new(arg0(Self::Error))),
+            BuiltinSym::Run => Self::Run(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
+            BuiltinSym::Branch => Self::Branch(
+                Box::new(arg0(Self::Error)),
+                Box::new(arg1(Self::Error)),
+                Box::new(arg2(Self::Error)),
+            ),
+            BuiltinSym::DiffWitness => Self::DiffWitness(Box::new(arg0(Self::Error))),
+            BuiltinSym::TableStats => Self::TableStats,
+            BuiltinSym::CapacityError => Self::CapacityError,
+            BuiltinSym::HistoryError => Self::HistoryError,
+            BuiltinSym::TapeError => Self::TapeError,
+            BuiltinSym::CheckError => Self::CheckError,
+            _ => return None,
+        })
+    }
+
+    /// Formats a type using human-readable Slime syntax.
+    pub fn display(&self, hir: &HirModule) -> String {
+        match self {
+            Self::Unit => "()".to_owned(),
+            Self::Bool => "bool".to_owned(),
+            Self::Int(i) => i.as_str().to_owned(),
+            Self::Float(f) => f.as_str().to_owned(),
+            Self::Char => "char".to_owned(),
+            Self::Str => "str".to_owned(),
+            Self::String => "String".to_owned(),
+            Self::Vec(el, n) => format!("vec{n}{}", el.suffix()),
+            Self::Mat(n) => format!("mat{n}"),
+            Self::Named(id, args) => {
+                let name = hir.def(*id).map(|d| d.name.as_str()).unwrap_or("?");
+                if args.is_empty() {
+                    name.to_owned()
+                } else {
+                    let inner: Vec<String> = args.iter().map(|a| a.display(hir)).collect();
+                    format!("{name}<{}>", inner.join(", "))
+                }
+            }
+            Self::Option(t) => format!("Option<{}>", t.display(hir)),
+            Self::Result(t, e) => format!("Result<{}, {}>", t.display(hir), e.display(hir)),
+            Self::VecList(t) => format!("Vec<{}>", t.display(hir)),
+            Self::Table(t) => format!("table<{}>", t.display(hir)),
+            Self::Id(t) => format!("Id<{}>", t.display(hir)),
+            Self::Map(k, v) => format!("Map<{}, {}>", k.display(hir), v.display(hir)),
+            Self::Set(t) => format!("Set<{}>", t.display(hir)),
+            Self::Tape(i) => format!("Tape<{}>", i.display(hir)),
+            Self::Run(w, i) => format!("Run<{}, {}>", w.display(hir), i.display(hir)),
+            Self::Branch(w, i, p) => {
+                format!("Branch<{}, {}, {}>", w.display(hir), i.display(hir), p.display(hir))
+            }
+            Self::DiffWitness(t) => format!("DiffWitness<{}>", t.display(hir)),
+            Self::TableStats => "TableStats".to_owned(),
+            Self::CapacityError => "CapacityError".to_owned(),
+            Self::HistoryError => "HistoryError".to_owned(),
+            Self::TapeError => "TapeError".to_owned(),
+            Self::CheckError => "CheckError".to_owned(),
+            Self::Array(t, Some(n)) => format!("[{}; {n}]", t.display(hir)),
+            Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
+            Self::Slice(t) => format!("[{}]", t.display(hir)),
+            Self::Tuple(elems) => {
+                let parts: Vec<String> = elems.iter().map(|e| e.display(hir)).collect();
+                format!("({})", parts.join(", "))
+            }
+            Self::Range(t) => format!("Range<{}>", t.display(hir)),
+            Self::Fn { params, ret, .. } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .map(|(m, t)| match m {
+                        ParamMode::Read => t.display(hir),
+                        ParamMode::Mut => format!("mut {}", t.display(hir)),
+                        ParamMode::Take => format!("take {}", t.display(hir)),
+                    })
+                    .collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.display(hir))
+            }
+            Self::TypeParam(_, name) => name.clone(),
+            Self::TypeRef(inner) => inner.display(hir),
+            Self::Capability(name) => name.clone(),
+            Self::Infer(v) => match v.kind {
+                InferKind::General => format!("_{}", v.id),
+                InferKind::Int => "{integer}".to_owned(),
+                InferKind::Float => "{float}".to_owned(),
+            },
+            Self::Never => "!".to_owned(),
+            Self::Error => "{error}".to_owned(),
+        }
+    }
+
+    /// Returns `true` if `self` is guaranteed `Copy` in Slime v0.1.
+    pub fn is_copy(&self, hir: &HirModule) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_copy_inner(hir, &mut visiting)
+    }
+
+    fn is_copy_inner(&self, hir: &HirModule, visiting: &mut HashSet<DefId>) -> bool {
+        match self {
+            Self::Unit
+            | Self::Bool
+            | Self::Int(_)
+            | Self::Float(_)
+            | Self::Char
+            | Self::Vec(_, _)
+            | Self::Mat(_)
+            | Self::Id(_)
+            | Self::TableStats
+            | Self::CapacityError
+            | Self::HistoryError
+            | Self::TapeError
+            | Self::CheckError
+            | Self::Never
+            | Self::Error => true,
+            Self::Option(t) => t.is_copy_inner(hir, visiting),
+            Self::Result(t, e) => {
+                t.is_copy_inner(hir, visiting) && e.is_copy_inner(hir, visiting)
+            }
+            Self::Array(t, _) => t.is_copy_inner(hir, visiting),
+            Self::Tuple(elems) => elems.iter().all(|e| e.is_copy_inner(hir, visiting)),
+            Self::Range(t) => t.is_copy_inner(hir, visiting),
+            Self::Named(id, _) => {
+                if !visiting.insert(*id) {
+                    return true;
+                }
+                let ok = hir
+                    .def(*id)
+                    .map(|d| d.attrs.is_copy)
+                    .unwrap_or(false);
+                visiting.remove(id);
+                ok
+            }
+            Self::Str
+            | Self::String
+            | Self::VecList(_)
+            | Self::Table(_)
+            | Self::Map(_, _)
+            | Self::Set(_)
+            | Self::Tape(_)
+            | Self::Run(_, _)
+            | Self::Branch(_, _, _)
+            | Self::DiffWitness(_)
+            | Self::Slice(_)
+            | Self::Fn { .. }
+            | Self::TypeParam(_, _)
+            | Self::TypeRef(_)
+            | Self::Capability(_)
+            | Self::Infer(_) => false,
+        }
+    }
+}
+
+/// Type substitution / unification table.
+#[derive(Clone, Debug, Default)]
+pub struct TypeCtx {
+    next_var: u32,
+    subs: HashMap<u32, Ty>,
+    kinds: HashMap<u32, InferKind>,
+}
+
+impl TypeCtx {
+    /// Creates an empty inference context.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocates a fresh inference variable.
+    pub fn fresh(&mut self, kind: InferKind) -> Ty {
+        let id = self.next_var;
+        self.next_var = self.next_var.saturating_add(1);
+        self.kinds.insert(id, kind);
+        Ty::Infer(InferVar { id, kind })
+    }
+
+    /// Follows substitution links to the current representative type.
+    pub fn resolve(&self, ty: &Ty) -> Ty {
+        let mut cur = ty.clone();
+        let mut steps = 0usize;
+        while let Ty::Infer(v) = &cur {
+            if steps > 128 {
+                break;
+            }
+            if let Some(next) = self.subs.get(&v.id) {
+                cur = next.clone();
+                steps += 1;
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    /// Deeply substitutes all resolved inference variables (and defaults int/float vars if `default_literals` is true).
+    pub fn zonk(&self, ty: &Ty, default_literals: bool) -> Ty {
+        match self.resolve(ty) {
+            Ty::Infer(v) if default_literals => match v.kind {
+                InferKind::Int => Ty::Int(IntTy::I32),
+                InferKind::Float => Ty::Float(FloatTy::F32),
+                InferKind::General => Ty::Infer(v),
+            },
+            Ty::Option(t) => Ty::Option(Box::new(self.zonk(&t, default_literals))),
+            Ty::Result(t, e) => Ty::Result(
+                Box::new(self.zonk(&t, default_literals)),
+                Box::new(self.zonk(&e, default_literals)),
+            ),
+            Ty::VecList(t) => Ty::VecList(Box::new(self.zonk(&t, default_literals))),
+            Ty::Table(t) => Ty::Table(Box::new(self.zonk(&t, default_literals))),
+            Ty::Id(t) => Ty::Id(Box::new(self.zonk(&t, default_literals))),
+            Ty::Map(k, v) => Ty::Map(
+                Box::new(self.zonk(&k, default_literals)),
+                Box::new(self.zonk(&v, default_literals)),
+            ),
+            Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
+            Ty::Tape(i) => Ty::Tape(Box::new(self.zonk(&i, default_literals))),
+            Ty::Run(w, i) => Ty::Run(
+                Box::new(self.zonk(&w, default_literals)),
+                Box::new(self.zonk(&i, default_literals)),
+            ),
+            Ty::Branch(w, i, p) => Ty::Branch(
+                Box::new(self.zonk(&w, default_literals)),
+                Box::new(self.zonk(&i, default_literals)),
+                Box::new(self.zonk(&p, default_literals)),
+            ),
+            Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(self.zonk(&t, default_literals))),
+            Ty::Array(t, n) => Ty::Array(Box::new(self.zonk(&t, default_literals)), n),
+            Ty::Slice(t) => Ty::Slice(Box::new(self.zonk(&t, default_literals))),
+            Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.zonk(t, default_literals)).collect()),
+            Ty::Range(t) => Ty::Range(Box::new(self.zonk(&t, default_literals))),
+            Ty::Named(id, args) => Ty::Named(
+                id,
+                args.iter().map(|t| self.zonk(t, default_literals)).collect(),
+            ),
+            Ty::Fn { params, ret, needs } => Ty::Fn {
+                params: params
+                    .into_iter()
+                    .map(|(m, t)| (m, self.zonk(&t, default_literals)))
+                    .collect(),
+                ret: Box::new(self.zonk(&ret, default_literals)),
+                needs,
+            },
+            other => other,
+        }
+    }
+
+    /// Attempts to unify `a` and `b`, returning `true` on success.
+    pub fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
+        let a = self.resolve(a);
+        let b = self.resolve(b);
+
+        if a == b {
+            return true;
+        }
+        if matches!(a, Ty::Error | Ty::Never) || matches!(b, Ty::Error | Ty::Never) {
+            return true;
+        }
+
+        match (a, b) {
+            (Ty::Infer(va), Ty::Infer(vb)) => {
+                if va.id == vb.id {
+                    return true;
+                }
+                // Narrow general var to int/float var if unified together.
+                match (va.kind, vb.kind) {
+                    (InferKind::General, _) => {
+                        self.subs.insert(va.id, Ty::Infer(vb));
+                        true
+                    }
+                    (_, InferKind::General) => {
+                        self.subs.insert(vb.id, Ty::Infer(va));
+                        true
+                    }
+                    (k1, k2) if k1 == k2 => {
+                        self.subs.insert(va.id, Ty::Infer(vb));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            (Ty::Infer(v), other) | (other, Ty::Infer(v)) => {
+                if self.occurs(v.id, &other) {
+                    return false;
+                }
+                match v.kind {
+                    InferKind::General => {
+                        self.subs.insert(v.id, other);
+                        true
+                    }
+                    InferKind::Int => {
+                        if matches!(other, Ty::Int(_)) {
+                            self.subs.insert(v.id, other);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    InferKind::Float => {
+                        if matches!(other, Ty::Float(_)) {
+                            self.subs.insert(v.id, other);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+            (Ty::Named(da, aa), Ty::Named(db, ab)) if da == db && aa.len() == ab.len() => {
+                aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
+            }
+            (Ty::Option(a), Ty::Option(b)) => self.unify(&a, &b),
+            (Ty::Result(a1, a2), Ty::Result(b1, b2)) => self.unify(&a1, &b1) && self.unify(&a2, &b2),
+            (Ty::VecList(a), Ty::VecList(b)) => self.unify(&a, &b),
+            (Ty::Table(a), Ty::Table(b)) => self.unify(&a, &b),
+            (Ty::Id(a), Ty::Id(b)) => self.unify(&a, &b),
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(&k1, &k2) && self.unify(&v1, &v2),
+            (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
+            (Ty::Tape(a), Ty::Tape(b)) => self.unify(&a, &b),
+            (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(&w1, &w2) && self.unify(&i1, &i2),
+            (Ty::Branch(w1, i1, p1), Ty::Branch(w2, i2, p2)) => {
+                self.unify(&w1, &w2) && self.unify(&i1, &i2) && self.unify(&p1, &p2)
+            }
+            (Ty::DiffWitness(a), Ty::DiffWitness(b)) => self.unify(&a, &b),
+            (Ty::Range(a), Ty::Range(b)) => self.unify(&a, &b),
+            (Ty::Slice(a), Ty::Slice(b)) => self.unify(&a, &b),
+            (Ty::Array(a, la), Ty::Array(b, lb)) => {
+                (la.is_none() || lb.is_none() || la == lb) && self.unify(&a, &b)
+            }
+            (Ty::Tuple(aa), Ty::Tuple(ab)) if aa.len() == ab.len() => {
+                aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
+            }
+            (
+                Ty::Fn {
+                    params: pa,
+                    ret: ra,
+                    ..
+                },
+                Ty::Fn {
+                    params: pb,
+                    ret: rb,
+                    ..
+                },
+            ) if pa.len() == pb.len() => {
+                pa.iter()
+                    .zip(pb.iter())
+                    .all(|((_, ta), (_, tb))| self.unify(ta, tb))
+                    && self.unify(&ra, &rb)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unifies `actual` against `expected`, allowing `[T; N]` / `Vec<T>` -> `[T]` slice view
+    /// coercion on non-escaping read/mut parameters.
+    pub fn unify_coerce(&mut self, actual: &Ty, expected: &Ty) -> bool {
+        let a = self.resolve(actual);
+        let e = self.resolve(expected);
+        if let (Ty::Array(elem_a, _), Ty::Slice(elem_e)) = (&a, &e) {
+            return self.unify(elem_a, elem_e);
+        }
+        if let (Ty::VecList(elem_a), Ty::Slice(elem_e)) = (&a, &e) {
+            return self.unify(elem_a, elem_e);
+        }
+        if let (Ty::String, Ty::Str) = (&a, &e) {
+            return true;
+        }
+        self.unify(&a, &e)
+    }
+
+    fn occurs(&self, var_id: u32, ty: &Ty) -> bool {
+        match self.resolve(ty) {
+            Ty::Infer(v) => v.id == var_id,
+            Ty::Option(t)
+            | Ty::VecList(t)
+            | Ty::Table(t)
+            | Ty::Id(t)
+            | Ty::Set(t)
+            | Ty::Tape(t)
+            | Ty::DiffWitness(t)
+            | Ty::Slice(t)
+            | Ty::Range(t)
+            | Ty::Array(t, _) => self.occurs(var_id, &t),
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::Run(a, b) => {
+                self.occurs(var_id, &a) || self.occurs(var_id, &b)
+            }
+            Ty::Branch(a, b, c) => {
+                self.occurs(var_id, &a) || self.occurs(var_id, &b) || self.occurs(var_id, &c)
+            }
+            Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(|t| self.occurs(var_id, t)),
+            Ty::Fn { params, ret, .. } => {
+                params.iter().any(|(_, t)| self.occurs(var_id, t)) || self.occurs(var_id, &ret)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Substitutes generic type parameters `TypeParam(idx, _)` using `args`.
+pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
+    match ty {
+        Ty::TypeParam(idx, _) => args.get(*idx as usize).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Option(t) => Ty::Option(Box::new(subst_ty(t, args))),
+        Ty::Result(t, e) => Ty::Result(Box::new(subst_ty(t, args)), Box::new(subst_ty(e, args))),
+        Ty::VecList(t) => Ty::VecList(Box::new(subst_ty(t, args))),
+        Ty::Table(t) => Ty::Table(Box::new(subst_ty(t, args))),
+        Ty::Id(t) => Ty::Id(Box::new(subst_ty(t, args))),
+        Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
+        Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
+        Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
+        Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),
+        Ty::Branch(w, i, p) => Ty::Branch(
+            Box::new(subst_ty(w, args)),
+            Box::new(subst_ty(i, args)),
+            Box::new(subst_ty(p, args)),
+        ),
+        Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(subst_ty(t, args))),
+        Ty::Array(t, n) => Ty::Array(Box::new(subst_ty(t, args)), *n),
+        Ty::Slice(t) => Ty::Slice(Box::new(subst_ty(t, args))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, args)).collect()),
+        Ty::Range(t) => Ty::Range(Box::new(subst_ty(t, args))),
+        Ty::Named(id, inner) => Ty::Named(*id, inner.iter().map(|t| subst_ty(t, args)).collect()),
+        Ty::Fn { params, ret, needs } => Ty::Fn {
+            params: params.iter().map(|(m, t)| (*m, subst_ty(t, args))).collect(),
+            ret: Box::new(subst_ty(ret, args)),
+            needs: needs.clone(),
+        },
+        other => other.clone(),
+    }
+}

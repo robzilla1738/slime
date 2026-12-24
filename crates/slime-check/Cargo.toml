@@ -1,0 +1,15 @@
+[package]
+name = "slime-check"
+description = "Bidirectional type, trait, exhaustiveness, capability, @copy/@world, refinement, and exclusivity checker for Slime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-hir = { path = "../slime-hir" }
+slime-syntax = { path = "../slime-syntax" }
+
+[lints]
+workspace = true

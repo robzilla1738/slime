@@ -1,0 +1,20 @@
+//! Definition-addressed incremental query engine and semantic index for Slime.
+//!
+//! `slime-db` sits directly above `slime-diagnostics`, `slime-syntax`, `slime-hir`,
+//! and `slime-check` to power both `slime lsp` and `slime query --json` with:
+//! - Separate span-independent **signature hashes** and **body hashes** per definition.
+//! - Exact invalidation reporting (`cache_hit`, `changed_sigs`, `changed_bodies`,
+//!   `rechecked_defs`, `reused_callers`, and transitive `affected_tests`).
+//! - Semantic queries: `diagnostics`, `hover`, `goto_definition`, `references`,
+//!   `document_symbols`, `completions`, `affected_tests`, and `format_file`.
+
+pub mod db;
+pub mod hash;
+pub mod index;
+
+pub use db::{QueryError, SlimeDb, UpdateReport};
+pub use hash::{compute_def_fingerprints, DefFingerprint, FileFingerprints};
+pub use index::{
+    CompletionItem, CompletionKind, DocumentSymbol, FileIndex, HoverInfo, Location,
+    SymbolKind, SymbolOccurrence,
+};

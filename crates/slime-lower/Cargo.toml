@@ -1,0 +1,24 @@
+[package]
+name = "slime-lower"
+description = "End-to-end HIR/type-checked lowering from Slime source to MIR, Naga GPU IR, and TS/C interop ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+slime-check = { path = "../slime-check" }
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-gpu = { path = "../slime-gpu" }
+slime-hir = { path = "../slime-hir" }
+slime-interop = { path = "../slime-interop" }
+slime-mir = { path = "../slime-mir" }
+slime-syntax = { path = "../slime-syntax" }
+
+[dev-dependencies]
+slime-llvm = { path = "../slime-llvm" }
+slime-replay = { path = "../slime-replay" }
+slime-vm = { path = "../slime-vm" }
+
+[lints]
+workspace = true

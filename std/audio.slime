@@ -1,0 +1,168 @@
+//! Real-time `@no_alloc` audio DSP building blocks: Oscillator, Adsr, OnePoleLowpass, soft_clip.
+
+pub const TWO_PI: f32 = 6.2831855
+
+@copy
+pub enum Waveform {
+    Sine,
+    Saw,
+    Square,
+    Triangle,
+}
+
+@copy
+pub struct Oscillator {
+    pub phase: f32,
+    pub freq: f32 where self > 0.0,
+    pub sample_rate: f32 where self > 0.0,
+    pub wave: Waveform,
+}
+
+impl Oscillator {
+    @no_alloc
+    pub fn next_sample(mut self) -> f32 {
+        let p = self.phase - self.phase.floor()
+        let s = match self.wave {
+            .Sine => sin(p * TWO_PI),
+            .Saw => 2.0 * p - 1.0,
+            .Square => if p < 0.5 { 1.0 } else { -1.0 },
+            .Triangle => 1.0 - 4.0 * abs(p - 0.5),
+        }
+        let next_p = p + self.freq / self.sample_rate
+        self.phase = next_p - next_p.floor()
+        s
+    }
+}
+
+@copy
+pub enum EnvStage {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+@copy
+pub struct Adsr {
+    pub stage: EnvStage,
+    pub level: f32 where self >= 0.0,
+    pub attack_step: f32 where self > 0.0,
+    pub decay_step: f32 where self > 0.0,
+    pub sustain_level: f32 where self >= 0.0,
+    pub release_step: f32 where self > 0.0,
+}
+
+impl Adsr {
+    @no_alloc
+    pub fn note_on(mut self) {
+        self.stage = .Attack
+    }
+
+    @no_alloc
+    pub fn note_off(mut self) {
+        self.stage = .Release
+    }
+
+    @no_alloc
+    pub fn next_level(mut self) -> f32 {
+        let sus = clamp(self.sustain_level, 0.0, 1.0)
+        match self.stage {
+            .Idle => {
+                self.level = 0.0
+            },
+            .Attack => {
+                let v = self.level + self.attack_step
+                if v >= 1.0 {
+                    self.level = 1.0
+                    self.stage = .Decay
+                } else {
+                    self.level = v
+                }
+            },
+            .Decay => {
+                let v = self.level - self.decay_step
+                if v <= sus {
+                    self.level = sus
+                    self.stage = .Sustain
+                } else {
+                    self.level = v
+                }
+            },
+            .Sustain => {
+                self.level = sus
+            },
+            .Release => {
+                let v = self.level - self.release_step
+                if v <= 0.0 {
+                    self.level = 0.0
+                    self.stage = .Idle
+                } else {
+                    self.level = v
+                }
+            },
+        }
+        self.level
+    }
+}
+
+@copy
+pub struct OnePoleLowpass {
+    pub alpha: f32 where self > 0.0,
+    pub prev: f32,
+}
+
+impl OnePoleLowpass {
+    @no_alloc
+    pub fn process(mut self, sample: f32) -> f32 {
+        let a = clamp(self.alpha, 0.0001, 1.0)
+        let y = self.prev + a * (sample - self.prev)
+        self.prev = y
+        y
+    }
+}
+
+@no_alloc
+pub fn soft_clip(x: f32) -> f32 {
+    let clamped = clamp(x, -1.5, 1.5)
+    // Cubic soft clipper bounded in [-1.0, 1.0].
+    clamped - (clamped * clamped * clamped) / 6.75
+}
+
+test "oscillator waveforms stay bounded and deterministic" {
+    let mut osc = Oscillator { phase: 0.0, freq: 440.0, sample_rate: 48000.0, wave: .Sine }
+    let mut osc_b = Oscillator { phase: 0.0, freq: 440.0, sample_rate: 48000.0, wave: .Sine }
+    for _ in 0..64 {
+        let a = osc.next_sample()
+        let b = osc_b.next_sample()
+        assert a == b
+        assert a >= -1.0 && a <= 1.0
+    }
+}
+
+test "adsr transitions through attack decay sustain release" {
+    let mut env = Adsr {
+        stage: .Idle,
+        level: 0.0,
+        attack_step: 0.5,
+        decay_step: 0.25,
+        sustain_level: 0.5,
+        release_step: 0.5,
+    }
+    env.note_on()
+    assert env.next_level() == 0.5
+    assert env.next_level() == 1.0
+    assert env.next_level() == 0.75
+    assert env.next_level() == 0.5
+    env.note_off()
+    assert env.next_level() == 0.0
+}
+
+test "lowpass smooths step and soft_clip bounds peaks" {
+    let mut lp = OnePoleLowpass { alpha: 0.25, prev: 0.0 }
+    let y1 = lp.process(1.0)
+    let y2 = lp.process(1.0)
+    assert y1 > 0.0 && y2 > y1 && y2 < 1.0
+    assert abs(soft_clip(10.0) - 1.0) < 0.001
+    assert abs(soft_clip(-10.0) + 1.0) < 0.001
+}

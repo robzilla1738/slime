@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/slime-diagnostics",
+    "crates/slime-syntax",
+    "crates/slime-hir",
+    "crates/slime-check",
+    "crates/slime-lower",
+    "crates/slime-mir",
+    "crates/slime-vm",
+    "crates/slime-llvm",
+    "crates/slime-cranelift",
+    "crates/slime-gpu",
+    "crates/slime-interop",
+    "crates/slime-replay",
+    "crates/slime-db",
+    "crates/slime-lsp",
+    "crates/slime-stdlib",
+    "crates/slime-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"

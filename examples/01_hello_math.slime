@@ -1,0 +1,142 @@
+//! Plain library module demonstrating functions, structs, enums, generics,
+//! Result/? error propagation, checked arithmetic, and unit tests.
+//! No @world, runtime session, or replay machinery is required.
+
+pub const PI: f32 = 3.1415927
+
+pub enum MathError {
+    NegativeRadius,
+    NegativeDimension,
+    DivisionByZero,
+    OutOfRange,
+}
+
+@copy
+pub struct Rect {
+    pub width: f32,
+    pub height: f32,
+}
+
+@copy
+pub enum Shape {
+    Unit,
+    Circle(f32),
+    Box(Rect),
+    Triangle { base: f32, height: f32 },
+}
+
+pub trait Measurable {
+    fn area(self) -> Result<f32, MathError>
+}
+
+impl Measurable for Shape {
+    fn area(self) -> Result<f32, MathError> {
+        match self {
+            .Unit => Ok(1.0),
+            .Circle(r) => {
+                if r < 0.0 {
+                    return Err(.NegativeRadius)
+                }
+                Ok(PI * r * r)
+            },
+            .Box(rect) => {
+                if rect.width < 0.0 || rect.height < 0.0 {
+                    return Err(.NegativeDimension)
+                }
+                Ok(rect.width * rect.height)
+            },
+            .Triangle { base, height } => {
+                if base < 0.0 || height < 0.0 {
+                    return Err(.NegativeDimension)
+                }
+                Ok(0.5 * base * height)
+            },
+        }
+    }
+}
+
+pub fn safe_div(a: i32, b: i32) -> Result<i32, MathError> {
+    if b == 0 {
+        return Err(.DivisionByZero)
+    }
+    match a.checked_div(b) {
+        Some(q) => Ok(q),
+        None => Err(.OutOfRange),
+    }
+}
+
+pub fn average_ratio(num: i32, den: i32, scale: i32) -> Result<i32, MathError> {
+    let q = safe_div(num, den)?
+    match q.checked_mul(scale) {
+        Some(val) => Ok(val),
+        None => Err(.OutOfRange),
+    }
+}
+
+pub fn clamp_ord<T: Ord>(value: T, lo: T, hi: T) -> T {
+    if value < lo {
+        return lo
+    }
+    if value > hi {
+        return hi
+    }
+    value
+}
+
+pub fn clamp_gain(sample: i32) -> i32 {
+    clamp_ord(sample, -100, 100)
+}
+
+pub fn hash_mix(seed: u32, value: u32) -> u32 {
+    // Explicit wrapping arithmetic opts out of overflow traps intentionally.
+    let mixed = seed.wrapping_mul(1664525u32).wrapping_add(value)
+    mixed.wrapping_add(1013904223u32)
+}
+
+pub fn accumulate_clamped(total: u8, delta: u8) -> u8 {
+    total.saturating_add(delta)
+}
+
+pub fn total_area(shapes: [Shape]) -> Result<f32, MathError> {
+    let mut sum = 0.0
+    for s in shapes {
+        sum += s.area()?
+    }
+    Ok(sum)
+}
+
+test "clamps samples and generic values" {
+    assert clamp_gain(120) == 100
+    assert clamp_gain(-150) == -100
+    assert clamp_gain(42) == 42
+    assert clamp_ord.<i32>(5, 0, 10) == 5
+}
+
+test "computes shape areas and propagates errors" {
+    let shapes = [
+        Shape.Unit,
+        Shape.Circle(2.0),
+        Shape.Box(Rect { width: 3.0, height: 4.0 }),
+        Shape.Triangle { base: 6.0, height: 2.0 },
+    ]
+    let total = total_area(shapes)?
+    assert total > 31.5 && total < 31.6
+
+    let bad = Shape.Circle(-1.0).area()
+    match bad {
+        Err(.NegativeRadius) => {},
+        _ => { assert false, "expected NegativeRadius" },
+    }
+}
+
+test "checked division and wrapping/saturating ops" {
+    let ratio = average_ratio(10, 2, 7)?
+    assert ratio == 35
+    assert accumulate_clamped(250u8, 20u8) == 255u8
+    assert hash_mix(1u32, 2u32) != 0u32
+
+    match safe_div(10, 0) {
+        Err(.DivisionByZero) => {},
+        _ => { assert false, "expected DivisionByZero" },
+    }
+}

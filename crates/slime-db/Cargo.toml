@@ -1,0 +1,16 @@
+[package]
+name = "slime-db"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "Definition-addressed incremental query engine and semantic index for Slime."
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+slime-hir = { path = "../slime-hir" }
+slime-check = { path = "../slime-check" }
+
+[lints]
+workspace = true

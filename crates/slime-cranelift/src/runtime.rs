@@ -1,0 +1,1350 @@
+//! Safe Rust host state and `extern "C"` runtime hooks for Cranelift JIT code.
+//!
+//! Zero `unsafe` code lives in this module; all raw pointer access is delegated
+//! to the audited scoped helpers in [`crate::trampoline`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use slime_mir::{Module, TrapCode, Type};
+use slime_vm::{TableInstance, Value};
+
+use crate::layout::{
+    array_elem_stride, marshal_value, type_size_abi, unmarshal_value, write_default_bytes,
+};
+use crate::trampoline::{
+    call_dispatch, read_arg_bytes, read_raw_handle, with_bytes, with_bytes_mut, with_host_mut,
+    with_str, with_u32_slice, with_u64_slice, write_raw_handle, write_raw_u32, write_raw_u64,
+    write_raw_u8, AlignedBuf, JitContext, ScopedCapsSlot,
+};
+
+/// Active `TableGetMut` row buffer waiting to be synchronized back to its SoA table.
+struct PendingRowBorrow {
+    tbl_handle: u64,
+    slot: u32,
+    elem_ty: Type,
+    buf: AlignedBuf,
+}
+
+/// Persistent table entry owned by [`JitHostState`].
+struct HostTable {
+    instance: TableInstance,
+    elem_ty: Type,
+}
+
+/// Host-side execution state shared across calls in a [`crate::LiveSession`].
+///
+/// Globals, allocation counters, and live table/heap metadata persist cleanly
+/// across single-function hot-swaps.
+pub struct JitHostState {
+    /// Active verified module metadata (updated atomically on swap).
+    pub module: Arc<Module>,
+    /// Persistent encoded global variable values indexed by `GlobalId`.
+    pub globals: Vec<Vec<u8>>,
+    /// Interned MIR types referenced by runtime hooks (`rt_alloc`, `rt_capability_call`).
+    pub type_pool: Vec<Type>,
+    /// Type-interning lookup table.
+    type_intern: HashMap<Type, u32>,
+    /// Live SoA table instances keyed by non-zero handle IDs.
+    tables: HashMap<u64, HostTable>,
+    next_table_handle: u64,
+    /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
+    heap_cells: HashMap<u64, AlignedBuf>,
+    heap_by_ptr: HashMap<usize, u64>,
+    next_heap_id: u64,
+    /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
+    pending_row_borrows: Vec<PendingRowBorrow>,
+    /// Scoped active capability provider installed during host calls.
+    pub caps_slot: ScopedCapsSlot,
+    /// Total heap/table allocation events observed (parity with `slime_vm::Vm`).
+    pub alloc_count: u64,
+    /// Total table/heap free events observed.
+    pub free_count: u64,
+    /// Total RAII drop events observed.
+    pub drop_count: u64,
+}
+
+impl JitHostState {
+    /// Initializes host state and encoded global slots from `module`.
+    pub fn new(module: Arc<Module>) -> Result<Self, String> {
+        let mut globals = Vec::with_capacity(module.globals.len());
+        for g in &module.globals {
+            let sz = type_size_abi(&module, &g.ty)? as usize;
+            let mut buf = vec![0u8; sz];
+            crate::layout::write_const_bytes(&g.init, &mut buf)?;
+            globals.push(buf);
+        }
+        Ok(Self {
+            module,
+            globals,
+            type_pool: Vec::new(),
+            type_intern: HashMap::new(),
+            tables: HashMap::new(),
+            next_table_handle: 1,
+            heap_cells: HashMap::new(),
+            heap_by_ptr: HashMap::new(),
+            next_heap_id: 1,
+            pending_row_borrows: Vec::new(),
+            caps_slot: ScopedCapsSlot::default(),
+            alloc_count: 0,
+            free_count: 0,
+            drop_count: 0,
+        })
+    }
+
+    /// Interns `ty` in the persistent host type pool and returns its ID.
+    pub fn intern_type(&mut self, ty: &Type) -> u32 {
+        if let Some(&id) = self.type_intern.get(ty) {
+            return id;
+        }
+        let id = self.type_pool.len() as u32;
+        self.type_pool.push(ty.clone());
+        self.type_intern.insert(ty.clone(), id);
+        id
+    }
+
+    /// Registers an external `TableInstance`, resolving its exact element type from
+    /// `self.module` using `tbl.table_id`.
+    pub fn register_table(&mut self, tbl: &TableInstance) -> Result<u64, TrapCode> {
+        let (_, _, elem_ty) = table_elem_ty_for_id(&self.module, tbl.table_id)?;
+        let id = self.next_table_handle;
+        self.next_table_handle += 1;
+        self.tables.insert(
+            id,
+            HostTable {
+                instance: tbl.clone(),
+                elem_ty,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Releases temporary host-registered tables created solely for one invocation.
+    pub fn release_tables(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.tables.remove(&id);
+            self.drop_pending_for(id, None);
+        }
+    }
+
+    /// Clones a `TableInstance` out by opaque handle (for marshalling return values).
+    pub fn fetch_table(&self, id: u64) -> Option<TableInstance> {
+        self.tables.get(&id).map(|t| t.instance.clone())
+    }
+
+    /// Flushes all pending `TableGetMut` materialized row buffers back to their tables.
+    pub fn flush_table_borrows(&mut self, only_table: Option<u64>) -> Result<(), TrapCode> {
+        for i in 0..self.pending_row_borrows.len() {
+            if let Some(target) = only_table {
+                if self.pending_row_borrows[i].tbl_handle != target {
+                    continue;
+                }
+            }
+            let tbl_handle = self.pending_row_borrows[i].tbl_handle;
+            let slot = self.pending_row_borrows[i].slot;
+            let dense = {
+                let Some(tbl) = self.tables.get(&tbl_handle) else {
+                    continue;
+                };
+                let Some(entry) = tbl.instance.slots.get(slot as usize) else {
+                    continue;
+                };
+                if !entry.alive {
+                    continue;
+                }
+                entry.dense_idx as usize
+            };
+            let elem_ty = self.pending_row_borrows[i].elem_ty.clone();
+            let val = {
+                let bytes = self.pending_row_borrows[i].buf.as_bytes();
+                unmarshal_value(&self.module, &elem_ty, bytes, &|id| {
+                    self.tables.get(&id).map(|t| t.instance.clone())
+                })?
+            };
+            if let Some(tbl) = self.tables.get_mut(&tbl_handle) {
+                tbl.instance.write_row(dense, val)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases per-invocation temporary `TableGetMut` buffers after flushing them.
+    pub fn end_invocation(&mut self) -> Result<(), TrapCode> {
+        let res = self.flush_table_borrows(None);
+        self.pending_row_borrows.clear();
+        res
+    }
+
+    /// Removes pending row borrows belonging to a dropped table or removed slot.
+    fn drop_pending_for(&mut self, tbl_handle: u64, slot: Option<u32>) {
+        self.pending_row_borrows.retain(|b| {
+            if b.tbl_handle != tbl_handle {
+                return true;
+            }
+            match slot {
+                Some(s) => b.slot != s,
+                None => false,
+            }
+        });
+    }
+
+    /// Reads a global variable decoded as a `Value`.
+    pub fn read_global_value(&self, idx: usize) -> Option<Value> {
+        let g = self.module.globals.get(idx)?;
+        let bytes = self.globals.get(idx)?;
+        unmarshal_value(&self.module, &g.ty, bytes, &|id| self.fetch_table(id)).ok()
+    }
+
+    /// Encodes and stores a global variable from a `Value`.
+    pub fn write_global_value(&mut self, idx: usize, val: &Value) -> Result<(), String> {
+        let g = self
+            .module
+            .globals
+            .get(idx)
+            .ok_or_else(|| format!("invalid global index {}", idx))?
+            .clone();
+        let sz = type_size_abi(&self.module, &g.ty)? as usize;
+        let mut buf = vec![0u8; sz];
+        let mut new_tables = Vec::new();
+        marshal_value(&self.module, &g.ty, val, &mut buf, &mut |tbl| {
+            let (_, _, elem_ty) = table_elem_ty_for_id(&self.module, tbl.table_id)?;
+            let id = self.next_table_handle;
+            self.next_table_handle += 1;
+            new_tables.push((id, tbl.clone(), elem_ty));
+            Ok(id)
+        })
+        .map_err(|code| format!("failed to marshal global `{}`: {:?}", g.name, code))?;
+        for (id, tbl, elem_ty) in new_tables {
+            self.tables.insert(
+                id,
+                HostTable {
+                    instance: tbl,
+                    elem_ty,
+                },
+            );
+        }
+        if let Some(slot) = self.globals.get_mut(idx) {
+            *slot = buf;
+            Ok(())
+        } else {
+            Err(format!("invalid global index {}", idx))
+        }
+    }
+
+    /// Registers all runtime symbols consumed by compiled Cranelift modules.
+    pub fn symbol_table() -> &'static [(&'static str, *const u8)] {
+        &[
+            ("slime_rt_read_global", rt_read_global as *const u8),
+            ("slime_rt_write_global", rt_write_global as *const u8),
+            ("slime_rt_f32_min", rt_f32_min as *const u8),
+            ("slime_rt_f32_max", rt_f32_max as *const u8),
+            ("slime_rt_f64_min", rt_f64_min as *const u8),
+            ("slime_rt_f64_max", rt_f64_max as *const u8),
+            ("slime_rt_alloc", rt_alloc as *const u8),
+            ("slime_rt_drop_table", rt_drop_table as *const u8),
+            ("slime_rt_drop_heap_ptr", rt_drop_heap_ptr as *const u8),
+            ("slime_rt_table_new", rt_table_new as *const u8),
+            ("slime_rt_table_len", rt_table_len as *const u8),
+            ("slime_rt_table_reserve", rt_table_reserve as *const u8),
+            ("slime_rt_table_contains", rt_table_contains as *const u8),
+            ("slime_rt_table_insert", rt_table_insert as *const u8),
+            ("slime_rt_table_try_insert", rt_table_try_insert as *const u8),
+            ("slime_rt_table_get", rt_table_get as *const u8),
+            ("slime_rt_table_get_mut", rt_table_get_mut as *const u8),
+            ("slime_rt_table_get_at", rt_table_get_at as *const u8),
+            ("slime_rt_table_handle_at", rt_table_handle_at as *const u8),
+            ("slime_rt_table_set", rt_table_set as *const u8),
+            ("slime_rt_table_set_at", rt_table_set_at as *const u8),
+            ("slime_rt_table_remove", rt_table_remove as *const u8),
+            ("slime_rt_table_swap_remove", rt_table_swap_remove as *const u8),
+            ("slime_rt_table_retain_mut", rt_table_retain_mut as *const u8),
+            ("slime_rt_table_pair_mut", rt_table_pair_mut as *const u8),
+            (
+                "slime_rt_table_for_each_pair_mut",
+                rt_table_for_each_pair_mut as *const u8,
+            ),
+            ("slime_rt_capability_call", rt_capability_call as *const u8),
+        ]
+    }
+}
+
+type TableElemSpec = (Option<slime_mir::StructId>, Vec<(String, Type)>, Type);
+
+fn table_elem_ty_for_id(module: &Module, table_id: u32) -> Result<TableElemSpec, TrapCode> {
+    let tdef = module
+        .tables
+        .get(table_id as usize)
+        .ok_or(TrapCode::Panic)?;
+    let tt = module
+        .table_types
+        .get(tdef.elem_type.index())
+        .ok_or(TrapCode::Panic)?;
+    let sid = match tt.elem_ty {
+        Type::Struct(sid) => Some(sid),
+        _ => None,
+    };
+    let cols = module.soa_columns_for(&tt.elem_ty);
+    Ok((sid, cols, tt.elem_ty.clone()))
+}
+
+fn ok() -> u32 {
+    0
+}
+
+fn err_code(code: TrapCode) -> u32 {
+    code as u32
+}
+
+extern "C" fn rt_read_global(ctx: *mut JitContext, gid: u32, out_ptr: *mut u8, out_len: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(bytes) = host.globals.get(gid as usize) else {
+            return err_code(TrapCode::Panic);
+        };
+        let len = out_len as usize;
+        if bytes.len() != len {
+            return err_code(TrapCode::Panic);
+        }
+        if with_bytes_mut(out_ptr, len, |dst| dst.copy_from_slice(bytes)).is_none() {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_write_global(ctx: *mut JitContext, gid: u32, in_ptr: *const u8, in_len: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(slot) = host.globals.get_mut(gid as usize) else {
+            return err_code(TrapCode::Panic);
+        };
+        let len = in_len as usize;
+        if slot.len() != len {
+            return err_code(TrapCode::Panic);
+        }
+        if with_bytes(in_ptr, len, |src| slot.copy_from_slice(src)).is_none() {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_f32_min(a: f32, b: f32) -> f32 {
+    a.min(b)
+}
+
+extern "C" fn rt_f32_max(a: f32, b: f32) -> f32 {
+    a.max(b)
+}
+
+extern "C" fn rt_f64_min(a: f64, b: f64) -> f64 {
+    a.min(b)
+}
+
+extern "C" fn rt_f64_max(a: f64, b: f64) -> f64 {
+    a.max(b)
+}
+
+extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(ty) = host.type_pool.get(type_idx as usize).cloned() else {
+            return err_code(TrapCode::Panic);
+        };
+        let Ok(elem_size) = type_size_abi(&host.module, &ty) else {
+            return err_code(TrapCode::Panic);
+        };
+        let stride = if count <= 1 {
+            elem_size
+        } else {
+            let Some(s) = array_elem_stride(&host.module, &ty) else {
+                return err_code(TrapCode::Panic);
+            };
+            s
+        };
+        let total = if count == 0 {
+            // Allocate 1 byte sentinel slot so unique pointer tracking works cleanly.
+            1usize
+        } else {
+            let Some(bytes) = stride.checked_mul(count) else {
+                return err_code(TrapCode::OutOfMemory);
+            };
+            (bytes as usize).max(1)
+        };
+        let mut buf = AlignedBuf::new_zeroed(total);
+        {
+            let bytes = buf.as_bytes_mut();
+            if count <= 1 {
+                if elem_size > 0
+                    && write_default_bytes(&host.module, &ty, &mut bytes[..elem_size as usize])
+                        .is_err()
+                {
+                    return err_code(TrapCode::Panic);
+                }
+            } else {
+                let s = stride as usize;
+                let e = elem_size as usize;
+                for i in 0..(count as usize) {
+                    if e > 0
+                        && write_default_bytes(&host.module, &ty, &mut bytes[i * s..i * s + e])
+                            .is_err()
+                    {
+                        return err_code(TrapCode::Panic);
+                    }
+                }
+            }
+        }
+        let ptr_addr = buf.as_mut_ptr() as usize;
+        if !write_raw_u64(out_ptr, ptr_addr as u64) {
+            return err_code(TrapCode::Panic);
+        }
+        let id = host.next_heap_id;
+        host.next_heap_id += 1;
+        host.heap_cells.insert(id, buf);
+        host.heap_by_ptr.insert(ptr_addr, id);
+        host.alloc_count += 1;
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_drop_table(ctx: *mut JitContext, tbl_handle: u64) -> u32 {
+    if tbl_handle == 0 {
+        return ok();
+    }
+    with_host_mut(ctx, |host| {
+        if host.tables.remove(&tbl_handle).is_some() {
+            host.drop_pending_for(tbl_handle, None);
+            host.drop_count += 1;
+            host.free_count += 1;
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_drop_heap_ptr(ctx: *mut JitContext, ptr: u64) -> u32 {
+    if ptr == 0 {
+        return ok();
+    }
+    with_host_mut(ctx, |host| {
+        if let Some(id) = host.heap_by_ptr.remove(&(ptr as usize)) {
+            if host.heap_cells.remove(&id).is_some() {
+                host.drop_count += 1;
+                host.free_count += 1;
+            }
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_new(
+    ctx: *mut JitContext,
+    table_id: u32,
+    capacity: u32,
+    out_handle: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let (sid, cols, elem_ty) = match table_elem_ty_for_id(&host.module, table_id) {
+            Ok(v) => v,
+            Err(code) => return err_code(code),
+        };
+        if capacity > 0 {
+            host.alloc_count += 1;
+        }
+        let id = host.next_table_handle;
+        host.next_table_handle += 1;
+        host.tables.insert(
+            id,
+            HostTable {
+                instance: TableInstance::new(table_id, sid, cols, capacity),
+                elem_ty,
+            },
+        );
+        if !write_raw_u64(out_handle, id) {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut u8) -> u32 {
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if !write_raw_u32(out_len, tbl.instance.len()) {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64, additional: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if tbl.instance.reserve(additional) {
+            host.alloc_count += 1;
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_contains(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_bool: *mut u8,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let has = tbl.instance.contains(h);
+        if !write_raw_u8(out_bool, u8::from(has)) {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_insert(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    val_ptr: *const u8,
+    val_len: u32,
+    out_h_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match with_bytes(val_ptr, val_len as usize, |b| {
+            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        };
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        match tbl.instance.insert(val) {
+            Ok((h, did_alloc)) => {
+                if did_alloc {
+                    host.alloc_count += 1;
+                }
+                if !write_raw_handle(out_h_ptr, h) {
+                    return err_code(TrapCode::Panic);
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_try_insert(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    val_ptr: *const u8,
+    val_len: u32,
+    result_enum_id: u32,
+    out_enum_ptr: *mut u8,
+    out_enum_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match with_bytes(val_ptr, val_len as usize, |b| {
+            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        };
+        let maybe_h = {
+            let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            match tbl.instance.try_insert(val) {
+                Ok(h) => h,
+                Err(code) => return err_code(code),
+            }
+        };
+        let eid = slime_mir::EnumId(result_enum_id);
+        let module = Arc::clone(&host.module);
+        let res = with_bytes_mut(out_enum_ptr, out_enum_len as usize, |dst| {
+            dst.fill(0);
+            let Some(edef) = module.enums.get(eid.index()) else {
+                return Err(TrapCode::InvalidEnumTag);
+            };
+            let Some(elay) = crate::layout::compute_enum_layout(&module, eid) else {
+                return Err(TrapCode::InvalidEnumTag);
+            };
+            match maybe_h {
+                Some(h) => {
+                    let ev = Value::Enum {
+                        id: eid,
+                        variant: 0,
+                        payload: vec![Value::Handle(h)],
+                    };
+                    marshal_value(&module, &Type::Enum(eid), &ev, dst, &mut |_| Err(TrapCode::Panic))
+                }
+                None => {
+                    let Some(tag_slot) = dst.get_mut(0..4) else {
+                        return Err(TrapCode::Panic);
+                    };
+                    tag_slot.copy_from_slice(&1u32.to_ne_bytes());
+                    if let (Some(vdef), Some(vlay)) = (edef.variants.get(1), elay.variants.get(1)) {
+                        for (pty, &off) in vdef.payload.iter().zip(vlay.field_offsets.iter()) {
+                            let psz = type_size_abi(&module, pty).map_err(|_| TrapCode::Panic)? as usize;
+                            let start = off as usize;
+                            let end = start + psz;
+                            let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
+                            write_default_bytes(&module, pty, slice).map_err(|_| TrapCode::Panic)?;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        });
+        match res {
+            Some(Ok(())) => ok(),
+            Some(Err(code)) => err_code(code),
+            None => err_code(TrapCode::Panic),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_get(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_val_ptr: *mut u8,
+    out_val_len: u32,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match tbl.instance.get(h) {
+            Ok(v) => v,
+            Err(code) => return err_code(code),
+        };
+        let elem_ty = tbl.elem_ty.clone();
+        let module = Arc::clone(&host.module);
+        let mut new_nested = Vec::new();
+        let mut next_id = host.next_table_handle;
+        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
+            marshal_value(&module, &elem_ty, &val, dst, &mut |t| {
+                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                let nid = next_id;
+                next_id += 1;
+                new_nested.push((nid, t.clone(), nt_ty));
+                Ok(nid)
+            })
+        });
+        if matches!(res, Some(Ok(()))) {
+            host.next_table_handle = next_id;
+            for (nid, nt, nt_ty) in new_nested {
+                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+        }
+        match res {
+            Some(Ok(())) => ok(),
+            Some(Err(code)) => err_code(code),
+            None => err_code(TrapCode::Panic),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_get_mut(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_ref_ptr: *mut u8,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let dense = match tbl.instance.resolve_handle(h) {
+            Ok(d) => d,
+            Err(code) => return err_code(code),
+        };
+        let elem_ty = tbl.elem_ty.clone();
+        let Ok(elem_size) = type_size_abi(&host.module, &elem_ty) else {
+            return err_code(TrapCode::Panic);
+        };
+        let val = tbl.instance.read_row(dense);
+        let mut buf = AlignedBuf::new_zeroed(elem_size as usize);
+        let module = Arc::clone(&host.module);
+        let mut new_nested = Vec::new();
+        let mut next_id = host.next_table_handle;
+        let mres = if elem_size > 0 {
+            marshal_value(&module, &elem_ty, &val, buf.as_bytes_mut(), &mut |t| {
+                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                let nid = next_id;
+                next_id += 1;
+                new_nested.push((nid, t.clone(), nt_ty));
+                Ok(nid)
+            })
+        } else {
+            Ok(())
+        };
+        if let Err(code) = mres {
+            return err_code(code);
+        }
+        host.next_table_handle = next_id;
+        for (nid, nt, nt_ty) in new_nested {
+            host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+        }
+        let ptr_addr = buf.as_mut_ptr() as u64;
+        host.pending_row_borrows.push(PendingRowBorrow {
+            tbl_handle,
+            slot: h.slot,
+            elem_ty,
+            buf,
+        });
+        if !write_raw_u64(out_ref_ptr, ptr_addr) {
+            return err_code(TrapCode::Panic);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_get_at(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    dense_idx: u32,
+    out_val_ptr: *mut u8,
+    out_val_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match tbl.instance.get_at(dense_idx) {
+            Ok(v) => v,
+            Err(code) => return err_code(code),
+        };
+        let elem_ty = tbl.elem_ty.clone();
+        let module = Arc::clone(&host.module);
+        let mut new_nested = Vec::new();
+        let mut next_id = host.next_table_handle;
+        let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
+            marshal_value(&module, &elem_ty, &val, dst, &mut |t| {
+                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                let nid = next_id;
+                next_id += 1;
+                new_nested.push((nid, t.clone(), nt_ty));
+                Ok(nid)
+            })
+        });
+        if matches!(res, Some(Ok(()))) {
+            host.next_table_handle = next_id;
+            for (nid, nt, nt_ty) in new_nested {
+                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+        }
+        match res {
+            Some(Ok(())) => ok(),
+            Some(Err(code)) => err_code(code),
+            None => err_code(TrapCode::Panic),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_handle_at(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    dense_idx: u32,
+    out_h_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(tbl) = host.tables.get(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        match tbl.instance.handle_at(dense_idx) {
+            Ok(h) => {
+                if !write_raw_handle(out_h_ptr, h) {
+                    return err_code(TrapCode::Panic);
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_set(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    val_ptr: *const u8,
+    val_len: u32,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match with_bytes(val_ptr, val_len as usize, |b| {
+            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        };
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        match tbl.instance.set(h, val) {
+            Ok(()) => {
+                host.drop_pending_for(tbl_handle, Some(h.slot));
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_set_at(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    dense_idx: u32,
+    val_ptr: *const u8,
+    val_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let val = match with_bytes(val_ptr, val_len as usize, |b| {
+            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        };
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let slot = tbl.instance.dense_to_slot.get(dense_idx as usize).copied();
+        match tbl.instance.set_at(dense_idx, val) {
+            Ok(()) => {
+                if let Some(s) = slot {
+                    host.drop_pending_for(tbl_handle, Some(s));
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_remove(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_bool: *mut u8,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        match tbl.instance.remove_stable(h) {
+            Ok(removed) => {
+                if removed {
+                    host.drop_pending_for(tbl_handle, Some(h.slot));
+                }
+                if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
+                    return err_code(TrapCode::Panic);
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_swap_remove(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    h_ptr: *const u8,
+    out_bool: *mut u8,
+) -> u32 {
+    let Some(h) = read_raw_handle(h_ptr) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        match tbl.instance.swap_remove(h) {
+            Ok(removed) => {
+                if removed {
+                    host.drop_pending_for(tbl_handle, Some(h.slot));
+                }
+                if !out_bool.is_null() && !write_raw_u8(out_bool, u8::from(removed)) {
+                    return err_code(TrapCode::Panic);
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_retain_mut(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    callback_id: u32,
+    extra_ptr: *const u64,
+    extra_len: u32,
+) -> u32 {
+    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    let setup = with_host_mut(ctx, |host| {
+        host.flush_table_borrows(Some(tbl_handle))?;
+        host.drop_pending_for(tbl_handle, None);
+        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+        let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
+        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
+    });
+    let (orig_len, elem_ty, elem_size) = match setup {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return err_code(code),
+        None => return err_code(TrapCode::Panic),
+    };
+
+    let mut keep = Vec::with_capacity(orig_len as usize);
+    let mut row_buf = AlignedBuf::new_zeroed(elem_size);
+    let mut cb_args = Vec::with_capacity(1 + extras.len());
+
+    for dense_idx in 0..orig_len {
+        let read_res = with_host_mut(ctx, |host| {
+            let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+            let row = tbl.instance.read_row(dense_idx as usize);
+            if elem_size > 0 {
+                let module = Arc::clone(&host.module);
+                let mut new_nested = Vec::new();
+                let mut next_id = host.next_table_handle;
+                marshal_value(&module, &elem_ty, &row, row_buf.as_bytes_mut(), &mut |t| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                    let nid = next_id;
+                    next_id += 1;
+                    new_nested.push((nid, t.clone(), nt_ty));
+                    Ok(nid)
+                })?;
+                host.next_table_handle = next_id;
+                for (nid, nt, nt_ty) in new_nested {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
+            }
+            Ok(())
+        });
+        match read_res {
+            Some(Ok(())) => {}
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        }
+
+        cb_args.clear();
+        cb_args.push(row_buf.as_mut_ptr() as u64);
+        cb_args.extend_from_slice(&extras);
+        let mut ret_byte = [0u8; 1];
+        let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
+        if status != 0 {
+            return status;
+        }
+
+        let write_res = with_host_mut(ctx, |host| {
+            let updated = if elem_size == 0 {
+                Value::Unit
+            } else {
+                unmarshal_value(&host.module, &elem_ty, row_buf.as_bytes(), &|id| {
+                    host.fetch_table(id)
+                })?
+            };
+            let tbl = host
+                .tables
+                .get_mut(&tbl_handle)
+                .ok_or(TrapCode::StaleHandle)?;
+            tbl.instance.write_row(dense_idx as usize, updated)
+        });
+        match write_res {
+            Some(Ok(())) => {}
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        }
+        keep.push(ret_byte[0] != 0);
+    }
+
+    with_host_mut(ctx, |host| {
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        tbl.instance.compact_by_mask(&keep);
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_pair_mut(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    ha_ptr: *const u8,
+    hb_ptr: *const u8,
+    callback_id: u32,
+    extra_ptr: *const u64,
+    extra_len: u32,
+) -> u32 {
+    let (Some(ha), Some(hb)) = (read_raw_handle(ha_ptr), read_raw_handle(hb_ptr)) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+
+    let prep = with_host_mut(ctx, |host| {
+        host.flush_table_borrows(Some(tbl_handle))?;
+        host.drop_pending_for(tbl_handle, None);
+        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+        let (da, db) = tbl.instance.resolve_pair_mut(ha, hb)?;
+        let elem_ty = tbl.elem_ty.clone();
+        let elem_size = type_size_abi(&host.module, &elem_ty).map_err(|_| TrapCode::Panic)? as usize;
+        let mut buf_a = AlignedBuf::new_zeroed(elem_size);
+        let mut buf_b = AlignedBuf::new_zeroed(elem_size);
+        if elem_size > 0 {
+            let ra = tbl.instance.read_row(da);
+            let rb = tbl.instance.read_row(db);
+            let module = Arc::clone(&host.module);
+            let mut new_nested = Vec::new();
+            let mut next_id = host.next_table_handle;
+            let mut reg = |t: &TableInstance| {
+                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                let nid = next_id;
+                next_id += 1;
+                new_nested.push((nid, t.clone(), nt_ty));
+                Ok(nid)
+            };
+            marshal_value(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg)?;
+            marshal_value(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg)?;
+            host.next_table_handle = next_id;
+            for (nid, nt, nt_ty) in new_nested {
+                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+        }
+        Ok((da, db, elem_ty, elem_size, buf_a, buf_b))
+    });
+    let (da, db, elem_ty, elem_size, mut buf_a, mut buf_b) = match prep {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return err_code(code),
+        None => return err_code(TrapCode::Panic),
+    };
+
+    let mut cb_args = Vec::with_capacity(2 + extras.len());
+    cb_args.push(buf_a.as_mut_ptr() as u64);
+    cb_args.push(buf_b.as_mut_ptr() as u64);
+    cb_args.extend_from_slice(&extras);
+    let mut ret_dummy = [0u8; 0];
+    let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
+    if status != 0 {
+        return status;
+    }
+
+    with_host_mut(ctx, |host| {
+        let ua = if elem_size == 0 {
+            Value::Unit
+        } else {
+            match unmarshal_value(&host.module, &elem_ty, buf_a.as_bytes(), &|id| {
+                host.fetch_table(id)
+            }) {
+                Ok(v) => v,
+                Err(code) => return err_code(code),
+            }
+        };
+        let ub = if elem_size == 0 {
+            Value::Unit
+        } else {
+            match unmarshal_value(&host.module, &elem_ty, buf_b.as_bytes(), &|id| {
+                host.fetch_table(id)
+            }) {
+                Ok(v) => v,
+                Err(code) => return err_code(code),
+            }
+        };
+        let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if let Err(code) = tbl.instance.write_row(da, ua) {
+            return err_code(code);
+        }
+        if let Err(code) = tbl.instance.write_row(db, ub) {
+            return err_code(code);
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_table_for_each_pair_mut(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    callback_id: u32,
+    extra_ptr: *const u64,
+    extra_len: u32,
+) -> u32 {
+    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    let setup = with_host_mut(ctx, |host| {
+        host.flush_table_borrows(Some(tbl_handle))?;
+        host.drop_pending_for(tbl_handle, None);
+        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+        let elem_size = type_size_abi(&host.module, &tbl.elem_ty).map_err(|_| TrapCode::Panic)?;
+        Ok((tbl.instance.len(), tbl.elem_ty.clone(), elem_size as usize))
+    });
+    let (len, elem_ty, elem_size) = match setup {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return err_code(code),
+        None => return err_code(TrapCode::Panic),
+    };
+
+    let mut buf_a = AlignedBuf::new_zeroed(elem_size);
+    let mut buf_b = AlignedBuf::new_zeroed(elem_size);
+    let mut cb_args = Vec::with_capacity(2 + extras.len());
+
+    for i in 0..len {
+        for j in (i + 1)..len {
+            let read_res = with_host_mut(ctx, |host| {
+                let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+                if elem_size > 0 {
+                    let ra = tbl.instance.read_row(i as usize);
+                    let rb = tbl.instance.read_row(j as usize);
+                    let module = Arc::clone(&host.module);
+                    let mut new_nested = Vec::new();
+                    let mut next_id = host.next_table_handle;
+                    let mut reg = |t: &TableInstance| {
+                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                        let nid = next_id;
+                        next_id += 1;
+                        new_nested.push((nid, t.clone(), nt_ty));
+                        Ok(nid)
+                    };
+                    marshal_value(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg)?;
+                    marshal_value(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg)?;
+                    host.next_table_handle = next_id;
+                    for (nid, nt, nt_ty) in new_nested {
+                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                    }
+                }
+                Ok(())
+            });
+            match read_res {
+                Some(Ok(())) => {}
+                Some(Err(code)) => return err_code(code),
+                None => return err_code(TrapCode::Panic),
+            }
+
+            cb_args.clear();
+            cb_args.push(buf_a.as_mut_ptr() as u64);
+            cb_args.push(buf_b.as_mut_ptr() as u64);
+            cb_args.extend_from_slice(&extras);
+            let mut ret_dummy = [0u8; 0];
+            let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
+            if status != 0 {
+                return status;
+            }
+
+            let write_res = with_host_mut(ctx, |host| {
+                let ua = if elem_size == 0 {
+                    Value::Unit
+                } else {
+                    unmarshal_value(&host.module, &elem_ty, buf_a.as_bytes(), &|id| {
+                        host.fetch_table(id)
+                    })?
+                };
+                let ub = if elem_size == 0 {
+                    Value::Unit
+                } else {
+                    unmarshal_value(&host.module, &elem_ty, buf_b.as_bytes(), &|id| {
+                        host.fetch_table(id)
+                    })?
+                };
+                let tbl = host
+                    .tables
+                    .get_mut(&tbl_handle)
+                    .ok_or(TrapCode::StaleHandle)?;
+                tbl.instance.write_row(i as usize, ua)?;
+                tbl.instance.write_row(j as usize, ub)
+            });
+            match write_res {
+                Some(Ok(())) => {}
+                Some(Err(code)) => return err_code(code),
+                None => return err_code(TrapCode::Panic),
+            }
+        }
+    }
+    ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rt_capability_call(
+    ctx: *mut JitContext,
+    cap_ptr: *const u8,
+    cap_len: u32,
+    method_ptr: *const u8,
+    method_len: u32,
+    arg_types_ptr: *const u32,
+    arg_vals_ptr: *const u64,
+    arg_count: u32,
+    ret_type_idx: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    let Some(cap) = with_str(cap_ptr, cap_len as usize, str::to_string) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(method) = with_str(method_ptr, method_len as usize, str::to_string) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(arg_type_ids) = with_u32_slice(arg_types_ptr, arg_count as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    let Some(arg_raws) = with_u64_slice(arg_vals_ptr, arg_count as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+
+    with_host_mut(ctx, |host| {
+        let mut vals = Vec::with_capacity(arg_count as usize);
+        for (&tid, &raw) in arg_type_ids.iter().zip(arg_raws.iter()) {
+            let Some(ty) = host.type_pool.get(tid as usize).cloned() else {
+                return err_code(TrapCode::Panic);
+            };
+            let v = match ty {
+                Type::Unit => Value::Unit,
+                Type::Bool => Value::Bool(raw != 0),
+                Type::I32 => Value::I32(raw as u32 as i32),
+                Type::U32 => Value::U32(raw as u32),
+                Type::I64 => Value::I64(raw as i64),
+                Type::U64 => Value::U64(raw),
+                Type::F32 => Value::F32(f32::from_bits(raw as u32)),
+                Type::F64 => Value::F64(f64::from_bits(raw)),
+                Type::Func(_) => Value::Func(slime_mir::FuncId(raw as u32)),
+                _ => {
+                    let Ok(sz) = type_size_abi(&host.module, &ty) else {
+                        return err_code(TrapCode::Panic);
+                    };
+                    let decoded = read_arg_bytes(raw as *const u8, sz as usize, |b| {
+                        unmarshal_value(&host.module, &ty, b, &|id| host.fetch_table(id))
+                    });
+                    match decoded {
+                        Some(Ok(v)) => v,
+                        Some(Err(code)) => return err_code(code),
+                        None => return err_code(TrapCode::Panic),
+                    }
+                }
+            };
+            vals.push(v);
+        }
+
+        let call_res = host
+            .caps_slot
+            .call_provider(|caps| caps.call(&cap, &method, &vals));
+        let val = match call_res {
+            Some(Ok(v)) => v,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::MissingCapability),
+        };
+
+        if ret_type_idx != u32::MAX {
+            let Some(ret_ty) = host.type_pool.get(ret_type_idx as usize).cloned() else {
+                return err_code(TrapCode::Panic);
+            };
+            let module = Arc::clone(&host.module);
+            let mut new_tables = Vec::new();
+            let mut next_id = host.next_table_handle;
+            let marshalled = with_bytes_mut(out_ptr, out_len as usize, |dst| {
+                marshal_value(&module, &ret_ty, &val, dst, &mut |tbl| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, tbl.table_id)?;
+                    let id = next_id;
+                    next_id += 1;
+                    new_tables.push((id, tbl.clone(), nt_ty));
+                    Ok(id)
+                })
+            });
+            if matches!(marshalled, Some(Ok(()))) {
+                host.next_table_handle = next_id;
+                for (id, tbl, nt_ty) in new_tables {
+                    host.tables.insert(id, HostTable { instance: tbl, elem_ty: nt_ty });
+                }
+            }
+            match marshalled {
+                Some(Ok(())) => {}
+                Some(Err(code)) => return err_code(code),
+                None => return err_code(TrapCode::Panic),
+            }
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}

@@ -1,0 +1,13 @@
+[package]
+name = "slime-gpu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "Slime unified CPU/GPU shader IR, std140/std430 layout engine, SoA binding manifest, and Naga multi-backend emitter (WGSL, SPIR-V, MSL, HLSL)."
+
+[dependencies]
+naga = { version = "24.0", features = ["wgsl-out", "spv-out", "msl-out", "hlsl-out", "wgsl-in"] }
+
+[lints]
+workspace = true

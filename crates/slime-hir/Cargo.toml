@@ -1,0 +1,14 @@
+[package]
+name = "slime-hir"
+description = "Resolved High-Level IR (DefId/LocalId, content hashes, scopes, validated attributes) for Slime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+
+[lints]
+workspace = true

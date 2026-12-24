@@ -1,0 +1,143 @@
+# Slime v0.1 Specification — 05: Interop, Budgets & Live Development
+
+Slime is built to ship real, tiny binaries directly to end users **and** drop cleanly into existing TypeScript/Web, Rust, C/C++, or game-engine codebases with zero friction.
+
+---
+
+## 1. Size Targets & Sub-Megabyte Guarantees
+
+| Artifact Class | Target | Notes |
+| :--- | :--- | :--- |
+| Stripped WASM compute kernel | **< 15 KB** raw | Freestanding `wasm32-unknown-unknown`, zero libc |
+| Drop-in TypeScript + WASM library | **< 50 KB** gzipped | `.wasm` + generated `.d.ts` + zero-dependency loader |
+| Standalone native or WebGPU/WASM app | **< 1 MB** | Excludes user-supplied textures/audio assets |
+
+How Slime enforces these sizes structurally:
+1. **Whole-program MIR reachability shaking:** Unreachable functions, unused capabilities, unused stdlib routines, and unused history/replay code are dropped before LLVM codegen.
+2. **Freestanding `wasm32-unknown-unknown`:** Compiled via LLVM 18 + `wasm-ld` with `-nostdlib`, compact slab/bump allocator, zero libc, zero runtime reflection, and optional `wasm-opt -Oz` pass.
+3. **Static effect specialization:** No capability vtables or mock providers survive into release builds.
+4. **Numeric trap codes in release:** Instead of bundling string-formatting panic machinery, release builds trap with compact numeric codes (`0..=10`; see [02-memory-and-tables.md](02-memory-and-tables.md#6-standardized-runtime-trap-codes)).
+5. **Opt-in history:** Programs without `@world`/`Run`/`Tape` omit the recorder, snapshot engine, and inspector entirely.
+
+---
+
+## 2. Hard Budgets (`@budget`) & Inspection (`slime size`)
+
+Performance and binary-size limits are declared directly in source and verified by the compiler/CI:
+
+```slime
+@!budget(binary_kb <= 512)
+@!budget(wasm_gz_kb <= 48)
+
+@budget(frame_ms <= 8.0)
+@render
+fn draw(world: World) needs { Gpu } { ... }
+```
+
+- **`@!budget(binary_kb <= N)`** / **`@!budget(wasm_gz_kb <= N)`**: Module-level build gates enforced after linking/stripping (`slime build --release`).
+- **`@budget(frame_ms <= N)`**: Enforced by `slime bench` / CI on declared target hardware and workloads, reporting p50, p95, p99, CPU time, GPU time, and missed-frame rate separately.
+- **`slime size`**: Prints a per-function, per-data-section, and per-asset kilobyte breakdown of linked native and `.wasm` outputs.
+- **`slime inspect draw`**: Reports which SoA table fields a draw read, logical vs. physical upload bytes, changed pipelines, and host wait points.
+- **`slime inspect layout TypeName`**: Prints exact byte size, alignment, field offsets, and padding for CPU, `std140`, and `std430`.
+
+---
+
+## 3. Drop-In Interop (TypeScript/WASM & C ABI)
+
+Functions intended for external hosts use `@export` (optionally overriding the exported symbol with `@export("symbol_name")`):
+
+```slime
+@export
+pub fn step_body(pos: vec2, vel: vec2, dt: f32) -> vec2 {
+    pos + vel * dt
+}
+
+@export("slime_physics_step")
+pub fn step_batch(mut pos: [vec2], vel: [vec2], dt: f32) {
+    let n = min(pos.len(), vel.len())
+    for i in 0..n {
+        pos[i] = pos[i] + vel[i] * dt
+    }
+}
+```
+
+### 3.1 TypeScript + WebAssembly (`slime build --lib --target web`)
+Emits three artifacts with zero npm runtime dependencies:
+1. `<pkg>.wasm` — stripped freestanding WebAssembly binary.
+2. `<pkg>.d.ts` — exact typed TypeScript declarations for exported functions, structs, enums, `Result` error unions, and slice views.
+3. `<pkg>.mjs` — tiny wrapper built on `runtime/slime-rt-web/slime_host.mjs` handling instantiation, linear memory allocation (`slime_alloc` / `slime_free`), UTF-8 strings, slice marshaling, typed trap decoding, and optional Canvas/WebGPU bootstrap hooks.
+
+### 3.2 C ABI (`slime build --lib --target c`)
+Emits a static/shared native library plus a clean `<pkg>.h` header:
+- Explicit ownership rules (`slime_free_*` generated for owned returned allocations).
+- `Result<T, E>` lowers to a tagged status struct (matching `slime_trap_code` conventions in `runtime/slime-rt-c/slime_rt.h`).
+- Slices lower to `(const T* ptr, size_t len)` / `(T* ptr, size_t len)`.
+- All `@export` signatures must use ABI-stable types (scalars, math vectors/matrices, `@copy` `repr(C)` structs, slices, `Result<T, E>`, `Option<T>`, and opaque handles).
+
+### 3.3 Foreign Imports (`extern "c"`)
+Slime code itself has **no `unsafe` blocks**. Audited native/host functions enter through `extern "c"` declarations inside host adapter modules:
+
+```slime
+@no_alloc
+extern "c" fn slime_host_sinf(x: f32) -> f32
+```
+
+Rules:
+- `extern "c"` declarations cannot enter `@gpu` shaders.
+- Calling an `extern "c"` function from `@no_alloc` requires explicit `@no_alloc` attestation on the declaration.
+- Calling raw `extern "c"` code inside a pure `@step` is disallowed unless wrapped in a `capability` provider (so replay stays deterministic and auditable).
+
+---
+
+## 4. Replay-Native Live Development (`slime dev`)
+
+Instead of Mun-style GC heap rewriting or positional field-rename heuristics, `slime dev` exploits flat zero-GC memory and explicit `needs` capabilities:
+
+1. **Automatic `.tape` recording & ring-buffer snapshots:**
+   - Captures the tiny stream of typed inputs/events per tick and periodic canonical world snapshots.
+   - Explicit history budget evicts optional write traces before checkpoints and never silently discards pinned regression tests.
+2. **Three editing modes (always shown explicitly):**
+   - **Continue (body-only or `@gpu` shader edit):** `slime-db` + `slime-cranelift` recompile only the modified function (`<20 ms` target), or `slime-gpu` rebuilds only the shader pipeline, committing atomically at a tick boundary with no active old frames. Visual edits re-render the current frozen state without rerunning physics.
+   - **Branch (behavior edit while scrubbed to tick `t`):** Forks from `state[t]` (`inputs[t]` onward), preserving the original history prefix so you can compare old vs. new outcomes side-by-side (`diff`) before accepting.
+   - **Replay (schema / initial-state / input edit):**
+     - Strict deterministic upgrades (adding a field with an explicit `= default_expr`, removing a field, or reordering fields with identical names/types) transform flat SoA columns with zero guessing and validate all `where` invariants.
+     - Field renames, type changes, or initial-state changes **never** use positional/type heuristics and **never** silently zero-fill fields. Instead, Slime fast-replays the recorded `.tape` through the real constructor headlessly and resumes at the same tick with 100% valid invariants.
+3. **Failure isolation:** A compile error, failed refinement check, invalid shader, trap during preview, or failed migration leaves the last working build, state, rendered output, and pending effects completely untouched.
+
+### 4.1 `.tape` Artifact Policy
+- Portable `.tape` headers record: format version, world/input/params schema hashes, execution profile (`Local`/`Portable`/`Presentation`), tick rate, seed, code/asset identities, events (0-based tick + sequence + typed payload), recorded effect responses (matched by request ID + normalized args), branch ancestry, and optional assertions.
+- Imported `.tape` files are treated as **untrusted data** with explicit size/work limits—they **never** automatically execute embedded code.
+- Local acceleration caches (checkpoints, write traces, rendered frames) live separately from portable `.tape` fixtures.
+
+---
+
+## 5. CLI Command Surface (v0.1 Shipped)
+
+```text
+slime new <name> [--template app|game|lib]           Scaffold a new Slime project
+slime check <file> [--json]                          Parse, resolve, and type-check source
+slime fmt <file> [--check]                           Format source (or verify formatting)
+slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
+                                                     Compile and execute a Slime function
+slime test <file> [--filter PAT] [--json]            Run all `test "name" { ... }` blocks in VM
+slime build <file> [--target native|web|c] [--lib] [--out DIR] [--emit-llvm]
+             [--emit-shaders] [--bundle-html] [--budget-kb N] [--gzip-budget-kb N] [--json]
+                                                     Build native, WebAssembly, shader, or C-ABI output
+slime size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]
+                                                     Inspect WASM or ELF binary size breakdown
+slime inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
+slime query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
+slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
+                                                     Live Cranelift hot-swap + Naga shader reload
+slime replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
+                                                     Replay a recorded `.tape` and inspect tick N
+slime branch <orig> --tape T --after N --candidate C [--observe F] [--json]
+                                                     Branch from tick N onto edited code & trace diff
+slime compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
+                                                     Diff baseline vs edited outcome over a `.tape`
+slime keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
+                                                     Emit a runnable `.slime` regression test
+slime lsp                                            Run Slime LSP 3.17 server over stdio
+```
+
+*(Post-v0.1 planned additions: `slime inspect layout <TypeName>` and `slime bench`.)*

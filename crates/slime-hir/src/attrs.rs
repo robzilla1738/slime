@@ -1,0 +1,342 @@
+//! Validated Slime v0.1 attributes (`@copy`, `@world`, `@gpu`, `@budget`, etc.).
+
+use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
+use slime_syntax::ast::{AttrArgOp, Attribute, ExprKind, Literal};
+
+/// GPU execution stage specified by `@gpu(vertex|fragment|compute)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuStage {
+    /// Vertex shader entry point.
+    Vertex,
+    /// Fragment shader entry point.
+    Fragment,
+    /// Compute shader entry point.
+    Compute,
+}
+
+/// GPU storage buffer access qualifier (`@storage(read|read_write)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageAccess {
+    /// Read-only storage buffer.
+    Read,
+    /// Read-write storage buffer.
+    ReadWrite,
+}
+
+/// Budget constraint parsed from `@budget(metric <= limit)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BudgetAttr {
+    /// Metric name (`binary_kb`, `wasm_gz_kb`, `frame_ms`, etc.).
+    pub metric: String,
+    /// Comparison operator (expected `<=` or `<`).
+    pub op: AttrArgOp,
+    /// Numeric limit value.
+    pub limit: f64,
+    /// Source span of the attribute.
+    pub span: Span,
+}
+
+/// Validated metadata extracted from an item, field, parameter, or module attribute list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ValidatedAttrs {
+    /// `@copy` opt-in POD marker.
+    pub is_copy: bool,
+    /// `@world` closed state-graph marker.
+    pub is_world: bool,
+    /// `@step` simulation transition marker.
+    pub is_step: bool,
+    /// `@render` presentation hook marker.
+    pub is_render: bool,
+    /// `@params` tunable parameter struct marker.
+    pub is_params: bool,
+    /// `@no_alloc` transitive zero-allocation contract.
+    pub is_no_alloc: bool,
+    /// `@uniform` GPU uniform binding marker.
+    pub is_uniform: bool,
+    /// `@gpu(vertex | fragment | compute)` stage.
+    pub gpu_stage: Option<GpuStage>,
+    /// `@export` or `@export("symbol_name")`.
+    pub export: Option<Option<String>>,
+    /// `@location(index)` shader varying location.
+    pub location: Option<u32>,
+    /// `@builtin(name)` shader built-in binding.
+    pub builtin: Option<String>,
+    /// `@storage(read | read_write)` shader storage buffer access.
+    pub storage: Option<StorageAccess>,
+    /// `@workgroup_size(x, y, z)` compute workgroup dimensions.
+    pub workgroup_size: Option<[u32; 3]>,
+    /// `@budget(...)` contracts.
+    pub budgets: Vec<BudgetAttr>,
+    /// `@derive(...)` trait names.
+    pub derives: Vec<String>,
+}
+
+/// Validates a slice of AST attributes and extracts structured [`ValidatedAttrs`].
+pub fn validate_attrs(
+    attrs: &[Attribute],
+    is_module: bool,
+    diagnostics: &mut DiagnosticBag,
+) -> ValidatedAttrs {
+    let mut out = ValidatedAttrs::default();
+
+    for attr in attrs {
+        match attr.name.name.as_str() {
+            "copy" => {
+                require_no_args(attr, diagnostics);
+                out.is_copy = true;
+            }
+            "world" => {
+                require_no_args(attr, diagnostics);
+                out.is_world = true;
+            }
+            "step" => {
+                require_no_args(attr, diagnostics);
+                out.is_step = true;
+            }
+            "render" => {
+                require_no_args(attr, diagnostics);
+                out.is_render = true;
+            }
+            "params" => {
+                require_no_args(attr, diagnostics);
+                out.is_params = true;
+            }
+            "no_alloc" => {
+                require_no_args(attr, diagnostics);
+                out.is_no_alloc = true;
+            }
+            "uniform" => {
+                require_no_args(attr, diagnostics);
+                out.is_uniform = true;
+            }
+            "gpu" => {
+                if attr.args.len() != 1 {
+                    diagnostics.push(
+                        Diagnostic::error("`@gpu` expects exactly one stage: `vertex`, `fragment`, or `compute`")
+                            .with_code("E0201")
+                            .with_primary(attr.span, "expected `@gpu(vertex|fragment|compute)`"),
+                    );
+                    continue;
+                }
+                match arg_as_ident(&attr.args[0].value) {
+                    Some("vertex") => out.gpu_stage = Some(GpuStage::Vertex),
+                    Some("fragment") => out.gpu_stage = Some(GpuStage::Fragment),
+                    Some("compute") => out.gpu_stage = Some(GpuStage::Compute),
+                    _ => diagnostics.push(
+                        Diagnostic::error("invalid `@gpu` stage")
+                            .with_code("E0201")
+                            .with_primary(attr.args[0].span, "expected `vertex`, `fragment`, or `compute`"),
+                    ),
+                }
+            }
+            "export" => {
+                if attr.args.is_empty() {
+                    out.export = Some(None);
+                } else if attr.args.len() == 1 {
+                    match &attr.args[0].value.kind {
+                        ExprKind::Literal(Literal::String(sym)) => {
+                            out.export = Some(Some(sym.clone()));
+                        }
+                        _ => diagnostics.push(
+                            Diagnostic::error("`@export` symbol override must be a string literal")
+                                .with_code("E0202")
+                                .with_primary(attr.args[0].span, "expected string literal"),
+                        ),
+                    }
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error("`@export` accepts zero or one string literal argument")
+                            .with_code("E0202")
+                            .with_primary(attr.span, "too many arguments"),
+                    );
+                }
+            }
+            "location" => {
+                if attr.args.len() != 1 {
+                    diagnostics.push(
+                        Diagnostic::error("`@location` expects a single non-negative integer index")
+                            .with_code("E0203")
+                            .with_primary(attr.span, "expected `@location(N)`"),
+                    );
+                    continue;
+                }
+                if let Some(n) = arg_as_u32(&attr.args[0].value) {
+                    out.location = Some(n);
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error("`@location` index must be a non-negative integer literal")
+                            .with_code("E0203")
+                            .with_primary(attr.args[0].span, "expected integer literal"),
+                    );
+                }
+            }
+            "builtin" => {
+                if attr.args.len() != 1 {
+                    diagnostics.push(
+                        Diagnostic::error("`@builtin` expects a single identifier name")
+                            .with_code("E0204")
+                            .with_primary(attr.span, "expected `@builtin(name)`"),
+                    );
+                    continue;
+                }
+                if let Some(name) = arg_as_ident(&attr.args[0].value) {
+                    out.builtin = Some(name.to_owned());
+                } else {
+                    diagnostics.push(
+                        Diagnostic::error("`@builtin` argument must be an identifier")
+                            .with_code("E0204")
+                            .with_primary(attr.args[0].span, "expected identifier"),
+                    );
+                }
+            }
+            "storage" => {
+                if attr.args.len() != 1 {
+                    diagnostics.push(
+                        Diagnostic::error("`@storage` expects `read` or `read_write`")
+                            .with_code("E0205")
+                            .with_primary(attr.span, "expected `@storage(read|read_write)`"),
+                    );
+                    continue;
+                }
+                match arg_as_ident(&attr.args[0].value) {
+                    Some("read") => out.storage = Some(StorageAccess::Read),
+                    Some("read_write") => out.storage = Some(StorageAccess::ReadWrite),
+                    _ => diagnostics.push(
+                        Diagnostic::error("invalid `@storage` access mode")
+                            .with_code("E0205")
+                            .with_primary(attr.args[0].span, "expected `read` or `read_write`"),
+                    ),
+                }
+            }
+            "workgroup_size" => {
+                if attr.args.is_empty() || attr.args.len() > 3 {
+                    diagnostics.push(
+                        Diagnostic::error("`@workgroup_size` expects 1 to 3 positive integer dimensions")
+                            .with_code("E0206")
+                            .with_primary(attr.span, "expected `@workgroup_size(x, y, z)`"),
+                    );
+                    continue;
+                }
+                let mut dims = [1u32; 3];
+                let mut valid = true;
+                for (i, arg) in attr.args.iter().enumerate() {
+                    match arg_as_u32(&arg.value) {
+                        Some(v) if v > 0 => dims[i] = v,
+                        _ => {
+                            diagnostics.push(
+                                Diagnostic::error("`@workgroup_size` dimension must be a positive integer")
+                                    .with_code("E0206")
+                                    .with_primary(arg.span, "expected positive integer"),
+                            );
+                            valid = false;
+                        }
+                    }
+                }
+                if valid {
+                    out.workgroup_size = Some(dims);
+                }
+            }
+            "budget" => {
+                if attr.args.is_empty() {
+                    diagnostics.push(
+                        Diagnostic::error("`@budget` expects a comparison such as `binary_kb <= 512`")
+                            .with_code("E0207")
+                            .with_primary(attr.span, "missing budget constraint"),
+                    );
+                    continue;
+                }
+                for arg in &attr.args {
+                    if let (Some(metric), Some(op), Some(limit)) = (
+                        arg.name.as_ref(),
+                        arg.op,
+                        arg_as_f64(&arg.value),
+                    ) {
+                        if !matches!(op, AttrArgOp::Le | AttrArgOp::Lt | AttrArgOp::Eq) {
+                            diagnostics.push(
+                                Diagnostic::error("`@budget` operator must be `<=`, `<`, or `==`")
+                                    .with_code("E0207")
+                                    .with_primary(arg.span, "unsupported budget operator"),
+                            );
+                        } else {
+                            out.budgets.push(BudgetAttr {
+                                metric: metric.name.clone(),
+                                op,
+                                limit,
+                                span: attr.span,
+                            });
+                        }
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error("invalid `@budget` constraint")
+                                .with_code("E0207")
+                                .with_primary(arg.span, "expected `metric <= number`"),
+                        );
+                    }
+                }
+            }
+            "derive" => {
+                for arg in &attr.args {
+                    if let Some(name) = arg_as_ident(&arg.value) {
+                        out.derives.push(name.to_owned());
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error("`@derive` argument must be a trait name")
+                                .with_code("E0208")
+                                .with_primary(arg.span, "expected trait identifier"),
+                        );
+                    }
+                }
+            }
+            other if !is_module => {
+                diagnostics.push(
+                    Diagnostic::warning(format!("unknown attribute `@{other}`"))
+                        .with_code("E0209")
+                        .with_primary(attr.name.span, "unrecognized attribute"),
+                );
+            }
+            other => {
+                diagnostics.push(
+                    Diagnostic::warning(format!("unknown module attribute `@!{other}`"))
+                        .with_code("E0209")
+                        .with_primary(attr.name.span, "unrecognized module attribute"),
+                );
+            }
+        }
+    }
+
+    out
+}
+
+fn require_no_args(attr: &Attribute, diagnostics: &mut DiagnosticBag) {
+    if attr.has_parens || !attr.args.is_empty() {
+        diagnostics.push(
+            Diagnostic::error(format!("`@{}` does not accept arguments", attr.name.name))
+                .with_code("E0200")
+                .with_primary(attr.span, "remove arguments"),
+        );
+    }
+}
+
+fn arg_as_ident(expr: &slime_syntax::ast::Expr) -> Option<&str> {
+    if let ExprKind::Path(p) = &expr.kind {
+        p.as_ident().map(|id| id.name.as_str())
+    } else {
+        None
+    }
+}
+
+fn arg_as_u32(expr: &slime_syntax::ast::Expr) -> Option<u32> {
+    if let ExprKind::Literal(Literal::Int { text, .. }) = &expr.kind {
+        text.replace('_', "").parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn arg_as_f64(expr: &slime_syntax::ast::Expr) -> Option<f64> {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        ExprKind::Literal(Literal::Float { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        _ => None,
+    }
+}

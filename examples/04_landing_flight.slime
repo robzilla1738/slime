@@ -1,0 +1,130 @@
+//! Opt-in programmable history example using strict 0-based tick indexing:
+//!   - state[0] is the initial state from launch().
+//!   - inputs[t] (0 <= t < N) transitions state[t] -> state[t + 1].
+//!   - run.branch(after: t) keeps states 0..=t and applies inputs[t] next.
+//!   - Typed @params structs replace arbitrary symbol patching.
+
+@world
+pub struct Flight {
+    pub height: i32,
+    pub speed: i32,
+}
+
+@copy
+pub struct Controls {
+    pub braking: bool,
+}
+
+@params
+pub struct FlightParams {
+    pub gravity: i32,
+    pub brake_mult: i32,
+    pub speed_floor: Option<i32>,
+}
+
+pub fn launch() -> Flight {
+    Flight { height: 240, speed: 4 }
+}
+
+pub fn original_params() -> FlightParams {
+    FlightParams { gravity: 1, brake_mult: 1, speed_floor: None }
+}
+
+pub fn double_params() -> FlightParams {
+    FlightParams { gravity: 1, brake_mult: 2, speed_floor: None }
+}
+
+pub fn floor_params() -> FlightParams {
+    FlightParams { gravity: 1, brake_mult: 3, speed_floor: Some(4) }
+}
+
+pub fn next_speed(v: i32, brake: i32, params: FlightParams) -> i32 {
+    let raw = v + params.gravity - brake * params.brake_mult
+    match params.speed_floor {
+        Some(floor) => max(floor, raw),
+        None => raw,
+    }
+}
+
+@step
+pub fn advance(mut ship: Flight, input: Controls, params: FlightParams) {
+    if ship.height == 0 {
+        return
+    }
+    let brake = if input.braking { 1 } else { 0 }
+    ship.speed = next_speed(ship.speed, brake, params)
+    ship.height = max(0, ship.height - ship.speed)
+}
+
+/// Generates 40 inputs (indices 0..40) where braking turns on at input `start`
+/// (transitioning state[start] -> state[start + 1]).
+pub fn braking_at(start: u32) -> Tape<Controls> {
+    Tape.generate(40, |tick| Controls { braking: tick >= start })
+}
+
+test "original x1 rule impacts too fast on all three flights" {
+    let expected = [(11u32, 20u32, 15), (12u32, 20u32, 16), (13u32, 19u32, 17)]
+    for start, hit_tick, hit_speed in expected {
+        let run = simulate(launch(), braking_at(start), ticks: 40, params: original_params())
+        let (tick, state) = run.first(|s| s.height == 0).expect("missed ground")
+        assert tick == hit_tick
+        assert state.speed == hit_speed
+        assert state.speed > 5
+    }
+}
+
+test "double x2 rule passes only the nominal input" {
+    let early = simulate(launch(), braking_at(11u32), ticks: 40, params: double_params())
+    assert early.first(|s| s.height == 0) == None
+    assert early.final_state().speed == -14
+
+    let nominal = simulate(launch(), braking_at(12u32), ticks: 40, params: double_params())
+    let (nom_tick, nom_hit) = nominal.first(|s| s.height == 0).expect("missed ground")
+    assert nom_tick == 24u32 && nom_hit.speed == 4
+
+    let late = simulate(launch(), braking_at(13u32), ticks: 40, params: double_params())
+    let (late_tick, late_hit) = late.first(|s| s.height == 0).expect("missed ground")
+    assert late_tick == 21u32 && late_hit.speed == 9
+}
+
+test "speed floor of 4 with x3 braking tolerates a one-tick input error" {
+    let expected = [(11u32, 38u32), (12u32, 33u32), (13u32, 29u32)]
+    for start, hit_tick in expected {
+        let run = simulate(launch(), braking_at(start), ticks: 40, params: floor_params())
+        let (tick, hit) = run.first(|s| s.height == 0).expect("missed ground")
+        assert tick == hit_tick
+        assert hit.speed <= 5
+    }
+}
+
+test "branch after tick 12 preserves approach and diverges at tick 13" {
+    let base = simulate(launch(), braking_at(12u32), ticks: 40, params: original_params())
+    let mut experiment = base.branch(after: 12u32)?
+    experiment.set_params(floor_params())?
+    let outcome = experiment.run(28u32)?
+
+    // States 0..=12 are inherited unchanged from the baseline run.
+    for t in 0u32..=12u32 {
+        assert base.at(t)?.height == outcome.at(t)?.height
+        assert base.at(t)?.speed == outcome.at(t)?.speed
+    }
+
+    // inputs[12] transitions state[12] = (h=114, v=16) -> state[13] (16 vs 14).
+    let diff = base.diff(outcome, |s| s.speed)?.expect("expected divergence")
+    assert diff.tick == 13u32
+    assert diff.left == 16
+    assert diff.right == 14
+
+    let (tick, hit) = outcome.first(|s| s.height == 0).expect("missed ground")
+    assert tick == 33u32 && hit.speed <= 5
+}
+
+test "branch after touchdown at tick 20 cannot undo any crash" {
+    for start in 11u32..=13u32 {
+        let base = simulate(launch(), braking_at(start), ticks: 40, params: original_params())
+        let mut late_fix = base.branch(after: 20u32)?
+        late_fix.set_params(floor_params())?
+        let outcome = late_fix.run(20u32)?
+        assert outcome.final_state().speed > 5
+    }
+}

@@ -1,0 +1,1898 @@
+use std::collections::HashMap;
+
+use slime_mir::{
+    AggregateKind, BinOp, BlockId, CastKind, ConstValue, FuncId, GlobalId, Module, Operand, Place,
+    Projection, Rvalue, Span, Statement, Terminator, TrapCode, Type, UnOp,
+};
+
+use crate::caps::{CapabilityProvider, NullCapabilities};
+use crate::trace::{WriteEvent, WriteTraceHook};
+use crate::value::{HandleValue, RefStep, RefTarget, TableInstance, Value};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmError {
+    Trap {
+        code: TrapCode,
+        message: String,
+        span: Span,
+    },
+    Runtime(String),
+}
+
+impl std::fmt::Display for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VmError::Trap {
+                code,
+                message,
+                span,
+            } => write!(f, "trap {:?} ({}): {} at {}", code, *code as u32, message, span),
+            VmError::Runtime(m) => write!(f, "vm error: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+#[derive(Clone, Debug)]
+pub struct VmConfig {
+    pub max_steps: u64,
+    pub max_call_depth: usize,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 10_000_000,
+            max_call_depth: 512,
+        }
+    }
+}
+
+struct Frame {
+    func_id: FuncId,
+    locals: Vec<Option<Value>>,
+    block: BlockId,
+    stmt_idx: usize,
+    dst: Option<Place>,
+    ret_block: BlockId,
+    is_boundary: bool,
+}
+
+/// Deterministic MIR Reference Oracle interpreter.
+pub struct Vm<'m> {
+    pub module: &'m Module,
+    pub config: VmConfig,
+    pub globals: Vec<Value>,
+    pub tick: u64,
+    pub steps: u64,
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub drop_count: u64,
+    frames: Vec<Frame>,
+    temp_cells: HashMap<u64, Value>,
+    next_temp_id: u64,
+    heap_cells: HashMap<u64, Value>,
+    next_heap_id: u64,
+}
+
+impl<'m> Vm<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        Self::with_config(module, VmConfig::default())
+    }
+
+    pub fn with_config(module: &'m Module, config: VmConfig) -> Self {
+        let globals = module.globals.iter().map(|g| const_to_value(&g.init)).collect();
+        Self {
+            module,
+            config,
+            globals,
+            tick: 0,
+            steps: 0,
+            alloc_count: 0,
+            free_count: 0,
+            drop_count: 0,
+            frames: Vec::new(),
+            temp_cells: HashMap::new(),
+            next_temp_id: 1,
+            heap_cells: HashMap::new(),
+            next_heap_id: 1,
+        }
+    }
+
+    pub fn read_global(&self, gid: GlobalId) -> Option<&Value> {
+        self.globals.get(gid.index())
+    }
+
+    pub fn write_global(&mut self, gid: GlobalId, val: Value) -> Result<(), VmError> {
+        let slot = self
+            .globals
+            .get_mut(gid.index())
+            .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", gid)))?;
+        *slot = val;
+        Ok(())
+    }
+
+    pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+        let mut caps = NullCapabilities;
+        self.call_by_name_with_caps(name, args, &mut caps, None)
+    }
+
+    pub fn call_by_name_with_caps(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        caps: &mut dyn CapabilityProvider,
+        tracer: Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        let fid = self
+            .module
+            .func_by_name(name)
+            .map(|f| f.id)
+            .ok_or_else(|| VmError::Runtime(format!("function `{}` not found", name)))?;
+        self.call(fid, args, caps, tracer)
+    }
+
+    pub fn call(
+        &mut self,
+        func_id: FuncId,
+        args: Vec<Value>,
+        caps: &mut dyn CapabilityProvider,
+        mut tracer: Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        self.call_with_tracer_ref(func_id, args, caps, &mut tracer)
+    }
+
+    fn call_with_tracer_ref(
+        &mut self,
+        func_id: FuncId,
+        args: Vec<Value>,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        let base_depth = self.frames.len();
+        self.push_frame(func_id, args, None, BlockId(0), true)?;
+        self.run_until_depth(base_depth, caps, tracer)
+    }
+
+    /// Calls `func_id` passing `first` via a temporary mutable reference (`mut` param),
+    /// returning `(updated_first, return_value)`.
+    pub fn call_with_mut_first(
+        &mut self,
+        func_id: FuncId,
+        first: Value,
+        mut rest: Vec<Value>,
+        caps: &mut dyn CapabilityProvider,
+        tracer: Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(Value, Value), VmError> {
+        let tid = self.alloc_temp(first);
+        let mut args = Vec::with_capacity(1 + rest.len());
+        args.push(Value::Ref(RefTarget::Temp {
+            id: tid,
+            steps: Vec::new(),
+        }));
+        args.append(&mut rest);
+        let ret = self.call(func_id, args, caps, tracer)?;
+        let updated = self.take_temp(tid);
+        Ok((updated, ret))
+    }
+
+    fn push_frame(
+        &mut self,
+        func_id: FuncId,
+        args: Vec<Value>,
+        dst: Option<Place>,
+        ret_block: BlockId,
+        is_boundary: bool,
+    ) -> Result<(), VmError> {
+        if self.frames.len() >= self.config.max_call_depth {
+            return Err(VmError::Trap {
+                code: TrapCode::OutOfMemory,
+                message: "call stack depth exceeded".into(),
+                span: Span::synthetic(),
+            });
+        }
+        let func = self
+            .module
+            .functions
+            .get(func_id.index())
+            .ok_or_else(|| VmError::Runtime(format!("invalid FuncId {:?}", func_id)))?;
+        if args.len() != func.param_count {
+            return Err(VmError::Runtime(format!(
+                "function `{}` expects {} args, got {}",
+                func.name,
+                func.param_count,
+                args.len()
+            )));
+        }
+        let mut locals = vec![None; func.locals.len()];
+        for (i, a) in args.into_iter().enumerate() {
+            locals[i] = Some(a);
+        }
+        self.frames.push(Frame {
+            func_id,
+            locals,
+            block: func.entry_block,
+            stmt_idx: 0,
+            dst,
+            ret_block,
+            is_boundary,
+        });
+        Ok(())
+    }
+
+    fn run_until_depth(
+        &mut self,
+        target_depth: usize,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Value, VmError> {
+        loop {
+            self.steps += 1;
+            if self.steps > self.config.max_steps {
+                return Err(VmError::Trap {
+                    code: TrapCode::Panic,
+                    message: "VM step limit exceeded".into(),
+                    span: Span::synthetic(),
+                });
+            }
+
+            let cur_depth = self.frames.len();
+            if cur_depth <= target_depth {
+                return Ok(Value::Unit);
+            }
+            let frame_idx = cur_depth - 1;
+            let (func_id, block_id, stmt_idx) = {
+                let fr = &self.frames[frame_idx];
+                (fr.func_id, fr.block, fr.stmt_idx)
+            };
+            let func = &self.module.functions[func_id.index()];
+            let block = &func.blocks[block_id.index()];
+
+            if stmt_idx < block.stmts.len() {
+                let stmt = block.stmts[stmt_idx].clone();
+                self.frames[frame_idx].stmt_idx += 1;
+                self.exec_stmt(frame_idx, &stmt, caps, tracer)?;
+            } else {
+                let term = block.terminator.clone();
+                if let Some(ret_val) = self.exec_term(frame_idx, &term, caps, tracer)?
+                {
+                    if self.frames.len() == target_depth {
+                        return Ok(ret_val);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_stmt(
+        &mut self,
+        frame_idx: usize,
+        stmt: &Statement,
+        caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(), VmError> {
+        match stmt {
+            Statement::Assign {
+                place,
+                rvalue,
+                span,
+            } => {
+                let val = self.eval_rvalue(frame_idx, rvalue, *span)?;
+                self.write_place(frame_idx, place, val, *span, tracer)?;
+            }
+            Statement::WriteGlobal {
+                global,
+                value,
+                span,
+            } => {
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                let old = self.globals.get(global.index()).cloned();
+                let g = self
+                    .globals
+                    .get_mut(global.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", global)))?;
+                *g = val.clone();
+                if let Some(hook) = tracer.as_deref_mut() {
+                    let fid = self.frames[frame_idx].func_id;
+                    hook.on_write(WriteEvent {
+                        tick: self.tick,
+                        span: *span,
+                        func: fid,
+                        local_name: format!("global#{}", global.0),
+                        field_path: self.module.globals[global.index()].name.clone(),
+                        old_value: old,
+                        new_value: val,
+                    });
+                }
+            }
+            Statement::TableReserve {
+                table,
+                additional,
+                span,
+            } => {
+                let add = self.eval_operand(frame_idx, additional, *span)?;
+                let n = as_u32(&add, *span)?;
+                let did_alloc = self.with_table_mut(frame_idx, table, *span, |t| Ok(t.reserve(n)))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+            Statement::TableSet {
+                table,
+                handle,
+                value,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_table_mut(frame_idx, table, *span, |t| t.set(h, val))?;
+            }
+            Statement::TableSetAt {
+                table,
+                dense_index,
+                value,
+                span,
+            } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_table_mut(frame_idx, table, *span, |t| t.set_at(idx, val))?;
+            }
+            Statement::TableRemove {
+                table,
+                handle,
+                dst,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let removed =
+                    self.with_table_mut(frame_idx, table, *span, |t| t.remove_stable(h))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
+                }
+            }
+            Statement::TableSwapRemove {
+                table,
+                handle,
+                dst,
+                span,
+            } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
+                let removed =
+                    self.with_table_mut(frame_idx, table, *span, |t| t.swap_remove(h))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
+                }
+            }
+            Statement::TableRetainMut {
+                table,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let orig_len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
+                let mut keep = Vec::with_capacity(orig_len as usize);
+                for dense_idx in 0..orig_len {
+                    let row = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(dense_idx as usize)))?;
+                    let tid = self.alloc_temp(row);
+                    let mut cb_args = Vec::with_capacity(1 + extras.len());
+                    cb_args.push(Value::Ref(RefTarget::Temp {
+                        id: tid,
+                        steps: Vec::new(),
+                    }));
+                    cb_args.extend(extras.iter().cloned());
+                    let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                    let updated = self.take_temp(tid);
+                    self.with_table_mut(frame_idx, table, *span, |t| {
+                        t.write_row(dense_idx as usize, updated)
+                    })?;
+                    keep.push(as_bool(&res, *span)?);
+                }
+                self.with_table_mut(frame_idx, table, *span, |t| {
+                    t.compact_by_mask(&keep);
+                    Ok(())
+                })?;
+            }
+            Statement::TablePairMut {
+                table,
+                handle_a,
+                handle_b,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let ha = as_handle(&self.eval_operand(frame_idx, handle_a, *span)?, *span)?;
+                let hb = as_handle(&self.eval_operand(frame_idx, handle_b, *span)?, *span)?;
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let (da, db) =
+                    self.with_table(frame_idx, table, *span, |t| t.resolve_pair_mut(ha, hb))?;
+                let row_a = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(da)))?;
+                let row_b = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(db)))?;
+                let ta = self.alloc_temp(row_a);
+                let tb = self.alloc_temp(row_b);
+                let mut cb_args = Vec::with_capacity(2 + extras.len());
+                cb_args.push(Value::Ref(RefTarget::Temp {
+                    id: ta,
+                    steps: Vec::new(),
+                }));
+                cb_args.push(Value::Ref(RefTarget::Temp {
+                    id: tb,
+                    steps: Vec::new(),
+                }));
+                cb_args.extend(extras);
+                let _ = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                let ua = self.take_temp(ta);
+                let ub = self.take_temp(tb);
+                self.with_table_mut(frame_idx, table, *span, |t| {
+                    t.write_row(da, ua)?;
+                    t.write_row(db, ub)
+                })?;
+            }
+            Statement::TableForEachPairMut {
+                table,
+                callback,
+                extra_args,
+                span,
+            } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let len = self.with_table(frame_idx, table, *span, |t| Ok(t.len()))?;
+                for i in 0..len {
+                    for j in (i + 1)..len {
+                        let row_a = self
+                            .with_table(frame_idx, table, *span, |t| Ok(t.read_row(i as usize)))?;
+                        let row_b = self
+                            .with_table(frame_idx, table, *span, |t| Ok(t.read_row(j as usize)))?;
+                        let ta = self.alloc_temp(row_a);
+                        let tb = self.alloc_temp(row_b);
+                        let mut cb_args = Vec::with_capacity(2 + extras.len());
+                        cb_args.push(Value::Ref(RefTarget::Temp {
+                            id: ta,
+                            steps: Vec::new(),
+                        }));
+                        cb_args.push(Value::Ref(RefTarget::Temp {
+                            id: tb,
+                            steps: Vec::new(),
+                        }));
+                        cb_args.extend(extras.iter().cloned());
+                        let _ = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                        let ua = self.take_temp(ta);
+                        let ub = self.take_temp(tb);
+                        self.with_table_mut(frame_idx, table, *span, |t| {
+                            t.write_row(i as usize, ua)?;
+                            t.write_row(j as usize, ub)
+                        })?;
+                    }
+                }
+            }
+            Statement::CapabilityCall {
+                cap,
+                method,
+                args,
+                dst,
+                span,
+            } => {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_operand(frame_idx, a, *span)?);
+                }
+                let res = caps.call(cap, method, &eval_args).map_err(|code| VmError::Trap {
+                    code,
+                    message: format!("capability call `{}.{}` failed", cap, method),
+                    span: *span,
+                })?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, res, *span, tracer)?;
+                }
+            }
+            Statement::Drop { place, .. } => {
+                if place.is_plain_local() {
+                    if let Some(val) = self.frames[frame_idx].locals[place.local.index()].take() {
+                        self.drop_value(val);
+                    }
+                }
+            }
+            Statement::StorageLive { local, .. } => {
+                self.frames[frame_idx].locals[local.index()] = None;
+            }
+            Statement::StorageDead { local, .. } => {
+                if let Some(val) = self.frames[frame_idx].locals[local.index()].take() {
+                    self.drop_value(val);
+                }
+            }
+            Statement::Assert { cond, code, span } => {
+                let c = self.eval_operand(frame_idx, cond, *span)?;
+                if !as_bool(&c, *span)? {
+                    return Err(VmError::Trap {
+                        code: *code,
+                        message: format!("assertion failed ({})", code.as_str()),
+                        span: *span,
+                    });
+                }
+            }
+            Statement::Nop { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn drop_value(&mut self, val: Value) {
+        match val {
+            Value::Table(_) => {
+                self.drop_count += 1;
+                self.free_count += 1;
+            }
+            Value::Ref(RefTarget::Heap { alloc_id, .. }) => {
+                if self.heap_cells.remove(&alloc_id).is_some() {
+                    self.drop_count += 1;
+                    self.free_count += 1;
+                }
+            }
+            Value::Struct { fields, .. } => {
+                for f in fields {
+                    self.drop_value(f);
+                }
+            }
+            Value::Enum { payload, .. } => {
+                for p in payload {
+                    self.drop_value(p);
+                }
+            }
+            Value::Tuple(elems) | Value::Array(elems) => {
+                for e in elems {
+                    self.drop_value(e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn exec_term(
+        &mut self,
+        frame_idx: usize,
+        term: &Terminator,
+        _caps: &mut dyn CapabilityProvider,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<Option<Value>, VmError> {
+        match term {
+            Terminator::Goto(b) => {
+                self.frames[frame_idx].block = *b;
+                self.frames[frame_idx].stmt_idx = 0;
+                Ok(None)
+            }
+            Terminator::Branch {
+                cond,
+                then_block,
+                else_block,
+                span,
+            } => {
+                let c = as_bool(&self.eval_operand(frame_idx, cond, *span)?, *span)?;
+                self.frames[frame_idx].block = if c { *then_block } else { *else_block };
+                self.frames[frame_idx].stmt_idx = 0;
+                Ok(None)
+            }
+            Terminator::SwitchInt {
+                discr,
+                targets,
+                otherwise,
+                span,
+            } => {
+                let v = self.eval_operand(frame_idx, discr, *span)?;
+                let dv = match v {
+                    Value::Bool(b) => b as u64,
+                    Value::I32(x) => x as i64 as u64,
+                    Value::I64(x) => x as u64,
+                    Value::U32(x) => x as u64,
+                    Value::U64(x) => x,
+                    _ => return Err(VmError::Runtime("SwitchInt expects int or bool".into())),
+                };
+                let next = targets
+                    .iter()
+                    .find(|(k, _)| *k == dv)
+                    .map(|(_, b)| *b)
+                    .unwrap_or(*otherwise);
+                self.frames[frame_idx].block = next;
+                self.frames[frame_idx].stmt_idx = 0;
+                Ok(None)
+            }
+            Terminator::Call {
+                callee,
+                args,
+                dst,
+                next,
+                span,
+            } => {
+                let cv = self.eval_operand(frame_idx, callee, *span)?;
+                let fid = match cv {
+                    Value::Func(fid) => fid,
+                    _ => return Err(VmError::Runtime("callee is not a function".into())),
+                };
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_operand(frame_idx, a, *span)?);
+                }
+                self.push_frame(fid, eval_args, dst.clone(), *next, false)?;
+                Ok(None)
+            }
+            Terminator::Return { value, span } => {
+                let ret = self.eval_operand(frame_idx, value, *span)?;
+                let popped = self
+                    .frames
+                    .pop()
+                    .ok_or_else(|| VmError::Runtime("return with empty call stack".into()))?;
+                if !popped.is_boundary {
+                    if let Some(caller_idx) = self.frames.len().checked_sub(1) {
+                        if let Some(ref d) = popped.dst {
+                            self.write_place(caller_idx, d, ret.clone(), *span, tracer)?;
+                        }
+                        self.frames[caller_idx].block = popped.ret_block;
+                        self.frames[caller_idx].stmt_idx = 0;
+                    }
+                }
+                Ok(Some(ret))
+            }
+            Terminator::Trap { code, span } => Err(VmError::Trap {
+                code: *code,
+                message: format!("explicit trap ({})", code.as_str()),
+                span: *span,
+            }),
+            Terminator::Unreachable { span } => Err(VmError::Trap {
+                code: TrapCode::Unreachable,
+                message: "executed unreachable terminator".into(),
+                span: *span,
+            }),
+        }
+    }
+
+    fn eval_rvalue(
+        &mut self,
+        frame_idx: usize,
+        rv: &Rvalue,
+        span: Span,
+    ) -> Result<Value, VmError> {
+        match rv {
+            Rvalue::Use(op) => self.eval_operand(frame_idx, op, span),
+            Rvalue::Borrow { place, .. } => {
+                let target = self.make_ref_target(frame_idx, place, span)?;
+                Ok(Value::Ref(target))
+            }
+            Rvalue::BinaryOp { op, lhs, rhs } => {
+                let l = self.eval_operand(frame_idx, lhs, span)?;
+                let r = self.eval_operand(frame_idx, rhs, span)?;
+                eval_binop(*op, l, r, span)
+            }
+            Rvalue::UnaryOp { op, operand } => {
+                let v = self.eval_operand(frame_idx, operand, span)?;
+                eval_unop(*op, v, span)
+            }
+            Rvalue::Cast { kind, operand } => {
+                let v = self.eval_operand(frame_idx, operand, span)?;
+                eval_cast(*kind, v, span)
+            }
+            Rvalue::Aggregate { kind, operands } => {
+                let mut vals = Vec::with_capacity(operands.len());
+                for op in operands {
+                    vals.push(self.eval_operand(frame_idx, op, span)?);
+                }
+                Ok(match kind {
+                    AggregateKind::Struct(sid) => Value::Struct {
+                        id: *sid,
+                        fields: vals,
+                    },
+                    AggregateKind::Enum { enum_id, variant } => Value::Enum {
+                        id: *enum_id,
+                        variant: *variant,
+                        payload: vals,
+                    },
+                    AggregateKind::Tuple => Value::Tuple(vals),
+                    AggregateKind::Array(_) => Value::Array(vals),
+                    AggregateKind::Vec2 => Value::Vec2([
+                        as_f32(&vals[0], span)?,
+                        as_f32(&vals[1], span)?,
+                    ]),
+                    AggregateKind::Vec3 => Value::Vec3([
+                        as_f32(&vals[0], span)?,
+                        as_f32(&vals[1], span)?,
+                        as_f32(&vals[2], span)?,
+                    ]),
+                    AggregateKind::Vec4 => Value::Vec4([
+                        as_f32(&vals[0], span)?,
+                        as_f32(&vals[1], span)?,
+                        as_f32(&vals[2], span)?,
+                        as_f32(&vals[3], span)?,
+                    ]),
+                    AggregateKind::Mat4 => {
+                        let mut m = [0.0f32; 16];
+                        for (i, v) in vals.iter().enumerate() {
+                            m[i] = as_f32(v, span)?;
+                        }
+                        Value::Mat4(m)
+                    }
+                })
+            }
+            Rvalue::EnumTag(place) => {
+                let v = self.read_place(frame_idx, place, span)?;
+                match v {
+                    Value::Enum { variant, .. } => Ok(Value::U32(variant)),
+                    _ => Err(VmError::Runtime("EnumTag on non-enum".into())),
+                }
+            }
+            Rvalue::Len(place) => {
+                let v = self.read_place(frame_idx, place, span)?;
+                match v {
+                    Value::Array(a) => Ok(Value::U32(a.len() as u32)),
+                    Value::Table(t) => Ok(Value::U32(t.len())),
+                    _ => Err(VmError::Runtime("Len on unsupported value".into())),
+                }
+            }
+            Rvalue::ReadGlobal(gid) => self
+                .globals
+                .get(gid.index())
+                .cloned()
+                .ok_or_else(|| VmError::Runtime(format!("invalid global {:?}", gid))),
+            Rvalue::TableNew { table_id, capacity } => {
+                let cap = as_u32(&self.eval_operand(frame_idx, capacity, span)?, span)?;
+                let tdef = self
+                    .module
+                    .tables
+                    .get(table_id.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid table id {:?}", table_id)))?;
+                let tt = &self.module.table_types[tdef.elem_type.index()];
+                let sid = match tt.elem_ty {
+                    Type::Struct(sid) => Some(sid),
+                    _ => None,
+                };
+                let cols = self.module.soa_columns_for(&tt.elem_ty);
+                if cap > 0 {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Table(TableInstance::new(table_id.0, sid, cols, cap)))
+            }
+            Rvalue::TableLen { table } => {
+                let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
+                Ok(Value::U32(len))
+            }
+            Rvalue::TableContains { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                let has = self.with_table(frame_idx, table, span, |t| Ok(t.contains(h)))?;
+                Ok(Value::Bool(has))
+            }
+            Rvalue::TableInsert { table, value } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let (h, did_alloc) =
+                    self.with_table_mut(frame_idx, table, span, |t| t.insert(val))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Handle(h))
+            }
+            Rvalue::TableTryInsert {
+                table,
+                value,
+                result_enum,
+            } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let maybe_h =
+                    self.with_table_mut(frame_idx, table, span, |t| t.try_insert(val))?;
+                match maybe_h {
+                    Some(h) => Ok(Value::Enum {
+                        id: *result_enum,
+                        variant: 0,
+                        payload: vec![Value::Handle(h)],
+                    }),
+                    None => {
+                        let err_payload = self
+                            .module
+                            .enums
+                            .get(result_enum.index())
+                            .and_then(|e| e.variants.get(1))
+                            .map(|v| {
+                                v.payload
+                                    .iter()
+                                    .map(|ty| default_value(self.module, ty))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(Value::Enum {
+                            id: *result_enum,
+                            variant: 1,
+                            payload: err_payload,
+                        })
+                    }
+                }
+            }
+            Rvalue::TableGet { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                self.with_table(frame_idx, table, span, |t| t.get(h))
+            }
+            Rvalue::TableGetMut { table, handle } => {
+                let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
+                let slot = self.with_table(frame_idx, table, span, |t| {
+                    let _ = t.resolve_handle(h)?;
+                    Ok(h.slot)
+                })?;
+                let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
+                Ok(Value::Ref(RefTarget::TableRow {
+                    frame: rf,
+                    local: rl,
+                    table_steps: steps,
+                    slot,
+                    row_steps: Vec::new(),
+                }))
+            }
+            Rvalue::TableGetAt { table, dense_index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
+                self.with_table(frame_idx, table, span, |t| t.get_at(idx))
+            }
+            Rvalue::TableHandleAt { table, dense_index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
+                let h = self.with_table(frame_idx, table, span, |t| t.handle_at(idx))?;
+                Ok(Value::Handle(h))
+            }
+            Rvalue::Alloc { ty, count } => {
+                let n = as_u32(&self.eval_operand(frame_idx, count, span)?, span)?;
+                self.alloc_count += 1;
+                let init = if n <= 1 {
+                    default_value(self.module, ty)
+                } else {
+                    Value::Array(vec![default_value(self.module, ty); n as usize])
+                };
+                let id = self.next_heap_id;
+                self.next_heap_id += 1;
+                self.heap_cells.insert(id, init);
+                Ok(Value::Ref(RefTarget::Heap {
+                    alloc_id: id,
+                    steps: Vec::new(),
+                }))
+            }
+        }
+    }
+
+    fn alloc_temp(&mut self, val: Value) -> u64 {
+        let id = self.next_temp_id;
+        self.next_temp_id += 1;
+        self.temp_cells.insert(id, val);
+        id
+    }
+
+    fn take_temp(&mut self, id: u64) -> Value {
+        self.temp_cells.remove(&id).unwrap_or(Value::Unit)
+    }
+
+    fn eval_operand(
+        &mut self,
+        frame_idx: usize,
+        op: &Operand,
+        span: Span,
+    ) -> Result<Value, VmError> {
+        match op {
+            Operand::Const(c) => Ok(const_to_value(c)),
+            Operand::FuncRef(fid) => Ok(Value::Func(*fid)),
+            Operand::Copy(p) => self.read_place(frame_idx, p, span),
+            Operand::Move(p) => {
+                if p.is_plain_local() {
+                    let val = self.frames[frame_idx].locals[p.local.index()]
+                        .take()
+                        .ok_or_else(|| VmError::Runtime("reading uninitialized/moved local".into()))?;
+                    Ok(val)
+                } else {
+                    self.read_place(frame_idx, p, span)
+                }
+            }
+        }
+    }
+
+    fn eval_steps(
+        &self,
+        frame_idx: usize,
+        projs: &[Projection],
+        span: Span,
+    ) -> Result<Vec<RefStep>, VmError> {
+        let mut steps = Vec::with_capacity(projs.len());
+        for p in projs {
+            match p {
+                Projection::Field(i) => steps.push(RefStep::Field(*i)),
+                Projection::Downcast(v) => steps.push(RefStep::Downcast(*v)),
+                Projection::Index(idx_local) => {
+                    let iv = self.frames[frame_idx].locals[idx_local.index()]
+                        .as_ref()
+                        .ok_or_else(|| VmError::Runtime("uninitialized index local".into()))?;
+                    let idx = match iv {
+                        Value::U32(x) => *x as usize,
+                        Value::U64(x) => *x as usize,
+                        Value::I32(x) if *x >= 0 => *x as usize,
+                        Value::I64(x) if *x >= 0 => *x as usize,
+                        _ => {
+                            return Err(VmError::Trap {
+                                code: TrapCode::OutOfBounds,
+                                message: "negative or invalid index".into(),
+                                span,
+                            })
+                        }
+                    };
+                    steps.push(RefStep::Index(idx));
+                }
+                Projection::Deref => {
+                    return Err(VmError::Runtime("unexpected Deref in eval_steps".into()));
+                }
+            }
+        }
+        Ok(steps)
+    }
+
+    fn make_ref_target(
+        &self,
+        frame_idx: usize,
+        place: &Place,
+        span: Span,
+    ) -> Result<RefTarget, VmError> {
+        if let Some(dpos) = place.projections.iter().position(|p| matches!(p, Projection::Deref)) {
+            if dpos != 0 {
+                return Err(VmError::Runtime("nested Deref not yet supported".into()));
+            }
+            let base = self.frames[frame_idx].locals[place.local.index()]
+                .as_ref()
+                .ok_or_else(|| VmError::Runtime("deref of uninit local".into()))?;
+            let tail = self.eval_steps(frame_idx, &place.projections[1..], span)?;
+            match base {
+                Value::Ref(rt) => {
+                    let mut rt = rt.clone();
+                    match &mut rt {
+                        RefTarget::Local { steps, .. }
+                        | RefTarget::TableRow {
+                            row_steps: steps, ..
+                        }
+                        | RefTarget::Temp { steps, .. }
+                        | RefTarget::Heap { steps, .. } => steps.extend(tail),
+                    }
+                    Ok(rt)
+                }
+                _ => Err(VmError::Runtime("cannot deref non-ref".into())),
+            }
+        } else {
+            let steps = self.eval_steps(frame_idx, &place.projections, span)?;
+            Ok(RefTarget::Local {
+                frame: frame_idx,
+                local: place.local.0,
+                steps,
+            })
+        }
+    }
+
+    fn resolve_table_root(
+        &self,
+        frame_idx: usize,
+        table: &Place,
+        span: Span,
+    ) -> Result<(usize, u32, Vec<RefStep>), VmError> {
+        let rt = self.make_ref_target(frame_idx, table, span)?;
+        match rt {
+            RefTarget::Local {
+                frame,
+                local,
+                steps,
+            } => Ok((frame, local, steps)),
+            _ => Err(VmError::Runtime("unsupported table root target".into())),
+        }
+    }
+
+    fn read_place(&self, frame_idx: usize, place: &Place, span: Span) -> Result<Value, VmError> {
+        let rt = self.make_ref_target(frame_idx, place, span)?;
+        self.read_ref_target(&rt, span)
+    }
+
+    fn read_ref_target(&self, rt: &RefTarget, span: Span) -> Result<Value, VmError> {
+        match rt {
+            RefTarget::Local {
+                frame,
+                local,
+                steps,
+            } => {
+                let root = self.frames[*frame].locals[*local as usize]
+                    .as_ref()
+                    .ok_or_else(|| VmError::Runtime("read of uninitialized/moved local".into()))?;
+                step_read(root, steps, span)
+            }
+            RefTarget::Temp { id, steps } => {
+                let root = self
+                    .temp_cells
+                    .get(id)
+                    .ok_or_else(|| VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "temp cell expired".into(),
+                        span,
+                    })?;
+                step_read(root, steps, span)
+            }
+            RefTarget::Heap { alloc_id, steps } => {
+                let root = self.heap_cells.get(alloc_id).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "heap allocation already dropped".into(),
+                    span,
+                })?;
+                step_read(root, steps, span)
+            }
+            RefTarget::TableRow {
+                frame,
+                local,
+                table_steps,
+                slot,
+                row_steps,
+            } => {
+                let root = self.frames[*frame].locals[*local as usize]
+                    .as_ref()
+                    .ok_or_else(|| VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "table missing".into(),
+                        span,
+                    })?;
+                let tbl_val = step_read(root, table_steps, span)?;
+                let Value::Table(ref tbl) = tbl_val else {
+                    return Err(VmError::Runtime("expected table".into()));
+                };
+                let entry = tbl.slots.get(*slot as usize).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "slot out of bounds".into(),
+                    span,
+                })?;
+                if !entry.alive {
+                    return Err(VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "row no longer alive".into(),
+                        span,
+                    });
+                }
+                let row = tbl.read_row(entry.dense_idx as usize);
+                step_read(&row, row_steps, span)
+            }
+        }
+    }
+
+    fn write_place(
+        &mut self,
+        frame_idx: usize,
+        place: &Place,
+        val: Value,
+        span: Span,
+        tracer: &mut Option<&mut dyn WriteTraceHook>,
+    ) -> Result<(), VmError> {
+        let rt = self.make_ref_target(frame_idx, place, span)?;
+        let fid = self.frames[frame_idx].func_id;
+        let local_name = self.module.functions[fid.index()].locals[place.local.index()]
+            .name
+            .clone();
+        let old = if tracer.is_some() {
+            self.read_ref_target(&rt, span).ok()
+        } else {
+            None
+        };
+        match &rt {
+            RefTarget::Local {
+                frame,
+                local,
+                steps,
+            } => {
+                if steps.is_empty() {
+                    self.frames[*frame].locals[*local as usize] = Some(val.clone());
+                } else {
+                    let root = self.frames[*frame].locals[*local as usize]
+                        .as_mut()
+                        .ok_or_else(|| VmError::Runtime("write through uninit local".into()))?;
+                    step_write(root, steps, val.clone(), span)?;
+                }
+            }
+            RefTarget::Temp { id, steps } => {
+                let root = self.temp_cells.get_mut(id).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "temp cell expired".into(),
+                    span,
+                })?;
+                if steps.is_empty() {
+                    *root = val.clone();
+                } else {
+                    step_write(root, steps, val.clone(), span)?;
+                }
+            }
+            RefTarget::Heap { alloc_id, steps } => {
+                let root = self.heap_cells.get_mut(alloc_id).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "heap allocation already dropped".into(),
+                    span,
+                })?;
+                if steps.is_empty() {
+                    *root = val.clone();
+                } else {
+                    step_write(root, steps, val.clone(), span)?;
+                }
+            }
+            RefTarget::TableRow {
+                frame,
+                local,
+                table_steps,
+                slot,
+                row_steps,
+            } => {
+                let root = self.frames[*frame].locals[*local as usize]
+                    .as_mut()
+                    .ok_or_else(|| VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "table missing".into(),
+                        span,
+                    })?;
+                let tbl_val = step_mut(root, table_steps, span)?;
+                let Value::Table(ref mut tbl) = tbl_val else {
+                    return Err(VmError::Runtime("expected table".into()));
+                };
+                let entry = tbl.slots.get(*slot as usize).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "slot out of bounds".into(),
+                    span,
+                })?;
+                if !entry.alive {
+                    return Err(VmError::Trap {
+                        code: TrapCode::StaleHandle,
+                        message: "row no longer alive".into(),
+                        span,
+                    });
+                }
+                let dense = entry.dense_idx as usize;
+                if row_steps.is_empty() {
+                    tbl.write_row(dense, val.clone()).map_err(|code| VmError::Trap {
+                        code,
+                        message: code.as_str().into(),
+                        span,
+                    })?;
+                } else {
+                    let mut row = tbl.read_row(dense);
+                    step_write(&mut row, row_steps, val.clone(), span)?;
+                    tbl.write_row(dense, row).map_err(|code| VmError::Trap {
+                        code,
+                        message: code.as_str().into(),
+                        span,
+                    })?;
+                }
+            }
+        }
+        if let Some(hook) = tracer.as_deref_mut() {
+            let field_path = place
+                .projections
+                .iter()
+                .map(|p| match p {
+                    Projection::Field(i) => format!(".{}", i),
+                    Projection::Index(l) => format!("[{}]", l.0),
+                    Projection::Deref => ".*".into(),
+                    Projection::Downcast(v) => format!("@{}", v),
+                })
+                .collect::<String>();
+            hook.on_write(WriteEvent {
+                tick: self.tick,
+                span,
+                func: fid,
+                local_name,
+                field_path,
+                old_value: old,
+                new_value: val,
+            });
+        }
+        Ok(())
+    }
+
+    fn with_table<R>(
+        &self,
+        frame_idx: usize,
+        table: &Place,
+        span: Span,
+        f: impl FnOnce(&TableInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
+        let root = self.frames[rf].locals[rl as usize]
+            .as_ref()
+            .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
+        let val = step_ref(root, &steps, span)?;
+        let Value::Table(ref tbl) = val else {
+            return Err(VmError::Runtime("expected Table value".into()));
+        };
+        f(tbl).map_err(|code| VmError::Trap {
+            code,
+            message: code.as_str().into(),
+            span,
+        })
+    }
+
+    fn with_table_mut<R>(
+        &mut self,
+        frame_idx: usize,
+        table: &Place,
+        span: Span,
+        f: impl FnOnce(&mut TableInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
+        let root = self.frames[rf].locals[rl as usize]
+            .as_mut()
+            .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
+        let val = step_mut(root, &steps, span)?;
+        let Value::Table(ref mut tbl) = val else {
+            return Err(VmError::Runtime("expected Table value".into()));
+        };
+        f(tbl).map_err(|code| VmError::Trap {
+            code,
+            message: code.as_str().into(),
+            span,
+        })
+    }
+}
+
+fn step_ref<'a>(mut cur: &'a Value, steps: &[RefStep], span: Span) -> Result<&'a Value, VmError> {
+    for step in steps {
+        match (cur, step) {
+            (Value::Struct { fields, .. }, RefStep::Field(i)) => {
+                cur = fields
+                    .get(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("struct field OOB".into()))?;
+            }
+            (Value::Tuple(elems), RefStep::Field(i)) => {
+                cur = elems
+                    .get(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("tuple field OOB".into()))?;
+            }
+            (Value::Enum { variant, payload, .. }, RefStep::Downcast(v)) => {
+                if *variant != *v {
+                    return Err(VmError::Trap {
+                        code: TrapCode::InvalidEnumTag,
+                        message: format!("expected variant {}, got {}", v, variant),
+                        span,
+                    });
+                }
+                let _ = payload;
+            }
+            (Value::Enum { payload, .. }, RefStep::Field(i)) => {
+                cur = payload
+                    .get(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("enum payload OOB".into()))?;
+            }
+            (Value::Array(elems), RefStep::Index(i)) => {
+                cur = elems.get(*i).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::OutOfBounds,
+                    message: format!("array index {} out of bounds (len {})", i, elems.len()),
+                    span,
+                })?;
+            }
+            _ => return Err(VmError::Runtime("invalid projection step".into())),
+        }
+    }
+    Ok(cur)
+}
+
+fn step_read(cur: &Value, steps: &[RefStep], span: Span) -> Result<Value, VmError> {
+    if steps.len() == 1 {
+        if let RefStep::Field(_) | RefStep::Index(_) = steps[0] {
+            let idx = match steps[0] {
+                RefStep::Field(i) => i as usize,
+                RefStep::Index(i) => i,
+                _ => unreachable!(),
+            };
+            match cur {
+                Value::Vec2(v) => {
+                    return v.get(idx).copied().map(Value::F32).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec2 OOB".into(),
+                        span,
+                    })
+                }
+                Value::Vec3(v) => {
+                    return v.get(idx).copied().map(Value::F32).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec3 OOB".into(),
+                        span,
+                    })
+                }
+                Value::Vec4(v) => {
+                    return v.get(idx).copied().map(Value::F32).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec4 OOB".into(),
+                        span,
+                    })
+                }
+                Value::Mat4(v) => {
+                    return v.get(idx).copied().map(Value::F32).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "mat4 OOB".into(),
+                        span,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    if steps.len() >= 2 {
+        let last = steps[steps.len() - 1];
+        if let RefStep::Field(_) | RefStep::Index(_) = last {
+            let parent = step_ref(cur, &steps[..steps.len() - 1], span)?;
+            if matches!(
+                parent,
+                Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Mat4(_)
+            ) {
+                return step_read(parent, &[last], span);
+            }
+        }
+    }
+    Ok(step_ref(cur, steps, span)?.clone())
+}
+
+fn step_mut<'a>(
+    mut cur: &'a mut Value,
+    steps: &[RefStep],
+    span: Span,
+) -> Result<&'a mut Value, VmError> {
+    for step in steps {
+        match (cur, step) {
+            (Value::Struct { fields, .. }, RefStep::Field(i)) => {
+                cur = fields
+                    .get_mut(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("struct field OOB".into()))?;
+            }
+            (Value::Tuple(elems), RefStep::Field(i)) => {
+                cur = elems
+                    .get_mut(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("tuple field OOB".into()))?;
+            }
+            (Value::Enum { variant, .. }, RefStep::Downcast(v)) => {
+                if *variant != *v {
+                    return Err(VmError::Trap {
+                        code: TrapCode::InvalidEnumTag,
+                        message: format!("expected variant {}, got {}", v, variant),
+                        span,
+                    });
+                }
+                return Err(VmError::Runtime("unexpected mutable downcast".into()));
+            }
+            (Value::Enum { payload, .. }, RefStep::Field(i)) => {
+                cur = payload
+                    .get_mut(*i as usize)
+                    .ok_or_else(|| VmError::Runtime("enum payload OOB".into()))?;
+            }
+            (Value::Array(elems), RefStep::Index(i)) => {
+                let len = elems.len();
+                cur = elems.get_mut(*i).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::OutOfBounds,
+                    message: format!("array index {} out of bounds (len {})", i, len),
+                    span,
+                })?;
+            }
+            _ => return Err(VmError::Runtime("invalid mutable projection step".into())),
+        }
+    }
+    Ok(cur)
+}
+
+fn step_write(cur: &mut Value, steps: &[RefStep], val: Value, span: Span) -> Result<(), VmError> {
+    if !steps.is_empty() {
+        let last = steps[steps.len() - 1];
+        if let RefStep::Field(i) = last {
+            let parent = step_mut(cur, &steps[..steps.len() - 1], span)?;
+            match parent {
+                Value::Vec2(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec2 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Vec3(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec3 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Vec4(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec4 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Mat4(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i as usize).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "mat4 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                _ => {
+                    *step_mut(parent, &[last], span)? = val;
+                    return Ok(());
+                }
+            }
+        }
+        if let RefStep::Index(i) = last {
+            let parent = step_mut(cur, &steps[..steps.len() - 1], span)?;
+            match parent {
+                Value::Vec2(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec2 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Vec3(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec3 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Vec4(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "vec4 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                Value::Mat4(v) => {
+                    let f = as_f32(&val, span)?;
+                    *v.get_mut(i).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "mat4 OOB".into(),
+                        span,
+                    })? = f;
+                    return Ok(());
+                }
+                _ => {
+                    *step_mut(parent, &[last], span)? = val;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    *step_mut(cur, steps, span)? = val;
+    Ok(())
+}
+
+pub fn const_to_value(c: &ConstValue) -> Value {
+    match c {
+        ConstValue::Unit => Value::Unit,
+        ConstValue::Bool(b) => Value::Bool(*b),
+        ConstValue::I32(x) => Value::I32(*x),
+        ConstValue::I64(x) => Value::I64(*x),
+        ConstValue::U32(x) => Value::U32(*x),
+        ConstValue::U64(x) => Value::U64(*x),
+        ConstValue::F32(x) => Value::F32(*x),
+        ConstValue::F64(x) => Value::F64(*x),
+        ConstValue::Vec2(v) => Value::Vec2(*v),
+        ConstValue::Vec3(v) => Value::Vec3(*v),
+        ConstValue::Vec4(v) => Value::Vec4(*v),
+        ConstValue::Mat4(m) => Value::Mat4(*m),
+    }
+}
+
+fn default_value(module: &Module, ty: &Type) -> Value {
+    match ty {
+        Type::Unit => Value::Unit,
+        Type::Bool => Value::Bool(false),
+        Type::I32 => Value::I32(0),
+        Type::I64 => Value::I64(0),
+        Type::U32 => Value::U32(0),
+        Type::U64 => Value::U64(0),
+        Type::F32 => Value::F32(0.0),
+        Type::F64 => Value::F64(0.0),
+        Type::Vec2 => Value::Vec2([0.0; 2]),
+        Type::Vec3 => Value::Vec3([0.0; 3]),
+        Type::Vec4 => Value::Vec4([0.0; 4]),
+        Type::Mat4 => Value::Mat4([0.0; 16]),
+        Type::Array(elem, n) => Value::Array(vec![default_value(module, elem); *n as usize]),
+        Type::Tuple(elems) => Value::Tuple(elems.iter().map(|e| default_value(module, e)).collect()),
+        Type::Struct(sid) => {
+            let s = &module.structs[sid.index()];
+            Value::Struct {
+                id: *sid,
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        f.default_value
+                            .as_ref()
+                            .map(const_to_value)
+                            .unwrap_or_else(|| default_value(module, &f.ty))
+                    })
+                    .collect(),
+            }
+        }
+        _ => Value::Unit,
+    }
+}
+
+fn as_bool(v: &Value, span: Span) -> Result<bool, VmError> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        _ => Err(VmError::Runtime(format!("expected bool at {}", span))),
+    }
+}
+fn as_u32(v: &Value, span: Span) -> Result<u32, VmError> {
+    match v {
+        Value::U32(x) => Ok(*x),
+        _ => Err(VmError::Runtime(format!("expected u32 at {}", span))),
+    }
+}
+fn as_f32(v: &Value, span: Span) -> Result<f32, VmError> {
+    match v {
+        Value::F32(x) => Ok(*x),
+        _ => Err(VmError::Runtime(format!("expected f32 at {}", span))),
+    }
+}
+fn as_handle(v: &Value, span: Span) -> Result<HandleValue, VmError> {
+    match v {
+        Value::Handle(h) => Ok(*h),
+        _ => Err(VmError::Runtime(format!("expected handle at {}", span))),
+    }
+}
+
+fn trap(code: TrapCode, msg: &str, span: Span) -> VmError {
+    VmError::Trap {
+        code,
+        message: msg.to_string(),
+        span,
+    }
+}
+
+fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, VmError> {
+    Ok(match (op, l, r) {
+        // Checked integer arithmetic
+        (BinOp::CheckedAdd, Value::I32(a), Value::I32(b)) => {
+            Value::I32(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 add overflow", span))?)
+        }
+        (BinOp::CheckedAdd, Value::I64(a), Value::I64(b)) => {
+            Value::I64(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 add overflow", span))?)
+        }
+        (BinOp::CheckedAdd, Value::U32(a), Value::U32(b)) => {
+            Value::U32(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 add overflow", span))?)
+        }
+        (BinOp::CheckedAdd, Value::U64(a), Value::U64(b)) => {
+            Value::U64(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 add overflow", span))?)
+        }
+        (BinOp::CheckedSub, Value::I32(a), Value::I32(b)) => {
+            Value::I32(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 sub overflow", span))?)
+        }
+        (BinOp::CheckedSub, Value::I64(a), Value::I64(b)) => {
+            Value::I64(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 sub overflow", span))?)
+        }
+        (BinOp::CheckedSub, Value::U32(a), Value::U32(b)) => {
+            Value::U32(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 sub underflow", span))?)
+        }
+        (BinOp::CheckedSub, Value::U64(a), Value::U64(b)) => {
+            Value::U64(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 sub underflow", span))?)
+        }
+        (BinOp::CheckedMul, Value::I32(a), Value::I32(b)) => {
+            Value::I32(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 mul overflow", span))?)
+        }
+        (BinOp::CheckedMul, Value::I64(a), Value::I64(b)) => {
+            Value::I64(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 mul overflow", span))?)
+        }
+        (BinOp::CheckedMul, Value::U32(a), Value::U32(b)) => {
+            Value::U32(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 mul overflow", span))?)
+        }
+        (BinOp::CheckedMul, Value::U64(a), Value::U64(b)) => {
+            Value::U64(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 mul overflow", span))?)
+        }
+        (BinOp::CheckedDiv, Value::I32(a), Value::I32(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "i32 div by zero", span));
+            }
+            Value::I32(a.checked_div(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 div overflow", span))?)
+        }
+        (BinOp::CheckedDiv, Value::I64(a), Value::I64(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "i64 div by zero", span));
+            }
+            Value::I64(a.checked_div(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 div overflow", span))?)
+        }
+        (BinOp::CheckedDiv, Value::U32(a), Value::U32(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "u32 div by zero", span));
+            }
+            Value::U32(a / b)
+        }
+        (BinOp::CheckedDiv, Value::U64(a), Value::U64(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "u64 div by zero", span));
+            }
+            Value::U64(a / b)
+        }
+        (BinOp::CheckedRem, Value::I32(a), Value::I32(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "i32 rem by zero", span));
+            }
+            Value::I32(a.checked_rem(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 rem overflow", span))?)
+        }
+        (BinOp::CheckedRem, Value::I64(a), Value::I64(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "i64 rem by zero", span));
+            }
+            Value::I64(a.checked_rem(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 rem overflow", span))?)
+        }
+        (BinOp::CheckedRem, Value::U32(a), Value::U32(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "u32 rem by zero", span));
+            }
+            Value::U32(a % b)
+        }
+        (BinOp::CheckedRem, Value::U64(a), Value::U64(b)) => {
+            if b == 0 {
+                return Err(trap(TrapCode::DivideByZero, "u64 rem by zero", span));
+            }
+            Value::U64(a % b)
+        }
+        // Wrapping arithmetic
+        (BinOp::WrapAdd, Value::I32(a), Value::I32(b)) => Value::I32(a.wrapping_add(b)),
+        (BinOp::WrapAdd, Value::I64(a), Value::I64(b)) => Value::I64(a.wrapping_add(b)),
+        (BinOp::WrapAdd, Value::U32(a), Value::U32(b)) => Value::U32(a.wrapping_add(b)),
+        (BinOp::WrapAdd, Value::U64(a), Value::U64(b)) => Value::U64(a.wrapping_add(b)),
+        (BinOp::WrapSub, Value::I32(a), Value::I32(b)) => Value::I32(a.wrapping_sub(b)),
+        (BinOp::WrapSub, Value::I64(a), Value::I64(b)) => Value::I64(a.wrapping_sub(b)),
+        (BinOp::WrapSub, Value::U32(a), Value::U32(b)) => Value::U32(a.wrapping_sub(b)),
+        (BinOp::WrapSub, Value::U64(a), Value::U64(b)) => Value::U64(a.wrapping_sub(b)),
+        (BinOp::WrapMul, Value::I32(a), Value::I32(b)) => Value::I32(a.wrapping_mul(b)),
+        (BinOp::WrapMul, Value::I64(a), Value::I64(b)) => Value::I64(a.wrapping_mul(b)),
+        (BinOp::WrapMul, Value::U32(a), Value::U32(b)) => Value::U32(a.wrapping_mul(b)),
+        (BinOp::WrapMul, Value::U64(a), Value::U64(b)) => Value::U64(a.wrapping_mul(b)),
+        // Saturating arithmetic
+        (BinOp::SatAdd, Value::I32(a), Value::I32(b)) => Value::I32(a.saturating_add(b)),
+        (BinOp::SatAdd, Value::I64(a), Value::I64(b)) => Value::I64(a.saturating_add(b)),
+        (BinOp::SatAdd, Value::U32(a), Value::U32(b)) => Value::U32(a.saturating_add(b)),
+        (BinOp::SatAdd, Value::U64(a), Value::U64(b)) => Value::U64(a.saturating_add(b)),
+        (BinOp::SatSub, Value::I32(a), Value::I32(b)) => Value::I32(a.saturating_sub(b)),
+        (BinOp::SatSub, Value::I64(a), Value::I64(b)) => Value::I64(a.saturating_sub(b)),
+        (BinOp::SatSub, Value::U32(a), Value::U32(b)) => Value::U32(a.saturating_sub(b)),
+        (BinOp::SatSub, Value::U64(a), Value::U64(b)) => Value::U64(a.saturating_sub(b)),
+        (BinOp::SatMul, Value::I32(a), Value::I32(b)) => Value::I32(a.saturating_mul(b)),
+        (BinOp::SatMul, Value::I64(a), Value::I64(b)) => Value::I64(a.saturating_mul(b)),
+        (BinOp::SatMul, Value::U32(a), Value::U32(b)) => Value::U32(a.saturating_mul(b)),
+        (BinOp::SatMul, Value::U64(a), Value::U64(b)) => Value::U64(a.saturating_mul(b)),
+        // Bitwise & checked shifts
+        (BinOp::BitAnd, Value::I32(a), Value::I32(b)) => Value::I32(a & b),
+        (BinOp::BitAnd, Value::I64(a), Value::I64(b)) => Value::I64(a & b),
+        (BinOp::BitAnd, Value::U32(a), Value::U32(b)) => Value::U32(a & b),
+        (BinOp::BitAnd, Value::U64(a), Value::U64(b)) => Value::U64(a & b),
+        (BinOp::BitOr, Value::I32(a), Value::I32(b)) => Value::I32(a | b),
+        (BinOp::BitOr, Value::I64(a), Value::I64(b)) => Value::I64(a | b),
+        (BinOp::BitOr, Value::U32(a), Value::U32(b)) => Value::U32(a | b),
+        (BinOp::BitOr, Value::U64(a), Value::U64(b)) => Value::U64(a | b),
+        (BinOp::BitXor, Value::I32(a), Value::I32(b)) => Value::I32(a ^ b),
+        (BinOp::BitXor, Value::I64(a), Value::I64(b)) => Value::I64(a ^ b),
+        (BinOp::BitXor, Value::U32(a), Value::U32(b)) => Value::U32(a ^ b),
+        (BinOp::BitXor, Value::U64(a), Value::U64(b)) => Value::U64(a ^ b),
+        (BinOp::Shl, Value::I32(a), Value::U32(b)) => {
+            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            Value::I32(a << b)
+        }
+        (BinOp::Shl, Value::U32(a), Value::U32(b)) => {
+            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            Value::U32(a << b)
+        }
+        (BinOp::Shl, Value::I64(a), Value::U32(b)) => {
+            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            Value::I64(a << b)
+        }
+        (BinOp::Shl, Value::U64(a), Value::U32(b)) => {
+            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            Value::U64(a << b)
+        }
+        (BinOp::Shr, Value::I32(a), Value::U32(b)) => {
+            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            Value::I32(a >> b)
+        }
+        (BinOp::Shr, Value::U32(a), Value::U32(b)) => {
+            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            Value::U32(a >> b)
+        }
+        (BinOp::Shr, Value::I64(a), Value::U32(b)) => {
+            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            Value::I64(a >> b)
+        }
+        (BinOp::Shr, Value::U64(a), Value::U32(b)) => {
+            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            Value::U64(a >> b)
+        }
+        // Float ops
+        (BinOp::FAdd, Value::F32(a), Value::F32(b)) => Value::F32(a + b),
+        (BinOp::FAdd, Value::F64(a), Value::F64(b)) => Value::F64(a + b),
+        (BinOp::FSub, Value::F32(a), Value::F32(b)) => Value::F32(a - b),
+        (BinOp::FSub, Value::F64(a), Value::F64(b)) => Value::F64(a - b),
+        (BinOp::FMul, Value::F32(a), Value::F32(b)) => Value::F32(a * b),
+        (BinOp::FMul, Value::F64(a), Value::F64(b)) => Value::F64(a * b),
+        (BinOp::FDiv, Value::F32(a), Value::F32(b)) => Value::F32(a / b),
+        (BinOp::FDiv, Value::F64(a), Value::F64(b)) => Value::F64(a / b),
+        (BinOp::FRem, Value::F32(a), Value::F32(b)) => Value::F32(a - (a / b).trunc() * b),
+        (BinOp::FRem, Value::F64(a), Value::F64(b)) => Value::F64(a - (a / b).trunc() * b),
+        (BinOp::FMin, Value::F32(a), Value::F32(b)) => Value::F32(a.min(b)),
+        (BinOp::FMin, Value::F64(a), Value::F64(b)) => Value::F64(a.min(b)),
+        (BinOp::FMax, Value::F32(a), Value::F32(b)) => Value::F32(a.max(b)),
+        (BinOp::FMax, Value::F64(a), Value::F64(b)) => Value::F64(a.max(b)),
+        // Vector & Matrix ops
+        (BinOp::VecAdd, Value::Vec2(a), Value::Vec2(b)) => Value::Vec2([a[0] + b[0], a[1] + b[1]]),
+        (BinOp::VecAdd, Value::Vec3(a), Value::Vec3(b)) => Value::Vec3([a[0] + b[0], a[1] + b[1], a[2] + b[2]]),
+        (BinOp::VecAdd, Value::Vec4(a), Value::Vec4(b)) => Value::Vec4([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]),
+        (BinOp::VecSub, Value::Vec2(a), Value::Vec2(b)) => Value::Vec2([a[0] - b[0], a[1] - b[1]]),
+        (BinOp::VecSub, Value::Vec3(a), Value::Vec3(b)) => Value::Vec3([a[0] - b[0], a[1] - b[1], a[2] - b[2]]),
+        (BinOp::VecSub, Value::Vec4(a), Value::Vec4(b)) => Value::Vec4([a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]),
+        (BinOp::VecMul, Value::Vec2(a), Value::Vec2(b)) => Value::Vec2([a[0] * b[0], a[1] * b[1]]),
+        (BinOp::VecMul, Value::Vec3(a), Value::Vec3(b)) => Value::Vec3([a[0] * b[0], a[1] * b[1], a[2] * b[2]]),
+        (BinOp::VecMul, Value::Vec4(a), Value::Vec4(b)) => Value::Vec4([a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]),
+        (BinOp::VecDiv, Value::Vec2(a), Value::Vec2(b)) => Value::Vec2([a[0] / b[0], a[1] / b[1]]),
+        (BinOp::VecDiv, Value::Vec3(a), Value::Vec3(b)) => Value::Vec3([a[0] / b[0], a[1] / b[1], a[2] / b[2]]),
+        (BinOp::VecDiv, Value::Vec4(a), Value::Vec4(b)) => Value::Vec4([a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]]),
+        (BinOp::VecScale, Value::Vec2(a), Value::F32(s)) => Value::Vec2([a[0] * s, a[1] * s]),
+        (BinOp::VecScale, Value::Vec3(a), Value::F32(s)) => Value::Vec3([a[0] * s, a[1] * s, a[2] * s]),
+        (BinOp::VecScale, Value::Vec4(a), Value::F32(s)) => Value::Vec4([a[0] * s, a[1] * s, a[2] * s, a[3] * s]),
+        (BinOp::VecDot, Value::Vec2(a), Value::Vec2(b)) => Value::F32(a[0] * b[0] + a[1] * b[1]),
+        (BinOp::VecDot, Value::Vec3(a), Value::Vec3(b)) => Value::F32(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]),
+        (BinOp::VecDot, Value::Vec4(a), Value::Vec4(b)) => Value::F32(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]),
+        (BinOp::VecCross, Value::Vec3(a), Value::Vec3(b)) => Value::Vec3([
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]),
+        (BinOp::MatVecMul, Value::Mat4(m), Value::Vec4(v)) => {
+            // Column-major mat4 * vec4
+            let mut out = [0.0f32; 4];
+            for row in 0..4 {
+                out[row] = m[row] * v[0] + m[4 + row] * v[1] + m[8 + row] * v[2] + m[12 + row] * v[3];
+            }
+            Value::Vec4(out)
+        }
+        (BinOp::MatMul, Value::Mat4(a), Value::Mat4(b)) => {
+            let mut out = [0.0f32; 16];
+            for col in 0..4 {
+                for row in 0..4 {
+                    out[col * 4 + row] = a[row] * b[col * 4]
+                        + a[4 + row] * b[col * 4 + 1]
+                        + a[8 + row] * b[col * 4 + 2]
+                        + a[12 + row] * b[col * 4 + 3];
+                }
+            }
+            Value::Mat4(out)
+        }
+        // Comparisons
+        (BinOp::Eq, a, b) => Value::Bool(a == b),
+        (BinOp::Ne, a, b) => Value::Bool(a != b),
+        (BinOp::Lt, Value::Bool(a), Value::Bool(b)) => Value::Bool(!a & b),
+        (BinOp::Lt, Value::I32(a), Value::I32(b)) => Value::Bool(a < b),
+        (BinOp::Lt, Value::I64(a), Value::I64(b)) => Value::Bool(a < b),
+        (BinOp::Lt, Value::U32(a), Value::U32(b)) => Value::Bool(a < b),
+        (BinOp::Lt, Value::U64(a), Value::U64(b)) => Value::Bool(a < b),
+        (BinOp::Lt, Value::F32(a), Value::F32(b)) => Value::Bool(a < b),
+        (BinOp::Lt, Value::F64(a), Value::F64(b)) => Value::Bool(a < b),
+        (BinOp::Le, Value::Bool(a), Value::Bool(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::I32(a), Value::I32(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::I64(a), Value::I64(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::U32(a), Value::U32(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::U64(a), Value::U64(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::F32(a), Value::F32(b)) => Value::Bool(a <= b),
+        (BinOp::Le, Value::F64(a), Value::F64(b)) => Value::Bool(a <= b),
+        (BinOp::Gt, Value::Bool(a), Value::Bool(b)) => Value::Bool(a & !b),
+        (BinOp::Gt, Value::I32(a), Value::I32(b)) => Value::Bool(a > b),
+        (BinOp::Gt, Value::I64(a), Value::I64(b)) => Value::Bool(a > b),
+        (BinOp::Gt, Value::U32(a), Value::U32(b)) => Value::Bool(a > b),
+        (BinOp::Gt, Value::U64(a), Value::U64(b)) => Value::Bool(a > b),
+        (BinOp::Gt, Value::F32(a), Value::F32(b)) => Value::Bool(a > b),
+        (BinOp::Gt, Value::F64(a), Value::F64(b)) => Value::Bool(a > b),
+        (BinOp::Ge, Value::Bool(a), Value::Bool(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::I32(a), Value::I32(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::I64(a), Value::I64(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::U32(a), Value::U32(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::U64(a), Value::U64(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::F32(a), Value::F32(b)) => Value::Bool(a >= b),
+        (BinOp::Ge, Value::F64(a), Value::F64(b)) => Value::Bool(a >= b),
+        // Logical
+        (BinOp::And, Value::Bool(a), Value::Bool(b)) => Value::Bool(a && b),
+        (BinOp::Or, Value::Bool(a), Value::Bool(b)) => Value::Bool(a || b),
+        _ => return Err(VmError::Runtime(format!("invalid binop {:?} at {}", op, span))),
+    })
+}
+
+fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
+    Ok(match (op, v) {
+        (UnOp::CheckedNeg, Value::I32(x)) => {
+            Value::I32(x.checked_neg().ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 neg overflow", span))?)
+        }
+        (UnOp::CheckedNeg, Value::I64(x)) => {
+            Value::I64(x.checked_neg().ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 neg overflow", span))?)
+        }
+        (UnOp::WrapNeg, Value::I32(x)) => Value::I32(x.wrapping_neg()),
+        (UnOp::WrapNeg, Value::I64(x)) => Value::I64(x.wrapping_neg()),
+        (UnOp::WrapNeg, Value::U32(x)) => Value::U32(x.wrapping_neg()),
+        (UnOp::WrapNeg, Value::U64(x)) => Value::U64(x.wrapping_neg()),
+        (UnOp::FNeg, Value::F32(x)) => Value::F32(-x),
+        (UnOp::FNeg, Value::F64(x)) => Value::F64(-x),
+        (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+        (UnOp::BitNot, Value::I32(x)) => Value::I32(!x),
+        (UnOp::BitNot, Value::I64(x)) => Value::I64(!x),
+        (UnOp::BitNot, Value::U32(x)) => Value::U32(!x),
+        (UnOp::BitNot, Value::U64(x)) => Value::U64(!x),
+        (UnOp::VecNeg, Value::Vec2(a)) => Value::Vec2([-a[0], -a[1]]),
+        (UnOp::VecNeg, Value::Vec3(a)) => Value::Vec3([-a[0], -a[1], -a[2]]),
+        (UnOp::VecNeg, Value::Vec4(a)) => Value::Vec4([-a[0], -a[1], -a[2], -a[3]]),
+        (UnOp::VecLen, Value::Vec2(a)) => Value::F32((a[0] * a[0] + a[1] * a[1]).sqrt()),
+        (UnOp::VecLen, Value::Vec3(a)) => Value::F32((a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()),
+        (UnOp::VecLen, Value::Vec4(a)) => Value::F32((a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]).sqrt()),
+        (UnOp::VecNormalize, Value::Vec2(a)) => {
+            let l = (a[0] * a[0] + a[1] * a[1]).sqrt();
+            if l == 0.0 { Value::Vec2([0.0, 0.0]) } else { Value::Vec2([a[0] / l, a[1] / l]) }
+        }
+        (UnOp::VecNormalize, Value::Vec3(a)) => {
+            let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            if l == 0.0 { Value::Vec3([0.0, 0.0, 0.0]) } else { Value::Vec3([a[0] / l, a[1] / l, a[2] / l]) }
+        }
+        (UnOp::VecNormalize, Value::Vec4(a)) => {
+            let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]).sqrt();
+            if l == 0.0 { Value::Vec4([0.0, 0.0, 0.0, 0.0]) } else { Value::Vec4([a[0] / l, a[1] / l, a[2] / l, a[3] / l]) }
+        }
+        _ => return Err(VmError::Runtime(format!("invalid unop {:?} at {}", op, span))),
+    })
+}
+
+fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
+    Ok(match (kind, v) {
+        (CastKind::I32ToI64, Value::I32(x)) => Value::I64(x as i64),
+        (CastKind::I64ToI32Checked, Value::I64(x)) => {
+            Value::I32(i32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i64->i32 overflow", span))?)
+        }
+        (CastKind::I64ToI32Trunc, Value::I64(x)) => Value::I32(x as i32),
+        (CastKind::U32ToU64, Value::U32(x)) => Value::U64(x as u64),
+        (CastKind::U64ToU32Checked, Value::U64(x)) => {
+            Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->u32 overflow", span))?)
+        }
+        (CastKind::I32ToU32Checked, Value::I32(x)) => {
+            Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i32->u32 overflow", span))?)
+        }
+        (CastKind::U32ToI32Checked, Value::U32(x)) => {
+            Value::I32(i32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u32->i32 overflow", span))?)
+        }
+        (CastKind::I32ToU32Wrap, Value::I32(x)) => Value::U32(x as u32),
+        (CastKind::U32ToI32Wrap, Value::U32(x)) => Value::I32(x as i32),
+        (CastKind::I32ToF32, Value::I32(x)) => Value::F32(x as f32),
+        (CastKind::I32ToF64, Value::I32(x)) => Value::F64(x as f64),
+        (CastKind::I64ToF64, Value::I64(x)) => Value::F64(x as f64),
+        (CastKind::U32ToF32, Value::U32(x)) => Value::F32(x as f32),
+        (CastKind::U32ToF64, Value::U32(x)) => Value::F64(x as f64),
+        (CastKind::F32ToF64, Value::F32(x)) => Value::F64(x as f64),
+        (CastKind::F64ToF32, Value::F64(x)) => Value::F32(x as f32),
+        (CastKind::F32ToI32Checked, Value::F32(x)) => {
+            if !x.is_finite() || x < -2147483648.0f32 || x >= 2147483648.0f32 {
+                return Err(trap(TrapCode::IntegerOverflow, "f32->i32 out of range", span));
+            }
+            Value::I32(x.trunc() as i32)
+        }
+        (CastKind::F64ToI64Checked, Value::F64(x)) => {
+            if !x.is_finite() || x < -9223372036854775808.0f64 || x >= 9223372036854775808.0f64 {
+                return Err(trap(TrapCode::IntegerOverflow, "f64->i64 out of range", span));
+            }
+            Value::I64(x.trunc() as i64)
+        }
+        (CastKind::BoolToU32, Value::Bool(b)) => Value::U32(b as u32),
+        (CastKind::U32ToBool, Value::U32(x)) => Value::Bool(x != 0),
+        _ => return Err(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span))),
+    })
+}

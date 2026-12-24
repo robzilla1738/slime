@@ -1,0 +1,866 @@
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use crate::ir::{
+    AggregateKind, BasicBlock, GlobalDef, Module, Operand, Rvalue, Statement, Terminator,
+};
+use crate::types::{
+    ElemTypeId, EnumDef, EnumId, FuncId, FuncSig, FuncSigId, GlobalId, StructDef, StructId,
+    TableDef, TableId, TableTypeDef, Type,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShakeStats {
+    pub funcs_before: usize,
+    pub funcs_after: usize,
+    pub globals_before: usize,
+    pub globals_after: usize,
+    pub structs_before: usize,
+    pub structs_after: usize,
+    pub enums_before: usize,
+    pub enums_after: usize,
+}
+
+/// Whole-program reachability tree-shaker.
+/// Eliminates unreachable functions, globals, structs, enums, tables, and
+/// function signatures while densely remapping all IDs.
+pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeStats) {
+    let mut roots: Vec<FuncId> = if !explicit_roots.is_empty() {
+        explicit_roots.to_vec()
+    } else if !module.entry_points.is_empty() {
+        module.entry_points.clone()
+    } else {
+        module
+            .functions
+            .iter()
+            .filter(|f| {
+                f.is_pub
+                    || f.is_step
+                    || f.is_render
+                    || f.gpu_stage.is_some()
+                    || f.name == "main"
+            })
+            .map(|f| f.id)
+            .collect()
+    };
+    roots.sort();
+    roots.dedup();
+
+    let mut live_funcs = BTreeSet::new();
+    let mut live_globals = BTreeSet::new();
+    let mut live_structs = BTreeSet::new();
+    let mut live_enums = BTreeSet::new();
+    let mut live_table_types = BTreeSet::new();
+    let mut live_tables = BTreeSet::new();
+    let mut live_sigs = BTreeSet::new();
+
+    if let Some(wid) = module.world_type {
+        mark_struct(
+            module,
+            wid,
+            &mut live_structs,
+            &mut live_enums,
+            &mut live_table_types,
+            &mut live_tables,
+            &mut live_sigs,
+        );
+    }
+
+    let mut queue = VecDeque::new();
+    for r in &roots {
+        if r.index() < module.functions.len() && live_funcs.insert(*r) {
+            queue.push_back(*r);
+        }
+    }
+
+    while let Some(fid) = queue.pop_front() {
+        let f = &module.functions[fid.index()];
+        for l in &f.locals {
+            mark_type(
+                module,
+                &l.ty,
+                &mut live_structs,
+                &mut live_enums,
+                &mut live_table_types,
+                &mut live_tables,
+                &mut live_sigs,
+            );
+        }
+        mark_type(
+            module,
+            &f.ret_ty,
+            &mut live_structs,
+            &mut live_enums,
+            &mut live_table_types,
+            &mut live_tables,
+            &mut live_sigs,
+        );
+
+        let mut visit_op = |op: &Operand| {
+            if let Operand::FuncRef(callee) = op {
+                if callee.index() < module.functions.len() && live_funcs.insert(*callee) {
+                    queue.push_back(*callee);
+                }
+            }
+        };
+
+        for block in &f.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::Assign { rvalue, .. } => match rvalue {
+                        Rvalue::Use(op)
+                        | Rvalue::UnaryOp { operand: op, .. }
+                        | Rvalue::Cast { operand: op, .. }
+                        | Rvalue::TableContains { handle: op, .. }
+                        | Rvalue::TableInsert { value: op, .. }
+                        | Rvalue::TableGet { handle: op, .. }
+                        | Rvalue::TableGetMut { handle: op, .. }
+                        | Rvalue::TableGetAt { dense_index: op, .. }
+                        | Rvalue::TableHandleAt { dense_index: op, .. } => visit_op(op),
+                        Rvalue::TableTryInsert {
+                            value: op,
+                            result_enum,
+                            ..
+                        } => {
+                            visit_op(op);
+                            mark_enum(
+                                module,
+                                *result_enum,
+                                &mut live_structs,
+                                &mut live_enums,
+                                &mut live_table_types,
+                                &mut live_tables,
+                                &mut live_sigs,
+                            );
+                        }
+                        Rvalue::TableNew {
+                            table_id, capacity, ..
+                        } => {
+                            if live_tables.insert(*table_id) {
+                                if let Some(td) = module.tables.get(table_id.index()) {
+                                    mark_table_type(
+                                        module,
+                                        td.elem_type,
+                                        &mut live_structs,
+                                        &mut live_enums,
+                                        &mut live_table_types,
+                                        &mut live_tables,
+                                        &mut live_sigs,
+                                    );
+                                }
+                            }
+                            visit_op(capacity);
+                        }
+                        Rvalue::BinaryOp { lhs, rhs, .. } => {
+                            visit_op(lhs);
+                            visit_op(rhs);
+                        }
+                        Rvalue::Aggregate { kind, operands } => {
+                            match kind {
+                                AggregateKind::Struct(sid) => mark_struct(
+                                    module,
+                                    *sid,
+                                    &mut live_structs,
+                                    &mut live_enums,
+                                    &mut live_table_types,
+                                    &mut live_tables,
+                                    &mut live_sigs,
+                                ),
+                                AggregateKind::Enum { enum_id, .. } => mark_enum(
+                                    module,
+                                    *enum_id,
+                                    &mut live_structs,
+                                    &mut live_enums,
+                                    &mut live_table_types,
+                                    &mut live_tables,
+                                    &mut live_sigs,
+                                ),
+                                AggregateKind::Array(t) => mark_type(
+                                    module,
+                                    t,
+                                    &mut live_structs,
+                                    &mut live_enums,
+                                    &mut live_table_types,
+                                    &mut live_tables,
+                                    &mut live_sigs,
+                                ),
+                                _ => {}
+                            }
+                            for op in operands {
+                                visit_op(op);
+                            }
+                        }
+                        Rvalue::ReadGlobal(gid) => {
+                            if live_globals.insert(*gid) {
+                                if let Some(g) = module.globals.get(gid.index()) {
+                                    mark_type(
+                                        module,
+                                        &g.ty,
+                                        &mut live_structs,
+                                        &mut live_enums,
+                                        &mut live_table_types,
+                                        &mut live_tables,
+                                        &mut live_sigs,
+                                    );
+                                }
+                            }
+                        }
+                        Rvalue::Alloc { ty, count } => {
+                            mark_type(
+                                module,
+                                ty,
+                                &mut live_structs,
+                                &mut live_enums,
+                                &mut live_table_types,
+                                &mut live_tables,
+                                &mut live_sigs,
+                            );
+                            visit_op(count);
+                        }
+                        Rvalue::Borrow { .. }
+                        | Rvalue::EnumTag(_)
+                        | Rvalue::Len(_)
+                        | Rvalue::TableLen { .. } => {}
+                    },
+                    Statement::WriteGlobal { global, value, .. } => {
+                        if live_globals.insert(*global) {
+                            if let Some(g) = module.globals.get(global.index()) {
+                                mark_type(
+                                    module,
+                                    &g.ty,
+                                    &mut live_structs,
+                                    &mut live_enums,
+                                    &mut live_table_types,
+                                    &mut live_tables,
+                                    &mut live_sigs,
+                                );
+                            }
+                        }
+                        visit_op(value);
+                    }
+                    Statement::TableReserve { additional, .. } => visit_op(additional),
+                    Statement::TableSet { handle, value, .. } => {
+                        visit_op(handle);
+                        visit_op(value);
+                    }
+                    Statement::TableSetAt {
+                        dense_index, value, ..
+                    } => {
+                        visit_op(dense_index);
+                        visit_op(value);
+                    }
+                    Statement::TableRemove { handle, .. }
+                    | Statement::TableSwapRemove { handle, .. } => visit_op(handle),
+                    Statement::TableRetainMut {
+                        callback,
+                        extra_args,
+                        ..
+                    }
+                    | Statement::TableForEachPairMut {
+                        callback,
+                        extra_args,
+                        ..
+                    } => {
+                        visit_op(&Operand::FuncRef(*callback));
+                        for op in extra_args {
+                            visit_op(op);
+                        }
+                    }
+                    Statement::TablePairMut {
+                        handle_a,
+                        handle_b,
+                        callback,
+                        extra_args,
+                        ..
+                    } => {
+                        visit_op(handle_a);
+                        visit_op(handle_b);
+                        visit_op(&Operand::FuncRef(*callback));
+                        for op in extra_args {
+                            visit_op(op);
+                        }
+                    }
+                    Statement::CapabilityCall { args, .. } => {
+                        for op in args {
+                            visit_op(op);
+                        }
+                    }
+                    Statement::Assert { cond, .. } => visit_op(cond),
+                    Statement::Drop { .. }
+                    | Statement::StorageLive { .. }
+                    | Statement::StorageDead { .. }
+                    | Statement::Nop { .. } => {}
+                }
+            }
+            match &block.terminator {
+                Terminator::Branch { cond, .. } => visit_op(cond),
+                Terminator::SwitchInt { discr, .. } => visit_op(discr),
+                Terminator::Call { callee, args, .. } => {
+                    visit_op(callee);
+                    for a in args {
+                        visit_op(a);
+                    }
+                }
+                Terminator::Return { value, .. } => visit_op(value),
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            }
+        }
+    }
+
+    // Build dense ID maps.
+    let struct_map: HashMap<StructId, StructId> = live_structs
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, StructId(i as u32)))
+        .collect();
+    let enum_map: HashMap<EnumId, EnumId> = live_enums
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, EnumId(i as u32)))
+        .collect();
+    let tt_map: HashMap<ElemTypeId, ElemTypeId> = live_table_types
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, ElemTypeId(i as u32)))
+        .collect();
+    let table_map: HashMap<TableId, TableId> = live_tables
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, TableId(i as u32)))
+        .collect();
+    let sig_map: HashMap<FuncSigId, FuncSigId> = live_sigs
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, FuncSigId(i as u32)))
+        .collect();
+    let global_map: HashMap<GlobalId, GlobalId> = live_globals
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, GlobalId(i as u32)))
+        .collect();
+    let func_map: HashMap<FuncId, FuncId> = live_funcs
+        .iter()
+        .enumerate()
+        .map(|(i, &old)| (old, FuncId(i as u32)))
+        .collect();
+
+    let remap_ty = |ty: &Type| -> Type {
+        remap_type(ty, &struct_map, &enum_map, &tt_map, &table_map, &sig_map)
+    };
+
+    let mut out = Module::new(module.name.clone());
+    out.budget_binary_kb = module.budget_binary_kb;
+    out.budget_frame_ms = module.budget_frame_ms;
+    out.world_type = module.world_type.and_then(|w| struct_map.get(&w).copied());
+
+    for &old in &live_structs {
+        let s = &module.structs[old.index()];
+        out.structs.push(StructDef {
+            id: struct_map[&old],
+            name: s.name.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| crate::types::FieldDef {
+                    name: f.name.clone(),
+                    ty: remap_ty(&f.ty),
+                    span: f.span,
+                    default_value: f.default_value.clone(),
+                })
+                .collect(),
+            is_copy: s.is_copy,
+            is_world: s.is_world,
+            span: s.span,
+        });
+    }
+    for &old in &live_enums {
+        let e = &module.enums[old.index()];
+        out.enums.push(EnumDef {
+            id: enum_map[&old],
+            name: e.name.clone(),
+            variants: e
+                .variants
+                .iter()
+                .map(|v| crate::types::VariantDef {
+                    name: v.name.clone(),
+                    payload: v.payload.iter().map(remap_ty).collect(),
+                    span: v.span,
+                })
+                .collect(),
+            is_copy: e.is_copy,
+            span: e.span,
+        });
+    }
+    for &old in &live_table_types {
+        let tt = &module.table_types[old.index()];
+        out.table_types.push(TableTypeDef {
+            id: tt_map[&old],
+            name: tt.name.clone(),
+            elem_ty: remap_ty(&tt.elem_ty),
+        });
+    }
+    for &old in &live_tables {
+        let td = &module.tables[old.index()];
+        out.tables.push(TableDef {
+            id: table_map[&old],
+            name: td.name.clone(),
+            elem_type: tt_map[&td.elem_type],
+        });
+    }
+    for &old in &live_sigs {
+        let sig = &module.func_sigs[old.index()];
+        out.func_sigs.push(FuncSig {
+            params: sig.params.iter().map(remap_ty).collect(),
+            ret: remap_ty(&sig.ret),
+        });
+    }
+    for &old in &live_globals {
+        let g = &module.globals[old.index()];
+        out.globals.push(GlobalDef {
+            id: global_map[&old],
+            name: g.name.clone(),
+            ty: remap_ty(&g.ty),
+            init: g.init.clone(),
+            is_param: g.is_param,
+            is_mut: g.is_mut,
+            span: g.span,
+        });
+    }
+
+    let remap_op = |op: &Operand| -> Operand {
+        match op {
+            Operand::FuncRef(fid) => Operand::FuncRef(func_map[fid]),
+            other => other.clone(),
+        }
+    };
+
+    for &old in &live_funcs {
+        let f = &module.functions[old.index()];
+        let mut nf = f.clone();
+        nf.id = func_map[&old];
+        for l in &mut nf.locals {
+            l.ty = remap_ty(&l.ty);
+        }
+        nf.ret_ty = remap_ty(&nf.ret_ty);
+        nf.blocks = f
+            .blocks
+            .iter()
+            .map(|b| BasicBlock {
+                id: b.id,
+                stmts: b
+                    .stmts
+                    .iter()
+                    .map(|s| match s {
+                        Statement::Assign {
+                            place,
+                            rvalue,
+                            span,
+                        } => Statement::Assign {
+                            place: place.clone(),
+                            rvalue: match rvalue {
+                                Rvalue::Use(op) => Rvalue::Use(remap_op(op)),
+                                Rvalue::Borrow { mutable, place } => Rvalue::Borrow {
+                                    mutable: *mutable,
+                                    place: place.clone(),
+                                },
+                                Rvalue::BinaryOp { op, lhs, rhs } => Rvalue::BinaryOp {
+                                    op: *op,
+                                    lhs: remap_op(lhs),
+                                    rhs: remap_op(rhs),
+                                },
+                                Rvalue::UnaryOp { op, operand } => Rvalue::UnaryOp {
+                                    op: *op,
+                                    operand: remap_op(operand),
+                                },
+                                Rvalue::Cast { kind, operand } => Rvalue::Cast {
+                                    kind: *kind,
+                                    operand: remap_op(operand),
+                                },
+                                Rvalue::Aggregate { kind, operands } => Rvalue::Aggregate {
+                                    kind: match kind {
+                                        AggregateKind::Struct(sid) => {
+                                            AggregateKind::Struct(struct_map[sid])
+                                        }
+                                        AggregateKind::Enum { enum_id, variant } => {
+                                            AggregateKind::Enum {
+                                                enum_id: enum_map[enum_id],
+                                                variant: *variant,
+                                            }
+                                        }
+                                        AggregateKind::Array(t) => AggregateKind::Array(remap_ty(t)),
+                                        other => other.clone(),
+                                    },
+                                    operands: operands.iter().map(remap_op).collect(),
+                                },
+                                Rvalue::EnumTag(p) => Rvalue::EnumTag(p.clone()),
+                                Rvalue::Len(p) => Rvalue::Len(p.clone()),
+                                Rvalue::ReadGlobal(gid) => Rvalue::ReadGlobal(global_map[gid]),
+                                Rvalue::TableNew { table_id, capacity } => Rvalue::TableNew {
+                                    table_id: table_map[table_id],
+                                    capacity: remap_op(capacity),
+                                },
+                                Rvalue::TableLen { table } => Rvalue::TableLen {
+                                    table: table.clone(),
+                                },
+                                Rvalue::TableContains { table, handle } => Rvalue::TableContains {
+                                    table: table.clone(),
+                                    handle: remap_op(handle),
+                                },
+                                Rvalue::TableInsert { table, value } => Rvalue::TableInsert {
+                                    table: table.clone(),
+                                    value: remap_op(value),
+                                },
+                                Rvalue::TableTryInsert {
+                                    table,
+                                    value,
+                                    result_enum,
+                                } => Rvalue::TableTryInsert {
+                                    table: table.clone(),
+                                    value: remap_op(value),
+                                    result_enum: enum_map[result_enum],
+                                },
+                                Rvalue::TableGet { table, handle } => Rvalue::TableGet {
+                                    table: table.clone(),
+                                    handle: remap_op(handle),
+                                },
+                                Rvalue::TableGetMut { table, handle } => Rvalue::TableGetMut {
+                                    table: table.clone(),
+                                    handle: remap_op(handle),
+                                },
+                                Rvalue::TableGetAt { table, dense_index } => Rvalue::TableGetAt {
+                                    table: table.clone(),
+                                    dense_index: remap_op(dense_index),
+                                },
+                                Rvalue::TableHandleAt { table, dense_index } => {
+                                    Rvalue::TableHandleAt {
+                                        table: table.clone(),
+                                        dense_index: remap_op(dense_index),
+                                    }
+                                }
+                                Rvalue::Alloc { ty, count } => Rvalue::Alloc {
+                                    ty: remap_ty(ty),
+                                    count: remap_op(count),
+                                },
+                            },
+                            span: *span,
+                        },
+                        Statement::WriteGlobal {
+                            global,
+                            value,
+                            span,
+                        } => Statement::WriteGlobal {
+                            global: global_map[global],
+                            value: remap_op(value),
+                            span: *span,
+                        },
+                        Statement::TableReserve {
+                            table,
+                            additional,
+                            span,
+                        } => Statement::TableReserve {
+                            table: table.clone(),
+                            additional: remap_op(additional),
+                            span: *span,
+                        },
+                        Statement::TableSet {
+                            table,
+                            handle,
+                            value,
+                            span,
+                        } => Statement::TableSet {
+                            table: table.clone(),
+                            handle: remap_op(handle),
+                            value: remap_op(value),
+                            span: *span,
+                        },
+                        Statement::TableSetAt {
+                            table,
+                            dense_index,
+                            value,
+                            span,
+                        } => Statement::TableSetAt {
+                            table: table.clone(),
+                            dense_index: remap_op(dense_index),
+                            value: remap_op(value),
+                            span: *span,
+                        },
+                        Statement::TableRemove {
+                            table,
+                            handle,
+                            dst,
+                            span,
+                        } => Statement::TableRemove {
+                            table: table.clone(),
+                            handle: remap_op(handle),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::TableSwapRemove {
+                            table,
+                            handle,
+                            dst,
+                            span,
+                        } => Statement::TableSwapRemove {
+                            table: table.clone(),
+                            handle: remap_op(handle),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::TableRetainMut {
+                            table,
+                            callback,
+                            extra_args,
+                            span,
+                        } => Statement::TableRetainMut {
+                            table: table.clone(),
+                            callback: func_map[callback],
+                            extra_args: extra_args.iter().map(remap_op).collect(),
+                            span: *span,
+                        },
+                        Statement::TablePairMut {
+                            table,
+                            handle_a,
+                            handle_b,
+                            callback,
+                            extra_args,
+                            span,
+                        } => Statement::TablePairMut {
+                            table: table.clone(),
+                            handle_a: remap_op(handle_a),
+                            handle_b: remap_op(handle_b),
+                            callback: func_map[callback],
+                            extra_args: extra_args.iter().map(remap_op).collect(),
+                            span: *span,
+                        },
+                        Statement::TableForEachPairMut {
+                            table,
+                            callback,
+                            extra_args,
+                            span,
+                        } => Statement::TableForEachPairMut {
+                            table: table.clone(),
+                            callback: func_map[callback],
+                            extra_args: extra_args.iter().map(remap_op).collect(),
+                            span: *span,
+                        },
+                        Statement::CapabilityCall {
+                            cap,
+                            method,
+                            args,
+                            dst,
+                            span,
+                        } => Statement::CapabilityCall {
+                            cap: cap.clone(),
+                            method: method.clone(),
+                            args: args.iter().map(remap_op).collect(),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::Assert { cond, code, span } => Statement::Assert {
+                            cond: remap_op(cond),
+                            code: *code,
+                            span: *span,
+                        },
+                        other => other.clone(),
+                    })
+                    .collect(),
+                terminator: match &b.terminator {
+                    Terminator::Branch {
+                        cond,
+                        then_block,
+                        else_block,
+                        span,
+                    } => Terminator::Branch {
+                        cond: remap_op(cond),
+                        then_block: *then_block,
+                        else_block: *else_block,
+                        span: *span,
+                    },
+                    Terminator::SwitchInt {
+                        discr,
+                        targets,
+                        otherwise,
+                        span,
+                    } => Terminator::SwitchInt {
+                        discr: remap_op(discr),
+                        targets: targets.clone(),
+                        otherwise: *otherwise,
+                        span: *span,
+                    },
+                    Terminator::Call {
+                        callee,
+                        args,
+                        dst,
+                        next,
+                        span,
+                    } => Terminator::Call {
+                        callee: remap_op(callee),
+                        args: args.iter().map(remap_op).collect(),
+                        dst: dst.clone(),
+                        next: *next,
+                        span: *span,
+                    },
+                    Terminator::Return { value, span } => Terminator::Return {
+                        value: remap_op(value),
+                        span: *span,
+                    },
+                    other => other.clone(),
+                },
+            })
+            .collect();
+        out.functions.push(nf);
+    }
+
+    out.entry_points = roots
+        .iter()
+        .filter_map(|r| func_map.get(r).copied())
+        .collect();
+
+    let stats = ShakeStats {
+        funcs_before: module.functions.len(),
+        funcs_after: out.functions.len(),
+        globals_before: module.globals.len(),
+        globals_after: out.globals.len(),
+        structs_before: module.structs.len(),
+        structs_after: out.structs.len(),
+        enums_before: module.enums.len(),
+        enums_after: out.enums.len(),
+    };
+    (out, stats)
+}
+
+fn mark_type(
+    module: &Module,
+    ty: &Type,
+    structs: &mut BTreeSet<StructId>,
+    enums: &mut BTreeSet<EnumId>,
+    tts: &mut BTreeSet<ElemTypeId>,
+    tables: &mut BTreeSet<TableId>,
+    sigs: &mut BTreeSet<FuncSigId>,
+) {
+    match ty {
+        Type::Struct(sid) => mark_struct(module, *sid, structs, enums, tts, tables, sigs),
+        Type::Enum(eid) => mark_enum(module, *eid, structs, enums, tts, tables, sigs),
+        Type::Table(etid) => mark_table_type(module, *etid, structs, enums, tts, tables, sigs),
+        Type::Handle(tid) => {
+            if tables.insert(*tid) {
+                if let Some(td) = module.tables.get(tid.index()) {
+                    mark_table_type(module, td.elem_type, structs, enums, tts, tables, sigs);
+                }
+            }
+        }
+        Type::Tuple(elems) => {
+            for e in elems {
+                mark_type(module, e, structs, enums, tts, tables, sigs);
+            }
+        }
+        Type::Array(elem, _) => mark_type(module, elem, structs, enums, tts, tables, sigs),
+        Type::Ref { inner, .. } => mark_type(module, inner, structs, enums, tts, tables, sigs),
+        Type::Slice { elem, .. } => mark_type(module, elem, structs, enums, tts, tables, sigs),
+        Type::Func(sid) if sigs.insert(*sid) => {
+            if let Some(sig) = module.func_sigs.get(sid.index()) {
+                for p in &sig.params {
+                    mark_type(module, p, structs, enums, tts, tables, sigs);
+                }
+                mark_type(module, &sig.ret, structs, enums, tts, tables, sigs);
+            }
+        }
+        Type::Func(_) => {}
+        _ => {}
+    }
+}
+
+fn mark_struct(
+    module: &Module,
+    sid: StructId,
+    structs: &mut BTreeSet<StructId>,
+    enums: &mut BTreeSet<EnumId>,
+    tts: &mut BTreeSet<ElemTypeId>,
+    tables: &mut BTreeSet<TableId>,
+    sigs: &mut BTreeSet<FuncSigId>,
+) {
+    if structs.insert(sid) {
+        if let Some(s) = module.structs.get(sid.index()) {
+            for f in &s.fields {
+                mark_type(module, &f.ty, structs, enums, tts, tables, sigs);
+            }
+        }
+    }
+}
+
+fn mark_enum(
+    module: &Module,
+    eid: EnumId,
+    structs: &mut BTreeSet<StructId>,
+    enums: &mut BTreeSet<EnumId>,
+    tts: &mut BTreeSet<ElemTypeId>,
+    tables: &mut BTreeSet<TableId>,
+    sigs: &mut BTreeSet<FuncSigId>,
+) {
+    if enums.insert(eid) {
+        if let Some(e) = module.enums.get(eid.index()) {
+            for v in &e.variants {
+                for p in &v.payload {
+                    mark_type(module, p, structs, enums, tts, tables, sigs);
+                }
+            }
+        }
+    }
+}
+
+fn mark_table_type(
+    module: &Module,
+    etid: ElemTypeId,
+    structs: &mut BTreeSet<StructId>,
+    enums: &mut BTreeSet<EnumId>,
+    tts: &mut BTreeSet<ElemTypeId>,
+    tables: &mut BTreeSet<TableId>,
+    sigs: &mut BTreeSet<FuncSigId>,
+) {
+    if tts.insert(etid) {
+        if let Some(tt) = module.table_types.get(etid.index()) {
+            mark_type(module, &tt.elem_ty, structs, enums, tts, tables, sigs);
+        }
+    }
+}
+
+fn remap_type(
+    ty: &Type,
+    struct_map: &HashMap<StructId, StructId>,
+    enum_map: &HashMap<EnumId, EnumId>,
+    tt_map: &HashMap<ElemTypeId, ElemTypeId>,
+    table_map: &HashMap<TableId, TableId>,
+    sig_map: &HashMap<FuncSigId, FuncSigId>,
+) -> Type {
+    match ty {
+        Type::Struct(sid) => Type::Struct(struct_map[sid]),
+        Type::Enum(eid) => Type::Enum(enum_map[eid]),
+        Type::Table(etid) => Type::Table(tt_map[etid]),
+        Type::Handle(tid) => Type::Handle(table_map[tid]),
+        Type::Tuple(elems) => Type::Tuple(
+            elems
+                .iter()
+                .map(|e| remap_type(e, struct_map, enum_map, tt_map, table_map, sig_map))
+                .collect(),
+        ),
+        Type::Array(elem, n) => Type::Array(
+            Box::new(remap_type(
+                elem, struct_map, enum_map, tt_map, table_map, sig_map,
+            )),
+            *n,
+        ),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(remap_type(
+                inner, struct_map, enum_map, tt_map, table_map, sig_map,
+            )),
+        },
+        Type::Slice { mutable, elem } => Type::Slice {
+            mutable: *mutable,
+            elem: Box::new(remap_type(
+                elem, struct_map, enum_map, tt_map, table_map, sig_map,
+            )),
+        },
+        Type::Func(sid) => Type::Func(sig_map[sid]),
+        other => other.clone(),
+    }
+}

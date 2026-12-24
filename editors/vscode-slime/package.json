@@ -1,0 +1,65 @@
+{
+  "name": "vscode-slime",
+  "displayName": "Slime Language Support",
+  "description": "Syntax highlighting, language configuration, and zero-dependency LSP client for the Slime systems language.",
+  "version": "0.1.0",
+  "publisher": "slime-lang",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:slime"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "slime",
+        "aliases": [
+          "Slime",
+          "slime"
+        ],
+        "extensions": [
+          ".slime"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "slime",
+        "scopeName": "source.slime",
+        "path": "./syntaxes/slime.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Slime",
+      "properties": {
+        "slime.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Slime Language Server."
+        },
+        "slime.lsp.path": {
+          "type": "string",
+          "default": "slime",
+          "description": "Path to the `slime` (or `slime-lsp`) binary."
+        },
+        "slime.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments passed to `slime.lsp.path` to start the stdio LSP server (use `[]` when pointing directly at `slime-lsp`)."
+        }
+      }
+    }
+  }
+}

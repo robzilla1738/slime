@@ -1,0 +1,1308 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::ir::{
+    BasicBlock, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
+};
+use crate::span::{MirDiagnostic, Span};
+use crate::types::{BlockId, LocalId};
+use crate::verify::place_type;
+
+#[derive(Clone, Debug, Default)]
+pub struct OwnershipReport {
+    pub drops_inserted: usize,
+    pub critical_edges_split: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MoveState {
+    Uninit,
+    Init,
+    Moved,
+    MaybeMoved,
+    PartialMoved(BTreeSet<u32>),
+}
+
+impl MoveState {
+    fn join(&self, other: &Self) -> Self {
+        if self == other {
+            return self.clone();
+        }
+        match (self, other) {
+            (MoveState::Uninit, MoveState::Uninit) => MoveState::Uninit,
+            (MoveState::Init, MoveState::Init) => MoveState::Init,
+            (MoveState::Moved, MoveState::Moved) => MoveState::Moved,
+            (MoveState::Uninit, MoveState::Init) | (MoveState::Init, MoveState::Uninit) => {
+                MoveState::MaybeMoved
+            }
+            (MoveState::MaybeMoved, _) | (_, MoveState::MaybeMoved) => MoveState::MaybeMoved,
+            (MoveState::Moved, MoveState::Init) | (MoveState::Init, MoveState::Moved) => {
+                MoveState::MaybeMoved
+            }
+            (MoveState::Moved, MoveState::Uninit) | (MoveState::Uninit, MoveState::Moved) => {
+                MoveState::Moved
+            }
+            (MoveState::PartialMoved(a), MoveState::PartialMoved(b)) => {
+                MoveState::PartialMoved(a.union(b).copied().collect())
+            }
+            (MoveState::PartialMoved(a), MoveState::Init)
+            | (MoveState::Init, MoveState::PartialMoved(a)) => MoveState::PartialMoved(a.clone()),
+            (MoveState::PartialMoved(_), MoveState::Moved)
+            | (MoveState::Moved, MoveState::PartialMoved(_))
+            | (MoveState::PartialMoved(_), MoveState::Uninit)
+            | (MoveState::Uninit, MoveState::PartialMoved(_)) => MoveState::MaybeMoved,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveBorrow {
+    borrower: LocalId,
+    target: Place,
+    mutable: bool,
+    span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlowState {
+    moves: Vec<MoveState>,
+    borrows: BTreeMap<LocalId, ActiveBorrow>,
+    heap_allocs: BTreeSet<LocalId>,
+}
+
+impl FlowState {
+    fn entry_for(func: &Function) -> Self {
+        let mut moves = vec![MoveState::Uninit; func.locals.len()];
+        for m in moves.iter_mut().take(func.param_count) {
+            *m = MoveState::Init;
+        }
+        Self {
+            moves,
+            borrows: BTreeMap::new(),
+            heap_allocs: BTreeSet::new(),
+        }
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        let moves = self
+            .moves
+            .iter()
+            .zip(&other.moves)
+            .map(|(a, b)| a.join(b))
+            .collect();
+        let mut borrows = self.borrows.clone();
+        for (k, v) in &other.borrows {
+            borrows.entry(*k).or_insert_with(|| v.clone());
+        }
+        let heap_allocs = self
+            .heap_allocs
+            .union(&other.heap_allocs)
+            .copied()
+            .collect();
+        Self {
+            moves,
+            borrows,
+            heap_allocs,
+        }
+    }
+}
+
+/// Checks whether two memory places can overlap/alias.
+/// Distinct static struct/tuple fields and distinct enum downcast variants are disjoint.
+/// Dynamic array indices conservatively overlap.
+pub fn places_conflict(a: &Place, b: &Place) -> bool {
+    if a.local != b.local {
+        return false;
+    }
+    for (pa, pb) in a.projections.iter().zip(&b.projections) {
+        match (pa, pb) {
+            (Projection::Field(i), Projection::Field(j)) if i != j => return false,
+            (Projection::Downcast(v1), Projection::Downcast(v2)) if v1 != v2 => return false,
+            (Projection::Field(i), Projection::Field(j)) if i == j => {}
+            (Projection::Downcast(v1), Projection::Downcast(v2)) if v1 == v2 => {}
+            (Projection::Deref, Projection::Deref) => {}
+            (Projection::Index(_), Projection::Index(_)) => return true,
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn operand_places(op: &Operand, out: &mut Vec<Place>) {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => out.push(p.clone()),
+        Operand::Const(_) | Operand::FuncRef(_) => {}
+    }
+}
+
+fn place_read_locals(p: &Place, out: &mut BTreeSet<LocalId>) {
+    out.insert(p.local);
+    for proj in &p.projections {
+        if let Projection::Index(idx) = proj {
+            out.insert(*idx);
+        }
+    }
+}
+
+fn add_op_locals(op: &Operand, uses: &mut BTreeSet<LocalId>) {
+    if let Operand::Copy(p) | Operand::Move(p) = op {
+        place_read_locals(p, uses);
+    }
+}
+
+fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
+    let mut uses = BTreeSet::new();
+    let mut def = None;
+    match stmt {
+        Statement::Assign { place, rvalue, .. } => {
+            if place.is_plain_local() {
+                def = Some(place.local);
+            } else {
+                place_read_locals(place, &mut uses);
+            }
+            match rvalue {
+                Rvalue::Use(op)
+                | Rvalue::UnaryOp { operand: op, .. }
+                | Rvalue::Cast { operand: op, .. } => add_op_locals(op, &mut uses),
+                Rvalue::Borrow { place: bp, .. } | Rvalue::EnumTag(bp) | Rvalue::Len(bp) => {
+                    place_read_locals(bp, &mut uses)
+                }
+                Rvalue::BinaryOp { lhs, rhs, .. } => {
+                    add_op_locals(lhs, &mut uses);
+                    add_op_locals(rhs, &mut uses);
+                }
+                Rvalue::Aggregate { operands, .. } => {
+                    for op in operands {
+                        add_op_locals(op, &mut uses);
+                    }
+                }
+                Rvalue::ReadGlobal(_) => {}
+                Rvalue::TableNew { capacity, .. } => add_op_locals(capacity, &mut uses),
+                Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
+                Rvalue::TableContains { table, handle }
+                | Rvalue::TableGet { table, handle }
+                | Rvalue::TableGetMut { table, handle } => {
+                    place_read_locals(table, &mut uses);
+                    add_op_locals(handle, &mut uses);
+                }
+                Rvalue::TableInsert { table, value }
+                | Rvalue::TableTryInsert { table, value, .. } => {
+                    place_read_locals(table, &mut uses);
+                    add_op_locals(value, &mut uses);
+                }
+                Rvalue::TableGetAt { table, dense_index }
+                | Rvalue::TableHandleAt { table, dense_index } => {
+                    place_read_locals(table, &mut uses);
+                    add_op_locals(dense_index, &mut uses);
+                }
+                Rvalue::Alloc { count, .. } => add_op_locals(count, &mut uses),
+            }
+        }
+        Statement::WriteGlobal { value, .. } => add_op_locals(value, &mut uses),
+        Statement::TableReserve {
+            table, additional, ..
+        } => {
+            place_read_locals(table, &mut uses);
+            add_op_locals(additional, &mut uses);
+        }
+        Statement::TableSet {
+            table,
+            handle,
+            value,
+            ..
+        } => {
+            place_read_locals(table, &mut uses);
+            add_op_locals(handle, &mut uses);
+            add_op_locals(value, &mut uses);
+        }
+        Statement::TableSetAt {
+            table,
+            dense_index,
+            value,
+            ..
+        } => {
+            place_read_locals(table, &mut uses);
+            add_op_locals(dense_index, &mut uses);
+            add_op_locals(value, &mut uses);
+        }
+        Statement::TableRemove {
+            table, handle, dst, ..
+        }
+        | Statement::TableSwapRemove {
+            table, handle, dst, ..
+        } => {
+            place_read_locals(table, &mut uses);
+            add_op_locals(handle, &mut uses);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
+            }
+        }
+        Statement::TableRetainMut {
+            table, extra_args, ..
+        }
+        | Statement::TableForEachPairMut {
+            table, extra_args, ..
+        } => {
+            place_read_locals(table, &mut uses);
+            for a in extra_args {
+                add_op_locals(a, &mut uses);
+            }
+        }
+        Statement::TablePairMut {
+            table,
+            handle_a,
+            handle_b,
+            extra_args,
+            ..
+        } => {
+            place_read_locals(table, &mut uses);
+            add_op_locals(handle_a, &mut uses);
+            add_op_locals(handle_b, &mut uses);
+            for a in extra_args {
+                add_op_locals(a, &mut uses);
+            }
+        }
+        Statement::CapabilityCall { args, dst, .. } => {
+            for a in args {
+                add_op_locals(a, &mut uses);
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
+            }
+        }
+        Statement::Drop { place, .. } => place_read_locals(place, &mut uses),
+        Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
+            def = Some(*local);
+        }
+        Statement::Assert { cond, .. } => add_op_locals(cond, &mut uses),
+        Statement::Nop { .. } => {}
+    }
+    (uses, def)
+}
+
+fn term_uses_and_def(term: &Terminator) -> (BTreeSet<LocalId>, Option<LocalId>) {
+    let mut uses = BTreeSet::new();
+    let mut def = None;
+    let mut add_op = |op: &Operand| {
+        if let Operand::Copy(p) | Operand::Move(p) = op {
+            place_read_locals(p, &mut uses);
+        }
+    };
+    match term {
+        Terminator::Branch { cond, .. } => add_op(cond),
+        Terminator::SwitchInt { discr, .. } => add_op(discr),
+        Terminator::Call {
+            callee, args, dst, ..
+        } => {
+            add_op(callee);
+            for a in args {
+                add_op(a);
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
+            }
+        }
+        Terminator::Return { value, .. } => add_op(value),
+        Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+    }
+    (uses, def)
+}
+
+struct Liveness {
+    live_in: Vec<BTreeSet<LocalId>>,
+    live_after_stmt: Vec<Vec<BTreeSet<LocalId>>>,
+    live_before_term: Vec<BTreeSet<LocalId>>,
+}
+
+fn compute_liveness(func: &Function) -> Liveness {
+    let n = func.blocks.len();
+    let mut live_in = vec![BTreeSet::new(); n];
+    let mut live_out = vec![BTreeSet::new(); n];
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let mut out = BTreeSet::new();
+            for succ in func.blocks[b].terminator.successors() {
+                out.extend(&live_in[succ.index()]);
+            }
+            let mut cur = out.clone();
+            let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
+            if let Some(d) = t_def {
+                cur.remove(&d);
+            }
+            cur.extend(t_uses);
+
+            for stmt in func.blocks[b].stmts.iter().rev() {
+                let (s_uses, s_def) = stmt_uses_and_def(stmt);
+                if let Some(d) = s_def {
+                    cur.remove(&d);
+                }
+                cur.extend(s_uses);
+            }
+
+            if out != live_out[b] || cur != live_in[b] {
+                live_out[b] = out;
+                live_in[b] = cur;
+                changed = true;
+            }
+        }
+    }
+
+    let mut live_after_stmt = Vec::with_capacity(n);
+    let mut live_before_term = Vec::with_capacity(n);
+    for b in 0..n {
+        let mut cur = live_out[b].clone();
+        let (t_uses, t_def) = term_uses_and_def(&func.blocks[b].terminator);
+        if let Some(d) = t_def {
+            cur.remove(&d);
+        }
+        cur.extend(t_uses);
+        live_before_term.push(cur.clone());
+
+        let stmts = &func.blocks[b].stmts;
+        let mut after = vec![BTreeSet::new(); stmts.len()];
+        for i in (0..stmts.len()).rev() {
+            after[i] = cur.clone();
+            let (s_uses, s_def) = stmt_uses_and_def(&stmts[i]);
+            if let Some(d) = s_def {
+                cur.remove(&d);
+            }
+            cur.extend(s_uses);
+        }
+        live_after_stmt.push(after);
+    }
+
+    Liveness {
+        live_in,
+        live_after_stmt,
+        live_before_term,
+    }
+}
+
+/// Checks ownership (no use-after-move, no copy of non-copy types, no move out
+/// of borrow), enforces the Law of Exclusivity (rejects overlapping mutable/shared
+/// borrows and conflicting call arguments with NLL precision), and inserts
+/// deterministic RAII `Statement::Drop` instructions on overwrites, `StorageDead`,
+/// `Return`, and asymmetric CFG merge edges.
+pub fn check_and_insert_drops(module: &mut Module) -> Result<OwnershipReport, Vec<MirDiagnostic>> {
+    let mut diags = Vec::new();
+    let mut report = OwnershipReport::default();
+
+    let func_count = module.functions.len();
+    for fi in 0..func_count {
+        // Check against immutable snapshot of module for type/copy/drop queries.
+        let (func_diags, plan) = {
+            let func = &module.functions[fi];
+            analyze_function(module, func)
+        };
+        if !func_diags.is_empty() {
+            diags.extend(func_diags);
+            continue;
+        }
+        if let Some(plan) = plan {
+            apply_drop_plan(&mut module.functions[fi], plan, &mut report);
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(report)
+    } else {
+        Err(diags)
+    }
+}
+
+struct DropPlan {
+    /// Insert `Drop(local)` immediately before statement index `stmt_idx` in block `block_idx`.
+    before_stmt: Vec<(usize, usize, LocalId, Span)>,
+    /// Insert `Drop(local)` right before the terminator of block `block_idx`.
+    before_term: Vec<(usize, LocalId, Span)>,
+    /// Insert `Drop(local)` along CFG edge `(pred, succ)`.
+    on_edge: Vec<(usize, usize, LocalId, Span)>,
+}
+
+fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Option<DropPlan>) {
+    let mut diags = Vec::new();
+    if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
+        return (diags, None);
+    }
+
+    let liveness = compute_liveness(func);
+    let n = func.blocks.len();
+    let mut in_states: Vec<Option<FlowState>> = vec![None; n];
+    let mut out_states: Vec<Option<FlowState>> = vec![None; n];
+    in_states[func.entry_block.index()] = Some(FlowState::entry_for(func));
+
+    // Fixpoint dataflow without emitting duplicates (emit diagnostics on final pass!).
+    let mut worklist = vec![func.entry_block.index()];
+    let mut iters = 0usize;
+    let max_iters = n.saturating_mul(16).max(32);
+    while let Some(b) = worklist.pop() {
+        iters += 1;
+        if iters > max_iters {
+            break;
+        }
+        let Some(mut state) = in_states[b].clone() else {
+            continue;
+        };
+        prune_dead_borrows(&mut state, &liveness.live_in[b]);
+        let mut dummy = Vec::new();
+        transfer_block(module, func, b, &mut state, &liveness, &mut dummy, None);
+        out_states[b] = Some(state.clone());
+
+        for succ in func.blocks[b].terminator.successors() {
+            let s = succ.index();
+            let next = match &in_states[s] {
+                None => Some(state.clone()),
+                Some(existing) => {
+                    let joined = existing.join(&state);
+                    if joined != *existing {
+                        Some(joined)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(updated) = next {
+                in_states[s] = Some(updated);
+                if !worklist.contains(&s) {
+                    worklist.push(s);
+                }
+            }
+        }
+    }
+
+    // Final pass: collect exact diagnostics and drop insertion plan.
+    let mut plan = DropPlan {
+        before_stmt: Vec::new(),
+        before_term: Vec::new(),
+        on_edge: Vec::new(),
+    };
+
+    for b in 0..n {
+        let Some(mut state) = in_states[b].clone() else {
+            continue;
+        };
+        prune_dead_borrows(&mut state, &liveness.live_in[b]);
+        transfer_block(
+            module,
+            func,
+            b,
+            &mut state,
+            &liveness,
+            &mut diags,
+            Some(&mut plan),
+        );
+
+        // Edge drops for locals initialized on exit from `b` but moved/maybe-moved on entry to `succ`.
+        for succ in func.blocks[b].terminator.successors() {
+            let s = succ.index();
+            if let Some(ref succ_in) = in_states[s] {
+                // Only needed when `succ_in` is MaybeMoved/Moved while `b`'s exit is Init.
+                for l_idx in (0..func.locals.len()).rev() {
+                    let lid = LocalId(l_idx as u32);
+                    let needs_drop =
+                        module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(&lid);
+                    if !needs_drop {
+                        continue;
+                    }
+                    if state.moves[l_idx] == MoveState::Init
+                        && matches!(succ_in.moves[l_idx], MoveState::Moved | MoveState::MaybeMoved)
+                        && !liveness.live_in[s].contains(&lid)
+                    {
+                        plan.on_edge.push((b, s, lid, func.blocks[b].terminator.span()));
+                    }
+                }
+            }
+        }
+    }
+
+    if diags.is_empty() {
+        (diags, Some(plan))
+    } else {
+        (diags, None)
+    }
+}
+
+fn prune_dead_borrows(state: &mut FlowState, live: &BTreeSet<LocalId>) {
+    state.borrows.retain(|borrower, _| live.contains(borrower));
+}
+
+fn transfer_block(
+    module: &Module,
+    func: &Function,
+    b: usize,
+    state: &mut FlowState,
+    liveness: &Liveness,
+    diags: &mut Vec<MirDiagnostic>,
+    mut plan: Option<&mut DropPlan>,
+) {
+    let block = &func.blocks[b];
+    for (si, stmt) in block.stmts.iter().enumerate() {
+        check_stmt(
+            module,
+            func,
+            b,
+            si,
+            stmt,
+            state,
+            diags,
+            plan.as_deref_mut(),
+        );
+        prune_dead_borrows(state, &liveness.live_after_stmt[b][si]);
+    }
+
+    // Terminator checks + Return RAII drops.
+    check_terminator(
+        module,
+        func,
+        b,
+        &block.terminator,
+        state,
+        diags,
+        plan,
+    );
+    prune_dead_borrows(state, &liveness.live_before_term[b]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stmt(
+    module: &Module,
+    func: &Function,
+    b: usize,
+    si: usize,
+    stmt: &Statement,
+    state: &mut FlowState,
+    diags: &mut Vec<MirDiagnostic>,
+    plan: Option<&mut DropPlan>,
+) {
+    let err = |code: &'static str, msg: String, span: Span| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    let span = stmt.span();
+
+    match stmt {
+        Statement::Assign {
+            place,
+            rvalue,
+            span,
+        } => {
+            // Check RHS reads/moves/borrows first.
+            let mut new_borrow: Option<ActiveBorrow> = None;
+            let mut is_alloc = false;
+
+            match rvalue {
+                Rvalue::Use(op)
+                | Rvalue::UnaryOp { operand: op, .. }
+                | Rvalue::Cast { operand: op, .. } => check_operand(module, func, op, state, *span, diags),
+                Rvalue::BinaryOp { lhs, rhs, .. } => {
+                    check_operand(module, func, lhs, state, *span, diags);
+                    check_operand(module, func, rhs, state, *span, diags);
+                }
+                Rvalue::Aggregate { operands, .. } => {
+                    for op in operands {
+                        check_operand(module, func, op, state, *span, diags);
+                    }
+                }
+                Rvalue::Borrow {
+                    mutable,
+                    place: target,
+                } => {
+                    check_place_initialized(func, target, state, *span, diags);
+                    check_borrow_exclusivity(func, target, *mutable, state, *span, diags);
+                    if place.is_plain_local() {
+                        new_borrow = Some(ActiveBorrow {
+                            borrower: place.local,
+                            target: target.clone(),
+                            mutable: *mutable,
+                            span: *span,
+                        });
+                    }
+                }
+                Rvalue::EnumTag(p) | Rvalue::Len(p) | Rvalue::TableLen { table: p } => {
+                    check_place_initialized(func, p, state, *span, diags);
+                    check_read_exclusivity(func, p, state, *span, diags);
+                }
+                Rvalue::ReadGlobal(_) => {}
+                Rvalue::TableNew { capacity, .. } => {
+                    check_operand(module, func, capacity, state, *span, diags);
+                }
+                Rvalue::TableContains { table, handle }
+                | Rvalue::TableGet { table, handle } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, state, *span, diags);
+                    check_operand(module, func, handle, state, *span, diags);
+                }
+                Rvalue::TableGetMut { table, handle } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_operand(module, func, handle, state, *span, diags);
+                    check_borrow_exclusivity(func, table, true, state, *span, diags);
+                    if place.is_plain_local() {
+                        new_borrow = Some(ActiveBorrow {
+                            borrower: place.local,
+                            target: table.clone(),
+                            mutable: true,
+                            span: *span,
+                        });
+                    }
+                }
+                Rvalue::TableInsert { table, value }
+                | Rvalue::TableTryInsert { table, value, .. } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_write_exclusivity(func, table, state, *span, diags);
+                    check_operand(module, func, value, state, *span, diags);
+                }
+                Rvalue::TableGetAt { table, dense_index }
+                | Rvalue::TableHandleAt { table, dense_index } => {
+                    check_place_initialized(func, table, state, *span, diags);
+                    check_read_exclusivity(func, table, state, *span, diags);
+                    check_operand(module, func, dense_index, state, *span, diags);
+                }
+                Rvalue::Alloc { count, .. } => {
+                    check_operand(module, func, count, state, *span, diags);
+                    is_alloc = true;
+                }
+            }
+
+            // Now update LHS.
+            if place.is_plain_local() {
+                let l_idx = place.local.index();
+                // Overwriting a previously initialized owning local drops the old value deterministically.
+                let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
+                    || state.heap_allocs.contains(&place.local);
+                if needs_drop && state.moves[l_idx] == MoveState::Init {
+                    if let Some(p) = plan {
+                        p.before_stmt.push((b, si, place.local, *span));
+                    }
+                }
+                // Ending previous borrow held by `place.local`.
+                state.borrows.remove(&place.local);
+                // Reject writing to a plain local that is currently borrowed by another live ref.
+                check_write_exclusivity(func, place, state, *span, diags);
+                state.moves[l_idx] = MoveState::Init;
+                if is_alloc {
+                    state.heap_allocs.insert(place.local);
+                } else {
+                    state.heap_allocs.remove(&place.local);
+                }
+                if let Some(brw) = new_borrow {
+                    state.borrows.insert(place.local, brw);
+                }
+            } else {
+                // Writing through a field/index/deref projection.
+                // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
+                // not conflicting with `r`'s own target borrow!
+                check_write_exclusivity(func, place, state, *span, diags);
+                // Re-initializing a moved field restores it if PartialMoved.
+                if let [Projection::Field(k)] = place.projections.as_slice() {
+                    if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
+                        set.remove(k);
+                        if set.is_empty() {
+                            state.moves[place.local.index()] = MoveState::Init;
+                        }
+                    }
+                }
+            }
+        }
+        Statement::WriteGlobal { value, span, .. } => {
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableReserve {
+            table,
+            additional,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, additional, state, *span, diags);
+        }
+        Statement::TableSet {
+            table,
+            handle,
+            value,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableSetAt {
+            table,
+            dense_index,
+            value,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, dense_index, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::TableRemove {
+            table,
+            handle,
+            dst,
+            span,
+        }
+        | Statement::TableSwapRemove {
+            table,
+            handle,
+            dst,
+            span,
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    state.moves[d.local.index()] = MoveState::Init;
+                }
+            }
+        }
+        Statement::TableRetainMut {
+            table,
+            extra_args,
+            span,
+            ..
+        }
+        | Statement::TableForEachPairMut {
+            table,
+            extra_args,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                let mut ps = Vec::new();
+                operand_places(ea, &mut ps);
+                for p in ps {
+                    if let Some(brw) = state.borrows.get(&p.local) {
+                        if places_conflict(&brw.target, table) {
+                            diags.push(err(
+                                "E_ALIAS_CONFLICT",
+                                format!(
+                                    "table callback extra arg `{}` aliases exclusively borrowed table",
+                                    func.locals[p.local.index()].name
+                                ),
+                                *span,
+                            ));
+                        }
+                    } else if places_conflict(&p, table) {
+                        diags.push(err(
+                            "E_ALIAS_CONFLICT",
+                            "table callback extra arg aliases exclusively borrowed table".to_string(),
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        Statement::TablePairMut {
+            table,
+            handle_a,
+            handle_b,
+            extra_args,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, table, state, *span, diags);
+            check_write_exclusivity(func, table, state, *span, diags);
+            check_operand(module, func, handle_a, state, *span, diags);
+            check_operand(module, func, handle_b, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                let mut ps = Vec::new();
+                operand_places(ea, &mut ps);
+                for p in ps {
+                    if let Some(brw) = state.borrows.get(&p.local) {
+                        if places_conflict(&brw.target, table) {
+                            diags.push(err(
+                                "E_ALIAS_CONFLICT",
+                                format!(
+                                    "table pair_mut extra arg `{}` aliases exclusively borrowed table",
+                                    func.locals[p.local.index()].name
+                                ),
+                                *span,
+                            ));
+                        }
+                    } else if places_conflict(&p, table) {
+                        diags.push(err(
+                            "E_ALIAS_CONFLICT",
+                            "table pair_mut extra arg aliases exclusively borrowed table".to_string(),
+                            *span,
+                        ));
+                    }
+                }
+            }
+        }
+        Statement::CapabilityCall {
+            args, dst, span, ..
+        } => {
+            for a in args {
+                check_operand(module, func, a, state, *span, diags);
+            }
+            check_call_arg_aliasing(func, args, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    state.moves[d.local.index()] = MoveState::Init;
+                }
+            }
+        }
+        Statement::Drop { place, span } => {
+            if place.is_plain_local() {
+                check_write_exclusivity(func, place, state, *span, diags);
+                state.moves[place.local.index()] = MoveState::Moved;
+                state.borrows.remove(&place.local);
+                state.heap_allocs.remove(&place.local);
+            }
+        }
+        Statement::StorageLive { local, .. } => {
+            state.moves[local.index()] = MoveState::Uninit;
+            state.borrows.remove(local);
+            state.heap_allocs.remove(local);
+        }
+        Statement::StorageDead { local, span } => {
+            let l_idx = local.index();
+            let needs_drop =
+                module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
+            if needs_drop && state.moves[l_idx] == MoveState::Init {
+                if let Some(p) = plan {
+                    p.before_stmt.push((b, si, *local, *span));
+                }
+            }
+            state.moves[l_idx] = MoveState::Uninit;
+            state.borrows.remove(local);
+            state.heap_allocs.remove(local);
+        }
+        Statement::Assert { cond, span, .. } => {
+            check_operand(module, func, cond, state, *span, diags);
+        }
+        Statement::Nop { .. } => {}
+    }
+    let _ = span;
+}
+
+fn check_terminator(
+    module: &Module,
+    func: &Function,
+    b: usize,
+    term: &Terminator,
+    state: &mut FlowState,
+    diags: &mut Vec<MirDiagnostic>,
+    plan: Option<&mut DropPlan>,
+) {
+    match term {
+        Terminator::Branch { cond, span, .. } => {
+            check_operand(module, func, cond, state, *span, diags);
+        }
+        Terminator::SwitchInt { discr, span, .. } => {
+            check_operand(module, func, discr, state, *span, diags);
+        }
+        Terminator::Call {
+            callee,
+            args,
+            dst,
+            span,
+            ..
+        } => {
+            check_operand(module, func, callee, state, *span, diags);
+            check_call_arg_aliasing(func, args, state, *span, diags);
+            for a in args {
+                check_operand(module, func, a, state, *span, diags);
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    let l_idx = d.local.index();
+                    let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
+                        || state.heap_allocs.contains(&d.local);
+                    if needs_drop && state.moves[l_idx] == MoveState::Init {
+                        if let Some(p) = plan {
+                            p.before_term.push((b, d.local, *span));
+                        }
+                    }
+                    state.borrows.remove(&d.local);
+                    state.moves[l_idx] = MoveState::Init;
+                }
+            }
+        }
+        Terminator::Return { value, span } => {
+            check_operand(module, func, value, state, *span, diags);
+            // Deterministic LIFO RAII drop of all remaining initialized owning locals.
+            if let Some(p) = plan {
+                for l_idx in (0..func.locals.len()).rev() {
+                    let lid = LocalId(l_idx as u32);
+                    let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
+                        || state.heap_allocs.contains(&lid);
+                    if needs_drop && state.moves[l_idx] == MoveState::Init {
+                        p.before_term.push((b, lid, *span));
+                    }
+                }
+            }
+        }
+        Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+    }
+}
+
+fn check_operand(
+    module: &Module,
+    func: &Function,
+    op: &Operand,
+    state: &mut FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let err = |code: &'static str, msg: String| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    match op {
+        Operand::Const(_) | Operand::FuncRef(_) => {}
+        Operand::Copy(place) => {
+            check_place_initialized(func, place, state, span, diags);
+            check_read_exclusivity(func, place, state, span, diags);
+            if let Ok((ty, _)) = place_type(module, func, place) {
+                if !module.is_type_copy(&ty) {
+                    diags.push(err(
+                        "E_COPY_NON_COPY",
+                        format!(
+                            "cannot copy non-@copy value `{}` of type {:?}",
+                            func.locals[place.local.index()].name, ty
+                        ),
+                    ));
+                }
+            }
+        }
+        Operand::Move(place) => {
+            check_place_initialized(func, place, state, span, diags);
+            if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
+                diags.push(err(
+                    "E_MOVE_OUT_OF_BORROW",
+                    format!(
+                        "cannot move out of borrowed place `{}`",
+                        func.locals[place.local.index()].name
+                    ),
+                ));
+                return;
+            }
+            if let Ok((ty, _)) = place_type(module, func, place) {
+                if module.is_type_copy(&ty) {
+                    check_read_exclusivity(func, place, state, span, diags);
+                    return;
+                }
+            }
+            check_write_exclusivity(func, place, state, span, diags);
+            if place.is_plain_local() {
+                state.moves[place.local.index()] = MoveState::Moved;
+                state.heap_allocs.remove(&place.local);
+            } else if let [Projection::Field(k)] = place.projections.as_slice() {
+                let entry = &mut state.moves[place.local.index()];
+                match entry {
+                    MoveState::Init => {
+                        let mut set = BTreeSet::new();
+                        set.insert(*k);
+                        *entry = MoveState::PartialMoved(set);
+                    }
+                    MoveState::PartialMoved(ref mut set) => {
+                        set.insert(*k);
+                    }
+                    _ => {}
+                }
+            } else {
+                state.moves[place.local.index()] = MoveState::Moved;
+            }
+        }
+    }
+}
+
+fn check_place_initialized(
+    func: &Function,
+    place: &Place,
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let err = |code: &'static str, msg: String| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    let name = &func.locals[place.local.index()].name;
+    match &state.moves[place.local.index()] {
+        MoveState::Init => {}
+        MoveState::Uninit => diags.push(err(
+            "E_USE_UNINIT",
+            format!("use of possibly uninitialized local `{}`", name),
+        )),
+        MoveState::Moved => diags.push(err(
+            "E_USE_AFTER_MOVE",
+            format!("use of moved value `{}`", name),
+        )),
+        MoveState::MaybeMoved => diags.push(err(
+            "E_USE_AFTER_MOVE",
+            format!("use of possibly moved value `{}`", name),
+        )),
+        MoveState::PartialMoved(set) => {
+            if place.projections.is_empty() {
+                diags.push(err(
+                    "E_USE_AFTER_MOVE",
+                    format!("use of partially moved value `{}`", name),
+                ));
+            } else if let Some(Projection::Field(k)) = place.projections.first() {
+                if set.contains(k) {
+                    diags.push(err(
+                        "E_USE_AFTER_MOVE",
+                        format!("use of moved field {}.{}", name, k),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn check_borrow_exclusivity(
+    func: &Function,
+    target: &Place,
+    mutable: bool,
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    for brw in state.borrows.values() {
+        if places_conflict(&brw.target, target) && (mutable || brw.mutable) {
+            let kind = if mutable { "mutable" } else { "shared" };
+            let other = if brw.mutable { "mutable" } else { "shared" };
+            diags.push(
+                MirDiagnostic::error(
+                    "E_ALIAS_CONFLICT",
+                    format!(
+                        "cannot take {} borrow of `{}` while an active {} borrow `{}` overlaps it",
+                        kind,
+                        func.locals[target.local.index()].name,
+                        other,
+                        func.locals[brw.borrower.index()].name
+                    ),
+                    span,
+                )
+                .with_func(&func.name)
+                .with_note(format!("previous borrow created at {}", brw.span)),
+            );
+        }
+    }
+}
+
+fn check_read_exclusivity(
+    func: &Function,
+    place: &Place,
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    // Accessing through a borrowing local itself (e.g. `*r`) is allowed.
+    if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
+        return;
+    }
+    for brw in state.borrows.values() {
+        if brw.borrower == place.local && place.is_plain_local() {
+            continue;
+        }
+        if brw.mutable && places_conflict(&brw.target, place) {
+            diags.push(
+                MirDiagnostic::error(
+                    "E_ALIAS_CONFLICT",
+                    format!(
+                        "cannot read `{}` while exclusively borrowed by `{}`",
+                        func.locals[place.local.index()].name,
+                        func.locals[brw.borrower.index()].name
+                    ),
+                    span,
+                )
+                .with_func(&func.name)
+                .with_note(format!("mutable borrow created at {}", brw.span)),
+            );
+        }
+    }
+}
+
+fn check_write_exclusivity(
+    func: &Function,
+    place: &Place,
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    if place.projections.first() == Some(&Projection::Deref) && state.borrows.contains_key(&place.local) {
+        return;
+    }
+    for brw in state.borrows.values() {
+        if places_conflict(&brw.target, place) {
+            let kind = if brw.mutable { "mutable" } else { "shared" };
+            diags.push(
+                MirDiagnostic::error(
+                    "E_ALIAS_CONFLICT",
+                    format!(
+                        "cannot mutate or move `{}` while active {} borrow `{}` overlaps it",
+                        func.locals[place.local.index()].name,
+                        kind,
+                        func.locals[brw.borrower.index()].name
+                    ),
+                    span,
+                )
+                .with_func(&func.name)
+                .with_note(format!("borrow created at {}", brw.span)),
+            );
+        }
+    }
+}
+
+fn check_call_arg_aliasing(
+    func: &Function,
+    args: &[Operand],
+    state: &FlowState,
+    span: Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let resolved: Vec<Option<(Place, bool)>> = args
+        .iter()
+        .map(|arg| match arg {
+            Operand::Copy(p) | Operand::Move(p) => {
+                if p.is_plain_local() {
+                    if let Some(brw) = state.borrows.get(&p.local) {
+                        return Some((brw.target.clone(), brw.mutable));
+                    }
+                }
+                Some((p.clone(), false))
+            }
+            _ => None,
+        })
+        .collect();
+
+    for i in 0..resolved.len() {
+        for j in (i + 1)..resolved.len() {
+            if let (Some((ref pi, mi)), Some((ref pj, mj))) = (&resolved[i], &resolved[j]) {
+                if (*mi || *mj) && places_conflict(pi, pj) {
+                    diags.push(
+                        MirDiagnostic::error(
+                            "E_ALIAS_CONFLICT",
+                            format!(
+                                "call arguments {} and {} violate Law of Exclusivity (overlapping mutable access to `{}`)",
+                                i,
+                                j,
+                                func.locals[pi.local.index()].name
+                            ),
+                            span,
+                        )
+                        .with_func(&func.name),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipReport) {
+    // 1. Insert before-stmt drops in reverse statement order per block so indices stay valid.
+    let mut by_block: HashMap<usize, Vec<(usize, LocalId, Span)>> = HashMap::new();
+    for (b, si, l, span) in plan.before_stmt {
+        by_block.entry(b).or_default().push((si, l, span));
+    }
+    for (b, mut items) in by_block {
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (si, lid, span) in items {
+            func.blocks[b].stmts.insert(
+                si,
+                Statement::Drop {
+                    place: Place::local(lid),
+                    span,
+                },
+            );
+            report.drops_inserted += 1;
+        }
+    }
+
+    // 2. Insert before-term drops (for Return and Call dst overwrites).
+    for (b, lid, span) in plan.before_term {
+        func.blocks[b].stmts.push(Statement::Drop {
+            place: Place::local(lid),
+            span,
+        });
+        report.drops_inserted += 1;
+    }
+
+    // 3. Insert edge drops (splitting critical edges if predecessor has multiple successors).
+    let mut edge_groups: BTreeMap<(usize, usize), Vec<(LocalId, Span)>> = BTreeMap::new();
+    for (pred, succ, lid, span) in plan.on_edge {
+        edge_groups.entry((pred, succ)).or_default().push((lid, span));
+    }
+    for ((pred, succ), drops) in edge_groups {
+        let succ_count = func.blocks[pred].terminator.successors().len();
+        if succ_count == 1 {
+            for (lid, span) in drops {
+                func.blocks[pred].stmts.push(Statement::Drop {
+                    place: Place::local(lid),
+                    span,
+                });
+                report.drops_inserted += 1;
+            }
+        } else {
+            let new_bid = BlockId(func.blocks.len() as u32);
+            let mut stmts = Vec::with_capacity(drops.len());
+            for (lid, span) in drops {
+                stmts.push(Statement::Drop {
+                    place: Place::local(lid),
+                    span,
+                });
+                report.drops_inserted += 1;
+            }
+            func.blocks.push(BasicBlock {
+                id: new_bid,
+                stmts,
+                terminator: Terminator::Goto(BlockId(succ as u32)),
+            });
+            redirect_successor(&mut func.blocks[pred].terminator, BlockId(succ as u32), new_bid);
+            report.critical_edges_split += 1;
+        }
+    }
+}
+
+fn redirect_successor(term: &mut Terminator, from: BlockId, to: BlockId) {
+    match term {
+        Terminator::Goto(b) if *b == from => *b = to,
+        Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            if *then_block == from {
+                *then_block = to;
+            }
+            if *else_block == from {
+                *else_block = to;
+            }
+        }
+        Terminator::SwitchInt {
+            targets, otherwise, ..
+        } => {
+            for (_, b) in targets.iter_mut() {
+                if *b == from {
+                    *b = to;
+                }
+            }
+            if *otherwise == from {
+                *otherwise = to;
+            }
+        }
+        Terminator::Call { next, .. } if *next == from => *next = to,
+        _ => {}
+    }
+}

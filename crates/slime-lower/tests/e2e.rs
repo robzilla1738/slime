@@ -1,0 +1,480 @@
+//! End-to-end integration tests compiling REAL `.slime` source through:
+//! `slime-syntax -> slime-hir -> slime-check -> slime-lower -> {slime-mir, slime-gpu, slime-interop}`
+//! and executing compiled MIR differentially across `slime-vm`, `slime-llvm` native (`-O3`),
+//! and freestanding `wasm32-unknown-unknown` in Node.js!
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
+use slime_interop::{
+    emit_c_header, emit_mjs_wrapper, emit_ts_declarations, evaluate_budgets, parse_wasm_size,
+    CEmitOptions, TsEmitOptions,
+};
+use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+use slime_lower::{compile_to_gpu, compile_to_interop, compile_to_mir};
+use slime_mir::{verify_all, TrapCode};
+use slime_vm::{Value, Vm, VmError};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("slime_lower_{label}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_node_wasm(wasm_path: &Path, func: &str, args: &[i64]) -> (i32, i32) {
+    let arg_list = args
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "const fs = require('fs');\n\
+         const bytes = fs.readFileSync({:?});\n\
+         WebAssembly.instantiate(bytes, {{}}).then(({{ instance }}) => {{\n\
+           const ex = instance.exports;\n\
+           let res = 0;\n\
+           try {{ res = ex[{:?}]({arg_list}); }} catch (_err) {{}}\n\
+           const trapPtr = ex.__slime_trap_code ? ex.__slime_trap_code.value : -1;\n\
+           const trap = (trapPtr >= 0 && ex.memory) ? new DataView(ex.memory.buffer).getInt32(trapPtr, true) : 0;\n\
+           console.log(`${{trap}}|${{res}}`);\n\
+         }}).catch((e) => {{ console.error(e); process.exit(2); }});",
+        wasm_path.display().to_string(),
+        func
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .expect("node should run");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (trap, val) = line.split_once('|').expect("trap|val output");
+    (trap.parse().expect("trap int"), val.parse().expect("val int"))
+}
+
+fn run_native_bin(bin_path: &Path, args: &[i64]) -> (i32, i32) {
+    let mut cmd = Command::new(bin_path);
+    for a in args {
+        cmd.arg(a.to_string());
+    }
+    let out = cmd.output().expect("native binary should run");
+    let code = out.status.code().unwrap_or(-1);
+    if code >= 100 {
+        return (code - 100, 0);
+    }
+    assert_eq!(
+        code,
+        0,
+        "native failed with {code}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (0, s.parse().unwrap_or(0))
+}
+
+#[test]
+fn e2e_differential_math_result_loops_and_traps_vm_native_wasm() {
+    let src = r#"
+pub enum CalcErr {
+    DivZero,
+}
+
+@copy
+pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+pub fn checked_sum_range(n: i32) -> i32 {
+    let mut acc = 0
+    for i in 0..=n {
+        acc = acc + i
+    }
+    acc
+}
+
+pub fn safe_div_add(a: i32, b: i32) -> Result<i32, CalcErr> {
+    if b == 0 {
+        return Err(.DivZero)
+    }
+    Ok(a / b)
+}
+
+pub fn eval_div(a: i32, b: i32) -> i32 {
+    match safe_div_add(a, b) {
+        Ok(v) => v + 1,
+        Err(_) => -1,
+    }
+}
+
+pub fn checked_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn wrapping_add_i32(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+"#;
+    let mut mir = compile_to_mir("calc_e2e", src).expect("lower to mir");
+    verify_all(&mut mir).unwrap_or_else(|diags| panic!("MIR verify failed: {diags:?}"));
+
+    let dir = temp_dir("calc");
+    let native_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        ..CodegenOptions::default()
+    };
+    let native_emitted = emit_module(&mir, &native_opts).expect("emit native IR");
+    let harness_c = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+extern int32_t checked_sum_range(int32_t);
+int main(int argc, char** argv) {
+    int32_t n = argc > 1 ? (int32_t)strtol(argv[1], NULL, 10) : 0;
+    printf("%d\n", checked_sum_range(n));
+    return 0;
+}
+"#;
+    let native_bin = dir.join("calc_native");
+    let native_art = compile_native(
+        &native_emitted.llvm_ir,
+        &native_bin,
+        &native_opts,
+        Some(harness_c),
+    )
+    .expect("compile native");
+
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: vec![
+            "checked_sum_range".to_owned(),
+            "eval_div".to_owned(),
+            "checked_add".to_owned(),
+            "wrapping_add_i32".to_owned(),
+        ],
+        ..CodegenOptions::default()
+    };
+    let wasm_emitted = emit_module(&mir, &wasm_opts).expect("emit wasm IR");
+    let wasm_path = dir.join("calc_e2e.wasm");
+    let wasm_art = compile_wasm(&wasm_emitted.llvm_ir, &wasm_path, &wasm_opts).expect("compile wasm");
+
+    // Verify checked_sum_range(10) == 55 across VM == Native == WASM!
+    let mut vm = Vm::new(&mir);
+    let vm_sum = vm
+        .call_by_name("checked_sum_range", vec![Value::I32(10)])
+        .expect("vm sum");
+    assert_eq!(vm_sum, Value::I32(55));
+    assert_eq!(run_native_bin(&native_art.path, &[10]), (0, 55));
+    assert_eq!(run_node_wasm(&wasm_art.path, "checked_sum_range", &[10]), (0, 55));
+
+    // Verify Result + match across VM == WASM!
+    assert_eq!(
+        vm.call_by_name("eval_div", vec![Value::I32(20), Value::I32(4)]),
+        Ok(Value::I32(6))
+    );
+    assert_eq!(run_node_wasm(&wasm_art.path, "eval_div", &[20, 4]), (0, 6));
+    assert_eq!(
+        vm.call_by_name("eval_div", vec![Value::I32(20), Value::I32(0)]),
+        Ok(Value::I32(-1))
+    );
+    assert_eq!(run_node_wasm(&wasm_art.path, "eval_div", &[20, 0]), (0, -1));
+
+    // Verify checked overflow trap vs explicit wrapping_add parity!
+    let vm_trap = vm.call_by_name("checked_add", vec![Value::I32(i32::MAX), Value::I32(1)]);
+    assert!(matches!(
+        vm_trap,
+        Err(VmError::Trap {
+            code: TrapCode::IntegerOverflow,
+            ..
+        })
+    ));
+    let (wasm_trap, _) = run_node_wasm(&wasm_art.path, "checked_add", &[i32::MAX as i64, 1]);
+    assert_eq!(wasm_trap, TrapCode::IntegerOverflow as i32);
+    assert_eq!(
+        vm.call_by_name("wrapping_add_i32", vec![Value::I32(i32::MAX), Value::I32(1)]),
+        Ok(Value::I32(i32::MIN))
+    );
+    assert_eq!(
+        run_node_wasm(&wasm_art.path, "wrapping_add_i32", &[i32::MAX as i64, 1]),
+        (0, i32::MIN)
+    );
+
+    // Stripped freestanding `.wasm` size must be tiny (<15 KB)!
+    let wasm_bytes = fs::read(&wasm_art.path).expect("read wasm");
+    let report = parse_wasm_size(&wasm_bytes).expect("parse wasm size");
+    assert!(
+        report.raw_bytes < 15 * 1024,
+        "expected <15 KB wasm, got {} B",
+        report.raw_bytes
+    );
+    println!(
+        "e2e calc_e2e.wasm: {} B raw / {} B gzip",
+        report.raw_bytes, report.gzip_bytes
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_soa_particle_table_and_closures_vm_vs_wasm() {
+    let src = r#"
+@copy
+pub struct Particle {
+    pub x: f32,
+    pub life: i32,
+}
+
+pub fn sim_particles(n: u32) -> usize {
+    let mut ps = table.<Particle>.with_capacity(n)
+    let mut i = 0u32
+    while i < n {
+        let _ = ps.insert(Particle { x: 1.0, life: 2 })
+        i = i + 1u32
+    }
+    // Mutate all rows and keep only life > 0 via retain_mut closure.
+    ps.retain_mut(|mut p| {
+        p.life = p.life - 1
+        p.life > 0
+    })
+    ps.len()
+}
+"#;
+    let mut mir = compile_to_mir("particles_e2e", src).expect("lower particles to mir");
+    verify_all(&mut mir).unwrap_or_else(|diags| panic!("MIR verify failed: {diags:?}"));
+
+    let mut vm = Vm::new(&mir);
+    let vm_res = vm
+        .call_by_name("sim_particles", vec![Value::U32(5)])
+        .expect("vm particles");
+    assert_eq!(vm_res, Value::U32(5));
+
+    let dir = temp_dir("particles");
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: vec!["sim_particles".to_owned()],
+        ..CodegenOptions::default()
+    };
+    let emitted = emit_module(&mir, &wasm_opts).expect("emit particles IR");
+    let wasm_path = dir.join("particles_e2e.wasm");
+    let wasm_art = compile_wasm(&emitted.llvm_ir, &wasm_path, &wasm_opts).expect("compile particles wasm");
+    assert_eq!(run_node_wasm(&wasm_art.path, "sim_particles", &[5]), (0, 5));
+    let wasm_bytes = fs::read(&wasm_art.path).expect("read wasm");
+    assert!(wasm_bytes.len() < 15 * 1024);
+    println!("e2e particles_e2e.wasm: {} B raw", wasm_bytes.len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_no_alloc_dsp_and_for_each_pair_mut_vm_vs_wasm() {
+    let src = r#"
+@copy
+pub struct Body {
+    pub x: f32,
+    pub vx: f32,
+}
+
+@no_alloc
+pub fn synth_step_pcm16(phase: i32, gain: i32) -> i32 {
+    let saw = (phase % 256) - 128
+    let scaled = saw * gain
+    let clamped = if scaled > 32767 {
+        32767
+    } else if scaled < -32767 {
+        -32767
+    } else {
+        scaled
+    }
+    clamped
+}
+
+pub fn count_bodies_after_pair_mut(n: u32) -> usize {
+    let mut bs = table.<Body>.with_capacity(n)
+    let mut i = 0u32
+    while i < n {
+        let _ = bs.insert(Body { x: 1.0, vx: 2.0 })
+        i = i + 1u32
+    }
+    bs.for_each_pair_mut(|mut a, mut b| {
+        let tmp = a.vx
+        a.vx = b.vx
+        b.vx = tmp
+    })
+    bs.len()
+}
+"#;
+    let mut mir = compile_to_mir("dsp_pair_e2e", src).expect("lower dsp+pair to mir");
+    verify_all(&mut mir).unwrap_or_else(|diags| panic!("MIR verify failed: {diags:?}"));
+
+    let mut vm = Vm::new(&mir);
+    assert_eq!(
+        vm.call_by_name("synth_step_pcm16", vec![Value::I32(300), Value::I32(100)]),
+        Ok(Value::I32(-8400))
+    );
+    assert_eq!(
+        vm.call_by_name("count_bodies_after_pair_mut", vec![Value::U32(4)]),
+        Ok(Value::U32(4))
+    );
+
+    let dir = temp_dir("dsp_pair");
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: vec![
+            "synth_step_pcm16".to_owned(),
+            "count_bodies_after_pair_mut".to_owned(),
+        ],
+        ..CodegenOptions::default()
+    };
+    let emitted = emit_module(&mir, &wasm_opts).expect("emit dsp+pair IR");
+    let wasm_path = dir.join("dsp_pair.wasm");
+    let wasm_art = compile_wasm(&emitted.llvm_ir, &wasm_path, &wasm_opts).expect("compile dsp+pair wasm");
+    assert_eq!(
+        run_node_wasm(&wasm_art.path, "synth_step_pcm16", &[300, 100]),
+        (0, -8400)
+    );
+    assert_eq!(
+        run_node_wasm(&wasm_art.path, "count_bodies_after_pair_mut", &[4]),
+        (0, 4)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_table_mut_loop_writeback_on_break_and_return() {
+    let src = r#"
+@copy
+pub struct Mob {
+    pub hp: i32,
+}
+
+pub fn kill_first_and_compact() -> usize {
+    let mut mobs = table.<Mob>.with_capacity(2u32)
+    let _ = mobs.insert(Mob { hp: 10 })
+    for _, mut m in mobs {
+        m.hp = 0
+        break
+    }
+    mobs.retain_mut(|mut m| m.hp > 0)
+    mobs.len()
+}
+
+pub fn zero_then_return() -> usize {
+    let mut mobs = table.<Mob>.with_capacity(2u32)
+    let _ = mobs.insert(Mob { hp: 5 })
+    for _, mut m in mobs {
+        m.hp = 0
+        return mobs.len()
+    }
+    99usize
+}
+"#;
+    let mut mir = compile_to_mir("wb_break", src).expect("lower wb_break");
+    verify_all(&mut mir).unwrap_or_else(|d| panic!("MIR verify failed: {d:?}"));
+    let mut vm = Vm::new(&mir);
+    assert_eq!(
+        vm.call_by_name("kill_first_and_compact", Vec::new()),
+        Ok(Value::U32(0)),
+        "break inside `for _, mut m in table` must flush TableSetAt writeback"
+    );
+    assert_eq!(
+        vm.call_by_name("zero_then_return", Vec::new()),
+        Ok(Value::U32(1))
+    );
+}
+
+#[test]
+fn e2e_unified_cpu_and_gpu_from_example_02_particle_arena() {
+    let path = repo_root().join("examples/02_particle_arena.slime");
+    let src = fs::read_to_string(&path).expect("read example 02");
+
+    // Compile the REAL flagship example directly to Naga GPU shaders!
+    let gpu = compile_to_gpu("particle_arena", &src).expect("lower example 02 to GPU IR");
+    let bundle = compile_gpu_module(&gpu, &BackendLimits::default(), &CompileOptions::default())
+        .expect("Naga compile example 02 shaders");
+
+    assert!(!bundle.shaders.wgsl.is_empty());
+    assert!(!bundle.shaders.spirv_words.is_empty());
+    assert_eq!(bundle.shaders.spirv_words[0], 0x0723_0203, "valid SPIR-V magic");
+    assert!(!bundle.shaders.msl.is_empty());
+    assert!(!bundle.shaders.hlsl.is_empty());
+
+    // Confirm zero-copy SoA column pruning: `vel` was NEVER read by `particle_vert`!
+    let vel_col = bundle
+        .manifest
+        .vertex_columns
+        .iter()
+        .find(|c| c.column_name == "vel")
+        .expect("vel column recorded");
+    assert!(!vel_col.active, "unused `vel` column should be pruned");
+    assert!(bundle.manifest.vertex_columns.iter().any(|c| c.column_name == "pos" && c.active));
+    assert!(bundle.manifest.vertex_columns.iter().any(|c| c.column_name == "color" && c.active));
+    assert!(bundle.shaders.wgsl.contains("advect_particles"));
+    assert!(bundle.shaders.wgsl.contains("particle_vert"));
+    assert!(bundle.shaders.wgsl.contains("particle_frag"));
+}
+
+#[test]
+fn e2e_interop_and_budget_from_example_05_web_physics_lib() {
+    let path = repo_root().join("examples/05_web_physics_lib.slime");
+    let src = fs::read_to_string(&path).expect("read example 05");
+
+    let export = compile_to_interop("web_physics_lib", &src)
+        .expect("lower example 05 to ExportModule");
+    let dts = emit_ts_declarations(&export, &TsEmitOptions::default()).expect("emit d.ts");
+    let mjs = emit_mjs_wrapper(&export, &TsEmitOptions::default()).expect("emit mjs");
+    let header = emit_c_header(&export, &CEmitOptions::default()).expect("emit header");
+
+    assert!(dts.contains("export interface Body2D"));
+    assert!(dts.contains("slime_physics_integrate_batch") || dts.contains("integrate_batch"));
+    assert!(mjs.contains("slime_physics_integrate_batch"));
+    assert!(header.contains("slime_physics_integrate_batch"));
+    assert!(header.contains("Body2D"));
+
+    // Also compile a real exported physics function from Slime source to WASM and verify `@budget`!
+    let lib_src = r#"
+@!budget(binary_kb <= 15)
+
+@no_alloc
+@export("slime_kinetic_energy_x2")
+pub fn kinetic_energy_x2(mass: f32, vx: f32, vy: f32) -> f32 {
+    mass * (vx * vx + vy * vy)
+}
+"#;
+    let export_small = compile_to_interop("energy_lib", lib_src).expect("interop small");
+    let mut mir = compile_to_mir("energy_lib", lib_src).expect("mir small");
+    verify_all(&mut mir).expect("verify small");
+    let dir = temp_dir("energy");
+    let wasm_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        wasm_exports: vec!["kinetic_energy_x2".to_owned()],
+        ..CodegenOptions::default()
+    };
+    let emitted = emit_module(&mir, &wasm_opts).expect("emit energy IR");
+    let wasm_path = dir.join("energy_lib.wasm");
+    let wasm_art = compile_wasm(&emitted.llvm_ir, &wasm_path, &wasm_opts).expect("wasm small");
+    let bytes = fs::read(&wasm_art.path).expect("read wasm");
+    let size_rep = parse_wasm_size(&bytes).expect("wasm size");
+    let report = slime_interop::SizeReport::from_wasm("energy_lib.wasm", &size_rep);
+    let outcome = evaluate_budgets(&report, &export_small.budget);
+    assert!(outcome.passed, "expected budget pass: {outcome:?}");
+    assert!(report.raw_bytes < 1024, "tiny physics kernel should be <1 KB, got {} B", report.raw_bytes);
+    println!(
+        "e2e energy_lib.wasm: {} B raw / {:?} B gzip",
+        report.raw_bytes, report.gzip_bytes
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

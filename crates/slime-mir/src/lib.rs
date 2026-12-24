@@ -1,0 +1,43 @@
+//! Typed CFG Mid-Level IR and static safety verification passes for Slime.
+#![allow(missing_docs)]
+
+pub mod gpu;
+pub mod ir;
+pub mod layout;
+pub mod no_alloc;
+pub mod ownership;
+pub mod shake;
+pub mod span;
+pub mod types;
+pub mod verify;
+
+pub use gpu::{check_gpu, GpuEntryReport, GpuReport};
+pub use ir::{
+    AggregateKind, BasicBlock, BinOp, CastKind, ConstValue, Function, GlobalDef, LocalDecl,
+    Module, Operand, Place, Projection, Rvalue, Statement, Terminator, UnOp,
+};
+pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_align};
+pub use no_alloc::check_no_alloc;
+pub use ownership::{check_and_insert_drops, places_conflict, OwnershipReport};
+pub use shake::{tree_shake, ShakeStats};
+pub use span::{DiagSeverity, MirDiagnostic, Span};
+pub use types::{
+    align_up, BlockId, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef, FieldLayout, FuncId,
+    FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId, SoaColumnLayout,
+    StructDef, StructId, StructLayout, TableDef, TableId, TableSoaLayout, TableTypeDef, TrapCode,
+    Type, VariantDef,
+};
+pub use verify::{place_type, verify_module};
+
+/// Runs all static safety and verification passes in canonical order:
+/// 1. `verify_module` (types, CFG, capabilities, `@copy`, `@world`, non-escaping borrows)
+/// 2. `check_and_insert_drops` (move tracking, Law of Exclusivity, deterministic RAII drops)
+/// 3. `check_no_alloc` (transitive `@no_alloc` call-graph closure)
+/// 4. `check_gpu` (`@gpu` purity, recursion, type legality, std140/std430 layouts)
+pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    verify_module(module)?;
+    let own = check_and_insert_drops(module)?;
+    check_no_alloc(module)?;
+    let gpu = check_gpu(module)?;
+    Ok((own, gpu))
+}

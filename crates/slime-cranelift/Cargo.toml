@@ -1,0 +1,24 @@
+[package]
+name = "slime-cranelift"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+description = "Fast Cranelift native JIT backend and <20 ms live hot-swap engine for Slime"
+
+[dependencies]
+slime-mir = { path = "../slime-mir" }
+slime-vm = { path = "../slime-vm" }
+cranelift-codegen = "0.139.1"
+cranelift-frontend = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-native = "0.139.1"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"

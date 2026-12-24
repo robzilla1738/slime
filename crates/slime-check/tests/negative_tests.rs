@@ -1,0 +1,249 @@
+//! Comprehensive negative test suite verifying every static safety rejection in Slime v0.1.
+
+use slime_check::check_module;
+use slime_diagnostics::{FileId, SourceMap};
+use slime_hir::{lower_module, ModuleId};
+use slime_syntax::parse;
+
+fn check_src(src: &str) -> Vec<(Option<&'static str>, String)> {
+    let mut sm = SourceMap::new();
+    let fid = sm.add_file("neg.slime", src);
+    let parsed = parse(fid, src);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "negative test must be syntactically valid:\n{src}\nerrors: {:?}",
+        parsed.diagnostics
+    );
+    let hir = lower_module(ModuleId(0), &parsed.module);
+    let checked = check_module(&hir);
+    hir.diagnostics
+        .into_vec()
+        .into_iter()
+        .chain(checked.diagnostics)
+        .filter(|d| d.is_error())
+        .map(|d| (d.code.map(|c| c.as_str()), d.message))
+        .collect()
+}
+
+fn assert_rejected_with(src: &str, code: &str, substr: &str) {
+    let errs = check_src(src);
+    assert!(
+        errs.iter()
+            .any(|(c, m)| *c == Some(code) && m.contains(substr)),
+        "expected {code} containing {substr:?} for:\n{src}\ngot: {errs:?}"
+    );
+}
+
+#[test]
+fn rejects_type_mismatch_and_invalid_numeric_mixing() {
+    assert_rejected_with(
+        "fn f() -> i32 { 1i32 + 1u32 }",
+        "E0301",
+        "type mismatch",
+    );
+    assert_rejected_with(
+        "fn f() -> bool { 42 }",
+        "E0301",
+        "expected `bool`",
+    );
+}
+
+#[test]
+fn rejects_non_exhaustive_match_and_ignores_guarded_arms() {
+    assert_rejected_with(
+        "enum Color { Red, Green, Blue }\nfn f(c: Color) -> i32 { match c { .Red => 1, .Green => 2 } }",
+        "E0312",
+        ".Blue",
+    );
+    assert_rejected_with(
+        "fn f(x: Option<i32>) -> i32 { match x { Some(v) if v > 0 => v, None => 0 } }",
+        "E0312",
+        "Some(_)",
+    );
+    assert_rejected_with(
+        "fn f(b: bool) -> i32 { match b { true => 1 } }",
+        "E0312",
+        "false",
+    );
+}
+
+#[test]
+fn rejects_invalid_try_propagation_outside_result_or_option() {
+    assert_rejected_with(
+        "fn g() -> Result<i32, i32> { Ok(1) }\nfn f() -> i32 { g()? }",
+        "E0313",
+        "Result",
+    );
+    assert_rejected_with(
+        "fn g() -> Option<i32> { Some(1) }\nfn f() -> Result<i32, i32> { Ok(g()?) }",
+        "E0313",
+        "Option",
+    );
+}
+
+#[test]
+fn rejects_missing_capabilities_and_io_in_step() {
+    assert_rejected_with(
+        "fn pure() -> f32 { Clock.delta_secs() }",
+        "E0315",
+        "missing capability `Clock`",
+    );
+    assert_rejected_with(
+        "@step\nfn advance() needs { Gpu } {}",
+        "E0315",
+        "cannot require capability `Gpu`",
+    );
+    assert_rejected_with(
+        "fn draw() needs { Gpu } {}\n@step\nfn tick() { draw() }",
+        "E0315",
+        "`@step` function cannot call operation requiring capability `Gpu`",
+    );
+}
+
+#[test]
+fn rejects_non_copy_and_non_world_fields_with_full_path() {
+    assert_rejected_with(
+        "@copy\nstruct BadCopy { name: String }",
+        "E0401",
+        "BadCopy",
+    );
+    assert_rejected_with(
+        "@copy\nstruct BadTableCopy { items: table<i32> }",
+        "E0401",
+        "items",
+    );
+    assert_rejected_with(
+        "struct Nested { view: [f32] }\n@world\nstruct BadWorld { nested: Nested }",
+        "E0402",
+        "nested.view",
+    );
+    assert_rejected_with(
+        "@world\nstruct BadClosureWorld { cb: fn(i32) -> i32 }",
+        "E0402",
+        "cb",
+    );
+}
+
+#[test]
+fn rejects_refinement_violations_and_non_bool_predicates() {
+    assert_rejected_with(
+        "@copy\nstruct Particle { life: f32 where self >= 0.0 }\nfn f() -> Particle { Particle { life: -1.0 } }",
+        "E0501",
+        "Particle.life",
+    );
+    assert_rejected_with(
+        "struct Bad { n: i32 where self + 1 }",
+        "E0501",
+        "bool",
+    );
+}
+
+#[test]
+fn rejects_mut_iter_remove_with_teaching_diagnostic() {
+    let src = r#"
+@copy
+struct Particle { life: f32 }
+struct Scene { particles: table<Particle> }
+fn step(mut scene: Scene) {
+    for id, mut p in scene.particles {
+        scene.particles.remove(id)
+    }
+}
+"#;
+    let errs = check_src(src);
+    assert!(
+        errs.iter()
+            .any(|(c, m)| *c == Some("E0403") && m.contains("Cannot call `remove`")),
+        "expected E0403 teaching diagnostic, got: {errs:?}"
+    );
+}
+
+#[test]
+fn rejects_exclusivity_overlap_missing_call_site_mut_and_use_after_move() {
+    assert_rejected_with(
+        "fn swap(mut a: i32, mut b: i32) {}\nfn f() { let mut x = 1\nswap(mut x, mut x) }",
+        "E0404",
+        "Law of Exclusivity",
+    );
+    assert_rejected_with(
+        "struct W { a: i32, b: i32 }\nfn u(mut w: W, s: i32) {}\nfn f() { let mut w = W { a: 1, b: 2 }\nu(mut w, w.b) }",
+        "E0404",
+        "overlaps",
+    );
+    // Disjoint fields MUST be accepted!
+    let disjoint = "struct W { a: i32, b: i32 }\nfn bump(mut x: i32, mut y: i32) {}\nfn f() { let mut w = W { a: 1, b: 2 }\nbump(mut w.a, mut w.b) }";
+    assert!(check_src(disjoint).is_empty(), "disjoint fields must be allowed");
+
+    assert_rejected_with(
+        "fn inc(mut x: i32) { x += 1 }\nfn f() { let mut x = 0\ninc(x) }",
+        "E0406",
+        "write `mut` at the call site",
+    );
+    assert_rejected_with(
+        "fn consume(take s: String) {}\nfn f() { let s = String.new()\nconsume(take s)\nconsume(take s) }",
+        "E0407",
+        "use of moved value `s`",
+    );
+}
+
+#[test]
+fn rejects_invalid_attributes_swizzles_and_duplicate_assign() {
+    assert_rejected_with("@gpu(hull)\nfn s() {}", "E0201", "invalid `@gpu` stage");
+    assert_rejected_with(
+        "fn f() { let mut v = vec2(1.0, 2.0)\nv.xx = vec2(0.0, 0.0) }",
+        "E0306",
+        "duplicate components",
+    );
+    assert_rejected_with(
+        "@gpu(compute)\n@workgroup_size(64, 1, 1)\nfn c(@builtin(global_invocation_id) gid: vec3u, @storage(read) ro: [vec2]) { ro[gid.x] = vec2(0.0, 0.0) }",
+        "E0405",
+        "cannot mutate immutable binding `ro`",
+    );
+    let _ = FileId(0);
+}
+
+#[test]
+fn rejects_refutable_payloads_and_recursive_value_types() {
+    // Verifier #44 repros 1-3: refutable payloads must NOT satisfy exhaustiveness.
+    assert_rejected_with(
+        "fn f(x: Option<bool>) -> i32 { match x { .Some(true) => 1, .None => 0 } }",
+        "E0312",
+        "Some(_)",
+    );
+    assert_rejected_with(
+        "fn f(x: Result<i32, i32>) -> i32 { match x { .Ok(1) => 1, .Err(_) => 0 } }",
+        "E0312",
+        "Ok(_)",
+    );
+    assert_rejected_with(
+        "enum E { A(i32), B }\nfn f(x: E) -> i32 { match x { .A(1) => 1, .B => 2 } }",
+        "E0312",
+        ".A",
+    );
+    assert_rejected_with(
+        "struct S { x: i32 }\nfn f(s: S) -> i32 { match s { S { x: 0 } => 1 } }",
+        "E0312",
+        "_",
+    );
+    // Verifier #44 repros 5-6: direct recursive value structs (and mutual cycles) must be rejected.
+    assert_rejected_with("@copy\nstruct R { next: R }", "E0408", "infinite size");
+    assert_rejected_with("@world\nstruct W { next: W }", "E0408", "infinite size");
+    assert_rejected_with("struct A { b: B }\nstruct B { a: A }", "E0408", "infinite size");
+    // Verifier #50: cross-enum qualified variant pattern must not match another enum!
+    assert_rejected_with(
+        "enum C1 { R, G }\nenum C2 { R }\nfn f(c: C1) -> i32 { match c { C2.R => 1, .G => 2 } }",
+        "E0301",
+        "expected `C1`, found `C2`",
+    );
+    assert_rejected_with(
+        "enum C1 { R, G }\nenum C2 { R }\nfn f(c: C1) -> i32 { match c { C2.R => 1, .G => 2 } }",
+        "E0312",
+        ".R",
+    );
+    // Indirection via Vec/table/Id MUST remain valid!
+    let valid_indirect = "@world\nstruct Node { children: Vec<Node>, parent: Option<Id<Node>>, items: table<Node> }";
+    assert!(check_src(valid_indirect).is_empty(), "indirect recursive struct must be valid: {:?}", check_src(valid_indirect));
+    // Architect #87: empty tuple literal `()` must unify with `Ty::Unit`.
+    let unit_ok = "enum E { Fail }\nfn f() -> Result<(), E> { Ok(()) }\nfn g() -> () { () }";
+    assert!(check_src(unit_ok).is_empty(), "empty tuple `()` must have type `()`: {:?}", check_src(unit_ok));
+}

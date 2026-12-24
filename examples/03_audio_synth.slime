@@ -1,0 +1,163 @@
+//! Real-time @no_alloc polyphonic DSP synthesizer demonstrating fixed arrays,
+//! bounds-checked command handling, deterministic offline audio rendering,
+//! and explicit zero-allocation guarantees for the audio thread.
+
+pub const MAX_VOICES: usize = 4
+pub const BLOCK_SIZE: usize = 128
+pub const TWO_PI: f32 = 6.2831855
+
+@copy
+pub enum SynthCmd {
+    NoteOn { voice: usize, freq: f32, amp: f32 },
+    NoteOff { voice: usize },
+    SetCutoff(f32),
+}
+
+@copy
+pub struct Voice {
+    pub phase: f32,
+    pub freq: f32 where self > 0.0,
+    pub amp: f32 where self >= 0.0,
+    pub gate: bool,
+}
+
+@copy
+pub struct SynthState {
+    pub voices: [Voice; 4],
+    pub cutoff: f32,
+    pub lp_prev: f32,
+    pub sample_rate: f32 where self > 0.0,
+}
+
+pub enum SynthError {
+    InvalidSampleRate,
+}
+
+impl SynthState {
+    pub fn new(sample_rate: f32) -> Result<SynthState, SynthError> {
+        if sample_rate < 8000.0 || sample_rate > 192000.0 {
+            return Err(.InvalidSampleRate)
+        }
+        let idle = Voice {
+            phase: 0.0,
+            freq: 440.0,
+            amp: 0.0,
+            gate: false,
+        }
+        Ok(SynthState {
+            voices: [idle; 4],
+            cutoff: 0.25,
+            lp_prev: 0.0,
+            sample_rate,
+        })
+    }
+}
+
+@no_alloc
+pub fn apply_cmd(mut state: SynthState, cmd: SynthCmd) {
+    match cmd {
+        .NoteOn { voice, freq, amp } => {
+            if voice < state.voices.len() && freq > 0.0 && amp >= 0.0 {
+                state.voices[voice].freq = clamp(freq, 20.0, state.sample_rate * 0.45)
+                state.voices[voice].amp = clamp(amp, 0.0, 1.0)
+                state.voices[voice].gate = true
+            }
+        },
+        .NoteOff { voice } => {
+            if voice < state.voices.len() {
+                state.voices[voice].gate = false
+                state.voices[voice].amp = 0.0
+            }
+        },
+        .SetCutoff(alpha) => {
+            state.cutoff = clamp(alpha, 0.001, 1.0)
+        },
+    }
+}
+
+@no_alloc
+fn step_voice(mut voice: Voice, sample_rate: f32) -> f32 {
+    if !voice.gate {
+        return 0.0
+    }
+    let out = sin(voice.phase * TWO_PI) * voice.amp
+    let next_phase = voice.phase + voice.freq / sample_rate
+    voice.phase = if next_phase >= 1.0 { next_phase - 1.0 } else { next_phase }
+    out
+}
+
+@no_alloc
+pub fn render_block(mut state: SynthState, cmds: [SynthCmd], mut out: [f32]) {
+    for cmd in cmds {
+        apply_cmd(mut state, cmd)
+    }
+
+    let n = out.len()
+    for i in 0..n {
+        let mut mix = 0.0
+        for v in 0..state.voices.len() {
+            mix += step_voice(mut state.voices[v], state.sample_rate)
+        }
+        // Soft normalization and one-pole low-pass filter.
+        let scaled = mix * 0.25
+        let filtered = state.lp_prev + state.cutoff * (scaled - state.lp_prev)
+        state.lp_prev = filtered
+        out[i] = clamp(filtered, -1.0, 1.0)
+    }
+}
+
+@no_alloc
+pub fn peak_abs(samples: [f32]) -> f32 {
+    let mut peak = 0.0
+    for s in samples {
+        let a = abs(s)
+        if a > peak {
+            peak = a
+        }
+    }
+    peak
+}
+
+@no_alloc
+pub fn sample_to_pcm16_clamped(sample: f32) -> i32 {
+    let clipped = clamp(sample, -1.0, 1.0)
+    (clipped * 32767.0).round_i32()
+}
+
+test "silent when all voices gated off" {
+    let mut synth = SynthState.new(48000.0)?
+    let mut buf = [0.0; 128]
+    render_block(mut synth, [], mut buf)
+    assert peak_abs(buf) == 0.0
+}
+
+test "renders deterministic bounded waveform and ignores bad voice index" {
+    let cmds = [
+        SynthCmd.NoteOn { voice: 0, freq: 440.0, amp: 0.8 },
+        SynthCmd.NoteOn { voice: 1, freq: 660.0, amp: 0.6 },
+        SynthCmd.NoteOn { voice: 99, freq: 880.0, amp: 1.0 },
+        SynthCmd.SetCutoff(0.35),
+    ]
+
+    let mut s1 = SynthState.new(48000.0)?
+    let mut s2 = SynthState.new(48000.0)?
+    let mut b1 = [0.0; 128]
+    let mut b2 = [0.0; 128]
+    render_block(mut s1, cmds, mut b1)
+    render_block(mut s2, cmds, mut b2)
+
+    let peak = peak_abs(b1)
+    assert peak > 0.01 && peak <= 1.0
+    for i in 0..128 {
+        assert b1[i] == b2[i]
+        let pcm = sample_to_pcm16_clamped(b1[i])
+        assert pcm >= -32767 && pcm <= 32767
+    }
+}
+
+test "rejects out-of-range sample rates" {
+    match SynthState.new(100.0) {
+        Err(.InvalidSampleRate) => {},
+        _ => { assert false, "expected InvalidSampleRate" },
+    }
+}

@@ -1,0 +1,57 @@
+use std::collections::VecDeque;
+
+use slime_mir::TrapCode;
+
+use crate::value::Value;
+
+/// Pluggable capability provider trait for `CapabilityCall` instructions.
+/// Tests swap real host providers (`Clock`, `Input`, `Gpu`, etc.) for deterministic mocks.
+pub trait CapabilityProvider {
+    fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode>;
+}
+
+/// Default provider that rejects any capability invocation with `MissingCapability`.
+#[derive(Default)]
+pub struct NullCapabilities;
+
+impl CapabilityProvider for NullCapabilities {
+    fn call(&mut self, _cap: &str, _method: &str, _args: &[Value]) -> Result<Value, TrapCode> {
+        Err(TrapCode::MissingCapability)
+    }
+}
+
+/// Deterministic scripted capability provider backed by a FIFO queue of responses.
+#[derive(Default)]
+pub struct ScriptedCapabilities {
+    responses: VecDeque<(String, String, Value)>,
+    pub log: Vec<(String, String, Vec<Value>)>,
+}
+
+impl ScriptedCapabilities {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_response(
+        &mut self,
+        cap: impl Into<String>,
+        method: impl Into<String>,
+        value: Value,
+    ) {
+        self.responses.push_back((cap.into(), method.into(), value));
+    }
+}
+
+impl CapabilityProvider for ScriptedCapabilities {
+    fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        self.log.push((cap.to_string(), method.to_string(), args.to_vec()));
+        if let Some((ec, em, _val)) = self.responses.front() {
+            if ec == cap && em == method {
+                if let Some((_, _, v)) = self.responses.pop_front() {
+                    return Ok(v);
+                }
+            }
+        }
+        Err(TrapCode::MissingCapability)
+    }
+}

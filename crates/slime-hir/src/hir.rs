@@ -1,0 +1,1151 @@
+//! Resolved High-Level IR (HIR) data structures for Slime v0.1.
+
+use std::collections::HashMap;
+
+use slime_diagnostics::{DiagnosticBag, Span};
+use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp, Visibility};
+
+use crate::attrs::ValidatedAttrs;
+use crate::ids::{DefHash, DefId, HirId, LocalId, ModuleId};
+
+/// Built-in types, constructors, capabilities, and prelude functions recognized by Slime v0.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinSym {
+    // Scalar primitives
+    /// `bool`
+    Bool,
+    /// `i8`
+    I8,
+    /// `i16`
+    I16,
+    /// `i32`
+    I32,
+    /// `i64`
+    I64,
+    /// `isize`
+    Isize,
+    /// `u8`
+    U8,
+    /// `u16`
+    U16,
+    /// `u32`
+    U32,
+    /// `u64`
+    U64,
+    /// `usize`
+    Usize,
+    /// `f32`
+    F32,
+    /// `f64`
+    F64,
+    /// `char`
+    Char,
+    /// `str`
+    Str,
+    /// `String`
+    String,
+
+    // Math types
+    /// `vec2` / `vec2f`
+    Vec2f,
+    /// `vec3` / `vec3f`
+    Vec3f,
+    /// `vec4` / `vec4f`
+    Vec4f,
+    /// `vec2i`
+    Vec2i,
+    /// `vec3i`
+    Vec3i,
+    /// `vec4i`
+    Vec4i,
+    /// `vec2u`
+    Vec2u,
+    /// `vec3u`
+    Vec3u,
+    /// `vec4u`
+    Vec4u,
+    /// `mat2`
+    Mat2,
+    /// `mat3`
+    Mat3,
+    /// `mat4`
+    Mat4,
+
+    // Built-in generic & collection types
+    /// `Option<T>`
+    Option,
+    /// `Result<T, E>`
+    Result,
+    /// `Vec<T>`
+    Vec,
+    /// `table<T>`
+    Table,
+    /// `Id<T>`
+    Id,
+    /// `Map<K, V>`
+    Map,
+    /// `Set<T>`
+    Set,
+    /// `Tape<I>`
+    Tape,
+    /// `Run<W, I>`
+    Run,
+    /// `Branch<W, I, P>`
+    Branch,
+    /// `DiffWitness<T>`
+    DiffWitness,
+    /// `TableStats`
+    TableStats,
+    /// `CapacityError`
+    CapacityError,
+    /// `HistoryError`
+    HistoryError,
+    /// `TapeError`
+    TapeError,
+    /// `CheckError`
+    CheckError,
+
+    // Built-in enum constructors
+    /// `Some(v)`
+    Some,
+    /// `None`
+    None,
+    /// `Ok(v)`
+    Ok,
+    /// `Err(e)`
+    Err,
+
+    // Built-in marker/core traits
+    /// `Copy`, `Eq`, `Ord`, `Hash`, `Default`, `Display`, `Debug`, `Sized`
+    CoreTrait,
+
+    // Standard capabilities
+    /// `Gpu`
+    CapGpu,
+    /// `Window`
+    CapWindow,
+    /// `Input`
+    CapInput,
+    /// `Audio`
+    CapAudio,
+    /// `Clock`
+    CapClock,
+    /// `Fs`
+    CapFs,
+    /// `Net`
+    CapNet,
+    /// `Random`
+    CapRandom,
+
+    // Built-in math & simulation prelude functions
+    /// `min(a, b)`
+    FnMin,
+    /// `max(a, b)`
+    FnMax,
+    /// `clamp(x, lo, hi)`
+    FnClamp,
+    /// `abs(x)`
+    FnAbs,
+    /// `sqrt(x)`
+    FnSqrt,
+    /// `sin(x)`
+    FnSin,
+    /// `cos(x)`
+    FnCos,
+    /// `tan(x)`
+    FnTan,
+    /// `atan2(y, x)`
+    FnAtan2,
+    /// `floor(x)`
+    FnFloor,
+    /// `ceil(x)`
+    FnCeil,
+    /// `round(x)`
+    FnRound,
+    /// `pow(x, y)`
+    FnPow,
+    /// `exp(x)`
+    FnExp,
+    /// `log(x)`
+    FnLog,
+    /// `dot(a, b)`
+    FnDot,
+    /// `cross(a, b)`
+    FnCross,
+    /// `lerp(a, b, t)` / `mix(a, b, t)`
+    FnLerp,
+    /// `smoothstep(e0, e1, x)`
+    FnSmoothstep,
+    /// `step(edge, x)`
+    FnStep,
+    /// `simulate(init, tape, ticks:, using:, params:)`
+    FnSimulate,
+    /// `replay(path)`
+    FnReplay,
+    /// `load_tape(path)`
+    FnLoadTape,
+}
+
+impl BuiltinSym {
+    /// Looks up a built-in symbol by unqualified identifier name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bool" => Self::Bool,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "isize" => Self::Isize,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "usize" => Self::Usize,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            "char" => Self::Char,
+            "str" => Self::Str,
+            "String" => Self::String,
+            "vec2" | "vec2f" => Self::Vec2f,
+            "vec3" | "vec3f" => Self::Vec3f,
+            "vec4" | "vec4f" => Self::Vec4f,
+            "vec2i" => Self::Vec2i,
+            "vec3i" => Self::Vec3i,
+            "vec4i" => Self::Vec4i,
+            "vec2u" => Self::Vec2u,
+            "vec3u" => Self::Vec3u,
+            "vec4u" => Self::Vec4u,
+            "mat2" => Self::Mat2,
+            "mat3" => Self::Mat3,
+            "mat4" => Self::Mat4,
+            "Option" => Self::Option,
+            "Result" => Self::Result,
+            "Vec" => Self::Vec,
+            "table" => Self::Table,
+            "Id" => Self::Id,
+            "Map" => Self::Map,
+            "Set" => Self::Set,
+            "Tape" => Self::Tape,
+            "Run" => Self::Run,
+            "Branch" => Self::Branch,
+            "DiffWitness" => Self::DiffWitness,
+            "TableStats" => Self::TableStats,
+            "CapacityError" => Self::CapacityError,
+            "HistoryError" => Self::HistoryError,
+            "TapeError" => Self::TapeError,
+            "CheckError" => Self::CheckError,
+            "Some" => Self::Some,
+            "None" => Self::None,
+            "Ok" => Self::Ok,
+            "Err" => Self::Err,
+            "Copy" | "Eq" | "Ord" | "Hash" | "Default" | "Display" | "Debug" | "Sized" => {
+                Self::CoreTrait
+            }
+            "Gpu" => Self::CapGpu,
+            "Window" => Self::CapWindow,
+            "Input" => Self::CapInput,
+            "Audio" => Self::CapAudio,
+            "Clock" => Self::CapClock,
+            "Fs" => Self::CapFs,
+            "Net" => Self::CapNet,
+            "Random" => Self::CapRandom,
+            "min" => Self::FnMin,
+            "max" => Self::FnMax,
+            "clamp" => Self::FnClamp,
+            "abs" => Self::FnAbs,
+            "sqrt" => Self::FnSqrt,
+            "sin" => Self::FnSin,
+            "cos" => Self::FnCos,
+            "tan" => Self::FnTan,
+            "atan2" => Self::FnAtan2,
+            "floor" => Self::FnFloor,
+            "ceil" => Self::FnCeil,
+            "round" => Self::FnRound,
+            "pow" => Self::FnPow,
+            "exp" => Self::FnExp,
+            "log" => Self::FnLog,
+            "dot" => Self::FnDot,
+            "cross" => Self::FnCross,
+            "lerp" | "mix" => Self::FnLerp,
+            "smoothstep" => Self::FnSmoothstep,
+            "step" => Self::FnStep,
+            "simulate" => Self::FnSimulate,
+            "replay" => Self::FnReplay,
+            "load_tape" => Self::FnLoadTape,
+            _ => return None,
+        })
+    }
+
+    /// Returns the capability name if this built-in is a standard capability.
+    pub fn capability_name(self) -> Option<&'static str> {
+        match self {
+            Self::CapGpu => Some("Gpu"),
+            Self::CapWindow => Some("Window"),
+            Self::CapInput => Some("Input"),
+            Self::CapAudio => Some("Audio"),
+            Self::CapClock => Some("Clock"),
+            Self::CapFs => Some("Fs"),
+            Self::CapNet => Some("Net"),
+            Self::CapRandom => Some("Random"),
+            _ => None,
+        }
+    }
+}
+
+/// Resolution target of a path or identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// Resolved to a user-defined item (`DefId`).
+    Def(DefId),
+    /// Resolved to a local variable, parameter, or pattern binding.
+    Local(LocalId),
+    /// Resolved to an enclosing generic type parameter `(DefId, index, name)`.
+    TypeParam(u32, String),
+    /// Resolved to a built-in symbol.
+    Builtin(BuiltinSym),
+    /// Resolved to `Self` inside an `impl` or `trait` block.
+    SelfType(Option<DefId>),
+    /// Resolved to an enum variant `(enum_def, variant_index)`.
+    Variant(DefId, usize),
+    /// Unresolved identifier (diagnostic already emitted).
+    Error,
+}
+
+/// Metadata summary stored for every [`DefId`].
+#[derive(Clone, Debug)]
+pub struct DefInfo {
+    /// Assigned definition ID.
+    pub id: DefId,
+    /// Unqualified symbol name.
+    pub name: String,
+    /// High-level definition kind.
+    pub kind: DefKind,
+    /// Item visibility.
+    pub vis: Visibility,
+    /// Validated attributes.
+    pub attrs: ValidatedAttrs,
+    /// Source span.
+    pub span: Span,
+    /// Deterministic content hash (span-independent).
+    pub hash: DefHash,
+}
+
+/// Kind of definition registered in [`HirModule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DefKind {
+    /// Function or method.
+    Fn,
+    /// Struct declaration.
+    Struct,
+    /// Enum declaration.
+    Enum,
+    /// Enum variant.
+    Variant,
+    /// Trait declaration.
+    Trait,
+    /// Impl block.
+    Impl,
+    /// Capability declaration.
+    Capability,
+    /// Type alias.
+    TypeAlias,
+    /// Constant declaration.
+    Const,
+    /// Extern function declaration.
+    ExternFn,
+    /// Test block.
+    Test,
+    /// Sub-module declaration.
+    Mod,
+}
+
+/// Complete resolved HIR module.
+#[derive(Clone, Debug)]
+pub struct HirModule {
+    /// Module ID.
+    pub id: ModuleId,
+    /// Validated module-level attributes (`@!budget(...)`, etc.).
+    pub attrs: ValidatedAttrs,
+    /// Top-level items in source order.
+    pub items: Vec<HirItem>,
+    /// All registered definition metadata indexed by `DefId.0`.
+    pub defs: Vec<DefInfo>,
+    /// Top-level symbol lookup table (name -> `DefId`).
+    pub symbols: HashMap<String, DefId>,
+    /// Registered `use` imports.
+    pub imports: Vec<HirImport>,
+    /// Resolved struct definitions keyed by `DefId`.
+    pub structs: HashMap<DefId, HirStruct>,
+    /// Resolved enum definitions keyed by `DefId`.
+    pub enums: HashMap<DefId, HirEnum>,
+    /// Resolved function/method/extern signatures & bodies keyed by `DefId`.
+    pub fns: HashMap<DefId, HirFn>,
+    /// Resolved trait definitions keyed by `DefId`.
+    pub traits: HashMap<DefId, HirTrait>,
+    /// Resolved impl blocks in source order.
+    pub impls: Vec<HirImpl>,
+    /// Resolved capability declarations keyed by name.
+    pub capabilities: HashMap<String, HirCapability>,
+    /// Resolved type aliases keyed by `DefId`.
+    pub type_aliases: HashMap<DefId, HirTypeAlias>,
+    /// Resolved constants keyed by `DefId`.
+    pub consts: HashMap<DefId, HirConst>,
+    /// Resolved tests in source order.
+    pub tests: Vec<HirTest>,
+    /// Inherent methods indexed by `(target_def_id, method_name) -> fn_def_id`.
+    pub inherent_methods: HashMap<(DefId, String), DefId>,
+    /// Trait impl methods indexed by `(target_def_id, method_name) -> (trait_def_id, fn_def_id)`.
+    pub trait_impl_methods: HashMap<(DefId, String), (DefId, DefId)>,
+    /// Metadata for all locals indexed by `LocalId.0`.
+    pub locals: Vec<LocalInfo>,
+    /// Lowering and attribute validation diagnostics.
+    pub diagnostics: DiagnosticBag,
+}
+
+impl HirModule {
+    /// Retrieves definition metadata for a [`DefId`].
+    #[inline]
+    pub fn def(&self, id: DefId) -> Option<&DefInfo> {
+        self.defs.get(id.0 as usize)
+    }
+
+    /// Retrieves local variable metadata for a [`LocalId`].
+    #[inline]
+    pub fn local(&self, id: LocalId) -> Option<&LocalInfo> {
+        self.locals.get(id.0 as usize)
+    }
+}
+
+/// Metadata for a local binding or parameter.
+#[derive(Clone, Debug)]
+pub struct LocalInfo {
+    /// Assigned local ID.
+    pub id: LocalId,
+    /// Binding name.
+    pub name: String,
+    /// Whether declared mutable (`let mut` or `mut` parameter).
+    pub is_mut: bool,
+    /// Parameter passing mode (for params/closure params).
+    pub mode: ParamMode,
+    /// Declaration span.
+    pub span: Span,
+}
+
+/// Imported module path.
+#[derive(Clone, Debug)]
+pub struct HirImport {
+    /// Base dot-separated path.
+    pub path: Vec<String>,
+    /// Whether glob import (`.*`).
+    pub is_glob: bool,
+    /// Grouped names if `.{...}`.
+    pub items: Vec<String>,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Top-level HIR item handle.
+#[derive(Clone, Debug)]
+pub enum HirItem {
+    /// Function item.
+    Fn(DefId),
+    /// Struct item.
+    Struct(DefId),
+    /// Enum item.
+    Enum(DefId),
+    /// Trait item.
+    Trait(DefId),
+    /// Impl block index in `HirModule::impls`.
+    Impl(usize),
+    /// Capability item name.
+    Capability(String),
+    /// Type alias.
+    TypeAlias(DefId),
+    /// Constant.
+    Const(DefId),
+    /// Extern function.
+    ExternFn(DefId),
+    /// Test item index in `HirModule::tests`.
+    Test(usize),
+    /// Module declaration.
+    Mod(DefId),
+    /// Error placeholder.
+    Error(Span),
+}
+
+/// Generic type parameter declaration on an item.
+#[derive(Clone, Debug)]
+pub struct HirGenericParam {
+    /// Index within the item's generic list.
+    pub index: u32,
+    /// Parameter name.
+    pub name: String,
+    /// Trait bound names (e.g., `Ord`, `Copy`).
+    pub bounds: Vec<String>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved type expression.
+#[derive(Clone, Debug)]
+pub struct HirType {
+    /// Unique HIR node ID.
+    pub id: HirId,
+    /// Resolved kind.
+    pub kind: HirTypeKind,
+    /// Validated attributes (e.g., `@location(0)` on return types).
+    pub attrs: ValidatedAttrs,
+    /// Span.
+    pub span: Span,
+}
+
+/// Specific form of a [`HirType`].
+#[derive(Clone, Debug)]
+pub enum HirTypeKind {
+    /// Resolved nominal or built-in type with type arguments.
+    Named {
+        /// Target resolution.
+        res: Resolution,
+        /// Segment display name.
+        name: String,
+        /// Generic arguments.
+        args: Vec<HirType>,
+    },
+    /// Tuple type (empty = unit `()`).
+    Tuple(Vec<HirType>),
+    /// Fixed-size array `[T; N]`.
+    Array {
+        /// Element type.
+        elem: Box<HirType>,
+        /// Optional evaluated constant length.
+        len: Option<usize>,
+    },
+    /// Borrowed contiguous slice `[T]`.
+    Slice(Box<HirType>),
+    /// Function type `fn(mut T, U) -> R needs { ... }`.
+    Fn {
+        /// Parameter modes and types.
+        params: Vec<(ParamMode, HirType)>,
+        /// Return type.
+        ret: Box<HirType>,
+        /// Capability names.
+        needs: Vec<String>,
+    },
+    /// Placeholder `_`.
+    Infer,
+    /// Error recovery type.
+    Error,
+}
+
+/// Resolved struct definition.
+#[derive(Clone, Debug)]
+pub struct HirStruct {
+    /// Struct definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Validated attributes (`@copy`, `@world`, `@params`, etc.).
+    pub attrs: ValidatedAttrs,
+    /// Generic parameters.
+    pub generics: Vec<HirGenericParam>,
+    /// Fields in declaration order.
+    pub fields: Vec<HirField>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved struct field.
+#[derive(Clone, Debug)]
+pub struct HirField {
+    /// Field name.
+    pub name: String,
+    /// Field visibility.
+    pub vis: Visibility,
+    /// Validated field attributes (`@location`, `@builtin`, etc.).
+    pub attrs: ValidatedAttrs,
+    /// Field type.
+    pub ty: HirType,
+    /// Optional inline refinement predicate (`where self >= 0.0`).
+    pub refinement: Option<HirExpr>,
+    /// Optional default value expression.
+    pub default: Option<HirExpr>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved enum definition.
+#[derive(Clone, Debug)]
+pub struct HirEnum {
+    /// Enum definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Validated attributes.
+    pub attrs: ValidatedAttrs,
+    /// Generic parameters.
+    pub generics: Vec<HirGenericParam>,
+    /// Variants in declaration order.
+    pub variants: Vec<HirVariant>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved enum variant.
+#[derive(Clone, Debug)]
+pub struct HirVariant {
+    /// Variant definition ID.
+    pub def_id: DefId,
+    /// Variant index within parent enum.
+    pub index: usize,
+    /// Variant name.
+    pub name: String,
+    /// Payload shape.
+    pub kind: HirVariantKind,
+    /// Span.
+    pub span: Span,
+}
+
+/// Payload shape of an enum variant.
+#[derive(Clone, Debug)]
+pub enum HirVariantKind {
+    /// Unit variant.
+    Unit,
+    /// Tuple payload types.
+    Tuple(Vec<HirType>),
+    /// Named struct fields.
+    Struct(Vec<HirField>),
+}
+
+/// Resolved function, method, or extern signature/body.
+#[derive(Clone, Debug)]
+pub struct HirFn {
+    /// Function definition ID.
+    pub def_id: DefId,
+    /// Function name.
+    pub name: String,
+    /// Visibility.
+    pub vis: Visibility,
+    /// Validated attributes (`@no_alloc`, `@gpu(...)`, `@step`, `@render`, `@export`, etc.).
+    pub attrs: ValidatedAttrs,
+    /// Generic parameters.
+    pub generics: Vec<HirGenericParam>,
+    /// Parameters in declaration order.
+    pub params: Vec<HirParam>,
+    /// Explicit return type (defaults to unit `()` when omitted).
+    pub ret: Option<HirType>,
+    /// Required capability names (`needs { Gpu, Clock }`).
+    pub needs: Vec<String>,
+    /// Owning struct/enum `DefId` if defined inside an `impl` block.
+    pub owner: Option<DefId>,
+    /// Owning trait `DefId` if part of a trait or trait `impl`.
+    pub trait_id: Option<DefId>,
+    /// Optional function body (`None` for extern/trait signatures).
+    pub body: Option<HirBlock>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved function parameter.
+#[derive(Clone, Debug)]
+pub struct HirParam {
+    /// Local binding ID.
+    pub local: LocalId,
+    /// Parameter name.
+    pub name: String,
+    /// Parameter attributes (`@uniform`, `@location`, `@builtin`, `@storage`).
+    pub attrs: ValidatedAttrs,
+    /// Passing mode (`Read`, `Mut`, `Take`).
+    pub mode: ParamMode,
+    /// Whether this is a `self` receiver parameter.
+    pub is_self: bool,
+    /// Declared type (`None` only for untyped `self`).
+    pub ty: Option<HirType>,
+    /// Optional inline refinement expression (`where self >= 0.0`).
+    pub refinement: Option<HirExpr>,
+    /// Optional default expression.
+    pub default: Option<HirExpr>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved trait definition.
+#[derive(Clone, Debug)]
+pub struct HirTrait {
+    /// Trait definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Generic parameters.
+    pub generics: Vec<HirGenericParam>,
+    /// Method `DefId`s declared on this trait.
+    pub methods: Vec<DefId>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved `impl` block.
+#[derive(Clone, Debug)]
+pub struct HirImpl {
+    /// Optional implemented trait `DefId`.
+    pub trait_id: Option<DefId>,
+    /// Target type.
+    pub target: HirType,
+    /// Target nominal `DefId` if resolved.
+    pub target_def: Option<DefId>,
+    /// Method `DefId`s defined in this impl block.
+    pub methods: Vec<DefId>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved capability interface declaration.
+#[derive(Clone, Debug)]
+pub struct HirCapability {
+    /// Definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Operation signatures keyed by method name.
+    pub ops: HashMap<String, DefId>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved type alias.
+#[derive(Clone, Debug)]
+pub struct HirTypeAlias {
+    /// Definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Generic parameters.
+    pub generics: Vec<HirGenericParam>,
+    /// Target type.
+    pub target: Option<HirType>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved constant declaration.
+#[derive(Clone, Debug)]
+pub struct HirConst {
+    /// Definition ID.
+    pub def_id: DefId,
+    /// Name.
+    pub name: String,
+    /// Explicit type.
+    pub ty: HirType,
+    /// Initializer expression.
+    pub value: Option<HirExpr>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved `test "name" { ... }` block.
+#[derive(Clone, Debug)]
+pub struct HirTest {
+    /// Definition ID.
+    pub def_id: DefId,
+    /// Test display name.
+    pub name: String,
+    /// Explicit `needs { ... }` capabilities on the test.
+    pub needs: Vec<String>,
+    /// Test body block.
+    pub body: HirBlock,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved block of statements and optional tail expression.
+#[derive(Clone, Debug)]
+pub struct HirBlock {
+    /// Unique HIR ID.
+    pub id: HirId,
+    /// Statements in order.
+    pub stmts: Vec<HirStmt>,
+    /// Optional trailing expression.
+    pub tail: Option<Box<HirExpr>>,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved statement.
+#[derive(Clone, Debug)]
+pub struct HirStmt {
+    /// Unique HIR ID.
+    pub id: HirId,
+    /// Statement kind.
+    pub kind: HirStmtKind,
+    /// Span.
+    pub span: Span,
+}
+
+/// Specific form of a [`HirStmt`].
+#[derive(Clone, Debug)]
+pub enum HirStmtKind {
+    /// `let [mut] pat [: ty] = init`
+    Let {
+        /// Mutability flag.
+        is_mut: bool,
+        /// Binding pattern.
+        pattern: HirPattern,
+        /// Optional type annotation.
+        ty: Option<HirType>,
+        /// Initializer expression.
+        init: HirExpr,
+    },
+    /// Assignment or compound assignment.
+    Assign {
+        /// Place expression.
+        target: HirExpr,
+        /// Assignment operator.
+        op: AssignOp,
+        /// Assigned value.
+        value: HirExpr,
+    },
+    /// Expression statement.
+    Expr {
+        /// Evaluated expression.
+        expr: HirExpr,
+        /// Whether terminated by `;`.
+        has_semi: bool,
+    },
+    /// Nested item ignored/lowered separately.
+    Item,
+}
+
+/// Resolved expression node.
+#[derive(Clone, Debug)]
+pub struct HirExpr {
+    /// Unique HIR ID.
+    pub id: HirId,
+    /// Expression kind.
+    pub kind: HirExprKind,
+    /// Source span.
+    pub span: Span,
+}
+
+/// Specific form of a [`HirExpr`].
+#[derive(Clone, Debug)]
+pub enum HirExprKind {
+    /// Literal value.
+    Literal(Literal),
+    /// Resolved identifier or path.
+    Path {
+        /// Dotted segments as written.
+        segments: Vec<String>,
+        /// Resolved target of the path (or prefix if member access follows).
+        res: Resolution,
+    },
+    /// Implicit enum shorthand (`.Space`, `.NegativeRadius`, `.NoteOn { ... }`).
+    EnumShorthand {
+        /// Variant name.
+        name: String,
+        /// Optional positional/named call arguments.
+        args: Option<Vec<HirCallArg>>,
+    },
+    /// Tuple expression.
+    Tuple(Vec<HirExpr>),
+    /// Array literal.
+    Array(Vec<HirExpr>),
+    /// Repeat array `[val; count]`.
+    ArrayRepeat {
+        /// Element expression.
+        value: Box<HirExpr>,
+        /// Count expression.
+        count: Box<HirExpr>,
+        /// Evaluated constant length if literal.
+        const_len: Option<usize>,
+    },
+    /// Map literal `[k => v]`.
+    MapLit(Vec<(HirExpr, HirExpr)>),
+    /// Struct literal.
+    StructLit {
+        /// Target struct resolution.
+        res: Resolution,
+        /// Type name as written.
+        name: String,
+        /// Field initializers `(field_name, value_expr, span)`.
+        fields: Vec<(String, HirExpr, Span)>,
+        /// Optional `..rest`.
+        rest: Option<Box<HirExpr>>,
+    },
+    /// Unary prefix operation.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        expr: Box<HirExpr>,
+    },
+    /// Binary infix operation.
+    Binary {
+        /// Operator.
+        op: BinaryOp,
+        /// Left operand.
+        lhs: Box<HirExpr>,
+        /// Right operand.
+        rhs: Box<HirExpr>,
+    },
+    /// Range expression.
+    Range {
+        /// Optional start.
+        start: Option<Box<HirExpr>>,
+        /// Optional end.
+        end: Option<Box<HirExpr>>,
+        /// Inclusive `..=`.
+        inclusive: bool,
+    },
+    /// `?` error/option propagation.
+    Try(Box<HirExpr>),
+    /// Field or tuple-index access.
+    Field {
+        /// Base expression.
+        base: Box<HirExpr>,
+        /// Field name or numeric index text.
+        field: String,
+        /// Field span.
+        field_span: Span,
+    },
+    /// Method call (`base.method.<T>(args)`).
+    MethodCall {
+        /// Base receiver.
+        base: Box<HirExpr>,
+        /// Method name.
+        method: String,
+        /// Method name span.
+        method_span: Span,
+        /// Explicit generic arguments if any.
+        type_args: Vec<HirType>,
+        /// Arguments.
+        args: Vec<HirCallArg>,
+    },
+    /// Explicit generic type application (`table.<Particle>`).
+    TypeApply {
+        /// Base expression.
+        expr: Box<HirExpr>,
+        /// Type arguments.
+        type_args: Vec<HirType>,
+    },
+    /// Function or constructor call.
+    Call {
+        /// Callee expression.
+        callee: Box<HirExpr>,
+        /// Explicit generic arguments if any.
+        type_args: Vec<HirType>,
+        /// Arguments.
+        args: Vec<HirCallArg>,
+    },
+    /// Indexing expression `base[index]`.
+    Index {
+        /// Base expression.
+        base: Box<HirExpr>,
+        /// Index expression.
+        index: Box<HirExpr>,
+    },
+    /// Block expression.
+    Block(HirBlock),
+    /// Conditional expression.
+    If {
+        /// Condition.
+        cond: Box<HirExpr>,
+        /// Then block.
+        then_branch: HirBlock,
+        /// Optional else expression (`Block` or nested `If`).
+        else_branch: Option<Box<HirExpr>>,
+    },
+    /// Match expression.
+    Match {
+        /// Scrutinee.
+        scrutinee: Box<HirExpr>,
+        /// Arms.
+        arms: Vec<HirMatchArm>,
+    },
+    /// `for` loop.
+    For {
+        /// Binders `(is_mut, pattern)`.
+        binders: Vec<(bool, HirPattern)>,
+        /// Iterable.
+        iter: Box<HirExpr>,
+        /// Body block.
+        body: HirBlock,
+    },
+    /// `while` loop.
+    While {
+        /// Condition.
+        cond: Box<HirExpr>,
+        /// Body.
+        body: HirBlock,
+    },
+    /// `loop` block.
+    Loop(HirBlock),
+    /// `break [expr]`.
+    Break(Option<Box<HirExpr>>),
+    /// `continue`.
+    Continue,
+    /// `return [expr]`.
+    Return(Option<Box<HirExpr>>),
+    /// `assert cond [, msg]`.
+    Assert {
+        /// Condition.
+        cond: Box<HirExpr>,
+        /// Optional message.
+        message: Option<Box<HirExpr>>,
+    },
+    /// Closure expression.
+    Closure {
+        /// Closure parameters.
+        params: Vec<(ParamMode, HirPattern, Option<HirType>)>,
+        /// Optional explicit return type.
+        ret: Option<HirType>,
+        /// Body expression.
+        body: Box<HirExpr>,
+    },
+    /// Capability provider scope (`provide { ... } { ... }`).
+    Provide {
+        /// Provider expressions.
+        providers: Vec<HirExpr>,
+        /// Scoped body block.
+        body: HirBlock,
+    },
+    /// Recovered error expression.
+    Error,
+}
+
+/// Resolved call argument.
+#[derive(Clone, Debug)]
+pub struct HirCallArg {
+    /// Optional label (`ticks:`, `params:`, `after:`, `using:`).
+    pub label: Option<String>,
+    /// Call-site passing mode (`Normal`, `Mut`, `Take`).
+    pub mode: ArgMode,
+    /// Argument expression.
+    pub value: HirExpr,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved match arm.
+#[derive(Clone, Debug)]
+pub struct HirMatchArm {
+    /// Arm pattern.
+    pub pattern: HirPattern,
+    /// Optional guard expression.
+    pub guard: Option<HirExpr>,
+    /// Arm body expression.
+    pub body: HirExpr,
+    /// Span.
+    pub span: Span,
+}
+
+/// Resolved pattern.
+#[derive(Clone, Debug)]
+pub struct HirPattern {
+    /// Unique HIR ID.
+    pub id: HirId,
+    /// Pattern kind.
+    pub kind: HirPatternKind,
+    /// Span.
+    pub span: Span,
+}
+
+/// Specific form of a [`HirPattern`].
+#[derive(Clone, Debug)]
+pub enum HirPatternKind {
+    /// `_`
+    Wildcard,
+    /// Variable binding.
+    Binding {
+        /// Bound local ID.
+        local: LocalId,
+        /// Variable name.
+        name: String,
+        /// Mutability flag.
+        is_mut: bool,
+        /// Optional `@ subpattern`.
+        subpattern: Option<Box<HirPattern>>,
+    },
+    /// Literal pattern.
+    Literal {
+        /// Literal value.
+        lit: Literal,
+        /// Whether preceded by unary `-`.
+        negated: bool,
+    },
+    /// Range pattern.
+    Range {
+        /// Start pattern.
+        start: Option<Box<HirPattern>>,
+        /// End pattern.
+        end: Option<Box<HirPattern>>,
+        /// Inclusive `..=`.
+        inclusive: bool,
+    },
+    /// Resolved unit variant / constant path.
+    Path(Resolution, Vec<String>),
+    /// Leading-dot enum shorthand pattern (`.Unit`, `.Circle(r)`, `.NoteOn { voice, .. }`).
+    EnumShorthand {
+        /// Variant name.
+        name: String,
+        /// Payload form.
+        payload: HirEnumPatPayload,
+    },
+    /// Tuple struct / variant pattern (`Some(x)`, `Shape.Circle(r)`).
+    TupleStruct {
+        /// Target resolution.
+        res: Resolution,
+        /// Path segments.
+        segments: Vec<String>,
+        /// Positional subpatterns.
+        fields: Vec<HirPattern>,
+    },
+    /// Struct / struct-variant pattern.
+    Struct {
+        /// Target resolution.
+        res: Resolution,
+        /// Path segments.
+        segments: Vec<String>,
+        /// Named fields `(name, is_mut, explicit_subpat, binding_local_if_shorthand, span)`.
+        fields: Vec<HirStructPatField>,
+        /// Whether `..` was present.
+        has_rest: bool,
+    },
+    /// Tuple pattern.
+    Tuple(Vec<HirPattern>),
+    /// Slice pattern.
+    Slice(Vec<HirPattern>),
+    /// Or pattern (`a | b`).
+    Or(Vec<HirPattern>),
+    /// Error placeholder.
+    Error,
+}
+
+/// Payload shape on a leading-dot enum shorthand pattern.
+#[derive(Clone, Debug)]
+pub enum HirEnumPatPayload {
+    /// Unit variant.
+    Unit,
+    /// Tuple payload.
+    Tuple(Vec<HirPattern>),
+    /// Struct payload.
+    Struct {
+        /// Field subpatterns.
+        fields: Vec<HirStructPatField>,
+        /// Whether `..` was present.
+        has_rest: bool,
+    },
+}
+
+/// Single field entry in a struct or struct-variant pattern.
+#[derive(Clone, Debug)]
+pub struct HirStructPatField {
+    /// Field name.
+    pub name: String,
+    /// Whether `mut` preceded shorthand binding.
+    pub is_mut: bool,
+    /// Bound local when shorthand field punning is used.
+    pub shorthand_local: Option<LocalId>,
+    /// Explicit subpattern if `: pat` was provided.
+    pub pattern: Option<HirPattern>,
+    /// Span.
+    pub span: Span,
+}

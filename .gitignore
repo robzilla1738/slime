@@ -1,0 +1,13 @@
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ll
+*.bc
+*.tmp
+.DS_Store
+node_modules/

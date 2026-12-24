@@ -1,0 +1,154 @@
+//! Core pure, `@no_alloc`, GPU-compatible math helpers and deterministic PRNG.
+
+pub const PI: f32 = 3.1415927
+pub const TAU: f32 = 6.2831855
+pub const EPSILON: f32 = 0.00001
+
+@no_alloc
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+@no_alloc
+pub fn clamp01(x: f32) -> f32 {
+    clamp(x, 0.0, 1.0)
+}
+
+@no_alloc
+pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if abs(span) < EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = clamp01((x - edge0) / span)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@no_alloc
+pub fn remap(in_min: f32, in_max: f32, out_min: f32, out_max: f32, x: f32) -> f32 {
+    let span = in_max - in_min
+    if abs(span) < EPSILON {
+        return out_min
+    }
+    let t = (x - in_min) / span
+    lerp(out_min, out_max, t)
+}
+
+@no_alloc
+pub fn wrap_angle(angle: f32) -> f32 {
+    if !(angle == angle) || abs(angle) > 1.0e7 {
+        return 0.0
+    }
+    let shifted = angle + PI
+    shifted - TAU * (shifted / TAU).floor() - PI
+}
+
+@no_alloc
+pub fn aabb_overlaps(a_min: vec2, a_max: vec2, b_min: vec2, b_max: vec2) -> bool {
+    a_min.x <= b_max.x && a_max.x >= b_min.x && a_min.y <= b_max.y && a_max.y >= b_min.y
+}
+
+@no_alloc
+pub fn circle_overlaps(c1: vec2, r1: f32, c2: vec2, r2: f32) -> bool {
+    let d = c2 - c1
+    let r = r1 + r2
+    d.len_sq() <= r * r
+}
+
+/// Column-major orthographic projection mapping depth to OpenGL clip space `z in [-1, 1]`.
+/// (For WebGPU/D3D/Metal `z in [0, 1]`, remap Z after projection or use `sz = -1 / (far - near)`, `tz = -near / (far - near)`.)
+@no_alloc
+pub fn mat4_ortho(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> mat4 {
+    let dx = right - left
+    let dy = top - bottom
+    let dz = far - near
+    if abs(dx) < EPSILON || abs(dy) < EPSILON || abs(dz) < EPSILON {
+        return mat4.identity()
+    }
+    let sx = 2.0 / dx
+    let sy = 2.0 / dy
+    let sz = -2.0 / dz
+    let tx = -(right + left) / dx
+    let ty = -(top + bottom) / dy
+    let tz = -(far + near) / dz
+    mat4.from_cols(
+        vec4(sx, 0.0, 0.0, 0.0),
+        vec4(0.0, sy, 0.0, 0.0),
+        vec4(0.0, 0.0, sz, 0.0),
+        vec4(tx, ty, tz, 1.0),
+    )
+}
+
+@no_alloc
+pub fn mat4_translate_scale(tx: f32, ty: f32, tz: f32, sx: f32, sy: f32, sz: f32) -> mat4 {
+    mat4.from_cols(
+        vec4(sx, 0.0, 0.0, 0.0),
+        vec4(0.0, sy, 0.0, 0.0),
+        vec4(0.0, 0.0, sz, 0.0),
+        vec4(tx, ty, tz, 1.0),
+    )
+}
+
+/// Deterministic xorshift32 PRNG using explicit wrapping arithmetic.
+@copy
+pub struct Rng {
+    pub state: u32,
+}
+
+impl Rng {
+    @no_alloc
+    pub fn seed(s: u32) -> Rng {
+        Rng { state: if s == 0u32 { 0x6d2b79f5u32 } else { s } }
+    }
+
+    @no_alloc
+    pub fn next_u32(mut self) -> u32 {
+        let mut x = self.state
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ (x << 5u32)
+        self.state = x
+        x
+    }
+
+    @no_alloc
+    pub fn next_f32(mut self) -> f32 {
+        let n = self.next_u32() & 0x00ffffffu32
+        n.to_f32() / 16777216.0
+    }
+
+    @no_alloc
+    pub fn range_f32(mut self, lo: f32, hi: f32) -> f32 {
+        lerp(lo, hi, self.next_f32())
+    }
+}
+
+test "lerp smoothstep and remap bounds" {
+    assert abs(lerp(10.0, 20.0, 0.25) - 12.5) < EPSILON
+    assert smoothstep(0.0, 1.0, -0.5) == 0.0
+    assert smoothstep(0.0, 1.0, 1.5) == 1.0
+    assert abs(smoothstep(0.0, 1.0, 0.5) - 0.5) < EPSILON
+    assert abs(remap(0.0, 10.0, 100.0, 200.0, 5.0) - 150.0) < EPSILON
+}
+
+test "wrap_angle stays in [-PI, PI]" {
+    let w = wrap_angle(PI * 3.0)
+    assert w >= -PI && w <= PI
+    let w2 = wrap_angle(-PI * 3.5)
+    assert w2 >= -PI && w2 <= PI
+}
+
+test "geometry overlaps and deterministic rng" {
+    assert aabb_overlaps(vec2(0.0, 0.0), vec2(2.0, 2.0), vec2(1.0, 1.0), vec2(3.0, 3.0))
+    assert !aabb_overlaps(vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(2.0, 2.0), vec2(3.0, 3.0))
+    assert circle_overlaps(vec2(0.0, 0.0), 1.0, vec2(1.5, 0.0), 0.75)
+    assert !circle_overlaps(vec2(0.0, 0.0), 1.0, vec2(3.0, 0.0), 0.5)
+
+    let mut a = Rng.seed(42u32)
+    let mut b = Rng.seed(42u32)
+    for _ in 0..8 {
+        assert a.next_u32() == b.next_u32()
+    }
+    let rf = a.range_f32(-5.0, 5.0)
+    assert rf >= -5.0 && rf <= 5.0
+}

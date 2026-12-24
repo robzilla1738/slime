@@ -1,0 +1,92 @@
+//! Canonical identifiers and deterministic content hashes for HIR nodes.
+
+use std::fmt;
+
+/// Unique identifier for a top-level or nested item definition (fn, struct, enum, variant, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefId(pub u32);
+
+impl fmt::Display for DefId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "def#{}", self.0)
+    }
+}
+
+/// Unique identifier for a local variable, parameter, or pattern binding within a module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LocalId(pub u32);
+
+impl fmt::Display for LocalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "local#{}", self.0)
+    }
+}
+
+/// Unique identifier for an HIR module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModuleId(pub u32);
+
+/// Unique identifier for an HIR expression, pattern, or statement node (for type tables).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HirId(pub u32);
+
+/// Deterministic 64-bit FNV-1a content hash of a definition (ignores source spans/whitespace).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefHash(pub u64);
+
+impl DefHash {
+    /// Initial FNV-1a offset basis.
+    pub const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    /// FNV-1a prime.
+    pub const PRIME: u64 = 0x0100_0000_01b3;
+}
+
+/// Lightweight deterministic FNV-1a hasher used for incremental definition fingerprinting.
+#[derive(Clone, Debug)]
+pub struct Hasher {
+    state: u64,
+}
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hasher {
+    /// Creates a new hasher initialized with the FNV-1a offset basis.
+    pub fn new() -> Self {
+        Self {
+            state: DefHash::OFFSET,
+        }
+    }
+
+    /// Feeds raw bytes into the hash.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state ^= u64::from(b);
+            self.state = self.state.wrapping_mul(DefHash::PRIME);
+        }
+    }
+
+    /// Feeds a UTF-8 string with length prefix to prevent boundary collisions.
+    pub fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    /// Feeds a 64-bit integer.
+    pub fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    /// Feeds a boolean discriminant.
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_bytes(&[u8::from(v)]);
+    }
+
+    /// Finalizes and returns the [`DefHash`].
+    pub fn finish(self) -> DefHash {
+        DefHash(self.state)
+    }
+}

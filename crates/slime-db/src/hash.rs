@@ -1,0 +1,1003 @@
+//! Span- and whitespace-independent signature vs body hashing for HIR definitions.
+
+use std::collections::BTreeMap;
+
+use slime_hir::{
+    BuiltinSym, DefHash, DefId, Hasher, HirBlock, HirCallArg, HirConst, HirEnumPatPayload,
+    HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirMatchArm, HirModule, HirParam,
+    HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStructPatField, HirTest,
+    HirType, HirTypeAlias, HirTypeKind, HirVariantKind, Resolution, ValidatedAttrs,
+};
+use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp, Visibility};
+
+/// Separate signature and body content hashes for a single top-level item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefFingerprint {
+    /// Logical definition name (functions, structs, enums, traits, consts, aliases, tests).
+    pub sig_hash: DefHash,
+    /// Body / implementation content hash (identical to `sig_hash` for body-less declarations).
+    pub body_hash: DefHash,
+}
+
+/// Complete deterministic fingerprint table for one lowered [`HirModule`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFingerprints {
+    /// Map from canonical definition key (e.g., `fn:step_arena`, `struct:Particle`) to hashes.
+    pub defs: BTreeMap<String, DefFingerprint>,
+    /// Combined semantic hash across every definition and module attribute.
+    pub combined_hash: DefHash,
+}
+
+/// Computes separate signature and body hashes for every definition in `hir`.
+///
+/// Whitespace, comments, and byte spans are completely excluded so formatting-only
+/// edits produce identical fingerprints.
+pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
+    let mut defs = BTreeMap::new();
+
+    for s in hir.structs.values() {
+        let mut h = Hasher::new();
+        h.write_str("struct");
+        h.write_str(&s.name);
+        hash_attrs(&mut h, &s.attrs);
+        hash_generics(&mut h, &s.generics);
+        hash_fields(&mut h, &s.fields);
+        let sig_hash = h.finish();
+        defs.insert(
+            format!("struct:{}", s.name),
+            DefFingerprint {
+                sig_hash,
+                body_hash: sig_hash,
+            },
+        );
+    }
+
+    for e in hir.enums.values() {
+        let mut h = Hasher::new();
+        h.write_str("enum");
+        h.write_str(&e.name);
+        hash_attrs(&mut h, &e.attrs);
+        hash_generics(&mut h, &e.generics);
+        h.write_u64(e.variants.len() as u64);
+        for v in &e.variants {
+            h.write_str(&v.name);
+            match &v.kind {
+                HirVariantKind::Unit => h.write_u64(0),
+                HirVariantKind::Tuple(tys) => {
+                    h.write_u64(1);
+                    h.write_u64(tys.len() as u64);
+                    for t in tys {
+                        hash_type(&mut h, hir, t);
+                    }
+                }
+                HirVariantKind::Struct(fields) => {
+                    h.write_u64(2);
+                    hash_fields(&mut h, fields);
+                }
+            }
+        }
+        let sig_hash = h.finish();
+        defs.insert(
+            format!("enum:{}", e.name),
+            DefFingerprint {
+                sig_hash,
+                body_hash: sig_hash,
+            },
+        );
+    }
+
+    for f in hir.fns.values() {
+        let key = fn_key(hir, f);
+        let sig_hash = hash_fn_sig(hir, f);
+        let body_hash = match &f.body {
+            Some(b) => {
+                let mut bh = Hasher::new();
+                bh.write_str("body");
+                hash_block(&mut bh, hir, b);
+                bh.finish()
+            }
+            None => DefHash(0),
+        };
+        defs.insert(key, DefFingerprint { sig_hash, body_hash });
+    }
+
+    for t in hir.traits.values() {
+        let mut h = Hasher::new();
+        h.write_str("trait");
+        h.write_str(&t.name);
+        hash_generics(&mut h, &t.generics);
+        h.write_u64(t.methods.len() as u64);
+        for mid in &t.methods {
+            if let Some(m) = hir.fns.get(mid) {
+                h.write_u64(hash_fn_sig(hir, m).0);
+            }
+        }
+        let sig_hash = h.finish();
+        defs.insert(
+            format!("trait:{}", t.name),
+            DefFingerprint {
+                sig_hash,
+                body_hash: sig_hash,
+            },
+        );
+    }
+
+    for ta in hir.type_aliases.values() {
+        let sig_hash = hash_type_alias(hir, ta);
+        defs.insert(
+            format!("type:{}", ta.name),
+            DefFingerprint {
+                sig_hash,
+                body_hash: sig_hash,
+            },
+        );
+    }
+
+    for c in hir.consts.values() {
+        let (sig_hash, body_hash) = hash_const(hir, c);
+        defs.insert(
+            format!("const:{}", c.name),
+            DefFingerprint { sig_hash, body_hash },
+        );
+    }
+
+    for t in &hir.tests {
+        let (sig_hash, body_hash) = hash_test(hir, t);
+        defs.insert(
+            format!("test:{}", t.name),
+            DefFingerprint { sig_hash, body_hash },
+        );
+    }
+
+    let mut ch = Hasher::new();
+    hash_attrs(&mut ch, &hir.attrs);
+    ch.write_u64(defs.len() as u64);
+    for (k, fp) in &defs {
+        ch.write_str(k);
+        ch.write_u64(fp.sig_hash.0);
+        ch.write_u64(fp.body_hash.0);
+    }
+
+    FileFingerprints {
+        defs,
+        combined_hash: ch.finish(),
+    }
+}
+
+/// Stable human-readable key for a function or method across edits.
+pub(crate) fn fn_key(hir: &HirModule, f: &HirFn) -> String {
+    if let Some(owner) = f.owner {
+        let owner_name = hir
+            .def(owner)
+            .map(|d| d.name.as_str())
+            .unwrap_or("?");
+        format!("fn:{owner_name}.{}", f.name)
+    } else if let Some(tid) = f.trait_id {
+        let tname = hir
+            .def(tid)
+            .map(|d| d.name.as_str())
+            .unwrap_or("?");
+        format!("fn:{tname}.{}", f.name)
+    } else {
+        format!("fn:{}", f.name)
+    }
+}
+
+/// Stable key for any [`DefId`] present in `hir`.
+pub(crate) fn def_key(hir: &HirModule, id: DefId) -> Option<String> {
+    if let Some(f) = hir.fns.get(&id) {
+        return Some(fn_key(hir, f));
+    }
+    let info = hir.def(id)?;
+    Some(match info.kind {
+        slime_hir::DefKind::Struct => format!("struct:{}", info.name),
+        slime_hir::DefKind::Enum => format!("enum:{}", info.name),
+        slime_hir::DefKind::Trait => format!("trait:{}", info.name),
+        slime_hir::DefKind::TypeAlias => format!("type:{}", info.name),
+        slime_hir::DefKind::Const => format!("const:{}", info.name),
+        slime_hir::DefKind::Test => format!("test:{}", info.name),
+        _ => format!("def:{}", info.name),
+    })
+}
+
+fn hash_fn_sig(hir: &HirModule, f: &HirFn) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("fn_sig");
+    h.write_str(&f.name);
+    hash_vis(&mut h, f.vis);
+    hash_attrs(&mut h, &f.attrs);
+    hash_generics(&mut h, &f.generics);
+    h.write_u64(f.params.len() as u64);
+    for p in &f.params {
+        hash_param(&mut h, hir, p);
+    }
+    match &f.ret {
+        Some(rt) => {
+            h.write_bool(true);
+            hash_type(&mut h, hir, rt);
+        }
+        None => h.write_bool(false),
+    }
+    h.write_u64(f.needs.len() as u64);
+    for cap in &f.needs {
+        h.write_str(cap);
+    }
+    h.finish()
+}
+
+fn hash_param(h: &mut Hasher, hir: &HirModule, p: &HirParam) {
+    h.write_str(&p.name);
+    hash_attrs(h, &p.attrs);
+    hash_param_mode(h, p.mode);
+    h.write_bool(p.is_self);
+    match &p.ty {
+        Some(t) => {
+            h.write_bool(true);
+            hash_type(h, hir, t);
+        }
+        None => h.write_bool(false),
+    }
+    match &p.refinement {
+        Some(r) => {
+            h.write_bool(true);
+            hash_expr(h, hir, r);
+        }
+        None => h.write_bool(false),
+    }
+    match &p.default {
+        Some(d) => {
+            h.write_bool(true);
+            hash_expr(h, hir, d);
+        }
+        None => h.write_bool(false),
+    }
+}
+
+fn hash_fields(h: &mut Hasher, fields: &[HirField]) {
+    h.write_u64(fields.len() as u64);
+    for f in fields {
+        h.write_str(&f.name);
+        hash_vis(h, f.vis);
+        hash_attrs(h, &f.attrs);
+        // Hash field type shape without needing full HirModule lookup for primitives.
+        hash_type_shallow(h, &f.ty);
+        h.write_bool(f.refinement.is_some());
+        h.write_bool(f.default.is_some());
+    }
+}
+
+fn hash_type_alias(hir: &HirModule, ta: &HirTypeAlias) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("type_alias");
+    h.write_str(&ta.name);
+    hash_generics(&mut h, &ta.generics);
+    if let Some(t) = &ta.target {
+        h.write_bool(true);
+        hash_type(&mut h, hir, t);
+    } else {
+        h.write_bool(false);
+    }
+    h.finish()
+}
+
+fn hash_const(hir: &HirModule, c: &HirConst) -> (DefHash, DefHash) {
+    let mut sh = Hasher::new();
+    sh.write_str("const_sig");
+    sh.write_str(&c.name);
+    hash_type(&mut sh, hir, &c.ty);
+    let mut bh = Hasher::new();
+    bh.write_str("const_body");
+    if let Some(v) = &c.value {
+        bh.write_bool(true);
+        hash_expr(&mut bh, hir, v);
+    } else {
+        bh.write_bool(false);
+    }
+    (sh.finish(), bh.finish())
+}
+
+fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
+    let mut sh = Hasher::new();
+    sh.write_str("test_sig");
+    sh.write_str(&t.name);
+    sh.write_u64(t.needs.len() as u64);
+    for c in &t.needs {
+        sh.write_str(c);
+    }
+    let mut bh = Hasher::new();
+    bh.write_str("test_body");
+    hash_block(&mut bh, hir, &t.body);
+    (sh.finish(), bh.finish())
+}
+
+fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
+    h.write_bool(attrs.is_copy);
+    h.write_bool(attrs.is_world);
+    h.write_bool(attrs.is_step);
+    h.write_bool(attrs.is_render);
+    h.write_bool(attrs.is_params);
+    h.write_bool(attrs.is_no_alloc);
+    h.write_bool(attrs.is_uniform);
+    h.write_u64(match attrs.gpu_stage {
+        None => 0,
+        Some(slime_hir::GpuStage::Vertex) => 1,
+        Some(slime_hir::GpuStage::Fragment) => 2,
+        Some(slime_hir::GpuStage::Compute) => 3,
+    });
+    match &attrs.export {
+        None => h.write_u64(0),
+        Some(None) => h.write_u64(1),
+        Some(Some(sym)) => {
+            h.write_u64(2);
+            h.write_str(sym);
+        }
+    }
+    match attrs.location {
+        None => h.write_bool(false),
+        Some(l) => {
+            h.write_bool(true);
+            h.write_u64(l as u64);
+        }
+    }
+    match &attrs.builtin {
+        None => h.write_bool(false),
+        Some(b) => {
+            h.write_bool(true);
+            h.write_str(b);
+        }
+    }
+    h.write_u64(match attrs.storage {
+        None => 0,
+        Some(slime_hir::StorageAccess::Read) => 1,
+        Some(slime_hir::StorageAccess::ReadWrite) => 2,
+    });
+    match attrs.workgroup_size {
+        None => h.write_bool(false),
+        Some([x, y, z]) => {
+            h.write_bool(true);
+            h.write_u64(x as u64);
+            h.write_u64(y as u64);
+            h.write_u64(z as u64);
+        }
+    }
+    h.write_u64(attrs.budgets.len() as u64);
+    for b in &attrs.budgets {
+        h.write_str(&b.metric);
+        h.write_u64(b.limit.to_bits());
+    }
+    h.write_u64(attrs.derives.len() as u64);
+    for d in &attrs.derives {
+        h.write_str(d);
+    }
+}
+
+fn hash_generics(h: &mut Hasher, generics: &[HirGenericParam]) {
+    h.write_u64(generics.len() as u64);
+    for g in generics {
+        h.write_str(&g.name);
+        h.write_u64(g.bounds.len() as u64);
+        for b in &g.bounds {
+            h.write_str(b);
+        }
+    }
+}
+
+fn hash_vis(h: &mut Hasher, vis: Visibility) {
+    h.write_bool(matches!(vis, Visibility::Public(_)));
+}
+
+fn hash_param_mode(h: &mut Hasher, mode: ParamMode) {
+    h.write_u64(match mode {
+        ParamMode::Read => 0,
+        ParamMode::Mut => 1,
+        ParamMode::Take => 2,
+    });
+}
+
+fn hash_arg_mode(h: &mut Hasher, mode: ArgMode) {
+    h.write_u64(match mode {
+        ArgMode::Normal => 0,
+        ArgMode::Mut => 1,
+        ArgMode::Take => 2,
+    });
+}
+
+fn hash_type_shallow(h: &mut Hasher, ty: &HirType) {
+    hash_attrs(h, &ty.attrs);
+    match &ty.kind {
+        HirTypeKind::Named { name, args, .. } => {
+            h.write_u64(1);
+            h.write_str(name);
+            h.write_u64(args.len() as u64);
+            for a in args {
+                hash_type_shallow(h, a);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            h.write_u64(2);
+            h.write_u64(elems.len() as u64);
+            for e in elems {
+                hash_type_shallow(h, e);
+            }
+        }
+        HirTypeKind::Array { elem, len } => {
+            h.write_u64(3);
+            hash_type_shallow(h, elem);
+            h.write_u64(len.unwrap_or(usize::MAX) as u64);
+        }
+        HirTypeKind::Slice(elem) => {
+            h.write_u64(4);
+            hash_type_shallow(h, elem);
+        }
+        HirTypeKind::Fn { params, ret, needs } => {
+            h.write_u64(5);
+            h.write_u64(params.len() as u64);
+            for (m, t) in params {
+                hash_param_mode(h, *m);
+                hash_type_shallow(h, t);
+            }
+            hash_type_shallow(h, ret);
+            for n in needs {
+                h.write_str(n);
+            }
+        }
+        HirTypeKind::Infer => h.write_u64(6),
+        HirTypeKind::Error => h.write_u64(7),
+    }
+}
+
+fn hash_type(h: &mut Hasher, hir: &HirModule, ty: &HirType) {
+    hash_attrs(h, &ty.attrs);
+    match &ty.kind {
+        HirTypeKind::Named { res, name, args } => {
+            h.write_u64(1);
+            hash_res(h, hir, res);
+            h.write_str(name);
+            h.write_u64(args.len() as u64);
+            for a in args {
+                hash_type(h, hir, a);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            h.write_u64(2);
+            h.write_u64(elems.len() as u64);
+            for e in elems {
+                hash_type(h, hir, e);
+            }
+        }
+        HirTypeKind::Array { elem, len } => {
+            h.write_u64(3);
+            hash_type(h, hir, elem);
+            h.write_u64(len.unwrap_or(usize::MAX) as u64);
+        }
+        HirTypeKind::Slice(elem) => {
+            h.write_u64(4);
+            hash_type(h, hir, elem);
+        }
+        HirTypeKind::Fn { params, ret, needs } => {
+            h.write_u64(5);
+            h.write_u64(params.len() as u64);
+            for (m, t) in params {
+                hash_param_mode(h, *m);
+                hash_type(h, hir, t);
+            }
+            hash_type(h, hir, ret);
+            for n in needs {
+                h.write_str(n);
+            }
+        }
+        HirTypeKind::Infer => h.write_u64(6),
+        HirTypeKind::Error => h.write_u64(7),
+    }
+}
+
+fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
+    match res {
+        Resolution::Def(id) => {
+            h.write_u64(1);
+            if let Some(d) = hir.def(*id) {
+                h.write_str(&d.name);
+            }
+        }
+        Resolution::Local(id) => {
+            h.write_u64(2);
+            if let Some(l) = hir.local(*id) {
+                h.write_str(&l.name);
+            }
+        }
+        Resolution::TypeParam(idx, name) => {
+            h.write_u64(3);
+            h.write_u64(*idx as u64);
+            h.write_str(name);
+        }
+        Resolution::Builtin(b) => {
+            h.write_u64(4);
+            hash_builtin(h, *b);
+        }
+        Resolution::SelfType(def) => {
+            h.write_u64(5);
+            if let Some(id) = def {
+                if let Some(d) = hir.def(*id) {
+                    h.write_str(&d.name);
+                }
+            }
+        }
+        Resolution::Variant(def, idx) => {
+            h.write_u64(6);
+            if let Some(d) = hir.def(*def) {
+                h.write_str(&d.name);
+            }
+            h.write_u64(*idx as u64);
+        }
+        Resolution::Error => h.write_u64(7),
+    }
+}
+
+fn hash_builtin(h: &mut Hasher, b: BuiltinSym) {
+    h.write_u64(b as u64);
+}
+
+fn hash_block(h: &mut Hasher, hir: &HirModule, b: &HirBlock) {
+    h.write_u64(b.stmts.len() as u64);
+    for s in &b.stmts {
+        hash_stmt(h, hir, s);
+    }
+    match &b.tail {
+        Some(t) => {
+            h.write_bool(true);
+            hash_expr(h, hir, t);
+        }
+        None => h.write_bool(false),
+    }
+}
+
+fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
+    match &s.kind {
+        HirStmtKind::Let {
+            is_mut,
+            pattern,
+            ty,
+            init,
+        } => {
+            h.write_u64(1);
+            h.write_bool(*is_mut);
+            hash_pattern(h, hir, pattern);
+            if let Some(t) = ty {
+                h.write_bool(true);
+                hash_type(h, hir, t);
+            } else {
+                h.write_bool(false);
+            }
+            hash_expr(h, hir, init);
+        }
+        HirStmtKind::Assign { target, op, value } => {
+            h.write_u64(2);
+            hash_assign_op(h, *op);
+            hash_expr(h, hir, target);
+            hash_expr(h, hir, value);
+        }
+        HirStmtKind::Expr { expr, has_semi } => {
+            h.write_u64(3);
+            h.write_bool(*has_semi);
+            hash_expr(h, hir, expr);
+        }
+        HirStmtKind::Item => h.write_u64(4),
+    }
+}
+
+fn hash_expr(h: &mut Hasher, hir: &HirModule, e: &HirExpr) {
+    match &e.kind {
+        HirExprKind::Literal(lit) => {
+            h.write_u64(1);
+            hash_lit(h, lit);
+        }
+        HirExprKind::Path { segments, res } => {
+            h.write_u64(2);
+            hash_res(h, hir, res);
+            h.write_u64(segments.len() as u64);
+            for s in segments {
+                h.write_str(s);
+            }
+        }
+        HirExprKind::EnumShorthand { name, args } => {
+            h.write_u64(3);
+            h.write_str(name);
+            if let Some(a) = args {
+                h.write_bool(true);
+                hash_call_args(h, hir, a);
+            } else {
+                h.write_bool(false);
+            }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            h.write_u64(4);
+            h.write_u64(es.len() as u64);
+            for x in es {
+                hash_expr(h, hir, x);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            h.write_u64(5);
+            hash_expr(h, hir, value);
+            hash_expr(h, hir, count);
+        }
+        HirExprKind::MapLit(pairs) => {
+            h.write_u64(6);
+            h.write_u64(pairs.len() as u64);
+            for (k, v) in pairs {
+                hash_expr(h, hir, k);
+                hash_expr(h, hir, v);
+            }
+        }
+        HirExprKind::StructLit {
+            res,
+            name,
+            fields,
+            rest,
+        } => {
+            h.write_u64(7);
+            hash_res(h, hir, res);
+            h.write_str(name);
+            h.write_u64(fields.len() as u64);
+            for (fname, fexpr, _) in fields {
+                h.write_str(fname);
+                hash_expr(h, hir, fexpr);
+            }
+            if let Some(r) = rest {
+                h.write_bool(true);
+                hash_expr(h, hir, r);
+            } else {
+                h.write_bool(false);
+            }
+        }
+        HirExprKind::Unary { op, expr } => {
+            h.write_u64(8);
+            hash_unary_op(h, *op);
+            hash_expr(h, hir, expr);
+        }
+        HirExprKind::Binary { op, lhs, rhs } => {
+            h.write_u64(9);
+            hash_binary_op(h, *op);
+            hash_expr(h, hir, lhs);
+            hash_expr(h, hir, rhs);
+        }
+        HirExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            h.write_u64(10);
+            h.write_bool(*inclusive);
+            if let Some(s) = start {
+                hash_expr(h, hir, s);
+            }
+            if let Some(en) = end {
+                hash_expr(h, hir, en);
+            }
+        }
+        HirExprKind::Try(inner) => {
+            h.write_u64(11);
+            hash_expr(h, hir, inner);
+        }
+        HirExprKind::Field { base, field, .. } => {
+            h.write_u64(12);
+            hash_expr(h, hir, base);
+            h.write_str(field);
+        }
+        HirExprKind::MethodCall {
+            base,
+            method,
+            type_args,
+            args,
+            ..
+        } => {
+            h.write_u64(13);
+            hash_expr(h, hir, base);
+            h.write_str(method);
+            for t in type_args {
+                hash_type(h, hir, t);
+            }
+            hash_call_args(h, hir, args);
+        }
+        HirExprKind::TypeApply { expr, type_args } => {
+            h.write_u64(14);
+            hash_expr(h, hir, expr);
+            for t in type_args {
+                hash_type(h, hir, t);
+            }
+        }
+        HirExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
+            h.write_u64(15);
+            hash_expr(h, hir, callee);
+            for t in type_args {
+                hash_type(h, hir, t);
+            }
+            hash_call_args(h, hir, args);
+        }
+        HirExprKind::Index { base, index } => {
+            h.write_u64(16);
+            hash_expr(h, hir, base);
+            hash_expr(h, hir, index);
+        }
+        HirExprKind::Block(b) => {
+            h.write_u64(17);
+            hash_block(h, hir, b);
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            h.write_u64(18);
+            hash_expr(h, hir, cond);
+            hash_block(h, hir, then_branch);
+            if let Some(el) = else_branch {
+                h.write_bool(true);
+                hash_expr(h, hir, el);
+            } else {
+                h.write_bool(false);
+            }
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            h.write_u64(19);
+            hash_expr(h, hir, scrutinee);
+            h.write_u64(arms.len() as u64);
+            for arm in arms {
+                hash_arm(h, hir, arm);
+            }
+        }
+        HirExprKind::For {
+            binders,
+            iter,
+            body,
+        } => {
+            h.write_u64(20);
+            for (is_mut, pat) in binders {
+                h.write_bool(*is_mut);
+                hash_pattern(h, hir, pat);
+            }
+            hash_expr(h, hir, iter);
+            hash_block(h, hir, body);
+        }
+        HirExprKind::While { cond, body } => {
+            h.write_u64(21);
+            hash_expr(h, hir, cond);
+            hash_block(h, hir, body);
+        }
+        HirExprKind::Loop(b) => {
+            h.write_u64(22);
+            hash_block(h, hir, b);
+        }
+        HirExprKind::Break(v) => {
+            h.write_u64(23);
+            if let Some(x) = v {
+                hash_expr(h, hir, x);
+            }
+        }
+        HirExprKind::Continue => h.write_u64(24),
+        HirExprKind::Return(v) => {
+            h.write_u64(25);
+            if let Some(x) = v {
+                hash_expr(h, hir, x);
+            }
+        }
+        HirExprKind::Assert { cond, message } => {
+            h.write_u64(26);
+            hash_expr(h, hir, cond);
+            if let Some(m) = message {
+                hash_expr(h, hir, m);
+            }
+        }
+        HirExprKind::Closure { params, ret, body } => {
+            h.write_u64(27);
+            for (mode, pat, ty) in params {
+                hash_param_mode(h, *mode);
+                hash_pattern(h, hir, pat);
+                if let Some(t) = ty {
+                    hash_type(h, hir, t);
+                }
+            }
+            if let Some(r) = ret {
+                hash_type(h, hir, r);
+            }
+            hash_expr(h, hir, body);
+        }
+        HirExprKind::Provide { providers, body } => {
+            h.write_u64(28);
+            for p in providers {
+                hash_expr(h, hir, p);
+            }
+            hash_block(h, hir, body);
+        }
+        HirExprKind::Error => h.write_u64(29),
+    }
+}
+
+fn hash_call_args(h: &mut Hasher, hir: &HirModule, args: &[HirCallArg]) {
+    h.write_u64(args.len() as u64);
+    for a in args {
+        if let Some(l) = &a.label {
+            h.write_bool(true);
+            h.write_str(l);
+        } else {
+            h.write_bool(false);
+        }
+        hash_arg_mode(h, a.mode);
+        hash_expr(h, hir, &a.value);
+    }
+}
+
+fn hash_arm(h: &mut Hasher, hir: &HirModule, arm: &HirMatchArm) {
+    hash_pattern(h, hir, &arm.pattern);
+    if let Some(g) = &arm.guard {
+        h.write_bool(true);
+        hash_expr(h, hir, g);
+    } else {
+        h.write_bool(false);
+    }
+    hash_expr(h, hir, &arm.body);
+}
+
+fn hash_pattern(h: &mut Hasher, hir: &HirModule, p: &HirPattern) {
+    match &p.kind {
+        HirPatternKind::Wildcard => h.write_u64(1),
+        HirPatternKind::Binding {
+            name,
+            is_mut,
+            subpattern,
+            ..
+        } => {
+            h.write_u64(2);
+            h.write_str(name);
+            h.write_bool(*is_mut);
+            if let Some(sp) = subpattern {
+                hash_pattern(h, hir, sp);
+            }
+        }
+        HirPatternKind::Literal { lit, negated } => {
+            h.write_u64(3);
+            h.write_bool(*negated);
+            hash_lit(h, lit);
+        }
+        HirPatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            h.write_u64(4);
+            h.write_bool(*inclusive);
+            if let Some(s) = start {
+                hash_pattern(h, hir, s);
+            }
+            if let Some(e) = end {
+                hash_pattern(h, hir, e);
+            }
+        }
+        HirPatternKind::Path(res, segs) => {
+            h.write_u64(5);
+            hash_res(h, hir, res);
+            for s in segs {
+                h.write_str(s);
+            }
+        }
+        HirPatternKind::EnumShorthand { name, payload } => {
+            h.write_u64(6);
+            h.write_str(name);
+            match payload {
+                HirEnumPatPayload::Unit => h.write_u64(0),
+                HirEnumPatPayload::Tuple(ps) => {
+                    h.write_u64(1);
+                    for x in ps {
+                        hash_pattern(h, hir, x);
+                    }
+                }
+                HirEnumPatPayload::Struct { fields, has_rest } => {
+                    h.write_u64(2);
+                    h.write_bool(*has_rest);
+                    hash_pat_fields(h, hir, fields);
+                }
+            }
+        }
+        HirPatternKind::TupleStruct {
+            res,
+            segments,
+            fields,
+        } => {
+            h.write_u64(7);
+            hash_res(h, hir, res);
+            for s in segments {
+                h.write_str(s);
+            }
+            for x in fields {
+                hash_pattern(h, hir, x);
+            }
+        }
+        HirPatternKind::Struct {
+            res,
+            segments,
+            fields,
+            has_rest,
+        } => {
+            h.write_u64(8);
+            hash_res(h, hir, res);
+            for s in segments {
+                h.write_str(s);
+            }
+            h.write_bool(*has_rest);
+            hash_pat_fields(h, hir, fields);
+        }
+        HirPatternKind::Tuple(ps) | HirPatternKind::Slice(ps) | HirPatternKind::Or(ps) => {
+            h.write_u64(9);
+            for x in ps {
+                hash_pattern(h, hir, x);
+            }
+        }
+        HirPatternKind::Error => h.write_u64(10),
+    }
+}
+
+fn hash_pat_fields(h: &mut Hasher, hir: &HirModule, fields: &[HirStructPatField]) {
+    for f in fields {
+        h.write_str(&f.name);
+        h.write_bool(f.is_mut);
+        if let Some(p) = &f.pattern {
+            h.write_bool(true);
+            hash_pattern(h, hir, p);
+        } else {
+            h.write_bool(false);
+        }
+    }
+}
+
+fn hash_lit(h: &mut Hasher, lit: &Literal) {
+    match lit {
+        Literal::Int { base, text, suffix } => {
+            h.write_u64(1);
+            h.write_u64(*base as u64);
+            h.write_str(text);
+            h.write_str(suffix.as_deref().unwrap_or(""));
+        }
+        Literal::Float { text, suffix } => {
+            h.write_u64(2);
+            h.write_str(text);
+            h.write_str(suffix.as_deref().unwrap_or(""));
+        }
+        Literal::String(s) => {
+            h.write_u64(3);
+            h.write_str(s);
+        }
+        Literal::RawString { hashes, value } => {
+            h.write_u64(6);
+            h.write_u64(*hashes as u64);
+            h.write_str(value);
+        }
+        Literal::Char(c) => {
+            h.write_u64(4);
+            h.write_u64(*c as u64);
+        }
+        Literal::Bool(b) => {
+            h.write_u64(5);
+            h.write_bool(*b);
+        }
+    }
+}
+
+fn hash_unary_op(h: &mut Hasher, op: UnaryOp) {
+    h.write_u64(match op {
+        UnaryOp::Not => 1,
+        UnaryOp::Neg => 2,
+        UnaryOp::BitNot => 3,
+    });
+}
+
+fn hash_binary_op(h: &mut Hasher, op: BinaryOp) {
+    h.write_u64(op as u64);
+}
+
+fn hash_assign_op(h: &mut Hasher, op: AssignOp) {
+    h.write_u64(op as u64);
+}

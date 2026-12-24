@@ -1,0 +1,525 @@
+//! Subprocess end-to-end tests driving the real compiled `slime` binary across
+//! every subcommand: `new`, `check`, `fmt`, `run` (vm/jit/native), `test`,
+//! `build` (native, web, web+--bundle-html, --lib web, --lib c), `size`,
+//! `inspect draw`, `query`, `dev --once`, and `lsp`.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn slime_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_slime"))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+fn unique_tmp(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("slime_cli_{label}_{}_{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_slime(args: &[&str], cwd: Option<&Path>) -> std::process::Output {
+    let mut cmd = Command::new(slime_bin());
+    cmd.args(args);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    cmd.output().expect("spawn slime binary")
+}
+
+fn valid_json(raw: &str) -> bool {
+    let Ok(mut child) = Command::new("python3")
+        .args(["-c", "import json,sys; json.loads(sys.stdin.read())"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(raw.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[test]
+fn cli_new_check_fmt_run_and_test() {
+    let tmp = unique_tmp("core");
+
+    // 1. `slime new` for app, game, and lib templates.
+    for (name, tmpl, entry) in [
+        ("demo_app", "app", "main.slime"),
+        ("demo_game", "game", "main.slime"),
+        ("demo_lib", "lib", "lib.slime"),
+    ] {
+        let out = run_slime(&["new", name, "--template", tmpl], Some(&tmp));
+        assert!(
+            out.status.success(),
+            "new {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let entry_path = tmp.join(name).join(entry);
+        assert!(entry_path.exists());
+        let ep = entry_path.to_str().expect("utf8 path");
+
+        // `slime check` (human + --json)
+        let chk = run_slime(&["check", ep], None);
+        assert!(chk.status.success(), "check {name}: {}", String::from_utf8_lossy(&chk.stderr));
+        let chk_j = run_slime(&["check", ep, "--json"], None);
+        assert!(chk_j.status.success());
+        assert!(valid_json(&String::from_utf8_lossy(&chk_j.stdout)));
+
+        // `slime test` (--json)
+        let tst = run_slime(&["test", ep, "--json"], None);
+        assert!(
+            tst.status.success(),
+            "test {name} failed: {} {}",
+            String::from_utf8_lossy(&tst.stdout),
+            String::from_utf8_lossy(&tst.stderr)
+        );
+        let tst_out = String::from_utf8_lossy(&tst.stdout);
+        assert!(valid_json(&tst_out), "invalid test json: {tst_out}");
+        assert!(tst_out.contains("\"failed\":0"));
+    }
+
+    // 2. `slime fmt --check` and `slime fmt` rewrite.
+    let app_file = tmp.join("demo_app/main.slime");
+    let app_str = app_file.to_str().expect("utf8");
+    let messy = "pub fn main( ) -> i32 { 1+2 }\n";
+    let messy_path = tmp.join("messy.slime");
+    fs::write(&messy_path, messy).expect("write messy");
+    let ms = messy_path.to_str().expect("utf8");
+    assert!(!run_slime(&["fmt", ms, "--check"], None).status.success());
+    assert!(run_slime(&["fmt", ms], None).status.success());
+    assert!(run_slime(&["fmt", ms, "--check"], None).status.success());
+
+    // 3. `slime run` across ALL THREE backends: vm, jit, native -> exact parity (42).
+    for backend in ["vm", "jit", "native"] {
+        let out = run_slime(&["run", app_str, "--backend", backend, "--json"], None);
+        assert!(
+            out.status.success(),
+            "run --backend {backend} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(valid_json(&stdout), "invalid run json: {stdout}");
+        assert!(stdout.contains("\"result\":42"), "backend {backend} got {stdout}");
+    }
+
+    // Typed --arg invocation on add_scaled(10, 11, 2) == 42.
+    let out_args = run_slime(
+        &[
+            "run", app_str, "--fn", "add_scaled",
+            "--arg", "i32:10", "--arg", "i32:11", "--arg", "i32:2",
+            "--backend", "jit",
+        ],
+        None,
+    );
+    assert!(out_args.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_args.stdout).trim(), "42");
+
+    // 4. `slime check` fails cleanly on invalid file.
+    let bad = tmp.join("bad.slime");
+    fs::write(&bad, "pub fn broken() -> i32 { true }\n").expect("write bad");
+    let bad_out = run_slime(&["check", bad.to_str().expect("utf8")], None);
+    assert!(!bad_out.status.success());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_build_native_web_bundle_libs_and_size() {
+    let tmp = unique_tmp("build");
+    assert!(run_slime(&["new", "wapp", "--template", "app"], Some(&tmp)).status.success());
+    assert!(run_slime(&["new", "wlib", "--template", "lib"], Some(&tmp)).status.success());
+    assert!(run_slime(&["new", "wgame", "--template", "game"], Some(&tmp)).status.success());
+
+    let app_src = tmp.join("wapp/main.slime");
+    let lib_src = tmp.join("wlib/lib.slime");
+    let game_src = tmp.join("wgame/main.slime");
+
+    // 1. Native executable build + --emit-llvm + execute + `slime size` on ELF.
+    let native_dir = tmp.join("out_native");
+    let bn = run_slime(
+        &[
+            "build", app_src.to_str().expect("utf8"),
+            "--target", "native", "--emit-llvm",
+            "--out", native_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        None,
+    );
+    assert!(bn.status.success(), "native build failed: {}", String::from_utf8_lossy(&bn.stderr));
+    let bn_s = String::from_utf8_lossy(&bn.stdout);
+    assert!(valid_json(&bn_s), "invalid build json: {bn_s}");
+    assert!(native_dir.join("main.ll").exists());
+    let bin = native_dir.join("main");
+    let run_bin = Command::new(&bin).output().expect("exec native bin");
+    assert!(run_bin.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_bin.stdout).trim(), "42");
+    let sz_elf = run_slime(&["size", bin.to_str().expect("utf8"), "--json"], None);
+    assert!(sz_elf.status.success());
+    assert!(valid_json(&String::from_utf8_lossy(&sz_elf.stdout)));
+
+    // 2. Web build --lib with custom @export("slime_energy_x2") -> .wasm + .d.ts + .mjs + Node exec!
+    let web_lib_dir = tmp.join("out_weblib");
+    let bw = run_slime(
+        &[
+            "build", lib_src.to_str().expect("utf8"),
+            "--lib", "--target", "web",
+            "--out", web_lib_dir.to_str().expect("utf8"),
+            "--budget-kb", "15",
+            "--json",
+        ],
+        None,
+    );
+    assert!(bw.status.success(), "web lib build failed: {} {}", String::from_utf8_lossy(&bw.stdout), String::from_utf8_lossy(&bw.stderr));
+    assert!(web_lib_dir.join("lib.wasm").exists());
+    assert!(web_lib_dir.join("lib.d.ts").exists());
+    assert!(web_lib_dir.join("lib.mjs").exists());
+    // Confirm the custom @export symbol `slime_energy_x2` actually runs in Node.js!
+    let node_out = Command::new("node")
+        .args([
+            "-e",
+            &format!(
+                "const fs=require('node:fs');\
+                 WebAssembly.instantiate(fs.readFileSync({:?})).then(({{instance}})=>{{\
+                   const v=instance.exports.slime_energy_x2(3,4);\
+                   if(v!==48) process.exit(2);\
+                   console.log(v);\
+                 }}).catch(e=>{{console.error(e);process.exit(3);}});",
+                web_lib_dir.join("lib.wasm").display().to_string()
+            ),
+        ])
+        .output()
+        .expect("node exec");
+    assert!(node_out.status.success(), "node wasm alias failed: {}", String::from_utf8_lossy(&node_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&node_out.stdout).trim(), "48");
+
+    // `slime size` fails loudly when budget is exceeded.
+    let sz_fail = run_slime(
+        &["size", web_lib_dir.join("lib.wasm").to_str().expect("utf8"), "--budget-kb", "0.01"],
+        None,
+    );
+    assert!(!sz_fail.status.success());
+
+    // 3. C-ABI library build (`--lib --target c`) -> lib*.o + lib*.a + .h + real C11 link & exec!
+    let c_lib_dir = tmp.join("out_clib");
+    let bc = run_slime(
+        &[
+            "build", lib_src.to_str().expect("utf8"),
+            "--lib", "--target", "c",
+            "--out", c_lib_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        bc.status.success(),
+        "c lib build failed: {} {}",
+        String::from_utf8_lossy(&bc.stdout),
+        String::from_utf8_lossy(&bc.stderr)
+    );
+    assert!(c_lib_dir.join("liblib.o").exists());
+    assert!(c_lib_dir.join("lib.h").exists());
+    let c_driver = c_lib_dir.join("driver.c");
+    fs::write(
+        &c_driver,
+        "#include \"lib.h\"\n#include <stdio.h>\nint main(void) { printf(\"%d\\n\", slime_energy_x2(3, 4)); return 0; }\n",
+    )
+    .expect("write c driver");
+    let c_bin = c_lib_dir.join("driver");
+    let cc_out = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(&c_lib_dir)
+        .arg(&c_driver)
+        .arg(c_lib_dir.join("liblib.o"))
+        .arg("-o")
+        .arg(&c_bin)
+        .output()
+        .expect("clang link c driver");
+    assert!(cc_out.status.success(), "clang c link failed: {}", String::from_utf8_lossy(&cc_out.stderr));
+    let c_run = Command::new(&c_bin).output().expect("run c driver");
+    assert!(c_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&c_run.stdout).trim(), "48");
+
+    // 4. Web game build with --emit-shaders + --bundle-html (single playable .html!).
+    let game_dir = tmp.join("out_game");
+    let bg = run_slime(
+        &[
+            "build", game_src.to_str().expect("utf8"),
+            "--target", "web", "--emit-shaders", "--bundle-html",
+            "--out", game_dir.to_str().expect("utf8"),
+            "--json",
+        ],
+        None,
+    );
+    assert!(bg.status.success(), "game web build failed: {} {}", String::from_utf8_lossy(&bg.stdout), String::from_utf8_lossy(&bg.stderr));
+    for f in ["main.wasm", "main.wgsl", "main.manifest.json", "main.spv", "main.msl", "main.hlsl", "main.html"] {
+        assert!(game_dir.join(f).exists(), "missing game build output {f}");
+    }
+    let html = fs::read_to_string(game_dir.join("main.html")).expect("read main.html");
+    assert!(html.contains("id=\"btn-play\"") && html.contains("id=\"scrub\""));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_inspect_draw_query_dev_and_lsp() {
+    let root = repo_root();
+    let arena = root.join("examples/02_particle_arena.slime");
+    let arena_s = arena.to_str().expect("utf8");
+
+    // 1. `slime inspect draw` on real examples/02_particle_arena.slime + apps/slime_asteroids/main.slime.
+    for path in [
+        arena_s.to_owned(),
+        root.join("apps/slime_asteroids/main.slime").to_str().expect("utf8").to_owned(),
+    ] {
+        let insp = run_slime(&["inspect", "draw", &path, "--json"], None);
+        assert!(insp.status.success(), "inspect draw failed on {path}: {}", String::from_utf8_lossy(&insp.stderr));
+        let s = String::from_utf8_lossy(&insp.stdout);
+        assert!(valid_json(&s), "invalid inspect json: {s}");
+        assert!(s.contains("\"wgsl_bytes\""));
+    }
+
+    // 2. `slime query` (symbols + diagnostics + stats).
+    for q in ["diagnostics", "symbols", "stats"] {
+        let out = run_slime(&["query", arena_s, q, "--json"], None);
+        assert!(out.status.success(), "query {q} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(valid_json(&String::from_utf8_lossy(&out.stdout)));
+    }
+
+    // 3. `slime dev --once --json` on generated app (Cranelift JIT).
+    let tmp = unique_tmp("dev");
+    assert!(run_slime(&["new", "dapp", "--template", "app"], Some(&tmp)).status.success());
+    let dapp = tmp.join("dapp/main.slime");
+    let dev = run_slime(&["dev", dapp.to_str().expect("utf8"), "--fn", "main", "--once", "--json"], None);
+    assert!(dev.status.success(), "dev --once failed: {}", String::from_utf8_lossy(&dev.stderr));
+    let dev_s = String::from_utf8_lossy(&dev.stdout);
+    assert!(valid_json(&dev_s), "invalid dev json: {dev_s}");
+    assert!(dev_s.contains("\"result\":42"));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 4. `slime lsp` framed stdio handshake (`initialize` -> `shutdown` -> `exit`).
+    let mut child = Command::new(slime_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn slime lsp");
+    let init_msg = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#;
+    let shut_msg = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#;
+    let exit_msg = r#"{"jsonrpc":"2.0","method":"exit","params":null}"#;
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for m in [init_msg, shut_msg, exit_msg] {
+            write!(stdin, "Content-Length: {}\r\n\r\n{m}", m.len()).expect("write lsp msg");
+        }
+        stdin.flush().expect("flush lsp stdin");
+    }
+    let mut resp = Vec::new();
+    child.stdout.as_mut().expect("stdout").read_to_end(&mut resp).expect("read lsp stdout");
+    let status = child.wait().expect("wait lsp");
+    assert!(status.success(), "slime lsp exited non-zero: {status:?}");
+    let resp_s = String::from_utf8_lossy(&resp);
+    assert!(resp_s.contains("\"capabilities\""), "missing initialize capabilities: {resp_s}");
+}
+
+#[test]
+fn cli_real_examples_apps_test_and_native_float_regressions() {
+    let root = repo_root();
+
+    // 1. Real `slime test` on examples/01_hello_math.slime, examples/03_audio_synth.slime,
+    //    apps/slime_synth/main.slime, and apps/slime_physics_widget/lib.slime (with `?` & Result!).
+    for rel in [
+        "examples/01_hello_math.slime",
+        "examples/03_audio_synth.slime",
+        "apps/slime_synth/main.slime",
+        "apps/slime_physics_widget/lib.slime",
+    ] {
+        let p = root.join(rel);
+        let out = run_slime(&["test", p.to_str().expect("utf8"), "--json"], None);
+        assert!(
+            out.status.success(),
+            "slime test failed on {rel}: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(valid_json(&s), "invalid test json on {rel}: {s}");
+        assert!(s.contains("\"failed\":0"), "unexpected failure in {rel}: {s}");
+    }
+
+    // 2. Native float arg formatting (`f32:1.0` must not emit `1f`) and `NaN` JSON escaping.
+    let tmp = unique_tmp("float_reg");
+    let ffile = tmp.join("floats.slime");
+    fs::write(
+        &ffile,
+        "pub fn double_f32(x: f32) -> f32 { x * 2.0 }\n\
+         pub fn nanf() -> f64 { 0.0f64 / 0.0f64 }\n",
+    )
+    .expect("write floats.slime");
+    let fs_path = ffile.to_str().expect("utf8");
+
+    let out_f = run_slime(
+        &["run", fs_path, "--fn", "double_f32", "--arg", "f32:1.0", "--backend", "native", "--json"],
+        None,
+    );
+    assert!(out_f.status.success(), "f32:1.0 native failed: {}", String::from_utf8_lossy(&out_f.stderr));
+    let sf = String::from_utf8_lossy(&out_f.stdout);
+    assert!(valid_json(&sf), "invalid f32 json: {sf}");
+    assert!(sf.contains("\"result\":2"), "got {sf}");
+
+    let out_nan = run_slime(
+        &["run", fs_path, "--fn", "nanf", "--backend", "native", "--json"],
+        None,
+    );
+    assert!(out_nan.status.success(), "nanf native failed: {}", String::from_utf8_lossy(&out_nan.stderr));
+    let sn = String::from_utf8_lossy(&out_nan.stdout);
+    assert!(valid_json(&sn), "nanf JSON must be valid RFC 8259: {sn}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_replay_branch_compare_keep_and_asteroids_3_of_3() {
+    let root = repo_root();
+
+    // 1. `slime test apps/slime_asteroids/main.slime` now passes ALL 3/3 tests (incl. Gpu.Null)!
+    let ast = root.join("apps/slime_asteroids/main.slime");
+    let ast_out = run_slime(&["test", ast.to_str().expect("utf8"), "--json"], None);
+    assert!(
+        ast_out.status.success(),
+        "asteroids slime test failed: {} {}",
+        String::from_utf8_lossy(&ast_out.stdout),
+        String::from_utf8_lossy(&ast_out.stderr)
+    );
+    let ast_s = String::from_utf8_lossy(&ast_out.stdout);
+    assert!(ast_s.contains("\"passed\":3") && ast_s.contains("\"failed\":0"), "got {ast_s}");
+
+    // 2. Full `replay -> branch --after 12 -> compare -> keep -> slime test` loop on `04_landing_flight.slime`.
+    let tmp = unique_tmp("replay_loop");
+    let orig = root.join("examples/04_landing_flight.slime");
+    let orig_src = fs::read_to_string(&orig).expect("read 04_landing_flight.slime");
+    // Candidate switches default params to floor_params (brake_mult=3, speed_floor=Some(4)).
+    let edited = tmp.join("flight_floor.slime");
+    let edited_src = orig_src.replace(
+        "pub fn original_params() -> FlightParams {\n    FlightParams { gravity: 1, brake_mult: 1, speed_floor: None }\n}",
+        "pub fn original_params() -> FlightParams {\n    FlightParams { gravity: 1, brake_mult: 3, speed_floor: Some(4) }\n}",
+    );
+    assert_ne!(orig_src, edited_src);
+    fs::write(&edited, edited_src).expect("write edited flight");
+
+    // Create 40-tick JSON tape where braking turns on at input[12].
+    let mut events = String::from("[");
+    for t in 0..40 {
+        if t > 0 {
+            events.push(',');
+        }
+        events.push_str(if t >= 12 { "{\"braking\":true}" } else { "{\"braking\":false}" });
+    }
+    events.push(']');
+    let tape = tmp.join("flight.tape.json");
+    fs::write(&tape, events).expect("write tape");
+
+    let orig_s = orig.to_str().expect("utf8");
+    let edited_s = edited.to_str().expect("utf8");
+    let tape_s = tape.to_str().expect("utf8");
+
+    // `slime replay --tick 12` -> state[12] = (h=114, v=16), `--tick 20` -> (h=0, v=16).
+    let r12 = run_slime(&["replay", orig_s, "--tape", tape_s, "--tick", "12", "--json"], None);
+    assert!(r12.status.success(), "replay failed: {}", String::from_utf8_lossy(&r12.stderr));
+    let r12_s = String::from_utf8_lossy(&r12.stdout);
+    assert!(valid_json(&r12_s) && r12_s.contains("\"height\":114") && r12_s.contains("\"speed\":16"), "got {r12_s}");
+
+    // `slime branch --after 12 --observe speed` -> exact tick 13 divergence: 16 vs 14!
+    let br = run_slime(
+        &[
+            "branch", orig_s,
+            "--tape", tape_s,
+            "--after", "12",
+            "--candidate", edited_s,
+            "--observe", "speed",
+            "--json",
+        ],
+        None,
+    );
+    assert!(br.status.success(), "branch failed: {}", String::from_utf8_lossy(&br.stderr));
+    let br_s = String::from_utf8_lossy(&br.stdout);
+    assert!(valid_json(&br_s), "invalid branch json: {br_s}");
+    assert!(
+        br_s.contains("\"tick\":13")
+            && br_s.contains("\"transition_tick\":12")
+            && br_s.contains("\"left\":16")
+            && br_s.contains("\"right\":14")
+            && br_s.contains("\"right_writes\":["),
+        "unexpected branch output: {br_s}"
+    );
+
+    // `slime compare` side-by-side outcome diff.
+    let cmp = run_slime(
+        &["compare", orig_s, edited_s, "--tape", tape_s, "--after", "12", "--observe", "speed", "--json"],
+        None,
+    );
+    assert!(cmp.status.success(), "compare failed: {}", String::from_utf8_lossy(&cmp.stderr));
+    let cmp_s = String::from_utf8_lossy(&cmp.stdout);
+    assert!(valid_json(&cmp_s) && cmp_s.contains("\"command\":\"compare\"") && cmp_s.contains("\"tick\":13"), "got {cmp_s}");
+
+    // `slime keep` -> emits standalone .slime regression test that passes `slime check` and `slime test`!
+    let kept = tmp.join("kept_regression.slime");
+    let kept_s = kept.to_str().expect("utf8");
+    let kp = run_slime(
+        &[
+            "keep", orig_s,
+            "--tape", tape_s,
+            "--candidate", edited_s,
+            "--after", "12",
+            "--observe", "speed",
+            "--out", kept_s,
+        ],
+        None,
+    );
+    assert!(kp.status.success(), "keep failed: {}", String::from_utf8_lossy(&kp.stderr));
+    assert!(kept.exists());
+
+    let chk = run_slime(&["check", kept_s], None);
+    assert!(chk.status.success(), "kept check failed: {}", String::from_utf8_lossy(&chk.stderr));
+    let tst = run_slime(&["test", kept_s, "--json"], None);
+    assert!(
+        tst.status.success(),
+        "kept test failed: {} {}",
+        String::from_utf8_lossy(&tst.stdout),
+        String::from_utf8_lossy(&tst.stderr)
+    );
+    assert!(String::from_utf8_lossy(&tst.stdout).contains("\"failed\":0"));
+
+    // Empty tape must return a clean error (never panic).
+    let empty_tape = tmp.join("empty.tape.json");
+    fs::write(&empty_tape, "[]").expect("write empty tape");
+    let kp_empty = run_slime(
+        &[
+            "keep", orig_s,
+            "--tape", empty_tape.to_str().expect("utf8"),
+            "--candidate", edited_s,
+            "--after", "0",
+            "--out", kept_s,
+        ],
+        None,
+    );
+    assert!(!kp_empty.status.success());
+    assert!(!String::from_utf8_lossy(&kp_empty.stderr).contains("panicked"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+

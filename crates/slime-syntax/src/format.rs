@@ -1,0 +1,1349 @@
+//! Canonical AST pretty-printer / formatter for Slime v0.1.
+//!
+//! Guarantees precedence-preserving, idempotent output such that
+//! `parse(format_module(&parse(src).module))` yields an equivalent AST
+//! (ignoring byte spans).
+
+use std::fmt::Write as _;
+
+use crate::ast::{
+    ArgMode, AttrArg, Attribute, Block, CallArg, CapabilityItem, ClosureParam,
+    ConstItem, ElseBranch, EnumItem, EnumPatPayload, EnumVariant, EnumVariantKind, Expr, ExprKind,
+    ExternItem, FnItem, ForBinder, GenericArg, GenericParam, ImplItem, Item, ItemKind, Literal,
+    MatchArm, ModItem, Module, NeedsClause, Param, ParamMode, Path, Pattern, PatternKind, Stmt,
+    StmtKind, StructBody, StructField, StructItem, StructPatField, TestItem, TraitItem, TupleField,
+    TypeAliasItem, TypeExpr, TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility,
+    WhereClause, WherePredicate,
+};
+use crate::parser::parse;
+use slime_diagnostics::{Diagnostic, FileId};
+
+/// Formats a parsed [`Module`] into canonical Slime source text.
+pub fn format_module(module: &Module) -> String {
+    let mut f = Formatter::new();
+    f.fmt_module(module);
+    f.out
+}
+
+/// Parses and formats Slime source text, returning errors if parsing failed.
+pub fn format_source(source: &str) -> Result<String, Vec<Diagnostic>> {
+    let parsed = parse(FileId(0), source);
+    if parsed.diagnostics.has_errors() {
+        return Err(parsed.diagnostics.into_vec());
+    }
+    Ok(format_module(&parsed.module))
+}
+
+struct Formatter {
+    out: String,
+    indent: usize,
+}
+
+impl Formatter {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            indent: 0,
+        }
+    }
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn fmt_module(&mut self, module: &Module) {
+        for doc in &module.inner_docs {
+            let _ = writeln!(self.out, "//! {doc}");
+        }
+        if !module.inner_docs.is_empty() && (!module.attrs.is_empty() || !module.items.is_empty()) {
+            self.out.push('\n');
+        }
+        for attr in &module.attrs {
+            self.fmt_attr(attr, true);
+            self.out.push('\n');
+        }
+        if !module.attrs.is_empty() && !module.items.is_empty() {
+            self.out.push('\n');
+        }
+        for (i, item) in module.items.iter().enumerate() {
+            if i > 0 {
+                self.out.push('\n');
+            }
+            self.fmt_item(item);
+        }
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+    }
+
+    fn fmt_attr(&mut self, attr: &Attribute, is_module: bool) {
+        self.out.push_str(if is_module { "@!" } else { "@" });
+        self.out.push_str(&attr.name.name);
+        if attr.has_parens || !attr.args.is_empty() {
+            self.out.push('(');
+            for (i, arg) in attr.args.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.fmt_attr_arg(arg);
+            }
+            self.out.push(')');
+        }
+    }
+
+    fn fmt_attr_arg(&mut self, arg: &AttrArg) {
+        if let (Some(name), Some(op)) = (&arg.name, arg.op) {
+            let _ = write!(self.out, "{} {} ", name.name, op.as_str());
+        }
+        self.fmt_expr(&arg.value, ExprCtx::Normal);
+    }
+
+    fn fmt_docs(&mut self, docs: &[String]) {
+        for doc in docs {
+            self.write_indent();
+            if doc.is_empty() {
+                self.out.push_str("///\n");
+            } else {
+                let _ = writeln!(self.out, "/// {doc}");
+            }
+        }
+    }
+
+    fn fmt_vis(&mut self, vis: Visibility) {
+        if vis.is_pub() {
+            self.out.push_str("pub ");
+        }
+    }
+
+    fn fmt_item(&mut self, item: &Item) {
+        self.fmt_docs(&item.docs);
+        for attr in &item.attrs {
+            self.write_indent();
+            self.fmt_attr(attr, false);
+            self.out.push('\n');
+        }
+        self.write_indent();
+        self.fmt_vis(item.vis);
+        match &item.kind {
+            ItemKind::Mod(m) => self.fmt_mod(m),
+            ItemKind::Use(u) => self.fmt_use(u),
+            ItemKind::Fn(f) => self.fmt_fn(f),
+            ItemKind::Struct(s) => self.fmt_struct(s),
+            ItemKind::Enum(e) => self.fmt_enum(e),
+            ItemKind::Trait(t) => self.fmt_trait(t),
+            ItemKind::Impl(i) => self.fmt_impl(i),
+            ItemKind::Capability(c) => self.fmt_capability(c),
+            ItemKind::TypeAlias(t) => self.fmt_type_alias(t),
+            ItemKind::Const(c) => self.fmt_const(c),
+            ItemKind::Extern(e) => self.fmt_extern(e),
+            ItemKind::Test(t) => self.fmt_test(t),
+            ItemKind::Error(_) => self.out.push_str("/* syntax error */\n"),
+        }
+    }
+
+    fn fmt_mod(&mut self, m: &ModItem) {
+        let _ = write!(self.out, "mod {}", m.name.name);
+        if let Some(body) = &m.body {
+            self.out.push_str(" {\n");
+            self.indent += 1;
+            for (i, item) in body.iter().enumerate() {
+                if i > 0 {
+                    self.out.push('\n');
+                }
+                self.fmt_item(item);
+            }
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+        } else {
+            self.out.push('\n');
+        }
+    }
+
+    fn fmt_use(&mut self, u: &UseItem) {
+        self.out.push_str("use ");
+        self.fmt_path(&u.path);
+        if let Some(suffix) = &u.suffix {
+            self.out.push('.');
+            self.fmt_use_suffix(suffix);
+        }
+        self.out.push('\n');
+    }
+
+    fn fmt_use_suffix(&mut self, suffix: &UseSuffix) {
+        match suffix {
+            UseSuffix::Glob(_) => self.out.push('*'),
+            UseSuffix::Group(trees) => {
+                self.out.push('{');
+                for (i, tree) in trees.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_use_tree(tree);
+                }
+                self.out.push('}');
+            }
+        }
+    }
+
+    fn fmt_use_tree(&mut self, tree: &UseTree) {
+        for (i, seg) in tree.segments.iter().enumerate() {
+            if i > 0 {
+                self.out.push('.');
+            }
+            self.out.push_str(&seg.name);
+        }
+        if let Some(suffix) = &tree.suffix {
+            self.out.push('.');
+            self.fmt_use_suffix(suffix);
+        }
+    }
+
+    fn fmt_fn(&mut self, f: &FnItem) {
+        let _ = write!(self.out, "fn {}", f.name.name);
+        self.fmt_generic_params(&f.generics);
+        self.out.push('(');
+        for (i, param) in f.params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.fmt_param(param);
+        }
+        self.out.push(')');
+        if let Some(ret) = &f.ret {
+            self.out.push_str(" -> ");
+            self.fmt_type(ret);
+        }
+        if let Some(needs) = &f.needs {
+            self.out.push(' ');
+            self.fmt_needs(needs);
+        }
+        if let Some(wc) = &f.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        if let Some(body) = &f.body {
+            self.out.push(' ');
+            self.fmt_block(body);
+            self.out.push('\n');
+        } else {
+            self.out.push('\n');
+        }
+    }
+
+    fn fmt_generic_params(&mut self, params: &[GenericParam]) {
+        if params.is_empty() {
+            return;
+        }
+        self.out.push('<');
+        for (i, gp) in params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match gp {
+                GenericParam::Type {
+                    name,
+                    bounds,
+                    default,
+                    ..
+                } => {
+                    self.out.push_str(&name.name);
+                    if !bounds.is_empty() {
+                        self.out.push_str(": ");
+                        self.fmt_bounds(bounds);
+                    }
+                    if let Some(def) = default {
+                        self.out.push_str(" = ");
+                        self.fmt_type(def);
+                    }
+                }
+                GenericParam::Const {
+                    name, ty, default, ..
+                } => {
+                    let _ = write!(self.out, "const {}: ", name.name);
+                    self.fmt_type(ty);
+                    if let Some(def) = default {
+                        self.out.push_str(" = ");
+                        self.fmt_expr(def, ExprCtx::NoStruct);
+                    }
+                }
+            }
+        }
+        self.out.push('>');
+    }
+
+    fn fmt_bounds(&mut self, bounds: &[TypeExpr]) {
+        for (i, b) in bounds.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(" + ");
+            }
+            self.fmt_type(b);
+        }
+    }
+
+    fn fmt_param(&mut self, p: &Param) {
+        for attr in &p.attrs {
+            self.fmt_attr(attr, false);
+            self.out.push(' ');
+        }
+        match p.mode {
+            ParamMode::Read => {}
+            ParamMode::Mut => self.out.push_str("mut "),
+            ParamMode::Take => self.out.push_str("take "),
+        }
+        self.out.push_str(&p.name.name);
+        if let Some(ty) = &p.ty {
+            self.out.push_str(": ");
+            self.fmt_type(ty);
+        }
+        if let Some(r) = &p.refinement {
+            self.out.push_str(" where ");
+            self.fmt_expr(r, ExprCtx::NoStruct);
+        }
+        if let Some(def) = &p.default {
+            self.out.push_str(" = ");
+            self.fmt_expr(def, ExprCtx::Normal);
+        }
+    }
+
+    fn fmt_needs(&mut self, needs: &NeedsClause) {
+        self.out.push_str("needs { ");
+        for (i, cap) in needs.capabilities.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.fmt_path(cap);
+        }
+        self.out.push_str(" }");
+    }
+
+    fn fmt_where_clause(&mut self, wc: &WhereClause) {
+        self.out.push_str("where ");
+        for (i, pred) in wc.predicates.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match pred {
+                WherePredicate::TypeBound { ty, bounds, .. } => {
+                    self.fmt_type(ty);
+                    self.out.push_str(": ");
+                    self.fmt_bounds(bounds);
+                }
+                WherePredicate::Refinement { expr, .. } => {
+                    self.fmt_expr(expr, ExprCtx::NoStruct);
+                }
+            }
+        }
+    }
+
+    fn fmt_struct(&mut self, s: &StructItem) {
+        let _ = write!(self.out, "struct {}", s.name.name);
+        self.fmt_generic_params(&s.generics);
+        if let Some(wc) = &s.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        match &s.body {
+            StructBody::Named(fields) => {
+                if fields.is_empty() {
+                    self.out.push_str(" {}\n");
+                } else {
+                    self.out.push_str(" {\n");
+                    self.indent += 1;
+                    for field in fields {
+                        self.fmt_struct_field(field);
+                    }
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+            }
+            StructBody::Tuple(fields) => {
+                self.out.push('(');
+                self.fmt_tuple_fields(fields);
+                self.out.push_str(")\n");
+            }
+            StructBody::Unit => self.out.push('\n'),
+        }
+    }
+
+    fn fmt_struct_field(&mut self, field: &StructField) {
+        self.fmt_docs(&field.docs);
+        for attr in &field.attrs {
+            self.write_indent();
+            self.fmt_attr(attr, false);
+            self.out.push('\n');
+        }
+        self.write_indent();
+        self.fmt_vis(field.vis);
+        let _ = write!(self.out, "{}: ", field.name.name);
+        self.fmt_type(&field.ty);
+        if let Some(r) = &field.refinement {
+            self.out.push_str(" where ");
+            self.fmt_expr(r, ExprCtx::NoStruct);
+        }
+        if let Some(def) = &field.default {
+            self.out.push_str(" = ");
+            self.fmt_expr(def, ExprCtx::Normal);
+        }
+        self.out.push_str(",\n");
+    }
+
+    fn fmt_tuple_fields(&mut self, fields: &[TupleField]) {
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            for attr in &f.attrs {
+                self.fmt_attr(attr, false);
+                self.out.push(' ');
+            }
+            self.fmt_vis(f.vis);
+            self.fmt_type(&f.ty);
+        }
+    }
+
+    fn fmt_enum(&mut self, e: &EnumItem) {
+        let _ = write!(self.out, "enum {}", e.name.name);
+        self.fmt_generic_params(&e.generics);
+        if let Some(wc) = &e.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        if e.variants.is_empty() {
+            self.out.push_str(" {}\n");
+            return;
+        }
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for v in &e.variants {
+            self.fmt_enum_variant(v);
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+    }
+
+    fn fmt_enum_variant(&mut self, v: &EnumVariant) {
+        self.fmt_docs(&v.docs);
+        for attr in &v.attrs {
+            self.write_indent();
+            self.fmt_attr(attr, false);
+            self.out.push('\n');
+        }
+        self.write_indent();
+        self.out.push_str(&v.name.name);
+        match &v.kind {
+            EnumVariantKind::Unit => {}
+            EnumVariantKind::Tuple(fields) => {
+                self.out.push('(');
+                self.fmt_tuple_fields(fields);
+                self.out.push(')');
+            }
+            EnumVariantKind::Struct(fields) => {
+                if fields.is_empty() {
+                    self.out.push_str(" {}");
+                } else {
+                    self.out.push_str(" {\n");
+                    self.indent += 1;
+                    for field in fields {
+                        self.fmt_struct_field(field);
+                    }
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push('}');
+                }
+            }
+        }
+        if let Some(disc) = &v.discriminant {
+            self.out.push_str(" = ");
+            self.fmt_expr(disc, ExprCtx::Normal);
+        }
+        self.out.push_str(",\n");
+    }
+
+    fn fmt_trait(&mut self, t: &TraitItem) {
+        let _ = write!(self.out, "trait {}", t.name.name);
+        self.fmt_generic_params(&t.generics);
+        if !t.supertraits.is_empty() {
+            self.out.push_str(": ");
+            self.fmt_bounds(&t.supertraits);
+        }
+        if let Some(wc) = &t.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        if t.items.is_empty() {
+            self.out.push_str(" {}\n");
+            return;
+        }
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for (i, item) in t.items.iter().enumerate() {
+            if i > 0 {
+                self.out.push('\n');
+            }
+            self.fmt_item(item);
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+    }
+
+    fn fmt_impl(&mut self, imp: &ImplItem) {
+        self.out.push_str("impl");
+        self.fmt_generic_params(&imp.generics);
+        self.out.push(' ');
+        if let Some(tr) = &imp.trait_ref {
+            self.fmt_type(tr);
+            self.out.push_str(" for ");
+        }
+        self.fmt_type(&imp.target);
+        if let Some(wc) = &imp.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        if imp.items.is_empty() {
+            self.out.push_str(" {}\n");
+            return;
+        }
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for (i, item) in imp.items.iter().enumerate() {
+            if i > 0 {
+                self.out.push('\n');
+            }
+            self.fmt_item(item);
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+    }
+
+    fn fmt_capability(&mut self, c: &CapabilityItem) {
+        let _ = write!(self.out, "capability {}", c.name.name);
+        if c.items.is_empty() {
+            self.out.push_str(" {}\n");
+            return;
+        }
+        self.out.push_str(" {\n");
+        self.indent += 1;
+        for item in &c.items {
+            self.fmt_item(item);
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+    }
+
+    fn fmt_type_alias(&mut self, t: &TypeAliasItem) {
+        let _ = write!(self.out, "type {}", t.name.name);
+        self.fmt_generic_params(&t.generics);
+        if !t.bounds.is_empty() {
+            self.out.push_str(": ");
+            self.fmt_bounds(&t.bounds);
+        }
+        if let Some(wc) = &t.where_clause {
+            self.out.push(' ');
+            self.fmt_where_clause(wc);
+        }
+        if let Some(ty) = &t.ty {
+            self.out.push_str(" = ");
+            self.fmt_type(ty);
+        }
+        self.out.push('\n');
+    }
+
+    fn fmt_const(&mut self, c: &ConstItem) {
+        let _ = write!(self.out, "const {}: ", c.name.name);
+        self.fmt_type(&c.ty);
+        if let Some(val) = &c.value {
+            self.out.push_str(" = ");
+            self.fmt_expr(val, ExprCtx::Normal);
+        }
+        self.out.push('\n');
+    }
+
+    fn fmt_extern(&mut self, e: &ExternItem) {
+        self.out.push_str("extern");
+        if let Some(abi) = &e.abi {
+            self.out.push(' ');
+            write_escaped_string(&mut self.out, abi);
+        }
+        if e.is_block {
+            self.out.push_str(" {\n");
+            self.indent += 1;
+            for item in &e.items {
+                self.fmt_item(item);
+            }
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+        } else if let Some(first) = e.items.first() {
+            self.out.push(' ');
+            if let ItemKind::Fn(f) = &first.kind {
+                self.fmt_fn(f);
+            }
+        } else {
+            self.out.push('\n');
+        }
+    }
+
+    fn fmt_test(&mut self, t: &TestItem) {
+        self.out.push_str("test ");
+        write_escaped_string(&mut self.out, &t.name);
+        if let Some(needs) = &t.needs {
+            self.out.push(' ');
+            self.fmt_needs(needs);
+        }
+        self.out.push(' ');
+        self.fmt_block(&t.body);
+        self.out.push('\n');
+    }
+
+    fn fmt_path(&mut self, path: &Path) {
+        for (i, seg) in path.segments.iter().enumerate() {
+            if i > 0 {
+                self.out.push('.');
+            }
+            self.out.push_str(&seg.ident.name);
+            if !seg.generics.is_empty() {
+                self.fmt_generic_args(&seg.generics);
+            }
+        }
+    }
+
+    fn fmt_generic_args(&mut self, args: &[GenericArg]) {
+        self.out.push('<');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match arg {
+                GenericArg::Type(t) => self.fmt_type(t),
+                GenericArg::Const(e) => self.fmt_expr(e, ExprCtx::NoStruct),
+            }
+        }
+        self.out.push('>');
+    }
+
+    fn fmt_type(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::Path(p) => self.fmt_path(p),
+            TypeKind::Tuple(elems) => {
+                self.out.push('(');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_type(el);
+                }
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            TypeKind::Array { elem, len } => {
+                self.out.push('[');
+                self.fmt_type(elem);
+                self.out.push_str("; ");
+                self.fmt_expr(len, ExprCtx::NoStruct);
+                self.out.push(']');
+            }
+            TypeKind::Slice(elem) => {
+                self.out.push('[');
+                self.fmt_type(elem);
+                self.out.push(']');
+            }
+            TypeKind::Fn { params, ret, needs } => {
+                self.out.push_str("fn(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    match p.mode {
+                        ParamMode::Read => {}
+                        ParamMode::Mut => self.out.push_str("mut "),
+                        ParamMode::Take => self.out.push_str("take "),
+                    }
+                    self.fmt_type(&p.ty);
+                }
+                self.out.push(')');
+                if let Some(r) = ret {
+                    self.out.push_str(" -> ");
+                    self.fmt_type(r);
+                }
+                if let Some(n) = needs {
+                    self.out.push(' ');
+                    self.fmt_needs(n);
+                }
+            }
+            TypeKind::Refined { base, predicate } => {
+                self.fmt_type(base);
+                self.out.push_str(" where ");
+                self.fmt_expr(predicate, ExprCtx::NoStruct);
+            }
+            TypeKind::Attributed { attrs, inner } => {
+                for attr in attrs {
+                    self.fmt_attr(attr, false);
+                    self.out.push(' ');
+                }
+                self.fmt_type(inner);
+            }
+            TypeKind::Infer => self.out.push('_'),
+            TypeKind::Error => self.out.push_str("/* error type */"),
+        }
+    }
+
+    fn fmt_block(&mut self, block: &Block) {
+        if block.stmts.is_empty() && block.tail.is_none() {
+            self.out.push_str("{}");
+            return;
+        }
+        self.out.push_str("{\n");
+        self.indent += 1;
+        for stmt in &block.stmts {
+            self.fmt_stmt(stmt);
+        }
+        if let Some(tail) = &block.tail {
+            self.write_indent();
+            self.fmt_expr(tail, ExprCtx::Normal);
+            self.out.push('\n');
+        }
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push('}');
+    }
+
+    fn fmt_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Let {
+                is_mut,
+                pattern,
+                ty,
+                init,
+            } => {
+                self.write_indent();
+                self.out.push_str(if *is_mut { "let mut " } else { "let " });
+                self.fmt_pattern(pattern);
+                if let Some(t) = ty {
+                    self.out.push_str(": ");
+                    self.fmt_type(t);
+                }
+                self.out.push_str(" = ");
+                self.fmt_expr(init, ExprCtx::Normal);
+                self.out.push('\n');
+            }
+            StmtKind::Assign { target, op, value } => {
+                self.write_indent();
+                self.fmt_expr(target, ExprCtx::Normal);
+                let _ = write!(self.out, " {} ", op.as_str());
+                self.fmt_expr(value, ExprCtx::Normal);
+                self.out.push('\n');
+            }
+            StmtKind::Expr { expr, has_semi } => {
+                self.write_indent();
+                self.fmt_expr(expr, ExprCtx::Normal);
+                if *has_semi {
+                    self.out.push(';');
+                }
+                self.out.push('\n');
+            }
+            StmtKind::Item(item) => self.fmt_item(item),
+            StmtKind::Empty => {}
+        }
+    }
+
+    fn fmt_expr(&mut self, expr: &Expr, ctx: ExprCtx) {
+        let wrap = matches!(ctx, ExprCtx::NoStruct) && matches!(expr.kind, ExprKind::StructLit { .. });
+        if wrap {
+            self.out.push('(');
+        }
+        match &expr.kind {
+            ExprKind::Literal(lit) => self.fmt_literal(lit),
+            ExprKind::Path(path) => self.fmt_path(path),
+            ExprKind::EnumShorthand { name, args } => {
+                self.out.push('.');
+                self.out.push_str(&name.name);
+                if let Some(args) = args {
+                    self.fmt_call_args(args);
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                self.out.push('(');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(el, ExprCtx::Normal);
+                }
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            ExprKind::Array(elems) => {
+                self.out.push('[');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(el, ExprCtx::Normal);
+                }
+                self.out.push(']');
+            }
+            ExprKind::ArrayRepeat { value, count } => {
+                self.out.push('[');
+                self.fmt_expr(value, ExprCtx::Normal);
+                self.out.push_str("; ");
+                self.fmt_expr(count, ExprCtx::Normal);
+                self.out.push(']');
+            }
+            ExprKind::MapLit(entries) => {
+                self.out.push('[');
+                for (i, entry) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(&entry.key, ExprCtx::Normal);
+                    self.out.push_str(" => ");
+                    self.fmt_expr(&entry.value, ExprCtx::Normal);
+                }
+                self.out.push(']');
+            }
+            ExprKind::StructLit { path, fields, rest } => {
+                self.fmt_path(path);
+                if fields.is_empty() && rest.is_none() {
+                    self.out.push_str(" {}");
+                } else {
+                    self.out.push_str(" { ");
+                    for (i, f) in fields.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&f.name.name);
+                        if let Some(val) = &f.value {
+                            self.out.push_str(": ");
+                            self.fmt_expr(val, ExprCtx::Normal);
+                        }
+                    }
+                    if let Some(r) = rest {
+                        if !fields.is_empty() {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str("..");
+                        self.fmt_expr(r, ExprCtx::Normal);
+                    }
+                    self.out.push_str(" }");
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                self.out.push_str(op.as_str());
+                let need_paren = expr_prec(inner) < 21;
+                if need_paren {
+                    self.out.push('(');
+                }
+                self.fmt_expr(inner, ctx);
+                if need_paren {
+                    self.out.push(')');
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (l_bp, r_bp) = op.binding_power();
+                self.fmt_child_bp(lhs, l_bp, ctx, false);
+                let _ = write!(self.out, " {} ", op.as_str());
+                self.fmt_child_bp(rhs, r_bp, ctx, true);
+            }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                if let Some(s) = start {
+                    self.fmt_child_bp(s, 7, ctx, false);
+                }
+                self.out.push_str(if *inclusive { "..=" } else { ".." });
+                if let Some(e) = end {
+                    self.fmt_child_bp(e, 8, ctx, true);
+                }
+            }
+            ExprKind::Try { expr: inner } => {
+                self.fmt_postfix_base(inner, ctx);
+                self.out.push('?');
+            }
+            ExprKind::Field { base, field } => {
+                self.fmt_postfix_base(base, ctx);
+                self.out.push('.');
+                self.out.push_str(&field.name);
+            }
+            ExprKind::MethodCall {
+                base,
+                method,
+                turbofish,
+                args,
+            } => {
+                self.fmt_postfix_base(base, ctx);
+                self.out.push('.');
+                self.out.push_str(&method.name);
+                if !turbofish.is_empty() {
+                    self.out.push('.');
+                    self.fmt_generic_args(turbofish);
+                }
+                self.fmt_call_args(args);
+            }
+            ExprKind::TypeApply { expr: inner, args } => {
+                self.fmt_postfix_base(inner, ctx);
+                self.out.push('.');
+                self.fmt_generic_args(args);
+            }
+            ExprKind::Call {
+                callee,
+                turbofish,
+                args,
+            } => {
+                self.fmt_postfix_base(callee, ctx);
+                if !turbofish.is_empty() {
+                    self.out.push('.');
+                    self.fmt_generic_args(turbofish);
+                }
+                self.fmt_call_args(args);
+            }
+            ExprKind::Index { base, index } => {
+                self.fmt_postfix_base(base, ctx);
+                self.out.push('[');
+                self.fmt_expr(index, ExprCtx::Normal);
+                self.out.push(']');
+            }
+            ExprKind::Block(b) => self.fmt_block(b),
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.out.push_str("if ");
+                self.fmt_expr(cond, ExprCtx::NoStruct);
+                self.out.push(' ');
+                self.fmt_block(then_branch);
+                if let Some(eb) = else_branch {
+                    self.out.push_str(" else ");
+                    match eb {
+                        ElseBranch::Block(b) => self.fmt_block(b),
+                        ElseBranch::If(e) => self.fmt_expr(e, ExprCtx::Normal),
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.fmt_expr(scrutinee, ExprCtx::NoStruct);
+                if arms.is_empty() {
+                    self.out.push_str(" {}");
+                } else {
+                    self.out.push_str(" {\n");
+                    self.indent += 1;
+                    for arm in arms {
+                        self.fmt_match_arm(arm);
+                    }
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push('}');
+                }
+            }
+            ExprKind::For {
+                binders,
+                iter,
+                body,
+            } => {
+                self.out.push_str("for ");
+                for (i, b) in binders.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_for_binder(b);
+                }
+                self.out.push_str(" in ");
+                self.fmt_expr(iter, ExprCtx::NoStruct);
+                self.out.push(' ');
+                self.fmt_block(body);
+            }
+            ExprKind::While { cond, body } => {
+                self.out.push_str("while ");
+                self.fmt_expr(cond, ExprCtx::NoStruct);
+                self.out.push(' ');
+                self.fmt_block(body);
+            }
+            ExprKind::Loop { body } => {
+                self.out.push_str("loop ");
+                self.fmt_block(body);
+            }
+            ExprKind::Break { value } => {
+                self.out.push_str("break");
+                if let Some(v) = value {
+                    self.out.push(' ');
+                    self.fmt_expr(v, ctx);
+                }
+            }
+            ExprKind::Continue => self.out.push_str("continue"),
+            ExprKind::Return { value } => {
+                self.out.push_str("return");
+                if let Some(v) = value {
+                    self.out.push(' ');
+                    self.fmt_expr(v, ctx);
+                }
+            }
+            ExprKind::Assert { cond, message } => {
+                self.out.push_str("assert ");
+                self.fmt_expr(cond, ctx);
+                if let Some(m) = message {
+                    self.out.push_str(", ");
+                    self.fmt_expr(m, ExprCtx::Normal);
+                }
+            }
+            ExprKind::Closure { params, ret, body } => {
+                if params.is_empty() {
+                    self.out.push_str("||");
+                } else {
+                    self.out.push('|');
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.fmt_closure_param(p);
+                    }
+                    self.out.push('|');
+                }
+                if let Some(r) = ret {
+                    self.out.push_str(" -> ");
+                    self.fmt_type(r);
+                }
+                self.out.push(' ');
+                self.fmt_expr(body, ExprCtx::Normal);
+            }
+            ExprKind::Provide { providers, body } => {
+                self.out.push_str("provide { ");
+                for (i, p) in providers.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_expr(p, ExprCtx::Normal);
+                }
+                self.out.push_str(" } ");
+                self.fmt_block(body);
+            }
+            ExprKind::Error => self.out.push_str("/* error */"),
+        }
+        if wrap {
+            self.out.push(')');
+        }
+    }
+
+    fn fmt_child_bp(&mut self, child: &Expr, parent_bp: u8, ctx: ExprCtx, is_rhs: bool) {
+        let child_prec = expr_prec(child);
+        let need_paren = if is_rhs {
+            child_prec <= parent_bp
+        } else {
+            child_prec < parent_bp
+        };
+        if need_paren {
+            self.out.push('(');
+            self.fmt_expr(child, ExprCtx::Normal);
+            self.out.push(')');
+        } else {
+            self.fmt_expr(child, ctx);
+        }
+    }
+
+    fn fmt_postfix_base(&mut self, base: &Expr, ctx: ExprCtx) {
+        let need_paren = expr_prec(base) < 22
+            || matches!(
+                base.kind,
+                ExprKind::Closure { .. }
+                    | ExprKind::Range { .. }
+                    | ExprKind::Return { .. }
+                    | ExprKind::Break { .. }
+                    | ExprKind::Assert { .. }
+            );
+        if need_paren {
+            self.out.push('(');
+            self.fmt_expr(base, ExprCtx::Normal);
+            self.out.push(')');
+        } else {
+            self.fmt_expr(base, ctx);
+        }
+    }
+
+    fn fmt_call_args(&mut self, args: &[CallArg]) {
+        self.out.push('(');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            if let Some(label) = &arg.label {
+                let _ = write!(self.out, "{}: ", label.name);
+            }
+            match arg.mode {
+                ArgMode::Normal => {}
+                ArgMode::Mut => self.out.push_str("mut "),
+                ArgMode::Take => self.out.push_str("take "),
+            }
+            self.fmt_expr(&arg.value, ExprCtx::Normal);
+        }
+        self.out.push(')');
+    }
+
+    fn fmt_match_arm(&mut self, arm: &MatchArm) {
+        self.write_indent();
+        self.fmt_pattern(&arm.pattern);
+        if let Some(g) = &arm.guard {
+            self.out.push_str(" if ");
+            self.fmt_expr(g, ExprCtx::NoStruct);
+        }
+        self.out.push_str(" => ");
+        self.fmt_expr(&arm.body, ExprCtx::Normal);
+        self.out.push_str(",\n");
+    }
+
+    fn fmt_for_binder(&mut self, b: &ForBinder) {
+        if b.is_mut {
+            self.out.push_str("mut ");
+        }
+        self.fmt_pattern(&b.pattern);
+    }
+
+    fn fmt_closure_param(&mut self, p: &ClosureParam) {
+        match p.mode {
+            ParamMode::Read => {}
+            ParamMode::Mut => self.out.push_str("mut "),
+            ParamMode::Take => self.out.push_str("take "),
+        }
+        self.fmt_pattern(&p.pattern);
+        if let Some(ty) = &p.ty {
+            self.out.push_str(": ");
+            self.fmt_type(ty);
+        }
+    }
+
+    fn fmt_literal(&mut self, lit: &Literal) {
+        match lit {
+            Literal::Int { base, text, suffix } => {
+                self.out.push_str(base.prefix());
+                self.out.push_str(text);
+                if let Some(s) = suffix {
+                    self.out.push_str(s);
+                }
+            }
+            Literal::Float { text, suffix } => {
+                self.out.push_str(text);
+                if let Some(s) = suffix {
+                    self.out.push_str(s);
+                }
+            }
+            Literal::String(s) => write_escaped_string(&mut self.out, s),
+            Literal::RawString { hashes, value } => {
+                self.out.push('r');
+                for _ in 0..*hashes {
+                    self.out.push('#');
+                }
+                self.out.push('"');
+                self.out.push_str(value);
+                self.out.push('"');
+                for _ in 0..*hashes {
+                    self.out.push('#');
+                }
+            }
+            Literal::Char(c) => write_escaped_char(&mut self.out, *c),
+            Literal::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+        }
+    }
+
+    fn fmt_pattern(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Wildcard => self.out.push('_'),
+            PatternKind::Ident {
+                is_mut,
+                name,
+                subpattern,
+            } => {
+                if *is_mut {
+                    self.out.push_str("mut ");
+                }
+                self.out.push_str(&name.name);
+                if let Some(sub) = subpattern {
+                    self.out.push_str(" @ ");
+                    self.fmt_pattern(sub);
+                }
+            }
+            PatternKind::Literal { lit, negated } => {
+                if *negated {
+                    self.out.push('-');
+                }
+                self.fmt_literal(lit);
+            }
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                if let Some(s) = start {
+                    self.fmt_pattern(s);
+                }
+                self.out.push_str(if *inclusive { "..=" } else { ".." });
+                if let Some(e) = end {
+                    self.fmt_pattern(e);
+                }
+            }
+            PatternKind::Path(p) => self.fmt_path(p),
+            PatternKind::EnumShorthand { name, payload } => {
+                self.out.push('.');
+                self.out.push_str(&name.name);
+                match payload {
+                    EnumPatPayload::Unit => {}
+                    EnumPatPayload::Tuple(fields) => {
+                        self.out.push('(');
+                        for (i, f) in fields.iter().enumerate() {
+                            if i > 0 {
+                                self.out.push_str(", ");
+                            }
+                            self.fmt_pattern(f);
+                        }
+                        self.out.push(')');
+                    }
+                    EnumPatPayload::Struct { fields, has_rest } => {
+                        self.fmt_struct_pat_fields(fields, *has_rest);
+                    }
+                }
+            }
+            PatternKind::TupleStruct { path, fields } => {
+                self.fmt_path(path);
+                self.out.push('(');
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_pattern(f);
+                }
+                self.out.push(')');
+            }
+            PatternKind::Struct {
+                path,
+                fields,
+                has_rest,
+            } => {
+                self.fmt_path(path);
+                self.fmt_struct_pat_fields(fields, *has_rest);
+            }
+            PatternKind::Tuple(elems) => {
+                self.out.push('(');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_pattern(el);
+                }
+                if elems.len() == 1 {
+                    self.out.push(',');
+                }
+                self.out.push(')');
+            }
+            PatternKind::Slice(elems) => {
+                self.out.push('[');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.fmt_pattern(el);
+                }
+                self.out.push(']');
+            }
+            PatternKind::Or(alts) => {
+                for (i, a) in alts.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(" | ");
+                    }
+                    self.fmt_pattern(a);
+                }
+            }
+            PatternKind::Error => self.out.push_str("/* error pat */"),
+        }
+    }
+
+    fn fmt_struct_pat_fields(&mut self, fields: &[StructPatField], has_rest: bool) {
+        self.out.push_str(" { ");
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            if f.is_mut {
+                self.out.push_str("mut ");
+            }
+            self.out.push_str(&f.name.name);
+            if let Some(p) = &f.pattern {
+                self.out.push_str(": ");
+                self.fmt_pattern(p);
+            }
+        }
+        if has_rest {
+            if !fields.is_empty() {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("..");
+        }
+        self.out.push_str(" }");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprCtx {
+    Normal,
+    NoStruct,
+}
+
+fn expr_prec(expr: &Expr) -> u8 {
+    match &expr.kind {
+        ExprKind::Binary { op, .. } => op.binding_power().0,
+        ExprKind::Range { .. } => 7,
+        ExprKind::Unary { op: UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot, .. } => 21,
+        ExprKind::Closure { .. }
+        | ExprKind::Return { .. }
+        | ExprKind::Break { .. }
+        | ExprKind::Assert { .. } => 0,
+        _ => 25,
+    }
+}
+
+fn write_escaped_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_escaped_char(out: &mut String, ch: char) {
+    out.push('\'');
+    match ch {
+        '\'' => out.push_str("\\'"),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\0' => out.push_str("\\0"),
+        c if c.is_control() => {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        }
+        c => out.push(c),
+    }
+    out.push('\'');
+}

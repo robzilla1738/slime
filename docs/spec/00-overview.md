@@ -1,0 +1,91 @@
+# Slime v0.1 Specification — 00: Overview & Design Constitution
+
+> **Status:** Draft v0.1 (Phase 0–3 Implementation Active)  
+> **Scope:** Authoritative core specification for the Slime language, compiler, runtime, and toolchain.
+
+Slime is a **blazing-fast, memory-safe, zero-GC, data-oriented systems language for building <1 MB native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM/C libraries—with unified CPU+GPU shaders, built-in SoA tables, no lifetime annotations, and ~3 ms live hot-swap.**
+
+Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`, `slime replay`/`branch`/`compare`/`keep`) is a **zero-release-overhead verification and debugging superpower** built naturally on top of Slime's flat value/SoA memory model and explicit capabilities—never the mandatory center or identity of every program. A math library, audio synthesizer, or physics kernel uses ordinary functions, structs, enums, and `Result<T, E>` with zero world or replay machinery linked into the binary.
+
+---
+
+## 1. Six Interlocking Design Pillars
+
+1. **Zero-GC Value Memory & First-Class SoA `table<T>`**
+   - Single ownership with move-by-default for heap-owning types (`Vec`, `String`, `Map`, `Set`, `table`), `@copy` for POD values, call-site `mut` inout parameters, and the static **Law of Exclusivity**.
+   - Deterministic RAII drops inserted in MIR—no tracing GC, no reference-counting cycles, and **no `'a` lifetime annotations**.
+   - Entity graphs, particle pools, scene trees, and UI nodes live in first-class typed **`table<T>`** collections stored automatically as dense Structure-of-Arrays (SoA) columns and indexed by generational handles (`Id<T>`).
+
+2. **Unified CPU + GPU Programming (`@gpu` via Naga IR)**
+   - Pure, `@no_alloc` Slime functions compile directly to vertex, fragment, and compute shaders via **Naga IR → WGSL / SPIR-V / MSL / HLSL**.
+   - Shared structs, pure helper functions, and zero-copy SoA `table<T>` column views eliminate duplicated shader code and manual vertex/buffer glue, with std140/std430 layouts verified once at compile time.
+
+3. **Explicit Capabilities & Static Specialization (`needs` / `provide`)**
+   - Side effects (`Gpu`, `Input`, `Audio`, `Clock`, `Window`, `Fs`, `Net`, `Random`) are declared in function signatures with `needs { ... }` and satisfied at composition boundaries with `provide { ... }`.
+   - Static monomorphization eliminates dynamic dispatch and mock code from release builds.
+   - Error handling uses a **single error channel**: `Result<T, E>` (and `Option<T>`) with `?` propagation. There is no separate `fails` keyword and no exceptions.
+
+4. **Hard Performance & Safety Contracts**
+   - Checked integer arithmetic by default in **both** debug and release builds (explicit `.wrapping_*` / `.saturating_*` / `.checked_*` methods for alternative semantics).
+   - Transitive static **`@no_alloc`** checking for audio callbacks, hot inner loops, and GPU shaders.
+   - Lightweight `where` refinement predicates and `.check(...)` constructors.
+   - Compile-time and CI-enforced **`@budget(binary_kb <= N)`**, **`@budget(gzip_kb <= N)`**, and **`@budget(frame_ms <= N)`** budgets, inspected with `slime size`.
+
+5. **Zero-Cliff Deployment & Interop**
+   - Standalone **<1 MB** native executables (via LLVM) and freestanding WebAssembly/WebGPU bundles (down to **154 B** compute kernels and **48 KB** single-file interactive `.html` apps).
+   - Drop-in **TypeScript + WASM** packages (generated `.d.ts` + zero-dependency loader) and **C11/C++17 ABI** libraries (generated `.h` with `static_assert` layout checks).
+
+6. **Opt-In Replay & ~3 ms Live Hot-Swap**
+   - In `slime dev`, function/shader edits swap live in place (`~3 ms` median via Cranelift JIT + Naga), without restarting the running app or resetting live state.
+   - Programs that explicitly annotate `@world` (plus `@step`, optional `@render`, and optional typed `@params`) can also record immutable `Tape<I>` / `Run<W, I>` histories to rewind, branch, compare (`diff` / write-trace pinpointing), minimize failing inputs, and keep regression tests. Release builds that do not opt into history omit it completely.
+
+---
+
+## 2. Differentiation Matrix
+
+| Dimension | **Rust** | **Zig / Odin** | **Mun** | **Blood** | **Slang / WGSL** | **Slime v0.1** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Primary role** | General systems | Manual systems | Embedded scripting | General monorepo systems | Shaders only | Interactive native, web, GPU, DSP, & drop-in libraries |
+| **Memory safety** | Borrow checker + `'a` + `unsafe` | Manual (`alloc`/`free`) | Tracing GC (`struct(gc)`) | Value semantics + inferred borrows | Fixed GPU buffers | Zero-GC value semantics + exclusivity + SoA `table<T>` + `Id<T>` |
+| **CPU + GPU** | External (`rust-gpu`) | Separate shaders | No | Separate WGSL/wgpu | GPU only | First-class `@gpu` via Naga IR sharing structs, helpers, & SoA columns |
+| **Error handling** | `Result<T, E>` + `?` | Error unions | Runtime errors | Effects / handlers | None / flags | Single channel: `Result<T, E>` + `Option<T>` + `?` |
+| **Live coding** | Rebuild / relink | Manual DLL reload | GC heap-patching + heuristics | Fast `check` & VM `test` | Shader reload | **~3 ms** fn swap + shader rebuild + opt-in `.tape` replay |
+| **Programmable history** | External crates | Manual | No | Deterministic `Fs`/`Clock` | No | Opt-in `@world`, `Tape<I>`, `Run<W, I>`, `branch`, `diff`, zero release cost |
+| **Web / drop-in libs** | Heavy unless tuned | Native / WASM | Native host only | Binaries / WASM | WebGPU shaders | `<1 MB` standalone native/web, typed TS/WASM & C-ABI libs |
+
+---
+
+## 3. Explicit Non-Goals (v0.1)
+
+To keep the language small, auditable (~10–15 pages of spec), and shippable:
+
+- **No custom optimizing backend:** Release native and freestanding `wasm32` codegen target **LLVM 18**; live dev targets **Cranelift** / MIR VM; GPU shaders target **Naga 24**.
+- **No garbage collector and no heuristic heap-patching.**
+- **No lifetime annotations (`'a`), no inheritance, no `null`, no exceptions, no `unsafe` blocks in `.slime` source** (foreign code lives strictly behind `extern "c"` host adapter declarations).
+- **No separate `fails` effect channel** (`Result<T, E>` + `?` is the single error channel).
+- **No user macros or arbitrary compile-time I/O** in v0.1.
+- **No implicit numeric narrowing or hidden coercions.**
+- **No self-hosting in v0.1:** The reference compiler is written in Rust.
+
+---
+
+## 4. Specification Index
+
+| Document | Contents |
+| :--- | :--- |
+| [00-overview.md](00-overview.md) | Positioning, pillars, differentiation, non-goals |
+| [01-grammar-and-types.md](01-grammar-and-types.md) | Lexical structure, EBNF grammar, types, math vectors/matrices, generics, `match`, overflow, `Result`/`Option`/`?` |
+| [02-memory-and-tables.md](02-memory-and-tables.md) | Ownership, `@copy`, call-site `mut`, Law of Exclusivity, RAII drops, SoA `table<T>`, `Id<T>`, `retain_mut`, `pair_mut`, deterministic `Map`/`Set`, `@no_alloc` |
+| [03-gpu-and-shaders.md](03-gpu-and-shaders.md) | `@gpu(vertex\|fragment\|compute)`, shared structs & helpers, zero-copy SoA column views, std140/std430 layouts, Naga lowering |
+| [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `needs` / `provide`, opt-in `@world`/`@step`/`@render`/`@params`, `Tape<I>`, `Run<W, I>`, 0-based ticks, determinism profiles, sub-tick & audio rates |
+| [05-interop-and-budgets.md](05-interop-and-budgets.md) | `<1 MB` targets, TS/WASM & C-ABI exports, `@budget`, `slime size`, `slime dev` live swap & replay, CLI surface |
+| [../architecture.md](../architecture.md) | Compiler workspace crates, MIR design, backends, verification strategy |
+| [../benchmarks.md](../benchmarks.md) | Reproduced v0.1 binary sizes, latencies, fuzzing evidence & known limitations |
+
+---
+
+## 5. Conventions
+
+- **0-based tick indexing everywhere:** Tick `0` holds the initial world state. Input `inputs[t]` (for `0 <= t < N`) transitions state `t` to state `t + 1`.
+- **Single source of truth for syntax:** Every example in `examples/`, every flagship app in `apps/`, every stdlib module in `std/`, and every snippet across `docs/spec/` conforms strictly to [01-grammar-and-types.md](01-grammar-and-types.md).
+- **Normative keywords:** "must", "must not", and "cannot" denote compile-time errors or hard runtime invariants.

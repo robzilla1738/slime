@@ -1,0 +1,337 @@
+//! Creative Tool: Slime PolySynth — real-time @no_alloc 48 kHz polyphonic DSP
+//! synthesizer with ADSR envelopes, 2-pole cascaded low-pass filter, soft-clip
+//! limiter, @gpu waveform/pad shader, @export audio hooks, and deterministic tests.
+
+@!budget(binary_kb <= 1024)
+
+pub const TWO_PI: f32 = 6.2831855
+pub const MAX_VOICES: usize = 8
+
+@copy
+pub enum Waveform {
+    Sine,
+    Saw,
+    Square,
+    Triangle,
+}
+
+@copy
+pub enum EnvStage {
+    Idle,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+@copy
+pub enum SynthCmd {
+    NoteOn { voice: usize, freq: f32, amp: f32, wave: Waveform },
+    NoteOff { voice: usize },
+    SetCutoff(f32),
+    SetDrive(f32),
+}
+
+pub enum SynthError {
+    InvalidSampleRate,
+}
+
+@copy
+pub struct Adsr {
+    pub stage: EnvStage,
+    pub level: f32 where self >= 0.0,
+    pub attack: f32 where self > 0.0,
+    pub decay: f32 where self > 0.0,
+    pub sustain: f32 where self >= 0.0,
+    pub release: f32 where self > 0.0,
+}
+
+@copy
+pub struct Voice {
+    pub phase: f32,
+    pub freq: f32 where self > 0.0,
+    pub amp: f32 where self >= 0.0,
+    pub wave: Waveform,
+    pub env: Adsr,
+}
+
+@copy
+pub struct SynthState {
+    pub voices: [Voice; 8],
+    pub cutoff: f32,
+    pub lp1: f32,
+    pub lp2: f32,
+    pub drive: f32,
+    pub master_gain: f32,
+    pub sample_rate: f32 where self > 0.0,
+}
+
+@copy
+pub struct WaveBar {
+    pub pos: vec2,
+    pub size: vec2,
+    pub level: f32,
+    pub tint: vec4,
+}
+
+@copy
+struct WaveVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) uv: vec2,
+    @location(1) color: vec4,
+}
+
+impl SynthState {
+    pub fn new(sample_rate: f32) -> Result<SynthState, SynthError> {
+        if !(sample_rate >= 8000.0 && sample_rate <= 192000.0) {
+            return Err(.InvalidSampleRate)
+        }
+        let default_env = Adsr {
+            stage: .Idle,
+            level: 0.0,
+            attack: 0.01,
+            decay: 0.12,
+            sustain: 0.7,
+            release: 0.25,
+        }
+        let idle_voice = Voice {
+            phase: 0.0,
+            freq: 440.0,
+            amp: 0.0,
+            wave: .Sine,
+            env: default_env,
+        }
+        Ok(SynthState {
+            voices: [idle_voice; 8],
+            cutoff: 0.28,
+            lp1: 0.0,
+            lp2: 0.0,
+            drive: 1.25,
+            master_gain: 0.8,
+            sample_rate,
+        })
+    }
+}
+
+/// Converts a MIDI note number (e.g., 69 = A4 = 440 Hz) to frequency in Hz.
+@no_alloc
+@export("synth_midi_to_hz")
+pub fn midi_to_hz(note: f32) -> f32 {
+    440.0 * pow(2.0, (note - 69.0) / 12.0)
+}
+
+/// Cubic soft-clip saturator bounding signals cleanly to `[-1.0, 1.0]`.
+@no_alloc
+@export("synth_soft_clip")
+pub fn soft_clip(sample: f32, drive: f32) -> f32 {
+    let x = clamp(sample * drive, -1.5, 1.5)
+    let shaped = x - (x * x * x) * 0.14814815
+    clamp(shaped, -1.0, 1.0)
+}
+
+@no_alloc
+fn eval_osc(wave: Waveform, phase: f32) -> f32 {
+    match wave {
+        .Sine => sin(phase * TWO_PI),
+        .Saw => phase * 2.0 - 1.0,
+        .Square => if phase < 0.5 { 1.0 } else { -1.0 },
+        .Triangle => {
+            if phase < 0.5 {
+                phase * 4.0 - 1.0
+            } else {
+                3.0 - phase * 4.0
+            }
+        },
+    }
+}
+
+@no_alloc
+fn step_adsr(mut env: Adsr, dt: f32) -> f32 {
+    let sus = clamp(env.sustain, 0.0, 1.0)
+    match env.stage {
+        .Idle => {
+            env.level = 0.0
+        },
+        .Attack => {
+            env.level += dt / env.attack
+            if env.level >= 1.0 {
+                env.level = 1.0
+                env.stage = .Decay
+            }
+        },
+        .Decay => {
+            env.level -= dt / env.decay * (1.0 - sus)
+            if env.level <= sus {
+                env.level = sus
+                env.stage = .Sustain
+            }
+        },
+        .Sustain => {
+            env.level = sus
+        },
+        .Release => {
+            env.level -= dt / env.release
+            if env.level <= 0.0 {
+                env.level = 0.0
+                env.stage = .Idle
+            }
+        },
+    }
+    env.level
+}
+
+@no_alloc
+pub fn apply_cmd(mut state: SynthState, cmd: SynthCmd) {
+    match cmd {
+        .NoteOn { voice, freq, amp, wave } => {
+            if voice < state.voices.len() && freq > 0.0 && amp >= 0.0 {
+                state.voices[voice].freq = clamp(freq, 20.0, state.sample_rate * 0.45)
+                state.voices[voice].amp = clamp(amp, 0.0, 1.0)
+                state.voices[voice].wave = wave
+                state.voices[voice].env.stage = .Attack
+            }
+        },
+        .NoteOff { voice } => {
+            if voice < state.voices.len() {
+                state.voices[voice].env.stage = .Release
+            }
+        },
+        .SetCutoff(alpha) => {
+            state.cutoff = clamp(alpha, 0.005, 1.0)
+        },
+        .SetDrive(drive) => {
+            state.drive = clamp(drive, 0.25, 4.0)
+        },
+    }
+}
+
+@no_alloc
+fn render_voice(mut voice: Voice, sample_rate: f32) -> f32 {
+    let dt = 1.0 / sample_rate
+    let env_gain = step_adsr(mut voice.env, dt)
+    if env_gain <= 0.0 {
+        return 0.0
+    }
+    let raw = eval_osc(voice.wave, voice.phase) * voice.amp * env_gain
+    let next_phase = voice.phase + voice.freq * dt
+    voice.phase = if next_phase >= 1.0 { next_phase - 1.0 } else { next_phase }
+    raw
+}
+
+@no_alloc
+@export("synth_render_block")
+pub fn render_block(mut state: SynthState, cmds: [SynthCmd], mut out: [f32]) {
+    for cmd in cmds {
+        apply_cmd(mut state, cmd)
+    }
+    let n = out.len()
+    for i in 0..n {
+        let mut mix = 0.0
+        for v in 0..state.voices.len() {
+            mix += render_voice(mut state.voices[v], state.sample_rate)
+        }
+        // Two-pole cascaded one-pole low-pass filter + soft-clip limiter.
+        let scaled = mix * 0.25 * state.master_gain
+        state.lp1 = state.lp1 + state.cutoff * (scaled - state.lp1)
+        state.lp2 = state.lp2 + state.cutoff * (state.lp1 - state.lp2)
+        out[i] = soft_clip(state.lp2, state.drive)
+    }
+}
+
+@no_alloc
+@export("synth_peak_abs")
+pub fn peak_abs(samples: [f32]) -> f32 {
+    let mut peak = 0.0
+    for s in samples {
+        let a = abs(s)
+        if a > peak {
+            peak = a
+        }
+    }
+    peak
+}
+
+@no_alloc
+pub fn rms_level(samples: [f32]) -> f32 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let mut sum_sq = 0.0
+    for s in samples {
+        sum_sq += s * s
+    }
+    sqrt(sum_sq / samples.len().to_f32())
+}
+
+@gpu(vertex)
+fn wave_vert(
+    bar: WaveBar,
+    @uniform view_proj: mat4,
+    @builtin(vertex_index) vi: u32,
+) -> WaveVarying {
+    let corners = [
+        vec2(0.0, 0.0),
+        vec2(1.0, 0.0),
+        vec2(0.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let uv = corners[vi % 4u32]
+    let h = max(0.05, abs(bar.level))
+    let p = vec2(bar.pos.x + uv.x * bar.size.x, bar.pos.y + uv.y * bar.size.y * h)
+    WaveVarying {
+        clip_pos: view_proj * vec4(p, 0.0, 1.0),
+        uv,
+        color: vec4(bar.tint.rgb * (0.4 + h * 0.8), bar.tint.a),
+    }
+}
+
+@gpu(fragment)
+fn wave_frag(input: WaveVarying) -> @location(0) vec4 {
+    let glow = clamp(1.0 - abs(input.uv.x - 0.5) * 1.4, 0.25, 1.0)
+    vec4(input.color.rgb * glow, input.color.a)
+}
+
+test "silent when all voices idle" {
+    let mut synth = SynthState.new(48000.0)?
+    let mut buf = [0.0; 128]
+    render_block(mut synth, [], mut buf)
+    assert peak_abs(buf) == 0.0
+    assert rms_level(buf) == 0.0
+}
+
+test "polyphonic waveforms render deterministically inside [-1, 1]" {
+    let cmds = [
+        SynthCmd.NoteOn { voice: 0, freq: midi_to_hz(69.0), amp: 0.8, wave: .Sine },
+        SynthCmd.NoteOn { voice: 1, freq: midi_to_hz(76.0), amp: 0.5, wave: .Saw },
+        SynthCmd.NoteOn { voice: 2, freq: midi_to_hz(57.0), amp: 0.4, wave: .Triangle },
+        SynthCmd.SetCutoff(0.4),
+        SynthCmd.SetDrive(1.6),
+    ]
+    let mut s1 = SynthState.new(48000.0)?
+    let mut s2 = SynthState.new(48000.0)?
+    let mut b1 = [0.0; 256]
+    let mut b2 = [0.0; 256]
+    render_block(mut s1, cmds, mut b1)
+    render_block(mut s2, cmds, mut b2)
+
+    let peak = peak_abs(b1)
+    let rms = rms_level(b1)
+    assert peak > 0.01 && peak <= 1.0
+    assert rms > 0.0 && rms <= peak
+    for i in 0..256 {
+        assert b1[i] == b2[i]
+    }
+
+    // Releasing note renders decay cleanly inside [-1, 1].
+    let mut rel_buf = [0.0; 128]
+    render_block(mut s1, [SynthCmd.NoteOff { voice: 0 }], mut rel_buf)
+    assert peak_abs(rel_buf) <= 1.0
+    assert abs(soft_clip(10.0, 2.0)) <= 1.0
+}
+
+test "rejects invalid sample rates" {
+    match SynthState.new(4000.0) {
+        Err(.InvalidSampleRate) => {},
+        _ => { assert false, "expected InvalidSampleRate" },
+    }
+}

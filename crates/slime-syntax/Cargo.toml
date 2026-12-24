@@ -1,0 +1,13 @@
+[package]
+name = "slime-syntax"
+description = "Lexer, AST, recursive-descent/Pratt parser, error recovery, and canonical formatter for Slime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+
+[lints]
+workspace = true

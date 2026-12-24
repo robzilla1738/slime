@@ -1,0 +1,181 @@
+//! Drop-in exported 2D physics/math library for TypeScript/WASM and C ABI.
+//! Build with:
+//!   slime build --lib --target web examples/05_web_physics_lib.slime
+//!   slime build --lib --target c   examples/05_web_physics_lib.slime
+//! Zero @world, replay recorder, or GC runtime is linked into the output.
+
+@!budget(wasm_gz_kb <= 32)
+
+pub enum PhysicsError {
+    InvalidMass,
+    InvalidRadius,
+    InvalidTimeStep,
+}
+
+@copy
+pub struct Body2D {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub inv_mass: f32 where self >= 0.0,
+    pub radius: f32 where self > 0.0,
+}
+
+@copy
+pub struct Aabb2D {
+    pub min: vec2,
+    pub max: vec2,
+}
+
+@copy
+pub struct CollisionHit {
+    pub normal: vec2,
+    pub depth: f32,
+}
+
+@export
+pub fn validate_body(
+    pos: vec2,
+    vel: vec2,
+    mass: f32,
+    radius: f32,
+) -> Result<Body2D, PhysicsError> {
+    if mass < 0.0 {
+        return Err(.InvalidMass)
+    }
+    if radius <= 0.0 {
+        return Err(.InvalidRadius)
+    }
+    let inv_mass = if mass == 0.0 { 0.0 } else { 1.0 / mass }
+    Ok(Body2D { pos, vel, inv_mass, radius })
+}
+
+@no_alloc
+@export
+pub fn integrate_body(body: Body2D, force: vec2, dt: f32) -> Body2D {
+    if body.inv_mass == 0.0 {
+        return body
+    }
+    let next_vel = body.vel + (force * body.inv_mass) * dt
+    let next_pos = body.pos + next_vel * dt
+    Body2D {
+        pos: next_pos,
+        vel: next_vel,
+        inv_mass: body.inv_mass,
+        radius: body.radius,
+    }
+}
+
+@no_alloc
+@export("slime_physics_integrate_batch")
+pub fn integrate_batch(mut bodies: [Body2D], gravity: vec2, dt: f32) {
+    let n = bodies.len()
+    for i in 0..n {
+        let b = bodies[i]
+        if b.inv_mass > 0.0 {
+            let next_vel = b.vel + gravity * dt
+            bodies[i].vel = next_vel
+            bodies[i].pos = b.pos + next_vel * dt
+        }
+    }
+}
+
+@no_alloc
+@export
+pub fn aabb_from_body(body: Body2D) -> Aabb2D {
+    let r = vec2(body.radius, body.radius)
+    Aabb2D { min: body.pos - r, max: body.pos + r }
+}
+
+@no_alloc
+@export
+pub fn aabb_intersects(a: Aabb2D, b: Aabb2D) -> bool {
+    a.min.x <= b.max.x &&
+    a.max.x >= b.min.x &&
+    a.min.y <= b.max.y &&
+    a.max.y >= b.min.y
+}
+
+@no_alloc
+@export
+pub fn circle_overlap(a: Body2D, b: Body2D) -> Option<CollisionHit> {
+    let delta = b.pos - a.pos
+    let dist_sq = delta.len_sq()
+    let rad_sum = a.radius + b.radius
+    if dist_sq >= rad_sum * rad_sum {
+        return None
+    }
+    if dist_sq <= 0.000001 {
+        return Some(CollisionHit { normal: vec2(1.0, 0.0), depth: rad_sum })
+    }
+    let dist = dist_sq.sqrt()
+    Some(CollisionHit {
+        normal: delta / dist,
+        depth: rad_sum - dist,
+    })
+}
+
+@no_alloc
+@export
+pub fn resolve_impulse(
+    a: Body2D,
+    b: Body2D,
+    hit: CollisionHit,
+    restitution: f32,
+) -> (Body2D, Body2D) {
+    let inv_sum = a.inv_mass + b.inv_mass
+    if inv_sum == 0.0 {
+        return (a, b)
+    }
+
+    let rel_vel = b.vel - a.vel
+    let vel_along_normal = dot(rel_vel, hit.normal)
+    let mut out_a = a
+    let mut out_b = b
+
+    if vel_along_normal < 0.0 {
+        let e = clamp(restitution, 0.0, 1.0)
+        let j = -(1.0 + e) * vel_along_normal / inv_sum
+        let impulse = hit.normal * j
+        out_a.vel -= impulse * a.inv_mass
+        out_b.vel += impulse * b.inv_mass
+    }
+
+    let correction = hit.normal * (hit.depth / inv_sum)
+    out_a.pos -= correction * a.inv_mass
+    out_b.pos += correction * b.inv_mass
+    (out_a, out_b)
+}
+
+@export
+pub fn safe_step_time(dt: f32) -> Result<f32, PhysicsError> {
+    if dt <= 0.0 || dt > 0.25 {
+        return Err(.InvalidTimeStep)
+    }
+    Ok(dt)
+}
+
+test "circle overlap and elastic impulse conserve momentum" {
+    let a = validate_body(vec2(0.0, 0.0), vec2(10.0, 0.0), 1.0, 1.0)?
+    let b = validate_body(vec2(1.5, 0.0), vec2(-10.0, 0.0), 1.0, 1.0)?
+    assert aabb_intersects(aabb_from_body(a), aabb_from_body(b))
+
+    let hit = circle_overlap(a, b).expect("bodies overlap")
+    assert hit.depth > 0.49 && hit.depth < 0.51
+
+    let p_before = a.vel.x + b.vel.x
+    let (ra, rb) = resolve_impulse(a, b, hit, 1.0)
+    let p_after = ra.vel.x + rb.vel.x
+    assert abs(p_after - p_before) < 0.001
+    assert ra.vel.x < 0.0 && rb.vel.x > 0.0
+}
+
+test "rejects invalid body parameters" {
+    match validate_body(vec2(0.0, 0.0), vec2(0.0, 0.0), -2.0, 1.0) {
+        Err(.InvalidMass) => {},
+        _ => { assert false, "expected InvalidMass" },
+    }
+    match validate_body(vec2(0.0, 0.0), vec2(0.0, 0.0), 1.0, 0.0) {
+        Err(.InvalidRadius) => {},
+        _ => { assert false, "expected InvalidRadius" },
+    }
+}

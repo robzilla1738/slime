@@ -1,0 +1,15 @@
+[package]
+name = "slime-lsp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "LSP 3.17 JSON-RPC language server for Slime backed by slime-db."
+
+[dependencies]
+slime-db = { path = "../slime-db" }
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+
+[lints]
+workspace = true

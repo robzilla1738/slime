@@ -1,0 +1,767 @@
+use crate::span::Span;
+use crate::types::{
+    BlockId, CapabilitySet, ElemTypeId, EnumDef, EnumId, FuncId, FuncSig, FuncSigId, GlobalId,
+    GpuParamAttr, GpuStage, LocalId, StructDef, StructId, TableDef, TableId, TableTypeDef,
+    TrapCode, Type,
+};
+
+/// A typed CFG MIR module.
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub name: String,
+    pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+    pub table_types: Vec<TableTypeDef>,
+    pub tables: Vec<TableDef>,
+    pub func_sigs: Vec<FuncSig>,
+    pub globals: Vec<GlobalDef>,
+    pub functions: Vec<Function>,
+    pub entry_points: Vec<FuncId>,
+    pub world_type: Option<StructId>,
+    pub budget_binary_kb: Option<u32>,
+    pub budget_frame_ms: Option<f32>,
+}
+
+impl Module {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            table_types: Vec::new(),
+            tables: Vec::new(),
+            func_sigs: Vec::new(),
+            globals: Vec::new(),
+            functions: Vec::new(),
+            entry_points: Vec::new(),
+            world_type: None,
+            budget_binary_kb: None,
+            budget_frame_ms: None,
+        }
+    }
+
+    pub fn add_struct(&mut self, mut def: StructDef) -> StructId {
+        let id = StructId(self.structs.len() as u32);
+        def.id = id;
+        self.structs.push(def);
+        id
+    }
+
+    pub fn add_enum(&mut self, mut def: EnumDef) -> EnumId {
+        let id = EnumId(self.enums.len() as u32);
+        def.id = id;
+        self.enums.push(def);
+        id
+    }
+
+    pub fn add_table_type(&mut self, name: impl Into<String>, elem_ty: Type) -> ElemTypeId {
+        let id = ElemTypeId(self.table_types.len() as u32);
+        self.table_types.push(TableTypeDef {
+            id,
+            name: name.into(),
+            elem_ty,
+        });
+        id
+    }
+
+    pub fn add_table(&mut self, name: impl Into<String>, elem_type: ElemTypeId) -> TableId {
+        let id = TableId(self.tables.len() as u32);
+        self.tables.push(TableDef {
+            id,
+            name: name.into(),
+            elem_type,
+        });
+        id
+    }
+
+    pub fn intern_sig(&mut self, sig: FuncSig) -> FuncSigId {
+        if let Some((idx, _)) = self
+            .func_sigs
+            .iter()
+            .enumerate()
+            .find(|(_, existing)| **existing == sig)
+        {
+            return FuncSigId(idx as u32);
+        }
+        let id = FuncSigId(self.func_sigs.len() as u32);
+        self.func_sigs.push(sig);
+        id
+    }
+
+    pub fn add_global(&mut self, mut global: GlobalDef) -> GlobalId {
+        let id = GlobalId(self.globals.len() as u32);
+        global.id = id;
+        self.globals.push(global);
+        id
+    }
+
+    pub fn add_function(&mut self, mut func: Function) -> FuncId {
+        let id = FuncId(self.functions.len() as u32);
+        func.id = id;
+        self.functions.push(func);
+        id
+    }
+
+    pub fn func_sig(&self, fid: FuncId) -> Option<FuncSig> {
+        let f = self.functions.get(fid.index())?;
+        let params = f.locals.iter().take(f.param_count).map(|l| l.ty.clone()).collect();
+        Some(FuncSig {
+            params,
+            ret: f.ret_ty.clone(),
+        })
+    }
+
+    pub fn func_by_name(&self, name: &str) -> Option<&Function> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn is_type_copy(&self, ty: &Type) -> bool {
+        self.is_type_copy_inner(ty, &mut Vec::new())
+    }
+
+    fn is_type_copy_inner(&self, ty: &Type, visiting: &mut Vec<(bool, u32)>) -> bool {
+        match ty {
+            Type::Unit
+            | Type::Bool
+            | Type::I32
+            | Type::I64
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Vec4
+            | Type::Mat4
+            | Type::Handle(_)
+            | Type::Func(_) => true,
+            Type::Ref { mutable, .. } => !*mutable,
+            Type::Slice { mutable, .. } => !*mutable,
+            Type::Table(_) => false,
+            Type::Tuple(elems) => elems.iter().all(|e| self.is_type_copy_inner(e, visiting)),
+            Type::Array(elem, _) => self.is_type_copy_inner(elem, visiting),
+            Type::Struct(sid) => {
+                let Some(def) = self.structs.get(sid.index()) else {
+                    return false;
+                };
+                if !def.is_copy {
+                    return false;
+                }
+                let key = (false, sid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                visiting.push(key);
+                let ok = def
+                    .fields
+                    .iter()
+                    .all(|f| self.is_type_copy_inner(&f.ty, visiting));
+                visiting.pop();
+                ok
+            }
+            Type::Enum(eid) => {
+                let Some(def) = self.enums.get(eid.index()) else {
+                    return false;
+                };
+                if !def.is_copy {
+                    return false;
+                }
+                let key = (true, eid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                visiting.push(key);
+                let ok = def.variants.iter().all(|v| {
+                    v.payload
+                        .iter()
+                        .all(|p| self.is_type_copy_inner(p, visiting))
+                });
+                visiting.pop();
+                ok
+            }
+        }
+    }
+
+    pub fn type_needs_drop(&self, ty: &Type) -> bool {
+        self.type_needs_drop_inner(ty, &mut Vec::new())
+    }
+
+    fn type_needs_drop_inner(&self, ty: &Type, visiting: &mut Vec<(bool, u32)>) -> bool {
+        match ty {
+            Type::Table(_) => true,
+            Type::Tuple(elems) => elems.iter().any(|e| self.type_needs_drop_inner(e, visiting)),
+            Type::Array(elem, _) => self.type_needs_drop_inner(elem, visiting),
+            Type::Struct(sid) => {
+                let key = (false, sid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                let Some(def) = self.structs.get(sid.index()) else {
+                    return false;
+                };
+                visiting.push(key);
+                let res = def
+                    .fields
+                    .iter()
+                    .any(|f| self.type_needs_drop_inner(&f.ty, visiting));
+                visiting.pop();
+                res
+            }
+            Type::Enum(eid) => {
+                let key = (true, eid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                let Some(def) = self.enums.get(eid.index()) else {
+                    return false;
+                };
+                visiting.push(key);
+                let res = def.variants.iter().any(|v| {
+                    v.payload
+                        .iter()
+                        .any(|p| self.type_needs_drop_inner(p, visiting))
+                });
+                visiting.pop();
+                res
+            }
+            _ => false,
+        }
+    }
+
+    pub fn soa_columns_for(&self, elem_ty: &Type) -> Vec<(String, Type)> {
+        if let Type::Struct(sid) = elem_ty {
+            if let Some(def) = self.structs.get(sid.index()) {
+                return def
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty.clone()))
+                    .collect();
+            }
+        }
+        vec![("value".to_string(), elem_ty.clone())]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalDef {
+    pub id: GlobalId,
+    pub name: String,
+    pub ty: Type,
+    pub init: ConstValue,
+    pub is_param: bool,
+    pub is_mut: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub id: FuncId,
+    pub name: String,
+    pub is_pub: bool,
+    pub is_no_alloc: bool,
+    pub gpu_stage: Option<GpuStage>,
+    pub is_world_ctor: bool,
+    pub is_step: bool,
+    pub is_render: bool,
+    pub needs: CapabilitySet,
+    pub param_count: usize,
+    pub locals: Vec<LocalDecl>,
+    pub ret_ty: Type,
+    pub blocks: Vec<BasicBlock>,
+    pub entry_block: BlockId,
+    pub span: Span,
+    pub gpu_io: Vec<GpuParamAttr>,
+}
+
+impl Function {
+    pub fn new(
+        name: impl Into<String>,
+        ret_ty: Type,
+        span: Span,
+    ) -> Self {
+        Self {
+            id: FuncId(0),
+            name: name.into(),
+            is_pub: false,
+            is_no_alloc: false,
+            gpu_stage: None,
+            is_world_ctor: false,
+            is_step: false,
+            is_render: false,
+            needs: CapabilitySet::new(),
+            param_count: 0,
+            locals: Vec::new(),
+            ret_ty,
+            blocks: Vec::new(),
+            entry_block: BlockId(0),
+            span,
+            gpu_io: Vec::new(),
+        }
+    }
+
+    pub fn add_param(&mut self, name: impl Into<String>, ty: Type, mutable: bool, span: Span) -> LocalId {
+        assert_eq!(
+            self.locals.len(),
+            self.param_count,
+            "add_param must be called before add_local"
+        );
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalDecl {
+            id,
+            name: name.into(),
+            ty,
+            mutable,
+            span,
+        });
+        self.param_count += 1;
+        id
+    }
+
+    pub fn add_local(&mut self, name: impl Into<String>, ty: Type, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalDecl {
+            id,
+            name: name.into(),
+            ty,
+            mutable,
+            span,
+        });
+        id
+    }
+
+    pub fn add_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            id,
+            stmts: Vec::new(),
+            terminator: Terminator::Unreachable {
+                span: Span::synthetic(),
+            },
+        });
+        id
+    }
+
+    pub fn block_mut(&mut self, id: BlockId) -> &mut BasicBlock {
+        &mut self.blocks[id.index()]
+    }
+
+    pub fn param_locals(&self) -> &[LocalDecl] {
+        &self.locals[..self.param_count]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalDecl {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Type,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub local: LocalId,
+    pub projections: Vec<Projection>,
+}
+
+impl Place {
+    pub fn local(local: LocalId) -> Self {
+        Self {
+            local,
+            projections: Vec::new(),
+        }
+    }
+
+    pub fn field(mut self, idx: u32) -> Self {
+        self.projections.push(Projection::Field(idx));
+        self
+    }
+
+    pub fn index(mut self, idx_local: LocalId) -> Self {
+        self.projections.push(Projection::Index(idx_local));
+        self
+    }
+
+    pub fn deref(mut self) -> Self {
+        self.projections.push(Projection::Deref);
+        self
+    }
+
+    pub fn downcast(mut self, variant: u32) -> Self {
+        self.projections.push(Projection::Downcast(variant));
+        self
+    }
+
+    pub fn is_plain_local(&self) -> bool {
+        self.projections.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Projection {
+    Field(u32),
+    Index(LocalId),
+    Deref,
+    Downcast(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Copy(Place),
+    Move(Place),
+    Const(ConstValue),
+    FuncRef(FuncId),
+}
+
+impl Operand {
+    pub fn copy_local(l: LocalId) -> Self {
+        Self::Copy(Place::local(l))
+    }
+
+    pub fn move_local(l: LocalId) -> Self {
+        Self::Move(Place::local(l))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConstValue {
+    Unit,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    U32(u32),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    Vec4([f32; 4]),
+    Mat4([f32; 16]),
+}
+
+impl PartialEq for ConstValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ConstValue::Unit, ConstValue::Unit) => true,
+            (ConstValue::Bool(a), ConstValue::Bool(b)) => a == b,
+            (ConstValue::I32(a), ConstValue::I32(b)) => a == b,
+            (ConstValue::I64(a), ConstValue::I64(b)) => a == b,
+            (ConstValue::U32(a), ConstValue::U32(b)) => a == b,
+            (ConstValue::U64(a), ConstValue::U64(b)) => a == b,
+            (ConstValue::F32(a), ConstValue::F32(b)) => a.to_bits() == b.to_bits(),
+            (ConstValue::F64(a), ConstValue::F64(b)) => a.to_bits() == b.to_bits(),
+            (ConstValue::Vec2(a), ConstValue::Vec2(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (ConstValue::Vec3(a), ConstValue::Vec3(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (ConstValue::Vec4(a), ConstValue::Vec4(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            (ConstValue::Mat4(a), ConstValue::Mat4(b)) => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ConstValue {
+    pub fn ty(&self) -> Type {
+        match self {
+            ConstValue::Unit => Type::Unit,
+            ConstValue::Bool(_) => Type::Bool,
+            ConstValue::I32(_) => Type::I32,
+            ConstValue::I64(_) => Type::I64,
+            ConstValue::U32(_) => Type::U32,
+            ConstValue::U64(_) => Type::U64,
+            ConstValue::F32(_) => Type::F32,
+            ConstValue::F64(_) => Type::F64,
+            ConstValue::Vec2(_) => Type::Vec2,
+            ConstValue::Vec3(_) => Type::Vec3,
+            ConstValue::Vec4(_) => Type::Vec4,
+            ConstValue::Mat4(_) => Type::Mat4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    // Checked integer arithmetic (traps on overflow/div0 in debug & release)
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    CheckedDiv,
+    CheckedRem,
+    // Explicit wrapping integer arithmetic
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    // Explicit saturating integer arithmetic
+    SatAdd,
+    SatSub,
+    SatMul,
+    // Bitwise & checked shifts (trap if rhs >= bit_width)
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    // Floating-point arithmetic
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+    FRem,
+    FMin,
+    FMax,
+    // Vector & Matrix arithmetic
+    VecAdd,
+    VecSub,
+    VecMul,
+    VecDiv,
+    VecScale,
+    VecDot,
+    VecCross,
+    MatVecMul,
+    MatMul,
+    // Comparisons
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    // Boolean logic
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnOp {
+    CheckedNeg,
+    WrapNeg,
+    FNeg,
+    Not,
+    BitNot,
+    VecNeg,
+    VecLen,
+    VecNormalize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CastKind {
+    I32ToI64,
+    I64ToI32Checked,
+    I64ToI32Trunc,
+    U32ToU64,
+    U64ToU32Checked,
+    I32ToU32Checked,
+    U32ToI32Checked,
+    I32ToU32Wrap,
+    U32ToI32Wrap,
+    I32ToF32,
+    I32ToF64,
+    I64ToF64,
+    U32ToF32,
+    U32ToF64,
+    F32ToF64,
+    F64ToF32,
+    F32ToI32Checked,
+    F64ToI64Checked,
+    BoolToU32,
+    U32ToBool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AggregateKind {
+    Struct(StructId),
+    Enum { enum_id: EnumId, variant: u32 },
+    Tuple,
+    Array(Type),
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat4,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rvalue {
+    Use(Operand),
+    Borrow { mutable: bool, place: Place },
+    BinaryOp { op: BinOp, lhs: Operand, rhs: Operand },
+    UnaryOp { op: UnOp, operand: Operand },
+    Cast { kind: CastKind, operand: Operand },
+    Aggregate { kind: AggregateKind, operands: Vec<Operand> },
+    EnumTag(Place),
+    Len(Place),
+    ReadGlobal(GlobalId),
+    /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).
+    TableNew { table_id: TableId, capacity: Operand },
+    TableLen { table: Place },
+    TableContains { table: Place, handle: Operand },
+    /// Inserts value into table, returning a generational `Handle(table_id)`.
+    /// Counts as an allocation site for `@no_alloc` (may grow backing columns).
+    TableInsert { table: Place, value: Operand },
+    /// Fixed-capacity, `@no_alloc`-safe insert returning `result_enum`
+    /// (variant 0 = `Ok(Handle(tid))`, variant 1 = `Err(CapacityError)` when full or slot-exhausted).
+    TableTryInsert {
+        table: Place,
+        value: Operand,
+        result_enum: EnumId,
+    },
+    TableGet { table: Place, handle: Operand },
+    TableGetMut { table: Place, handle: Operand },
+    TableGetAt { table: Place, dense_index: Operand },
+    TableHandleAt { table: Place, dense_index: Operand },
+    /// Explicit heap allocation returning an owned scoped mutable reference.
+    Alloc { ty: Type, count: Operand },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    Assign { place: Place, rvalue: Rvalue, span: Span },
+    WriteGlobal { global: GlobalId, value: Operand, span: Span },
+    TableReserve { table: Place, additional: Operand, span: Span },
+    TableSet { table: Place, handle: Operand, value: Operand, span: Span },
+    TableSetAt { table: Place, dense_index: Operand, value: Operand, span: Span },
+    TableRemove { table: Place, handle: Operand, dst: Option<Place>, span: Span },
+    TableSwapRemove { table: Place, handle: Operand, dst: Option<Place>, span: Span },
+    TableRetainMut {
+        table: Place,
+        callback: FuncId,
+        extra_args: Vec<Operand>,
+        span: Span,
+    },
+    TablePairMut {
+        table: Place,
+        handle_a: Operand,
+        handle_b: Operand,
+        callback: FuncId,
+        extra_args: Vec<Operand>,
+        span: Span,
+    },
+    TableForEachPairMut {
+        table: Place,
+        callback: FuncId,
+        extra_args: Vec<Operand>,
+        span: Span,
+    },
+    CapabilityCall {
+        cap: String,
+        method: String,
+        args: Vec<Operand>,
+        dst: Option<Place>,
+        span: Span,
+    },
+    Drop { place: Place, span: Span },
+    StorageLive { local: LocalId, span: Span },
+    StorageDead { local: LocalId, span: Span },
+    Assert { cond: Operand, code: TrapCode, span: Span },
+    Nop { span: Span },
+}
+
+impl Statement {
+    pub fn span(&self) -> Span {
+        match self {
+            Statement::Assign { span, .. }
+            | Statement::WriteGlobal { span, .. }
+            | Statement::TableReserve { span, .. }
+            | Statement::TableSet { span, .. }
+            | Statement::TableSetAt { span, .. }
+            | Statement::TableRemove { span, .. }
+            | Statement::TableSwapRemove { span, .. }
+            | Statement::TableRetainMut { span, .. }
+            | Statement::TablePairMut { span, .. }
+            | Statement::TableForEachPairMut { span, .. }
+            | Statement::CapabilityCall { span, .. }
+            | Statement::Drop { span, .. }
+            | Statement::StorageLive { span, .. }
+            | Statement::StorageDead { span, .. }
+            | Statement::Assert { span, .. }
+            | Statement::Nop { span } => *span,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Terminator {
+    Goto(BlockId),
+    Branch {
+        cond: Operand,
+        then_block: BlockId,
+        else_block: BlockId,
+        span: Span,
+    },
+    SwitchInt {
+        discr: Operand,
+        targets: Vec<(u64, BlockId)>,
+        otherwise: BlockId,
+        span: Span,
+    },
+    Call {
+        callee: Operand,
+        args: Vec<Operand>,
+        dst: Option<Place>,
+        next: BlockId,
+        span: Span,
+    },
+    Return { value: Operand, span: Span },
+    Trap { code: TrapCode, span: Span },
+    Unreachable { span: Span },
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Goto(b) => vec![*b],
+            Terminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => vec![*then_block, *else_block],
+            Terminator::SwitchInt {
+                targets, otherwise, ..
+            } => {
+                let mut v: Vec<BlockId> = targets.iter().map(|(_, b)| *b).collect();
+                v.push(*otherwise);
+                v
+            }
+            Terminator::Call { next, .. } => vec![*next],
+            Terminator::Return { .. }
+            | Terminator::Trap { .. }
+            | Terminator::Unreachable { .. } => Vec::new(),
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            Terminator::Goto(_) => Span::synthetic(),
+            Terminator::Branch { span, .. }
+            | Terminator::SwitchInt { span, .. }
+            | Terminator::Call { span, .. }
+            | Terminator::Return { span, .. }
+            | Terminator::Trap { span, .. }
+            | Terminator::Unreachable { span } => *span,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub stmts: Vec<Statement>,
+    pub terminator: Terminator,
+}
+
+impl BasicBlock {
+    pub fn push(&mut self, stmt: Statement) {
+        self.stmts.push(stmt);
+    }
+
+    pub fn set_term(&mut self, term: Terminator) {
+        self.terminator = term;
+    }
+}

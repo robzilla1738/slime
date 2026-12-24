@@ -1,0 +1,324 @@
+//! Lean zero-GC immediate-mode GPU UI layout engine emitting flat `table<UiQuad>`
+//! instances for a single instanced `@gpu` draw call.
+
+@copy
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32 where self >= 0.0,
+    pub h: f32 where self >= 0.0,
+}
+
+@copy
+pub struct Insets {
+    pub left: f32 where self >= 0.0,
+    pub top: f32 where self >= 0.0,
+    pub right: f32 where self >= 0.0,
+    pub bottom: f32 where self >= 0.0,
+}
+
+@copy
+pub struct UiQuad {
+    pub rect: vec4,
+    pub color: vec4,
+    pub border_color: vec4,
+    pub radius: f32 where self >= 0.0,
+    pub border_width: f32 where self >= 0.0,
+}
+
+@copy
+struct UiVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) local_uv: vec2,
+    @location(1) size_px: vec2,
+    @location(2) color: vec4,
+    @location(3) border_color: vec4,
+    @location(4) radius: f32,
+    @location(5) border_width: f32,
+}
+
+@copy
+pub struct UiViewport {
+    pub resolution: vec2,
+    pub scale: f32 where self > 0.0,
+}
+
+@copy
+pub struct UiState {
+    pub pointer: vec2,
+    pub pointer_down: bool,
+    pub pointer_pressed: bool,
+    pub hot_id: u32,
+    pub active_id: u32,
+}
+
+@copy
+pub enum UiCommand {
+    None,
+    Clicked(u32),
+    Changed { id: u32, value: f32 },
+    Toggled { id: u32, on: bool },
+}
+
+impl Rect {
+    @no_alloc
+    pub fn inset(self, pad: Insets) -> Rect {
+        Rect {
+            x: self.x + pad.left,
+            y: self.y + pad.top,
+            w: max(0.0, self.w - pad.left - pad.right),
+            h: max(0.0, self.h - pad.top - pad.bottom),
+        }
+    }
+
+    @no_alloc
+    pub fn contains(self, pt: vec2) -> bool {
+        pt.x >= self.x && pt.x <= self.x + self.w && pt.y >= self.y && pt.y <= self.y + self.h
+    }
+}
+
+@no_alloc
+pub fn split_row(bounds: Rect, index: u32, count: u32, gap: f32) -> Rect {
+    let n = max(1u32, count)
+    let total_gap = gap * (n.saturating_sub(1u32)).to_f32()
+    let item_w = max(0.0, (bounds.w - total_gap) / n.to_f32())
+    let x = bounds.x + index.to_f32() * (item_w + gap)
+    Rect { x, y: bounds.y, w: item_w, h: bounds.h }
+}
+
+@no_alloc
+pub fn split_col(bounds: Rect, index: u32, count: u32, gap: f32) -> Rect {
+    let n = max(1u32, count)
+    let total_gap = gap * (n.saturating_sub(1u32)).to_f32()
+    let item_h = max(0.0, (bounds.h - total_gap) / n.to_f32())
+    let y = bounds.y + index.to_f32() * (item_h + gap)
+    Rect { x: bounds.x, y, w: bounds.w, h: item_h }
+}
+
+@no_alloc
+fn emit_quad(mut quads: table<UiQuad>, r: Rect, fill: vec4, border: vec4, radius: f32, bw: f32) {
+    let _ = quads.try_insert(UiQuad {
+        rect: vec4(r.x, r.y, r.w, r.h),
+        color: fill,
+        border_color: border,
+        radius: max(0.0, radius),
+        border_width: max(0.0, bw),
+    })
+}
+
+@no_alloc
+pub fn button(mut ui: UiState, mut quads: table<UiQuad>, id: u32, bounds: Rect) -> UiCommand {
+    let hovered = bounds.contains(ui.pointer)
+    if hovered {
+        ui.hot_id = id
+        if ui.pointer_pressed {
+            ui.active_id = id
+        }
+    }
+    let active = ui.active_id == id
+    let fill = if active {
+        vec4(0.24, 0.56, 0.31, 1.0)
+    } else if hovered {
+        vec4(0.20, 0.27, 0.31, 1.0)
+    } else {
+        vec4(0.13, 0.17, 0.20, 1.0)
+    }
+    let border = if hovered {
+        vec4(0.74, 0.98, 0.57, 1.0)
+    } else {
+        vec4(0.28, 0.34, 0.37, 1.0)
+    }
+    emit_quad(mut quads, bounds, fill, border, 6.0, 1.5)
+    if active && !ui.pointer_down {
+        ui.active_id = 0u32
+        if hovered {
+            return .Clicked(id)
+        }
+    }
+    UiCommand.None
+}
+
+@no_alloc
+pub fn progress_bar(mut quads: table<UiQuad>, bounds: Rect, progress: f32, accent: vec4) {
+    let p = clamp(progress, 0.0, 1.0)
+    emit_quad(mut quads, bounds, vec4(0.10, 0.13, 0.16, 1.0), vec4(0.28, 0.34, 0.37, 1.0), 4.0, 1.0)
+    let fill_w = max(0.0, (bounds.w - 4.0) * p)
+    if fill_w > 0.0 {
+        let fill_rect = Rect {
+            x: bounds.x + 2.0,
+            y: bounds.y + 2.0,
+            w: fill_w,
+            h: max(0.0, bounds.h - 4.0),
+        }
+        emit_quad(mut quads, fill_rect, accent, accent, 3.0, 0.0)
+    }
+}
+
+@no_alloc
+pub fn slider(
+    mut ui: UiState,
+    mut quads: table<UiQuad>,
+    id: u32,
+    bounds: Rect,
+    mut value: f32,
+    min_val: f32,
+    max_val: f32,
+) -> UiCommand {
+    let span = max(0.0001, max_val - min_val)
+    let hovered = bounds.contains(ui.pointer)
+    if hovered && ui.pointer_pressed {
+        ui.active_id = id
+    }
+    let mut cmd = UiCommand.None
+    if ui.active_id == id {
+        if ui.pointer_down {
+            let t = clamp((ui.pointer.x - bounds.x) / max(1.0, bounds.w), 0.0, 1.0)
+            value = min_val + t * span
+            cmd = UiCommand.Changed { id, value }
+        } else {
+            ui.active_id = 0u32
+        }
+    }
+    let frac = clamp((value - min_val) / span, 0.0, 1.0)
+    progress_bar(mut quads, bounds, frac, vec4(0.74, 0.98, 0.57, 1.0))
+    let knob_w = 10.0
+    let knob_x = bounds.x + frac * max(0.0, bounds.w - knob_w)
+    emit_quad(
+        mut quads,
+        Rect { x: knob_x, y: bounds.y - 2.0, w: knob_w, h: bounds.h + 4.0 },
+        vec4(0.95, 0.97, 0.95, 1.0),
+        vec4(0.10, 0.13, 0.16, 1.0),
+        4.0,
+        1.0,
+    )
+    cmd
+}
+
+@no_alloc
+pub fn toggle(
+    mut ui: UiState,
+    mut quads: table<UiQuad>,
+    id: u32,
+    bounds: Rect,
+    on: bool,
+) -> UiCommand {
+    let hovered = bounds.contains(ui.pointer)
+    if hovered {
+        ui.hot_id = id
+    }
+    let fill = if on {
+        vec4(0.24, 0.56, 0.31, 1.0)
+    } else {
+        vec4(0.13, 0.17, 0.20, 1.0)
+    }
+    let border = if hovered {
+        vec4(0.74, 0.98, 0.57, 1.0)
+    } else {
+        vec4(0.28, 0.34, 0.37, 1.0)
+    }
+    emit_quad(mut quads, bounds, fill, border, bounds.h * 0.5, 1.5)
+    let thumb_d = max(0.0, bounds.h - 6.0)
+    let thumb_x = if on {
+        bounds.x + max(0.0, bounds.w - thumb_d - 3.0)
+    } else {
+        bounds.x + 3.0
+    }
+    emit_quad(
+        mut quads,
+        Rect { x: thumb_x, y: bounds.y + 3.0, w: thumb_d, h: thumb_d },
+        vec4(0.95, 0.97, 0.95, 1.0),
+        fill,
+        thumb_d * 0.5,
+        0.0,
+    )
+    if hovered && ui.pointer_pressed {
+        return UiCommand.Toggled { id, on: !on }
+    }
+    UiCommand.None
+}
+
+@gpu(vertex)
+fn ui_quad_vert(
+    q: UiQuad,
+    @uniform vp: UiViewport,
+    @builtin(vertex_index) vi: u32,
+) -> UiVarying {
+    let corners = [
+        vec2(0.0, 0.0),
+        vec2(1.0, 0.0),
+        vec2(0.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let uv = corners[vi % 4u32]
+    let s = max(0.1, vp.scale)
+    let size = vec2(q.rect.z, q.rect.w) * s
+    let px = vec2(q.rect.x, q.rect.y) * s + uv * size
+    let ndc = vec2(
+        (px.x / max(1.0, vp.resolution.x)) * 2.0 - 1.0,
+        1.0 - (px.y / max(1.0, vp.resolution.y)) * 2.0,
+    )
+    UiVarying {
+        clip_pos: vec4(ndc, 0.0, 1.0),
+        local_uv: uv,
+        size_px: size,
+        color: q.color,
+        border_color: q.border_color,
+        radius: q.radius * s,
+        border_width: q.border_width * s,
+    }
+}
+
+@gpu(fragment)
+fn ui_quad_frag(input: UiVarying) -> @location(0) vec4 {
+    let half = input.size_px * 0.5
+    let p = (input.local_uv - vec2(0.5, 0.5)) * input.size_px
+    let r = clamp(input.radius, 0.0, min(half.x, half.y))
+    let q = vec2(abs(p.x) - (half.x - r), abs(p.y) - (half.y - r))
+    let out_d = vec2(max(q.x, 0.0), max(q.y, 0.0)).len()
+    let in_d = min(max(q.x, q.y), 0.0)
+    let sd = out_d + in_d - r
+    if sd > 0.0 {
+        return vec4(0.0, 0.0, 0.0, 0.0)
+    }
+    if sd > -input.border_width {
+        return input.border_color
+    }
+    input.color
+}
+
+test "ui layout hit-testing and widgets emit flat quads" {
+    let root = Rect { x: 10.0, y: 20.0, w: 220.0, h: 40.0 }
+    let inner = root.inset(Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0 })
+    assert abs(inner.w - 200.0) < 0.001
+    let c0 = split_row(inner, 0u32, 2u32, 10.0)
+    let c1 = split_row(inner, 1u32, 2u32, 10.0)
+    assert abs(c0.w - 95.0) < 0.001 && abs(c1.x - (c0.x + 105.0)) < 0.001
+    assert c0.contains(vec2(c0.x + 5.0, c0.y + 5.0))
+
+    let mut quads = table.<UiQuad>.with_capacity(16usize)
+    let mut ui = UiState {
+        pointer: vec2(c0.x + 10.0, c0.y + 10.0),
+        pointer_down: true,
+        pointer_pressed: true,
+        hot_id: 0u32,
+        active_id: 0u32,
+    }
+    let _ = button(mut ui, mut quads, 1u32, c0)
+    ui.pointer_down = false
+    ui.pointer_pressed = false
+    match button(mut ui, mut quads, 1u32, c0) {
+        .Clicked(id) => { assert id == 1u32 },
+        _ => { assert false },
+    }
+    let mut val = 0.25
+    ui.pointer = vec2(c1.x + c1.w * 0.75, c1.y + 5.0)
+    ui.pointer_down = true
+    ui.pointer_pressed = true
+    match slider(mut ui, mut quads, 2u32, c1, mut val, 0.0, 1.0) {
+        UiCommand.Changed { id, value } => { assert id == 2u32 && value > 0.7 },
+        _ => { assert false },
+    }
+    progress_bar(mut quads, c1, 0.0, vec4(0.3, 0.9, 0.5, 1.0))
+    let _ = toggle(mut ui, mut quads, 3u32, c0, true)
+    assert quads.len() >= 6usize
+}

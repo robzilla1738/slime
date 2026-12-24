@@ -1,0 +1,187 @@
+//! Entrypoint for the unified `slime` compiler and developer toolchain CLI.
+
+mod args;
+mod commands;
+mod replay;
+mod templates;
+
+use args::{parse_args, Command, HELP_TEXT};
+
+fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse_args(&raw_args) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    let res = match cmd {
+        Command::Help => {
+            print!("{HELP_TEXT}");
+            Ok(0)
+        }
+        Command::Version => {
+            println!("slime {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        Command::New { name, template } => commands::cmd_new(&name, template),
+        Command::Check { file, json } => commands::cmd_check(&file, json),
+        Command::Fmt { file, check } => commands::cmd_fmt(&file, check),
+        Command::Run {
+            file,
+            func,
+            args,
+            backend,
+            json,
+        } => commands::cmd_run(&file, func.as_deref(), &args, backend, json),
+        Command::Test { file, filter, json } => {
+            commands::cmd_test(&file, filter.as_deref(), json)
+        }
+        Command::Build {
+            file,
+            target,
+            lib,
+            out,
+            emit_llvm,
+            emit_shaders,
+            bundle_html,
+            budget_kb,
+            gzip_budget_kb,
+            json,
+        } => commands::cmd_build(commands::BuildRequest {
+            file: &file,
+            target,
+            lib,
+            out: out.as_deref(),
+            emit_llvm,
+            emit_shaders,
+            bundle_html,
+            budget_kb,
+            gzip_budget_kb,
+            json,
+        }),
+        Command::Size {
+            binary,
+            budget_kb,
+            gzip_budget_kb,
+            json,
+        } => commands::cmd_size(&binary, budget_kb, gzip_budget_kb, json),
+        Command::InspectDraw { file, json } => commands::cmd_inspect_draw(&file, json),
+        Command::Query {
+            file,
+            query,
+            offset,
+            json,
+        } => commands::cmd_query(&file, &query, offset, json),
+        Command::Dev {
+            file,
+            func,
+            once,
+            max_reloads,
+            json,
+        } => commands::cmd_dev(&file, func.as_deref(), once, max_reloads, json),
+        Command::Replay {
+            file,
+            tape,
+            tick,
+            init_fn,
+            step_fn,
+            params_fn,
+            json,
+        } => replay::cmd_replay(replay::ReplayRequest {
+            file: &file,
+            tape: &tape,
+            tick,
+            init_fn: init_fn.as_deref(),
+            step_fn: step_fn.as_deref(),
+            params_fn: params_fn.as_deref(),
+            json,
+        }),
+        Command::Branch {
+            orig,
+            candidate,
+            tape,
+            after_tick,
+            init_fn,
+            step_fn,
+            params_fn,
+            candidate_params_fn,
+            observe,
+            json,
+        } => replay::cmd_branch_or_compare(
+            replay::BranchRequest {
+                orig: &orig,
+                candidate: &candidate,
+                tape: &tape,
+                after_tick,
+                init_fn: init_fn.as_deref(),
+                step_fn: step_fn.as_deref(),
+                params_fn: params_fn.as_deref(),
+                candidate_params_fn: candidate_params_fn.as_deref(),
+                observe: observe.as_deref(),
+                json,
+            },
+            "branch",
+        ),
+        Command::Compare {
+            orig,
+            candidate,
+            tape,
+            after_tick,
+            init_fn,
+            step_fn,
+            params_fn,
+            candidate_params_fn,
+            observe,
+            json,
+        } => replay::cmd_branch_or_compare(
+            replay::BranchRequest {
+                orig: &orig,
+                candidate: &candidate,
+                tape: &tape,
+                after_tick,
+                init_fn: init_fn.as_deref(),
+                step_fn: step_fn.as_deref(),
+                params_fn: params_fn.as_deref(),
+                candidate_params_fn: candidate_params_fn.as_deref(),
+                observe: observe.as_deref(),
+                json,
+            },
+            "compare",
+        ),
+        Command::Keep {
+            orig,
+            candidate,
+            tape,
+            after_tick,
+            out,
+            init_fn,
+            step_fn,
+            params_fn,
+            candidate_params_fn,
+            observe,
+        } => replay::cmd_keep(replay::KeepRequest {
+            orig: &orig,
+            candidate: &candidate,
+            tape: &tape,
+            after_tick,
+            out: &out,
+            init_fn: init_fn.as_deref(),
+            step_fn: step_fn.as_deref(),
+            params_fn: params_fn.as_deref(),
+            candidate_params_fn: candidate_params_fn.as_deref(),
+            observe: observe.as_deref(),
+        }),
+        Command::Lsp => commands::cmd_lsp(),
+    };
+
+    match res {
+        Ok(code) => std::process::exit(code),
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(1);
+        }
+    }
+}

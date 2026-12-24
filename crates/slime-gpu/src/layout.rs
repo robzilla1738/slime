@@ -1,0 +1,855 @@
+//! Exact `std140` / `std430` layout calculator and zero-copy SoA binding manifest generator.
+//!
+//! Layout rules match `docs/spec/01-grammar-and-types.md` and
+//! `docs/spec/03-gpu-and-shaders.md` bit-for-bit, including:
+//! - `vec3`: 16-byte alignment, 12-byte size
+//! - `mat2`: `std430` 8 B/col (size 16); `std140` 16 B/col (size 32, classic GLSL rounding)
+//! - `mat3`: 16 B/col (size 48 padded)
+//! - `mat4`: 16 B/col (size 64)
+//! - `struct`: `std140` align `round_up(max_field_align, 16)`; `std430` align `max_field_align`
+//! - `[T; N]`: `std140` stride `round_up(elem_size, max(elem_align, 16))`; `std430` `round_up(elem_size, elem_align)`
+
+use std::collections::HashSet;
+
+use crate::error::{GpuError, GpuErrorKind};
+use crate::ir::{
+    GpuAddressSpace, GpuExpr, GpuFuncId, GpuGlobalId, GpuModule, GpuPlaceRoot, GpuStmt,
+    GpuStructId, GpuType, GpuVecSize,
+};
+
+/// Buffer layout rule set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LayoutRule {
+    /// GLSL/WebGPU `@uniform` layout (`std140`).
+    Std140,
+    /// Tight `@storage` buffer layout (`std430`).
+    Std430,
+}
+
+/// Byte size, alignment, and optional element stride for a GPU type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeLayout {
+    /// Total byte size (`None` only for unsized `RuntimeArray`).
+    pub size: Option<u32>,
+    /// Required byte alignment.
+    pub align: u32,
+    /// Element stride in bytes (populated for `Array`, `RuntimeArray`, and `Matrix`).
+    pub stride: Option<u32>,
+}
+
+/// Byte layout of a single struct field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldLayout {
+    /// Field name.
+    pub name: String,
+    /// Field offset from start of enclosing struct (bytes).
+    pub offset: u32,
+    /// Field byte size (`None` only for trailing `RuntimeArray` in `std430`).
+    pub size: Option<u32>,
+    /// Field byte alignment.
+    pub align: u32,
+    /// Element stride when field is an array or matrix.
+    pub stride: Option<u32>,
+}
+
+/// Complete computed byte layout for a [`GpuStructId`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayout {
+    /// Struct id in `GpuModule`.
+    pub struct_id: GpuStructId,
+    /// Struct name.
+    pub name: String,
+    /// Layout rule applied.
+    pub rule: LayoutRule,
+    /// Total struct byte size (`None` only when last field is a `RuntimeArray`).
+    pub size: Option<u32>,
+    /// Required struct byte alignment.
+    pub align: u32,
+    /// Ordered field offsets and sizes.
+    pub fields: Vec<FieldLayout>,
+}
+
+/// Round `value` up to the nearest multiple of `align` (power of two).
+pub fn align_up(value: u32, align: u32) -> Result<u32, GpuError> {
+    if align <= 1 {
+        return Ok(value);
+    }
+    if !align.is_power_of_two() {
+        return Err(GpuError::new(
+            GpuErrorKind::Layout,
+            format!("alignment {align} is not a power of two"),
+        ));
+    }
+    let mask = align - 1;
+    value
+        .checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| GpuError::new(GpuErrorKind::Layout, format!("alignment overflow for {value}")))
+}
+
+/// Compute `(size, align, stride)` for any GPU type under `Std140` or `Std430`.
+pub fn compute_type_layout(
+    module: &GpuModule,
+    ty: &GpuType,
+    rule: LayoutRule,
+) -> Result<TypeLayout, GpuError> {
+    let mut visiting = HashSet::new();
+    compute_type_layout_inner(module, ty, rule, &mut visiting)
+}
+
+fn compute_type_layout_inner(
+    module: &GpuModule,
+    ty: &GpuType,
+    rule: LayoutRule,
+    visiting: &mut HashSet<GpuStructId>,
+) -> Result<TypeLayout, GpuError> {
+    match ty {
+        GpuType::Unit => Err(GpuError::new(
+            GpuErrorKind::Layout,
+            "unit type `()` has no GPU buffer layout",
+        )),
+        GpuType::Scalar(_) => Ok(TypeLayout {
+            size: Some(4),
+            align: 4,
+            stride: None,
+        }),
+        GpuType::Vector { size, .. } => {
+            let (s, a) = match size {
+                GpuVecSize::Bi => (8, 8),
+                GpuVecSize::Tri => (12, 16),
+                GpuVecSize::Quad => (16, 16),
+            };
+            Ok(TypeLayout {
+                size: Some(s),
+                align: a,
+                stride: None,
+            })
+        }
+        GpuType::Matrix { cols, rows } => {
+            let col_elem_size = rows.count() * 4;
+            let base_col_align = match rows {
+                GpuVecSize::Bi => 8,
+                GpuVecSize::Tri | GpuVecSize::Quad => 16,
+            };
+            let col_align = match rule {
+                LayoutRule::Std140 => base_col_align.max(16),
+                LayoutRule::Std430 => base_col_align,
+            };
+            let col_stride = align_up(col_elem_size, col_align)?;
+            let total = col_stride
+                .checked_mul(cols.count())
+                .ok_or_else(|| GpuError::new(GpuErrorKind::Layout, "matrix byte size overflow"))?;
+            Ok(TypeLayout {
+                size: Some(total),
+                align: col_align,
+                stride: Some(col_stride),
+            })
+        }
+        GpuType::Array { elem, len } => {
+            if *len == 0 {
+                return Err(GpuError::new(
+                    GpuErrorKind::Layout,
+                    "fixed array length must be >= 1",
+                ));
+            }
+            let elem_layout = compute_type_layout_inner(module, elem, rule, visiting)?;
+            let elem_size = elem_layout.size.ok_or_else(|| {
+                GpuError::new(
+                    GpuErrorKind::Layout,
+                    "fixed array cannot contain unsized RuntimeArray",
+                )
+            })?;
+            let align = match rule {
+                LayoutRule::Std140 => elem_layout.align.max(16),
+                LayoutRule::Std430 => elem_layout.align,
+            };
+            let stride = align_up(elem_size, align)?;
+            let total = stride
+                .checked_mul(*len)
+                .ok_or_else(|| GpuError::new(GpuErrorKind::Layout, "array byte size overflow"))?;
+            Ok(TypeLayout {
+                size: Some(total),
+                align,
+                stride: Some(stride),
+            })
+        }
+        GpuType::RuntimeArray { elem } => {
+            if rule == LayoutRule::Std140 {
+                return Err(GpuError::new(
+                    GpuErrorKind::Layout,
+                    "runtime-sized array `[T]` is illegal in std140 (@uniform) buffers",
+                ));
+            }
+            let elem_layout = compute_type_layout_inner(module, elem, rule, visiting)?;
+            let elem_size = elem_layout.size.ok_or_else(|| {
+                GpuError::new(
+                    GpuErrorKind::Layout,
+                    "nested RuntimeArray is illegal in GPU buffers",
+                )
+            })?;
+            let stride = align_up(elem_size, elem_layout.align)?;
+            Ok(TypeLayout {
+                size: None,
+                align: elem_layout.align,
+                stride: Some(stride),
+            })
+        }
+        GpuType::Struct(sid) => {
+            let sl = compute_struct_layout_inner(module, *sid, rule, visiting)?;
+            Ok(TypeLayout {
+                size: sl.size,
+                align: sl.align,
+                stride: None,
+            })
+        }
+    }
+}
+
+/// Compute exact field offsets, total size, and alignment for a struct.
+pub fn compute_struct_layout(
+    module: &GpuModule,
+    struct_id: GpuStructId,
+    rule: LayoutRule,
+) -> Result<StructLayout, GpuError> {
+    let mut visiting = HashSet::new();
+    compute_struct_layout_inner(module, struct_id, rule, &mut visiting)
+}
+
+fn compute_struct_layout_inner(
+    module: &GpuModule,
+    struct_id: GpuStructId,
+    rule: LayoutRule,
+    visiting: &mut HashSet<GpuStructId>,
+) -> Result<StructLayout, GpuError> {
+    let def = module.structs.get(struct_id.0 as usize).ok_or_else(|| {
+        GpuError::new(
+            GpuErrorKind::Layout,
+            format!("unknown struct id {}", struct_id.0),
+        )
+    })?;
+    if !visiting.insert(struct_id) {
+        return Err(GpuError::with_context(
+            GpuErrorKind::Layout,
+            &def.name,
+            "recursive struct layout is illegal in GPU code",
+        ));
+    }
+
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+    let mut fields = Vec::with_capacity(def.fields.len());
+    let mut has_runtime_tail = false;
+
+    for (idx, field) in def.fields.iter().enumerate() {
+        let fl = match compute_type_layout_inner(module, &field.ty, rule, visiting) {
+            Ok(l) => l,
+            Err(e) => {
+                visiting.remove(&struct_id);
+                return Err(GpuError::with_context(
+                    e.kind,
+                    format!("{}.{}", def.name, field.name),
+                    e.message,
+                ));
+            }
+        };
+        if fl.size.is_none() {
+            if idx + 1 != def.fields.len() {
+                visiting.remove(&struct_id);
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Layout,
+                    format!("{}.{}", def.name, field.name),
+                    "unsized RuntimeArray field must be the last field of a struct",
+                ));
+            }
+            has_runtime_tail = true;
+        }
+        offset = align_up(offset, fl.align)?;
+        fields.push(FieldLayout {
+            name: field.name.clone(),
+            offset,
+            size: fl.size,
+            align: fl.align,
+            stride: fl.stride,
+        });
+        if let Some(s) = fl.size {
+            offset = offset.checked_add(s).ok_or_else(|| {
+                GpuError::with_context(GpuErrorKind::Layout, &def.name, "struct byte size overflow")
+            })?;
+        }
+        max_align = max_align.max(fl.align);
+    }
+
+    visiting.remove(&struct_id);
+
+    if rule == LayoutRule::Std140 {
+        max_align = align_up(max_align, 16)?;
+    }
+    let size = if has_runtime_tail {
+        None
+    } else {
+        Some(align_up(offset, max_align)?)
+    };
+
+    Ok(StructLayout {
+        struct_id,
+        name: def.name.clone(),
+        rule,
+        size,
+        align: max_align,
+        fields,
+    })
+}
+
+/// Uniform binding entry recorded in [`BindingManifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformBindingEntry {
+    /// Resource name.
+    pub name: String,
+    /// Bind group index.
+    pub group: u32,
+    /// Binding slot index.
+    pub binding: u32,
+    /// Total `std140` byte size.
+    pub byte_size: u32,
+    /// `std140` alignment.
+    pub align: u32,
+    /// Full struct layout when binding is a struct.
+    pub struct_layout: Option<StructLayout>,
+}
+
+/// Storage buffer / SoA column entry recorded in [`BindingManifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageColumnEntry {
+    /// Resource name.
+    pub name: String,
+    /// Originating Slime table name (if any).
+    pub table_name: Option<String>,
+    /// Originating SoA column name (if any).
+    pub column_name: Option<String>,
+    /// Bind group index.
+    pub group: u32,
+    /// Binding slot index.
+    pub binding: u32,
+    /// Whether shader writes to this buffer.
+    pub read_write: bool,
+    /// Element byte size under `std430`.
+    pub elem_size: u32,
+    /// Element alignment under `std430`.
+    pub elem_align: u32,
+    /// Element array stride under `std430`.
+    pub elem_stride: u32,
+    /// Whether at least one entry point reads or writes this binding (false => prunable).
+    pub referenced: bool,
+}
+
+/// Zero-copy vertex-buffer SoA column descriptor for `slime inspect draw`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexColumnEntry {
+    /// Originating Slime table name.
+    pub table_name: String,
+    /// Column field name.
+    pub column_name: String,
+    /// `@location(n)` attribute slot if active.
+    pub location: Option<u32>,
+    /// WebGPU vertex format name (e.g. `"float32x2"`, `"float32x4"`).
+    pub format: Option<&'static str>,
+    /// Packed CPU/GPU column byte stride per element (zero inter-field padding).
+    pub stride_bytes: u32,
+    /// Whether the vertex shader reads this column (false => pruned, never uploaded).
+    pub active: bool,
+}
+
+/// Complete zero-copy binding and SoA column manifest emitted for a [`GpuModule`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingManifest {
+    /// Logical shader module name.
+    pub module_name: String,
+    /// `@uniform` bindings (`std140`).
+    pub uniforms: Vec<UniformBindingEntry>,
+    /// `@storage` bindings (`std430`), including SoA compute columns.
+    pub storage_columns: Vec<StorageColumnEntry>,
+    /// Vertex-stage SoA table columns (pruned + active).
+    pub vertex_columns: Vec<VertexColumnEntry>,
+}
+
+impl BindingManifest {
+    /// Sum of logical bytes per instance/element for all **active** vertex SoA columns.
+    pub fn active_vertex_row_bytes(&self) -> u32 {
+        self.vertex_columns
+            .iter()
+            .filter(|c| c.active)
+            .map(|c| c.stride_bytes)
+            .sum()
+    }
+
+    /// Logical upload byte count for `instance_count` rows across active vertex SoA columns.
+    pub fn logical_vertex_upload_bytes(&self, instance_count: u64) -> u64 {
+        u64::from(self.active_vertex_row_bytes()).saturating_mul(instance_count)
+    }
+
+    /// Dirty-column upload byte count when only `dirty_columns` changed since last frame.
+    pub fn dirty_vertex_upload_bytes(&self, instance_count: u64, dirty_columns: &[&str]) -> u64 {
+        let dirty_row_bytes: u64 = self
+            .vertex_columns
+            .iter()
+            .filter(|c| c.active && dirty_columns.contains(&c.column_name.as_str()))
+            .map(|c| u64::from(c.stride_bytes))
+            .sum();
+        dirty_row_bytes.saturating_mul(instance_count)
+    }
+
+    /// Logical upload bytes for all active storage SoA columns of length `elem_count`.
+    pub fn logical_storage_upload_bytes(&self, elem_count: u64) -> u64 {
+        let row_bytes: u64 = self
+            .storage_columns
+            .iter()
+            .filter(|c| c.referenced)
+            .map(|c| u64::from(c.elem_stride))
+            .sum();
+        row_bytes.saturating_mul(elem_count)
+    }
+
+    /// Serialize this manifest to RFC 8259 JSON for `runtime/slime-rt-web/slime_app.mjs`
+    /// and `slime inspect draw`.
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(512);
+        let _ = write!(out, "{{\"module_name\":");
+        push_json_str(&mut out, &self.module_name);
+
+        let _ = write!(out, ",\"uniforms\":[");
+        for (i, u) in self.uniforms.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"name\":");
+            push_json_str(&mut out, &u.name);
+            let _ = write!(
+                out,
+                ",\"group\":{},\"binding\":{},\"byte_size\":{},\"align\":{},\"struct_layout\":",
+                u.group, u.binding, u.byte_size, u.align
+            );
+            match &u.struct_layout {
+                None => out.push_str("null"),
+                Some(sl) => {
+                    let rule_str = match sl.rule {
+                        LayoutRule::Std140 => "std140",
+                        LayoutRule::Std430 => "std430",
+                    };
+                    let _ = write!(out, "{{\"name\":");
+                    push_json_str(&mut out, &sl.name);
+                    let _ = write!(out, ",\"rule\":\"{rule_str}\",\"size\":");
+                    push_opt_u32(&mut out, sl.size);
+                    let _ = write!(out, ",\"align\":{},\"fields\":[", sl.align);
+                    for (fi, f) in sl.fields.iter().enumerate() {
+                        if fi > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{{\"name\":");
+                        push_json_str(&mut out, &f.name);
+                        let _ = write!(out, ",\"offset\":{},\"size\":", f.offset);
+                        push_opt_u32(&mut out, f.size);
+                        let _ = write!(out, ",\"align\":{},\"stride\":", f.align);
+                        push_opt_u32(&mut out, f.stride);
+                        out.push('}');
+                    }
+                    out.push_str("]}");
+                }
+            }
+            out.push('}');
+        }
+        out.push(']');
+
+        let _ = write!(out, ",\"storage_columns\":[");
+        for (i, s) in self.storage_columns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"name\":");
+            push_json_str(&mut out, &s.name);
+            let _ = write!(out, ",\"table_name\":");
+            push_opt_str(&mut out, s.table_name.as_deref());
+            let _ = write!(out, ",\"column_name\":");
+            push_opt_str(&mut out, s.column_name.as_deref());
+            let _ = write!(
+                out,
+                ",\"group\":{},\"binding\":{},\"read_write\":{},\"elem_size\":{},\"elem_align\":{},\"elem_stride\":{},\"referenced\":{}}}",
+                s.group, s.binding, s.read_write, s.elem_size, s.elem_align, s.elem_stride, s.referenced
+            );
+        }
+        out.push(']');
+
+        let _ = write!(out, ",\"vertex_columns\":[");
+        for (i, v) in self.vertex_columns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"table_name\":");
+            push_json_str(&mut out, &v.table_name);
+            let _ = write!(out, ",\"column_name\":");
+            push_json_str(&mut out, &v.column_name);
+            let _ = write!(out, ",\"location\":");
+            push_opt_u32(&mut out, v.location);
+            let _ = write!(out, ",\"format\":");
+            push_opt_str(&mut out, v.format);
+            let _ = write!(
+                out,
+                ",\"stride_bytes\":{},\"active\":{}}}",
+                v.stride_bytes, v.active
+            );
+        }
+        out.push(']');
+
+        let _ = write!(
+            out,
+            ",\"active_vertex_row_bytes\":{}}}",
+            self.active_vertex_row_bytes()
+        );
+        out
+    }
+}
+
+fn push_opt_u32(out: &mut String, val: Option<u32>) {
+    use std::fmt::Write;
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn collect_globals_expr(expr: &GpuExpr, out: &mut HashSet<GpuGlobalId>) {
+    match expr {
+        GpuExpr::Global(id) => {
+            out.insert(*id);
+        }
+        GpuExpr::VectorCompose { args, .. }
+        | GpuExpr::ArrayCompose { args, .. }
+        | GpuExpr::StructCompose { args, .. }
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Call { args, .. } => {
+            for a in args {
+                collect_globals_expr(a, out);
+            }
+        }
+        GpuExpr::MatrixCompose { columns, .. } => {
+            for c in columns {
+                collect_globals_expr(c, out);
+            }
+        }
+        GpuExpr::Field { base, .. }
+        | GpuExpr::Swizzle { base, .. }
+        | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Cast { expr: base, .. } => collect_globals_expr(base, out),
+        GpuExpr::Index { base, index } => {
+            collect_globals_expr(base, out);
+            collect_globals_expr(index, out);
+        }
+        GpuExpr::Binary { lhs, rhs, .. } => {
+            collect_globals_expr(lhs, out);
+            collect_globals_expr(rhs, out);
+        }
+        GpuExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_globals_expr(cond, out);
+            collect_globals_expr(then_val, out);
+            collect_globals_expr(else_val, out);
+        }
+        GpuExpr::Literal(_) | GpuExpr::Param(_) | GpuExpr::Local(_) | GpuExpr::Const(_) => {}
+    }
+}
+
+fn collect_globals_stmts(stmts: &[GpuStmt], out: &mut HashSet<GpuGlobalId>) {
+    for stmt in stmts {
+        match stmt {
+            GpuStmt::Let { init, .. } => collect_globals_expr(init, out),
+            GpuStmt::Assign { target, value } => {
+                if let GpuPlaceRoot::Global(gid) = target.root {
+                    out.insert(gid);
+                }
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        collect_globals_expr(idx, out);
+                    }
+                }
+                collect_globals_expr(value, out);
+            }
+            GpuStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_globals_expr(cond, out);
+                collect_globals_stmts(then_body, out);
+                collect_globals_stmts(else_body, out);
+            }
+            GpuStmt::Loop { body, continuing } => {
+                collect_globals_stmts(body, out);
+                collect_globals_stmts(continuing, out);
+            }
+            GpuStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    collect_globals_stmts(std::slice::from_ref(i.as_ref()), out);
+                }
+                collect_globals_expr(cond, out);
+                if let Some(s) = step {
+                    collect_globals_stmts(std::slice::from_ref(s.as_ref()), out);
+                }
+                collect_globals_stmts(body, out);
+            }
+            GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_globals_expr(expr, out),
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+        }
+    }
+}
+
+fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
+    match expr {
+        GpuExpr::Call { func, args } => {
+            out.push(*func);
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        }
+        GpuExpr::VectorCompose { args, .. }
+        | GpuExpr::ArrayCompose { args, .. }
+        | GpuExpr::StructCompose { args, .. }
+        | GpuExpr::Math { args, .. } => {
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        }
+        GpuExpr::MatrixCompose { columns, .. } => {
+            for c in columns {
+                collect_callees_expr(c, out);
+            }
+        }
+        GpuExpr::Field { base, .. }
+        | GpuExpr::Swizzle { base, .. }
+        | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Cast { expr: base, .. } => collect_callees_expr(base, out),
+        GpuExpr::Index { base, index } => {
+            collect_callees_expr(base, out);
+            collect_callees_expr(index, out);
+        }
+        GpuExpr::Binary { lhs, rhs, .. } => {
+            collect_callees_expr(lhs, out);
+            collect_callees_expr(rhs, out);
+        }
+        GpuExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_callees_expr(cond, out);
+            collect_callees_expr(then_val, out);
+            collect_callees_expr(else_val, out);
+        }
+        GpuExpr::Literal(_)
+        | GpuExpr::Param(_)
+        | GpuExpr::Local(_)
+        | GpuExpr::Global(_)
+        | GpuExpr::Const(_) => {}
+    }
+}
+
+fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
+    for stmt in stmts {
+        match stmt {
+            GpuStmt::Let { init, .. } => collect_callees_expr(init, out),
+            GpuStmt::Assign { target, value } => {
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        collect_callees_expr(idx, out);
+                    }
+                }
+                collect_callees_expr(value, out);
+            }
+            GpuStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_callees_expr(cond, out);
+                collect_callees_stmts(then_body, out);
+                collect_callees_stmts(else_body, out);
+            }
+            GpuStmt::Loop { body, continuing } => {
+                collect_callees_stmts(body, out);
+                collect_callees_stmts(continuing, out);
+            }
+            GpuStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    collect_callees_stmts(std::slice::from_ref(i.as_ref()), out);
+                }
+                collect_callees_expr(cond, out);
+                if let Some(s) = step {
+                    collect_callees_stmts(std::slice::from_ref(s.as_ref()), out);
+                }
+                collect_callees_stmts(body, out);
+            }
+            GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_callees_expr(expr, out),
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+        }
+    }
+}
+
+/// Find all globals transitively referenced by any `@gpu` entry point in `module`.
+pub(crate) fn referenced_globals(module: &GpuModule) -> HashSet<GpuGlobalId> {
+    let mut visited_fns = HashSet::new();
+    let mut stack: Vec<GpuFuncId> = module
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.stage.is_some())
+        .map(|(i, _)| GpuFuncId(i as u32))
+        .collect();
+    let mut globals = HashSet::new();
+    let mut callees = Vec::new();
+
+    while let Some(fid) = stack.pop() {
+        if !visited_fns.insert(fid) {
+            continue;
+        }
+        if let Some(func) = module.functions.get(fid.0 as usize) {
+            collect_globals_stmts(&func.body, &mut globals);
+            callees.clear();
+            collect_callees_stmts(&func.body, &mut callees);
+            for callee in &callees {
+                stack.push(*callee);
+            }
+        }
+    }
+    globals
+}
+
+/// Build the complete `std140`/`std430` and zero-copy SoA column binding manifest for `module`.
+pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, GpuError> {
+    let used_globals = referenced_globals(module);
+    let mut uniforms = Vec::new();
+    let mut storage_columns = Vec::new();
+
+    for (idx, g) in module.globals.iter().enumerate() {
+        let gid = GpuGlobalId(idx as u32);
+        match g.space {
+            GpuAddressSpace::Uniform => {
+                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
+                let byte_size = tl.size.ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Layout,
+                        &g.name,
+                        "@uniform binding cannot be unsized",
+                    )
+                })?;
+                let struct_layout = match g.ty {
+                    GpuType::Struct(sid) => Some(compute_struct_layout(module, sid, LayoutRule::Std140)?),
+                    _ => None,
+                };
+                uniforms.push(UniformBindingEntry {
+                    name: g.name.clone(),
+                    group: g.group,
+                    binding: g.binding,
+                    byte_size,
+                    align: tl.align,
+                    struct_layout,
+                });
+            }
+            GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
+                let elem_ty = match &g.ty {
+                    GpuType::RuntimeArray { elem } => elem.as_ref(),
+                    other => other,
+                };
+                let tl = compute_type_layout(module, elem_ty, LayoutRule::Std430)?;
+                let elem_size = tl.size.ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Layout,
+                        &g.name,
+                        "@storage element type must be sized",
+                    )
+                })?;
+                let elem_stride = tl.stride.unwrap_or(align_up(elem_size, tl.align)?);
+                storage_columns.push(StorageColumnEntry {
+                    name: g.name.clone(),
+                    table_name: g.source_table.clone(),
+                    column_name: g.source_column.clone(),
+                    group: g.group,
+                    binding: g.binding,
+                    read_write: g.space == GpuAddressSpace::StorageReadWrite,
+                    elem_size,
+                    elem_align: tl.align,
+                    elem_stride,
+                    referenced: used_globals.contains(&gid),
+                });
+            }
+        }
+    }
+
+    let mut vertex_columns = Vec::with_capacity(module.soa_vertex_columns.len());
+    for col in &module.soa_vertex_columns {
+        let tl = compute_type_layout(module, &col.elem_ty, LayoutRule::Std430)?;
+        let elem_size = tl.size.ok_or_else(|| {
+            GpuError::with_context(
+                GpuErrorKind::Layout,
+                format!("{}.{}", col.table_name, col.column_name),
+                "SoA vertex column element must be sized",
+            )
+        })?;
+        vertex_columns.push(VertexColumnEntry {
+            table_name: col.table_name.clone(),
+            column_name: col.column_name.clone(),
+            location: col.vertex_location,
+            format: col.elem_ty.vertex_format_name(),
+            stride_bytes: elem_size,
+            active: col.referenced,
+        });
+    }
+
+    Ok(BindingManifest {
+        module_name: module.name.clone(),
+        uniforms,
+        storage_columns,
+        vertex_columns,
+    })
+}

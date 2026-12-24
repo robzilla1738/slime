@@ -1,0 +1,280 @@
+//! Drop-In Web Module: Embeddable 2D N-Body & Spring-Particle Physics Library.
+//! Targets <50 KB gzipped WebAssembly + generated `.d.ts`/`.mjs` and C11 `.h` ABI.
+//! Zero @world, replay recorder, or GC runtime is linked into the library output.
+
+@!budget(gzip_kb <= 50)
+
+pub enum WidgetError {
+    InvalidMass,
+    InvalidRadius,
+    InvalidDt,
+    InvalidSpring,
+    OutOfBoundsLink,
+}
+
+@copy
+pub struct Body2D {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub acc: vec2,
+    pub inv_mass: f32 where self >= 0.0,
+    pub radius: f32 where self > 0.0,
+}
+
+@copy
+pub struct SpringLink {
+    pub a: usize,
+    pub b: usize,
+    pub rest_len: f32 where self >= 0.0,
+    pub stiffness: f32 where self >= 0.0,
+    pub damping: f32 where self >= 0.0,
+}
+
+@copy
+pub struct SimBounds {
+    pub min: vec2,
+    pub max: vec2,
+    pub restitution: f32,
+}
+
+@copy
+pub struct PhysicsMetrics {
+    pub kinetic_energy: f32,
+    pub momentum: vec2,
+    pub max_speed: f32,
+}
+
+@export
+pub fn create_body(
+    pos: vec2,
+    vel: vec2,
+    mass: f32,
+    radius: f32,
+) -> Result<Body2D, WidgetError> {
+    if !(mass >= 0.0) {
+        return Err(.InvalidMass)
+    }
+    if !(radius > 0.0) {
+        return Err(.InvalidRadius)
+    }
+    let inv_mass = if mass == 0.0 { 0.0 } else { 1.0 / mass }
+    Ok(Body2D {
+        pos,
+        vel,
+        acc: vec2(0.0, 0.0),
+        inv_mass,
+        radius,
+    })
+}
+
+@export
+pub fn create_spring(
+    a: usize,
+    b: usize,
+    rest_len: f32,
+    stiffness: f32,
+    damping: f32,
+    body_count: usize,
+) -> Result<SpringLink, WidgetError> {
+    if a >= body_count || b >= body_count || a == b {
+        return Err(.OutOfBoundsLink)
+    }
+    if !(rest_len >= 0.0 && stiffness >= 0.0 && damping >= 0.0) {
+        return Err(.InvalidSpring)
+    }
+    Ok(SpringLink { a, b, rest_len, stiffness, damping })
+}
+
+@no_alloc
+@export("widget_clear_forces")
+pub fn clear_forces(mut bodies: [Body2D]) {
+    for i in 0..bodies.len() {
+        bodies[i].acc = vec2(0.0, 0.0)
+    }
+}
+
+/// Softened pairwise Newtonian gravity (symmetric equal-and-opposite impulses).
+@no_alloc
+@export("widget_apply_nbody_gravity")
+pub fn apply_nbody_gravity(mut bodies: [Body2D], g_const: f32, softening_sq: f32) {
+    let n = bodies.len()
+    let eps = max(0.0001, softening_sq)
+    for i in 0..n {
+        let mut j = i + 1
+        while j < n {
+            let delta = bodies[j].pos - bodies[i].pos
+            let dist_sq = delta.len_sq() + eps
+            let inv_dist = 1.0 / dist_sq.sqrt()
+            let inv_d3 = inv_dist / dist_sq
+            let force = delta * (g_const * inv_d3)
+            if bodies[i].inv_mass > 0.0 && bodies[j].inv_mass > 0.0 {
+                let mi = 1.0 / bodies[i].inv_mass
+                let mj = 1.0 / bodies[j].inv_mass
+                bodies[i].acc += force * mj
+                bodies[j].acc -= force * mi
+            }
+            j += 1
+        }
+    }
+}
+
+/// Hooke spring constraints with velocity damping along the spring axis.
+@no_alloc
+@export("widget_apply_springs")
+pub fn apply_spring_forces(mut bodies: [Body2D], links: [SpringLink]) {
+    let n = bodies.len()
+    for link in links {
+        if link.a >= n || link.b >= n || link.a == link.b {
+            continue
+        }
+        let delta = bodies[link.b].pos - bodies[link.a].pos
+        let dist_sq = delta.len_sq()
+        if dist_sq <= 0.000001 {
+            continue
+        }
+        let dist = dist_sq.sqrt()
+        let dir = delta / dist
+        let stretch = dist - link.rest_len
+        let rel_vel = dot(bodies[link.b].vel - bodies[link.a].vel, dir)
+        let mag = link.stiffness * stretch + link.damping * rel_vel
+        let f = dir * mag
+        bodies[link.a].acc += f * bodies[link.a].inv_mass
+        bodies[link.b].acc -= f * bodies[link.b].inv_mass
+    }
+}
+
+@no_alloc
+@export("widget_integrate_symplectic")
+pub fn integrate_symplectic(mut bodies: [Body2D], bounds: SimBounds, dt: f32) {
+    let e = clamp(bounds.restitution, 0.0, 1.0)
+    for i in 0..bodies.len() {
+        if bodies[i].inv_mass == 0.0 {
+            continue
+        }
+        let mut vel = bodies[i].vel + bodies[i].acc * dt
+        let mut pos = bodies[i].pos + vel * dt
+        let r = bodies[i].radius
+
+        if pos.x - r < bounds.min.x {
+            pos.x = bounds.min.x + r
+            if vel.x < 0.0 {
+                vel.x = -vel.x * e
+            }
+        } else if pos.x + r > bounds.max.x {
+            pos.x = bounds.max.x - r
+            if vel.x > 0.0 {
+                vel.x = -vel.x * e
+            }
+        }
+
+        if pos.y - r < bounds.min.y {
+            pos.y = bounds.min.y + r
+            if vel.y < 0.0 {
+                vel.y = -vel.y * e
+            }
+        } else if pos.y + r > bounds.max.y {
+            pos.y = bounds.max.y - r
+            if vel.y > 0.0 {
+                vel.y = -vel.y * e
+            }
+        }
+
+        bodies[i].pos = pos
+        bodies[i].vel = vel
+    }
+}
+
+@export("widget_step")
+pub fn step_widget(
+    mut bodies: [Body2D],
+    links: [SpringLink],
+    bounds: SimBounds,
+    g_const: f32,
+    dt: f32,
+) -> Result<(), WidgetError> {
+    if !(dt > 0.0 && dt <= 0.1) {
+        return Err(.InvalidDt)
+    }
+    clear_forces(mut bodies)
+    apply_nbody_gravity(mut bodies, g_const, 4.0)
+    apply_spring_forces(mut bodies, links)
+    integrate_symplectic(mut bodies, bounds, dt)
+    Ok(())
+}
+
+@no_alloc
+@export("widget_metrics")
+pub fn compute_metrics(bodies: [Body2D]) -> PhysicsMetrics {
+    let mut ke = 0.0
+    let mut mom = vec2(0.0, 0.0)
+    let mut max_v = 0.0
+    for b in bodies {
+        let speed = b.vel.len()
+        if speed > max_v {
+            max_v = speed
+        }
+        if b.inv_mass > 0.0 {
+            let mass = 1.0 / b.inv_mass
+            ke += 0.5 * mass * b.vel.len_sq()
+            mom += b.vel * mass
+        }
+    }
+    PhysicsMetrics {
+        kinetic_energy: ke,
+        momentum: mom,
+        max_speed: max_v,
+    }
+}
+
+test "n-body gravity attracts symmetrically and preserves momentum" {
+    let b0 = create_body(vec2(-20.0, 0.0), vec2(0.0, 0.0), 2.0, 2.0)?
+    let b1 = create_body(vec2(20.0, 0.0), vec2(0.0, 0.0), 2.0, 2.0)?
+    let mut bodies = [b0, b1]
+    let bounds = SimBounds {
+        min: vec2(-100.0, -100.0),
+        max: vec2(100.0, 100.0),
+        restitution: 0.9,
+    }
+    for _ in 0..10 {
+        step_widget(mut bodies, [], bounds, 500.0, 0.016)?
+    }
+    let m = compute_metrics(bodies)
+    assert bodies[0].vel.x > 0.0
+    assert bodies[1].vel.x < 0.0
+    assert abs(m.momentum.x) < 0.001
+    assert m.kinetic_energy > 0.0
+}
+
+test "spring pulls stretched pair together and walls bounce cleanly" {
+    let b0 = create_body(vec2(-30.0, 0.0), vec2(-20.0, 0.0), 1.0, 2.0)?
+    let b1 = create_body(vec2(30.0, 0.0), vec2(0.0, 0.0), 1.0, 2.0)?
+    let link = create_spring(0, 1, 10.0, 12.0, 0.5, 2)?
+    let mut bodies = [b0, b1]
+    let bounds = SimBounds {
+        min: vec2(-31.0, -20.0),
+        max: vec2(31.0, 20.0),
+        restitution: 1.0,
+    }
+    step_widget(mut bodies, [link], bounds, 0.0, 0.016)?
+    // Left body hits the left wall and rebounds rightward.
+    assert bodies[0].vel.x > 0.0
+    assert bodies[1].vel.x < 0.0
+}
+
+test "rejects invalid bodies, springs, and timesteps" {
+    match create_body(vec2(0.0, 0.0), vec2(0.0, 0.0), -1.0, 1.0) {
+        Err(.InvalidMass) => {},
+        _ => { assert false, "expected InvalidMass" },
+    }
+    match create_spring(0, 0, 1.0, 1.0, 0.0, 2) {
+        Err(.OutOfBoundsLink) => {},
+        _ => { assert false, "expected OutOfBoundsLink" },
+    }
+    let b = create_body(vec2(0.0, 0.0), vec2(0.0, 0.0), 1.0, 1.0)?
+    let mut bodies = [b]
+    let bounds = SimBounds { min: vec2(-10.0, -10.0), max: vec2(10.0, 10.0), restitution: 0.5 }
+    match step_widget(mut bodies, [], bounds, 0.0, 1.0) {
+        Err(.InvalidDt) => {},
+        _ => { assert false, "expected InvalidDt" },
+    }
+}

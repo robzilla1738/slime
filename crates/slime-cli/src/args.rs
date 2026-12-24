@@ -1,0 +1,829 @@
+//! Zero-dependency CLI argument parsing for the `slime` toolchain binary.
+
+use crate::templates::ProjectTemplate;
+
+/// Execution backend selected for `slime run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunBackend {
+    /// Deterministic MIR Reference Oracle (`slime-vm`).
+    Vm,
+    /// Native x86-64 Cranelift JIT (`slime-cranelift`).
+    Jit,
+    /// Ahead-of-time LLVM 18 `-O3` executable (`slime-llvm`).
+    Native,
+}
+
+/// Output target selected for `slime build`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildTarget {
+    /// Native Linux x86-64 binary (or `.o`/`.a` with `--lib`).
+    Native,
+    /// Freestanding `wasm32-unknown-unknown` module (or library with `--lib`).
+    Web,
+    /// Native C-ABI library object/archive + `.h` header (`--lib --target c`).
+    C,
+}
+
+/// Parsed top-level CLI command.
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Print help text.
+    Help,
+    /// Print version info.
+    Version,
+    /// `slime new <name> [--template app|game|lib]`
+    New {
+        /// Project directory and package name.
+        name: String,
+        /// Scaffold template kind.
+        template: ProjectTemplate,
+    },
+    /// `slime check <file> [--json]`
+    Check {
+        /// Source file path.
+        file: String,
+        /// Emit RFC 8259 JSON diagnostics.
+        json: bool,
+    },
+    /// `slime fmt <file> [--check]`
+    Fmt {
+        /// Source file path.
+        file: String,
+        /// Check formatting without rewriting the file.
+        check: bool,
+    },
+    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--json]`
+    Run {
+        /// Source file path.
+        file: String,
+        /// Optional entrypoint function name.
+        func: Option<String>,
+        /// Typed positional arguments.
+        args: Vec<String>,
+        /// Execution backend.
+        backend: RunBackend,
+        /// Emit JSON result.
+        json: bool,
+    },
+    /// `slime test <file> [--json] [--filter <pat>]`
+    Test {
+        /// Source file path.
+        file: String,
+        /// Substring filter for test names.
+        filter: Option<String>,
+        /// Emit JSON test report.
+        json: bool,
+    },
+    /// `slime build <file> [options]`
+    Build {
+        /// Source file path.
+        file: String,
+        /// Build target.
+        target: BuildTarget,
+        /// Emit a drop-in library instead of an executable/app.
+        lib: bool,
+        /// Output directory or artifact path.
+        out: Option<String>,
+        /// Emit LLVM IR (`.ll`).
+        emit_llvm: bool,
+        /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
+        emit_shaders: bool,
+        /// Bundle freestanding `.wasm` + WGSL + manifest into a single `.html` app.
+        bundle_html: bool,
+        /// Override max raw binary budget (KiB).
+        budget_kb: Option<f64>,
+        /// Override max gzipped binary budget (KiB).
+        gzip_budget_kb: Option<f64>,
+        /// Emit JSON build & size report.
+        json: bool,
+    },
+    /// `slime size <binary> [--json] [--budget-kb N] [--gzip-budget-kb N]`
+    Size {
+        /// Path to `.wasm` or ELF binary.
+        binary: String,
+        /// Max raw size budget (KiB).
+        budget_kb: Option<f64>,
+        /// Max gzipped size budget (KiB).
+        gzip_budget_kb: Option<f64>,
+        /// Emit JSON size report.
+        json: bool,
+    },
+    /// `slime inspect draw <file> [--json]`
+    InspectDraw {
+        /// Source file path.
+        file: String,
+        /// Emit JSON manifest & shader stats.
+        json: bool,
+    },
+    /// `slime query <file> <query> [--offset N] [--json]`
+    Query {
+        /// Source file path.
+        file: String,
+        /// Query kind (`diagnostics`, `hover`, `definition`, `symbols`, `completions`, `references`, `stats`).
+        query: String,
+        /// Byte offset for cursor-based queries.
+        offset: Option<u32>,
+        /// Emit JSON (default for query).
+        json: bool,
+    },
+    /// `slime dev <file> [--fn <name>] [--once | --watch] [--max-reloads N] [--json]`
+    Dev {
+        /// Source file path.
+        file: String,
+        /// Function to execute on startup and after each reload.
+        func: Option<String>,
+        /// Exit after initial compile/run.
+        once: bool,
+        /// Maximum watch reloads before exiting cleanly (0 = unlimited).
+        max_reloads: usize,
+        /// Emit JSON telemetry lines.
+        json: bool,
+    },
+    /// `slime replay <file> --tape <tape> [--tick N] [--init FN] [--step FN] [--params FN] [--json]`
+    Replay {
+        /// Source file path.
+        file: String,
+        /// Tape file path (`.tape` binary or JSON).
+        tape: String,
+        /// Optional tick to inspect (defaults to final tick).
+        tick: Option<u32>,
+        /// Optional initializer fn.
+        init_fn: Option<String>,
+        /// Optional step fn.
+        step_fn: Option<String>,
+        /// Optional params fn.
+        params_fn: Option<String>,
+        /// Emit JSON output.
+        json: bool,
+    },
+    /// `slime branch <orig> --tape <tape> --after <tick> --candidate <edited> ...`
+    Branch {
+        /// Baseline source file.
+        orig: String,
+        /// Candidate edited source file.
+        candidate: String,
+        /// Tape file path.
+        tape: String,
+        /// Branch point tick (`0..=after` inherited).
+        after_tick: u32,
+        /// Optional initializer fn.
+        init_fn: Option<String>,
+        /// Optional step fn.
+        step_fn: Option<String>,
+        /// Optional baseline params fn.
+        params_fn: Option<String>,
+        /// Optional candidate params fn.
+        candidate_params_fn: Option<String>,
+        /// Optional field name to observe.
+        observe: Option<String>,
+        /// Emit JSON output.
+        json: bool,
+    },
+    /// `slime compare <orig> <edited> --tape <tape> [--after <tick>] ...`
+    Compare {
+        /// Baseline source file.
+        orig: String,
+        /// Candidate edited source file.
+        candidate: String,
+        /// Tape file path.
+        tape: String,
+        /// Optional branch point tick (defaults to 0).
+        after_tick: u32,
+        /// Optional initializer fn.
+        init_fn: Option<String>,
+        /// Optional step fn.
+        step_fn: Option<String>,
+        /// Optional baseline params fn.
+        params_fn: Option<String>,
+        /// Optional candidate params fn.
+        candidate_params_fn: Option<String>,
+        /// Optional field name to observe.
+        observe: Option<String>,
+        /// Emit JSON output.
+        json: bool,
+    },
+    /// `slime keep <orig> --tape <tape> --candidate <edited> --after <tick> --out <test_out.slime>`
+    Keep {
+        /// Baseline source file.
+        orig: String,
+        /// Candidate edited source file.
+        candidate: String,
+        /// Tape file path.
+        tape: String,
+        /// Branch point tick.
+        after_tick: u32,
+        /// Output regression `.slime` file.
+        out: String,
+        /// Optional initializer fn.
+        init_fn: Option<String>,
+        /// Optional step fn.
+        step_fn: Option<String>,
+        /// Optional baseline params fn.
+        params_fn: Option<String>,
+        /// Optional candidate params fn.
+        candidate_params_fn: Option<String>,
+        /// Optional field name to observe.
+        observe: Option<String>,
+    },
+    /// `slime lsp`
+    Lsp,
+}
+
+fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for `{flag}`"))
+}
+
+fn parse_non_neg_f64(raw: &str, flag: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid `{flag}`: empty value"));
+    }
+    let val: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("invalid `{flag}` value `{raw}` (must be finite >= 0)"));
+    }
+    Ok(val)
+}
+
+/// Parse CLI arguments (excluding `argv[0]`).
+pub fn parse_args(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first() else {
+        return Ok(Command::Help);
+    };
+    let rest = &args[1..];
+
+    match sub.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "lsp" => Ok(Command::Lsp),
+        "new" => parse_new(rest),
+        "check" => parse_check(rest),
+        "fmt" => parse_fmt(rest),
+        "run" => parse_run(rest),
+        "test" => parse_test(rest),
+        "build" => parse_build(rest),
+        "size" => parse_size(rest),
+        "inspect" => parse_inspect(rest),
+        "query" => parse_query(rest),
+        "dev" => parse_dev(rest),
+        "replay" => parse_replay(rest),
+        "branch" => parse_branch(rest),
+        "compare" => parse_compare(rest),
+        "keep" => parse_keep(rest),
+        other => Err(format!("unknown subcommand `{other}` (run `slime --help`)")),
+    }
+}
+
+fn parse_new(args: &[String]) -> Result<Command, String> {
+    let mut name = None;
+    let mut template = ProjectTemplate::App;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--template" | "-t" => {
+                let raw = next_arg(args, &mut i, "--template")?;
+                template = ProjectTemplate::parse(&raw)
+                    .ok_or_else(|| format!("unknown template `{raw}` (expected app|game|lib)"))?;
+            }
+            a if a.starts_with('-') => return Err(format!("unknown option `{a}` for `slime new`")),
+            pos => {
+                if name.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                name = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| "missing project <name> for `slime new`".to_owned())?;
+    Ok(Command::New { name, template })
+}
+
+fn parse_check(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+    }
+    Ok(Command::Check {
+        file: file.ok_or_else(|| "missing <file> for `slime check`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_fmt(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut check = false;
+    for a in args {
+        match a.as_str() {
+            "--check" => check = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime fmt`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+    }
+    Ok(Command::Fmt {
+        file: file.ok_or_else(|| "missing <file> for `slime fmt`".to_owned())?,
+        check,
+    })
+}
+
+fn parse_run(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut func = None;
+    let mut fn_args = Vec::new();
+    let mut backend = RunBackend::Vm;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" => func = Some(next_arg(args, &mut i, "--fn")?),
+            "--arg" => fn_args.push(next_arg(args, &mut i, "--arg")?),
+            "--backend" => {
+                let b = next_arg(args, &mut i, "--backend")?;
+                backend = match b.as_str() {
+                    "vm" => RunBackend::Vm,
+                    "jit" => RunBackend::Jit,
+                    "native" => RunBackend::Native,
+                    _ => return Err(format!("unknown backend `{b}` (expected vm|jit|native)")),
+                };
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Run {
+        file: file.ok_or_else(|| "missing <file> for `slime run`".to_owned())?,
+        func,
+        args: fn_args,
+        backend,
+        json,
+    })
+}
+
+fn parse_test(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut filter = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime test`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Test {
+        file: file.ok_or_else(|| "missing <file> for `slime test`".to_owned())?,
+        filter,
+        json,
+    })
+}
+
+fn parse_build(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut target = BuildTarget::Native;
+    let mut lib = false;
+    let mut out = None;
+    let mut emit_llvm = false;
+    let mut emit_shaders = false;
+    let mut bundle_html = false;
+    let mut budget_kb = None;
+    let mut gzip_budget_kb = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                let t = next_arg(args, &mut i, "--target")?;
+                target = match t.as_str() {
+                    "native" => BuildTarget::Native,
+                    "web" | "wasm" => BuildTarget::Web,
+                    "c" => BuildTarget::C,
+                    _ => return Err(format!("unknown target `{t}` (expected native|web|c)")),
+                };
+            }
+            "--lib" => lib = true,
+            "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
+            "--emit-llvm" => emit_llvm = true,
+            "--emit-shaders" => emit_shaders = true,
+            "--bundle-html" => bundle_html = true,
+            "--budget-kb" => {
+                let raw = next_arg(args, &mut i, "--budget-kb")?;
+                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kb")?);
+            }
+            "--gzip-budget-kb" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-kb")?;
+                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kb")?);
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime build`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Build {
+        file: file.ok_or_else(|| "missing <file> for `slime build`".to_owned())?,
+        target,
+        lib,
+        out,
+        emit_llvm,
+        emit_shaders,
+        bundle_html,
+        budget_kb,
+        gzip_budget_kb,
+        json,
+    })
+}
+
+fn parse_size(args: &[String]) -> Result<Command, String> {
+    let mut binary = None;
+    let mut budget_kb = None;
+    let mut gzip_budget_kb = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--budget-kb" => {
+                let raw = next_arg(args, &mut i, "--budget-kb")?;
+                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kb")?);
+            }
+            "--gzip-budget-kb" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-kb")?;
+                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kb")?);
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime size`")),
+            pos => {
+                if binary.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                binary = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Size {
+        binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
+        budget_kb,
+        gzip_budget_kb,
+        json,
+    })
+}
+
+fn parse_inspect(args: &[String]) -> Result<Command, String> {
+    let Some(kind) = args.first() else {
+        return Err("missing inspect subcommand (expected `draw`)".to_owned());
+    };
+    if kind != "draw" {
+        return Err(format!("unknown inspect target `{kind}` (expected `draw`)"));
+    }
+    let mut file = None;
+    let mut json = false;
+    for a in &args[1..] {
+        match a.as_str() {
+            "--json" => json = true,
+            f if f.starts_with('-') => {
+                return Err(format!("unknown option `{f}` for `slime inspect draw`"));
+            }
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+    }
+    Ok(Command::InspectDraw {
+        file: file.ok_or_else(|| "missing <file> for `slime inspect draw`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_query(args: &[String]) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut offset = None;
+    let mut json = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--offset" => {
+                let raw = next_arg(args, &mut i, "--offset")?;
+                let v: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--offset` value `{raw}`"))?;
+                offset = Some(v);
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => {
+                return Err(format!("unknown option `{f}` for `slime query`"));
+            }
+            p => pos.push(p.to_owned()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("usage: slime query <file> <diagnostics|hover|definition|symbols|completions|references|stats> [--offset N] [--json]".to_owned());
+    }
+    Ok(Command::Query {
+        file: pos[0].clone(),
+        query: pos[1].clone(),
+        offset,
+        json,
+    })
+}
+
+fn parse_dev(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut func = None;
+    let mut once = false;
+    let mut max_reloads = 0usize;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" => func = Some(next_arg(args, &mut i, "--fn")?),
+            "--once" => once = true,
+            "--watch" => once = false,
+            "--max-reloads" => {
+                let raw = next_arg(args, &mut i, "--max-reloads")?;
+                max_reloads = raw
+                    .parse()
+                    .map_err(|_| format!("invalid `--max-reloads` value `{raw}`"))?;
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime dev`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Dev {
+        file: file.ok_or_else(|| "missing <file> for `slime dev`".to_owned())?,
+        func,
+        once,
+        max_reloads,
+        json,
+    })
+}
+
+fn parse_replay(args: &[String]) -> Result<Command, String> {
+    let mut file = None;
+    let mut tape = None;
+    let mut tick = None;
+    let mut init_fn = None;
+    let mut step_fn = None;
+    let mut params_fn = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tape" => tape = Some(next_arg(args, &mut i, "--tape")?),
+            "--tick" => {
+                let raw = next_arg(args, &mut i, "--tick")?;
+                tick = Some(raw.parse::<u32>().map_err(|_| format!("invalid `--tick` `{raw}`"))?);
+            }
+            "--init" => init_fn = Some(next_arg(args, &mut i, "--init")?),
+            "--step" => step_fn = Some(next_arg(args, &mut i, "--step")?),
+            "--params" => params_fn = Some(next_arg(args, &mut i, "--params")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime replay`")),
+            pos => {
+                if file.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                file = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Replay {
+        file: file.ok_or_else(|| "missing <file> for `slime replay`".to_owned())?,
+        tape: tape.ok_or_else(|| "missing `--tape <path>` for `slime replay`".to_owned())?,
+        tick,
+        init_fn,
+        step_fn,
+        params_fn,
+        json,
+    })
+}
+
+fn parse_branch(args: &[String]) -> Result<Command, String> {
+    let mut orig = None;
+    let mut candidate = None;
+    let mut tape = None;
+    let mut after_tick = None;
+    let mut init_fn = None;
+    let mut step_fn = None;
+    let mut params_fn = None;
+    let mut candidate_params_fn = None;
+    let mut observe = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tape" => tape = Some(next_arg(args, &mut i, "--tape")?),
+            "--candidate" => candidate = Some(next_arg(args, &mut i, "--candidate")?),
+            "--after" => {
+                let raw = next_arg(args, &mut i, "--after")?;
+                after_tick = Some(raw.parse::<u32>().map_err(|_| format!("invalid `--after` `{raw}`"))?);
+            }
+            "--init" => init_fn = Some(next_arg(args, &mut i, "--init")?),
+            "--step" => step_fn = Some(next_arg(args, &mut i, "--step")?),
+            "--params" => params_fn = Some(next_arg(args, &mut i, "--params")?),
+            "--candidate-params" => candidate_params_fn = Some(next_arg(args, &mut i, "--candidate-params")?),
+            "--observe" => observe = Some(next_arg(args, &mut i, "--observe")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime branch`")),
+            pos => {
+                if orig.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                orig = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Branch {
+        orig: orig.ok_or_else(|| "missing <orig.slime> for `slime branch`".to_owned())?,
+        candidate: candidate.ok_or_else(|| "missing `--candidate <edited.slime>` for `slime branch`".to_owned())?,
+        tape: tape.ok_or_else(|| "missing `--tape <path>` for `slime branch`".to_owned())?,
+        after_tick: after_tick.ok_or_else(|| "missing `--after <tick>` for `slime branch`".to_owned())?,
+        init_fn,
+        step_fn,
+        params_fn,
+        candidate_params_fn,
+        observe,
+        json,
+    })
+}
+
+fn parse_compare(args: &[String]) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut tape = None;
+    let mut after_tick = 0u32;
+    let mut init_fn = None;
+    let mut step_fn = None;
+    let mut params_fn = None;
+    let mut candidate_params_fn = None;
+    let mut observe = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tape" => tape = Some(next_arg(args, &mut i, "--tape")?),
+            "--after" => {
+                let raw = next_arg(args, &mut i, "--after")?;
+                after_tick = raw.parse::<u32>().map_err(|_| format!("invalid `--after` `{raw}`"))?;
+            }
+            "--init" => init_fn = Some(next_arg(args, &mut i, "--init")?),
+            "--step" => step_fn = Some(next_arg(args, &mut i, "--step")?),
+            "--params" => params_fn = Some(next_arg(args, &mut i, "--params")?),
+            "--candidate-params" => candidate_params_fn = Some(next_arg(args, &mut i, "--candidate-params")?),
+            "--observe" => observe = Some(next_arg(args, &mut i, "--observe")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime compare`")),
+            p => pos.push(p.to_owned()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("usage: slime compare <orig.slime> <edited.slime> --tape <tape> [--after N] [--observe FIELD] [--json]".to_owned());
+    }
+    Ok(Command::Compare {
+        orig: pos[0].clone(),
+        candidate: pos[1].clone(),
+        tape: tape.ok_or_else(|| "missing `--tape <path>` for `slime compare`".to_owned())?,
+        after_tick,
+        init_fn,
+        step_fn,
+        params_fn,
+        candidate_params_fn,
+        observe,
+        json,
+    })
+}
+
+fn parse_keep(args: &[String]) -> Result<Command, String> {
+    let mut orig = None;
+    let mut candidate = None;
+    let mut tape = None;
+    let mut after_tick = None;
+    let mut out = None;
+    let mut init_fn = None;
+    let mut step_fn = None;
+    let mut params_fn = None;
+    let mut candidate_params_fn = None;
+    let mut observe = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tape" => tape = Some(next_arg(args, &mut i, "--tape")?),
+            "--candidate" => candidate = Some(next_arg(args, &mut i, "--candidate")?),
+            "--after" => {
+                let raw = next_arg(args, &mut i, "--after")?;
+                after_tick = Some(raw.parse::<u32>().map_err(|_| format!("invalid `--after` `{raw}`"))?);
+            }
+            "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
+            "--init" => init_fn = Some(next_arg(args, &mut i, "--init")?),
+            "--step" => step_fn = Some(next_arg(args, &mut i, "--step")?),
+            "--params" => params_fn = Some(next_arg(args, &mut i, "--params")?),
+            "--candidate-params" => candidate_params_fn = Some(next_arg(args, &mut i, "--candidate-params")?),
+            "--observe" => observe = Some(next_arg(args, &mut i, "--observe")?),
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime keep`")),
+            pos => {
+                if orig.is_some() {
+                    return Err(format!("unexpected extra argument `{pos}`"));
+                }
+                orig = Some(pos.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Keep {
+        orig: orig.ok_or_else(|| "missing <orig.slime> for `slime keep`".to_owned())?,
+        candidate: candidate.ok_or_else(|| "missing `--candidate <edited.slime>` for `slime keep`".to_owned())?,
+        tape: tape.ok_or_else(|| "missing `--tape <path>` for `slime keep`".to_owned())?,
+        after_tick: after_tick.ok_or_else(|| "missing `--after <tick>` for `slime keep`".to_owned())?,
+        out: out.ok_or_else(|| "missing `--out <path>` for `slime keep`".to_owned())?,
+        init_fn,
+        step_fn,
+        params_fn,
+        candidate_params_fn,
+        observe,
+    })
+}
+
+/// CLI help banner.
+pub const HELP_TEXT: &str = "\
+Slime v0.1 — native + WebAssembly + unified CPU/GPU systems language toolchain
+
+Usage: slime <command> [options]
+
+Commands:
+  new <name> [--template app|game|lib]           Scaffold a new Slime project
+  check <file> [--json]                          Parse, resolve, and type-check source
+  fmt <file> [--check]                           Format source (or verify formatting)
+  run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
+                                                 Compile and execute a Slime function
+  test <file> [--filter PAT] [--json]            Run all `test \"name\" { ... }` blocks in VM
+  build <file> [--target native|web|c] [--lib] [--out DIR] [--emit-llvm]
+               [--emit-shaders] [--bundle-html] [--budget-kb N] [--gzip-budget-kb N] [--json]
+                                                 Build native, WebAssembly, shader, or C-ABI output
+  size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]
+                                                 Inspect WASM or ELF binary size breakdown
+  inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
+  query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
+  dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
+                                                 Live Cranelift hot-swap + Naga shader reload
+  replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
+                                                 Replay a recorded `.tape` and inspect tick N
+  branch <orig> --tape T --after N --candidate C [--observe F] [--json]
+                                                 Branch from tick N onto edited code & trace diff
+  compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
+                                                 Diff baseline vs edited outcome over a `.tape`
+  keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
+                                                 Emit a runnable `.slime` regression test
+  lsp                                            Run Slime LSP 3.17 server over stdio
+";

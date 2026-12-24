@@ -1,0 +1,10 @@
+[package]
+name = "slime-diagnostics"
+description = "Source maps, spans, structured diagnostics, and human/JSON renderers for Slime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

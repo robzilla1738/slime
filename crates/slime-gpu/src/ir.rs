@@ -1,0 +1,804 @@
+//! Compiler-ready `GpuModule` IR for Slime's unified CPU/GPU shader pipeline.
+//!
+//! `slime-mir` lowers validated `@gpu(vertex|fragment|compute)` entry points,
+//! shared `@copy` structs, pure `@no_alloc` helper functions, and zero-copy
+//! SoA `table<T>` column views into this IR before `slime-gpu` emits Naga IR.
+
+/// Dense index into [`GpuModule::structs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuStructId(pub u32);
+
+/// Dense index into [`GpuModule::functions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuFuncId(pub u32);
+
+/// Dense index into [`GpuModule::globals`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuGlobalId(pub u32);
+
+/// Dense index into [`GpuModule::constants`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuConstId(pub u32);
+
+/// Scalar element types legal in Slime v0.1 `@gpu` shaders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuScalar {
+    /// Logical boolean (`bool`; 4 bytes in uniform/storage buffers).
+    Bool,
+    /// Signed 32-bit integer (`i32`).
+    I32,
+    /// Unsigned 32-bit integer (`u32`).
+    U32,
+    /// IEEE-754 binary32 float (`f32`).
+    F32,
+}
+
+impl GpuScalar {
+    /// Short WGSL/Slime scalar name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::I32 => "i32",
+            Self::U32 => "u32",
+            Self::F32 => "f32",
+        }
+    }
+}
+
+/// Vector lane count (or matrix column/row count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GpuVecSize {
+    /// 2 components (`vec2`, `mat2`).
+    Bi = 2,
+    /// 3 components (`vec3`, `mat3`).
+    Tri = 3,
+    /// 4 components (`vec4`, `mat4`).
+    Quad = 4,
+}
+
+impl GpuVecSize {
+    /// Numeric component count (2, 3, or 4).
+    pub fn count(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Types representable inside Slime's v0.1 `@gpu` shader subset.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GpuType {
+    /// Unit / void type (legal only as function return type).
+    Unit,
+    /// Scalar primitive (`bool`, `i32`, `u32`, `f32`).
+    Scalar(GpuScalar),
+    /// Vector (`vec2/3/4`, `vec2i/3i/4i`, `vec2u/3u/4u`, bool vectors).
+    Vector {
+        /// Number of lanes (2, 3, or 4).
+        size: GpuVecSize,
+        /// Lane scalar type.
+        scalar: GpuScalar,
+    },
+    /// Column-major floating-point matrix (`mat2`, `mat3`, `mat4`, etc.).
+    Matrix {
+        /// Number of columns.
+        cols: GpuVecSize,
+        /// Number of rows per column.
+        rows: GpuVecSize,
+    },
+    /// Fixed-length inline array `[T; N]`.
+    Array {
+        /// Element type.
+        elem: Box<GpuType>,
+        /// Compile-time element count (must be `>= 1`).
+        len: u32,
+    },
+    /// Unsized runtime array `[T]` (legal only as a `@storage` buffer binding or last field).
+    RuntimeArray {
+        /// Element type.
+        elem: Box<GpuType>,
+    },
+    /// Named `@copy` struct.
+    Struct(GpuStructId),
+}
+
+impl GpuType {
+    /// `bool`.
+    pub fn bool() -> Self {
+        Self::Scalar(GpuScalar::Bool)
+    }
+    /// `i32`.
+    pub fn i32() -> Self {
+        Self::Scalar(GpuScalar::I32)
+    }
+    /// `u32`.
+    pub fn u32() -> Self {
+        Self::Scalar(GpuScalar::U32)
+    }
+    /// `f32`.
+    pub fn f32() -> Self {
+        Self::Scalar(GpuScalar::F32)
+    }
+    /// `vec2` (`2 × f32`).
+    pub fn vec2() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Bi,
+            scalar: GpuScalar::F32,
+        }
+    }
+    /// `vec3` (`3 × f32`).
+    pub fn vec3() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Tri,
+            scalar: GpuScalar::F32,
+        }
+    }
+    /// `vec4` (`4 × f32`).
+    pub fn vec4() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Quad,
+            scalar: GpuScalar::F32,
+        }
+    }
+    /// `vec2i` (`2 × i32`).
+    pub fn vec2i() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Bi,
+            scalar: GpuScalar::I32,
+        }
+    }
+    /// `vec3i` (`3 × i32`).
+    pub fn vec3i() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Tri,
+            scalar: GpuScalar::I32,
+        }
+    }
+    /// `vec4i` (`4 × i32`).
+    pub fn vec4i() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Quad,
+            scalar: GpuScalar::I32,
+        }
+    }
+    /// `vec2u` (`2 × u32`).
+    pub fn vec2u() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Bi,
+            scalar: GpuScalar::U32,
+        }
+    }
+    /// `vec3u` (`3 × u32`).
+    pub fn vec3u() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Tri,
+            scalar: GpuScalar::U32,
+        }
+    }
+    /// `vec4u` (`4 × u32`).
+    pub fn vec4u() -> Self {
+        Self::Vector {
+            size: GpuVecSize::Quad,
+            scalar: GpuScalar::U32,
+        }
+    }
+    /// `mat2` (`2 × vec2`).
+    pub fn mat2() -> Self {
+        Self::Matrix {
+            cols: GpuVecSize::Bi,
+            rows: GpuVecSize::Bi,
+        }
+    }
+    /// `mat3` (`3 × vec3`).
+    pub fn mat3() -> Self {
+        Self::Matrix {
+            cols: GpuVecSize::Tri,
+            rows: GpuVecSize::Tri,
+        }
+    }
+    /// `mat4` (`4 × vec4`).
+    pub fn mat4() -> Self {
+        Self::Matrix {
+            cols: GpuVecSize::Quad,
+            rows: GpuVecSize::Quad,
+        }
+    }
+    /// Fixed array `[elem; len]`.
+    pub fn array(elem: GpuType, len: u32) -> Self {
+        Self::Array {
+            elem: Box::new(elem),
+            len,
+        }
+    }
+    /// Runtime-sized storage array `[elem]`.
+    pub fn runtime_array(elem: GpuType) -> Self {
+        Self::RuntimeArray {
+            elem: Box::new(elem),
+        }
+    }
+    /// WebGPU vertex attribute format name for tightly packed SoA column uploads, if applicable.
+    pub fn vertex_format_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Scalar(GpuScalar::F32) => Some("float32"),
+            Self::Scalar(GpuScalar::I32) => Some("sint32"),
+            Self::Scalar(GpuScalar::U32) => Some("uint32"),
+            Self::Vector { size, scalar } => match (size, scalar) {
+                (GpuVecSize::Bi, GpuScalar::F32) => Some("float32x2"),
+                (GpuVecSize::Tri, GpuScalar::F32) => Some("float32x3"),
+                (GpuVecSize::Quad, GpuScalar::F32) => Some("float32x4"),
+                (GpuVecSize::Bi, GpuScalar::I32) => Some("sint32x2"),
+                (GpuVecSize::Tri, GpuScalar::I32) => Some("sint32x3"),
+                (GpuVecSize::Quad, GpuScalar::I32) => Some("sint32x4"),
+                (GpuVecSize::Bi, GpuScalar::U32) => Some("uint32x2"),
+                (GpuVecSize::Tri, GpuScalar::U32) => Some("uint32x3"),
+                (GpuVecSize::Quad, GpuScalar::U32) => Some("uint32x4"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// Shader stage built-in variables supported by Slime v0.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuBuiltin {
+    /// `@builtin(vertex_index)` (`u32`).
+    VertexIndex,
+    /// `@builtin(instance_index)` (`u32`).
+    InstanceIndex,
+    /// `@builtin(position)` (`vec4<f32>`).
+    Position,
+    /// `@builtin(front_facing)` (`bool`).
+    FrontFacing,
+    /// `@builtin(frag_depth)` (`f32`).
+    FragDepth,
+    /// `@builtin(global_invocation_id)` (`vec3<u32>`).
+    GlobalInvocationId,
+    /// `@builtin(local_invocation_id)` (`vec3<u32>`).
+    LocalInvocationId,
+    /// `@builtin(local_invocation_index)` (`u32`).
+    LocalInvocationIndex,
+    /// `@builtin(workgroup_id)` (`vec3<u32>`).
+    WorkgroupId,
+    /// `@builtin(num_workgroups)` (`vec3<u32>`).
+    NumWorkgroups,
+}
+
+/// Interface annotation on a shader struct field, parameter, or return value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuIoBinding {
+    /// Inter-stage or vertex/fragment `@location(n)`.
+    Location(u32),
+    /// Built-in stage semantic `@builtin(...)`.
+    Builtin(GpuBuiltin),
+}
+
+/// Single field inside a [`GpuStructDef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuStructField {
+    /// Field identifier.
+    pub name: String,
+    /// Field type.
+    pub ty: GpuType,
+    /// Optional stage IO annotation (`@location` or `@builtin`).
+    pub binding: Option<GpuIoBinding>,
+}
+
+/// Shared CPU/GPU `@copy` struct definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuStructDef {
+    /// Struct name.
+    pub name: String,
+    /// Ordered field declarations.
+    pub fields: Vec<GpuStructField>,
+    /// Whether the source Slime struct is `@copy` (required for GPU structs).
+    pub is_copy: bool,
+}
+
+/// Compile-time constant value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GpuLiteral {
+    /// Boolean literal.
+    Bool(bool),
+    /// Signed 32-bit integer literal.
+    I32(i32),
+    /// Unsigned 32-bit integer literal.
+    U32(u32),
+    /// Single-precision float literal.
+    F32(f32),
+}
+
+/// Module-level constant declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuConst {
+    /// Constant name.
+    pub name: String,
+    /// Constant scalar type.
+    pub value: GpuLiteral,
+}
+
+/// Resource buffer address space for `@uniform` / `@storage` bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuAddressSpace {
+    /// Read-only `@uniform` buffer (`std140` layout rules).
+    Uniform,
+    /// Read-only `@storage(read)` buffer (`std430` layout rules).
+    StorageRead,
+    /// Read-write `@storage(read_write)` buffer (`std430` layout rules).
+    StorageReadWrite,
+}
+
+/// Module-level resource binding (`@uniform` or `@storage` SoA column view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuGlobalVar {
+    /// Resource identifier inside the shader module.
+    pub name: String,
+    /// Bind group index (`@group(n)`).
+    pub group: u32,
+    /// Binding slot index (`@binding(n)`).
+    pub binding: u32,
+    /// Buffer address space (`Uniform`, `StorageRead`, or `StorageReadWrite`).
+    pub space: GpuAddressSpace,
+    /// Buffer element/struct type (`RuntimeArray` allowed only for storage).
+    pub ty: GpuType,
+    /// Optional originating Slime `table<T>` name for SoA upload manifests.
+    pub source_table: Option<String>,
+    /// Optional originating column field name inside `source_table`.
+    pub source_column: Option<String>,
+}
+
+/// Optional metadata declaring a zero-copy vertex-buffer SoA column input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuSoaVertexColumn {
+    /// Originating Slime `table<T>` name (e.g. `"particles"`).
+    pub table_name: String,
+    /// Field/column name (e.g. `"pos"`, `"vel"`, `"color"`).
+    pub column_name: String,
+    /// Element type stored densely in the CPU column.
+    pub elem_ty: GpuType,
+    /// Vertex attribute `@location(n)` bound by the vertex shader, if read.
+    pub vertex_location: Option<u32>,
+    /// Which entry point parameter struct/name consumes this column (for pruning reports).
+    pub referenced: bool,
+}
+
+/// Shader entry-point stage annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuStage {
+    /// `@gpu(vertex)`
+    Vertex,
+    /// `@gpu(fragment)`
+    Fragment,
+    /// `@gpu(compute)`
+    Compute,
+}
+
+/// Function parameter definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuParam {
+    /// Parameter name.
+    pub name: String,
+    /// Parameter type.
+    pub ty: GpuType,
+    /// Stage IO annotation for entry-point parameters.
+    pub binding: Option<GpuIoBinding>,
+}
+
+/// Function return signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuReturn {
+    /// Return type (`GpuType::Unit` for void).
+    pub ty: GpuType,
+    /// Stage IO annotation for entry-point returns (e.g. `@location(0) vec4`).
+    pub binding: Option<GpuIoBinding>,
+}
+
+/// Unary operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuUnaryOp {
+    /// Arithmetic negation (`-x`).
+    Neg,
+    /// Logical negation (`!x`).
+    Not,
+    /// Bitwise complement (`~x`).
+    BitNot,
+}
+
+/// Binary operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuBinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*` (scalar, vector, matrix×vector, matrix×matrix, scalar×vector)
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `&`
+    BitAnd,
+    /// `|`
+    BitOr,
+    /// `^`
+    BitXor,
+    /// `<<`
+    Shl,
+    /// `>>`
+    Shr,
+}
+
+/// Built-in GPU math intrinsic functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuMathFn {
+    /// `min(a, b)`
+    Min,
+    /// `max(a, b)`
+    Max,
+    /// `clamp(x, low, high)`
+    Clamp,
+    /// `dot(a, b)`
+    Dot,
+    /// `cross(a, b)`
+    Cross,
+    /// `length(v)` / `v.len()`
+    Length,
+    /// `v.len_sq()` (lowered directly to `dot(v, v)`)
+    LengthSq,
+    /// `normalize(v)`
+    Normalize,
+    /// `mix(a, b, t)` / `lerp(a, b, t)`
+    Mix,
+    /// `smoothstep(edge0, edge1, x)`
+    Smoothstep,
+    /// `step(edge, x)`
+    Step,
+    /// `sin(x)`
+    Sin,
+    /// `cos(x)`
+    Cos,
+    /// `tan(x)`
+    Tan,
+    /// `atan2(y, x)`
+    Atan2,
+    /// `pow(x, y)`
+    Pow,
+    /// `exp(x)`
+    Exp,
+    /// `log(x)`
+    Log,
+    /// `sqrt(x)`
+    Sqrt,
+    /// `abs(x)`
+    Abs,
+    /// `floor(x)`
+    Floor,
+    /// `ceil(x)`
+    Ceil,
+    /// `round(x)`
+    Round,
+}
+
+/// Pure GPU expression tree node.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuExpr {
+    /// Constant literal.
+    Literal(GpuLiteral),
+    /// Reference to function parameter at index `param_idx`.
+    Param(u32),
+    /// Reference to local variable declared with `id`.
+    Local(u32),
+    /// Reference to module-level `@uniform` / `@storage` global variable.
+    Global(GpuGlobalId),
+    /// Reference to module-level constant.
+    Const(GpuConstId),
+    /// Vector constructor `vecN(args...)` (single scalar splat or component/sub-vector concat).
+    VectorCompose {
+        /// Output vector lane count.
+        size: GpuVecSize,
+        /// Output lane scalar type.
+        scalar: GpuScalar,
+        /// Arguments (1 scalar for splat, or elements summing to `size`).
+        args: Vec<GpuExpr>,
+    },
+    /// Column-major matrix constructor from column vectors.
+    MatrixCompose {
+        /// Number of columns.
+        cols: GpuVecSize,
+        /// Number of rows per column.
+        rows: GpuVecSize,
+        /// Column vector expressions (length == `cols`).
+        columns: Vec<GpuExpr>,
+    },
+    /// Fixed-length array literal `[a, b, ...]`.
+    ArrayCompose {
+        /// Element type.
+        elem: GpuType,
+        /// Element expressions.
+        args: Vec<GpuExpr>,
+    },
+    /// Struct constructor `S { ... }` with fields in declaration order.
+    StructCompose {
+        /// Target struct id.
+        struct_id: GpuStructId,
+        /// Field expressions in declaration order.
+        args: Vec<GpuExpr>,
+    },
+    /// Struct field access (`base.field`).
+    Field {
+        /// Base struct expression.
+        base: Box<GpuExpr>,
+        /// Zero-based field index.
+        index: u32,
+    },
+    /// Vector swizzle (`v.x`, `c.rgb`, `p.yx`). Components use indices `0..=3`.
+    Swizzle {
+        /// Base vector expression.
+        base: Box<GpuExpr>,
+        /// Lane indices (`1..=4` components, each `0..=3`).
+        components: Vec<u8>,
+    },
+    /// Array/vector/matrix dynamic or static indexing (`a[i]`).
+    Index {
+        /// Base array/vector/matrix/storage expression.
+        base: Box<GpuExpr>,
+        /// Index expression (`u32` or `i32`).
+        index: Box<GpuExpr>,
+    },
+    /// Unary operator.
+    Unary {
+        /// Operator kind.
+        op: GpuUnaryOp,
+        /// Operand expression.
+        expr: Box<GpuExpr>,
+    },
+    /// Binary operator.
+    Binary {
+        /// Operator kind.
+        op: GpuBinaryOp,
+        /// Left operand.
+        lhs: Box<GpuExpr>,
+        /// Right operand.
+        rhs: Box<GpuExpr>,
+    },
+    /// Built-in math intrinsic invocation.
+    Math {
+        /// Intrinsic function.
+        func: GpuMathFn,
+        /// Arguments.
+        args: Vec<GpuExpr>,
+    },
+    /// Call to a pure helper [`GpuFunction`] in the same module.
+    Call {
+        /// Callee function id.
+        func: GpuFuncId,
+        /// Positional argument expressions.
+        args: Vec<GpuExpr>,
+    },
+    /// Explicit scalar (or component-wise vector) conversion cast.
+    Cast {
+        /// Source expression.
+        expr: Box<GpuExpr>,
+        /// Target scalar type.
+        to: GpuScalar,
+    },
+    /// Branchless value selection (`select(else_val, then_val, cond)`).
+    Select {
+        /// Boolean condition.
+        cond: Box<GpuExpr>,
+        /// Value when `cond` is true.
+        then_val: Box<GpuExpr>,
+        /// Value when `cond` is false.
+        else_val: Box<GpuExpr>,
+    },
+}
+
+/// Assignment projection step on a [`GpuPlace`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuPlaceProj {
+    /// Struct field index.
+    Field(u32),
+    /// Dynamic/static index into array, vector, matrix, or storage slice.
+    Index(GpuExpr),
+}
+
+/// Root storage for an assignment target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPlaceRoot {
+    /// Mutable local variable declared in the current function.
+    Local(u32),
+    /// Writable `@storage(read_write)` buffer global.
+    Global(GpuGlobalId),
+}
+
+/// Assignable l-value path (e.g. `pos[i]`, `acc.x`, `buf.items[k]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuPlace {
+    /// Root local or storage global.
+    pub root: GpuPlaceRoot,
+    /// Ordered field/index projections.
+    pub projections: Vec<GpuPlaceProj>,
+}
+
+impl GpuPlace {
+    /// Direct local variable target.
+    pub fn local(id: u32) -> Self {
+        Self {
+            root: GpuPlaceRoot::Local(id),
+            projections: Vec::new(),
+        }
+    }
+    /// Direct storage global target.
+    pub fn global(id: GpuGlobalId) -> Self {
+        Self {
+            root: GpuPlaceRoot::Global(id),
+            projections: Vec::new(),
+        }
+    }
+    /// Append an index projection (`place[idx]`).
+    pub fn index(mut self, idx: GpuExpr) -> Self {
+        self.projections.push(GpuPlaceProj::Index(idx));
+        self
+    }
+    /// Append a field projection (`place.field_idx`).
+    pub fn field(mut self, field_idx: u32) -> Self {
+        self.projections.push(GpuPlaceProj::Field(field_idx));
+        self
+    }
+}
+
+/// Structured control-flow statement inside a [`GpuFunction`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuStmt {
+    /// Local binding (`let [mut] name: ty = init`).
+    Let {
+        /// Function-local unique binding id.
+        id: u32,
+        /// Variable name for readable generated shader output.
+        name: String,
+        /// Declared type.
+        ty: GpuType,
+        /// Initializer expression.
+        init: GpuExpr,
+        /// Whether this local can be reassigned.
+        mutable: bool,
+    },
+    /// Assignment (`target = value`).
+    Assign {
+        /// Assignable destination place.
+        target: GpuPlace,
+        /// Right-hand-side value expression.
+        value: GpuExpr,
+    },
+    /// Conditional branch.
+    If {
+        /// Boolean condition.
+        cond: GpuExpr,
+        /// Statements executed when `cond` is true.
+        then_body: Vec<GpuStmt>,
+        /// Statements executed when `cond` is false.
+        else_body: Vec<GpuStmt>,
+    },
+    /// Structured loop (`loop { body } continuing { continuing }`).
+    Loop {
+        /// Main loop body.
+        body: Vec<GpuStmt>,
+        /// Continuing statements executed on `continue` and end of iteration.
+        continuing: Vec<GpuStmt>,
+    },
+    /// C-style counted loop lowered cleanly to Naga `Loop`.
+    For {
+        /// Optional initializer statement (typically `Let`).
+        init: Option<Box<GpuStmt>>,
+        /// Loop entry/continuation boolean condition.
+        cond: GpuExpr,
+        /// Optional per-iteration step statement (typically `Assign`).
+        step: Option<Box<GpuStmt>>,
+        /// Loop body statements.
+        body: Vec<GpuStmt>,
+    },
+    /// Exit innermost loop.
+    Break,
+    /// Jump to innermost loop's continuing block.
+    Continue,
+    /// Return from the current function.
+    Return(Option<GpuExpr>),
+    /// Side-effect/discarded expression (e.g. void helper call).
+    Expr(GpuExpr),
+}
+
+/// Pure GPU helper function or `@gpu(vertex|fragment|compute)` entry point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuFunction {
+    /// Function identifier.
+    pub name: String,
+    /// Parameters in declaration order.
+    pub params: Vec<GpuParam>,
+    /// Return type and optional entry-point IO binding.
+    pub ret: GpuReturn,
+    /// Entry-point stage (`None` for shared pure helpers).
+    pub stage: Option<GpuStage>,
+    /// Required when `stage == Some(GpuStage::Compute)`.
+    pub workgroup_size: Option<[u32; 3]>,
+    /// Structured body statements.
+    pub body: Vec<GpuStmt>,
+}
+
+/// Complete self-contained GPU shader module ready for layout, validation, and Naga lowering.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuModule {
+    /// Logical module name (used for diagnostics and manifest labeling).
+    pub name: String,
+    /// Declared `@copy` struct definitions.
+    pub structs: Vec<GpuStructDef>,
+    /// Declared scalar constants.
+    pub constants: Vec<GpuConst>,
+    /// Module-level `@uniform` / `@storage` bindings.
+    pub globals: Vec<GpuGlobalVar>,
+    /// Pure helpers and `@gpu(vertex|fragment|compute)` entry points.
+    pub functions: Vec<GpuFunction>,
+    /// Optional explicit SoA vertex-buffer column metadata for `slime inspect draw`.
+    pub soa_vertex_columns: Vec<GpuSoaVertexColumn>,
+}
+
+impl GpuModule {
+    /// Create a new empty `GpuModule`.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Add a struct definition and return its [`GpuStructId`].
+    pub fn add_struct(&mut self, def: GpuStructDef) -> GpuStructId {
+        let id = GpuStructId(self.structs.len() as u32);
+        self.structs.push(def);
+        id
+    }
+
+    /// Add a scalar constant and return its [`GpuConstId`].
+    pub fn add_const(&mut self, name: impl Into<String>, value: GpuLiteral) -> GpuConstId {
+        let id = GpuConstId(self.constants.len() as u32);
+        self.constants.push(GpuConst {
+            name: name.into(),
+            value,
+        });
+        id
+    }
+
+    /// Add a `@uniform` or `@storage` global resource binding and return its [`GpuGlobalId`].
+    pub fn add_global(&mut self, var: GpuGlobalVar) -> GpuGlobalId {
+        let id = GpuGlobalId(self.globals.len() as u32);
+        self.globals.push(var);
+        id
+    }
+
+    /// Add a pure helper or shader entry-point function and return its [`GpuFuncId`].
+    pub fn add_function(&mut self, func: GpuFunction) -> GpuFuncId {
+        let id = GpuFuncId(self.functions.len() as u32);
+        self.functions.push(func);
+        id
+    }
+
+    /// Register a zero-copy SoA vertex column descriptor for manifest & pruning reports.
+    pub fn add_soa_vertex_column(&mut self, col: GpuSoaVertexColumn) {
+        self.soa_vertex_columns.push(col);
+    }
+}

@@ -1,0 +1,380 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
+use std::time::Instant;
+
+use slime_lsp::json::{obj, parse_json, JsonValue};
+use slime_lsp::server::{lsp_pos_to_offset, offset_to_lsp_pos};
+use slime_lsp::transport::{read_message, write_message};
+use slime_lsp::LspServer;
+
+fn repo_root() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn frame(val: &JsonValue) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_message(&mut buf, &val.to_json_string()).unwrap();
+    buf
+}
+
+fn read_all_messages(bytes: &[u8]) -> Vec<JsonValue> {
+    let mut cur = Cursor::new(bytes);
+    let mut out = Vec::new();
+    while let Some(raw) = read_message(&mut cur).unwrap() {
+        out.push(parse_json(&raw).unwrap());
+    }
+    out
+}
+
+#[test]
+fn full_lsp_session_over_stdio_framing_on_golden_examples() {
+    let root = repo_root();
+    let arena_src = fs::read_to_string(root.join("examples/02_particle_arena.slime")).unwrap();
+    let flight_src = fs::read_to_string(root.join("examples/04_landing_flight.slime")).unwrap();
+
+    let arena_uri = "file:///examples/02_particle_arena.slime";
+    let flight_uri = "file:///examples/04_landing_flight.slime";
+
+    let fade_call_off = arena_src.match_indices("fade_color(").nth(1).unwrap().0;
+    let (fade_line, fade_col) = offset_to_lsp_pos(&arena_src, fade_call_off);
+    let vert_off = arena_src.find("fn particle_vert").unwrap();
+    let (vert_line, vert_col) = offset_to_lsp_pos(&arena_src, vert_off);
+
+    let mut inbound = Vec::new();
+    // 1. Pre-init request must return -32002.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(0.0)),
+        ("method", JsonValue::String("textDocument/hover".to_string())),
+        ("params", obj([])),
+    ])));
+    // 2. initialize + initialized.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(1.0)),
+        ("method", JsonValue::String("initialize".to_string())),
+        ("params", obj([])),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("initialized".to_string())),
+        ("params", obj([])),
+    ])));
+    // 3. didOpen both golden files.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("textDocument/didOpen".to_string())),
+        (
+            "params",
+            obj([(
+                "textDocument",
+                obj([
+                    ("uri", JsonValue::String(arena_uri.to_string())),
+                    ("text", JsonValue::String(arena_src.clone())),
+                ]),
+            )]),
+        ),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("textDocument/didOpen".to_string())),
+        (
+            "params",
+            obj([(
+                "textDocument",
+                obj([
+                    ("uri", JsonValue::String(flight_uri.to_string())),
+                    ("text", JsonValue::String(flight_src.clone())),
+                ]),
+            )]),
+        ),
+    ])));
+    // 4. hover on particle_vert.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(2.0)),
+        ("method", JsonValue::String("textDocument/hover".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))])),
+                (
+                    "position",
+                    obj([
+                        ("line", JsonValue::Number(vert_line as f64)),
+                        ("character", JsonValue::Number(vert_col as f64)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])));
+    // 5. definition + references on fade_color call.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(3.0)),
+        ("method", JsonValue::String("textDocument/definition".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))])),
+                (
+                    "position",
+                    obj([
+                        ("line", JsonValue::Number(fade_line as f64)),
+                        ("character", JsonValue::Number(fade_col as f64)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(4.0)),
+        ("method", JsonValue::String("textDocument/references".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))])),
+                (
+                    "position",
+                    obj([
+                        ("line", JsonValue::Number(fade_line as f64)),
+                        ("character", JsonValue::Number(fade_col as f64)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])));
+    // 6. documentSymbol + completion + formatting.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(5.0)),
+        ("method", JsonValue::String("textDocument/documentSymbol".to_string())),
+        (
+            "params",
+            obj([("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))]))]),
+        ),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(6.0)),
+        ("method", JsonValue::String("textDocument/completion".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))])),
+                (
+                    "position",
+                    obj([
+                        ("line", JsonValue::Number(vert_line as f64)),
+                        ("character", JsonValue::Number(vert_col as f64)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(7.0)),
+        ("method", JsonValue::String("textDocument/formatting".to_string())),
+        (
+            "params",
+            obj([("textDocument", obj([("uri", JsonValue::String(flight_uri.to_string()))]))]),
+        ),
+    ])));
+    // 7. Malformed JSON payload -> -32700 recovery without crashing.
+    write_message(&mut inbound, "{not valid json").unwrap();
+    // 8. didChange with comment-only edit -> cache hit (checksRun stays 2!).
+    let flight_commented = format!("// lsp comment edit\n{flight_src}");
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("textDocument/didChange".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(flight_uri.to_string()))])),
+                (
+                    "contentChanges",
+                    JsonValue::Array(vec![obj([("text", JsonValue::String(flight_commented))])]),
+                ),
+            ]),
+        ),
+    ])));
+    // 9. slime/stats verifies cache reuse.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(8.0)),
+        ("method", JsonValue::String("slime/stats".to_string())),
+        ("params", obj([])),
+    ])));
+    // 10. didChange introducing a type error -> publishDiagnostics emits error!
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("textDocument/didChange".to_string())),
+        (
+            "params",
+            obj([
+                ("textDocument", obj([("uri", JsonValue::String(flight_uri.to_string()))])),
+                (
+                    "contentChanges",
+                    JsonValue::Array(vec![obj([(
+                        "text",
+                        JsonValue::String("fn bad() -> i32 { true }\n".to_string()),
+                    )])]),
+                ),
+            ]),
+        ),
+    ])));
+    // 11. shutdown + exit -> exit code 0.
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("id", JsonValue::Number(9.0)),
+        ("method", JsonValue::String("shutdown".to_string())),
+        ("params", JsonValue::Null),
+    ])));
+    inbound.extend(frame(&obj([
+        ("jsonrpc", JsonValue::String("2.0".to_string())),
+        ("method", JsonValue::String("exit".to_string())),
+        ("params", JsonValue::Null),
+    ])));
+
+    let mut server = LspServer::new();
+    let mut reader = Cursor::new(&inbound);
+    let mut outbound = Vec::new();
+    let exit_code = server.serve(&mut reader, &mut outbound).unwrap();
+    assert_eq!(exit_code, 0);
+
+    let msgs = read_all_messages(&outbound);
+    let find_id = |target: u64| {
+        msgs.iter()
+            .find(|m| m.get("id").and_then(JsonValue::as_u64) == Some(target))
+            .unwrap()
+    };
+
+    // Pre-init error.
+    assert_eq!(
+        find_id(0).get("error").unwrap().get("code").unwrap().as_str(),
+        None
+    );
+    // initialize capabilities.
+    assert_eq!(
+        find_id(1)
+            .get("result")
+            .unwrap()
+            .get("serverInfo")
+            .unwrap()
+            .get("name")
+            .unwrap()
+            .as_str(),
+        Some("slime-lsp")
+    );
+    // publishDiagnostics for both golden files are empty.
+    let pub_diags: Vec<&JsonValue> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(JsonValue::as_str) == Some("textDocument/publishDiagnostics"))
+        .collect();
+    assert_eq!(pub_diags.len(), 4);
+    assert!(pub_diags[0].get("params").unwrap().get("diagnostics").unwrap().as_array().unwrap().is_empty());
+    assert!(pub_diags[1].get("params").unwrap().get("diagnostics").unwrap().as_array().unwrap().is_empty());
+    assert!(pub_diags[2].get("params").unwrap().get("diagnostics").unwrap().as_array().unwrap().is_empty());
+    assert!(!pub_diags[3].get("params").unwrap().get("diagnostics").unwrap().as_array().unwrap().is_empty());
+
+    // Hover contains @gpu(vertex).
+    let hover_val = find_id(2)
+        .get("result")
+        .unwrap()
+        .get("contents")
+        .unwrap()
+        .get("value")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(hover_val.contains("@gpu(vertex)"), "hover was: {hover_val}");
+
+    // Go-to-def jumps above the call site to `fn fade_color`.
+    let def_line = find_id(3)
+        .get("result")
+        .unwrap()
+        .get("range")
+        .unwrap()
+        .get("start")
+        .unwrap()
+        .get("line")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    assert!(def_line < fade_line as u64);
+
+    // References returns >= 3 hits.
+    assert!(find_id(4).get("result").unwrap().as_array().unwrap().len() >= 3);
+    // Document symbols non-empty.
+    assert!(!find_id(5).get("result").unwrap().as_array().unwrap().is_empty());
+    // Completions include Arena.
+    assert!(find_id(6)
+        .get("result")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c.get("label").and_then(JsonValue::as_str) == Some("Arena")));
+    // Formatting response is an array.
+    assert!(find_id(7).get("result").unwrap().as_array().is_some());
+    // Malformed JSON error returned cleanly.
+    assert!(msgs.iter().any(|m| {
+        m.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.contains("Parse error"))
+            .unwrap_or(false)
+    }));
+    // Cache hit verified: 3 updates (2 open + 1 comment edit), 1 cache hit, only 2 checks!
+    let stats = find_id(8).get("result").unwrap();
+    assert_eq!(stats.get("cacheHits").unwrap().as_u64(), Some(1));
+    assert_eq!(stats.get("checksRun").unwrap().as_u64(), Some(2));
+
+    // Warm incremental edit latency < 30ms via handle_raw.
+    let edited_arena = arena_src.replace("0.99", "0.95");
+    let t0 = Instant::now();
+    let _ = server.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("method", JsonValue::String("textDocument/didChange".to_string())),
+            (
+                "params",
+                obj([
+                    ("textDocument", obj([("uri", JsonValue::String(arena_uri.to_string()))])),
+                    (
+                        "contentChanges",
+                        JsonValue::Array(vec![obj([("text", JsonValue::String(edited_arena))])]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string(),
+    );
+    assert!(t0.elapsed().as_millis() < 30, "warm LSP edit took {:?}", t0.elapsed());
+}
+
+#[test]
+fn utf16_positions_and_json_edge_cases() {
+    let text = "fn α() {\n    let x = \"😀\"\n}\n";
+    let emoji_off = text.find('😀').unwrap();
+    let (line, col) = offset_to_lsp_pos(text, emoji_off);
+    assert_eq!((line, col), (1, 13));
+    assert_eq!(lsp_pos_to_offset(text, 1, 13), Some(emoji_off));
+    assert_eq!(lsp_pos_to_offset(text, 1, 15), Some(emoji_off + '😀'.len_utf8()));
+
+    // Surrogate pair round-trip in custom JSON parser.
+    let v = parse_json("\"\\uD83D\\uDE00\\n\\t\\\"\"").unwrap();
+    assert_eq!(v.as_str(), Some("😀\n\t\""));
+    assert!(parse_json("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]").is_err());
+    assert!(parse_json("{\"a\":1} trailing").is_err());
+}

@@ -1,0 +1,447 @@
+//! Flagship Game: Neon Asteroids — unified CPU + GPU 2D arcade game.
+//! Demonstrates SoA table<T>, disjoint for_each_pair_mut collisions, retain_mut
+//! stable compaction, @no_alloc physics, shared CPU/GPU structs and pure helpers,
+//! @gpu(vertex|fragment) neon glow shaders, @world/@step/@render/@params,
+//! @export host hooks, @budget gates, and deterministic replay tests.
+
+@!budget(binary_kb <= 1024)
+
+pub const PI: f32 = 3.1415927
+pub const TAU: f32 = 6.2831855
+
+@copy
+pub struct Camera {
+    pub view_proj: mat4,
+    pub time: f32,
+}
+
+@copy
+pub struct Ship {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub angle: f32,
+    pub invuln: f32 where self >= 0.0,
+}
+
+@copy
+pub struct Bullet {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+}
+
+@copy
+pub struct Asteroid {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub radius: f32 where self > 0.0,
+    pub hp: u32,
+    pub tier: u32,
+}
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+    pub size: f32 where self > 0.0,
+    pub color: vec4,
+}
+
+@copy
+struct GlowVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) uv: vec2,
+    @location(1) color: vec4,
+}
+
+@copy
+pub struct GameInput {
+    pub turn: f32 = 0.0,
+    pub thrust: bool = false,
+    pub fire: bool = false,
+}
+
+@params
+pub struct GameParams {
+    pub turn_rate: f32 = 3.8,
+    pub thrust_accel: f32 = 240.0,
+    pub linear_drag: f32 = 0.992,
+    pub bullet_speed: f32 = 420.0,
+    pub fire_interval: f32 = 0.14,
+    pub arena_half: f32 = 320.0,
+    pub fixed_dt: f32 = 1.0 / 60.0,
+}
+
+@world
+pub struct GameWorld {
+    pub ship: Ship,
+    pub bullets: table<Bullet>,
+    pub asteroids: table<Asteroid>,
+    pub particles: table<Particle>,
+    pub camera: Camera,
+    pub score: u32,
+    pub lives: u32,
+    pub rng_state: u32,
+    pub fire_cooldown: f32,
+}
+
+impl GameWorld {
+    pub fn new(seed: u32) -> GameWorld {
+        GameWorld {
+            ship: Ship {
+                pos: vec2(0.0, 0.0),
+                vel: vec2(0.0, 0.0),
+                angle: 0.0,
+                invuln: 1.5,
+            },
+            bullets: table.<Bullet>.with_capacity(128),
+            asteroids: table.<Asteroid>.with_capacity(64),
+            particles: table.<Particle>.with_capacity(512),
+            camera: Camera {
+                view_proj: mat4.identity(),
+                time: 0.0,
+            },
+            score: 0u32,
+            lives: 3u32,
+            rng_state: if seed == 0u32 { 0x9E3779B9u32 } else { seed },
+            fire_cooldown: 0.0,
+        }
+    }
+}
+
+/// Deterministic xorshift32 PRNG step (wrapping arithmetic opts out of overflow traps).
+@no_alloc
+fn rng_next_u32(mut state: u32) -> u32 {
+    let mut x = state
+    x ^= x.wrapping_shl(13u32)
+    x ^= x.wrapping_shr(17u32)
+    x ^= x.wrapping_shl(5u32)
+    state = x
+    x
+}
+
+@no_alloc
+fn rng_signed(mut state: u32) -> f32 {
+    let raw = rng_next_u32(mut state) & 0x00FFFFFFu32
+    raw.to_f32() / 8388607.5 - 1.0
+}
+
+/// Shared CPU + GPU pure helper: wraps a scalar coordinate into `[-half, half]`.
+@no_alloc
+@export("asteroids_wrap_coord")
+pub fn wrap_coord(value: f32, half: f32) -> f32 {
+    if !(half > 0.0) {
+        return value
+    }
+    let span = half * 2.0
+    let shifted = value + half
+    shifted - span * (shifted / span).floor() - half
+}
+
+@no_alloc
+fn wrap_pos(pos: vec2, half: f32) -> vec2 {
+    vec2(wrap_coord(pos.x, half), wrap_coord(pos.y, half))
+}
+
+/// Shared CPU + GPU pure helper: attenuates glow color alpha smoothly.
+@no_alloc
+fn neon_fade(color: vec4, intensity: f32) -> vec4 {
+    vec4(color.rgb * clamp(intensity, 0.0, 2.0), clamp(color.a * intensity, 0.0, 1.0))
+}
+
+@no_alloc
+fn spawn_burst(mut world: GameWorld, origin: vec2, color: vec4, count: u32) {
+    for _ in 0u32..count {
+        let vx = rng_signed(mut world.rng_state) * 140.0
+        let vy = rng_signed(mut world.rng_state) * 140.0
+        let spark = Particle {
+            pos: origin,
+            vel: vec2(vx, vy),
+            life: 0.45,
+            size: 3.0,
+            color,
+        }
+        let _ = world.particles.try_insert(spark)
+    }
+}
+
+@no_alloc
+fn resolve_asteroid_pair(mut a: Asteroid, mut b: Asteroid) {
+    let delta = b.pos - a.pos
+    let dist_sq = delta.len_sq()
+    let min_dist = a.radius + b.radius
+    if dist_sq < min_dist * min_dist {
+        let n = if dist_sq > 0.0001 {
+            delta / dist_sq.sqrt()
+        } else {
+            vec2(1.0, 0.0)
+        }
+        let dist = if dist_sq > 0.0001 { dist_sq.sqrt() } else { 0.0 }
+        let overlap = (min_dist - dist) * 0.5
+        a.pos -= n * overlap
+        b.pos += n * overlap
+
+        let rel_vel = dot(b.vel - a.vel, n)
+        if rel_vel < 0.0 {
+            let impulse = n * rel_vel
+            a.vel += impulse
+            b.vel -= impulse
+        }
+    }
+}
+
+@no_alloc
+pub fn step_game(mut world: GameWorld, input: GameInput, params: GameParams) {
+    let dt = params.fixed_dt
+    let half = params.arena_half
+    world.camera.time += dt
+
+    // 1. Update ship heading, thrust, drag, and cooldowns.
+    let turn = clamp(input.turn, -1.0, 1.0)
+    world.ship.angle += turn * params.turn_rate * dt
+    let heading = vec2(cos(world.ship.angle), sin(world.ship.angle))
+
+    if input.thrust {
+        world.ship.vel += heading * (params.thrust_accel * dt)
+        let exhaust = Particle {
+            pos: world.ship.pos - heading * 10.0,
+            vel: world.ship.vel - heading * 90.0,
+            life: 0.25,
+            size: 2.5,
+            color: vec4(0.3, 0.95, 1.0, 1.0),
+        }
+        let _ = world.particles.try_insert(exhaust)
+    }
+
+    world.ship.vel = world.ship.vel * params.linear_drag
+    world.ship.pos = wrap_pos(world.ship.pos + world.ship.vel * dt, half)
+    world.ship.invuln = max(0.0, world.ship.invuln - dt)
+    world.fire_cooldown = max(0.0, world.fire_cooldown - dt)
+
+    if input.fire && world.fire_cooldown <= 0.0 {
+        world.fire_cooldown = params.fire_interval
+        let shot = Bullet {
+            pos: world.ship.pos + heading * 14.0,
+            vel: world.ship.vel + heading * params.bullet_speed,
+            life: 1.2,
+        }
+        let _ = world.bullets.try_insert(shot)
+    }
+
+    // 2. Disjoint pairwise asteroid-asteroid bounce (zero aliasing).
+    world.asteroids.for_each_pair_mut(|mut a, mut b| {
+        resolve_asteroid_pair(mut a, mut b)
+    })
+
+    // 3. Cross-table bullet vs asteroid hits (defer spark bursts past the loop).
+    let mut burst_positions = [vec2(0.0, 0.0); 8]
+    let mut burst_n = 0usize
+    for _, mut b in world.bullets {
+        if b.life <= 0.0 {
+            continue
+        }
+        for _, mut a in world.asteroids {
+            if a.hp == 0u32 {
+                continue
+            }
+            let r = a.radius + 3.0
+            if (b.pos - a.pos).len_sq() <= r * r {
+                b.life = 0.0
+                a.hp = a.hp.saturating_sub(1u32)
+                if a.hp == 0u32 {
+                    let pts = if a.tier >= 2u32 { 50u32 } else { 100u32 }
+                    world.score = world.score.saturating_add(pts)
+                    if burst_n < burst_positions.len() {
+                        burst_positions[burst_n] = a.pos
+                        burst_n += 1
+                    }
+                }
+                break
+            }
+        }
+    }
+    for i in 0..burst_n {
+        let origin = burst_positions[i]
+        spawn_burst(mut world, origin, vec4(1.0, 0.55, 0.25, 1.0), 6u32)
+    }
+
+    // 4. Ship vs asteroid hazard check (only when invulnerability expired).
+    if world.ship.invuln <= 0.0 && world.lives > 0u32 {
+        let mut hit_ship = false
+        for _, a in world.asteroids {
+            let hit_r = a.radius + 9.0
+            if (world.ship.pos - a.pos).len_sq() <= hit_r * hit_r {
+                hit_ship = true
+            }
+        }
+        if hit_ship {
+            world.lives = world.lives.saturating_sub(1u32)
+            let death_pos = world.ship.pos
+            world.ship.pos = vec2(0.0, 0.0)
+            world.ship.vel = vec2(0.0, 0.0)
+            world.ship.invuln = 2.0
+            spawn_burst(mut world, death_pos, vec4(1.0, 0.2, 0.4, 1.0), 10u32)
+        }
+    }
+
+    // 5. Integrate & compact all SoA tables with retain_mut.
+    world.bullets.retain_mut(|mut b| {
+        b.pos = wrap_pos(b.pos + b.vel * dt, half)
+        b.life = max(0.0, b.life - dt)
+        b.life > 0.0
+    })
+
+    world.asteroids.retain_mut(|mut a| {
+        a.pos = wrap_pos(a.pos + a.vel * dt, half)
+        a.hp > 0u32
+    })
+
+    world.particles.retain_mut(|mut p| {
+        p.pos = wrap_pos(p.pos + p.vel * dt, half)
+        p.life = max(0.0, p.life - dt)
+        p.life > 0.0
+    })
+}
+
+@step
+pub fn update(mut world: GameWorld, input: GameInput, params: GameParams) {
+    step_game(mut world, input, params)
+}
+
+@gpu(vertex)
+fn glow_vert(
+    p: Particle,
+    @uniform cam: Camera,
+    @builtin(vertex_index) vi: u32,
+) -> GlowVarying {
+    let corners = [
+        vec2(-1.0, -1.0),
+        vec2(1.0, -1.0),
+        vec2(-1.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let uv = corners[vi % 4u32]
+    let world_pos = p.pos + uv * p.size
+    GlowVarying {
+        clip_pos: cam.view_proj * vec4(world_pos, 0.0, 1.0),
+        uv,
+        color: neon_fade(p.color, clamp(p.life * 2.0, 0.0, 1.0)),
+    }
+}
+
+@gpu(fragment)
+fn glow_frag(input: GlowVarying) -> @location(0) vec4 {
+    let d2 = input.uv.len_sq()
+    let halo = clamp(1.0 - d2, 0.0, 1.0)
+    let core = clamp(1.0 - d2 * 3.0, 0.0, 1.0)
+    neon_fade(input.color, halo * 0.7 + core * 0.8)
+}
+
+@budget(frame_ms <= 8.0)
+@render
+pub fn draw(world: GameWorld) needs { Gpu } {
+    Gpu.draw_instanced(glow_vert, glow_frag, world.particles, world.camera)
+}
+
+@export
+@no_alloc
+pub fn asteroids_ship_x(world: GameWorld) -> f32 {
+    world.ship.pos.x
+}
+
+@export
+@no_alloc
+pub fn asteroids_score(world: GameWorld) -> u32 {
+    world.score
+}
+
+@export
+@no_alloc
+pub fn asteroids_tick_bullet(pos: vec2, vel: vec2, dt: f32, half: f32) -> vec2 {
+    wrap_pos(pos + vel * dt, half)
+}
+
+test "ship thrusts, wraps arena bounds, and spawns bullets" {
+    let mut world = GameWorld.new(12345u32)
+    let params = GameParams {
+        turn_rate: 3.8,
+        thrust_accel: 240.0,
+        linear_drag: 0.992,
+        bullet_speed: 420.0,
+        fire_interval: 0.14,
+        arena_half: 320.0,
+        fixed_dt: 1.0 / 60.0,
+    }
+    update(mut world, GameInput { turn: 0.0, thrust: true, fire: true }, params)
+    assert world.bullets.len() == 1
+    assert world.particles.len() == 1
+    assert world.ship.vel.x > 0.0
+    assert wrap_coord(325.0, 320.0) < 0.0
+}
+
+test "bullet destroys asteroid, awards score, and particles expire cleanly" {
+    provide { Gpu.Null } {
+        let mut world = GameWorld.new(7u32)
+        let params = GameParams {
+            turn_rate: 3.8,
+            thrust_accel: 240.0,
+            linear_drag: 0.992,
+            bullet_speed: 420.0,
+            fire_interval: 0.14,
+            arena_half: 320.0,
+            fixed_dt: 1.0 / 60.0,
+        }
+        let _ = world.asteroids.insert(Asteroid {
+            pos: vec2(18.0, 0.0),
+            vel: vec2(0.0, 0.0),
+            radius: 14.0,
+            hp: 1u32,
+            tier: 1u32,
+        })
+        update(mut world, GameInput { turn: 0.0, thrust: false, fire: true }, params)
+        assert world.score == 100u32
+        assert world.asteroids.len() == 0
+        assert world.particles.len() == 6
+        assert world.rng_state != 7u32
+        let wrapped = wrap_coord(1000.0, 320.0)
+        assert wrapped >= -320.0 && wrapped <= 320.0
+
+        for _ in 0..40 {
+            update(mut world, GameInput { turn: 0.0, thrust: false, fire: false }, params)
+        }
+        assert world.particles.len() == 0
+        draw(world)
+    }
+}
+
+test "pairwise asteroid bounce separates overlapping rocks" {
+    let mut world = GameWorld.new(99u32)
+    let params = GameParams {
+        turn_rate: 3.8,
+        thrust_accel: 240.0,
+        linear_drag: 0.992,
+        bullet_speed: 420.0,
+        fire_interval: 0.14,
+        arena_half: 320.0,
+        fixed_dt: 1.0 / 60.0,
+    }
+    let a = world.asteroids.insert(Asteroid {
+        pos: vec2(0.0, 0.0),
+        vel: vec2(10.0, 0.0),
+        radius: 12.0,
+        hp: 2u32,
+        tier: 2u32,
+    })
+    let b = world.asteroids.insert(Asteroid {
+        pos: vec2(8.0, 0.0),
+        vel: vec2(-10.0, 0.0),
+        radius: 12.0,
+        hp: 2u32,
+        tier: 2u32,
+    })
+    update(mut world, GameInput { turn: 0.0, thrust: false, fire: false }, params)
+    let ra = world.asteroids.get(a).expect("asteroid a alive")
+    let rb = world.asteroids.get(b).expect("asteroid b alive")
+    assert rb.pos.x - ra.pos.x > 8.0
+}

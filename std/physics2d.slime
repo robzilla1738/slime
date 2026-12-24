@@ -1,0 +1,115 @@
+//! Deterministic `@no_alloc` 2D physics helpers using SoA `table<Body2D>` and
+//! disjoint `for_each_pair_mut` collision resolution.
+
+@copy
+pub struct Body2D {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub radius: f32 where self > 0.0,
+    pub inv_mass: f32 where self >= 0.0,
+    pub restitution: f32 where self >= 0.0,
+}
+
+@no_alloc
+pub fn integrate_bodies(mut bodies: table<Body2D>, gravity: vec2, damping: f32, dt: f32) {
+    let damp = clamp(damping, 0.0, 1.0)
+    for _, mut b in bodies {
+        if b.inv_mass > 0.0 {
+            b.vel = (b.vel + gravity * dt) * damp
+            b.pos += b.vel * dt
+        }
+    }
+}
+
+@no_alloc
+fn resolve_circle_pair(mut a: Body2D, mut b: Body2D) {
+    let inv_sum = a.inv_mass + b.inv_mass
+    if inv_sum <= 0.0 {
+        return
+    }
+    let delta = b.pos - a.pos
+    let dist_sq = delta.len_sq()
+    let min_dist = a.radius + b.radius
+    if min_dist <= 0.0 || dist_sq >= min_dist * min_dist {
+        return
+    }
+    let (normal, dist) = if dist_sq > 0.0 {
+        let d = dist_sq.sqrt()
+        (delta / d, d)
+    } else {
+        // Deterministic horizontal separation for coincident circles.
+        (vec2(1.0, 0.0), 0.0)
+    }
+    let pen = min_dist - dist
+    a.pos -= normal * (pen * (a.inv_mass / inv_sum))
+    b.pos += normal * (pen * (b.inv_mass / inv_sum))
+
+    let rel_vel = b.vel - a.vel
+    let vn = rel_vel.dot(normal)
+    if vn < 0.0 {
+        let e = clamp(min(a.restitution, b.restitution), 0.0, 1.0)
+        let j = -(1.0 + e) * vn / inv_sum
+        let impulse = normal * j
+        a.vel -= impulse * a.inv_mass
+        b.vel += impulse * b.inv_mass
+    }
+}
+
+@no_alloc
+pub fn resolve_collisions(mut bodies: table<Body2D>) {
+    bodies.for_each_pair_mut(|mut a, mut b| {
+        resolve_circle_pair(mut a, mut b)
+    })
+}
+
+@no_alloc
+pub fn bounce_bounds(mut bodies: table<Body2D>, min_pt: vec2, max_pt: vec2) {
+    for _, mut b in bodies {
+        if b.inv_mass <= 0.0 {
+            continue
+        }
+        let e = clamp(b.restitution, 0.0, 1.0)
+        if b.pos.x - b.radius < min_pt.x {
+            b.pos.x = min_pt.x + b.radius
+            if b.vel.x < 0.0 { b.vel.x = -b.vel.x * e }
+        } else if b.pos.x + b.radius > max_pt.x {
+            b.pos.x = max_pt.x - b.radius
+            if b.vel.x > 0.0 { b.vel.x = -b.vel.x * e }
+        }
+        if b.pos.y - b.radius < min_pt.y {
+            b.pos.y = min_pt.y + b.radius
+            if b.vel.y < 0.0 { b.vel.y = -b.vel.y * e }
+        } else if b.pos.y + b.radius > max_pt.y {
+            b.pos.y = max_pt.y - b.radius
+            if b.vel.y > 0.0 { b.vel.y = -b.vel.y * e }
+        }
+    }
+}
+
+test "circles separate and bounce inside bounds deterministically" {
+    let mut bodies = table.<Body2D>.with_capacity(8usize)
+    let id_a = bodies.insert(Body2D {
+        pos: vec2(0.0, 0.0),
+        vel: vec2(10.0, 0.0),
+        radius: 5.0,
+        inv_mass: 1.0,
+        restitution: 0.8,
+    })
+    let id_b = bodies.insert(Body2D {
+        pos: vec2(6.0, 0.0),
+        vel: vec2(-10.0, 0.0),
+        radius: 5.0,
+        inv_mass: 1.0,
+        restitution: 0.8,
+    })
+
+    resolve_collisions(mut bodies)
+    let a = bodies.get(id_a).expect("body a missing")
+    let b = bodies.get(id_b).expect("body b missing")
+    assert b.pos.x - a.pos.x >= 9.99
+    assert a.vel.x < 0.0 && b.vel.x > 0.0
+
+    integrate_bodies(mut bodies, vec2(0.0, -9.8), 1.0, 0.05)
+    bounce_bounds(mut bodies, vec2(-20.0, -20.0), vec2(20.0, 20.0))
+    assert bodies.len() == 2usize
+}

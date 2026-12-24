@@ -1,0 +1,13 @@
+[package]
+name = "slime-interop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "TypeScript/WASM bindings, C11/C++17 ABI headers, binary size analyzer, and @budget enforcer for Slime."
+
+[dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+
+[lints]
+workspace = true

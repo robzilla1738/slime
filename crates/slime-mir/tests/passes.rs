@@ -1,0 +1,493 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+use slime_mir::*;
+
+fn sp(start: u32, end: u32) -> Span {
+    Span::new(0, start, end)
+}
+
+fn make_particle_module() -> (Module, StructId, ElemTypeId, TableId) {
+    let mut m = Module::new("particles");
+    let pid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Particle".into(),
+        fields: vec![
+            FieldDef {
+                name: "pos".into(),
+                ty: Type::Vec2,
+                span: sp(0, 10),
+                default_value: None,
+            },
+            FieldDef {
+                name: "vel".into(),
+                ty: Type::Vec2,
+                span: sp(11, 20),
+                default_value: None,
+            },
+            FieldDef {
+                name: "life".into(),
+                ty: Type::F32,
+                span: sp(21, 30),
+                default_value: None,
+            },
+            FieldDef {
+                name: "color".into(),
+                ty: Type::Vec4,
+                span: sp(31, 40),
+                default_value: None,
+            },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 40),
+    });
+    let etid = m.add_table_type("Particle", Type::Struct(pid));
+    let tid = m.add_table("particles", etid);
+    (m, pid, etid, tid)
+}
+
+#[test]
+fn valid_table_and_raii_drop_insertion() {
+    let (mut m, pid, etid, tid) = make_particle_module();
+    let mut f = Function::new("spawn_and_drop", Type::U32, sp(0, 100));
+    let tbl = f.add_local("t", Type::Table(etid), true, sp(1, 5));
+    let pos = f.add_local("pos", Type::Vec2, false, sp(6, 10));
+    let col = f.add_local("col", Type::Vec4, false, sp(11, 15));
+    let p = f.add_local("p", Type::Struct(pid), false, sp(16, 20));
+    let _h = f.add_local("h", Type::Handle(tid), false, sp(21, 25));
+    let len = f.add_local("len", Type::U32, false, sp(26, 30));
+
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(tbl),
+        rvalue: Rvalue::TableNew {
+            table_id: tid,
+            capacity: Operand::Const(ConstValue::U32(8)),
+        },
+        span: sp(1, 5),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(pos),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::Vec2([1.0, 2.0]))),
+        span: sp(6, 10),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(col),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::Vec4([1.0, 0.0, 0.0, 1.0]))),
+        span: sp(11, 15),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(p),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Struct(pid),
+            operands: vec![
+                Operand::copy_local(pos),
+                Operand::Const(ConstValue::Vec2([0.0, -1.0])),
+                Operand::Const(ConstValue::F32(1.0)),
+                Operand::copy_local(col),
+            ],
+        },
+        span: sp(16, 20),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(_h),
+        rvalue: Rvalue::TableInsert {
+            table: Place::local(tbl),
+            value: Operand::copy_local(p),
+        },
+        span: sp(21, 25),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(len),
+        rvalue: Rvalue::TableLen {
+            table: Place::local(tbl),
+        },
+        span: sp(26, 30),
+    });
+    f.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::copy_local(len),
+        span: sp(31, 35),
+    });
+    m.add_function(f);
+
+    let (own, _) = verify_all(&mut m).expect("valid module should pass");
+    assert_eq!(own.drops_inserted, 1, "expected deterministic drop of local table `t`");
+    let has_drop = m.functions[0].blocks[0]
+        .stmts
+        .iter()
+        .any(|s| matches!(s, Statement::Drop { place, .. } if place.local == tbl));
+    assert!(has_drop);
+}
+
+#[test]
+fn rejects_use_after_move() {
+    let (mut m, _, etid, _) = make_particle_module();
+    let mut f = Function::new("uam", Type::U32, sp(0, 50));
+    let t1 = f.add_param("t1", Type::Table(etid), false, sp(0, 5));
+    let t2 = f.add_local("t2", Type::Table(etid), false, sp(6, 10));
+    let len = f.add_local("len", Type::U32, false, sp(11, 15));
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(t2),
+        rvalue: Rvalue::Use(Operand::move_local(t1)),
+        span: sp(6, 10),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(len),
+        rvalue: Rvalue::TableLen {
+            table: Place::local(t1), // use after move!
+        },
+        span: sp(11, 15),
+    });
+    f.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::copy_local(len),
+        span: sp(16, 20),
+    });
+    m.add_function(f);
+
+    let errs = verify_all(&mut m).expect_err("must reject use-after-move");
+    assert!(errs.iter().any(|d| d.code == "E_USE_AFTER_MOVE"), "{errs:?}");
+}
+
+#[test]
+fn rejects_overlapping_mutable_borrow_and_remove() {
+    let (mut m, pid, etid, tid) = make_particle_module();
+    let mut f = Function::new("alias_remove", Type::Unit, sp(0, 50));
+    let t = f.add_param("t", Type::Table(etid), true, sp(0, 5));
+    let h = f.add_param("h", Type::Handle(tid), false, sp(6, 10));
+    let r = f.add_local(
+        "r",
+        Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Struct(pid)),
+        },
+        false,
+        sp(11, 15),
+    );
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(r),
+        rvalue: Rvalue::TableGetMut {
+            table: Place::local(t),
+            handle: Operand::copy_local(h),
+        },
+        span: sp(11, 15),
+    });
+    // Attempting to remove while mutable row ref `r` is still live below!
+    f.block_mut(b0).push(Statement::TableRemove {
+        table: Place::local(t),
+        handle: Operand::copy_local(h),
+        dst: None,
+        span: sp(16, 20),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(r).deref().field(2),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.5))),
+        span: sp(21, 25),
+    });
+    f.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(26, 30),
+    });
+    m.add_function(f);
+
+    let errs = verify_all(&mut m).expect_err("must reject overlapping mut borrow + remove");
+    assert!(errs.iter().any(|d| d.code == "E_ALIAS_CONFLICT"), "{errs:?}");
+}
+
+#[test]
+fn allows_sequential_nll_borrow_then_remove() {
+    let (mut m, pid, etid, tid) = make_particle_module();
+    let mut f = Function::new("seq_ok", Type::Unit, sp(0, 50));
+    let t = f.add_param("t", Type::Table(etid), true, sp(0, 5));
+    let h = f.add_param("h", Type::Handle(tid), false, sp(6, 10));
+    let r = f.add_local(
+        "r",
+        Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Struct(pid)),
+        },
+        false,
+        sp(11, 15),
+    );
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(r),
+        rvalue: Rvalue::TableGetMut {
+            table: Place::local(t),
+            handle: Operand::copy_local(h),
+        },
+        span: sp(11, 15),
+    });
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(r).deref().field(2),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.5))),
+        span: sp(16, 20),
+    });
+    // `r` is dead here (NLL ended borrow), so remove is legal!
+    f.block_mut(b0).push(Statement::TableRemove {
+        table: Place::local(t),
+        handle: Operand::copy_local(h),
+        dst: None,
+        span: sp(21, 25),
+    });
+    f.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(26, 30),
+    });
+    m.add_function(f);
+
+    verify_all(&mut m).expect("NLL sequential borrow then remove should pass");
+}
+
+#[test]
+fn rejects_transitive_allocation_in_no_alloc() {
+    let (mut m, pid, etid, _tid) = make_particle_module();
+    let sig_id = m.intern_sig(FuncSig {
+        params: vec![Type::Table(etid), Type::Struct(pid)],
+        ret: Type::Unit,
+    });
+    let _ = sig_id;
+
+    let mut grow = Function::new("grow_helper", Type::Unit, sp(0, 20));
+    let gt = grow.add_param("t", Type::Table(etid), true, sp(0, 5));
+    let gp = grow.add_param("p", Type::Struct(pid), false, sp(6, 10));
+    let _gh = grow.add_local("h", Type::Handle(_tid), false, sp(11, 15));
+    let gb = grow.add_block();
+    grow.block_mut(gb).push(Statement::Assign {
+        place: Place::local(_gh),
+        rvalue: Rvalue::TableInsert {
+            table: Place::local(gt),
+            value: Operand::copy_local(gp),
+        },
+        span: sp(11, 15),
+    });
+    grow.block_mut(gb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(16, 20),
+    });
+    let grow_id = m.add_function(grow);
+
+    let mut step = Function::new("step_no_alloc", Type::Unit, sp(30, 50));
+    step.is_no_alloc = true;
+    let st = step.add_param("t", Type::Table(etid), true, sp(30, 35));
+    let sp_arg = step.add_param("p", Type::Struct(pid), false, sp(36, 40));
+    let b0 = step.add_block();
+    let b1 = step.add_block();
+    step.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(grow_id),
+        args: vec![Operand::move_local(st), Operand::copy_local(sp_arg)],
+        dst: None,
+        next: b1,
+        span: sp(41, 45),
+    });
+    step.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span: sp(46, 50),
+    });
+    m.add_function(step);
+
+    let errs = verify_all(&mut m).expect_err("@no_alloc must reject transitive TableInsert");
+    assert!(
+        errs.iter().any(|d| d.code == "E_ALLOC_IN_NO_ALLOC"),
+        "{errs:?}"
+    );
+    assert!(errs[0].notes.iter().any(|n| n.contains("step_no_alloc -> grow_helper")));
+}
+
+#[test]
+fn validates_gpu_subset_and_computes_std140_std430() {
+    let mut m = Module::new("gpu_test");
+    let cam_id = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Camera".into(),
+        fields: vec![
+            FieldDef {
+                name: "view_proj".into(),
+                ty: Type::Mat4,
+                span: sp(0, 10),
+                default_value: None,
+            },
+            FieldDef {
+                name: "time".into(),
+                ty: Type::F32,
+                span: sp(11, 20),
+                default_value: None,
+            },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 20),
+    });
+    let mut vert = Function::new("vert", Type::Vec4, sp(25, 50));
+    vert.gpu_stage = Some(GpuStage::Vertex);
+    let cam = vert.add_param("cam", Type::Struct(cam_id), false, sp(25, 30));
+    let pos = vert.add_param("pos", Type::Vec4, false, sp(31, 35));
+    let vp = vert.add_local("vp", Type::Mat4, false, sp(36, 40));
+    let out = vert.add_local("out", Type::Vec4, false, sp(41, 45));
+    let b0 = vert.add_block();
+    vert.block_mut(b0).push(Statement::Assign {
+        place: Place::local(vp),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(cam).field(0))),
+        span: sp(36, 40),
+    });
+    vert.block_mut(b0).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::BinaryOp {
+            op: BinOp::MatVecMul,
+            lhs: Operand::copy_local(vp),
+            rhs: Operand::copy_local(pos),
+        },
+        span: sp(41, 45),
+    });
+    vert.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::copy_local(out),
+        span: sp(46, 50),
+    });
+    m.add_function(vert);
+
+    let (_, gpu) = verify_all(&mut m).expect("valid @gpu shader");
+    assert_eq!(gpu.entries.len(), 1);
+    assert_eq!(gpu.std140_layouts[0].size, 80); // 64 + 4 padded to 16 = 80
+    assert_eq!(gpu.std140_layouts[0].align, 16);
+    assert_eq!(gpu.std430_layouts[0].size, 80);
+    assert_eq!(gpu.std430_layouts[0].align, 16);
+
+    // Also test rejection of f64 in @gpu.
+    let mut bad = Function::new("bad_frag", Type::F64, sp(60, 80));
+    bad.gpu_stage = Some(GpuStage::Fragment);
+    let b0 = bad.add_block();
+    bad.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::F64(1.0)),
+        span: sp(60, 80),
+    });
+    m.add_function(bad);
+    let errs = verify_all(&mut m).expect_err("must reject f64 in @gpu");
+    assert!(errs.iter().any(|d| d.code == "E_GPU_ILLEGAL_TYPE"), "{errs:?}");
+}
+
+#[test]
+fn tree_shaker_removes_dead_items_and_remaps_ids() {
+    let (mut m, _pid, _etid, _tid) = make_particle_module();
+    let dead_struct = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Dead".into(),
+        fields: vec![FieldDef {
+            name: "x".into(),
+            ty: Type::I32,
+            span: sp(0, 1),
+            default_value: None,
+        }],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 1),
+    });
+    let mut dead_fn = Function::new("dead", Type::I32, sp(0, 1));
+    let _d = dead_fn.add_local("d", Type::Struct(dead_struct), false, sp(0, 1));
+    let db = dead_fn.add_block();
+    dead_fn.block_mut(db).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span: sp(0, 1),
+    });
+    m.add_function(dead_fn);
+
+    let mut live_helper = Function::new("helper", Type::I32, sp(0, 1));
+    let hp = live_helper.add_param("x", Type::I32, false, sp(0, 1));
+    let hb = live_helper.add_block();
+    live_helper.block_mut(hb).set_term(Terminator::Return {
+        value: Operand::copy_local(hp),
+        span: sp(0, 1),
+    });
+    let helper_id = m.add_function(live_helper);
+
+    let mut main = Function::new("main", Type::I32, sp(0, 1));
+    main.is_pub = true;
+    let res = main.add_local("r", Type::I32, false, sp(0, 1));
+    let b0 = main.add_block();
+    let b1 = main.add_block();
+    main.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(helper_id),
+        args: vec![Operand::Const(ConstValue::I32(42))],
+        dst: Some(Place::local(res)),
+        next: b1,
+        span: sp(0, 1),
+    });
+    main.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::copy_local(res),
+        span: sp(0, 1),
+    });
+    let main_id = m.add_function(main);
+
+    let (shaken, stats) = tree_shake(&m, &[main_id]);
+    assert_eq!(stats.funcs_before, 3);
+    assert_eq!(stats.funcs_after, 2);
+    assert_eq!(stats.structs_before, 2);
+    assert_eq!(stats.structs_after, 0);
+    verify_module(&shaken).expect("shaken module must remain valid");
+}
+
+#[test]
+fn rejects_gpu_recursion() {
+    let mut m = Module::new("gpu_rec");
+    let mut a = Function::new("a", Type::I32, sp(0, 10));
+    a.gpu_stage = Some(GpuStage::Compute);
+    let r = a.add_local("r", Type::I32, false, sp(0, 5));
+    let b0 = a.add_block();
+    let b1 = a.add_block();
+    a.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(FuncId(0)),
+        args: vec![],
+        dst: Some(Place::local(r)),
+        next: b1,
+        span: sp(0, 5),
+    });
+    a.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::copy_local(r),
+        span: sp(6, 10),
+    });
+    m.add_function(a);
+
+    let errs = verify_all(&mut m).expect_err("must reject @gpu recursion");
+    assert!(errs.iter().any(|d| d.code == "E_GPU_RECURSION"), "{errs:?}");
+}
+
+#[test]
+fn rejects_wrong_table_handle_statically() {
+    let (mut m, pid, etid, _tid_a) = make_particle_module();
+    let enemy_id = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Enemy".into(),
+        fields: vec![FieldDef {
+            name: "hp".into(),
+            ty: Type::I32,
+            span: sp(0, 5),
+            default_value: None,
+        }],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 5),
+    });
+    let etid_enemy = m.add_table_type("Enemy", Type::Struct(enemy_id));
+    let tid_enemy = m.add_table("enemies", etid_enemy);
+
+    let mut f = Function::new("wrong_handle", Type::Struct(pid), sp(0, 20));
+    let tp = f.add_param("tp", Type::Table(etid), false, sp(0, 5));
+    let he = f.add_param("he", Type::Handle(tid_enemy), false, sp(6, 10));
+    let out = f.add_local("out", Type::Struct(pid), false, sp(11, 15));
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::TableGet {
+            table: Place::local(tp),
+            handle: Operand::copy_local(he),
+        },
+        span: sp(11, 15),
+    });
+    f.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::copy_local(out),
+        span: sp(16, 20),
+    });
+    m.add_function(f);
+
+    let errs = verify_all(&mut m).expect_err("must reject wrong-table handle");
+    assert!(errs.iter().any(|d| d.code == "E_TYPE_MISMATCH"), "{errs:?}");
+}

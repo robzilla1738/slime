@@ -1,0 +1,576 @@
+//! Deterministic ABI byte layout calculations and `Value` <-> byte marshalling.
+//!
+//! Layout rules mirror `slime_mir::layout::type_size_align` under `LayoutRule::Abi`:
+//! - `Unit`: size 0, align 1
+//! - `Bool`: size 1, align 1 (`0` = false, `1` = true)
+//! - `I32`, `U32`, `F32`: size 4, align 4
+//! - `I64`, `U64`, `F64`: size 8, align 8
+//! - `Vec2`/`Vec3`/`Vec4`: `[f32; N]`, align 4
+//! - `Mat4`: column-major `[f32; 16]`, align 4
+//! - `Handle(_)`: `{ table_id: u32, slot: u32, gen: u32 }`, size 12, align 4
+//! - `Ref`: raw pointer `*mut u8`, size 8, align 8
+//! - `Slice`: `{ ptr: *mut u8, len: u64 }`, size 16, align 8
+//! - `Func(_)`: `u64` holding `FuncId.0`, size 8, align 8
+//! - `Table(_)`: size 48, align 8 (`u64` opaque runtime table ID at offset 0)
+//! - `Struct(id)`: exact `compute_struct_layout(module, id, LayoutRule::Abi)`
+//! - `Enum(id)`: `u32` tag at offset 0, aligned variant payload at `align_up(4, max_align.max(4))`
+
+use slime_mir::{
+    align_up, compute_struct_layout, ConstValue, EnumId, FuncId, LayoutRule, Module, StructId,
+    TrapCode, Type,
+};
+use slime_vm::{HandleValue, Value};
+
+/// Computed layout information for one enum variant payload.
+#[derive(Clone, Debug)]
+pub struct EnumVariantLayout {
+    /// Byte offsets for each payload field relative to the start of the enum value.
+    pub field_offsets: Vec<u32>,
+}
+
+/// Complete ABI layout for an enum.
+#[derive(Clone, Debug)]
+pub struct EnumLayout {
+    /// Total enum byte size.
+    pub size: u32,
+    /// Enum alignment in bytes (at least 4 for the `u32` tag).
+    pub align: u32,
+    /// Byte offset where variant payload data begins.
+    pub payload_offset: u32,
+    /// Per-variant payload field layouts.
+    pub variants: Vec<EnumVariantLayout>,
+}
+
+/// Precomputed layout query helpers for a MIR `Module`.
+pub fn type_size_align_abi(module: &Module, ty: &Type) -> Option<(u32, u32)> {
+    slime_mir::type_size_align(module, ty, LayoutRule::Abi)
+}
+
+/// Returns byte size for a type under `LayoutRule::Abi`, or an error string if invalid.
+pub fn type_size_abi(module: &Module, ty: &Type) -> Result<u32, String> {
+    type_size_align_abi(module, ty)
+        .map(|(s, _)| s)
+        .ok_or_else(|| format!("cannot compute ABI size for type {:?}", ty))
+}
+
+/// Computes ABI field offsets for a struct.
+pub fn struct_field_offset(module: &Module, sid: StructId, field_idx: u32) -> Option<(u32, Type)> {
+    let def = module.structs.get(sid.index())?;
+    let field = def.fields.get(field_idx as usize)?;
+    let layout = compute_struct_layout(module, sid, LayoutRule::Abi)?;
+    let fl = layout.fields.get(field_idx as usize)?;
+    Some((fl.offset, field.ty.clone()))
+}
+
+/// Computes ABI field offset for a tuple element.
+pub fn tuple_field_offset(module: &Module, elems: &[Type], field_idx: u32) -> Option<(u32, Type)> {
+    let target = field_idx as usize;
+    if target >= elems.len() {
+        return None;
+    }
+    let mut offset = 0u32;
+    for (idx, ty) in elems.iter().enumerate() {
+        let (size, align) = type_size_align_abi(module, ty)?;
+        offset = align_up(offset, align);
+        if idx == target {
+            return Some((offset, ty.clone()));
+        }
+        offset = offset.checked_add(size)?;
+    }
+    None
+}
+
+/// Computes exact ABI layout for an enum (tag + aligned variant payloads).
+pub fn compute_enum_layout(module: &Module, eid: EnumId) -> Option<EnumLayout> {
+    let def = module.enums.get(eid.index())?;
+    let (size, align) = type_size_align_abi(module, &Type::Enum(eid))?;
+    let payload_offset = align_up(4, align);
+    let mut variants = Vec::with_capacity(def.variants.len());
+    for v in &def.variants {
+        let mut off = payload_offset;
+        let mut field_offsets = Vec::with_capacity(v.payload.len());
+        for p in &v.payload {
+            let (ps, pa) = type_size_align_abi(module, p)?;
+            off = align_up(off, pa);
+            field_offsets.push(off);
+            off = off.checked_add(ps)?;
+        }
+        variants.push(EnumVariantLayout { field_offsets });
+    }
+    Some(EnumLayout {
+        size,
+        align,
+        payload_offset,
+        variants,
+    })
+}
+
+/// Returns the ABI element stride for `Array(elem, _)`.
+pub fn array_elem_stride(module: &Module, elem: &Type) -> Option<u32> {
+    let (size, align) = type_size_align_abi(module, elem)?;
+    Some(align_up(size, align))
+}
+
+/// Returns `true` if values of `ty` are passed directly in a single `u64` argument slot
+/// rather than by pointer to a caller-allocated copy.
+pub fn is_direct_arg_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Unit
+            | Type::Bool
+            | Type::I32
+            | Type::I64
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Ref { .. }
+            | Type::Func(_)
+            | Type::Table(_)
+    )
+}
+
+/// Returns the minimum non-zero stack slot size needed to hold `ty`.
+pub fn stack_slot_size(module: &Module, ty: &Type) -> Result<u32, String> {
+    let sz = type_size_abi(module, ty)?;
+    Ok(sz.max(1))
+}
+
+/// Returns `true` if `ty` directly or transitively contains a `Type::Table` handle.
+pub fn type_contains_table(module: &Module, ty: &Type) -> bool {
+    type_contains_table_inner(module, ty, &mut Vec::new())
+}
+
+fn type_contains_table_inner(module: &Module, ty: &Type, visiting: &mut Vec<(bool, u32)>) -> bool {
+    match ty {
+        Type::Table(_) => true,
+        Type::Tuple(elems) => elems
+            .iter()
+            .any(|e| type_contains_table_inner(module, e, visiting)),
+        Type::Array(elem, _) => type_contains_table_inner(module, elem, visiting),
+        Type::Struct(sid) => {
+            let key = (false, sid.0);
+            if visiting.contains(&key) {
+                return false;
+            }
+            let Some(def) = module.structs.get(sid.index()) else {
+                return false;
+            };
+            visiting.push(key);
+            let res = def
+                .fields
+                .iter()
+                .any(|f| type_contains_table_inner(module, &f.ty, visiting));
+            visiting.pop();
+            res
+        }
+        Type::Enum(eid) => {
+            let key = (true, eid.0);
+            if visiting.contains(&key) {
+                return false;
+            }
+            let Some(def) = module.enums.get(eid.index()) else {
+                return false;
+            };
+            visiting.push(key);
+            let res = def.variants.iter().any(|v| {
+                v.payload
+                    .iter()
+                    .any(|p| type_contains_table_inner(module, p, visiting))
+            });
+            visiting.pop();
+            res
+        }
+        _ => false,
+    }
+}
+
+/// Recursively collects byte offsets of all `Type::Table` handles embedded in non-enum `ty`.
+pub fn collect_table_offsets(module: &Module, ty: &Type, base: u32, out: &mut Vec<u32>) {
+    match ty {
+        Type::Table(_) => out.push(base),
+        Type::Struct(sid) => {
+            if let (Some(def), Some(layout)) = (
+                module.structs.get(sid.index()),
+                compute_struct_layout(module, *sid, LayoutRule::Abi),
+            ) {
+                for (f, fl) in def.fields.iter().zip(layout.fields.iter()) {
+                    collect_table_offsets(module, &f.ty, base + fl.offset, out);
+                }
+            }
+        }
+        Type::Tuple(elems) => {
+            let mut off = 0u32;
+            for elem in elems {
+                if let Some((s, a)) = type_size_align_abi(module, elem) {
+                    off = align_up(off, a);
+                    collect_table_offsets(module, elem, base + off, out);
+                    off = off.saturating_add(s);
+                }
+            }
+        }
+        Type::Array(elem, len) => {
+            if let Some(stride) = array_elem_stride(module, elem) {
+                for i in 0..*len {
+                    collect_table_offsets(module, elem, base + i * stride, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Encodes a `ConstValue` into ABI bytes of exact size `type_size_abi(module, &c.ty())`.
+pub fn write_const_bytes(c: &ConstValue, dst: &mut [u8]) -> Result<(), String> {
+    match c {
+        ConstValue::Unit => Ok(()),
+        ConstValue::Bool(b) => write_slice(dst, 0, &[u8::from(*b)]),
+        ConstValue::I32(x) => write_slice(dst, 0, &x.to_ne_bytes()),
+        ConstValue::I64(x) => write_slice(dst, 0, &x.to_ne_bytes()),
+        ConstValue::U32(x) => write_slice(dst, 0, &x.to_ne_bytes()),
+        ConstValue::U64(x) => write_slice(dst, 0, &x.to_ne_bytes()),
+        ConstValue::F32(x) => write_slice(dst, 0, &x.to_bits().to_ne_bytes()),
+        ConstValue::F64(x) => write_slice(dst, 0, &x.to_bits().to_ne_bytes()),
+        ConstValue::Vec2(v) => write_f32_array(dst, v),
+        ConstValue::Vec3(v) => write_f32_array(dst, v),
+        ConstValue::Vec4(v) => write_f32_array(dst, v),
+        ConstValue::Mat4(m) => write_f32_array(dst, m),
+    }
+}
+
+/// Writes the default zero/struct-default representation of `ty` into `dst`,
+/// matching `slime_vm`'s `default_value` behavior.
+pub fn write_default_bytes(module: &Module, ty: &Type, dst: &mut [u8]) -> Result<(), String> {
+    dst.fill(0);
+    if let Type::Struct(sid) = ty {
+        let def = module
+            .structs
+            .get(sid.index())
+            .ok_or_else(|| format!("unknown struct {:?}", sid))?;
+        let layout = compute_struct_layout(module, *sid, LayoutRule::Abi)
+            .ok_or_else(|| format!("cannot lay out struct {:?}", sid))?;
+        for (f, fl) in def.fields.iter().zip(layout.fields.iter()) {
+            let start = fl.offset as usize;
+            let end = start + fl.size as usize;
+            let slice = dst
+                .get_mut(start..end)
+                .ok_or_else(|| "default bytes slice out of bounds".to_string())?;
+            if let Some(ref dv) = f.default_value {
+                write_const_bytes(dv, slice)?;
+            } else {
+                write_default_bytes(module, &f.ty, slice)?;
+            }
+        }
+    } else if let Type::Array(elem, len) = ty {
+        let stride = array_elem_stride(module, elem)
+            .ok_or_else(|| format!("cannot compute array stride for {:?}", elem))?
+            as usize;
+        let esize = type_size_abi(module, elem)? as usize;
+        for i in 0..(*len as usize) {
+            let start = i * stride;
+            let end = start + esize;
+            let slice = dst
+                .get_mut(start..end)
+                .ok_or_else(|| "array default slice out of bounds".to_string())?;
+            write_default_bytes(module, elem, slice)?;
+        }
+    } else if let Type::Tuple(elems) = ty {
+        let mut off = 0u32;
+        for elem in elems {
+            let (s, a) = type_size_align_abi(module, elem)
+                .ok_or_else(|| format!("cannot lay out tuple element {:?}", elem))?;
+            off = align_up(off, a);
+            let start = off as usize;
+            let end = start + s as usize;
+            let slice = dst
+                .get_mut(start..end)
+                .ok_or_else(|| "tuple default slice out of bounds".to_string())?;
+            write_default_bytes(module, elem, slice)?;
+            off = off.checked_add(s).ok_or_else(|| "tuple offset overflow".to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Encodes a `slime_vm::Value` into ABI bytes in `dst`, registering any embedded
+/// `Value::Table` instances via `register_table`.
+pub fn marshal_value(
+    module: &Module,
+    ty: &Type,
+    val: &Value,
+    dst: &mut [u8],
+    register_table: &mut impl FnMut(&slime_vm::TableInstance) -> Result<u64, TrapCode>,
+) -> Result<(), TrapCode> {
+    match (ty, val) {
+        (Type::Unit, Value::Unit) => Ok(()),
+        (Type::Bool, Value::Bool(b)) => write_slice(dst, 0, &[u8::from(*b)]).map_err(|_| TrapCode::Panic),
+        (Type::I32, Value::I32(x)) => write_slice(dst, 0, &x.to_ne_bytes()).map_err(|_| TrapCode::Panic),
+        (Type::I64, Value::I64(x)) => write_slice(dst, 0, &x.to_ne_bytes()).map_err(|_| TrapCode::Panic),
+        (Type::U32, Value::U32(x)) => write_slice(dst, 0, &x.to_ne_bytes()).map_err(|_| TrapCode::Panic),
+        (Type::U64, Value::U64(x)) => write_slice(dst, 0, &x.to_ne_bytes()).map_err(|_| TrapCode::Panic),
+        (Type::F32, Value::F32(x)) => {
+            write_slice(dst, 0, &x.to_bits().to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::F64, Value::F64(x)) => {
+            write_slice(dst, 0, &x.to_bits().to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::Vec2, Value::Vec2(v)) => write_f32_array(dst, v).map_err(|_| TrapCode::Panic),
+        (Type::Vec3, Value::Vec3(v)) => write_f32_array(dst, v).map_err(|_| TrapCode::Panic),
+        (Type::Vec4, Value::Vec4(v)) => write_f32_array(dst, v).map_err(|_| TrapCode::Panic),
+        (Type::Mat4, Value::Mat4(m)) => write_f32_array(dst, m).map_err(|_| TrapCode::Panic),
+        (Type::Handle(_), Value::Handle(h)) => {
+            write_slice(dst, 0, &h.table_id.to_ne_bytes()).map_err(|_| TrapCode::Panic)?;
+            write_slice(dst, 4, &h.slot.to_ne_bytes()).map_err(|_| TrapCode::Panic)?;
+            write_slice(dst, 8, &h.gen.to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::Func(_), Value::Func(fid)) => {
+            write_slice(dst, 0, &(fid.0 as u64).to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::Table(_), Value::Table(tbl)) => {
+            dst.fill(0);
+            let id = register_table(tbl)?;
+            write_slice(dst, 0, &id.to_ne_bytes()).map_err(|_| TrapCode::Panic)
+        }
+        (Type::Struct(sid), Value::Struct { id, fields }) if sid == id => {
+            let def = module.structs.get(sid.index()).ok_or(TrapCode::Panic)?;
+            let layout = compute_struct_layout(module, *sid, LayoutRule::Abi).ok_or(TrapCode::Panic)?;
+            if fields.len() != def.fields.len() {
+                return Err(TrapCode::Panic);
+            }
+            dst.fill(0);
+            for ((fv, fd), fl) in fields.iter().zip(def.fields.iter()).zip(layout.fields.iter()) {
+                let start = fl.offset as usize;
+                let end = start + fl.size as usize;
+                let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
+                marshal_value(module, &fd.ty, fv, slice, register_table)?;
+            }
+            Ok(())
+        }
+        (Type::Enum(eid), Value::Enum { id, variant, payload }) if eid == id => {
+            let def = module.enums.get(eid.index()).ok_or(TrapCode::Panic)?;
+            let layout = compute_enum_layout(module, *eid).ok_or(TrapCode::InvalidEnumTag)?;
+            let vdef = def.variants.get(*variant as usize).ok_or(TrapCode::InvalidEnumTag)?;
+            let vlay = layout.variants.get(*variant as usize).ok_or(TrapCode::InvalidEnumTag)?;
+            if payload.len() != vdef.payload.len() {
+                return Err(TrapCode::Panic);
+            }
+            dst.fill(0);
+            write_slice(dst, 0, &variant.to_ne_bytes()).map_err(|_| TrapCode::Panic)?;
+            for ((pv, pty), &off) in payload
+                .iter()
+                .zip(vdef.payload.iter())
+                .zip(vlay.field_offsets.iter())
+            {
+                let psize = type_size_abi(module, pty).map_err(|_| TrapCode::Panic)? as usize;
+                let start = off as usize;
+                let end = start + psize;
+                let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
+                marshal_value(module, pty, pv, slice, register_table)?;
+            }
+            Ok(())
+        }
+        (Type::Tuple(elems), Value::Tuple(vals)) if elems.len() == vals.len() => {
+            dst.fill(0);
+            let mut off = 0u32;
+            for (ety, ev) in elems.iter().zip(vals.iter()) {
+                let (s, a) = type_size_align_abi(module, ety).ok_or(TrapCode::Panic)?;
+                off = align_up(off, a);
+                let start = off as usize;
+                let end = start + s as usize;
+                let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
+                marshal_value(module, ety, ev, slice, register_table)?;
+                off = off.checked_add(s).ok_or(TrapCode::OutOfMemory)?;
+            }
+            Ok(())
+        }
+        (Type::Array(elem, len), Value::Array(vals)) if vals.len() == *len as usize => {
+            dst.fill(0);
+            let stride = array_elem_stride(module, elem).ok_or(TrapCode::Panic)? as usize;
+            let esize = type_size_abi(module, elem).map_err(|_| TrapCode::Panic)? as usize;
+            for (i, ev) in vals.iter().enumerate() {
+                let start = i * stride;
+                let end = start + esize;
+                let slice = dst.get_mut(start..end).ok_or(TrapCode::Panic)?;
+                marshal_value(module, elem, ev, slice, register_table)?;
+            }
+            Ok(())
+        }
+        _ => Err(TrapCode::Panic),
+    }
+}
+
+/// Decodes ABI bytes in `src` into a `slime_vm::Value`, resolving any embedded
+/// `Type::Table` handles via `fetch_table`.
+pub fn unmarshal_value(
+    module: &Module,
+    ty: &Type,
+    src: &[u8],
+    fetch_table: &impl Fn(u64) -> Option<slime_vm::TableInstance>,
+) -> Result<Value, TrapCode> {
+    match ty {
+        Type::Unit => Ok(Value::Unit),
+        Type::Bool => Ok(Value::Bool(*src.first().ok_or(TrapCode::Panic)? != 0)),
+        Type::I32 => Ok(Value::I32(read_i32(src, 0)?)),
+        Type::I64 => Ok(Value::I64(read_i64(src, 0)?)),
+        Type::U32 => Ok(Value::U32(read_u32(src, 0)?)),
+        Type::U64 => Ok(Value::U64(read_u64(src, 0)?)),
+        Type::F32 => Ok(Value::F32(f32::from_bits(read_u32(src, 0)?))),
+        Type::F64 => Ok(Value::F64(f64::from_bits(read_u64(src, 0)?))),
+        Type::Vec2 => Ok(Value::Vec2([read_f32(src, 0)?, read_f32(src, 4)?])),
+        Type::Vec3 => Ok(Value::Vec3([
+            read_f32(src, 0)?,
+            read_f32(src, 4)?,
+            read_f32(src, 8)?,
+        ])),
+        Type::Vec4 => Ok(Value::Vec4([
+            read_f32(src, 0)?,
+            read_f32(src, 4)?,
+            read_f32(src, 8)?,
+            read_f32(src, 12)?,
+        ])),
+        Type::Mat4 => {
+            let mut m = [0.0f32; 16];
+            for (i, slot) in m.iter_mut().enumerate() {
+                *slot = read_f32(src, i * 4)?;
+            }
+            Ok(Value::Mat4(m))
+        }
+        Type::Handle(_) => Ok(Value::Handle(HandleValue {
+            table_id: read_u32(src, 0)?,
+            slot: read_u32(src, 4)?,
+            gen: read_u32(src, 8)?,
+        })),
+        Type::Func(_) => Ok(Value::Func(FuncId(read_u64(src, 0)? as u32))),
+        Type::Table(_) => {
+            let id = read_u64(src, 0)?;
+            let tbl = fetch_table(id).ok_or(TrapCode::StaleHandle)?;
+            Ok(Value::Table(tbl))
+        }
+        Type::Struct(sid) => {
+            let def = module.structs.get(sid.index()).ok_or(TrapCode::Panic)?;
+            let layout = compute_struct_layout(module, *sid, LayoutRule::Abi).ok_or(TrapCode::Panic)?;
+            let mut fields = Vec::with_capacity(def.fields.len());
+            for (fd, fl) in def.fields.iter().zip(layout.fields.iter()) {
+                let start = fl.offset as usize;
+                let end = start + fl.size as usize;
+                let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
+                fields.push(unmarshal_value(module, &fd.ty, slice, fetch_table)?);
+            }
+            Ok(Value::Struct { id: *sid, fields })
+        }
+        Type::Enum(eid) => {
+            let def = module.enums.get(eid.index()).ok_or(TrapCode::Panic)?;
+            let layout = compute_enum_layout(module, *eid).ok_or(TrapCode::InvalidEnumTag)?;
+            let variant = read_u32(src, 0)?;
+            let vdef = def
+                .variants
+                .get(variant as usize)
+                .ok_or(TrapCode::InvalidEnumTag)?;
+            let vlay = layout
+                .variants
+                .get(variant as usize)
+                .ok_or(TrapCode::InvalidEnumTag)?;
+            let mut payload = Vec::with_capacity(vdef.payload.len());
+            for (pty, &off) in vdef.payload.iter().zip(vlay.field_offsets.iter()) {
+                let psize = type_size_abi(module, pty).map_err(|_| TrapCode::Panic)? as usize;
+                let start = off as usize;
+                let end = start + psize;
+                let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
+                payload.push(unmarshal_value(module, pty, slice, fetch_table)?);
+            }
+            Ok(Value::Enum {
+                id: *eid,
+                variant,
+                payload,
+            })
+        }
+        Type::Tuple(elems) => {
+            let mut vals = Vec::with_capacity(elems.len());
+            let mut off = 0u32;
+            for ety in elems {
+                let (s, a) = type_size_align_abi(module, ety).ok_or(TrapCode::Panic)?;
+                off = align_up(off, a);
+                let start = off as usize;
+                let end = start + s as usize;
+                let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
+                vals.push(unmarshal_value(module, ety, slice, fetch_table)?);
+                off = off.checked_add(s).ok_or(TrapCode::OutOfMemory)?;
+            }
+            Ok(Value::Tuple(vals))
+        }
+        Type::Array(elem, len) => {
+            let stride = array_elem_stride(module, elem).ok_or(TrapCode::Panic)? as usize;
+            let esize = type_size_abi(module, elem).map_err(|_| TrapCode::Panic)? as usize;
+            let mut vals = Vec::with_capacity(*len as usize);
+            for i in 0..(*len as usize) {
+                let start = i * stride;
+                let end = start + esize;
+                let slice = src.get(start..end).ok_or(TrapCode::Panic)?;
+                vals.push(unmarshal_value(module, elem, slice, fetch_table)?);
+            }
+            Ok(Value::Array(vals))
+        }
+        Type::Ref { .. } | Type::Slice { .. } => Err(TrapCode::Panic),
+    }
+}
+
+/// Encodes a scalar `Value` into a single `u64` argument slot for the uniform JIT ABI.
+pub fn encode_direct_arg(ty: &Type, val: &Value) -> Result<u64, TrapCode> {
+    match (ty, val) {
+        (Type::Unit, Value::Unit) => Ok(0),
+        (Type::Bool, Value::Bool(b)) => Ok(u64::from(*b)),
+        (Type::I32, Value::I32(x)) => Ok((*x as u32) as u64),
+        (Type::U32, Value::U32(x)) => Ok(*x as u64),
+        (Type::I64, Value::I64(x)) => Ok(*x as u64),
+        (Type::U64, Value::U64(x)) => Ok(*x),
+        (Type::F32, Value::F32(x)) => Ok(x.to_bits() as u64),
+        (Type::F64, Value::F64(x)) => Ok(x.to_bits()),
+        (Type::Func(_), Value::Func(fid)) => Ok(fid.0 as u64),
+        _ => Err(TrapCode::Panic),
+    }
+}
+
+fn write_slice(dst: &mut [u8], off: usize, bytes: &[u8]) -> Result<(), String> {
+    let dst_len = dst.len();
+    let end = off.checked_add(bytes.len()).ok_or_else(|| "offset overflow".to_string())?;
+    let slot = dst
+        .get_mut(off..end)
+        .ok_or_else(|| format!("write out of bounds ({}..{} in {})", off, end, dst_len))?;
+    slot.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn write_f32_array(dst: &mut [u8], vals: &[f32]) -> Result<(), String> {
+    for (i, &f) in vals.iter().enumerate() {
+        write_slice(dst, i * 4, &f.to_bits().to_ne_bytes())?;
+    }
+    Ok(())
+}
+
+fn read_bytes<const N: usize>(src: &[u8], off: usize) -> Result<[u8; N], TrapCode> {
+    let end = off.checked_add(N).ok_or(TrapCode::Panic)?;
+    let slice = src.get(off..end).ok_or(TrapCode::Panic)?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    Ok(out)
+}
+
+fn read_u32(src: &[u8], off: usize) -> Result<u32, TrapCode> {
+    Ok(u32::from_ne_bytes(read_bytes::<4>(src, off)?))
+}
+
+fn read_i32(src: &[u8], off: usize) -> Result<i32, TrapCode> {
+    Ok(i32::from_ne_bytes(read_bytes::<4>(src, off)?))
+}
+
+fn read_u64(src: &[u8], off: usize) -> Result<u64, TrapCode> {
+    Ok(u64::from_ne_bytes(read_bytes::<8>(src, off)?))
+}
+
+fn read_i64(src: &[u8], off: usize) -> Result<i64, TrapCode> {
+    Ok(i64::from_ne_bytes(read_bytes::<8>(src, off)?))
+}
+
+fn read_f32(src: &[u8], off: usize) -> Result<f32, TrapCode> {
+    Ok(f32::from_bits(read_u32(src, off)?))
+}

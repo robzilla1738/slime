@@ -1,0 +1,30 @@
+[package]
+name = "slime-cli"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.98"
+license.workspace = true
+description = "Unified `slime` compiler and developer toolchain CLI."
+
+[[bin]]
+name = "slime"
+path = "src/main.rs"
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+slime-hir = { path = "../slime-hir" }
+slime-check = { path = "../slime-check" }
+slime-lower = { path = "../slime-lower" }
+slime-mir = { path = "../slime-mir" }
+slime-vm = { path = "../slime-vm" }
+slime-llvm = { path = "../slime-llvm" }
+slime-cranelift = { path = "../slime-cranelift" }
+slime-gpu = { path = "../slime-gpu" }
+slime-interop = { path = "../slime-interop" }
+slime-replay = { path = "../slime-replay" }
+slime-db = { path = "../slime-db" }
+slime-lsp = { path = "../slime-lsp" }
+
+[lints]
+workspace = true

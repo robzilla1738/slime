@@ -1,0 +1,1534 @@
+use std::collections::HashSet;
+
+use crate::ir::{
+    AggregateKind, BinOp, CastKind, Function, Module, Operand, Place, Projection, Rvalue,
+    Statement, Terminator, UnOp,
+};
+use crate::span::MirDiagnostic;
+use crate::types::{FuncId, FuncSig, StructId, Type};
+
+/// Verifies structural integrity, CFG validity, capability propagation,
+/// `@copy`/`@world` invariants, non-escaping borrows, and exact typing of every
+/// instruction and terminator in `module`.
+pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
+    let mut diags = Vec::new();
+
+    // 1. Validate struct @copy and @world invariants.
+    for s in &module.structs {
+        if s.is_copy {
+            for f in &s.fields {
+                if !module.is_type_copy(&f.ty) {
+                    diags.push(MirDiagnostic::error(
+                        "E_COPY_INVALID",
+                        format!(
+                            "struct `{}` is marked `@copy`, but field `{}` has non-copy type {:?}",
+                            s.name, f.name, f.ty
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
+        if s.is_world {
+            verify_world_type(module, &Type::Struct(s.id), &s.name, s.span, &mut diags, &mut HashSet::new());
+        }
+        for f in &s.fields {
+            if f.ty.is_scoped_borrow() {
+                diags.push(MirDiagnostic::error(
+                    "E_BORROW_ESCAPE",
+                    format!(
+                        "struct `{}` field `{}` cannot store non-escaping borrow type {:?}",
+                        s.name, f.name, f.ty
+                    ),
+                    f.span,
+                ));
+            }
+        }
+    }
+
+    // 2. Validate enum @copy invariants and disallow escaping borrows in payloads.
+    for e in &module.enums {
+        if e.is_copy {
+            for v in &e.variants {
+                for p in &v.payload {
+                    if !module.is_type_copy(p) {
+                        diags.push(MirDiagnostic::error(
+                            "E_COPY_INVALID",
+                            format!(
+                                "enum `{}` is marked `@copy`, but variant `{}` has non-copy payload {:?}",
+                                e.name, v.name, p
+                            ),
+                            v.span,
+                        ));
+                    }
+                }
+            }
+        }
+        for v in &e.variants {
+            for p in &v.payload {
+                if p.is_scoped_borrow() {
+                    diags.push(MirDiagnostic::error(
+                        "E_BORROW_ESCAPE",
+                        format!(
+                            "enum `{}` variant `{}` cannot store non-escaping borrow type {:?}",
+                            e.name, v.name, p
+                        ),
+                        v.span,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Validate tables point to valid elem types.
+    for t in &module.tables {
+        if module.table_types.get(t.elem_type.index()).is_none() {
+            diags.push(MirDiagnostic::error(
+                "E_BAD_TABLE_TYPE",
+                format!(
+                    "table `{}` references unknown element type {:?}",
+                    t.name, t.elem_type
+                ),
+                crate::span::Span::synthetic(),
+            ));
+        }
+    }
+
+    for tt in &module.table_types {
+        if tt.elem_ty.is_scoped_borrow() {
+            diags.push(MirDiagnostic::error(
+                "E_BORROW_ESCAPE",
+                format!(
+                    "table element type `{}` cannot contain non-escaping borrow {:?}",
+                    tt.name, tt.elem_ty
+                ),
+                crate::span::Span::synthetic(),
+            ));
+        }
+    }
+
+    // 4. Validate globals.
+    for g in &module.globals {
+        if g.ty.is_scoped_borrow() {
+            diags.push(MirDiagnostic::error(
+                "E_BORROW_ESCAPE",
+                format!("global `{}` cannot have scoped borrow type {:?}", g.name, g.ty),
+                g.span,
+            ));
+        }
+        if g.init.ty() != g.ty {
+            diags.push(MirDiagnostic::error(
+                "E_TYPE_MISMATCH",
+                format!(
+                    "global `{}` declared as {:?}, but initializer has type {:?}",
+                    g.name,
+                    g.ty,
+                    g.init.ty()
+                ),
+                g.span,
+            ));
+        }
+    }
+
+    // 5. Validate entry points.
+    for &ep in &module.entry_points {
+        if module.functions.get(ep.index()).is_none() {
+            diags.push(MirDiagnostic::error(
+                "E_BAD_ENTRY",
+                format!("entry point {:?} does not exist", ep),
+                crate::span::Span::synthetic(),
+            ));
+        }
+    }
+
+    if let Some(wid) = module.world_type {
+        if module.structs.get(wid.index()).is_none() {
+            diags.push(MirDiagnostic::error(
+                "E_BAD_WORLD",
+                format!("module world_type {:?} does not exist", wid),
+                crate::span::Span::synthetic(),
+            ));
+        }
+    }
+
+    // 6. Verify every function.
+    for (idx, func) in module.functions.iter().enumerate() {
+        if func.id.index() != idx {
+            diags.push(
+                MirDiagnostic::error(
+                    "E_BAD_FUNC_ID",
+                    format!("function `{}` has id {:?}, expected {}", func.name, func.id, idx),
+                    func.span,
+                )
+                .with_func(&func.name),
+            );
+        }
+        verify_function(module, func, &mut diags);
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+fn verify_world_type(
+    module: &Module,
+    ty: &Type,
+    path: &str,
+    span: crate::span::Span,
+    diags: &mut Vec<MirDiagnostic>,
+    visiting: &mut HashSet<StructId>,
+) {
+    match ty {
+        Type::Ref { .. } | Type::Slice { .. } | Type::Func(_) => {
+            diags.push(MirDiagnostic::error(
+                "E_WORLD_INVALID",
+                format!(
+                    "@world state cannot contain borrowed view or function reference at `{}` ({:?})",
+                    path, ty
+                ),
+                span,
+            ));
+        }
+        Type::Array(inner, _) => verify_world_type(module, inner, path, span, diags, visiting),
+        Type::Tuple(elems) => {
+            for (i, e) in elems.iter().enumerate() {
+                verify_world_type(module, e, &format!("{}.{}", path, i), span, diags, visiting);
+            }
+        }
+        Type::Table(etid) => {
+            if let Some(tt) = module.table_types.get(etid.index()) {
+                verify_world_type(
+                    module,
+                    &tt.elem_ty,
+                    &format!("{}<{}>", path, tt.name),
+                    span,
+                    diags,
+                    visiting,
+                );
+            }
+        }
+        Type::Struct(sid) => {
+            if !visiting.insert(*sid) {
+                return;
+            }
+            if let Some(s) = module.structs.get(sid.index()) {
+                for f in &s.fields {
+                    verify_world_type(
+                        module,
+                        &f.ty,
+                        &format!("{}.{}", path, f.name),
+                        f.span,
+                        diags,
+                        visiting,
+                    );
+                }
+            }
+            visiting.remove(sid);
+        }
+        Type::Enum(eid) => {
+            if let Some(e) = module.enums.get(eid.index()) {
+                for v in &e.variants {
+                    for (i, p) in v.payload.iter().enumerate() {
+                        verify_world_type(
+                            module,
+                            p,
+                            &format!("{}::{}.{}", path, v.name, i),
+                            v.span,
+                            diags,
+                            visiting,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnostic>) {
+    let err = |code: &'static str, msg: String, span: crate::span::Span| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+
+    if func.param_count > func.locals.len() {
+        diags.push(err(
+            "E_BAD_PARAMS",
+            format!(
+                "param_count ({}) exceeds locals.len() ({})",
+                func.param_count,
+                func.locals.len()
+            ),
+            func.span,
+        ));
+        return;
+    }
+
+    for (i, l) in func.locals.iter().enumerate() {
+        if l.id.index() != i {
+            diags.push(err(
+                "E_BAD_LOCAL_ID",
+                format!("local `{}` has id {:?}, expected {}", l.name, l.id, i),
+                l.span,
+            ));
+        }
+    }
+
+    if func.ret_ty.is_scoped_borrow() {
+        diags.push(err(
+            "E_BORROW_ESCAPE",
+            format!("function `{}` cannot return non-escaping borrow {:?}", func.name, func.ret_ty),
+            func.span,
+        ));
+    }
+
+    if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
+        diags.push(err(
+            "E_BAD_CFG",
+            format!("invalid entry block {:?}", func.entry_block),
+            func.span,
+        ));
+        return;
+    }
+
+    for (bidx, block) in func.blocks.iter().enumerate() {
+        if block.id.index() != bidx {
+            diags.push(err(
+                "E_BAD_CFG",
+                format!("block has id {:?}, expected {}", block.id, bidx),
+                func.span,
+            ));
+        }
+
+        for stmt in &block.stmts {
+            verify_stmt(module, func, stmt, diags);
+        }
+
+        for succ in block.terminator.successors() {
+            if succ.index() >= func.blocks.len() {
+                diags.push(err(
+                    "E_BAD_CFG",
+                    format!("terminator jumps to invalid block {:?}", succ),
+                    block.terminator.span(),
+                ));
+            }
+        }
+
+        verify_terminator(module, func, &block.terminator, diags);
+    }
+}
+
+pub fn place_type(module: &Module, func: &Function, place: &Place) -> Result<(Type, bool), String> {
+    let decl = func
+        .locals
+        .get(place.local.index())
+        .ok_or_else(|| format!("invalid local {:?}", place.local))?;
+    let mut ty = decl.ty.clone();
+    let mut mutable = decl.mutable;
+    let mut downcast_variant: Option<u32> = None;
+
+    for proj in &place.projections {
+        match proj {
+            Projection::Deref => match ty {
+                Type::Ref {
+                    mutable: ref_mut,
+                    inner,
+                } => {
+                    mutable = ref_mut;
+                    ty = *inner;
+                    downcast_variant = None;
+                }
+                other => return Err(format!("cannot deref non-reference type {:?}", other)),
+            },
+            Projection::Field(idx) => {
+                let i = *idx as usize;
+                match ty {
+                    Type::Struct(sid) => {
+                        let s = module
+                            .structs
+                            .get(sid.index())
+                            .ok_or_else(|| format!("invalid struct {:?}", sid))?;
+                        let field = s
+                            .fields
+                            .get(i)
+                            .ok_or_else(|| format!("struct `{}` has no field {}", s.name, i))?;
+                        ty = field.ty.clone();
+                    }
+                    Type::Tuple(ref elems) => {
+                        ty = elems
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| format!("tuple has no element {}", i))?;
+                    }
+                    Type::Enum(eid) => {
+                        let variant = downcast_variant.ok_or_else(|| {
+                            format!("enum field projection {} requires prior Downcast", i)
+                        })?;
+                        let e = module
+                            .enums
+                            .get(eid.index())
+                            .ok_or_else(|| format!("invalid enum {:?}", eid))?;
+                        let v = e
+                            .variants
+                            .get(variant as usize)
+                            .ok_or_else(|| format!("enum `{}` has no variant {}", e.name, variant))?;
+                        ty = v
+                            .payload
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| format!("variant `{}` has no payload {}", v.name, i))?;
+                        downcast_variant = None;
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 => {
+                        let len = match ty {
+                            Type::Vec2 => 2,
+                            Type::Vec3 => 3,
+                            Type::Vec4 => 4,
+                            _ => unreachable!(),
+                        };
+                        if i >= len {
+                            return Err(format!("vector {:?} has no component {}", ty, i));
+                        }
+                        ty = Type::F32;
+                    }
+                    other => return Err(format!("cannot project field {} on {:?}", i, other)),
+                }
+            }
+            Projection::Index(idx_local) => {
+                let idx_decl = func
+                    .locals
+                    .get(idx_local.index())
+                    .ok_or_else(|| format!("invalid index local {:?}", idx_local))?;
+                if !idx_decl.ty.is_int() {
+                    return Err(format!(
+                        "index local `{}` must be integer, got {:?}",
+                        idx_decl.name, idx_decl.ty
+                    ));
+                }
+                match ty {
+                    Type::Array(elem, _) => ty = *elem,
+                    Type::Slice {
+                        mutable: sm,
+                        elem,
+                    } => {
+                        mutable = sm;
+                        ty = *elem;
+                    }
+                    Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => ty = Type::F32,
+                    other => return Err(format!("cannot index type {:?}", other)),
+                }
+            }
+            Projection::Downcast(variant) => match ty {
+                Type::Enum(eid) => {
+                    let e = module
+                        .enums
+                        .get(eid.index())
+                        .ok_or_else(|| format!("invalid enum {:?}", eid))?;
+                    if e.variants.get(*variant as usize).is_none() {
+                        return Err(format!("enum `{}` has no variant {}", e.name, variant));
+                    }
+                    downcast_variant = Some(*variant);
+                }
+                other => return Err(format!("cannot downcast non-enum type {:?}", other)),
+            },
+        }
+    }
+
+    Ok((ty, mutable))
+}
+
+fn operand_type(module: &Module, func: &Function, op: &Operand) -> Result<Type, String> {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_type(module, func, p).map(|(t, _)| t),
+        Operand::Const(c) => Ok(c.ty()),
+        Operand::FuncRef(fid) => {
+            let f = module
+                .functions
+                .get(fid.index())
+                .ok_or_else(|| format!("invalid FuncRef {:?}", fid))?;
+            let params = f.locals.iter().take(f.param_count).map(|l| l.ty.clone()).collect();
+            let sig = FuncSig {
+                params,
+                ret: f.ret_ty.clone(),
+            };
+            let sid = module
+                .func_sigs
+                .iter()
+                .position(|s| *s == sig)
+                .map(|i| crate::types::FuncSigId(i as u32))
+                .ok_or_else(|| format!("function signature for `{}` is not interned in module.func_sigs", f.name))?;
+            Ok(Type::Func(sid))
+        }
+    }
+}
+
+fn verify_stmt(
+    module: &Module,
+    func: &Function,
+    stmt: &Statement,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let err = |code: &'static str, msg: String, span: crate::span::Span| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+
+    match stmt {
+        Statement::Assign {
+            place,
+            rvalue,
+            span,
+        } => {
+            let (lhs_ty, lhs_mut) = match place_type(module, func, place) {
+                Ok(v) => v,
+                Err(m) => {
+                    diags.push(err("E_BAD_PLACE", m, *span));
+                    return;
+                }
+            };
+            // Writing to a plain local is allowed for SSA/temp init (ownership pass checks re-assignment mutability).
+            // Writing through a projection into an immutable place is rejected.
+            if !place.is_plain_local() && !lhs_mut {
+                diags.push(err(
+                    "E_MUTABILITY",
+                    format!("cannot assign through immutable place {:?}", place),
+                    *span,
+                ));
+            }
+            match rvalue_type(module, func, rvalue) {
+                Ok(rhs_ty) => {
+                    if rhs_ty != lhs_ty {
+                        diags.push(err(
+                            "E_TYPE_MISMATCH",
+                            format!(
+                                "cannot assign {:?} to place of type {:?}",
+                                rhs_ty, lhs_ty
+                            ),
+                            *span,
+                        ));
+                    }
+                }
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::WriteGlobal {
+            global,
+            value,
+            span,
+        } => {
+            let Some(g) = module.globals.get(global.index()) else {
+                diags.push(err("E_BAD_GLOBAL", format!("invalid global {:?}", global), *span));
+                return;
+            };
+            if !g.is_mut {
+                diags.push(err(
+                    "E_MUTABILITY",
+                    format!("cannot write to immutable global `{}`", g.name),
+                    *span,
+                ));
+            }
+            match operand_type(module, func, value) {
+                Ok(t) if t == g.ty => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("global `{}` expects {:?}, got {:?}", g.name, g.ty, t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::TableReserve {
+            table,
+            additional,
+            span,
+        } => {
+            if let Err(m) = check_table_place(module, func, table, true) {
+                diags.push(err("E_TABLE_OP", m, *span));
+            }
+            match operand_type(module, func, additional) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("TableReserve `additional` expects U32, got {:?}", t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::TableSet {
+            table,
+            handle,
+            value,
+            span,
+        } => {
+            let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            check_table_handle(module, func, table, handle, *span, diags);
+            match operand_type(module, func, value) {
+                Ok(t) if t == elem_ty => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("TableSet expects value {:?}, got {:?}", elem_ty, t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::TableSetAt {
+            table,
+            dense_index,
+            value,
+            span,
+        } => {
+            let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            match operand_type(module, func, dense_index) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("TableSetAt index expects U32, got {:?}", t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+            match operand_type(module, func, value) {
+                Ok(t) if t == elem_ty => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("TableSetAt expects value {:?}, got {:?}", elem_ty, t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::TableRemove {
+            table,
+            handle,
+            dst,
+            span,
+        }
+        | Statement::TableSwapRemove {
+            table,
+            handle,
+            dst,
+            span,
+        } => {
+            if let Err(m) = check_table_place(module, func, table, true) {
+                diags.push(err("E_TABLE_OP", m, *span));
+                return;
+            }
+            check_table_handle(module, func, table, handle, *span, diags);
+            if let Some(d) = dst {
+                match place_type(module, func, d) {
+                    Ok((Type::Bool, _)) => {}
+                    Ok((t, _)) => diags.push(err(
+                        "E_TYPE_MISMATCH",
+                        format!("TableRemove dst expects Bool, got {:?}", t),
+                        *span,
+                    )),
+                    Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
+                }
+            }
+        }
+        Statement::TableRetainMut {
+            table,
+            callback,
+            extra_args,
+            span,
+        } => {
+            let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            verify_table_callback(
+                module,
+                func,
+                *callback,
+                &[Type::Ref {
+                    mutable: true,
+                    inner: Box::new(elem_ty),
+                }],
+                extra_args,
+                &Type::Bool,
+                "TableRetainMut",
+                *span,
+                diags,
+            );
+        }
+        Statement::TablePairMut {
+            table,
+            handle_a,
+            handle_b,
+            callback,
+            extra_args,
+            span,
+        } => {
+            let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            check_table_handle(module, func, table, handle_a, *span, diags);
+            check_table_handle(module, func, table, handle_b, *span, diags);
+            let mut_ref = Type::Ref {
+                mutable: true,
+                inner: Box::new(elem_ty),
+            };
+            verify_table_callback(
+                module,
+                func,
+                *callback,
+                &[mut_ref.clone(), mut_ref],
+                extra_args,
+                &Type::Unit,
+                "TablePairMut",
+                *span,
+                diags,
+            );
+        }
+        Statement::TableForEachPairMut {
+            table,
+            callback,
+            extra_args,
+            span,
+        } => {
+            let elem_ty = match check_table_place(module, func, table, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            let mut_ref = Type::Ref {
+                mutable: true,
+                inner: Box::new(elem_ty),
+            };
+            verify_table_callback(
+                module,
+                func,
+                *callback,
+                &[mut_ref.clone(), mut_ref],
+                extra_args,
+                &Type::Unit,
+                "TableForEachPairMut",
+                *span,
+                diags,
+            );
+        }
+        Statement::CapabilityCall {
+            cap,
+            method,
+            args,
+            dst,
+            span,
+        } => {
+            if !func.needs.contains(cap) {
+                diags.push(err(
+                    "E_MISSING_CAPABILITY",
+                    format!(
+                        "capability call `{}.{}` requires `needs {{ {} }}` on function `{}`",
+                        cap, method, cap, func.name
+                    ),
+                    *span,
+                ));
+            }
+            for a in args {
+                if let Err(m) = operand_type(module, func, a) {
+                    diags.push(err("E_TYPE_MISMATCH", m, *span));
+                }
+            }
+            if let Some(d) = dst {
+                if let Err(m) = place_type(module, func, d) {
+                    diags.push(err("E_BAD_PLACE", m, *span));
+                }
+            }
+        }
+        Statement::Drop { place, span } => {
+            if let Err(m) = place_type(module, func, place) {
+                diags.push(err("E_BAD_PLACE", m, *span));
+            }
+        }
+        Statement::StorageLive { local, span } | Statement::StorageDead { local, span } => {
+            if local.index() >= func.locals.len() {
+                diags.push(err("E_BAD_PLACE", format!("invalid local {:?}", local), *span));
+            }
+        }
+        Statement::Assert { cond, span, .. } => match operand_type(module, func, cond) {
+            Ok(Type::Bool) => {}
+            Ok(t) => diags.push(err(
+                "E_TYPE_MISMATCH",
+                format!("Assert condition expects Bool, got {:?}", t),
+                *span,
+            )),
+            Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+        },
+        Statement::Nop { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_table_callback(
+    module: &Module,
+    func: &Function,
+    callback: FuncId,
+    fixed_params: &[Type],
+    extra_args: &[Operand],
+    expected_ret: &Type,
+    op_name: &str,
+    span: crate::span::Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let err = |code: &'static str, msg: String| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    let Some(cb) = module.functions.get(callback.index()) else {
+        diags.push(err("E_BAD_FUNC_ID", format!("{} callback {:?} does not exist", op_name, callback)));
+        return;
+    };
+    if !cb.needs.is_subset_of(&func.needs) {
+        diags.push(err(
+            "E_MISSING_CAPABILITY",
+            format!(
+                "{} callback `{}` needs {:?}, which caller `{}` does not declare",
+                op_name, cb.name, cb.needs.caps, func.name
+            ),
+        ));
+    }
+    let expected_len = fixed_params.len() + extra_args.len();
+    if cb.param_count != expected_len {
+        diags.push(err(
+            "E_TYPE_MISMATCH",
+            format!(
+                "{} callback `{}` takes {} params, expected {}",
+                op_name, cb.name, cb.param_count, expected_len
+            ),
+        ));
+        return;
+    }
+    for (i, fp) in fixed_params.iter().enumerate() {
+        if cb.locals[i].ty != *fp {
+            diags.push(err(
+                "E_TYPE_MISMATCH",
+                format!(
+                    "{} callback `{}` param {} expected {:?}, got {:?}",
+                    op_name, cb.name, i, fp, cb.locals[i].ty
+                ),
+            ));
+        }
+    }
+    for (i, ea) in extra_args.iter().enumerate() {
+        let p_idx = fixed_params.len() + i;
+        match operand_type(module, func, ea) {
+            Ok(t) if t == cb.locals[p_idx].ty => {}
+            Ok(t) => diags.push(err(
+                "E_TYPE_MISMATCH",
+                format!(
+                    "{} extra arg {} has type {:?}, callback expects {:?}",
+                    op_name, i, t, cb.locals[p_idx].ty
+                ),
+            )),
+            Err(m) => diags.push(err("E_TYPE_MISMATCH", m)),
+        }
+    }
+    if cb.ret_ty != *expected_ret {
+        diags.push(err(
+            "E_TYPE_MISMATCH",
+            format!(
+                "{} callback `{}` must return {:?}, got {:?}",
+                op_name, cb.name, expected_ret, cb.ret_ty
+            ),
+        ));
+    }
+}
+
+fn check_table_place(
+    module: &Module,
+    func: &Function,
+    table: &Place,
+    need_mut: bool,
+) -> Result<(crate::types::ElemTypeId, Type), String> {
+    let (ty, is_mut) = place_type(module, func, table)?;
+    let Type::Table(etid) = ty else {
+        return Err(format!("expected Table type, got {:?}", ty));
+    };
+    if need_mut && !is_mut {
+        return Err(format!("table place {:?} is not mutable", table));
+    }
+    let tt = module
+        .table_types
+        .get(etid.index())
+        .ok_or_else(|| format!("unknown table element type {:?}", etid))?;
+    Ok((etid, tt.elem_ty.clone()))
+}
+
+fn check_table_handle(
+    module: &Module,
+    func: &Function,
+    table: &Place,
+    handle: &Operand,
+    span: crate::span::Span,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let Ok((etid, _)) = check_table_place(module, func, table, false) else {
+        return;
+    };
+    match operand_type(module, func, handle) {
+        Ok(Type::Handle(tid)) => {
+            if let Some(tdef) = module.tables.get(tid.index()) {
+                if tdef.elem_type != etid {
+                    diags.push(
+                        MirDiagnostic::error(
+                            "E_WRONG_TABLE_HANDLE",
+                            format!(
+                                "handle {:?} is for elem type {:?}, but table has elem type {:?}",
+                                tid, tdef.elem_type, etid
+                            ),
+                            span,
+                        )
+                        .with_func(&func.name),
+                    );
+                }
+            } else {
+                diags.push(
+                    MirDiagnostic::error(
+                        "E_WRONG_TABLE_HANDLE",
+                        format!("handle references invalid table id {:?}", tid),
+                        span,
+                    )
+                    .with_func(&func.name),
+                );
+            }
+        }
+        Ok(t) => diags.push(
+            MirDiagnostic::error(
+                "E_TYPE_MISMATCH",
+                format!("expected Handle type, got {:?}", t),
+                span,
+            )
+            .with_func(&func.name),
+        ),
+        Err(m) => diags.push(
+            MirDiagnostic::error("E_TYPE_MISMATCH", m, span).with_func(&func.name),
+        ),
+    }
+}
+
+fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, String> {
+    match rv {
+        Rvalue::Use(op) => operand_type(module, func, op),
+        Rvalue::Borrow { mutable, place } => {
+            let (ty, place_mut) = place_type(module, func, place)?;
+            if *mutable && !place_mut {
+                return Err(format!(
+                    "cannot take mutable borrow of immutable place {:?}",
+                    place
+                ));
+            }
+            Ok(Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(ty),
+            })
+        }
+        Rvalue::BinaryOp { op, lhs, rhs } => {
+            let lt = operand_type(module, func, lhs)?;
+            let rt = operand_type(module, func, rhs)?;
+            check_binop(*op, &lt, &rt)
+        }
+        Rvalue::UnaryOp { op, operand } => {
+            let t = operand_type(module, func, operand)?;
+            check_unop(*op, &t)
+        }
+        Rvalue::Cast { kind, operand } => {
+            let t = operand_type(module, func, operand)?;
+            check_cast(*kind, &t)
+        }
+        Rvalue::Aggregate { kind, operands } => match kind {
+            AggregateKind::Struct(sid) => {
+                let s = module
+                    .structs
+                    .get(sid.index())
+                    .ok_or_else(|| format!("invalid struct {:?}", sid))?;
+                if operands.len() != s.fields.len() {
+                    return Err(format!(
+                        "struct `{}` expects {} fields, got {}",
+                        s.name,
+                        s.fields.len(),
+                        operands.len()
+                    ));
+                }
+                for (i, (op, f)) in operands.iter().zip(&s.fields).enumerate() {
+                    let ot = operand_type(module, func, op)?;
+                    if ot != f.ty {
+                        return Err(format!(
+                            "struct `{}` field {} (`{}`) expects {:?}, got {:?}",
+                            s.name, i, f.name, f.ty, ot
+                        ));
+                    }
+                }
+                Ok(Type::Struct(*sid))
+            }
+            AggregateKind::Enum { enum_id, variant } => {
+                let e = module
+                    .enums
+                    .get(enum_id.index())
+                    .ok_or_else(|| format!("invalid enum {:?}", enum_id))?;
+                let v = e
+                    .variants
+                    .get(*variant as usize)
+                    .ok_or_else(|| format!("enum `{}` has no variant {}", e.name, variant))?;
+                if operands.len() != v.payload.len() {
+                    return Err(format!(
+                        "enum `{}::{}` expects {} args, got {}",
+                        e.name,
+                        v.name,
+                        v.payload.len(),
+                        operands.len()
+                    ));
+                }
+                for (op, expected) in operands.iter().zip(&v.payload) {
+                    let ot = operand_type(module, func, op)?;
+                    if ot != *expected {
+                        return Err(format!(
+                            "enum `{}::{}` expects {:?}, got {:?}",
+                            e.name, v.name, expected, ot
+                        ));
+                    }
+                }
+                Ok(Type::Enum(*enum_id))
+            }
+            AggregateKind::Tuple => {
+                let mut tys = Vec::with_capacity(operands.len());
+                for op in operands {
+                    tys.push(operand_type(module, func, op)?);
+                }
+                Ok(Type::Tuple(tys))
+            }
+            AggregateKind::Array(elem_ty) => {
+                for op in operands {
+                    let ot = operand_type(module, func, op)?;
+                    if ot != *elem_ty {
+                        return Err(format!(
+                            "array element expects {:?}, got {:?}",
+                            elem_ty, ot
+                        ));
+                    }
+                }
+                Ok(Type::Array(Box::new(elem_ty.clone()), operands.len() as u32))
+            }
+            AggregateKind::Vec2 | AggregateKind::Vec3 | AggregateKind::Vec4 | AggregateKind::Mat4 => {
+                let (expected_len, out_ty) = match kind {
+                    AggregateKind::Vec2 => (2, Type::Vec2),
+                    AggregateKind::Vec3 => (3, Type::Vec3),
+                    AggregateKind::Vec4 => (4, Type::Vec4),
+                    AggregateKind::Mat4 => (16, Type::Mat4),
+                    _ => unreachable!(),
+                };
+                if operands.len() != expected_len {
+                    return Err(format!(
+                        "{:?} expects {} f32 components, got {}",
+                        out_ty,
+                        expected_len,
+                        operands.len()
+                    ));
+                }
+                for op in operands {
+                    let ot = operand_type(module, func, op)?;
+                    if ot != Type::F32 {
+                        return Err(format!(
+                            "{:?} component expects F32, got {:?}",
+                            out_ty, ot
+                        ));
+                    }
+                }
+                Ok(out_ty)
+            }
+        },
+        Rvalue::EnumTag(place) => {
+            let (ty, _) = place_type(module, func, place)?;
+            if matches!(ty, Type::Enum(_)) {
+                Ok(Type::U32)
+            } else {
+                Err(format!("EnumTag expects Enum, got {:?}", ty))
+            }
+        }
+        Rvalue::Len(place) => {
+            let (ty, _) = place_type(module, func, place)?;
+            if matches!(ty, Type::Array(..) | Type::Slice { .. } | Type::Table(_)) {
+                Ok(Type::U32)
+            } else {
+                Err(format!("Len expects Array/Slice/Table, got {:?}", ty))
+            }
+        }
+        Rvalue::ReadGlobal(gid) => {
+            let g = module
+                .globals
+                .get(gid.index())
+                .ok_or_else(|| format!("invalid global {:?}", gid))?;
+            Ok(g.ty.clone())
+        }
+        Rvalue::TableNew { table_id, capacity } => {
+            let tdef = module
+                .tables
+                .get(table_id.index())
+                .ok_or_else(|| format!("invalid table id {:?}", table_id))?;
+            let ct = operand_type(module, func, capacity)?;
+            if ct != Type::U32 {
+                return Err(format!("TableNew capacity expects U32, got {:?}", ct));
+            }
+            Ok(Type::Table(tdef.elem_type))
+        }
+        Rvalue::TableLen { table } => {
+            check_table_place(module, func, table, false)?;
+            Ok(Type::U32)
+        }
+        Rvalue::TableContains { table, handle } => {
+            let (etid, _) = check_table_place(module, func, table, false)?;
+            check_handle_matches(module, handle, func, etid)?;
+            Ok(Type::Bool)
+        }
+        Rvalue::TableInsert { table, value } => {
+            let (etid, elem_ty) = check_table_place(module, func, table, true)?;
+            let vt = operand_type(module, func, value)?;
+            if vt != elem_ty {
+                return Err(format!("TableInsert expects {:?}, got {:?}", elem_ty, vt));
+            }
+            let tid = module
+                .tables
+                .iter()
+                .find(|t| t.elem_type == etid)
+                .map(|t| t.id)
+                .ok_or_else(|| format!("no TableDef registered for elem type {:?}", etid))?;
+            Ok(Type::Handle(tid))
+        }
+        Rvalue::TableTryInsert {
+            table,
+            value,
+            result_enum,
+        } => {
+            let (etid, elem_ty) = check_table_place(module, func, table, true)?;
+            let vt = operand_type(module, func, value)?;
+            if vt != elem_ty {
+                return Err(format!("TableTryInsert expects {:?}, got {:?}", elem_ty, vt));
+            }
+            let tid = module
+                .tables
+                .iter()
+                .find(|t| t.elem_type == etid)
+                .map(|t| t.id)
+                .ok_or_else(|| format!("no TableDef registered for elem type {:?}", etid))?;
+            let edef = module
+                .enums
+                .get(result_enum.index())
+                .ok_or_else(|| format!("invalid result_enum {:?}", result_enum))?;
+            if edef.variants.len() < 2
+                || edef.variants[0].payload.as_slice() != [Type::Handle(tid)]
+            {
+                return Err(format!(
+                    "TableTryInsert result_enum `{}` must have variant 0 payload [Handle({:?})] and variant 1 for capacity error",
+                    edef.name, tid
+                ));
+            }
+            Ok(Type::Enum(*result_enum))
+        }
+        Rvalue::TableGet { table, handle } => {
+            let (etid, elem_ty) = check_table_place(module, func, table, false)?;
+            check_handle_matches(module, handle, func, etid)?;
+            Ok(elem_ty)
+        }
+        Rvalue::TableGetMut { table, handle } => {
+            let (etid, elem_ty) = check_table_place(module, func, table, true)?;
+            check_handle_matches(module, handle, func, etid)?;
+            Ok(Type::Ref {
+                mutable: true,
+                inner: Box::new(elem_ty),
+            })
+        }
+        Rvalue::TableGetAt { table, dense_index } => {
+            let (_, elem_ty) = check_table_place(module, func, table, false)?;
+            let it = operand_type(module, func, dense_index)?;
+            if it != Type::U32 {
+                return Err(format!("TableGetAt index expects U32, got {:?}", it));
+            }
+            Ok(elem_ty)
+        }
+        Rvalue::TableHandleAt { table, dense_index } => {
+            let (etid, _) = check_table_place(module, func, table, false)?;
+            let it = operand_type(module, func, dense_index)?;
+            if it != Type::U32 {
+                return Err(format!("TableHandleAt index expects U32, got {:?}", it));
+            }
+            let tid = module
+                .tables
+                .iter()
+                .find(|t| t.elem_type == etid)
+                .map(|t| t.id)
+                .ok_or_else(|| format!("no TableDef registered for elem type {:?}", etid))?;
+            Ok(Type::Handle(tid))
+        }
+        Rvalue::Alloc { ty, count } => {
+            let ct = operand_type(module, func, count)?;
+            if ct != Type::U32 {
+                return Err(format!("Alloc count expects U32, got {:?}", ct));
+            }
+            if ty.is_scoped_borrow() {
+                return Err(format!("cannot Alloc non-escaping borrow type {:?}", ty));
+            }
+            Ok(Type::Ref {
+                mutable: true,
+                inner: Box::new(ty.clone()),
+            })
+        }
+    }
+}
+
+fn check_handle_matches(
+    module: &Module,
+    handle: &Operand,
+    func: &Function,
+    etid: crate::types::ElemTypeId,
+) -> Result<(), String> {
+    let ht = operand_type(module, func, handle)?;
+    match ht {
+        Type::Handle(tid) => {
+            let tdef = module
+                .tables
+                .get(tid.index())
+                .ok_or_else(|| format!("invalid handle table id {:?}", tid))?;
+            if tdef.elem_type != etid {
+                return Err(format!(
+                    "handle for table {:?} (elem {:?}) cannot access table of elem {:?}",
+                    tid, tdef.elem_type, etid
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("expected Handle, got {:?}", other)),
+    }
+}
+
+fn check_binop(op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
+    match op {
+        BinOp::CheckedAdd
+        | BinOp::CheckedSub
+        | BinOp::CheckedMul
+        | BinOp::CheckedDiv
+        | BinOp::CheckedRem
+        | BinOp::WrapAdd
+        | BinOp::WrapSub
+        | BinOp::WrapMul
+        | BinOp::SatAdd
+        | BinOp::SatSub
+        | BinOp::SatMul
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor => {
+            if lt == rt && lt.is_int() {
+                Ok(lt.clone())
+            } else {
+                Err(format!("{:?} expects matching integer operands, got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::Shl | BinOp::Shr => {
+            if lt.is_int() && *rt == Type::U32 {
+                Ok(lt.clone())
+            } else {
+                Err(format!("{:?} expects (int, U32), got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem | BinOp::FMin | BinOp::FMax => {
+            if lt == rt && lt.is_float() {
+                Ok(lt.clone())
+            } else {
+                Err(format!("{:?} expects matching float operands, got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::VecAdd | BinOp::VecSub | BinOp::VecMul | BinOp::VecDiv => {
+            if lt == rt && lt.is_vec() {
+                Ok(lt.clone())
+            } else {
+                Err(format!("{:?} expects matching vec operands, got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::VecScale => {
+            if lt.is_vec() && *rt == Type::F32 {
+                Ok(lt.clone())
+            } else {
+                Err(format!("VecScale expects (VecN, F32), got {:?} and {:?}", lt, rt))
+            }
+        }
+        BinOp::VecDot => {
+            if lt == rt && lt.is_vec() {
+                Ok(Type::F32)
+            } else {
+                Err(format!("VecDot expects matching vec operands, got {:?} and {:?}", lt, rt))
+            }
+        }
+        BinOp::VecCross => {
+            if *lt == Type::Vec3 && *rt == Type::Vec3 {
+                Ok(Type::Vec3)
+            } else {
+                Err(format!("VecCross expects (Vec3, Vec3), got {:?} and {:?}", lt, rt))
+            }
+        }
+        BinOp::MatVecMul => {
+            if *lt == Type::Mat4 && *rt == Type::Vec4 {
+                Ok(Type::Vec4)
+            } else {
+                Err(format!("MatVecMul expects (Mat4, Vec4), got {:?} and {:?}", lt, rt))
+            }
+        }
+        BinOp::MatMul => {
+            if *lt == Type::Mat4 && *rt == Type::Mat4 {
+                Ok(Type::Mat4)
+            } else {
+                Err(format!("MatMul expects (Mat4, Mat4), got {:?} and {:?}", lt, rt))
+            }
+        }
+        BinOp::Eq | BinOp::Ne => {
+            if lt == rt && lt.is_scalar_comparable() {
+                Ok(Type::Bool)
+            } else {
+                Err(format!("{:?} expects matching comparable operands, got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if lt == rt && lt.is_ordered_scalar() {
+                Ok(Type::Bool)
+            } else {
+                Err(format!("{:?} expects matching ordered scalars, got {:?} and {:?}", op, lt, rt))
+            }
+        }
+        BinOp::And | BinOp::Or => {
+            if *lt == Type::Bool && *rt == Type::Bool {
+                Ok(Type::Bool)
+            } else {
+                Err(format!("{:?} expects (Bool, Bool), got {:?} and {:?}", op, lt, rt))
+            }
+        }
+    }
+}
+
+fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
+    match op {
+        UnOp::CheckedNeg | UnOp::WrapNeg => {
+            if t.is_signed_int() || (op == UnOp::WrapNeg && t.is_int()) {
+                Ok(t.clone())
+            } else {
+                Err(format!("{:?} expects integer type, got {:?}", op, t))
+            }
+        }
+        UnOp::FNeg => {
+            if t.is_float() {
+                Ok(t.clone())
+            } else {
+                Err(format!("FNeg expects float, got {:?}", t))
+            }
+        }
+        UnOp::Not => {
+            if *t == Type::Bool {
+                Ok(Type::Bool)
+            } else {
+                Err(format!("Not expects Bool, got {:?}", t))
+            }
+        }
+        UnOp::BitNot => {
+            if t.is_int() {
+                Ok(t.clone())
+            } else {
+                Err(format!("BitNot expects integer, got {:?}", t))
+            }
+        }
+        UnOp::VecNeg | UnOp::VecNormalize => {
+            if t.is_vec() {
+                Ok(t.clone())
+            } else {
+                Err(format!("{:?} expects VecN, got {:?}", op, t))
+            }
+        }
+        UnOp::VecLen => {
+            if t.is_vec() {
+                Ok(Type::F32)
+            } else {
+                Err(format!("VecLen expects VecN, got {:?}", t))
+            }
+        }
+    }
+}
+
+fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
+    let (src, dst) = match kind {
+        CastKind::I32ToI64 => (Type::I32, Type::I64),
+        CastKind::I64ToI32Checked | CastKind::I64ToI32Trunc => (Type::I64, Type::I32),
+        CastKind::U32ToU64 => (Type::U32, Type::U64),
+        CastKind::U64ToU32Checked => (Type::U64, Type::U32),
+        CastKind::I32ToU32Checked | CastKind::I32ToU32Wrap => (Type::I32, Type::U32),
+        CastKind::U32ToI32Checked | CastKind::U32ToI32Wrap => (Type::U32, Type::I32),
+        CastKind::I32ToF32 => (Type::I32, Type::F32),
+        CastKind::I32ToF64 => (Type::I32, Type::F64),
+        CastKind::I64ToF64 => (Type::I64, Type::F64),
+        CastKind::U32ToF32 => (Type::U32, Type::F32),
+        CastKind::U32ToF64 => (Type::U32, Type::F64),
+        CastKind::F32ToF64 => (Type::F32, Type::F64),
+        CastKind::F64ToF32 => (Type::F64, Type::F32),
+        CastKind::F32ToI32Checked => (Type::F32, Type::I32),
+        CastKind::F64ToI64Checked => (Type::F64, Type::I64),
+        CastKind::BoolToU32 => (Type::Bool, Type::U32),
+        CastKind::U32ToBool => (Type::U32, Type::Bool),
+    };
+    if *t == src {
+        Ok(dst)
+    } else {
+        Err(format!("cast {:?} expects {:?}, got {:?}", kind, src, t))
+    }
+}
+
+fn verify_terminator(
+    module: &Module,
+    func: &Function,
+    term: &Terminator,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let err = |code: &'static str, msg: String, span: crate::span::Span| {
+        MirDiagnostic::error(code, msg, span).with_func(&func.name)
+    };
+    match term {
+        Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+        Terminator::Branch { cond, span, .. } => match operand_type(module, func, cond) {
+            Ok(Type::Bool) => {}
+            Ok(t) => diags.push(err(
+                "E_TYPE_MISMATCH",
+                format!("Branch condition expects Bool, got {:?}", t),
+                *span,
+            )),
+            Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+        },
+        Terminator::SwitchInt {
+            discr,
+            targets,
+            span,
+            ..
+        } => {
+            match operand_type(module, func, discr) {
+                Ok(t) if t.is_int() || t == Type::Bool => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("SwitchInt discr expects int or Bool, got {:?}", t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+            let mut seen = HashSet::new();
+            for (val, _) in targets {
+                if !seen.insert(*val) {
+                    diags.push(err(
+                        "E_BAD_SWITCH",
+                        format!("duplicate SwitchInt case value {}", val),
+                        *span,
+                    ));
+                }
+            }
+        }
+        Terminator::Call {
+            callee,
+            args,
+            dst,
+            span,
+            ..
+        } => {
+            let sig = match callee {
+                Operand::FuncRef(fid) => {
+                    let Some(target) = module.functions.get(fid.index()) else {
+                        diags.push(err("E_BAD_FUNC_ID", format!("invalid callee {:?}", fid), *span));
+                        return;
+                    };
+                    if !target.needs.is_subset_of(&func.needs) {
+                        diags.push(err(
+                            "E_MISSING_CAPABILITY",
+                            format!(
+                                "call to `{}` requires capabilities {:?}, caller `{}` has {:?}",
+                                target.name, target.needs.caps, func.name, func.needs.caps
+                            ),
+                            *span,
+                        ));
+                    }
+                    FuncSig {
+                        params: target.param_locals().iter().map(|l| l.ty.clone()).collect(),
+                        ret: target.ret_ty.clone(),
+                    }
+                }
+                other => match operand_type(module, func, other) {
+                    Ok(Type::Func(sid)) => match module.func_sigs.get(sid.index()) {
+                        Some(s) => s.clone(),
+                        None => {
+                            diags.push(err("E_TYPE_MISMATCH", format!("invalid FuncSigId {:?}", sid), *span));
+                            return;
+                        }
+                    },
+                    Ok(t) => {
+                        diags.push(err("E_TYPE_MISMATCH", format!("cannot call non-function {:?}", t), *span));
+                        return;
+                    }
+                    Err(m) => {
+                        diags.push(err("E_TYPE_MISMATCH", m, *span));
+                        return;
+                    }
+                },
+            };
+            if args.len() != sig.params.len() {
+                diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("call expects {} args, got {}", sig.params.len(), args.len()),
+                    *span,
+                ));
+            } else {
+                for (i, (a, pt)) in args.iter().zip(&sig.params).enumerate() {
+                    match operand_type(module, func, a) {
+                        Ok(at) if at == *pt => {}
+                        Ok(at) => diags.push(err(
+                            "E_TYPE_MISMATCH",
+                            format!("call arg {} expects {:?}, got {:?}", i, pt, at),
+                            *span,
+                        )),
+                        Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+                    }
+                }
+            }
+            if let Some(d) = dst {
+                match place_type(module, func, d) {
+                    Ok((dt, _)) if dt == sig.ret => {}
+                    Ok((dt, _)) => diags.push(err(
+                        "E_TYPE_MISMATCH",
+                        format!("call dst expects {:?}, callee returns {:?}", dt, sig.ret),
+                        *span,
+                    )),
+                    Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
+                }
+            }
+        }
+        Terminator::Return { value, span } => match operand_type(module, func, value) {
+            Ok(t) if t == func.ret_ty => {}
+            Ok(t) => diags.push(err(
+                "E_TYPE_MISMATCH",
+                format!("return expects {:?}, got {:?}", func.ret_ty, t),
+                *span,
+            )),
+            Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+        },
+    }
+}

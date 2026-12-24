@@ -1,0 +1,568 @@
+//! Multi-file incremental [`SlimeDb`] query store powering `slime lsp` and `slime query --json`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
+use std::time::Instant;
+
+use slime_check::{check_module, CheckResult};
+use slime_diagnostics::{
+    render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
+    SourceMap, Span,
+};
+use slime_hir::{lower_module, DefHash, DefId, Hasher, HirModule, ModuleId};
+use slime_syntax::{format_source, parse};
+
+use crate::hash::{compute_def_fingerprints, FileFingerprints};
+use crate::index::{CompletionItem, DocumentSymbol, FileIndex, HoverInfo, Location};
+
+/// Detailed incremental invalidation report returned by [`SlimeDb::set_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateReport {
+    /// Updated file ID.
+    pub file: FileId,
+    /// Monotonically incremented file revision number.
+    pub revision: u64,
+    /// True if exact content matched OR semantic signature+body hashes were unchanged
+    /// (whitespace/comment-only edit; `slime-check` skipped!).
+    pub cache_hit: bool,
+    /// True if `slime-check` was skipped entirely for this edit.
+    pub check_skipped: bool,
+    /// Definitions whose **signature** hash changed (invalidates direct callers).
+    pub changed_sigs: Vec<String>,
+    /// Definitions whose **body** hash changed while signature stayed identical.
+    pub changed_bodies: Vec<String>,
+    /// Definitions requiring rechecking (`changed_sigs` + `changed_bodies` + callers of `changed_sigs`).
+    pub rechecked_defs: Vec<String>,
+    /// Direct callers safely reused because only a callee's body changed.
+    pub reused_callers: Vec<String>,
+    /// Minimal test names transitively impacted by this edit.
+    pub affected_tests: Vec<String>,
+    /// Wall-clock update duration in microseconds.
+    pub elapsed_us: u64,
+}
+
+/// Errors returned by [`SlimeDb::query_json`] or file lookup helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    /// Referenced file path or ID is not loaded in the database.
+    UnknownFile(String),
+    /// Unknown `query_json` command name.
+    UnknownQuery(String),
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::UnknownFile(name) => write!(f, "file not loaded in slime-db: {name}"),
+            QueryError::UnknownQuery(q) => write!(f, "unknown query kind: {q}"),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+struct FileEntry {
+    path: String,
+    text: String,
+    revision: u64,
+    content_hash: DefHash,
+    fingerprints: FileFingerprints,
+    parse_diags: Vec<Diagnostic>,
+    hir: HirModule,
+    check: CheckResult,
+    index: FileIndex,
+}
+
+/// Multi-file definition-addressed incremental query database for Slime.
+pub struct SlimeDb {
+    next_file_id: u32,
+    path_to_id: BTreeMap<String, FileId>,
+    files: BTreeMap<FileId, FileEntry>,
+    source_map: SourceMap,
+    total_updates: u64,
+    total_cache_hits: u64,
+    total_checks_run: u64,
+}
+
+impl Default for SlimeDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SlimeDb {
+    /// Creates an empty [`SlimeDb`].
+    pub fn new() -> Self {
+        Self {
+            next_file_id: 0,
+            path_to_id: BTreeMap::new(),
+            files: BTreeMap::new(),
+            source_map: SourceMap::new(),
+            total_updates: 0,
+            total_cache_hits: 0,
+            total_checks_run: 0,
+        }
+    }
+
+    /// Inserts or updates a source file and returns an exact incremental [`UpdateReport`].
+    pub fn set_file(&mut self, path: impl Into<String>, text: impl Into<String>) -> UpdateReport {
+        let start = Instant::now();
+        let path = path.into();
+        let text = text.into();
+        self.total_updates += 1;
+
+        let content_hash = hash_bytes(text.as_bytes());
+        let existing_id = self.path_to_id.get(&path).copied();
+
+        // Fast path 1: byte-identical content — zero parse, zero lower, zero check.
+        if let Some(fid) = existing_id {
+            if let Some(entry) = self.files.get_mut(&fid) {
+                if entry.content_hash == content_hash {
+                    entry.revision += 1;
+                    self.total_cache_hits += 1;
+                    return UpdateReport {
+                        file: fid,
+                        revision: entry.revision,
+                        cache_hit: true,
+                        check_skipped: true,
+                        changed_sigs: Vec::new(),
+                        changed_bodies: Vec::new(),
+                        rechecked_defs: Vec::new(),
+                        reused_callers: Vec::new(),
+                        affected_tests: Vec::new(),
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                    };
+                }
+            }
+        }
+
+        let fid = existing_id.unwrap_or_else(|| {
+            let id = FileId(self.next_file_id);
+            self.next_file_id += 1;
+            self.path_to_id.insert(path.clone(), id);
+            id
+        });
+        self.rebuild_source_map(&path, &text, fid);
+
+        let parsed = parse(fid, &text);
+        let parse_diags: Vec<Diagnostic> = parsed.diagnostics.as_slice().to_vec();
+        let hir = lower_module(ModuleId(fid.0), &parsed.module);
+        let fingerprints = compute_def_fingerprints(&hir);
+
+        if let Some(prev) = self.files.get(&fid) {
+            // Fast path 2: whitespace / comment-only edit — identical semantic hashes!
+            // Skip `slime-check` entirely while refreshing spans in HIR and index.
+            if prev.fingerprints.combined_hash == fingerprints.combined_hash
+                && prev.parse_diags.len() == parse_diags.len()
+                && prev.parse_diags.is_empty()
+                && parse_diags.is_empty()
+            {
+                let check = prev.check.clone();
+                let index = FileIndex::build(&hir, &check);
+                let revision = prev.revision + 1;
+                self.total_cache_hits += 1;
+                self.files.insert(
+                    fid,
+                    FileEntry {
+                        path,
+                        text,
+                        revision,
+                        content_hash,
+                        fingerprints,
+                        parse_diags,
+                        hir,
+                        check,
+                        index,
+                    },
+                );
+                return UpdateReport {
+                    file: fid,
+                    revision,
+                    cache_hit: true,
+                    check_skipped: true,
+                    changed_sigs: Vec::new(),
+                    changed_bodies: Vec::new(),
+                    rechecked_defs: Vec::new(),
+                    reused_callers: Vec::new(),
+                    affected_tests: Vec::new(),
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                };
+            }
+        }
+
+        // Semantic change (or initial load): diff signature vs body hashes against previous state.
+        let (changed_sigs_set, changed_bodies_set) = match self.files.get(&fid) {
+            Some(prev) => diff_fingerprints(&prev.fingerprints, &fingerprints),
+            None => (
+                fingerprints.defs.keys().cloned().collect::<BTreeSet<_>>(),
+                BTreeSet::new(),
+            ),
+        };
+
+        let check = check_module(&hir);
+        self.total_checks_run += 1;
+        let index = FileIndex::build(&hir, &check);
+
+        // Determine invalidated callers vs reused callers.
+        let mut rechecked_set: BTreeSet<String> = changed_sigs_set
+            .union(&changed_bodies_set)
+            .cloned()
+            .collect();
+        let sig_callers = index.direct_callers_of(&changed_sigs_set);
+        rechecked_set.extend(sig_callers);
+
+        let body_only_callers = index.direct_callers_of(&changed_bodies_set);
+        let reused_callers: Vec<String> = body_only_callers
+            .difference(&rechecked_set)
+            .cloned()
+            .collect();
+
+        let all_changed: BTreeSet<String> = changed_sigs_set
+            .union(&changed_bodies_set)
+            .cloned()
+            .collect();
+        let affected_tests = index.affected_tests_for(&all_changed);
+
+        let revision = self.files.get(&fid).map(|e| e.revision + 1).unwrap_or(1);
+        self.files.insert(
+            fid,
+            FileEntry {
+                path,
+                text,
+                revision,
+                content_hash,
+                fingerprints,
+                parse_diags,
+                hir,
+                check,
+                index,
+            },
+        );
+
+        UpdateReport {
+            file: fid,
+            revision,
+            cache_hit: false,
+            check_skipped: false,
+            changed_sigs: changed_sigs_set.into_iter().collect(),
+            changed_bodies: changed_bodies_set.into_iter().collect(),
+            rechecked_defs: rechecked_set.into_iter().collect(),
+            reused_callers,
+            affected_tests,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
+    }
+
+    /// Removes a file from the database.
+    pub fn remove_file(&mut self, path: &str) -> bool {
+        let Some(fid) = self.path_to_id.remove(path) else {
+            return false;
+        };
+        self.files.remove(&fid);
+        true
+    }
+
+    /// Looks up the [`FileId`] for a registered path/URI.
+    pub fn file_id(&self, path: &str) -> Option<FileId> {
+        self.path_to_id.get(path).copied()
+    }
+
+    /// Returns the path/URI associated with a [`FileId`].
+    pub fn file_path(&self, file: FileId) -> Option<&str> {
+        self.files.get(&file).map(|e| e.path.as_str())
+    }
+
+    /// Returns the current source text of `file`.
+    pub fn source(&self, file: FileId) -> Option<&str> {
+        self.files.get(&file).map(|e| e.text.as_str())
+    }
+
+    /// Returns a snapshot [`SourceMap`] containing all loaded files.
+    pub fn source_map(&self) -> &SourceMap {
+        &self.source_map
+    }
+
+    /// Returns all parse, HIR, and type/safety diagnostics for `file`.
+    pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
+        let Some(entry) = self.files.get(&file) else {
+            return Vec::new();
+        };
+        let mut out = entry.parse_diags.clone();
+        out.extend(entry.hir.diagnostics.as_slice().iter().cloned());
+        out.extend(entry.check.diagnostics.as_slice().iter().cloned());
+        out
+    }
+
+    /// Renders diagnostics for `file` as human-readable terminal text.
+    pub fn diagnostics_human(&self, file: FileId) -> String {
+        let diags = self.diagnostics(file);
+        render_diagnostics_human(
+            &diags,
+            &self.source_map,
+            RenderConfig {
+                color: ColorMode::Never,
+                ..RenderConfig::default()
+            },
+        )
+    }
+
+    /// Renders diagnostics for `file` as structured JSON.
+    pub fn diagnostics_json(&self, file: FileId) -> String {
+        let diags = self.diagnostics(file);
+        render_diagnostics_json(&diags, &self.source_map)
+    }
+
+    /// Returns semantic hover information at byte offset `offset` inside `file`.
+    pub fn hover(&self, file: FileId, offset: u32) -> Option<HoverInfo> {
+        self.files.get(&file)?.index.hover_at(offset).cloned()
+    }
+
+    /// Resolves go-to-definition for the symbol at byte offset `offset` inside `file`.
+    pub fn goto_definition(&self, file: FileId, offset: u32) -> Option<Location> {
+        self.files.get(&file)?.index.definition_at(offset)
+    }
+
+    /// Returns hierarchical document symbols for `file`.
+    pub fn document_symbols(&self, file: FileId) -> Vec<DocumentSymbol> {
+        self.files
+            .get(&file)
+            .map(|e| e.index.symbols.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns all references to the symbol at byte offset `offset` inside `file`.
+    pub fn references(&self, file: FileId, offset: u32) -> Vec<Location> {
+        self.files
+            .get(&file)
+            .map(|e| e.index.references_at(offset))
+            .unwrap_or_default()
+    }
+
+    /// Returns all references to `def_id` inside `file`.
+    pub fn references_of_def(&self, file: FileId, def_id: DefId) -> Vec<Location> {
+        self.files
+            .get(&file)
+            .map(|e| e.index.references_of_def(def_id))
+            .unwrap_or_default()
+    }
+
+    /// Computes context-aware completions at byte offset `offset` inside `file`.
+    pub fn completions(&self, file: FileId, offset: u32) -> Vec<CompletionItem> {
+        let Some(entry) = self.files.get(&file) else {
+            return Vec::new();
+        };
+        entry.index.completions_at(&entry.text, offset)
+    }
+
+    /// Returns all test names registered in `file`.
+    pub fn all_tests(&self, file: FileId) -> Vec<String> {
+        self.files
+            .get(&file)
+            .map(|e| e.index.tests.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Formats `file` using `slime-syntax::format_source`, returning `None` if parsing failed.
+    pub fn format_file(&self, file: FileId) -> Option<String> {
+        let entry = self.files.get(&file)?;
+        format_source(&entry.text).ok()
+    }
+
+    /// Returns the total number of semantic checks executed vs total updates and cache hits.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.total_updates,
+            self.total_cache_hits,
+            self.total_checks_run,
+        )
+    }
+
+    /// Executes a structured JSON query matching `slime query --json`.
+    pub fn query_json(
+        &self,
+        query: &str,
+        file: FileId,
+        offset: Option<u32>,
+    ) -> Result<String, QueryError> {
+        if !self.files.contains_key(&file) {
+            return Err(QueryError::UnknownFile(format!("file#{}", file.0)));
+        }
+        match query {
+            "diagnostics" => Ok(self.diagnostics_json(file)),
+            "hover" => match self.hover(file, offset.unwrap_or(0)) {
+                Some(h) => Ok(format!(
+                    "{{\"label\":\"{}\",\"type\":\"{}\",\"span\":[{},{}],\"markdown\":\"{}\"}}",
+                    json_escape(&h.label),
+                    json_escape(&h.type_str),
+                    h.span.start,
+                    h.span.end,
+                    json_escape(&h.markdown)
+                )),
+                None => Ok("null".to_string()),
+            },
+            "definition" => match self.goto_definition(file, offset.unwrap_or(0)) {
+                Some(loc) => Ok(format!(
+                    "{{\"file\":{},\"start\":{},\"end\":{}}}",
+                    loc.file.0, loc.span.start, loc.span.end
+                )),
+                None => Ok("null".to_string()),
+            },
+            "symbols" => {
+                let syms = self.document_symbols(file);
+                let mut out = String::from("[");
+                for (i, s) in syms.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"name\":\"{}\",\"kind\":\"{:?}\",\"start\":{},\"end\":{}}}",
+                        json_escape(&s.name),
+                        s.kind,
+                        s.span.start,
+                        s.span.end
+                    );
+                }
+                out.push(']');
+                Ok(out)
+            }
+            "completions" => {
+                let items = self.completions(file, offset.unwrap_or(0));
+                let mut out = String::from("[");
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let detail = item
+                        .detail
+                        .as_deref()
+                        .map(|d| format!("\"{}\"", json_escape(d)))
+                        .unwrap_or_else(|| "null".to_string());
+                    let _ = write!(
+                        out,
+                        "{{\"label\":\"{}\",\"kind\":\"{:?}\",\"detail\":{detail}}}",
+                        json_escape(&item.label),
+                        item.kind
+                    );
+                }
+                out.push(']');
+                Ok(out)
+            }
+            "references" => {
+                let locs = self.references(file, offset.unwrap_or(0));
+                let mut out = String::from("[");
+                for (i, loc) in locs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(
+                        out,
+                        "{{\"file\":{},\"start\":{},\"end\":{}}}",
+                        loc.file.0, loc.span.start, loc.span.end
+                    );
+                }
+                out.push(']');
+                Ok(out)
+            }
+            "stats" => {
+                let (updates, hits, checks) = self.stats();
+                Ok(format!(
+                    "{{\"updates\":{updates},\"cache_hits\":{hits},\"checks_run\":{checks}}}"
+                ))
+            }
+            other => Err(QueryError::UnknownQuery(other.to_string())),
+        }
+    }
+
+    fn rebuild_source_map(&mut self, updated_path: &str, updated_text: &str, updated_id: FileId) {
+        let mut sm = SourceMap::new();
+        for idx in 0..self.next_file_id {
+            let fid = FileId(idx);
+            if fid == updated_id {
+                sm.add_file(updated_path.to_string(), updated_text.to_string());
+            } else if let Some(entry) = self.files.get(&fid) {
+                sm.add_file(entry.path.clone(), entry.text.clone());
+            } else {
+                // Keep empty tombstone slot so FileId indices never shift after remove_file.
+                sm.add_file(String::new(), String::new());
+            }
+        }
+        self.source_map = sm;
+    }
+
+    /// Accesses the lowered [`HirModule`] for `file`.
+    pub fn hir(&self, file: FileId) -> Option<&HirModule> {
+        self.files.get(&file).map(|e| &e.hir)
+    }
+
+    /// Accesses the latest [`CheckResult`] for `file`.
+    pub fn check_result(&self, file: FileId) -> Option<&CheckResult> {
+        self.files.get(&file).map(|e| &e.check)
+    }
+
+    /// Accesses the [`FileIndex`] for `file`.
+    pub fn file_index(&self, file: FileId) -> Option<&FileIndex> {
+        self.files.get(&file).map(|e| &e.index)
+    }
+
+    /// Helper returning 1-based `(start_line, start_col), (end_line, end_col)` via `SourceMap`.
+    pub fn span_line_col(&self, span: Span) -> Option<((usize, usize), (usize, usize))> {
+        let sf = self.source_map.get(span.file)?;
+        let (s, e) = sf.span_line_cols(span);
+        Some(((s.line, s.column), (e.line, e.column)))
+    }
+}
+
+fn diff_fingerprints(
+    prev: &FileFingerprints,
+    cur: &FileFingerprints,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut changed_sigs = BTreeSet::new();
+    let mut changed_bodies = BTreeSet::new();
+
+    for (k, cfp) in &cur.defs {
+        match prev.defs.get(k) {
+            None => {
+                changed_sigs.insert(k.clone());
+            }
+            Some(pfp) => {
+                if pfp.sig_hash != cfp.sig_hash {
+                    changed_sigs.insert(k.clone());
+                } else if pfp.body_hash != cfp.body_hash {
+                    changed_bodies.insert(k.clone());
+                }
+            }
+        }
+    }
+    for k in prev.defs.keys() {
+        if !cur.defs.contains_key(k) {
+            changed_sigs.insert(k.clone());
+        }
+    }
+
+    (changed_sigs, changed_bodies)
+}
+
+fn hash_bytes(bytes: &[u8]) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_bytes(bytes);
+    h.finish()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}

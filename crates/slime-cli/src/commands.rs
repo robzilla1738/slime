@@ -1,0 +1,1262 @@
+//! Implementation of all `slime` CLI subcommands wired directly to the
+//! unified 15-crate Slime compiler workspace.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
+use std::time::{Duration, Instant};
+
+use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
+use slime_db::SlimeDb;
+use slime_diagnostics::{
+    render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
+    SourceMap,
+};
+use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
+use slime_interop::{
+    emit_c_header, emit_mjs_wrapper, emit_ts_declarations, evaluate_budgets, format_size_json,
+    format_size_table, parse_elf_size, parse_wasm_size, BudgetDecl, CEmitOptions, SizeReport,
+    TsEmitOptions,
+};
+use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+use slime_lower::{compile_to_gpu, compile_to_interop, compile_to_mir};
+use slime_lsp::LspServer;
+use slime_mir::{verify_all, Module as MirModule, TrapCode, Type as MirType};
+use slime_syntax::ast::ItemKind;
+use slime_syntax::{format_source, parse};
+use slime_vm::{Value, Vm, VmError};
+
+use crate::args::{BuildTarget, RunBackend};
+use crate::templates::ProjectTemplate;
+
+/// Parameters passed to [`cmd_build`].
+pub struct BuildRequest<'a> {
+    /// Input `.slime` source file.
+    pub file: &'a str,
+    /// Target platform (`native`, `web`, or `c`).
+    pub target: BuildTarget,
+    /// Build a reusable library with ABI bindings instead of an executable/app.
+    pub lib: bool,
+    /// Output directory or artifact path.
+    pub out: Option<&'a str>,
+    /// Write emitted LLVM IR `.ll`.
+    pub emit_llvm: bool,
+    /// Write Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
+    pub emit_shaders: bool,
+    /// Bundle web output into a single self-contained `.html` showcase via `tools/bundle_web.mjs`.
+    pub bundle_html: bool,
+    /// Optional raw binary size budget override (KiB).
+    pub budget_kb: Option<f64>,
+    /// Optional gzipped binary size budget override (KiB).
+    pub gzip_budget_kb: Option<f64>,
+    /// Emit RFC 8259 JSON summary.
+    pub json: bool,
+}
+
+pub(crate) fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn module_stem(file: &str) -> String {
+    Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module")
+        .replace('-', "_")
+}
+
+pub(crate) fn read_source(file: &str) -> Result<String, String> {
+    fs::read_to_string(file).map_err(|e| format!("failed to read `{file}`: {e}"))
+}
+
+fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> String {
+    let mut sm = SourceMap::new();
+    sm.add_file(file, source);
+    if json {
+        render_diagnostics_json(diags, &sm)
+    } else {
+        render_diagnostics_human(
+            diags,
+            &sm,
+            RenderConfig {
+                color: ColorMode::Never,
+                tab_width: 4,
+            },
+        )
+    }
+}
+
+pub(crate) fn compile_verified_mir(file: &str, source: &str) -> Result<MirModule, String> {
+    let stem = module_stem(file);
+    let mut mir = compile_to_mir(&stem, source)
+        .map_err(|diags| render_diags(file, source, &diags, false))?;
+    if let Err(m_diags) = verify_all(&mut mir) {
+        let mut msg = String::from("MIR verification failed:\n");
+        for d in &m_diags {
+            let _ = writeln!(msg, "  - {}", d.message);
+        }
+        return Err(msg);
+    }
+    Ok(mir)
+}
+
+fn parse_typed_arg(spec: &str, expected: &MirType) -> Result<Value, String> {
+    let (ty_hint, raw) = match spec.split_once(':') {
+        Some((t, r)) => (Some(t.to_ascii_lowercase()), r),
+        None => (None, spec),
+    };
+    let effective = ty_hint.as_deref().unwrap_or(match expected {
+        MirType::Bool => "bool",
+        MirType::I32 => "i32",
+        MirType::I64 => "i64",
+        MirType::U32 => "u32",
+        MirType::U64 => "u64",
+        MirType::F32 => "f32",
+        MirType::F64 => "f64",
+        _ => return Err(format!("unsupported CLI argument type `{expected:?}` for `{spec}`")),
+    });
+    match effective {
+        "bool" => match raw {
+            "true" | "1" => Ok(Value::Bool(true)),
+            "false" | "0" => Ok(Value::Bool(false)),
+            _ => Err(format!("invalid bool arg `{spec}`")),
+        },
+        "i32" => raw
+            .parse::<i32>()
+            .map(Value::I32)
+            .map_err(|_| format!("invalid i32 arg `{spec}`")),
+        "i64" => raw
+            .parse::<i64>()
+            .map(Value::I64)
+            .map_err(|_| format!("invalid i64 arg `{spec}`")),
+        "u32" => raw
+            .parse::<u32>()
+            .map(Value::U32)
+            .map_err(|_| format!("invalid u32 arg `{spec}`")),
+        "u64" => raw
+            .parse::<u64>()
+            .map(Value::U64)
+            .map_err(|_| format!("invalid u64 arg `{spec}`")),
+        "f32" => raw
+            .parse::<f32>()
+            .map(Value::F32)
+            .map_err(|_| format!("invalid f32 arg `{spec}`")),
+        "f64" => raw
+            .parse::<f64>()
+            .map(Value::F64)
+            .map_err(|_| format!("invalid f64 arg `{spec}`")),
+        other => Err(format!("unsupported arg type hint `{other}` in `{spec}`")),
+    }
+}
+
+fn format_value(val: &Value) -> String {
+    match val {
+        Value::Unit => "()".to_owned(),
+        Value::Bool(v) => v.to_string(),
+        Value::I32(v) => v.to_string(),
+        Value::I64(v) => v.to_string(),
+        Value::U32(v) => v.to_string(),
+        Value::U64(v) => v.to_string(),
+        Value::F32(v) => format!("{v}"),
+        Value::F64(v) => format!("{v}"),
+        other => format!("{other:?}"),
+    }
+}
+
+pub(crate) fn value_to_json(val: &Value) -> String {
+    match val {
+        Value::Unit => "null".to_owned(),
+        Value::Bool(v) => v.to_string(),
+        Value::I32(v) => v.to_string(),
+        Value::I64(v) => v.to_string(),
+        Value::U32(v) => v.to_string(),
+        Value::U64(v) => v.to_string(),
+        Value::F32(v) if v.is_finite() => format!("{v}"),
+        Value::F64(v) if v.is_finite() => format!("{v}"),
+        other => format!("\"{}\"", json_escape(&format!("{other:?}"))),
+    }
+}
+
+fn c_type_for_mir(ty: &MirType) -> Option<&'static str> {
+    match ty {
+        MirType::Unit => Some("void"),
+        MirType::Bool => Some("int8_t"),
+        MirType::I32 => Some("int32_t"),
+        MirType::I64 => Some("int64_t"),
+        MirType::U32 => Some("uint32_t"),
+        MirType::U64 => Some("uint64_t"),
+        MirType::F32 => Some("float"),
+        MirType::F64 => Some("double"),
+        _ => None,
+    }
+}
+
+fn format_c_f64(v: f64) -> String {
+    if v.is_nan() {
+        return "(__builtin_nan(\"\"))".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "(-__builtin_inf())".to_owned()
+        } else {
+            "(__builtin_inf())".to_owned()
+        };
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn format_c_f32(v: f32) -> String {
+    if v.is_nan() {
+        return "(__builtin_nanf(\"\"))".to_owned();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "(-__builtin_inff())".to_owned()
+        } else {
+            "(__builtin_inff())".to_owned()
+        };
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}f")
+    } else {
+        format!("{s}.0f")
+    }
+}
+
+fn build_native_harness(fn_name: &str, params: &[MirType], ret: &MirType, vals: &[Value]) -> Result<String, String> {
+    let ret_c = c_type_for_mir(ret)
+        .ok_or_else(|| format!("native CLI harness does not yet print return type `{ret:?}`"))?;
+    let mut sig_params = Vec::with_capacity(params.len());
+    let mut call_args = Vec::with_capacity(vals.len());
+    for (p, v) in params.iter().zip(vals.iter()) {
+        let ct = c_type_for_mir(p)
+            .ok_or_else(|| format!("native CLI harness does not yet pass param type `{p:?}`"))?;
+        sig_params.push(ct);
+        call_args.push(match v {
+            Value::Bool(b) => if *b { "1".to_owned() } else { "0".to_owned() },
+            Value::I32(n) if *n == i32::MIN => "(-2147483647 - 1)".to_owned(),
+            Value::I32(n) => format!("{n}"),
+            Value::I64(n) if *n == i64::MIN => "(-9223372036854775807LL - 1LL)".to_owned(),
+            Value::I64(n) => format!("{n}LL"),
+            Value::U32(n) => format!("{n}U"),
+            Value::U64(n) => format!("{n}ULL"),
+            Value::F32(f) => format_c_f32(*f),
+            Value::F64(f) => format_c_f64(*f),
+            _ => return Err(format!("unsupported native CLI arg value `{v:?}`")),
+        });
+    }
+    let decl_args = if sig_params.is_empty() {
+        "void".to_owned()
+    } else {
+        sig_params.join(", ")
+    };
+    let call_expr = format!("{fn_name}({})", call_args.join(", "));
+    let body = match ret {
+        MirType::Unit => format!("  {call_expr};\n  puts(\"()\");\n"),
+        MirType::Bool => format!("  printf(\"%s\\n\", {call_expr} ? \"true\" : \"false\");\n"),
+        MirType::I32 => format!("  printf(\"%d\\n\", (int)({call_expr}));\n"),
+        MirType::I64 => format!("  printf(\"%lld\\n\", (long long)({call_expr}));\n"),
+        MirType::U32 => format!("  printf(\"%u\\n\", (unsigned)({call_expr}));\n"),
+        MirType::U64 => format!("  printf(\"%llu\\n\", (unsigned long long)({call_expr}));\n"),
+        MirType::F32 => format!("  printf(\"%.9g\\n\", (double)({call_expr}));\n"),
+        MirType::F64 => format!("  printf(\"%.17g\\n\", {call_expr});\n"),
+        _ => unreachable!(),
+    };
+    Ok(format!(
+        "#include <stdint.h>\n#include <stdio.h>\nextern {ret_c} {fn_name}({decl_args});\nint main(void) {{\n{body}  return 0;\n}}\n"
+    ))
+}
+
+fn is_llvm_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '.'
+}
+
+/// Rename LLVM `@main` definition/calls to `@__slime_user_main` when wrapping
+/// with a C `main(void)` harness that prints the result and returns 0.
+fn rename_llvm_main(llvm_ir: &str) -> String {
+    let mut out = String::with_capacity(llvm_ir.len() + 32);
+    let mut rest = llvm_ir;
+    while let Some(pos) = rest.find("@main") {
+        let prev_ok = rest[..pos]
+            .chars()
+            .next_back()
+            .map(|c| !is_llvm_ident_char(c))
+            .unwrap_or(true);
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        let next_ok = after
+            .chars()
+            .next()
+            .map(|c| !is_llvm_ident_char(c))
+            .unwrap_or(true);
+        if prev_ok && next_ok {
+            out.push_str("@__slime_user_main");
+        } else {
+            out.push_str("@main");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_repo_bundler() -> Option<PathBuf> {
+    let local = PathBuf::from("tools/bundle_web.mjs");
+    if local.exists() {
+        return Some(local);
+    }
+    let manifest_rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tools")
+        .join("bundle_web.mjs");
+    if manifest_rel.exists() {
+        return Some(manifest_rel);
+    }
+    None
+}
+
+fn load_size_report(path: &Path) -> Result<SizeReport, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let label = path.display().to_string();
+    if bytes.starts_with(b"\0asm") {
+        let rep = parse_wasm_size(&bytes).map_err(|e| format!("wasm size parse failed: {e}"))?;
+        Ok(SizeReport::from_wasm(label, &rep))
+    } else if bytes.starts_with(b"\x7fELF") {
+        let rep = parse_elf_size(&bytes).map_err(|e| format!("elf size parse failed: {e}"))?;
+        Ok(SizeReport::from_elf(label, &rep))
+    } else {
+        Err(format!(
+            "`{}` is neither a WebAssembly module nor an ELF binary",
+            path.display()
+        ))
+    }
+}
+
+/// `slime new <name> [--template app|game|lib]`
+pub fn cmd_new(name: &str, template: ProjectTemplate) -> Result<i32, String> {
+    if name.trim().is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
+        return Err(format!("invalid project name `{name}`"));
+    }
+    let dir = Path::new(name);
+    if dir.exists() {
+        return Err(format!("directory `{name}` already exists"));
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create `{name}`: {e}"))?;
+    fs::write(dir.join("slime.toml"), template.manifest(name))
+        .map_err(|e| format!("failed to write slime.toml: {e}"))?;
+    fs::write(dir.join(".gitignore"), ProjectTemplate::gitignore())
+        .map_err(|e| format!("failed to write .gitignore: {e}"))?;
+    let entry = template.entry_file();
+    fs::write(dir.join(entry), template.source(name))
+        .map_err(|e| format!("failed to write {entry}: {e}"))?;
+    println!("Created Slime project `{name}` ({entry}).");
+    Ok(0)
+}
+
+/// `slime check <file> [--json]`
+pub fn cmd_check(file: &str, json: bool) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let mut db = SlimeDb::new();
+    let report = db.set_file(file, &source);
+    let diags = db.diagnostics(report.file);
+    let has_errors = diags
+        .iter()
+        .any(|d| d.severity == slime_diagnostics::Severity::Error);
+    if json {
+        println!("{}", db.diagnostics_json(report.file));
+    } else if !diags.is_empty() {
+        eprint!("{}", render_diags(file, &source, &diags, false));
+    } else {
+        println!("ok: {file} (0 errors, 0 warnings)");
+    }
+    Ok(if has_errors { 1 } else { 0 })
+}
+
+/// `slime fmt <file> [--check]`
+pub fn cmd_fmt(file: &str, check: bool) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let formatted = format_source(&source).map_err(|diags| render_diags(file, &source, &diags, false))?;
+    if check {
+        if formatted == source {
+            println!("ok: {file} is formatted");
+            return Ok(0);
+        }
+        eprintln!("diff: {file} requires formatting");
+        return Ok(1);
+    }
+    if formatted != source {
+        fs::write(file, formatted).map_err(|e| format!("failed to write `{file}`: {e}"))?;
+        println!("formatted: {file}");
+    } else {
+        println!("unchanged: {file}");
+    }
+    Ok(0)
+}
+
+/// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]`
+pub fn cmd_run(
+    file: &str,
+    func_opt: Option<&str>,
+    raw_args: &[String],
+    backend: RunBackend,
+    json: bool,
+) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let mir = compile_verified_mir(file, &source)?;
+    let target_name = match func_opt {
+        Some(n) => n.to_owned(),
+        None => {
+            if mir.func_by_name("main").is_some() {
+                "main".to_owned()
+            } else {
+                mir.functions
+                    .iter()
+                    .find(|f| f.param_count == 0 && f.gpu_stage.is_none())
+                    .map(|f| f.name.clone())
+                    .ok_or_else(|| "no `main` or 0-arg function found (specify `--fn <name>`)".to_owned())?
+            }
+        }
+    };
+    let func = mir
+        .func_by_name(&target_name)
+        .ok_or_else(|| format!("function `{target_name}` not found in `{file}`"))?;
+    if raw_args.len() != func.param_count {
+        return Err(format!(
+            "function `{target_name}` expects {} arg(s), got {}",
+            func.param_count,
+            raw_args.len()
+        ));
+    }
+    let param_tys: Vec<MirType> = func
+        .locals
+        .iter()
+        .take(func.param_count)
+        .map(|l| l.ty.clone())
+        .collect();
+    let ret_ty = func.ret_ty.clone();
+    let mut vals = Vec::with_capacity(raw_args.len());
+    for (spec, ty) in raw_args.iter().zip(param_tys.iter()) {
+        vals.push(parse_typed_arg(spec, ty)?);
+    }
+
+    let start = Instant::now();
+    let (backend_name, val_str, val_json) = match backend {
+        RunBackend::Vm => {
+            let mut vm = Vm::new(&mir);
+            match vm.call_by_name(&target_name, vals) {
+                Ok(v) => ("vm", format_value(&v), value_to_json(&v)),
+                Err(VmError::Trap { code, message, .. }) => {
+                    return Err(format!("vm trap {code:?} ({}): {message}", code as u32));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        RunBackend::Jit => {
+            let mut session = LiveSession::new(
+                mir,
+                JitOptions {
+                    verify_mode: VerifyMode::Full,
+                    ..JitOptions::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let v = session.call_by_name(&target_name, vals).map_err(|e| e.to_string())?;
+            ("jit", format_value(&v), value_to_json(&v))
+        }
+        RunBackend::Native => {
+            let (entry_sym, ir_owned);
+            let opts = CodegenOptions {
+                target: Target::Native,
+                opt_level: OptLevel::O3,
+                ..CodegenOptions::default()
+            };
+            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            if target_name == "main" {
+                entry_sym = "__slime_user_main";
+                ir_owned = rename_llvm_main(&emitted.llvm_ir);
+            } else {
+                entry_sym = target_name.as_str();
+                ir_owned = emitted.llvm_ir;
+            }
+            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals)?;
+            let bin = std::env::temp_dir().join(format!(
+                "slime_run_{}_{}",
+                module_stem(file),
+                std::process::id()
+            ));
+            let _ = compile_native(&ir_owned, &bin, &opts, Some(&harness))
+                .map_err(|e| e.to_string())?;
+            let out_res = ProcessCommand::new(&bin).output();
+            let _ = fs::remove_file(&bin);
+            let out = out_res.map_err(|e| format!("failed to execute native binary: {e}"))?;
+            if !out.status.success() {
+                let code = out.status.code().unwrap_or(1);
+                if code >= 100 {
+                    return Err(format!(
+                        "native trap code {} ({:?})",
+                        code - 100,
+                        TrapCode::from_u32((code - 100) as u32)
+                    ));
+                }
+                return Err(format!(
+                    "native run failed (exit {code}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let is_json_num = !s.starts_with('+') && s.parse::<f64>().is_ok_and(f64::is_finite);
+            let js = if is_json_num || s == "true" || s == "false" || s == "null" {
+                s.clone()
+            } else {
+                format!("\"{}\"", json_escape(&s))
+            };
+            ("native", s, js)
+        }
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    if json {
+        println!(
+            "{{\"backend\":\"{backend_name}\",\"fn\":\"{}\",\"result\":{val_json},\"elapsed_ms\":{elapsed_ms:.3}}}",
+            json_escape(&target_name)
+        );
+    } else {
+        println!("{val_str}");
+    }
+    Ok(0)
+}
+
+/// `slime test <file> [--filter PAT] [--json]`
+pub fn cmd_test(file: &str, filter: Option<&str>, json: bool) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let parsed = parse(FileId(0), &source);
+    if parsed.diagnostics.has_errors() {
+        eprint!("{}", render_diags(file, &source, parsed.diagnostics.as_slice(), json));
+        return Ok(1);
+    }
+
+    // Build idx -> human-readable test name map straight from the AST.
+    let ast_names: Vec<String> = parsed
+        .module
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Test(t) => Some(t.name.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // Lower via `slime-lower`'s real `lower_tests()` (preserves `?`, `Result`, and `provide { ... }`).
+    let mir = compile_verified_mir(file, &source)?;
+    let mut tests: Vec<(String, String)> = Vec::new();
+    for f in &mir.functions {
+        if !f.name.starts_with("__test_") {
+            continue;
+        }
+        let idx = f
+            .name
+            .strip_prefix("__test_")
+            .and_then(|s| s.split('_').next())
+            .and_then(|n| n.parse::<usize>().ok());
+        let label = idx
+            .and_then(|i| ast_names.get(i).cloned())
+            .unwrap_or_else(|| f.name.clone());
+        if let Some(pat) = filter {
+            if !label.contains(pat) {
+                continue;
+            }
+        }
+        tests.push((label, f.name.clone()));
+    }
+
+    if tests.is_empty() {
+        if json {
+            println!("{{\"file\":\"{}\",\"passed\":0,\"failed\":0,\"tests\":[]}}", json_escape(file));
+        } else {
+            println!("running 0 tests in {file}");
+        }
+        return Ok(0);
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut results_json = String::from("[");
+    let total_start = Instant::now();
+
+    for (i, (test_name, fn_name)) in tests.iter().enumerate() {
+        let t0 = Instant::now();
+        let mut vm = Vm::new(&mir);
+        let mut caps = TestCaps {
+            replay: slime_replay::ReplayCapabilityProvider::new(&mir),
+        };
+        let outcome = vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (ok, err_msg) = match outcome {
+            Ok(_) => {
+                passed += 1;
+                (true, None)
+            }
+            Err(e) => {
+                failed += 1;
+                (false, Some(e.to_string()))
+            }
+        };
+        if !json {
+            if ok {
+                println!("test {test_name} ... ok ({ms:.2} ms)");
+            } else {
+                println!("test {test_name} ... FAILED ({ms:.2} ms): {}", err_msg.as_deref().unwrap_or(""));
+            }
+        }
+        if i > 0 {
+            results_json.push(',');
+        }
+        let err_json = err_msg
+            .as_deref()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .unwrap_or_else(|| "null".to_owned());
+        let _ = write!(
+            results_json,
+            "{{\"name\":\"{}\",\"passed\":{ok},\"elapsed_ms\":{ms:.3},\"error\":{err_json}}}",
+            json_escape(test_name)
+        );
+    }
+    results_json.push(']');
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+    if json {
+        println!(
+            "{{\"file\":\"{}\",\"passed\":{passed},\"failed\":{failed},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
+            json_escape(file)
+        );
+    } else {
+        println!("test result: {passed} passed; {failed} failed ({total_ms:.2} ms)");
+    }
+    Ok(if failed == 0 { 0 } else { 1 })
+}
+
+fn try_compile_shaders(file: &str, source: &str) -> Result<Option<slime_gpu::CompiledGpuBundle>, String> {
+    let gpu_mod = match compile_to_gpu(&module_stem(file), source) {
+        Ok(g) => g,
+        Err(diags) => {
+            if diags.is_empty() {
+                return Ok(None);
+            }
+            return Err(render_diags(file, source, &diags, false));
+        }
+    };
+    if !gpu_mod.functions.iter().any(|f| f.stage.is_some()) {
+        return Ok(None);
+    }
+    compile_gpu_module(&gpu_mod, &BackendLimits::default(), &CompileOptions::default())
+        .map(Some)
+        .map_err(|e| format!("shader compile failed: {e}"))
+}
+
+fn interop_module_name(stem: &str) -> String {
+    let mut cleaned: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with(|c: char| c.is_ascii_digit()) {
+        cleaned.insert_str(0, "slime_");
+    }
+    cleaned
+}
+
+fn try_compile_interop(file: &str, source: &str) -> Result<Option<slime_interop::ExportModule>, String> {
+    let name = interop_module_name(&module_stem(file));
+    let interop = match compile_to_interop(&name, source) {
+        Ok(m) => m,
+        Err(diags) => {
+            if diags.is_empty() {
+                return Ok(None);
+            }
+            return Err(render_diags(file, source, &diags, false));
+        }
+    };
+    if interop.functions.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(interop))
+    }
+}
+
+/// `slime build <file> ...`
+pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
+    let source = read_source(req.file)?;
+    let stem = module_stem(req.file);
+    let mir = compile_verified_mir(req.file, &source)?;
+    let out_dir = PathBuf::from(req.out.unwrap_or("dist"));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+
+    let interop_opt = try_compile_interop(req.file, &source)?;
+    let mut export_aliases = Vec::new();
+    let mut wasm_exports = Vec::new();
+    if let Some(ref em) = interop_opt {
+        for f in &em.functions {
+            if f.export_symbol != f.name {
+                export_aliases.push((f.name.clone(), f.export_symbol.clone()));
+            } else {
+                wasm_exports.push(f.name.clone());
+            }
+        }
+    } else if req.target == BuildTarget::Web {
+        for f in &mir.functions {
+            if f.gpu_stage.is_none() && f.needs.is_empty() {
+                wasm_exports.push(f.name.clone());
+            }
+        }
+    }
+
+    let mut budget = interop_opt
+        .as_ref()
+        .map(|em| em.budget.clone())
+        .unwrap_or_default();
+    if let Some(b) = req.budget_kb {
+        budget.max_binary_kb = Some(b);
+    } else if budget.max_binary_kb.is_none() {
+        budget.max_binary_kb = mir.budget_binary_kb.map(f64::from);
+    }
+    if let Some(g) = req.gzip_budget_kb {
+        budget.max_gzip_kb = Some(g);
+    }
+
+    let mut artifacts: Vec<String> = Vec::new();
+    let shaders = if req.emit_shaders || req.bundle_html || req.target == BuildTarget::Web {
+        try_compile_shaders(req.file, &source)?
+    } else {
+        None
+    };
+
+    let mut wgsl_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    if let Some(ref bundle) = shaders {
+        let wp = out_dir.join(format!("{stem}.wgsl"));
+        let mp = out_dir.join(format!("{stem}.manifest.json"));
+        fs::write(&wp, &bundle.shaders.wgsl)
+            .map_err(|e| format!("failed to write {}: {e}", wp.display()))?;
+        fs::write(&mp, bundle.manifest.to_json())
+            .map_err(|e| format!("failed to write {}: {e}", mp.display()))?;
+        artifacts.push(wp.display().to_string());
+        artifacts.push(mp.display().to_string());
+        wgsl_path = Some(wp);
+        manifest_path = Some(mp);
+        if req.emit_shaders {
+            let spv = out_dir.join(format!("{stem}.spv"));
+            let msl = out_dir.join(format!("{stem}.msl"));
+            let hlsl = out_dir.join(format!("{stem}.hlsl"));
+            fs::write(&spv, bundle.shaders.spirv_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", spv.display()))?;
+            fs::write(&msl, &bundle.shaders.msl)
+                .map_err(|e| format!("failed to write {}: {e}", msl.display()))?;
+            fs::write(&hlsl, &bundle.shaders.hlsl)
+                .map_err(|e| format!("failed to write {}: {e}", hlsl.display()))?;
+            artifacts.push(spv.display().to_string());
+            artifacts.push(msl.display().to_string());
+            artifacts.push(hlsl.display().to_string());
+        }
+    }
+
+    let primary_path = match (req.target, req.lib) {
+        (BuildTarget::Web, _) => {
+            let opts = CodegenOptions {
+                target: Target::Wasm32,
+                opt_level: OptLevel::Oz,
+                wasm_exports,
+                export_aliases,
+                ..CodegenOptions::default()
+            };
+            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            if req.emit_llvm {
+                let ll = out_dir.join(format!("{stem}.ll"));
+                fs::write(&ll, &emitted.llvm_ir)
+                    .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+                artifacts.push(ll.display().to_string());
+            }
+            let wasm_out = out_dir.join(format!("{stem}.wasm"));
+            let _ = compile_wasm(&emitted.llvm_ir, &wasm_out, &opts).map_err(|e| e.to_string())?;
+            artifacts.push(wasm_out.display().to_string());
+
+            if req.lib {
+                if let Some(ref em) = interop_opt {
+                    let ts_opts = TsEmitOptions::default();
+                    let dts = emit_ts_declarations(em, &ts_opts).map_err(|e| e.to_string())?;
+                    let mjs = emit_mjs_wrapper(em, &ts_opts).map_err(|e| e.to_string())?;
+                    let dts_path = out_dir.join(format!("{stem}.d.ts"));
+                    let mjs_path = out_dir.join(format!("{stem}.mjs"));
+                    fs::write(&dts_path, dts)
+                        .map_err(|e| format!("failed to write {}: {e}", dts_path.display()))?;
+                    fs::write(&mjs_path, mjs)
+                        .map_err(|e| format!("failed to write {}: {e}", mjs_path.display()))?;
+                    artifacts.push(dts_path.display().to_string());
+                    artifacts.push(mjs_path.display().to_string());
+                }
+            }
+
+            if req.bundle_html {
+                let bundler = find_repo_bundler()
+                    .ok_or_else(|| "could not locate tools/bundle_web.mjs".to_owned())?;
+                let html_out = out_dir.join(format!("{stem}.html"));
+                let mut cmd = ProcessCommand::new("node");
+                cmd.arg(bundler)
+                    .arg("--wasm")
+                    .arg(&wasm_out)
+                    .arg("--bundle-html")
+                    .arg(&html_out)
+                    .arg("--title")
+                    .arg(&stem);
+                if let Some(ref wp) = wgsl_path {
+                    cmd.arg("--wgsl").arg(wp);
+                }
+                if let Some(ref mp) = manifest_path {
+                    cmd.arg("--manifest").arg(mp);
+                }
+                let status = cmd
+                    .output()
+                    .map_err(|e| format!("failed to run tools/bundle_web.mjs: {e}"))?;
+                if !status.status.success() {
+                    return Err(format!(
+                        "bundle_web.mjs failed:\n{}",
+                        String::from_utf8_lossy(&status.stderr)
+                    ));
+                }
+                artifacts.push(html_out.display().to_string());
+            }
+            wasm_out
+        }
+        (BuildTarget::C, _) | (BuildTarget::Native, true) => {
+            let opts = CodegenOptions {
+                target: Target::Native,
+                opt_level: OptLevel::O3,
+                export_aliases,
+                ..CodegenOptions::default()
+            };
+            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let lib_ir = {
+                let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
+                let mut replaced = false;
+                for line in emitted.llvm_ir.lines() {
+                    if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
+                        out_ir.push_str(
+                            "declare void @_exit(i32) noreturn nounwind\n\
+                             define weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
+                             entry:\n\
+                               call void @_exit(i32 %code)\n\
+                               unreachable\n\
+                             }\n",
+                        );
+                        replaced = true;
+                    } else {
+                        out_ir.push_str(line);
+                        out_ir.push('\n');
+                    }
+                }
+                out_ir
+            };
+            let ll = out_dir.join(format!("{stem}.ll"));
+            fs::write(&ll, &lib_ir)
+                .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+            let obj_out = out_dir.join(format!("lib{stem}.o"));
+            let output = ProcessCommand::new("clang")
+                .args(["-O3", "-fPIC", "-c", "-x", "ir"])
+                .arg(&ll)
+                .arg("-o")
+                .arg(&obj_out)
+                .output()
+                .map_err(|e| format!("failed to invoke clang: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "clang object build failed:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            if !req.emit_llvm {
+                let _ = fs::remove_file(&ll);
+            } else {
+                artifacts.push(ll.display().to_string());
+            }
+            artifacts.push(obj_out.display().to_string());
+
+            let archive_out = out_dir.join(format!("lib{stem}.a"));
+            let ar_out = ProcessCommand::new("ar")
+                .arg("rcs")
+                .arg(&archive_out)
+                .arg(&obj_out)
+                .output()
+                .map_err(|e| format!("failed to invoke `ar`: {e}"))?;
+            if !ar_out.status.success() {
+                return Err(format!(
+                    "`ar rcs` failed:\n{}",
+                    String::from_utf8_lossy(&ar_out.stderr)
+                ));
+            }
+            artifacts.push(archive_out.display().to_string());
+
+            if let Some(ref em) = interop_opt {
+                let hdr = emit_c_header(em, &CEmitOptions::default()).map_err(|e| e.to_string())?;
+                let hdr_path = out_dir.join(format!("{stem}.h"));
+                fs::write(&hdr_path, hdr)
+                    .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
+                artifacts.push(hdr_path.display().to_string());
+            }
+            obj_out
+        }
+        (BuildTarget::Native, false) => {
+            let opts = CodegenOptions {
+                target: Target::Native,
+                opt_level: OptLevel::O3,
+                export_aliases,
+                ..CodegenOptions::default()
+            };
+            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            if req.emit_llvm {
+                let ll = out_dir.join(format!("{stem}.ll"));
+                fs::write(&ll, &emitted.llvm_ir)
+                    .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+                artifacts.push(ll.display().to_string());
+            }
+            let bin_out = out_dir.join(&stem);
+            let (ir_for_link, harness) = if let Some(main_fn) = mir.func_by_name("main") {
+                if main_fn.param_count == 0 {
+                    let ptys: Vec<MirType> = Vec::new();
+                    (
+                        rename_llvm_main(&emitted.llvm_ir),
+                        build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[])?,
+                    )
+                } else {
+                    (
+                        rename_llvm_main(&emitted.llvm_ir),
+                        "int main(void) { return 0; }\n".to_owned(),
+                    )
+                }
+            } else {
+                (emitted.llvm_ir, "int main(void) { return 0; }\n".to_owned())
+            };
+            let _ = compile_native(&ir_for_link, &bin_out, &opts, Some(&harness))
+                .map_err(|e| e.to_string())?;
+            artifacts.push(bin_out.display().to_string());
+            bin_out
+        }
+    };
+
+    let size_rep = load_size_report(&primary_path)?;
+    if size_rep.gzip_bytes.is_none() && req.gzip_budget_kb.is_none() {
+        budget.max_gzip_kb = None;
+    }
+    let budget_outcome = evaluate_budgets(&size_rep, &budget);
+    if req.json {
+        let size_json = format_size_json(&size_rep, &budget);
+        let arts = artifacts
+            .iter()
+            .map(|a| format!("\"{}\"", json_escape(a)))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{{\"ok\":{},\"artifacts\":[{arts}],\"size\":{size_json}}}",
+            budget_outcome.passed
+        );
+    } else {
+        println!("Built {} artifact(s):", artifacts.len());
+        for a in &artifacts {
+            println!("  {a}");
+        }
+        println!();
+        print!("{}", format_size_table(&size_rep, &budget));
+    }
+    Ok(if budget_outcome.passed { 0 } else { 1 })
+}
+
+/// `slime size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]`
+pub fn cmd_size(
+    binary: &str,
+    budget_kb: Option<f64>,
+    gzip_budget_kb: Option<f64>,
+    json: bool,
+) -> Result<i32, String> {
+    let report = load_size_report(Path::new(binary))?;
+    let budget = BudgetDecl {
+        max_binary_kb: budget_kb,
+        max_gzip_kb: gzip_budget_kb,
+        max_code_kb: None,
+    };
+    let outcome = evaluate_budgets(&report, &budget);
+    if json {
+        println!("{}", format_size_json(&report, &budget));
+    } else {
+        print!("{}", format_size_table(&report, &budget));
+    }
+    Ok(if outcome.passed { 0 } else { 1 })
+}
+
+/// `slime inspect draw <file> [--json]`
+pub fn cmd_inspect_draw(file: &str, json: bool) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let gpu_mod = compile_to_gpu(&module_stem(file), &source)
+        .map_err(|diags| render_diags(file, &source, &diags, json))?;
+    let bundle = compile_gpu_module(&gpu_mod, &BackendLimits::default(), &CompileOptions::default())
+        .map_err(|e| format!("GPU compile failed: {e}"))?;
+    let manifest_json = bundle.manifest.to_json();
+    let wgsl_bytes = bundle.shaders.wgsl.len();
+    let spv_words = bundle.shaders.spirv_words.len();
+    let msl_bytes = bundle.shaders.msl.len();
+    let hlsl_bytes = bundle.shaders.hlsl.len();
+    let upload_100k = bundle.manifest.logical_vertex_upload_bytes(100_000);
+
+    if json {
+        println!(
+            "{{\"manifest\":{manifest_json},\"shaders\":{{\"wgsl_bytes\":{wgsl_bytes},\"spirv_words\":{spv_words},\"msl_bytes\":{msl_bytes},\"hlsl_bytes\":{hlsl_bytes}}},\"upload_100k_bytes\":{upload_100k}}}"
+        );
+    } else {
+        println!("Draw Inspection: {} ({file})", bundle.manifest.module_name);
+        println!(
+            "  Shaders: WGSL {wgsl_bytes} B | SPIR-V {spv_words} words | MSL {msl_bytes} B | HLSL {hlsl_bytes} B"
+        );
+        println!(
+            "  Active vertex row stride: {} B ({:.2} MB per 100k instances)",
+            bundle.manifest.active_vertex_row_bytes(),
+            upload_100k as f64 / 1_000_000.0
+        );
+        for u in &bundle.manifest.uniforms {
+            println!(
+                "  @uniform {} (@group({}) @binding({})): {} B (align {})",
+                u.name, u.group, u.binding, u.byte_size, u.align
+            );
+        }
+        for c in &bundle.manifest.vertex_columns {
+            let state = if c.active { "active" } else { "PRUNED" };
+            let loc = c
+                .location
+                .map(|l| format!("@location({l})"))
+                .unwrap_or_else(|| "-".to_owned());
+            println!(
+                "  SoA {}.{} [{state}] {loc} {} ({} B)",
+                c.table_name,
+                c.column_name,
+                c.format.unwrap_or("-"),
+                c.stride_bytes
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// `slime query <file> <kind> [--offset N] [--json]`
+pub fn cmd_query(file: &str, query: &str, offset: Option<u32>, _json: bool) -> Result<i32, String> {
+    let source = read_source(file)?;
+    let mut db = SlimeDb::new();
+    let report = db.set_file(file, &source);
+    let out = db
+        .query_json(query, report.file, offset)
+        .map_err(|e| format!("query failed: {e:?}"))?;
+    println!("{out}");
+    Ok(0)
+}
+
+/// `slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]`
+pub fn cmd_dev(
+    file: &str,
+    func_opt: Option<&str>,
+    once: bool,
+    max_reloads: usize,
+    json: bool,
+) -> Result<i32, String> {
+    let mut source = read_source(file)?;
+    let mut db = SlimeDb::new();
+    let _ = db.set_file(file, &source);
+
+    let init_t = Instant::now();
+    let mir = compile_verified_mir(file, &source)?;
+    let mut session = LiveSession::new(
+        mir.clone(),
+        JitOptions {
+            verify_mode: VerifyMode::Full,
+            ..JitOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
+    let gpu_ok = try_compile_shaders(file, &source)?.is_some();
+
+    let initial_val = if let Some(fn_name) = func_opt {
+        let v = session
+            .call_by_name(fn_name, Vec::new())
+            .map_err(|e| e.to_string())?;
+        Some(v)
+    } else {
+        None
+    };
+
+    if json {
+        let v_json = initial_val
+            .as_ref()
+            .map(value_to_json)
+            .unwrap_or_else(|| "null".to_owned());
+        println!(
+            "{{\"event\":\"ready\",\"file\":\"{}\",\"init_ms\":{init_ms:.3},\"gpu_shaders\":{gpu_ok},\"result\":{v_json}}}",
+            json_escape(file)
+        );
+    } else {
+        println!(
+            "slime dev ready: {file} ({init_ms:.2} ms, gpu_shaders={gpu_ok}{})",
+            initial_val
+                .as_ref()
+                .map(|v| format!(", result={}", format_value(v)))
+                .unwrap_or_default()
+        );
+    }
+
+    if once {
+        return Ok(0);
+    }
+
+    let mut reloads = 0usize;
+    loop {
+        std::thread::sleep(Duration::from_millis(120));
+        let Ok(next_src) = fs::read_to_string(file) else {
+            continue;
+        };
+        if next_src == source {
+            continue;
+        }
+        source = next_src;
+        let rep = db.set_file(file, &source);
+        let diags = db.diagnostics(rep.file);
+        if diags
+            .iter()
+            .any(|d| d.severity == slime_diagnostics::Severity::Error)
+        {
+            if json {
+                println!(
+                    "{{\"event\":\"error\",\"diagnostics\":{}}}",
+                    db.diagnostics_json(rep.file)
+                );
+            } else {
+                eprint!("{}", render_diags(file, &source, &diags, false));
+            }
+            continue;
+        }
+
+        let t0 = Instant::now();
+        let next_mir = match compile_verified_mir(file, &source) {
+            Ok(m) => m,
+            Err(err) => {
+                if json {
+                    println!(
+                        "{{\"event\":\"error\",\"message\":\"{}\"}}",
+                        json_escape(&err)
+                    );
+                } else {
+                    eprintln!("reload rejected (keeping active version): {err}");
+                }
+                continue;
+            }
+        };
+
+        let mut swapped = 0usize;
+        let mut swap_failed = false;
+        for f in &next_mir.functions {
+            if session
+                .hot_swap_by_name(&f.name, f.clone())
+                .is_ok()
+            {
+                swapped += 1;
+            } else {
+                swap_failed = true;
+            }
+        }
+        let mut fallback_reset = false;
+        if swap_failed {
+            if let Ok(fresh) = LiveSession::new(
+                next_mir,
+                JitOptions {
+                    verify_mode: VerifyMode::Full,
+                    ..JitOptions::default()
+                },
+            ) {
+                session = fresh;
+                fallback_reset = true;
+            }
+        }
+        let reload_gpu = matches!(try_compile_shaders(file, &source), Ok(Some(_)));
+        let reload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let val = func_opt.and_then(|n| session.call_by_name(n, Vec::new()).ok());
+        reloads += 1;
+
+        if json {
+            let v_json = val
+                .as_ref()
+                .map(value_to_json)
+                .unwrap_or_else(|| "null".to_owned());
+            println!(
+                "{{\"event\":\"reload\",\"reload\":{reloads},\"swapped\":{swapped},\"fallback_reset\":{fallback_reset},\"reload_ms\":{reload_ms:.3},\"gpu_shaders\":{reload_gpu},\"result\":{v_json}}}"
+            );
+        } else {
+            let reset_note = if fallback_reset { ", fallback_reset=true" } else { "" };
+            println!(
+                "reloaded #{reloads}: {swapped} fn(s) hot-swapped in {reload_ms:.2} ms (gpu_shaders={reload_gpu}{reset_note}{})",
+                val.as_ref()
+                    .map(|v| format!(", result={}", format_value(v)))
+                    .unwrap_or_default()
+            );
+        }
+        if max_reloads > 0 && reloads >= max_reloads {
+            break;
+        }
+    }
+    Ok(0)
+}
+
+/// `slime lsp`
+pub fn cmd_lsp() -> Result<i32, String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut server = LspServer::new();
+    server
+        .serve(&mut reader, &mut writer)
+        .map_err(|e| format!("slime lsp error: {e}"))
+}
+
+struct TestCaps<'m> {
+    replay: slime_replay::ReplayCapabilityProvider<'m>,
+}
+
+impl slime_vm::CapabilityProvider for TestCaps<'_> {
+    fn call(&mut self, cap: &str, method: &str, args: &[Value]) -> Result<Value, TrapCode> {
+        if cap == "Replay" {
+            return self.replay.call(cap, method, args);
+        }
+        if cap == "Gpu" {
+            return Ok(Value::Unit);
+        }
+        Err(TrapCode::MissingCapability)
+    }
+}
+

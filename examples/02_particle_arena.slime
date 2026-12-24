@@ -1,0 +1,232 @@
+//! Flagship unified CPU + GPU particle arena demonstrating SoA table<T>,
+//! safe disjoint collisions (for_each_pair_mut), stable compaction (retain_mut),
+//! @no_alloc enforcement, shared CPU/GPU structs and helpers, @gpu shaders,
+//! opt-in @world/@step/@render/@params, capabilities, and hard budgets.
+
+@!budget(binary_kb <= 512)
+
+@copy
+pub struct Camera {
+    pub view_proj: mat4,
+    pub time: f32,
+}
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+    pub color: vec4,
+}
+
+@copy
+pub struct Enemy {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub radius: f32 where self > 0.0,
+    pub hp: u32,
+}
+
+@copy
+struct ParticleVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) uv: vec2,
+    @location(1) color: vec4,
+}
+
+@copy
+struct SimUniform {
+    dt: f32,
+    count: u32,
+}
+
+@params
+pub struct ArenaParams {
+    pub gravity: f32 = 9.8,
+    pub drag: f32 = 0.99,
+    pub fixed_dt: f32 = 1.0 / 60.0,
+}
+
+@copy
+pub struct ArenaInput {
+    pub fire: bool = false,
+    pub aim: vec2 = vec2(0.0, 1.0),
+}
+
+@world
+pub struct Arena {
+    pub particles: table<Particle>,
+    pub enemies: table<Enemy>,
+    pub camera: Camera,
+    pub score: u32,
+}
+
+impl Arena {
+    pub fn new(max_particles: usize, max_enemies: usize) -> Arena {
+        Arena {
+            particles: table.<Particle>.with_capacity(max_particles),
+            enemies: table.<Enemy>.with_capacity(max_enemies),
+            camera: Camera {
+                view_proj: mat4.identity(),
+                time: 0.0,
+            },
+            score: 0u32,
+        }
+    }
+}
+
+/// Shared pure helper compiled for both CPU code and @gpu shaders.
+@no_alloc
+fn fade_color(color: vec4, opacity: f32) -> vec4 {
+    vec4(color.rgb, clamp(color.a * opacity, 0.0, 1.0))
+}
+
+@no_alloc
+fn resolve_enemy_pair(mut a: Enemy, mut b: Enemy) {
+    let delta = b.pos - a.pos
+    let dist_sq = delta.len_sq()
+    let min_dist = a.radius + b.radius
+    if dist_sq > 0.0001 && dist_sq < min_dist * min_dist {
+        let dist = dist_sq.sqrt()
+        let push = delta * ((min_dist - dist) * 0.5 / dist)
+        a.pos -= push
+        b.pos += push
+    }
+}
+
+@no_alloc
+fn step_simulation(mut arena: Arena, input: ArenaInput, params: ArenaParams) {
+    let dt = params.fixed_dt
+    arena.camera.time += dt
+
+    if input.fire {
+        let spark = Particle {
+            pos: vec2(0.0, 0.0),
+            vel: input.aim.normalize() * 120.0,
+            life: 1.0,
+            color: vec4(0.4, 1.0, 0.6, 1.0),
+        }
+        let _ = arena.particles.try_insert(spark)
+    }
+
+    // Disjoint mutable access to every unordered enemy pair (zero aliasing).
+    arena.enemies.for_each_pair_mut(|mut a, mut b| {
+        resolve_enemy_pair(mut a, mut b)
+    })
+
+    // Cross-table collision between distinct tables is permitted directly.
+    for _, mut p in arena.particles {
+        for _, mut e in arena.enemies {
+            let hit_r = e.radius + 2.0
+            if (p.pos - e.pos).len_sq() <= hit_r * hit_r && e.hp > 0u32 {
+                e.hp = e.hp.saturating_sub(1u32)
+                p.life = 0.0
+                if e.hp == 0u32 {
+                    arena.score = arena.score.saturating_add(10u32)
+                }
+            }
+        }
+    }
+
+    // Structural removal uses retain_mut (never remove inside a for loop).
+    arena.particles.retain_mut(|mut p| {
+        p.vel.y -= params.gravity * dt
+        p.vel = p.vel * params.drag
+        p.pos += p.vel * dt
+        p.life = max(0.0, p.life - dt)
+        p.life > 0.0
+    })
+
+    arena.enemies.retain_mut(|mut e| {
+        e.pos += e.vel * dt
+        e.hp > 0u32
+    })
+}
+
+@step
+pub fn update(mut arena: Arena, input: ArenaInput, params: ArenaParams) {
+    step_simulation(mut arena, input, params)
+}
+
+@gpu(vertex)
+fn particle_vert(
+    p: Particle,
+    @uniform cam: Camera,
+    @builtin(vertex_index) vi: u32,
+) -> ParticleVarying {
+    let corners = [
+        vec2(-1.0, -1.0),
+        vec2(1.0, -1.0),
+        vec2(-1.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let uv = corners[vi % 4u32]
+    let world_pos = p.pos + uv * 4.0
+    ParticleVarying {
+        clip_pos: cam.view_proj * vec4(world_pos, 0.0, 1.0),
+        uv,
+        color: fade_color(p.color, clamp(p.life, 0.0, 1.0)),
+    }
+}
+
+@gpu(fragment)
+fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
+    let edge = clamp(1.0 - input.uv.len_sq(), 0.0, 1.0)
+    fade_color(input.color, edge)
+}
+
+@gpu(compute)
+@workgroup_size(64, 1, 1)
+fn advect_particles(
+    @builtin(global_invocation_id) gid: vec3u,
+    @uniform cfg: SimUniform,
+    @storage(read_write) pos: [vec2],
+    @storage(read) vel: [vec2],
+) {
+    let i = gid.x
+    if i >= cfg.count {
+        return
+    }
+    pos[i] = pos[i] + vel[i] * cfg.dt
+}
+
+@budget(frame_ms <= 8.0)
+@render
+pub fn draw(arena: Arena) needs { Gpu } {
+    Gpu.draw_instanced(particle_vert, particle_frag, arena.particles, arena.camera)
+}
+
+test "particles expire and enemies separate deterministically" {
+    provide { Gpu.Null } {
+        let mut arena = Arena.new(64, 16)
+        let params = ArenaParams {
+            gravity: 9.8,
+            drag: 0.99,
+            fixed_dt: 1.0 / 60.0,
+        }
+        let id_a = arena.enemies.insert(Enemy {
+            pos: vec2(100.0, 0.0),
+            vel: vec2(0.0, 0.0),
+            radius: 10.0,
+            hp: 5u32,
+        })
+        let id_b = arena.enemies.insert(Enemy {
+            pos: vec2(105.0, 0.0),
+            vel: vec2(0.0, 0.0),
+            radius: 10.0,
+            hp: 5u32,
+        })
+
+        update(mut arena, ArenaInput { fire: true, aim: vec2(0.0, 1.0) }, params)
+        assert arena.particles.len() == 1
+        let ea = arena.enemies.get(id_a).expect("enemy a alive")
+        let eb = arena.enemies.get(id_b).expect("enemy b alive")
+        assert (eb.pos - ea.pos).len() > 5.0
+
+        for _ in 0..90 {
+            update(mut arena, ArenaInput { fire: false, aim: vec2(0.0, 1.0) }, params)
+        }
+        assert arena.particles.len() == 0
+        draw(arena)
+    }
+}
