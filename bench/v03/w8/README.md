@@ -15,7 +15,8 @@ use the local compiler and an existing offline installation of TypeScript.
 ```fish
 set -lx TSC "$PWD/apps/lens/web/node_modules/.bin/tsc"
 node bench/v03/w8/public.mjs control > target/w8-local.json
-node bench/v03/w8/test_public.mjs target/w8-local.json
+node bench/v03/w8/test_public.mjs target/w8-local.json --mutations
+node tools/dist/test-lens.mjs
 ```
 
 The issuer builds release-mode native and web libraries with the same inputs
@@ -28,17 +29,39 @@ ASan and UBSan instrument both native consumers. The supplied release
 library itself remains unchanged and is outside that instrumentation.
 
 The pin covers the contract manifest, W8 contract, Lens source and lock,
-task, examples and registration code. The command `public.mjs pin` prints
+task, examples, license, JS runtime, SDK member builder and registration code. The command `public.mjs pin` prints
 the computed inventory for review. Ordinary commands verify the checked-in
 pin. Any change requires a reviewed new registration before private testing.
 
 ## Candidate archive and participant handoff
 
-Use Linux x86-64, a clean checkout of the exact candidate revision and a
-separately authenticated SDK produced by `tools/dist/package-linux.sh`.
-Verify its published digest and run the installed `slime-verify` first.
-Set `SLIME` to its installed binary. The SDK itself does not contain Lens.
-The issuer uses that compiler to produce a separate Lens release archive.
+Use the Linux x86-64 SDK from `tools/dist/package-linux.sh`. Authenticate
+the published digest independently before extracting or executing anything.
+Run the installed `slime-verify` first. The exact Lens archive is at
+`share/slime/lens/lens-embed.tar.gz`. The nested manifest binds the compiler
+hash, source revision, fixture pin and delivered files. The reviewer binds
+the outside SDK digest separately so the hashes are acyclic.
+
+The following commands use only installed files. The first two need no
+TypeScript compiler. The check requires an offline TypeScript 5.9.3
+toolchain on PATH or an absolute `TSC` path, Clang with sanitizer runtimes
+and Node 22+. Use a trusted isolated scoring environment for client code.
+
+```fish
+$kit/bin/slime-lens verify
+$kit/bin/slime-lens stage
+$kit/bin/slime-lens check "$submission"
+```
+
+Distribute only the directory printed by `stage`. The SDK also carries a
+native smoke example, so keep it in the issuer environment during the
+study. The check snapshots three ordinary files before compilation.
+Its submission hash covers UTF-8 JSON of ordered pairs of filename and
+lowercase SHA-256, in C11, C++17 and TypeScript order.
+
+The reviewer with the candidate checkout can extract those same bytes
+from the original SDK without rebuilding. Use the exact archive path
+and SHA-256 printed by the first command as `lens` and `lens_sha256`.
 
 ```fish
 node bench/v03/w8/public.mjs build "$sdk" "$sdk_sha256"
@@ -46,12 +69,8 @@ node bench/v03/w8/public.mjs stage "$lens" "$lens_sha256"
 node bench/v03/w8/public.mjs check "$lens" "$lens_sha256" "$submission"
 ```
 
-Use the exact archive path and SHA-256 printed by the first command as
-`lens` and `lens_sha256`. Retain that archive, the original SDK and the
-full reports. Distribute only the directory printed by `stage`. Use
-`check` for the public submission check. Archive SHA-256 binds the actual
-tar bytes, including timestamps. Repacking requires another commitment.
-A public control lacks release SDK provenance and cannot be registered.
+Retain the archive, original SDK and full reports. Repacking requires
+a new commitment. Development controls cannot qualify as release evidence.
 
 ## Private registration
 
@@ -73,9 +92,12 @@ a file called `w8-hidden.json` with the following schema.
 Use relative paths with forward slashes. Register one distinct file per
 role `inputs`, `oracle`, `expected`, `C11`, `C++17`, `TypeScript/WASM`.
 Additional files have role `support`. Use the last three names in that order
-for clients. Each client argument array must identify its own checker,
-the inputs and the answers as separate arguments. The reviewer separately
-runs the oracle and compares its output byte for byte to the answers.
+for clients. Register executable checkers and oracle. Prefix every argv
+path with `./` and use exactly `["./checker", "./inputs", "./expected"]`
+and `["./oracle", "./inputs"]`, substituting each registered relative
+path. Resolve all of these against the private root and execute the
+absolute program directly. The reviewer separately runs the oracle and
+compares its output byte for byte to the answers.
 Check independence, sanitizer options, input lifetimes, memory growth and
 semantic coverage before accepting a submission. Registration never executes
 commands from a manifest.

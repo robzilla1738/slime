@@ -1,5 +1,5 @@
 // Compile the same public expectations into each isolated native project.
-import { records, offset, selections } from "./task/cases.mjs";
+import { records, offset, selections, expectedRecord } from "./task/cases.mjs";
 
 export function nativeChecks() {
   const checks = records.map((r, i) => {
@@ -16,10 +16,9 @@ export function nativeChecks() {
         if (copy) assert(!memcmp(copy, source, sizeof source));
         free(copy);
         ParseRecordResult r = rows[${i}];
-        assert(r.line_num == ${i + 1} && r.byte_offset == ${offset}ull);
-        assert(r.status == ${r.status} && r.byte_len == ${r.length ?? r.declared}u);
-        assert(r.error_field == ${r.field} && r.error_byte_offset == ${r.status ? offset + BigInt(r.error) : 0n}ull);
-        ${r.status ? "" : `assert(r.ts_ms == ${r.timestamp}ull && r.level == ${r.level} && r.component_id == ${r.component}u);`}
+        ${Object.entries(expectedRecord(r, i)).map(([field, expected]) =>
+          `if (r.${field} != ${expected}ull) { fputs("row ${i} ${field}\\n", stderr); return 1; }`
+        ).join("\n        ")}
     }`;
   });
   for (const { mask, component, start, end, indices } of selections) {
@@ -29,12 +28,16 @@ export function nativeChecks() {
         size_t out[] = {${Array(n + 1).fill(99)}};
         ${n ? `assert(select_rows(${args}, out, ${n - 1}) == ${n});
         for (size_t i = 0; i < ${n + 1}; ++i) assert(out[i] == 99);` : ""}
-        assert(select_rows(${args}, out, ${n}) == ${n});
-        ${[...indices, 99].map((value, i) => `assert(out[${i}] == ${value});`).join("\n        ")}
+        for (size_t cap = ${n}; cap <= ${n + 1}; ++cap) {
+            for (size_t i = 0; i < ${n + 1}; ++i) out[i] = 99;
+            assert(select_rows(${args}, out, cap) == ${n});
+            ${[...indices, 99].map((value, i) => `assert(out[${i}] == ${value});`).join("\n            ")}
+        }
     }`);
   }
   return `#include "client.h"
 #include <assert.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 int main(void) {

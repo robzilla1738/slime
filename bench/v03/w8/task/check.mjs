@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadLib } from "./lib.mjs";
 import { parse, select } from "./client-api.mjs";
-import { records, offset, selections } from "./cases.mjs";
+import { records, offset, selections, expectedRecord } from "./cases.mjs";
 
 const lens = await loadLib(readFileSync(new URL("./lib.wasm", import.meta.url)));
 assert.equal(lens.contract_version(), 1);
@@ -11,16 +11,8 @@ const rows = records.map((r, index) => {
   const row = parse(lens, input, r.declared, BigInt(index + 1), offset);
   assert.deepEqual(input, new Uint8Array(r.bytes));
   input.fill(0);
-  assert.equal(row.line_num, BigInt(index + 1));
-  assert.equal(row.byte_offset, offset);
-  assert.equal(row.byte_len, r.length ?? r.declared);
-  assert.equal(row.status, r.status);
-  assert.equal(row.error_byte_offset, r.status ? offset + BigInt(r.error) : 0n);
-  assert.equal(row.error_field, r.field);
-  if (!r.status) {
-    assert.equal(row.ts_ms, r.timestamp);
-    assert.equal(row.level, r.level);
-    assert.equal(row.component_id, r.component);
+  for (const [field, expected] of Object.entries(expectedRecord(r, index))) {
+    assert.equal(row[field], expected, `row ${index} ${field}`);
   }
   return row;
 });
@@ -34,7 +26,10 @@ for (const { mask, component, start, end, indices } of selections) {
     assert.equal(select(lens, rows, mask, component, start, end, output.subarray(0, indices.length - 1)), indices.length);
     assert(output.every(value => value === 99));
   }
-  assert.equal(select(lens, rows, mask, component, start, end, output.subarray(0, indices.length)), indices.length);
-  assert.deepEqual([...output], [...indices, 99]);
+  for (const capacity of [indices.length, indices.length + 1]) {
+    output.fill(99);
+    assert.equal(select(lens, rows, mask, component, start, end, output.subarray(0, capacity)), indices.length);
+    assert.deepEqual([...output], [...indices, 99]);
+  }
 }
 assert.equal(select(lens, [], 15, 0, 0n, 0n, new Uint32Array()), 0);

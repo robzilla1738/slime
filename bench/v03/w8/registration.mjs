@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { digest, hash, inspect, root, sdkProvenance, verifyPin } from "./archive.mjs";
+import { digest, hash, inspect, root, readSdk, verifyPin } from "./archive.mjs";
 
 const clients = ["C11", "C++17", "TypeScript/WASM"];
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -22,7 +22,7 @@ function files(directory, relative = "") {
     const name = path.posix.join(relative, item.name);
     if (item.isDirectory()) entries.push(...files(directory, name));
     else {
-      assert(item.isFile(), "private artifact must be a regular file");
+      assert(item.isFile() && fs.lstatSync(path.join(directory, name)).nlink === 1, "private artifact must be a regular file without links");
       entries.push(name);
     }
   }
@@ -56,26 +56,34 @@ export function inspectHidden(directory, pin, archiveHash) {
   assert.equal(paths.size, inventory.length, "unregistered private file");
   assert.equal(required.size, roles.length, "independent inputs, expected results, oracle and clients required");
   assert.equal(new Set([...required.values()].map(f => f.sha256)).size, roles.length, "distinct private artifacts required");
+  // The explicit ./ prefix prevents PATH resolution. No command wrappers,
+  // flags or additional paths are allowed at this boundary.
+  const rolePath = role => "./" + required.get(role).path;
+  const executable = role => {
+    const file = rolePath(role);
+    fs.accessSync(path.resolve(privateRoot, file), fs.constants.X_OK);
+    return file;
+  };
   for (const entry of spec.clients) {
     assert.equal(entry.pass_exit_code, 0);
-    assert(Array.isArray(entry.argv) && entry.argv.every(arg => typeof arg === "string" && arg.length > 0));
-    for (const role of [entry.client, "inputs", "expected"]) {
-      assert(entry.argv.includes(required.get(role).path), "argv must name exact registered checker, inputs and answers");
-    }
+    assert.deepEqual(entry.argv, [executable(entry.client), rolePath("inputs"), rolePath("expected")],
+      "must use exact registered checker, inputs and answers");
   }
-  assert(Array.isArray(spec.oracle_argv) && spec.oracle_argv.every(arg => typeof arg === "string" && arg.length > 0));
-  for (const role of ["oracle", "inputs"]) assert(spec.oracle_argv.includes(required.get(role).path));
+  assert.deepEqual(spec.oracle_argv, [executable("oracle"), rolePath("inputs")],
+    "must use exact registered oracle and inputs");
   return hash(bytes);
 }
 
 export function register(privateRoot, lensFile, lensHash, sdkFile, sdkHash) {
   const { manifest } = inspect(path.resolve(lensFile), lensHash);
-  assert.equal(manifest.origin.mode, "release-sdk", "development archive cannot qualify");
+  assert.equal(manifest.origin.mode, "sdk-member", "development archive cannot qualify");
   assert.equal(manifest.platform, "linux-x64");
-  assert.deepEqual(manifest.origin, sdkProvenance(path.resolve(sdkFile), sdkHash), "SDK provenance mismatch");
+  const sdk = readSdk(path.resolve(sdkFile), sdkHash);
+  assert.deepEqual(manifest.origin, sdk.origin, "SDK provenance mismatch");
+  assert.equal(hash(sdk.bytes), lensHash, "Lens archive differs from the exact SDK member");
   const pin = verifyPin();
   return {
-    schema: "w8-commitment-1", public_pin_sha256: pin, archive_sha256: lensHash,
+    schema: "w8-commitment-1", sdk_sha256: sdkHash, public_pin_sha256: pin, archive_sha256: lensHash,
     origin: manifest.origin, hidden_manifest_sha256: inspectHidden(privateRoot, pin, lensHash),
   };
 }

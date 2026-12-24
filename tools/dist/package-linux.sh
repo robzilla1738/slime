@@ -44,6 +44,7 @@ cp bench/v03/contracts/w6_graph_pq.json "$data/bench/v03/contracts/"
 cp bench/v03/fixtures/w6_{dev_graphs.json,development.mjs} "$data/bench/v03/fixtures/"
 cp bench/v03/oracles/oracles.mjs "$data/bench/v03/oracles/"
 printf '%s\n' "$rev" > "$root/revision"
+node tools/dist/package-lens.mjs "$root" "$epoch"
 (cd "$root" && find . -type f ! -name files.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > files.sha256)
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

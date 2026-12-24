@@ -27,7 +27,9 @@ compiler source tree, or network package in your solution.
 
 Your working directory contains the extracted Lens archive and public
 checks. From that directory use these commands with the supplied offline
-toolchain. Keep all three solution files in this directory.
+toolchain including TypeScript 5.9.3. Keep all three solution files in this
+directory as ordinary files without symlinks or hard links. The checker
+takes a snapshot of their contents before it starts the first build.
 
 ```fish
 clang -std=c11 -O1 -Werror -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer check.c client.c liblens_core.a -o check-c

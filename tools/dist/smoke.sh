@@ -3,6 +3,7 @@
 set -euo pipefail
 prefix=$(cd "$(dirname "$0")/.." && pwd)
 "$prefix/bin/slime-verify"
+"$prefix/bin/slime-lens" smoke
 slime="$prefix/bin/slime"
 work=$(mktemp -d)
 echo "Testing in $work"
