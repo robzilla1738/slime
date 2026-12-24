@@ -8,7 +8,8 @@ const digest = data => createHash("sha256").update(data).digest("hex");
 const load = name => readFileSync(new URL(name, import.meta.url));
 const bytes = load("protocol.json");
 export const protocol = JSON.parse(bytes);
-export const protocolSha256 = "3011276985526e69c8422d386153a27e2df91cbc3c4330b1b702337c1447d920";
+// v0.3-kernels-3 used 3011276985526e69c8422d386153a27e2df91cbc3c4330b1b702337c1447d920.
+export const protocolSha256 = "9035f5298883731245c50ed1d11bae3e5d9576b75e481d4fe4dbffc8609170d1";
 
 export function verifyProtocol() {
   assert.equal(digest(bytes), protocolSha256, "kernel protocol changed");

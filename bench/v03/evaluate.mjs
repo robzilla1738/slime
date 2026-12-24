@@ -21,10 +21,11 @@ function sha256File(p) {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-// Candidate revision 2. Updating this pin requires a new revision
-// and fresh baselines. The fixture generator must never rewrite this value.
+// Pre-freeze W7 strata amendment. Prior candidate manifest SHA-256 was
+// df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a.
+// Fresh baselines are required. The fixture generator must never rewrite this pin.
 export const registeredManifestSha256 =
-  "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a";
+  "dc68c860b443050519250cce6cc35c7279a1f534407a466b99c7821b8b9c1c0e";
 
 export function parseRegisteredManifest(bytes) {
   const manifest = JSON.parse(bytes);
