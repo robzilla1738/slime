@@ -37,7 +37,7 @@ pub fn parse(file: FileId, source: &str) -> ParseResult {
 
 pub(crate) fn parse_from(file: FileId, source: &str, start: usize) -> ParseResult {
     let lex_result = lex_from(file, source, start);
-    let mut parser = Parser::new(file, &lex_result.tokens, lex_result.diagnostics);
+    let mut parser = Parser::new(file, source, &lex_result.tokens, lex_result.diagnostics);
     let module = parser.parse_module();
     let diagnostics = parser.diagnostics;
     ParseResult {
@@ -63,6 +63,7 @@ enum PostfixStep {
 
 struct Parser<'a> {
     file: FileId,
+    source: &'a str,
     tokens: &'a [Token],
     pos: usize,
     last_ended_stmt: bool,
@@ -76,9 +77,10 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(file: FileId, tokens: &'a [Token], diagnostics: DiagnosticBag) -> Self {
+    fn new(file: FileId, source: &'a str, tokens: &'a [Token], diagnostics: DiagnosticBag) -> Self {
         Self {
             file,
+            source,
             tokens,
             pos: 0,
             last_ended_stmt: false,
@@ -211,9 +213,23 @@ impl<'a> Parser<'a> {
                 None
             }
             _ => {
-                self.error_expected(&format!("identifier{context}"));
+                self.error_expected_name(&format!("identifier{context}"));
                 None
             }
+        }
+    }
+
+    fn error_expected_name(&mut self, expected: &str) {
+        let span = self.cur_span();
+        let text = self.source.get(span.start as usize..span.end as usize);
+        if let Some(word) = text.filter(|w| TokenKind::keyword(w).is_some()) {
+            self.diagnostics.push(
+                Diagnostic::error(format!("`{word}` is a reserved word"))
+                    .with_code("E0101")
+                    .with_primary(span, "choose a different name"),
+            );
+        } else {
+            self.error_expected(expected);
         }
     }
 
@@ -3170,7 +3186,7 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
-                self.error_expected("pattern");
+                self.error_expected_name("pattern");
                 if !matches!(
                     self.cur_kind(),
                     TokenKind::RBrace

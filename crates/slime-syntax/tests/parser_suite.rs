@@ -338,3 +338,20 @@ fn token_soup_fuzz_2500_inputs_terminates_without_panicking() {
         let _ = format_module(&res.module);
     }
 }
+
+#[test]
+fn reserved_words_are_located_at_the_binding() {
+    let repro = include_str!("../../../apps/apex_vela/notes/repros/reserved_needs.slime");
+    for (source, word, offset) in [
+        (repro, "needs", repro.find("let needs").unwrap() + 4),
+        ("fn f(mut where: i32) {}", "where", "fn f(mut ".len()),
+    ] {
+        let parsed = parse(FileId(0), source);
+        let diag = &parsed.diagnostics.as_slice()[0];
+        assert_eq!(diag.message, format!("`{word}` is a reserved word"));
+        let span = diag.primary_span().expect("offending token");
+        assert_eq!(&source[span.start as usize..span.end as usize], word);
+        assert_eq!(span.start as usize, offset);
+    }
+    assert_clean_roundtrip("fn draw() needs { Gpu } {}");
+}
