@@ -1,20 +1,12 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from "node:fs";
+import {mkdtempSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {pathToFileURL} from "node:url";
+import {fileURLToPath, pathToFileURL} from "node:url";
 
 const root = mkdtempSync(join(tmpdir(), "slime-stream-"));
-const client = join(root, "client");
-const parser = join(root, "parser");
-mkdirSync(client);
-mkdirSync(parser);
-for (const file of ["slime.toml", "lib.slime"]) {
-  copyFileSync(new URL(file, import.meta.url), join(client, file));
-}
-copyFileSync(new URL("../../std/json.slime", import.meta.url), join(parser, "lib.slime"));
-writeFileSync(join(parser, "slime.toml"), '[package]\nname = "json"\nversion = "0.3.0"\n');
+const client = fileURLToPath(new URL(".", import.meta.url));
 
 const cases = new Map([
   ["[1]", 4], ["[]", 3], ["true", 2], ['{"a":1,"b":[true,null,-0.5]}', 11],

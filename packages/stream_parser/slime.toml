@@ -2,4 +2,4 @@
 name = "scan"
 version = "0.1.0"
 [dependencies]
-json = { path = "../parser" }
+json = { path = "../../std" }

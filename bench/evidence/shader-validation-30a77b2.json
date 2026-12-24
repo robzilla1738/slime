@@ -1,0 +1,479 @@
+{
+  "compiler": "slime 0.3.0-dev.2",
+  "spirv": "SPIRV-Tools v2025.1 unknown hash, 2026-05-13T06:03:38+00:00",
+  "dxc": "libdxcompiler.so: 1.10(5607-b6a4228f)(1.10.2611.19)",
+  "warnings_as_errors": true,
+  "modules": [
+    {
+      "source": "tools/slimefall/shaders/00_shader_if_else.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "16d989d6929ef21b98829fa4ca7975c5ea290a2395e48ea4dd44556004be3e7a",
+      "spirv_sha256": "fd6704e7d495929db15c9fca4f890c2a5c7c04120925282f7a421152fca3505e",
+      "hlsl_sha256": "46555949b4480ccdddaab0b5ca0ffc2ad4b25456b4716455a56cd1ccdedfc95c"
+    },
+    {
+      "source": "tools/slimefall/shaders/00_shader_vectors.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "24fc91fd815d15489d5b8b46abef97b9a7ea50cf5344e568a9ca3005a3e2bc3e",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "dc8859a8743410740e5266dcabc4a0fa37618079792e89dc47679aa62e235fdb",
+      "spirv_sha256": "b5491bba512774b94afda50ad06cd9d70be30b263a2525c6f41085b175e1827c",
+      "hlsl_sha256": "591c8594325bf85e4fe9e17a3c94764b805fb8b1234a202ea5f49df836aaec7d"
+    },
+    {
+      "source": "tools/slimefall/shaders/00_shader_while.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "24fc91fd815d15489d5b8b46abef97b9a7ea50cf5344e568a9ca3005a3e2bc3e",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "7bcbaa2af24386ca8b3630e3043b9a01b54802dc2469283ecf2497e008d213ed",
+      "spirv_sha256": "8fadd64ecef3ecd4834120a8fefb73bc67b39eb860aef160e21bbb321842adb9",
+      "hlsl_sha256": "62008bb5bdb3a3edfd706cdf37d831c7c2502bb0e25b88b7064e2b7d01e4e114"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_break_in_if.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0ad07fed41b9ce4903261f9aac854519bd16dfd997cea8dd44a15f300ba2aa56",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "6ad7797adc225245cd35c41fc6c7d3141c8cb3acb26ac55b5e89c1669f0f6a7a",
+      "spirv_sha256": "87736d2666c257c70c916c34e2db54ce91cea20ed2f876c1a004322b1d537883",
+      "hlsl_sha256": "4eaea1ce761278296a3da8785dcde4ef414b6dd98d6f7aad8fc299e432297069"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_continue_in_if.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0ad07fed41b9ce4903261f9aac854519bd16dfd997cea8dd44a15f300ba2aa56",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "1f50ef092e561a5a18e43e98bcb5a659c42f88c4fd66a758f5579cc015a4e31e",
+      "spirv_sha256": "fec8031e5956765725f32875210decde92a4be29a21eabbe37d945286e9efeeb",
+      "hlsl_sha256": "83b221947729e3483ce0dda390eadb19e798bfa419922b2976ef71734f9900f8"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_early_return.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "1fba6601f32b8a2a6f07107c3e49512993f61010df184dd9b70359283fbff048",
+      "spirv_sha256": "9e677d5a9abba102dcd43f45d32c204d51bf24baaba8254f4daf149ef5c4b0a4",
+      "hlsl_sha256": "61c6cd7926ae4fa11d575b0b4830355c6c65fc9541d31991bde675cee5cf216f"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_float_const.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "7f2bd8850ecb47caf2d4870bcbc08694ee12c237a188cb6e03d1896f8faf6857",
+      "spirv_sha256": "1261d12f333db61483310da9c1ebc9b1868e24691c9171c7d9a4f6283c6e1de0",
+      "hlsl_sha256": "ab1e9ddd0f437b8644a9ccacd8e4e74e1bcc6096210e5bc25e994b567b2d2765"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_float_if_value.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "1acab9d13f44e26999fd4bc88e0a2d10312dba9be60fe62ef6e2823c07379ab2",
+      "spirv_sha256": "9a673d941715dc4e8e9ea4fdb3be878997a3cb3d39ef02591d552aa20600195c",
+      "hlsl_sha256": "fdc03b7ae4d0a2f65db815420f63e92e2abf498841b3d12ac96109b8b7a81b06"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_float_match_value.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "2726ce7d6530ec11ea571bb1da9995de1b9dd1eb0b714bc7392249d3dca17345",
+      "spirv_sha256": "ff06080507b9bf48dc046000515c8da43883cb1716ddf52c70399bf6c6302084",
+      "hlsl_sha256": "86f841f5ee47f439b7eff48f444997fc498a18ad65359f922dea033cbd4fd001"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_for.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "45360ba599399d7eda45487c624ac1052ceff3f960576de38281e2e06e07639c",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "6b3ca7804efc14e4a8b482a59128dab6f06b55ea3232f47975a99da026c3f1b5",
+      "spirv_sha256": "4e4fe042f64ffa7e4dd4e2001397955ddeeb92a2aeae9d488bd2a579ed69d118",
+      "hlsl_sha256": "bb66e4b4ff0c0286e03c4504cdc06042cab4de05cc3fec5a299ec555bbcd54dc"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_if_ends_block.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "1fa311924995f7114d464d4ca28ee9c3848bcfb648e1b38ff5b2ccdc153502a3",
+      "spirv_sha256": "c18218e511947e0bc2cb77a6b7486636c905bbdd6df22a79ead605f6d11a16a0",
+      "hlsl_sha256": "3355dfa8cefcd052df165a7ed2b9c1bad1cd176aadbd5bf71ecddfd0ac836c45"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_int_const.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "69531b94b6d72708d144e276bcac54f8205ab55895844ae0af561a1464a76609",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "266596d9a7eecba99b4effd6dcf742b22ae2605f3b6644b2fdc23ad4add42f9f",
+      "spirv_sha256": "22e2ed00e4d8a13bc7d54ec8e353bf4e4fb8c006c5bc775ce5c2c5b5815a78f1",
+      "hlsl_sha256": "e94d5ccecef4608c71777dca5e49ed3d57b734733696faba81b62ac9d16f6771"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_int_if_value.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "bd4bb1fe691624bf0dd0b413f6fda3cebca8ffa2be1f87d2dd4679d427ce205e",
+      "spirv_sha256": "6b5c3875028cca3afac837a799398d3886844ad4640d29439c7ec10b4f27e19b",
+      "hlsl_sha256": "8520e085a3443f8b015676295e8e8f6e9f9deda2bd37782209b499f965bc5596"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_int_method.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "b55d030859ca96f11791ab5755dd743808a321aa5398eb3685d3bf9c8b235314",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "3ef368f2bd65bc7fdb69cedd90006dd5c10ad41dc1bbcaeef4a11d48bb86461a",
+      "spirv_sha256": "97c2f6e315e3f61c71a74d7608a1e63c89b3352eb46cd7effd6135c98161278e",
+      "hlsl_sha256": "cb9536e9ef6e88e7a9392c218195ed007fe61dccd23ff8eae3c180b486398da3"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_int_no_suffix.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "8f57cf8b41259d3b99f6420070843c74abcf4e3249af876f966939d030627fe4",
+      "spirv_sha256": "14d839fa26f9593c88dd0a67d4f60999550a11a1df29cc293b868ffd787ae5d5",
+      "hlsl_sha256": "de4db0fd2dce4fc39317e5369f1b7ea82ca24050f3790447ef95c1a66092515a"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_loop.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "8a35314335881ed0f43bdce04ad09e3e1c247762ed7d73f3c6f59c9d9f2ced6c",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "e974fed112560730f9e72db96c4a44d9499f7828fafc091fe7e9ec5e806031f4",
+      "spirv_sha256": "e5c53f11a613fc3329f94226d90364d6686d9a37564efb8dbbdbc1a63b190576",
+      "hlsl_sha256": "06e05510982b624c1694b516be56cb1aeb908ba483aa363f58f10a0dcd72fde0"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_mat_identity.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "458679cdb5fea194a83fc7c34dc99c1b693b4528a74775f774f6bb6d771347e4",
+      "spirv_sha256": "ed21c0b8d62d0d6c8159d076414483b130fa2b00766873876c5f0fa64f8a742d",
+      "hlsl_sha256": "76e61320498b9e7f7040ee95c5e907654adb04e893284e5a3c1982e92bd9df88"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_mut_argument.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "92d2b628e180fcb9def864caa1e7d741ad69bb843d0dc32d2f99ab7909a02b86",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "f7d37b5c3cc6f340b1bd109aa87bbc94921bc21f63c96e055729ed1bc8c92c4b",
+      "spirv_sha256": "1707913ea1c4385218038815a737367d3308d8930a6a5741808f70652cb4e558",
+      "hlsl_sha256": "1605f23b6c7263f41622bf4e479e61fe55d6465c70a63a8a4ca32c19a5a564b5"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_swizzle_set.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "202d941d06539b4c9cac79b18568d106bb3cec1e3ed3728024dead9451dcb6ab",
+      "spirv_sha256": "f5dbccc678c673562b9ea4bd964c9df249af689417ac4251f79994387c36e20a",
+      "hlsl_sha256": "ff923560aff22137542520072163f3771a867995643669656ceb270cf1905cdf"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_to_f32.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "e037df8e80a779e60de9b9565be3fd951e23c1a965d475beda3a5ebebf9d9183",
+      "spirv_sha256": "36b3665119d73f72295ee2581954c5318cff95e537762cd57f0c9463f6e465ec",
+      "hlsl_sha256": "5e86ccf3b41470309cdb529e9d4688696a2d54c6e6bfde535971edd942394c7f"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_tuple.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "0786fc77f2a67bbac4ae02c6fc529a30fb01018319cd4d474b9cc3754760eee9",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "6c5ef18e7add35be8cb217927a5d71a1660e7438877ba479310f71d4f4617696",
+      "spirv_sha256": "d1f39f812fbce0233c5ee65c4c756ea3465d966bc23eba26934683cdafff4674",
+      "hlsl_sha256": "e6de9c0298042d630081d95259f723ac014346a7dc411023e8a1a50087423fb2"
+    },
+    {
+      "source": "tools/slimefall/shaders/20_while_ends_block.slime",
+      "expected": {
+        "GLCompute": "on_gpu"
+      },
+      "entries": [
+        {
+          "entry": "on_gpu",
+          "profile": "cs_6_0",
+          "dxil_sha256": "8a35314335881ed0f43bdce04ad09e3e1c247762ed7d73f3c6f59c9d9f2ced6c",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "ab6bbc3ddaa280916c0609efde144f27a48e779c301d32b2f812f300e548cffe",
+      "spirv_sha256": "ad073c194998619c4bb7ce21a57af550788b66d66f8f83ed7f6aad37e0f7979d",
+      "hlsl_sha256": "cee4339a1ace9e0ed7e3576b8eb77e12c032fcd72a638796b1fb35046efb782c"
+    },
+    {
+      "source": "tools/slimefall/picture/slime.slime",
+      "expected": {
+        "Vertex": "vs",
+        "Fragment": "fs"
+      },
+      "entries": [
+        {
+          "entry": "vs",
+          "profile": "vs_6_0",
+          "dxil_sha256": "6212718adb2f2cb5bbc970fefc9dfb6af7fe9f7e0457244e9eee25eead735fad",
+          "diagnostics": ""
+        },
+        {
+          "entry": "fs",
+          "profile": "ps_6_0",
+          "dxil_sha256": "e0467536761a9b46af1abdfd0b44f6b2a68604666ef8bd161a22803c2d61ac94",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "5bc16eea1766f72a428ccde3b235ccd7d640bbebca9210112cc5ba088e8fd8ee",
+      "spirv_sha256": "b10c60e01347aba1bdd94f33a0bef54cea3932ea2c98319455d2bc0e7a1f842f",
+      "hlsl_sha256": "0f203a48837b1b8724637bae8ded8d0d9a8ac0e07f3e1e7134c30d70e428dbe5"
+    },
+    {
+      "source": "apps/lens/web/chart.slime",
+      "expected": {
+        "Vertex": "histogram",
+        "Fragment": "shade"
+      },
+      "entries": [
+        {
+          "entry": "histogram",
+          "profile": "vs_6_0",
+          "dxil_sha256": "0abf7b0ab0cfd9b3b80cba9af94bb297ba2d94ccecba9171f8579478c7ced216",
+          "diagnostics": ""
+        },
+        {
+          "entry": "shade",
+          "profile": "ps_6_0",
+          "dxil_sha256": "973c6f257f44c1a7ce9acdad252d0f4126c4675187ec0da89466f5e3480253bb",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "4b910cdf094347cc8bde568f1808ad4b3d15cde38dabf95d3ff7f8890e88588e",
+      "spirv_sha256": "30bdbc6d9e3401971f3e933ea691ea09d159ccf3bb7efde87a278a6d39feafba",
+      "hlsl_sha256": "24e6eb7330a560e60a0ae6445e6faee0d77a257c3021003f9c9109ea32da528b"
+    },
+    {
+      "source": "apps/slime_asteroids/main.slime",
+      "expected": {
+        "Vertex": "glow_vert",
+        "Fragment": "glow_frag"
+      },
+      "entries": [
+        {
+          "entry": "glow_vert",
+          "profile": "vs_6_0",
+          "dxil_sha256": "bb8fb0c00b9c5354b61c602318057c353e67c12cd3fc32065fae1c2b142c4231",
+          "diagnostics": ""
+        },
+        {
+          "entry": "glow_frag",
+          "profile": "ps_6_0",
+          "dxil_sha256": "63f4c270fa05a2dc7ff2e31a3a828f1c12fcf3885cda2b2fe8aa2c727a59de03",
+          "diagnostics": ""
+        }
+      ],
+      "errors": [],
+      "source_sha256": "3896f59ba52cd7187f0213bd8e79b41acd9980a290f02b54189f22266d8c6d9b",
+      "spirv_sha256": "c8e7d7e01e9a56406b7b6d204567994643e9915a6093b23143ceff416a3e12ed",
+      "hlsl_sha256": "1e6285323622574018ead4b5f4ad39ce2fdfd8430ba90b85694b14795c2dc9d3"
+    }
+  ]
+}
