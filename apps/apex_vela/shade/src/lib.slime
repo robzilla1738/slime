@@ -287,7 +287,8 @@ pub fn f03_car(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     let id = floor(i.m.x + 0.5)
     let mut n = i.n.normalize()
     let v = (frame.cam.xyz - i.w).normalize()
-    if dot(n, v) < 0.0 && id != 8.0 { n = (n - v * (dot(n, v) * 1.05)).normalize() }
+    // Thin parts are single sheets, seen from both sides.
+    if dot(n, v) < -0.12 { n = n * -1.0 } else if dot(n, v) < 0.0 { n = (n - v * (dot(n, v) * 1.05)).normalize() }
     let ao = i.m.y
     let sh = shadow(frame, i.w, n)
     let team = floor(i.k.x + 0.5)
@@ -303,18 +304,22 @@ pub fn f03_car(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
         let u = (2.9 - l.z) / 5.8
         let mut s = vec2(u, 0.0)
         if id == 1.0 { s = vec2(i.uv.x, 0.9090909 + clamp(i.uv.y, 0.02, 0.98) * 0.0909091) }
-        else if abs(i.ln.x) > abs(i.ln.y) * 0.85 + 0.12 || l.y < 0.13 {
+        else if abs(i.ln.x) > abs(i.ln.y) * 0.52 + 0.06 || l.y < 0.13 {
             let h = clamp((1.12 - l.y) / 1.12, 0.004, 0.996) * 0.2727273
             s = if l.x > 0.0 { vec2(1.0 - u, h) } else { vec2(u, 0.2727273 + h) }
-        } else { s = vec2(u, 0.5454545 + clamp(l.x / 1.5 + 0.5, 0.004, 0.996) * 0.3636364) }
-        let c = gpu_tex(ATLAS, CLAMP, cell + vec2(clamp(s.x, 0.002, 0.998) * 0.5, s.y * 0.1964286))
+        } else { s = vec2(u, 0.5454545 + clamp(0.5 - l.x / 1.5, 0.004, 0.996) * 0.3636364) }
+        // The sheet is folded over the body, so the step between its parts must
+        // not count as detail: measure the pixel on the car instead.
+        let px = max(gpu_fwidth(l.z), max(gpu_fwidth(l.y), gpu_fwidth(l.x)))
+        let at = cell + vec2(clamp(s.x, 0.002, 0.998) * 0.5, s.y * 0.1964286)
+        let c = if id == 1.0 { gpu_tex(ATLAS, CLAMP, at) } else { gpu_tex_lod(ATLAS, CLAMP, at, max(log(px * 176.0) * 1.4427 - 1.1, 0.0)) }
         alb = c.xyz * c.xyz
         // The driver's number, on the nose and on the fin.
         if id == 0.0 {
             let up = i.ln.y > 0.6 && l.z > 1.42 && l.z < 1.74
-            let fin = l.z > -1.62 && l.z < -1.30 && l.y > 0.62 && l.y < 0.80
+            let fin = l.z > -1.46 && l.z < -1.14 && l.y > 0.58 && l.y < 0.76
             if up || fin {
-                let q = if up { vec2(0.5 - l.x / 0.30, (l.z - 1.44) / 0.27) } else { vec2(0.5 + (l.z + 1.46) * signum(l.x) / 0.30, (0.795 - l.y) / 0.16) }
+                let q = if up { vec2(0.5 - l.x / 0.33, (l.z - 1.44) / 0.27) } else { vec2(0.5 + (l.z + 1.30) * signum(l.x) / 0.30, (0.755 - l.y) / 0.16) }
                 let num = floor(i.k.y + 0.5)
                 let two = num > 9.5
                 let x = if two { q.x * 2.0 } else { q.x * 2.0 - 0.5 }
@@ -364,7 +369,7 @@ pub fn f03_car(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
             alb = gpu_mix3(alb, ink, band * mix(gap, 0.61, blur))
             rough = 0.45
         } else {
-            alb = alb * (0.75 + 0.7 * ramp(0.4, 0.7, g.z)) + vec3(0.012, 0.011, 0.010)
+            alb = alb * (0.85 + 0.3 * ramp(0.4, 0.7, g.z)) + vec3(0.006, 0.0055, 0.005)
             rough = 0.72
         }
     } else if id == 7.0 {
@@ -1105,7 +1110,7 @@ pub fn f24_final(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
     let mut o = film(c)
     // A light grade: a little more colour, cool shadows, warm lights.
     let g = lum(o)
-    o = gpu_mix3(vec3(g, g, g), o, 1.10)
+    o = gpu_mix3(vec3(g, g, g), o, 1.18)
     o += gpu_mix3(vec3(-0.004, 0.000, 0.010), vec3(0.012, 0.004, -0.010), s01(g * 1.6))
     let grain = (hash(i.uv * frame.res.xy * 0.37 + vec2(gpu_fract(frame.cam.w * 7.3) * 91.0, 3.0)) - 0.5) * 0.012
     vec4(curve(o.x) * frame.par.w + grain, curve(o.y) * frame.par.w + grain, curve(o.z) * frame.par.w + grain, 1.0)

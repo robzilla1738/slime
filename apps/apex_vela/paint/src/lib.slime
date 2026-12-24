@@ -485,20 +485,24 @@ pub fn livery_side(mut d: [f32], team: u32, left: bool) {
         block(mut d, o + 2.70 * k, 96.0, 0.30 * m, 100.0, 0.0, -0.8 * g, b)
         block(mut d, o + 1.0 * k, 176.0, 1.3 * m, 20.0, 0.0, 0.0, b)
     }
+    // The rear wing's endplates, all one colour with a flash along the top.
+    let plate = if team == 1u32 || team == 3u32 { b } else if team == 9u32 { a } else { a }
+    block(mut d, o - 2.44 * k, 96.0, 0.46 * m, 100.0, 0.0, 0.0, plate)
+    block(mut d, o - 2.44 * k, 30.0, 0.46 * m, 5.0, 0.0, 0.0, c)
+    block(mut d, o - 2.44 * k, 140.0, 0.46 * m, 26.0, 0.0, 0.0, if team == 1u32 || team == 3u32 { a } else { b })
     let on = 10u32 + (team * 3u32 + 1u32) % 10u32
-    let mut t = face_of(30.0, 0.5)
-    t.wide = 1.05
+    let mut t = face_of(27.0, 0.5)
+    t.wide = 1.12
     let pod = if team == 0u32 || team == 2u32 || team == 4u32 || team == 6u32 { c } else if team == 1u32 || team == 8u32 { team_col(team, if team == 1u32 { 2u32 } else { 1u32 }) } else if team == 9u32 { b } else { rgb(1.0, 1.0, 1.0) }
     // The backer's name along the sidepod, the team's on the nose.
-    brand(mut d, if team == 0u32 { 10u32 } else { on }, o - 0.22 * k, (1.12 - 0.535) * v, t, pod)
+    brand(mut d, if team == 0u32 { 10u32 } else { on }, o - 0.24 * k, (1.12 - 0.485) * v, t, pod)
     t.size = 17.0
     brand(mut d, team, o + 1.35 * k, (1.12 - 0.40) * v, t, pod)
-    t.size = 14.0
+    t.size = 11.5
     let tail = if style == 0u32 || style == 3u32 || style == 1u32 { if team == 1u32 || team == 6u32 { a } else { c } } else if style == 4u32 { a } else { a }
-    t.cx = 1.0
     brand(mut d, 10u32 + (team * 7u32 + 3u32) % 10u32, o - 2.27 * k, (1.12 - 0.62) * v, t, tail)
     t.size = 11.0
-    brand(mut d, 10u32 + (team * 5u32 + 6u32) % 10u32, o - 1.0 * k, (1.12 - 0.86) * v, t, if style == 0u32 { c } else { pod })
+    brand(mut d, 10u32 + (team * 5u32 + 6u32) % 10u32, o - 0.62 * k, (1.12 - 0.80) * v, t, if style == 0u32 { c } else { pod })
 }
 /// The view from above, 1024 x 256 pixels: 5.8 m from the nose back, 1.5 m across.
 @no_alloc
@@ -558,7 +562,7 @@ pub fn livery_banner(mut d: [f32], team: u32) {
     let word = if team == 1u32 || team == 9u32 || team == 3u32 { if team == 9u32 { a } else if team == 3u32 { a } else { rgb(1.0, 1.0, 1.0) } } else if team == 4u32 || team == 8u32 { rgb(0.05, 0.05, 0.06) } else if team == 2u32 { rgb(0.02, 0.14, 0.10) } else { rgb(1.0, 1.0, 1.0) }
     brand(mut d, team, 512.0, 33.0, t, word)
     block(mut d, 885.0, 32.0, 140.0, 34.0, 0.0, 0.0, a)
-    fade(mut d, 960.0, 32.0, 90.0, 34.0, 0.0, 0.6, alpha(b, 0.0), b, true)
+    fade(mut d, 980.0, 32.0, 60.0, 34.0, 0.0, 0.6, alpha(b, 0.0), b, true)
     block(mut d, 885.0, 6.0, 140.0, 4.0, 0.0, 0.0, c)
 }
 /// The figures 0 to 9 on the last strip of the sheet, 2048 x 64, white on

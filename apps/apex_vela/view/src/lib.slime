@@ -75,7 +75,7 @@ pub struct Eye { pub p: vec3, pub ax: Axes, pub ty: f32 }
 @no_alloc
 fn v4(a: vec3, w: f32) -> vec4 { vec4(a.x, a.y, a.z, w) }
 @no_alloc
-pub fn sun_dir() -> vec3 { norm3(vec3(-0.62, 0.330, 0.70)) }
+pub fn sun_dir() -> vec3 { norm3(vec3(-0.64, 0.46, 0.66)) }
 /// The light of a clear evening an hour before sunset.
 @no_alloc
 pub fn evening(time: f32) -> Look {
@@ -83,9 +83,9 @@ pub fn evening(time: f32) -> Look {
     let z = vec4(0.0, 0.0, 0.0, 0.0)
     Look {
         vp: m, s0: m, s1: m, pv: m,
-        cam: vec4(0.0, 0.0, 0.0, time), sun: v4(sun_dir(), 0.0), sunc: vec4(13.5, 9.6, 6.2, 0.0),
-        zen: vec4(0.20, 0.40, 0.86, 0.0), hor: vec4(1.30, 0.98, 0.72, 0.0), gnd: vec4(0.62, 0.66, 0.80, 0.0),
-        r: z, u: z, f: z, par: z, res: z, fog: vec4(0.00055, 0.012, 0.0, 0.52), fx: vec4(0.62, 0.55, 0.5, 0.42),
+        cam: vec4(0.0, 0.0, 0.0, time), sun: v4(sun_dir(), 0.0), sunc: vec4(15.5, 11.6, 7.9, 0.0),
+        zen: vec4(0.17, 0.41, 1.06, 0.0), hor: vec4(1.58, 1.08, 0.70, 0.0), gnd: vec4(0.66, 0.82, 1.12, 0.0),
+        r: z, u: z, f: z, par: z, res: z, fog: vec4(0.00055, 0.012, 0.0, 0.52), fx: vec4(0.74, 0.50, 0.5, 0.30),
     }
 }
 @no_alloc
