@@ -782,8 +782,8 @@ fn typed_array_ctor(ty: &AbiType) -> Option<&'static str> {
         AbiType::U8 => Some("Uint8Array"),
         AbiType::I16 => Some("Int16Array"),
         AbiType::U16 => Some("Uint16Array"),
-        AbiType::I32 => Some("Int32Array"),
-        AbiType::U32 => Some("Uint32Array"),
+        AbiType::I32 | AbiType::Isize => Some("Int32Array"),
+        AbiType::U32 | AbiType::Usize => Some("Uint32Array"),
         AbiType::I64 => Some("BigInt64Array"),
         AbiType::U64 => Some("BigUint64Array"),
         AbiType::F32 => Some("Float32Array"),
@@ -806,8 +806,8 @@ fn emit_write_expr(
         AbiType::U8 => format!("dv.setUint8({ptr_expr}, {val_expr})"),
         AbiType::I16 => format!("dv.setInt16({ptr_expr}, {val_expr}, true)"),
         AbiType::U16 => format!("dv.setUint16({ptr_expr}, {val_expr}, true)"),
-        AbiType::I32 | AbiType::Usize => format!("dv.setInt32({ptr_expr}, {val_expr}, true)"),
-        AbiType::U32 => format!("dv.setUint32({ptr_expr}, {val_expr}, true)"),
+        AbiType::I32 | AbiType::Isize => format!("dv.setInt32({ptr_expr}, {val_expr}, true)"),
+        AbiType::U32 | AbiType::Usize => format!("dv.setUint32({ptr_expr}, {val_expr}, true)"),
         AbiType::I64 => format!("dv.setBigInt64({ptr_expr}, BigInt({val_expr}), true)"),
         AbiType::U64 => format!("dv.setBigUint64({ptr_expr}, BigInt({val_expr}), true)"),
         AbiType::F32 => format!("dv.setFloat32({ptr_expr}, {val_expr}, true)"),
@@ -850,7 +850,7 @@ fn emit_read_expr(
         AbiType::U8 => format!("dv.getUint8({ptr_expr})"),
         AbiType::I16 => format!("dv.getInt16({ptr_expr}, true)"),
         AbiType::U16 => format!("dv.getUint16({ptr_expr}, true)"),
-        AbiType::I32 => format!("dv.getInt32({ptr_expr}, true)"),
+        AbiType::I32 | AbiType::Isize => format!("dv.getInt32({ptr_expr}, true)"),
         AbiType::U32 | AbiType::Usize => format!("dv.getUint32({ptr_expr}, true)"),
         AbiType::I64 => format!("dv.getBigInt64({ptr_expr}, true)"),
         AbiType::U64 => format!("dv.getBigUint64({ptr_expr}, true)"),
@@ -897,6 +897,7 @@ fn ts_type_name(module: &ExportModule, ty: &AbiType) -> String {
         | AbiType::U16
         | AbiType::I32
         | AbiType::U32
+        | AbiType::Isize
         | AbiType::Usize
         | AbiType::F32
         | AbiType::F64 => "number".to_string(),

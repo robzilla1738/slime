@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+semver = "1"
 slime-check = { path = "../slime-check" }
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-gpu = { path = "../slime-gpu" }

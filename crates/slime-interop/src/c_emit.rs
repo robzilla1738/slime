@@ -511,6 +511,7 @@ fn c_type_name(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::U32 => "uint32_t".to_string(),
         AbiType::I64 => "int64_t".to_string(),
         AbiType::U64 => "uint64_t".to_string(),
+        AbiType::Isize => "ptrdiff_t".to_string(),
         AbiType::Usize => "size_t".to_string(),
         AbiType::F32 => "float".to_string(),
         AbiType::F64 => "double".to_string(),

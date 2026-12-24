@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use slime_check::{CheckResult, FloatTy, IntTy, Ty};
+use slime_check::{CheckResult, FloatTy, IntTy, PointerWidth, Ty};
 use slime_diagnostics::{Diagnostic, Span as SrcSpan};
 use slime_hir::{
     BuiltinSym, DefId, GpuStage as HirGpuStage, HirBlock, HirCallArg, HirEnumPatPayload, HirExpr,
@@ -273,6 +273,8 @@ impl<'a> MirLowerCtx<'a> {
             HirTypeKind::Named { res, args, .. } => match res {
                 Resolution::Builtin(b) => match b {
                     BuiltinSym::Bool => Type::Bool,
+                    BuiltinSym::Isize if self.check.pointer_width == PointerWidth::W64 => Type::I64,
+                    BuiltinSym::Usize if self.check.pointer_width == PointerWidth::W64 => Type::U64,
                     BuiltinSym::I8 | BuiltinSym::I16 | BuiltinSym::I32 | BuiltinSym::Isize => Type::I32,
                     BuiltinSym::I64 => Type::I64,
                     BuiltinSym::U8 | BuiltinSym::U16 | BuiltinSym::U32 | BuiltinSym::Usize => Type::U32,
@@ -366,6 +368,8 @@ impl<'a> MirLowerCtx<'a> {
         match ty {
             Ty::Unit | Ty::Never | Ty::Error => Type::Unit,
             Ty::Bool => Type::Bool,
+            Ty::Int(IntTy::Isize) if self.check.pointer_width == PointerWidth::W64 => Type::I64,
+            Ty::Int(IntTy::Usize) if self.check.pointer_width == PointerWidth::W64 => Type::U64,
             Ty::Int(IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::Isize) => Type::I32,
             Ty::Int(IntTy::I64) => Type::I64,
             Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::Usize) => Type::U32,
@@ -796,6 +800,8 @@ impl<'a> MirLowerCtx<'a> {
                 let value = magnitude.and_then(|m| {
                     let n = if negated { -i128::from(m) } else { i128::from(m) };
                     Some(match kind {
+                        IntTy::Isize if self.check.pointer_width == PointerWidth::W64 => ConstValue::I64(i64::try_from(n).ok()?),
+                        IntTy::Usize if self.check.pointer_width == PointerWidth::W64 => ConstValue::U64(u64::try_from(n).ok()?),
                         IntTy::I8 => ConstValue::I32(i8::try_from(n).ok()?.into()),
                         IntTy::I16 => ConstValue::I32(i16::try_from(n).ok()?.into()),
                         IntTy::I32 | IntTy::Isize => ConstValue::I32(i32::try_from(n).ok()?),
@@ -2746,10 +2752,10 @@ impl<'a> MirLowerCtx<'a> {
                     .first()
                     .map(|a| self.lower_expr(bc, &a.value))
                     .unwrap_or(Operand::Const(ConstValue::U32(8)));
-                let cap = if self.operand_ty(&bc.func, &raw_cap) == Type::I32 {
-                    emit_cast(bc, CastKind::I32ToU32Wrap, raw_cap, Type::U32, span)
-                } else {
-                    raw_cap
+                let cap = match self.operand_ty(&bc.func, &raw_cap) {
+                    Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, raw_cap, Type::U32, span),
+                    Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, raw_cap, Type::U32, span),
+                    _ => raw_cap,
                 };
                 let tmp = bc.new_temp(Type::Table(etid), span);
                 bc.emit(Statement::Assign {
@@ -3402,26 +3408,19 @@ impl<'a> MirLowerCtx<'a> {
         // SoA `table<T>` and array/slice instance methods on places.
         if let Some(place) = self.lower_place(bc, base) {
             let bty = self.place_ty(&bc.func, &place);
-            if matches!(bty, Type::Array(_, _) | Type::Slice { .. }) && method == "len" {
-                let tmp = bc.new_temp(Type::U32, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::Len(place),
-                    span,
-                });
-                return Operand::Copy(Place::local(tmp));
+            if method == "len" && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_)) {
+                let len = match bty {
+                    Type::Table(_) => Rvalue::TableLen { table: place },
+                    _ => Rvalue::Len(place),
+                };
+                let value = bc.value(Type::U32, len, span);
+                return match self.check.pointer_width {
+                    PointerWidth::W32 => value,
+                    PointerWidth::W64 => emit_cast(bc, CastKind::U32ToU64, value, Type::U64, span),
+                };
             }
             if let Type::Table(etid) = bty {
                 match method {
-                    "len" => {
-                        let tmp = bc.new_temp(Type::U32, span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(tmp),
-                            rvalue: Rvalue::TableLen { table: place },
-                            span,
-                        });
-                        return Operand::Copy(Place::local(tmp));
-                    }
                     "insert" => {
                         let elem = self.module.table_types[etid.index()].elem_ty.clone();
                         let (_, tid) = self.ensure_table_type(elem);
@@ -3602,6 +3601,11 @@ impl<'a> MirLowerCtx<'a> {
                 return bc.value(rty, Rvalue::UnaryOp { op, operand: recv }, span);
             }
         }
+        let method = match (method, self.check.pointer_width) {
+            ("to_usize", PointerWidth::W32) => "to_u32",
+            ("to_usize", PointerWidth::W64) => "to_u64",
+            _ => method,
+        };
         match (method, &rty) {
             ("pow", Type::F32 | Type::F64) if args.len() == 1 => {
                 let recv = bc.value(rty.clone(), Rvalue::Use(recv), span);
@@ -3735,10 +3739,13 @@ impl<'a> MirLowerCtx<'a> {
             ("to_f32", Type::F32) | ("to_f64", Type::F64)
             | ("to_i64", Type::I64) | ("to_u64", Type::U64) => return recv,
             ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
+            ("to_f32", Type::I64) => return emit_cast(bc, CastKind::I64ToF32, recv, Type::F32, span),
+            ("to_f32", Type::U64) => return emit_cast(bc, CastKind::U64ToF32, recv, Type::F32, span),
+            ("to_f64", Type::U64) => return emit_cast(bc, CastKind::U64ToF64, recv, Type::F64, span),
             ("to_f64", Type::I64) => return emit_cast(bc, CastKind::I64ToF64, recv, Type::F64, span),
             ("to_f64", Type::U32) => return emit_cast(bc, CastKind::U32ToF64, recv, Type::F64, span),
             ("to_i32", Type::I64) => return emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span),
-            ("to_u32" | "to_usize", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
+            ("to_u32", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
             ("to_i64" | "trunc_i64", Type::F64) => return emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span),
             ("to_i64", Type::I32) => return emit_cast(bc, CastKind::I32ToI64, recv, Type::I64, span),
             ("to_i64", Type::U32) => return emit_cast(bc, CastKind::U32ToI64, recv, Type::I64, span),
@@ -3786,11 +3793,20 @@ impl<'a> MirLowerCtx<'a> {
                 let u = emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span);
                 return emit_cast(bc, CastKind::U32ToU64, u, Type::U64, span);
             }
-            ("to_i32", Type::U32) => return emit_cast(bc, CastKind::U32ToI32Wrap, recv, Type::I32, span),
+            ("to_i32", Type::U32) => return emit_cast(bc, CastKind::U32ToI32Checked, recv, Type::I32, span),
             ("to_i32", Type::I32) => return recv,
-            ("to_u32", Type::I32) => return emit_cast(bc, CastKind::I32ToU32Wrap, recv, Type::U32, span),
-            ("to_u32" | "to_usize", Type::U32) => return recv,
-            ("to_usize", Type::I32) => return emit_cast(bc, CastKind::I32ToU32Wrap, recv, Type::U32, span),
+            ("to_u32", Type::I32) => return emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
+            ("to_u32", Type::U32) => return recv,
+            ("to_u64", Type::I64) => return emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span),
+            ("to_i64", Type::U64) => return emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span),
+            ("to_u32", Type::I64) => {
+                let unsigned = emit_cast(bc, CastKind::I64ToU64Checked, recv, Type::U64, span);
+                return emit_cast(bc, CastKind::U64ToU32Checked, unsigned, Type::U32, span);
+            }
+            ("to_i32", Type::U64) => {
+                let signed = emit_cast(bc, CastKind::U64ToI64Checked, recv, Type::I64, span);
+                return emit_cast(bc, CastKind::I64ToI32Checked, signed, Type::I32, span);
+            }
             ("to_f32", Type::I32) => return emit_cast(bc, CastKind::I32ToF32, recv, Type::F32, span),
             ("to_f32", Type::U32) => return emit_cast(bc, CastKind::U32ToF32, recv, Type::F32, span),
             ("to_f64", Type::F32) => return emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span),

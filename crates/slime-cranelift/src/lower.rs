@@ -1050,6 +1050,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Statement::Assign { place, rvalue, span } => {
                 let dst_ty = place_ty(self.module, self.func, place)?;
+                // Scalar expressions consume their inputs before the single store.
+                // Projected destinations must still be checked after evaluating the RHS.
+                if place.projections.is_empty() && dst_ty.is_ordered_scalar() {
+                    let (addr, _) = self.compute_place_addr(place, *span)?;
+                    self.eval_rvalue_into(rvalue, addr, &dst_ty, *span)?;
+                    return Ok(false);
+                }
                 let dst_sz = stack_slot_size(self.module, &dst_ty)?;
                 let (_, tmp_addr) = self.temp_slot(dst_sz);
                 self.eval_rvalue_into(rvalue, tmp_addr, &dst_ty, *span)?;
@@ -2063,14 +2070,37 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let p = self.builder.ins().fmul(t, r);
                 (self.builder.ins().fsub(l, p), ty.clone())
             }
-            BinOp::FMin => {
-                let fref = if *ty == Type::F32 {
-                    self.imports.f32_min
+            BinOp::FMin | BinOp::FMax => {
+                // Cranelift preserves signed-zero ties but propagates NaNs.
+                // Use the shared number-preferred semantics for unordered pairs.
+                let nan = self.builder.create_block();
+                self.builder.set_cold_block(nan);
+                let ordered = self.builder.create_block();
+                let done = self.builder.create_block();
+                let result = self.builder.append_block_param(done, scalar_cl_ty(ty));
+                let unordered = self.builder.ins().fcmp(FloatCC::Unordered, l, r);
+                self.builder.ins().brif(unordered, nan, &[], ordered, &[]);
+
+                self.builder.switch_to_block(ordered);
+                let value = if op == BinOp::FMin {
+                    self.builder.ins().fmin(l, r)
                 } else {
-                    self.imports.f64_min
+                    self.builder.ins().fmax(l, r)
+                };
+                self.builder.ins().jump(done, &[value.into()]);
+
+                self.builder.switch_to_block(nan);
+                let fref = match (op, ty) {
+                    (BinOp::FMin, Type::F32) => self.imports.f32_min,
+                    (BinOp::FMin, _) => self.imports.f64_min,
+                    (BinOp::FMax, Type::F32) => self.imports.f32_max,
+                    _ => self.imports.f64_max,
                 };
                 let call = self.builder.ins().call(fref, &[l, r]);
-                (self.builder.inst_results(call)[0], ty.clone())
+                let value = self.builder.inst_results(call)[0];
+                self.builder.ins().jump(done, &[value.into()]);
+                self.builder.switch_to_block(done);
+                (result, ty.clone())
             }
             BinOp::FAtan2 => {
                 let fref = if *ty == Type::F32 { self.imports.f32_atan2 } else { self.imports.f64_atan2 };
@@ -2082,15 +2112,6 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.imports.f32_pow
                 } else {
                     self.imports.f64_pow
-                };
-                let call = self.builder.ins().call(fref, &[l, r]);
-                (self.builder.inst_results(call)[0], ty.clone())
-            }
-            BinOp::FMax => {
-                let fref = if *ty == Type::F32 {
-                    self.imports.f32_max
-                } else {
-                    self.imports.f64_max
                 };
                 let call = self.builder.ins().call(fref, &[l, r]);
                 (self.builder.inst_results(call)[0], ty.clone())
@@ -2252,7 +2273,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_trap_if(too_hi, TrapCode::IntegerOverflow, span);
                 self.builder.ins().ireduce(types::I32, v)
             }
-            CastKind::I32ToU32Checked => {
+            CastKind::I32ToU32Checked | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
                 let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
                 self.emit_trap_if(neg, TrapCode::IntegerOverflow, span);
                 v
@@ -2263,11 +2284,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 v
             }
             CastKind::I32ToU32Wrap | CastKind::U32ToI32Wrap => v,
-            CastKind::I32ToF32 => self.builder.ins().fcvt_from_sint(types::F32, v),
+            CastKind::I32ToF32 | CastKind::I64ToF32 => self.builder.ins().fcvt_from_sint(types::F32, v),
             CastKind::I32ToF64 => self.builder.ins().fcvt_from_sint(types::F64, v),
             CastKind::I64ToF64 => self.builder.ins().fcvt_from_sint(types::F64, v),
-            CastKind::U32ToF32 => self.builder.ins().fcvt_from_uint(types::F32, v),
-            CastKind::U32ToF64 => self.builder.ins().fcvt_from_uint(types::F64, v),
+            CastKind::U32ToF32 | CastKind::U64ToF32 => self.builder.ins().fcvt_from_uint(types::F32, v),
+            CastKind::U32ToF64 | CastKind::U64ToF64 => self.builder.ins().fcvt_from_uint(types::F64, v),
             CastKind::F32ToF64 => self.builder.ins().fpromote(types::F64, v),
             CastKind::F64ToF32 => self.builder.ins().fdemote(types::F32, v),
             CastKind::F32ToI32Checked => {

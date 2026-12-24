@@ -124,6 +124,8 @@ pub enum AbiType {
     I64,
     /// Unsigned 64-bit integer.
     U64,
+    /// Pointer-sized signed integer (`isize`).
+    Isize,
     /// Pointer-sized unsigned integer (`usize`).
     Usize,
     /// IEEE-754 binary32 float.
@@ -180,7 +182,7 @@ impl AbiType {
                 | AbiType::U32
                 | AbiType::I64
                 | AbiType::U64
-                | AbiType::Usize
+                | AbiType::Isize | AbiType::Usize
                 | AbiType::F32
                 | AbiType::F64
                 | AbiType::Handle(_)
@@ -566,7 +568,7 @@ impl ExportModule {
             | AbiType::U32
             | AbiType::I64
             | AbiType::U64
-            | AbiType::Usize
+            | AbiType::Isize | AbiType::Usize
             | AbiType::F32
             | AbiType::F64
             | AbiType::Vec2
@@ -718,7 +720,7 @@ impl ExportModule {
             AbiType::I16 | AbiType::U16 => TypeLayout::scalar(2, 2),
             AbiType::I32 | AbiType::U32 | AbiType::F32 => TypeLayout::scalar(4, 4),
             AbiType::I64 | AbiType::U64 | AbiType::F64 => TypeLayout::scalar(8, target.align_64),
-            AbiType::Usize => TypeLayout::scalar(target.ptr_bytes, target.ptr_bytes),
+            AbiType::Isize | AbiType::Usize => TypeLayout::scalar(target.ptr_bytes, target.ptr_bytes),
             AbiType::Handle(_) => TypeLayout::scalar(4, 4),
             AbiType::Vec2 => TypeLayout::scalar(8, 4),
             AbiType::Vec3 => TypeLayout::scalar(12, 4),
@@ -988,6 +990,7 @@ impl ExportModule {
             AbiType::U32 => "U32".to_string(),
             AbiType::I64 => "I64".to_string(),
             AbiType::U64 => "U64".to_string(),
+            AbiType::Isize => "Isize".to_string(),
             AbiType::Usize => "Usize".to_string(),
             AbiType::F32 => "F32".to_string(),
             AbiType::F64 => "F64".to_string(),

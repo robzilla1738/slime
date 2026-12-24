@@ -14,9 +14,20 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
+/// Pointer width of the target program, independent of the compiler host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerWidth {
+    /// WebAssembly linear memory.
+    W32,
+    /// Supported native targets.
+    W64,
+}
+
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
 pub struct CheckResult {
+    /// Width used for pointer-sized literals and subsequent lowering.
+    pub pointer_width: PointerWidth,
     /// Resolved, zonked type assigned to each HIR node ID.
     pub expr_types: HashMap<HirId, Ty>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
@@ -25,11 +36,16 @@ pub struct CheckResult {
 
 /// Runs all static semantic checks on a lowered [`HirModule`].
 pub fn check_module(hir: &HirModule) -> CheckResult {
+    check_module_for_target(hir, PointerWidth::W64)
+}
+
+/// Checks a module for the selected target, including pointer-sized literal bounds.
+pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> CheckResult {
     let mut checker = Checker::new(hir);
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items();
-    checker.finish()
+    checker.finish(pointer_width)
 }
 
 /// Single projection step in a [`PlacePath`].
@@ -126,13 +142,16 @@ struct IntegerLiteral {
 }
 
 impl IntegerLiteral {
-    fn fits(&self, ty: IntTy) -> bool {
+    fn fits(&self, ty: IntTy, pointer_width: PointerWidth) -> bool {
         let Some(value) = self.magnitude else { return false };
-        // isize/usize currently lower to 32-bit carriers for every target.
         let bits = match ty {
             IntTy::I8 | IntTy::U8 => 8,
             IntTy::I16 | IntTy::U16 => 16,
-            IntTy::I32 | IntTy::U32 | IntTy::Isize | IntTy::Usize => 32,
+            IntTy::I32 | IntTy::U32 => 32,
+            IntTy::Isize | IntTy::Usize => match pointer_width {
+                PointerWidth::W32 => 32,
+                PointerWidth::W64 => 64,
+            },
             IntTy::I64 | IntTy::U64 => 64,
         };
         if ty.is_signed() {
@@ -199,13 +218,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn finish(mut self) -> CheckResult {
+    fn finish(mut self, pointer_width: PointerWidth) -> CheckResult {
         for ty in self.expr_types.values_mut() {
             *ty = self.tctx.zonk(ty, true);
         }
         for literal in self.integers {
             let Some(Ty::Int(ty)) = self.expr_types.get(&literal.id) else { continue };
-            if !literal.fits(*ty) {
+            if !literal.fits(*ty, pointer_width) {
                 self.diagnostics.push(
                     Diagnostic::error(format!("integer literal out of range for `{}`", ty.as_str()))
                         .with_code("E0319")
@@ -214,6 +233,7 @@ impl<'a> Checker<'a> {
             }
         }
         CheckResult {
+            pointer_width,
             expr_types: self.expr_types,
             diagnostics: self.diagnostics,
         }

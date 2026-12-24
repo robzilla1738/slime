@@ -24,7 +24,7 @@ use slime_interop::{
 };
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{
-    compile_to_gpu, compile_to_interop, compile_to_mir_with_profile, BuildProfile,
+    compile_to_gpu, compile_to_interop, compile_to_mir_for_target, BuildProfile,
 };
 use slime_lsp::LspServer;
 use slime_mir::{verify_all, Module as MirModule, TrapCode, Type as MirType};
@@ -124,16 +124,17 @@ fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> S
 }
 
 pub(crate) fn compile_verified_mir(file: &str, source: &str) -> Result<MirModule, String> {
-    compile_verified_mir_with_profile(file, source, BuildProfile::Dev)
+    compile_verified_mir_with_profile(file, source, BuildProfile::Dev, TargetKind::Native)
 }
 
 fn compile_verified_mir_with_profile(
     file: &str,
     source: &str,
     profile: BuildProfile,
+    target: TargetKind,
 ) -> Result<MirModule, String> {
     let stem = module_stem(file);
-    let mut mir = compile_to_mir_with_profile(&stem, source, profile)
+    let mut mir = compile_to_mir_for_target(&stem, source, profile, target.pointer_width())
         .map_err(|diags| render_diags(file, source, &diags, false))?;
     if let Err(m_diags) = verify_all(&mut mir) {
         let mut msg = String::from("MIR verification failed:\n");
@@ -979,7 +980,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         } else {
             let src = read_source(req.file)?;
             let stem = module_stem(req.file);
-            let m = compile_verified_mir_with_profile(req.file, &src, profile)?;
+            let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
             let interop = try_compile_interop(req.file, &src)?;
             (stem, src, m, interop, None)
         };

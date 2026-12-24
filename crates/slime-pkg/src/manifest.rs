@@ -18,6 +18,14 @@ pub enum TargetKind {
 }
 
 impl TargetKind {
+    /// Integer width for target-dependent source types.
+    pub fn pointer_width(self) -> slime_check::PointerWidth {
+        match self {
+            Self::Native => slime_check::PointerWidth::W64,
+            Self::Web => slime_check::PointerWidth::W32,
+        }
+    }
+
     /// Canonical lowercase name (`"native"` or `"web"`).
     pub fn as_str(self) -> &'static str {
         match self {
@@ -33,7 +41,7 @@ pub struct PackageMeta {
     /// Canonical package identifier.
     pub name: String,
     /// Semantic version string (e.g. `"0.1.0"`).
-    pub version: String,
+    pub version: semver::Version,
     /// Language edition string (defaults to `"2026"`).
     pub edition: String,
 }
@@ -46,7 +54,7 @@ pub struct DepSpec {
     /// Local filesystem path relative to the declaring package directory.
     pub path: PathBuf,
     /// Optional expected version constraint.
-    pub version: Option<String>,
+    pub version: Option<semver::VersionReq>,
 }
 
 /// `[lib]` target entry.
@@ -128,11 +136,14 @@ impl Manifest {
             if !is_valid_pkg_ident(&name) {
                 return Err(format!("invalid package name `{name}`"));
             }
-            let version = pkg
-                .get("version")
-                .and_then(TomlValue::as_str)
-                .unwrap_or("0.1.0")
-                .to_owned();
+            let version = match pkg.get("version") {
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| format!("package `{name}` version must be a string"))?
+                    .parse()
+                    .map_err(|e| format!("invalid package version for `{name}`: {e}"))?,
+                None => semver::Version::new(0, 1, 0),
+            };
             let edition = pkg
                 .get("edition")
                 .and_then(TomlValue::as_str)
@@ -285,10 +296,12 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
                     .get("path")
                     .and_then(TomlValue::as_str)
                     .ok_or_else(|| format!("dependency `{name}` missing local `path`"))?;
-                let version = sub
-                    .get("version")
-                    .and_then(TomlValue::as_str)
-                    .map(str::to_owned);
+                let version = sub.get("version").map(|value| {
+                    value.as_str()
+                        .ok_or_else(|| format!("dependency `{name}` version must be a string"))?
+                        .parse()
+                        .map_err(|e| format!("invalid version requirement for `{name}`: {e}"))
+                }).transpose()?;
                 DepSpec {
                     name: name.clone(),
                     path: PathBuf::from(p),

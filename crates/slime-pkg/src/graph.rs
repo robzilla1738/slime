@@ -11,7 +11,7 @@ use slime_diagnostics::{Diagnostic, FileId};
 use slime_syntax::ast::ItemKind;
 use slime_syntax::parse;
 
-use crate::hash::hash_package_dir;
+use crate::hash::hash_sources;
 use crate::lockfile::{LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
 use crate::manifest::{Manifest, TargetKind};
 
@@ -28,6 +28,8 @@ pub struct ResolvedPackage {
     pub manifest: Manifest,
     /// Primary entry `.slime` file.
     pub entry_file: PathBuf,
+    /// Exact entry bytes covered by the lockfile digest.
+    pub entry_source: String,
     /// Deterministic SHA-256 content digest.
     pub sha256: String,
     /// Active dependencies (`dep_alias -> canonical_pkg_name`) for the selected target.
@@ -263,7 +265,10 @@ fn load_recursive(
     }
 
     let manifest_path = canonical_dir.join("slime.toml");
-    let manifest = Manifest::load(&manifest_path)
+    let manifest_source = fs::read_to_string(&manifest_path).map_err(|e| {
+        vec![Diagnostic::error(format!("cannot read {}: {e}", manifest_path.display())).with_code("E0201")]
+    })?;
+    let manifest = Manifest::parse(&manifest_source)
         .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
     let meta = manifest.package.clone().ok_or_else(|| {
         vec![Diagnostic::error(format!(
@@ -294,11 +299,21 @@ fn load_recursive(
         ))
         .with_code("E0201")]
     })?;
-    let src = fs::read_to_string(&entry_file).map_err(|e| {
-        vec![Diagnostic::error(format!("failed to read {}: {e}", entry_file.display())).with_code("E0201")]
+    let (sha256, source) = hash_sources(
+        canonical_dir,
+        Some(manifest_source.as_bytes()),
+        Some(&entry_file),
+    )
+    .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
+    let src = source.ok_or_else(|| {
+        let path = entry_file.strip_prefix(canonical_dir).unwrap_or(&entry_file);
+        vec![Diagnostic::error(format!(
+            "entry `{}` is missing from the package digest for `{}`",
+            path.display(), meta.name
+        ))
+        .with_code("E0201")
+        .with_help("use a package-local .slime file with matching case outside hidden and target directories")]
     })?;
-    let sha256 = hash_package_dir(canonical_dir)
-        .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
 
     let (public_items, private_items) = scan_top_level_visibility(&src);
     let imports = parse_use_lines(&src);
@@ -307,10 +322,11 @@ fn load_recursive(
     path_to_name.insert(canonical_dir.to_path_buf(), meta.name.clone());
     let mut pkg = ResolvedPackage {
         name: meta.name.clone(),
-        version: meta.version,
+        version: meta.version.to_string(),
         root: canonical_dir.to_path_buf(),
         manifest: manifest.clone(),
         entry_file,
+        entry_source: src,
         sha256,
         deps: BTreeMap::new(),
         public_items,
@@ -355,6 +371,21 @@ fn load_recursive(
                 continue;
             }
         };
+        if let Some(required) = spec.version {
+            let resolved = &packages[&dep_name];
+            if let Some(found) = &resolved.manifest.package {
+                if !required.matches(&found.version) {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "package `{}` requires `{dep_alias}` {required}, but `{dep_name}` is {}",
+                            meta.name, found.version
+                        ))
+                        .with_code("E0213")
+                        .with_help("select a compatible dependency or update the requirement in slime.toml"),
+                    );
+                }
+            }
+        }
         pkg.deps.insert(dep_alias, dep_name.clone());
         dep_names.push(dep_name);
     }

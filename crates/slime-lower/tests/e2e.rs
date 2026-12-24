@@ -13,7 +13,8 @@ use slime_interop::{
     CEmitOptions, TsEmitOptions,
 };
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
-use slime_lower::{compile_to_gpu, compile_to_interop, compile_to_mir};
+use slime_lower::{compile_to_gpu, compile_to_interop, compile_to_mir, compile_to_mir_for_target, BuildProfile};
+use slime_check::PointerWidth;
 use slime_mir::{verify_all, TrapCode};
 use slime_vm::{Value, Vm, VmError};
 
@@ -252,7 +253,7 @@ pub fn sim_particles(n: u32) -> usize {
     ps.len()
 }
 "#;
-    let mut mir = compile_to_mir("particles_e2e", src).expect("lower particles to mir");
+    let mut mir = compile_to_mir_for_target("particles_e2e", src, BuildProfile::Dev, PointerWidth::W32).expect("lower particles to mir");
     verify_all(&mut mir).unwrap_or_else(|diags| panic!("MIR verify failed: {diags:?}"));
 
     let mut vm = Vm::new(&mir);
@@ -316,7 +317,7 @@ pub fn count_bodies_after_pair_mut(n: u32) -> usize {
     bs.len()
 }
 "#;
-    let mut mir = compile_to_mir("dsp_pair_e2e", src).expect("lower dsp+pair to mir");
+    let mut mir = compile_to_mir_for_target("dsp_pair_e2e", src, BuildProfile::Dev, PointerWidth::W32).expect("lower dsp+pair to mir");
     verify_all(&mut mir).unwrap_or_else(|diags| panic!("MIR verify failed: {diags:?}"));
 
     let mut vm = Vm::new(&mir);
@@ -387,12 +388,12 @@ pub fn zero_then_return() -> usize {
     let mut vm = Vm::new(&mir);
     assert_eq!(
         vm.call_by_name("kill_first_and_compact", Vec::new()),
-        Ok(Value::U32(0)),
+        Ok(Value::U64(0)),
         "break inside `for _, mut m in table` must flush TableSetAt writeback"
     );
     assert_eq!(
         vm.call_by_name("zero_then_return", Vec::new()),
-        Ok(Value::U32(1))
+        Ok(Value::U64(1))
     );
 }
 
@@ -538,12 +539,12 @@ pub fn nested() -> usize {
     let mut mir = compile_to_mir("nested", src).expect("lower");
     verify_all(&mut mir).expect("verify");
     let mut vm = Vm::new(&mir);
-    assert_eq!(vm.call_by_name("nested", vec![]), Ok(Value::U32(2)));
+    assert_eq!(vm.call_by_name("nested", vec![]), Ok(Value::U64(2)));
     assert_eq!(vm.drop_count, 1);
     let opts = CodegenOptions { target: Target::Native, ..Default::default() };
     let ir = emit_module(&mir, &opts).expect("native");
     let dir = temp_dir("nested");
-    let harness = "#include <stdio.h>\nextern unsigned nested(void);\nint main(void){printf(\"%u\\n\",nested());}";
+    let harness = "#include <stdio.h>\nextern unsigned long long nested(void);\nint main(void){printf(\"%llu\\n\",nested());}";
     let bin = compile_native(&ir.llvm_ir, &dir.join("nested"), &opts, Some(harness)).expect("link");
     assert_eq!(run_native_bin(&bin.path, &[]), (0, 2));
 }

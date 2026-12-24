@@ -410,3 +410,77 @@ fn preserves_utf8_comments_raw_strings_and_rejects_truncated_lock_version() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn vendored_versions_are_checked_on_every_edge_even_after_diamond_unification() {
+    let ws = temp_ws("version_edges");
+    for name in ["app", "left", "right", "shared"] {
+        write_file(&ws.join(name).join("src/lib.slime"), "pub fn value() -> i32 { 1 }\n");
+    }
+    write_file(
+        &ws.join("app/slime.toml"),
+        "[package]\nname = \"app\"\n[dependencies]\nleft = \"../left\"\nright = \"../right\"\n",
+    );
+    let app = ws.join("app");
+    let shared = ws.join("shared/slime.toml");
+    write_file(&shared, "[package]\nname = \"shared\"\nversion = \"1.4.0\"\n");
+    let client = |name: &str, requirement: &str| {
+        write_file(
+            &ws.join(name).join("slime.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\n[dependencies]\nshared = {{ path = \"../shared\", version = {requirement} }}\n"
+            ),
+        );
+    };
+    client("left", "\"^1.2\"");
+    client("right", "\"=1.4.0\"");
+    let resolve = || resolve_package_graph(&app, TargetKind::Native);
+    let lock = resolve().expect("compatible diamond").to_lockfile();
+    let mut changed = lock.clone();
+    changed.packages[0].source = "path:another".into();
+    let errors = slime_pkg::verify_lockfile(&changed, &lock).expect_err("source drift");
+    assert!(errors[0].contains("source mismatch"));
+    let mut duplicate = lock.clone();
+    duplicate.packages.push(lock.packages[0].clone());
+    assert!(slime_pkg::verify_lockfile(&lock, &duplicate).is_err());
+
+    write_file(&shared, "[package]\nname = \"shared\"\nversion = \"1.5.0\"\n");
+    let errors = resolve().expect_err("right pins the previous version");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].code.as_ref().map(|c| c.0), Some("E0213"));
+    assert!(errors[0].message.contains("right"));
+    client("right", "\"~1.5\"");
+    let upgraded = resolve().expect("compatible upgrade").to_lockfile();
+    assert!(slime_pkg::verify_lockfile(&upgraded, &lock).is_err());
+    for invalid in ["123", "\"bad\""] {
+        client("right", invalid);
+        assert!(resolve().is_err());
+    }
+}
+
+#[test]
+fn package_entry_must_be_in_the_locked_source_set() {
+    let ws = temp_ws("locked_entry");
+    let root = ws.join("app");
+    let manifest = root.join("slime.toml");
+    let source = "pub fn value() -> i32 { 42 }\n";
+    write_file(&ws.join("external.slime"), source);
+    write_file(&root.join("target/generated.slime"), source);
+    write_file(&root.join("src/lib.slime"), source);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&root, root.join("loop")).expect("loop");
+    for path in ["../external.slime", "target/generated.slime", "src/Lib.slime"] {
+        write_file(
+            &manifest,
+            &format!("[package]\nname = \"app\"\n[lib]\npath = \"{path}\"\n"),
+        );
+        assert!(resolve_package_graph(&root, TargetKind::Native).is_err(), "{path}");
+    }
+    write_file(&manifest, "[package]\nname = \"app\"\n");
+    let graph = resolve_package_graph(&root, TargetKind::Native).expect("local source");
+    let app = &graph.packages["app"];
+    assert_eq!(app.sha256, slime_pkg::hash_package_dir(&root).expect("hash"));
+    write_file(&root.join("src/lib.slime"), "pub fn value() -> i32 { 0 }\n");
+    assert_eq!(app.entry_source, source);
+    assert_ne!(app.sha256, slime_pkg::hash_package_dir(&root).expect("hash"));
+}

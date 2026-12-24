@@ -3824,11 +3824,13 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
                 out
             }
-            CastKind::I32ToU32Checked | CastKind::U32ToI32Checked => {
+            CastKind::I32ToU32Checked | CastKind::U32ToI32Checked
+            | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
+                let bits = if matches!(kind, CastKind::I64ToU64Checked | CastKind::U64ToI64Checked) { 64 } else { 32 };
                 let bad = self.next_tmp();
                 let bl = self.next_lbl("cast_bad");
                 let ok = self.next_lbl("cast_ok");
-                let _ = writeln!(self.out, "  {} = icmp slt i32 {}, 0", bad, v);
+                let _ = writeln!(self.out, "  {} = icmp slt i{bits} {}, 0", bad, v);
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
@@ -3844,8 +3846,10 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = sitofp i32 {} to double", out, v);
                 out
             }
-            CastKind::I64ToF64 => {
-                let _ = writeln!(self.out, "  {} = sitofp i64 {} to double", out, v);
+            CastKind::I64ToF32 | CastKind::I64ToF64 | CastKind::U64ToF32 | CastKind::U64ToF64 => {
+                let op = if matches!(kind, CastKind::I64ToF32 | CastKind::I64ToF64) { "sitofp" } else { "uitofp" };
+                let dest = if matches!(kind, CastKind::I64ToF32 | CastKind::U64ToF32) { "float" } else { "double" };
+                let _ = writeln!(self.out, "  {out} = {op} i64 {v} to {dest}");
                 out
             }
             CastKind::U32ToF32 => {

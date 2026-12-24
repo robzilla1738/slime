@@ -920,6 +920,24 @@ impl LowerCtx {
         }
     }
 
+    fn array_length(&mut self, expr: &Expr) -> Option<usize> {
+        let ExprKind::Literal(Literal::Int { text, base, .. }) = &expr.kind else {
+            return None;
+        };
+        // MIR array lengths are u32 on both targets. Check before expanding a repeat.
+        match u32::from_str_radix(&text.replace('_', ""), base.radix()) {
+            Ok(n) => Some(n as usize),
+            Err(_) => {
+                self.diagnostics.push(
+                    Diagnostic::error("array length exceeds the 32-bit array representation")
+                        .with_code("E0320")
+                        .with_primary(expr.span, "use smaller arrays or process input in chunks"),
+                );
+                None
+            }
+        }
+    }
+
     fn lower_type(&mut self, ty: &TypeExpr) -> HirType {
         let id = self.alloc_hir_id();
         let (kind, attrs) = match &ty.kind {
@@ -958,7 +976,7 @@ impl LowerCtx {
                 ValidatedAttrs::default(),
             ),
             TypeKind::Array { elem, len } => {
-                let const_len = eval_const_usize(len);
+                let const_len = self.array_length(len);
                 (
                     HirTypeKind::Array {
                         elem: Box::new(self.lower_type(elem)),
@@ -1156,7 +1174,7 @@ impl LowerCtx {
             }
             ExprKind::ArrayRepeat { value, count } => HirExprKind::ArrayRepeat {
                 value: Box::new(self.lower_expr(value)),
-                const_len: eval_const_usize(count),
+                const_len: self.array_length(count),
                 count: Box::new(self.lower_expr(count)),
             },
             ExprKind::MapLit(entries) => HirExprKind::MapLit(
@@ -1631,14 +1649,6 @@ fn expr_segments_with_field(base: &Expr, field: &str) -> Option<Vec<String>> {
             Some(segs)
         }
         _ => None,
-    }
-}
-
-fn eval_const_usize(expr: &Expr) -> Option<usize> {
-    if let ExprKind::Literal(Literal::Int { text, base, .. }) = &expr.kind {
-        usize::from_str_radix(&text.replace('_', ""), base.radix()).ok()
-    } else {
-        None
     }
 }
 

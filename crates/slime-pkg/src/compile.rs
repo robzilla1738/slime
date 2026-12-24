@@ -4,7 +4,6 @@
 //! and lowers the linked graph into verified MIR, GPU IR, Interop ABI, and Package Interfaces.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use slime_check::CheckResult;
@@ -13,7 +12,7 @@ use slime_gpu::GpuModule;
 use slime_hir::HirModule;
 use slime_interop::ExportModule;
 use slime_lower::{
-    compile_source, lower_to_gpu, lower_to_interop, lower_to_mir_with_profile, BuildProfile,
+    compile_source_for_target, lower_to_gpu, lower_to_interop, lower_to_mir_with_profile, BuildProfile,
 };
 use slime_mir::Module as MirModule;
 
@@ -90,24 +89,17 @@ pub fn compile_package(
     let mut linked_sections = Vec::new();
     for pkg_name in &graph.topo_order {
         let pkg = &graph.packages[pkg_name];
-        let raw_src = fs::read_to_string(&pkg.entry_file).map_err(|e| {
-            vec![Diagnostic::error(format!(
-                "failed to read {}: {e}",
-                pkg.entry_file.display()
-            ))
-            .with_code("E0201")]
-        })?;
         let is_root = pkg_name == &graph.root_name;
 
         // Strip `use ...` lines (validated by graph resolver) and mangle non-root definitions
         // so multiple dependencies exporting the same symbol (`parse`) link with zero collision.
-        let stripped = strip_use_lines(&raw_src);
+        let stripped = strip_use_lines(&pkg.entry_source);
         let section = if is_root {
             rewrite_imports_in_body(&stripped, pkg, &graph)
         } else {
             // Validate interface extraction on the standalone dependency source when it has no deps.
             if pkg.deps.is_empty() {
-                if let Ok((phir, _)) = compile_source(&stripped) {
+                if let Ok((phir, _)) = compile_source_for_target(&stripped, options.target.pointer_width()) {
                     let targets = [options.target];
                     interfaces.insert(
                         pkg.name.clone(),
@@ -128,7 +120,7 @@ pub fn compile_package(
     }
 
     let linked_source = linked_sections.join("\n\n");
-    let (hir, check) = compile_source(&linked_source)?;
+    let (hir, check) = compile_source_for_target(&linked_source, options.target.pointer_width())?;
     let root_pkg = &graph.packages[&graph.root_name];
     let targets = [options.target];
     interfaces

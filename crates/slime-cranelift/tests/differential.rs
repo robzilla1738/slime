@@ -414,6 +414,24 @@ fn diff_floats_casts_vec_and_mat4() {
         }
     }
 
+    // Bitwise checks also cover distinct NaN payloads and subnormal ordering.
+    for name in ["fmin_f32", "fmax_f32"] {
+        let values = [f32::from_bits(1), -0.0, f32::from_bits(0xffc00042), f32::from_bits(0x7fc00015)];
+        for a in values {
+            for b in values {
+                assert_diff(&m, &mut jit, name, vec![Value::F32(a), Value::F32(b)]);
+            }
+        }
+    }
+    for name in ["fmin_f64", "fmax_f64"] {
+        let values = [f64::from_bits(1), -0.0, f64::from_bits(0xfff8000000000042), f64::from_bits(0x7ff8000000000015)];
+        for a in values {
+            for b in values {
+                assert_diff(&m, &mut jit, name, vec![Value::F64(a), Value::F64(b)]);
+            }
+        }
+    }
+
     assert_diff(&m, &mut jit, "i64_to_i32_c", vec![Value::I64(i32::MAX as i64)]);
     assert_trap_code(&mut jit, &m, "i64_to_i32_c", vec![Value::I64(i32::MAX as i64 + 1)], TrapCode::IntegerOverflow);
     assert_trap_code(&mut jit, &m, "u64_to_u32_c", vec![Value::U64(u32::MAX as u64 + 1)], TrapCode::IntegerOverflow);

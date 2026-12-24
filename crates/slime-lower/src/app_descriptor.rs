@@ -489,7 +489,7 @@ fn is_scalar_abi(ty: &AbiType) -> bool {
             | AbiType::U32
             | AbiType::I64
             | AbiType::U64
-            | AbiType::Usize
+            | AbiType::Isize | AbiType::Usize
             | AbiType::F32
             | AbiType::F64
     )
@@ -507,6 +507,7 @@ fn abi_type_label(ty: &AbiType) -> String {
         AbiType::U32 => "u32".to_owned(),
         AbiType::I64 => "i64".to_owned(),
         AbiType::U64 => "u64".to_owned(),
+        AbiType::Isize => "isize".to_owned(),
         AbiType::Usize => "usize".to_owned(),
         AbiType::F32 => "f32".to_owned(),
         AbiType::F64 => "f64".to_owned(),

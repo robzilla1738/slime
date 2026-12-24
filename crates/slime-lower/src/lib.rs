@@ -17,7 +17,7 @@ pub use gpu_lower::lower_to_gpu;
 pub use interop_lower::lower_to_interop;
 pub use mir_lower::{lower_to_mir, lower_to_mir_with_profile};
 
-use slime_check::{check_module, CheckResult};
+use slime_check::{check_module_for_target, CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module, HirModule, ModuleId};
 use slime_syntax::parse;
@@ -44,6 +44,14 @@ impl BuildProfile {
 
 /// Parses, resolves to HIR, and type-checks a Slime source string.
 pub fn compile_source(source: &str) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+    compile_source_for_target(source, PointerWidth::W64)
+}
+
+/// Checks source with the pointer width of the selected build target.
+pub fn compile_source_for_target(
+    source: &str,
+    pointer_width: PointerWidth,
+) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
     let parsed = parse(FileId(0), source);
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
@@ -52,7 +60,7 @@ pub fn compile_source(source: &str) -> Result<(HirModule, CheckResult), Vec<Diag
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
-    let check = check_module(&hir);
+    let check = check_module_for_target(&hir, pointer_width);
     if check.diagnostics.has_errors() {
         return Err(check.diagnostics.into_vec());
     }
@@ -71,7 +79,17 @@ pub fn compile_to_mir_with_profile(
     source: &str,
     profile: BuildProfile,
 ) -> Result<slime_mir::Module, Vec<Diagnostic>> {
-    let (hir, check) = compile_source(source)?;
+    compile_to_mir_for_target(name, source, profile, PointerWidth::W64)
+}
+
+/// Compiles for a concrete target before erasing pointer-sized types in MIR.
+pub fn compile_to_mir_for_target(
+    name: &str,
+    source: &str,
+    profile: BuildProfile,
+    pointer_width: PointerWidth,
+) -> Result<slime_mir::Module, Vec<Diagnostic>> {
+    let (hir, check) = compile_source_for_target(source, pointer_width)?;
     lower_to_mir_with_profile(name, &hir, &check, profile)
 }
 

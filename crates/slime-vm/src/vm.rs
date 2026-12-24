@@ -1928,6 +1928,12 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::I64ToI32Trunc, Value::I64(x)) => Value::I32(x as i32),
         (CastKind::U32ToI64, Value::U32(x)) => Value::I64(i64::from(x)),
         (CastKind::U32ToU64, Value::U32(x)) => Value::U64(x as u64),
+        (CastKind::I64ToU64Checked, Value::I64(x)) => {
+            Value::U64(u64::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i64->u64 overflow", span))?)
+        }
+        (CastKind::U64ToI64Checked, Value::U64(x)) => {
+            Value::I64(i64::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->i64 overflow", span))?)
+        }
         (CastKind::U64ToU32Checked, Value::U64(x)) => {
             Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->u32 overflow", span))?)
         }
@@ -1941,6 +1947,9 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::U32ToI32Wrap, Value::U32(x)) => Value::I32(x as i32),
         (CastKind::I32ToF32, Value::I32(x)) => Value::F32(x as f32),
         (CastKind::I32ToF64, Value::I32(x)) => Value::F64(x as f64),
+        (CastKind::I64ToF32, Value::I64(x)) => Value::F32(x as f32),
+        (CastKind::U64ToF32, Value::U64(x)) => Value::F32(x as f32),
+        (CastKind::U64ToF64, Value::U64(x)) => Value::F64(x as f64),
         (CastKind::I64ToF64, Value::I64(x)) => Value::F64(x as f64),
         (CastKind::U32ToF32, Value::U32(x)) => Value::F32(x as f32),
         (CastKind::U32ToF64, Value::U32(x)) => Value::F64(x as f64),

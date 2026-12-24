@@ -1132,6 +1132,7 @@ fn describe_slime_ty(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::U32 => "u32".to_string(),
         AbiType::I64 => "i64".to_string(),
         AbiType::U64 => "u64".to_string(),
+        AbiType::Isize => "isize".to_string(),
         AbiType::Usize => "usize".to_string(),
         AbiType::F32 => "f32".to_string(),
         AbiType::F64 => "f64".to_string(),

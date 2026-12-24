@@ -103,31 +103,47 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Computes a deterministic SHA-256 content hash over `slime.toml` and all sorted `.slime`
 /// files beneath `pkg_root`.
 pub fn hash_package_dir(pkg_root: &Path) -> Result<String, String> {
+    let manifest = pkg_root.join("slime.toml");
+    let bytes = if manifest.is_file() {
+        Some(fs::read(&manifest).map_err(|e| format!("failed to read {}: {e}", manifest.display()))?)
+    } else {
+        None
+    };
+    hash_sources(pkg_root, bytes.as_deref(), None).map(|(digest, _)| digest)
+}
+
+pub(crate) fn hash_sources(
+    root: &Path,
+    manifest: Option<&[u8]>,
+    entry: Option<&Path>,
+) -> Result<(String, Option<String>), String> {
     let mut files = Vec::new();
-    collect_slime_files(pkg_root, pkg_root, &mut files)?;
+    collect_slime_files(root, root, &mut files)?;
     files.sort();
 
     let mut buf = Vec::new();
-    let manifest = pkg_root.join("slime.toml");
-    if manifest.is_file() {
-        let bytes = fs::read(&manifest)
-            .map_err(|e| format!("failed to read {}: {e}", manifest.display()))?;
-        buf.extend_from_slice(b"slime.toml\0");
-        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        buf.extend_from_slice(&bytes);
+    let mut append = |name: &str, bytes: &[u8]| {
+        buf.extend_from_slice(name.as_bytes());
         buf.push(0);
+        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+    };
+    if let Some(bytes) = manifest {
+        append("slime.toml", bytes);
     }
+    let mut source = None;
     for rel in files {
-        let full = pkg_root.join(&rel);
+        let full = root.join(&rel);
         let bytes = fs::read(&full)
             .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
-        buf.extend_from_slice(rel.as_bytes());
-        buf.push(0);
-        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        buf.extend_from_slice(&bytes);
-        buf.push(0);
+        append(&rel, &bytes);
+        if entry == Some(full.as_path()) {
+            source = Some(String::from_utf8(bytes)
+                .map_err(|e| format!("invalid UTF-8 in `{rel}`: {e}"))?);
+        }
     }
-    Ok(sha256_hex(&buf))
+    Ok((sha256_hex(&buf), source))
 }
 
 fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
@@ -140,13 +156,20 @@ fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result
         if name == "target" || name == ".git" || name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let kind = entry.file_type().map_err(|e| format!("cannot inspect {name}: {e}"))?;
+        if kind.is_dir() {
             collect_slime_files(root, &path, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("slime") {
+            if !kind.is_file() {
+                return Err(format!("source `{name}` must be a regular file"));
+            }
+            if cfg!(unix) && name.contains('\\') {
+                return Err(format!("non-portable source name `{name}`"));
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| format!("strip prefix failed: {e}"))?
-                .to_string_lossy()
+                .to_str().ok_or_else(|| format!("non-UTF-8 source path: {}", path.display()))?
                 .replace('\\', "/");
             out.push(rel);
         }

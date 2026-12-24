@@ -9,10 +9,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use slime_check::check_module;
+use slime_check::{check_module, PointerWidth};
 use slime_diagnostics::{render_diagnostics_human, RenderConfig, SourceMap};
 use slime_hir::{lower_module, ModuleId};
-use slime_lower::compile_to_mir;
+use slime_lower::{compile_to_mir, compile_to_mir_for_target, BuildProfile};
 use slime_stdlib::{get_module, modules_in_layer, StdLayer, ALL_MODULES};
 use slime_syntax::{format_module, parse};
 use slime_vm::{Value, Vm};
@@ -153,14 +153,28 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     }
 }
 
-fn bytes_val(s: &[u8]) -> Value {
-    Value::Array(s.iter().map(|&b| Value::U32(u32::from(b))).collect())
+fn word(width: PointerWidth, n: usize) -> Value {
+    match width {
+        PointerWidth::W32 => Value::U32(n.try_into().expect("test input fits wasm32")),
+        PointerWidth::W64 => Value::U64(n as u64),
+    }
+}
+
+fn slice_args(width: PointerWidth, bytes: &[u8]) -> Vec<Value> {
+    let data = Value::Array(bytes.iter().map(|&b| Value::U32(u32::from(b))).collect());
+    vec![data, word(width, 0), word(width, bytes.len())]
 }
 
 #[test]
 fn freestanding_io_adversarial_vm_execution_zero_alloc() {
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        check_io(width);
+    }
+}
+
+fn check_io(width: PointerWidth) {
     let io = get_module("io").expect("io module");
-    let mir = compile_to_mir("std_io", io.source).expect("io compiles to MIR");
+    let mir = compile_to_mir_for_target("std_io", io.source, BuildProfile::Dev, width).expect("io compiles to MIR");
     let mut vm = Vm::new(&mir);
 
     // 1. Exact i64::MIN parse.
@@ -168,7 +182,7 @@ fn freestanding_io_adversarial_vm_execution_zero_alloc() {
     let res = vm
         .call_by_name(
             "parse_i64_slice",
-            vec![bytes_val(min_str), Value::U32(0), Value::U32(min_str.len() as u32)],
+            slice_args(width, min_str),
         )
         .expect("parse_i64_slice executes");
     match res {
@@ -183,25 +197,25 @@ fn freestanding_io_adversarial_vm_execution_zero_alloc() {
     let res = vm
         .call_by_name(
             "parse_i64_slice",
-            vec![bytes_val(under_str), Value::U32(0), Value::U32(under_str.len() as u32)],
+            slice_args(width, under_str),
         )
         .expect("parse_i64_slice underflow executes");
     assert!(matches!(res, Value::Enum { variant: 1, .. }), "expected Err on underflow, got {res:?}");
 
     // 3. Empty slice and invalid digit rejection.
     let res = vm
-        .call_by_name("parse_i64_slice", vec![bytes_val(b""), Value::U32(0), Value::U32(0)])
+        .call_by_name("parse_i64_slice", slice_args(width, b""))
         .expect("empty parse executes");
     assert!(matches!(res, Value::Enum { variant: 1, .. }));
 
     let res = vm
-        .call_by_name("parse_u64_slice", vec![bytes_val(b"12x4"), Value::U32(0), Value::U32(4)])
+        .call_by_name("parse_u64_slice", slice_args(width, b"12x4"))
         .expect("invalid digit parse executes");
     assert!(matches!(res, Value::Enum { variant: 1, .. }));
 
     // 4. Negative zero `-0.0` sign bit preservation in parse_f64_slice + cmp_f64_total.
     let nz = vm
-        .call_by_name("parse_f64_slice", vec![bytes_val(b"-0.0"), Value::U32(0), Value::U32(4)])
+        .call_by_name("parse_f64_slice", slice_args(width, b"-0.0"))
         .expect("parse -0.0 executes");
     match nz {
         Value::Enum { variant: 0, payload, .. } => match payload.as_slice() {
@@ -230,8 +244,14 @@ fn freestanding_io_adversarial_vm_execution_zero_alloc() {
 
 #[test]
 fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        check_utf8(width);
+    }
+}
+
+fn check_utf8(width: PointerWidth) {
     let utf8 = get_module("utf8").expect("utf8 module");
-    let mir = compile_to_mir("std_utf8", utf8.source).expect("utf8 compiles to MIR");
+    let mir = compile_to_mir_for_target("std_utf8", utf8.source, BuildProfile::Dev, width).expect("utf8 compiles to MIR");
     let mut vm = Vm::new(&mir);
 
     // Valid mixed 1/2/3/4-byte UTF-8: "aé€😀" -> 4 scalars.
@@ -239,11 +259,11 @@ fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
     let res = vm
         .call_by_name(
             "validate_utf8_slice",
-            vec![bytes_val(mixed), Value::U32(0), Value::U32(mixed.len() as u32)],
+            slice_args(width, mixed),
         )
         .expect("validate_utf8_slice executes");
     match res {
-        Value::Enum { variant: 0, payload, .. } => assert_eq!(payload, vec![Value::U32(4)]),
+        Value::Enum { variant: 0, payload, .. } => assert_eq!(payload, vec![word(width, 4)]),
         other => panic!("expected Ok(4), got {other:?}"),
     }
 
@@ -252,7 +272,7 @@ fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
         let res = vm
             .call_by_name(
                 "validate_utf8_slice",
-                vec![bytes_val(bad), Value::U32(0), Value::U32(bad.len() as u32)],
+                slice_args(width, bad),
             )
             .expect("invalid utf8 executes");
         assert!(matches!(res, Value::Enum { variant: 1, .. }), "expected Err for {bad:02x?}");

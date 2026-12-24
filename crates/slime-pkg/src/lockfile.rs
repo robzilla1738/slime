@@ -12,7 +12,7 @@ use crate::toml::{parse_toml, TomlValue};
 pub const LOCKFILE_VERSION: u32 = 1;
 
 /// Toolchain identifier recorded into `slime.lock`.
-pub const TOOLCHAIN_VERSION: &str = "slime-0.2.0";
+pub const TOOLCHAIN_VERSION: &str = concat!("slime-", env!("CARGO_PKG_VERSION"));
 
 /// Single resolved package entry inside [`Lockfile`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +156,12 @@ impl Lockfile {
 /// and SHA-256 content corruption.
 pub fn verify_lockfile(actual: &Lockfile, expected: &Lockfile) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
+    if actual.lock_version != expected.lock_version {
+        errors.push(format!(
+            "lockfile format mismatch: expected {}, got {}",
+            actual.lock_version, expected.lock_version
+        ));
+    }
     if actual.target != expected.target {
         errors.push(format!(
             "lockfile target mismatch: lock specifies `{}`, build requested `{}`",
@@ -181,6 +187,10 @@ pub fn verify_lockfile(actual: &Lockfile, expected: &Lockfile) -> Result<(), Vec
         .map(|p| (p.name.as_str(), p))
         .collect();
 
+    if exp_map.len() != expected.packages.len() || act_map.len() != actual.packages.len() {
+        errors.push("duplicate package names in slime.lock".to_owned());
+    }
+
     for (name, exp) in &exp_map {
         let Some(act) = act_map.get(name) else {
             errors.push(format!(
@@ -189,6 +199,12 @@ pub fn verify_lockfile(actual: &Lockfile, expected: &Lockfile) -> Result<(), Vec
             ));
             continue;
         };
+        if act.source != exp.source {
+            errors.push(format!(
+                "package `{name}` source mismatch: lock expects `{}`, resolved `{}`",
+                exp.source, act.source
+            ));
+        }
         if act.version != exp.version {
             errors.push(format!(
                 "package `{name}` version mismatch: lock expects `{}`, resolved `{}`",
