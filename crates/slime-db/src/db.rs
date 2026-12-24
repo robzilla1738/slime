@@ -576,6 +576,29 @@ impl SlimeDb {
     }
 }
 
+/// Both revisions already use sorted keys. Merge them in one pass, visiting
+/// a changed key exactly once, including insertions and removals.
+fn visit_changes<T: PartialEq>(
+    previous: &BTreeMap<String, T>,
+    current: &BTreeMap<String, T>,
+    mut changed: impl FnMut(&str, Option<(&T, &T)>),
+) {
+    let mut old = previous.iter().peekable();
+    for (key, value) in current {
+        while let Some((removed, _)) = old.next_if(|(name, _)| *name < key) {
+            changed(removed, None);
+        }
+        match old.next_if(|(name, _)| *name == key) {
+            Some((_, prior)) if prior == value => {}
+            Some((_, prior)) => changed(key, Some((prior, value))),
+            None => changed(key, None),
+        }
+    }
+    for (removed, _) in old {
+        changed(removed, None);
+    }
+}
+
 fn changed_contracts(
     previous: Option<&BTreeMap<String, DefHash>>,
     current: &BTreeMap<String, DefHash>,
@@ -583,9 +606,9 @@ fn changed_contracts(
     let Some(previous) = previous else {
         return current.keys().cloned().collect();
     };
-    previous.keys().chain(current.keys())
-        .filter(|key| previous.get(*key) != current.get(*key))
-        .cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    let mut keys = Vec::new();
+    visit_changes(previous, current, |key, _| keys.push(key.to_owned()));
+    keys
 }
 
 fn diff_fingerprints(
@@ -594,27 +617,13 @@ fn diff_fingerprints(
 ) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut changed_sigs = BTreeSet::new();
     let mut changed_bodies = BTreeSet::new();
-
-    for (k, cfp) in &cur.defs {
-        match prev.defs.get(k) {
-            None => {
-                changed_sigs.insert(k.clone());
-            }
-            Some(pfp) => {
-                if pfp.sig_hash != cfp.sig_hash {
-                    changed_sigs.insert(k.clone());
-                } else if pfp.body_hash != cfp.body_hash {
-                    changed_bodies.insert(k.clone());
-                }
-            }
+    visit_changes(&prev.defs, &cur.defs, |key, values| {
+        if values.is_some_and(|(old, new)| old.sig_hash == new.sig_hash) {
+            changed_bodies.insert(key.to_owned());
+        } else {
+            changed_sigs.insert(key.to_owned());
         }
-    }
-    for k in prev.defs.keys() {
-        if !cur.defs.contains_key(k) {
-            changed_sigs.insert(k.clone());
-        }
-    }
-
+    });
     (changed_sigs, changed_bodies)
 }
 

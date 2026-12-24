@@ -101,10 +101,10 @@ impl<'a> LowerCtx<'a> {
                 PointerWidth::W64 => 64,
             }),
             mod_attrs,
-            defs: Vec::new(),
-            symbols: HashMap::new(),
+            defs: Vec::with_capacity(module.items.len()),
+            symbols: HashMap::with_capacity(module.items.len()),
             imports: Vec::new(),
-            items: Vec::new(),
+            items: Vec::with_capacity(module.items.len()),
             structs: HashMap::new(),
             enums: HashMap::new(),
             fns: HashMap::new(),
@@ -481,6 +481,9 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        // All free functions, methods and externs now have definitions.
+        // Avoid rehashing and moving their lowered bodies during insertion.
+        self.fns.reserve(self.defs.iter().filter(|d| d.kind == DefKind::Fn).count());
         let mut impl_cursor = 0usize;
         for (item_idx, item) in module.items.iter().enumerate() {
             match &item.kind {
@@ -888,7 +891,7 @@ impl<'a> LowerCtx<'a> {
         self.type_param_scopes.push(tp_map);
         self.push_scope();
 
-        let mut params = Vec::new();
+        let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
             let pattrs = validate_attrs(&p.attrs, false, &mut self.diagnostics);
             let ty = p.ty.as_ref().map(|t| self.lower_type(t));
@@ -1281,20 +1284,16 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        let stmts = block
-            .stmts
-            .iter()
-            .filter_map(|stmt| {
-                if let StmtKind::Item(item) = &stmt.kind {
-                    if let Some(&did) = items.get(&stmt.span) {
-                        self.lower_block_item(item, did);
-                    }
-                    None
-                } else {
-                    Some(self.lower_stmt(stmt))
+        let mut stmts = Vec::with_capacity(block.stmts.len() - items.len());
+        for stmt in &block.stmts {
+            if let StmtKind::Item(item) = &stmt.kind {
+                if let Some(&did) = items.get(&stmt.span) {
+                    self.lower_block_item(item, did);
                 }
-            })
-            .collect();
+            } else {
+                stmts.push(self.lower_stmt(stmt));
+            }
+        }
         let tail = block.tail.as_ref().map(|e| Box::new(self.lower_expr(e)));
         self.pop_scope();
         HirBlock {

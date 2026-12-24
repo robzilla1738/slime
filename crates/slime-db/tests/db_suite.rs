@@ -339,3 +339,36 @@ fn malformed_edits_and_repairs_match_clean_source_locations() {
         assert_eq!(db.hover(id, offset), clean.hover(cold, offset));
     }
 }
+
+#[test]
+fn reports_interleaved_insertions_removals_and_contract_changes_once() {
+    let before = "
+fn alpha() {}
+fn delta() -> i32 { 1 }
+fn epsilon() {}
+fn gamma<T>(x: T) -> T { x }
+fn zeta() {}";
+    let after = "
+fn beta() {}
+fn delta() -> i32 { 2 }
+fn epsilon() needs { Gpu } {}
+fn gamma<T: Ord>(x: T) -> T { x }
+fn eta() {}";
+    let mut db = SlimeDb::new();
+    let id = db.set_file("input", before).file;
+    assert!(db.diagnostics(id).is_empty());
+    for revision in [after, before] {
+        let report = db.set_file("input", revision);
+        assert!(db.diagnostics(id).is_empty());
+        assert_eq!(report.changed_bodies, ["fn:delta"]);
+        assert_eq!(report.changed_generics, ["fn:gamma"]);
+        assert_eq!(
+            report.changed_effects,
+            ["fn:alpha", "fn:beta", "fn:epsilon", "fn:eta", "fn:zeta"]
+        );
+        assert_eq!(
+            report.changed_sigs,
+            ["fn:alpha", "fn:beta", "fn:epsilon", "fn:eta", "fn:gamma", "fn:zeta"]
+        );
+    }
+}

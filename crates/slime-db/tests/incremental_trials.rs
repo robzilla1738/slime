@@ -245,6 +245,7 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
 
         let observed = db.file_index(id).expect("current index");
         let reference = clean.file_index(id).expect("reference index");
+        assert_eq!(observed.symbols, reference.symbols, "{kind}");
         assert_eq!(observed.hovers, reference.hovers, "{kind}");
         assert_eq!(observed.occurrences, reference.occurrences, "{kind}");
         assert_eq!(observed.deps, reference.deps, "{kind}");

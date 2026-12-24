@@ -661,8 +661,9 @@ impl FileIndex {
                 children: Vec::new(),
             });
         }
-        self.symbols
-            .sort_by_key(|s| (s.span.start, s.span.end, s.name.clone()));
+        self.symbols.sort_by(|a, b| {
+            (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
+        });
     }
 }
 

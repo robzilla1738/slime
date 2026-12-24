@@ -23,10 +23,24 @@ impl Shift {
     }
 }
 
-fn containing(shifts: &[Shift], span: Span) -> Option<&Shift> {
-    let pos = shifts.partition_point(|shift| shift.old.start <= span.start);
-    let shift = shifts.get(pos.checked_sub(1)?)?;
-    (span.end <= shift.old.end).then_some(shift)
+/// Hover and occurrence entries are ordered by length, then offset.
+/// Most consecutive entries belong to the same or the next function.
+/// Jump by binary search when crossing gaps or starting a new length.
+fn lookup<'a>(shifts: &'a [Shift]) -> impl FnMut(Span) -> Option<&'a Shift> {
+    let mut pos = 0;
+    move |span| {
+        let before = |shift: &Shift| shift.old.start <= span.start;
+        if shifts.get(pos).is_some_and(before) {
+            pos += 1;
+        }
+        if shifts.get(pos).is_some_and(before)
+            || (pos > 0 && !before(&shifts[pos - 1]))
+        {
+            pos = shifts.partition_point(before);
+        }
+        let shift = shifts.get(pos.checked_sub(1)?)?;
+        (span.end <= shift.old.end).then_some(shift)
+    }
 }
 
 fn source(text: &str, span: Span) -> Option<&str> {
@@ -72,22 +86,23 @@ pub(super) fn restore(
         });
     }
     shifts.sort_unstable_by_key(|shift| shift.old.start);
+    let mut containing = lookup(&shifts);
     index.hovers.retain_mut(|hover| {
-        let Some(shift) = containing(&shifts, hover.span) else {
+        let Some(shift) = containing(hover.span) else {
             return false;
         };
         shift.relocate(&mut hover.span);
         true
     });
     index.scopes.retain_mut(|(span, _)| {
-        let Some(shift) = containing(&shifts, *span) else {
+        let Some(shift) = containing(*span) else {
             return false;
         };
         shift.relocate(span);
         true
     });
     index.occurrences.retain_mut(|occ| {
-        let Some(shift) = containing(&shifts, occ.span) else {
+        let Some(shift) = containing(occ.span) else {
             return false;
         };
         shift.relocate(&mut occ.span);

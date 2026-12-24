@@ -70,17 +70,27 @@ impl Hasher {
     }
 
     /// Feeds a UTF-8 string with length prefix to prevent boundary collisions.
+    #[inline]
     pub fn write_str(&mut self, s: &str) {
         self.write_u64(s.len() as u64);
         self.write_bytes(s.as_bytes());
     }
 
     /// Feeds a 64-bit integer.
+    #[inline]
     pub fn write_u64(&mut self, v: u64) {
-        self.write_bytes(&v.to_le_bytes());
+        // Discriminants and small counts have seven zero bytes after the
+        // low byte, so those steps only multiply the running state.
+        if v <= u64::from(u8::MAX) {
+            const EIGHT_STEPS: u64 = DefHash::PRIME.wrapping_pow(8);
+            self.state = (self.state ^ v).wrapping_mul(EIGHT_STEPS);
+        } else {
+            self.write_bytes(&v.to_le_bytes());
+        }
     }
 
     /// Feeds a boolean discriminant.
+    #[inline]
     pub fn write_bool(&mut self, v: bool) {
         self.write_bytes(&[u8::from(v)]);
     }
@@ -88,5 +98,21 @@ impl Hasher {
     /// Finalizes and returns the [`DefHash`].
     pub fn finish(self) -> DefHash {
         DefHash(self.state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hasher;
+
+    #[test]
+    fn integer_fingerprints_match_the_little_endian_byte_stream() {
+        let mut integers = Hasher::new();
+        let mut bytes = Hasher::new();
+        for value in (0u64..=256).chain([u32::MAX as u64, 1 << 63, u64::MAX]) {
+            integers.write_u64(value);
+            bytes.write_bytes(&value.to_le_bytes());
+            assert_eq!(integers.clone().finish(), bytes.clone().finish());
+        }
     }
 }

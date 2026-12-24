@@ -65,29 +65,17 @@ pub(super) fn plan(
     // influence arbitrary expressions. Only direct functions have a complete
     // signature dependency graph in the source index.
     let mut changed = signatures.union(bodies).cloned().collect::<BTreeSet<_>>();
-    let mut keys = BTreeSet::new();
-    let mut intervals = Vec::new();
-    for f in hir.fns.values() {
-        let key = fn_key(hir, f);
-        if !keys.insert(key.clone()) {
-            return Reuse::default();
-        }
-        if signatures.contains(&key)
-            && (f.owner.is_some() || f.trait_id.is_some() || !hir.capabilities.is_empty())
-        {
-            return Reuse::default();
-        }
-        intervals.push(&f.node_ids);
-    }
-    for t in &hir.tests {
-        if !keys.insert(format!("test:{}", t.name)) {
-            return Reuse::default();
-        }
-        intervals.push(&t.node_ids);
-    }
-    if !changed.is_subset(&keys) {
+    // The effect table contains one key per function or test, including
+    // those with no capabilities. A smaller table implies ambiguous keys.
+    let count = hir.fns.len() + hir.tests.len();
+    if fingerprints.effects.len() != count
+        || changed.iter().any(|key| !fingerprints.effects.contains_key(key))
+    {
         return reuse;
     }
+    let mut intervals: Vec<_> = hir.fns.values().map(|f| &f.node_ids)
+        .chain(hir.tests.iter().map(|t| &t.node_ids))
+        .collect();
     intervals.sort_unstable_by_key(|r| r.start);
     if intervals.windows(2).any(|pair| pair[0].end > pair[1].start) {
         return reuse;
@@ -99,7 +87,11 @@ pub(super) fn plan(
             return Reuse::default();
         };
         let key = fn_key(hir, f);
-        if old.owner != f.owner || old.trait_id != f.trait_id {
+        if old.owner != f.owner
+            || old.trait_id != f.trait_id
+            || (signatures.contains(&key)
+                && (f.owner.is_some() || f.trait_id.is_some() || !hir.capabilities.is_empty()))
+        {
             return Reuse::default();
         }
         if !changed.contains(&key) {
@@ -116,7 +108,7 @@ pub(super) fn plan(
         }
     }
     if changed.is_empty()
-        && reuse.keys.len() == keys.len()
+        && reuse.keys.len() == count
         && reuse.ranges.iter().all(|(_, a, b)| a == b)
     {
         reuse.skip_module = true;
