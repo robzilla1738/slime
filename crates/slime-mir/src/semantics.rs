@@ -239,3 +239,33 @@ pub fn format_matrix_markdown() -> String {
     }
     out
 }
+
+// Rust's min/max may return either operand on a signed-zero tie. Equal
+// non-NaNs have identical bits except for that sign, so OR chooses -0 for
+// minima and AND chooses +0 for maxima, just as the LLVM emitter does.
+macro_rules! float_extrema {
+    ($ty:ty, $min:ident, $max:ident) => {
+        /// Minimum with a deterministic signed-zero tie and number preferred to NaN.
+        #[inline]
+        pub fn $min(a: $ty, b: $ty) -> $ty {
+            if a == b {
+                <$ty>::from_bits(a.to_bits() | b.to_bits())
+            } else {
+                a.min(b)
+            }
+        }
+
+        /// Maximum with a deterministic signed-zero tie and number preferred to NaN.
+        #[inline]
+        pub fn $max(a: $ty, b: $ty) -> $ty {
+            if a == b {
+                <$ty>::from_bits(a.to_bits() & b.to_bits())
+            } else {
+                a.max(b)
+            }
+        }
+    };
+}
+
+float_extrema!(f32, min_f32, max_f32);
+float_extrema!(f64, min_f64, max_f64);

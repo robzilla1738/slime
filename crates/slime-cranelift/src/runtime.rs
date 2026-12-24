@@ -340,19 +340,19 @@ extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {
 }
 
 extern "C" fn rt_f32_min(a: f32, b: f32) -> f32 {
-    a.min(b)
+    slime_mir::semantics::min_f32(a, b)
 }
 
 extern "C" fn rt_f32_max(a: f32, b: f32) -> f32 {
-    a.max(b)
+    slime_mir::semantics::max_f32(a, b)
 }
 
 extern "C" fn rt_f64_min(a: f64, b: f64) -> f64 {
-    a.min(b)
+    slime_mir::semantics::min_f64(a, b)
 }
 
 extern "C" fn rt_f64_max(a: f64, b: f64) -> f64 {
-    a.max(b)
+    slime_mir::semantics::max_f64(a, b)
 }
 
 extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr: *mut u8) -> u32 {
