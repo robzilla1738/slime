@@ -404,6 +404,13 @@ fn scalar_math_across_backends() {
             "t.exp()",
             "(t + 2.0).log()",
             "t.tan()",
+            "floor(t)",
+            "t.ceil()",
+            "round(t)",
+            "t.abs()",
+            "sqrt(t + 2.0)",
+            "sin(t)",
+            "t.cos()",
         ]
         .iter()
         .enumerate()
@@ -425,12 +432,19 @@ fn scalar_math_across_backends() {
                             0.0
                         }
                     }
+                    9 => t.floor(),
+                    10 => t.ceil(),
+                    11 => t.round(),
+                    12 => t.abs(),
+                    13 => (t + 2.0).sqrt(),
+                    14 => t.sin(),
+                    15 => t.cos(),
                     _ => {
                         let u = ((1.0 + t) / 2.0).clamp(0.0, 1.0);
                         3.0 * u * u - 2.0 * u * u * u
                     }
                 } * 1024.0;
-                if matches!(which, 4 | 5) || (value - value.round()).abs() >= 0.01 {
+                if matches!(which, 4 | 5 | 9..=12) || (value - value.round()).abs() >= 0.01 {
                     cases.push((i, x, value as i32));
                 }
             }

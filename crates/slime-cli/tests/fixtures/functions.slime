@@ -51,3 +51,93 @@ pub fn run_step64(a: f64, x: f64) -> f64 { step(a, x) }
 
 @export
 pub fn run_smoothstep64(a: f64, b: f64, x: f64) -> f64 { smoothstep(a, b, x) }
+
+@export
+pub fn run_sqrt32(x: f32) -> f32 { sqrt(x) }
+
+@export
+pub fn method_sqrt32(x: f32) -> f32 { x.sqrt() }
+
+@export
+pub fn run_abs32(x: f32) -> f32 { abs(x) }
+
+@export
+pub fn method_abs32(x: f32) -> f32 { x.abs() }
+
+@export
+pub fn run_ceil32(x: f32) -> f32 { ceil(x) }
+
+@export
+pub fn method_ceil32(x: f32) -> f32 { x.ceil() }
+
+@export
+pub fn run_floor32(x: f32) -> f32 { floor(x) }
+
+@export
+pub fn method_floor32(x: f32) -> f32 { x.floor() }
+
+@export
+pub fn run_round32(x: f32) -> f32 { round(x) }
+
+@export
+pub fn method_round32(x: f32) -> f32 { x.round() }
+
+@export
+pub fn run_sin32(x: f32) -> f32 { sin(x) }
+
+@export
+pub fn method_sin32(x: f32) -> f32 { x.sin() }
+
+@export
+pub fn run_cos32(x: f32) -> f32 { cos(x) }
+
+@export
+pub fn method_cos32(x: f32) -> f32 { x.cos() }
+
+@export
+pub fn rounded32(x: f32) -> i32 { x.round_i32() }
+
+@export
+pub fn run_sqrt64(x: f64) -> f64 { sqrt(x) }
+
+@export
+pub fn method_sqrt64(x: f64) -> f64 { x.sqrt() }
+
+@export
+pub fn run_abs64(x: f64) -> f64 { abs(x) }
+
+@export
+pub fn method_abs64(x: f64) -> f64 { x.abs() }
+
+@export
+pub fn run_ceil64(x: f64) -> f64 { ceil(x) }
+
+@export
+pub fn method_ceil64(x: f64) -> f64 { x.ceil() }
+
+@export
+pub fn run_floor64(x: f64) -> f64 { floor(x) }
+
+@export
+pub fn method_floor64(x: f64) -> f64 { x.floor() }
+
+@export
+pub fn run_round64(x: f64) -> f64 { round(x) }
+
+@export
+pub fn method_round64(x: f64) -> f64 { x.round() }
+
+@export
+pub fn run_sin64(x: f64) -> f64 { sin(x) }
+
+@export
+pub fn method_sin64(x: f64) -> f64 { x.sin() }
+
+@export
+pub fn run_cos64(x: f64) -> f64 { cos(x) }
+
+@export
+pub fn method_cos64(x: f64) -> f64 { x.cos() }
+
+@export
+pub fn rounded64(x: f64) -> i32 { x.round_i32() }

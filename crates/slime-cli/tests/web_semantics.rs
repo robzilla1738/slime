@@ -163,17 +163,23 @@ fn math_builtins_use_their_operands_in_freestanding_wasm() {
             const eps = bits===32 ? 2**-23 : Number.EPSILON;
             const probe = (op, ...args) => {
                 const xs = args.map(cast);
-                const want = cast(Math[op](...xs));
+                const want = op==='round' && xs[0]<0 ? -Math.round(-xs[0]) : cast(Math[op](...xs));
                 const actual = e['run_'+op+bits](...xs);
                 const label = op+bits+'('+xs+') wanted '+want+' got '+actual;
-                if (!Number.isFinite(want) || want===0) assert.equal(actual,want,label);
+                if (['floor','ceil','round','abs','sqrt'].includes(op) || !Number.isFinite(want) || want===0) assert.equal(actual,want,label);
                 else assert.ok(Math.abs(actual-want)<=Math.max(3*eps*Math.abs(want),bits===32?2**-149:Number.MIN_VALUE),label);
                 if (xs.length===1) assert.equal(e['method_'+op+bits](...xs),actual,label);
             };
             const edges=[0,-0,1,-1,2,-2,Infinity,-Infinity,NaN,1e-40,Number.MIN_VALUE,1e30,1e300];
             for (const x of edges) for (const y of edges) probe('atan2',y,x);
-            for (const x of [...edges,-100,-745,710,Math.PI/2,-1e15,...Array.from({length:501},(_,i)=>(i-250)/17)]) {
-                for (const op of ['exp','log','tan']) probe(op,x);
+            for (const x of [...edges,-1.5,0.5,-0.5,0.49999999999999994,-100,-745,710,Math.PI/2,Math.PI,1e6,-1e15,...Array.from({length:501},(_,i)=>(i-250)/17)]) {
+                for (const op of ['exp','log','tan','sqrt','abs','ceil','floor','round','sin','cos']) probe(op,x);
+            }
+            for (const [x,y] of [[0.5,1],[-0.5,-1],[1.4,1],[-1.4,-1],[3.5,4],[-3.5,-4]]) {
+                assert.equal(e['rounded'+bits](x),y);
+            }
+            for (const x of [Infinity,NaN,2**31]) {
+                assert.throws(()=>e['rounded'+bits](x), WebAssembly.RuntimeError);
             }
             const step=e['run_step'+bits], smooth=e['run_smoothstep'+bits];
             assert.equal(step(2,1),0);
