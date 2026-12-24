@@ -97,6 +97,9 @@ found. `node notes/v03/run.mjs` reruns them all. In short:
   `Some(..)` match too much, `==` on `Option` ignores the value inside, an array
   length taken from a `const` becomes 0, some `for` loops never run, and strings
   always compare equal.
+- **Shaders lose code.** Loops, constants and early exits can vanish from a
+  shader with no warning, and the web page Slime generates draws nothing when the
+  browser has WebGPU. This game draws on the CPU, so neither touched it.
 - **Memory shared by accident.** The generated JavaScript bindings can overwrite
   tables, and the generated C header does not match the compiled code for `mut`
   slices or for `u8` and `u16`.

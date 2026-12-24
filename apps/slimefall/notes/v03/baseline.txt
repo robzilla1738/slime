@@ -146,3 +146,30 @@ interop/c_u8_slice                     wrong     want 10, got 67305985
 interop/link_memset                    late      error: codegen error: clang wasm32 build failed:
 interop/web_array_field                late      error: unsupported slice element type `nested fat pointer Slice { elem: F32, mutable: false } inside indirect
 interop/web_host_heap                  wrong     want 60000 each time, got 60000, memory access out of bounds
+shaders/00_shader_if_else              ok
+shaders/00_shader_vectors              ok
+shaders/00_shader_while                ok
+shaders/20_break_in_if                 wrong     want 2, GPU got 10
+shaders/20_continue_in_if              wrong     want 2, GPU got 3
+shaders/20_early_return                wrong     want 5, GPU got 3
+shaders/20_float_const                 wrong     want 5, GPU got 0
+shaders/20_float_if_value              wrong     want 5, GPU got 0
+shaders/20_float_match_value           wrong     want 5, GPU got 0
+shaders/20_for                         wrong     want 6, GPU got 0
+shaders/20_if_ends_block               wrong     want 5, GPU got 0
+shaders/20_int_const                   late      [NagaValidation] 20_int_const: error: Function [0] 'f' is invalid
+shaders/20_int_if_value                late      [NagaValidation] 20_int_if_value: error: Function [0] 'f' is invalid
+shaders/20_int_method                  late      [NagaValidation] 20_int_method: error: Function [0] 'f' is invalid
+shaders/20_int_no_suffix               late      [NagaValidation] 20_int_no_suffix: error: Function [0] 'f' is invalid
+shaders/20_loop                        wrong     want 3, GPU got 0
+shaders/20_mat_identity                wrong     want 5, GPU got 0
+shaders/20_mut_argument                wrong     want 4, GPU got 3
+shaders/20_swizzle_set                 late      [NagaValidation] 20_swizzle_set: error: Function [0] 'f' is invalid
+shaders/20_to_f32                      wrong     want 5, GPU got 0
+shaders/20_tuple                       late      [NagaValidation] 20_tuple: error: Function [0] 'f' is invalid
+shaders/20_while_ends_block            wrong     want 3, GPU got 0
+picture/slime                          ok
+webapp/release                         wrong     Entry point "particle_vert" doesn't exist in the shader module | Expected 1 vertex buffer, got 4
+webapp/release_no_webgpu               ok
+webapp/dev                             wrong     AppDescriptor "main" missing WASM export "[object Object]"
+webapp/dev_no_webgpu                   wrong     AppDescriptor "main" missing WASM export "[object Object]"

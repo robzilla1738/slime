@@ -1,0 +1,14 @@
+// finding 20
+// expect f(3) = 8
+// shader text /5u/
+
+@no_alloc @export("f")
+pub fn f(x: u32) -> u32 {
+    x.saturating_add(5u32)
+}
+
+@gpu(compute)
+@workgroup_size(1)
+fn on_gpu(@storage(read_write) out: [u32]) { out[0u32] = f(3u32) }
+
+test "same on the CPU" { assert f(3u32) == 8u32 }

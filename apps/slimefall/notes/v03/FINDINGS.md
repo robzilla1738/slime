@@ -7,6 +7,16 @@ This is for whoever is working on Slime v0.3 and has not seen the game. Slimefal
 - **Line numbers** are for that commit.
 - **"Cause: confirmed"** means the code was read and explains every repro. **"Suspected"** means it was not traced all the way. No fix has been tried.
 
+## New in this version
+
+If you read the first version, search for **NEW**. Findings 1 to 19 keep their numbers and their text; only the counts, the short version, the untested list and the suggested order changed.
+
+- **20:** shaders silently lose code. Part 1, after 4.
+- **21:** the web page Slime generates draws nothing when the browser has WebGPU. Part 1, after 20.
+- **22 and 23:** what the renderer and the library lack for good-looking 3D. Start of part 5.
+
+**No physical GPU has run any of this.** The shaders and the generated page ran on Dawn, the WebGPU implementation inside Chrome (npm `webgpu` 0.6.2), with Mesa's `llvmpipe` driver, which does the GPU's work on the CPU. That shows what a shader computes and what WebGPU refuses. It says nothing about speed, about other drivers, or about a page in a real browser. The page ran in Node with a stand-in for the browser around it.
+
 ## Run the repros
 
 ```sh
@@ -16,22 +26,27 @@ node apps/slimefall/notes/v03/run.mjs 01_        # one finding
 SLIME=/path/to/slime node apps/slimefall/notes/v03/run.mjs
 ```
 
-It needs Node, and `cc` for the C cases. Each case is checked, run in the VM, built as release WebAssembly and called. It prints one state, and notes where that differs from `baseline.txt`, the result on the commit above:
+It needs Node, and `cc` for the C cases. **NEW:** to run the shaders too, install the npm package `webgpu` in a folder of its own and a Vulkan driver (`mesa-vulkan-drivers` will do on a machine with no GPU), then add `WEBGPU=/that/folder/node_modules/webgpu/index.js`. Without it, shaders are judged by their text, and 3 cases are `skipped`.
+
+Each case is checked, run in the VM, built as release WebAssembly and called. It prints one state, and notes where that differs from `baseline.txt`, the result on the commit above:
 
 | State | Meaning | Today |
 | --- | --- | ---: |
-| `wrong` | builds and runs, gives a wrong answer or a false trap | 39 |
-| `late` | `slime check` passes, the build fails | 47 |
+| `wrong` | builds and runs, gives a wrong answer or a false trap | 55 |
+| `late` | `slime check` passes, the build fails | 53 |
 | `rejected` | `slime check` fails | 37 |
-| `ok` | right in the VM and in WebAssembly | 25 |
+| `ok` | right in the VM and in WebAssembly, or on WebGPU | 30 |
 
-`cases/NN_name.slime` belongs to finding NN. `cases/00_*` and `packages/same_name_two_packages` work today and should stay that way. A few cases are fixed by a good error instead of by running, and the text says which.
+**NEW:** 27 of these are new: 16 `wrong`, 6 `late` and 5 `ok`. The older cases give the same results as before.
+
+`cases/NN_name.slime` and `shaders/NN_name.slime` belong to finding NN, and `webapp/*` to finding 21. `cases/00_*` and `packages/same_name_two_packages` work today and should stay that way. A few cases are fixed by a good error instead of by running, and the text says which.
 
 ## The short version
 
-1. **Fix findings 1 to 9 first.** The program compiles, no warning appears, and the result is wrong.
-2. **Most share one cause.** MIR lowering replaces what it cannot handle with a harmless-looking value: `Unit`, `true`, or length `0`. Turning those fallbacks into errors with a location (finding 10) would expose findings 5, 6, 8 and 9, the or-patterns of finding 1 and most of finding 11 at once, before any feature is added. I would start there.
+1. **Fix findings 1 to 9, 20 and 21 first.** The program compiles, no warning appears, and the result is wrong.
+2. **Most share one cause.** MIR lowering replaces what it cannot handle with a harmless-looking value: `Unit`, `true`, or length `0`. Turning those fallbacks into errors with a location (finding 10) would expose findings 5, 6, 8 and 9, the or-patterns of finding 1 and most of finding 11 at once, before any feature is added. I would start there. **NEW:** the shader compiler has the same habit in its own file, with `0.0` as the filler, and needs the same change (finding 20).
 3. **The five-path comparison cannot catch these.** The VM and WebAssembly agreed on the same wrong answer in every `cases/` repro, because the fault is in the shared lowering. Tests need expected values written by hand. Ticket 04 already says so: "A shared frontend defect can fool every backend."
+4. **NEW: graphics are held back by bugs first and by missing features second.** The language can already describe a good-looking picture (`picture/slime.png`, finding 22). The shader compiler drops ordinary code, the generated page does not start its pipeline, and nothing exists yet for depth, textures or models.
 
 ---
 
@@ -96,6 +111,73 @@ but the code is `define void @fill(ptr %p0, i32 %p1)`: it wants a pointer to tha
 **Careful:** exporting `__heap_base` alone makes it worse, because both allocators would then start at the same address. The runtime already prefers `__slime_bump_alloc` if the module exports it, but no crate emits it. One allocator for both sides is the real fix.
 
 **Workaround.** The game skips the bindings: it exports its own fixed buffers and passes no arrays in. **Test.** `interop/web_host_heap`, built through `slime build` and not by hand. Tickets 02 and 04.
+
+## 20. NEW: shaders silently lose code
+
+```slime
+const K: f32 = 5.0
+let r = 1.0 * K                                  // 0.0 in a shader
+
+while k < x { k += 1u32  if k == 2u32 { n = 5u32 } }   // the `if` is missing from the shader
+```
+
+**What happens.** The same function is right in the VM and wrong on the GPU. The build succeeds and `slime check` says nothing. Each case below runs one function in both places:
+
+| In a shader | Want | GPU gives |
+| --- | ---: | ---: |
+| an `if` that is the last thing in a loop body or block | 5 | 0 |
+| a `while` that is the last thing in a block | 3 | 0 |
+| `if .. { break }` | 2 | 10 |
+| `if .. { continue }` | 2 | 3 |
+| `if .. { return x }` | 5 | 3 |
+| `for i in 0u32..n` | 6 | 0 |
+| `loop { .. }` | 3 | 0 |
+| a `f32` `const` | 5 | 0 |
+| `if` or `match` used as an `f32` value | 5 | 0 |
+| `.to_f32()` | 5 | 0 |
+| `mat4.identity()` | 5 | 0 |
+| a `mut` argument: the helper changes a copy | 4 | 3 |
+
+Six relatives are caught, but only by Naga at the end of the build: an integer `const`, `if` as an integer value, `saturating_add`, `let y: u32 = 2` (it becomes an `i32`), `let (a, b) = ..`, and `v.xy = ..` (also wrong in the VM, finding 9). The message is "Function [0] 'f' is invalid", with no file or line.
+
+**Cause: confirmed**, all in `crates/slime-lower/src/gpu_lower.rs`. It is a separate, much smaller lowering than `mir_lower.rs`, so fixing one does not fix the other.
+
+- `lower_expr` answers `F32(0.0)` for whatever it does not know: other literals (line 602), every path that is not a local, so every `const` (618), unknown methods (749), unknown calls (791) and all other expressions (793). Where a float was expected, that is a valid shader with the wrong number.
+- A block's last expression goes through `lower_expr`, which knows no control flow. So a last `if`, `while`, `break`, `continue` or `return` becomes an unused `0.0`. In `if x { break }`, the `break` is the last expression.
+- `lower_stmt` (from 432) knows `if`, `while`, `return`, `break` and `continue`. `for`, `loop` and `match` fall through to `lower_expr`.
+- A `let` with a pattern is skipped (438), and an assignment to something that is not a place is dropped (458), as in finding 9.
+
+**Fix shape.** Replace the fallbacks with located errors, exactly as in finding 10. That alone removes the danger, except for `mut` arguments, which need their own error or a pointer. Then send a block's last expression through the statement path, and add `for`, `loop`, `match` and constants. `slime check` should run this lowering too.
+
+**Workaround.** `while` with every way out in its condition, no `const`, a function that ends in a plain value, and no `if` at the end of a block. `picture/slime.slime` is written that way.
+
+**Why tests miss it.** No test runs a shader and looks at the answer. `crates/slime-gpu/tests/shader_suite.rs` checks that shaders are valid, and a shader full of zeros is valid.
+
+**Test.** `shaders/20_*`, 13 `wrong` and 6 `late`. `shaders/00_*` work and should stay. The method suits CI, because it needs no GPU: compile one function for the VM and as a compute shader, run both, compare. Tickets 04 and 21.
+
+## 21. NEW: the generated web page draws nothing when WebGPU is there
+
+The first web command in the README builds `apps/slime_asteroids` with `--release --bundle-html`. The page gives:
+
+| Page | With WebGPU | Without |
+| --- | --- | --- |
+| `--release` | WebGPU refuses the pipeline, then the page throws "Expected 1 vertex buffer, got 4". Nothing is drawn | works, drawn with Canvas 2D |
+| `--dev` | throws at the start: `missing WASM export "[object Object]"` | the same |
+
+So the better browser gets the broken page. It falls back to Canvas 2D only when WebGPU is absent, not when it fails.
+
+**Cause: confirmed for the first three. The last was read, not run, because the page stops before it.**
+
+- **Shader names are lost.** `crates/slime-cli/src/commands.rs:257` and `263` look for the vertex and fragment functions in MIR, but `mir_lower.rs:435` leaves GPU functions out. The descriptor says `null`, and the page falls back to the name `particle_vert` (`runtime/slime-rt-web/slime_app_release.mjs:129`). The game's functions are `glow_vert` and `glow_frag`.
+- **Buffers do not match.** The manifest lists one buffer for each field used, 4 here. The release page accepts exactly one (`slime_app_release.mjs:170`).
+- **`--dev` reads `observe_exports` as strings** (`slime_app.mjs:211`), but they are objects. `tools/bundle_web.mjs:137` handles both.
+- **Uniforms are never sent.** The release page makes the uniform buffers and never writes to them, so a camera would be all zeros. It also ignores `storage_columns`. The `--dev` page has code for both.
+
+**Related.** `examples/02_particle_arena.slime` also builds as a page, and that page throws `missing export "slime_app_init"`. The bundler should refuse a program with no app. In shader manifests, `source_table` for a storage parameter is always the text `"particles"` (`gpu_lower.rs:213`).
+
+**Why tests miss it.** `runtime/slime-rt-web/test_app_bundle.mjs` uses a pretend WebGPU, a handwritten descriptor that already says `particle_vert`, and a module written in C.
+
+**Test.** `webapp/*`. Best is a test that builds the sample through `slime build`, runs the page on Dawn and checks that the canvas has more than one colour. `gpu.mjs page` does this. Ticket 21 asks for this game on physical WebGPU hardware; it needs this fixed first.
 
 ## 5. Strings and characters lose their value
 
@@ -185,6 +267,8 @@ There is no file, line or function name, though the verifier's `MirDiagnostic` h
 3. Have `slime check` run lowering and verification, or at least `slime test` and the language server.
 4. Add a CI rule: for every program in the corpus, `check` passing means that `build` passes. The `late` state in `run.mjs` tests that.
 
+5. **NEW:** do steps 1 and 3 for `gpu_lower.rs` as well (finding 20).
+
 **Test.** After step 1, no case for findings 5, 6, 8 or 9 should be `wrong`. After step 3, nothing in `cases/` should be `late`. `rejected` with a clear message is a good result. Tickets 04 and 09.
 
 ---
@@ -248,6 +332,41 @@ All of these come from `crates/slime-pkg/src/compile.rs`, which comments out the
 ---
 
 # Part 5: missing or refused
+
+## 22. NEW: there is no 3D renderer
+
+Shaders can be written in Slime, but nothing in Slime or its runtime can run more than one simple kind of drawing.
+
+**What the web runtime does:** one pipeline and one pass, which draws a flat four-corner strip for each row of a table.
+
+**What it lacks.** A search of `runtime`, `tools`, `crates` and `std` finds no use of any of these:
+
+| Missing | What it stops |
+| --- | --- |
+| depth buffer | solid 3D objects that hide each other correctly |
+| blending | glow, smoke, glass, soft edges |
+| textures and samplers, in the runtime **and as types in shaders** | surface detail, shadow maps, reflections, reading an earlier pass |
+| more than one pass, or drawing to an off-screen image | bloom, shadows, blur, colour grading |
+| index buffers and meshes | models |
+| starting a compute shader | simulation on the GPU. Compute shaders compile, but nothing in Slime starts them |
+
+`Gpu.draw_instanced` (spec 03, section 3) and the `Gpu.Null` and `Gpu.Headless` worlds (spec 04) are described and do not exist.
+
+**Native.** The only window is Linux X11, filled by the CPU (`runtime/slime-rt-native/slime_window_x11.c`). SPIR-V, MSL and HLSL are generated, but nothing loads them.
+
+**What Slime could draw today.** `picture/slime.png` is one shader of 69 lines of Slime: shapes that melt together, soft shadow, gloss, rim light and fog. It needed the workarounds of finding 20 and my own code to start WebGPU, and it ran on the software device. Drawing like this needs no models or textures. It needs findings 20 and 21, a full-screen pass and working uniforms.
+
+**About Slimefall.** The game draws everything on the CPU. That was my choice at the start, and I did not try its GPU path then. It is why the picture is rendered at 857 x 396 and enlarged.
+
+**Order that pays soonest.** Full-screen pass and uniforms, then depth and blending, then off-screen images and more passes, then textures, then meshes and compute. Tickets 21 and 22; the renderer itself has no ticket in the roadmap.
+
+## 23. NEW: nothing loads images, models or fonts
+
+`std/` has audio, collections, color, csv, io, json, math, physics2d, ui and utf8. There is no reader for PNG or JPEG, none for glTF or OBJ, no font or text drawing for a GPU, and no way to build a file into the program.
+
+**Workaround used.** Everything in Slimefall is made by code: shapes from formulas, letters from a hand-typed glyph table. The page can also pass raw bytes to an exported function.
+
+**Smallest useful step.** A way to build a file's bytes into the module, and letting the browser decode images and pass in the pixels. A glTF reader in Slime would come after `u8` slices (finding 3), text and `Vec` (findings 5 and 11). Ticket 10.
 
 ## 13. Complete nested matches are called incomplete
 
@@ -319,6 +438,7 @@ Ticket 10.
 - Spec 3.3 lists `Vec`, `Map` and `Set` as built-in types. Of what I tried, only creating a `Vec` works.
 - Spec 3.4 lists `try_from`, `.clamp_u8()`, `.wrap_u8()` and `.get(i)`. None build.
 - The grammar allows items inside functions, `break` with a value, struct patterns, closures and generic structs. None build.
+- **NEW:** spec 03 and 04 describe `Gpu.draw_instanced`, `Gpu.Null` and `Gpu.Headless`. None exist. Spec 03, section 2, says shader violations "are reported at the exact offending expression". Finding 20 shows many that are not reported at all.
 - Spec 3.3 says that an exhaustive `match` is required. It does not say that nested patterns are ignored.
 
 A line in the spec for each feature, saying which release builds it, would have saved most of my wrong turns. Running the spec's examples in CI would keep it true.
@@ -336,7 +456,9 @@ A line in the spec for each feature, saying which release builds it, would have 
 - **The size report after `--release`.**
 - **Trailing-operator line continuation, named and default arguments, `where` limits on parameters, traits and methods** all behaved as written.
 
-The `00_*` cases pin 24 of the smaller behaviours. Please add to them.
+- **NEW: what shaders get right.** `while`, `if` with assignments, helper functions, structs, vectors and reading their components, uniforms, storage buffers and the maths functions I used (`sin`, `sqrt`, `exp`, `clamp`, `abs` and the like) behaved on Dawn. The three `00_shader_*` cases compare numbers with the VM; `picture/` was judged by eye. Sharing one function between CPU and GPU really works once finding 20 is out of the way.
+
+The `00_*` cases pin 27 of the smaller behaviours. Please add to them.
 
 ## Measured numbers
 
@@ -353,15 +475,26 @@ The `00_*` cases pin 24 of the smaller behaviours. Please add to them.
 | The same at lowest sharpness | 20 ms | |
 | Where the 42 ms go | simulation 0.3, terrain and models 20.5, light and colour 11.7, final glass effect 8.4 | timer around each exported call |
 
-**Not tested:** a real browser or phone, the native window, the JIT, GPU shaders, Windows or macOS, Rust bindings, and any C compiler but the system `cc` on x86-64 Linux. The `cases/` ran in the VM and in WebAssembly only, though native code shares the lowering at fault.
+**Not tested:** a real browser or phone, the native window, the JIT, Windows or macOS, Rust bindings, and any C compiler but the system `cc` on x86-64 Linux. The `cases/` ran in the VM and in WebAssembly only, though native code shares the lowering at fault.
+
+**NEW: graphics, by how far each got**
+
+| | State |
+| --- | --- |
+| WGSL shaders | **ran** on Dawn with a software device. Never on a physical GPU |
+| The generated page | **ran** in Node with Dawn and a stand-in page. Never in a real browser |
+| SPIR-V, MSL and HLSL | generated and accepted by Naga. **Never loaded or run** |
+| Speed of any shader | **not measured.** A software device cannot tell |
 
 ## Suggested order of work
 
-1. Finding 10, steps 1 and 2: loud, located errors. Everything after it gets easier.
+1. Finding 10, steps 1 and 2: loud, located errors. **NEW:** in `gpu_lower.rs` too, which turns finding 20 from wrong pictures into messages. Everything after it gets easier.
 2. Findings 1, 2 and 13 together, as one pattern and equality change with hand-written expected values.
 3. Findings 3 and 4, because they can corrupt a caller's memory.
-4. One constant evaluator: findings 6, 7 and the `const` rows of 11.
-5. Findings 5, 8 and 9, which are small once 10 is in.
-6. Package linking on syntax trees: finding 12.
-7. Lending a `mut` slice for reading, slices by range, `if let`: the three gaps that most changed how the game had to be written.
-8. Finding 17, after your benchmark baseline is frozen.
+4. **NEW:** finding 21. The fixes are small, and until then the sample in the README fails in browsers with WebGPU.
+5. One constant evaluator: findings 6, 7, the `const` rows of 11, and constants in shaders.
+6. Findings 5, 8 and 9, which are small once 10 is in. **NEW:** then the rest of finding 20: `for`, `loop`, `match` and block endings in shaders, with the CPU against GPU test in CI.
+7. Package linking on syntax trees: finding 12.
+8. Lending a `mut` slice for reading, slices by range, `if let`: the three gaps that most changed how the game had to be written.
+9. **NEW:** finding 22 in the order given there, then 23. If looks matter most for v0.3, move the full-screen pass and uniforms up to follow step 6.
+10. Finding 17, after your benchmark baseline is frozen.

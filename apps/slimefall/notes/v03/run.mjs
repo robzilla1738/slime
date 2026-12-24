@@ -1,7 +1,8 @@
 // Runs every repro here and says how it behaves with the compiler you have now.
 //   node run.mjs [filter] [--save]      SLIME=/path/to/slime overrides the compiler
 // Each case is checked, tested in the VM, built as release WebAssembly and called.
-// States: ok | wrong (runs, wrong answer or trap) | late (check passes, build fails) | rejected (check fails)
+// Shaders and web pages also run on WebGPU if gpu.mjs can find it (see there); without it a shader is judged by its text.
+// States: ok | wrong (runs, wrong answer or trap) | late (check passes, build fails) | rejected (check fails) | skipped (needs WebGPU)
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -42,6 +43,50 @@ for (const d of fs.readdirSync(path.join(here, "packages")).sort()) {
 }
 for (const d of fs.readdirSync(path.join(here, "interop")).sort())
   jobs.push({ name: `interop/${d}`, go: () => interop(path.join(here, "interop", d)) });
+for (const f of fs.readdirSync(path.join(here, "shaders")).sort())
+  jobs.push({ name: `shaders/${f.slice(0, -6)}`, go: () => shader(path.join(here, "shaders", f)) });
+jobs.push({ name: "picture/slime", go: () => picture(path.join(here, "picture/slime.slime")) });
+for (const kind of ["release", "release_no_webgpu", "dev", "dev_no_webgpu"])
+  jobs.push({ name: `webapp/${kind}`, go: () => webapp(kind) });
+
+const gpu = (...a) => run(process.execPath, [path.join(here, "gpu.mjs"), ...a]).then((r) => ({ ...r, out: r.out.match(/^gpu: (.*)/m)?.[1] ?? firstError(r.out) }));
+
+// The same f runs in the VM and in a compute shader.
+async function shader(file) {
+  const text = fs.readFileSync(file, "utf8");
+  const want = text.match(/expect f\(3\) = (\d+)/)[1];
+  const check = await run(slime, ["check", file]);
+  if (!check.ok) return ["rejected", firstError(check.out)];
+  const out = path.join(tmp, path.basename(file));
+  const build = await run(slime, ["build", file, "--lib", "--target", "web", "--release", "--emit-shaders", "--out", out]);
+  if (!build.ok) return ["late", firstError(build.out).replace(/^error: shader compile failed: /, "")];
+  const cpu = (await run(slime, ["test", file])).ok ? "" : " (VM is wrong)";
+  const wgsl = path.join(out, path.basename(file).replace(/slime$/, "wgsl"));
+  const r = await gpu("value", wgsl);
+  if (r.out === "no WebGPU") {
+    const there = new RegExp(text.match(/shader text \/(.*)\//)[1]).test(fs.readFileSync(wgsl, "utf8"));
+    return [there && !cpu ? "ok" : "wrong", `${there ? "" : "code is missing from the shader"}${cpu} (text only)`];
+  }
+  return r.ok && r.out === want && !cpu ? ["ok", ""] : ["wrong", `want ${want}, GPU got ${r.out}${cpu}`];
+}
+
+async function picture(file) {
+  const out = path.join(tmp, "picture");
+  const build = await run(slime, ["build", file, "--lib", "--target", "web", "--release", "--emit-shaders", "--out", out]);
+  if (!build.ok) return ["late", firstError(build.out)];
+  const r = await gpu("picture", path.join(out, "slime.wgsl"));
+  return r.out === "no WebGPU" ? ["skipped", r.out] : [r.ok ? "ok" : "wrong", r.ok ? "" : r.out];
+}
+
+// The repository's own sample game, built the way the README says, or with --dev.
+async function webapp(kind) {
+  const out = path.join(tmp, `webapp_${kind}`);
+  const root = path.join(here, "../../../..");
+  const build = await run(slime, ["build", "apps/slime_asteroids/main.slime", "--target", "web", kind.startsWith("dev") ? "--dev" : "--release", "--bundle-html", "--out", out], root);
+  if (!build.ok) return ["late", firstError(build.out)];
+  const r = await gpu("page", path.join(out, "main.html"), ...(kind.endsWith("no_webgpu") ? ["2d"] : []));
+  return r.out === "no WebGPU" ? ["skipped", r.out] : [r.ok ? "ok" : "wrong", r.ok ? "" : r.out];
+}
 
 async function source(target, want, vm) {
   const check = await run(slime, ["check", target]);
