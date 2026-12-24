@@ -1,4 +1,4 @@
-//! Integration tests verifying ALL 5 golden examples resolve and type-check cleanly
+//! Integration tests verifying all golden examples resolve and type-check cleanly
 //! with zero errors, plus deterministic `DefHash` stability across formatting edits.
 
 use std::fs;
@@ -25,7 +25,16 @@ fn type_checks_all_golden_examples_with_zero_errors() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("slime"))
         .collect();
     entries.sort();
-    assert_eq!(entries.len(), 5, "expected 5 golden examples");
+    for required in [
+        "01_hello_math.slime",
+        "02_particle_arena.slime",
+        "03_audio_synth.slime",
+        "04_landing_flight.slime",
+        "05_web_physics_lib.slime",
+        "06_indexed_mesh.slime",
+    ] {
+        assert!(entries.contains(&dir.join(required)), "missing example {required}");
+    }
 
     let mut failures = Vec::new();
     for (idx, path) in entries.iter().enumerate() {

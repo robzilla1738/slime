@@ -1,4 +1,4 @@
-//! Integration test lowering ALL 5 `examples/*.slime` AND ALL 3 `apps/*/*.slime`
+//! Integration test lowering the golden examples and `apps/*/*.slime`
 //! through `compile_source -> lower_to_mir -> slime_mir::verify_all`, plus
 //! `lower_to_gpu` (where `@gpu` is present) and `lower_to_interop` (where `@export` is present),
 //! and executing synthesized `test` functions in `slime-vm`.
@@ -22,6 +22,7 @@ fn lowers_and_verifies_all_examples_and_flagship_apps() {
         ("examples/03_audio_synth.slime", false, false),
         ("examples/04_landing_flight.slime", false, false),
         ("examples/05_web_physics_lib.slime", false, true),
+        ("examples/06_indexed_mesh.slime", false, true),
         ("apps/slime_asteroids/main.slime", true, true),
         ("apps/slime_synth/main.slime", true, true),
         ("apps/slime_physics_widget/lib.slime", false, true),
