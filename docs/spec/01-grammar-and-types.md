@@ -43,7 +43,9 @@ Design notes:
   - Octal: `0[oO][0-7][0-7_]*`
   - Binary: `0[bB][01][01_]*`
   - Optional type suffix: `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`.
-  - Un-suffixed integer literals infer from context; if unconstrained, they default to `i32`.
+  - Unsuffixed integer literals infer their type from context and default to `i32` when unconstrained.
+  - After inference, a literal outside the type’s range produces `E0319`. A directly applied minus sign participates in this check. For example, `-128i8` is valid and `128i8` is out of range.
+  - The current compiler represents `isize` and `usize` with 32-bit values even on 64-bit hosts. See the [safety report](../v0.3-safety.md) for this limitation.
   - An integer literal followed by `..` or `.IDENT` is **not** a float literal (`0..10` lexes as `INT_LIT(0)`, `..`, `INT_LIT(10)`; `10.abs()` lexes as `INT_LIT(10)`, `.`, `IDENT(abs)`).
 - **Float literals (`FLOAT_LIT`)**:
   - `[0-9][0-9_]* '.' [0-9][0-9_]* ([eE][+-]?[0-9][0-9_]*)? ('f32' | 'f64')?`
@@ -389,7 +391,8 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
   - Explicit lossy/truncating conversions: `.trunc_i32()`, `.round_i32()`, `.clamp_u8()`, `.wrap_u8()`.
 - **Checked arithmetic everywhere:**
   - `+`, `-`, `*`, `/`, `%`, and unary `-` on integer types **always trap on overflow or division/modulo by zero** in both debug and release builds (deterministic trap codes in release, source spans in dev/VM).
-  - Shifts `<<` and `>>` trap when shift count `>=` bit width.
+  - Compound assignments check the same operations at the declared width before writing the result. Unsigned negation of a variable uses checked subtraction from zero.
+  - Shifts `<<` and `>>` take a `u32` count and trap when the count reaches or exceeds the declared width. A valid left shift discards bits above that width. Right shift sign-extends signed operands and zero-extends unsigned operands.
   - Explicit wrapping methods: `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`, `.wrapping_neg`, `.wrapping_shl`, `.wrapping_shr`.
     The wrapping shifts take a `u32` count and reduce it modulo the declared bit width of the receiver.
   - Explicit saturating methods: `.saturating_add`, `.saturating_sub`, `.saturating_mul`.
