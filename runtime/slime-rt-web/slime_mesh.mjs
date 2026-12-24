@@ -3,10 +3,13 @@ const shader = `
 struct Draw {
   transform: mat4x4f,
   color: vec4f,
+  alphaCutoff: f32,
+  encodeSRGB: f32,
+  frontFace: f32,
 }
 @group(0) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(0) var pixels: texture_2d<f32>;
-@group(1) @binding(1) var nearest: sampler;
+@group(1) @binding(1) var surfaceSampler: sampler;
 
 struct Vertex {
   @builtin(position) position: vec4f,
@@ -15,14 +18,22 @@ struct Vertex {
 @vertex fn vs(@location(0) xyz: vec3f, @location(1) uv: vec2f) -> Vertex {
   return Vertex(draw.transform * vec4f(xyz, 1), uv);
 }
-@fragment fn fs(v: Vertex) -> @location(0) vec4f {
-  return textureSample(pixels, nearest, v.uv) * draw.color;
+@fragment fn fs(v: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  var color = textureSample(pixels, surfaceSampler, v.uv) * draw.color;
+  if (draw.frontFace * select(-1.0, 1.0, front) < 0.0 || color.a < draw.alphaCutoff) { discard; }
+  if (draw.alphaCutoff >= 0.0) { color.a = 1.0; }
+  if (draw.encodeSRGB > 0.0) {
+    let rgb = max(color.rgb, vec3f(0.0));
+    let encoded = select(1.055 * pow(rgb, vec3f(1.0 / 2.4)) - 0.055, 12.92 * rgb, rgb <= vec3f(0.0031308));
+    color = vec4f(encoded, color.a);
+  }
+  return color;
 }
 `;
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const white = [1, 1, 1, 1];
-const drawBytes = 80;
+const drawBytes = 96;
 const depthFormat = "depth32float";
 
 function checkFloats(values, length, name) {
@@ -111,24 +122,34 @@ export async function createMeshRenderer(device, format) {
     });
   }
 
-  function createTexture(width, height, pixels) {
+  function createTexture(width, height, pixels, { srgb = false, sampling } = {}) {
     checkLive();
     for (const n of [width, height]) {
       if (!Number.isInteger(n) || n < 1 || n > device.limits.maxTextureDimension2D)
         throw new RangeError("Invalid mesh texture dimensions");
     }
-    if (!(pixels instanceof Uint8Array) || pixels.length !== width * height * 4)
-      throw new TypeError("Expected four RGBA bytes per texel");
+    const bitmap = typeof ImageBitmap !== "undefined" && pixels instanceof ImageBitmap;
+    if (bitmap ? pixels.width !== width || pixels.height !== height
+      : !(pixels instanceof Uint8Array) || pixels.length !== width * height * 4)
+      throw new TypeError("Expected four RGBA bytes per texel or a matching ImageBitmap");
     const size = [width, height];
     const texture = device.createTexture({
-      size, format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      size, format: srgb ? "rgba8unorm-srgb" : "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        (bitmap ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
     });
-    device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4 }, size);
-    const group = device.createBindGroup({ layout: textureLayout, entries: [
-      { binding: 0, resource: texture.createView() },
-      { binding: 1, resource: sampler },
-    ] });
-    return track(textures, { group, destroy: () => texture.destroy() });
+    try {
+      if (bitmap) device.queue.copyExternalImageToTexture({ source: pixels }, { texture }, size);
+      else device.queue.writeTexture({ texture }, pixels, { bytesPerRow: width * 4 }, size);
+      const group = device.createBindGroup({ layout: textureLayout, entries: [
+        { binding: 0, resource: texture.createView() },
+        { binding: 1, resource: sampling ? device.createSampler(sampling) : sampler },
+      ] });
+      return track(textures, { group, destroy: () => texture.destroy() });
+    } catch (error) {
+      texture.destroy();
+      throw error;
+    }
   }
   const plain = createTexture(1, 1, new Uint8Array([255, 255, 255, 255]));
 
@@ -178,9 +199,17 @@ export async function createMeshRenderer(device, format) {
       if (typeof alpha !== "boolean") throw new TypeError("Expected a boolean alpha flag");
       checkFloats(transform, 16, "transform");
       checkFloats(color, 4, "color");
+      const { alphaCutoff, linearColor, frontFace } = draws[i];
+      if (alphaCutoff !== undefined && (!Number.isFinite(alphaCutoff) || alphaCutoff < 0))
+        throw new RangeError("Invalid alpha cutoff");
+      if (frontFace !== undefined && frontFace !== "ccw" && frontFace !== "cw")
+        throw new TypeError("Expected cw or ccw winding");
       const offset = i * stride / 4;
       staging.set(transform, offset);
       staging.set(color, offset + 16);
+      staging[offset + 20] = alphaCutoff ?? -1;
+      staging[offset + 21] = linearColor && (format === "rgba8unorm" || format === "bgra8unorm") ? 1 : 0;
+      staging[offset + 22] = frontFace === "ccw" ? 1 : frontFace === "cw" ? -1 : 0;
     }
     if (draws.length) device.queue.writeBuffer(uniforms, 0, staging.buffer, 0, draws.length * stride);
     const encoder = device.createCommandEncoder();
