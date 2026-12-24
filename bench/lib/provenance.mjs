@@ -291,7 +291,13 @@ export function resolveAndVerifySlimeCli(
     if (fs.existsSync(scPath)) {
       try {
         const sc = JSON.parse(fs.readFileSync(scPath, "utf8"));
-        if (sc.cli_sha256 !== sha256) {
+        if (sc.schema_version !== 1 || sc.git_dirty !== false) {
+          stale = true;
+          staleReason = "sidecar does not establish a clean source build";
+        } else if (sc.cli_version !== verRes.stdout.trim()) {
+          stale = true;
+          staleReason = "CLI version differs from the recorded build";
+        } else if (sc.cli_sha256 !== sha256) {
           stale = true;
           staleReason = `binary sha256 ${sha256.slice(0, 12)} differs from sidecar ${String(sc.cli_sha256).slice(0, 12)}`;
         } else if (sc.git_rev !== gitInfo.git_rev || sc.git_tree_sha !== gitInfo.git_tree_sha) {
@@ -305,7 +311,7 @@ export function resolveAndVerifySlimeCli(
         stale = true;
         staleReason = `corrupt provenance sidecar at ${scPath}`;
       }
-    } else if (publish) {
+    } else {
       stale = true;
       staleReason = `missing provenance sidecar for unbuilt binary ${candidate}; rebuild from source for publishable runs`;
     }
@@ -343,7 +349,7 @@ export function resolveAndVerifySlimeCli(
     );
   }
 
-  const publishable = !gitInfo.git_dirty && !cliInfo.stale;
+  const publishable = publish && !gitInfo.git_dirty && !cliInfo.stale;
   return {
     git: gitInfo,
     cli: cliInfo,

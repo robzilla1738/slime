@@ -230,6 +230,27 @@ try {
   assert.equal(okProv.publishable, true);
   assert.equal(okProv.cli.sha256, binSha);
 
+  // Restoring the working tree cannot make a dirty binary publishable.
+  const reuse = { profile: "release", rebuild: false, slimeBin: fakeBin };
+  assert.equal(resolveAndVerifySlimeCli(tmpRepo, reuse).publishable, false);
+  for (const override of [
+    { git_dirty: true },
+    { git_dirty: undefined },
+    { schema_version: 2 },
+    { cli_version: "different" },
+  ]) {
+    writeSidecar(override);
+    expectProvenanceError(
+      () => resolveAndVerifySlimeCli(tmpRepo, { ...reuse, publish: true }),
+      "STALE_CLI",
+      JSON.stringify(override),
+    );
+    const scratch = resolveAndVerifySlimeCli(tmpRepo, reuse);
+    assert.equal(scratch.cli.stale, true);
+    assert.equal(scratch.publishable, false);
+  }
+  writeSidecar();
+
   // Blocker 1A: Wrong commit SHA
   expectProvenanceError(
     () =>
