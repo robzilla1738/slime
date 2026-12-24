@@ -780,6 +780,74 @@ fn range_patterns_and_guards_choose_the_first_matching_arm() {
                 cases.push((i, typed(&ty, x), typed(&ty, y), Ok(want)));
             }
         }
+        if ty.is_signed_int() {
+            // A nonmatching range must skip the guard, including its traps.
+            let i = names.len();
+            let name = format!("p{i}");
+            let magnitude = max + 1;
+            writeln!(
+                src,
+                "pub fn {name}(x: {t}, y: {t}) -> {t} {{
+                match x {{
+                    -{magnitude}..=-1 if x / y < 0{t} => 1{t},
+                    _ => 0{t},
+                }}
+            }}"
+            )
+            .expect("guard");
+            names.push(name);
+            for (x, y, want) in [
+                (0, 0, Ok(0)),
+                (max, 0, Ok(0)),
+                (u64::MAX, 0, Err(TrapCode::DivideByZero)),
+                (u64::MAX, 1, Ok(1)),
+                (u64::MAX, u64::MAX, Ok(0)),
+                (
+                    magnitude.wrapping_neg(),
+                    u64::MAX,
+                    Err(TrapCode::IntegerOverflow),
+                ),
+            ] {
+                cases.push((i, typed(&ty, x), typed(&ty, y), want));
+            }
+        }
     }
     check_source_cases("patterns", &src, &names, cases);
+}
+
+#[test]
+fn signed_float_range_patterns() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for (i, t) in ["f32", "f64"].into_iter().enumerate() {
+        let name = format!("p{i}");
+        writeln!(
+            src,
+            "pub fn {name}(x: i32, y: i32) -> i32 {{
+            match x.to_{t}() / y.to_{t}() {{
+                -3.0..-1.0 => 1,
+                -1.0..=1.0 => 2,
+                _ => 3,
+            }}
+        }}"
+        )
+        .expect("source");
+        names.push(name);
+        for (x, y, want) in [
+            (-4, 1, 3),
+            (-3, 1, 1),
+            (-3, 2, 1),
+            (-1, 1, 2),
+            (0, 1, 2),
+            (1, 1, 2),
+            (2, 1, 3),
+            (0, 0, 3),
+            (1, 0, 3),
+            (-1, 0, 3),
+        ] {
+            cases.push((i, Value::I32(x), Value::I32(y), Ok(want)));
+        }
+    }
+    check_source_cases("float_ranges", &src, &names, cases);
 }
