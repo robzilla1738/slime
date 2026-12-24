@@ -40,9 +40,10 @@ fn run_node_wasm(wasm_path: &Path, func: &str, args: &[i64]) -> (i32, i32) {
          WebAssembly.instantiate(bytes, {{}}).then(({{ instance }}) => {{\n\
            const ex = instance.exports;\n\
            let res = 0;\n\
-           try {{ res = ex[{:?}]({arg_list}); }} catch (_err) {{}}\n\
+           try {{ res = ex[{:?}]({arg_list}); }} catch (err) {{ if (!(err instanceof WebAssembly.RuntimeError)) throw err; res = null; }}\n\
            const trapPtr = ex.__slime_trap_code ? ex.__slime_trap_code.value : -1;\n\
            const trap = (trapPtr >= 0 && ex.memory) ? new DataView(ex.memory.buffer).getInt32(trapPtr, true) : 0;\n\
+           if ((res === null) !== (trap !== 0)) throw Error('trap code mismatch'); if (res === null) res = 0;\n\
            console.log(`${{trap}}|${{res}}`);\n\
          }}).catch((e) => {{ console.error(e); process.exit(2); }});",
         wasm_path.display().to_string(),
@@ -80,7 +81,7 @@ fn run_native_bin(bin_path: &Path, args: &[i64]) -> (i32, i32) {
         String::from_utf8_lossy(&out.stderr)
     );
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (0, s.parse().unwrap_or(0))
+    (0, s.parse().expect("native integer output"))
 }
 
 #[test]
@@ -598,4 +599,126 @@ int main(int argc, char **argv) {
         }
         assert_eq!(run_node_wasm(&wasm.path, "narrow", &[i64::from(x)]), expected);
     }
+}
+
+#[test]
+fn checked_integer_boundaries() {
+    use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
+    let src = r#"
+pub fn plus(x: i32, y: i32) -> i32 { x + y }
+pub fn minus(x: i32, y: i32) -> i32 { x - y }
+pub fn times(x: i32, y: i32) -> i32 { x * y }
+pub fn quotient(x: i32, y: i32) -> i32 { x / y }
+pub fn residue(x: i32, y: i32) -> i32 { x % y }
+pub fn left(x: i32, y: u32) -> i32 { x << y }
+pub fn right(x: i32, y: u32) -> i32 { x >> y }
+"#;
+    let harness = r#"
+#include <stdio.h>
+#include <stdlib.h>
+extern int plus(int,int), minus(int,int), times(int,int), quotient(int,int), residue(int,int);
+extern int left(int,unsigned), right(int,unsigned);
+int main(int argc, char **argv) {
+    if (argc != 4) return 1;
+    int x = atoi(argv[2]), y = atoi(argv[3]), result;
+    switch (atoi(argv[1])) {
+        case 0: result = plus(x,y); break;
+        case 1: result = minus(x,y); break;
+        case 2: result = times(x,y); break;
+        case 3: result = quotient(x,y); break;
+        case 4: result = residue(x,y); break;
+        case 5: result = left(x,y); break;
+        case 6: result = right(x,y); break;
+        default: return 2;
+    }
+    printf("%d\n", result);
+    return 0;
+}
+"#;
+    let names = ["plus", "minus", "times", "quotient", "residue", "left", "right"];
+    let mut mir = compile_to_mir("edges", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+    let dir = temp_dir("edges");
+    let native = [OptLevel::O0, OptLevel::O3].map(|opt_level| {
+        let opts = CodegenOptions { target: Target::Native, opt_level, ..Default::default() };
+        let ir = emit_module(&mir, &opts).expect("native");
+        compile_native(&ir.llvm_ir, &dir.join(format!("edges_{opt_level:?}")), &opts, Some(harness)).expect("link")
+    });
+    let opts = CodegenOptions { target: Target::Wasm32, wasm_exports: names.map(String::from).to_vec(), ..Default::default() };
+    let ir = emit_module(&mir, &opts).expect("wasm");
+    let wasm = compile_wasm(&ir.llvm_ir, &dir.join("edges.wasm"), &opts).expect("link");
+    let mut cases = String::new();
+    for x in [i32::MIN, -46341, -1, 0, 1, 46341, i32::MAX] {
+        for y in [i32::MIN, -1, 0, 1, 2, 31, 32, 46341, i32::MAX] {
+            let answers = [
+                x.checked_add(y), x.checked_sub(y), x.checked_mul(y), x.checked_div(y),
+                x.checked_rem(y), x.checked_shl(y as u32), x.checked_shr(y as u32),
+            ];
+            for (op, answer) in answers.into_iter().enumerate() {
+                let name = names[op];
+                let expected = answer.ok_or(if y == 0 && matches!(name, "quotient" | "residue") {
+                    TrapCode::DivideByZero
+                } else {
+                    TrapCode::IntegerOverflow
+                });
+                let rhs = if op >= 5 { Value::U32(y as u32) } else { Value::I32(y) };
+                let args = vec![Value::I32(x), rhs];
+                let vm = match Vm::new(&mir).call_by_name(name, args.clone()) {
+                    Ok(Value::I32(v)) => Ok(v),
+                    Err(VmError::Trap { code, .. }) => Err(code),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(vm, expected, "VM {name}({x},{y})");
+                let live = match jit.call_by_name(name, args) {
+                    Ok(Value::I32(v)) => Ok(v),
+                    Err(CraneliftError::Trap { code, .. }) => Err(code),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(live, expected, "JIT {name}({x},{y})");
+                let (code, value) = expected.map_or_else(|c| (c as i32, 0), |v| (0, v));
+                for bin in &native {
+                    let got = run_native_bin(&bin.path, &[op as i64, x.into(), y.into()]);
+                    assert_eq!(got, (code, value), "{:?} {name}({x},{y})", bin.path);
+                }
+                cases.push_str(&format!("{name} {x} {y} {code} {value}\n"));
+            }
+        }
+    }
+    let script = r#"
+const fs = require('fs');
+const m = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+for (const line of fs.readFileSync(process.argv[2],'utf8').trim().split('\n')) {
+    const [name,x,y,code,value] = line.split(' ');
+    const ex = new WebAssembly.Instance(m).exports;
+    let result;
+    try { result = ex[name](+x,+y); }
+    catch (e) {
+        const trap = new DataView(ex.memory.buffer).getInt32(ex.__slime_trap_code.value,true);
+        if (!(e instanceof WebAssembly.RuntimeError) || !trap || trap !== +code)
+            throw Error(line+' unexpected trap '+trap+' '+e);
+        continue;
+    }
+    if (+code || result !== +value) throw Error(line+' returned '+result);
+}
+"#;
+    let path = dir.join("cases");
+    fs::write(&path, cases).expect("cases");
+    assert!(Command::new("node").arg("-e").arg(script).arg(wasm.path).arg(path)
+        .status().expect("node").success());
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn inferred_shift_count_lowers_to_u32() {
+    let src = r#"
+pub fn shift(x: i64) -> i64 {
+    let mut z = x << 2
+    z >>= 1
+    z
+}
+"#;
+    let mut mir = compile_to_mir("shift", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    assert_eq!(Vm::new(&mir).call_by_name("shift", vec![Value::I64(-5)]), Ok(Value::I64(-10)));
 }

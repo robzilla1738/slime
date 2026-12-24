@@ -50,3 +50,22 @@ fn invalid_source_corpus() {
         }
     }
 }
+
+#[test]
+fn shift_operands_match_mir() {
+    for op in ["<<", ">>"] {
+        for (lhs, rhs, code) in [
+            ("i64", "i32", "E0301"),
+            ("u64", "u64", "E0301"),
+            ("i32", "bool", "E0301"),
+            ("f32", "u32", "E0302"),
+        ] {
+            let src = format!("fn f(x: {lhs}, y: {rhs}) -> {lhs} {{ x {op} y }}");
+            assert_eq!(diagnostics(&src), [Some(code)], "{src}");
+        }
+        for rhs in ["1", "1u32", "1u8"] {
+            let src = format!("fn f(x: i64) -> i64 {{ let mut z = x {op} {rhs}\nz {op}= {rhs}\nz }}");
+            assert!(diagnostics(&src).is_empty(), "{src}");
+        }
+    }
+}

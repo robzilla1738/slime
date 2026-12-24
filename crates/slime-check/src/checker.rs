@@ -942,9 +942,10 @@ impl<'a> Checker<'a> {
                     self.invalidate_borrowed_views(root, target.span);
                 }
                 let t_ty = self.check_expr(target, None);
-                let v_ty = self.check_expr(value, Some(&t_ty));
-                let _ = op;
-                if matches!(op, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign) {
+                let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
+                let count = Ty::Int(IntTy::U32);
+                let v_ty = self.check_expr(value, Some(if is_shift { &count } else { &t_ty }));
+                if is_shift || matches!(op, AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign | AssignOp::RemAssign) {
                     let res = self.check_binary_types(op_to_bin(*op), &t_ty, &v_ty, stmt.span);
                     if !self.tctx.unify(&t_ty, &res) {
                         self.type_mismatch(value.span, &t_ty, &v_ty);
@@ -1084,7 +1085,9 @@ impl<'a> Checker<'a> {
             }
             HirExprKind::Binary { op, lhs, rhs } => {
                 let l_ty = self.check_expr(lhs, None);
-                let r_ty = self.check_expr(rhs, Some(&l_ty));
+                let count = Ty::Int(IntTy::U32);
+                let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { &count } else { &l_ty };
+                let r_ty = self.check_expr(rhs, Some(expected));
                 self.check_binary_types(*op, &l_ty, &r_ty, expr.span)
             }
             HirExprKind::Range { start, end, .. } => {
@@ -1710,7 +1713,27 @@ impl<'a> Checker<'a> {
                 }
                 self.tctx.resolve(&l)
             }
-            BinaryOp::Shl | BinaryOp::Shr => l,
+            BinaryOp::Shl | BinaryOp::Shr => {
+                // Smaller unsigned integers and usize also lower to MIR U32.
+                let count = Ty::Int(IntTy::U32);
+                if !matches!(r, Ty::Int(IntTy::U8 | IntTy::U16 | IntTy::Usize))
+                    && !self.tctx.unify(&r, &count)
+                {
+                    self.type_mismatch(span, &count, &r);
+                }
+                match l {
+                    Ty::Int(_) | Ty::Never | Ty::Error => l,
+                    Ty::Infer(v) if matches!(v.kind, InferKind::Int | InferKind::General) => l,
+                    _ => {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!("cannot shift type `{}`", l.display(self.hir)))
+                                .with_code("E0302")
+                                .with_primary(span, "expected an integer left operand"),
+                        );
+                        Ty::Error
+                    }
+                }
+            }
         }
     }
 
