@@ -403,6 +403,11 @@ fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
             h.write_str(sym);
         }
     }
+    h.write_bool(attrs.binding.is_some());
+    if let Some((group, slot)) = attrs.binding {
+        h.write_u64(u64::from(group));
+        h.write_u64(u64::from(slot));
+    }
     match attrs.location {
         None => h.write_bool(false),
         Some(l) => {
@@ -562,7 +567,7 @@ fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
 }
 
 fn hash_builtin(h: &mut Hasher, b: BuiltinSym) {
-    h.write_u64(b as u64);
+    std::hash::Hash::hash(&b, h);
 }
 
 fn hash_block(h: &mut Hasher, hir: &HirModule, b: &HirBlock) {

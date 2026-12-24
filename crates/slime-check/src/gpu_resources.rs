@@ -89,6 +89,15 @@ impl Checker<'_> {
         let coords = Ty::Vec(VecElem::F32, if kind == TextureCube { 3 } else { 2 });
         let (params, result) = match (kind, method) {
             (Texture2d | TextureCube, "sample") => (vec![Ty::GpuResource(Sampler), coords], color),
+            (Texture2d | TextureCube, "sample_grad") => (
+                vec![
+                    Ty::GpuResource(Sampler),
+                    coords.clone(),
+                    coords.clone(),
+                    coords,
+                ],
+                color,
+            ),
             (Texture2d | TextureCube, "sample_level") => {
                 (vec![Ty::GpuResource(Sampler), coords, scalar], color)
             }
@@ -141,9 +150,9 @@ fn same_binding(hir: &HirModule, left: &HirParam, right: &HirParam) -> bool {
         && ty(left) == ty(right)
 }
 
-pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
+pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) -> HashSet<DefId> {
     if !hir.has_shader_operations && !hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
-        return;
+        return HashSet::new();
     }
     let mut functions: Vec<_> = hir.fns.values().collect();
     functions.sort_unstable_by_key(|f| f.def_id);
@@ -216,7 +225,7 @@ pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
                 error(diagnostics, p.span, "duplicate shader resource name");
             }
             if !same_binding(hir, names.entry(&p.name).or_insert(p), p) {
-                error(diagnostics, p.span, "shared shader resource must keep the same type, access and binding across entries");
+                error(diagnostics, p.span, "resource name is reused with an incompatible type, access or binding. Use the same type, access and binding across entries");
             }
             if let Some(slot) = a.binding {
                 if *slots.entry(slot).or_insert(&p.name) != &p.name {
@@ -230,6 +239,8 @@ pub(super) fn validate(hir: &HirModule, diagnostics: &mut DiagnosticBag) {
         }
     }
     if hir.has_shader_operations {
-        stages::validate(hir, &functions, diagnostics);
+        stages::validate(hir, &functions, diagnostics)
+    } else {
+        HashSet::new()
     }
 }

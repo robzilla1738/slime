@@ -196,6 +196,10 @@ pub enum BuiltinSym {
     FnTan,
     /// `atan2(y, x)`
     FnAtan2,
+    /// `fract(x)`, the displacement above the floor.
+    FnFract,
+    /// `reflect(incident, normal)`.
+    FnReflect,
     /// `floor(x)`
     FnFloor,
     /// `ceil(x)`
@@ -311,6 +315,8 @@ impl BuiltinSym {
             "tan" => Self::FnTan,
             "atan2" => Self::FnAtan2,
             "floor" => Self::FnFloor,
+            "fract" => Self::FnFract,
+            "reflect" => Self::FnReflect,
             "ceil" => Self::FnCeil,
             "round" => Self::FnRound,
             "pow" => Self::FnPow,

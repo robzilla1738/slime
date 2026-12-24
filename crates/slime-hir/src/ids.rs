@@ -116,3 +116,27 @@ mod tests {
         }
     }
 }
+
+// Derived enum hashes include both discriminants and payloads. Normalize
+// pointer-sized discriminants to the fixed-width definition hash encoding.
+impl std::hash::Hasher for Hasher {
+    fn finish(&self) -> u64 {
+        self.state
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.write_bytes(bytes);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        Hasher::write_u64(self, value);
+    }
+}

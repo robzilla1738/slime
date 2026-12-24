@@ -91,6 +91,8 @@ pub struct CheckResult {
     pub pointer_width: PointerWidth,
     /// Resolved, zonked type assigned to each HIR node ID.
     pub expr_types: HashMap<HirId, Ty>,
+    /// Functions depending transitively on a shader handle, derivative or discard.
+    pub shader_only: HashSet<DefId>,
     /// Resolved semantic arguments for direct generic calls, keyed by call expression.
     pub call_type_args: HashMap<HirId, Vec<Ty>>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
@@ -264,6 +266,7 @@ struct Checker<'a> {
     hir: &'a HirModule,
     tctx: TypeCtx,
     diagnostics: DiagnosticBag,
+    shader_only: HashSet<DefId>,
     expr_types: HashMap<HirId, Ty>,
     call_type_args: HashMap<HirId, Vec<Ty>>,
     local_types: HashMap<LocalId, Ty>,
@@ -302,6 +305,7 @@ impl<'a> Checker<'a> {
             hir,
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
+            shader_only: HashSet::new(),
             expr_types: HashMap::new(),
             call_type_args: HashMap::new(),
             integers: Vec::new(),
@@ -347,6 +351,7 @@ impl<'a> Checker<'a> {
             expr_types: self.expr_types,
             call_type_args: self.call_type_args,
             diagnostics: self.diagnostics,
+            shader_only: self.shader_only,
         }
     }
 
@@ -865,7 +870,7 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_all_items(&mut self, reused: &HashSet<DefId>) {
-        gpu_resources::validate(self.hir, &mut self.diagnostics);
+        self.shader_only = gpu_resources::validate(self.hir, &mut self.diagnostics);
         let consts: Vec<_> = self.hir.consts.values().cloned().collect();
         for c in &consts {
             if let Some(ref val) = c.value {
@@ -2304,6 +2309,21 @@ impl<'a> Checker<'a> {
             return Some(Ty::Vec(elem, width));
         }
         match sym {
+            BuiltinSym::FnReflect => {
+                if args.len() != 2 {
+                    self.diagnostics.push(Diagnostic::error("reflect expects two floating-point vectors")
+                        .with_code("E0309").with_primary(span, "incorrect argument count"));
+                    return Some(Ty::Error);
+                }
+                let incident = self.check_expr(&args[0].value, None);
+                let normal = self.check_expr(&args[1].value, Some(&incident));
+                if !matches!(self.tctx.resolve(&incident), Ty::Vec(VecElem::F32, _))
+                    || !self.tctx.unify(&incident, &normal) {
+                    self.diagnostics.push(Diagnostic::error("reflect expects matching floating-point vectors")
+                        .with_code("E0301").with_primary(span, "expected two vec2, vec3 or vec4 values"));
+                }
+                Some(incident)
+            }
             BuiltinSym::FnNormalize => {
                 let ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
                 if args.len() != 1 || !matches!(self.tctx.resolve(&ty), Ty::Vec(VecElem::F32, _)) {
@@ -2388,7 +2408,7 @@ impl<'a> Checker<'a> {
             }
             BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan
             | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
-            | BuiltinSym::FnSin | BuiltinSym::FnCos
+            | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnFract
             | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                 let (name, arity) = match sym {
                     BuiltinSym::FnPow => ("pow", 2),
@@ -2398,6 +2418,7 @@ impl<'a> Checker<'a> {
                     BuiltinSym::FnSqrt => ("sqrt", 1),
                     BuiltinSym::FnCeil => ("ceil", 1),
                     BuiltinSym::FnFloor => ("floor", 1),
+                    BuiltinSym::FnFract => ("fract", 1),
                     BuiltinSym::FnRound => ("round", 1),
                     BuiltinSym::FnSin => ("sin", 1),
                     BuiltinSym::FnCos => ("cos", 1),

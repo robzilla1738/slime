@@ -121,6 +121,14 @@ fn scalar_math(
 ) -> Operand {
     use BuiltinSym::{FnAtan2, FnClamp, FnLerp, FnMax, FnMin, FnPow, FnSmoothstep, FnStep};
     let x = args[0].clone();
+    if sym == BuiltinSym::FnFract {
+        let floor = bc.value(ty.clone(), Rvalue::UnaryOp {
+            op: UnOp::FFloor, operand: x.clone(),
+        }, span);
+        return bc.value(ty, Rvalue::BinaryOp {
+            op: BinOp::FSub, lhs: x, rhs: floor,
+        }, span);
+    }
     if let Some(op) = unary_float_op(sym) {
         if op == UnOp::FAbs && ty.is_int() {
             return emit_int_abs(bc, ty, source, x, span);

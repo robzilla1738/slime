@@ -541,7 +541,8 @@ impl<'a> MirLowerCtx<'a> {
         for did in fn_ids {
             let f = self.hir.fns[&did].clone();
             // Skip generic templates, trait signatures, externs, and `@gpu` entry points.
-            if callbacks::is_template(&f) || f.body.is_none() || f.attrs.gpu_stage.is_some() {
+            if callbacks::is_template(&f) || f.body.is_none() || f.attrs.gpu_stage.is_some()
+                || self.check.shader_only.contains(&did) {
                 continue;
             }
             let fn_name = if let Some(owner) = f.owner {
@@ -2515,11 +2516,28 @@ impl<'a> MirLowerCtx<'a> {
         {
             if unary_float_op(*sym).is_some() || matches!(sym,
                 BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp
-                | BuiltinSym::FnPow | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
+                | BuiltinSym::FnFract | BuiltinSym::FnPow | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep)
             {
                 return self.lower_math(bc, *sym, args, span);
             }
             match sym {
+                BuiltinSym::FnReflect => {
+                    let incident = self.lower_expr(bc, &args[0].value);
+                    let normal = self.lower_expr(bc, &args[1].value);
+                    let ty = self.operand_ty(&bc.func, &incident);
+                    let dot = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::VecDot, lhs: normal.clone(), rhs: incident.clone(),
+                    }, span);
+                    let scale = bc.value(Type::F32, Rvalue::BinaryOp {
+                        op: BinOp::FAdd, lhs: dot.clone(), rhs: dot,
+                    }, span);
+                    let offset = bc.value(ty.clone(), Rvalue::BinaryOp {
+                        op: BinOp::VecScale, lhs: normal, rhs: scale,
+                    }, span);
+                    return bc.value(ty, Rvalue::BinaryOp {
+                        op: BinOp::VecSub, lhs: incident, rhs: offset,
+                    }, span);
+                }
                 BuiltinSym::FnNormalize => {
                     let operand = self.lower_expr(bc, &args[0].value);
                     let ty = self.operand_ty(&bc.func, &operand);

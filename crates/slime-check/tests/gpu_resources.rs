@@ -42,7 +42,7 @@ fn shade(@binding(0, 1) image: texture2d<f32>, @binding(0, 2) s: sampler,
          @binding(1, 1) cube: texturecube<f32>, @location(0) uv: vec2) -> vec4 {
     let c = read_color(image, s, uv)
     let b = cube.sample_level(s, vec3(uv, 1.0), 0.0)
-    c + b + dpdx(c) + dpdy(b) + fwidth(c)
+    c + b + dpdx(c) + dpdy(b) + fwidth(c) + image.sample_grad(s, uv, dpdx(uv), dpdy(uv))
 }
 @gpu(vertex)
 fn vert(@binding(0, 1) image: texture2d<f32>, @binding(0, 2) s: sampler) -> vec4 {
@@ -219,4 +219,14 @@ fn rejects_stage_overcommit_and_conflicting_access() {
     );
     invalid("@gpu(compute) fn f(@storage(read) @binding(0, 1) buf: [u32]) {} @gpu(compute) fn g(@storage(read_write) @binding(0, 1) buf: [u32]) {}", "same type, access and binding");
     valid("@gpu(fragment) fn f(@uniform a: f32) {} @gpu(vertex) fn g(@uniform a: f32) {}");
+}
+
+#[test]
+fn explicit_gradients_match_the_coordinate_dimensions_and_stage() {
+    let src = "@gpu(fragment) fn f(@binding(1, 0) t: texturecube<f32>, @binding(1, 1) s: sampler) {
+        let c = t.sample_grad(s, vec3(1.0), vec3(0.0), vec3(0.0))
+    }";
+    valid(src);
+    invalid(&src.replace("fragment", "vertex"), "fragment shader");
+    invalid(&src.replace("vec3(0.0)", "vec2(0.0)"), "expected `vec3`");
 }

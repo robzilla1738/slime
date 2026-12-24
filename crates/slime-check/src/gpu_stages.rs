@@ -10,7 +10,11 @@ struct Uses {
     captured: bool,
 }
 
-pub(super) fn validate(hir: &HirModule, functions: &[&HirFn], diagnostics: &mut DiagnosticBag) {
+pub(super) fn validate(
+    hir: &HirModule,
+    functions: &[&HirFn],
+    diagnostics: &mut DiagnosticBag,
+) -> HashSet<DefId> {
     let mut graph = HashMap::new();
     let mut pending = Vec::new();
     let mut cpu = Uses::default();
@@ -90,8 +94,18 @@ pub(super) fn validate(hir: &HirModule, functions: &[&HirFn], diagnostics: &mut 
             }
         }
     }
+    // Exclude exactly the helpers that depend on GPU-only operations from CPU MIR.
+    // Pure math shared with CPU callers must keep its ordinary implementation.
+    let mut callers = HashMap::<DefId, Vec<DefId>>::new();
+    let mut required = Vec::new();
     for f in functions {
         let uses = &graph[&f.def_id];
+        for &callee in &uses.calls {
+            callers.entry(callee).or_default().push(f.def_id);
+        }
+        if !uses.fragment.is_empty() || !uses.handles.is_empty() {
+            required.push(f.def_id);
+        }
         let stages = &reached[&f.def_id];
         if stages.contains(&None) {
             for &span in &uses.handles {
@@ -112,6 +126,15 @@ pub(super) fn validate(hir: &HirModule, functions: &[&HirFn], diagnostics: &mut 
             }
         }
     }
+    let mut shader_only = HashSet::new();
+    while let Some(id) = required.pop() {
+        if shader_only.insert(id) {
+            if let Some(parents) = callers.get(&id) {
+                required.extend(parents);
+            }
+        }
+    }
+    shader_only
 }
 
 struct Scan<'a> {
@@ -221,7 +244,7 @@ impl Scan<'_> {
                 self.uses.captured |= handle;
                 if !handle {
                     self.expr(base);
-                } else if matches!(method.as_str(), "sample" | "compare") {
+                } else if matches!(method.as_str(), "sample" | "sample_grad" | "compare") {
                     self.uses.fragment.push(*method_span);
                 }
                 for (i, arg) in args.iter().enumerate() {
