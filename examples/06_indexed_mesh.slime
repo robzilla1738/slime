@@ -1,0 +1,32 @@
+//! Build as a web library. The host supplies typed arrays for an indexed,
+//! textured surface and a column-major model-to-clip transform.
+
+@export
+pub fn surface(mut vertices: [f32], mut indices: [u32], mut pixels: [u8]) {
+    // Each vertex contains XYZ followed by UV. The right edge recedes in Z.
+    let points: [f32; 20] = [
+        -1.0,  1.0, 0.0, 0.0, 0.0,
+         1.0,  1.0, 0.2, 1.0, 0.0,
+        -1.0, -1.0, 0.0, 0.0, 1.0,
+         1.0, -1.0, 0.2, 1.0, 1.0,
+    ]
+    let corners: [u32; 6] = [0u32, 2u32, 1u32, 1u32, 2u32, 3u32]
+    let texels: [u8; 16] = [
+        255u8,   0u8,   0u8, 255u8,     0u8, 255u8,   0u8, 255u8,
+          0u8,   0u8, 255u8, 255u8,   255u8, 255u8, 255u8, 128u8,
+    ]
+    for i in 0usize..points.len() { vertices[i] = points[i] }
+    for i in 0usize..corners.len() { indices[i] = corners[i] }
+    for i in 0usize..texels.len() { pixels[i] = texels[i] }
+}
+
+@export
+pub fn transform(mut matrix: [f32], scale: f32, depth: f32) {
+    let values: [f32; 16] = [
+        scale, 0.0,   0.0,   0.0,
+        0.0,   scale, 0.0,   0.0,
+        0.0,   0.0,   1.0,   0.0,
+        0.0,   0.0,   depth, 1.0,
+    ]
+    for i in 0usize..values.len() { matrix[i] = values[i] }
+}
