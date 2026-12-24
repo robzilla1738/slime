@@ -11,6 +11,7 @@ parentPort.on("message", (job) => {
     parentPort.close();
     return;
   }
+  job.cancelled = workerData.cancelled;
   try {
     parentPort.postMessage({ status: 200, body: execute(job) });
   } catch (error) {

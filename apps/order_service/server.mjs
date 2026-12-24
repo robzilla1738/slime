@@ -3,8 +3,8 @@ import http from "node:http";
 import https from "node:https";
 import { Worker } from "node:worker_threads";
 import { loadImporter, parseImport, Problem, requestId } from "./importer.mjs";
-
-const maxBytes = 16 * 1024;
+import { writerQueue } from "./admission.mjs";
+import { readBody } from "./body.mjs";
 
 function send(res, status, body) {
   if (res.destroyed || res.writableEnded) return;
@@ -31,54 +31,41 @@ function lookup(url) {
 async function readJob(req, api) {
   if (req.method === "GET") return lookup(req.url);
   if (req.method !== "POST" || req.url !== "/import") throw new Problem(404, "not_found");
-  if (Number(req.headers["content-length"]) > maxBytes) throw new Problem(413, "body_too_large");
-  if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
-    throw new Problem(415, "expected_json");
-  }
-  let size = 0;
-  const body = Buffer.allocUnsafe(maxBytes);
-  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-    if (chunk.length > maxBytes - size) throw new Problem(413, "body_too_large");
-    size += chunk.copy(body, size);
-  }
-  return parseImport(api, body.subarray(0, size));
+  return parseImport(api, await readBody(req));
 }
 
 export async function startService({
   database, wasm, port = 0, tls, tlsHost = "127.0.0.1", deadlineMs = 2000, capacity = 64,
   writerUrl = new URL("./writer.mjs", import.meta.url),
 }) {
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RangeError("invalid queue capacity");
   const api = await loadImporter(wasm);
-  const pending = [];
   const options = { maxHeaderSize: 4096, requestTimeout: deadlineMs + 250, headersTimeout: deadlineMs, connectionsCheckingInterval: 100 };
   const server = tls
     ? https.createServer({ ...options, ...tls, minVersion: "TLSv1.3" }, handle)
     : http.createServer(options, handle);
-  const writer = new Worker(writerUrl, { workerData: { database, wasm } });
+  const cancelled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const writer = new Worker(writerUrl, { workerData: { database, wasm, cancelled } });
   const [ready] = await once(writer, "message");
   if (ready !== "ready") throw new Error("writer initialization failed");
-  writer.on("message", ({ status, body }) => send(pending.shift(), status, body));
+  const queue = writerQueue(writer, capacity, cancelled, send);
 
   async function handle(req, res) {
     const deadline = performance.now() + deadlineMs;
-    const cancelled = new Int32Array(new SharedArrayBuffer(4));
-    const cancel = () => Atomics.store(cancelled, 0, 1);
+    if (req.method === "GET" && req.url === "/health") return send(res, 200, '{"ok":true}');
     const alarm = setTimeout(() => {
-      cancel();
+      queue.cancel(res);
       reject(res, 504, "deadline");
     }, deadlineMs);
     res.once("close", () => {
       clearTimeout(alarm);
-      cancel();
+      queue.cancel(res);
     });
     try {
-      if (req.method === "GET" && req.url === "/health") return send(res, 200, '{"ok":true}');
       const job = await readJob(req, api);
       if (res.destroyed || res.writableEnded) return;
       if (performance.now() >= deadline) return reject(res, 504, "deadline");
-      if (pending.length >= capacity) return reject(res, 429, "queue_full");
-      pending.push(res);
-      writer.postMessage({ ...job, deadline, cancelled });
+      if (!queue.admit(res, { ...job, deadline })) return reject(res, 429, "queue_full");
     } catch (error) {
       if (error instanceof Problem) return reject(res, error.status, error.message);
       if (!req.aborted) {

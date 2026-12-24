@@ -91,9 +91,14 @@ The first two responses are identical.
   It limits keep-alive to 256 requests, a two-second idle timeout and a
   30-second hard socket lifetime. The two-second job deadline starts with
   the parsed header and includes body collection, validation and queue time.
-  Slime validates CSV before admission. One worker owns one SQLite connection.
-  It checks a shared cancellation flag and deadline before work, between
-  rows and immediately before commit. SQLite lock waits are limited to 50 ms.
+  Slime validates CSV before admission. The host reads contiguous bodies
+  in place and allocates one bounded buffer only for fragmented bodies.
+  The 64 jobs include one transaction in the SQLite worker and up to 63
+  waiting in FIFO order on the HTTP thread. A cancelled waiting request
+  frees its slot immediately. An active cancellation releases the HTTP
+  response but holds the job slot until the writer replies. The worker
+  owns one SQLite connection and checks its shared flag and deadline
+  before work, between rows and immediately before commit. SQLite lock waits are limited to 50 ms.
   An in-progress filesystem sync can outlast a timeout. The transaction
   commits the order rows, balance, payload hash and serialized result together
   or rolls them back. SIGINT and SIGTERM stop admission and drain requests
