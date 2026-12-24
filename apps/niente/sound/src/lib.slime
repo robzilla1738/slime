@@ -1,0 +1,3 @@
+//! sound
+@no_alloc
+pub fn hush() -> f32 { 0.0 }

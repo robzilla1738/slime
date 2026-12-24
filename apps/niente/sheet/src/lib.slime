@@ -1,0 +1,171 @@
+//! The sheet itself: a field of ripples the visitor can touch, stepped here
+//! sixty times a second, and the camera that looks at it.
+use nt_kit.{M4, camera, seen, sat, sstep, lerpf, fu, norm3}
+
+pub const CELLS: u32 = 46000u32
+
+pub struct Field {
+    pub nx: u32, pub nz: u32, pub x0: f32, pub z0: f32, pub d: f32,
+    /// More than 0 while anything moves.
+    pub live: f32,
+    pub h: [f32; 46000], pub v: [f32; 46000], pub e: [f32; 46000],
+}
+@copy
+pub struct View { pub m: M4, pub eye: vec3, pub far: f32, pub near: f32, pub half: f32 }
+
+/// Look down at the sheet. The bar, at z = 0, sits at `bar` of the picture's
+/// height, and the picture shows `across` of the sheet there.
+@no_alloc
+pub fn sight(aspect: f32, across: f32, pitch: f32, ty: f32, bar: f32) -> View {
+    let f = vec3(0.0, 0.0 - pitch.sin(), 0.0 - pitch.cos())
+    let eye = f * (0.0 - across / (2.0 * ty * aspect))
+    let up = 1.0 - 2.0 * bar
+    let top = floor_at(eye, pitch, ty * (1.0 - up))
+    let low = floor_at(eye, pitch, ty * (-1.0 - up))
+    let far = if top > 0.0 || top < -11.0 { -11.0 } else { top }
+    let reach = (eye.z - far) * pitch.cos() + eye.y * pitch.sin()
+    View { m: camera(eye, f, ty, aspect, up), eye: eye, far: far - 0.5, near: low + 0.15, half: reach * ty * aspect + 0.15 }
+}
+/// The z where a ray `k` above the middle of the view meets the sheet.
+@no_alloc
+fn floor_at(eye: vec3, pitch: f32, k: f32) -> f32 {
+    let y = k * pitch.cos() - pitch.sin()
+    let z = 0.0 - k * pitch.sin() - pitch.cos()
+    if y > -0.02 { 1.0 } else { eye.z + z * (eye.y / (0.0 - y)) }
+}
+@no_alloc
+pub fn spread(mut s: Field, v: View) {
+    let deep = v.near - v.far
+    s.d = (deep * v.half * 2.0 / 45000.0).sqrt()
+    s.nx = fu(v.half * 2.0 / s.d) + 1u32
+    s.nz = min(fu(deep / s.d) + 1u32, CELLS / s.nx)
+    s.x0 = 0.0 - v.half
+    s.z0 = v.far
+    s.live = 0.0
+    for i in 0u32..CELLS {
+        s.h[i] = 0.0
+        s.v[i] = 0.0
+        s.e[i] = 0.0
+    }
+}
+/// Push the sheet at a place: a round dent of radius `r`.
+@no_alloc
+pub fn press(mut s: Field, x: f32, z: f32, r: f32, by: f32) {
+    let ci = (x - s.x0) / s.d
+    let cj = (z - s.z0) / s.d
+    let k = r / s.d
+    let i0 = fu(max(ci - k * 2.5, 1.0))
+    let i1 = min(fu(max(ci + k * 2.5, 1.0)), s.nx - 2u32)
+    let j0 = fu(max(cj - k * 2.5, 1.0))
+    let j1 = min(fu(max(cj + k * 2.5, 1.0)), s.nz - 2u32)
+    let mut j = j0
+    while j <= j1 {
+        let mut i = i0
+        while i <= i1 {
+            let a = (i.to_f32() - ci) / k
+            let b = (j.to_f32() - cj) / k
+            let q = a * a + b * b
+            s.v[j * s.nx + i] += by * (1.0 - 0.5 * q) * (0.0 - q * 0.9).exp()
+            i += 1u32
+        }
+        j += 1u32
+    }
+    s.live = 1.0
+}
+/// One step of the wave equation. In front of the bar the paper hardly gives.
+@no_alloc
+pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, quiet: f32) {
+    if s.live <= 0.0 { return }
+    let c = min(speed * dt / s.d, 0.62)
+    let k = c * c / dt
+    let mut most = 0.0
+    for j in 1u32..(s.nz - 1u32) {
+        let z = s.z0 + j.to_f32() * s.d
+        let keep = (0.0 - dt * lerpf(loss, quiet, sstep(-0.12, 0.06, z))).exp()
+        let cool = (0.0 - dt * lerpf(1.5, 5.0, sstep(-0.12, 0.06, z))).exp()
+        let row = j * s.nx
+        for i in 1u32..(s.nx - 1u32) {
+            let a = row + i
+            let bend = s.h[a - 1u32] + s.h[a + 1u32] + s.h[a - s.nx] + s.h[a + s.nx] - 4.0 * s.h[a]
+            s.v[a] = (s.v[a] + bend * k) * keep
+        }
+        for i in 1u32..(s.nx - 1u32) {
+            let a = row + i
+            let m = max(s.h[a].abs() * 16.0, s.v[a].abs() * 5.0)
+            s.e[a] = max(s.e[a] * cool, m)
+            most = max(most, s.e[a])
+        }
+    }
+    for j in 1u32..(s.nz - 1u32) {
+        let row = j * s.nx
+        for i in 1u32..(s.nx - 1u32) { s.h[row + i] += s.v[row + i] * dt }
+    }
+    s.live = if most < 0.004 { 0.0 } else { most }
+}
+/// Height, two slopes and loudness of every corner, for the graphics chip.
+@no_alloc
+pub fn hand_over(s: Field, mut out: [f32], at: u32) {
+    let k = 0.5 / s.d
+    let mut o = at
+    for j in 0u32..s.nz {
+        for i in 0u32..s.nx {
+            let a = j * s.nx + i
+            let inner = i > 0u32 && j > 0u32 && i + 1u32 < s.nx && j + 1u32 < s.nz
+            out[o] = s.h[a]
+            out[o + 1u32] = if inner { (s.h[a + 1u32] - s.h[a - 1u32]) * k } else { 0.0 }
+            out[o + 2u32] = if inner { (s.h[a + s.nx] - s.h[a - s.nx]) * k } else { 0.0 }
+            out[o + 3u32] = min(s.e[a], 1.0)
+            o += 4u32
+        }
+    }
+}
+/// The triangles between the corners. Returns how many numbers it wrote.
+@no_alloc
+pub fn weave(mut out: [u32], nx: u32, nz: u32) -> u32 {
+    let mut o = 0u32
+    for j in 0u32..(nz - 1u32) {
+        for i in 0u32..(nx - 1u32) {
+            let a = j * nx + i
+            out[o] = a
+            out[o + 1u32] = a + nx
+            out[o + 2u32] = a + 1u32
+            out[o + 3u32] = a + 1u32
+            out[o + 4u32] = a + nx
+            out[o + 5u32] = a + nx + 1u32
+            o += 6u32
+        }
+    }
+    o
+}
+/// The bar: a rounded profile drawn out from side to side. Five floats a
+/// corner. Returns how many corners.
+@no_alloc
+pub fn bar(mut out: [f32], at: u32, half: f32, high: f32, deep: f32, r: f32) -> u32 {
+    let mut o = at
+    let n = 40u32
+    for k in 0u32..n {
+        let a = edge(k, high, deep, r)
+        let b = edge((k + 1u32) % n, high, deep, r)
+        for c in 0u32..6u32 {
+            let q = if c == 1u32 || c == 2u32 || c == 4u32 { b } else { a }
+            out[o] = if c == 0u32 || c == 1u32 || c == 3u32 { 0.0 - half } else { half }
+            out[o + 1u32] = q.x
+            out[o + 2u32] = q.y
+            out[o + 3u32] = q.z
+            out[o + 4u32] = q.w
+            o += 5u32
+        }
+    }
+    n * 6u32
+}
+/// Point `k` of the profile and its normal: y, z, ny, nz.
+@no_alloc
+fn edge(k: u32, high: f32, deep: f32, r: f32) -> vec4 {
+    let c = k / 10u32
+    let a = (c.to_f32() + (k % 10u32).to_f32() / 9.0) * 1.5707963
+    let sy = if c == 0u32 || c == 3u32 { 1.0 } else { -1.0 }
+    let sz = if c < 2u32 { 1.0 } else { -1.0 }
+    let ny = a.cos()
+    let nz = a.sin()
+    vec4(high * 0.5 + sy * (high * 0.5 - r) + ny * r, sz * (deep * 0.5 - r) + nz * r, ny, nz)
+}

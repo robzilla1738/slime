@@ -1,0 +1,8 @@
+[package]
+name = "nt_sheet"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+nt_kit = { path = "../kit" }

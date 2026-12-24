@@ -1,0 +1,201 @@
+//! Niente: the site. This file holds what is said, where it stands and how
+//! it moves. The page only plays the lists written here.
+use nt_shade.{v01_sheet}
+use nt_kit.{TAU, sat, lerpf, sstep, damp, fu, norm3, M4, seen, put, put2, put3, put4, make, words, attr, css, css_n, css_rgb, place, pose, flow, wide, open, add, num, shut, NONE, SCREEN, d_buf, d_tex, d_pipe, d_send, d_pass, d_use, d_from, d_mesh, d_flat, d_end, d_size, vec_at}
+use nt_sheet.{Field, View, sight, spread, press, step, hand_over, weave, bar, CELLS}
+
+const N_HERO: u32 = 1u32
+const N_TITLE: u32 = 2u32
+const N_LINE1: u32 = 3u32
+const N_LINE2: u32 = 4u32
+const N_LEDE: u32 = 5u32
+
+const B_UNI: u32 = 1u32
+const B_SHEET: u32 = 2u32
+const B_WEAVE: u32 = 3u32
+const B_BAR: u32 = 4u32
+const T_SOFT: u32 = 1u32
+const T_DEEP: u32 = 2u32
+
+struct Site {
+    w: f32, h: f32, dpr: f32, night: f32, now: f32,
+    fresh: bool, gpu: f32,
+    cw: u32, ch: u32, v: View, f: Field, idx: u32, px: f32, pz: f32,
+    acc: f32,
+}
+
+@no_alloc @export("need")
+pub fn need(k: u32) -> u32 {
+    match k { 0u32 => 200000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 4000u32, 5u32 => 420000u32, 6u32 => 600000u32, _ => 4096u32 }
+}
+@no_alloc @export("start")
+pub fn start(mut g: Site) {
+    g.w = 0.0
+    g.now = 0.0
+    g.fresh = true
+    g.gpu = 0.0
+    g.cw = 0u32
+}
+
+@no_alloc
+fn light(r: f32, gg: f32, b: f32) -> vec4 { vec4(lin(r), lin(gg), lin(b), 0.0) }
+@no_alloc
+fn lin(v: f32) -> f32 {
+    let x = v / 255.0
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+@no_alloc
+fn build(mut w: [u32]) {
+    make(mut w, N_HERO, 0u32, "canvas")
+    attr(mut w, N_HERO, "aria-hidden", "true")
+    make(mut w, N_TITLE, 0u32, "h1")
+    make(mut w, N_LINE1, N_TITLE, "span")
+    make(mut w, N_LINE2, N_TITLE, "span")
+    make(mut w, N_LEDE, 0u32, "p")
+}
+@no_alloc
+fn lay(mut g: Site, gl: [f32], mut w: [u32]) {
+    css_n(mut w, 0u32, "height", g.h, "px")
+    place(mut w, N_HERO, 0.0, 0.0, g.w, g.h)
+    let big = g.w > 760.0
+    let size = if big { min(g.w * 0.066, g.h * 0.125) } else { g.w * 0.128 }
+    let left = if big { g.w * 0.055 } else { 22.0 }
+    let y = g.h * 0.60 + (if big { 44.0 } else { 40.0 })
+    place(mut w, N_TITLE, left, y, g.w - left * 2.0, size * 2.1)
+    css_n(mut w, N_TITLE, "font-size", size, "px")
+    css(mut w, N_TITLE, "font-weight", "240")
+    css(mut w, N_TITLE, "letter-spacing", "-0.035em")
+    css(mut w, N_TITLE, "line-height", "1.02")
+    let a = flow(mut w, gl, N_LINE1, "Open the window.", size, 240.0, -0.035, 9999.0)
+    let b = flow(mut w, gl, N_LINE2, "Keep the quiet.", size, 240.0, -0.035, 9999.0)
+    css_n(mut w, N_LINE2, "top", size * 1.02, "px")
+    css_rgb(mut w, N_TITLE, "color", if g.night > 0.5 { vec3(242.0, 236.0, 228.0) } else { vec3(24.0, 20.0, 18.0) })
+}
+
+@no_alloc @export("frame")
+pub fn frame(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut u: [f32], mut m: [u32]) -> u32 {
+    let dt = clamp(inp[0] - g.now, 0.0, 0.05)
+    g.now = inp[0]
+    if g.fresh {
+        build(mut w)
+        g.fresh = false
+    }
+    if g.w != inp[1] || g.h != inp[3] || g.night != inp[6] {
+        g.w = inp[1]
+        g.h = inp[3]
+        g.night = inp[6]
+        g.dpr = min(inp[5], 2.0)
+        lay(mut g, gl, mut w)
+    }
+    if inp[8] > 0.5 {
+        if g.gpu < 0.5 {
+            g.gpu = 1.0
+            d_buf(mut d, B_UNI, 4096u32, 72u32)
+            put4(mut d, 3u32, 1u32, 1u32, 16u32)
+            put4(mut d, 0u32, 1u32, 0u32, 4u32)
+            put(mut d, 0u32)
+            put4(mut d, 3u32, 2u32, 1u32, 20u32)
+            put4(mut d, 0u32, 2u32, 0u32, 3u32)
+            put4(mut d, 0u32, 1u32, 2u32, 12u32)
+            d_pipe(mut d, 1u32, 1u32, 1u32, 4u32)
+            d_pipe(mut d, 2u32, 2u32, 1u32, 4u32)
+            g.cw = 0u32
+        } else if inp[9] < 0.5 && inp[10] < 2.5 { hero(mut g, dt, inp, mut d, mut u, mut m) }
+    }
+    0u32
+}
+
+@no_alloc
+fn hero(mut g: Site, dt: f32, inp: [f32], mut d: [u32], mut u: [f32], mut m: [u32]) {
+    let cw = fu(g.w * g.dpr)
+    let ch = fu(g.h * g.dpr)
+    let big = g.w > 760.0
+    if cw != g.cw || ch != g.ch {
+        g.cw = cw
+        g.ch = ch
+        d_size(mut d, N_HERO, cw, ch)
+        d_tex(mut d, T_SOFT, cw, ch, 0u32)
+        d_tex(mut d, T_DEEP, cw, ch, 1u32)
+        g.v = sight(g.w / g.h, if big { 9.0 } else { 3.4 }, 0.80, if big { 0.26 } else { 0.40 }, 0.60)
+        spread(mut g.f, g.v)
+        g.idx = weave(mut m, g.f.nx, g.f.nz)
+        d_buf(mut d, B_WEAVE, g.idx * 4u32, 24u32)
+        d_send(mut d, B_WEAVE, 1u32, 0u32, g.idx)
+        d_buf(mut d, B_SHEET, CELLS * 16u32, 40u32)
+        d_buf(mut d, B_BAR, 6000u32, 40u32)
+        let n = bar(mut u, 1000u32, 12.0, BAR_H, BAR_D, 0.028)
+        d_send(mut d, B_BAR, 0u32, 1000u32, n * 5u32)
+    }
+    g.acc = min(g.acc + dt, 0.05)
+    while g.acc > 0.0 {
+        step(mut g.f, 0.0083333, 1.5, 0.7, 7.0)
+        g.acc -= 0.0083333
+    }
+    let v = g.v
+    if inp[13] > 0.5 { touch(mut g, inp) } else { g.px = -99.0 }
+    hand_over(g.f, mut u, 2000u32)
+    d_send(mut d, B_SHEET, 0u32, 2000u32, g.f.nx * g.f.nz * 4u32)
+    // What the shaders are told.
+    let nite = g.night > 0.5
+    vec_at(mut u, 0u32, v.m.a)
+    vec_at(mut u, 4u32, v.m.b)
+    vec_at(mut u, 8u32, v.m.c)
+    vec_at(mut u, 12u32, v.m.d)
+    vec_at(mut u, 16u32, vec4(v.eye.x, v.eye.y, v.eye.z, g.now))
+    let s = norm3(vec3(-0.70, 0.44, -0.42))
+    vec_at(mut u, 20u32, vec4(s.x, s.y, s.z, g.night))
+    let paper = if nite { vec3(18.0, 16.0, 14.0) } else { vec3(244.0, 242.0, 238.0) }
+    let p = light(paper.x, paper.y, paper.z)
+    vec_at(mut u, 24u32, vec4(p.x, p.y, p.z, 0.0))
+    vec_at(mut u, 28u32, if nite { light(38.0, 6.0, 4.0) } else { light(108.0, 6.0, 10.0) })
+    vec_at(mut u, 32u32, light(246.0, 58.0, 24.0))
+    vec_at(mut u, 36u32, light(255.0, 196.0, 160.0))
+    vec_at(mut u, 40u32, vec4(g.f.x0, g.f.z0, g.f.d, g.f.nx.to_f32()))
+    vec_at(mut u, 44u32, vec4(0.21, -0.05, v.far, 0.0))
+    vec_at(mut u, 48u32, vec4(cw.to_f32(), ch.to_f32(), BAR_H, BAR_D))
+    d_send(mut d, B_UNI, 0u32, 0u32, 52u32)
+    d_pass(mut d, T_SOFT, SCREEN + N_HERO, T_DEEP, paper)
+    d_use(mut d, 1u32, B_UNI, 0u32, 208u32)
+    d_from(mut d, 0u32, B_SHEET)
+    d_mesh(mut d, B_WEAVE, g.idx)
+    d_use(mut d, 2u32, B_UNI, 0u32, 208u32)
+    d_from(mut d, 0u32, B_BAR)
+    d_flat(mut d, 240u32)
+    d_end(mut d)
+}
+const BAR_H: f32 = 0.20
+const BAR_D: f32 = 0.17
+
+/// Where on the sheet the visitor points, and a push there as they move.
+@no_alloc
+fn touch(mut g: Site, inp: [f32]) {
+    let v = g.v
+    let nx = inp[11] / g.w * 2.0 - 1.0
+    let ny = 1.0 - (inp[12] + inp[4]) / g.h * 2.0
+    let q = under(v, nx, ny)
+    if q.y > v.far + 0.4 && q.y < v.near && ny > -1.0 {
+        if g.px > -90.0 {
+            let gone = vec2(q.x - g.px, q.y - g.pz)
+            let far = gone.len()
+            if far > 0.01 { press(mut g.f, q.x, q.y, 0.13, 0.0 - min(far * 5.0, 1.3)) }
+        }
+        if inp[13] > 1.5 { press(mut g.f, q.x, q.y, 0.15, -2.4) }
+        g.px = q.x
+        g.pz = q.y
+    }
+}
+/// The place on the sheet under a point of the picture.
+@no_alloc
+fn under(v: View, nx: f32, ny: f32) -> vec2 {
+    // Two rows of the camera, solved for x and z with y = 0.
+    let m = v.m
+    let a = m.a.x - nx * m.a.w
+    let b = m.c.x - nx * m.c.w
+    let e = nx * m.d.w - m.d.x
+    let c = m.a.y - ny * m.a.w
+    let d = m.c.y - ny * m.c.w
+    let f = ny * m.d.w - m.d.y
+    let k = a * d - b * c
+    vec2((e * d - b * f) / k, (a * f - e * c) / k)
+}

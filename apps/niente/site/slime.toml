@@ -1,0 +1,11 @@
+[package]
+name = "niente"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+nt_shade = { path = "../shade" }
+nt_kit = { path = "../kit" }
+nt_sound = { path = "../sound" }
+nt_sheet = { path = "../sheet" }

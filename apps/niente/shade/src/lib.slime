@@ -1,0 +1,161 @@
+//! Every picture on the site. One sheet of paper that sound can fold, and the
+//! bar that keeps it flat. Shaders are numbered: 01 is the sheet, 02 the bar.
+
+// The graphics chip's own operations: the compiler replaces these.
+fn gpu_mix3(a: vec3, b: vec3, t: f32) -> vec3 { a }
+fn gpu_max3(a: vec3, b: vec3) -> vec3 { a }
+fn gpu_fract(v: f32) -> f32 { v }
+fn gpu_fwidth(v: f32) -> f32 { v }
+fn gpu_reflect(a: vec3, b: vec3) -> vec3 { a }
+
+@copy
+struct Look {
+    vp: mat4,
+    /// Where the eye is, and the time.
+    eye: vec4,
+    /// Where the light comes from; w is 1 at night.
+    sun: vec4,
+    /// Colours as light, not as screen numbers. paper.w is what kind of sheet.
+    paper: vec4,
+    deep: vec4,
+    hot: vec4,
+    high: vec4,
+    /// First corner of the sheet, size of a cell, cells across.
+    grid: vec4,
+    /// Height of the folds, where the quiet begins, where the far end fades, phase.
+    fold: vec4,
+    /// Pixels wide and high, the bar's height, its depth.
+    size: vec4,
+}
+@copy
+struct Sheet { @builtin(position) clip: vec4, @location(0) p: vec2, @location(1) s: vec4 }
+@copy
+struct Solid { @builtin(position) clip: vec4, @location(0) p: vec3, @location(1) n: vec3 }
+
+fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = s01((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+/// From light to screen numbers.
+fn shown(c: vec3) -> vec4 { vec4(shown1(c.x), shown1(c.y), shown1(c.z), 1.0) }
+fn shown1(x: f32) -> f32 { if x <= 0.0031308 { max(x, 0.0) * 12.92 } else { 1.055 * pow(x, 0.4166667) - 0.055 } }
+
+// ---------------------------------------------------------------- the street
+
+/// How high the street folds the sheet at a place and time, from -1 to 1.
+/// Plain arithmetic: the processor draws the still pictures with it too.
+@no_alloc
+pub fn folds(x: f32, z: f32, t: f32) -> f32 {
+    let wx = x + 0.34 * (z * 0.9 - t * 0.31 + 1.3).sin() + 0.10 * (z * 2.1 + x * 0.8 + t * 0.23).sin()
+    let wz = z - t * 0.36
+    let p = wz * 3.7 + 1.35 * (wx * 0.95 + 0.4 + t * 0.07).sin() + 0.62 * (wx * 2.05 - wz * 0.8).sin()
+    let a = (p + 0.62 * (p + 0.5).sin()).sin()
+    let q = wz * 1.9 - wx * 1.7 + 0.8 * (wz * 1.2 + wx * 0.7).sin()
+    let b = (q + 0.45 * q.sin()).sin()
+    let m = 0.62 + 0.38 * (wx * 0.8 + wz * 0.55 + 0.9).sin()
+    let c = (wz * 7.4 + wx * 3.1 + 2.2 * a + 1.6 * (wx * 1.6 - wz * 0.5).sin()).sin()
+    0.60 * a * m + 0.31 * b + 0.09 * c * (0.4 + 0.6 * b)
+}
+fn strength(@uniform look: Look, z: f32) -> f32 {
+    ramp(look.fold.y, look.fold.y - 0.20, z) * ramp(look.fold.z, look.fold.z + 2.4, z)
+}
+fn height(@uniform look: Look, x: f32, z: f32) -> f32 {
+    let kind = look.paper.w
+    if kind < 0.5 {
+        let s = strength(look, z)
+        if s <= 0.0 { 0.0 } else { folds(x * 1.15, z * 1.15, look.eye.w) * s * look.fold.x }
+    } else { 0.0 }
+}
+
+@gpu(vertex)
+pub fn v01_sheet(@builtin(vertex_index) vi: u32, @location(0) s: vec4, @uniform look: Look) -> Sheet {
+    let nx = look.grid.w.trunc_i32().to_u32()
+    let x = look.grid.x + (vi % nx).to_f32() * look.grid.z
+    let z = look.grid.y + (vi / nx).to_f32() * look.grid.z
+    let y = height(look, x, z) + s.x
+    Sheet { clip: look.vp * vec4(x, y, z, 1.0), p: vec2(x, z), s: s }
+}
+
+@gpu(fragment)
+pub fn f01_sheet(i: Sheet, @uniform look: Look) -> @location(0) vec4 {
+    let x = i.p.x
+    let z = i.p.y
+    let e = 0.012
+    let h = height(look, x, z)
+    let gx = (height(look, x + e, z) - height(look, x - e, z)) / (2.0 * e) + i.s.y
+    let gz = (height(look, x, z + e) - height(look, x, z - e)) / (2.0 * e) + i.s.z
+    let n = vec3(0.0 - gx, 1.0, 0.0 - gz).normalize()
+    let l = look.sun.xyz
+    let flat = vec2(l.x, l.z).len()
+    let side = vec2(l.x, l.z) / flat
+    let rise = l.y / flat
+    // Walk towards the light; whatever stands above the way casts a soft shade.
+    let mut lit = 1.0
+    let mut s = 0.05
+    for k in 0u32..11u32 {
+        let over = height(look, x + side.x * s, z + side.y * s) - h - s * rise
+        lit = min(lit, 1.0 - over / (s * 0.30 + 0.012))
+        s = s * 1.32 + 0.012
+    }
+    lit = ramp(0.0, 1.0, lit)
+    let amp = max(look.fold.x, 0.001)
+    let loud = s01(strength(look, z) * 1.6 * step(look.paper.w, 0.5) + i.s.w)
+    let cave = ramp(-1.1, 0.7, (h + i.s.x) / amp)
+    let v = (look.eye.xyz - vec3(x, h, z)).normalize()
+    let nl = dot(n, l)
+    let key = max(nl, 0.0) * lit
+    let rim = pow(1.0 - s01(dot(n, v)), 3.0)
+    // The coloured side of the sheet.
+    let t = key * (0.80 + 0.20 * cave)
+    let mut c = gpu_mix3(look.deep.xyz * (0.30 + 0.70 * cave), look.hot.xyz, ramp(-0.05, 0.66, t))
+    c = gpu_mix3(c, look.high.xyz, ramp(0.62, 1.02, t) * 0.9)
+    // Silk: a broad gleam where the fold turns from the light to the eye.
+    let g = max(dot(n, (l + v).normalize()), 0.0)
+    c += look.high.xyz * (pow(g, 70.0) * 0.14 * lit + rim * 0.08 * lit)
+    // The quiet side is lit by the same light, and flat paper is exactly paper.
+    let q = look.paper.xyz * (1.0 + (nl - l.y) * 0.75)
+    let mut out = gpu_mix3(q, c, ramp(0.0, 1.0, loud))
+    // The bar's own shade on the paper in front of it.
+    let d = z - look.size.w * 0.5
+    if look.size.z > 0.0 && d > 0.0 {
+        let long = look.size.z / rise * abs(side.y)
+        out = out * (1.0 - 0.42 * (1.0 - ramp(0.0, long * 1.5, d)) - 0.30 * exp(0.0 - d * 26.0))
+    }
+    shown(out)
+}
+
+// ---------------------------------------------------------------- the bar
+
+@gpu(vertex)
+pub fn v02_bar(@location(0) p: vec3, @location(1) n: vec2, @uniform look: Look) -> Solid {
+    Solid { clip: look.vp * vec4(p, 1.0), p: p, n: vec3(0.0, n.x, n.y) }
+}
+/// Brushed metal under a long window: what it mirrors, by direction.
+fn studio(d: vec3, x: f32) -> f32 {
+    let slow = 0.5 + 0.5 * sin(x * 0.9 + 0.8 + 0.7 * sin(x * 0.37))
+    0.30 + 0.42 * ramp(-0.7, 0.55, d.y) + 0.34 * ramp(0.35, 0.75, d.y) * (0.35 + 0.65 * slow)
+}
+@gpu(fragment)
+pub fn f02_bar(i: Solid, @uniform look: Look) -> @location(0) vec4 {
+    let n = i.n.normalize()
+    let v = (look.eye.xyz - i.p).normalize()
+    let r = gpu_reflect(vec3(0.0, 0.0, 0.0) - v, n)
+    let day = 1.0 - 0.80 * look.sun.w
+    let front = s01(n.z)
+    let up = i.p.y / look.size.z
+    let lev = studio(r, i.p.x) * (1.0 - front * 0.30 * (1.0 - up)) * day
+    let mut c = vec3(lev, lev * 0.985, lev * 0.965)
+    // The street's colour on the side that faces it.
+    let back = ramp(0.45, -0.55, i.p.z / look.size.w) * s01(n.y) + s01(0.0 - n.z)
+    c = gpu_mix3(c, look.hot.xyz * (0.75 * lev + 0.1), s01(back * 0.62))
+    // A fine row of holes along the front.
+    let u = i.p.x * 22.0
+    let w = gpu_fwidth(u)
+    if n.z > 0.95 {
+        let a = vec2((gpu_fract(u) - 0.5) / 22.0, i.p.y - look.size.z * 0.5)
+        let hole = s01((0.0115 - a.len()) / max(w / 22.0, 0.0002) + 0.5) * (1.0 - ramp(0.4, 0.9, w))
+        c = gpu_mix3(c, vec3(0.02, 0.018, 0.016), hole * 0.85)
+    }
+    shown(c)
+}
