@@ -747,6 +747,23 @@ impl ExportModule {
     }
 
     pub(crate) fn layout_unchecked(&self, ty: &AbiType, target: TargetAbi) -> TypeLayout {
+        LayoutContext {
+            module: self,
+            handles: &[],
+        }
+        .of(ty, target)
+    }
+}
+
+/// Concrete native records replace the token representation throughout
+/// aggregates, including nested structs, arrays, and tagged payloads.
+pub(crate) struct LayoutContext<'a> {
+    pub module: &'a ExportModule,
+    pub handles: &'a [(usize, usize)],
+}
+
+impl LayoutContext<'_> {
+    pub fn of(&self, ty: &AbiType, target: TargetAbi) -> TypeLayout {
         match ty {
             AbiType::Void => TypeLayout::scalar(0, 1),
             AbiType::Bool | AbiType::I8 | AbiType::U8 => TypeLayout::scalar(1, 1),
@@ -754,13 +771,16 @@ impl ExportModule {
             AbiType::I32 | AbiType::U32 | AbiType::F32 => TypeLayout::scalar(4, 4),
             AbiType::I64 | AbiType::U64 | AbiType::F64 => TypeLayout::scalar(8, target.align_64),
             AbiType::Isize | AbiType::Usize => TypeLayout::scalar(target.ptr_bytes, target.ptr_bytes),
-            AbiType::Handle(_) => TypeLayout::scalar(4, 4),
+            AbiType::Handle(id) => {
+                let (size, align) = self.handles.get(id.0).copied().unwrap_or((4, 4));
+                TypeLayout::scalar(size, align)
+            }
             AbiType::Vec2 => TypeLayout::scalar(8, 4),
             AbiType::Vec3 => TypeLayout::scalar(12, 4),
             AbiType::Vec4 => TypeLayout::scalar(16, 4),
             AbiType::Mat4 => TypeLayout::scalar(64, 4),
             AbiType::Array(elem, len) => {
-                let l = self.layout_unchecked(elem, target);
+                let l = self.of(elem, target);
                 TypeLayout::scalar(l.size.saturating_mul(*len), l.align)
             }
             AbiType::Str | AbiType::Slice { .. } => {
@@ -789,7 +809,7 @@ impl ExportModule {
                 }
             }
             AbiType::Struct(id) => {
-                let s = &self.structs[id.0];
+                let s = &self.module.structs[id.0];
                 let items: Vec<(String, AbiType)> = s
                     .fields
                     .iter()
@@ -806,7 +826,7 @@ impl ExportModule {
                 self.compute_struct_layout(&items, target)
             }
             AbiType::Enum(id) => {
-                let e = &self.enums[id.0];
+                let e = &self.module.enums[id.0];
                 if e.is_unit_only() {
                     return TypeLayout::scalar(4, 4);
                 }
@@ -815,7 +835,7 @@ impl ExportModule {
                 let mut variants = Vec::with_capacity(e.variants.len());
                 for v in &e.variants {
                     if let Some(payload) = &v.payload {
-                        let pl = self.layout_unchecked(payload, target);
+                        let pl = self.of(payload, target);
                         union_size = union_size.max(pl.size);
                         union_align = union_align.max(pl.align);
                         variants.push(VariantLayout {
@@ -851,7 +871,7 @@ impl ExportModule {
                 }
             }
             AbiType::Option(inner) => {
-                let inner_layout = self.layout_unchecked(inner, target);
+                let inner_layout = self.of(inner, target);
                 let val_offset = align_up(1, inner_layout.align);
                 let total_align = 1usize.max(inner_layout.align);
                 let total_size = align_up(val_offset + inner_layout.size, total_align);
@@ -877,8 +897,8 @@ impl ExportModule {
                 }
             }
             AbiType::Result { ok, err } => {
-                let ok_l = self.layout_unchecked(ok, target);
-                let err_l = self.layout_unchecked(err, target);
+                let ok_l = self.of(ok, target);
+                let err_l = self.of(err, target);
                 let has_payload =
                     !matches!(**ok, AbiType::Void) || !matches!(**err, AbiType::Void);
                 if !has_payload {
@@ -932,7 +952,7 @@ impl ExportModule {
         let mut max_align = 1usize;
         let mut fields = Vec::with_capacity(items.len());
         for (name, ty) in items {
-            let l = self.layout_unchecked(ty, target);
+            let l = self.of(ty, target);
             offset = align_up(offset, l.align);
             fields.push(FieldLayout {
                 name: name.clone(),
@@ -951,7 +971,9 @@ impl ExportModule {
             payload_offset: None,
         }
     }
+}
 
+impl ExportModule {
     /// Collects all unique named composite helper types (`Option<T>`, `Result<T, E>`, tuples)
     /// reachable from exported functions, structs, and enums in deterministic dependency order.
     pub fn collect_helper_types(&self) -> Vec<AbiType> {

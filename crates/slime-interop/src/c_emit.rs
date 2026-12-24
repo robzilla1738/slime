@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::abi::{AbiEnum, AbiError, AbiType, ExportModule, TargetAbi};
+use crate::abi::{AbiEnum, AbiError, AbiType, ExportModule, LayoutContext, TargetAbi};
 
 /// Configuration options for [`emit_c_header`].
 #[derive(Debug, Clone)]
@@ -28,17 +28,46 @@ impl Default for CEmitOptions {
 
 /// Emits a self-contained C11 / C++17 compatible `.h` header for `module`.
 pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<String, AbiError> {
-    emit_slime_c_header(module, options, |_, _| crate::Passing::Value)
+    emit_header(module, options, |_, _| crate::Passing::Value, &[])
 }
 
 /// Emit native bindings using the compiler's actual parameter modes. Slice
 /// descriptors are passed by value even when their elements are writable.
+/// `record_layout` provides the native byte size and alignment of each opaque
+/// owner. The library initializes caller-provided storage through its first
+/// parameter and consumes owners through exclusive pointers.
 pub fn emit_slime_c_header(
     module: &ExportModule,
     options: &CEmitOptions,
     passing: impl Fn(&str, usize) -> crate::Passing,
+    record_layout: impl Fn(&str) -> Option<(u32, u32)>,
+) -> Result<String, AbiError> {
+    let mut handles = Vec::with_capacity(module.handles.len());
+    for (id, h) in module.handles.iter().enumerate() {
+        let (size, align) = record_layout(&h.name).ok_or(AbiError::UnknownTypeId {
+            kind: "native handle",
+            id,
+        })?;
+        if size == 0 {
+            return Err(AbiError::EmptyAggregate {
+                kind: "native handle",
+                name: h.name.clone(),
+            });
+        }
+        handles.push((size as usize, align as usize));
+    }
+    emit_header(module, options, passing, &handles)
+}
+
+fn emit_header(
+    module: &ExportModule,
+    options: &CEmitOptions,
+    passing: impl Fn(&str, usize) -> crate::Passing,
+    handles: &[(usize, usize)],
 ) -> Result<String, AbiError> {
     module.validate()?;
+    let layouts = &LayoutContext { module, handles };
+    let native_records = !handles.is_empty();
 
     let guard = format!(
         "SLIME_{}_H",
@@ -94,7 +123,7 @@ pub fn emit_slime_c_header(
         let _ = writeln!(out, "    size_t len;");
         let _ = writeln!(out, "}} SlimeStr;");
         if options.emit_static_asserts {
-            let l = module.layout_of(&AbiType::Str, options.target)?;
+            let l = layouts.of(&AbiType::Str, options.target);
             emit_assert_size_align(&mut out, "SlimeStr", l.size, l.align);
         }
         let _ = writeln!(out, "#endif /* SLIME_STR_DEFINED */");
@@ -102,15 +131,27 @@ pub fn emit_slime_c_header(
     }
 
     // 1. Opaque owned handles.
-    for h in &module.handles {
+    for (id, h) in module.handles.iter().enumerate() {
         if let Some(doc) = &h.doc {
             let _ = writeln!(out, "/* {doc} */");
         }
         let _ = writeln!(out, "typedef struct {} {{", h.name);
-        let _ = writeln!(out, "    uint32_t id;");
+        let (size, align) = if let Some(&(size, align)) = handles.get(id) {
+            let _ = writeln!(out, "    /* Unique owner. Do not copy. Destroy or transfer exactly once. */");
+            let _ = writeln!(out, "#ifdef __cplusplus");
+            let _ = writeln!(out, "    alignas({align})");
+            let _ = writeln!(out, "#else");
+            let _ = writeln!(out, "    _Alignas({align})");
+            let _ = writeln!(out, "#endif");
+            let _ = writeln!(out, "    unsigned char opaque[{size}];");
+            (size, align)
+        } else {
+            let _ = writeln!(out, "    uint32_t id;");
+            (4, 4)
+        };
         let _ = writeln!(out, "}} {};", h.name);
         if options.emit_static_asserts {
-            emit_assert_size_align(&mut out, &h.name, 4, 4);
+            emit_assert_size_align(&mut out, &h.name, size, align);
         }
         let _ = writeln!(out);
     }
@@ -162,7 +203,7 @@ pub fn emit_slime_c_header(
         let _ = writeln!(out, "    size_t len;");
         let _ = writeln!(out, "}} {sname};");
         if options.emit_static_asserts {
-            let l = module.layout_of(&slice_ty, options.target)?;
+            let l = layouts.of(&slice_ty, options.target);
             emit_assert_size_align(&mut out, &sname, l.size, l.align);
             let _ = writeln!(
                 out,
@@ -181,17 +222,17 @@ pub fn emit_slime_c_header(
     // 3. Emit structs and tagged enums in dependency-safe order (topological DFS).
     let mut emitted_types = BTreeSet::new();
     for i in 0..module.structs.len() {
-        emit_struct_deps(module, i, options, &mut emitted_types, &mut out)?;
+        emit_struct_deps(layouts, i, options, &mut emitted_types, &mut out)?;
     }
     for i in 0..module.enums.len() {
         if !module.enums[i].is_unit_only() {
-            emit_enum_deps(module, i, options, &mut emitted_types, &mut out)?;
+            emit_enum_deps(layouts, i, options, &mut emitted_types, &mut out)?;
         }
     }
 
     // 4. Composite helper types (`Tuple`, `Option`, `Result`).
     for ty in module.collect_helper_types() {
-        emit_helper_type(module, &ty, options, &mut out)?;
+        emit_helper_type(layouts, &ty, options, &mut out)?;
     }
 
     // 6. Static assertions for built-in math types.
@@ -216,7 +257,8 @@ pub fn emit_slime_c_header(
                 "/* Release resources owned by `{}`. */",
                 h.name
             );
-            let _ = writeln!(out, "void {}({} handle);", h.destroy_symbol, h.name);
+            let ptr = if native_records { "*" } else { "" };
+            let _ = writeln!(out, "void {}({} {ptr}handle);", h.destroy_symbol, h.name);
             let _ = writeln!(out);
         }
     }
@@ -229,24 +271,33 @@ pub fn emit_slime_c_header(
         if f.no_alloc {
             let _ = writeln!(out, "/* @no_alloc */");
         }
-        let ret_c = c_type_name(module, &f.ret);
-        let params_c = if f.params.is_empty() {
-            "void".to_string()
+        let mut ret_c = c_type_name(module, &f.ret);
+        let mut params = Vec::new();
+        if native_records && matches!(f.ret, AbiType::Handle(_)) {
+            let mut name = String::from("slime_out");
+            while f.params.iter().any(|p| p.name == name) {
+                name.push('_');
+            }
+            params.push(format!("/* initializes */ {ret_c} *{name}"));
+            ret_c = "void".to_string();
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            let ty = c_type_name(module, &p.ty);
+            let arg = match passing(&f.name, i) {
+                crate::Passing::Value if native_records && matches!(p.ty, AbiType::Handle(_)) => {
+                    format!("/* consumes */ {ty} *{}", p.name)
+                }
+                _ if p.ty.is_fat_ptr() => format!("{ty} {}", p.name),
+                crate::Passing::Value => format!("{ty} {}", p.name),
+                crate::Passing::ReadRef => format!("const {ty} *{}", p.name),
+                crate::Passing::MutRef => format!("{ty} *{}", p.name),
+            };
+            params.push(arg);
+        }
+        let params_c = if params.is_empty() {
+            "void".into()
         } else {
-            f.params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let ty = c_type_name(module, &p.ty);
-                    match passing(&f.name, i) {
-                        _ if p.ty.is_fat_ptr() => format!("{ty} {}", p.name),
-                        crate::Passing::Value => format!("{ty} {}", p.name),
-                        crate::Passing::ReadRef => format!("const {ty} *{}", p.name),
-                        crate::Passing::MutRef => format!("{ty} *{}", p.name),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
+            params.join(", ")
         };
         let _ = writeln!(out, "{ret_c} {}({params_c});", f.export_symbol);
     }
@@ -296,18 +347,19 @@ fn emit_unit_enum(out: &mut String, e: &AbiEnum, static_asserts: bool) {
 }
 
 fn emit_struct_deps(
-    module: &ExportModule,
+    layouts: &LayoutContext<'_>,
     idx: usize,
     options: &CEmitOptions,
     emitted: &mut BTreeSet<(u8, usize)>,
     out: &mut String,
 ) -> Result<(), AbiError> {
+    let module = layouts.module;
     if !emitted.insert((0, idx)) {
         return Ok(());
     }
     let s = &module.structs[idx];
     for f in &s.fields {
-        emit_type_deps(module, &f.ty, options, emitted, out)?;
+        emit_type_deps(layouts, &f.ty, options, emitted, out)?;
     }
     if let Some(doc) = &s.doc {
         let _ = writeln!(out, "/* {doc} */");
@@ -327,7 +379,7 @@ fn emit_struct_deps(
     }
     let _ = writeln!(out, "}} {};", s.name);
     if options.emit_static_asserts {
-        let l = module.layout_of(&AbiType::Struct(crate::abi::StructId(idx)), options.target)?;
+        let l = layouts.of(&AbiType::Struct(crate::abi::StructId(idx)), options.target);
         emit_assert_size_align(out, &s.name, l.size, l.align);
         for fl in &l.fields {
             let _ = writeln!(
@@ -342,19 +394,20 @@ fn emit_struct_deps(
 }
 
 fn emit_enum_deps(
-    module: &ExportModule,
+    layouts: &LayoutContext<'_>,
     idx: usize,
     options: &CEmitOptions,
     emitted: &mut BTreeSet<(u8, usize)>,
     out: &mut String,
 ) -> Result<(), AbiError> {
+    let module = layouts.module;
     if !emitted.insert((1, idx)) {
         return Ok(());
     }
     let e = &module.enums[idx];
     for v in &e.variants {
         if let Some(payload) = &v.payload {
-            emit_type_deps(module, payload, options, emitted, out)?;
+            emit_type_deps(layouts, payload, options, emitted, out)?;
         }
     }
     let _ = writeln!(out, "typedef enum {}Tag {{", e.name);
@@ -377,7 +430,7 @@ fn emit_enum_deps(
     let _ = writeln!(out, "    }} payload;");
     let _ = writeln!(out, "}} {};", e.name);
     if options.emit_static_asserts {
-        let l = module.layout_of(&AbiType::Enum(crate::abi::EnumId(idx)), options.target)?;
+        let l = layouts.of(&AbiType::Enum(crate::abi::EnumId(idx)), options.target);
         emit_assert_size_align(out, &e.name, l.size, l.align);
         if let Some(poff) = l.payload_offset {
             let _ = writeln!(
@@ -392,38 +445,40 @@ fn emit_enum_deps(
 }
 
 fn emit_type_deps(
-    module: &ExportModule,
+    layouts: &LayoutContext<'_>,
     ty: &AbiType,
     options: &CEmitOptions,
     emitted: &mut BTreeSet<(u8, usize)>,
     out: &mut String,
 ) -> Result<(), AbiError> {
+    let module = layouts.module;
     match ty {
-        AbiType::Struct(id) => emit_struct_deps(module, id.0, options, emitted, out),
+        AbiType::Struct(id) => emit_struct_deps(layouts, id.0, options, emitted, out),
         AbiType::Enum(id) if !module.enums[id.0].is_unit_only() => {
-            emit_enum_deps(module, id.0, options, emitted, out)
+            emit_enum_deps(layouts, id.0, options, emitted, out)
         }
         AbiType::Tuple(elems) => {
             for e in elems {
-                emit_type_deps(module, e, options, emitted, out)?;
+                emit_type_deps(layouts, e, options, emitted, out)?;
             }
             Ok(())
         }
-        AbiType::Array(inner, _) | AbiType::Option(inner) => emit_type_deps(module, inner, options, emitted, out),
+        AbiType::Array(inner, _) | AbiType::Option(inner) => emit_type_deps(layouts, inner, options, emitted, out),
         AbiType::Result { ok, err } => {
-            emit_type_deps(module, ok, options, emitted, out)?;
-            emit_type_deps(module, err, options, emitted, out)
+            emit_type_deps(layouts, ok, options, emitted, out)?;
+            emit_type_deps(layouts, err, options, emitted, out)
         }
         _ => Ok(()),
     }
 }
 
 fn emit_helper_type(
-    module: &ExportModule,
+    layouts: &LayoutContext<'_>,
     ty: &AbiType,
     options: &CEmitOptions,
     out: &mut String,
 ) -> Result<(), AbiError> {
+    let module = layouts.module;
     let cname = c_type_name(module, ty);
     let cguard = format!("{}_DEFINED", cname.to_ascii_uppercase());
     match ty {
@@ -432,7 +487,7 @@ fn emit_helper_type(
             let _ = writeln!(out, "#define {cguard}");
             let _ = writeln!(out, "typedef struct {cname} {{ {} data[{len}]; }} {cname};", c_type_name(module, elem));
             if options.emit_static_asserts {
-                let l = module.layout_of(ty, options.target)?;
+                let l = layouts.of(ty, options.target);
                 emit_assert_size_align(out, &cname, l.size, l.align);
             }
             let _ = writeln!(out, "#endif");
@@ -446,7 +501,7 @@ fn emit_helper_type(
             }
             let _ = writeln!(out, "}} {cname};");
             if options.emit_static_asserts {
-                let l = module.layout_of(ty, options.target)?;
+                let l = layouts.of(ty, options.target);
                 emit_assert_size_align(out, &cname, l.size, l.align);
                 for fl in &l.fields {
                     let _ = writeln!(
@@ -467,7 +522,7 @@ fn emit_helper_type(
             let _ = writeln!(out, "    {} value;", c_type_name(module, inner));
             let _ = writeln!(out, "}} {cname};");
             if options.emit_static_asserts {
-                let l = module.layout_of(ty, options.target)?;
+                let l = layouts.of(ty, options.target);
                 emit_assert_size_align(out, &cname, l.size, l.align);
                 if let Some(off) = l.field_offset("value") {
                     let _ = writeln!(
@@ -498,7 +553,7 @@ fn emit_helper_type(
             }
             let _ = writeln!(out, "}} {cname};");
             if options.emit_static_asserts {
-                let l = module.layout_of(ty, options.target)?;
+                let l = layouts.of(ty, options.target);
                 emit_assert_size_align(out, &cname, l.size, l.align);
                 if let Some(off) = l.payload_offset {
                     let _ = writeln!(
