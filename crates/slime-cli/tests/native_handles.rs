@@ -185,6 +185,10 @@ pub fn copy_first(mut dst: [u32], src: [u32]) -> Summary {
               d: 0u64, e: 0u32, f: 0u64,
               gate: 0u32, other: 0u32, tail: 0u64 }
 }
+@export
+pub fn check_scalar(x: u32, a: [u32], b: [u32], c: [u32], d: [u32], e: u32) -> u32 {
+    x + a[0usize] + b[0usize] + c[0usize] + d[0usize] + e
+}
 "#,
     )
     .expect("write slice exports");
@@ -196,14 +200,17 @@ pub fn copy_first(mut dst: [u32], src: [u32]) -> Summary {
 int main(void) {
     uint64_t a[] = {11}, d[] = {44}, f[] = {66};
     uint32_t b[] = {22}, c[] = {33}, e[] = {55}, dst[] = {0};
-    Summary s = summarize((SlimeSlice_U64){a,1}, (SlimeSlice_U32){b,1},
-                          (SlimeSlice_U32){c,1}, (SlimeSlice_U64){d,1},
-                          (SlimeSlice_U32){e,1}, (SlimeSlice_U64){f,1},
-                          7, 8, 9, 10);
+    SlimeSlice_U64 av = {a,1}, dv = {d,1}, fv = {f,1};
+    SlimeSlice_U32 bv = {b,1}, cv = {c,1}, ev = {e,1};
+    Summary s = summarize(av, bv, cv, dv, ev, fv, 7, 8, 9, 10);
     assert(s.a == 11 && s.b == 22 && s.c == 33 && s.d == 44);
     assert(s.e == 55 && s.f == 66 && s.gate == 7 && s.other == 8 && s.tail == 19);
-    Summary m = copy_first((SlimeMutSlice_U32){dst,1}, (SlimeSlice_U32){b,1});
+    SlimeMutSlice_U32 dstv = {dst,1};
+    Summary m = copy_first(dstv, bv);
     assert(m.b == 22 && dst[0] == 22);
+    uint32_t aa[] = {1}, bb[] = {2}, cc[] = {3}, dd[] = {4};
+    SlimeSlice_U32 aav = {aa,1}, bbv = {bb,1}, ccv = {cc,1}, ddv = {dd,1};
+    assert(check_scalar(5, aav, bbv, ccv, ddv, 6) == 21);
     return 0;
 }
 "#,
@@ -232,6 +239,7 @@ int main(void) {
             standard,
             "-Wall",
             "-Werror",
+            "-pedantic-errors",
             "-O2",
             file,
             "libslices.a",

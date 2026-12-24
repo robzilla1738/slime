@@ -59,11 +59,10 @@ pub fn bind(
         let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
         let indirect_result = record(&export.ret) || matches!(export.ret, AbiType::Handle(_));
         let c_entry = record(&export.ret)
-            || export
-                .params
-                .iter()
-                .enumerate()
-                .any(|(i, p)| record(&p.ty) && (by_value(i) || needs_conversion(api, &p.ty)));
+            || export.params.iter().enumerate().any(|(i, p)| {
+                (native && p.ty.is_fat_ptr())
+                    || (record(&p.ty) && (by_value(i) || needs_conversion(api, &p.ty)))
+            });
         let takes = |i: usize| {
             (c_entry && export.params[i].ty.is_fat_ptr())
                 || (by_value(i)
