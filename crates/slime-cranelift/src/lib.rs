@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+mod callback;
 pub mod layout;
 pub mod lower;
 pub mod runtime;

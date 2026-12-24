@@ -2014,3 +2014,50 @@ fn sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap() {
     assert_eq!(weak_v1.strong_count(), 0, "v1 code bundle must be reclaimed once all in-flight calls drain");
     assert_eq!(jit.active_module_count(), 1);
 }
+
+#[test]
+fn cached_float_slices_commit_only_on_success() {
+    let span = sp(0, 1);
+    let mut m = Module::new("host_frame");
+    let mut f = Function::new("replace_and_read", Type::F32, span);
+    f.is_no_alloc = true;
+    let slice = |mutable| Type::Slice { mutable, elem: Box::new(Type::F32) };
+    let dst = f.add_param("dst", slice(true), true, span);
+    let src = f.add_param("src", slice(false), false, span);
+    let index = f.add_param("index", Type::U32, false, span);
+    let zero = f.add_local("zero", Type::U32, false, span);
+    let block = f.add_block();
+    f.block_mut(block).push(Statement::Assign {
+        place: Place::local(zero),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+        span,
+    });
+    f.block_mut(block).push(Statement::Assign {
+        place: Place::local(dst).index(zero),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(src).index(zero))),
+        span,
+    });
+    f.block_mut(block).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(src).index(index)),
+        span,
+    });
+    let id = m.add_function(f);
+    let mut jit = LiveSession::new(m, JitOptions::default()).unwrap();
+    let mut caps = NullCapabilities;
+    let floats = |n| HostArg::Slice { elem_ty: Type::F32, elems: vec![Value::F32(n)] };
+    let mut args = [floats(1.5), floats(7.0), HostArg::Value(Value::U32(1))];
+    assert!(matches!(
+        jit.call_with_host_args(id, &mut args, &mut caps),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfBounds, .. })
+    ));
+    let HostArg::Slice { elems, .. } = &args[0] else { unreachable!() };
+    assert_eq!(elems, &[Value::F32(1.5)]);
+    args[1] = floats(-0.0);
+    args[2] = HostArg::Value(Value::U32(0));
+    let result = jit.call_with_host_args(id, &mut args, &mut caps).unwrap();
+    assert!(result.bit_eq(&Value::F32(-0.0)));
+    for arg in &args[..2] {
+        let HostArg::Slice { elems, .. } = arg else { unreachable!() };
+        assert!(elems[0].bit_eq(&result));
+    }
+}

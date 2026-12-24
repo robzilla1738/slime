@@ -17,6 +17,7 @@ use slime_mir::{
 };
 use slime_vm::{CapabilityProvider, NullCapabilities, Value};
 
+use crate::callback::CallbackFrame;
 use crate::layout::{
     array_elem_stride, encode_direct_arg, is_direct_arg_type, marshal_value, type_size_abi,
     unmarshal_value, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
@@ -214,6 +215,7 @@ pub struct LiveSession {
     epoch: Arc<CodeEpoch>,
     /// Reusable Cranelift function builder context across hot-swaps.
     fb_ctx: FunctionBuilderContext,
+    callback: Option<CallbackFrame>,
 }
 
 impl LiveSession {
@@ -269,6 +271,7 @@ impl LiveSession {
             host,
             epoch,
             fb_ctx,
+            callback: None,
         })
     }
 
@@ -467,6 +470,7 @@ impl LiveSession {
             slot_owners: new_slot_owners,
         });
         self.epoch = new_epoch;
+        self.callback = None;
         self.host.module = module_arc;
         let swap_time = swap_start.elapsed();
         let total_time = total_start.elapsed();
@@ -558,6 +562,54 @@ impl LiveSession {
         invoke_on_host(&mut host, &epoch.inner, max_call_depth, func_id, args, &mut caps)
     }
 
+    fn dispatch_host_args(
+        &mut self,
+        epoch: &PinnedEpoch,
+        func_id: FuncId,
+        caps: &mut dyn CapabilityProvider,
+        raw_args: &[u64],
+        ret_buf: &mut AlignedBuf,
+    ) -> Result<(), CraneliftError> {
+        let prev_host_mod = Arc::clone(&self.host.module);
+        self.host.module = Arc::clone(&epoch.inner.module);
+        let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
+        let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
+            self.host.caps_slot = std::mem::take(installed);
+            let res = with_scoped_host(
+                &epoch.inner.dispatch,
+                &mut self.host,
+                self.options.max_call_depth,
+                |ctx_ptr| {
+                    let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf.as_bytes_mut());
+                    (st, read_trap_span(ctx_ptr))
+                },
+            );
+            *installed = std::mem::take(&mut self.host.caps_slot);
+            res
+        });
+        self.host.caps_slot = caps_slot;
+        let flush_res = self.host.end_invocation();
+        self.host.module = prev_host_mod;
+
+        if status != 0 {
+            let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+            return Err(CraneliftError::Trap {
+                code,
+                message: code.as_str().to_string(),
+                span: trap_span,
+            });
+        }
+        if let Err(code) = flush_res {
+            return Err(CraneliftError::Trap {
+                code,
+                message: code.as_str().to_string(),
+                span: Span::synthetic(),
+            });
+        }
+
+        Ok(())
+    }
+
     /// Calls a compiled function supporting native 64-bit `Type::Slice` values
     /// (`{ ptr: *mut T, len: u64 }`, 16 B, align 8) and structs containing slices.
     /// Mutable slices are written back into `args` on success.
@@ -581,6 +633,31 @@ impl LiveSession {
                 args.len()
             )));
         }
+        if func.is_no_alloc {
+            if self.callback.as_ref().is_none_or(|frame| frame.id != func_id) {
+                self.callback = CallbackFrame::new(&module, func_id, func);
+            }
+            if let Some(mut frame) = self.callback.take() {
+                if frame.prepare(&module, args).is_some() {
+                    let outcome = self.dispatch_host_args(
+                        &epoch, func_id, caps, &frame.raw, &mut frame.result,
+                    );
+                    let result = outcome.and_then(|()| {
+                        frame.finish(&module, &func.ret_ty, args).map_err(|code| {
+                            CraneliftError::Trap {
+                                code,
+                                message: "failed to decode callback result".into(),
+                                span: Span::synthetic(),
+                            }
+                        })
+                    });
+                    self.callback = Some(frame);
+                    return result;
+                }
+                self.callback = Some(frame);
+            }
+        }
+
         let param_tys: Vec<_> = func
             .locals
             .iter()
@@ -660,46 +737,11 @@ impl LiveSession {
         })? as usize;
         let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
 
-        let prev_host_mod = Arc::clone(&self.host.module);
-        self.host.module = Arc::clone(&module);
-        let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
-        let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
-            self.host.caps_slot = std::mem::take(installed);
-            let res = with_scoped_host(
-                &epoch.inner.dispatch,
-                &mut self.host,
-                self.options.max_call_depth,
-                |ctx_ptr| {
-                    let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_buf.as_bytes_mut());
-                    (st, read_trap_span(ctx_ptr))
-                },
-            );
-            *installed = std::mem::take(&mut self.host.caps_slot);
-            res
-        });
-        self.host.caps_slot = caps_slot;
-        let flush_res = self.host.end_invocation();
-        self.host.module = prev_host_mod;
-
-        // Keep `header_bufs` and `slice_backings` alive strictly past `call_dispatch`.
+        let outcome = self.dispatch_host_args(&epoch, func_id, caps, &raw_args, &mut ret_buf);
         drop(header_bufs);
-
-        if status != 0 {
+        if let Err(err) = outcome {
             self.host.release_tables(&arg_table_ids);
-            let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
-            return Err(CraneliftError::Trap {
-                code,
-                message: code.as_str().to_string(),
-                span: trap_span,
-            });
-        }
-        if let Err(code) = flush_res {
-            self.host.release_tables(&arg_table_ids);
-            return Err(CraneliftError::Trap {
-                code,
-                message: code.as_str().to_string(),
-                span: Span::synthetic(),
-            });
+            return Err(err);
         }
 
         // Write back mutated elements for any `mutable: true` slice parameters/fields.

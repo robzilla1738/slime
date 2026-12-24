@@ -495,3 +495,50 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
     let peak = jit.call_with_host_args(render_id, &mut check_args, &mut caps).unwrap();
     assert!(matches!(peak, Value::F32(p) if p.is_finite() && p > 0.0));
 }
+
+#[test]
+fn callback_frame_matches_general_marshalling_across_resizes_and_swaps() {
+    let (m, clip, render, state_id) = build_polysynth_module(1.0);
+    let mut jit = LiveSession::new(m, JitOptions::default()).unwrap();
+    let mut caps = NullCapabilities;
+    for (turn, frames) in [64, 256, 0, 1, 128, 64].into_iter().enumerate() {
+        if turn == 3 {
+            let mut replacement = build_soft_clip_fn(0.5);
+            replacement.id = clip;
+            jit.hot_swap_function(replacement).unwrap();
+        }
+        let mut state = initial_synth_state(state_id);
+        let Value::Struct { fields, .. } = &mut state else { unreachable!() };
+        fields[1] = Value::F32(0.1 + turn as f32 * 0.05);
+        // HostArg::Struct uses the general recursive marshaller, even when the
+        // equivalent Value::Struct can reuse storage for this function.
+        let general = HostArg::Struct {
+            id: state_id,
+            fields: fields.iter().cloned().map(HostArg::Value).collect(),
+        };
+        let samples = HostArg::Slice {
+            elem_ty: Type::F32,
+            elems: vec![Value::F32(-0.0); frames],
+        };
+        let mut actual = [HostArg::Value(state), samples.clone()];
+        let mut reference = [general, samples];
+        let peak = jit.call_with_host_args(render, &mut actual, &mut caps).unwrap();
+        let expected = jit.call_with_host_args(render, &mut reference, &mut caps).unwrap();
+        assert!(peak.bit_eq(&expected));
+        let HostArg::Slice { elems: got, .. } = &actual[1] else { unreachable!() };
+        let HostArg::Slice { elems: want, .. } = &reference[1] else { unreachable!() };
+        assert_eq!(got.len(), frames);
+        assert_eq!(want.len(), frames);
+        for (a, b) in got.iter().zip(want) {
+            assert!(a.bit_eq(b), "turn {turn}: {a:?} vs {b:?}");
+        }
+        if frames > 0 {
+            let HostArg::Slice { elems, .. } = &mut actual[1] else { unreachable!() };
+            elems[frames - 1] = Value::I32(123);
+            assert!(matches!(
+                jit.call_with_host_args(render, &mut actual, &mut caps),
+                Err(CraneliftError::Trap { code: TrapCode::Panic, .. })
+            ));
+        }
+    }
+}
