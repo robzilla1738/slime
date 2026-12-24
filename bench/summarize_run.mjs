@@ -19,6 +19,8 @@ import {
   summarizeSeries,
 } from "./lib/stats.mjs";
 
+import { correctPrimaryFamily, kernelHypotheses, protocol, verifyProtocolManifest } from "./v03/protocol.mjs";
+
 export function parseTrialsJsonl(jsonlText) {
   const rows = [];
   const lines = jsonlText.split("\n");
@@ -70,6 +72,15 @@ function verifyBalancedGroup(rows, config) {
  * Deterministically summarizes a benchmark run directory from raw chronological JSONL trials.
  */
 export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 0.05 } = {}) {
+  const revised = manifest.schema_version >= 5;
+  if (revised || manifest.protocol_id !== undefined) {
+    verifyProtocolManifest(manifest);
+    if (alpha !== protocol.family_alpha || resamples !== manifest.config.bootstrap_resamples) {
+      throw new Error("unregistered protocol alpha or resample count");
+    }
+  }
+  const report = revised ? x => x : roundTo;
+  const integer = revised ? x => x : Math.round;
   if (manifest.schema_version >= 4 && trials.length === 0) throw new Error("empty trial set");
   // Group chronologically by (workload_id, phase, stratum, process_mode).
   const groups = new Map();
@@ -127,16 +138,16 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
     const variantStats = {};
     for (const v of variantNames) {
       const vRows = byVariant.get(v);
-      const timing = summarizeSeries(vRows.map((x) => x.elapsed_ns));
+      const timing = summarizeSeries(vRows.map((x) => x.elapsed_ns), { exact: revised });
       const rssVals = vRows.map((x) => x.peak_rss_kb ?? 0);
       const bytes = vRows.map(x => x.peak_rss_bytes);
       variantStats[v] = {
         ...(manifest.schema_version >= 4 ? {
-          peak_rss_bytes_p50: Math.round(quantileType7(bytes, 0.5)),
+          peak_rss_bytes_p50: integer(quantileType7(bytes, 0.5)),
           peak_rss_bytes_max: Math.max(...bytes),
         } : {}),
         ...timing,
-        peak_rss_kb_p50: Math.round(quantileType7(rssVals, 0.5)),
+        peak_rss_kb_p50: integer(quantileType7(rssVals, 0.5)),
         peak_rss_kb_max: Math.max(...rssVals),
       };
     }
@@ -153,20 +164,20 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
       const boot = bootstrapPairedRatioCI(ratiosOnly, {
         resamples,
         alpha,
-        margin,
+        margin, exact: revised,
       });
       const compKey = `${slimeArm}_vs_${rival}`;
       pairedComparisons[compKey] = {
         slime_variant: slimeArm,
         rival_variant: rival,
         ...boot,
-        p50_ratio_unpaired: roundTo(
+        p50_ratio_unpaired: report(
           variantStats[slimeArm].p50_ns / Math.max(variantStats[rival].p50_ns, 1),
           4,
         ),
       };
       rawRatios.set(pairedComparisons[compKey], ratiosOnly);
-      if (g.process_mode === "cold_process") {
+      if (!revised && g.process_mode === "cold_process") {
         familyHypotheses.push({
           id: `${g.workload_id}|${g.phase}|${g.stratum}|${compKey}`,
           p_value_raw: boot.p_value_raw,
@@ -238,10 +249,23 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
         agg[ck] = {
           strata_count: list.length,
           fraction_geomeans: Object.fromEntries(Object.entries(byFraction).map(
-            ([pct, samples]) => [pct, roundTo(geometricMean(samples), 4)],
+            ([pct, samples]) => [pct, report(geometricMean(samples), 4)],
           )),
-          equal_weight_geomean_ratio: roundTo(geometricMean(blocks), 4),
-          paired_blocks: bootstrapPairedRatioCI(blocks, { resamples, alpha, margin: 0.1 }),
+          equal_weight_geomean_ratio: report(geometricMean(blocks), 4),
+          paired_blocks: bootstrapPairedRatioCI(blocks, { resamples, alpha, margin: 0.1, exact: revised }),
+        };
+        continue;
+      }
+      if (revised) {
+        const samples = list.map(item => rawRatios.get(item.paired_comparisons[ck]));
+        if (samples.some(s => !s || s.length !== manifest.config.blocks_requested)) {
+          throw new Error("unpaired strata in " + k);
+        }
+        const blocks = samples[0].map((_, i) => geometricMean(samples.map(s => s[i])));
+        agg[ck] = {
+          strata_count: samples.length,
+          equal_weight_geomean_ratio: geometricMean(blocks),
+          paired_blocks: bootstrapPairedRatioCI(blocks, { resamples, alpha, margin: 0.1, exact: true }),
         };
         continue;
       }
@@ -251,17 +275,26 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
       if (gms.length === list.length) {
         agg[ck] = {
           strata_count: gms.length,
-          equal_weight_geomean_ratio: roundTo(geometricMean(gms), 4),
+          equal_weight_geomean_ratio: report(geometricMean(gms), 4),
         };
       }
     }
     multiStratum[k] = agg;
   }
 
-  const holm = holmBonferroni(familyHypotheses, alpha);
+  const holm = revised
+    ? correctPrimaryFamily(kernelHypotheses(summaries, multiStratum, manifest.config.full_strata))
+    : holmBonferroni(familyHypotheses, alpha);
 
   return {
-    schema_version: 2,
+    schema_version: revised ? 3 : 2,
+    ...(revised ? {
+      protocol_id: manifest.protocol_id,
+      protocol_sha256: manifest.protocol_sha256,
+      primary_family_size: holm.length,
+      primary_family_complete: holm.every(row => row.status === "measured"),
+      formal_claims: false,
+    } : {}),
     contract_revision: manifest.contract_revision,
     run_id: manifest.run_id,
     publishable: manifest.publishable,

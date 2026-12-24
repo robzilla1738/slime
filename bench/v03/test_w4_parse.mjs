@@ -1,5 +1,6 @@
 // From the repository root: direnv exec . node bench/v03/test_w4_parse.mjs
 import assert from "node:assert/strict";
+import { parserCases, parserWorkloads, verifyParserInputs } from "./w4_inputs.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -97,3 +98,20 @@ for (const { files, checksum } of cases.slice(-4)) {
   }
 }
 console.log("W4 parse tuple and coordinates verified on " + cases.length + " inputs");
+
+// Exercise the runner's two pinned seeds and compare the retained evidence
+// without executing any binary during replay.
+const registrationCases = parserCases();
+const probes = verifyParserInputs(out, registrationCases, args => run(c, ...args));
+assert.equal(probes.length, 8);
+assert.deepEqual(verifyParserInputs(out, registrationCases), probes);
+for (const workload of parserWorkloads(out, registrationCases)) {
+  for (const arm of workload.variants) {
+    assert.equal(run(c, ...workload.buildArgs(arm)).split(" ")[0], workload.expectedOracleChecksum);
+    assert.equal(run(c, ...workload.altBuildArgs(arm)).split(" ")[0], workload.altExpectedOracleChecksum);
+  }
+}
+const damaged = structuredClone(registrationCases);
+damaged[0].inputs[0].files[Object.keys(damaged[0].inputs[0].files)[0]][0] ^= 1;
+assert.throws(() => verifyParserInputs(out, damaged), /input mismatch/);
+console.log("W4 runner evidence, alternate seed and input mutation checks passed");

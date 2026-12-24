@@ -1,0 +1,72 @@
+{
+  "id": "v0.3-kernels-3",
+  "inputs_sha256": "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a",
+  "oracle_sha256": "34849e65c82febbf33fe56cb44ae859dbc62d6db14b0390a84c5c5f4b5d47df0",
+  "schema": 5,
+  "family_alpha": 0.05,
+  "comparator": "rust",
+  "process_mode": "cold_process",
+  "margin": 0.10,
+  "missing": "reserve_holm_slot_without_claim",
+  "kernel_hypotheses": [
+    {
+      "workload": "W2_stable_filter",
+      "phases": ["predicate_and_compact"],
+      "slime": "slime_soa",
+      "rivals": ["rust_aos", "rust_scalar_soa", "rust_handle_soa"],
+      "aggregate": "equal_patterns_then_equal_fractions"
+    },
+    {
+      "workload": "W3_particles_primary_3way",
+      "phases": ["combined_full", "update_only"],
+      "slime": "slime_soa",
+      "rivals": ["rust_aos", "rust_scalar_soa"],
+      "stratum": "n=100000_ticks=40"
+    },
+    {
+      "workload": "W3_particles",
+      "phases": ["combined_full", "update_only"],
+      "slime": "slime_soa",
+      "rivals": ["rust_vec_soa"],
+      "stratum": "n=100000_ticks=40"
+    },
+    {
+      "workload": "W3_particles_identity_2way",
+      "phases": ["combined_full", "update_only"],
+      "slime": "slime_soa",
+      "rivals": ["rust_id_soa"],
+      "stratum": "n=100000_ticks=40"
+    },
+    {
+      "workload": "W4_order_policy",
+      "phases": ["parse_and_decide"],
+      "slime": "slime_native",
+      "rivals": ["rust_native"],
+      "aggregate": "equal_balanced_and_skewed"
+    }
+  ],
+  "external_hypotheses": [
+    "W1|seconds_per_gib",
+    "W5|inverse_goodput|1",
+    "W5|inverse_goodput|4",
+    "W5|inverse_goodput|16",
+    "W5|inverse_goodput|32",
+    "W6|build_and_traverse|equal_graph_families",
+    "W7|scripted_repair|slime_importer_with_order_policy|equal_sizes",
+    "W7|scripted_repair|lens_cli_with_lens_core|equal_sizes",
+    "W10|callback_p99_9|64",
+    "W10|callback_p99_9|128",
+    "W10|callback_p99_9|256"
+  ],
+  "external_margin_overrides": { "W7": 0.30 },
+  "w4_parser": {
+    "alternate_n": 10000,
+    "input": "LF_or_CRLF_csv_u64_id_i64_cents_64_bytes_max",
+    "snapshot": "immutable_dense_i64_le_negative_or_missing_absent",
+    "overflow": "freeze_affected_sum_mask_total_1_delta_2",
+    "tuple": ["inserted","unchanged","rejected","conflicts","parse_errors","overflow_flags","total_cents","legacy_delta_cents"],
+    "first_error": ["record_num","byte_start","byte_end","field","kind"],
+    "timer": "buffer_parse_through_tuple_return",
+    "oracle": "oracleW4ParseFixture"
+  }
+}

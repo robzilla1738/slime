@@ -1,5 +1,7 @@
 // Reconstruct the expected coverage independently of the runner. Only read
 // recorded data and registered inputs. Never execute the recorded commands.
+import { parserCases, verifyParserInputs } from "./w4_inputs.mjs";
+import { verifyProtocolManifest } from "./protocol.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -61,9 +63,21 @@ export function readVerifiedRun(dir) {
   const registration = verifyContractManifest(root);
   const contract = id => JSON.parse(fs.readFileSync(path.join(root, registration.contracts[id].file), "utf8"));
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
-  assert.equal(manifest.schema_version, 4);
+  if (manifest.schema_version === 5) {
+    verifyProtocolManifest(manifest);
+    assert.equal(manifest.base_contract_revision, registration.contract_revision);
+    const directory = path.join(dir, "artifacts");
+    const probes = verifyParserInputs(directory, parserCases());
+    assert.deepEqual(manifest.parser_probes, probes, "W4 tuple evidence");
+    for (const name of ["harness_v03_w2", "harness_v03_w3", "harness_v03_w4"]) {
+      assert.equal(sha256File(path.join(directory, name)), manifest.kernel_executables[name], name);
+    }
+  } else {
+    assert.equal(manifest.schema_version, 4);
+    assert.equal(manifest.contract_revision, registration.contract_revision);
+    assert.equal(manifest.protocol_id, undefined);
+  }
   assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
-  assert.equal(manifest.contract_revision, registration.contract_revision);
   assert.deepEqual(manifest.contracts, registration.contracts);
   assert.ok(["v03", "all"].includes(manifest.suite));
   assert.ok(Number.isSafeInteger(manifest.config.blocks_requested) && manifest.config.blocks_requested >= 2);

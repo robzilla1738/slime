@@ -3,9 +3,9 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { readVerifiedRun, verifyFilterCoverage } from "./verify_w2.mjs";
-import { oracleW3Particles, oracleW4OrderPolicy, oracleW4Legacy } from "./oracles/oracles.mjs";
+import { oracleW3Particles, oracleW4OrderPolicy, oracleW4Legacy, oracleW4ParseFixture } from "./oracles/oracles.mjs";
 
-export function verifyKernelGroups(w3, w4, config, groups) {
+export function verifyKernelGroups(w3, w4, config, groups, schema = 4) {
   const seen = new Set();
   function check(workload, phase, stratum, seed, variants, checksum) {
     const modes = phase !== "construction_only" && config.warm_process_reps > 0
@@ -39,6 +39,10 @@ export function verifyKernelGroups(w3, w4, config, groups) {
   }
   const [seed] = w4.public_dev_seeds;
   for (const { n, id, name } of w4.strata) {
+    if (schema === 5) {
+      check("W4_order_policy", "parse_and_decide", `n=${n}_${name}`, seed, w4.arms,
+        oracleW4ParseFixture(n, id, seed).checksum);
+    }
     check("W4_order_policy", "decision_kernel_only", `n=${n}_${name}`, seed, w4.arms,
       oracleW4OrderPolicy(n, id, seed).checksum);
   }
@@ -53,6 +57,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const w2 = verifyFilterCoverage(contract("W2"), manifest, summary);
   const others = summary.groups.filter(g => g.workload_id !== "W2_stable_filter" &&
     !(manifest.suite === "all" && g.workload_id.startsWith("legacy_")));
-  const count = verifyKernelGroups(contract("W3"), contract("W4"), manifest.config, others);
+  const count = verifyKernelGroups(contract("W3"), contract("W4"), manifest.config, others, manifest.schema_version);
   console.log(JSON.stringify({ kernel_groups: w2.groups + count, handle_probes: w2.handle_probes }));
 }

@@ -53,7 +53,9 @@ export function roundTo(x, digits = 4) {
 /**
  * Summarizes an array of nanosecond timings without mutating input.
  */
-export function summarizeSeries(samplesNs) {
+export function summarizeSeries(samplesNs, { exact = false } = {}) {
+  const integer = exact ? x => x : Math.round;
+  const decimal = exact ? x => x : roundTo;
   if (!Array.isArray(samplesNs) || samplesNs.length === 0) {
     throw new Error("summarizeSeries requires at least one sample");
   }
@@ -75,20 +77,20 @@ export function summarizeSeries(samplesNs) {
   const p999 = quantileType7(samplesNs, 0.999);
   return {
     n: samplesNs.length,
-    min_ns: Math.round(min),
-    p50_ns: Math.round(p50),
-    p95_ns: Math.round(p95),
-    p99_ns: Math.round(p99),
-    p999_ns: Math.round(p999),
-    max_ns: Math.round(max),
-    mean_ns: Math.round(mean),
-    min_ms: roundTo(nsToMs(min), 4),
-    p50_ms: roundTo(nsToMs(p50), 4),
-    p95_ms: roundTo(nsToMs(p95), 4),
-    p99_ms: roundTo(nsToMs(p99), 4),
-    p999_ms: roundTo(nsToMs(p999), 4),
-    max_ms: roundTo(nsToMs(max), 4),
-    mean_ms: roundTo(nsToMs(mean), 4),
+    min_ns: integer(min),
+    p50_ns: integer(p50),
+    p95_ns: integer(p95),
+    p99_ns: integer(p99),
+    p999_ns: integer(p999),
+    max_ns: integer(max),
+    mean_ns: integer(mean),
+    min_ms: decimal(nsToMs(min), 4),
+    p50_ms: decimal(nsToMs(p50), 4),
+    p95_ms: decimal(nsToMs(p95), 4),
+    p99_ms: decimal(nsToMs(p99), 4),
+    p999_ms: decimal(nsToMs(p999), 4),
+    max_ms: decimal(nsToMs(max), 4),
+    mean_ms: decimal(nsToMs(mean), 4),
   };
 }
 
@@ -234,7 +236,7 @@ export function extractPairedBlockRatios(trials, slimeVariant, rivalVariant) {
 export function bootstrapPairedRatioCI(
   ratios,
   { resamples = 10000, alpha = 0.05, margin = 0.1, seed = DEFAULT_BOOTSTRAP_SEED,
-    exactP = false } = {},
+    exactP = false, exact = false } = {},
 ) {
   if (!Array.isArray(ratios) || ratios.length === 0) {
     throw new Error("bootstrapPairedRatioCI requires at least one paired block ratio");
@@ -270,16 +272,18 @@ export function bootstrapPairedRatioCI(
   // Continuity-corrected one-sided bootstrap p-value: (count(gm >= 1 - margin) + 1) / (B + 1)
   const pOneSided = (geThresholdCount + 1) / (resamples + 1);
 
+  const report = exact ? x => x : roundTo;
   return {
     n_blocks: n,
     resamples,
     margin,
-    threshold: roundTo(threshold, 4),
-    geomean_ratio: roundTo(pointGm, 4),
-    median_ratio: roundTo(pointMedian, 4),
-    ci95_low: roundTo(ciLow, 4),
-    ci95_high: roundTo(ciHigh, 4),
-    p_value_raw: roundTo(pOneSided, 6),
+    threshold: report(threshold, 4),
+    geomean_ratio: report(pointGm, 4),
+    median_ratio: report(pointMedian, 4),
+    ci95_low: report(ciLow, 4),
+    ci95_high: report(ciHigh, 4),
+    p_value_raw: report(pOneSided, 6),
+    ...(exact ? { exceedances: geThresholdCount, p_denominator: resamples + 1 } : {}),
     ...(exactP ? { p_value_exact: pOneSided } : {}),
   };
 }
@@ -300,10 +304,13 @@ export function holmBonferroni(hypotheses, alpha = 0.05, { exact = false } = {})
   let stillRejecting = true;
   for (let i = 0; i < k; i++) {
     const mult = k - i;
-    const rawAdj = Math.min(1, indexed[i].p_value_raw * mult);
+    const h = indexed[i];
+    // With discrete bootstrap counts multiply the numerator before division.
+    const rawAdj = Math.min(1, exact && h.numerator !== undefined
+      ? (h.numerator * mult) / h.denominator : h.p_value_raw * mult);
     runningMax = Math.max(runningMax, rawAdj);
     const crit = alpha / mult;
-    if (indexed[i].p_value_raw > crit) {
+    if (exact ? rawAdj > alpha : indexed[i].p_value_raw > crit) {
       stillRejecting = false;
     }
     results[indexed[i].origIdx] = {

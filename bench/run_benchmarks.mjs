@@ -22,6 +22,8 @@ import {
   resolveAndVerifySlimeCli,
 } from "./lib/provenance.mjs";
 import { balancedBlockOrder, blockCycleLength } from "./lib/stats.mjs";
+import { protocol, protocolSha256, verifyProtocol } from "./v03/protocol.mjs";
+import { parserCases, parserWorkloads, verifyParserInputs } from "./v03/w4_inputs.mjs";
 import { particleGroups } from "./v03/particle_groups.mjs";
 import { summarizeRunDir } from "./summarize_run.mjs";
 import { registeredManifestSha256, verifyContractManifest } from "./v03/evaluate.mjs";
@@ -112,6 +114,9 @@ function parseCliArgs(argv) {
   if (!Number.isInteger(opts.warmReps) || opts.warmReps < 0 || opts.warmReps >= 10000) {
     throw new Error("warm repeats must be an integer in 0..9999");
   }
+  if (opts.publish && opts.suite !== "legacy" && (opts.blocks < 30 || opts.warmReps < 2)) {
+    throw new Error("kernel publication requires at least 30 balanced blocks and two warm repetitions");
+  }
   if (!Number.isSafeInteger(opts.resamples) || opts.resamples < 1 ||
       (opts.publish && opts.resamples !== 10000)) {
     throw new Error("invalid resample count (publication requires 10000)");
@@ -151,7 +156,9 @@ function invokeHarnessLines(exe, args, timeoutMs) {
   }
   return out.split("\n").map((line) => {
     const [chkStr, nsStr, rssStr, extra] = line.trim().split(/\s+/);
-    const bytes = Number(rssStr) * (process.platform === "darwin" ? 1 : 1024);
+    // v03 normalizes getrusage to KiB. Only the legacy Darwin harness emits bytes.
+    const legacyBytes = process.platform === "darwin" && !path.basename(exe).startsWith("harness_v03_");
+    const bytes = Number(rssStr) * (legacyBytes ? 1 : 1024);
     if (extra !== undefined || !/^-?\d+$/.test(chkStr) ||
         !Number.isSafeInteger(Number(nsStr)) || Number(nsStr) <= 0 ||
         !Number.isSafeInteger(bytes) || bytes < 0) {
@@ -348,6 +355,8 @@ async function main() {
 
   // Verify registered Ticket 03 contracts before running v03 suite.
   const contractManifest = verifyContractManifest(repoRoot);
+  const kernels = opts.suite !== "legacy";
+  if (kernels) verifyProtocol();
 
   // Enforce Ticket 01 provenance gates.
   const harness = inspectGitProvenance(repoRoot);
@@ -374,14 +383,21 @@ async function main() {
   provenance.harness = harness;
   const host = collectHostEnvironment(opts.compilerRoot);
   const runId = `${tsStamp}-${provenance.git.git_rev_short}`;
-  const buildTmp = fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_build_"));
+  const buildTmp = kernels ? path.join(outDir, "artifacts")
+    : fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_build_"));
+  if (kernels) fs.mkdirSync(buildTmp);
+  const kernelHashes = {};
+  let parserProbes;
   const invocations = [];
   const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on"];
   const clangBaseFlags = ["-std=c11", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"];
   const trialsPath = path.join(outDir, "trials.jsonl");
   const trialStream = fs.createWriteStream(trialsPath, { encoding: "utf8" });
 
-  const meta = { contract_revision: contractManifest.contract_revision, run_id: runId, host_id: host.host_id };
+  const meta = {
+    contract_revision: kernels ? protocol.id : contractManifest.contract_revision,
+    run_id: runId, host_id: host.host_id,
+  };
   let jitDsp = null;
 
   try {
@@ -413,7 +429,7 @@ async function main() {
         const exe = path.join(buildTmp, `harness_${wl}`);
         const ccCmd = [
           ...clangBaseFlags,
-          `-D${d.macro}`,
+          `-D${d.macro}`, "-I", buildTmp,
           path.join(__dirname, "harness.c"),
           obj,
           rustLib,
@@ -527,7 +543,7 @@ async function main() {
         const exe = path.join(buildTmp, `harness_v03_${k}`);
         const ccCmd = [
           ...clangBaseFlags,
-          `-D${d.macro}`,
+          `-D${d.macro}`, "-I", buildTmp,
           path.join(__dirname, "v03", "harness_v03.c"),
           obj,
           rustV03Lib,
@@ -540,6 +556,7 @@ async function main() {
         invocations.push({ kind: "link", target: `harness_v03_${k}`, argv: ["clang", ...ccCmd] });
         execStrict("clang", ccCmd);
         v03Exes[k] = exe;
+        kernelHashes[path.basename(exe)] = sha256File(exe);
       }
 
       // W3 layout, primary and identity comparisons each have a distinct
@@ -626,7 +643,19 @@ async function main() {
         }
       }
 
-      // W4: Order Policy — decision_kernel_only (balanced + skewed_90_10) + combined_legacy
+      const cases = parserCases();
+      parserProbes = verifyParserInputs(buildTmp, cases, args =>
+        execStrict(v03Exes.w4, args, { timeoutMs: opts.timeoutMs }));
+      for (const workload of parserWorkloads(buildTmp, cases)) {
+        process.stdout.write(`[v03] W4_order_policy parse_and_decide ${workload.stratum} ... `);
+        const result = runBalancedWorkload({
+          ...workload, trialStream, meta, exe: v03Exes.w4, blocks: opts.blocks,
+          warmup: opts.warmup, warmReps: opts.warmReps, timeoutMs: opts.timeoutMs, invocations,
+        });
+        console.log(`OK chk=${result.checksum} (${result.blocks} blocks)`);
+      }
+
+      // W4 diagnostics: decision_kernel_only and combined_legacy.
       for (const sk of [
         { id: 0, name: "balanced" },
         { id: 1, name: "skewed_90_10" },
@@ -734,7 +763,14 @@ async function main() {
       }
     }
     const manifest = {
-      schema_version: 4,
+      schema_version: kernels ? protocol.schema : 4,
+      ...(kernels ? {
+        base_contract_revision: contractManifest.contract_revision,
+        protocol_id: protocol.id,
+        protocol_sha256: protocolSha256,
+        kernel_executables: kernelHashes,
+        parser_probes: parserProbes,
+      } : {}),
       contract_revision: meta.contract_revision,
       contract_manifest_sha256: registeredManifestSha256,
       contracts: contractManifest.contracts,
@@ -778,7 +814,7 @@ async function main() {
     };
     fs.writeFileSync(path.join(outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   } finally {
-    fs.rmSync(buildTmp, { recursive: true, force: true });
+    if (!kernels) fs.rmSync(buildTmp, { recursive: true, force: true });
   }
 
   const { summary, outPath: summaryPath } = summarizeRunDir(outDir, { resamples: opts.resamples });
@@ -805,6 +841,7 @@ async function main() {
     for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
       fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
     }
+    if (kernels) fs.cpSync(buildTmp, path.join(archiveDir, "artifacts"), { recursive: true });
     console.log(`  archived:    ${archiveDir}`);
   }
 }
