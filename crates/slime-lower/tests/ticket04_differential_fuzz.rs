@@ -79,7 +79,7 @@ fn generate(programs: &[Program]) -> Module {
 #[test]
 fn differential_pipelines() {
     let count =
-        std::env::var("SLIME_FUZZ_CASES").map_or(256, |s| s.parse::<usize>().expect("case count"));
+        std::env::var("SLIME_FUZZ_CASES").map_or(10_000, |s| s.parse::<usize>().expect("case count"));
     assert!(count > 0);
     let mut seed = 0x51_1d_e0_03;
     let programs: Vec<Program> = (0..PROGRAMS)
