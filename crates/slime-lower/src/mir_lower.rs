@@ -693,17 +693,8 @@ impl<'a> MirLowerCtx<'a> {
                             let cur_op = Operand::Copy(place.clone());
                             let cur_ty = self.place_ty(&bc.func, &place);
                             let bop = assign_op_to_binop(*other, &cur_ty, &self.operand_ty(&bc.func, &rhs));
-                            let tmp = bc.new_temp(cur_ty, span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::BinaryOp {
-                                    op: bop,
-                                    lhs: cur_op,
-                                    rhs,
-                                },
-                                span,
-                            });
-                            Operand::Copy(Place::local(tmp))
+                            emit_source_binary(bc, cur_ty, self.check.expr_types.get(&target.id),
+                                bop, cur_op, rhs, span)
                         }
                     };
                     bc.emit(Statement::Assign {
@@ -1050,13 +1041,21 @@ impl<'a> MirLowerCtx<'a> {
                     UnaryOp::Not => UnOp::Not,
                     UnaryOp::BitNot => UnOp::BitNot,
                 };
-                let tmp = bc.new_temp(ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::UnaryOp { op: uop, operand },
-                    span,
-                });
-                Operand::Copy(Place::local(tmp))
+                let source = self.check.expr_types.get(&inner.id);
+                if uop == UnOp::CheckedNeg && ty.is_unsigned_int() {
+                    // MIR CheckedNeg is signed only. Checked subtraction from
+                    // zero gives the unsigned rule, including the zero case.
+                    let lhs = default_const_for_type(&ty);
+                    return bc.value(ty, Rvalue::BinaryOp {
+                        op: BinOp::CheckedSub, lhs, rhs: operand,
+                    }, span);
+                }
+                let result = bc.value(ty, Rvalue::UnaryOp { op: uop, operand }, span);
+                match uop {
+                    UnOp::CheckedNeg => check_source_width(bc, source, result, span),
+                    UnOp::BitNot => wrap_to_source_width(bc, source, result, span),
+                    _ => result,
+                }
             }
             HirExprKind::Binary { op, lhs, rhs } => {
                 if *op == BinaryOp::And || *op == BinaryOp::Or {
@@ -1170,17 +1169,7 @@ impl<'a> MirLowerCtx<'a> {
                         (b, lty.clone())
                     }
                 };
-                let tmp = bc.new_temp(res_ty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::BinaryOp {
-                        op: bop,
-                        lhs: l,
-                        rhs: r,
-                    },
-                    span,
-                });
-                Operand::Copy(Place::local(tmp))
+                emit_source_binary(bc, res_ty, self.check.expr_types.get(&lhs.id), bop, l, r, span)
             }
             HirExprKind::Try(inner) => {
                 let op = self.lower_expr(bc, inner);
@@ -2239,7 +2228,7 @@ impl<'a> MirLowerCtx<'a> {
                 let operand = self.lower_expr(bc, &arg.value);
                 let ty = self.operand_ty(&bc.func, &operand);
                 if op == UnOp::FAbs && ty.is_int() {
-                    return emit_int_abs(bc, ty, operand, span);
+                    return emit_int_abs(bc, ty, self.check.expr_types.get(&arg.value.id), operand, span);
                 }
                 return bc.value(ty, Rvalue::UnaryOp { op, operand }, span);
             }
@@ -3596,11 +3585,7 @@ impl<'a> MirLowerCtx<'a> {
                 let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let count = self.lower_expr(bc, &args[0].value);
                 let source = self.check.expr_types.get(&base.id);
-                let bits = match source {
-                    Some(Ty::Int(IntTy::I8 | IntTy::U8)) => 8,
-                    Some(Ty::Int(IntTy::I16 | IntTy::U16)) => 16,
-                    _ => rty.int_bit_width().expect("integer"),
-                };
+                let bits = narrow_width(source).unwrap_or_else(|| rty.int_bit_width().expect("integer"));
                 let masked = bc.value(Type::U32, Rvalue::BinaryOp {
                     op: BinOp::BitAnd, lhs: count, rhs: Operand::Const(ConstValue::U32(bits - 1)),
                 }, span);
@@ -3636,7 +3621,7 @@ impl<'a> MirLowerCtx<'a> {
                         kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![value],
                     }, span));
             }
-            ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, recv, span),
+            ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, self.check.expr_types.get(&base.id), recv, span),
             ("clamp", _) if args.len() == 2 => {
                 let lo = self.lower_expr(bc, &args[0].value);
                 let hi = self.lower_expr(bc, &args[1].value);
@@ -4150,16 +4135,75 @@ fn emit_smoothstep(
         })
 }
 
-// Narrow words use 32-bit MIR carriers. Mask unsigned results, and
-// sign-extend signed results from the declared width.
-fn wrap_to_source_width(bc: &mut BodyCtx, ty: Option<&Ty>, x: Operand, span: MirSpan) -> Operand {
-    let (signed, bits) = match ty {
-        Some(Ty::Int(IntTy::I8)) => (true, 8),
-        Some(Ty::Int(IntTy::I16)) => (true, 16),
-        Some(Ty::Int(IntTy::U8)) => (false, 8),
-        Some(Ty::Int(IntTy::U16)) => (false, 16),
-        _ => return x,
+// Narrow words use 32-bit MIR carriers. The declared width still governs
+// overflow, the maximum shift count and which bits survive a left shift.
+fn narrow_width(source: Option<&Ty>) -> Option<u32> {
+    match source {
+        Some(Ty::Int(IntTy::I8 | IntTy::U8)) => Some(8),
+        Some(Ty::Int(IntTy::I16 | IntTy::U16)) => Some(16),
+        _ => None,
+    }
+}
+
+fn trap_on_overflow(bc: &mut BodyCtx, cond: Operand, span: MirSpan) {
+    let fail = bc.func.add_block();
+    let ok = bc.func.add_block();
+    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+        cond, then_block: fail, else_block: ok, span,
+    });
+    bc.func.block_mut(fail).set_term(Terminator::Trap { code: TrapCode::IntegerOverflow, span });
+    bc.cur_block = ok;
+}
+
+fn check_source_width(bc: &mut BodyCtx, source: Option<&Ty>, value: Operand, span: MirSpan) -> Operand {
+    if narrow_width(source).is_some() {
+        let narrow = wrap_to_source_width(bc, source, value.clone(), span);
+        let overflow = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Ne, lhs: value.clone(), rhs: narrow,
+        }, span);
+        trap_on_overflow(bc, overflow, span);
+    }
+    value
+}
+
+fn emit_source_binary(
+    bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, op: BinOp, lhs: Operand, rhs: Operand, span: MirSpan,
+) -> Operand {
+    let Some(bits) = narrow_width(source) else {
+        return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
     };
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        let invalid = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Ge, lhs: rhs.clone(), rhs: Operand::Const(ConstValue::U32(bits)),
+        }, span);
+        trap_on_overflow(bc, invalid, span);
+    } else if op == BinOp::CheckedRem && ty.is_signed_int() {
+        // MIN % -1 yields zero on the wider carrier. Checking only the
+        // result would miss the overflow of the corresponding quotient.
+        let min = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Eq, lhs: lhs.clone(), rhs: Operand::Const(ConstValue::I32(-(1 << (bits - 1)))),
+        }, span);
+        let neg_one = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::Eq, lhs: rhs.clone(), rhs: Operand::Const(ConstValue::I32(-1)),
+        }, span);
+        let overflow = bc.value(Type::Bool, Rvalue::BinaryOp {
+            op: BinOp::And, lhs: min, rhs: neg_one,
+        }, span);
+        trap_on_overflow(bc, overflow, span);
+    }
+    let result = bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
+    match op {
+        BinOp::CheckedAdd | BinOp::CheckedSub | BinOp::CheckedMul | BinOp::CheckedDiv =>
+            check_source_width(bc, source, result, span),
+        BinOp::Shl => wrap_to_source_width(bc, source, result, span),
+        _ => result,
+    }
+}
+
+// Mask unsigned results, and sign-extend signed results from the declared width.
+fn wrap_to_source_width(bc: &mut BodyCtx, ty: Option<&Ty>, x: Operand, span: MirSpan) -> Operand {
+    let Some(bits) = narrow_width(ty) else { return x };
+    let signed = matches!(ty, Some(Ty::Int(IntTy::I8 | IntTy::I16)));
     if signed {
         let rhs = Operand::Const(ConstValue::U32(32 - bits));
         let lhs = bc.value(Type::I32, Rvalue::BinaryOp {
@@ -4239,7 +4283,7 @@ fn emit_fallible_integer(
     }
 }
 
-fn emit_int_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {
+fn emit_int_abs(bc: &mut BodyCtx, ty: Type, source: Option<&Ty>, x: Operand, span: MirSpan) -> Operand {
     if matches!(ty, Type::U32 | Type::U64) {
         return x;
     }
@@ -4282,7 +4326,7 @@ fn emit_int_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operan
     });
     bc.func.block_mut(pos_bb).set_term(Terminator::Goto(join_bb));
     bc.cur_block = join_bb;
-    Operand::Copy(Place::local(out))
+    check_source_width(bc, source, Operand::copy_local(out), span)
 }
 
 fn emit_clamp(bc: &mut BodyCtx, ty: Type, x: Operand, lo: Operand, hi: Operand, span: MirSpan) -> Operand {
