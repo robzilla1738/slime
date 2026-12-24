@@ -50,7 +50,14 @@ export async function startService({
   const writer = new Worker(writerUrl, { workerData: { database, wasm, cancelled } });
   const [ready] = await once(writer, "message");
   if (ready !== "ready") throw new Error("writer initialization failed");
-  const queue = writerQueue(writer, capacity, cancelled, send);
+  const connections = trackConnections(server, tls);
+  const queue = writerQueue(writer, capacity, cancelled, (res, status, body) => {
+    if (res.destroyed || res.writableEnded) return;
+    // A worker message can reach the HTTP event loop ahead of an overdue timer.
+    const connection = connections.lookup(res.req.socket);
+    if (!connection?.beforeDeadline(res)) return reject(res, 504, "deadline");
+    send(res, status, body);
+  });
 
   async function handle(req, res) {
     const connection = connections.lookup(req.socket);
@@ -84,7 +91,6 @@ export async function startService({
   server.maxConnections = 128;
   server.maxRequestsPerSocket = 256;
   server.keepAliveTimeout = deadlineMs;
-  const connections = trackConnections(server, tls);
   server.listen(port, tls ? tlsHost : "127.0.0.1");
   try {
     await once(server, "listening");

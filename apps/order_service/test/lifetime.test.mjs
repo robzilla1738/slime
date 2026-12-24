@@ -82,3 +82,35 @@ test("a draining transaction is still bounded by its original deadline", async t
   assert.equal((await call(server.port, "/requests/A"))[0], 404);
   assert.deepEqual(snapshot(database).requests, []);
 });
+
+test("an overdue job alarm cannot turn a late COMMIT acknowledgement into success", async t => {
+  const { socket, database, closed, response, server } = await fixture(t, "delayed.lost");
+  socket.write(request("A"));
+  await paused(database);
+  // The job has committed. Deliver the acknowledgement before its alarm runs.
+  const afterDeadline = performance.now() + 2001;
+  const clock = t.mock.method(performance, "now", () => afterDeadline);
+  writeFileSync(database + ".resume", "");
+  await closed;
+  clock.mock.restore();
+  assert.match(response(), /^HTTP\/1.1 504/);
+  assert.match(response(), /"error":"deadline"/);
+  assert.equal((await call(server.port, "/requests/A"))[0], 200);
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+});
+
+test("a delayed connection alarm still marks the last acknowledged request for closure", async t => {
+  const now = performance.now.bind(performance);
+  let offset = -29_000;
+  t.mock.method(performance, "now", () => now() + offset);
+  const { socket, database, closed, response, server } = await fixture(t, "delayed.pause");
+  offset = 0;
+  socket.write(request("A"));
+  await paused(database);
+  offset = 1100;
+  writeFileSync(database + ".resume", "");
+  await closed;
+  assert.match(response(), /^HTTP\/1.1 200/);
+  assert.match(response(), /Connection: close/i);
+  assert.equal(server.socketCounters().draining, 1);
+});

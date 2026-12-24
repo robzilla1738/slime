@@ -66,3 +66,25 @@ test("the trial checker rejects missing, reordered and incorrectly scored sample
   runs[0].committed++;
   assert.throws(() => summarize(runs), /unreconciled/);
 });
+
+test("isolate trends preserve units and socket counters exclude warm-up", () => {
+  const records = trial();
+  const memory = records[0].memory.map((point, i) => ({
+    ...point, mainPhysicalHeapKiB: 8192, mainWasmKiB: 192, writerHeapKiB: 512 * (i + 1),
+    writerPhysicalHeapKiB: 16384, writerExternalKiB: 2048, writerSampleDelayMs: i,
+    expired: 5 + Number(i > 2), draining: 2 + Number(i > 2), drainTimeout: 1,
+  }));
+  records[0].memory = memory;
+  assert.throws(() => summarize(records), /mixed service sampling/);
+  for (const record of records) record.memory = memory;
+  const { metrics } = summarize(records);
+  assert.deepEqual(metrics[0].sockets, { expired: 5, draining: 5, drainTimeout: 0 });
+  assert.equal(metrics[0].medianIsolateDeltaMiB.writerHeap, 13);
+  assert.equal(metrics[0].medianIsolateDeltaMiB.mainWasm, 0);
+  assert.equal(metrics[0].maxWriterSampleDelayMs, 30);
+  memory[5].expired = 5;
+  assert.throws(() => memoryTrend(memory, 5000), /socket counter regressed/);
+  memory[5].expired = 6;
+  memory[13].writerExternalKiB = undefined;
+  assert.throws(() => memoryTrend(memory, 5000), /writerExternalKiB/);
+});

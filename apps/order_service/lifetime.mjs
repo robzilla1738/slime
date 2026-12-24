@@ -56,6 +56,11 @@ export function trackConnections(server, tls) {
       admitted(response, deadline) {
         pending.set(response, deadline);
       },
+      beforeDeadline(response) {
+        const now = performance.now();
+        if (now >= until) expire();
+        return now < pending.get(response);
+      },
       finished(response) {
         if (pending.delete(response) && expired && pending.size === 0) {
           // Keep the hard drain timer until TCP closes, even for a stalled reader.

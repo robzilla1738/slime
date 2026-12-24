@@ -15,6 +15,31 @@ function countErrors(run) {
   return sum(counts);
 }
 
+const isolateFields = ["mainPhysicalHeapKiB", "writerHeapKiB", "writerExternalKiB",
+  "writerPhysicalHeapKiB", "mainWasmKiB"];
+const socketFields = ["expired", "draining", "drainTimeout"];
+
+function serviceDiagnostics(samples, change) {
+  const keys = [...isolateFields, ...socketFields, "writerSampleDelayMs"];
+  // Historical runs predate isolate and connection sampling. Never substitute
+  // zero for evidence that was not collected, or accept a partial series.
+  if (!samples.some(point => keys.some(key => key in point))) return {};
+  let previous = samples[0];
+  for (const point of samples) {
+    for (const key of keys) {
+      assert(Number.isSafeInteger(point[key]) && point[key] >= 0, `invalid service sample: ${key}`);
+    }
+    for (const key of socketFields) assert(point[key] >= previous[key], `socket counter regressed: ${key}`);
+    assert(point.expired >= point.draining && point.draining >= point.drainTimeout, "invalid socket counts");
+    previous = point;
+  }
+  return {
+    isolateDeltaMiB: Object.fromEntries(isolateFields.map(key => [key.slice(0, -3), change(key)])),
+    sockets: Object.fromEntries(socketFields.map(key => [key, previous[key] - samples[0][key]])),
+    maxWriterSampleDelayMs: Math.max(...samples.map(p => p.writerSampleDelayMs)),
+  };
+}
+
 export function memoryTrend(samples, windowMs) {
   assert(samples.length >= 2);
   const last = samples.at(-1).ms;
@@ -33,6 +58,7 @@ export function memoryTrend(samples, windowMs) {
     heapDeltaMiB: change("mainHeapKiB"),
     externalDeltaMiB: change("mainExternalKiB"),
     maxSampleGapMs: gap,
+    ...serviceDiagnostics(samples, change),
   };
 }
 
@@ -72,6 +98,8 @@ export function summarize(records) {
     assert.deepEqual([run.trial, run.concurrency, run.order, run.language],
       [trial, ladder[slot], i % 2, kernels[(trial + slot + i) % 2]], "missing or reordered cell");
   }
+  const diagnostics = runs[0].sockets !== undefined;
+  assert(runs.every(r => (r.sockets !== undefined) === diagnostics), "mixed service sampling protocols");
   const metrics = [];
   const paired = [];
   for (const concurrency of ladder) {
@@ -91,6 +119,12 @@ export function summarize(records) {
         maxPeakMiB: Math.max(...values("peakKiB")) / 1024,
         medianRssDeltaMiB: median(values("rssDeltaMiB")),
         medianGoodput: eligible ? median(values("goodput")) : null,
+        ...(diagnostics && {
+          medianIsolateDeltaMiB: Object.fromEntries(Object.keys(cell[0].isolateDeltaMiB)
+            .map(key => [key, median(cell.map(r => r.isolateDeltaMiB[key]))])),
+          sockets: Object.fromEntries(socketFields.map(key => [key, sum(cell.map(r => r.sockets[key]))])),
+          maxWriterSampleDelayMs: Math.max(...values("maxWriterSampleDelayMs")),
+        }),
       });
     }
     // Removing a failed member would bias both the ratio and its interval.
