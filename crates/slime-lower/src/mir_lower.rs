@@ -3567,9 +3567,10 @@ impl<'a> MirLowerCtx<'a> {
                 });
                 return Operand::Copy(Place::local(tmp));
             }
-            ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub" | "saturating_mul", _) => {
+            ("wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub" | "saturating_mul", t) if t.is_int() => {
+                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let rhs = self.lower_expr(bc, &args[0].value);
-                let bop = match method {
+                let op = match method {
                     "wrapping_add" => BinOp::WrapAdd,
                     "wrapping_sub" => BinOp::WrapSub,
                     "wrapping_mul" => BinOp::WrapMul,
@@ -3577,318 +3578,63 @@ impl<'a> MirLowerCtx<'a> {
                     "saturating_sub" => BinOp::SatSub,
                     _ => BinOp::SatMul,
                 };
-                let tmp = bc.new_temp(rty.clone(), span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::BinaryOp {
-                        op: bop,
-                        lhs: recv,
-                        rhs,
-                    },
-                    span,
-                });
-                let orig_int = self.check.expr_types.get(&base.id).cloned();
-                match (orig_int, method) {
-                    (Some(Ty::Int(IntTy::U8)), "saturating_add" | "saturating_sub" | "saturating_mul") => {
-                        return emit_clamp(
-                            bc,
-                            Type::U32,
-                            Operand::Copy(Place::local(tmp)),
-                            Operand::Const(ConstValue::U32(0)),
-                            Operand::Const(ConstValue::U32(u8::MAX as u32)),
-                            span,
-                        );
-                    }
-                    (Some(Ty::Int(IntTy::U16)), "saturating_add" | "saturating_sub" | "saturating_mul") => {
-                        return emit_clamp(
-                            bc,
-                            Type::U32,
-                            Operand::Copy(Place::local(tmp)),
-                            Operand::Const(ConstValue::U32(0)),
-                            Operand::Const(ConstValue::U32(u16::MAX as u32)),
-                            span,
-                        );
-                    }
-                    (Some(Ty::Int(IntTy::U8)), "wrapping_add" | "wrapping_sub" | "wrapping_mul") => {
-                        let m = bc.new_temp(Type::U32, span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(m),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::BitAnd,
-                                lhs: Operand::Copy(Place::local(tmp)),
-                                rhs: Operand::Const(ConstValue::U32(0xFF)),
-                            },
-                            span,
-                        });
-                        return Operand::Copy(Place::local(m));
-                    }
-                    (Some(Ty::Int(IntTy::U16)), "wrapping_add" | "wrapping_sub" | "wrapping_mul") => {
-                        let m = bc.new_temp(Type::U32, span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(m),
-                            rvalue: Rvalue::BinaryOp {
-                                op: BinOp::BitAnd,
-                                lhs: Operand::Copy(Place::local(tmp)),
-                                rhs: Operand::Const(ConstValue::U32(0xFFFF)),
-                            },
-                            span,
-                        });
-                        return Operand::Copy(Place::local(m));
-                    }
-                    _ => return Operand::Copy(Place::local(tmp)),
+                let result = bc.value(rty.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span);
+                let source = self.check.expr_types.get(&base.id);
+                if method.starts_with("wrapping_") {
+                    return wrap_to_source_width(bc, source, result, span);
                 }
+                let (min, max) = match source {
+                    Some(Ty::Int(IntTy::U8)) => (ConstValue::U32(0), ConstValue::U32(u8::MAX.into())),
+                    Some(Ty::Int(IntTy::U16)) => (ConstValue::U32(0), ConstValue::U32(u16::MAX.into())),
+                    Some(Ty::Int(IntTy::I8)) => (ConstValue::I32(i8::MIN.into()), ConstValue::I32(i8::MAX.into())),
+                    Some(Ty::Int(IntTy::I16)) => (ConstValue::I32(i16::MIN.into()), ConstValue::I32(i16::MAX.into())),
+                    _ => return result,
+                };
+                return emit_clamp(bc, rty, result, Operand::Const(min), Operand::Const(max), span);
             }
-            ("wrapping_shl" | "wrapping_shr", _) => {
-                let raw_rhs = self.lower_expr(bc, &args[0].value);
-                let mask = if matches!(rty, Type::I64 | Type::U64) {
-                    ConstValue::U32(63)
-                } else {
-                    ConstValue::U32(31)
+            ("wrapping_shl" | "wrapping_shr", t) if t.is_int() => {
+                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
+                let count = self.lower_expr(bc, &args[0].value);
+                let source = self.check.expr_types.get(&base.id);
+                let bits = match source {
+                    Some(Ty::Int(IntTy::I8 | IntTy::U8)) => 8,
+                    Some(Ty::Int(IntTy::I16 | IntTy::U16)) => 16,
+                    _ => rty.int_bit_width().expect("integer"),
                 };
-                let masked = bc.new_temp(self.operand_ty(&bc.func, &raw_rhs), span);
-                let mask_val = match self.operand_ty(&bc.func, &raw_rhs) {
-                    Type::I32 => ConstValue::I32(31),
-                    Type::I64 => ConstValue::I64(63),
-                    Type::U64 => ConstValue::U64(63),
-                    _ => mask,
-                };
-                bc.emit(Statement::Assign {
-                    place: Place::local(masked),
-                    rvalue: Rvalue::BinaryOp {
-                        op: BinOp::BitAnd,
-                        lhs: raw_rhs,
-                        rhs: Operand::Const(mask_val),
-                    },
-                    span,
-                });
-                let bop = if method == "wrapping_shl" {
-                    BinOp::Shl
-                } else {
-                    BinOp::Shr
-                };
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::BinaryOp {
-                        op: bop,
-                        lhs: recv,
-                        rhs: Operand::Copy(Place::local(masked)),
-                    },
-                    span,
-                });
-                return Operand::Copy(Place::local(tmp));
+                let masked = bc.value(Type::U32, Rvalue::BinaryOp {
+                    op: BinOp::BitAnd, lhs: count, rhs: Operand::Const(ConstValue::U32(bits - 1)),
+                }, span);
+                let op = if method == "wrapping_shl" { BinOp::Shl } else { BinOp::Shr };
+                let result = bc.value(rty.clone(), Rvalue::BinaryOp { op, lhs, rhs: masked }, span);
+                return wrap_to_source_width(bc, source, result, span);
             }
-            ("wrapping_neg", _) => {
-                let tmp = bc.new_temp(rty, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(tmp),
-                    rvalue: Rvalue::UnaryOp {
-                        op: UnOp::WrapNeg,
-                        operand: recv,
-                    },
-                    span,
-                });
-                return Operand::Copy(Place::local(tmp));
+            ("wrapping_neg", t) if t.is_int() => {
+                let result = bc.value(rty, Rvalue::UnaryOp { op: UnOp::WrapNeg, operand: recv }, span);
+                return wrap_to_source_width(bc, self.check.expr_types.get(&base.id), result, span);
             }
             ("checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem", t) if t.is_int() => {
+                let lhs = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let rhs = self.lower_expr(bc, &args[0].value);
                 let eid = self.ensure_option_enum(rty.clone());
-                let out = bc.new_temp(Type::Enum(eid), span);
-                if method == "checked_div" || method == "checked_rem" {
-                    let is_zero = bc.new_temp(Type::Bool, span);
-                    let zero = if rty == Type::U32 {
-                        ConstValue::U32(0)
-                    } else if rty == Type::U64 {
-                        ConstValue::U64(0)
-                    } else if rty == Type::I64 {
-                        ConstValue::I64(0)
-                    } else {
-                        ConstValue::I32(0)
-                    };
-                    bc.emit(Statement::Assign {
-                        place: Place::local(is_zero),
-                        rvalue: Rvalue::BinaryOp {
-                            op: BinOp::Eq,
-                            lhs: rhs.clone(),
-                            rhs: Operand::Const(zero),
-                        },
-                        span,
-                    });
-                    let none_bb = bc.func.add_block();
-                    let ok_bb = bc.func.add_block();
-                    let join_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                        cond: Operand::Copy(Place::local(is_zero)),
-                        then_block: none_bb,
-                        else_block: ok_bb,
-                        span,
-                    });
-                    bc.cur_block = none_bb;
-                    bc.emit(Statement::Assign {
-                        place: Place::local(out),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: 0,
-                            },
-                            operands: Vec::new(),
-                        },
-                        span,
-                    });
-                    bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
-                    bc.cur_block = ok_bb;
-                    let q = bc.new_temp(rty.clone(), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(q),
-                        rvalue: Rvalue::BinaryOp {
-                            op: if method == "checked_div" { BinOp::CheckedDiv } else { BinOp::CheckedRem },
-                            lhs: recv,
-                            rhs,
-                        },
-                        span,
-                    });
-                    bc.emit(Statement::Assign {
-                        place: Place::local(out),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum {
-                                enum_id: eid,
-                                variant: 1,
-                            },
-                            operands: vec![Operand::Copy(Place::local(q))],
-                        },
-                        span,
-                    });
-                    bc.func.block_mut(ok_bb).set_term(Terminator::Goto(join_bb));
-                    bc.cur_block = join_bb;
+                let source = self.check.expr_types.get(&base.id);
+                let (value, invalid) = emit_fallible_integer(bc, method, rty, source, lhs, rhs, span);
+                let narrow = wrap_to_source_width(bc, source, value.clone(), span);
+                let invalid = if narrow == value {
+                    invalid
                 } else {
-                    let (wop, is_unsigned) = match method {
-                        "checked_add" => (BinOp::WrapAdd, matches!(rty, Type::U32 | Type::U64)),
-                        "checked_sub" => (BinOp::WrapSub, matches!(rty, Type::U32 | Type::U64)),
-                        _ => (BinOp::WrapMul, matches!(rty, Type::U32 | Type::U64)),
-                    };
-                    let zero = match rty {
-                        Type::U32 => ConstValue::U32(0),
-                        Type::U64 => ConstValue::U64(0),
-                        Type::I64 => ConstValue::I64(0),
-                        _ => ConstValue::I32(0),
-                    };
-                    let val = bc.new_temp(rty.clone(), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(val),
-                        rvalue: Rvalue::BinaryOp {
-                            op: wop,
-                            lhs: recv.clone(),
-                            rhs: rhs.clone(),
-                        },
-                        span,
-                    });
-                    let overflow = bc.new_temp(Type::Bool, span);
-                    match (method, is_unsigned) {
-                        ("checked_add", true) => {
-                            bc.emit(Statement::Assign {
-                                place: Place::local(overflow),
-                                rvalue: Rvalue::BinaryOp {
-                                    op: BinOp::Lt,
-                                    lhs: Operand::Copy(Place::local(val)),
-                                    rhs: recv,
-                                },
-                                span,
-                            });
-                        }
-                        ("checked_sub", true) => {
-                            bc.emit(Statement::Assign {
-                                place: Place::local(overflow),
-                                rvalue: Rvalue::BinaryOp {
-                                    op: BinOp::Gt,
-                                    lhs: rhs,
-                                    rhs: recv,
-                                },
-                                span,
-                            });
-                        }
-                        ("checked_add", false) => {
-                            // Signed add overflow iff (rhs > 0 && val < recv) || (rhs < 0 && val > recv).
-                            let rp = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(rp), rvalue: Rvalue::BinaryOp { op: BinOp::Gt, lhs: rhs.clone(), rhs: Operand::Const(zero.clone()) }, span });
-                            let lt = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(lt), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::Copy(Place::local(val)), rhs: recv.clone() }, span });
-                            let p_ov = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(p_ov), rvalue: Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: Operand::Copy(Place::local(rp)), rhs: Operand::Copy(Place::local(lt)) }, span });
-                            let rn = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(rn), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: rhs, rhs: Operand::Const(zero) }, span });
-                            let gt = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(gt), rvalue: Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::Copy(Place::local(val)), rhs: recv }, span });
-                            let n_ov = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(n_ov), rvalue: Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: Operand::Copy(Place::local(rn)), rhs: Operand::Copy(Place::local(gt)) }, span });
-                            bc.emit(Statement::Assign { place: Place::local(overflow), rvalue: Rvalue::BinaryOp { op: BinOp::BitOr, lhs: Operand::Copy(Place::local(p_ov)), rhs: Operand::Copy(Place::local(n_ov)) }, span });
-                        }
-                        ("checked_sub", false) => {
-                            // Signed sub overflow iff (rhs > 0 && val > recv) || (rhs < 0 && val < recv).
-                            let rp = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(rp), rvalue: Rvalue::BinaryOp { op: BinOp::Gt, lhs: rhs.clone(), rhs: Operand::Const(zero.clone()) }, span });
-                            let gt = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(gt), rvalue: Rvalue::BinaryOp { op: BinOp::Gt, lhs: Operand::Copy(Place::local(val)), rhs: recv.clone() }, span });
-                            let p_ov = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(p_ov), rvalue: Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: Operand::Copy(Place::local(rp)), rhs: Operand::Copy(Place::local(gt)) }, span });
-                            let rn = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(rn), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: rhs, rhs: Operand::Const(zero) }, span });
-                            let lt = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(lt), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::Copy(Place::local(val)), rhs: recv }, span });
-                            let n_ov = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(n_ov), rvalue: Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: Operand::Copy(Place::local(rn)), rhs: Operand::Copy(Place::local(lt)) }, span });
-                            bc.emit(Statement::Assign { place: Place::local(overflow), rvalue: Rvalue::BinaryOp { op: BinOp::BitOr, lhs: Operand::Copy(Place::local(p_ov)), rhs: Operand::Copy(Place::local(n_ov)) }, span });
-                        }
-                        _ => {
-                            // Overflow iff lhs != 0 && (val / lhs) != rhs.
-                            let nz = bc.new_temp(Type::Bool, span);
-                            bc.emit(Statement::Assign { place: Place::local(nz), rvalue: Rvalue::BinaryOp { op: BinOp::Ne, lhs: recv.clone(), rhs: Operand::Const(zero) }, span });
-                            let ok_div = bc.func.add_block();
-                            let no_ov = bc.func.add_block();
-                            let after_chk = bc.func.add_block();
-                            bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch { cond: Operand::Copy(Place::local(nz)), then_block: ok_div, else_block: no_ov, span });
-                            bc.cur_block = no_ov;
-                            bc.emit(Statement::Assign { place: Place::local(overflow), rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(false))), span });
-                            bc.func.block_mut(no_ov).set_term(Terminator::Goto(after_chk));
-                            bc.cur_block = ok_div;
-                            let q = bc.new_temp(rty, span);
-                            bc.emit(Statement::Assign { place: Place::local(q), rvalue: Rvalue::BinaryOp { op: BinOp::CheckedDiv, lhs: Operand::Copy(Place::local(val)), rhs: recv }, span });
-                            bc.emit(Statement::Assign { place: Place::local(overflow), rvalue: Rvalue::BinaryOp { op: BinOp::Ne, lhs: Operand::Copy(Place::local(q)), rhs }, span });
-                            bc.func.block_mut(ok_div).set_term(Terminator::Goto(after_chk));
-                            bc.cur_block = after_chk;
-                        }
-                    }
-                    let none_bb = bc.func.add_block();
-                    let some_bb = bc.func.add_block();
-                    let join_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                        cond: Operand::Copy(Place::local(overflow)),
-                        then_block: none_bb,
-                        else_block: some_bb,
-                        span,
-                    });
-                    bc.cur_block = none_bb;
-                    bc.emit(Statement::Assign {
-                        place: Place::local(out),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum { enum_id: eid, variant: 0 },
-                            operands: Vec::new(),
-                        },
-                        span,
-                    });
-                    bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
-                    bc.cur_block = some_bb;
-                    bc.emit(Statement::Assign {
-                        place: Place::local(out),
-                        rvalue: Rvalue::Aggregate {
-                            kind: AggregateKind::Enum { enum_id: eid, variant: 1 },
-                            operands: vec![Operand::Copy(Place::local(val))],
-                        },
-                        span,
-                    });
-                    bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
-                    bc.cur_block = join_bb;
-                }
-                return self.read_place_op(&bc.func, Place::local(out));
+                    bc.select_operand(Type::Bool, invalid, span,
+                        |_| Operand::Const(ConstValue::Bool(true)),
+                        |bc| bc.value(Type::Bool, Rvalue::BinaryOp {
+                            op: BinOp::Ne, lhs: narrow, rhs: value.clone(),
+                        }, span))
+                };
+                return bc.select_operand(Type::Enum(eid), invalid, span,
+                    |bc| bc.value(Type::Enum(eid), Rvalue::Aggregate {
+                        kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: vec![],
+                    }, span),
+                    |bc| bc.value(Type::Enum(eid), Rvalue::Aggregate {
+                        kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![value],
+                    }, span));
             }
             ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, recv, span),
             ("clamp", _) if args.len() == 2 => {
@@ -4317,7 +4063,7 @@ impl BodyCtx {
         Operand::copy_local(tmp)
     }
 
-    fn select_float(
+    fn select_operand(
         &mut self, ty: Type, cond: Operand, span: MirSpan,
         yes: impl FnOnce(&mut Self) -> Operand,
         no: impl FnOnce(&mut Self) -> Operand,
@@ -4379,7 +4125,7 @@ fn float_const(ty: &Type, n: f64) -> Operand {
 fn emit_step(bc: &mut BodyCtx, ty: Type, edge: Operand, x: Operand, span: MirSpan) -> Operand {
     let test = Rvalue::BinaryOp { op: BinOp::Ge, lhs: x, rhs: edge };
     let cond = bc.value(Type::Bool, test, span);
-    bc.select_float(ty.clone(), cond, span, |_| float_const(&ty, 1.0), |_| float_const(&ty, 0.0))
+    bc.select_operand(ty.clone(), cond, span, |_| float_const(&ty, 1.0), |_| float_const(&ty, 0.0))
 }
 
 fn emit_smoothstep(
@@ -4387,7 +4133,7 @@ fn emit_smoothstep(
 ) -> Operand {
     let test = Rvalue::BinaryOp { op: BinOp::Eq, lhs: low.clone(), rhs: high.clone() };
     let equal = bc.value(Type::Bool, test, span);
-    bc.select_float(ty.clone(), equal, span,
+    bc.select_operand(ty.clone(), equal, span,
         |bc| emit_step(bc, ty.clone(), high.clone(), x.clone(), span),
         |bc| {
             let bin = |bc: &mut BodyCtx, op, lhs, rhs| {
@@ -4402,6 +4148,95 @@ fn emit_smoothstep(
             let slope = bin(bc, BinOp::FSub, float_const(&ty, 3.0), twice);
             bin(bc, BinOp::FMul, square, slope)
         })
+}
+
+// Narrow words use 32-bit MIR carriers. Mask unsigned results, and
+// sign-extend signed results from the declared width.
+fn wrap_to_source_width(bc: &mut BodyCtx, ty: Option<&Ty>, x: Operand, span: MirSpan) -> Operand {
+    let (signed, bits) = match ty {
+        Some(Ty::Int(IntTy::I8)) => (true, 8),
+        Some(Ty::Int(IntTy::I16)) => (true, 16),
+        Some(Ty::Int(IntTy::U8)) => (false, 8),
+        Some(Ty::Int(IntTy::U16)) => (false, 16),
+        _ => return x,
+    };
+    if signed {
+        let rhs = Operand::Const(ConstValue::U32(32 - bits));
+        let lhs = bc.value(Type::I32, Rvalue::BinaryOp {
+            op: BinOp::Shl, lhs: x, rhs: rhs.clone(),
+        }, span);
+        bc.value(Type::I32, Rvalue::BinaryOp { op: BinOp::Shr, lhs, rhs }, span)
+    } else {
+        bc.value(Type::U32, Rvalue::BinaryOp {
+            op: BinOp::BitAnd, lhs: x, rhs: Operand::Const(ConstValue::U32((1 << bits) - 1)),
+        }, span)
+    }
+}
+
+// Return (candidate, invalid). Division must be guarded before execution:
+// both division by zero and signed MIN / -1 trap, even for remainder.
+fn emit_fallible_integer(
+    bc: &mut BodyCtx, method: &str, ty: Type, source: Option<&Ty>, x: Operand, y: Operand, span: MirSpan,
+) -> (Operand, Operand) {
+    let binary = |bc: &mut BodyCtx, ty, op, lhs, rhs| {
+        bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span)
+    };
+    let zero = default_const_for_type(&ty);
+    if matches!(method, "checked_add" | "checked_sub") {
+        // For addition and subtraction only, a wrapped overflow always
+        // lands on the opposite side of the saturated endpoint.
+        let (wrap, sat) = if method == "checked_add" {
+            (BinOp::WrapAdd, BinOp::SatAdd)
+        } else {
+            (BinOp::WrapSub, BinOp::SatSub)
+        };
+        let result = binary(bc, ty.clone(), wrap, x.clone(), y.clone());
+        let clamped = binary(bc, ty, sat, x, y);
+        let invalid = binary(bc, Type::Bool, BinOp::Ne, result.clone(), clamped);
+        return (result, invalid);
+    }
+
+    let mul = method == "checked_mul";
+    let (dividend, divisor) = if mul {
+        // For nonzero x, x*y fits iff dividing the wrapped product by x
+        // recovers y. The division itself can overflow for -1 * MIN.
+        (binary(bc, ty.clone(), BinOp::WrapMul, x.clone(), y.clone()), x)
+    } else {
+        (x, y.clone())
+    };
+    let by_zero = binary(bc, Type::Bool, BinOp::Eq, divisor.clone(), zero.clone());
+    let overflow = if ty.is_signed_int() {
+        // MIN % -1 must yield None even though the remainder fits. Use
+        // the source minimum for division and the carrier for the product check.
+        let (min, neg_one) = match (source, mul) {
+            (Some(Ty::Int(IntTy::I8)), false) => (ConstValue::I32(i8::MIN.into()), ConstValue::I32(-1)),
+            (Some(Ty::Int(IntTy::I16)), false) => (ConstValue::I32(i16::MIN.into()), ConstValue::I32(-1)),
+            _ if ty == Type::I64 => (ConstValue::I64(i64::MIN), ConstValue::I64(-1)),
+            _ => (ConstValue::I32(i32::MIN), ConstValue::I32(-1)),
+        };
+        let neg = binary(bc, Type::Bool, BinOp::Eq, divisor.clone(), Operand::Const(neg_one));
+        bc.select_operand(Type::Bool, neg, span,
+            |bc| binary(bc, Type::Bool, BinOp::Eq, dividend.clone(), Operand::Const(min)),
+            |_| Operand::Const(ConstValue::Bool(false)))
+    } else {
+        Operand::Const(ConstValue::Bool(false))
+    };
+    let unsafe_division = bc.select_operand(Type::Bool, by_zero, span,
+        |_| Operand::Const(ConstValue::Bool(true)), |_| overflow.clone());
+    let op = if method == "checked_rem" { BinOp::CheckedRem } else { BinOp::CheckedDiv };
+    if mul {
+        let invalid = bc.select_operand(Type::Bool, unsafe_division, span,
+            |_| overflow,
+            |bc| {
+                let quotient = binary(bc, ty, op, dividend.clone(), divisor);
+                binary(bc, Type::Bool, BinOp::Ne, quotient, y)
+            });
+        (dividend, invalid)
+    } else {
+        let result = bc.select_operand(ty.clone(), unsafe_division.clone(), span,
+            |_| zero, |bc| binary(bc, ty, op, dividend, divisor));
+        (result, unsafe_division)
+    }
 }
 
 fn emit_int_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {

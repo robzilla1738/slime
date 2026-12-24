@@ -110,3 +110,25 @@ fn standalone_checked_and_saturating_mul64() {
     }
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn inferred_wrapping_shift_counts_use_u32_and_the_source_width() {
+    let mut m = compile_to_mir(
+        "inferred_wrapping_shift",
+        r#"
+        pub fn wide(x: i64) -> i64 { x.wrapping_shl(66) }
+        pub fn narrow(x: i8) -> i8 { x.wrapping_shr(9) }
+    "#,
+    )
+    .expect("lower");
+    verify_all(&mut m).expect("verify");
+    let mut vm = Vm::new(&m);
+    assert_eq!(
+        vm.call_by_name("wide", vec![Value::I64(3)]),
+        Ok(Value::I64(12))
+    );
+    assert_eq!(
+        vm.call_by_name("narrow", vec![Value::I32(-128)]),
+        Ok(Value::I32(-64))
+    );
+}

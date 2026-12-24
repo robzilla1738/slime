@@ -118,7 +118,7 @@ fn bits(v: Value) -> u64 {
 
 // Use Rust's typed checked operations. In particular MIN % -1 is overflow,
 // whereas x % 0 and x / 0 are both division-by-zero traps.
-fn expected(ty: &Type, op: BinOp, a: u64, b: u64) -> Result<u64, TrapCode> {
+fn expected(ty: &str, op: BinOp, a: u64, b: u64) -> Result<u64, TrapCode> {
     macro_rules! eval {
         ($t:ty, $u:ty) => {{
             let (x, y) = (a as $t, b as $t);
@@ -149,10 +149,14 @@ fn expected(ty: &Type, op: BinOp, a: u64, b: u64) -> Result<u64, TrapCode> {
         }};
     }
     match ty {
-        Type::I32 => eval!(i32, u32),
-        Type::U32 => eval!(u32, u32),
-        Type::I64 => eval!(i64, u64),
-        Type::U64 => eval!(u64, u64),
+        "i8" => eval!(i8, u32),
+        "i16" => eval!(i16, u32),
+        "u8" => eval!(u8, u32),
+        "u16" => eval!(u16, u32),
+        "i32" => eval!(i32, u32),
+        "u32" => eval!(u32, u32),
+        "i64" => eval!(i64, u64),
+        "u64" => eval!(u64, u64),
         _ => unreachable!(),
     }
 }
@@ -207,7 +211,7 @@ fn corpus(m: &Module, names: &[String]) -> String {
         };
         let x = bits(typed(ty, a));
         let y = bits(typed(&rhs, b));
-        let want = expected(ty, op, x, y);
+        let want = expected(TYPES[slot / OPS.len()].1, op, x, y);
         let (code, value) = match want {
             Ok(v) => (0, v),
             Err(c) => {
@@ -242,7 +246,7 @@ fn corpus(m: &Module, names: &[String]) -> String {
 
 // Only the test harness substitutes a returning-to-harness trap handler.
 // No Slime frame resumes after a trap. These cases own no heap resources.
-fn native_driver(names: &[String]) -> String {
+fn native_driver(m: &Module, names: &[String]) -> String {
     let mut declarations = String::from(
         r#"
 #include <inttypes.h>
@@ -258,8 +262,10 @@ _Noreturn void record_word_trap(int32_t code) {
     );
     let mut cases = String::new();
     for (i, name) in names.iter().enumerate() {
-        let ty = &TYPES[(i % SLOTS) / OPS.len()].0;
-        let rhs = rhs_type(ty, OPS[i % OPS.len()].0);
+        let f = m.func_by_name(name).expect("function");
+        let ty = &f.locals[0].ty;
+        let rhs = &f.locals[1].ty;
+        assert_eq!(ty, &f.ret_ty);
         let ctype = |t: &Type| {
             format!(
                 "{}int{}_t",
@@ -267,7 +273,7 @@ _Noreturn void record_word_trap(int32_t code) {
                 width(t)
             )
         };
-        let (a, b) = (ctype(ty), ctype(&rhs));
+        let (a, b) = (ctype(ty), ctype(rhs));
         writeln!(declarations, "extern {a} {name}({a},{b});").expect("prototype");
         writeln!(
             cases,
@@ -293,7 +299,7 @@ int main(void) {{
     while(scanf("%d %" SCNu64 " %" SCNu64 " %d %" SCNu64 " %d %d", &slot,&x,&y,&code,&want,&w,&rw)==7) {{
         uint64_t got=call(slot,x,y);
         if (trap!=code || got!=want) {{
-            fprintf(stderr,"pair %zu p%d(%" PRIu64 ",%" PRIu64 ") expected %d/%" PRIu64 " got %d/%" PRIu64 "\n",n/2,slot,x,y,code,want,trap,got);
+            fprintf(stderr,"row %zu p%d(%" PRIu64 ",%" PRIu64 ") expected %d/%" PRIu64 " got %d/%" PRIu64 "\n",n,slot,x,y,code,want,trap,got);
             return 1;
         }}
         n++;
@@ -320,11 +326,11 @@ for (const [n,line] of lines.entries()) {
     catch(err) {
         const trap=data.getUint32(ptr,true);
         if (!(err instanceof WebAssembly.RuntimeError) || !trap || trap!==Number(code))
-            throw Error('pair '+(n>>1)+' '+line+' trap '+trap+' '+err);
+            throw Error('row '+n+' '+line+' trap '+trap+' '+err);
         continue;
     }
     if (+code || BigInt.asUintN(Number(w),BigInt(actual))!==BigInt(want))
-        throw Error('pair '+(n>>1)+' '+line+' returned '+actual);
+        throw Error('row '+n+' '+line+' returned '+actual);
 }
 console.log(lines.length);
 "#;
@@ -333,11 +339,15 @@ console.log(lines.length);
 fn checked_words_and_traps_on_all_backends() {
     let (m, names) = programs();
     let inputs = corpus(&m, &names);
-    let dir = std::env::temp_dir().join(format!("slime-words-{}", std::process::id()));
+    run_compiled("words", &m, &names, &inputs);
+}
+
+fn run_compiled(label: &str, m: &Module, names: &[String], inputs: &str) {
+    let dir = std::env::temp_dir().join(format!("slime-{label}-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("scratch");
     let file = dir.join("inputs");
-    fs::write(&file, &inputs).expect("inputs");
-    let driver = native_driver(&names);
+    fs::write(&file, inputs).expect("inputs");
+    let driver = native_driver(m, names);
     for (target, opt_level) in [
         (Target::Native, OptLevel::O0),
         (Target::Native, OptLevel::O3),
@@ -346,12 +356,14 @@ fn checked_words_and_traps_on_all_backends() {
         let opts = CodegenOptions {
             target,
             opt_level,
-            wasm_exports: names.clone(),
+            wasm_exports: names.to_vec(),
             ..Default::default()
         };
-        let ir = emit_module(&m, &opts).expect("emit").llvm_ir;
+        let ir = emit_module(m, &opts).expect("emit").llvm_ir;
         let mut cmd = if target == Target::Native {
-            assert!(ir.contains("call void @__slime_trap("));
+            if label == "words" {
+                assert!(ir.contains("call void @__slime_trap("));
+            }
             let ir = ir.replace("@__slime_trap(", "@record_word_trap(");
             let artifact =
                 compile_native(&ir, &dir.join("words"), &opts, Some(&driver)).expect("link");
@@ -378,4 +390,147 @@ fn checked_words_and_traps_on_all_backends() {
         );
     }
     fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn fallible_methods_return_none_instead_of_trapping() {
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    let narrow = [
+        (Type::I32, "i8"),
+        (Type::I32, "i16"),
+        (Type::U32, "u8"),
+        (Type::U32, "u16"),
+    ];
+    for (ty, t) in TYPES.into_iter().chain(narrow) {
+        let w = t[1..].parse::<u32>().expect("width");
+        let min = 1u64 << (w - 1);
+        let edges = [
+            0,
+            1,
+            2,
+            3,
+            min - 1,
+            min,
+            min + 1,
+            u64::MAX - 1,
+            u64::MAX,
+            1u64 << (w / 2),
+        ]
+        .map(|x| match t {
+            "i8" => x as i8 as u32 as u64,
+            "i16" => x as i16 as u32 as u64,
+            "u8" => x as u8 as u64,
+            "u16" => x as u16 as u64,
+            _ => x,
+        });
+        for (index, method) in [
+            "checked_add",
+            "checked_sub",
+            "checked_mul",
+            "checked_div",
+            "checked_rem",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let op = OPS[index].0;
+            // Check tag and payload separately so Some(0) cannot pass as None.
+            for tag in [true, false] {
+                let i = names.len();
+                let name = format!("p{i}");
+                let some = if tag { format!("1{t}") } else { "v".into() };
+                writeln!(src,"pub fn {name}(x: {t}, y: {t}) -> {t} {{ match x.{method}(y) {{ Some(v) => {some}, None => 0{t}, }} }}").expect("source");
+                names.push(name);
+                for x in edges {
+                    for y in edges {
+                        let outcome = expected(t, op, x, y);
+                        let want = if tag {
+                            u64::from(outcome.is_ok())
+                        } else {
+                            outcome.unwrap_or(0)
+                        };
+                        cases.push((i, typed(&ty, x), typed(&ty, y), want));
+                    }
+                }
+            }
+        }
+        if w < 32 {
+            for (op, method) in &OPS[7..13] {
+                let i = names.len();
+                let name = format!("p{i}");
+                writeln!(
+                    src,
+                    "pub fn {name}(x: {t}, y: {t}) -> {t} {{ x.{method}(y) }}"
+                )
+                .expect("source");
+                names.push(name);
+                for x in edges {
+                    for y in edges {
+                        let want = expected(t, *op, x, y).expect("defined arithmetic");
+                        cases.push((i, typed(&ty, x), typed(&ty, y), want));
+                    }
+                }
+            }
+        }
+        let i = names.len();
+        let name = format!("p{i}");
+        writeln!(
+            src,
+            "pub fn {name}(x: {t}, y: {t}) -> {t} {{ x.wrapping_neg() }}"
+        )
+        .expect("source");
+        names.push(name);
+        for x in edges {
+            let want = expected(t, BinOp::WrapSub, 0, x).expect("modular negation");
+            cases.push((i, typed(&ty, x), typed(&ty, 0), want));
+        }
+        for (op, method) in [(BinOp::Shl, "wrapping_shl"), (BinOp::Shr, "wrapping_shr")] {
+            let i = names.len();
+            let name = format!("p{i}");
+            writeln!(
+                src,
+                "pub fn {name}(x: {t}, y: u32) -> {t} {{ x.{method}(y) }}"
+            )
+            .expect("source");
+            names.push(name);
+            for x in edges {
+                for y in [0, 1, w - 1, w, w + 1, u32::MAX] {
+                    let want = expected(t, op, x, u64::from(y % w)).expect("masked count");
+                    cases.push((i, typed(&ty, x), Value::U32(y), want));
+                }
+            }
+        }
+    }
+    let mut m = compile_to_mir("methods", &src).expect("lower");
+    verify_all(&mut m).expect("verify methods");
+    let mut vm = Vm::new(&m);
+    let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
+    let mut inputs = String::new();
+    for (i, x, y, want) in cases {
+        let name = &names[i];
+        let f = m.func_by_name(name).expect("fn");
+        let args = vec![x.clone(), y.clone()];
+        assert_eq!(
+            vm.call_by_name(name, args.clone()).map(bits),
+            Ok(want),
+            "VM {name}({x:?},{y:?})"
+        );
+        assert_eq!(
+            jit.call_by_name(name, args).map(bits).expect("JIT value"),
+            want,
+            "JIT {name}({x:?},{y:?})"
+        );
+        writeln!(
+            inputs,
+            "{i} {} {} 0 {want} {} {}",
+            bits(x),
+            bits(y),
+            width(&f.locals[0].ty),
+            width(&f.locals[1].ty)
+        )
+        .expect("inputs");
+    }
+    run_compiled("methods", &m, &names, &inputs);
 }

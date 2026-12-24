@@ -304,3 +304,15 @@ fn abs_rejects_non_numbers_and_extra_integer_method_arguments() {
     assert_rejected_with("fn f() -> bool { abs(true) }", "E0301", "type mismatch");
     assert_rejected_with("fn f(x: u32) -> u32 { x.abs(x) }", "E0309", "abs expects");
 }
+
+#[test]
+fn integer_methods_require_the_declared_count_and_type() {
+    for expr in ["x.checked_add()", "x.checked_div(x,x)", "x.saturating_mul()",
+        "x.wrapping_shr()", "x.wrapping_neg(x)", "x.wrapping_sub(x,x)"] {
+        assert_rejected_with(&format!("fn f(x: i64) {{ let _ = {expr} }}"), "E0309", "expects");
+    }
+    for expr in ["x.checked_mul(true)", "x.checked_rem(1u64)", "x.wrapping_add(1i32)",
+        "x.saturating_sub(false)", "x.wrapping_shl(x)", "x.wrapping_shr(2i32)"] {
+        assert_rejected_with(&format!("fn f(x: i64) {{ let _ = {expr} }}"), "E0301", "type mismatch");
+    }
+}

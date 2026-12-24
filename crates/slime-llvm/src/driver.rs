@@ -143,11 +143,14 @@ pub fn compile_wasm(
     }
 
     cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(out_path);
-    // The wasm32 backend expands i64 overflow intrinsics into __multi3.
-    // Stage the helper for actual calls only, never for declarations alone.
-    if ["smul", "umul"].iter().any(|op| {
-        llvm_ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64("))
-    }) {
+    // LLVM can also recognize a checked multiply from a plain mul and
+    // division guard, introducing __multi3 during optimization. The linker
+    // garbage-collects the helper when the final code does not need it.
+    if llvm_ir.contains(" mul i64 ")
+        || ["smul", "umul"].iter().any(|op| {
+            llvm_ir.contains(&format!("call {{ i64, i1 }} @llvm.{op}.with.overflow.i64("))
+        })
+    {
         let helper = tmp.join("wasm_multi3.c");
         fs::write(&helper, include_bytes!("wasm_multi3.c"))
             .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;

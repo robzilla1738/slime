@@ -2528,6 +2528,30 @@ impl<'a> Checker<'a> {
             return if matches!(method, "round_i32" | "trunc_i32") { Ty::Int(IntTy::I32) } else { resolved };
         }
 
+        if integer_receiver && matches!(method,
+            "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
+            | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
+            | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul")
+        {
+            let arity = usize::from(method != "wrapping_neg");
+            if args.len() != arity {
+                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
+                    .with_code("E0309").with_primary(call_span, "incorrect argument count"));
+            }
+            let operand = if matches!(method, "wrapping_shl" | "wrapping_shr") {
+                Ty::Int(IntTy::U32)
+            } else {
+                resolved.clone()
+            };
+            for a in args {
+                let got = self.check_expr(&a.value, Some(&operand));
+                if !self.tctx.unify(&got, &operand) {
+                    self.type_mismatch(a.span, &operand, &got);
+                }
+            }
+            return if method.starts_with("checked_") { Ty::Option(Box::new(resolved)) } else { resolved };
+        }
+
         // Built-in instance methods.
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
@@ -2581,19 +2605,7 @@ impl<'a> Checker<'a> {
             }
             (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
 
-            // Integer methods (wrapping / saturating / checked / conversions)
-            (Ty::Int(ity), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(*ity)));
-                }
-                Some(Ty::Int(*ity))
-            }
-            (Ty::Int(ity), "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(*ity)));
-                }
-                Some(Ty::Option(Box::new(Ty::Int(*ity))))
-            }
+            // Integer conversions
             (Ty::Int(_), "to_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
             (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
             (Ty::Int(_), "to_u64") => Some(Ty::Int(IntTy::U64)),
