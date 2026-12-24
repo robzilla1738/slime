@@ -43,6 +43,7 @@ import {
 } from "./lib/stats.mjs";
 import { particleGroups } from "./v03/particle_groups.mjs";
 import { verifyFilterCoverage } from "./v03/verify_w2.mjs";
+import { verifyKernelGroups } from "./v03/verify_kernels.mjs";
 import { oracleW2StableFilter } from "./v03/oracles/oracles.mjs";
 import { parseTrialsJsonl, summarizeRunData, summarizeRunDir } from "./summarize_run.mjs";
 
@@ -474,6 +475,7 @@ try {
 
   testFilterCoverage(w2);
   testParticleGroups();
+  testKernelEvidence();
 
   // Schema 4 binds the exact trial bytes and records the resampling settings.
   const rawPath = path.join(tmpRun, "trials.jsonl");
@@ -598,4 +600,41 @@ function testParticleGroups() {
       }
     }
   }
+}
+
+function testKernelEvidence() {
+  const readContract = name => JSON.parse(fs.readFileSync(path.join(__dirname, "v03/contracts", name), "utf8"));
+  const w3 = { ...readContract("w3_particles.json"), row_count_strata: [63] };
+  const w4 = readContract("w4_order_policy.json");
+  const config = { full_strata: true, blocks_requested: 6, warm_process_reps: 0 };
+  // Fixed reference values catch a change shared by the runner and its oracle.
+  const groups = [...particleGroups(w3, true)].map(({ phase, variants, workloadId }) => ({
+    workload_id: workloadId, phase, stratum: "n=63_ticks=40", seed: 1234567,
+    process_mode: "cold_process", variants: Object.fromEntries(variants.map(v => [v, {}])),
+    trial_count: { 2: 24, 3: 108, 4: 96 }[variants.length],
+    checksum: phase === "construction_only" ? "-789276636" : "-1062183895",
+  }));
+  for (const [stratum, phase, checksum] of [
+    ["n=100000_balanced", "decision_kernel_only", "256428069"],
+    ["n=100000_skewed_90_10", "decision_kernel_only", "575851177"],
+    ["n=100000_legacy", "combined_legacy", "316757740"],
+  ]) {
+    groups.push({ workload_id: "W4_order_policy", phase, stratum, seed: 314159,
+      process_mode: "cold_process", variants: { slime_native: {}, rust_native: {} },
+      trial_count: 24, checksum });
+  }
+  const verify = records => verifyKernelGroups(w3, w4, config, records);
+  assert.equal(verify(groups), 15);
+  assert.throws(() => verify(groups.slice(1)), /missing group/);
+  assert.throws(() => verify([...groups, groups[0]]), /duplicate kernel group/);
+  for (const [patch, error] of [
+    [{ variants: { slime_soa: {} } }, /wrong arms/],
+    [{ seed: 0 }, /wrong seed/],
+    [{ trial_count: 1 }, /wrong count/],
+    [{ checksum: "1" }, /wrong checksum/],
+  ]) {
+    assert.throws(() => verify([{ ...groups[0], ...patch }, ...groups.slice(1)]), error);
+  }
+  assert.throws(() => verify([...groups.slice(0, -1), { ...groups.at(-1), checksum: "0" }]), /wrong checksum/);
+  assert.throws(() => verifyKernelGroups(w3, w4, { ...config, warm_process_reps: 1 }, groups), /missing group/);
 }

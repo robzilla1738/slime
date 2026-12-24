@@ -55,21 +55,28 @@ export function verifyFilterCoverage(w2, manifest, summary) {
   return { groups: seen.size, handle_probes: checked.size };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const dir = process.argv[2];
-  assert.ok(dir, "usage: node bench/v03/verify_w2.mjs RUN_DIR");
+export function readVerifiedRun(dir) {
+  assert.ok(dir, "provide a benchmark run directory");
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const registration = verifyContractManifest(root);
-  const w2 = JSON.parse(fs.readFileSync(path.join(root, registration.contracts.W2.file), "utf8"));
+  const contract = id => JSON.parse(fs.readFileSync(path.join(root, registration.contracts[id].file), "utf8"));
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
   assert.equal(manifest.schema_version, 4);
   assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
   assert.equal(manifest.contract_revision, registration.contract_revision);
-  assert.deepEqual(manifest.contracts.W2, registration.contracts.W2);
+  assert.deepEqual(manifest.contracts, registration.contracts);
+  assert.ok(["v03", "all"].includes(manifest.suite));
+  assert.ok(Number.isSafeInteger(manifest.config.blocks_requested) && manifest.config.blocks_requested >= 2);
+  assert.ok(Number.isSafeInteger(manifest.config.warm_process_reps) && manifest.config.warm_process_reps >= 0);
   const trials = path.join(dir, "trials.jsonl");
   assert.equal(sha256File(trials), manifest.trials_sha256);
   const summary = summarizeRunData(manifest, parseTrialsJsonl(fs.readFileSync(trials, "utf8")),
     { resamples: manifest.config.bootstrap_resamples });
   assert.equal(fs.readFileSync(path.join(dir, "summary.json"), "utf8"), JSON.stringify(summary, null, 2) + "\n");
-  console.log(JSON.stringify(verifyFilterCoverage(w2, manifest, summary)));
+  return { manifest, summary, contract };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { manifest, summary, contract } = readVerifiedRun(process.argv[2]);
+  console.log(JSON.stringify(verifyFilterCoverage(contract("W2"), manifest, summary)));
 }

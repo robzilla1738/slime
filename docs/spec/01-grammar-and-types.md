@@ -391,8 +391,10 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
   - `+`, `-`, `*`, `/`, `%`, and unary `-` on integer types **always trap on overflow or division/modulo by zero** in both debug and release builds (deterministic trap codes in release, source spans in dev/VM).
   - Shifts `<<` and `>>` trap when shift count `>=` bit width.
   - Explicit wrapping methods: `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`, `.wrapping_neg`, `.wrapping_shl`, `.wrapping_shr`.
+    The wrapping shifts take a `u32` count and reduce it modulo the declared bit width of the receiver.
   - Explicit saturating methods: `.saturating_add`, `.saturating_sub`, `.saturating_mul`.
   - Explicit fallible methods (returning `Option<T>`): `.checked_add`, `.checked_sub`, `.checked_mul`, `.checked_div`, `.checked_rem`.
+    These return `Some(result)` on success and `None` on overflow or a zero divisor. Both signed division and remainder return `None` for the minimum signed value and a divisor of −1.
 - **Bounds checking:** Indexing `a[i]` traps if `i >= a.len()` unless range analysis proves safety (in which case the compiler may elide the redundant check). Use `.get(i) -> Option<T>` for non-trapping access.
 
 ### 3.5 Generics & Traits
