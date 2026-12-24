@@ -49,7 +49,7 @@ fn world_name(w: u32) -> [u8; 10] {
 @no_alloc
 fn world_line(w: u32) -> [u8; 100] {
     match w {
-        0u32 => [C, A, N, Y, O, N, __, C, O, U, N, T, R, Y, DOT, __, T, H, R, E, E, __, H, I, V, E, S, __, H, A, V, E, __, T, A, K, E, N, __, R, O, O, T, __, O, N, __, T, H, E, __, M, E, S, A, S, DOT, __, B, U, R, N, __, T, H, E, M, __, O, U, T, __, B, E, F, O, R, E, __, T, H, E, __, S, L, I, M, E, __, J, O, I, N, S, __, U, P, DOT, NIL, NIL],
+        0u32 => [C, A, N, Y, O, N, __, C, O, U, N, T, R, Y, DOT, __, H, I, V, E, S, __, H, A, V, E, __, T, A, K, E, N, __, R, O, O, T, __, O, N, __, T, H, E, __, M, E, S, A, S, DOT, __, B, U, R, N, __, T, H, E, M, __, O, U, T, __, B, E, F, O, R, E, __, T, H, E, __, S, L, I, M, E, __, J, O, I, N, S, __, U, P, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
         1u32 => [A, __, G, L, A, C, I, E, R, __, W, O, R, L, D, DOT, __, E, S, C, A, P, E, __, P, O, D, S, __, A, R, E, __, D, O, W, N, __, I, N, __, T, H, E, __, I, C, E, DOT, __, L, I, F, T, __, T, H, E, __, C, R, E, W, S, __, O, U, T, COMMA, __, T, H, E, N, __, C, L, E, A, R, __, T, H, E, __, H, I, V, E, S, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
         2u32 => [A, S, H, __, A, N, D, __, L, A, V, A, DOT, __, B, R, E, A, K, __, T, H, E, __, H, I, V, E, S, __, A, N, D, __, W, H, A, T, E, V, E, R, __, F, E, E, D, S, __, T, H, E, M, __, W, I, L, L, __, C, O, M, E, __, U, P, __, T, O, __, M, E, E, T, __, Y, O, U, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
         3u32 => [T, H, E, __, S, U, N, __, N, E, V, E, R, __, R, I, S, E, S, __, A, N, D, __, T, H, E, __, P, L, A, N, T, S, __, G, L, O, W, DOT, __, S, O, __, D, O, E, S, __, T, H, E, __, S, L, I, M, E, DOT, __, C, R, E, W, S, __, A, R, E, __, W, A, I, T, I, N, G, __, I, N, __, T, H, E, __, D, A, R, K, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
@@ -224,6 +224,8 @@ fn hud(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], goo: [f32]) {
     let blink = fsin(g.time * 11.0) > 0.0
     // Ship and planet.
     let bw = 138.0 * u
+    let zero = vec3(0.0, 0.0, 0.0)
+    panel(ui, mut out, r.l - 8.0 * u, r.t - 7.0 * u, bw + 16.0 * u, (if g.mode == OUTBREAK { 92.0 } else { 78.0 }) * u, 7.0 * u, k.dark, 0.42, zero, 0.0)
     let low = p.hull < p.hull_max * 0.3
     gauge(ui, mut out, r.l, r.t, bw, 9.0 * u, p.hull / p.hull_max, if low && blink { k.hot } else { k.white })
     gauge(ui, mut out, r.l, r.t + 12.0 * u, bw, 4.5 * u, p.shield / p.shield_max, k.blue)
@@ -287,6 +289,9 @@ fn hud(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], goo: [f32]) {
         let size = (if r.wide { 24.0 } else { 19.0 }) * u
         let y = ui.hf * (if r.wide { 0.24 } else { 0.27 })
         let won = g.msg == 30u32
+        let bh = size * 2.1
+        let half = ui.wf * 0.5
+        panel(ui, mut out, half - text_width(goal_words(g.msg, true), size) * 0.72, y - size * 0.55, text_width(goal_words(g.msg, true), size) * 1.44, bh, 8.0 * u, k.dark, a * 0.45, zero, 0.0)
         label(ui, mut out, rom, goal_words(g.msg, true), cx, y, if won { size * 1.25 } else { size }, 0.5, if won { k.lime } else { k.white }, a, 3.1)
         if g.phase == ARRIVE { label(ui, mut out, rom, world_name(g.world), cx, y - 20.0 * u, 9.0 * u, 0.5, k.lime, a, 2.5) }
     }
@@ -304,6 +309,7 @@ fn hud(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], goo: [f32]) {
         let a = sat(g.tip_t * 2.0)
         let w = if r.wide { 330.0 * u } else { r.w * 0.94 }
         let y = if r.wide { r.b - 56.0 * u } else { r.b - 236.0 * u }
+        panel(ui, mut out, cx - w * 0.5, y - 9.0 * u, w, 42.0 * u, 7.0 * u, k.dark, a * 0.5, zero, 0.0)
         block(ui, mut out, rom, tip_words(g.tip, g.touch), cx, y, 8.6 * u, 0.5, w, k.white, a, 2.5)
     }
     if g.touch { pads(g, ui, mut out, rom) }
@@ -764,12 +770,12 @@ fn brief(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
     } else {
         y = para(ui, mut out, rom, world_line(g.world), x, y, 8.8 * u, 0.0, w, k.white, 0.95, 2.4)
         y += 10.0 * u
-        for i in 0u32..2u32 {
+        for i in 0u32..3u32 {
             let (a, n) = stage_of(g.world, i)
             if a != 0u32 {
                 label(ui, mut out, rom, [GT], x, y, 8.5 * u, 0.0, k.lime, 1.0, 2.6)
                 let e = text(ui, mut out, rom, goal_words(a, true), x + 16.0 * u, y, 8.5 * u, 0.0, k.lime, 1.0, 2.5)
-                if n > 1u32 { num(ui, mut out, rom, n, e + 14.0 * u, y, 8.5 * u, 1.0, k.white, 1.0, 2.6) }
+                if n > 1u32 { num(ui, mut out, rom, n, e + 16.0 * u, y, 8.5 * u, 1.0, k.white, 1.0, 2.6) }
                 y += 17.0 * u
             }
         }

@@ -19,7 +19,7 @@ pub fn env_for(i: u32) -> Env {
         },
         1u32 => Env {
             // Halden: glacier world under a thin sun.
-            zenith: vec3(0.10, 0.27, 0.55), horizon: vec3(0.72, 0.84, 0.94), fog: vec3(0.70, 0.82, 0.93),
+            zenith: vec3(0.10, 0.27, 0.55), horizon: vec3(0.62, 0.77, 0.90), fog: vec3(0.60, 0.74, 0.88),
             sun: norm3(vec3(-0.62, 0.42, 0.60)), sun_col: vec3(1.0, 0.90, 0.74), cloud: vec3(1.0, 1.0, 1.0),
             cover: 0.40, night: 0.0, fog_k: 0.0028, water: 12.0, deep: vec3(0.04, 0.22, 0.36), lava: 0.0,
             goo_a: vec3(0.50, 1.0, 0.22), goo_b: vec3(0.02, 0.38, 0.24), goo_glow: 0.12
@@ -33,8 +33,8 @@ pub fn env_for(i: u32) -> Env {
         },
         3u32 => Env {
             // Lumen: night world where the plants glow.
-            zenith: vec3(0.015, 0.020, 0.075), horizon: vec3(0.13, 0.17, 0.40), fog: vec3(0.09, 0.13, 0.31),
-            sun: norm3(vec3(-0.50, 0.52, -0.62)), sun_col: vec3(0.44, 0.54, 0.86), cloud: vec3(0.22, 0.27, 0.48),
+            zenith: vec3(0.03, 0.04, 0.13), horizon: vec3(0.17, 0.23, 0.50), fog: vec3(0.12, 0.17, 0.38),
+            sun: norm3(vec3(-0.50, 0.52, -0.62)), sun_col: vec3(0.62, 0.74, 1.05), cloud: vec3(0.22, 0.27, 0.48),
             cover: 0.30, night: 1.0, fog_k: 0.0030, water: 14.0, deep: vec3(0.01, 0.05, 0.13), lava: 0.0,
             goo_a: vec3(0.60, 1.0, 0.20), goo_b: vec3(0.05, 0.42, 0.14), goo_glow: 0.52
         },
@@ -151,7 +151,9 @@ fn paint(i: u32, x: i32, z: i32, h: f32, steep: f32, wl: f32, curv: f32) -> vec4
             let rock = mix3(vec3(0.26, 0.30, 0.38), vec3(0.42, 0.44, 0.50), g * 0.5 + n * 0.5)
             c = mix3(snow, rock, sstep(0.50, 0.72, steep + (n - 0.5) * 0.35))
             let pine = sstep(0.50, 0.58, n) * (1.0 - sstep(20.0, 34.0, up)) * (1.0 - sstep(0.3, 0.55, steep))
-            if g < 0.62 { c = mix3(c, vec3(0.10, 0.22, 0.20), pine) }
+            // Woods are a soft wash with single darker trees in it.
+            c = mix3(c, vec3(0.30, 0.43, 0.46), pine * (0.55 + 0.25 * g))
+            if g > 0.80 && pine > 0.4 { c = mix3(c, vec3(0.12, 0.25, 0.25), 0.7) }
             c = mix3(c, vec3(0.55, 0.78, 0.90), shore)
         },
         2u32 => {

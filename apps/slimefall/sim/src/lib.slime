@@ -428,7 +428,7 @@ pub fn blast(mut f: Fx, p: vec3, size: f32) {
             part(mut f, SMOKE, p + d * (size * 0.5), d * (size * 0.6) + vec3(0.0, 3.0 + size * 0.3, 0.0), 1.2 + u, size * 0.5, size * 1.3, vec3(0.20, 0.17, 0.16))
         }
     }
-    part(mut f, SPARK, p, vec3(0.0, 0.0, 0.0), 0.22, size * 1.7, size * 2.6, vec3(1.0, 0.85, 0.6))
+    part(mut f, SPARK, p, vec3(0.0, 0.0, 0.0), 0.16, size * 1.2, size * 1.9, vec3(0.8, 0.62, 0.40))
     if size > 4.0 { part(mut f, RING, p, vec3(0.0, 0.0, 0.0), 0.6, size * 0.4, size * 4.0, vec3(1.0, 0.7, 0.35)) }
     let d = to_vec(f.ear, p).len()
     let s = size * 0.05 / (1.0 + d * 0.02)
@@ -484,15 +484,17 @@ fn floor_y(hgt: [f32], water: f32, p: vec3) -> f32 {
 pub fn stage_of(world: u32, stage: u32) -> (u32, u32) {
     match world * 4u32 + stage {
         0u32 => (HIVE, 3u32),
+        1u32 => (HIVE, 4u32),
         4u32 => (POD, 3u32),
-        5u32 => (HIVE, 3u32),
-        8u32 => (HIVE, 3u32),
+        5u32 => (HIVE, 4u32),
+        8u32 => (HIVE, 4u32),
         9u32 => (WYRM, 1u32),
         12u32 => (POD, 3u32),
-        13u32 => (HIVE, 4u32),
+        13u32 => (HIVE, 3u32),
+        14u32 => (CARRIER, 2u32),
         16u32 => (CARRIER, 3u32),
-        17u32 => (HIVE, 3u32),
-        20u32 => (HIVE, 4u32),
+        17u32 => (HIVE, 5u32),
+        20u32 => (HIVE, 5u32),
         21u32 => (QUEEN, 1u32),
         _ => (0u32, 0u32)
     }
@@ -654,7 +656,14 @@ fn open_stage(mut g: Game, mut goo: [f32], hgt: [f32]) {
         sound(mut g.fx, S_ROAR, g.p.p, 1.0, 0.8)
         g.fx.shake = 0.8
     }
-    g.growth = 0.05 + 0.012 * g.world.to_f32()
+    g.growth = match g.world {
+        0u32 => 0.062,
+        1u32 => 0.066,
+        2u32 => 0.072,
+        3u32 => 0.066,
+        4u32 => 0.052,
+        _ => 0.070
+    }
     if g.mode == OUTBREAK { g.growth = 0.06 + 0.008 * g.wave.to_f32() }
     g.msg = kind
     g.msg_t = 4.0
@@ -664,7 +673,7 @@ fn open_stage(mut g: Game, mut goo: [f32], hgt: [f32]) {
 fn plant_hive(mut g: Game, mut goo: [f32], p: vec3, i: u32) {
     let _ = add_ent(mut g, HIVE, p, vec3(0.0, 0.0, 0.0), 0.13 + 0.21 * i.to_f32())
     goo_pour(mut goo, p.x, p.z, 34.0 + 3.0 * g.world.to_f32(), 1.0)
-    let guns = if g.mode == DEMO { 1u32 } else if g.world == 0u32 && g.mode == CAMPAIGN { i } else { 2u32 + g.world / 3u32 }
+    let guns = if g.mode == DEMO { 1u32 } else if g.world == 0u32 && g.mode == CAMPAIGN { i } else { 2u32 }
     for k in 0u32..guns {
         let a = k.to_f32() * 2.3 + p.x
         let _ = add_ent(mut g, SPITTER, vec3(p.x + fsin(a) * 25.0, p.y, p.z + fcos(a) * 25.0), vec3(0.0, 0.0, 0.0), a)
@@ -675,13 +684,13 @@ fn plant_hive(mut g: Game, mut goo: [f32], p: vec3, i: u32) {
 fn add_ent(mut g: Game, kind: u32, p: vec3, v: vec3, seed: f32) -> Option<Id<Ent>> {
     let hard = 1.0 + 0.16 * g.world.to_f32() + 0.10 * g.wave.to_f32()
     let (hp, r) = match kind {
-        1u32 => (150.0 * hard, 12.0),
+        1u32 => (230.0 * hard, 12.0),
         2u32 => (26.0 * hard, 4.0),
         3u32 => (16.0 * hard, 3.0),
         4u32 => (12.0 * hard, 3.2),
         5u32 => (100.0, 4.0),
         6u32 => (240.0 * hard, 12.0),
-        7u32 => (820.0, 7.0),
+        7u32 => (760.0, 7.0),
         8u32 => (1500.0, 20.0),
         _ => (1.0, 5.0)
     }
@@ -823,7 +832,7 @@ fn think(mut e: Ent, mut f: Fx, mut shots: table<Shot>, pl: Player, world: u32, 
             e.p.y += (g - e.p.y) * sat(dt * 0.8)
             e.a -= dt
             if e.a <= 0.0 {
-                e.a = 2.4
+                e.a = 3.2
                 shoot(mut shots, GLOB, e.p - vec3(0.0, 12.0, 0.0), fw * 10.0, 6.0, 12.0, 3.0)
             }
             if e.fire <= 0.0 && dist < 210.0 && !calm {
@@ -862,7 +871,7 @@ fn think(mut e: Ent, mut f: Fx, mut shots: table<Shot>, pl: Player, world: u32, 
             e.yaw = atan2(e.v.x, e.v.z)
             if e.fire <= 0.0 && e.p.y > g1 && dist < 190.0 && dist > 20.0 && !calm {
                 e.fire = 1.7 - 0.6 * (1.0 - e.hp / e.max)
-                for k in 0i32..4i32 { aim_orb(mut f, mut shots, e.p + nd * 8.0, pl, 100.0, 0.10, 9.0) }
+                for k in 0i32..3i32 { aim_orb(mut f, mut shots, e.p + nd * 8.0, pl, 96.0, 0.12, 6.0) }
                 sound(mut f, S_GLOB, e.p, 1.0, 0.6)
                 e.b = 1.0
             }
@@ -1398,7 +1407,7 @@ fn fly(mut g: Game, hgt: [f32], water: f32, dt: f32) {
     f = forward(p)
     if g.fx.r.next() < dt * 40.0 {
         let c = if p.boosting { vec3(0.5, 0.8, 1.0) } else { vec3(0.25, 0.55, 0.9) }
-        part(mut g.fx, SPARK, p.p - f * 3.6, f * 6.0, if p.boosting { 0.5 } else { 0.28 }, if p.boosting { 1.1 } else { 0.6 }, 0.1, c)
+        part(mut g.fx, SPARK, p.p - f * 3.6, f * 6.0, if p.boosting { 0.4 } else { 0.28 }, if p.boosting { 0.7 } else { 0.5 }, 0.1, c * 0.6)
     }
     if p.hull < p.hull_max * 0.35 && g.fx.r.next() < dt * 14.0 {
         part(mut g.fx, SMOKE, p.p - f * 2.0, vec3(0.0, 3.0, 0.0), 0.9, 0.7, 2.4, vec3(0.16, 0.15, 0.16))
@@ -1590,7 +1599,7 @@ fn move_shots(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
                 gone = true
                 if s.kind == GLOB {
                     splat(mut g.fx, s.p, 2.6, 5u32)
-                    goo_pour(mut goo, s.p.x, s.p.z, if s.seed > 2.0 { 17.0 } else { 8.0 }, 0.8)
+                    goo_pour(mut goo, s.p.x, s.p.z, if s.seed > 2.0 { 12.0 } else { 8.0 }, 0.8)
                     if g.fx.r.next() < 0.5 { sound(mut g.fx, S_SPLAT, s.p, 0.6, 1.0) }
                 }
             }
@@ -1704,7 +1713,7 @@ fn move_ents(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
                 if k == 3i32 { g.fx.crystals += 1u32 }
                 g.fx.score += 25u32
             } else if e.kind == POD {
-                if q < 30.0 && !tether {
+                if q < 46.0 && !tether {
                     tether = true
                     e.a += dt
                     g.tether_p = centre(e)
@@ -1773,7 +1782,7 @@ fn move_ents(mut g: Game, mut goo: [f32], hgt: [f32], water: f32, dt: f32) {
     // Births asked for during the loop.
     let n = g.fx.nbirth
     g.fx.nbirth = 0u32
-    let cap = 5u32 + g.world + g.wave
+    let cap = 4u32 + (g.world + g.wave) / 2u32
     for i in 0u32..n {
         let q = g.fx.births[i]
         if q.kind != DRONE || g.drones < cap {
@@ -1961,7 +1970,7 @@ fn set_phase(mut g: Game, k: u32) {
 @no_alloc
 pub fn par_time(world: u32) -> f32 {
     match world {
-        0u32 => 130.0,
+        0u32 => 170.0,
         1u32 => 200.0,
         2u32 => 210.0,
         3u32 => 230.0,

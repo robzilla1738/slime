@@ -93,10 +93,10 @@ pub fn develop(g: Game, px: [u32], mut out: [u32], mut bl: [f32]) {
     let fade = shade + (1.0 - shade) * sstep(0.0, 1.0, g.fade)
     let mut flash = g.fx.flash * 0.6
     if g.screen == PLAY && g.p.hit > 0.0 {
-        let c = if g.p.shield > 0.0 { vec3(0.02, 0.05, 0.12) } else { vec3(0.30, 0.02, 0.02) }
-        flash = flash + c * sat(g.p.hit * 2.0)
+        let c = if g.p.shield > 0.0 { vec3(0.02, 0.05, 0.12) } else { vec3(0.20, 0.0, 0.0) }
+        flash = flash + c * sat(g.p.hit * 1.6 - 0.5)
     }
-    post(v, px, mut out, mut bl, 0.8, flash, fade)
+    post(v, px, mut out, mut bl, 0.5, flash, fade)
 }
 
 /// Draw the display over the scene, and act on its buttons.
@@ -120,8 +120,10 @@ pub fn sound(mut g: Game, mut echo: [f32], mut out: [f32], n: u32, rate: f32) { 
 /// tests play whole missions this way.
 @no_alloc @export("autoplay")
 pub fn autoplay(mut g: Game, world: u32, mode: u32) {
-    g.pilot = true
-    begin_world(mut g, world, mode)
+    // Add 8 for nobody flying, 16 for a ship with some upgrades.
+    g.pilot = (mode & 8u32) == 0u32
+    if mode >= 16u32 { for i in 0u32..6u32 { g.prof.up[i] = 2u32 } }
+    begin_world(mut g, world, mode & 7u32)
     g.launch = true
 }
 

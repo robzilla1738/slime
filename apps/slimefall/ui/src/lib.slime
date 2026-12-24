@@ -210,25 +210,29 @@ pub fn text_width(s: [u8], size: f32) -> f32 {
 /// Entries of 255 are skipped. Returns the x after the last letter.
 @no_alloc
 pub fn text(ui: Ui, mut out: [u32], rom: [f32], s: [u8], x: f32, y: f32, size: f32, align: f32, c: vec3, alpha: f32, weight: f32) -> f32 {
-    let mut cx = x - text_width(s, size) * align
+    let left = x - text_width(s, size) * align
+    let mut cx = left
     if alpha <= 0.01 || size < 2.0 { return cx }
     let k = size / 24.0
     let col = pack(c, 0.0)
-    for g in s {
-        if g != 255u8 {
-            let adv = advance(g) * size
-            if g != 0u8 {
-                let narrow = if advance(g) < 0.6 { size * 0.19 } else { 0.0 }
-                glyph(ui, mut out, rom, g.to_u32(), cx - narrow, y, k, col, alpha, weight)
+    // A soft dark edge first, so letters stay readable over bright skies.
+    for pass in 0u32..2u32 {
+        cx = left
+        for g in s {
+            if g != 255u8 {
+                if g != 0u8 {
+                    let narrow = if advance(g) < 0.6 { size * 0.19 } else { 0.0 }
+                    glyph(ui, mut out, rom, g.to_u32(), cx - narrow, y, k, col, alpha, weight, pass == 0u32)
+                }
+                cx += advance(g) * size
             }
-            cx += adv
         }
     }
     cx
 }
 
 @no_alloc
-fn glyph(ui: Ui, mut out: [u32], rom: [f32], g: u32, x: f32, y: f32, k: f32, col: u32, alpha: f32, weight: f32) {
+fn glyph(ui: Ui, mut out: [u32], rom: [f32], g: u32, x: f32, y: f32, k: f32, col: u32, alpha: f32, weight: f32, shade: bool) {
     let ox = x - 3.0 * k
     let oy = y - 4.0 * k
     let x0 = clamp(ox, 0.0, ui.wf).trunc_i32()
@@ -249,13 +253,12 @@ fn glyph(ui: Ui, mut out: [u32], rom: [f32], g: u32, x: f32, y: f32, k: f32, col
             let i = u.trunc_i32().to_u32()
             let fu = u - i.to_f32()
             let d = lerpf(lerpf(rom[r + i], rom[r + i + 1u32], fu), lerpf(rom[r + 24u32 + i], rom[r + 25u32 + i], fu), fv)
-            let a = (weight - d) * k + 0.5
-            if a > 0.0 {
-                out[o] = over(out[o], col, (sat(a) * alpha * 256.0).trunc_i32().to_u32())
+            if shade {
+                let e = (weight + soft - d) * 0.5
+                if e > 0.0 { out[o] = over(out[o], 0x140A04u32, (sat(e) * alpha * 150.0).trunc_i32().to_u32()) }
             } else {
-                // A soft dark edge keeps letters readable over bright skies.
-                let e = (weight + soft - d) * 0.38
-                if e > 0.0 { out[o] = over(out[o], 0u32, (sat(e) * alpha * 165.0).trunc_i32().to_u32()) }
+                let a = (weight - d) * k + 0.5
+                if a > 0.0 { out[o] = over(out[o], col, (sat(a) * alpha * 256.0).trunc_i32().to_u32()) }
             }
             o += 1u32
         }
