@@ -76,6 +76,8 @@ pub struct SectionEntry {
 /// Per-function or per-symbol code size inside a [`SizeReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolSize {
+    /// File section containing these bytes.
+    pub section: String,
     /// Resolved symbol name or fallback label (e.g., `func[2]`).
     pub name: String,
     /// Byte size.
@@ -116,6 +118,7 @@ impl SizeReport {
             .functions
             .iter()
             .map(|f| SymbolSize {
+                section: "code".to_string(),
                 name: f
                     .name
                     .clone()
@@ -152,7 +155,7 @@ impl SizeReport {
             gzip_bytes: None,
             code_bytes: report.text_bytes,
             sections,
-            functions: Vec::new(),
+            functions: report.functions.clone(),
         }
     }
 }
@@ -200,7 +203,9 @@ pub fn build_byte_ledger(
     let mut accounted = 0u64;
 
     if !report.functions.is_empty() {
+        let mut attributed = BTreeMap::<&str, u64>::new();
         for f in &report.functions {
+            *attributed.entry(&f.section).or_default() += f.bytes;
             let (attribution, reason) = match attribution_map.get(&f.name) {
                 Some(pkg) => (pkg.clone(), "reachable symbol".to_string()),
                 None if f.name.starts_with("func[") => {
@@ -211,27 +216,31 @@ pub fn build_byte_ledger(
             accounted = accounted.saturating_add(f.bytes);
             entries.push(ByteLedgerEntry {
                 target: report.kind.as_str().to_string(),
-                section: if report.kind == SizeKind::Wasm {
-                    "code".to_string()
-                } else {
-                    ".text".to_string()
-                },
+                section: f.section.clone(),
                 linked_bytes: f.bytes,
                 attribution,
                 consumer: f.name.clone(),
                 reason,
             });
         }
-        // Account for non-code sections explicitly so totals reconcile.
+        // Native symbols can live in arbitrary executable sections. Only
+        // charge bytes not already attributed above, including linker padding.
         for s in &report.sections {
-            if s.name == "code" || s.name == ".text" {
+            if report.kind == SizeKind::Wasm && s.name == "code" {
                 continue;
             }
-            accounted = accounted.saturating_add(s.bytes);
+            let remaining = attributed.entry(&s.name).or_default();
+            let used = (*remaining).min(s.bytes);
+            *remaining -= used;
+            let bytes = s.bytes - used;
+            if bytes == 0 {
+                continue;
+            }
+            accounted = accounted.saturating_add(bytes);
             entries.push(ByteLedgerEntry {
                 target: report.kind.as_str().to_string(),
                 section: s.name.clone(),
-                linked_bytes: s.bytes,
+                linked_bytes: bytes,
                 attribution: attribution_map
                     .get(&s.name)
                     .cloned()

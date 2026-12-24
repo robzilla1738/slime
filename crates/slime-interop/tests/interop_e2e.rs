@@ -988,8 +988,8 @@ fn decimal_byte_budget_ledger_and_size_diff() {
             SectionEntry { name: "data".to_string(), bytes: 199_900 },
         ],
         functions: vec![
-            SymbolSize { name: "step".to_string(), bytes: 500_000 },
-            SymbolSize { name: "draw".to_string(), bytes: 300_000 },
+            SymbolSize { section: "code".into(), name: "step".to_string(), bytes: 500_000 },
+            SymbolSize { section: "code".into(), name: "draw".to_string(), bytes: 300_000 },
         ],
     };
     let r_new = SizeReport {
@@ -1001,8 +1001,8 @@ fn decimal_byte_budget_ledger_and_size_diff() {
             SectionEntry { name: "data".to_string(), bytes: 199_900 },
         ],
         functions: vec![
-            SymbolSize { name: "step".to_string(), bytes: 500_001 },
-            SymbolSize { name: "draw".to_string(), bytes: 300_000 },
+            SymbolSize { section: "code".into(), name: "step".to_string(), bytes: 500_001 },
+            SymbolSize { section: "code".into(), name: "draw".to_string(), bytes: 300_000 },
         ],
         ..r_old.clone()
     };

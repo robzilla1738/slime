@@ -263,11 +263,11 @@ fn size_why_report_enforces_exact_partition_and_rejects_double_counting() {
             SectionEntry { name: "code".to_string(), bytes: 10_008 },
         ],
         functions: vec![
-            SymbolSize { name: "slime_app_step".to_string(), bytes: 3_575 },
-            SymbolSize { name: "order_policy__decide".to_string(), bytes: 1_200 },
-            SymbolSize { name: "__slime_alloc".to_string(), bytes: 420 },
-            SymbolSize { name: "step_game".to_string(), bytes: 3_200 },
-            SymbolSize { name: "func[9]".to_string(), bytes: 1_613 },
+            SymbolSize { section: "code".into(), name: "slime_app_step".to_string(), bytes: 3_575 },
+            SymbolSize { section: "code".into(), name: "order_policy__decide".to_string(), bytes: 1_200 },
+            SymbolSize { section: "code".into(), name: "__slime_alloc".to_string(), bytes: 420 },
+            SymbolSize { section: "code".into(), name: "step_game".to_string(), bytes: 3_200 },
+            SymbolSize { section: "code".into(), name: "func[9]".to_string(), bytes: 1_613 },
         ],
     };
 
