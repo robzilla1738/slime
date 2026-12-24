@@ -385,3 +385,58 @@ pub fn p2(x: i32) -> i32 {
     let names = (0..3).map(|i| format!("p{i}")).collect();
     compare("pow", m, names, cases, 0).expect("powers across backends");
 }
+
+#[test]
+fn scalar_math_across_backends() {
+    // x/16 inputs are exact. Compare truncated results after scaling, excluding
+    // only transcendental inputs within 0.01 of an integer truncation boundary.
+    let mut src = String::new();
+    let mut names = Vec::new();
+    let mut cases = Vec::new();
+    for bits in [32, 64] {
+        for (which, expr) in [
+            "exp(t)",
+            "log(t + 2.0)",
+            "tan(t)",
+            "atan2(t, -1.0)",
+            "step(0.25, t)",
+            "smoothstep(-1.0, 1.0, t)",
+            "t.exp()",
+            "(t + 2.0).log()",
+            "t.tan()",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let i = names.len();
+            names.push(format!("p{i}"));
+            writeln!(src, "pub fn p{i}(x: i32) -> i32 {{ let t = x.to_f{bits}() / 16.0f{bits}\n ({expr} * 1024.0f{bits}).trunc_i32() }}").expect("source");
+            for x in -20..=20 {
+                let t = x as f64 / 16.0;
+                let value = match which {
+                    0 | 6 => t.exp(),
+                    1 | 7 => (t + 2.0).ln(),
+                    2 | 8 => t.tan(),
+                    3 => t.atan2(-1.0),
+                    4 => {
+                        if t >= 0.25 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => {
+                        let u = ((1.0 + t) / 2.0).clamp(0.0, 1.0);
+                        3.0 * u * u - 2.0 * u * u * u
+                    }
+                } * 1024.0;
+                if matches!(which, 4 | 5) || (value - value.round()).abs() >= 0.01 {
+                    cases.push((i, x, value as i32));
+                }
+            }
+        }
+    }
+    let mut m = compile_to_mir("scalar_math", &src).expect("lower scalar math");
+    verify_all(&mut m).expect("verify math");
+    compare("scalar_math", m, names, cases, 0).expect("scalar math parity");
+}

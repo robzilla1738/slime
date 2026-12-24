@@ -1,0 +1,53 @@
+@export
+pub fn run_exp32(x: f32) -> f32 { exp(x) }
+
+@export
+pub fn method_exp32(x: f32) -> f32 { x.exp() }
+
+@export
+pub fn run_log32(x: f32) -> f32 { log(x) }
+
+@export
+pub fn method_log32(x: f32) -> f32 { x.log() }
+
+@export
+pub fn run_tan32(x: f32) -> f32 { tan(x) }
+
+@export
+pub fn method_tan32(x: f32) -> f32 { x.tan() }
+
+@export
+pub fn run_atan232(y: f32, x: f32) -> f32 { atan2(y, x) }
+
+@export
+pub fn run_step32(a: f32, x: f32) -> f32 { step(a, x) }
+
+@export
+pub fn run_smoothstep32(a: f32, b: f32, x: f32) -> f32 { smoothstep(a, b, x) }
+
+@export
+pub fn run_exp64(x: f64) -> f64 { exp(x) }
+
+@export
+pub fn method_exp64(x: f64) -> f64 { x.exp() }
+
+@export
+pub fn run_log64(x: f64) -> f64 { log(x) }
+
+@export
+pub fn method_log64(x: f64) -> f64 { x.log() }
+
+@export
+pub fn run_tan64(x: f64) -> f64 { tan(x) }
+
+@export
+pub fn method_tan64(x: f64) -> f64 { x.tan() }
+
+@export
+pub fn run_atan264(y: f64, x: f64) -> f64 { atan2(y, x) }
+
+@export
+pub fn run_step64(a: f64, x: f64) -> f64 { step(a, x) }
+
+@export
+pub fn run_smoothstep64(a: f64, b: f64, x: f64) -> f64 { smoothstep(a, b, x) }

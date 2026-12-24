@@ -146,3 +146,45 @@ fn generated_records_and_tagged_values_preserve_layout() {
     "#,
     );
 }
+
+#[test]
+fn math_builtins_use_their_operands_in_freestanding_wasm() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/functions.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const {instance,module} = await WebAssembly.instantiate(fs.readFileSync('functions.wasm'));
+        const e = instance.exports;
+        assert.deepEqual(WebAssembly.Module.imports(module),[]);
+        for (const bits of [32,64]) {
+            const cast = bits===32 ? Math.fround : Number;
+            const eps = bits===32 ? 2**-23 : Number.EPSILON;
+            const probe = (op, ...args) => {
+                const xs = args.map(cast);
+                const want = cast(Math[op](...xs));
+                const actual = e['run_'+op+bits](...xs);
+                const label = op+bits+'('+xs+') wanted '+want+' got '+actual;
+                if (!Number.isFinite(want) || want===0) assert.equal(actual,want,label);
+                else assert.ok(Math.abs(actual-want)<=Math.max(3*eps*Math.abs(want),bits===32?2**-149:Number.MIN_VALUE),label);
+                if (xs.length===1) assert.equal(e['method_'+op+bits](...xs),actual,label);
+            };
+            const edges=[0,-0,1,-1,2,-2,Infinity,-Infinity,NaN,1e-40,Number.MIN_VALUE,1e30,1e300];
+            for (const x of edges) for (const y of edges) probe('atan2',y,x);
+            for (const x of [...edges,-100,-745,710,Math.PI/2,-1e15,...Array.from({length:501},(_,i)=>(i-250)/17)]) {
+                for (const op of ['exp','log','tan']) probe(op,x);
+            }
+            const step=e['run_step'+bits], smooth=e['run_smoothstep'+bits];
+            assert.equal(step(2,1),0);
+            assert.equal(step(2,2),1);
+            assert.equal(step(2,3),1);
+            for (const [x,y] of [[-5,0],[0,0],[1,0.15625],[2,0.5],[3,0.84375],[4,1],[6,1]]) {
+                assert.equal(smooth(0,4,x),y);
+                assert.equal(smooth(4,0,x),1-y);
+                assert.equal(smooth(2,2,x),step(2,x));
+            }
+        }
+    "#,
+    );
+}
