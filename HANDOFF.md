@@ -1,5 +1,7 @@
 # Slime v0.3 Session Handoff
 
+> **Resume from the [dev.1 verification log](docs/v0.3-dev1-verification.md).** The tables below describe the original handoff at `65d3a2b`. The active benchmark harness counts full ordering cycles. Clang verified the WASM32 table stride is 48 bytes. The independent freeze review remains open.
+
 > **Date:** 2026-12-23 · **Branch:** `main` · **Previous Stable Release:** `v0.2.0` (`70c5170`)  
 > **Authoritative Roadmap:** [`docs/v0.3-roadmap.md`](docs/v0.3-roadmap.md) (all 22 tickets, Sections 1–13)  
 > **Frozen Methodology & Cost API:** [`docs/v0.3-method.md`](docs/v0.3-method.md) · [`docs/v0.3-cost-api.md`](docs/v0.3-cost-api.md)  
