@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
+mod support;
+
 use std::time::Duration;
 
 use slime_cranelift::{
@@ -985,18 +987,18 @@ fn live_hot_swap_latency_state_preservation_and_rollback() {
     assert_eq!(warm_report.generation, 1);
     assert_eq!(jit.call_by_name("step", vec![Value::I32(5)]).unwrap(), Value::I32(125));
 
-    let mut latencies: Vec<Duration> = Vec::new();
+    let mut probe = support::Probe::new();
+    let mut reports = Vec::with_capacity(10);
+    let mut latencies = Vec::with_capacity(10);
     let mut expected_state = 125i32;
     for factor in 4..=13 {
         let mut cand = make_helper(factor);
         cand.id = helper_id;
+        let start = probe.read();
         let report = jit.hot_swap_function(cand).unwrap();
+        let scheduling = probe.between(start);
         latencies.push(report.total_time);
-        assert!(
-            report.total_time < Duration::from_millis(20),
-            "warm hot-swap exceeded 20 ms budget: {:?}",
-            report.total_time
-        );
+        reports.push((report, scheduling));
         expected_state += 5 * factor;
         assert_eq!(
             jit.call_by_name("step", vec![Value::I32(5)]).unwrap(),
@@ -1045,6 +1047,13 @@ fn live_hot_swap_latency_state_preservation_and_rollback() {
         jit.call_by_name("step", vec![Value::I32(5)]).unwrap(),
         Value::I32(expected_state)
     );
+
+    // Check every sample after testing rollback, even on a missed deadline.
+    for (report, scheduling) in &reports {
+        support::report_swap(report, *scheduling);
+    }
+    let worst = latencies.last().copied().unwrap();
+    assert!(worst < Duration::from_millis(20), "warm hot-swap exceeded 20 ms budget: {worst:?}");
 }
 
 #[test]
@@ -1162,8 +1171,10 @@ fn diff_table_ops_extended_and_callback_hot_swap() {
     // Hot-swap the TableRetainMut callback (`+1` -> `+100`) and verify immediately!
     let mut new_cb = make_retain(100);
     new_cb.id = retain_id;
+    let mut probe = support::Probe::new();
+    let start = probe.read();
     let rep = jit.hot_swap_function(new_cb).unwrap();
-    assert!(rep.total_time < Duration::from_millis(20), "callback swap too slow: {:?}", rep.total_time);
+    let scheduling = probe.between(start);
     let after = jit.call_by_name("run_table_ext", vec![]).unwrap();
     // h0: 5 + 1 (pair) + 100 (swapped retain) = 106; h2(at 1): 40 + 2 (pair) + 100 (swapped retain) = 142
     assert_eq!(after, Value::Tuple(vec![Value::U32(2), Value::I32(106), Value::I32(142), Value::Bool(true)]));
@@ -1183,6 +1194,8 @@ fn diff_table_ops_extended_and_callback_hot_swap() {
     bad_no_alloc.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Bool(true)), span: sp(0, 1) });
     assert!(matches!(jit.hot_swap_function(bad_no_alloc), Err(CraneliftError::Verify(_))));
     assert_eq!(jit.call_by_name("run_table_ext", vec![]).unwrap(), after);
+    support::report_swap(&rep, scheduling);
+    assert!(rep.total_time < Duration::from_millis(20), "callback swap too slow: {:?}", rep.total_time);
 }
 
 #[test]

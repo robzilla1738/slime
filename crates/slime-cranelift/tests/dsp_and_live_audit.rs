@@ -3,6 +3,8 @@
 //! Ticket 11: Real 48 kHz polyphonic DSP callback deadline audit & live-edit
 //! latency benchmark suite (`p50`/`p95`/`p99`/worst, zero allocations, rollback).
 
+mod support;
+
 use std::time::{Duration, Instant};
 
 use slime_cranelift::{CraneliftError, HostArg, JitOptions, LiveSession, VerifyMode};
@@ -357,6 +359,7 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
     let alloc_before = jit.alloc_count();
     // Report all three block sizes and exercise edits even on a noisy host.
     // Every measured miss still fails the audit, regardless of block size.
+    let mut probe = support::Probe::new();
     let mut total_underruns = 0;
     for frames in [64usize, 128, 256] {
         let budget = Duration::from_secs_f64((frames as f64) / (SAMPLE_RATE as f64));
@@ -376,10 +379,16 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
         let mut samples = Vec::with_capacity(300);
         let mut underruns = 0usize;
         let mut last_peak = 0.0f32;
-        for _ in 0..300 {
+        let mut slowest = (0, Duration::ZERO, None);
+        for index in 0..300 {
+            let start = probe.read();
             let t0 = Instant::now();
             let peak_v = jit.call_with_host_args(render_id, &mut args, &mut caps).unwrap();
             let dt = t0.elapsed();
+            let scheduling = probe.between(start);
+            if dt > slowest.1 {
+                slowest = (index, dt, scheduling);
+            }
             if dt > budget {
                 underruns += 1;
             }
@@ -405,6 +414,9 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
             underruns,
             last_peak
         );
+        if let Some((wait, slices)) = slowest.2 {
+            eprintln!("slowest {frames}f callback index={} scheduler wait={wait:?} slices={slices}", slowest.0);
+        }
         total_underruns += underruns;
         assert!(last_peak > 0.0, "DSP callback produced silent output");
     }
@@ -427,15 +439,22 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
     let mut compile_durs = Vec::with_capacity(25);
     let mut swap_durs = Vec::with_capacity(25);
     let mut total_durs = Vec::with_capacity(25);
+    let mut reports = Vec::with_capacity(25);
     for i in 0..25u32 {
         let gain = 0.5 + (i as f32) * 0.02;
         let mut cand = build_soft_clip_fn(gain);
         cand.id = soft_clip_id;
+        let start = probe.read();
         let rep = jit.hot_swap_function(cand).unwrap();
+        let scheduling = probe.between(start);
         verify_durs.push(rep.verify_time);
         compile_durs.push(rep.compile_time);
         swap_durs.push(rep.swap_time);
         total_durs.push(rep.total_time);
+        reports.push((rep, scheduling));
+    }
+    for (report, scheduling) in &reports {
+        support::report_swap(report, *scheduling);
     }
     verify_durs.sort();
     compile_durs.sort();
