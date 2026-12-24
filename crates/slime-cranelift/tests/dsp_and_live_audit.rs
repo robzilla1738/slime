@@ -355,6 +355,9 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
 
     // 1. Real-time DSP block deadline audit across 64, 128, and 256 frames at 48 kHz.
     let alloc_before = jit.alloc_count();
+    // Report all three block sizes and exercise edits even on a noisy host.
+    // Every measured miss still fails the audit, regardless of block size.
+    let mut total_underruns = 0;
     for frames in [64usize, 128, 256] {
         let budget = Duration::from_secs_f64((frames as f64) / (SAMPLE_RATE as f64));
         let mut args = [
@@ -402,7 +405,7 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
             underruns,
             last_peak
         );
-        assert_eq!(underruns, 0, "DSP underrun detected at {} frames (worst={:?} > budget={:?})", frames, worst, budget);
+        total_underruns += underruns;
         assert!(last_peak > 0.0, "DSP callback produced silent output");
     }
     assert_eq!(jit.alloc_count(), alloc_before, "DSP callbacks must perform zero allocations");
@@ -446,11 +449,7 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
         ms(percentile(&compile_durs, 0.50)),
         ms(percentile(&swap_durs, 0.50)),
     );
-    assert!(
-        percentile(&total_durs, 0.95) < Duration::from_millis(20),
-        "p95 live body edit exceeded 20 ms budget: {:?}",
-        percentile(&total_durs, 0.95)
-    );
+    let edit_p95 = percentile(&total_durs, 0.95);
 
     // 4. Failed / incompatible ABI edits (n=10): verify rejection latency + prior working DSP preserved.
     let expected_after_good = jit.call_by_name("soft_clip", vec![Value::F32(0.5)]).unwrap();
@@ -494,6 +493,10 @@ fn ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit() {
     ];
     let peak = jit.call_with_host_args(render_id, &mut check_args, &mut caps).unwrap();
     assert!(matches!(peak, Value::F32(p) if p.is_finite() && p > 0.0));
+    assert!(
+        total_underruns == 0 && edit_p95 < Duration::from_millis(20),
+        "DSP underruns: {total_underruns}/900 (required 0), live body edit p95: {edit_p95:?} (required < 20 ms)"
+    );
 }
 
 #[test]
