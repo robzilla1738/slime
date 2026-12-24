@@ -159,13 +159,21 @@ fn slice_context_coerces_each_selected_array_before_joining() {
         let mut mir = compile_to_mir_for_target("views", source, BuildProfile::Release, width)
             .expect("lower");
         verify_all(&mut mir).expect("verify");
+        check_llvm_branches(&mir, width);
         let mut vm = Vm::new(&mir);
         let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
         for (name, left, right) in [("go", 2, 3), ("selected", 255, 5), ("empty", 0, 1)] {
             for (on, result) in [(true, left), (false, right)] {
                 let args = vec![Value::Bool(on)];
-                assert_eq!(vm.call_by_name(name, args.clone()), Ok(Value::U32(result)), "{name}");
-                assert_eq!(jit.call_by_name(name, args).expect(name), Value::U32(result));
+                assert_eq!(
+                    vm.call_by_name(name, args.clone()),
+                    Ok(Value::U32(result)),
+                    "{name}"
+                );
+                assert_eq!(
+                    jit.call_by_name(name, args).expect(name),
+                    Value::U32(result)
+                );
             }
         }
     }
@@ -173,14 +181,61 @@ fn slice_context_coerces_each_selected_array_before_joining() {
 
 #[test]
 fn conditional_views_require_a_shared_slice_context_and_live_storage() {
-    for source in [
-        "fn bad(b: bool) { let x = if b { [1u8] } else { [2u8, 3u8] } }",
-        "fn bad(b: bool) { let x: [u8] = if b { [1u8] } else { [2u32] } }",
-        "fn bad(b: bool) -> [u8] { if b { [1u8] } else { [2u8, 3u8] } }",
-        "fn bad(b: bool) -> u8 { let mut a = [1u8]; let v: [u8] = if b { [1u8, 2u8] } else { a }; a[0] = 4u8; v[0] }",
-        "fn use_both(x: [u8], mut a: [u8]) {} fn bad(b: bool) { let mut a = [1u8]; use_both(if b { a } else { [2u8, 3u8] }, mut a) }",
-        "fn write(mut a: [u8]) { a[0] = 5u8 } fn bad(b: bool) { write(mut if b { [1u8] } else { [1u8, 2u8] }) }",
+    for (source, code) in [
+        ("fn bad(b: bool) { let x = if b { [1u8] } else { [2u8, 3u8] } }", "E0301"),
+        ("fn bad(b: bool) { let x: [u8] = if b { [1u8] } else { [2u32] } }", "E0301"),
+        ("fn bad(b: bool) -> [u8] { if b { [1u8] } else { [2u8, 3u8] } }", "E0409"),
+        ("fn bad(b: bool) -> u8 { let mut a = [1u8]; let v: [u8] = if b { [1u8, 2u8] } else { a }; a[0] = 4u8; v[0] }", "E0409"),
+        ("fn use_both(x: [u8], mut a: [u8]) {} fn bad(b: bool) { let mut a = [1u8]; use_both(if b { a } else { [2u8, 3u8] }, mut a) }", "E0404"),
+        ("fn write(mut a: [u8]) { a[0] = 5u8 } fn bad(b: bool) { write(mut if b { [1u8] } else { [1u8, 2u8] }) }", "E0405"),
     ] {
-        slime_lower::compile_source(source).expect_err(source);
+        let errors = slime_lower::compile_source(source).expect_err(source);
+        assert!(errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == code)), "{source} {errors:?}");
     }
+}
+
+fn check_llvm_branches(mir: &slime_mir::Module, width: PointerWidth) {
+    use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+    use std::process::Command;
+
+    let wasm = width == PointerWidth::W32;
+    let opts = CodegenOptions {
+        target: if wasm { Target::Wasm32 } else { Target::Native },
+        opt_level: OptLevel::O3,
+        wasm_exports: ["go", "selected", "empty"].map(String::from).into(),
+        ..Default::default()
+    };
+    let ir = emit_module(mir, &opts).expect("emit LLVM");
+    let path = std::env::temp_dir().join(format!("apex_views_{}", std::process::id()));
+    let output = if wasm {
+        let obj = compile_wasm(&ir.llvm_ir, &path.with_extension("wasm"), &opts).expect("Wasm");
+        let check = r#"
+            const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+            const e = new WebAssembly.Instance(m).exports;
+            require("node:assert/strict").deepEqual(
+                [e.go(1), e.go(0), e.selected(1), e.selected(0), e.empty(1), e.empty(0)],
+                [2, 3, 255, 5, 0, 1]);
+        "#;
+        Command::new("node")
+            .arg("-e")
+            .arg(check)
+            .arg(obj.path)
+            .output()
+    } else {
+        let harness = r#"
+            extern unsigned go(_Bool), selected(_Bool), empty(_Bool);
+            int main(void) {
+                return go(1)!=2 || go(0)!=3 || selected(1)!=255 || selected(0)!=5 ||
+                    empty(1)!=0 || empty(0)!=1;
+            }
+        "#;
+        let bin = compile_native(&ir.llvm_ir, &path, &opts, Some(harness)).expect("native");
+        Command::new(bin.path).output()
+    }
+    .expect("run compiled branches");
+    assert!(
+        output.status.success(),
+        "{width:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
