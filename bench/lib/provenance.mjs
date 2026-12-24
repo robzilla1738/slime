@@ -118,7 +118,7 @@ export function sidecarPathForBin(binPath) {
  * and resolves the exact executable from Cargo's JSON build messages.
  */
 export function buildSlimeCliFromSource(repoRoot, { profile = "release", gitInfo }) {
-  const args = ["build", "-p", "slime-cli", "--message-format=json"];
+  const args = ["build", "--locked", "-p", "slime-cli", "--message-format=json"];
   if (profile === "release") {
     args.push("--release");
   } else if (profile !== "debug") {

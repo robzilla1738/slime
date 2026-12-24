@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   collectHostEnvironment,
+  inspectGitProvenance,
   ProvenanceError,
   resolveAndVerifySlimeCli,
 } from "./lib/provenance.mjs";
@@ -37,6 +38,7 @@ function parseCliArgs(argv) {
     profile: "release", // release | debug
     rebuild: true,
     slimeBin: null,
+    compilerRoot: repoRoot,
     expectedRev: null,
     expectedTreeSha: null,
     expectedSha256: null,
@@ -55,6 +57,7 @@ function parseCliArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--suite" && i + 1 < argv.length) opts.suite = argv[++i];
+    else if (a === "--compiler-root" && i + 1 < argv.length) opts.compilerRoot = fs.realpathSync(argv[++i]);
     else if (a === "--profile" && i + 1 < argv.length) opts.profile = argv[++i];
     else if (a === "--rebuild") opts.rebuild = true;
     else if (a === "--no-rebuild") opts.rebuild = false;
@@ -80,7 +83,7 @@ function parseCliArgs(argv) {
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node bench/run_benchmarks.mjs [--suite legacy|v03|all] [--profile release|debug] " +
-          "[--rebuild|--no-rebuild] [--slime-bin PATH] [--expected-rev SHA] [--expected-sha256 HEX] " +
+          "[--compiler-root CHECKOUT] [--rebuild|--no-rebuild] [--slime-bin PATH] [--expected-rev SHA] [--expected-sha256 HEX] " +
           "[--publish] [--archive] [--dev-scratch] [--blocks N] [--warmup N] [--warm-reps N] " +
           "[--out-dir DIR] [--full-strata] [--skip-jit]",
       );
@@ -309,7 +312,11 @@ function main() {
   const contractManifest = verifyContractManifest(repoRoot);
 
   // Enforce Ticket 01 provenance gates.
-  const provenance = resolveAndVerifySlimeCli(repoRoot, {
+  const harness = inspectGitProvenance(repoRoot);
+  if (harness.git_dirty && (opts.publish || !opts.allowDirty)) {
+    throw new ProvenanceError("DIRTY_WORKTREE", "benchmark harness has uncommitted inputs");
+  }
+  const provenance = resolveAndVerifySlimeCli(opts.compilerRoot, {
     profile: opts.profile,
     rebuild: opts.rebuild,
     slimeBin: opts.slimeBin,
@@ -320,7 +327,8 @@ function main() {
     allowDirty: opts.allowDirty,
   });
 
-  const host = collectHostEnvironment(repoRoot);
+  provenance.harness = harness;
+  const host = collectHostEnvironment(opts.compilerRoot);
   const tsStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const runId = `${tsStamp}-${provenance.git.git_rev_short}`;
 
@@ -329,13 +337,15 @@ function main() {
     ? path.resolve(opts.outDir)
     : path.join(os.tmpdir(), "slime_v03_runs", runId);
 
-  // Refuse writing directly inside repo unless --archive & publishable.
-  const relOut = path.relative(repoRoot, outDir);
-  const insideRepo = !relOut.startsWith("..") && !path.isAbsolute(relOut);
-  if (insideRepo && !provenance.publishable) {
+  // Stage trials outside both trees. --archive copies completed evidence afterwards.
+  const insideRepo = [repoRoot, opts.compilerRoot].some((root) => {
+    const rel = path.relative(root, outDir);
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  });
+  if (insideRepo) {
     throw new ProvenanceError(
       "UNPUBLISHABLE_IN_TREE",
-      `refusing to write non-publishable output inside source tree (${outDir}); use /tmp/slime_v03_runs/...`,
+      `refusing to write ordinary benchmark output inside source tree (${outDir}); use /tmp/slime_v03_runs/...`,
     );
   }
   fs.mkdirSync(outDir, { recursive: true });
@@ -666,7 +676,7 @@ function main() {
         "--nocapture",
       ];
       invocations.push({ kind: "jit_audit", argv: ["cargo", ...jitCmd] });
-      const jitRes = spawnSync("cargo", jitCmd, { cwd: repoRoot, encoding: "utf8" });
+      const jitRes = spawnSync("cargo", jitCmd, { cwd: opts.compilerRoot, encoding: "utf8" });
       if (jitRes.status !== 0) {
         throw new Error(`Cranelift DSP audit failed:\n${jitRes.stdout}\n${jitRes.stderr}`);
       }
@@ -691,7 +701,15 @@ function main() {
     }
 
     trialStream.end();
-    // Ensure stream is flushed synchronously via fs.fsyncSync/close check; writeFileSync for manifest.
+    // Reject changes during compilation or timing, including a checkout switch.
+    if (opts.publish) {
+      for (const [root, before] of [[repoRoot, harness], [opts.compilerRoot, provenance.git]]) {
+        const after = inspectGitProvenance(root);
+        if (after.git_dirty || after.git_rev !== before.git_rev) {
+          throw new ProvenanceError("SOURCE_CHANGED", `source changed during run in ${root}`);
+        }
+      }
+    }
     const manifest = {
       schema_version: 2,
       contract_revision: CONTRACT_REVISION,
