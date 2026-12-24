@@ -7,6 +7,19 @@ struct ProbeError: Error, CustomStringConvertible {
 }
 
 struct Manifest: Decodable {
+    struct Entry: Decodable {
+        let source_name: String
+        let shader_name: String
+        let stage: String
+    }
+    let entry_points: [Entry]
+
+    func entry(_ source: String, stage: String) throws -> String {
+        let matches = entry_points.filter { $0.source_name == source && $0.stage == stage }
+        guard matches.count == 1 else { throw ProbeError("Expected one entry for \(source)") }
+        return matches[0].shader_name
+    }
+
     struct Resource: Decodable {
         let name: String
         let group: Int
@@ -29,8 +42,10 @@ func probe(_ directory: String) throws {
     }
     let library = try device.makeLibrary(source: source, options: nil)
     let descriptor = MTLRenderPipelineDescriptor()
-    descriptor.vertexFunction = library.makeFunction(name: "cover")
-    descriptor.fragmentFunction = library.makeFunction(name: "readback")
+    let vertexName = try manifest.entry("cover", stage: "vertex")
+    let fragmentName = try manifest.entry("readback", stage: "fragment")
+    descriptor.vertexFunction = library.makeFunction(name: vertexName)
+    descriptor.fragmentFunction = library.makeFunction(name: fragmentName)
     descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
     let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
     func texture(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> MTLTexture {
@@ -70,7 +85,7 @@ func probe(_ directory: String) throws {
     let ordered = manifest.resources.sorted { ($0.group, $0.binding) < ($1.group, $1.binding) }
     var ti = 0, si = 0
     for r in ordered {
-        guard r.entries == ["readback"] else { throw ProbeError("Unexpected use of \(r.name)") }
+        guard r.entries == [fragmentName] else { throw ProbeError("Unexpected use of \(r.name)") }
         switch (r.name, r.kind) {
         case ("image", "texture2d<float>"), ("depth", "depth_texture2d"):
             draw.setFragmentTexture(r.name == "image" ? image : depth, index: ti)

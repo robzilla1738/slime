@@ -18,9 +18,16 @@ try {
   const module = device.createShaderModule({ code });
   const info = await module.getCompilationInfo();
   assert.deepEqual(info.messages.filter(m => m.type === "error").map(m => m.message), []);
+  const { resources, entry_points } = JSON.parse(read("manifest.json"));
+  function entry(source, stage) {
+    const names = entry_points.filter(e => e.source_name === source && e.stage === stage);
+    assert.equal(names.length, 1, source);
+    return names[0].shader_name;
+  }
+  const fragmentName = entry("readback", "fragment");
   const pipeline = await device.createRenderPipelineAsync({
-    layout: "auto", vertex: { module, entryPoint: "cover" },
-    fragment: { module, entryPoint: "readback", targets: [{format: "rgba8unorm"}] },
+    layout: "auto", vertex: { module, entryPoint: entry("cover", "vertex") },
+    fragment: { module, entryPoint: fragmentName, targets: [{format: "rgba8unorm"}] },
   });
   const { GPUTextureUsage: T, GPUBufferUsage: B, GPUMapMode } = globals;
   const make = (format, usage) => device.createTexture({ size: [2, 1], format, usage });
@@ -35,10 +42,9 @@ try {
     compare_depth: device.createSampler({compare: "less-equal"}),
   };
   const groups = [];
-  const { resources } = JSON.parse(read("manifest.json"));
   assert.equal(resources.length, 4);
   for (const { name, entries, group, binding } of resources) {
-    assert.deepEqual(entries, ["readback"]);
+    assert.deepEqual(entries, [fragmentName]);
     assert(Object.hasOwn(objects, name), name);
     (groups[group] ??= []).push({binding, resource: objects[name]});
   }
