@@ -12,7 +12,12 @@ impl Checker<'_> {
     ) -> Option<Ty> {
         let index = Ty::Int(IntTy::Usize);
         let (params, result, write) = match receiver {
-            Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::VecList(_) | Ty::Map(..) | Ty::String) => {
+            Ty::TypeRef(ty)
+                if matches!(
+                    ty.as_ref(),
+                    Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String
+                ) =>
+            {
                 let mut infer = |arg: &Ty| {
                     if *arg == Ty::Error {
                         self.tctx.fresh(InferKind::General)
@@ -22,6 +27,7 @@ impl Checker<'_> {
                 };
                 let ty = match ty.as_ref() {
                     Ty::VecList(t) => Ty::VecList(Box::new(infer(t))),
+                    Ty::Set(k) => Ty::Set(Box::new(infer(k))),
                     Ty::Map(k, v) => Ty::Map(Box::new(infer(k)), Box::new(infer(v))),
                     _ => Ty::String,
                 };
@@ -33,11 +39,13 @@ impl Checker<'_> {
                 };
                 (params, ty, false)
             }
-            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "len" => (vec![], index, false),
-            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "is_empty" => {
+            Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String if method == "len" => {
+                (vec![], index, false)
+            }
+            Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String if method == "is_empty" => {
                 (vec![], Ty::Bool, false)
             }
-            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "clear" => {
+            Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String if method == "clear" => {
                 (vec![], Ty::Unit, true)
             }
             Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
@@ -55,23 +63,31 @@ impl Checker<'_> {
                 (vec![], Ty::Slice(Box::new(Ty::Int(IntTy::U8))), false)
             }
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
-            Ty::Map(k, v) => {
+            Ty::Map(k, _) | Ty::Set(k) => {
                 if !matches!(
                     self.tctx.resolve(k),
                     Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Infer(_) | Ty::Error
                 ) {
                     self.diagnostics.push(
-                        Diagnostic::error("unsupported ordered map key")
+                        Diagnostic::error("unsupported collection key")
                             .with_code("E0301")
                             .with_primary(base.span, "use an integer, bool or char key"),
                     );
                 }
-                match method {
-                    "insert" => (vec![*k.clone(), *v.clone()], Ty::Unit, true),
-                    "get" => (vec![*k.clone()], Ty::Option(v.clone()), false),
-                    "contains_key" => (vec![*k.clone()], Ty::Bool, false),
-                    "remove" | "swap_remove" => (vec![*k.clone()], Ty::Option(v.clone()), true),
-                    _ => return None,
+                if let Ty::Map(_, v) = receiver {
+                    match method {
+                        "insert" => (vec![*k.clone(), *v.clone()], Ty::Unit, true),
+                        "get" => (vec![*k.clone()], Ty::Option(v.clone()), false),
+                        "contains_key" => (vec![*k.clone()], Ty::Bool, false),
+                        "remove" | "swap_remove" => (vec![*k.clone()], Ty::Option(v.clone()), true),
+                        _ => return None,
+                    }
+                } else {
+                    match method {
+                        "contains" => (vec![*k.clone()], Ty::Bool, false),
+                        "insert" | "remove" | "swap_remove" => (vec![*k.clone()], Ty::Bool, true),
+                        _ => return None,
+                    }
                 }
             }
             _ => return None,

@@ -1029,3 +1029,49 @@ test "encode_utf8_scalar and json escape/unescape surrogate pair round-trip" {
         Ok(_) => { assert false },
     }
 }
+
+/// Count complete scalars. A partial sequence stays in the decoder until
+/// the next chunk. Call finish at EOF to handle a trailing partial scalar.
+@no_alloc
+pub fn count_utf8_chunk(mut decoder: Utf8Decoder, bytes: [u8]) -> Result<usize, Utf8Error> {
+    let mut count = 0usize
+    for i in 0usize..bytes.len() {
+        let mut step = decoder.feed_byte(bytes[i].to_u32())
+        loop {
+            match step {
+                .Codepoint(_) => { count += 1usize },
+                .Invalid(err) => return Err(err),
+                .NeedMore => {},
+            }
+            if !decoder.has_pending_byte() { break }
+            step = decoder.drain_pending()
+        }
+    }
+    Ok(count)
+}
+
+test "UTF-8 chunk and slice validation agree at every split" {
+    let data = [97u8, 195u8, 169u8, 240u8, 159u8, 152u8, 128u8]
+    let Ok(expected) = validate_utf8_slice(data, 0usize, data.len()) else { assert false; return }
+    assert expected == 3usize
+    for k in 0usize..(data.len() + 1usize) {
+        let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
+        let Ok(n) = count_utf8_chunk(mut dec, data[0usize..k]) else { assert false; return }
+        let Ok(m) = count_utf8_chunk(mut dec, data[k..data.len()]) else { assert false; return }
+        assert n + m == expected
+        match dec.finish() { .NeedMore => {}, _ => { assert false } }
+    }
+
+    let invalid = [97u8, 240u8, 159u8]
+    let Err(err) = validate_utf8_slice(invalid, 0usize, invalid.len()) else { assert false; return }
+    for k in 0usize..(invalid.len() + 1usize) {
+        let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
+        let Ok(n) = count_utf8_chunk(mut dec, invalid[0usize..k]) else { assert false; return }
+        let Ok(m) = count_utf8_chunk(mut dec, invalid[k..invalid.len()]) else { assert false; return }
+        assert n + m == 1usize
+        match dec.finish() {
+            .Invalid(e) => { assert e.byte_offset == err.byte_offset },
+            _ => { assert false },
+        }
+    }
+}

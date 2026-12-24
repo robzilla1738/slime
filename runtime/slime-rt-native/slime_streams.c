@@ -3,11 +3,17 @@
  * Strict C11 + POSIX.1-2008 (`-std=c11 -Wall -Wextra -Werror -pedantic`).
  */
 
+#ifdef __APPLE__
+/* Darwin hides rusage.ru_maxrss in strict POSIX mode. */
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "slime_streams.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <time.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -220,7 +226,7 @@ int slime_stream_commit_and_close(SlimeStream *s, int do_fsync) {
         do {
             frc = fsync(s->fd);
         } while (frc < 0 && errno == EINTR);
-        if (frc < 0 && errno != EINVAL && errno != EROFS && errno != ESPIPE) {
+        if (frc < 0) {
             s->last_errno = errno;
             primary = map_errno(errno);
         }
@@ -454,4 +460,71 @@ const char *slime_stream_status_str(int status) {
         case SLIME_STREAM_ERR_COMBINED:    return "combined_primary_and_cleanup_error";
         default:                           return "unknown";
     }
+}
+
+int slime_directory_open(SlimeDirectory *out, const char *path) {
+    if (!out || !path || !*path) return SLIME_STREAM_ERR_INVALID;
+    do {
+        out->handle = opendir(path);
+    } while (!out->handle && errno == EINTR);
+    return out->handle ? SLIME_STREAM_OK : map_errno(errno);
+}
+
+int slime_directory_next(SlimeDirectory *directory, SlimeBytes *name) {
+    if (!directory || !directory->handle || !name) return SLIME_STREAM_ERR_INVALID;
+    name->data = NULL;
+    name->len = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory->handle);
+        if (!entry) {
+            if (errno == EINTR) continue;
+            return errno ? map_errno(errno) : SLIME_STREAM_EOF;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        name->data = (const uint8_t *)entry->d_name;
+        name->len = strlen(entry->d_name);
+        return SLIME_STREAM_OK;
+    }
+}
+
+int slime_directory_close(SlimeDirectory *directory) {
+    if (!directory || !directory->handle) return SLIME_STREAM_ERR_INVALID;
+    DIR *handle = directory->handle;
+    directory->handle = NULL;
+    return closedir(handle) ? map_errno(errno) : SLIME_STREAM_OK;
+}
+
+int slime_process_argument(int argc, char *const argv[], size_t index, SlimeBytes *arg) {
+    if (!arg || argc < 0 || (argc && !argv)) return SLIME_STREAM_ERR_INVALID;
+    arg->data = NULL;
+    arg->len = 0;
+    if (index >= (size_t)argc) return SLIME_STREAM_EOF;
+    if (!argv[index]) return SLIME_STREAM_ERR_INVALID;
+    arg->data = (const uint8_t *)argv[index];
+    arg->len = strlen(argv[index]);
+    return SLIME_STREAM_OK;
+}
+
+int slime_environment_read(const char *name, uint8_t *dst, size_t capacity, size_t *len) {
+    if (!name || !*name || strchr(name, '=') || !len || (!dst && capacity))
+        return SLIME_STREAM_ERR_INVALID;
+    *len = 0;
+    const char *value = getenv(name);
+    if (!value) return SLIME_STREAM_ERR_NOENT;
+    *len = strlen(value);
+    if (*len > capacity) return SLIME_STREAM_ERR_TOO_LONG;
+    if (*len) memcpy(dst, value, *len);
+    return SLIME_STREAM_OK;
+}
+
+int slime_monotonic_ns(uint64_t *out) {
+    if (!out) return SLIME_STREAM_ERR_INVALID;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return map_errno(errno);
+    const uint64_t billion = UINT64_C(1000000000);
+    if (now.tv_sec < 0 || (uint64_t)now.tv_sec > (UINT64_MAX - (uint64_t)now.tv_nsec) / billion)
+        return SLIME_STREAM_ERR_IO;
+    *out = (uint64_t)now.tv_sec * billion + (uint64_t)now.tv_nsec;
+    return SLIME_STREAM_OK;
 }

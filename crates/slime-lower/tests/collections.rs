@@ -5,6 +5,7 @@ use slime_mir::{verify_all, TrapCode};
 use slime_vm::{Value, Vm, VmError};
 
 const SOURCE: &str = r#"
+fn vector_len<T: Copy>(xs: Vec<T>) -> usize { xs.len() }
 fn size(m: Map<u32,u32>) -> usize { m.len() }
 @export("f")
 pub fn f(seed: u32) -> u32 {
@@ -17,7 +18,7 @@ pub fn f(seed: u32) -> u32 {
         s.push_str("a")
     }
     assert(s.len() == 67usize)
-    assert(xs.len() == 64usize)
+    assert(vector_len(xs) == 64usize)
     assert(size(m) == 64usize)
     m.insert(2u32, 400u32)
     assert(m.len() == 64usize)
@@ -124,6 +125,11 @@ fn collection_mutators_require_matching_types_and_exclusive_storage() {
             "E0309",
         ),
         ("let mut a: Vec<u32> = Vec.new(); a.push(false)", "E0301"),
+        ("let mut s: Set<u32> = Set.new(); s.insert(false)", "E0301"),
+        ("let mut s: Set<u32> = Set.new(); s.insert(1u32, 2u32)", "E0309"),
+        ("let s: Set<u32> = Set.new(); s.remove(1u32)", "E0405"),
+        ("let mut s: Set<u32> = Set.new(); for k in s { s.remove(k) }", "E0403"),
+        ("let mut s: Set<u32> = Set.new(); for mut k in s {}", "E0405"),
         ("let mut s = String.new(); s.push_str(9u32)", "E0301"),
         (
             "let mut a: Vec<u32> = Vec.new(); let b = a; a.push(1u32)",
@@ -150,6 +156,7 @@ fn no_alloc_follows_collection_growth_through_calls() {
         "let a: Vec<u32> = Vec.new()",
         "let s = String.new()",
         "let m: Map<u32,u32> = Map.new()",
+        "let s: Set<u32> = Set.new()",
     ] {
         let source = format!("fn helper() {{ {body} }} @no_alloc pub fn run() {{ helper() }}");
         let mut mir = compile_to_mir("effects", &source).expect("lower");
@@ -260,4 +267,57 @@ fn native_and_wasm_lend_contiguous_rows_and_utf8_bytes() {
             assert!(status.success(), "{target:?} {status}");
         }
     }
+}
+
+#[test]
+fn ordered_sets_deduplicate_colliding_keys_and_preserve_iteration_order() {
+    let source = r#"
+fn cardinality(keys: Set<u64>) -> usize { keys.len() }
+pub fn exercise() -> u64 {
+    let mut keys: Set<u64> = Set.with_capacity(0usize)
+    for i in 0u64..64u64 {
+        // All keys have identical halves, hence collide in the folded hash.
+        let key = i * 4294967297u64
+        assert keys.insert(key)
+        assert !keys.insert(key)
+        assert keys.contains(key)
+    }
+    assert cardinality(keys) == 64usize
+    assert keys.remove(4294967297u64)
+    assert !keys.remove(4294967297u64)
+    assert !keys.contains(4294967297u64)
+    let mut expected = 0u64
+    for key in keys {
+        if expected == 1u64 { expected += 1u64 }
+        assert key == expected * 4294967297u64
+        expected += 1u64
+    }
+    assert keys.swap_remove(0u64)
+    keys.clear()
+    assert keys.is_empty()
+    assert keys.insert(42u64)
+    assert keys.contains(42u64)
+    expected
+}
+"#;
+    let mut mir = compile_to_mir("set", source).expect("lower set");
+    verify_all(&mut mir).expect("verify set");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("exercise", vec![]), Ok(Value::U64(64)));
+    assert_eq!(vm.drop_count, 2);
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("jit");
+    assert_eq!(jit.call_by_name("exercise", vec![]).expect("run set"), Value::U64(64));
+    assert_eq!(jit.drop_count(), 2);
+}
+
+#[test]
+fn copy_bounded_containers_reject_owned_storage() {
+    let errors = compile_source(
+        "fn duplicate<T: Copy>(x: T) {} fn bad() { let s = String.new(); duplicate(s) }",
+    )
+    .expect_err("String is not Copy");
+    assert!(
+        errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0318")),
+        "{errors:?}"
+    );
 }

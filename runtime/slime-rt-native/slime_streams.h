@@ -100,6 +100,35 @@ int slime_line_reader_init(
 );
 int slime_line_reader_next(SlimeLineReader *r, SlimeLineView *out);
 
+/* POSIX paths, names, arguments and environment entries are opaque bytes.
+ * Only the NUL terminator is excluded. No text conversion is performed. */
+typedef struct SlimeBytes {
+    const uint8_t *data;
+    size_t len;
+} SlimeBytes;
+
+typedef struct SlimeDirectory {
+    void *handle;
+} SlimeDirectory;
+
+/* Single-owner directory cursor. Excludes "." and "..", preserves OS order.
+ * A name borrows the cursor until the next call to next or close. */
+int slime_directory_open(SlimeDirectory *out, const char *path);
+int slime_directory_next(SlimeDirectory *directory, SlimeBytes *name);
+int slime_directory_close(SlimeDirectory *directory);
+
+/* Borrow argv[index] until the host changes or releases its argument storage.
+ * EOF means the index is beyond the last argument. */
+int slime_process_argument(int argc, char *const argv[], size_t index, SlimeBytes *arg);
+
+/* Copy a value into caller storage without a NUL. A missing variable returns
+ * NOENT. A short buffer returns TOO_LONG, reports the exact required length
+ * and leaves dst unchanged. Do not mutate the environment concurrently. */
+int slime_environment_read(const char *name, uint8_t *dst, size_t capacity, size_t *len);
+
+/* CLOCK_MONOTONIC nanoseconds from an unspecified epoch. */
+int slime_monotonic_ns(uint64_t *out);
+
 /* Process peak resident set size in decimal bytes (0 if unavailable). */
 uint64_t slime_process_peak_rss_bytes(void);
 

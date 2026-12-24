@@ -2500,9 +2500,12 @@ impl<'a> Checker<'a> {
                             .with_help("supply a mutable buffer or use a read-only operation"));
                     }
                 }
-                if matches!(method, "get" | "fill" | "copy_from" | "swap") && !self.tctx.zonk(elem, true).is_copy(self.hir) {
-                    self.diagnostics.push(Diagnostic::error(format!("{method} requires Copy elements"))
-                        .with_code("E0401").with_primary(base.span, "cannot duplicate owned storage"));
+                if matches!(method, "get" | "fill" | "copy_from" | "swap") {
+                    let element = self.tctx.zonk(elem, true);
+                    if !self.copy_proven(&element) {
+                        self.diagnostics.push(Diagnostic::error(format!("{method} requires Copy elements"))
+                            .with_code("E0401").with_primary(base.span, "cannot duplicate owned storage"));
+                    }
                 }
                 let expected = match method {
                     "fill" => *elem.clone(),
@@ -2659,9 +2662,6 @@ impl<'a> Checker<'a> {
                             .with_primary(method_span, "unknown associated function"),
                     );
                     return Ty::Error;
-                }
-                (Ty::Set(_), "new") => {
-                    return Ty::Set(Box::new(self.tctx.fresh(InferKind::General)));
                 }
                 _ => {
                     for a in args {
@@ -3231,9 +3231,9 @@ impl<'a> Checker<'a> {
         let iter_res = self.tctx.resolve(&iter_ty);
         let mut pushed_mut_iter = false;
 
-        if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::String) {
+        if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String) {
             if let Some((mutable, _)) = binders.first() {
-                if *mutable && (binders.len() > 1 || matches!(iter_res, Ty::String)) {
+                if *mutable && (binders.len() > 1 || matches!(iter_res, Ty::String | Ty::Set(_))) {
                     self.diagnostics.push(Diagnostic::error("cannot mutate a collection key, index or UTF-8 byte")
                         .with_code("E0405").with_primary(for_span, "read-only binding"));
                 }
@@ -3301,6 +3301,11 @@ impl<'a> Checker<'a> {
             (Ty::Range(elem) | Ty::Option(elem), 1) => {
                 self.bind_pattern(&binders[0].1, elem);
             }
+            (Ty::Set(k), 1) => self.bind_pattern(&binders[0].1, k),
+            (Ty::Set(_), _) => self.diagnostics.push(
+                Diagnostic::error("expected one set key")
+                    .with_code("E0322").with_primary(for_span, "invalid loop bindings"),
+            ),
             (Ty::Map(k, v), 2) => {
                 self.bind_pattern(&binders[0].1, k);
                 self.bind_pattern(&binders[1].1, v);
@@ -3788,6 +3793,16 @@ impl<'a> Checker<'a> {
         self.diagnostics.push(diag);
     }
 
+    fn copy_proven(&self, ty: &Ty) -> bool {
+        match ty {
+            // Built-in Ord currently admits only integer and boolean keys.
+            Ty::TypeParam(index, _) => self.active_type_param_bounds.get(index).is_some_and(|bounds| {
+                bounds.iter().any(|(id, name, _)| id.is_none() && matches!(name.as_str(), "Copy" | "Ord"))
+            }),
+            _ => ty.is_copy(self.hir),
+        }
+    }
+
     fn verify_trait_bounds(
         &mut self,
         callee_name: &str,
@@ -3805,10 +3820,12 @@ impl<'a> Checker<'a> {
             }
             for (tid_opt, trait_name, bound_span) in bounds {
                 let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
-                if tid_opt.is_none() && !builtin_ord {
+                let builtin_copy = tid_opt.is_none() && trait_name == "Copy";
+                if tid_opt.is_none() && !builtin_ord && !builtin_copy {
                     continue;
                 }
                 let satisfied = match &concrete {
+                    _ if builtin_copy => self.copy_proven(&concrete),
                     Ty::TypeParam(tp_idx, _) => self
                         .active_type_param_bounds
                         .get(tp_idx)
@@ -3837,6 +3854,8 @@ impl<'a> Checker<'a> {
                         .with_secondary(*bound_span, format!("bound `{trait_name}` required here"))
                         .with_help(if builtin_ord {
                             "use an integer or bool key with a total order, or propagate the Ord bound".to_owned()
+                        } else if builtin_copy {
+                            "use a Copy value or propagate the Copy bound".to_owned()
                         } else {
                             format!("implement `impl {trait_name} for {ty_disp} {{ ... }}`")
                         }),

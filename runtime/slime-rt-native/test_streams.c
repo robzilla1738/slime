@@ -13,6 +13,7 @@
 #include "slime_streams.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,65 @@
 static int file_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;
+}
+
+static void check_directory(const char *dir, const char *path) {
+    SlimeDirectory cursor;
+    SlimeBytes name;
+    const char *base = strrchr(path, '/') + 1;
+    assert(slime_directory_open(&cursor, dir) == SLIME_STREAM_OK);
+    int rc, found = 0;
+    while ((rc = slime_directory_next(&cursor, &name)) == SLIME_STREAM_OK) {
+        assert(name.len != 1 || name.data[0] != '.');
+        assert(name.len != 2 || memcmp(name.data, "..", 2));
+        if (name.len == strlen(base) && !memcmp(name.data, base, name.len)) found++;
+    }
+    assert(rc == SLIME_STREAM_EOF && found == 1);
+    assert(slime_directory_close(&cursor) == SLIME_STREAM_OK);
+    assert(slime_directory_next(&cursor, &name) == SLIME_STREAM_ERR_INVALID);
+}
+
+static void check_process(void) {
+    char raw[] = "a\xff";
+    char *args[] = {raw};
+    SlimeBytes arg;
+    assert(slime_process_argument(1, args, 0, &arg) == SLIME_STREAM_OK);
+    assert(arg.len == 2 && !memcmp(arg.data, raw, arg.len));
+    assert(slime_process_argument(1, args, 1, &arg) == SLIME_STREAM_EOF);
+    const char *key = "SLIME_TEST_PROCESS_BYTES";
+    assert(setenv(key, raw, 1) == 0);
+    uint8_t buf[2] = {42, 42};
+    size_t len;
+    assert(slime_environment_read(key, buf, 1, &len) == SLIME_STREAM_ERR_TOO_LONG);
+    assert(len == 2 && buf[0] == 42 && buf[1] == 42);
+    assert(slime_environment_read(key, buf, sizeof(buf), &len) == SLIME_STREAM_OK);
+    assert(len == 2 && !memcmp(buf, raw, len));
+    assert(setenv(key, "", 1) == 0);
+    assert(slime_environment_read(key, NULL, 0, &len) == SLIME_STREAM_OK && len == 0);
+    assert(unsetenv(key) == 0);
+    assert(slime_environment_read(key, buf, sizeof(buf), &len) == SLIME_STREAM_ERR_NOENT);
+    uint64_t first, last;
+    assert(slime_monotonic_ns(&first) == SLIME_STREAM_OK);
+    assert(slime_monotonic_ns(&last) == SLIME_STREAM_OK && last >= first);
+}
+
+static void check_failed_sync(const char *path) {
+    SlimeStream out;
+    int pfds[2];
+    assert(pipe(pfds) == 0);
+    assert(slime_stream_open_fd(&out, pfds[1], 1) == SLIME_STREAM_OK);
+    assert(slime_stream_commit_and_close(&out, 1) != SLIME_STREAM_OK);
+    assert(slime_stream_last_errno(&out) != 0);
+    assert(close(pfds[0]) == 0);
+
+    assert(slime_stream_open_temp_write(&out, path) == SLIME_STREAM_OK);
+    char temp[SLIME_STREAM_PATH_MAX];
+    memcpy(temp, out.temp_path, sizeof(temp));
+    assert(close(out.fd) == 0);
+    assert(slime_stream_commit_and_close(&out, 1) == SLIME_STREAM_ERR_COMBINED);
+    assert(slime_stream_last_errno(&out) == EBADF);
+    assert(slime_stream_cleanup_errno(&out) == EBADF);
+    assert(!file_exists(temp) && !file_exists(path));
 }
 
 int main(int argc, char **argv) {
@@ -83,7 +143,12 @@ int main(int argc, char **argv) {
     assert(slime_line_reader_next(&lr, &v) == SLIME_STREAM_OK);
     assert(v.line_num == 3 && v.len == 6 && memcmp(v.data, "73,-50", 6) == 0);
     assert(slime_stream_close(&in) == SLIME_STREAM_OK);
+    check_directory(dir, path_in);
+    check_process();
     unlink(path_in);
+    SlimeDirectory missing_dir;
+    assert(slime_directory_open(&missing_dir, path_in) == SLIME_STREAM_ERR_NOENT);
+    check_failed_sync(path_in);
 
     /* 3. Cancel temp-file leaves ZERO temp file and ZERO target file! */
     char path_cancel[1024];

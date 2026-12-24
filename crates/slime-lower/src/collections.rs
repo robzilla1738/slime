@@ -1,4 +1,4 @@
-//! Owned sequence storage and insertion-ordered maps. All capacities, growth,
+//! Owned sequence storage and insertion-ordered maps and sets. All capacities, growth,
 //! allocation effects and drops go through MIR's typed table operations.
 use super::*;
 
@@ -152,21 +152,22 @@ impl BodyCtx {
 
 // The bucket table holds one-based dense row indices. Zero denotes an empty
 // slot. Values stay in insertion order when the index grows or a key is updated.
-struct OrderedMap {
+struct OrderedIndex {
     rows: Rows,
     slots: Rows,
     key_ty: Type,
-    value_ty: Type,
 }
 
-impl OrderedMap {
-    fn new(ctx: &mut MirLowerCtx<'_>, at: Place, key_ty: Type, value_ty: Type) -> Self {
-        let elem = Type::Tuple(vec![key_ty.clone(), value_ty.clone()]);
+impl OrderedIndex {
+    fn new(ctx: &mut MirLowerCtx<'_>, at: Place, elem: Type) -> Self {
+        let Type::Tuple(fields) = &elem else {
+            unreachable!("index row")
+        };
+        let key_ty = fields[0].clone();
         Self {
             rows: Rows::new(ctx, elem, at.clone().field(0)),
             slots: Rows::new(ctx, Type::U32, at.field(1)),
             key_ty,
-            value_ty,
         }
     }
 
@@ -293,13 +294,13 @@ impl OrderedMap {
         });
     }
 
-    fn insert(&self, b: &mut BodyCtx, key: Operand, value: Operand, s: MirSpan) {
+    fn insert(&self, b: &mut BodyCtx, key: Operand, value: Option<Operand>, s: MirSpan) -> Operand {
         let (slot, entry) = self.probe(b, key.clone(), s);
         let row = b.value(
             self.rows.elem.clone(),
             Rvalue::Aggregate {
                 kind: AggregateKind::Tuple,
-                operands: vec![key, value],
+                operands: std::iter::once(key).chain(value).collect(),
             },
             s,
         );
@@ -316,7 +317,7 @@ impl OrderedMap {
         let update = b.func.add_block();
         let grow = b.func.add_block();
         let done = b.func.add_block();
-        b.fork(vacant, add, update, s);
+        b.fork(vacant.clone(), add, update, s);
         b.cur_block = update;
         let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
         self.rows.set(b, i, row.clone(), s);
@@ -343,6 +344,7 @@ impl OrderedMap {
         self.reindex(b, next, s);
         b.jumps(done);
         b.cur_block = done;
+        vacant
     }
 }
 
@@ -430,6 +432,15 @@ impl MirLowerCtx<'_> {
         Operand::move_local(tmp)
     }
 
+    // A set stores only the key column. A map adds a payload column.
+    pub(super) fn index_row(&mut self, ty: &Ty) -> Type {
+        match ty {
+            Ty::Map(k, v) => Type::Tuple(vec![self.lower_checked_ty(k), self.lower_checked_ty(v)]),
+            Ty::Set(k) => Type::Tuple(vec![self.lower_checked_ty(k)]),
+            _ => unreachable!("checked associative collection"),
+        }
+    }
+
     fn collection_new(
         &mut self,
         b: &mut BodyCtx,
@@ -447,28 +458,26 @@ impl MirLowerCtx<'_> {
         } else {
             word(4)
         };
-        if let Ty::Map(k, v) = ty {
-            let key = self.lower_checked_ty(k);
-            let value = self.lower_checked_ty(v);
+        if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
+            let row = self.index_row(ty);
+            let Type::Tuple(fields) = &row else {
+                unreachable!("index row")
+            };
             if !matches!(
-                key,
+                fields[0],
                 Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::Bool
-            ) || !self.module.is_type_copy(&value)
-                || value == Type::Unit
+            ) || fields
+                .get(1)
+                .is_some_and(|v| !self.module.is_type_copy(v) || *v == Type::Unit)
             {
                 return self.unsupported_value(
                     s,
-                    "Map needs a concrete integer, char or bool key and a Copy value",
+                    "expected an integer, char or bool key and a Copy payload",
                 );
             }
-            let rows = Self::dense_storage(
-                b,
-                self.ensure_table_type(Type::Tuple(vec![key.clone(), value.clone()])),
-                capacity.clone(),
-                s,
-            );
-            let count = b.word_op(BinOp::CheckedMul, capacity, word(2), s);
+            let count = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
             let cap = b.word_op(BinOp::CheckedAdd, count, word(1), s);
+            let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
             let slots = Self::dense_storage(b, self.ensure_table_type(Type::U32), cap.clone(), s);
             let tmp = b.new_temp(self.lower_checked_ty(ty), s);
             b.emit(Statement::Assign {
@@ -479,7 +488,7 @@ impl MirLowerCtx<'_> {
                 },
                 span: s,
             });
-            let map = OrderedMap::new(self, Place::local(tmp), key, value);
+            let map = OrderedIndex::new(self, Place::local(tmp), row);
             b.dense_loop(cap, s, |b, _| map.slots.push(b, word(0), s));
             return Operand::move_local(tmp);
         }
@@ -578,20 +587,25 @@ impl MirLowerCtx<'_> {
     ) -> Option<Operand> {
         let source = self.check.expr_types.get(&base.id)?.clone();
         if let Ty::TypeRef(ty) = &source {
-            if !matches!(ty.as_ref(), Ty::VecList(_) | Ty::Map(..) | Ty::String) {
+            if !matches!(
+                ty.as_ref(),
+                Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String
+            ) {
                 return None;
             }
             let ty = self.check.expr_types.get(&id)?.clone();
             return Some(self.collection_new(b, &ty, method, args, s));
         }
-        if !matches!(source, Ty::VecList(_) | Ty::Map(..) | Ty::String) {
+        if !matches!(
+            source,
+            Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String
+        ) {
             return None;
         }
         let at = self.slice_source(b, base, s);
-        let map = if let Ty::Map(k, v) = &source {
-            let key = self.lower_checked_ty(k);
-            let value = self.lower_checked_ty(v);
-            Some(OrderedMap::new(self, at.clone(), key, value))
+        let map = if matches!(source, Ty::Map(..) | Ty::Set(_)) {
+            let row = self.index_row(&source);
+            Some(OrderedIndex::new(self, at.clone(), row))
         } else {
             None
         };
@@ -716,13 +730,17 @@ impl MirLowerCtx<'_> {
                     rows.get(b, index, s)
                 })
             }
-            "insert" | "get" | "contains_key" | "remove" | "swap_remove" => {
+            "insert" | "get" | "contains_key" | "contains" | "remove" | "swap_remove" => {
                 let map = map.expect("map method");
                 let key = self.collection_arg(b, &args[0].value, s);
                 if method == "insert" {
-                    let value = self.collection_arg(b, &args[1].value, s);
-                    map.insert(b, key, value, s);
-                    return Some(unit);
+                    let value = args.get(1).map(|arg| self.collection_arg(b, &arg.value, s));
+                    let inserted = map.insert(b, key, value, s);
+                    return Some(if matches!(source, Ty::Set(_)) {
+                        inserted
+                    } else {
+                        unit
+                    });
                 }
                 let (_, entry) = map.probe(b, key, s);
                 let present = b.value(
@@ -734,10 +752,24 @@ impl MirLowerCtx<'_> {
                     },
                     s,
                 );
-                if method == "contains_key" {
+                if matches!(method, "contains_key" | "contains") {
                     return Some(present);
                 }
-                self.maybe_row(b, map.value_ty.clone(), present, s, |b| {
+                let Ty::Map(_, value) = source else {
+                    let remove = b.func.add_block();
+                    let done = b.func.add_block();
+                    b.fork(present.clone(), remove, done, s);
+                    b.cur_block = remove;
+                    let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+                    rows.remove(b, i, method == "swap_remove", s);
+                    let cap = map.slots.len(b, s);
+                    map.reindex(b, cap, s);
+                    b.jumps(done);
+                    b.cur_block = done;
+                    return Some(present);
+                };
+                let value_ty = self.lower_checked_ty(&value);
+                self.maybe_row(b, value_ty, present, s, |b| {
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
                     let row = rows.get(b, i.clone(), s);
                     if method != "get" {
@@ -774,7 +806,7 @@ impl MirLowerCtx<'_> {
             },
             span,
         });
-        if let Ty::Map(..) = source {
+        if matches!(source, Ty::Map(..) | Ty::Set(_)) {
             let Type::Tuple(fields) = ty else {
                 unreachable!("map entry")
             };

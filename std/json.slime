@@ -83,6 +83,7 @@ impl JsonLimits {
 /// Typed RFC 8259 JSON error classification.
 @copy
 pub enum JsonErrorKind {
+    OutputTooSmall,
     UnexpectedByte,
     UnexpectedEof,
     TrailingData,
@@ -1108,7 +1109,14 @@ impl JsonParser {
 }
 
 @no_alloc
-fn push_summary(ev: JsonEvent, mut out_events: [JsonSummaryEvent], out_len: usize) -> Result<usize, JsonError> {
+fn json_output_error(offset: usize) -> JsonError {
+    JsonError { offset, kind: .OutputTooSmall }
+}
+
+@no_alloc
+fn push_json_summary(
+    offset: usize, ev: JsonEvent, mut out_events: [JsonSummaryEvent], out_len: usize,
+) -> Result<usize, JsonError> {
     let entry = match ev {
         .NeedMore => return Ok(out_len),
         .Null => JsonSummaryEvent { kind: 1u32, aux: 0u32, len: 0usize, hash: 0u64 },
@@ -1123,46 +1131,53 @@ fn push_summary(ev: JsonEvent, mut out_events: [JsonSummaryEvent], out_len: usiz
         .Done => JsonSummaryEvent { kind: 11u32, aux: 0u32, len: 0usize, hash: 0u64 },
         .Error(err) => return Err(err),
     }
-    if out_len < out_events.len() {
-        out_events[out_len] = entry
-        return Ok(out_len + 1usize)
-    }
-    Ok(out_len)
+    if out_len >= out_events.len() { return Err(json_output_error(offset)) }
+    out_events[out_len] = entry
+    Ok(out_len + 1usize)
 }
 
-/// Whole-slice strict JSON parser emitting summary events into `out_events`.
-/// Produces the exact same sequence of events (or error) as streaming `JsonParser`
-/// across any chunk split.
+/// Append all events from one chunk and return the new end index.
+/// After consuming the events, the caller may reuse the buffer with start = 0.
+@no_alloc
+pub fn feed_json_chunk(
+    mut p: JsonParser, bytes: [u8], mut out_events: [JsonSummaryEvent], start: usize,
+) -> Result<usize, JsonError> {
+    if start > out_events.len() { return Err(json_output_error(p.total_bytes)) }
+    let mut n = start
+    for i in 0usize..bytes.len() {
+        let ev = p.feed_byte(bytes[i])
+        n = push_json_summary(p.total_bytes, ev, mut out_events, n)?
+        while p.has_pending_byte() {
+            let pending = p.drain_pending()
+            n = push_json_summary(p.total_bytes, pending, mut out_events, n)?
+        }
+    }
+    Ok(n)
+}
+
+/// Flush pending tokens at EOF, including a final Done event.
+@no_alloc
+pub fn finish_json_events(
+    mut p: JsonParser, mut out_events: [JsonSummaryEvent], start: usize,
+) -> Result<usize, JsonError> {
+    if start > out_events.len() { return Err(json_output_error(p.total_bytes)) }
+    let mut n = start
+    loop {
+        let ev = p.finish()
+        let done = match ev { .Done => true, _ => false }
+        n = push_json_summary(p.total_bytes, ev, mut out_events, n)?
+        if done { break }
+    }
+    Ok(n)
+}
+
 @no_alloc
 pub fn parse_json_slice_events(
-    bytes: [u8],
-    limits: JsonLimits,
-    mut out_events: [JsonSummaryEvent],
+    bytes: [u8], limits: JsonLimits, mut out_events: [JsonSummaryEvent],
 ) -> Result<usize, JsonError> {
     let mut p = JsonParser.new(limits)
-    let mut out_len = 0usize
-    let mut i = 0usize
-    while i < bytes.len() {
-        let ev = p.feed_byte(bytes[i])
-        out_len = push_summary(ev, mut out_events, out_len)?
-        while p.has_pending_byte() {
-            let pev = p.drain_pending()
-            out_len = push_summary(pev, mut out_events, out_len)?
-        }
-        i = i + 1usize
-    }
-    loop {
-        let fev = p.finish()
-        let is_done = match fev {
-            .Done => true,
-            _ => false,
-        }
-        out_len = push_summary(fev, mut out_events, out_len)?
-        if is_done {
-            break
-        }
-    }
-    Ok(out_len)
+    let n = feed_json_chunk(mut p, bytes, mut out_events, 0usize)?
+    finish_json_events(mut p, mut out_events, n)
 }
 
 test "strict json parses nested object with escapes and rejects duplicate keys" {
@@ -1248,4 +1263,30 @@ test "JSON EOF accepts only complete number phases" {
         Ok(_) => { assert false },
         Err(e) => { assert e.kind == JsonErrorKind.InvalidNumber },
     }
+}
+
+test "json chunk and slice summaries agree at every split and reject short output" {
+    let data = [91u8, 34u8, 195u8, 169u8, 92u8, 110u8, 34u8, 44u8, 49u8, 93u8]
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut baseline = [z; 8]
+    let config = JsonLimits.strict_default()
+    let Ok(count) = parse_json_slice_events(data, config, mut baseline) else { assert false; return }
+    assert count == 5usize
+    for k in 0usize..(data.len() + 1usize) {
+        let mut p = JsonParser.new(config)
+        let mut events = [z; 8]
+        let Ok(n) = feed_json_chunk(mut p, data[0usize..k], mut events, 0usize) else { assert false; return }
+        let Ok(m) = feed_json_chunk(mut p, data[k..data.len()], mut events, n) else { assert false; return }
+        let Ok(actual) = finish_json_events(mut p, mut events, m) else { assert false; return }
+        assert count == actual
+        for i in 0usize..actual {
+            let a = baseline[i]
+            let b = events[i]
+            assert a.kind == b.kind && a.len == b.len && a.hash == b.hash
+            assert a.aux == b.aux
+        }
+    }
+    let mut short = [z; 4]
+    let Err(err) = parse_json_slice_events(data, config, mut short) else { assert false; return }
+    match err.kind { .OutputTooSmall => {}, _ => { assert false } }
 }

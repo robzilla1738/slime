@@ -373,7 +373,7 @@ impl<'a> MirLowerCtx<'a> {
                             .unwrap_or(Type::I32);
                         Type::Enum(self.ensure_result_enum(ok, err))
                     }
-                    BuiltinSym::Map | BuiltinSym::String | BuiltinSym::Vec => {
+                    BuiltinSym::Map | BuiltinSym::Set | BuiltinSym::String | BuiltinSym::Vec => {
                         self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
                     }
                     BuiltinSym::Table => {
@@ -488,8 +488,8 @@ impl<'a> MirLowerCtx<'a> {
                 Type::Enum(self.ensure_result_enum(ot, et))
             }
             Ty::String | Ty::VecList(_) => Type::Table(self.buffer_type(ty).0),
-            Ty::Map(k, v) => {
-                let row = Type::Tuple(vec![self.lower_checked_ty(k), self.lower_checked_ty(v)]);
+            Ty::Map(..) | Ty::Set(_) => {
+                let row = self.index_row(ty);
                 Type::Tuple(vec![
                     Type::Table(self.ensure_table_type(row).0),
                     Type::Table(self.ensure_table_type(Type::U32).0),
@@ -526,6 +526,11 @@ impl<'a> MirLowerCtx<'a> {
             }
             _ => Type::Unit,
         }
+    }
+
+    fn read_by_reference(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String)
+            || matches!(ty, Ty::Named(id, _) if self.hir.structs.contains_key(id) && !ty.is_copy(self.hir))
     }
 
     fn register_functions(&mut self) {
@@ -594,8 +599,8 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 } else if p.mode == ParamMode::Mut
                     || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
-                        && (matches!(base_ty, Type::Struct(_)) || p.ty.as_ref().is_some_and(|t| matches!(
-                            slime_check::resolve_hir_type(self.hir, t), Ty::VecList(_) | Ty::Map(..) | Ty::String))))
+                        && (matches!(base_ty, Type::Struct(_)) || p.ty.as_ref().is_some_and(|t|
+                            self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
                 {
                     Type::Ref {
                         mutable: p.mode == ParamMode::Mut,
@@ -2228,7 +2233,7 @@ impl<'a> MirLowerCtx<'a> {
                 Place::local(tmp)
             });
             let source = self.check.expr_types.get(&iter.id).cloned().unwrap_or(Ty::Unit);
-            let place = if matches!(source, Ty::Map(..)) { place.field(0) } else { place };
+            let place = if matches!(source, Ty::Map(..) | Ty::Set(_)) { place.field(0) } else { place };
             let pty = self.place_ty(&bc.func, &place);
             match pty {
                 Type::Enum(eid) if matches!(self.check.expr_types.get(&iter.id), Some(Ty::Option(_))) => {
@@ -2415,7 +2420,7 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     bc.cur_block = body_bb;
                     bc.terminated = false;
-                    let tbl_wb = if matches!(source, Ty::Map(..) | Ty::String | Ty::VecList(_)) {
+                    let tbl_wb = if matches!(source, Ty::Map(..) | Ty::Set(_) | Ty::String | Ty::VecList(_)) {
                         self.bind_collection_row(bc, place, idx_local, binders, &source, span)
                     } else {
                         if let Some((_, id_pat)) = binders.first() {
@@ -2692,10 +2697,14 @@ impl<'a> MirLowerCtx<'a> {
                 let borrow = match &expected_pty {
                     Some(Type::Ref { mutable, .. }) => Some(*mutable),
                     None if p.mode == ParamMode::Mut => Some(true),
-                    // A generic read slice may be backed by an array or a
-                    // mutable slice. Reborrow both without moving the owner.
-                    None if p.mode == ParamMode::Read
-                        && matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Slice(_))) =>
+                    // A specialization has no registered signature yet. Preserve
+                    // ordinary read-mode ownership for collections and records,
+                    // and reborrow slice parameters backed by arrays.
+                    None if p.mode == ParamMode::Read && (slice_param ||
+                        self.check.expr_types.get(&a.value.id).is_some_and(|ty| {
+                            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+                            self.read_by_reference(&concrete)
+                        })) =>
                     {
                         Some(false)
                     }

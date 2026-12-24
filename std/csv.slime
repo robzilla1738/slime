@@ -58,6 +58,7 @@ impl CsvConfig {
 /// Typed CSV syntax or bound violation kind.
 @copy
 pub enum CsvErrorKind {
+    OutputTooSmall,
     QuoteInUnquotedField,
     TrailingDataAfterQuote,
     UnclosedQuote,
@@ -425,126 +426,75 @@ impl CsvParser {
     }
 }
 
-/// Whole-slice CSV parser emitting summary events into `out_events`.
-/// Produces the exact same sequence of field & record-end events as streaming `CsvParser`
-/// across any chunk split.
+@no_alloc
+fn csv_output_error(offset: usize, record: u64, field: u32) -> CsvError {
+    CsvError { offset, record_idx: record, field_idx: field, kind: .OutputTooSmall }
+}
+
+@no_alloc
+fn push_csv_summary(
+    offset: usize, record: u64, field: u32, ev: CsvEvent, mut out_events: [CsvSummaryEvent], out_len: usize,
+) -> Result<usize, CsvError> {
+    let entry = match ev {
+        .NeedMore => return Ok(out_len),
+        .Field(f) => CsvSummaryEvent {
+            kind: 1u32, record_idx: f.record_idx, field_or_count: f.field_idx, len: f.len, hash: f.hash,
+        },
+        .RecordEnd { record_idx, field_count } => CsvSummaryEvent {
+            kind: 2u32, record_idx, field_or_count: field_count, len: 0usize, hash: 0u64,
+        },
+        .Done => CsvSummaryEvent {
+            kind: 3u32, record_idx: record, field_or_count: 0u32, len: 0usize, hash: 0u64,
+        },
+        .Error(err) => return Err(err),
+    }
+    if out_len >= out_events.len() { return Err(csv_output_error(offset, record, field)) }
+    out_events[out_len] = entry
+    Ok(out_len + 1usize)
+}
+
+/// Append all events from one chunk and return the new end index.
+/// After consuming the events, the caller may reuse the buffer with start = 0.
+@no_alloc
+pub fn feed_csv_chunk(
+    mut p: CsvParser, bytes: [u8], mut out_events: [CsvSummaryEvent], start: usize,
+) -> Result<usize, CsvError> {
+    if start > out_events.len() { return Err(csv_output_error(p.total_bytes, p.record_idx, p.field_idx)) }
+    let mut n = start
+    for i in 0usize..bytes.len() {
+        let ev = p.feed_byte(bytes[i])
+        n = push_csv_summary(p.total_bytes, p.record_idx, p.field_idx, ev, mut out_events, n)?
+        while p.has_pending_byte() {
+            let pending = p.drain_pending()
+            n = push_csv_summary(p.total_bytes, p.record_idx, p.field_idx, pending, mut out_events, n)?
+        }
+    }
+    Ok(n)
+}
+
+/// Flush pending tokens at EOF, including a final Done event.
+@no_alloc
+pub fn finish_csv_events(
+    mut p: CsvParser, mut out_events: [CsvSummaryEvent], start: usize,
+) -> Result<usize, CsvError> {
+    if start > out_events.len() { return Err(csv_output_error(p.total_bytes, p.record_idx, p.field_idx)) }
+    let mut n = start
+    loop {
+        let ev = p.finish()
+        let done = match ev { .Done => true, _ => false }
+        n = push_csv_summary(p.total_bytes, p.record_idx, p.field_idx, ev, mut out_events, n)?
+        if done { break }
+    }
+    Ok(n)
+}
+
 @no_alloc
 pub fn parse_csv_slice_events(
-    bytes: [u8],
-    config: CsvConfig,
-    mut out_events: [CsvSummaryEvent],
+    bytes: [u8], config: CsvConfig, mut out_events: [CsvSummaryEvent],
 ) -> Result<usize, CsvError> {
     let mut p = CsvParser.new(config)
-    let mut out_len = 0usize
-    let mut i = 0usize
-    while i < bytes.len() {
-        let ev = p.feed_byte(bytes[i])
-        match ev {
-            .NeedMore => {},
-            .Field(f) => {
-                if out_len < out_events.len() {
-                    out_events[out_len] = CsvSummaryEvent {
-                        kind: 1u32,
-                        record_idx: f.record_idx,
-                        field_or_count: f.field_idx,
-                        len: f.len,
-                        hash: f.hash,
-                    }
-                    out_len = out_len + 1usize
-                }
-            },
-            .RecordEnd { record_idx, field_count } => {
-                if out_len < out_events.len() {
-                    out_events[out_len] = CsvSummaryEvent {
-                        kind: 2u32,
-                        record_idx,
-                        field_or_count: field_count,
-                        len: 0usize,
-                        hash: 0u64,
-                    }
-                    out_len = out_len + 1usize
-                }
-            },
-            .Done => {},
-            .Error(err) => return Err(err),
-        }
-        while p.has_pending_byte() {
-            match p.drain_pending() {
-                .NeedMore => {},
-                .Field(f) => {
-                    if out_len < out_events.len() {
-                        out_events[out_len] = CsvSummaryEvent {
-                            kind: 1u32,
-                            record_idx: f.record_idx,
-                            field_or_count: f.field_idx,
-                            len: f.len,
-                            hash: f.hash,
-                        }
-                        out_len = out_len + 1usize
-                    }
-                },
-                .RecordEnd { record_idx, field_count } => {
-                    if out_len < out_events.len() {
-                        out_events[out_len] = CsvSummaryEvent {
-                            kind: 2u32,
-                            record_idx,
-                            field_or_count: field_count,
-                            len: 0usize,
-                            hash: 0u64,
-                        }
-                        out_len = out_len + 1usize
-                    }
-                },
-                .Done => {},
-                .Error(err) => return Err(err),
-            }
-        }
-        i = i + 1usize
-    }
-    loop {
-        match p.finish() {
-            .NeedMore => {},
-            .Field(f) => {
-                if out_len < out_events.len() {
-                    out_events[out_len] = CsvSummaryEvent {
-                        kind: 1u32,
-                        record_idx: f.record_idx,
-                        field_or_count: f.field_idx,
-                        len: f.len,
-                        hash: f.hash,
-                    }
-                    out_len = out_len + 1usize
-                }
-            },
-            .RecordEnd { record_idx, field_count } => {
-                if out_len < out_events.len() {
-                    out_events[out_len] = CsvSummaryEvent {
-                        kind: 2u32,
-                        record_idx,
-                        field_or_count: field_count,
-                        len: 0usize,
-                        hash: 0u64,
-                    }
-                    out_len = out_len + 1usize
-                }
-            },
-            .Done => {
-                if out_len < out_events.len() {
-                    out_events[out_len] = CsvSummaryEvent {
-                        kind: 3u32,
-                        record_idx: p.record_idx,
-                        field_or_count: 0u32,
-                        len: 0usize,
-                        hash: 0u64,
-                    }
-                    out_len = out_len + 1usize
-                }
-                break
-            },
-            .Error(err) => return Err(err),
-        }
-    }
-    Ok(out_len)
+    let n = feed_csv_chunk(mut p, bytes, mut out_events, 0usize)?
+    finish_csv_events(mut p, mut out_events, n)
 }
 
 test "csv handles CRLF, embedded newline, and escaped quotes" {
@@ -590,4 +540,30 @@ test "csv rejects unclosed quote, quote in unquoted field, and oversized record"
         Err(e) => { assert e.kind == .RecordTooLarge && e.offset == 4usize },
         Ok(_) => { assert false },
     }
+}
+
+test "csv chunk and slice summaries agree at every split and reject short output" {
+    let data = [34u8, 97u8, 13u8, 10u8, 34u8, 34u8, 98u8, 34u8, 44u8, 49u8, 13u8, 10u8]
+    let z = CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+    let mut baseline = [z; 8]
+    let config = CsvConfig.rfc4180_default()
+    let Ok(count) = parse_csv_slice_events(data, config, mut baseline) else { assert false; return }
+    assert count == 4usize
+    for k in 0usize..(data.len() + 1usize) {
+        let mut p = CsvParser.new(config)
+        let mut events = [z; 8]
+        let Ok(n) = feed_csv_chunk(mut p, data[0usize..k], mut events, 0usize) else { assert false; return }
+        let Ok(m) = feed_csv_chunk(mut p, data[k..data.len()], mut events, n) else { assert false; return }
+        let Ok(actual) = finish_csv_events(mut p, mut events, m) else { assert false; return }
+        assert count == actual
+        for i in 0usize..actual {
+            let a = baseline[i]
+            let b = events[i]
+            assert a.kind == b.kind && a.len == b.len && a.hash == b.hash
+            assert a.record_idx == b.record_idx && a.field_or_count == b.field_or_count
+        }
+    }
+    let mut short = [z; 3]
+    let Err(err) = parse_csv_slice_events(data, config, mut short) else { assert false; return }
+    match err.kind { .OutputTooSmall => {}, _ => { assert false } }
 }

@@ -1,7 +1,10 @@
-//! Deterministic `@no_alloc`, fixed-capacity collections:
+//! Fixed-capacity, allocator-backed and slice collections.
 //! - `RingQueue16`: O(1) push/pop FIFO circular buffer
 //! - `MinHeap16`: O(log N) priority queue with deterministic `(priority, seq)` tie-breaking
 //! - `insertion_sort_stable`: O(N^2) worst / O(N) nearly-sorted stable in-place sort
+//! - `Deque<T>`: growable ring with checked non-growing operations
+//! - `MinHeap<T>`: growable binary min-heap
+//! - `sort_unstable`, `lower_bound` and `binary_search`: no-allocation algorithms
 
 @copy
 pub struct RingQueue16 {
@@ -97,9 +100,21 @@ impl MinHeap16 {
         if self.len >= 16u32 {
             return false
         }
+        if self.next_seq == 4294967295u32 {
+            // Preserve the relative age of every surviving entry before
+            // reusing sequence numbers. The fixed heap has only 16 slots.
+            let mut ranks = [0u32; 16]
+            for i in 0u32..self.len {
+                for j in 0u32..self.len {
+                    if self.data[j].seq < self.data[i].seq { ranks[i] += 1u32 }
+                }
+            }
+            for i in 0u32..self.len { self.data[i].seq = ranks[i] }
+            self.next_seq = self.len
+        }
         let mut idx = self.len
         self.data[idx] = HeapEntry { priority, seq: self.next_seq, value }
-        self.next_seq = self.next_seq.wrapping_add(1u32)
+        self.next_seq = self.next_seq + 1u32
         self.len = self.len + 1u32
         while idx > 0u32 {
             let parent = (idx - 1u32) / 2u32
@@ -219,4 +234,298 @@ test "insertion sort preserves equal-priority order" {
     assert arr[1].value == 2
     assert arr[2].value == 1
     assert arr[3].value == 3
+}
+
+
+test "fixed heap preserves FIFO order when sequence numbers are exhausted" {
+    let mut h = MinHeap16.new()
+    h.next_seq = 4294967294u32
+    assert h.try_push(1, 40)
+    assert h.try_push(1, 41)
+    assert h.try_push(1, 42)
+    for expected in 40..43 {
+        match h.pop_min() {
+            Some(e) => { assert e.value == expected },
+            None => { assert false },
+        }
+    }
+}
+
+// Growable containers for Copy rows. Generics are statically specialized.
+// Each deque owns a ring of initialized slots. Removing a value leaves
+// its slot reusable. Only logical positions 0..deque_len are observable.
+pub struct Deque<T> {
+    slots: Vec<T>,
+    head: usize,
+    count: usize,
+}
+
+/// O(1) construction. No element or sentinel required.
+pub fn deque_new<T: Copy>() -> Deque<T> {
+    let slots: Vec<T> = Vec.new()
+    Deque { slots, head: 0usize, count: 0usize }
+}
+
+/// Number of live entries. O(1), no allocation.
+@no_alloc
+pub fn deque_len<T: Copy>(q: Deque<T>) -> usize { q.count }
+
+/// Current number of initialized ring slots. O(1), no allocation.
+@no_alloc
+pub fn deque_capacity<T: Copy>(q: Deque<T>) -> usize { q.slots.len() }
+
+/// Copy an element indexed from the front. O(1), no allocation.
+@no_alloc
+pub fn deque_get<T: Copy>(q: Deque<T>, index: usize) -> Option<T> {
+    if index >= q.count { return None }
+    Some(q.slots[(q.head + index) % q.slots.len()])
+}
+
+// Extend a full ring by its own size. Move the wrapped prefix after the
+// previous tail so all live entries have the same logical positions.
+fn grow_ring<T: Copy>(mut q: Deque<T>, fill: T) {
+    let n = q.slots.len()
+    if q.count < n { return }
+    if n == 0usize {
+        q.slots.push(fill)
+        return
+    }
+    q.slots.reserve(n)
+    for i in 0usize..n {
+        let value = if i < q.head { q.slots[i] } else { fill }
+        q.slots.push(value)
+    }
+}
+
+// Caller has either checked capacity or grown the ring.
+@no_alloc
+fn ring_insert<T: Copy>(mut q: Deque<T>, value: T, front: bool) -> usize {
+    let capacity = q.slots.len()
+    let mut index = (q.head + q.count) % capacity
+    if front {
+        q.head = if q.head == 0usize { capacity - 1usize } else { q.head - 1usize }
+        index = q.head
+    }
+    q.slots[index] = value
+    q.count += 1usize
+    q.count
+}
+
+/// O(1), never allocates. Full queues return the incoming value unmodified.
+@no_alloc
+pub fn deque_try_push_back<T: Copy>(mut q: Deque<T>, value: T) -> Result<usize, T> {
+    if q.count == q.slots.len() { return Err(value) }
+    Ok(ring_insert(mut q, value, false))
+}
+
+/// O(1), never allocates. Full queues return the incoming value unmodified.
+@no_alloc
+pub fn deque_try_push_front<T: Copy>(mut q: Deque<T>, value: T) -> Result<usize, T> {
+    if q.count == q.slots.len() { return Err(value) }
+    Ok(ring_insert(mut q, value, true))
+}
+
+/// Amortized O(1). At capacity doubles storage, invalidating slot indices.
+pub fn deque_push_back<T: Copy>(mut q: Deque<T>, value: T) {
+    grow_ring(mut q, value)
+    let _ = ring_insert(mut q, value, false)
+}
+
+/// Amortized O(1). At capacity doubles storage, invalidating slot indices.
+pub fn deque_push_front<T: Copy>(mut q: Deque<T>, value: T) {
+    grow_ring(mut q, value)
+    let _ = ring_insert(mut q, value, true)
+}
+
+/// O(1), never allocates. Logical indices shift toward zero.
+@no_alloc
+pub fn deque_pop_front<T: Copy>(mut q: Deque<T>) -> Option<T> {
+    if q.count == 0usize { return None }
+    let value = q.slots[q.head]
+    q.count -= 1usize
+    q.head = (q.head + 1usize) % q.slots.len()
+    Some(value)
+}
+
+/// O(1), never allocates. Retains initialized storage.
+@no_alloc
+pub fn deque_pop_back<T: Copy>(mut q: Deque<T>) -> Option<T> {
+    if q.count == 0usize { return None }
+    q.count -= 1usize
+    Some(q.slots[(q.head + q.count) % q.slots.len()])
+}
+
+/// Forget all entries in O(1), retaining ring capacity.
+@no_alloc
+pub fn deque_clear<T: Copy>(mut q: Deque<T>) {
+    q.head = 0usize
+    q.count = 0usize
+}
+
+/// Binary min-heap. Equal keys have no guaranteed extraction order.
+/// Mutations invalidate heap positions. Elements are returned by copy.
+pub struct MinHeap<T> {
+    items: Vec<T>,
+}
+
+/// O(1) construction of an empty allocator-backed heap.
+pub fn heap_new<T: Copy>() -> MinHeap<T> {
+    let items: Vec<T> = Vec.new()
+    MinHeap { items }
+}
+
+/// O(1) size query with no allocation.
+@no_alloc
+pub fn heap_len<T: Copy>(heap: MinHeap<T>) -> usize { heap.items.len() }
+
+/// O(1), never allocates, leaves the minimum in place.
+@no_alloc
+pub fn heap_peek<T: Copy>(heap: MinHeap<T>) -> Option<T> { heap.items.get(0usize) }
+
+/// O(log n) comparisons. A growth step may reallocate and move O(n) rows.
+pub fn heap_push<T: Ord>(mut heap: MinHeap<T>, value: T) {
+    let mut index = heap.items.len()
+    heap.items.push(value)
+    while index > 0usize {
+        let parent = (index - 1usize) / 2usize
+        let previous = heap.items[parent]
+        if !(value < previous) { break }
+        heap.items[index] = previous
+        index = parent
+    }
+    heap.items[index] = value
+}
+
+/// O(log n) removal with no allocation. Empty heaps return None.
+@no_alloc
+pub fn heap_pop<T: Ord>(mut heap: MinHeap<T>) -> Option<T> {
+    if heap.items.is_empty() { return None }
+    let min = heap.items[0usize]
+    let Some(tail) = heap.items.pop() else { return None }
+    let n = heap.items.len()
+    if n != 0usize {
+        let mut index = 0usize
+        while index < n / 2usize {
+            let mut child = index * 2usize + 1usize
+            if child + 1usize < n && heap.items[child + 1usize] < heap.items[child] {
+                child += 1usize
+            }
+            let next = heap.items[child]
+            if !(next < tail) { break }
+            heap.items[index] = next
+            index = child
+        }
+        heap.items[index] = tail
+    }
+    Some(min)
+}
+
+/// O(log n), no allocation. First position in ascending order before any equal keys.
+@no_alloc
+pub fn lower_bound<T: Ord>(items: [T], key: T) -> usize {
+    let mut lo = 0usize
+    let mut hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        if items[mid] < key { lo = mid + 1usize } else { hi = mid }
+    }
+    lo
+}
+
+/// O(log n), no allocation. Returns the first equal element's index.
+@no_alloc
+pub fn binary_search<T: Ord>(items: [T], key: T) -> Option<usize> {
+    let i = lower_bound(items, key)
+    if i < items.len() && items[i] == key { Some(i) } else { None }
+}
+
+@no_alloc
+fn sift_max<T: Ord>(mut items: [T], start: usize, n: usize) {
+    let mut root = start
+    let value = items[root]
+    while root < n / 2usize {
+        let mut child = root * 2usize + 1usize
+        if child + 1usize < n && items[child] < items[child + 1usize] {
+            child += 1usize
+        }
+        if !(value < items[child]) { break }
+        items[root] = items[child]
+        root = child
+    }
+    items[root] = value
+}
+
+/// Ascending in-place heapsort. O(n log n) worst case, O(1) extra space.
+/// Equal keys may reorder. All old positions must be considered stale.
+@no_alloc
+pub fn sort_unstable<T: Ord>(mut items: [T]) {
+    let mut n = items.len()
+    let mut i = n / 2usize
+    while i > 0usize {
+        i -= 1usize
+        sift_max(mut items, i, n)
+    }
+    while n > 1usize {
+        n -= 1usize
+        items.swap(0usize, n)
+        sift_max(mut items, 0usize, n)
+    }
+}
+
+test "deque preserves logical order across wrapped growth and full failure" {
+    let mut q: Deque<u32> = deque_new()
+    assert deque_pop_back(mut q) == None
+    assert deque_try_push_front(mut q, 0u32) == Err(0u32)
+    for i in 0u32..8u32 { deque_push_back(mut q, i) }
+    for i in 0u32..3u32 { assert deque_pop_front(mut q) == Some(i) }
+    for i in 8u32..11u32 { assert deque_try_push_back(mut q, i) == Ok((i - 2u32).to_usize()) }
+    assert deque_try_push_back(mut q, 99u32) == Err(99u32)
+    deque_push_front(mut q, 2u32)
+    assert deque_get(q, 0usize) == Some(2u32)
+    assert deque_pop_back(mut q) == Some(10u32)
+    for i in 2u32..10u32 { assert deque_pop_front(mut q) == Some(i) }
+    assert deque_len(q) == 0usize
+    assert deque_capacity(q) == 16usize
+    deque_push_front(mut q, 1u32)
+    deque_clear(mut q)
+    assert deque_get(q, 0usize) == None
+}
+
+test "heap, sort and search agree on signed keys and repeats" {
+    let mut data = [7i64, -3i64, 17i64, 0i64, -3i64, 1i64, 5i64]
+    let mut heap: MinHeap<i64> = heap_new()
+    assert heap_peek(heap) == None
+    for value in data { heap_push(mut heap, value) }
+    assert heap_len(heap) == 7usize
+    assert heap_peek(heap) == Some(-3i64)
+    sort_unstable(mut data)
+    assert binary_search(data, -3i64) == Some(0usize)
+    assert binary_search(data, 17i64) == Some(6usize)
+    assert binary_search(data, 2i64) == None
+    assert lower_bound(data, 2i64) == 4usize
+    for value in data { assert heap_pop(mut heap) == Some(value) }
+    assert heap_pop(mut heap) == None
+}
+
+test "ordered set, map, vector and string use the same first-occurrence order" {
+    let mut keys: Set<u32> = Set.new()
+    let mut counts: Map<u32,u32> = Map.new()
+    let mut order: Vec<u32> = Vec.new()
+    let mut text = String.from("é")
+    for key in [3u32, 2u32, 3u32, 5u32] {
+        if keys.insert(key) { order.push(key) }
+        let old = match counts.get(key) { Some(n) => n, None => 0u32 }
+        counts.insert(key, old + 1u32)
+    }
+    let mut i = 0usize
+    for key in keys {
+        assert order[i] == key
+        i += 1usize
+        text.push_str(".")
+    }
+    assert text.as_str() == "é..."
+    assert keys.len() == 3usize
+    assert counts.get(3u32) == Some(2u32)
+    assert keys.remove(3u32)
+    assert !keys.contains(3u32)
 }
