@@ -16,21 +16,21 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 
 | Ticket | Current state | Next work |
 | --- | --- | --- |
-| 01 | Implemented, independent audit open | Reproduce clean v0.2 versus candidate benchmarks with pinned binaries and raw replay. |
+| 01 | Implemented, independent audit open | Reproduce clean v0.2 versus candidate benchmarks with pinned binaries and raw replay. Schema 5 preserves exact primary probabilities and explicit unavailable slots; formal comparisons still need approval and fresh baselines. |
 | 02 | Completed compiled-WASM gate | Keep its 32 cases in CI. |
-| 03 | Development contracts and evaluator implemented, freeze open | Independent review of manifests, exposed seeds, W7–W9 definitions and matched comparison rules. |
+| 03 | Development contracts and evaluator implemented, freeze open | Review the pinned schema 5 protocol, exposed seeds, W7–W9 definitions and matched comparison rules independently before formal trials. |
 | 04 | Corpus and historical reductions implemented, review open | Review the [trust inventory](docs/v0.3-trust-inventory.md) independently and verify timing on a dedicated host. |
 | 05–07 | Waiting for independent benchmark and safety review | Preserve the preregistered comparison and isolate each optimization. |
 | 08 | [Release ledgers and reachability controls](docs/v0.3-release-size.md) | Reconcile remaining unattributed bytes and repeat across platforms. |
 | 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Check cleanup failures and disjoint borrows. Build JSON now reports specialization costs. |
 | 11, 13 | [Bounded native importer](docs/v0.3-native-importer.md) | Repeat worker, memory and throughput trials on independent hosts. |
 | 12 | [Vendoring](docs/v0.3-offline-packages.md) and [upgrades](docs/v0.3-upgrade.md) | Independent package compatibility trials. |
-| 14–15 | [Service and failure model](docs/v0.3-order-service.md) verified fixed-identity replies on both hosts. Only 11/40 Mac and 21/40 Linux runs met both original gates. No complete pair set qualified. | Investigate rising Linux RSS, deadlines and queue saturation. Repeat on an isolated host after method registration. Physical power loss remains untested. |
+| 14–15 | [Service and failure model](docs/v0.3-order-service.md) verified fixed-identity replies on both hosts. Only 11/40 Mac and 21/40 Linux runs met both original gates. No complete pair set qualified. A focused allocation and cancellation fix is committed. | Investigate rising Linux RSS and socket disconnects. Repeat on an isolated host after method registration. Physical power loss remains untested. |
 | 16–17 | [Editing](docs/v0.3-incremental.md) and [debugging](docs/v0.3-debugging.md) | Reduce large-file latency and extend debugger coverage. |
 | 18 | Compiled [CLI and editor parity](docs/v0.3-cost-api.md), ELF and WebAssembly body sizes | Inlining and missing symbol extents still limit attribution. |
 | 19 | [Offline Linux kit](docs/v0.3-install.md) | Two independent install and shipping exercises. |
 | 20 | [Lens native clients](docs/v0.3-lens-native.md) and offline browser | Repeat full workload and deployment comparisons. |
-| 21 | [GPU readbacks](docs/v0.3-metal.md), [typed resource contract](docs/v0.3-gpu-resources.md) and [DSP trials](docs/v0.3-dsp-review.md) | Implement typed textures and samplers, port Apex Vela, verify physical presentation and sustained 48 kHz output. Deadline misses remain open. |
+| 21 | [GPU readbacks](docs/v0.3-metal.md), [typed resource contract](docs/v0.3-gpu-resources.md), [Apex port](docs/v0.3-apex-comparison.md) and [DSP trials](docs/v0.3-dsp-review.md) | Typed resources and Apex pass focused Metal, Dawn and Chrome checks. Verify physical phone presentation and sustained 48 kHz output. Deadline misses remain open. |
 | 22 | Experimental Apple hardware evidence | Second machine, app, ABI and installer reproduction before support expansion. |
 
 The [roadmap delivery sequence](docs/v0.3-roadmap.md#11-delivery-sequence) defines the dev.2, alpha, beta and release-candidate gates. Maintain supported native claims for Linux x86-64 until another platform has the required evidence.
