@@ -835,6 +835,9 @@ impl<'a> GpuLowerer<'a> {
         let hir: &'a HirModule = self.hir;
         let name = &hir.fns.get(id)?.name;
         let short = name.rsplit("__").next()?.strip_prefix("gpu_")?;
+        if short == "atan2" {
+            return Some(short);
+        }
         Some(short.trim_end_matches(|c: char| c.is_ascii_digit()))
     }
 

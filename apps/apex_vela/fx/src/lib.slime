@@ -55,7 +55,7 @@ pub fn throw_up(mut x: Fx, c: Car, ax: Axes, near: f32, dt: f32) {
         }
     }
     if c.spark > 0.05 && c.v > 12.0 {
-        let n = fu(near * (1.0 + c.spark * 5.0) + x.g.next())
+        let n = fu(near * (0.6 + c.spark * 5.0) * dt * 60.0 + x.g.next())
         for i in 0u32..n {
             let at = c.p + out_of(ax, vec3(x.g.sign() * 0.55, 0.05, -1.2 - x.g.next() * 1.2))
             let r = out_of(ax, vec3(x.g.sign() * 3.4, 0.8 + x.g.next() * 3.6, -4.0 - x.g.next() * 12.0))

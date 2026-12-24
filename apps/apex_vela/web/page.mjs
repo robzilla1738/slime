@@ -58,7 +58,7 @@ export async function open({ w = 852, h = 393, dpr = 2, pad = [59, 0, 59, 21], f
     requestAnimationFrame: f => P.queue.push(f), getComputedStyle: () => ({ paddingLeft: P.pad[0] + "px", paddingTop: P.pad[1] + "px", paddingRight: P.pad[2] + "px", paddingBottom: P.pad[3] + "px" }),
     localStorage: { getItem: k => P.storage[k] ?? null, setItem: (k, v) => { P.storage[k] = v; } },
     performance: { now: () => P.clock }, devicePixelRatio: dpr,
-    WebAssembly: { instantiate: async (...a) => { const r = await WebAssembly.instantiate(...a); P.x = r.instance.exports; const start = P.x.start; P.x = { ...P.x, start: (s, seed) => { P.state = s; return start(s, P.seed ?? seed); } }; return { instance: { exports: P.x } }; } },
+    WebAssembly: { instantiate: async (...a) => { const r = await WebAssembly.instantiate(...a); P.x = r.instance.exports; const start = P.x.start, step = P.x.frame; P.x = { ...P.x, start: (s, seed) => { P.state = s; return start(s, P.seed ?? seed); }, frame: (...a) => { const t = process.hrtime.bigint(); step(...a); P.args = a; P.cpu = Number(process.hrtime.bigint() - t) / 1e6; if (P.blind) new Uint32Array(P.x.memory.buffer)[new Uint32Array(P.x.memory.buffer)[a[6] >> 2] >> 2] = 0; } }; return { instance: { exports: P.x } }; } },
   };
   P.els = els;
   new Function(...Object.keys(env), script)(...Object.values(env));
@@ -74,6 +74,8 @@ export async function open({ w = 852, h = 393, dpr = 2, pad = [59, 0, 59, 21], f
       await dev?.queue.onSubmittedWorkDone(); await rest();
     }
   };
+  // Run ahead without drawing: the game steps as usual, only its drawing lists are dropped.
+  P.skip = async (n, dt = 1 / 60) => { P.blind = true; for (; n > 0; n--) { P.clock += dt * 1000; P.frames++; const q = P.queue; P.queue = []; for (const f of q) f(P.clock); } P.blind = false; P.x.poke(P.state, 9, 0); };
   P.settle = async (until, most = 4000) => { for (let i = 0; i < most; i++) { if (P.queue.length) await P.frame(); else await rest(); if (until()) return; } throw new Error("never settled: " + els.wait.textContent + " " + els.note.textContent); };
   P.pixels = async () => {
     const w = shown.wide, h = shown.high, row = Math.ceil(w * 4 / 256) * 256;

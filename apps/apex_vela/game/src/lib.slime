@@ -154,6 +154,9 @@ pub fn poke(mut g: Game, k: u32, v: f32) {
     if k == 6u32 { g.r.car[0].s = v }
     if k == 7u32 { g.r.car[0].o = v }
     if k == 8u32 { g.watch = fu(v) }
+    if k == 10u32 { g.r.car[0].p.z = v }
+    if k == 11u32 { g.r.laps = fu(v) }
+    if k == 9u32 { g.fresh = 0u32 }
 }
 @no_alloc @export("probe")
 pub fn probe(g: Game, k: u32) -> f32 {
@@ -199,10 +202,12 @@ fn show_car(mut g: Game, l: [f32]) {
     g.r.robot = false
     begin(mut g.r, l, M_TRIAL, g.o.team, 0u32, 5u32)
     let mut c = g.r.car[0]
-    c.s = 46.0
-    c.o = 2.2
+    // Parked across the straight, where the low sun falls on it.
+    c.s = 236.0
+    c.o = 2.6
     c.v = 0.0
-    c.yaw = heading(l, c.s)
+    c.yaw = -1.08
+    c.steer = 0.20
     c.p = spot(l, c.s, c.o)
     c.p.y = road_y(l, c.s, c.o)
     g.r.car[0] = c
@@ -676,7 +681,7 @@ pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32]
     let car = g.r.car[g.watch.to_usize()]
     let aspect = g.cw.to_f32() / g.ch.to_f32()
     let age = g.shot_age
-    if g.page == PAUSE || (g.page == CHOICES && g.from == PAUSE) { g.m.cut = false } else { film(mut g.m, l, car, g.shot, aspect, if g.shot == V_GRID { g.r.wait } else { age }, dt) }
+    if g.page == PAUSE || (g.page == CHOICES && g.from == PAUSE) { g.m.cut = false } else { film(mut g.m, l, car, g.shot, aspect, if g.shot == V_GRID { g.r.wait } else { age }, if g.page < DRIVE { 1.0 } else { 0.0 }, dt) }
     let e = if g.free { g.eye } else { g.m.eye }
     tell_sound(mut g, l)
     // ---- the picture, and the words over it

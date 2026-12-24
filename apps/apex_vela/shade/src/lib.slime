@@ -1138,8 +1138,10 @@ pub fn f24_final(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
         let was = q.xy / max(q.w, 0.0001)
         let mut vel = (nd - was) * vec2(0.5, -0.5) * frame.fx.z
         let l = (vel * vec2(frame.res.x / frame.res.y, 1.0)).len()
-        vel = vel * min(1.0, 0.055 / max(l, 0.00001))
-        let j = gpu_fract(52.9829189 * gpu_fract(i.uv.x * frame.res.x * 0.06711056 + i.uv.y * frame.res.y * 0.00583715)) - 0.5
+        vel = vel * min(1.0, 0.042 / max(l, 0.00001))
+        // A different spread for each dot and each frame, so the steps never line up.
+        let at = i.clip.xy + vec2(5.588238, 5.588238) * floor(gpu_fract(frame.cam.w * 3.7) * 64.0)
+        let j = gpu_fract(52.9829189 * gpu_fract(at.x * 0.06711056 + at.y * 0.00583715)) - 0.5
         let mut sum = here.xyz
         let mut n = 1.0
         for k in 0u32..8u32 {
@@ -1159,6 +1161,6 @@ pub fn f24_final(i: Flat, @uniform frame: Frame) -> @location(0) vec4 {
     let g = lum(o)
     o = gpu_mix3(vec3(g, g, g), o, 1.18)
     o += gpu_mix3(vec3(-0.004, 0.000, 0.010), vec3(0.012, 0.004, -0.010), s01(g * 1.6))
-    let grain = (hash(i.uv * frame.res.xy * 0.37 + vec2(gpu_fract(frame.cam.w * 7.3) * 91.0, 3.0)) - 0.5) * 0.012
+    let grain = (hash(i.clip.xy * 0.37 + vec2(gpu_fract(frame.cam.w * 7.3) * 91.0, 3.0)) - 0.5) * 0.012
     vec4(curve(o.x) * frame.par.w + grain, curve(o.y) * frame.par.w + grain, curve(o.z) * frame.par.w + grain, 1.0)
 }

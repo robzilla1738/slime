@@ -360,11 +360,13 @@ pub fn c_idx(mut w: [u32], buf: u32) {
 }
 @no_alloc
 pub fn c_draw(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
     put(mut w, O_DRAW)
     put4(mut w, count, inst, first, first_inst)
 }
 @no_alloc
 pub fn c_flat(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
     put(mut w, O_FLAT)
     put4(mut w, count, inst, first, first_inst)
 }

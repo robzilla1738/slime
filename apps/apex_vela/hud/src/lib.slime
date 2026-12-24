@@ -582,27 +582,27 @@ fn word(mut d: [f32], q: Ui, r: Race, what: u32, age: f32) {
     let a = sat(age * 7.0) * sat((2.6 - age) * 3.0)
     let slip = (1.0 - sstep(0.0, 0.22, age)) * -40.0
     let x = q.w * 0.5 + slip
-    let y = q.h * 0.30
+    let y = q.t + 53.0
     let good = what != W_DOWN && what != W_LIMITS
     let back = if what == W_FASTEST { vec4(0.44, 0.16, 0.74, 0.88 * a) } else if good { vec4(1.0, 0.40, 0.11, 0.90 * a) } else { night(0.80 * a) }
-    fd(mut d, q, x, y, 108.0, 15.0, 2.0, 0.18, back, vec4(back.x * 0.72, back.y * 0.72, back.z * 0.72, back.w), false)
+    fd(mut d, q, x, y, 80.0, 11.5, 2.0, 0.18, back, vec4(back.x * 0.72, back.y * 0.72, back.z * 0.72, back.w), false)
     let c = alpha(cream(), a)
     let done = match what {
-        1u32 => say(mut d, q, [F, I, N, A, L, __, L, A, P], x, y, 15.0, 0.5, c),
-        2u32 => say(mut d, q, [F, A, S, T, E, S, T, __, L, A, P], x, y, 15.0, 0.5, c),
-        3u32 => say(mut d, q, [Y, O, U, R, __, B, E, S, T, __, L, A, P], x, y, 14.0, 0.5, c),
+        1u32 => say(mut d, q, [F, I, N, A, L, __, L, A, P], x, y, 11.5, 0.5, c),
+        2u32 => say(mut d, q, [F, A, S, T, E, S, T, __, L, A, P], x, y, 11.5, 0.5, c),
+        3u32 => say(mut d, q, [Y, O, U, R, __, B, E, S, T, __, L, A, P], x, y, 11.0, 0.5, c),
         4u32 => place_word(mut d, q, r, x, y, c),
         5u32 => place_word(mut d, q, r, x, y, c),
-        6u32 => say(mut d, q, [T, R, A, C, K, __, L, I, M, I, T, S], x, y, 14.0, 0.5, c),
-        7u32 => say(mut d, q, [F, L, Y, I, N, G, __, L, A, P], x, y, 15.0, 0.5, c),
-        _ => say(mut d, q, [C, H, E, Q, U, E, R, E, D, __, F, L, A, G], x, y, 14.0, 0.5, c)
+        6u32 => say(mut d, q, [T, R, A, C, K, __, L, I, M, I, T, S], x, y, 11.0, 0.5, c),
+        7u32 => say(mut d, q, [F, L, Y, I, N, G, __, L, A, P], x, y, 11.5, 0.5, c),
+        _ => say(mut d, q, [C, H, E, Q, U, E, R, E, D, __, F, L, A, G], x, y, 11.0, 0.5, c)
     }
 }
 @no_alloc
 fn place_word(mut d: [f32], q: Ui, r: Race, x: f32, y: f32, c: vec4) -> f32 {
-    let e = say(mut d, q, [N, O, W], x - 40.0, y, 14.0, 0.0, c)
-    let g = say(mut d, q, [P], e + 9.0, y, 16.0, 0.0, c)
-    num(mut d, q, r.car[0].rank + 1u32, 1u32, g + 2.0, y, 16.0, 0.0, c)
+    let e = say(mut d, q, [N, O, W], x - 27.0, y, 11.0, 0.0, c)
+    let g = say(mut d, q, [P], e + 6.0, y, 12.0, 0.0, c)
+    num(mut d, q, r.car[0].rank + 1u32, 1u32, g + 1.5, y, 12.0, 0.0, c)
 }
 /// Everything shown while driving.
 @no_alloc
@@ -714,7 +714,7 @@ pub fn title_page(mut d: [f32], mut q: Ui, o: Options) -> u32 {
 /// Choosing a race or a trial. 1 go, 2 back.
 @no_alloc
 pub fn setup_page(mut d: [f32], mut q: Ui, mut o: Options, trial: bool) -> u32 {
-    shade_left(mut d, q, min(q.w * 0.70, 580.0))
+    shade_left(mut d, q, min(q.w * 0.56, 480.0))
     let x = q.l + 14.0
     let wide = min(300.0, q.w - q.l - q.r - 28.0)
     let mut y = q.t + 22.0

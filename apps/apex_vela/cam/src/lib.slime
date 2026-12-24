@@ -27,9 +27,9 @@ pub fn new_cam() -> Cam {
 @no_alloc
 fn aim(p: vec3, to: vec3, ty: f32) -> Eye { Eye { p: p, ax: axes_look(norm3(to - p), vec3(0.0, 1.0, 0.0)), ty: ty } }
 /// Work out this frame's view of car `c`. `aspect` is width over height and
-/// `age` the seconds spent in this kind of view.
+/// `age` the seconds spent in this kind of view; `show` is 1 beside a menu.
 @no_alloc
-pub fn film(mut m: Cam, l: [f32], c: Car, mode: u32, aspect: f32, age: f32, dt: f32) {
+pub fn film(mut m: Cam, l: [f32], c: Car, mode: u32, aspect: f32, age: f32, show: f32, dt: f32) {
     m.cut = mode != m.mode
     m.mode = mode
     m.t += dt
@@ -59,37 +59,37 @@ pub fn film(mut m: Cam, l: [f32], c: Car, mode: u32, aspect: f32, age: f32, dt: 
         m.side = damp(m.side, clamp(wrap_angle(c.yaw - m.yaw) * 2.4, -0.7, 0.7), 5.0, dt)
         let f = norm3(vec3(fsin(m.yaw), m.slope, fcos(m.yaw)))
         let r = vec3(fcos(m.yaw), 0.0, 0.0 - fsin(m.yaw))
-        let dist = (if far { 7.9 } else { 5.7 }) + m.back
-        let high = if far { 2.55 } else { 1.72 }
+        let dist = (if far { 8.6 } else { 6.5 }) + m.back
+        let high = if far { 2.95 } else { 2.05 }
         let mut p = c.p - f * dist + r * m.side + vec3(jx, high + jy, 0.0)
         p.y = max(p.y, ground(l, p.x, p.z) + 0.6)
-        let to = c.p + f * (if far { 7.0 } else { 6.0 }) + vec3(jx, (if far { 0.55 } else { 0.66 }) + jy, 0.0)
+        let to = c.p + f * 6.0 + vec3(jx, (if far { 0.10 } else { 0.16 }) + jy, 0.0)
         m.eye = aim(p, to, m.ty * wide)
     } else if mode <= V_NOSE {
         if m.cut { m.ty = 0.5 }
         m.ty = damp(m.ty, (if mode == V_TOP { 0.46 } else if mode == V_HELMET { 0.50 } else { 0.50 }) + 0.07 * quick, 3.0, dt)
-        let at = if mode == V_TOP { vec3(0.0, 1.22, -0.72) } else if mode == V_HELMET { vec3(0.0, 0.845, 0.20) } else { vec3(0.0, 0.60, 1.98) }
-        let dip = if mode == V_TOP { -0.095 } else if mode == V_HELMET { -0.035 } else { -0.015 }
+        let at = if mode == V_TOP { vec3(0.0, 1.22, -0.72) } else if mode == V_HELMET { vec3(0.0, 0.845, 0.20) } else { vec3(0.0, 0.80, 1.05) }
+        let dip = if mode == V_TOP { -0.095 } else if mode == V_HELMET { -0.035 } else { -0.075 }
         let mut a = ax
         // The head keeps some of the lean to itself and turns into the bend.
         let turn = clamp(c.w * 0.10, -0.12, 0.12) * (if mode == V_NOSE { 0.3 } else { 1.0 })
         let f = norm3(ax.f + ax.r * (turn + jx * 0.6) + vec3(0.0, dip + jy * 0.6, 0.0))
         a = axes_look(f, norm3(ax.u + vec3(0.0, 0.6, 0.0)))
         m.eye = Eye { p: c.p + vec3(0.0, c.sink, 0.0) + out_of(ax, at), ax: a, ty: m.ty * wide }
-    } else if mode == V_TV { tv(mut m, l, c, wide, dt) } else if mode == V_GRID { grid(mut m, l, c, age, wide) } else {
+    } else if mode == V_TV { tv(mut m, l, c, wide, if show > 0.5 && aspect > 1.0 { 0.30 } else { 0.0 }, dt) } else if mode == V_GRID { grid(mut m, l, c, age, wide) } else {
         // A slow walk around the car, which stands to the right of the words.
-        let a = c.yaw + 2.45 + fsin(m.t * 0.16) * 0.62
-        let d = if aspect < 1.0 { 8.6 } else { 6.6 }
-        let p = c.p + vec3(fsin(a) * d, 0.95 + 0.35 * fsin(m.t * 0.11 + 1.0), fcos(a) * d)
+        let a = -0.42 + fsin(m.t * 0.16) * 0.36
+        let d = if aspect < 1.0 { 10.6 } else { 7.6 }
+        let p = c.p + vec3(fsin(a) * d, 1.0 + 0.35 * fsin(m.t * 0.11 + 1.0), fcos(a) * d)
         let mid = c.p + vec3(0.0, 0.52, 0.0)
         let e = aim(p, mid, 0.30 * (if aspect < 1.0 { 1.5 } else { 1.0 }))
-        let shift = if aspect < 1.0 { e.ax.u * 1.0 } else { e.ax.r * -1.75 - e.ax.u * 0.10 }
+        let shift = if aspect < 1.0 { e.ax.u * 1.0 } else { e.ax.r * -1.72 - e.ax.u * 0.10 }
         m.eye = aim(p, mid + shift, e.ty)
     }
 }
 /// The cameras beside the road. Each has its stretch and its manner.
 @no_alloc
-fn tv(mut m: Cam, l: [f32], c: Car, wide: f32, dt: f32) {
+fn tv(mut m: Cam, l: [f32], c: Car, wide: f32, shift: f32, dt: f32) {
     let len = lap_len(l)
     let posts = 17u32
     let gap = len / posts.to_f32()
@@ -121,15 +121,17 @@ fn tv(mut m: Cam, l: [f32], c: Car, wide: f32, dt: f32) {
         let want = c.p + f * 21.0 + r * 15.0 + vec3(0.0, 11.5, 0.0)
         if m.cut { m.at = want }
         m.at = mix3(m.at, want, 1.0 - (0.0 - dt * 2.4).exp())
-        m.eye = aim(m.at, c.p + vec3(0.0, 0.3, 0.0), 0.26 * wide)
+        m.eye = aim(m.at, c.p + vec3(0.0, 0.3, 0.0) , 0.26 * wide)
         return
     }
     let lead = c.p + ax_ahead(l, c) * 2.0 + vec3(0.0, 0.5, 0.0)
-    m.look = if m.cut { lead } else { mix3(m.look, lead, 1.0 - (0.0 - dt * 16.0).exp()) }
+    m.look = if m.cut { lead } else { mix3(m.look, lead, 1.0 - (0.0 - dt * 60.0).exp()) }
     let d = len3(m.look - m.at)
     let ty = clamp(3.5 / max(d, 5.0), 0.030, 0.42)
     m.ty = if m.cut { ty } else { damp(m.ty, ty, 5.0, dt) }
-    m.eye = aim(m.at, m.look, m.ty * wide)
+    let e = aim(m.at, m.look, m.ty * wide)
+    // Beside a menu the car keeps to the other half of the picture.
+    m.eye = aim(m.at, m.look - e.ax.r * (d * m.ty * wide * 2.0 * shift), m.ty * wide)
 }
 @no_alloc
 fn ax_ahead(l: [f32], c: Car) -> vec3 { vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) }
@@ -150,9 +152,9 @@ fn grid(mut m: Cam, l: [f32], c: Car, age: f32, wide: f32) {
     } else {
         let t = sstep(0.0, 1.0, (age - 2.7) / 2.7)
         let a = c.yaw + lerpf(0.72, 3.1416, t)
-        let d = lerpf(4.6, 5.7, t)
-        let p = c.p + vec3(fsin(a) * d, lerpf(0.55, 1.72, t), fcos(a) * d)
-        let to = c.p + vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) * lerpf(0.4, 6.0, t * t) + vec3(0.0, lerpf(0.45, 0.66, t), 0.0)
+        let d = lerpf(4.6, 6.5, t)
+        let p = c.p + vec3(fsin(a) * d, lerpf(0.55, 2.05, t), fcos(a) * d)
+        let to = c.p + vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) * lerpf(0.4, 6.0, t * t) + vec3(0.0, lerpf(0.45, 0.16, t), 0.0)
         m.eye = aim(p, to, lerpf(0.33, 0.375, t) * wide)
     }
 }
