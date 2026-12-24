@@ -41,7 +41,9 @@ fn cli(args: &[&str]) -> Json {
     let out = run(Command::new(env!("CARGO_BIN_EXE_slime"))
         .args(args)
         .arg("--json"));
-    parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap()
+    let text = std::str::from_utf8(&out.stdout).expect("CLI output must be UTF-8");
+    parse_json(text)
+        .unwrap_or_else(|error| panic!("{args:?} emitted invalid JSON: {error}\n{text}"))
 }
 
 fn quote(s: &str) -> String {
@@ -67,8 +69,12 @@ impl Fixture {
                 Err(e) => panic!("create fixture {}: {e}", path.display()),
             }
         };
-        let file = dir.join("fixture.slime").to_str().unwrap().to_owned();
-        fs::write(&file, RECORD).unwrap();
+        let file = dir
+            .join("fixture.slime")
+            .to_str()
+            .expect("UTF-8 fixture path")
+            .to_owned();
+        fs::write(&file, RECORD).expect("write initial fixture");
         let uri = quote(&format!("file://{file}"));
         let mut server = LspServer::new();
         server.handle_raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
@@ -120,7 +126,7 @@ impl Fixture {
             "--lib",
             "--release",
             "--out",
-            out.to_str().unwrap(),
+            out.to_str().expect("UTF-8 build path"),
         ]);
         assert_eq!(result.get("ok"), Some(&Json::Bool(true)));
         out
@@ -128,7 +134,24 @@ impl Fixture {
 }
 
 fn number(value: &Json, field: &str) -> usize {
-    value.get(field).unwrap().as_usize().unwrap()
+    value
+        .get(field)
+        .and_then(Json::as_usize)
+        .unwrap_or_else(|| panic!("missing integer {field} in {value:?}"))
+}
+
+fn array<'a>(value: &'a Json, field: &str) -> &'a [Json] {
+    value
+        .get(field)
+        .and_then(Json::as_array)
+        .unwrap_or_else(|| panic!("missing array {field} in {value:?}"))
+}
+
+fn text_field<'a>(value: &'a Json, field: &str) -> &'a str {
+    value
+        .get(field)
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("missing text {field} in {value:?}"))
 }
 
 fn check_c_layout(dir: &Path, report: &Json, web: bool) {
@@ -140,10 +163,10 @@ fn check_c_layout(dir: &Path, report: &Json, web: bool) {
     checks.push_str(&format!("_Static_assert(sizeof(Record)=={size}, \"size\");\n_Static_assert(_Alignof(Record)=={align}, \"alignment\");\n"));
     let mut end = 0;
     let mut payload = 0;
-    let fields = report.get("fields").unwrap().as_array().unwrap();
+    let fields = array(report, "fields");
     assert_eq!(fields.len(), 4);
     for field in fields {
-        let name = field.get("name").unwrap().as_str().unwrap();
+        let name = text_field(field, "name");
         let offset = number(field, "cpu_offset");
         let bytes = number(field, "cpu_size");
         assert_eq!(number(field, "padding_before"), offset - end);
@@ -160,7 +183,7 @@ fn check_c_layout(dir: &Path, report: &Json, web: bool) {
     assert_eq!(number(report, "soa_row_stride_bytes"), payload);
     let wrong = number(&fields[2], "cpu_offset") + 1;
     checks.push_str(&format!("#ifdef BAD_OFFSET\n_Static_assert(offsetof(Record,value)=={wrong}, \"intentional offset mismatch\");\n#endif\n"));
-    fs::write(dir.join("layout.c"), checks).unwrap();
+    fs::write(dir.join("layout.c"), checks).expect("write C layout assertions");
     let mut clang = Command::new("clang");
     clang.current_dir(dir).args([
         "-std=c11",
@@ -175,7 +198,10 @@ fn check_c_layout(dir: &Path, report: &Json, web: bool) {
         clang.arg("--target=wasm32-unknown-unknown");
     }
     run(&mut clang);
-    let bad = clang.arg("-DBAD_OFFSET").output().unwrap();
+    let bad = clang
+        .arg("-DBAD_OFFSET")
+        .output()
+        .expect("compile negative offset fixture");
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("intentional offset mismatch"));
 }
@@ -202,7 +228,7 @@ int main(void) {
 }
 "#,
     )
-    .unwrap();
+    .expect("write C caller");
     run(Command::new("clang").current_dir(&dir).args([
         "-std=c11",
         "call.c",
@@ -214,12 +240,11 @@ int main(void) {
 
     let dir = f.build("web");
     assert_eq!(
-        web.get("exported_abi")
-            .unwrap()
-            .get("passing_mode")
-            .unwrap()
-            .as_str(),
-        Some("by_value")
+        text_field(
+            web.get("exported_abi").expect("web ABI report"),
+            "passing_mode"
+        ),
+        "by_value"
     );
     run(Command::new("node").current_dir(&dir).args([
         "--input-type=module",
@@ -238,7 +263,7 @@ assert.equal(f.score({...r,last:true}),0n);
 "#,
     ]));
     let path = dir.join("fixture.wasm");
-    let path = path.to_str().unwrap();
+    let path = path.to_str().expect("UTF-8 WASM path");
     let why = cli(&[
         "size", path, "--why", "--source", &f.file, "--target", "web",
     ]);
@@ -250,7 +275,7 @@ assert.equal(f.score({...r,last:true}),0n);
     assert_eq!(f.request("explainSize", &params), why);
     assert_eq!(
         number(&why, "total_raw_bytes"),
-        fs::metadata(path).unwrap().len() as usize
+        fs::metadata(path).expect("stat WASM binary").len() as usize
     );
 }
 
@@ -261,11 +286,11 @@ fn allocation_chain_and_live_document_revision_agree() {
     let args = ["query", &f.file, "--explain-allocation", "--fn", "visit"];
     let costs = cli(&args);
     assert_eq!(f.request("explainAllocation", &params), costs);
-    let chains = costs.get("chains").unwrap().as_array().unwrap();
-    let chain = chains[0].get("call_chain").unwrap().as_array().unwrap();
+    let chains = array(&costs, "chains");
+    let chain = array(chains.first().expect("allocation from visit"), "call_chain");
     let names: Vec<_> = chain
         .iter()
-        .map(|step| step.get("func_name").unwrap().as_str().unwrap())
+        .map(|step| text_field(step, "func_name"))
         .collect();
     assert_eq!(names, ["visit", "reserve"]);
 
@@ -284,7 +309,7 @@ fn allocation_chain_and_live_document_revision_agree() {
         cli(&["inspect", "layout", &f.file, "--type", "Record"]),
         old
     );
-    fs::write(&f.file, edit).unwrap();
+    fs::write(&f.file, edit).expect("save editor revision");
     assert_eq!(f.check_layout("native"), live);
     assert_eq!(number(&f.check_layout("web"), "cpu_size_bytes"), 24);
     let updated = cli(&["query", &f.file, "--explain-allocation", "--fn", "visit"]);
