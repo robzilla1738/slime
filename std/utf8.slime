@@ -1,0 +1,236 @@
+//! Incremental, chunk-safe UTF-8 decoder (`@no_alloc`) supporting multi-byte
+//! sequences split across arbitrary chunk boundaries, strict error offsets,
+//! and explicit `U+FFFD` replacement mode.
+
+pub const REPLACEMENT_CHAR: u32 = 0xfffdu32
+
+@copy
+pub enum Utf8Policy {
+    Strict,
+    Replace,
+}
+
+@copy
+pub struct Utf8Error {
+    pub byte_offset: u64,
+    pub invalid_byte: u32,
+}
+
+@copy
+pub enum DecodeStep {
+    NeedMore,
+    Codepoint(u32),
+    Invalid(Utf8Error),
+}
+
+@copy
+pub struct Utf8Decoder {
+    pub policy: Utf8Policy,
+    pub expected_len: u32,
+    pub seen_len: u32,
+    pub codepoint: u32,
+    pub start_offset: u64,
+    pub total_bytes: u64,
+    pub has_pending: bool,
+    pub pending_byte: u32,
+}
+
+impl Utf8Decoder {
+    @no_alloc
+    pub fn new(policy: Utf8Policy) -> Utf8Decoder {
+        Utf8Decoder {
+            policy,
+            expected_len: 0u32,
+            seen_len: 0u32,
+            codepoint: 0u32,
+            start_offset: 0u64,
+            total_bytes: 0u64,
+            has_pending: false,
+            pending_byte: 0u32,
+        }
+    }
+
+    @no_alloc
+    pub fn is_mid_sequence(self) -> bool {
+        self.expected_len > 0u32
+    }
+
+    @no_alloc
+    pub fn has_pending_byte(self) -> bool {
+        self.has_pending
+    }
+
+    /// Re-feeds a pushed-back non-continuation starter byte queued during resync.
+    @no_alloc
+    pub fn drain_pending(mut self) -> DecodeStep {
+        if !self.has_pending {
+            return DecodeStep.NeedMore
+        }
+        let b = self.pending_byte
+        self.has_pending = false
+        self.pending_byte = 0u32
+        self.total_bytes = self.total_bytes.saturating_sub(1u64)
+        self.feed_byte(b)
+    }
+
+    @no_alloc
+    fn reset_seq(mut self) {
+        self.expected_len = 0u32
+        self.seen_len = 0u32
+        self.codepoint = 0u32
+    }
+
+    @no_alloc
+    fn fail_or_replace(mut self, offset: u64, byte_val: u32) -> DecodeStep {
+        self.reset_seq()
+        match self.policy {
+            .Strict => DecodeStep.Invalid(Utf8Error {
+                byte_offset: offset,
+                invalid_byte: byte_val,
+            }),
+            .Replace => DecodeStep.Codepoint(REPLACEMENT_CHAR),
+        }
+    }
+
+    /// Feeds one byte (masked to `0..=255`) from any chunk boundary.
+    /// Returns `NeedMore`, a decoded Unicode scalar `Codepoint`, or `Invalid`
+    /// carrying the exact starting byte offset of the malformed sequence.
+    /// When an aborted sequence sees a non-continuation byte, it is queued in
+    /// `pending_byte` so callers can invoke `drain_pending()` to resync without dropping it.
+    @no_alloc
+    pub fn feed_byte(mut self, raw_byte: u32) -> DecodeStep {
+        let b = raw_byte & 0xffu32
+        let offset = self.total_bytes
+        self.total_bytes = self.total_bytes.saturating_add(1u64)
+
+        if self.expected_len == 0u32 {
+            // Leading byte of a new scalar sequence.
+            if b <= 0x7fu32 {
+                return DecodeStep.Codepoint(b)
+            }
+            if b >= 0xc2u32 && b <= 0xdfu32 {
+                self.expected_len = 2u32
+                self.seen_len = 1u32
+                self.codepoint = b & 0x1fu32
+                self.start_offset = offset
+                return DecodeStep.NeedMore
+            }
+            if b >= 0xe0u32 && b <= 0xefu32 {
+                self.expected_len = 3u32
+                self.seen_len = 1u32
+                self.codepoint = b & 0x0fu32
+                self.start_offset = offset
+                return DecodeStep.NeedMore
+            }
+            if b >= 0xf0u32 && b <= 0xf4u32 {
+                self.expected_len = 4u32
+                self.seen_len = 1u32
+                self.codepoint = b & 0x07u32
+                self.start_offset = offset
+                return DecodeStep.NeedMore
+            }
+            // Rejects continuation bytes (0x80..=0xBF), overlong starters (0xC0..=0xC1), and >= 0xF5.
+            return self.fail_or_replace(offset, b)
+        }
+
+        // Must be a valid continuation byte 10xxxxxx (0x80..=0xBF).
+        // Per WHATWG/Unicode resync rules, emit the error/U+FFFD for the aborted sequence
+        // and queue `b` as a pushed-back byte so `drain_pending()` re-processes it as a starter.
+        if b < 0x80u32 || b > 0xbfu32 {
+            let err_start = self.start_offset
+            self.reset_seq()
+            self.has_pending = true
+            self.pending_byte = b
+            return match self.policy {
+                .Strict => DecodeStep.Invalid(Utf8Error {
+                    byte_offset: err_start,
+                    invalid_byte: b,
+                }),
+                .Replace => DecodeStep.Codepoint(REPLACEMENT_CHAR),
+            }
+        }
+        self.codepoint = (self.codepoint << 6u32) | (b & 0x3fu32)
+        self.seen_len = self.seen_len + 1u32
+        if self.seen_len < self.expected_len {
+            return DecodeStep.NeedMore
+        }
+
+        let cp = self.codepoint
+        let len = self.expected_len
+        let seq_start = self.start_offset
+        self.reset_seq()
+
+        // Reject overlong encodings, UTF-16 surrogates, and > U+10FFFF.
+        let valid = if len == 2u32 {
+            cp >= 0x80u32
+        } else if len == 3u32 {
+            cp >= 0x800u32 && (cp < 0xd800u32 || cp > 0xdfffu32)
+        } else {
+            cp >= 0x10000u32 && cp <= 0x10ffffu32
+        }
+        if !valid {
+            return self.fail_or_replace(seq_start, b)
+        }
+        DecodeStep.Codepoint(cp)
+    }
+
+    /// Signals EOF: rejects or replaces an incomplete multi-byte sequence split at stream end.
+    @no_alloc
+    pub fn finish(mut self) -> DecodeStep {
+        if self.expected_len == 0u32 {
+            return DecodeStep.NeedMore
+        }
+        self.fail_or_replace(self.start_offset, 0u32)
+    }
+}
+
+test "decodes split 4-byte emoji across 1-byte chunks" {
+    // U+1F600 (😀) = F0 9F 98 80
+    let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
+    match dec.feed_byte(0xf0u32) {
+        .NeedMore => {},
+        _ => { assert false },
+    }
+    match dec.feed_byte(0x9fu32) {
+        .NeedMore => {},
+        _ => { assert false },
+    }
+    assert dec.is_mid_sequence()
+    match dec.feed_byte(0x98u32) {
+        .NeedMore => {},
+        _ => { assert false },
+    }
+    match dec.feed_byte(0x80u32) {
+        .Codepoint(cp) => { assert cp == 0x1f600u32 },
+        _ => { assert false },
+    }
+    assert !dec.is_mid_sequence()
+}
+
+test "strict mode reports exact byte offset and rejects overlong/surrogates" {
+    let mut dec = Utf8Decoder.new(Utf8Policy.Strict)
+    let _ = dec.feed_byte(0x61u32) // 'a' at offset 0
+    match dec.feed_byte(0xc0u32) {
+        .Invalid(err) => { assert err.byte_offset == 1u64 && err.invalid_byte == 0xc0u32 },
+        _ => { assert false },
+    }
+
+    // Surrogate U+D800 = ED A0 80
+    let mut sd = Utf8Decoder.new(Utf8Policy.Strict)
+    let _ = sd.feed_byte(0xedu32)
+    let _ = sd.feed_byte(0xa0u32)
+    match sd.feed_byte(0x80u32) {
+        .Invalid(err) => { assert err.byte_offset == 0u64 },
+        _ => { assert false },
+    }
+}
+
+test "replacement policy emits U+FFFD on truncated EOF sequence" {
+    let mut dec = Utf8Decoder.new(Utf8Policy.Replace)
+    let _ = dec.feed_byte(0xe2u32)
+    let _ = dec.feed_byte(0x82u32)
+    match dec.finish() {
+        .Codepoint(cp) => { assert cp == REPLACEMENT_CHAR },
+        _ => { assert false },
+    }
+}

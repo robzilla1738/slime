@@ -23,8 +23,14 @@ pub const UI_SLIME: &str = include_str!("../../../std/ui.slime");
 pub const AUDIO_SLIME: &str = include_str!("../../../std/audio.slime");
 /// Deterministic `@no_alloc` 2D physics helpers over SoA `table<Body2D>`.
 pub const PHYSICS2D_SLIME: &str = include_str!("../../../std/physics2d.slime");
+/// Incremental chunk-safe `@no_alloc` UTF-8 decoder.
+pub const UTF8_SLIME: &str = include_str!("../../../std/utf8.slime");
+/// Bounded byte streams, typed `StreamError`, and primary+cleanup error preservation.
+pub const IO_SLIME: &str = include_str!("../../../std/io.slime");
+/// Deterministic `@no_alloc` `RingQueue16`, `MinHeap16`, and stable sorting helpers.
+pub const COLLECTIONS_SLIME: &str = include_str!("../../../std/collections.slime");
 
-/// All bundled Slime v0.1 standard library modules in canonical order.
+/// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
     StdModule {
         name: "math",
@@ -50,6 +56,21 @@ pub const ALL_MODULES: &[StdModule] = &[
         name: "physics2d",
         path: "std/physics2d.slime",
         source: PHYSICS2D_SLIME,
+    },
+    StdModule {
+        name: "utf8",
+        path: "std/utf8.slime",
+        source: UTF8_SLIME,
+    },
+    StdModule {
+        name: "io",
+        path: "std/io.slime",
+        source: IO_SLIME,
+    },
+    StdModule {
+        name: "collections",
+        path: "std/collections.slime",
+        source: COLLECTIONS_SLIME,
     },
 ];
 

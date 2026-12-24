@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use slime_cranelift::{CraneliftError, JitOptions, LiveSession, VerifyMode};
+use slime_cranelift::{
+    CraneliftError, HostArg, JitOptions, LiveSession, VerifyMode, NATIVE_SLICE_ALIGN,
+    NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
+};
 use slime_mir::*;
 use slime_vm::{
     CapabilityProvider, NullCapabilities, ScriptedCapabilities, Value, Vm, VmConfig, VmError,
@@ -1651,4 +1654,363 @@ fn diff_table_try_insert_no_alloc_and_reuse() {
     // Only the initial TableNew(cap=2) allocates; try_insert never grows.
     assert_eq!(vm.alloc_count, 1);
     assert_eq!(jit.alloc_count(), 1);
+}
+
+#[test]
+fn ticket02_native_64bit_slice_abi_c11_and_vm_parity() {
+    use std::process::Command;
+
+    assert_eq!(NATIVE_SLICE_SIZE, 16);
+    assert_eq!(NATIVE_SLICE_ALIGN, 8);
+    assert_eq!(NATIVE_SLICE_PTR_OFF, 0);
+    assert_eq!(NATIVE_SLICE_LEN_OFF, 8);
+
+    // 1. Verify byte-for-byte layout agreement with C11 (clang) for Slice and nested BufView.
+    let mut layout_mod = Module::new("slice_abi_c11");
+    let slice_f32 = Type::Slice {
+        mutable: false,
+        elem: Box::new(Type::F32),
+    };
+    let view_sid = layout_mod.add_struct(StructDef {
+        id: StructId(0),
+        name: "BufView".into(),
+        fields: vec![
+            FieldDef { name: "tag".into(), ty: Type::I32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "data".into(), ty: slice_f32.clone(), span: sp(0, 1), default_value: None },
+            FieldDef { name: "tail".into(), ty: Type::U64, span: sp(0, 1), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 1),
+    });
+    let (sl_sz, sl_al) = slime_cranelift::layout::type_size_align_abi(&layout_mod, &slice_f32).unwrap();
+    assert_eq!((sl_sz, sl_al), (16, 8));
+    let view_layout = compute_struct_layout(&layout_mod, view_sid, LayoutRule::Abi).unwrap();
+    assert_eq!((view_layout.size, view_layout.align), (32, 8));
+    assert_eq!(view_layout.fields[0].offset, 0);
+    assert_eq!(view_layout.fields[1].offset, 8);
+    assert_eq!(view_layout.fields[2].offset, 24);
+
+    let c_probe = format!(
+        r#"#include <stddef.h>
+#include <stdint.h>
+#include <stdalign.h>
+struct SliceF32 {{ const float* ptr; uint64_t len; }};
+struct BufView {{ int32_t tag; struct SliceF32 data; uint64_t tail; }};
+_Static_assert(sizeof(struct SliceF32) == {sl_sz}, "slice size");
+_Static_assert(alignof(struct SliceF32) == {sl_al}, "slice align");
+_Static_assert(offsetof(struct SliceF32, ptr) == {p_off}, "slice ptr offset");
+_Static_assert(offsetof(struct SliceF32, len) == {l_off}, "slice len offset");
+_Static_assert(sizeof(struct BufView) == {v_sz}, "view size");
+_Static_assert(alignof(struct BufView) == {v_al}, "view align");
+_Static_assert(offsetof(struct BufView, tag) == {f0}, "tag offset");
+_Static_assert(offsetof(struct BufView, data) == {f1}, "data offset");
+_Static_assert(offsetof(struct BufView, tail) == {f2}, "tail offset");
+int main(void) {{ return 0; }}
+"#,
+        sl_sz = sl_sz,
+        sl_al = sl_al,
+        p_off = NATIVE_SLICE_PTR_OFF,
+        l_off = NATIVE_SLICE_LEN_OFF,
+        v_sz = view_layout.size,
+        v_al = view_layout.align,
+        f0 = view_layout.fields[0].offset,
+        f1 = view_layout.fields[1].offset,
+        f2 = view_layout.fields[2].offset,
+    );
+    let tmp_dir = std::env::temp_dir().join(format!("slime_slice_abi_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let c_path = tmp_dir.join("probe.c");
+    let exe_path = tmp_dir.join("probe");
+    std::fs::write(&c_path, c_probe).unwrap();
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-o"])
+        .arg(&exe_path)
+        .arg(&c_path)
+        .output()
+        .expect("clang must be installed");
+    assert!(cc.status.success(), "clang C11 slice ABI check failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Functional native 64-bit Slice module: by-value callee forwarding, Len, bounds-checked read & mutable writeback.
+    let mut m = Module::new("slice_func");
+    let ro_i32 = Type::Slice { mutable: false, elem: Box::new(Type::I32) };
+    let rw_f32 = Type::Slice { mutable: true, elem: Box::new(Type::F32) };
+
+    // helper slice_len(s: &[i32]) -> u32
+    let mut f_len = Function::new("slice_len", Type::U32, sp(0, 1));
+    let ps = f_len.add_param("s", ro_i32.clone(), false, sp(0, 1));
+    let lout = f_len.add_local("l", Type::U32, false, sp(0, 1));
+    let b0 = f_len.add_block();
+    f_len.block_mut(b0).push(Statement::Assign {
+        place: Place::local(lout),
+        rvalue: Rvalue::Len(Place::local(ps)),
+        span: sp(0, 1),
+    });
+    f_len.block_mut(b0).set_term(Terminator::Return {
+        value: Operand::copy_local(lout),
+        span: sp(0, 1),
+    });
+    let len_id = m.add_function(f_len);
+
+    // slice_sum_and_len(s: &[i32], idx: i32) -> (u32, i32): forwards `s` by value to `slice_len`
+    let mut f_ro = Function::new("slice_sum_and_len", Type::Tuple(vec![Type::U32, Type::I32]), sp(0, 1));
+    let ps = f_ro.add_param("s", ro_i32.clone(), false, sp(0, 1));
+    let idx = f_ro.add_param("idx", Type::I32, false, sp(0, 1));
+    let got_len = f_ro.add_local("gl", Type::U32, false, sp(0, 1));
+    let elem = f_ro.add_local("el", Type::I32, false, sp(0, 1));
+    let out = f_ro.add_local("out", Type::Tuple(vec![Type::U32, Type::I32]), false, sp(0, 1));
+    let b0 = f_ro.add_block();
+    let b1 = f_ro.add_block();
+    f_ro.block_mut(b0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(len_id),
+        args: vec![Operand::copy_local(ps)],
+        dst: Some(Place::local(got_len)),
+        next: b1,
+        span: sp(0, 1),
+    });
+    f_ro.block_mut(b1).push(Statement::Assign {
+        place: Place::local(elem),
+        rvalue: Rvalue::Use(Operand::Copy(Place::local(ps).index(idx))),
+        span: sp(0, 1),
+    });
+    f_ro.block_mut(b1).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Tuple,
+            operands: vec![Operand::copy_local(got_len), Operand::copy_local(elem)],
+        },
+        span: sp(0, 1),
+    });
+    f_ro.block_mut(b1).set_term(Terminator::Return {
+        value: Operand::copy_local(out),
+        span: sp(0, 1),
+    });
+    let ro_id = m.add_function(f_ro);
+
+    // scale_slice(s: &mut [f32], factor: f32) -> f32: scales every element in place and returns sum
+    let mut f_rw = Function::new("scale_slice", Type::F32, sp(0, 1));
+    let ps = f_rw.add_param("s", rw_f32.clone(), true, sp(0, 1));
+    let factor = f_rw.add_param("factor", Type::F32, false, sp(0, 1));
+    let slen = f_rw.add_local("len", Type::U32, false, sp(0, 1));
+    let i = f_rw.add_local("i", Type::U32, true, sp(0, 1));
+    let cond = f_rw.add_local("cond", Type::Bool, false, sp(0, 1));
+    let v = f_rw.add_local("v", Type::F32, false, sp(0, 1));
+    let nv = f_rw.add_local("nv", Type::F32, false, sp(0, 1));
+    let acc = f_rw.add_local("acc", Type::F32, true, sp(0, 1));
+    let ni = f_rw.add_local("ni", Type::U32, false, sp(0, 1));
+    let b0 = f_rw.add_block();
+    let bh = f_rw.add_block();
+    let bb = f_rw.add_block();
+    let be = f_rw.add_block();
+    f_rw.block_mut(b0).push(Statement::Assign { place: Place::local(slen), rvalue: Rvalue::Len(Place::local(ps)), span: sp(0, 1) });
+    f_rw.block_mut(b0).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))), span: sp(0, 1) });
+    f_rw.block_mut(b0).push(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.0))), span: sp(0, 1) });
+    f_rw.block_mut(b0).set_term(Terminator::Goto(bh));
+    f_rw.block_mut(bh).push(Statement::Assign { place: Place::local(cond), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::copy_local(slen) }, span: sp(0, 1) });
+    f_rw.block_mut(bh).set_term(Terminator::Branch { cond: Operand::copy_local(cond), then_block: bb, else_block: be, span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(v), rvalue: Rvalue::Use(Operand::Copy(Place::local(ps).index(i))), span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(nv), rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(v), rhs: Operand::copy_local(factor) }, span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(ps).index(i), rvalue: Rvalue::Use(Operand::copy_local(nv)), span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(acc), rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(acc), rhs: Operand::copy_local(nv) }, span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(ni), rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U32(1)) }, span: sp(0, 1) });
+    f_rw.block_mut(bb).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::copy_local(ni)), span: sp(0, 1) });
+    f_rw.block_mut(bb).set_term(Terminator::Goto(bh));
+    f_rw.block_mut(be).set_term(Terminator::Return { value: Operand::copy_local(acc), span: sp(0, 1) });
+    let rw_id = m.add_function(f_rw);
+
+    let mut jit = LiveSession::new(m, JitOptions::default()).unwrap();
+    let mut caps = NullCapabilities;
+
+    let mut ro_args = [
+        HostArg::Slice {
+            elem_ty: Type::I32,
+            elems: vec![Value::I32(10), Value::I32(20), Value::I32(30), Value::I32(40)],
+        },
+        HostArg::Value(Value::I32(2)),
+    ];
+    assert_eq!(
+        jit.call_with_host_args(ro_id, &mut ro_args, &mut caps).unwrap(),
+        Value::Tuple(vec![Value::U32(4), Value::I32(30)])
+    );
+
+    // Negative and past-end indices must trap OutOfBounds.
+    ro_args[1] = HostArg::Value(Value::I32(-1));
+    assert!(matches!(
+        jit.call_with_host_args(ro_id, &mut ro_args, &mut caps),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfBounds, .. })
+    ));
+    ro_args[1] = HostArg::Value(Value::I32(4));
+    assert!(matches!(
+        jit.call_with_host_args(ro_id, &mut ro_args, &mut caps),
+        Err(CraneliftError::Trap { code: TrapCode::OutOfBounds, .. })
+    ));
+
+    // Mutable slice writeback parity against equivalent Array program in slime-vm.
+    let mut rw_args = [
+        HostArg::Slice {
+            elem_ty: Type::F32,
+            elems: vec![Value::F32(1.5), Value::F32(-2.0), Value::F32(4.25), Value::F32(0.5)],
+        },
+        HostArg::Value(Value::F32(2.0)),
+    ];
+    let jit_sum = jit.call_with_host_args(rw_id, &mut rw_args, &mut caps).unwrap();
+    let HostArg::Slice { elems: mutated, .. } = &rw_args[0] else {
+        panic!("expected slice arg");
+    };
+    assert_eq!(mutated, &vec![Value::F32(3.0), Value::F32(-4.0), Value::F32(8.5), Value::F32(1.0)]);
+
+    // Differential check against `slime-vm` executing the exact same loop over `[f32; 4]`.
+    let mut vm_mod = Module::new("slice_vm_ref");
+    let mut vf = Function::new("scale_arr", Type::F32, sp(0, 1));
+    let pa = vf.add_param("a", Type::Array(Box::new(Type::F32), 4), true, sp(0, 1));
+    let pf = vf.add_param("factor", Type::F32, false, sp(0, 1));
+    let vlen = vf.add_local("len", Type::U32, false, sp(0, 1));
+    let vi = vf.add_local("i", Type::U32, true, sp(0, 1));
+    let vc = vf.add_local("c", Type::Bool, false, sp(0, 1));
+    let vv = vf.add_local("v", Type::F32, false, sp(0, 1));
+    let vnv = vf.add_local("nv", Type::F32, false, sp(0, 1));
+    let vacc = vf.add_local("acc", Type::F32, true, sp(0, 1));
+    let vni = vf.add_local("ni", Type::U32, false, sp(0, 1));
+    let b0 = vf.add_block();
+    let bh = vf.add_block();
+    let bb = vf.add_block();
+    let be = vf.add_block();
+    vf.block_mut(b0).push(Statement::Assign { place: Place::local(vlen), rvalue: Rvalue::Len(Place::local(pa)), span: sp(0, 1) });
+    vf.block_mut(b0).push(Statement::Assign { place: Place::local(vi), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))), span: sp(0, 1) });
+    vf.block_mut(b0).push(Statement::Assign { place: Place::local(vacc), rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.0))), span: sp(0, 1) });
+    vf.block_mut(b0).set_term(Terminator::Goto(bh));
+    vf.block_mut(bh).push(Statement::Assign { place: Place::local(vc), rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(vi), rhs: Operand::copy_local(vlen) }, span: sp(0, 1) });
+    vf.block_mut(bh).set_term(Terminator::Branch { cond: Operand::copy_local(vc), then_block: bb, else_block: be, span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(vv), rvalue: Rvalue::Use(Operand::Copy(Place::local(pa).index(vi))), span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(vnv), rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(vv), rhs: Operand::copy_local(pf) }, span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(pa).index(vi), rvalue: Rvalue::Use(Operand::copy_local(vnv)), span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(vacc), rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::copy_local(vacc), rhs: Operand::copy_local(vnv) }, span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(vni), rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(vi), rhs: Operand::Const(ConstValue::U32(1)) }, span: sp(0, 1) });
+    vf.block_mut(bb).push(Statement::Assign { place: Place::local(vi), rvalue: Rvalue::Use(Operand::copy_local(vni)), span: sp(0, 1) });
+    vf.block_mut(bb).set_term(Terminator::Goto(bh));
+    vf.block_mut(be).set_term(Terminator::Return { value: Operand::copy_local(vacc), span: sp(0, 1) });
+    vm_mod.add_function(vf);
+
+    let mut vm = Vm::new(&vm_mod);
+    let vm_sum = vm
+        .call_by_name(
+            "scale_arr",
+            vec![
+                Value::Array(vec![Value::F32(1.5), Value::F32(-2.0), Value::F32(4.25), Value::F32(0.5)]),
+                Value::F32(2.0),
+            ],
+        )
+        .unwrap();
+    assert!(vm_sum.bit_eq(&jit_sum), "vm={:?} != jit={:?}", vm_sum, jit_sum);
+}
+
+#[test]
+fn sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let make_worker = |mul: i32| {
+        let mut f = Function::new("compute", Type::I32, sp(0, 1));
+        f.is_pub = true;
+        f.is_no_alloc = true;
+        let x = f.add_param("x", Type::I32, false, sp(0, 1));
+        let r = f.add_local("r", Type::I32, false, sp(0, 1));
+        let b0 = f.add_block();
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(r),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedMul,
+                lhs: Operand::copy_local(x),
+                rhs: Operand::Const(ConstValue::I32(mul)),
+            },
+            span: sp(0, 1),
+        });
+        f.block_mut(b0).set_term(Terminator::Return {
+            value: Operand::copy_local(r),
+            span: sp(0, 1),
+        });
+        f
+    };
+
+    let mut m = Module::new("epoch_concurrency");
+    let worker_id = m.add_function(make_worker(1));
+    let mut jit = LiveSession::new(m, JitOptions {
+        verify_mode: VerifyMode::Full,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let ep_v1 = jit.pin_epoch();
+    let weak_v1 = jit.epoch_module_weak(worker_id).unwrap();
+    assert_eq!(ep_v1.generation(), 0);
+    assert_eq!(weak_v1.strong_count(), 1);
+
+    let start_barrier = Arc::new(Barrier::new(5));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let ep = ep_v1.clone();
+        let bar = Arc::clone(&start_barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for i in 1..=200 {
+                let res = LiveSession::invoke_stateless_in_epoch(&ep, 64, worker_id, vec![Value::I32(i)])
+                    .expect("pinned v1 worker call must succeed");
+                assert_eq!(res, Value::I32(i), "worker must observe consistent v1 code");
+            }
+        }));
+    }
+
+    // Release workers and concurrently publish 10 new generations + 3 rejected swaps.
+    start_barrier.wait();
+    for mul in 2..=11 {
+        let mut cand = make_worker(mul);
+        cand.id = worker_id;
+        let rep = jit.hot_swap_function(cand).unwrap();
+        assert_eq!(rep.generation, (mul - 1) as u64);
+        assert!(weak_v1.strong_count() >= 1, "v1 code must stay pinned while workers run");
+    }
+
+    // Rejected incompatible swaps must preserve v11 cleanly.
+    let mut bad_sig = Function::new("compute", Type::I64, sp(0, 1));
+    bad_sig.id = worker_id;
+    bad_sig.add_param("x", Type::I32, false, sp(0, 1));
+    let bb = bad_sig.add_block();
+    bad_sig.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::I64(0)), span: sp(0, 1) });
+    assert!(matches!(jit.hot_swap_function(bad_sig), Err(CraneliftError::SignatureMismatch { .. })));
+
+    let mut bad_mir = Function::new("compute", Type::I32, sp(0, 1));
+    bad_mir.id = worker_id;
+    bad_mir.add_param("x", Type::I32, false, sp(0, 1));
+    let bb = bad_mir.add_block();
+    bad_mir.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Bool(false)), span: sp(0, 1) });
+    assert!(matches!(jit.hot_swap_function(bad_mir), Err(CraneliftError::Verify(_))));
+
+    let mut bad_alloc = Function::new("compute", Type::I32, sp(0, 1));
+    bad_alloc.id = worker_id;
+    bad_alloc.is_no_alloc = true;
+    bad_alloc.add_param("x", Type::I32, false, sp(0, 1));
+    let al = bad_alloc.add_local("a", Type::Ref { mutable: true, inner: Box::new(Type::I32) }, false, sp(0, 1));
+    let bb = bad_alloc.add_block();
+    bad_alloc.block_mut(bb).push(Statement::Assign {
+        place: Place::local(al),
+        rvalue: Rvalue::Alloc { ty: Type::I32, count: Operand::Const(ConstValue::U32(1)) },
+        span: sp(0, 1),
+    });
+    bad_alloc.block_mut(bb).set_term(Terminator::Return { value: Operand::Const(ConstValue::I32(0)), span: sp(0, 1) });
+    assert!(matches!(jit.hot_swap_function(bad_alloc), Err(CraneliftError::Verify(_))));
+
+    assert_eq!(jit.generation(), 10);
+    assert_eq!(jit.call_by_name("compute", vec![Value::I32(7)]).unwrap(), Value::I32(77));
+
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+    // Session still sees v11; old pinned epoch still sees v1 until explicitly dropped.
+    let mut caps = NullCapabilities;
+    assert_eq!(jit.call_in_epoch(&ep_v1, worker_id, vec![Value::I32(7)], &mut caps).unwrap(), Value::I32(7));
+    assert_eq!(weak_v1.strong_count(), 1);
+    drop(ep_v1);
+    assert_eq!(weak_v1.strong_count(), 0, "v1 code bundle must be reclaimed once all in-flight calls drain");
+    assert_eq!(jit.active_module_count(), 1);
 }

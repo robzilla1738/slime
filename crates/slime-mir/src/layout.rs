@@ -20,44 +20,47 @@ fn type_size_align_inner(
     match ty {
         Type::Unit => Some((0, 1)),
         Type::Bool => match rule {
-            LayoutRule::Abi => Some((1, 1)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((1, 1)),
             LayoutRule::Std140 | LayoutRule::Std430 => Some((4, 4)),
         },
         Type::I32 | Type::U32 | Type::F32 => Some((4, 4)),
         Type::I64 | Type::U64 | Type::F64 => match rule {
-            LayoutRule::Abi => Some((8, 8)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((8, 8)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Vec2 => match rule {
-            LayoutRule::Abi => Some((8, 4)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((8, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => Some((8, 8)),
         },
         Type::Vec3 => match rule {
-            LayoutRule::Abi => Some((12, 4)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((12, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => Some((12, 16)),
         },
         Type::Vec4 => match rule {
-            LayoutRule::Abi => Some((16, 4)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((16, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => Some((16, 16)),
         },
         Type::Mat4 => match rule {
-            LayoutRule::Abi => Some((64, 4)),
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((64, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => Some((64, 16)),
         },
         Type::Handle(_) => match rule {
-            LayoutRule::Abi => Some((12, 4)), // { table_id: u32, slot: u32, gen: u32 }
+            LayoutRule::Abi | LayoutRule::Wasm32Abi => Some((12, 4)), // { table_id: u32, slot: u32, gen: u32 }
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Ref { .. } | Type::Func(_) => match rule {
             LayoutRule::Abi => Some((8, 8)),
+            LayoutRule::Wasm32Abi => Some((4, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Slice { .. } => match rule {
-            LayoutRule::Abi => Some((16, 8)),
+            LayoutRule::Abi => Some((16, 8)),       // { ptr (8B), len: u64 (8B) }
+            LayoutRule::Wasm32Abi => Some((8, 4)),  // { ptr (4B), len: u32 (4B) }
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Table(_) => match rule {
             LayoutRule::Abi => Some((48, 8)),
+            LayoutRule::Wasm32Abi => Some((48, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Array(elem, len) => {
@@ -67,8 +70,9 @@ fn type_size_align_inner(
                     let a = elem_align.max(16);
                     (align_up(elem_size, a), a)
                 }
-                LayoutRule::Std430 => (align_up(elem_size, elem_align), elem_align),
-                LayoutRule::Abi => (align_up(elem_size, elem_align), elem_align),
+                LayoutRule::Std430 | LayoutRule::Abi | LayoutRule::Wasm32Abi => {
+                    (align_up(elem_size, elem_align), elem_align)
+                }
             };
             Some((stride.checked_mul(*len)?, align))
         }
@@ -117,7 +121,7 @@ fn type_size_align_inner(
             Some((align_up(offset, max_align), max_align))
         }
         Type::Enum(eid) => {
-            if rule != LayoutRule::Abi {
+            if !matches!(rule, LayoutRule::Abi | LayoutRule::Wasm32Abi) {
                 return None;
             }
             let key = (true, eid.0);

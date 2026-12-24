@@ -541,6 +541,7 @@ dependencies = [
  "slime-lower",
  "slime-lsp",
  "slime-mir",
+ "slime-pkg",
  "slime-replay",
  "slime-syntax",
  "slime-vm",
@@ -566,6 +567,7 @@ dependencies = [
  "slime-check",
  "slime-diagnostics",
  "slime-hir",
+ "slime-pkg",
  "slime-syntax",
 ]
 
@@ -625,12 +627,28 @@ version = "0.1.0"
 dependencies = [
  "slime-db",
  "slime-diagnostics",
+ "slime-pkg",
  "slime-syntax",
 ]
 
 [[package]]
 name = "slime-mir"
 version = "0.1.0"
+
+[[package]]
+name = "slime-pkg"
+version = "0.1.0"
+dependencies = [
+ "slime-check",
+ "slime-diagnostics",
+ "slime-gpu",
+ "slime-hir",
+ "slime-interop",
+ "slime-lower",
+ "slime-mir",
+ "slime-syntax",
+ "slime-vm",
+]
 
 [[package]]
 name = "slime-replay"

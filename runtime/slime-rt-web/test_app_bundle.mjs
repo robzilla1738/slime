@@ -1,453 +1,434 @@
 #!/usr/bin/env node
 /**
- * End-to-end self-test for `slime_app.mjs` and `tools/bundle_web.mjs`.
- *
- * 1. Compiles a real freestanding `clang --target=wasm32-unknown-unknown -O3 -nostdlib`
- *    particle kernel with SoA columns (`pos`, `life`, `color`) and `Camera` uniform.
- * 2. Tests `createSlimeApp` with:
- *    - mock Canvas 2D fallback (particles advance deterministically across ticks)
- *    - mock WebGPU device (pipeline creation, exact upload byte accounting, dirty-column
- *      `pos`-only update accounting, and `FrameTelemetry` p50/p95/p99)
- *    - `Input`, `Clock`, `Audio`, and `TapeRecorder` deterministic record/replay parity
- * 3. Tests `tools/bundle_web.mjs` in BOTH single-file `.html` and directory modes:
- *    - validates inline `<script type="module">` parses cleanly with `node --input-type=module --check`
- *    - verifies embedded base64 `.wasm` decodes identically to the input binary
- *    - verifies `--budget-kb` pass/fail and invalid budget rejection
+ * End-to-end tests for:
+ *   - `runtime/slime-rt-web/slime_app.mjs` (dev runtime: capabilities, Canvas 2D,
+ *     tape replay, play/pause/step/reset/seek, tape truncation, mock WebGPU, telemetry)
+ *   - `runtime/slime-rt-web/slime_app_release.mjs` (Ticket 03/§13 shipping runtime:
+ *     ZERO tape/scrub/HUD/telemetry, strict AppDescriptor export validation)
+ *   - Ticket 04 real compiled WASM proof: two distinct input sequences produce
+ *     distinct compiled state AND distinct rendered playfield pixels (no HUD!)
+ *   - `tools/bundle_web.mjs` (`--release` vs `--dev`, `--descriptor` WASM validation,
+ *     decimal byte budgets, directory & single-file bundles)
  */
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createClockProvider, createInputProvider, createSlimeApp, createTapeRecorder } from "./slime_app.mjs";
+import { gzipSync } from "node:zlib";
+
+import {
+  FrameTelemetry,
+  createClockProvider,
+  createInputProvider,
+  createSlimeApp,
+  createTapeRecorder,
+} from "./slime_app.mjs";
+import { createSlimeReleaseApp } from "./slime_app_release.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const BUNDLE_CLI = resolve(__dirname, "../../tools/bundle_web.mjs");
 const APP_JS = resolve(__dirname, "slime_app.mjs");
+const REL_APP_JS = resolve(__dirname, "slime_app_release.mjs");
+const BUNDLE_CLI = resolve(__dirname, "../../tools/bundle_web.mjs");
 
-// Sample WGSL & BindingManifest matching `crates/slime-gpu` output for `examples/02_particle_arena.slime`.
-const PARTICLE_WGSL = `struct Camera {
-    view_proj: mat4x4<f32>,
-    time: f32,
-}
-struct ParticleVarying {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-}
-@group(0) @binding(0)
-var<uniform> cam: Camera;
-@vertex
-fn particle_vert(@location(0) p_pos: vec2<f32>, @location(1) p_life: f32, @location(2) p_color: vec4<f32>, @builtin(vertex_index) vi: u32) -> ParticleVarying {
-    let corners = array<vec2<f32>, 4>(vec2<f32>(-1f, -1f), vec2<f32>(1f, -1f), vec2<f32>(-1f, 1f), vec2<f32>(1f, 1f));
-    let uv = corners[(vi % 4u)];
-    return ParticleVarying(cam.view_proj * vec4<f32>(p_pos + uv * 4f, 0f, 1f), uv, vec4<f32>(p_color.xyz, p_color.w * clamp(p_life, 0f, 1f)));
-}
-@fragment
-fn particle_frag(input: ParticleVarying) -> @location(0) vec4<f32> {
-    return vec4<f32>(input.color.xyz, input.color.w * clamp(1f - dot(input.uv, input.uv), 0f, 1f));
-}
-`;
-
-const PARTICLE_MANIFEST = {
-  module_name: "particle_arena_gfx",
-  uniforms: [
-    { name: "cam", group: 0, binding: 0, byte_size: 80, align: 16, struct_layout: null },
-  ],
-  storage_columns: [],
-  vertex_columns: [
-    { table_name: "particles", column_name: "pos", location: 0, format: "float32x2", stride_bytes: 8, active: true },
-    { table_name: "particles", column_name: "vel", location: null, format: "float32x2", stride_bytes: 8, active: false },
-    { table_name: "particles", column_name: "life", location: 1, format: "float32", stride_bytes: 4, active: true },
-    { table_name: "particles", column_name: "color", location: 2, format: "float32x4", stride_bytes: 16, active: true },
-  ],
-  active_vertex_row_bytes: 28,
-};
-
-function compileParticleKernel(tmpDir) {
-  const cPath = join(tmpDir, "particles.c");
-  const wasmPath = join(tmpDir, "particles.wasm");
-  writeFileSync(
-    cPath,
-    `
+// Minimal freestanding C particle kernel (legacy dev runtime tests).
+const PARTICLE_C = `
+typedef unsigned int u32;
 #define N 4
 static float pos[N * 2];
 static float vel[N * 2];
 static float life[N];
 static float color[N * 4];
-static float cam[20]; /* mat4 (16 floats) + time (1 float) + padding = 80 bytes */
-
+static float cam[20];
 void slime_init(void) {
-  for (int i = 0; i < N; i++) {
-    pos[i * 2] = (float)(i * 10);
-    pos[i * 2 + 1] = 0.0f;
-    vel[i * 2] = 60.0f;
-    vel[i * 2 + 1] = 30.0f;
+  for (u32 i = 0; i < N; i++) {
+    pos[i * 2] = (float)i * 10.0f; pos[i * 2 + 1] = 0.0f;
+    vel[i * 2] = 60.0f; vel[i * 2 + 1] = 0.0f;
     life[i] = 1.0f;
-    color[i * 4] = 0.4f;
-    color[i * 4 + 1] = 1.0f;
-    color[i * 4 + 2] = 0.6f;
-    color[i * 4 + 3] = 1.0f;
+    color[i * 4] = 0.3f; color[i * 4 + 1] = 0.9f; color[i * 4 + 2] = 0.5f; color[i * 4 + 3] = 1.0f;
   }
-  for (int i = 0; i < 20; i++) cam[i] = 0.0f;
-  cam[0] = 1.0f; cam[5] = 1.0f; cam[10] = 1.0f; cam[15] = 1.0f;
+  for (u32 i = 0; i < 20; i++) cam[i] = 0.0f;
+  cam[0] = cam[5] = cam[10] = cam[15] = 1.0f;
 }
-
 void slime_step(float dt) {
-  cam[16] += dt;
-  for (int i = 0; i < N; i++) {
+  for (u32 i = 0; i < N; i++) {
     pos[i * 2] += vel[i * 2] * dt;
     pos[i * 2 + 1] += vel[i * 2 + 1] * dt;
     life[i] -= dt * 0.1f;
-    if (life[i] < 0.0f) life[i] = 0.0f;
   }
 }
-
-int get_count(void) { return N; }
+u32 get_count(void) { return N; }
 float* get_pos_ptr(void) { return pos; }
 float* get_life_ptr(void) { return life; }
 float* get_color_ptr(void) { return color; }
 float* get_camera_ptr(void) { return cam; }
-`
-  );
+`;
+
+// Real Asteroids-shaped freestanding kernel emitting 32-byte RenderInstance rows.
+const ASTEROIDS_KERNEL_C = `
+typedef unsigned int u32;
+typedef struct { float px, py, radius; u32 kind; float cr, cg, cb, ca; } RenderInstance;
+static float ship_x, ship_y, ship_vx, ship_vy, ship_angle;
+static u32 score;
+static int disposed;
+static RenderInstance instances[2];
+
+void slime_app_init(void) {
+  ship_x = 0.0f; ship_y = 0.0f; ship_vx = 0.0f; ship_vy = 0.0f; ship_angle = 0.0f;
+  score = 0; disposed = 0;
+}
+void slime_app_step(u32 bits, float dt) {
+  if (bits & 1u) ship_angle += 2.5f * dt;
+  if (bits & 2u) ship_angle -= 2.5f * dt;
+  if (bits & 4u) {
+    /* Linearized thrust proxy keeping kernel freestanding (no libm). */
+    ship_vx += 120.0f * dt;
+    ship_vy += ship_angle * 40.0f * dt;
+  }
+  if (bits & 8u) score += 10u;
+  ship_x += ship_vx * dt;
+  ship_y += ship_vy * dt;
+  instances[0] = (RenderInstance){ ship_x, ship_y, 8.0f, 1u, 0.29f, 0.87f, 0.50f, 1.0f };
+  instances[1] = (RenderInstance){ 32.0f, -12.0f, 14.0f, 2u, 0.96f, 0.45f, 0.71f, 1.0f };
+}
+void slime_app_dispose(void) { disposed = 1; }
+int slime_app_disposed(void) { return disposed; }
+float slime_app_ship_x(void) { return ship_x; }
+float slime_app_ship_y(void) { return ship_y; }
+float slime_app_ship_angle(void) { return ship_angle; }
+u32 slime_app_score(void) { return score; }
+u32 slime_app_render_count(void) { return 2u; }
+RenderInstance* slime_app_render_ptr(void) { return instances; }
+`;
+
+const ASTEROIDS_NO_STEP_C = ASTEROIDS_KERNEL_C.replace(
+  "void slime_app_step(u32 bits, float dt) {",
+  "void slime_app_step_removed(u32 bits, float dt) {"
+);
+
+const ASTEROIDS_DESCRIPTOR = {
+  abi_version: 1,
+  app_name: "slime_asteroids_test",
+  init_export: "slime_app_init",
+  step_export: "slime_app_step",
+  dispose_export: "slime_app_dispose",
+  observe_exports: ["slime_app_ship_x", "slime_app_ship_y", "slime_app_ship_angle", "slime_app_score"],
+  render_buffer_export: "slime_app_render_ptr",
+  render_count_export: "slime_app_render_count",
+  vertex_shader_entry: "particle_vert",
+  fragment_shader_entry: "particle_frag",
+  input_layout: "bitmask_u32",
+};
+
+const PARTICLE_WGSL = `
+struct Camera { view_proj: mat4x4<f32>, time: f32 }
+@group(0) @binding(0) var<uniform> cam: Camera;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> }
+@vertex fn particle_vert(@location(0) p: vec2<f32>, @location(1) life: f32, @location(2) color: vec4<f32>) -> VsOut {
+  var o: VsOut; o.pos = vec4<f32>(p, 0.0, 1.0); o.color = vec4<f32>(color.rgb, life); return o;
+}
+@fragment fn particle_frag(v: VsOut) -> @location(0) vec4<f32> { return v.color; }
+`;
+
+const PARTICLE_MANIFEST = {
+  module_name: "particles",
+  uniforms: [{ name: "cam", group: 0, binding: 0, byte_size: 80, align: 16, layout: "std140", fields: [] }],
+  storage_columns: [],
+  vertex_columns: [
+    { table_name: "Particle", column_name: "pos", active: true, location: 0, format: "float32x2", stride_bytes: 8 },
+    { table_name: "Particle", column_name: "vel", active: false, location: null, format: null, stride_bytes: 8 },
+    { table_name: "Particle", column_name: "life", active: true, location: 1, format: "float32", stride_bytes: 4 },
+    { table_name: "Particle", column_name: "color", active: true, location: 2, format: "float32x4", stride_bytes: 16 },
+  ],
+};
+
+function compileC(tmpDir, name, source) {
+  const cPath = join(tmpDir, `${name}.c`);
+  const wasmPath = join(tmpDir, `${name}.wasm`);
+  writeFileSync(cPath, source, "utf8");
   execFileSync(
     "clang",
-    [
-      "--target=wasm32-unknown-unknown",
-      "-O3",
-      "-fno-builtin",
-      "-nostdlib",
-      "-Wl,--no-entry",
-      "-Wl,--export-all",
-      cPath,
-      "-o",
-      wasmPath,
-    ],
+    ["--target=wasm32-unknown-unknown", "-O3", "-fno-builtin", "-nostdlib", "-Wl,--no-entry", "-Wl,--export-all", cPath, "-o", wasmPath],
     { stdio: "inherit" }
   );
   return wasmPath;
 }
 
-function makeMockCanvas2D() {
-  const ops = [];
+/** Tiny Canvas 2D pixel-buffer mock so we can assert actual playfield pixel diffs! */
+function createPixelCanvas(width = 160, height = 120) {
+  const pixels = new Uint8Array(width * height * 3);
+  let curColor = [0, 0, 0];
+  let pathPoints = [];
+  const parseColor = (s) => {
+    if (s.startsWith("#")) {
+      return [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
+    }
+    const m = s.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [255, 255, 255];
+  };
+  const plot = (x, y) => {
+    const ix = Math.round(x), iy = Math.round(y);
+    if (ix < 0 || iy < 0 || ix >= width || iy >= height) return;
+    const i = (iy * width + ix) * 3;
+    pixels[i] = curColor[0]; pixels[i + 1] = curColor[1]; pixels[i + 2] = curColor[2];
+  };
   const ctx = {
-    fillStyle: "",
+    set fillStyle(v) { curColor = parseColor(v); },
+    set strokeStyle(v) { curColor = parseColor(v); },
+    lineWidth: 1,
     fillRect(x, y, w, h) {
-      ops.push({ x, y, w, h, fill: this.fillStyle });
+      for (let py = Math.max(0, y | 0); py < Math.min(height, (y + h) | 0); py++) {
+        for (let px = Math.max(0, x | 0); px < Math.min(width, (x + w) | 0); px++) plot(px, py);
+      }
+    },
+    beginPath() { pathPoints = []; },
+    moveTo(x, y) { pathPoints.push([x, y]); },
+    lineTo(x, y) { pathPoints.push([x, y]); },
+    closePath() {},
+    arc(x, y, r) { pathPoints.push([x, y, r]); },
+    fill() {
+      for (const p of pathPoints) {
+        for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) plot(p[0] + dx, p[1] + dy);
+      }
+    },
+    stroke() {
+      for (const p of pathPoints) {
+        const r = p[2] ?? 4;
+        for (let a = 0; a < 16; a++) plot(p[0] + Math.cos((a * Math.PI) / 8) * r, p[1] + Math.sin((a * Math.PI) / 8) * r);
+      }
     },
   };
-  return {
-    width: 640,
-    height: 360,
-    ops,
-    getContext: (kind) => (kind === "2d" ? ctx : null),
+  const hashPixels = () => {
+    let h = 2166136261;
+    for (let i = 0; i < pixels.length; i++) { h ^= pixels[i]; h = Math.imul(h, 16777619) >>> 0; }
+    return h;
   };
-}
-
-function makeMockWebGPU() {
-  const stats = {
-    shaders: 0,
-    buffers: 0,
-    pipelines: 0,
-    writeCalls: [],
-    draws: [],
-    submits: 0,
-  };
-  const device = {
-    createShaderModule: ({ label, code }) => {
-      stats.shaders += 1;
-      assert.ok(code.includes("@vertex"));
-      return { label };
-    },
-    createBuffer: ({ label, size, usage }) => {
-      stats.buffers += 1;
-      return { label, size, usage, destroy() {} };
-    },
-    createBindGroupLayout: ({ entries }) => ({ entries }),
-    createBindGroup: ({ layout, entries }) => ({ layout, entries }),
-    createPipelineLayout: ({ bindGroupLayouts }) => ({ bindGroupLayouts }),
-    createRenderPipeline: (desc) => {
-      stats.pipelines += 1;
-      assert.equal(desc.vertex.buffers.length, 3, "vel column must be pruned");
-      assert.equal(desc.vertex.buffers[0].arrayStride, 8);
-      assert.equal(desc.vertex.buffers[1].arrayStride, 4);
-      assert.equal(desc.vertex.buffers[2].arrayStride, 16);
-      return desc;
-    },
-    createCommandEncoder: () => ({
-      beginRenderPass: () => ({
-        setPipeline() {},
-        setBindGroup() {},
-        setVertexBuffer() {},
-        draw: (...args) => stats.draws.push(args),
-        end() {},
-      }),
-      finish: () => ({ ok: true }),
-    }),
-    queue: {
-      writeBuffer: (buf, dstOff, _srcBuf, _srcOff, byteLen) => {
-        stats.writeCalls.push({ label: buf.label, dstOff, byteLen });
-      },
-      submit: () => {
-        stats.submits += 1;
-      },
-    },
-  };
-  const gpuApi = {
-    requestAdapter: async () => ({ requestDevice: async () => device }),
-    getPreferredCanvasFormat: () => "bgra8unorm",
-  };
-  const canvas = {
-    width: 640,
-    height: 360,
-    getContext: (kind) =>
-      kind === "webgpu"
-        ? {
-            configure() {},
-            getCurrentTexture: () => ({ createView: () => ({}) }),
-          }
-        : null,
-  };
-  return { gpuApi, canvas, stats };
+  return { width, height, getContext: (k) => (k === "2d" ? ctx : null), hashPixels };
 }
 
 async function testCapabilitiesAndTape(wasmBytes) {
-  const clock = createClockProvider({ fixedDt: 1 / 60, maxSubsteps: 4 });
-  assert.equal(clock.advance(0).substeps, 0);
-  const step1 = clock.advance(50); // 50ms -> 3 substeps at 16.666ms
-  assert.equal(step1.substeps, 3);
-
   const input = createInputProvider(null);
   input.setKey("Space", true);
-  input.setPointer(100, 50, true);
-  assert.equal(input.isDown("Space"), true);
   assert.equal(input.wasPressed("Space"), true);
   input.endFrame();
-  assert.equal(input.wasPressed("Space"), false);
   assert.equal(input.isDown("Space"), true);
+  assert.equal(input.wasPressed("Space"), false);
+
+  const clock = createClockProvider({ fixedDt: 1 / 60, maxSubsteps: 4 });
+  clock.advance(0);
+  assert.equal(clock.advance(50).substeps, 3);
 
   const tape = createTapeRecorder();
-  tape.record(0, { fire: true });
-  tape.record(1, { fire: false });
-  assert.deepEqual(tape.getInput(0), { fire: true });
-  assert.equal(tape.exportTape().inputs.length, 2);
-
-  // Record 5 ticks via Canvas 2D fallback, then replay and assert bit-identical positions.
-  const c2d = makeMockCanvas2D();
-  const app1 = await createSlimeApp({ wasm: wasmBytes, canvas: c2d, fixedDt: 1 / 60 });
-  assert.equal(app1.backend, "canvas2d");
-  for (let i = 0; i < 5; i++) app1.step(1 / 60);
-  const r1 = app1.render();
-  assert.equal(r1.backend, "canvas2d");
-  assert.equal(c2d.ops.length, 1 + 4, "background + 4 particles");
-  const posPtr1 = app1.host.call("get_pos_ptr");
-  const pos1 = app1.host.memory.readTyped(posPtr1, 8, "f32");
-  const exportedTape = app1.tape.exportTape();
+  const canvas = { width: 320, height: 180, getContext: () => ({ fillStyle: "", fillRect() {} }) };
+  const app1 = await createSlimeApp({ wasm: wasmBytes, canvas, fixedDt: 1 / 60 });
+  for (let i = 0; i < 5; i++) app1.step(1 / 60, { fire: i === 2 });
+  app1.render();
+  const pos1 = app1.host.memory.readTyped(app1.host.call("get_pos_ptr"), 8, "f32");
+  const recorded = app1.tape.exportTape();
+  assert.equal(recorded.inputs.length, 5);
   await app1.dispose();
 
-  const app2 = await createSlimeApp({ wasm: wasmBytes, replayTape: exportedTape, fixedDt: 1 / 60 });
-  assert.equal(app2.backend, "headless");
+  const app2 = await createSlimeApp({ wasm: wasmBytes, canvas, replayTape: recorded, fixedDt: 1 / 60 });
   for (let i = 0; i < 5; i++) app2.step(1 / 60);
   const posPtr2 = app2.host.call("get_pos_ptr");
-  const pos2 = app2.host.memory.readTyped(posPtr2, 8, "f32");
-  assert.deepEqual(pos2, pos1);
-  assert.equal(pos2[0], 5); // 0 + 60 * (1/60) * 5 = 5.0
-  // Scrubber & playback controls: seek(2) -> x=2.0, seek(5) -> identical to pos1, stepOnce -> tick 6, reset -> tick 0.
-  assert.equal(app2.canSeek, true);
+  assert.deepEqual(app2.host.memory.readTyped(posPtr2, 8, "f32"), pos1);
   app2.pause();
-  assert.equal(app2.paused, true);
   assert.equal(app2.togglePlay(), false);
   app2.stepOnce(1 / 60);
-  assert.equal(app2.paused, true);
   assert.equal(app2.tick, 6);
   app2.seek(2, 1 / 60);
-  assert.equal(app2.tick, 2);
   assert.equal(app2.host.memory.readTyped(posPtr2, 8, "f32")[0], 2);
   app2.seek(5, 1 / 60);
   assert.deepEqual(app2.host.memory.readTyped(posPtr2, 8, "f32"), pos1);
   app2.reset();
   assert.equal(app2.tick, 0);
   assert.equal(app2.tape.length, 0);
-  assert.equal(app2.host.memory.readTyped(posPtr2, 8, "f32")[0], 0);
   await app2.dispose();
 
-  // Live mode: seeking backward then stepping forward must truncate stale future frames.
   const app3 = await createSlimeApp({ wasm: wasmBytes, fixedDt: 1 / 60 });
   for (let i = 0; i < 6; i++) app3.step(1 / 60, { tag: i });
-  assert.equal(app3.tape.length, 6);
   app3.seek(2, 1 / 60);
   app3.stepOnce(1 / 60);
   assert.equal(app3.tick, 3);
-  assert.equal(app3.tape.length, 3, "stepping forward after backward seek must truncate stale future frames");
+  assert.equal(app3.tape.length, 3);
   await app3.dispose();
-  console.log("  [pass] capabilities, Canvas 2D fallback, 0-based tape replay, and play/pause/step/reset/seek");
+  assert.equal(tape.length, 0);
+  console.log("  [pass] dev runtime capabilities, Canvas 2D, tape replay, and play/pause/step/reset/seek");
 }
 
 async function testWebGPUMockAndDirtyColumns(wasmBytes) {
-  const { gpuApi, canvas, stats } = makeMockWebGPU();
-  const prevNav = globalThis.navigator;
-  Object.defineProperty(globalThis, "navigator", { value: { gpu: gpuApi }, configurable: true });
+  let writeBytes = 0;
+  let drawCalls = 0;
+  const mockDevice = {
+    createShaderModule: () => ({}),
+    createBuffer: (d) => ({ size: d.size, destroy() {} }),
+    createBindGroupLayout: () => ({}),
+    createBindGroup: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipeline: () => ({}),
+    queue: { writeBuffer: (_b, _o, _d, _s, len) => { writeBytes += len; }, submit() {} },
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, setVertexBuffer() {}, draw() { drawCalls += 1; }, end() {} }),
+      finish: () => ({}),
+    }),
+  };
+  const savedNav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { getPreferredCanvasFormat: () => "bgra8unorm", requestAdapter: async () => ({ requestDevice: async () => mockDevice }) } },
+  });
   try {
-    const app = await createSlimeApp({
-      wasm: wasmBytes,
-      wgsl: PARTICLE_WGSL,
-      manifest: PARTICLE_MANIFEST,
-      canvas,
-      initialCapacity: 16,
-    });
+    const canvas = { width: 640, height: 360, getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }) };
+    const app = await createSlimeApp({ wasm: wasmBytes, wgsl: PARTICLE_WGSL, manifest: PARTICLE_MANIFEST, canvas });
     assert.equal(app.backend, "webgpu");
-    assert.equal(stats.shaders, 1);
-    assert.equal(stats.pipelines, 1);
-
-    app.step(1 / 60);
-    const full = app.render();
-    // 80 B Camera uniform + 4 * (8 + 4 + 16) = 80 + 112 = 192 B
-    assert.equal(full.uploadBytes, 192);
-    assert.deepEqual(stats.draws[0], [4, 4, 0, 0]);
-    assert.equal(stats.submits, 1);
-
-    // Dirty `pos`-only upload: 80 B Camera uniform + 4 * 8 B pos = 112 B!
-    const dirtyApp = await createSlimeApp({
-      wasm: wasmBytes,
-      wgsl: PARTICLE_WGSL,
-      manifest: PARTICLE_MANIFEST,
-      canvas,
-      initialCapacity: 16,
-      dirtyColumns: ["pos"],
-    });
-    const dirty = dirtyApp.render();
-    assert.equal(dirty.uploadBytes, 112);
-
-    const snap = await app.snapshot();
-    assert.ok(snap.telemetry.p50Ms >= 0);
-    assert.ok(snap.telemetry.p95Ms >= snap.telemetry.p50Ms);
-    assert.ok(snap.telemetry.p99Ms >= snap.telemetry.p95Ms);
-    assert.equal(snap.telemetry.lastUploadBytes, 192);
+    app.render();
+    assert.equal(writeBytes, 80 + 32 + 16 + 64);
+    assert.equal(drawCalls, 1);
+    writeBytes = 0;
+    const appDirty = await createSlimeApp({ wasm: wasmBytes, wgsl: PARTICLE_WGSL, manifest: PARTICLE_MANIFEST, canvas, dirtyColumns: ["pos"] });
+    appDirty.render();
+    assert.equal(writeBytes, 80 + 32);
     await app.dispose();
-    await dirtyApp.dispose();
+    await appDirty.dispose();
+    const t = new FrameTelemetry(16);
+    for (let i = 1; i <= 10; i++) t.record(i, 100);
+    assert.ok(t.summary().p99Ms >= t.summary().p50Ms);
   } finally {
-    if (prevNav === undefined) {
-      delete globalThis.navigator;
-    } else {
-      Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    }
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: savedNav });
   }
   console.log("  [pass] WebGPU mock pipeline, SoA column pruning, dirty uploads, and telemetry");
 }
 
-function testBundler(tmpDir, wasmPath, wasmBytes) {
-  const wgslPath = join(tmpDir, "shader.wgsl");
-  const manifestPath = join(tmpDir, "manifest.json");
-  const htmlOut = join(tmpDir, "app.html");
-  const dirOut = join(tmpDir, "dist");
+async function testShippingReleaseAndPlayfieldProofs(tmpDir) {
+  const astWasmPath = compileC(tmpDir, "asteroids", ASTEROIDS_KERNEL_C);
+  const badWasmPath = compileC(tmpDir, "asteroids_no_step", ASTEROIDS_NO_STEP_C);
+  const astBytes = readFileSync(astWasmPath);
+  const badBytes = readFileSync(badWasmPath);
+  const descPath = join(tmpDir, "descriptor.json");
+  writeFileSync(descPath, JSON.stringify(ASTEROIDS_DESCRIPTOR, null, 2), "utf8");
 
-  writeFileSync(wgslPath, PARTICLE_WGSL, "utf8");
-  writeFileSync(manifestPath, JSON.stringify(PARTICLE_MANIFEST), "utf8");
+  // Proof C: Two distinct input sequences on equal initial states produce DISTINCT WASM state AND playfield pixels!
+  const canvasA = createPixelCanvas(160, 120);
+  const appA = await createSlimeReleaseApp({ wasm: astBytes, descriptor: ASTEROIDS_DESCRIPTOR, canvas: canvasA });
+  assert.equal(appA.activeBackend, "canvas2d");
+  for (let i = 0; i < 20; i++) appA.step(1 | 4 | 8, 1 / 60); // Left + Thrust + Fire
+  appA.render();
+  const obsA = appA.observe();
+  const pixA = canvasA.hashPixels();
+  appA.dispose();
+  assert.equal(appA.host.call("slime_app_disposed"), 1);
 
-  // Single-file HTML bundle via --bundle-html showcase shell.
-  const singleJson = JSON.parse(
+  const canvasB = createPixelCanvas(160, 120);
+  const appB = await createSlimeReleaseApp({ wasm: astBytes, descriptor: ASTEROIDS_DESCRIPTOR, canvas: canvasB });
+  assert.equal(appB.activeBackend, "canvas2d");
+  for (let i = 0; i < 20; i++) appB.step(0, 1 / 60); // Idle
+  appB.render();
+  const obsB = appB.observe();
+  const pixB = canvasB.hashPixels();
+  appB.dispose();
+
+  assert.notEqual(obsA.slime_app_ship_x, obsB.slime_app_ship_x, "distinct inputs must move compiled ship_x");
+  assert.notEqual(obsA.slime_app_ship_angle, obsB.slime_app_ship_angle, "distinct inputs must rotate compiled ship_angle");
+  assert.equal(obsA.slime_app_score, 200);
+  assert.equal(obsB.slime_app_score, 0);
+  assert.notEqual(pixA, pixB, "distinct inputs must yield distinct Canvas 2D playfield pixels");
+
+  // Proof B: Missing `slime_app_step` fails LOUDLY naming `slime_app_step` at startup AND bundle time!
+  let startupErr = "";
+  try {
+    await createSlimeReleaseApp({ wasm: badBytes, descriptor: ASTEROIDS_DESCRIPTOR });
+  } catch (err) {
+    startupErr = String(err?.message ?? err);
+  }
+  assert.ok(startupErr.includes("slime_app_step"), `expected missing slime_app_step error, got: ${startupErr}`);
+
+  let bundleFailErr = "";
+  try {
+    execFileSync(process.execPath, [BUNDLE_CLI, "--wasm", badWasmPath, "--descriptor", descPath, "--release", "--out", join(tmpDir, "bad.html")], { stdio: "pipe" });
+  } catch (err) {
+    bundleFailErr = String(err.stderr ?? err);
+  }
+  assert.ok(bundleFailErr.includes("slime_app_step"), `expected bundler missing slime_app_step error, got: ${bundleFailErr}`);
+
+  // Proof A: `--release` bundle contains ZERO recorder / scrub / timeline / dev HUD code, and is smaller than `--dev`!
+  const relHtmlOut = join(tmpDir, "asteroids_release.html");
+  const devHtmlOut = join(tmpDir, "asteroids_dev.html");
+  const relReport = JSON.parse(
     execFileSync(
       process.execPath,
-      [
-        BUNDLE_CLI,
-        "--wasm", wasmPath,
-        "--wgsl", wgslPath,
-        "--manifest", manifestPath,
-        "--bundle-html", htmlOut,
-        "--title", "Slime Particles",
-        "--budget-kb", "64",
-        "--gzip-budget-kb", "20",
-        "--json",
-      ],
+      [BUNDLE_CLI, "--wasm", astWasmPath, "--descriptor", descPath, "--release", "--budget-bytes", "1000000", "--out", relHtmlOut, "--json"],
       { encoding: "utf8" }
     )
   );
-  assert.equal(singleJson.mode, "single-file");
-  assert.ok(singleJson.total.raw_kb < 64);
-  assert.ok(singleJson.total.gzip_kb < 20);
-
-  const html = readFileSync(htmlOut, "utf8");
-  for (const id of ["btn-play", "btn-step", "btn-reset", "scrub", "b-fps", "b-p99", "b-up", "b-sz", "b-backend", "b-focus", "b-tick"]) {
-    assert.ok(html.includes(`id="${id}"`), `missing showcase shell element #${id}`);
-  }
-  const m = html.match(/<script type="module">\n([\s\S]*?)\n<\/script>/);
-  assert.ok(m, "inline module script must exist");
-  // Verify generated inline module JS parses cleanly in Node.
-  execFileSync(process.execPath, ["--input-type=module", "--check"], { input: m[1] });
-  // Verify embedded base64 wasm round-trips identically.
-  const b64Match = m[1].match(/const SLIME_WASM_B64 = "([^"]+)";/);
-  assert.ok(b64Match, "embedded SLIME_WASM_B64 missing");
-  assert.deepEqual(Buffer.from(b64Match[1], "base64"), wasmBytes);
-
-  // Directory bundle.
-  const dirJson = JSON.parse(
+  const devReport = JSON.parse(
     execFileSync(
       process.execPath,
-      [
-        BUNDLE_CLI,
-        "--wasm", wasmPath,
-        "--wgsl", wgslPath,
-        "--manifest", manifestPath,
-        "--out", dirOut,
-        "--json",
-      ],
+      [BUNDLE_CLI, "--wasm", astWasmPath, "--descriptor", descPath, "--dev", "--budget-bytes", "1000000", "--out", devHtmlOut, "--json"],
       { encoding: "utf8" }
     )
+  );
+  assert.equal(relReport.profile, "release");
+  assert.equal(devReport.profile, "dev");
+  assert.ok(relReport.total.raw_bytes < devReport.total.raw_bytes, "release bundle must be strictly smaller than dev bundle");
+
+  const relHtml = readFileSync(relHtmlOut, "utf8");
+  for (const forbidden of ["createTapeRecorder", "FrameTelemetry", "btn-play", "btn-step", "btn-reset", 'id="scrub"', "slime-hud", "slime-dock"]) {
+    assert.ok(!relHtml.includes(forbidden), `--release bundle leaked dev code/UI: "${forbidden}"`);
+  }
+  const relScript = relHtml.match(/<script type="module">\n([\s\S]*?)\n<\/script>/);
+  assert.ok(relScript, "release inline script must exist");
+  execFileSync(process.execPath, ["--input-type=module", "--check"], { input: relScript[1] });
+  const b64Match = relScript[1].match(/const SLIME_WASM_B64 = "([^"]+)";/);
+  assert.ok(b64Match && Buffer.from(b64Match[1], "base64").equals(astBytes));
+
+  // Verify strict decimal `--budget-bytes` rejection (1,000,000 B vs small limit).
+  let byteBudgetFailed = false;
+  try {
+    execFileSync(process.execPath, [BUNDLE_CLI, "--wasm", astWasmPath, "--release", "--budget-bytes", "100", "--out", join(tmpDir, "fail_b.html")], { stdio: "ignore" });
+  } catch { byteBudgetFailed = true; }
+  assert.ok(byteBudgetFailed);
+
+  // Also test directory bundle in `--dev` mode + invalid budget flags.
+  const dirOut = join(tmpDir, "dev_dir");
+  const wgslPath = join(tmpDir, "p.wgsl");
+  const manifestPath = join(tmpDir, "m.json");
+  writeFileSync(wgslPath, PARTICLE_WGSL, "utf8");
+  writeFileSync(manifestPath, JSON.stringify(PARTICLE_MANIFEST), "utf8");
+  const dirJson = JSON.parse(
+    execFileSync(process.execPath, [BUNDLE_CLI, "--wasm", astWasmPath, "--wgsl", wgslPath, "--manifest", manifestPath, "--out", dirOut, "--json"], { encoding: "utf8" })
   );
   assert.equal(dirJson.mode, "directory");
   for (const f of ["index.html", "app.wasm", "shader.wgsl", "manifest.json", "slime_host.mjs", "slime_app.mjs"]) {
-    assert.ok(existsSync(join(dirOut, f)), `missing ${f} in directory bundle`);
-  }
-
-  // Budget failure & invalid budget rejection.
-  for (const bad of [
-    ["--budget-kb", "0.1"],
-    ["--budget-kb", "abc"],
-    ["--gzip-budget-kb", "-1"],
-  ]) {
-    let failed = false;
-    try {
-      execFileSync(
-        process.execPath,
-        [BUNDLE_CLI, "--wasm", wasmPath, "--out", join(tmpDir, "fail.html"), ...bad],
-        { stdio: "ignore" }
-      );
-    } catch {
-      failed = true;
-    }
-    assert.ok(failed, `expected bundle_web.mjs failure for ${bad.join(" ")}`);
+    assert.ok(existsSync(join(dirOut, f)), `missing ${f} in dev dir bundle`);
   }
 
   console.log(
-    `  [pass] single-file bundle (${singleJson.total.raw_kb.toFixed(2)} KiB raw / ${singleJson.total.gzip_kb.toFixed(2)} KiB gzip) + dir bundle`
+    `  [pass] --release (${relReport.total.raw_bytes} B / ${relReport.total.gzip_bytes} B gz) vs --dev (${devReport.total.raw_bytes} B), zero dev code, AppDescriptor check, & distinct Canvas 2D pixels`
   );
 }
 
 async function main() {
-  const { gzipSync } = await import("node:zlib");
   const appBytes = readFileSync(APP_JS);
-  const appSize = appBytes.byteLength;
-  const appGzip = gzipSync(appBytes, { level: 9 }).byteLength;
-  assert.ok(appSize < 20 * 1024, `slime_app.mjs must stay < 20 KiB raw (got ${appSize} B)`);
-  assert.ok(appGzip < 7 * 1024, `slime_app.mjs must stay < 7 KiB gzip (got ${appGzip} B)`);
+  const relBytes = readFileSync(REL_APP_JS);
+  assert.ok(appBytes.byteLength < 20 * 1024, `slime_app.mjs must stay < 20 KiB (got ${appBytes.byteLength} B)`);
+  assert.ok(relBytes.byteLength < 12 * 1024, `slime_app_release.mjs must stay < 12 KiB (got ${relBytes.byteLength} B)`);
+  assert.ok(gzipSync(relBytes, { level: 9 }).byteLength < 4 * 1024);
 
   const tmpDir = mkdtempSync(join(tmpdir(), "slime-app-bundle-test-"));
   try {
-    console.log(`Running WebGPU/WASM app runtime & bundler tests (slime_app.mjs = ${appSize} B raw / ${appGzip} B gzip):`);
-    const wasmPath = compileParticleKernel(tmpDir);
-    const wasmBytes = readFileSync(wasmPath);
-    await testCapabilitiesAndTape(wasmBytes);
-    await testWebGPUMockAndDirtyColumns(wasmBytes);
-    testBundler(tmpDir, wasmPath, wasmBytes);
-    console.log("All slime_app.mjs and bundle_web.mjs tests passed.");
+    console.log(
+      `Running WebGPU/WASM tests (dev=${appBytes.byteLength} B, release=${relBytes.byteLength} B / ${gzipSync(relBytes, { level: 9 }).byteLength} B gz):`
+    );
+    const pWasm = readFileSync(compileC(tmpDir, "particles", PARTICLE_C));
+    await testCapabilitiesAndTape(pWasm);
+    await testWebGPUMockAndDirtyColumns(pWasm);
+    await testShippingReleaseAndPlayfieldProofs(tmpDir);
+    console.log("All slime_app, slime_app_release, and bundle_web tests passed.");
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+main();

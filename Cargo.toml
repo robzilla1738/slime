@@ -16,6 +16,7 @@ members = [
     "crates/slime-db",
     "crates/slime-lsp",
     "crates/slime-stdlib",
+    "crates/slime-pkg",
     "crates/slime-cli",
 ]
 

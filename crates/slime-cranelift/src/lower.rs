@@ -23,7 +23,7 @@ use slime_mir::{
 use crate::layout::{
     array_elem_stride, compute_enum_layout, is_direct_arg_type, stack_slot_size,
     struct_field_offset, tuple_field_offset, type_contains_table, type_size_abi,
-    type_size_align_abi,
+    type_size_align_abi, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
 };
 use crate::trampoline::{
     CTX_CALL_DEPTH_OFF, CTX_DISPATCH_LEN_OFF, CTX_DISPATCH_TABLE_OFF, CTX_MAX_CALL_DEPTH_OFF,
@@ -618,12 +618,26 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             cur_ty = *elem;
                         }
                         Type::Slice { elem, .. } => {
-                            let base = self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, 0);
-                            let len = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
+                            let base = self.builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::new(),
+                                addr,
+                                NATIVE_SLICE_PTR_OFF as i32,
+                            );
+                            let len = self.builder.ins().load(
+                                types::I64,
+                                MemFlagsData::new(),
+                                addr,
+                                NATIVE_SLICE_LEN_OFF as i32,
+                            );
                             let oob = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
                             self.emit_trap_if(oob, TrapCode::OutOfBounds, span);
+                            let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
+                            self.emit_trap_if(is_null, TrapCode::OutOfBounds, span);
                             let stride = array_elem_stride(self.module, &elem).ok_or("slice stride")?;
-                            let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
+                            let stride_v = self.builder.ins().iconst(types::I64, stride as i64);
+                            let (byte_off, mul_ovf) = self.builder.ins().umul_overflow(idx_val, stride_v);
+                            self.emit_trap_if(mul_ovf, TrapCode::OutOfBounds, span);
                             addr = self.builder.ins().iadd(base, byte_off);
                             cur_ty = *elem;
                         }
@@ -1304,8 +1318,46 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 Ok(())
             }
             Rvalue::Borrow { place, .. } => {
-                let (addr, _) = self.compute_place_addr(place, span)?;
-                self.builder.ins().store(MemFlagsData::new(), addr, dst_addr, 0);
+                let (addr, src_ty) = self.compute_place_addr(place, span)?;
+                if matches!(dst_ty, Type::Slice { .. }) {
+                    match src_ty {
+                        Type::Array(_, n) => {
+                            self.builder.ins().store(
+                                MemFlagsData::new(),
+                                addr,
+                                dst_addr,
+                                NATIVE_SLICE_PTR_OFF as i32,
+                            );
+                            let len64 = self.builder.ins().iconst(types::I64, n as i64);
+                            self.builder.ins().store(
+                                MemFlagsData::new(),
+                                len64,
+                                dst_addr,
+                                NATIVE_SLICE_LEN_OFF as i32,
+                            );
+                        }
+                        Type::Slice { .. } => {
+                            emit_memcpy(&mut self.builder, dst_addr, addr, NATIVE_SLICE_SIZE);
+                        }
+                        _ => {
+                            self.builder.ins().store(
+                                MemFlagsData::new(),
+                                addr,
+                                dst_addr,
+                                NATIVE_SLICE_PTR_OFF as i32,
+                            );
+                            let one = self.builder.ins().iconst(types::I64, 1);
+                            self.builder.ins().store(
+                                MemFlagsData::new(),
+                                one,
+                                dst_addr,
+                                NATIVE_SLICE_LEN_OFF as i32,
+                            );
+                        }
+                    }
+                } else {
+                    self.builder.ins().store(MemFlagsData::new(), addr, dst_addr, 0);
+                }
                 Ok(())
             }
             Rvalue::BinaryOp { op, lhs, rhs } => self.eval_binop_into(*op, lhs, rhs, dst_addr, span),
@@ -1332,7 +1384,18 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         self.builder.ins().store(MemFlagsData::new(), v, dst_addr, 0);
                     }
                     Type::Slice { .. } => {
-                        let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 8);
+                        let len64 = self.builder.ins().load(
+                            types::I64,
+                            MemFlagsData::new(),
+                            addr,
+                            NATIVE_SLICE_LEN_OFF as i32,
+                        );
+                        let too_big = self.builder.ins().icmp_imm_s(
+                            IntCC::UnsignedGreaterThan,
+                            len64,
+                            u32::MAX as i64,
+                        );
+                        self.emit_trap_if(too_big, TrapCode::IntegerOverflow, span);
                         let len32 = self.builder.ins().ireduce(types::I32, len64);
                         self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
                     }

@@ -187,8 +187,10 @@ function renderCanvas2D(ctx, canvas, host, b) {
 /** Instantiate an interactive Slime WebGPU/WASM application. */
 export async function createSlimeApp(opts) {
   const {
-    wasm, wgsl = null, manifest = null, canvas = null, eventTarget = globalThis, fixedDt = 1 / 60,
-    stepExport = "slime_step", initExport = "slime_init", replayTape = null,
+    wasm, wgsl = null, manifest = null, descriptor = null, canvas = null, eventTarget = globalThis, fixedDt = 1 / 60,
+    stepExport = descriptor?.step_export ?? "slime_step",
+    initExport = descriptor?.init_export ?? "slime_init",
+    replayTape = null,
     getDrawBindings = null, onStep = null, onRender2D = null, onTelemetry = null,
   } = opts;
   const input = opts.input ?? createInputProvider(eventTarget);
@@ -204,8 +206,18 @@ export async function createSlimeApp(opts) {
       ...(opts.extraSlimeImports ?? {}),
     },
   });
+  if (descriptor) {
+    if (descriptor.abi_version !== 1) throw new Error(`Unsupported AppDescriptor abi_version: ${descriptor.abi_version}`);
+    for (const sym of [descriptor.init_export, descriptor.step_export, descriptor.dispose_export, descriptor.render_buffer_export, descriptor.render_count_export, ...(descriptor.observe_exports ?? [])].filter(Boolean)) {
+      if (typeof host.exports[sym] !== "function") throw new Error(`AppDescriptor "${descriptor.app_name}" missing WASM export "${sym}"`);
+    }
+  }
   host.exports[initExport]?.();
-  const gs = await initWebGPUPipeline(canvas, wgsl, manifest, opts);
+  const gs = await initWebGPUPipeline(canvas, wgsl, manifest, {
+    ...opts,
+    vertexEntry: opts.vertexEntry ?? descriptor?.vertex_shader_entry,
+    fragmentEntry: opts.fragmentEntry ?? descriptor?.fragment_shader_entry,
+  });
   const ctx2d = !gs.ready && canvas?.getContext ? canvas.getContext("2d") : null;
   const backend = gs.ready ? "webgpu" : ctx2d ? "canvas2d" : "headless";
   let tick = 0, rafId = 0, running = false;
@@ -227,7 +239,17 @@ export async function createSlimeApp(opts) {
   const step = (dt = clock.fixedDt, expIn = null) => {
     const snap = replayTape ? tape.getInput(tick) ?? input.snapshot() : expIn ?? input.snapshot();
     if (!replayTape) { if (tick < tape.length) tape.truncate(tick); tape.record(tick, snap); }
-    if (onStep) onStep({ tick, dt, input: snap, host }); else host.exports[stepExport]?.(dt);
+    if (onStep) onStep({ tick, dt, input: snap, host });
+    else if (descriptor?.input_layout === "bitmask_u32") {
+      const kb = (snap.keys ?? []);
+      let bits = 0;
+      if (kb.includes("ArrowLeft") || kb.includes("KeyA")) bits |= 1;
+      if (kb.includes("ArrowRight") || kb.includes("KeyD")) bits |= 2;
+      if (kb.includes("ArrowUp") || kb.includes("KeyW")) bits |= 4;
+      if (kb.includes("Space") || kb.includes("KeyJ")) bits |= 8;
+      if (kb.includes("ArrowDown") || kb.includes("KeyS")) bits |= 16;
+      host.exports[stepExport]?.(bits >>> 0, dt);
+    } else host.exports[stepExport]?.(dt);
     tick += 1; input.endFrame();
   };
   let paused = false, lastRafTs = null, rafFps = 0;

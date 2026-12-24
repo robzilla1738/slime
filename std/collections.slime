@@ -1,0 +1,222 @@
+//! Deterministic `@no_alloc`, fixed-capacity collections:
+//! - `RingQueue16`: O(1) push/pop FIFO circular buffer
+//! - `MinHeap16`: O(log N) priority queue with deterministic `(priority, seq)` tie-breaking
+//! - `insertion_sort_stable`: O(N^2) worst / O(N) nearly-sorted stable in-place sort
+
+@copy
+pub struct RingQueue16 {
+    pub items: [i32; 16],
+    pub head: u32,
+    pub len: u32,
+}
+
+impl RingQueue16 {
+    @no_alloc
+    pub fn new() -> RingQueue16 {
+        RingQueue16 {
+            items: [0; 16],
+            head: 0u32,
+            len: 0u32,
+        }
+    }
+
+    @no_alloc
+    pub fn is_empty(self) -> bool {
+        self.len == 0u32
+    }
+
+    @no_alloc
+    pub fn is_full(self) -> bool {
+        self.len >= 16u32
+    }
+
+    /// O(1) bounded enqueue. Returns `false` if full without dropping existing elements.
+    @no_alloc
+    pub fn try_push(mut self, value: i32) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        let tail = (self.head + self.len) % 16u32
+        self.items[tail] = value
+        self.len = self.len + 1u32
+        true
+    }
+
+    /// O(1) FIFO dequeue.
+    @no_alloc
+    pub fn pop(mut self) -> Option<i32> {
+        if self.len == 0u32 {
+            return .None
+        }
+        let v = self.items[self.head]
+        self.head = (self.head + 1u32) % 16u32
+        self.len = self.len - 1u32
+        Some(v)
+    }
+}
+
+@copy
+pub struct HeapEntry {
+    pub priority: i32,
+    pub seq: u32,
+    pub value: i32,
+}
+
+@no_alloc
+fn entry_less(a: HeapEntry, b: HeapEntry) -> bool {
+    if a.priority != b.priority {
+        a.priority < b.priority
+    } else {
+        a.seq < b.seq
+    }
+}
+
+/// Deterministic fixed-capacity binary min-heap.
+/// Ties on `priority` always break by insertion sequence number `seq`.
+@copy
+pub struct MinHeap16 {
+    pub data: [HeapEntry; 16],
+    pub len: u32,
+    pub next_seq: u32,
+}
+
+impl MinHeap16 {
+    @no_alloc
+    pub fn new() -> MinHeap16 {
+        let zero = HeapEntry { priority: 0, seq: 0u32, value: 0 }
+        MinHeap16 {
+            data: [zero; 16],
+            len: 0u32,
+            next_seq: 0u32,
+        }
+    }
+
+    /// O(log N) push. Returns `false` when full.
+    @no_alloc
+    pub fn try_push(mut self, priority: i32, value: i32) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        let mut idx = self.len
+        self.data[idx] = HeapEntry { priority, seq: self.next_seq, value }
+        self.next_seq = self.next_seq.wrapping_add(1u32)
+        self.len = self.len + 1u32
+        while idx > 0u32 {
+            let parent = (idx - 1u32) / 2u32
+            if entry_less(self.data[idx], self.data[parent]) {
+                let tmp = self.data[idx]
+                self.data[idx] = self.data[parent]
+                self.data[parent] = tmp
+                idx = parent
+            } else {
+                break
+            }
+        }
+        true
+    }
+
+    /// O(log N) minimum extraction preserving deterministic FIFO order on ties.
+    @no_alloc
+    pub fn pop_min(mut self) -> Option<HeapEntry> {
+        if self.len == 0u32 {
+            return .None
+        }
+        let top = self.data[0]
+        self.len = self.len - 1u32
+        if self.len > 0u32 {
+            self.data[0] = self.data[self.len]
+            let mut idx = 0u32
+            loop {
+                let left = idx * 2u32 + 1u32
+                let right = left + 1u32
+                let mut smallest = idx
+                if left < self.len && entry_less(self.data[left], self.data[smallest]) {
+                    smallest = left
+                }
+                if right < self.len && entry_less(self.data[right], self.data[smallest]) {
+                    smallest = right
+                }
+                if smallest == idx {
+                    break
+                }
+                let tmp = self.data[idx]
+                self.data[idx] = self.data[smallest]
+                self.data[smallest] = tmp
+                idx = smallest
+            }
+        }
+        Some(top)
+    }
+}
+
+/// Stable in-place insertion sort over `HeapEntry` keys (`priority`, preserving equal-key order).
+/// Complexity: O(N) best (already sorted), O(N^2) worst, O(1) extra space.
+@no_alloc
+pub fn insertion_sort_stable(mut items: [HeapEntry]) {
+    let n = items.len()
+    let mut i = 1usize
+    while i < n {
+        let key = items[i]
+        let mut j = i
+        while j > 0usize && items[j - 1usize].priority > key.priority {
+            items[j] = items[j - 1usize]
+            j = j - 1usize
+        }
+        items[j] = key
+        i = i + 1usize
+    }
+}
+
+test "ring queue FIFO wrap-around and full bound" {
+    let mut q = RingQueue16.new()
+    assert q.is_empty()
+    assert q.try_push(10)
+    assert q.try_push(20)
+    assert q.pop() == .Some(10)
+    for k in 0..15 {
+        assert q.try_push(k)
+    }
+    assert q.is_full()
+    assert !q.try_push(999)
+    assert q.pop() == .Some(20)
+    assert q.pop() == .Some(0)
+}
+
+test "min heap breaks priority ties deterministically" {
+    let mut h = MinHeap16.new()
+    assert h.try_push(5, 100)
+    assert h.try_push(1, 10)
+    assert h.try_push(1, 20)
+    assert h.try_push(3, 50)
+    match h.pop_min() {
+        .Some(e) => { assert e.priority == 1 && e.value == 10 },
+        .None => { assert false },
+    }
+    match h.pop_min() {
+        .Some(e) => { assert e.priority == 1 && e.value == 20 },
+        .None => { assert false },
+    }
+    match h.pop_min() {
+        .Some(e) => { assert e.priority == 3 && e.value == 50 },
+        .None => { assert false },
+    }
+    match h.pop_min() {
+        .Some(e) => { assert e.priority == 5 && e.value == 100 },
+        .None => { assert false },
+    }
+    assert h.pop_min() == .None
+}
+
+test "insertion sort preserves equal-priority order" {
+    let mut arr = [
+        HeapEntry { priority: 2, seq: 0u32, value: 1 },
+        HeapEntry { priority: 1, seq: 1u32, value: 2 },
+        HeapEntry { priority: 2, seq: 2u32, value: 3 },
+        HeapEntry { priority: 0, seq: 3u32, value: 4 },
+    ]
+    insertion_sort_stable(mut arr)
+    assert arr[0].value == 4
+    assert arr[1].value == 2
+    assert arr[2].value == 1
+    assert arr[3].value == 3
+}

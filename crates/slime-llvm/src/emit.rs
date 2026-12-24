@@ -1,8 +1,11 @@
 use std::fmt::Write as _;
 
+use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
+
 use slime_mir::{
-    align_up, tree_shake, AggregateKind, BinOp, CastKind, ConstValue, Function, LocalId, Module,
-    Operand, Place, Projection, Rvalue, Statement, Terminator, TrapCode, Type, UnOp,
+    align_up, check_release_invariants, release_roots, tree_shake, AggregateKind, BinOp,
+    BuildProfile, CastKind, ConstValue, Function, LocalId, Module, Operand, Place, Projection,
+    Rvalue, Statement, Terminator, TrapCode, Type, UnOp,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +54,11 @@ pub struct CodegenOptions {
     /// Emits external ABI symbols under `exported_symbol` on both native and `wasm32`
     /// while keeping internal MIR calls intact.
     pub export_aliases: Vec<(String, String)>,
+    /// Hard §13 release invariant profile (default `BuildProfile::Dev`).
+    /// `BuildProfile::Release` rejects reachable `Replay.*` / test functions and strips all dev items.
+    pub profile: BuildProfile,
+    /// Optional single-owner `@world` host adapter emitting flat `slime_app_*` entry points.
+    pub app_adapter: Option<AppAdapterSpec>,
 }
 
 impl Default for CodegenOptions {
@@ -64,6 +72,8 @@ impl Default for CodegenOptions {
             native_triple: "x86_64-pc-linux-gnu".to_string(),
             wasm_exports: Vec::new(),
             export_aliases: Vec::new(),
+            profile: BuildProfile::Dev,
+            app_adapter: None,
         }
     }
 }
@@ -101,21 +111,50 @@ pub struct EmittedModule {
 /// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
 /// Runs whole-program reachability tree-shaking first when `options.tree_shake` is set.
 pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedModule, CodegenError> {
-    let shaken_owned;
-    let m: &Module = if options.tree_shake {
-        let mut roots: Vec<_> = options
-            .wasm_exports
-            .iter()
-            .filter_map(|name| module.func_by_name(name).map(|f| f.id))
-            .collect();
-        for (mir_name, _) in &options.export_aliases {
+    let mut explicit_roots: Vec<_> = options
+        .wasm_exports
+        .iter()
+        .filter_map(|name| module.func_by_name(name).map(|f| f.id))
+        .collect();
+    for (mir_name, _) in &options.export_aliases {
+        if let Some(f) = module.func_by_name(mir_name) {
+            if !explicit_roots.contains(&f.id) {
+                explicit_roots.push(f.id);
+            }
+        }
+    }
+    let adapter_syms: Vec<String> = options
+        .app_adapter
+        .as_ref()
+        .map(AppAdapterSpec::exported_symbols)
+        .unwrap_or_default();
+    if let Some(ref adapter) = options.app_adapter {
+        for mir_name in adapter.required_mir_fns() {
             if let Some(f) = module.func_by_name(mir_name) {
-                if !roots.contains(&f.id) {
-                    roots.push(f.id);
+                if !explicit_roots.contains(&f.id) {
+                    explicit_roots.push(f.id);
                 }
             }
         }
-        shaken_owned = tree_shake(module, &roots).0;
+    }
+
+    let shaken_owned;
+    let m: &Module = if options.profile == BuildProfile::Release {
+        let rel_roots = release_roots(module, &explicit_roots);
+        if let Err(diags) = check_release_invariants(module, &rel_roots) {
+            let msgs: Vec<String> = diags
+                .into_iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            return Err(CodegenError::new(format!(
+                "release invariant violated:\n{}",
+                msgs.join("\n")
+            )));
+        }
+        shaken_owned = tree_shake(module, &rel_roots).0;
+        &shaken_owned
+    } else if options.tree_shake {
+        shaken_owned = tree_shake(module, &explicit_roots).0;
         &shaken_owned
     } else {
         module
@@ -123,6 +162,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
 
     let uses_tables = module_uses_tables(m);
     let uses_alloc = uses_tables || module_uses_alloc(m);
+    let uses_slices = module_mentions_slice_types(m);
 
     let mut out = String::with_capacity(4096);
     let triple = match options.target {
@@ -133,6 +173,20 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     let _ = writeln!(out, "source_filename = \"{}\"", m.name);
     let _ = writeln!(out, "target triple = \"{}\"", triple);
     let _ = writeln!(out);
+
+    // Emit target-specific slice ABI type:
+    // - Native 64-bit: `{ ptr, i64 }` (16 B, align 8 — matches Cranelift & C11/C++17 `size_t`)
+    // - Wasm32:        `{ ptr, i32 }` (8 B, align 4  — matches slime-interop WASM32 & slime_host.mjs)
+    if uses_slices {
+        match options.target {
+            Target::Native => {
+                let _ = writeln!(out, "%slime.Slice = type {{ ptr, i64 }}");
+            }
+            Target::Wasm32 => {
+                let _ = writeln!(out, "%slime.Slice = type {{ ptr, i32 }}");
+            }
+        }
+    }
 
     // Emit struct types.
     for s in &m.structs {
@@ -146,7 +200,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
 
     // Emit enum types: compact `{ i32 }` for unit-only enums, 8-byte aligned payload for others.
     for e in &m.enums {
-        let max_bytes = enum_max_payload_bytes(m, e.id.0);
+        let max_bytes = enum_max_payload_bytes(m, e.id.0, options.target);
         if max_bytes == 0 {
             let _ = writeln!(out, "%enum.E{} = type {{ i32 }}", e.id.0);
         } else {
@@ -224,6 +278,9 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     if uses_alloc {
         emit_allocator(&mut out, options.target);
     }
+    if options.target == Target::Wasm32 && (uses_alloc || options.app_adapter.is_some()) {
+        emit_wasm32_libc_shims(&mut out);
+    }
 
     // Emit globals.
     for g in &m.globals {
@@ -249,7 +306,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
         used_elem_types.sort();
         used_elem_types.dedup();
         for etid in used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, etid)?;
+            emit_table_helpers_for_type(&mut out, m, etid, options.target)?;
         }
     }
 
@@ -262,8 +319,11 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
         emit_function(&mut out, m, func, options)?;
     }
 
-    // Emit external symbol aliases for `@export("custom_sym")`.
+    // Emit external symbol aliases for `@export("custom_sym")`, skipping any symbol owned by `app_adapter`.
     for (mir_name, export_sym) in &options.export_aliases {
+        if adapter_syms.iter().any(|s| s == export_sym) {
+            continue;
+        }
         if export_sym == mir_name {
             if !exported.contains(export_sym) {
                 exported.push(export_sym.clone());
@@ -282,14 +342,17 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
             .param_locals()
             .iter()
             .enumerate()
-            .map(|(i, l)| format!("{} %p{}", llvm_type(m, &l.ty), i))
+            .map(|(i, l)| {
+                let lty = llvm_type(m, &l.ty);
+                if is_native_byval(m, &l.ty, options.target) {
+                    let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
+                    format!("ptr byval({}) align({}) %p{}", lty, al, i)
+                } else {
+                    format!("{} %p{}", lty, i)
+                }
+            })
             .collect();
-        let call_args: Vec<String> = func
-            .param_locals()
-            .iter()
-            .enumerate()
-            .map(|(i, l)| format!("{} %p{}", llvm_type(m, &l.ty), i))
-            .collect();
+        let call_args = sig_params.clone();
         let _ = writeln!(
             out,
             "define {} @{}({}) nounwind alwaysinline {{",
@@ -314,6 +377,15 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
         let _ = writeln!(out);
         if !exported.contains(export_sym) {
             exported.push(export_sym.clone());
+        }
+    }
+
+    if let Some(ref adapter) = options.app_adapter {
+        let syms = emit_app_adapter(&mut out, m, adapter, options.target)?;
+        for sym in syms {
+            if !exported.contains(&sym) {
+                exported.push(sym);
+            }
         }
     }
 
@@ -385,14 +457,37 @@ fn module_mentions_table_types(m: &Module) -> bool {
         || m.globals
             .iter()
             .any(|g| type_mentions_table_or_handle(&g.ty))
-        || m.functions
-            .iter()
-            .any(|f| {
-                type_mentions_table_or_handle(&f.ret_ty)
-                    || f.locals
-                        .iter()
-                        .any(|l| type_mentions_table_or_handle(&l.ty))
-            })
+        || m.functions.iter().any(|f| {
+            type_mentions_table_or_handle(&f.ret_ty)
+                || f.locals
+                    .iter()
+                    .any(|l| type_mentions_table_or_handle(&l.ty))
+        })
+}
+
+fn type_mentions_slice(ty: &Type) -> bool {
+    match ty {
+        Type::Slice { .. } => true,
+        Type::Array(inner, _) | Type::Ref { inner, .. } => type_mentions_slice(inner),
+        Type::Tuple(elems) => elems.iter().any(type_mentions_slice),
+        _ => false,
+    }
+}
+
+fn module_mentions_slice_types(m: &Module) -> bool {
+    m.structs
+        .iter()
+        .any(|s| s.fields.iter().any(|f| type_mentions_slice(&f.ty)))
+        || m.enums.iter().any(|e| {
+            e.variants
+                .iter()
+                .any(|v| v.payload.iter().any(type_mentions_slice))
+        })
+        || m.globals.iter().any(|g| type_mentions_slice(&g.ty))
+        || m.functions.iter().any(|f| {
+            type_mentions_slice(&f.ret_ty)
+                || f.locals.iter().any(|l| type_mentions_slice(&l.ty))
+        })
 }
 
 fn module_uses_alloc(m: &Module) -> bool {
@@ -539,6 +634,53 @@ fn emit_allocator(out: &mut String, target: Target) {
             let _ = writeln!(out);
         }
     }
+}
+
+/// Self-contained `memset`/`memcpy` for freestanding `wasm32` (`-nostdlib`).
+/// Uses LLVM's `"no-builtins"` + `nobuiltin` so `-O3`/`-Oz` loop-idiom recognition
+/// never rewrites the body into a recursive call.
+fn emit_wasm32_libc_shims(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "define weak ptr @memset(ptr %dst, i32 %val, i32 %len) nounwind nobuiltin \"no-builtins\" {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %vb = trunc i32 %val to i8");
+    let _ = writeln!(out, "  br label %loop");
+    let _ = writeln!(out, "loop:");
+    let _ = writeln!(out, "  %i = phi i32 [ 0, %entry ], [ %ni, %body ]");
+    let _ = writeln!(out, "  %done = icmp uge i32 %i, %len");
+    let _ = writeln!(out, "  br i1 %done, label %exit, label %body");
+    let _ = writeln!(out, "body:");
+    let _ = writeln!(out, "  %dp = getelementptr i8, ptr %dst, i32 %i");
+    let _ = writeln!(out, "  store i8 %vb, ptr %dp");
+    let _ = writeln!(out, "  %ni = add i32 %i, 1");
+    let _ = writeln!(out, "  br label %loop");
+    let _ = writeln!(out, "exit:");
+    let _ = writeln!(out, "  ret ptr %dst");
+    let _ = writeln!(out, "}}");
+
+    let _ = writeln!(
+        out,
+        "define weak ptr @memcpy(ptr %dst, ptr %src, i32 %len) nounwind nobuiltin \"no-builtins\" {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  br label %loop");
+    let _ = writeln!(out, "loop:");
+    let _ = writeln!(out, "  %i = phi i32 [ 0, %entry ], [ %ni, %body ]");
+    let _ = writeln!(out, "  %done = icmp uge i32 %i, %len");
+    let _ = writeln!(out, "  br i1 %done, label %exit, label %body");
+    let _ = writeln!(out, "body:");
+    let _ = writeln!(out, "  %sp = getelementptr i8, ptr %src, i32 %i");
+    let _ = writeln!(out, "  %b = load i8, ptr %sp");
+    let _ = writeln!(out, "  %dp = getelementptr i8, ptr %dst, i32 %i");
+    let _ = writeln!(out, "  store i8 %b, ptr %dp");
+    let _ = writeln!(out, "  %ni = add i32 %i, 1");
+    let _ = writeln!(out, "  br label %loop");
+    let _ = writeln!(out, "exit:");
+    let _ = writeln!(out, "  ret ptr %dst");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
 }
 
 fn emit_table_runtime_common(out: &mut String) {
@@ -781,7 +923,7 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out);
 }
 
-fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32) -> Result<(), CodegenError> {
+fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: Target) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     let col_specs = m.soa_columns_for(&tt.elem_ty);
     let col_count = col_specs.len();
@@ -790,7 +932,7 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32) -> Resul
     let col_meta: Vec<(String, u64)> = col_specs
         .iter()
         .map(|(_, ty)| {
-            let (sz, _) = llvm_type_size_align(m, ty);
+            let (sz, _) = llvm_type_size_align(m, ty, target);
             (llvm_type(m, ty), sz.max(1) as u64)
         })
         .collect();
@@ -1347,7 +1489,7 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32) -> Resul
     Ok(())
 }
 
-fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
+pub(crate) fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32) {
     match ty {
         Type::Unit => (0, 1),
         Type::Bool => (1, 1),
@@ -1358,11 +1500,20 @@ fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
         Type::Vec4 => (16, 4),
         Type::Mat4 => (64, 4),
         Type::Handle(_) => (12, 4),
-        Type::Ref { .. } | Type::Func(_) => (8, 8),
-        Type::Slice { .. } => (16, 8),
-        Type::Table(_) => (72, 8),
+        Type::Ref { .. } | Type::Func(_) => match target {
+            Target::Native => (8, 8),
+            Target::Wasm32 => (4, 4),
+        },
+        Type::Slice { .. } => match target {
+            Target::Native => (16, 8), // %slime.Slice = { ptr, i64 }
+            Target::Wasm32 => (8, 4),  // %slime.Slice = { ptr, i32 }
+        },
+        Type::Table(_) => match target {
+            Target::Native => (72, 8),
+            Target::Wasm32 => (56, 4),
+        },
         Type::Array(elem, len) => {
-            let (es, ea) = llvm_type_size_align(m, elem);
+            let (es, ea) = llvm_type_size_align(m, elem, target);
             let stride = align_up(es, ea);
             (stride.saturating_mul(*len), ea)
         }
@@ -1370,7 +1521,7 @@ fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
             let mut off = 0u32;
             let mut max_a = 1u32;
             for e in elems {
-                let (s, a) = llvm_type_size_align(m, e);
+                let (s, a) = llvm_type_size_align(m, e, target);
                 off = align_up(off, a);
                 off = off.saturating_add(s);
                 max_a = max_a.max(a);
@@ -1384,7 +1535,7 @@ fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
             let mut off = 0u32;
             let mut max_a = 1u32;
             for f in &def.fields {
-                let (s, a) = llvm_type_size_align(m, &f.ty);
+                let (s, a) = llvm_type_size_align(m, &f.ty, target);
                 off = align_up(off, a);
                 off = off.saturating_add(s);
                 max_a = max_a.max(a);
@@ -1392,7 +1543,7 @@ fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
             (align_up(off, max_a), max_a)
         }
         Type::Enum(eid) => {
-            let max_bytes = enum_max_payload_bytes(m, eid.0);
+            let max_bytes = enum_max_payload_bytes(m, eid.0, target);
             if max_bytes == 0 {
                 (4, 4)
             } else {
@@ -1403,13 +1554,13 @@ fn llvm_type_size_align(m: &Module, ty: &Type) -> (u32, u32) {
     }
 }
 
-fn enum_max_payload_bytes(m: &Module, enum_id: u32) -> u32 {
+fn enum_max_payload_bytes(m: &Module, enum_id: u32, target: Target) -> u32 {
     let e = &m.enums[enum_id as usize];
     let mut max_bytes = 0u32;
     for v in &e.variants {
         let mut off = 0u32;
         for p in &v.payload {
-            let (sz, al) = llvm_type_size_align(m, p);
+            let (sz, al) = llvm_type_size_align(m, p, target);
             off = align_up(off, al);
             off = off.saturating_add(sz);
         }
@@ -1418,7 +1569,7 @@ fn enum_max_payload_bytes(m: &Module, enum_id: u32) -> u32 {
     max_bytes
 }
 
-fn llvm_type(_m: &Module, ty: &Type) -> String {
+pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
     match ty {
         Type::Unit => "{}".into(),
         Type::Bool => "i1".into(),
@@ -1444,8 +1595,15 @@ fn llvm_type(_m: &Module, ty: &Type) -> String {
         Type::Table(_) => "%slime.Table".into(),
         Type::Handle(_) => "%slime.Handle".into(),
         Type::Ref { .. } | Type::Func(_) => "ptr".into(),
-        Type::Slice { .. } => "{ ptr, i32 }".into(),
+        Type::Slice { .. } => "%slime.Slice".into(),
     }
+}
+
+/// System V AMD64 C-ABI passes structs/tuples/arrays larger than 16 bytes on the stack via `byval`.
+pub(crate) fn is_native_byval(m: &Module, ty: &Type, target: Target) -> bool {
+    target == Target::Native
+        && matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _))
+        && llvm_type_size_align(m, ty, target).0 > 16
 }
 
 fn fmt_f32(v: f32) -> String {
@@ -1491,6 +1649,7 @@ fn llvm_const(c: &ConstValue) -> String {
 struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
+    opts: &'a CodegenOptions,
     out: String,
     tmp: u32,
     lbl: u32,
@@ -1499,10 +1658,11 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
-    fn new(m: &'a Module, f: &'a Function) -> Self {
+    fn new(m: &'a Module, f: &'a Function, opts: &'a CodegenOptions) -> Self {
         Self {
             m,
             f,
+            opts,
             out: String::new(),
             tmp: 0,
             lbl: 0,
@@ -1588,11 +1748,11 @@ impl<'a> FnEmitter<'a> {
                             let v = &e.variants[variant as usize];
                             let mut off = 0u32;
                             for p_ty in v.payload.iter().take(i) {
-                                let (sz, al) = llvm_type_size_align(self.m, p_ty);
+                                let (sz, al) = llvm_type_size_align(self.m, p_ty, self.opts.target);
                                 off = align_up(off, al);
                                 off += sz;
                             }
-                            let (_, al) = llvm_type_size_align(self.m, &v.payload[i]);
+                            let (_, al) = llvm_type_size_align(self.m, &v.payload[i], self.opts.target);
                             off = align_up(off, al);
                             let pay_base = self.next_tmp();
                             let _ = writeln!(
@@ -1696,16 +1856,31 @@ impl<'a> FnEmitter<'a> {
                         }
                         Type::Slice { ref elem, .. } => {
                             let len_p = self.next_tmp();
-                            let len_i32 = self.next_tmp();
-                            let len_i64 = self.next_tmp();
+                            let len_i64 = match self.opts.target {
+                                Target::Native => {
+                                    let li = self.next_tmp();
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
+                                        len_p, ptr
+                                    );
+                                    let _ = writeln!(self.out, "  {} = load i64, ptr {}", li, len_p);
+                                    li
+                                }
+                                Target::Wasm32 => {
+                                    let len_i32 = self.next_tmp();
+                                    let li = self.next_tmp();
+                                    let _ = writeln!(
+                                        self.out,
+                                        "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
+                                        len_p, ptr
+                                    );
+                                    let _ = writeln!(self.out, "  {} = load i32, ptr {}", len_i32, len_p);
+                                    let _ = writeln!(self.out, "  {} = zext i32 {} to i64", li, len_i32);
+                                    li
+                                }
+                            };
                             let oob = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {} = getelementptr {{ ptr, i32 }}, ptr {}, i32 0, i32 1",
-                                len_p, ptr
-                            );
-                            let _ = writeln!(self.out, "  {} = load i32, ptr {}", len_i32, len_p);
-                            let _ = writeln!(self.out, "  {} = zext i32 {} to i64", len_i64, len_i32);
                             let _ = writeln!(
                                 self.out,
                                 "  {} = icmp uge i64 {}, {}",
@@ -1727,7 +1902,7 @@ impl<'a> FnEmitter<'a> {
                             let np = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
-                                "  {} = getelementptr {{ ptr, i32 }}, ptr {}, i32 0, i32 0",
+                                "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 0",
                                 data_pp, ptr
                             );
                             let _ = writeln!(self.out, "  {} = load ptr, ptr {}", data_p, data_pp);
@@ -2371,7 +2546,7 @@ impl<'a> FnEmitter<'a> {
                             );
                             let mut off = 0u32;
                             for (v, vt) in &vals {
-                                let (sz, al) = llvm_type_size_align(self.m, vt);
+                                let (sz, al) = llvm_type_size_align(self.m, vt, self.opts.target);
                                 off = align_up(off, al);
                                 let fp = self.next_tmp();
                                 let _ = writeln!(
@@ -2420,14 +2595,41 @@ impl<'a> FnEmitter<'a> {
                     }
                     Type::Slice { .. } => {
                         let lp = self.next_tmp();
-                        let lv = self.next_tmp();
                         let _ = writeln!(
                             self.out,
-                            "  {} = getelementptr {{ ptr, i32 }}, ptr {}, i32 0, i32 1",
+                            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
                             lp, ptr
                         );
-                        let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
-                        Ok(lv)
+                        match self.opts.target {
+                            Target::Native => {
+                                let l64 = self.next_tmp();
+                                let ovf = self.next_tmp();
+                                let bad = self.next_lbl("slen_ovf");
+                                let ok = self.next_lbl("slen_ok");
+                                let lv = self.next_tmp();
+                                let _ = writeln!(self.out, "  {} = load i64, ptr {}", l64, lp);
+                                let _ = writeln!(
+                                    self.out,
+                                    "  {} = icmp ugt i64 {}, 4294967295",
+                                    ovf, l64
+                                );
+                                let _ = writeln!(
+                                    self.out,
+                                    "  br i1 {}, label %{}, label %{}",
+                                    ovf, bad, ok
+                                );
+                                let _ = writeln!(self.out, "{}:", bad);
+                                self.emit_trap(TrapCode::IntegerOverflow);
+                                let _ = writeln!(self.out, "{}:", ok);
+                                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", lv, l64);
+                                Ok(lv)
+                            }
+                            Target::Wasm32 => {
+                                let lv = self.next_tmp();
+                                let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
+                                Ok(lv)
+                            }
+                        }
                     }
                     _ => Err(CodegenError::new("Len on unsupported type")),
                 }
@@ -2651,7 +2853,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Alloc { ty, count } => {
                 let (c, _) = self.eval_operand(count)?;
-                let (sz, _) = llvm_type_size_align(self.m, ty);
+                let (sz, _) = llvm_type_size_align(self.m, ty, self.opts.target);
                 let c64 = self.next_tmp();
                 let bytes = self.next_tmp();
                 let p = self.next_tmp();
@@ -3380,7 +3582,16 @@ impl<'a> FnEmitter<'a> {
                 let mut arg_strs = Vec::with_capacity(args.len());
                 for a in args {
                     let (v, t) = self.eval_operand(a)?;
-                    arg_strs.push(format!("{} {}", llvm_type(self.m, &t), v));
+                    let lty = llvm_type(self.m, &t);
+                    if is_native_byval(self.m, &t, self.opts.target) {
+                        let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
+                        let slot = self.next_tmp();
+                        let _ = writeln!(self.out, "  {} = alloca {}, align {}", slot, lty, al);
+                        let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, v, slot);
+                        arg_strs.push(format!("ptr byval({}) align({}) {}", lty, al, slot));
+                    } else {
+                        arg_strs.push(format!("{} {}", lty, v));
+                    }
                 }
                 let ret_lty = llvm_type(self.m, &ret_ty);
                 if ret_lty == "{}" {
@@ -3445,7 +3656,15 @@ fn emit_function(
         .param_locals()
         .iter()
         .enumerate()
-        .map(|(i, l)| format!("{} %p{}", llvm_type(m, &l.ty), i))
+        .map(|(i, l)| {
+            let lty = llvm_type(m, &l.ty);
+            if is_native_byval(m, &l.ty, options.target) {
+                let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
+                format!("ptr byval({}) align({}) %p{}", lty, al, i)
+            } else {
+                format!("{} %p{}", lty, i)
+            }
+        })
         .collect();
 
     let is_exported = f.is_pub
@@ -3466,7 +3685,7 @@ fn emit_function(
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f);
+    let mut em = FnEmitter::new(m, f, options);
     for l in &f.locals {
         let lty = llvm_type(m, &l.ty);
         if lty != "{}" {
@@ -3476,7 +3695,13 @@ fn emit_function(
     for (i, local) in f.locals.iter().enumerate().take(f.param_count) {
         let lty = llvm_type(m, &local.ty);
         if lty != "{}" {
-            let _ = writeln!(em.out, "  store {} %p{}, ptr %l{}", lty, i, i);
+            if is_native_byval(m, &local.ty, options.target) {
+                let loaded = em.next_tmp();
+                let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+                let _ = writeln!(em.out, "  store {} {}, ptr %l{}", lty, loaded, i);
+            } else {
+                let _ = writeln!(em.out, "  store {} %p{}, ptr %l{}", lty, i, i);
+            }
         }
     }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);

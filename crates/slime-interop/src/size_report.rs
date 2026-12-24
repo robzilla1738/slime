@@ -1,10 +1,46 @@
-//! Unified binary size reporting (`slime size`), ASCII/JSON formatters, and `@budget` enforcement.
+//! Unified binary size reporting (`slime size`), decimal byte budgets, machine-readable
+//! byte ledgers, build-to-build size diffing, and RFC 8259 JSON formatters.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::abi::BudgetDecl;
 use crate::elf_size::ElfSizeReport;
 use crate::wasm_size::WasmSizeReport;
+
+/// Strict decimal megabyte ceiling (`1,000,000` bytes — distinct from `1,024 KiB = 1,048,576 B`).
+pub const DECIMAL_MB_BYTES: u64 = 1_000_000;
+
+/// Strict decimal byte budget limits (preferred over ambiguous `KiB` caps for public targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ByteBudget {
+    /// Maximum raw linked artifact size in decimal bytes (e.g., `1_000_000`).
+    pub max_binary_bytes: Option<u64>,
+    /// Maximum gzipped size in decimal bytes.
+    pub max_gzip_bytes: Option<u64>,
+    /// Maximum code-section size in decimal bytes (e.g., `15_000`).
+    pub max_code_bytes: Option<u64>,
+}
+
+impl ByteBudget {
+    /// Converts a legacy KiB-based [`BudgetDecl`] into exact decimal byte ceilings.
+    pub fn from_kib(budget: &BudgetDecl) -> Self {
+        Self {
+            max_binary_bytes: budget
+                .max_binary_kb
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1024.0).floor() as u64),
+            max_gzip_bytes: budget
+                .max_gzip_kb
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1024.0).floor() as u64),
+            max_code_bytes: budget
+                .max_code_kb
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v * 1024.0).floor() as u64),
+        }
+    }
+}
 
 /// Target artifact format represented by a [`SizeReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,16 +154,247 @@ impl SizeReport {
     }
 }
 
+/// One attributed entry inside a machine-readable [`ByteLedger`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteLedgerEntry {
+    /// Target identifier (e.g., `wasm32`, `elf64`).
+    pub target: String,
+    /// Section name (`code`, `data`, `.text`, etc.).
+    pub section: String,
+    /// Linked byte size attributed to this entry.
+    pub linked_bytes: u64,
+    /// Attributed package, module, or `"unattributed"`.
+    pub attribution: String,
+    /// Downstream consumer (`entry`, `section`, or symbol name).
+    pub consumer: String,
+    /// Reason for inclusion (e.g., `exported function`, `reachable code body`, `section overhead`).
+    pub reason: String,
+}
+
+/// Complete machine-readable byte attribution ledger (never hides unassigned bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteLedger {
+    /// Artifact name.
+    pub artifact: String,
+    /// Target label (`wasm` or `elf`).
+    pub target: String,
+    /// Total raw delivered file size in decimal bytes.
+    pub raw_bytes: u64,
+    /// Optional gzipped transfer size in decimal bytes.
+    pub gzip_bytes: Option<u64>,
+    /// Bytes not explicitly attributed to a named symbol or section entry.
+    pub unassigned_bytes: u64,
+    /// Individual ledger entries.
+    pub entries: Vec<ByteLedgerEntry>,
+}
+
+/// Builds a [`ByteLedger`] from a [`SizeReport`] with optional symbol-to-package attribution map.
+pub fn build_byte_ledger(
+    report: &SizeReport,
+    attribution_map: &BTreeMap<String, String>,
+) -> ByteLedger {
+    let mut entries = Vec::new();
+    let mut accounted = 0u64;
+
+    if !report.functions.is_empty() {
+        for f in &report.functions {
+            let (attribution, reason) = match attribution_map.get(&f.name) {
+                Some(pkg) => (pkg.clone(), "reachable symbol".to_string()),
+                None if f.name.starts_with("func[") => {
+                    ("unattributed".to_string(), "unnamed code body".to_string())
+                }
+                None => ("module".to_string(), "exported/named function".to_string()),
+            };
+            accounted = accounted.saturating_add(f.bytes);
+            entries.push(ByteLedgerEntry {
+                target: report.kind.as_str().to_string(),
+                section: if report.kind == SizeKind::Wasm {
+                    "code".to_string()
+                } else {
+                    ".text".to_string()
+                },
+                linked_bytes: f.bytes,
+                attribution,
+                consumer: f.name.clone(),
+                reason,
+            });
+        }
+        // Account for non-code sections explicitly so totals reconcile.
+        for s in &report.sections {
+            if s.name == "code" || s.name == ".text" {
+                continue;
+            }
+            accounted = accounted.saturating_add(s.bytes);
+            entries.push(ByteLedgerEntry {
+                target: report.kind.as_str().to_string(),
+                section: s.name.clone(),
+                linked_bytes: s.bytes,
+                attribution: attribution_map
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| "unattributed".to_string()),
+                consumer: s.name.clone(),
+                reason: "section payload/header".to_string(),
+            });
+        }
+    } else {
+        for s in &report.sections {
+            accounted = accounted.saturating_add(s.bytes);
+            entries.push(ByteLedgerEntry {
+                target: report.kind.as_str().to_string(),
+                section: s.name.clone(),
+                linked_bytes: s.bytes,
+                attribution: attribution_map
+                    .get(&s.name)
+                    .cloned()
+                    .unwrap_or_else(|| "unattributed".to_string()),
+                consumer: s.name.clone(),
+                reason: "section bytes".to_string(),
+            });
+        }
+    }
+
+    let unassigned_bytes = report.raw_bytes.saturating_sub(accounted);
+    ByteLedger {
+        artifact: report.artifact.clone(),
+        target: report.kind.as_str().to_string(),
+        raw_bytes: report.raw_bytes,
+        gzip_bytes: report.gzip_bytes,
+        unassigned_bytes,
+        entries,
+    }
+}
+
+/// Byte delta for a single section or function between two builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeDelta {
+    /// Section or function name.
+    pub name: String,
+    /// Previous build byte size (`0` if newly added).
+    pub old_bytes: u64,
+    /// New build byte size (`0` if removed).
+    pub new_bytes: u64,
+    /// Signed byte delta (`new_bytes - old_bytes`).
+    pub delta_bytes: i64,
+}
+
+/// Complete before/after build comparison answering which section or symbol grew/shrank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeDiff {
+    /// Display artifact name.
+    pub artifact: String,
+    /// Previous raw file bytes.
+    pub old_raw_bytes: u64,
+    /// New raw file bytes.
+    pub new_raw_bytes: u64,
+    /// Signed raw byte delta.
+    pub raw_delta_bytes: i64,
+    /// Previous gzip bytes (if available).
+    pub old_gzip_bytes: Option<u64>,
+    /// New gzip bytes (if available).
+    pub new_gzip_bytes: Option<u64>,
+    /// Signed gzip delta (if both available).
+    pub gzip_delta_bytes: Option<i64>,
+    /// Non-zero section deltas sorted by largest absolute delta descending.
+    pub section_deltas: Vec<SizeDelta>,
+    /// Non-zero function/symbol deltas sorted by largest absolute delta descending.
+    pub function_deltas: Vec<SizeDelta>,
+}
+
+/// Compares two [`SizeReport`]s and reports exact decimal byte deltas per section and symbol.
+pub fn diff_size_reports(old: &SizeReport, new: &SizeReport) -> SizeDiff {
+    let section_deltas = compute_deltas(
+        old.sections.iter().map(|s| (s.name.as_str(), s.bytes)),
+        new.sections.iter().map(|s| (s.name.as_str(), s.bytes)),
+    );
+    let function_deltas = compute_deltas(
+        old.functions.iter().map(|f| (f.name.as_str(), f.bytes)),
+        new.functions.iter().map(|f| (f.name.as_str(), f.bytes)),
+    );
+    let gzip_delta_bytes = match (old.gzip_bytes, new.gzip_bytes) {
+        (Some(a), Some(b)) => Some(b as i64 - a as i64),
+        _ => None,
+    };
+    SizeDiff {
+        artifact: new.artifact.clone(),
+        old_raw_bytes: old.raw_bytes,
+        new_raw_bytes: new.raw_bytes,
+        raw_delta_bytes: new.raw_bytes as i64 - old.raw_bytes as i64,
+        old_gzip_bytes: old.gzip_bytes,
+        new_gzip_bytes: new.gzip_bytes,
+        gzip_delta_bytes,
+        section_deltas,
+        function_deltas,
+    }
+}
+
+fn compute_deltas<'a>(
+    old_iter: impl Iterator<Item = (&'a str, u64)>,
+    new_iter: impl Iterator<Item = (&'a str, u64)>,
+) -> Vec<SizeDelta> {
+    let mut old_map: BTreeMap<&str, u64> = BTreeMap::new();
+    for (name, bytes) in old_iter {
+        *old_map.entry(name).or_insert(0) += bytes;
+    }
+    let mut new_map: BTreeMap<&str, u64> = BTreeMap::new();
+    for (name, bytes) in new_iter {
+        *new_map.entry(name).or_insert(0) += bytes;
+    }
+
+    let mut deltas = Vec::new();
+    for (&name, &old_b) in &old_map {
+        let new_b = new_map.get(name).copied().unwrap_or(0);
+        if new_b != old_b {
+            deltas.push(SizeDelta {
+                name: name.to_string(),
+                old_bytes: old_b,
+                new_bytes: new_b,
+                delta_bytes: new_b as i64 - old_b as i64,
+            });
+        }
+    }
+    for (&name, &new_b) in &new_map {
+        if !old_map.contains_key(name) && new_b != 0 {
+            deltas.push(SizeDelta {
+                name: name.to_string(),
+                old_bytes: 0,
+                new_bytes: new_b,
+                delta_bytes: new_b as i64,
+            });
+        }
+    }
+    deltas.sort_by(|a, b| {
+        b.delta_bytes
+            .unsigned_abs()
+            .cmp(&a.delta_bytes.unsigned_abs())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    deltas
+}
+
 /// Outcome of checking a single `@budget` constraint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BudgetCheck {
-    /// Constraint name (`binary_kb`, `gzip_kb`, or `code_kb`).
+    /// Constraint name (`binary_bytes`, `gzip_bytes`, `code_bytes`, `binary_kb`, `gzip_kb`, `code_kb`).
     pub metric: &'static str,
-    /// Actual measured value in KiB (`1024`-byte units).
+    /// Actual measured value in KiB (`1024`-byte units) for display/backwards compatibility.
     pub actual_kb: f64,
     /// Configured maximum limit in KiB.
     pub limit_kb: f64,
-    /// Whether `actual_kb <= limit_kb`.
+    /// Whether actual <= limit.
+    pub passed: bool,
+}
+
+/// Outcome of checking a strict decimal [`ByteBudget`] constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteBudgetCheck {
+    /// Metric name (`binary_bytes`, `gzip_bytes`, or `code_bytes`).
+    pub metric: &'static str,
+    /// Actual measured bytes (`None` if unavailable, e.g., gzip on ELF).
+    pub actual_bytes: Option<u64>,
+    /// Maximum allowed decimal bytes.
+    pub limit_bytes: u64,
+    /// Whether the constraint passed.
     pub passed: bool,
 }
 
@@ -140,7 +407,47 @@ pub struct BudgetOutcome {
     pub checks: Vec<BudgetCheck>,
 }
 
-/// Evaluates all configured `@budget` limits against `report`.
+/// Aggregate result of [`evaluate_byte_budgets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ByteBudgetOutcome {
+    /// True iff every configured byte budget check passed.
+    pub passed: bool,
+    /// Individual evaluated byte checks.
+    pub checks: Vec<ByteBudgetCheck>,
+}
+
+/// Evaluates strict decimal byte limits against `report` (e.g., `1_000_000 B`, not `1,024 KiB`).
+pub fn evaluate_byte_budgets(report: &SizeReport, budget: &ByteBudget) -> ByteBudgetOutcome {
+    let mut checks = Vec::new();
+    if let Some(limit_bytes) = budget.max_binary_bytes {
+        checks.push(ByteBudgetCheck {
+            metric: "binary_bytes",
+            actual_bytes: Some(report.raw_bytes),
+            limit_bytes,
+            passed: report.raw_bytes <= limit_bytes,
+        });
+    }
+    if let Some(limit_bytes) = budget.max_gzip_bytes {
+        checks.push(ByteBudgetCheck {
+            metric: "gzip_bytes",
+            actual_bytes: report.gzip_bytes,
+            limit_bytes,
+            passed: report.gzip_bytes.is_some_and(|gz| gz <= limit_bytes),
+        });
+    }
+    if let Some(limit_bytes) = budget.max_code_bytes {
+        checks.push(ByteBudgetCheck {
+            metric: "code_bytes",
+            actual_bytes: Some(report.code_bytes),
+            limit_bytes,
+            passed: report.code_bytes <= limit_bytes,
+        });
+    }
+    let passed = checks.iter().all(|c| c.passed);
+    ByteBudgetOutcome { passed, checks }
+}
+
+/// Evaluates all configured KiB `@budget` limits against `report`.
 pub fn evaluate_budgets(report: &SizeReport, budget: &BudgetDecl) -> BudgetOutcome {
     let mut checks = Vec::new();
     if let Some(limit_kb) = budget.max_binary_kb {
@@ -162,7 +469,6 @@ pub fn evaluate_budgets(report: &SizeReport, budget: &BudgetDecl) -> BudgetOutco
                 passed: actual_kb <= limit_kb,
             });
         } else {
-            // Explicitly fail if a gzip budget is requested without gzip measurement.
             checks.push(BudgetCheck {
                 metric: "gzip_kb",
                 actual_kb: f64::INFINITY,
@@ -184,7 +490,8 @@ pub fn evaluate_budgets(report: &SizeReport, budget: &BudgetDecl) -> BudgetOutco
     BudgetOutcome { passed, checks }
 }
 
-/// Formats a human-readable section table, bar chart, top functions, and budget status.
+/// Formats a human-readable section table (raw decimal bytes first, explicit KiB labels),
+/// top functions, and budget status.
 pub fn format_size_table(report: &SizeReport, budget: &BudgetDecl) -> String {
     let mut out = String::with_capacity(1024);
     let _ = writeln!(
@@ -260,6 +567,45 @@ pub fn format_size_table(report: &SizeReport, budget: &BudgetDecl) -> String {
     out
 }
 
+/// Formats a human-readable before/after build diff answering which section or symbol grew.
+pub fn format_size_diff_human(diff: &SizeDiff) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Size diff: {}", diff.artifact);
+    let _ = writeln!(
+        out,
+        "  Raw bytes:  {} B -> {} B ({:+} B)",
+        diff.old_raw_bytes, diff.new_raw_bytes, diff.raw_delta_bytes
+    );
+    if let (Some(o), Some(n), Some(d)) = (
+        diff.old_gzip_bytes,
+        diff.new_gzip_bytes,
+        diff.gzip_delta_bytes,
+    ) {
+        let _ = writeln!(out, "  Gzip bytes: {o} B -> {n} B ({d:+} B)");
+    }
+    if !diff.section_deltas.is_empty() {
+        let _ = writeln!(out, "\nSection deltas:");
+        for d in &diff.section_deltas {
+            let _ = writeln!(
+                out,
+                "  {:<22} {:>8} B -> {:>8} B ({:+} B)",
+                d.name, d.old_bytes, d.new_bytes, d.delta_bytes
+            );
+        }
+    }
+    if !diff.function_deltas.is_empty() {
+        let _ = writeln!(out, "\nFunction deltas:");
+        for d in &diff.function_deltas {
+            let _ = writeln!(
+                out,
+                "  {:<30} {:>8} B -> {:>8} B ({:+} B)",
+                d.name, d.old_bytes, d.new_bytes, d.delta_bytes
+            );
+        }
+    }
+    out
+}
+
 /// Formats a strictly escaped RFC 8259 JSON representation of `report` and `@budget` results.
 pub fn format_size_json(report: &SizeReport, budget: &BudgetDecl) -> String {
     let outcome = evaluate_budgets(report, budget);
@@ -329,6 +675,101 @@ pub fn format_size_json(report: &SizeReport, budget: &BudgetDecl) -> String {
     }
     out.push_str("]}");
     out
+}
+
+/// Formats a [`ByteLedger`] as strictly escaped RFC 8259 JSON.
+pub fn format_ledger_json(ledger: &ByteLedger) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "{{\"artifact\":\"{}\",\"target\":\"{}\",\"raw_bytes\":{},\"gzip_bytes\":",
+        json_escape(&ledger.artifact),
+        json_escape(&ledger.target),
+        ledger.raw_bytes
+    );
+    match ledger.gzip_bytes {
+        Some(gz) => {
+            let _ = write!(out, "{gz}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"unassigned_bytes\":{},\"entries\":[",
+        ledger.unassigned_bytes
+    );
+    for (i, e) in ledger.entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"target\":\"{}\",\"section\":\"{}\",\"linked_bytes\":{},\"attribution\":\"{}\",\"consumer\":\"{}\",\"reason\":\"{}\"}}",
+            json_escape(&e.target),
+            json_escape(&e.section),
+            e.linked_bytes,
+            json_escape(&e.attribution),
+            json_escape(&e.consumer),
+            json_escape(&e.reason)
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Formats a [`SizeDiff`] as strictly escaped RFC 8259 JSON.
+pub fn format_size_diff_json(diff: &SizeDiff) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "{{\"artifact\":\"{}\",\"old_raw_bytes\":{},\"new_raw_bytes\":{},\"raw_delta_bytes\":{},\"old_gzip_bytes\":",
+        json_escape(&diff.artifact),
+        diff.old_raw_bytes,
+        diff.new_raw_bytes,
+        diff.raw_delta_bytes
+    );
+    match diff.old_gzip_bytes {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"new_gzip_bytes\":");
+    match diff.new_gzip_bytes {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"gzip_delta_bytes\":");
+    match diff.gzip_delta_bytes {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"section_deltas\":[");
+    write_deltas_json(&mut out, &diff.section_deltas);
+    out.push_str("],\"function_deltas\":[");
+    write_deltas_json(&mut out, &diff.function_deltas);
+    out.push_str("]}");
+    out
+}
+
+fn write_deltas_json(out: &mut String, deltas: &[SizeDelta]) {
+    for (i, d) in deltas.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"name\":\"{}\",\"old_bytes\":{},\"new_bytes\":{},\"delta_bytes\":{}}}",
+            json_escape(&d.name),
+            d.old_bytes,
+            d.new_bytes,
+            d.delta_bytes
+        );
+    }
 }
 
 fn json_escape(s: &str) -> String {

@@ -10,6 +10,7 @@ description = "LSP 3.17 JSON-RPC language server for Slime backed by slime-db."
 slime-db = { path = "../slime-db" }
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-syntax = { path = "../slime-syntax" }
+slime-pkg = { path = "../slime-pkg" }
 
 [lints]
 workspace = true

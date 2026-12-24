@@ -22,6 +22,7 @@ slime-llvm = { path = "../slime-llvm" }
 slime-cranelift = { path = "../slime-cranelift" }
 slime-gpu = { path = "../slime-gpu" }
 slime-interop = { path = "../slime-interop" }
+slime-pkg = { path = "../slime-pkg" }
 slime-replay = { path = "../slime-replay" }
 slime-db = { path = "../slime-db" }
 slime-lsp = { path = "../slime-lsp" }

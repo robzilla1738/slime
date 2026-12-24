@@ -6,6 +6,7 @@ pub mod ir;
 pub mod layout;
 pub mod no_alloc;
 pub mod ownership;
+pub mod release;
 pub mod shake;
 pub mod span;
 pub mod types;
@@ -19,13 +20,14 @@ pub use ir::{
 pub use layout::{compute_struct_layout, compute_table_soa_layout, type_size_align};
 pub use no_alloc::check_no_alloc;
 pub use ownership::{check_and_insert_drops, places_conflict, OwnershipReport};
+pub use release::{check_release_invariants, is_test_or_dev_fn, release_roots};
 pub use shake::{tree_shake, ShakeStats};
 pub use span::{DiagSeverity, MirDiagnostic, Span};
 pub use types::{
-    align_up, BlockId, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef, FieldLayout, FuncId,
-    FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId, SoaColumnLayout,
-    StructDef, StructId, StructLayout, TableDef, TableId, TableSoaLayout, TableTypeDef, TrapCode,
-    Type, VariantDef,
+    align_up, BlockId, BuildProfile, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef,
+    FieldLayout, FuncId, FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId,
+    SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId, TableSoaLayout,
+    TableTypeDef, TrapCode, Type, VariantDef,
 };
 pub use verify::{place_type, verify_module};
 

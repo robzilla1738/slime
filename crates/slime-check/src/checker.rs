@@ -2685,8 +2685,31 @@ impl<'a> Checker<'a> {
                     }
                 }
             },
-            HirPatternKind::EnumShorthand { name, payload } => {
-                if let Ty::Named(enum_id, _) = resolved {
+            HirPatternKind::EnumShorthand { name, payload } => match resolved {
+                Ty::Option(inner) => {
+                    if name == "Some" {
+                        if let HirEnumPatPayload::Tuple(ps) = payload {
+                            if let Some(p) = ps.first() {
+                                self.bind_pattern(p, &inner);
+                            }
+                        }
+                    }
+                }
+                Ty::Result(ok, err) => {
+                    let target = if name == "Ok" {
+                        Some(&ok)
+                    } else if name == "Err" {
+                        Some(&err)
+                    } else {
+                        None
+                    };
+                    if let (Some(ty), HirEnumPatPayload::Tuple(ps)) = (target, payload) {
+                        if let Some(p) = ps.first() {
+                            self.bind_pattern(p, ty);
+                        }
+                    }
+                }
+                Ty::Named(enum_id, _) => {
                     if let Some(edef) = self.hir.enums.get(&enum_id).cloned() {
                         if let Some(v) = edef.variants.iter().find(|v| v.name == *name) {
                             match (&v.kind, payload) {
@@ -2715,7 +2738,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-            }
+                _ => {}
+            },
             HirPatternKind::Struct { res, fields, .. } => {
                 if let (Resolution::Variant(enum_id, _) | Resolution::Def(enum_id), Ty::Named(exp_id, _)) =
                     (res, &resolved)

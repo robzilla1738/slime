@@ -1,0 +1,23 @@
+[package]
+name = "slime-pkg"
+description = "Local workspace/package manifest, SHA-256 lockfile, module graph resolver, package interface, and versioned type projections for Slime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+slime-check = { path = "../slime-check" }
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-gpu = { path = "../slime-gpu" }
+slime-hir = { path = "../slime-hir" }
+slime-interop = { path = "../slime-interop" }
+slime-lower = { path = "../slime-lower" }
+slime-mir = { path = "../slime-mir" }
+slime-syntax = { path = "../slime-syntax" }
+
+[dev-dependencies]
+slime-vm = { path = "../slime-vm" }
+
+[lints]
+workspace = true

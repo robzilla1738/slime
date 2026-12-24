@@ -2,12 +2,16 @@
 /**
  * Zero-dependency WebGPU/WASM bundler for Slime apps.
  *
- * Packages a freestanding `.wasm` binary + optional `.wgsl` shader + `manifest.json`
- * + `slime_host.mjs` + `slime_app.mjs` into either:
- *   - a single self-contained playable `.html` showcase (`--single-file`, `--bundle-html`, or `--out path.html`), or
- *   - a clean static directory bundle (`--out path/to/dir`).
+ * Profiles:
+ *   --dev      (default) Includes `slime_app.mjs` with HUD badges, Play/Pause/Step/Reset
+ *              dock, and `.tape` frame scrubber.
+ *   --release  Shipping profile: inlines ONLY `slime_host.mjs` + `slime_app_release.mjs`
+ *              and a bare full-viewport `<canvas>` — ZERO tape recorder, ZERO scrub
+ *              controls, ZERO dev HUD/telemetry, ZERO timeline UI.
  *
- * Reports exact raw & gzipped byte/KB breakdown and strictly enforces budgets.
+ * Supports `--descriptor <path.json>` (validated directly against the `.wasm` export
+ * table at bundle time!), decimal byte accounting first (`--budget-bytes`, plus explicit
+ * KiB flags `--budget-kib` / `--budget-kb` and `--gzip-budget-bytes` / `--gzip-budget-kb`).
  */
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -17,23 +21,29 @@ import { gzipSync } from "node:zlib";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOST_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_host.mjs");
-const APP_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_app.mjs");
+const DEV_APP_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_app.mjs");
+const REL_APP_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_app_release.mjs");
 
 function printHelp() {
   console.log(`Usage: bundle_web.mjs --wasm <file.wasm> --out <dir|file.html> [options]
 
 Options:
-  --wasm <path>            Compiled freestanding Slime .wasm (required)
-  --wgsl <path>            Naga-emitted WGSL shader file (optional)
-  --manifest <path>        BindingManifest JSON file (optional)
-  --out <path>             Output directory or .html file path
-  --bundle-html <path>     Alias for single-file HTML output path
-  --title <text>           HTML page title (default: "Slime App")
-  --single-file            Emit single self-contained .html (auto when output ends in .html)
-  --budget-kb <num>        Fail (exit 1) if total raw bundle exceeds <num> KiB
-  --gzip-budget-kb <num>   Fail (exit 1) if total gzipped bundle exceeds <num> KiB
-  --json                   Emit JSON report
-  -h, --help               Show this help
+  --wasm <path>               Compiled freestanding Slime .wasm (required)
+  --wgsl <path>               Naga-emitted WGSL shader file (optional)
+  --manifest <path>           BindingManifest JSON file (optional)
+  --descriptor <path>         AppDescriptor JSON file (validated against .wasm exports)
+  --out <path>                Output directory or .html file path
+  --bundle-html <path>        Alias for single-file HTML output path
+  --title <text>              HTML page title (default: "Slime App")
+  --single-file               Emit single self-contained .html (auto when output ends in .html)
+  --release                   Shipping profile (zero recorder/scrub/HUD/timeline)
+  --dev                       Development profile (default; includes HUD & scrubber)
+  --budget-bytes <N>          Fail (exit 1) if raw bundle exceeds N decimal bytes (e.g. 1000000)
+  --gzip-budget-bytes <N>     Fail (exit 1) if gzipped bundle exceeds N decimal bytes
+  --budget-kib, --budget-kb   Fail (exit 1) if raw bundle exceeds N KiB (1024-byte units)
+  --gzip-budget-kib, -kb      Fail (exit 1) if gzipped bundle exceeds N KiB
+  --json                      Emit machine-readable JSON ledger report
+  -h, --help                  Show this help
 `);
 }
 
@@ -48,8 +58,10 @@ function parseBudget(raw, flag) {
 
 function parseCli(argv) {
   const opts = {
-    wasm: null, wgsl: null, manifest: null, out: null, title: "Slime App",
-    singleFile: false, budgetKb: null, gzipBudgetKb: null, json: false,
+    wasm: null, wgsl: null, manifest: null, descriptor: null, out: null, title: "Slime App",
+    singleFile: false, release: false,
+    budgetBytes: null, gzipBudgetBytes: null,
+    budgetKib: null, gzipBudgetKib: null, json: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -58,20 +70,21 @@ function parseCli(argv) {
       return argv[++i];
     };
     switch (a) {
-      case "-h":
-      case "--help":
-        printHelp();
-        process.exit(0);
-        break;
+      case "-h": case "--help": printHelp(); process.exit(0); break;
       case "--wasm": opts.wasm = next(); break;
       case "--wgsl": opts.wgsl = next(); break;
       case "--manifest": opts.manifest = next(); break;
+      case "--descriptor": opts.descriptor = next(); break;
       case "--out": opts.out = next(); break;
       case "--bundle-html": opts.out = next(); opts.singleFile = true; break;
       case "--title": opts.title = next(); break;
       case "--single-file": opts.singleFile = true; break;
-      case "--budget-kb": opts.budgetKb = parseBudget(next(), "--budget-kb"); break;
-      case "--gzip-budget-kb": opts.gzipBudgetKb = parseBudget(next(), "--gzip-budget-kb"); break;
+      case "--release": opts.release = true; break;
+      case "--dev": opts.release = false; break;
+      case "--budget-bytes": opts.budgetBytes = parseBudget(next(), "--budget-bytes"); break;
+      case "--gzip-budget-bytes": opts.gzipBudgetBytes = parseBudget(next(), "--gzip-budget-bytes"); break;
+      case "--budget-kib": case "--budget-kb": opts.budgetKib = parseBudget(next(), a); break;
+      case "--gzip-budget-kib": case "--gzip-budget-kb": opts.gzipBudgetKib = parseBudget(next(), a); break;
       case "--json": opts.json = true; break;
       default: throw new Error(`Unknown option: ${a}`);
     }
@@ -103,7 +116,42 @@ function buildInlineRuntime(hostSrc, appSrc) {
   return `${cleanHost}\n\n${cleanApp}`;
 }
 
-const SHELL_CSS = `
+function validateWasmDescriptor(wasmBytes, descriptor) {
+  if (!descriptor) return [];
+  if (typeof descriptor !== "object" || descriptor.abi_version !== 1) {
+    throw new Error(`Invalid AppDescriptor abi_version: ${descriptor?.abi_version}`);
+  }
+  const mod = new WebAssembly.Module(wasmBytes);
+  const actual = new Set(WebAssembly.Module.exports(mod).filter((e) => e.kind === "function").map((e) => e.name));
+  for (const key of ["init_export", "step_export"]) {
+    if (typeof descriptor[key] !== "string" || descriptor[key].trim() === "") {
+      throw new Error(`AppDescriptor "${descriptor.app_name}" missing required field "${key}"`);
+    }
+  }
+  const declared = [
+    descriptor.init_export,
+    descriptor.step_export,
+    descriptor.dispose_export,
+    descriptor.render_buffer_export,
+    descriptor.render_count_export,
+    ...(descriptor.observe_exports ?? []).map((o) => (typeof o === "string" ? o : o?.export_symbol)),
+  ].filter(Boolean);
+  for (const sym of declared) {
+    if (!actual.has(sym)) {
+      throw new Error(`AppDescriptor "${descriptor.app_name}" missing WASM export "${sym}"`);
+    }
+  }
+  return [...actual].sort();
+}
+
+const RELEASE_CSS = `*{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0e14;overflow:hidden}canvas{display:block;width:100vw;height:100vh;outline:none}`;
+const RELEASE_BODY = `<canvas id="slime-canvas" width="960" height="540" tabindex="0"></canvas>`;
+const RELEASE_BOOT_JS = `const canvas=document.getElementById("slime-canvas");
+const app=await createSlimeReleaseApp({wasm:SLIME_WASM_BYTES,wgsl:SLIME_WGSL,manifest:SLIME_MANIFEST,descriptor:SLIME_DESCRIPTOR,canvas});
+globalThis.__SLIME_APP__=app;
+app.start();`;
+
+const DEV_CSS = `
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;background:radial-gradient(circle at 50% 45%,#151b26 0%,#0b0e14 75%);color:#e2e8f0;font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden}
 canvas{display:block;width:100vw;height:100vh;outline:none}
@@ -123,7 +171,7 @@ canvas:focus-visible{box-shadow:inset 0 0 0 2px rgba(74,222,128,.55)}
 .tick-lbl{min-width:86px;text-align:right;color:#94a3b8}
 `;
 
-const SHELL_BODY = `
+const DEV_BODY = `
 <canvas id="slime-canvas" width="960" height="540" tabindex="0" aria-label="Slime viewport"></canvas>
 <div class="hud" id="slime-hud">
   <span class="pill" id="b-backend">booting</span>
@@ -142,12 +190,12 @@ const SHELL_BODY = `
 </div>
 `;
 
-const SHELL_BOOT_JS = `
+const DEV_BOOT_JS = `
 const $ = (id) => document.getElementById(id);
 const canvas = $("slime-canvas"), bBackend = $("b-backend"), bFps = $("b-fps");
 const bP99 = $("b-p99"), bUp = $("b-up"), bSz = $("b-sz"), bDot = $("b-dot"), bFocus = $("b-focus");
 const btnPlay = $("btn-play"), btnStep = $("btn-step"), btnReset = $("btn-reset"), scrub = $("scrub"), bTick = $("b-tick");
-let scrubbing = false, wasmSizeText = "--";
+let scrubbing = false;
 const syncDock = (app) => {
   btnPlay.textContent = app.paused ? "Play" : "Pause";
   scrub.max = String(Math.max(0, app.tape.length));
@@ -159,6 +207,7 @@ const app = await createSlimeApp({
   wasm: SLIME_WASM_BYTES,
   wgsl: SLIME_WGSL,
   manifest: SLIME_MANIFEST,
+  descriptor: SLIME_DESCRIPTOR,
   canvas,
   onTelemetry(t) {
     if (t.frames === 1 || t.frames % 5 === 0 || app.paused) {
@@ -170,8 +219,7 @@ const app = await createSlimeApp({
   },
 });
 const sz = await app.host.measure(9);
-wasmSizeText = \`\${sz.rawKb.toFixed(2)}/\${(sz.gzipKb ?? 0).toFixed(2)} KiB\`;
-bSz.textContent = wasmSizeText;
+bSz.textContent = \`\${sz.rawBytes} B / \${sz.gzipBytes ?? 0} B gz\`;
 bBackend.textContent = app.backend === "webgpu" ? "WebGPU" : app.backend === "canvas2d" ? "Canvas2D" : app.backend;
 bBackend.classList.add(app.backend === "webgpu" ? "badge-webgpu" : "badge-canvas2d");
 btnPlay.onclick = () => { app.togglePlay(); syncDock(app); };
@@ -192,49 +240,59 @@ syncDock(app);
 app.start();
 `;
 
-function buildSingleFileHtml({ title, wasmBase64, wgsl, manifest, hostSrc, appSrc }) {
+function buildSingleFileHtml({ title, wasmBase64, wgsl, manifest, descriptor, hostSrc, appSrc, release }) {
   const runtimeJs = buildInlineRuntime(hostSrc, appSrc);
+  const css = release ? RELEASE_CSS : DEV_CSS;
+  const body = release ? RELEASE_BODY : DEV_BODY;
+  const boot = release ? RELEASE_BOOT_JS : DEV_BOOT_JS;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>${escapeHtml(title)}</title>
-<style>${SHELL_CSS}</style>
+<style>${css}</style>
 </head>
-<body>${SHELL_BODY}
+<body>${body}
 <script type="module">
 ${runtimeJs}
 
 const SLIME_WASM_B64 = ${safeJsonEmbed(wasmBase64)};
 const SLIME_WGSL = ${safeJsonEmbed(wgsl)};
 const SLIME_MANIFEST = ${safeJsonEmbed(manifest)};
+const SLIME_DESCRIPTOR = ${safeJsonEmbed(descriptor)};
 const _bin = atob(SLIME_WASM_B64);
 const SLIME_WASM_BYTES = new Uint8Array(_bin.length);
 for (let i = 0; i < _bin.length; i++) SLIME_WASM_BYTES[i] = _bin.charCodeAt(i);
-${SHELL_BOOT_JS}
+${boot}
 </script>
 </body>
 </html>
 `;
 }
 
-function buildDirIndexHtml({ title, hasWgsl, hasManifest }) {
+function buildDirIndexHtml({ title, hasWgsl, hasManifest, hasDescriptor, release }) {
+  const css = release ? RELEASE_CSS : DEV_CSS;
+  const body = release ? RELEASE_BODY : DEV_BODY;
+  const boot = release ? RELEASE_BOOT_JS : DEV_BOOT_JS;
+  const appFile = release ? "./slime_app_release.mjs" : "./slime_app.mjs";
+  const fnName = release ? "createSlimeReleaseApp" : "createSlimeApp";
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>${escapeHtml(title)}</title>
-<style>${SHELL_CSS}</style>
+<style>${css}</style>
 </head>
-<body>${SHELL_BODY}
+<body>${body}
 <script type="module">
-import { createSlimeApp } from "./slime_app.mjs";
+import { ${fnName} } from "${appFile}";
 const SLIME_WASM_BYTES = new Uint8Array(await (await fetch("./app.wasm")).arrayBuffer());
 const SLIME_WGSL = ${hasWgsl ? 'await (await fetch("./shader.wgsl")).text()' : "null"};
 const SLIME_MANIFEST = ${hasManifest ? 'await (await fetch("./manifest.json")).json()' : "null"};
-${SHELL_BOOT_JS}
+const SLIME_DESCRIPTOR = ${hasDescriptor ? 'await (await fetch("./descriptor.json")).json()' : "null"};
+${boot}
 </script>
 </body>
 </html>
@@ -247,23 +305,33 @@ async function main() {
   const wgsl = opts.wgsl ? await readFile(opts.wgsl, "utf8") : null;
   const manifestRaw = opts.manifest ? await readFile(opts.manifest, "utf8") : null;
   const manifest = manifestRaw ? JSON.parse(manifestRaw) : null;
+  const descRaw = opts.descriptor ? await readFile(opts.descriptor, "utf8") : null;
+  const descriptor = descRaw ? JSON.parse(descRaw) : null;
+
+  const wasmExports = validateWasmDescriptor(wasmBytes, descriptor);
+
   const hostSrc = await readFile(HOST_PATH, "utf8");
-  const appSrc = await readFile(APP_PATH, "utf8");
+  const appPath = opts.release ? REL_APP_PATH : DEV_APP_PATH;
+  const appSrc = await readFile(appPath, "utf8");
 
   const assets = {
     wasm: measure(wasmBytes),
     host_js: measure(hostSrc),
-    app_js: measure(appSrc),
+    [opts.release ? "app_release_js" : "app_dev_js"]: measure(appSrc),
   };
   if (wgsl !== null) assets.wgsl = measure(wgsl);
   if (manifestRaw !== null) assets.manifest = measure(manifestRaw);
+  if (descRaw !== null) assets.descriptor = measure(descRaw);
 
   let totalRawBytes = 0;
   let totalGzipBytes = 0;
 
   if (opts.singleFile) {
     const html = buildSingleFileHtml({
-      title: opts.title, wasmBase64: wasmBytes.toString("base64"), wgsl, manifest, hostSrc, appSrc,
+      title: opts.title,
+      wasmBase64: wasmBytes.toString("base64"),
+      wgsl, manifest, descriptor, hostSrc, appSrc,
+      release: opts.release,
     });
     await mkdir(dirname(resolve(opts.out)), { recursive: true });
     await writeFile(opts.out, html, "utf8");
@@ -276,10 +344,14 @@ async function main() {
     await mkdir(outDir, { recursive: true });
     await writeFile(join(outDir, "app.wasm"), wasmBytes);
     await writeFile(join(outDir, "slime_host.mjs"), hostSrc, "utf8");
-    await writeFile(join(outDir, "slime_app.mjs"), appSrc, "utf8");
+    await writeFile(join(outDir, opts.release ? "slime_app_release.mjs" : "slime_app.mjs"), appSrc, "utf8");
     if (wgsl !== null) await writeFile(join(outDir, "shader.wgsl"), wgsl, "utf8");
     if (manifestRaw !== null) await writeFile(join(outDir, "manifest.json"), manifestRaw, "utf8");
-    const indexHtml = buildDirIndexHtml({ title: opts.title, hasWgsl: wgsl !== null, hasManifest: manifestRaw !== null });
+    if (descRaw !== null) await writeFile(join(outDir, "descriptor.json"), descRaw, "utf8");
+    const indexHtml = buildDirIndexHtml({
+      title: opts.title, hasWgsl: wgsl !== null, hasManifest: manifestRaw !== null,
+      hasDescriptor: descRaw !== null, release: opts.release,
+    });
     await writeFile(join(outDir, "index.html"), indexHtml, "utf8");
     assets.index_html = measure(indexHtml);
     for (const m of Object.values(assets)) {
@@ -288,23 +360,37 @@ async function main() {
     }
   }
 
-  const totalRawKb = totalRawBytes / 1024;
-  const totalGzipKb = totalGzipBytes / 1024;
+  const totalRawKib = totalRawBytes / 1024;
+  const totalGzipKib = totalGzipBytes / 1024;
   const errors = [];
-  if (opts.budgetKb !== null && totalRawKb > opts.budgetKb) {
-    errors.push(`raw bundle ${totalRawKb.toFixed(2)} KiB exceeds budget ${opts.budgetKb} KiB`);
+  if (opts.budgetBytes !== null && totalRawBytes > opts.budgetBytes) {
+    errors.push(`raw bundle ${totalRawBytes} B exceeds budget ${opts.budgetBytes} B`);
   }
-  if (opts.gzipBudgetKb !== null && totalGzipKb > opts.gzipBudgetKb) {
-    errors.push(`gzip bundle ${totalGzipKb.toFixed(2)} KiB exceeds budget ${opts.gzipBudgetKb} KiB`);
+  if (opts.gzipBudgetBytes !== null && totalGzipBytes > opts.gzipBudgetBytes) {
+    errors.push(`gzip bundle ${totalGzipBytes} B exceeds budget ${opts.gzipBudgetBytes} B`);
+  }
+  if (opts.budgetKib !== null && totalRawKib > opts.budgetKib) {
+    errors.push(`raw bundle ${totalRawKib.toFixed(2)} KiB exceeds budget ${opts.budgetKib} KiB`);
+  }
+  if (opts.gzipBudgetKib !== null && totalGzipKib > opts.gzipBudgetKib) {
+    errors.push(`gzip bundle ${totalGzipKib.toFixed(2)} KiB exceeds budget ${opts.gzipBudgetKib} KiB`);
   }
 
   const report = {
+    profile: opts.release ? "release" : "dev",
     mode: opts.singleFile ? "single-file" : "directory",
     out: opts.out,
+    wasm_exports: wasmExports,
     assets,
     total: {
-      raw_bytes: totalRawBytes, gzip_bytes: totalGzipBytes,
-      raw_kb: Number(totalRawKb.toFixed(3)), gzip_kb: Number(totalGzipKb.toFixed(3)),
+      raw_bytes: totalRawBytes,
+      gzip_bytes: totalGzipBytes,
+      decimal_mb: Number((totalRawBytes / 1_000_000).toFixed(6)),
+      raw_kib: Number(totalRawKib.toFixed(3)),
+      gzip_kib: Number(totalGzipKib.toFixed(3)),
+      // Retained for backwards compatibility with older callers reading raw_kb/gzip_kb:
+      raw_kb: Number(totalRawKib.toFixed(3)),
+      gzip_kb: Number(totalGzipKib.toFixed(3)),
     },
     ...(errors.length > 0 ? { errors } : {}),
   };
@@ -312,11 +398,11 @@ async function main() {
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`bundle (${report.mode}): ${opts.out}`);
+    console.log(`bundle (${report.profile}, ${report.mode}): ${opts.out}`);
     for (const [k, v] of Object.entries(assets)) {
-      console.log(`  ${k.padEnd(10)} ${(v.raw_bytes / 1024).toFixed(2).padStart(7)} KiB raw | ${(v.gzip_bytes / 1024).toFixed(2).padStart(7)} KiB gzip`);
+      console.log(`  ${k.padEnd(15)} ${String(v.raw_bytes).padStart(7)} B raw (${(v.raw_bytes / 1024).toFixed(2)} KiB) | ${String(v.gzip_bytes).padStart(6)} B gzip`);
     }
-    console.log(`  ${"TOTAL".padEnd(10)} ${totalRawKb.toFixed(2).padStart(7)} KiB raw | ${totalGzipKb.toFixed(2).padStart(7)} KiB gzip`);
+    console.log(`  ${"TOTAL".padEnd(15)} ${String(totalRawBytes).padStart(7)} B raw (${totalRawKib.toFixed(2)} KiB, ${(totalRawBytes / 1_000_000).toFixed(4)} MB) | ${String(totalGzipBytes).padStart(6)} B gzip (${totalGzipKib.toFixed(2)} KiB)`);
     for (const e of errors) console.error(`ERROR: ${e}`);
   }
   if (errors.length > 0) process.exit(1);

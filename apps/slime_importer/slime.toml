@@ -1,0 +1,11 @@
+[package]
+name = "slime_importer"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+order_policy = { path = "../../packages/order_policy" }
+
+[[bin]]
+name = "slime_importer"
+path = "src/main.slime"

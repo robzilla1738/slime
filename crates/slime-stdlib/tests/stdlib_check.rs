@@ -21,8 +21,11 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 5, "expected 5 std modules");
+    assert_eq!(ALL_MODULES.len(), 8, "expected 8 std modules");
     assert!(get_module("math").is_some());
+    assert!(get_module("utf8").is_some());
+    assert!(get_module("io").is_some());
+    assert!(get_module("collections").is_some());
     assert!(get_module("nonexistent").is_none());
 
     // Ensure disk `std/*.slime` matches embedded modules exactly (no orphaned files).
@@ -43,10 +46,13 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
         disk_files,
         vec![
             "audio.slime",
+            "collections.slime",
             "color.slime",
+            "io.slime",
             "math.slime",
             "physics2d.slime",
             "ui.slime",
+            "utf8.slime",
         ]
     );
 

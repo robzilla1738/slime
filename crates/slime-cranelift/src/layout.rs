@@ -21,6 +21,15 @@ use slime_mir::{
 };
 use slime_vm::{HandleValue, Value};
 
+/// Byte size of a native 64-bit `Type::Slice` header (`{ ptr: *mut T, len: u64 }`).
+pub const NATIVE_SLICE_SIZE: u32 = 16;
+/// Alignment in bytes of a native 64-bit `Type::Slice` header.
+pub const NATIVE_SLICE_ALIGN: u32 = 8;
+/// Byte offset of the element base pointer inside a native 64-bit `Type::Slice` header.
+pub const NATIVE_SLICE_PTR_OFF: u32 = 0;
+/// Byte offset of the `u64` element length inside a native 64-bit `Type::Slice` header.
+pub const NATIVE_SLICE_LEN_OFF: u32 = 8;
+
 /// Computed layout information for one enum variant payload.
 #[derive(Clone, Debug)]
 pub struct EnumVariantLayout {

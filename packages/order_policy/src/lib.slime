@@ -1,0 +1,385 @@
+//! Shared Order Import Policy Library (`packages/order_policy`).
+//! Implements the exact Section 6 roadmap contract: checked totals, explicit
+//! Decision outcomes, streaming CSV/line parser with record number, byte range,
+//! and field error diagnostics, old-vs-new policy diffing, and C/WASM @export APIs.
+
+@!budget(gzip_kb <= 50)
+
+@copy
+pub struct Order {
+    pub id: u64,
+    pub cents: i64,
+}
+
+@copy
+pub enum Decision {
+    Insert(Order),
+    Unchanged,
+    RejectNegative,
+    ReviewConflict,
+}
+
+@copy
+pub enum LegacyDecision {
+    Insert(Order),
+    Replace(Order),
+    Unchanged,
+    RejectNegative,
+}
+
+@copy
+pub enum ParseField {
+    Record,
+    Id,
+    Cents,
+}
+
+@copy
+pub enum ParseErrorKind {
+    EmptyRecord,
+    MissingComma,
+    ExtraField,
+    InvalidDigit,
+    Overflow,
+}
+
+@copy
+pub struct ParseError {
+    pub record_num: u64,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub field: ParseField,
+    pub kind: ParseErrorKind,
+}
+
+@copy
+pub struct PolicyDiff {
+    pub id: u64,
+    pub changed: bool,
+    pub cents_delta: i64,
+    pub legacy_code: u32,
+    pub current_code: u32,
+}
+
+/// Candidate policy: an existing order ID with a different amount is flagged
+/// for review rather than silently overwritten.
+@no_alloc
+@export("order_policy_decide")
+pub fn decide(row: Order, existing: Option<Order>) -> Decision {
+    if row.cents < 0i64 {
+        return .RejectNegative
+    }
+    match existing {
+        .None => .Insert(row),
+        .Some(old) => {
+            if old.cents == row.cents {
+                .Unchanged
+            } else {
+                .ReviewConflict
+            }
+        },
+    }
+}
+
+/// Legacy policy kept strictly for old-vs-new policy comparison fixtures.
+@no_alloc
+pub fn decide_legacy(row: Order, existing: Option<Order>) -> LegacyDecision {
+    if row.cents < 0i64 {
+        return .RejectNegative
+    }
+    match existing {
+        .None => .Insert(row),
+        .Some(old) => {
+            if old.cents == row.cents {
+                .Unchanged
+            } else {
+                .Replace(row)
+            }
+        },
+    }
+}
+
+@no_alloc
+pub fn decision_code(d: Decision) -> u32 {
+    match d {
+        .Insert(_) => 1u32,
+        .Unchanged => 2u32,
+        .RejectNegative => 3u32,
+        .ReviewConflict => 4u32,
+    }
+}
+
+@no_alloc
+pub fn legacy_code(d: LegacyDecision) -> u32 {
+    match d {
+        .Insert(_) => 1u32,
+        .Replace(_) => 5u32,
+        .Unchanged => 2u32,
+        .RejectNegative => 3u32,
+    }
+}
+
+/// Numeric stored-total delta induced by each decision relative to existing row.
+@no_alloc
+fn legacy_applied_delta(d: LegacyDecision, existing: Option<Order>) -> i64 {
+    match d {
+        .Insert(ord) => ord.cents,
+        .Replace(ord) => match existing {
+            .Some(old) => ord.cents - old.cents,
+            .None => ord.cents,
+        },
+        .Unchanged => 0i64,
+        .RejectNegative => 0i64,
+    }
+}
+
+@no_alloc
+fn current_applied_delta(d: Decision) -> i64 {
+    match d {
+        .Insert(ord) => ord.cents,
+        .Unchanged => 0i64,
+        .RejectNegative => 0i64,
+        .ReviewConflict => 0i64,
+    }
+}
+
+/// Compares legacy vs candidate policy for one incoming row, returning BOTH
+/// the decision change flag and exact financial cents delta.
+@no_alloc
+pub fn diff_policy(row: Order, existing: Option<Order>) -> PolicyDiff {
+    let old_d = decide_legacy(row, existing)
+    let new_d = decide(row, existing)
+    let old_c = legacy_code(old_d)
+    let new_c = decision_code(new_d)
+    let old_delta = legacy_applied_delta(old_d, existing)
+    let new_delta = current_applied_delta(new_d)
+    PolicyDiff { id: row.id, changed: old_c != new_c, cents_delta: new_delta - old_delta, legacy_code: old_c, current_code: new_c }
+}
+
+/// Checked running total accumulation (returns `None` on overflow).
+@no_alloc
+pub fn checked_add_total(total: i64, delta: i64) -> Option<i64> {
+    if delta > 0i64 && total > 9223372036854775807i64 - delta {
+        return None
+    }
+    if delta < 0i64 && total < -9223372036854775807i64 - 1i64 - delta {
+        return None
+    }
+    Some(total + delta)
+}
+
+@no_alloc
+@export("order_policy_decide_code")
+pub fn decide_code_ffi(id: u64, cents: i64, has_existing: bool, existing_cents: i64) -> u32 {
+    let row = Order { id, cents }
+    let existing: Option<Order> = if has_existing {
+        let old = Order { id, cents: existing_cents }
+        Some(old)
+    } else {
+        None
+    }
+    decision_code(decide(row, existing))
+}
+
+@no_alloc
+@export("order_policy_diff_cents")
+pub fn diff_cents_ffi(id: u64, cents: i64, has_existing: bool, existing_cents: i64) -> i64 {
+    let row = Order { id, cents }
+    let existing: Option<Order> = if has_existing {
+        let old = Order { id, cents: existing_cents }
+        Some(old)
+    } else {
+        None
+    }
+    diff_policy(row, existing).cents_delta
+}
+
+@no_alloc
+fn ascii_digit_u64(b: u8) -> u64 {
+    if b == 48u8 {
+        return 0u64
+    }
+    if b == 49u8 {
+        return 1u64
+    }
+    if b == 50u8 {
+        return 2u64
+    }
+    if b == 51u8 {
+        return 3u64
+    }
+    if b == 52u8 {
+        return 4u64
+    }
+    if b == 53u8 {
+        return 5u64
+    }
+    if b == 54u8 {
+        return 6u64
+    }
+    if b == 55u8 {
+        return 7u64
+    }
+    if b == 56u8 {
+        return 8u64
+    }
+    if b == 57u8 {
+        return 9u64
+    }
+    10u64
+}
+
+@no_alloc
+fn ascii_digit_i64(b: u8) -> i64 {
+    if b == 48u8 {
+        return 0i64
+    }
+    if b == 49u8 {
+        return 1i64
+    }
+    if b == 50u8 {
+        return 2i64
+    }
+    if b == 51u8 {
+        return 3i64
+    }
+    if b == 52u8 {
+        return 4i64
+    }
+    if b == 53u8 {
+        return 5i64
+    }
+    if b == 54u8 {
+        return 6i64
+    }
+    if b == 55u8 {
+        return 7i64
+    }
+    if b == 56u8 {
+        return 8i64
+    }
+    if b == 57u8 {
+        return 9i64
+    }
+    -1i64
+}
+
+@no_alloc
+fn parse_u64_ascii(bytes: [u8], start: usize, end: usize, record_num: u64, base_off: usize, field: ParseField) -> Result<u64, ParseError> {
+    if start >= end {
+        return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field, kind: .EmptyRecord })
+    }
+    let max_u64 = 18446744073709551615u64
+    let mut acc = 0u64
+    for i in start..end {
+        let digit = ascii_digit_u64(bytes[i])
+        if digit >= 10u64 {
+            return Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + i + 1usize, field, kind: .InvalidDigit })
+        }
+        if acc > (max_u64 - digit) / 10u64 {
+            return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field, kind: .Overflow })
+        }
+        acc = acc * 10u64 + digit
+    }
+    Ok(acc)
+}
+
+@no_alloc
+fn parse_i64_ascii(bytes: [u8], start: usize, end: usize, record_num: u64, base_off: usize) -> Result<i64, ParseError> {
+    if start >= end {
+        return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .EmptyRecord })
+    }
+    let mut pos = start
+    let mut neg = false
+    if bytes[pos] == 45u8 {
+        neg = true
+        pos += 1usize
+    }
+    if pos >= end {
+        return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .InvalidDigit })
+    }
+    let max_i64 = 9223372036854775807i64
+    let mut acc = 0i64
+    for i in pos..end {
+        let digit = ascii_digit_i64(bytes[i])
+        if digit < 0i64 {
+            return Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + i + 1usize, field: .Cents, kind: .InvalidDigit })
+        }
+        if neg {
+            if acc < (-max_i64 - 1i64 + digit) / 10i64 {
+                return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .Overflow })
+            }
+            acc = acc * 10i64 - digit
+        } else {
+            if acc > (max_i64 - digit) / 10i64 {
+                return Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .Overflow })
+            }
+            acc = acc * 10i64 + digit
+        }
+    }
+    Ok(acc)
+}
+
+/// Parses one CSV record (`id,cents`) with exact record number, byte span, and field error.
+@no_alloc
+pub fn parse_order_line(bytes: [u8], record_num: u64, base_off: usize) -> Result<Order, ParseError> {
+    let mut end = bytes.len()
+    if end > 0usize && bytes[end - 1usize] == 13u8 {
+        end -= 1usize
+    }
+    if end == 0usize {
+        return Err(ParseError { record_num, byte_start: base_off, byte_end: base_off, field: .Record, kind: .EmptyRecord })
+    }
+    let mut comma = end
+    let mut seen_comma = false
+    for i in 0usize..end {
+        if bytes[i] == 44u8 {
+            if seen_comma {
+                return Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + end, field: .Record, kind: .ExtraField })
+            }
+            comma = i
+            seen_comma = true
+        }
+    }
+    if !seen_comma {
+        return Err(ParseError { record_num, byte_start: base_off, byte_end: base_off + end, field: .Record, kind: .MissingComma })
+    }
+    let id = parse_u64_ascii(bytes, 0usize, comma, record_num, base_off, .Id)?
+    let cents = parse_i64_ascii(bytes, comma + 1usize, end, record_num, base_off)?
+    Ok(Order { id, cents })
+}
+
+test "a retry cannot silently replace an order" {
+    let old = Order { id: 71u64, cents: 1250i64 }
+    let incoming = Order { id: 71u64, cents: 1275i64 }
+    assert decide(incoming, Some(old)) == .ReviewConflict
+}
+
+test "section 6 fixture matches exact policy diff and -25 cents delta" {
+    let d70 = diff_policy(Order { id: 70u64, cents: 500i64 }, None)
+    assert !d70.changed && d70.current_code == 1u32 && d70.cents_delta == 0i64
+    let d71 = diff_policy(Order { id: 71u64, cents: 1275i64 }, Some(Order { id: 71u64, cents: 1250i64 }))
+    assert d71.changed && d71.legacy_code == 5u32 && d71.current_code == 4u32 && d71.cents_delta == -25i64
+    let d72 = diff_policy(Order { id: 72u64, cents: 900i64 }, Some(Order { id: 72u64, cents: 900i64 }))
+    assert !d72.changed && d72.current_code == 2u32 && d72.cents_delta == 0i64
+    let d73 = diff_policy(Order { id: 73u64, cents: -50i64 }, None)
+    assert !d73.changed && d73.current_code == 3u32 && d73.cents_delta == 0i64
+}
+
+test "csv line parser reports exact record number, byte range, and field" {
+    let ok = parse_order_line([55u8, 49u8, 44u8, 49u8, 50u8, 55u8, 53u8], 2u64, 10usize)?
+    assert ok.id == 71u64 && ok.cents == 1275i64
+    let neg = parse_order_line([55u8, 51u8, 44u8, 45u8, 53u8, 48u8], 4u64, 20usize)?
+    assert neg.id == 73u64 && neg.cents == -50i64
+    match parse_order_line([55u8, 48u8, 44u8, 53u8, 120u8], 3u64, 100usize) {
+        Err(err) => {
+            assert err.record_num == 3u64
+            assert err.byte_start == 104usize
+            assert err.byte_end == 105usize
+            assert err.field == .Cents
+        },
+        Ok(_) => {
+            assert false, "expected invalid digit error"
+        },
+    }
+}

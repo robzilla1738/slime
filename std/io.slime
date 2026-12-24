@@ -1,0 +1,167 @@
+//! Bounded byte stream primitives, typed stream errors (`ShortRead`, `BrokenPipe`,
+//! `Cancelled`, `CloseFailed`), and RAII-style primary+cleanup error preservation.
+
+@copy
+pub enum StreamErrorKind {
+    ShortRead,
+    BrokenPipe,
+    Cancelled,
+    BufferFull,
+    CloseFailed,
+}
+
+@copy
+pub enum StreamError {
+    Single(StreamErrorKind),
+    Combined {
+        primary: StreamErrorKind,
+        cleanup: StreamErrorKind,
+    },
+}
+
+/// Combines a primary stream failure with an optional secondary cleanup/close failure
+/// so neither error is silently swallowed on early return or shutdown.
+@no_alloc
+pub fn combine_errors(primary: Option<StreamErrorKind>, cleanup: Option<StreamErrorKind>) -> Option<StreamError> {
+    match primary {
+        .Some(p) => match cleanup {
+            .Some(c) => .Some(StreamError.Combined { primary: p, cleanup: c }),
+            .None => .Some(StreamError.Single(p)),
+        },
+        .None => match cleanup {
+            .Some(c) => .Some(StreamError.Single(c)),
+            .None => .None,
+        },
+    }
+}
+
+@copy
+pub struct ByteCursor {
+    pub pos: usize,
+    pub len: usize,
+    pub cap: usize,
+    pub cancelled: bool,
+    pub broken_pipe: bool,
+}
+
+impl ByteCursor {
+    @no_alloc
+    pub fn for_read(len: usize) -> ByteCursor {
+        ByteCursor {
+            pos: 0usize,
+            len,
+            cap: len,
+            cancelled: false,
+            broken_pipe: false,
+        }
+    }
+
+    @no_alloc
+    pub fn for_write(cap: usize) -> ByteCursor {
+        ByteCursor {
+            pos: 0usize,
+            len: 0usize,
+            cap,
+            cancelled: false,
+            broken_pipe: false,
+        }
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> usize {
+        self.len.saturating_sub(self.pos)
+    }
+
+    @no_alloc
+    pub fn free_space(self) -> usize {
+        self.cap.saturating_sub(self.len)
+    }
+
+    /// Reads up to `want` bytes from a caller-owned slice into `dst`, returning bytes copied.
+    /// Fails with `Cancelled`, `BrokenPipe`, or `ShortRead` when `want > remaining()`.
+    @no_alloc
+    pub fn read_exact(mut self, src: [u32], mut dst: [u32], want: usize) -> Result<usize, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if want > self.remaining() || want > dst.len() || self.pos.saturating_add(want) > src.len() {
+            return Err(StreamError.Single(StreamErrorKind.ShortRead))
+        }
+        let mut i = 0usize
+        while i < want {
+            dst[i] = src[self.pos + i]
+            i = i + 1usize
+        }
+        self.pos = self.pos + want
+        Ok(want)
+    }
+
+    /// Appends `count` bytes from `src` into caller-owned buffer `dst`.
+    /// Checks cancellation, broken pipe, and capacity strictly before mutating `dst`.
+    @no_alloc
+    pub fn write_all(mut self, src: [u32], mut dst: [u32], count: usize) -> Result<usize, StreamError> {
+        if self.cancelled {
+            return Err(StreamError.Single(StreamErrorKind.Cancelled))
+        }
+        if self.broken_pipe {
+            return Err(StreamError.Single(StreamErrorKind.BrokenPipe))
+        }
+        if count > self.free_space() || count > src.len() || self.len.saturating_add(count) > dst.len() {
+            return Err(StreamError.Single(StreamErrorKind.BufferFull))
+        }
+        let mut i = 0usize
+        while i < count {
+            dst[self.len + i] = src[i]
+            i = i + 1usize
+        }
+        self.len = self.len + count
+        Ok(count)
+    }
+
+    /// Closes a stream and preserves both primary operation failure and close failure.
+    @no_alloc
+    pub fn close_with_status(self, primary: Option<StreamErrorKind>, close_failed: bool) -> Option<StreamError> {
+        let cleanup = if close_failed {
+            .Some(StreamErrorKind.CloseFailed)
+        } else {
+            .None
+        }
+        combine_errors(primary, cleanup)
+    }
+}
+
+test "bounded read_exact and short read failure" {
+    let src = [10u32, 20u32, 30u32, 40u32]
+    let mut dst = [0u32; 4]
+    let mut cur = ByteCursor.for_read(4usize)
+    match cur.read_exact(src, mut dst, 2usize) {
+        Ok(n) => { assert n == 2usize && dst[0] == 10u32 && dst[1] == 20u32 },
+        Err(_) => { assert false },
+    }
+    assert cur.remaining() == 2usize
+    match cur.read_exact(src, mut dst, 3usize) {
+        Err(StreamError.Single(StreamErrorKind.ShortRead)) => {},
+        _ => { assert false },
+    }
+}
+
+test "write_all handles broken pipe and combines primary with close failure" {
+    let src = [1u32, 2u32, 3u32]
+    let mut dst = [0u32; 4]
+    let mut cur = ByteCursor.for_write(4usize)
+    cur.broken_pipe = true
+    match cur.write_all(src, mut dst, 2usize) {
+        Err(StreamError.Single(StreamErrorKind.BrokenPipe)) => {},
+        _ => { assert false },
+    }
+    match cur.close_with_status(.Some(StreamErrorKind.BrokenPipe), true) {
+        .Some(StreamError.Combined { primary, cleanup }) => {
+            assert primary == StreamErrorKind.BrokenPipe
+            assert cleanup == StreamErrorKind.CloseFailed
+        },
+        _ => { assert false },
+    }
+}

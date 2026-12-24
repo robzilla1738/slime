@@ -1,25 +1,49 @@
 //! Lowering from type-checked Slime HIR to:
-//! - Typed CFG MIR ([`slime_mir::Module`]) via [`lower_to_mir`],
+//! - Typed CFG MIR ([`slime_mir::Module`]) via [`lower_to_mir`] / [`lower_to_mir_with_profile`],
 //! - Unified CPU/GPU shader IR ([`slime_gpu::GpuModule`]) via [`lower_to_gpu`],
-//! - Interop ABI specification ([`slime_interop::ExportModule`]) via [`lower_to_interop`].
+//! - Interop ABI specification ([`slime_interop::ExportModule`]) via [`lower_to_interop`],
+//! - Application host contract ([`AppDescriptor`]) via [`generate_app_descriptor`].
 
+mod app_descriptor;
 mod gpu_lower;
 mod interop_lower;
 mod mir_lower;
 
+pub use app_descriptor::{
+    generate_app_descriptor, validate_against_wasm_exports, AppDescriptor, InputFieldDesc,
+    ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
+};
 pub use gpu_lower::lower_to_gpu;
 pub use interop_lower::lower_to_interop;
-pub use mir_lower::lower_to_mir;
+pub use mir_lower::{lower_to_mir, lower_to_mir_with_profile};
 
 use slime_check::{check_module, CheckResult};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{lower_module, HirModule, ModuleId};
 use slime_syntax::parse;
 
+/// Compiler build profile controlling release invariants and dev-only stripping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildProfile {
+    /// Development build: lowers `test` blocks and permits opt-in `Replay.*` dev APIs.
+    #[default]
+    Dev,
+    /// Shipping release build: omits all `test` blocks and rejects reachable dev-only `Replay.*` APIs.
+    Release,
+}
+
+impl BuildProfile {
+    /// Stable lowercase identifier for manifests and JSON descriptors.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Release => "release",
+        }
+    }
+}
+
 /// Parses, resolves to HIR, and type-checks a Slime source string.
-pub fn compile_source(
-    source: &str,
-) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
+pub fn compile_source(source: &str) -> Result<(HirModule, CheckResult), Vec<Diagnostic>> {
     let parsed = parse(FileId(0), source);
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
@@ -35,10 +59,20 @@ pub fn compile_source(
     Ok((hir, check))
 }
 
-/// One-shot compilation from Slime source text to a typed MIR module.
+/// One-shot compilation from Slime source text to a typed MIR module (`BuildProfile::Dev`).
 pub fn compile_to_mir(name: &str, source: &str) -> Result<slime_mir::Module, Vec<Diagnostic>> {
     let (hir, check) = compile_source(source)?;
     lower_to_mir(name, &hir, &check)
+}
+
+/// One-shot compilation from Slime source text to a typed MIR module under an explicit profile.
+pub fn compile_to_mir_with_profile(
+    name: &str,
+    source: &str,
+    profile: BuildProfile,
+) -> Result<slime_mir::Module, Vec<Diagnostic>> {
+    let (hir, check) = compile_source(source)?;
+    lower_to_mir_with_profile(name, &hir, &check, profile)
 }
 
 /// One-shot compilation from Slime source text to a GPU shader module.

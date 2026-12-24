@@ -38,10 +38,14 @@ pub enum Command {
         /// Scaffold template kind.
         template: ProjectTemplate,
     },
-    /// `slime check <file> [--json]`
+    /// `slime check <file|pkg> [--locked] [--offline] [--json]`
     Check {
-        /// Source file path.
+        /// Source file or package directory / `slime.toml` path.
         file: String,
+        /// Enforce `slime.lock` verification.
+        locked: bool,
+        /// Forbid network/non-local fetches.
+        offline: bool,
         /// Emit RFC 8259 JSON diagnostics.
         json: bool,
     },
@@ -65,42 +69,68 @@ pub enum Command {
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file> [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--locked] [--offline] [--json] [--filter <pat>]`
     Test {
-        /// Source file path.
+        /// Source file or package directory / `slime.toml` path.
         file: String,
         /// Substring filter for test names.
         filter: Option<String>,
+        /// Enforce `slime.lock` verification.
+        locked: bool,
+        /// Forbid network/non-local fetches.
+        offline: bool,
         /// Emit JSON test report.
         json: bool,
     },
-    /// `slime build <file> [options]`
+    /// `slime build <file|pkg> [options]`
     Build {
-        /// Source file path.
+        /// Source file or package directory / `slime.toml` path.
         file: String,
         /// Build target.
         target: BuildTarget,
         /// Emit a drop-in library instead of an executable/app.
         lib: bool,
+        /// Link a live native X11 window host (`--target native --window`).
+        window: bool,
+        /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
+        release: bool,
+        /// Enforce `slime.lock` verification.
+        locked: bool,
+        /// Forbid non-local fetches.
+        offline: bool,
+        /// Emit `.slime.iface.json` package interface(s).
+        emit_iface: bool,
         /// Output directory or artifact path.
         out: Option<String>,
         /// Emit LLVM IR (`.ll`).
         emit_llvm: bool,
         /// Emit Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
         emit_shaders: bool,
-        /// Bundle freestanding `.wasm` + WGSL + manifest into a single `.html` app.
+        /// Bundle freestanding `.wasm` + WGSL + manifest + descriptor into a single `.html` app.
         bundle_html: bool,
-        /// Override max raw binary budget (KiB).
+        /// Strict decimal raw binary byte budget (e.g. `1000000`).
+        budget_bytes: Option<u64>,
+        /// Strict decimal gzipped byte budget.
+        gzip_budget_bytes: Option<u64>,
+        /// Override max raw binary budget (KiB, 1024-byte units).
         budget_kb: Option<f64>,
-        /// Override max gzipped binary budget (KiB).
+        /// Override max gzipped binary budget (KiB, 1024-byte units).
         gzip_budget_kb: Option<f64>,
         /// Emit JSON build & size report.
         json: bool,
     },
-    /// `slime size <binary> [--json] [--budget-kb N] [--gzip-budget-kb N]`
+    /// `slime size <binary> [--ledger] [--diff <other>] [--budget-bytes N] [--budget-kb N] [--gzip-budget-kb N] [--json]`
     Size {
         /// Path to `.wasm` or ELF binary.
         binary: String,
+        /// Emit machine-readable decimal ByteLedger.
+        ledger: bool,
+        /// Compare against an older baseline binary.
+        diff: Option<String>,
+        /// Strict decimal raw byte budget (e.g. `1000000`).
+        budget_bytes: Option<u64>,
+        /// Strict decimal gzipped byte budget.
+        gzip_budget_bytes: Option<u64>,
         /// Max raw size budget (KiB).
         budget_kb: Option<f64>,
         /// Max gzipped size budget (KiB).
@@ -304,11 +334,21 @@ fn parse_new(args: &[String]) -> Result<Command, String> {
     Ok(Command::New { name, template })
 }
 
+fn parse_u64_flag(raw: &str, flag: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}` (expected non-negative integer bytes)"))
+}
+
 fn parse_check(args: &[String]) -> Result<Command, String> {
     let mut file = None;
+    let mut locked = false;
+    let mut offline = false;
     let mut json = false;
     for a in args {
         match a.as_str() {
+            "--locked" => locked = true,
+            "--offline" => offline = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime check`")),
             pos => {
@@ -320,7 +360,9 @@ fn parse_check(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Check {
-        file: file.ok_or_else(|| "missing <file> for `slime check`".to_owned())?,
+        file: file.ok_or_else(|| "missing <file|pkg> for `slime check`".to_owned())?,
+        locked,
+        offline,
         json,
     })
 }
@@ -389,11 +431,15 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
 fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut file = None;
     let mut filter = None;
+    let mut locked = false;
+    let mut offline = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--filter" => filter = Some(next_arg(args, &mut i, "--filter")?),
+            "--locked" => locked = true,
+            "--offline" => offline = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime test`")),
             pos => {
@@ -406,8 +452,10 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
     Ok(Command::Test {
-        file: file.ok_or_else(|| "missing <file> for `slime test`".to_owned())?,
+        file: file.ok_or_else(|| "missing <file|pkg> for `slime test`".to_owned())?,
         filter,
+        locked,
+        offline,
         json,
     })
 }
@@ -416,10 +464,17 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut file = None;
     let mut target = BuildTarget::Native;
     let mut lib = false;
+    let mut window = false;
+    let mut release = false;
+    let mut locked = false;
+    let mut offline = false;
+    let mut emit_iface = false;
     let mut out = None;
     let mut emit_llvm = false;
     let mut emit_shaders = false;
     let mut bundle_html = false;
+    let mut budget_bytes = None;
+    let mut gzip_budget_bytes = None;
     let mut budget_kb = None;
     let mut gzip_budget_kb = None;
     let mut json = false;
@@ -436,17 +491,31 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 };
             }
             "--lib" => lib = true,
+            "--window" => window = true,
+            "--release" => release = true,
+            "--dev" => release = false,
+            "--locked" => locked = true,
+            "--offline" => offline = true,
+            "--emit-iface" => emit_iface = true,
             "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
             "--emit-llvm" => emit_llvm = true,
             "--emit-shaders" => emit_shaders = true,
             "--bundle-html" => bundle_html = true,
-            "--budget-kb" => {
-                let raw = next_arg(args, &mut i, "--budget-kb")?;
-                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kb")?);
+            "--budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--budget-bytes")?;
+                budget_bytes = Some(parse_u64_flag(&raw, "--budget-bytes")?);
             }
-            "--gzip-budget-kb" => {
-                let raw = next_arg(args, &mut i, "--gzip-budget-kb")?;
-                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kb")?);
+            "--gzip-budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-bytes")?;
+                gzip_budget_bytes = Some(parse_u64_flag(&raw, "--gzip-budget-bytes")?);
+            }
+            "--budget-kb" | "--budget-kib" => {
+                let raw = next_arg(args, &mut i, "--budget-kib")?;
+                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kib")?);
+            }
+            "--gzip-budget-kb" | "--gzip-budget-kib" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-kib")?;
+                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kib")?);
             }
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime build`")),
@@ -460,13 +529,20 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
     Ok(Command::Build {
-        file: file.ok_or_else(|| "missing <file> for `slime build`".to_owned())?,
+        file: file.ok_or_else(|| "missing <file|pkg> for `slime build`".to_owned())?,
         target,
         lib,
+        window,
+        release,
+        locked,
+        offline,
+        emit_iface,
         out,
         emit_llvm,
         emit_shaders,
         bundle_html,
+        budget_bytes,
+        gzip_budget_bytes,
         budget_kb,
         gzip_budget_kb,
         json,
@@ -475,19 +551,33 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
 
 fn parse_size(args: &[String]) -> Result<Command, String> {
     let mut binary = None;
+    let mut ledger = false;
+    let mut diff = None;
+    let mut budget_bytes = None;
+    let mut gzip_budget_bytes = None;
     let mut budget_kb = None;
     let mut gzip_budget_kb = None;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--budget-kb" => {
-                let raw = next_arg(args, &mut i, "--budget-kb")?;
-                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kb")?);
+            "--ledger" => ledger = true,
+            "--diff" => diff = Some(next_arg(args, &mut i, "--diff")?),
+            "--budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--budget-bytes")?;
+                budget_bytes = Some(parse_u64_flag(&raw, "--budget-bytes")?);
             }
-            "--gzip-budget-kb" => {
-                let raw = next_arg(args, &mut i, "--gzip-budget-kb")?;
-                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kb")?);
+            "--gzip-budget-bytes" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-bytes")?;
+                gzip_budget_bytes = Some(parse_u64_flag(&raw, "--gzip-budget-bytes")?);
+            }
+            "--budget-kb" | "--budget-kib" => {
+                let raw = next_arg(args, &mut i, "--budget-kib")?;
+                budget_kb = Some(parse_non_neg_f64(&raw, "--budget-kib")?);
+            }
+            "--gzip-budget-kb" | "--gzip-budget-kib" => {
+                let raw = next_arg(args, &mut i, "--gzip-budget-kib")?;
+                gzip_budget_kb = Some(parse_non_neg_f64(&raw, "--gzip-budget-kib")?);
             }
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime size`")),
@@ -502,6 +592,10 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
     }
     Ok(Command::Size {
         binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
+        ledger,
+        diff,
+        budget_bytes,
+        gzip_budget_bytes,
         budget_kb,
         gzip_budget_kb,
         json,
@@ -803,16 +897,21 @@ Usage: slime <command> [options]
 
 Commands:
   new <name> [--template app|game|lib]           Scaffold a new Slime project
-  check <file> [--json]                          Parse, resolve, and type-check source
+  check <file|pkg> [--locked] [--offline] [--json]
+                                                 Parse, resolve, and type-check source or package
   fmt <file> [--check]                           Format source (or verify formatting)
   run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
                                                  Compile and execute a Slime function
-  test <file> [--filter PAT] [--json]            Run all `test \"name\" { ... }` blocks in VM
-  build <file> [--target native|web|c] [--lib] [--out DIR] [--emit-llvm]
-               [--emit-shaders] [--bundle-html] [--budget-kb N] [--gzip-budget-kb N] [--json]
-                                                 Build native, WebAssembly, shader, or C-ABI output
-  size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]
-                                                 Inspect WASM or ELF binary size breakdown
+  test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
+                                                 Run all `test \"name\" { ... }` blocks in VM
+  build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev]
+                   [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
+                   [--emit-shaders] [--bundle-html] [--budget-bytes N]
+                   [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Build native/X11, WebAssembly, shader, or C-ABI output
+  size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
+                [--budget-kib N] [--gzip-budget-kib N] [--json]
+                                                 Inspect decimal bytes, ledger, or build diff
   inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
   query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
   dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]

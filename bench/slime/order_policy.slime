@@ -1,0 +1,83 @@
+//! Workload 4: Order Policy Batch Decision (N = 100,000 orders).
+//! Mirrors Section 6 of the Slime v0.2 roadmap with checked total arithmetic.
+
+@copy
+struct Order {
+    id: u64,
+    cents: i64,
+}
+
+@copy
+enum Decision {
+    Insert,
+    Unchanged,
+    RejectNegative,
+    ReviewConflict,
+}
+
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn decide(row: Order, has_existing: bool, old_cents: i64) -> Decision {
+    if row.cents < 0i64 {
+        return .RejectNegative
+    }
+    if !has_existing {
+        .Insert
+    } else if old_cents == row.cents {
+        .Unchanged
+    } else {
+        .ReviewConflict
+    }
+}
+
+@export
+@no_alloc
+pub fn bench_order_policy(n: u32, seed: u32) -> i64 {
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    let mut inserted = 0i64
+    let mut unchanged = 0i64
+    let mut rejected = 0i64
+    let mut conflicts = 0i64
+    let mut total_cents = 0i64
+
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let raw = (rng & 16383u32).to_i32() - 2000
+        let cents = raw.to_i64()
+        let has_existing = (i & 1u32) == 1u32
+        let old_cents = if (i & 3u32) == 3u32 { cents } else { cents + 25i64 }
+        let row = Order { id: i.to_u64(), cents: cents }
+        match decide(row, has_existing, old_cents) {
+            .Insert => {
+                inserted = inserted + 1i64
+                total_cents = total_cents + row.cents
+            }
+            .Unchanged => {
+                unchanged = unchanged + 1i64
+            }
+            .RejectNegative => {
+                rejected = rejected + 1i64
+            }
+            .ReviewConflict => {
+                conflicts = conflicts + 1i64
+            }
+        }
+    }
+
+    inserted
+        .wrapping_mul(3i64)
+        .wrapping_add(unchanged.wrapping_mul(5i64))
+        .wrapping_add(rejected.wrapping_mul(7i64))
+        .wrapping_add(conflicts.wrapping_mul(11i64))
+        .wrapping_add(total_cents)
+}

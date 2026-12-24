@@ -875,3 +875,171 @@ fn serde_quote(s: &str) -> String {
     out.push('"');
     out
 }
+
+#[test]
+fn nested_slice_abi_native64_vs_wasm32_c11_cpp17() {
+    use slime_interop::StructId;
+
+    let mut m = ExportModule::new("slice_nested");
+    let item = m.add_struct(AbiStruct {
+        name: "Item".to_string(),
+        fields: vec![
+            AbiField { name: "id".to_string(), ty: AbiType::U32, doc: None },
+            AbiField { name: "val".to_string(), ty: AbiType::F32, doc: None },
+        ],
+        doc: None,
+    });
+    let batch = m.add_struct(AbiStruct {
+        name: "Batch".to_string(),
+        fields: vec![
+            AbiField { name: "tag".to_string(), ty: AbiType::U8, doc: None },
+            AbiField {
+                name: "items".to_string(),
+                ty: AbiType::Slice { elem: Box::new(AbiType::Struct(item)), mutable: false },
+                doc: None,
+            },
+            AbiField {
+                name: "weights".to_string(),
+                ty: AbiType::Slice { elem: Box::new(AbiType::F32), mutable: true },
+                doc: None,
+            },
+        ],
+        doc: None,
+    });
+    m.add_function(AbiFunc {
+        name: "process_batch".to_string(),
+        export_symbol: "process_batch".to_string(),
+        params: vec![AbiParam { name: "b".to_string(), ty: AbiType::Struct(batch) }],
+        ret: AbiType::F32,
+        no_alloc: true,
+        doc: None,
+    });
+    m.validate().unwrap();
+
+    // Native64: tag (0, 1B), pad (7B), items (8, 16B), weights (24, 16B) => 40 B, align 8.
+    let bn = m.layout_of(&AbiType::Struct(StructId(batch.0)), TargetAbi::NATIVE64).unwrap();
+    assert_eq!((bn.size, bn.align), (40, 8));
+    assert_eq!(bn.field_offset("items"), Some(8));
+    assert_eq!(bn.field_offset("weights"), Some(24));
+
+    // WASM32: tag (0, 1B), pad (3B), items (4, 8B), weights (12, 8B) => 20 B, align 4.
+    let bw = m.layout_of(&AbiType::Struct(StructId(batch.0)), TargetAbi::WASM32).unwrap();
+    assert_eq!((bw.size, bw.align), (20, 4));
+    assert_eq!(bw.field_offset("items"), Some(4));
+    assert_eq!(bw.field_offset("weights"), Some(12));
+
+    let tmp = TempDir::new("nested_slice");
+    let h64 = emit_c_header(&m, &CEmitOptions {
+        target: TargetAbi::NATIVE64,
+        include_runtime_header: false,
+        emit_static_asserts: true,
+    }).unwrap();
+    let h32 = emit_c_header(&m, &CEmitOptions {
+        target: TargetAbi::WASM32,
+        include_runtime_header: false,
+        emit_static_asserts: true,
+    }).unwrap();
+
+    let p64 = tmp.path().join("slice64.h");
+    let p32 = tmp.path().join("slice32.h");
+    fs::write(&p64, &h64).unwrap();
+    fs::write(&p32, &h32).unwrap();
+
+    let c64 = tmp.path().join("check64.c");
+    fs::write(&c64, "#include \"slice64.h\"\nfloat process_batch(Batch b) { float s = 0.0f; for (size_t i = 0; i < b.items.len && i < b.weights.len; ++i) s += b.items.ptr[i].val * b.weights.ptr[i]; return s; }\nint main(void) { Item it[2] = {{1, 3.0f}, {2, 4.0f}}; float w[2] = {2.0f, 5.0f}; Batch b = {7, {it, 2}, {w, 2}}; return process_batch(b) == 26.0f ? 0 : 1; }\n").unwrap();
+    let exe64 = tmp.path().join("check64");
+    assert!(Command::new("clang").args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic"]).arg(format!("-I{}", tmp.path().display())).arg(&c64).arg("-o").arg(&exe64).status().unwrap().success());
+    assert!(Command::new(&exe64).status().unwrap().success());
+
+    let cpp64 = tmp.path().join("check64.cpp");
+    fs::write(&cpp64, "#include \"slice64.h\"\nint main() { return (int)sizeof(Batch); }\n").unwrap();
+    assert!(Command::new("clang++").args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"]).arg(format!("-I{}", tmp.path().display())).arg(&cpp64).status().unwrap().success());
+
+    let c32 = tmp.path().join("check32.c");
+    fs::write(&c32, "#include \"slice32.h\"\nint size_of_batch(void) { return (int)sizeof(Batch); }\n").unwrap();
+    let o32 = tmp.path().join("check32.o");
+    assert!(Command::new("clang").args(["--target=wasm32-unknown-unknown", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-c"]).arg(format!("-I{}", tmp.path().display())).arg(&c32).arg("-o").arg(&o32).status().unwrap().success());
+}
+
+#[test]
+fn decimal_byte_budget_ledger_and_size_diff() {
+    use std::collections::BTreeMap;
+    use slime_interop::{
+        build_byte_ledger, diff_size_reports, evaluate_byte_budgets, format_ledger_json,
+        format_size_diff_human, format_size_diff_json, ByteBudget, SectionEntry, SymbolSize,
+        DECIMAL_MB_BYTES,
+    };
+
+    // Strict decimal 1,000,000 B fails 1,000,001 B (unlike 1,024 KiB = 1,048,576 B!).
+    let r_old = SizeReport {
+        artifact: "app.wasm".to_string(),
+        kind: SizeKind::Wasm,
+        raw_bytes: 1_000_000,
+        gzip_bytes: Some(400_000),
+        code_bytes: 800_000,
+        sections: vec![
+            SectionEntry { name: "code".to_string(), bytes: 800_000 },
+            SectionEntry { name: "data".to_string(), bytes: 199_900 },
+        ],
+        functions: vec![
+            SymbolSize { name: "step".to_string(), bytes: 500_000 },
+            SymbolSize { name: "draw".to_string(), bytes: 300_000 },
+        ],
+    };
+    let r_new = SizeReport {
+        raw_bytes: 1_000_001,
+        gzip_bytes: Some(400_100),
+        code_bytes: 800_001,
+        sections: vec![
+            SectionEntry { name: "code".to_string(), bytes: 800_001 },
+            SectionEntry { name: "data".to_string(), bytes: 199_900 },
+        ],
+        functions: vec![
+            SymbolSize { name: "step".to_string(), bytes: 500_001 },
+            SymbolSize { name: "draw".to_string(), bytes: 300_000 },
+        ],
+        ..r_old.clone()
+    };
+    let dec_budget = ByteBudget {
+        max_binary_bytes: Some(DECIMAL_MB_BYTES),
+        max_gzip_bytes: Some(500_000),
+        max_code_bytes: None,
+    };
+    assert!(evaluate_byte_budgets(&r_old, &dec_budget).passed);
+    assert!(!evaluate_byte_budgets(&r_new, &dec_budget).passed);
+    // Contrast with KiB: 1,024 KiB allows 1,000,001 B!
+    let kib_budget = BudgetDecl { max_binary_kb: Some(1024.0), max_gzip_kb: None, max_code_kb: None };
+    assert!(evaluate_budgets(&r_new, &kib_budget).passed);
+
+    // Byte ledger reconciles assigned + unassigned_bytes == raw_bytes.
+    let mut attr = BTreeMap::new();
+    attr.insert("step".to_string(), "game_core".to_string());
+    let ledger = build_byte_ledger(&r_old, &attr);
+    assert_eq!(ledger.unassigned_bytes, 100);
+    let ledger_json = format_ledger_json(&ledger);
+    assert!(ledger_json.contains("\"unassigned_bytes\":100"));
+    assert!(ledger_json.contains("\"attribution\":\"game_core\""));
+
+    // Diff detects exact +1 B growth in `code` and `step`.
+    let diff = diff_size_reports(&r_old, &r_new);
+    assert_eq!(diff.raw_delta_bytes, 1);
+    assert_eq!(diff.gzip_delta_bytes, Some(100));
+    assert_eq!(diff.function_deltas[0].name, "step");
+    assert_eq!(diff.function_deltas[0].delta_bytes, 1);
+    let human = format_size_diff_human(&diff);
+    assert!(human.contains("+1 B"));
+    let diff_json = format_size_diff_json(&diff);
+    assert!(diff_json.contains("\"raw_delta_bytes\":1"));
+
+    // Validate both JSON payloads parse via python3 json.loads.
+    for payload in [ledger_json, diff_json] {
+        use std::io::Write;
+        let mut child = Command::new("python3")
+            .args(["-c", "import json, sys; json.loads(sys.stdin.read())"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}

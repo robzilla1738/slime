@@ -1,0 +1,439 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-24T04:47:27.416Z",
+  "git_rev": "c7d2623",
+  "host": {
+    "platform": "linux",
+    "arch": "x64",
+    "release": "6.18.65",
+    "cpus": 4,
+    "cpu_model": "INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz"
+  },
+  "toolchains": {
+    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "slime": "slime 0.1.0"
+  },
+  "flags": {
+    "slime_native": "slime build --lib --target c (LLVM 18 -O3, checked integer overflow enabled)",
+    "rust_native": "--crate-type=staticlib -C opt-level=3 -C overflow-checks=on -O",
+    "harness": "clang -std=c11 -O2 -Wall -Wextra -Werror (CLOCK_MONOTONIC)",
+    "trials": 16,
+    "warmup": 2,
+    "order": "interleaved ABBA across independent process invocations"
+  },
+  "workloads": [
+    {
+      "id": "particles_100k_40ticks",
+      "description": "Dense particle physics (100,000 rows x 40 ticks, incl. alloc+init+4M integrations+checksum)",
+      "args": [
+        100000,
+        40,
+        1234567
+      ],
+      "checksum": "909872088",
+      "alt_checksum": "-1629221981",
+      "variants": {
+        "slime_soa": {
+          "n": 16,
+          "min_ms": 7.4477,
+          "p50_ms": 8.2003,
+          "p95_ms": 8.5681,
+          "max_ms": 8.9177,
+          "raw_ns": [
+            7447727,
+            7541688,
+            7799709,
+            7898878,
+            7989566,
+            8097633,
+            8114842,
+            8129923,
+            8200286,
+            8359756,
+            8382317,
+            8404626,
+            8424006,
+            8483055,
+            8568073,
+            8917728
+          ]
+        },
+        "rust_aos": {
+          "n": 16,
+          "min_ms": 10.6292,
+          "p50_ms": 12.0591,
+          "p95_ms": 12.3469,
+          "max_ms": 12.8417,
+          "raw_ns": [
+            10629217,
+            10817469,
+            11007187,
+            11649329,
+            11857354,
+            11890814,
+            11930952,
+            12013464,
+            12059074,
+            12120532,
+            12163258,
+            12206642,
+            12259750,
+            12310493,
+            12346898,
+            12841695
+          ]
+        },
+        "rust_soa": {
+          "n": 16,
+          "min_ms": 5.8909,
+          "p50_ms": 6.8894,
+          "p95_ms": 7.1553,
+          "max_ms": 7.2282,
+          "raw_ns": [
+            5890925,
+            6067481,
+            6724719,
+            6758049,
+            6786111,
+            6833664,
+            6843362,
+            6871968,
+            6889388,
+            6922057,
+            6953817,
+            6959762,
+            7074371,
+            7154043,
+            7155264,
+            7228203
+          ]
+        }
+      },
+      "ratios": {
+        "slime_soa_vs_rust_aos_p50": 0.68,
+        "slime_soa_vs_rust_soa_p50": 1.19
+      }
+    },
+    {
+      "id": "retain_filter_50k",
+      "description": "Stable table filtering retain_mut (50,000 rows, 50% survival, incl. alloc+init+compact+checksum)",
+      "args": [
+        50000,
+        424242
+      ],
+      "checksum": "846030772",
+      "alt_checksum": "-197529537",
+      "variants": {
+        "slime_soa": {
+          "n": 16,
+          "min_ms": 1.1675,
+          "p50_ms": 1.3734,
+          "p95_ms": 1.5411,
+          "max_ms": 1.6057,
+          "raw_ns": [
+            1167495,
+            1232210,
+            1246815,
+            1291376,
+            1331503,
+            1349406,
+            1356171,
+            1369137,
+            1373441,
+            1410928,
+            1453367,
+            1454241,
+            1469865,
+            1480240,
+            1541063,
+            1605706
+          ]
+        },
+        "rust_aos": {
+          "n": 16,
+          "min_ms": 0.8836,
+          "p50_ms": 0.944,
+          "p95_ms": 1.0265,
+          "max_ms": 1.0406,
+          "raw_ns": [
+            883625,
+            887366,
+            894060,
+            901813,
+            907648,
+            908370,
+            919194,
+            935054,
+            944038,
+            944551,
+            967324,
+            968120,
+            976280,
+            978494,
+            1026507,
+            1040628
+          ]
+        },
+        "rust_soa": {
+          "n": 16,
+          "min_ms": 0.8431,
+          "p50_ms": 1.0103,
+          "p95_ms": 1.0947,
+          "max_ms": 1.2104,
+          "raw_ns": [
+            843134,
+            983447,
+            990910,
+            991656,
+            997165,
+            1001042,
+            1007132,
+            1009069,
+            1010315,
+            1019069,
+            1022067,
+            1043227,
+            1053266,
+            1084339,
+            1094729,
+            1210381
+          ]
+        }
+      },
+      "ratios": {
+        "slime_soa_vs_rust_aos_p50": 1.455,
+        "slime_soa_vs_rust_soa_p50": 1.359
+      }
+    },
+    {
+      "id": "dsp_48khz_128f_200blk",
+      "description": "48 kHz 4-voice polyphonic DSP (@no_alloc, 128 frames x 200 blocks = 25,600 samples)",
+      "args": [
+        128,
+        200,
+        220
+      ],
+      "checksum": "1677797323",
+      "alt_checksum": "-1888394986",
+      "variants": {
+        "slime_native": {
+          "n": 16,
+          "min_ms": 0.2547,
+          "p50_ms": 0.3168,
+          "p95_ms": 0.3492,
+          "max_ms": 0.3578,
+          "raw_ns": [
+            254738,
+            273558,
+            275986,
+            301999,
+            302331,
+            307716,
+            307867,
+            307960,
+            316826,
+            328357,
+            338236,
+            341336,
+            343431,
+            345457,
+            349164,
+            357806
+          ]
+        },
+        "rust_native": {
+          "n": 16,
+          "min_ms": 0.2507,
+          "p50_ms": 0.3125,
+          "p95_ms": 0.3631,
+          "max_ms": 0.3925,
+          "raw_ns": [
+            250731,
+            285083,
+            301269,
+            303355,
+            303928,
+            306745,
+            307556,
+            309810,
+            312526,
+            318972,
+            330398,
+            341320,
+            343668,
+            347826,
+            363059,
+            392460
+          ]
+        }
+      },
+      "ratios": {
+        "slime_native_vs_rust_native_p50": 1.014
+      }
+    },
+    {
+      "id": "dsp_48khz_256f_200blk",
+      "description": "48 kHz 4-voice polyphonic DSP (@no_alloc, 256 frames x 200 blocks = 51,200 samples)",
+      "args": [
+        256,
+        200,
+        220
+      ],
+      "checksum": "-1647122140",
+      "alt_checksum": "-1888394986",
+      "variants": {
+        "slime_native": {
+          "n": 16,
+          "min_ms": 0.5158,
+          "p50_ms": 0.6311,
+          "p95_ms": 0.6769,
+          "max_ms": 0.7066,
+          "raw_ns": [
+            515820,
+            537870,
+            607641,
+            612095,
+            619665,
+            621840,
+            622269,
+            623899,
+            631128,
+            633561,
+            635204,
+            636113,
+            656246,
+            671326,
+            676933,
+            706600
+          ]
+        },
+        "rust_native": {
+          "n": 16,
+          "min_ms": 0.5187,
+          "p50_ms": 0.6298,
+          "p95_ms": 0.6722,
+          "max_ms": 0.8663,
+          "raw_ns": [
+            518700,
+            545648,
+            594682,
+            597227,
+            599225,
+            602494,
+            602516,
+            607758,
+            629825,
+            630669,
+            635655,
+            638497,
+            652432,
+            655234,
+            672245,
+            866334
+          ]
+        }
+      },
+      "ratios": {
+        "slime_native_vs_rust_native_p50": 1.002
+      }
+    },
+    {
+      "id": "order_policy_100k",
+      "description": "Order policy batch decision (100,000 orders, checked i64 totals, @no_alloc)",
+      "args": [
+        100000,
+        314159
+      ],
+      "checksum": "316757740",
+      "alt_checksum": "31606367",
+      "variants": {
+        "slime_native": {
+          "n": 16,
+          "min_ms": 0.2897,
+          "p50_ms": 0.3831,
+          "p95_ms": 0.4148,
+          "max_ms": 0.4217,
+          "raw_ns": [
+            289665,
+            298470,
+            321706,
+            322627,
+            365373,
+            368067,
+            371166,
+            374911,
+            383144,
+            405133,
+            407021,
+            408684,
+            411221,
+            414595,
+            414797,
+            421716
+          ]
+        },
+        "rust_native": {
+          "n": 16,
+          "min_ms": 0.2192,
+          "p50_ms": 0.2841,
+          "p95_ms": 0.3076,
+          "max_ms": 0.339,
+          "raw_ns": [
+            219222,
+            225831,
+            249098,
+            249254,
+            280338,
+            281992,
+            282196,
+            282347,
+            284144,
+            284991,
+            286723,
+            288611,
+            297312,
+            304944,
+            307646,
+            339048
+          ]
+        }
+      },
+      "ratios": {
+        "slime_native_vs_rust_native_p50": 1.348
+      }
+    }
+  ],
+  "cranelift_jit_dsp_release": {
+    "64f": {
+      "frames": 64,
+      "budget_ms": 1.333,
+      "p50_ms": 0.015,
+      "p95_ms": 0.018,
+      "p99_ms": 0.031,
+      "worst_ms": 0.069,
+      "underruns": 0,
+      "note": "per-callback in release-mode LiveSession::call_with_host_args (includes HostArg slice marshalling)"
+    },
+    "128f": {
+      "frames": 128,
+      "budget_ms": 2.667,
+      "p50_ms": 0.029,
+      "p95_ms": 0.039,
+      "p99_ms": 0.06,
+      "worst_ms": 0.38,
+      "underruns": 0,
+      "note": "per-callback in release-mode LiveSession::call_with_host_args (includes HostArg slice marshalling)"
+    },
+    "256f": {
+      "frames": 256,
+      "budget_ms": 5.333,
+      "p50_ms": 0.056,
+      "p95_ms": 0.075,
+      "p99_ms": 0.216,
+      "worst_ms": 0.461,
+      "underruns": 0,
+      "note": "per-callback in release-mode LiveSession::call_with_host_args (includes HostArg slice marshalling)"
+    }
+  }
+}

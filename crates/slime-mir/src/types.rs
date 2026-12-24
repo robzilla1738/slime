@@ -317,13 +317,24 @@ impl TrapCode {
     }
 }
 
-/// GPU buffer layout rules (`std140` uniform buffers vs `std430` storage buffers).
+/// Memory/buffer layout rules (`std140`, `std430`, 64-bit native C-ABI, and `wasm32` ABI).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LayoutRule {
     Std140,
     Std430,
-    /// Natural C-ABI alignment for host/LLVM structs.
+    /// Natural 64-bit native C-ABI alignment (`Slice` = `{ ptr, i64 }` = 16 B, align 8).
     Abi,
+    /// `wasm32-unknown-unknown` C-ABI alignment (`Slice` = `{ ptr, i32 }` = 8 B, align 4).
+    Wasm32Abi,
+}
+
+/// Compilation profile enforcing the §13 hard release invariant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BuildProfile {
+    #[default]
+    Dev,
+    /// Shipping profile: excludes all test/replay/trace items and rejects reachable `Replay.*` calls.
+    Release,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,9 +1,9 @@
-# Slime v0.1 Specification — 00: Overview & Design Constitution
+# Slime v0.2 Specification — 00: Overview & Design Constitution
 
-> **Status:** Draft v0.1 (Phase 0–3 Implementation Active)  
+> **Status:** v0.2 Implemented (17 workspace crates, 10-gate CI passing)  
 > **Scope:** Authoritative core specification for the Slime language, compiler, runtime, and toolchain.
 
-Slime is a **blazing-fast, memory-safe, zero-GC, data-oriented systems language for building <1 MB native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM/C libraries—with unified CPU+GPU shaders, built-in SoA tables, no lifetime annotations, and ~3 ms live hot-swap.**
+Slime is a **fast, memory-safe, zero-GC, data-oriented systems language for building sub-megabyte (`< 1,000,000 B`) native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM or C libraries from one codebase.**
 
 Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`, `slime replay`/`branch`/`compare`/`keep`) is a **zero-release-overhead verification and debugging superpower** built naturally on top of Slime's flat value/SoA memory model and explicit capabilities—never the mandatory center or identity of every program. A math library, audio synthesizer, or physics kernel uses ordinary functions, structs, enums, and `Result<T, E>` with zero world or replay machinery linked into the binary.
 
@@ -79,8 +79,9 @@ To keep the language small, auditable (~10–15 pages of spec), and shippable:
 | [03-gpu-and-shaders.md](03-gpu-and-shaders.md) | `@gpu(vertex\|fragment\|compute)`, shared structs & helpers, zero-copy SoA column views, std140/std430 layouts, Naga lowering |
 | [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `needs` / `provide`, opt-in `@world`/`@step`/`@render`/`@params`, `Tape<I>`, `Run<W, I>`, 0-based ticks, determinism profiles, sub-tick & audio rates |
 | [05-interop-and-budgets.md](05-interop-and-budgets.md) | `<1 MB` targets, TS/WASM & C-ABI exports, `@budget`, `slime size`, `slime dev` live swap & replay, CLI surface |
-| [../architecture.md](../architecture.md) | Compiler workspace crates, MIR design, backends, verification strategy |
-| [../benchmarks.md](../benchmarks.md) | Reproduced v0.1 binary sizes, latencies, fuzzing evidence & known limitations |
+| [../v0.2-report.md](../v0.2-report.md) | Ticket 12 v0.2 engineering report: closure table, byte ledger, Rust benchmarks, trusted boundary catalogue & v0.3 gaps |
+| [../architecture.md](../architecture.md) | 17-crate workspace, target slice ABI, release invariant, app contract & 10-gate CI |
+| [../benchmarks.md](../benchmarks.md) | Reproduced v0.2 binary sizes, latencies, fuzzing evidence, Rust comparisons & known limitations |
 
 ---
 

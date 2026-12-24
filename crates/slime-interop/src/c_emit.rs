@@ -112,24 +112,30 @@ pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<St
         }
     }
 
-    // 3. Emit structs and tagged enums in dependency-safe order (topological DFS).
-    let mut emitted_types = BTreeSet::new();
-    for i in 0..module.structs.len() {
-        emit_struct_deps(module, i, options, &mut emitted_types, &mut out)?;
+    // 2b. Forward-declare structs and tagged enums so pointer-based slice structs
+    // can precede structs that embed slice fields (including self-referential slices).
+    for s in &module.structs {
+        let _ = writeln!(out, "typedef struct {} {};", s.name, s.name);
     }
-    for i in 0..module.enums.len() {
-        if !module.enums[i].is_unit_only() {
-            emit_enum_deps(module, i, options, &mut emitted_types, &mut out)?;
+    for e in &module.enums {
+        if !e.is_unit_only() {
+            let _ = writeln!(out, "typedef struct {} {};", e.name, e.name);
         }
     }
-
-    // 4. Composite helper types (`Tuple`, `Option`, `Result`).
-    for ty in module.collect_helper_types() {
-        emit_helper_type(module, &ty, options, &mut out)?;
+    if !module.structs.is_empty() || module.enums.iter().any(|e| !e.is_unit_only()) {
+        let _ = writeln!(out);
     }
 
-    // 5. Typed slice structs (`SlimeSlice_<Elem>` / `SlimeMutSlice_<Elem>`).
+    // 2c. Typed slice structs (`SlimeSlice_<Elem>` / `SlimeMutSlice_<Elem>`).
     let slices = collect_slice_types(module);
+    if options.emit_static_asserts && (!slices.is_empty() || uses_str(module)) {
+        let _ = writeln!(
+            out,
+            "SLIME_ABI_STATIC_ASSERT(sizeof(size_t) == {}, \"target pointer/size_t width mismatch\");",
+            options.target.ptr_bytes
+        );
+        let _ = writeln!(out);
+    }
     for (elem, mutable) in slices {
         let slice_ty = AbiType::Slice {
             elem: Box::new(elem.clone()),
@@ -148,9 +154,34 @@ pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<St
         if options.emit_static_asserts {
             let l = module.layout_of(&slice_ty, options.target)?;
             emit_assert_size_align(&mut out, &sname, l.size, l.align);
+            let _ = writeln!(
+                out,
+                "SLIME_ABI_STATIC_ASSERT(offsetof({sname}, ptr) == 0, \"{sname}::ptr offset mismatch\");"
+            );
+            let _ = writeln!(
+                out,
+                "SLIME_ABI_STATIC_ASSERT(offsetof({sname}, len) == {}, \"{sname}::len offset mismatch\");",
+                options.target.ptr_bytes
+            );
         }
         let _ = writeln!(out, "#endif /* {sguard} */");
         let _ = writeln!(out);
+    }
+
+    // 3. Emit structs and tagged enums in dependency-safe order (topological DFS).
+    let mut emitted_types = BTreeSet::new();
+    for i in 0..module.structs.len() {
+        emit_struct_deps(module, i, options, &mut emitted_types, &mut out)?;
+    }
+    for i in 0..module.enums.len() {
+        if !module.enums[i].is_unit_only() {
+            emit_enum_deps(module, i, options, &mut emitted_types, &mut out)?;
+        }
+    }
+
+    // 4. Composite helper types (`Tuple`, `Option`, `Result`).
+    for ty in module.collect_helper_types() {
+        emit_helper_type(module, &ty, options, &mut out)?;
     }
 
     // 6. Static assertions for built-in math types.
@@ -556,6 +587,18 @@ fn collect_slice_types(module: &ExportModule) -> Vec<(AbiType, bool)> {
                 visit(module, err, seen, out);
             }
             _ => {}
+        }
+    }
+    for s in &module.structs {
+        for f in &s.fields {
+            visit(module, &f.ty, &mut seen, &mut out);
+        }
+    }
+    for e in &module.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                visit(module, p, &mut seen, &mut out);
+            }
         }
     }
     for f in &module.functions {

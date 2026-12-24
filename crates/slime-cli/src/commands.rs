@@ -1,6 +1,7 @@
 //! Implementation of all `slime` CLI subcommands wired directly to the
 //! unified 15-crate Slime compiler workspace.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -16,14 +17,18 @@ use slime_diagnostics::{
 };
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_interop::{
-    emit_c_header, emit_mjs_wrapper, emit_ts_declarations, evaluate_budgets, format_size_json,
-    format_size_table, parse_elf_size, parse_wasm_size, BudgetDecl, CEmitOptions, SizeReport,
-    TsEmitOptions,
+    build_byte_ledger, diff_size_reports, emit_c_header, emit_mjs_wrapper, emit_ts_declarations,
+    evaluate_budgets, evaluate_byte_budgets, format_ledger_json, format_size_diff_human,
+    format_size_diff_json, format_size_json, format_size_table, parse_elf_size, parse_wasm_size,
+    BudgetDecl, ByteBudget, CEmitOptions, SizeReport, TsEmitOptions,
 };
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
-use slime_lower::{compile_to_gpu, compile_to_interop, compile_to_mir};
+use slime_lower::{
+    compile_to_gpu, compile_to_interop, compile_to_mir_with_profile, BuildProfile,
+};
 use slime_lsp::LspServer;
 use slime_mir::{verify_all, Module as MirModule, TrapCode, Type as MirType};
+use slime_pkg::{compile_package, CompilePkgOptions, TargetKind};
 use slime_syntax::ast::ItemKind;
 use slime_syntax::{format_source, parse};
 use slime_vm::{Value, Vm, VmError};
@@ -33,23 +38,37 @@ use crate::templates::ProjectTemplate;
 
 /// Parameters passed to [`cmd_build`].
 pub struct BuildRequest<'a> {
-    /// Input `.slime` source file.
+    /// Input `.slime` source file or package directory / `slime.toml`.
     pub file: &'a str,
     /// Target platform (`native`, `web`, or `c`).
     pub target: BuildTarget,
     /// Build a reusable library with ABI bindings instead of an executable/app.
     pub lib: bool,
+    /// Link a live Linux x86-64 X11 window host (`--target native --window`).
+    pub window: bool,
+    /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
+    pub release: bool,
+    /// Verify `slime.lock` for package inputs.
+    pub locked: bool,
+    /// Forbid non-local package fetches.
+    pub offline: bool,
+    /// Emit `.slime.iface.json` package interface(s).
+    pub emit_iface: bool,
     /// Output directory or artifact path.
     pub out: Option<&'a str>,
     /// Write emitted LLVM IR `.ll`.
     pub emit_llvm: bool,
     /// Write Naga shaders (`.wgsl`, `.spv`, `.msl`, `.hlsl`, `.manifest.json`).
     pub emit_shaders: bool,
-    /// Bundle web output into a single self-contained `.html` showcase via `tools/bundle_web.mjs`.
+    /// Bundle web output into a single self-contained `.html` app via `tools/bundle_web.mjs`.
     pub bundle_html: bool,
-    /// Optional raw binary size budget override (KiB).
+    /// Strict decimal raw binary byte budget (e.g. `1_000_000`).
+    pub budget_bytes: Option<u64>,
+    /// Strict decimal gzipped byte budget.
+    pub gzip_budget_bytes: Option<u64>,
+    /// Optional raw binary size budget override (KiB, 1024-byte units).
     pub budget_kb: Option<f64>,
-    /// Optional gzipped binary size budget override (KiB).
+    /// Optional gzipped binary size budget override (KiB, 1024-byte units).
     pub gzip_budget_kb: Option<f64>,
     /// Emit RFC 8259 JSON summary.
     pub json: bool,
@@ -105,8 +124,16 @@ fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> S
 }
 
 pub(crate) fn compile_verified_mir(file: &str, source: &str) -> Result<MirModule, String> {
+    compile_verified_mir_with_profile(file, source, BuildProfile::Dev)
+}
+
+fn compile_verified_mir_with_profile(
+    file: &str,
+    source: &str,
+    profile: BuildProfile,
+) -> Result<MirModule, String> {
     let stem = module_stem(file);
-    let mut mir = compile_to_mir(&stem, source)
+    let mut mir = compile_to_mir_with_profile(&stem, source, profile)
         .map_err(|diags| render_diags(file, source, &diags, false))?;
     if let Err(m_diags) = verify_all(&mut mir) {
         let mut msg = String::from("MIR verification failed:\n");
@@ -116,6 +143,132 @@ pub(crate) fn compile_verified_mir(file: &str, source: &str) -> Result<MirModule
         return Err(msg);
     }
     Ok(mir)
+}
+
+fn resolve_package_dir(input: &str) -> Option<PathBuf> {
+    let p = Path::new(input);
+    if p.is_dir() && p.join("slime.toml").is_file() {
+        return Some(p.to_path_buf());
+    }
+    if p.file_name().and_then(|n| n.to_str()) == Some("slime.toml") && p.is_file() {
+        return p.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn find_repo_runtime_dir() -> Option<PathBuf> {
+    let local = PathBuf::from("runtime");
+    if local.join("slime-rt-native/slime_window_x11.c").is_file() {
+        return Some(local);
+    }
+    let rel = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("runtime");
+    if rel.join("slime-rt-native/slime_window_x11.c").is_file() {
+        return Some(rel);
+    }
+    None
+}
+
+fn detect_app_adapter(
+    interop: Option<&slime_interop::ExportModule>,
+    mir: &MirModule,
+) -> Option<slime_llvm::AppAdapterSpec> {
+    let em = interop?;
+    let find_fn = |sym: &str| em.functions.iter().find(|f| f.export_symbol == sym);
+    let init = find_fn("slime_app_init")?;
+    let step = find_fn("slime_app_step")?;
+    let dispose = find_fn("slime_app_dispose").map(|f| f.name.clone());
+    let render_pack = find_fn("slime_app_render_pack").map(|f| f.name.clone());
+
+    let mut observers = Vec::new();
+    for f in &em.functions {
+        if !f.export_symbol.starts_with("slime_app_") {
+            continue;
+        }
+        if matches!(
+            f.export_symbol.as_str(),
+            "slime_app_init"
+                | "slime_app_step"
+                | "slime_app_dispose"
+                | "slime_app_render_pack"
+                | "slime_app_render_ptr"
+                | "slime_app_render_count"
+        ) {
+            continue;
+        }
+        // Only single-world scalar observers become 0-arg host getters.
+        if f.params.len() == 1 {
+            if let Some(mfn) = mir.func_by_name(&f.name) {
+                if matches!(
+                    mfn.ret_ty,
+                    MirType::I32
+                        | MirType::I64
+                        | MirType::U32
+                        | MirType::U64
+                        | MirType::F32
+                        | MirType::F64
+                        | MirType::Bool
+                ) {
+                    observers.push(slime_llvm::AppAdapterObserver {
+                        mir_fn: f.name.clone(),
+                        export_name: f.export_symbol.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    Some(slime_llvm::AppAdapterSpec {
+        init_fn: init.name.clone(),
+        step_fn: step.name.clone(),
+        dispose_fn: dispose,
+        render_pack_fn: render_pack,
+        render_elem_bytes: 32,
+        render_capacity: 256,
+        observers,
+    })
+}
+
+fn adapter_descriptor_json(
+    app_name: &str,
+    profile: BuildProfile,
+    adapter: &slime_llvm::AppAdapterSpec,
+    mir: &MirModule,
+) -> String {
+    let mut obs = String::from("[");
+    for (i, o) in adapter.observers.iter().enumerate() {
+        if i > 0 {
+            obs.push(',');
+        }
+        let _ = write!(
+            obs,
+            "{{\"name\":\"{}\",\"export_symbol\":\"{}\",\"ret_ty\":\"scalar\"}}",
+            json_escape(o.export_name.strip_prefix("slime_app_").unwrap_or(&o.export_name)),
+            json_escape(&o.export_name)
+        );
+    }
+    obs.push(']');
+
+    let vs = mir
+        .functions
+        .iter()
+        .find(|f| f.gpu_stage == Some(slime_mir::GpuStage::Vertex))
+        .map(|f| format!("\"{}\"", json_escape(&f.name)))
+        .unwrap_or_else(|| "null".to_owned());
+    let fs = mir
+        .functions
+        .iter()
+        .find(|f| f.gpu_stage == Some(slime_mir::GpuStage::Fragment))
+        .map(|f| format!("\"{}\"", json_escape(&f.name)))
+        .unwrap_or_else(|| "null".to_owned());
+
+    format!(
+        "{{\"abi_version\":1,\"app_name\":\"{}\",\"profile\":\"{}\",\"init_export\":\"slime_app_init\",\"step_export\":\"slime_app_step\",\"dispose_export\":\"slime_app_dispose\",\"observe_exports\":{obs},\"render_buffer_export\":\"slime_app_render_ptr\",\"render_count_export\":\"slime_app_render_count\",\"vertex_shader_entry\":{vs},\"fragment_shader_entry\":{fs},\"soa_columns\":[],\"input_layout\":\"bitmask_u32\"}}",
+        json_escape(app_name),
+        profile.as_str()
+    )
 }
 
 fn parse_typed_arg(spec: &str, expected: &MirType) -> Result<Value, String> {
@@ -378,8 +531,42 @@ pub fn cmd_new(name: &str, template: ProjectTemplate) -> Result<i32, String> {
     Ok(0)
 }
 
-/// `slime check <file> [--json]`
-pub fn cmd_check(file: &str, json: bool) -> Result<i32, String> {
+/// `slime check <file|pkg> [--locked] [--offline] [--json]`
+pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<i32, String> {
+    if let Some(pkg_dir) = resolve_package_dir(file) {
+        let opts = CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Dev,
+            locked,
+            offline,
+        };
+        return match compile_package(&pkg_dir, &opts) {
+            Ok(pkg) => {
+                if json {
+                    println!(
+                        "{{\"ok\":true,\"package\":\"{}\",\"packages\":{}}}",
+                        json_escape(&pkg.graph.root_name),
+                        pkg.graph.packages.len()
+                    );
+                } else {
+                    println!(
+                        "ok: package `{}` ({} package(s) checked, 0 errors)",
+                        pkg.graph.root_name,
+                        pkg.graph.packages.len()
+                    );
+                }
+                Ok(0)
+            }
+            Err(diags) => {
+                if json {
+                    println!("{}", render_diags(file, "", &diags, true));
+                } else {
+                    eprint!("{}", render_diags(file, "", &diags, false));
+                }
+                Ok(1)
+            }
+        };
+    }
     let source = read_source(file)?;
     let mut db = SlimeDb::new();
     let report = db.set_file(file, &source);
@@ -550,9 +737,37 @@ pub fn cmd_run(
     Ok(0)
 }
 
-/// `slime test <file> [--filter PAT] [--json]`
-pub fn cmd_test(file: &str, filter: Option<&str>, json: bool) -> Result<i32, String> {
-    let source = read_source(file)?;
+/// `slime test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]`
+pub fn cmd_test(
+    file: &str,
+    filter: Option<&str>,
+    locked: bool,
+    offline: bool,
+    json: bool,
+) -> Result<i32, String> {
+    let (source, mir_opt) = if let Some(pkg_dir) = resolve_package_dir(file) {
+        let pkg = compile_package(
+            &pkg_dir,
+            &CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: BuildProfile::Dev,
+                locked,
+                offline,
+            },
+        )
+        .map_err(|diags| render_diags(file, "", &diags, json))?;
+        let mut mir = pkg.mir;
+        if let Err(m_diags) = verify_all(&mut mir) {
+            let mut msg = String::from("MIR verification failed:\n");
+            for d in &m_diags {
+                let _ = writeln!(msg, "  - {}", d.message);
+            }
+            return Err(msg);
+        }
+        (pkg.linked_source, Some(mir))
+    } else {
+        (read_source(file)?, None)
+    };
     let parsed = parse(FileId(0), &source);
     if parsed.diagnostics.has_errors() {
         eprint!("{}", render_diags(file, &source, parsed.diagnostics.as_slice(), json));
@@ -571,7 +786,10 @@ pub fn cmd_test(file: &str, filter: Option<&str>, json: bool) -> Result<i32, Str
         .collect();
 
     // Lower via `slime-lower`'s real `lower_tests()` (preserves `?`, `Result`, and `provide { ... }`).
-    let mir = compile_verified_mir(file, &source)?;
+    let mir = match mir_opt {
+        Some(m) => m,
+        None => compile_verified_mir(file, &source)?,
+    };
     let mut tests: Vec<(String, String)> = Vec::new();
     for f in &mir.functions {
         if !f.name.starts_with("__test_") {
@@ -706,16 +924,82 @@ fn try_compile_interop(file: &str, source: &str) -> Result<Option<slime_interop:
     }
 }
 
-/// `slime build <file> ...`
+/// `slime build <file|pkg> ...`
 pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
-    let source = read_source(req.file)?;
-    let stem = module_stem(req.file);
-    let mir = compile_verified_mir(req.file, &source)?;
+    let profile = if req.release {
+        BuildProfile::Release
+    } else {
+        BuildProfile::Dev
+    };
     let out_dir = PathBuf::from(req.out.unwrap_or("dist"));
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
 
-    let interop_opt = try_compile_interop(req.file, &source)?;
+    let mut artifacts: Vec<String> = Vec::new();
+    let target_kind = match req.target {
+        BuildTarget::Web => TargetKind::Web,
+        BuildTarget::Native | BuildTarget::C => TargetKind::Native,
+    };
+
+    let (stem, source, mut mir, interop_opt, pkg_ifaces) =
+        if let Some(pkg_dir) = resolve_package_dir(req.file) {
+            let pkg = compile_package(
+                &pkg_dir,
+                &CompilePkgOptions {
+                    target: target_kind,
+                    profile,
+                    locked: req.locked,
+                    offline: req.offline,
+                },
+            )
+            .map_err(|diags| render_diags(req.file, "", &diags, req.json))?;
+            let mut m = pkg.mir;
+            if let Err(m_diags) = verify_all(&mut m) {
+                let mut msg = String::from("MIR verification failed:\n");
+                for d in &m_diags {
+                    let _ = writeln!(msg, "  - {}", d.message);
+                }
+                return Err(msg);
+            }
+            if !req.locked {
+                let lock_path = pkg_dir.join("slime.lock");
+                if let Err(e) = pkg.lockfile.save(&lock_path) {
+                    return Err(format!("failed to write {}: {e}", lock_path.display()));
+                }
+                artifacts.push(lock_path.display().to_string());
+            }
+            let stem = pkg.graph.root_name.replace('-', "_");
+            let interop = if pkg.interop.functions.is_empty() {
+                None
+            } else {
+                Some(pkg.interop)
+            };
+            (stem, pkg.linked_source, m, interop, Some(pkg.interfaces))
+        } else {
+            let src = read_source(req.file)?;
+            let stem = module_stem(req.file);
+            let m = compile_verified_mir_with_profile(req.file, &src, profile)?;
+            let interop = try_compile_interop(req.file, &src)?;
+            (stem, src, m, interop, None)
+        };
+
+    if req.emit_iface {
+        if let Some(ref ifaces) = pkg_ifaces {
+            for (name, iface) in ifaces {
+                let p = out_dir.join(format!("{name}.slime.iface.json"));
+                fs::write(&p, iface.to_json())
+                    .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+                artifacts.push(p.display().to_string());
+            }
+        }
+    }
+
+    let app_adapter = if !req.lib {
+        detect_app_adapter(interop_opt.as_ref(), &mir)
+    } else {
+        None
+    };
+
     let mut export_aliases = Vec::new();
     let mut wasm_exports = Vec::new();
     if let Some(ref em) = interop_opt {
@@ -728,10 +1012,17 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         }
     } else if req.target == BuildTarget::Web {
         for f in &mir.functions {
-            if f.gpu_stage.is_none() && f.needs.is_empty() {
+            if f.gpu_stage.is_none() && f.needs.is_empty() && !f.name.starts_with("__test_") {
                 wasm_exports.push(f.name.clone());
             }
         }
+    }
+
+    // Never collide with exports generated by AppAdapterSpec.
+    if let Some(ref ad) = app_adapter {
+        let owned: std::collections::BTreeSet<String> = ad.exported_symbols().into_iter().collect();
+        export_aliases.retain(|(_, sym)| !owned.contains(sym));
+        wasm_exports.retain(|sym| !owned.contains(sym));
     }
 
     let mut budget = interop_opt
@@ -740,14 +1031,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         .unwrap_or_default();
     if let Some(b) = req.budget_kb {
         budget.max_binary_kb = Some(b);
-    } else if budget.max_binary_kb.is_none() {
+    } else if budget.max_binary_kb.is_none() && req.budget_bytes.is_none() {
         budget.max_binary_kb = mir.budget_binary_kb.map(f64::from);
     }
     if let Some(g) = req.gzip_budget_kb {
         budget.max_gzip_kb = Some(g);
     }
 
-    let mut artifacts: Vec<String> = Vec::new();
     let shaders = if req.emit_shaders || req.bundle_html || req.target == BuildTarget::Web {
         try_compile_shaders(req.file, &source)?
     } else {
@@ -783,13 +1073,36 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         }
     }
 
-    let primary_path = match (req.target, req.lib) {
-        (BuildTarget::Web, _) => {
+    let mir_profile = if req.release {
+        slime_mir::BuildProfile::Release
+    } else {
+        slime_mir::BuildProfile::Dev
+    };
+
+    // Write generated AppDescriptor JSON when an app adapter is active.
+    let descriptor_path = if let Some(ref ad) = app_adapter {
+        let desc_json = adapter_descriptor_json(&stem, profile, ad, &mir);
+        let dp = out_dir.join(format!("{stem}.descriptor.json"));
+        fs::write(&dp, desc_json)
+            .map_err(|e| format!("failed to write {}: {e}", dp.display()))?;
+        artifacts.push(dp.display().to_string());
+        Some(dp)
+    } else {
+        None
+    };
+
+    // Keep MIR unused warnings quiet for mut.
+    let _ = &mut mir;
+
+    let primary_path = match (req.target, req.lib, req.window) {
+        (BuildTarget::Web, _, _) => {
             let opts = CodegenOptions {
                 target: Target::Wasm32,
                 opt_level: OptLevel::Oz,
+                profile: mir_profile,
                 wasm_exports,
                 export_aliases,
+                app_adapter: app_adapter.clone(),
                 ..CodegenOptions::default()
             };
             let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
@@ -830,12 +1143,19 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     .arg("--bundle-html")
                     .arg(&html_out)
                     .arg("--title")
-                    .arg(&stem);
+                    .arg(&stem)
+                    .arg(if req.release { "--release" } else { "--dev" });
                 if let Some(ref wp) = wgsl_path {
                     cmd.arg("--wgsl").arg(wp);
                 }
                 if let Some(ref mp) = manifest_path {
                     cmd.arg("--manifest").arg(mp);
+                }
+                if let Some(ref dp) = descriptor_path {
+                    cmd.arg("--descriptor").arg(dp);
+                }
+                if let Some(bb) = req.budget_bytes {
+                    cmd.arg("--budget-bytes").arg(bb.to_string());
                 }
                 let status = cmd
                     .output()
@@ -850,10 +1170,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             wasm_out
         }
-        (BuildTarget::C, _) | (BuildTarget::Native, true) => {
+        (BuildTarget::C, _, _) | (BuildTarget::Native, true, _) => {
             let opts = CodegenOptions {
                 target: Target::Native,
                 opt_level: OptLevel::O3,
+                profile: mir_profile,
                 export_aliases,
                 ..CodegenOptions::default()
             };
@@ -927,11 +1248,107 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             obj_out
         }
-        (BuildTarget::Native, false) => {
+        (BuildTarget::Native, false, true) => {
+            let ad = app_adapter.clone().ok_or_else(|| {
+                "`--target native --window` requires `@export(\"slime_app_init\")` and `@export(\"slime_app_step\")`".to_owned()
+            })?;
+            let rt_dir = find_repo_runtime_dir()
+                .ok_or_else(|| "could not locate runtime/slime-rt-native/slime_window_x11.c".to_owned())?;
+            let has_obs = ad
+                .observers
+                .iter()
+                .any(|o| o.export_name == "slime_app_ship_x")
+                && ad
+                    .observers
+                    .iter()
+                    .any(|o| o.export_name == "slime_app_ship_y")
+                && ad
+                    .observers
+                    .iter()
+                    .any(|o| o.export_name == "slime_app_ship_angle")
+                && ad
+                    .observers
+                    .iter()
+                    .any(|o| o.export_name == "slime_app_score");
+
+            let opts = CodegenOptions {
+                target: Target::Native,
+                opt_level: if req.release { OptLevel::Oz } else { OptLevel::O3 },
+                profile: mir_profile,
+                export_aliases,
+                app_adapter: Some(ad),
+                ..CodegenOptions::default()
+            };
+            let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
+            let lib_ir = {
+                let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
+                let mut replaced = false;
+                for line in emitted.llvm_ir.lines() {
+                    if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
+                        out_ir.push_str(
+                            "declare void @_exit(i32) noreturn nounwind\n\
+                             define weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
+                             entry:\n\
+                               call void @_exit(i32 %code)\n\
+                               unreachable\n\
+                             }\n",
+                        );
+                        replaced = true;
+                    } else {
+                        out_ir.push_str(line);
+                        out_ir.push('\n');
+                    }
+                }
+                out_ir
+            };
+            let ll = out_dir.join(format!("{stem}.ll"));
+            fs::write(&ll, &lib_ir)
+                .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
+            let bin_out = out_dir.join(&stem);
+
+            let mut cmd = ProcessCommand::new("clang");
+            cmd.arg(if req.release { "-Oz" } else { "-O2" })
+                .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
+                .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
+            if has_obs {
+                cmd.arg("-DSLIME_APP_HAS_OBSERVERS");
+            }
+            cmd.args(["-x", "ir"])
+                .arg(&ll)
+                .args(["-x", "c"])
+                .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
+                .arg(rt_dir.join("slime-rt-native/slime_native_host.c"))
+                .arg(rt_dir.join("slime-rt-native/slime_window_x11.c"))
+                .arg(rt_dir.join("slime-rt-native/slime_app_x11_main.c"))
+                .args(["-lX11", "-lm", "-o"])
+                .arg(&bin_out);
+            let output = cmd
+                .output()
+                .map_err(|e| format!("failed to invoke clang for X11 window build: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "native X11 build failed:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            if req.release {
+                let _ = ProcessCommand::new("strip").arg(&bin_out).output();
+            }
+            if !req.emit_llvm {
+                let _ = fs::remove_file(&ll);
+            } else {
+                artifacts.push(ll.display().to_string());
+            }
+            artifacts.push(bin_out.display().to_string());
+            bin_out
+        }
+        (BuildTarget::Native, false, false) => {
             let opts = CodegenOptions {
                 target: Target::Native,
                 opt_level: OptLevel::O3,
+                profile: mir_profile,
                 export_aliases,
+                app_adapter,
                 ..CodegenOptions::default()
             };
             let emitted = emit_module(&mir, &opts).map_err(|e| e.to_string())?;
@@ -969,7 +1386,15 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     if size_rep.gzip_bytes.is_none() && req.gzip_budget_kb.is_none() {
         budget.max_gzip_kb = None;
     }
-    let budget_outcome = evaluate_budgets(&size_rep, &budget);
+    let kib_outcome = evaluate_budgets(&size_rep, &budget);
+    let byte_budget = ByteBudget {
+        max_binary_bytes: req.budget_bytes,
+        max_gzip_bytes: req.gzip_budget_bytes,
+        max_code_bytes: None,
+    };
+    let byte_outcome = evaluate_byte_budgets(&size_rep, &byte_budget);
+    let all_passed = kib_outcome.passed && byte_outcome.passed;
+
     if req.json {
         let size_json = format_size_json(&size_rep, &budget);
         let arts = artifacts
@@ -978,40 +1403,92 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{{\"ok\":{},\"artifacts\":[{arts}],\"size\":{size_json}}}",
-            budget_outcome.passed
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"artifacts\":[{arts}],\"raw_bytes\":{},\"size\":{size_json}}}",
+            profile.as_str(),
+            size_rep.raw_bytes
         );
     } else {
-        println!("Built {} artifact(s):", artifacts.len());
+        println!("Built {} artifact(s) ({}):", artifacts.len(), profile.as_str());
         for a in &artifacts {
             println!("  {a}");
         }
         println!();
         print!("{}", format_size_table(&size_rep, &budget));
+        for c in &byte_outcome.checks {
+            let tag = if c.passed { "PASS" } else { "FAIL" };
+            let actual = c.actual_bytes.map(|b| format!("{b} B")).unwrap_or_else(|| "n/a".to_owned());
+            println!("  [{tag}] {}: {actual} <= {} B", c.metric, c.limit_bytes);
+        }
     }
-    Ok(if budget_outcome.passed { 0 } else { 1 })
+    Ok(if all_passed { 0 } else { 1 })
 }
 
-/// `slime size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]`
+/// `slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]`
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_size(
     binary: &str,
+    ledger: bool,
+    diff: Option<&str>,
+    budget_bytes: Option<u64>,
+    gzip_budget_bytes: Option<u64>,
     budget_kb: Option<f64>,
     gzip_budget_kb: Option<f64>,
     json: bool,
 ) -> Result<i32, String> {
     let report = load_size_report(Path::new(binary))?;
+    if let Some(old_path) = diff {
+        let old_rep = load_size_report(Path::new(old_path))?;
+        let d = diff_size_reports(&old_rep, &report);
+        if json {
+            println!("{}", format_size_diff_json(&d));
+        } else {
+            print!("{}", format_size_diff_human(&d));
+        }
+        return Ok(0);
+    }
+    if ledger {
+        let bl = build_byte_ledger(&report, &BTreeMap::new());
+        if json {
+            println!("{}", format_ledger_json(&bl));
+        } else {
+            println!(
+                "Byte ledger: {} ({}, {} B raw, {} B unassigned)",
+                bl.artifact, bl.target, bl.raw_bytes, bl.unassigned_bytes
+            );
+            for e in &bl.entries {
+                println!(
+                    "  [{:<12}] {:<28} {:>8} B  consumer={}",
+                    e.section, e.attribution, e.linked_bytes, e.consumer
+                );
+            }
+        }
+        return Ok(0);
+    }
+
     let budget = BudgetDecl {
         max_binary_kb: budget_kb,
         max_gzip_kb: gzip_budget_kb,
         max_code_kb: None,
     };
+    let byte_budget = ByteBudget {
+        max_binary_bytes: budget_bytes,
+        max_gzip_bytes: gzip_budget_bytes,
+        max_code_bytes: None,
+    };
     let outcome = evaluate_budgets(&report, &budget);
+    let byte_outcome = evaluate_byte_budgets(&report, &byte_budget);
+    let all_passed = outcome.passed && byte_outcome.passed;
     if json {
         println!("{}", format_size_json(&report, &budget));
     } else {
         print!("{}", format_size_table(&report, &budget));
+        for c in &byte_outcome.checks {
+            let tag = if c.passed { "PASS" } else { "FAIL" };
+            let actual = c.actual_bytes.map(|b| format!("{b} B")).unwrap_or_else(|| "n/a".to_owned());
+            println!("  [{tag}] {}: {actual} <= {} B", c.metric, c.limit_bytes);
+        }
     }
-    Ok(if outcome.passed { 0 } else { 1 })
+    Ok(if all_passed { 0 } else { 1 })
 }
 
 /// `slime inspect draw <file> [--json]`

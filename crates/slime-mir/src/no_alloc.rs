@@ -71,12 +71,13 @@ fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
             }
         }
     }
+    direct.sort_by_key(|(fid, sp)| (fid.0, sp.start));
     (direct, indirect)
 }
 
-/// Computes the transitive call-graph closure from every `@no_alloc` (and `@gpu`)
-/// function and rejects any reachable allocation site, allocating table operation,
-/// or unprovable indirect call.
+/// Computes the shortest transitive call-graph path from every `@no_alloc` (and `@gpu`)
+/// function to any reachable allocation site (including table growth/reserve),
+/// cleanup allocation, or unprovable indirect call.
 pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
 
@@ -100,7 +101,7 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
             let Some(f) = module.functions.get(fid.index()) else {
                 continue;
             };
-            let chain_note = |target: FuncId| -> String {
+            let shortest_chain = |target: FuncId| -> String {
                 let mut chain = vec![module.functions[target.index()].name.clone()];
                 let mut cur = target;
                 while let Some(&(p, _)) = parent.get(&cur) {
@@ -108,38 +109,40 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
                     cur = p;
                 }
                 chain.reverse();
-                format!("call chain: {}", chain.join(" -> "))
+                chain.join(" -> ")
             };
 
             for site in direct_alloc_sites(f) {
+                let path = shortest_chain(fid);
                 let mut d = MirDiagnostic::error(
                     "E_ALLOC_IN_NO_ALLOC",
                     format!(
-                        "{} function `{}` transitively reaches allocation `{}` in `{}`",
-                        attr, root.name, site.kind, f.name
+                        "{} function `{}` reaches `{}` via shortest path: {} [allocates via {}]",
+                        attr, root.name, site.kind, path, site.kind
                     ),
                     site.span,
                 )
                 .with_func(&root.name);
                 if fid != root.id {
-                    d = d.with_note(chain_note(fid));
+                    d = d.with_note(format!("shortest call path: {}", path));
                 }
                 diags.push(d);
             }
 
             let (direct, indirect) = callees_of(f);
             for span in indirect {
+                let path = shortest_chain(fid);
                 let mut d = MirDiagnostic::error(
                     "E_INDIRECT_IN_NO_ALLOC",
                     format!(
-                        "{} function `{}` reaches indirect function call in `{}` which cannot be statically proven allocation-free",
-                        attr, root.name, f.name
+                        "{} function `{}` reaches indirect call via shortest path: {} (cannot prove allocation-free)",
+                        attr, root.name, path
                     ),
                     span,
                 )
                 .with_func(&root.name);
                 if fid != root.id {
-                    d = d.with_note(chain_note(fid));
+                    d = d.with_note(format!("shortest call path: {}", path));
                 }
                 diags.push(d);
             }

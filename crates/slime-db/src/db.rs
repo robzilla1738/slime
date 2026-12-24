@@ -14,6 +14,7 @@ use slime_syntax::{format_source, parse};
 
 use crate::hash::{compute_def_fingerprints, FileFingerprints};
 use crate::index::{CompletionItem, DocumentSymbol, FileIndex, HoverInfo, Location};
+use crate::workspace::WorkspaceState;
 
 /// Detailed incremental invalidation report returned by [`SlimeDb::set_file`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +83,7 @@ pub struct SlimeDb {
     total_updates: u64,
     total_cache_hits: u64,
     total_checks_run: u64,
+    pub(crate) workspace: Option<WorkspaceState>,
 }
 
 impl Default for SlimeDb {
@@ -101,7 +103,15 @@ impl SlimeDb {
             total_updates: 0,
             total_cache_hits: 0,
             total_checks_run: 0,
+            workspace: None,
         }
+    }
+
+    /// Returns the combined semantic fingerprint hash of `file`, if loaded.
+    pub(crate) fn file_combined_hash(&self, file: FileId) -> Option<DefHash> {
+        self.files
+            .get(&file)
+            .map(|e| e.fingerprints.combined_hash)
     }
 
     /// Inserts or updates a source file and returns an exact incremental [`UpdateReport`].

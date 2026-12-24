@@ -1,6 +1,32 @@
 # Slime
 
-**A blazing-fast, memory-safe, zero-GC, data-oriented systems language for building <1 MB native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM/C libraries—with unified CPU+GPU shaders, built-in SoA tables, no lifetime annotations, and ~3 ms live hot-swap.**
+**A fast, memory-safe, zero-GC, data-oriented systems language for building sub-megabyte (`< 1,000,000 B`) native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM or C libraries from one codebase.**
+
+*(Full v0.2 engineering report, matched optimized Rust benchmarks including losses, and safety catalogue in [docs/v0.2-report.md](docs/v0.2-report.md).)*
+
+## Four Ways to Use Slime Today
+
+All four workflows run directly from the shipped `slime` binary (`cargo build -p slime-cli`) with zero GC, zero `'a` lifetime annotations, and verified outputs:
+
+```sh
+# 1. Build & run a 31 KB live Linux x86-64 X11 native desktop game (0 private shared libs)
+./target/debug/slime build apps/slime_asteroids/main.slime --target native --window --release --budget-bytes 1000000 --out /tmp/slime_ast_native
+
+# 2. Build the exact same app as a 52.8 KB single-file WebGPU/Canvas2D --release web app (0 dev/HUD/tape code)
+./target/debug/slime build apps/slime_asteroids/main.slime --target web --release --emit-shaders --bundle-html --budget-bytes 1000000 --out /tmp/slime_ast_web
+
+# 3. Export a 1.17 KB WASM (709 B gz) / 3.83 KB C11 static library for existing TS, C11, or C++17 projects
+./target/debug/slime build packages/order_policy --lib --target web --release --emit-iface --out /tmp/slime_op_web
+./target/debug/slime build packages/order_policy --lib --target c --release --out /tmp/slime_op_c
+
+# 4. Write, test & build an ordinary multi-package program with slime.toml (generates SHA-256 slime.lock; pass --locked --offline afterward)
+./target/debug/slime check apps/slime_importer
+./target/debug/slime test packages/order_policy
+./target/debug/slime test apps/slime_importer
+./target/debug/slime build apps/slime_importer --target native --release --out /tmp/slime_imp
+```
+
+## Example: Shared CPU + GPU Code
 
 ```slime
 @copy
@@ -15,8 +41,9 @@ struct Particle {
 fn step_particles(mut particles: table<Particle>, dt: f32) {
     particles.retain_mut(|mut p| {
         p.pos += p.vel * dt
+        if p.life <= dt { return false }
         p.life -= dt
-        p.life > 0.0
+        true
     })
 }
 
@@ -40,106 +67,67 @@ fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
 }
 ```
 
-## Measured v0.1 Highlights
+## Measured v0.2 Highlights (Decimal Bytes, `1 MB = 1,000,000 B`)
 
-*(Full methodology, hardware notes, and honest known limitations in [docs/benchmarks.md](docs/benchmarks.md).)*
+*(Full tables, methodology, honest losses, and limitations in [docs/v0.2-report.md](docs/v0.2-report.md) and [docs/benchmarks.md](docs/benchmarks.md).)*
 
-- **Tiny freestanding WebAssembly (`-Oz`, zero libc):**
-  - Compute kernel (`energy_lib.wasm`): **154 B** raw / **153 B** gzip
-  - Full GPU game (`apps/slime_asteroids/main.slime`): **534 B** raw / **344 B** gzip `.wasm` (**48,792 B** single-file playable `.html` with Naga shaders + HUD)
-  - 48 kHz DSP synth (`apps/slime_synth/main.slime`): **1,807 B** raw / **1,061 B** gzip `.wasm` (**49,990 B** single-file `.html`)
-  - Drop-in physics library (`examples/05_web_physics_lib.slime`): **1,749 B** raw / **971 B** gzip `.wasm` + generated `.d.ts`/`.mjs`
-  - Embeddable N-body/spring library (`apps/slime_physics_widget/lib.slime`): **3,056 B** raw / **1,558 B** gzip `.wasm` + generated `.d.ts`/`.mjs`
-- **Unified CPU + GPU:** Single `.slime` files compile directly through **Naga 24** (`ValidationFlags::all()`) to **WGSL**, **SPIR-V**, **MSL**, and **HLSL** with zero-copy SoA column pruning (`02_particle_arena`: 28 B stride, `vel` pruned).
-- **Fast live hot-swap:** Warm single-function **Cranelift JIT** recompile + atomic dispatch-table swap in **~2.3–4.2 ms median** (unoptimized debug build).
-- **Full verified suite:** **`./tools/ci.sh` 8/8 gates**, **105/105** Rust workspace tests across **16 crates**, **23/23** live `slime test` runs across all 8 `examples/` + `apps/` files, **1,000/1,000** VM == native `-O3` differential fuzz, **200/200** negative fuzz, clean **ASan+UBSan** native SoA table run, and **10,000-input** adversarial parser fuzz.
-
-## Why Slime
-
-- **Zero-GC value semantics + SoA `table<T>`:** Single ownership, `@copy` POD types, call-site `mut`, static **Law of Exclusivity**, deterministic RAII drops, and first-class Structure-of-Arrays tables indexed by generational `Id<T>` handles (`retain_mut`, `pair_mut`, `for_each_pair_mut`). No tracing GC and no `'a` lifetime annotations.
-- **One language for CPU and GPU:** Pure `@no_alloc` functions compile directly via **Naga IR** to **WGSL**, **SPIR-V**, **MSL**, and **HLSL** with compile-time checked `std140`/`std430` layouts and pruned SoA vertex columns.
-- **Explicit capabilities, single error channel:** Side effects use `needs { ... }` / `provide { ... }` with static monomorphization (zero runtime dispatch overhead). Errors use `Result<T, E>` + `Option<T>` + `?`—no exceptions and no separate `fails` keyword.
-- **Checked by default & hard budgets:** Integer overflow traps identically in debug and release builds (explicit `.wrapping_*` / `.saturating_*` / `.checked_*` ops). Transitive `@no_alloc`, `@budget(binary_kb <= N)`, `@budget(gzip_kb <= N)`, and `@budget(frame_ms <= N)` turn bloat and regressions into build gates.
-- **Drop-in adoption:** Build standalone `<1 MB` native/WebGPU executables or export typed **TypeScript + WASM** (`--lib --target web`) and **C11/C++17 ABI** (`--lib --target c`) libraries with zero runtime dependencies.
-- **Fast dev loop (`slime dev` + LSP):** Incremental definition-addressed `slime-db` caching, full LSP 3.17 server (`slime lsp`), VS Code extension, and `~3 ms` single-function Cranelift hot-swap.
-
-## Quickstart Commands
-
-```sh
-# Run all 8 toolchain, runtime, editor & 16-crate workspace checks
-./tools/ci.sh
-
-# Build the unified `slime` CLI (15 commands)
-cargo build -p slime-cli
-
-# Check, format, run & test
-./target/debug/slime check examples/02_particle_arena.slime
-./target/debug/slime test examples/01_hello_math.slime
-./target/debug/slime test apps/slime_asteroids/main.slime
-./target/debug/slime test apps/slime_synth/main.slime
-./target/debug/slime test examples/04_landing_flight.slime
-
-# Inspect GPU SoA column pruning & Naga shader outputs
-./target/debug/slime inspect draw examples/02_particle_arena.slime
-
-# Build a <1 MB WebGPU/WASM single-file interactive app + Naga shaders
-./target/debug/slime build apps/slime_asteroids/main.slime --target web --emit-shaders --bundle-html --out /tmp/slime_asteroids_web
-
-# Build drop-in <2 KB gzipped TS/WASM physics libraries & check size budgets
-./target/debug/slime build apps/slime_physics_widget/lib.slime --lib --target web --out /tmp/slime_widget_web
-./target/debug/slime build examples/05_web_physics_lib.slime --lib --target web --out /tmp/slime_physics05_web
-./target/debug/slime size /tmp/slime_asteroids_web/main.wasm --gzip-budget-kb 15
-./target/debug/slime size /tmp/slime_widget_web/lib.wasm --gzip-budget-kb 50
-```
+- **Real dual-target flagship (`apps/slime_asteroids/main.slime`, `3/3` tests):**
+  - Live Linux x86-64 X11 native `--window --release`: **`31,160 B`** stripped (`14,164 B` gz, 0 private libs — `libX11`, `libm`, `libc` only)
+  - Shipping Web `--release`: **`10,702 B`** raw / **`5,215 B`** gz `.wasm`, **`52,819 B`** single-file `.html` (`18,402 B` gz, 0 dev/tape/scrub/HUD code), Naga WGSL/SPIR-V/MSL/HLSL + validated `AppDescriptor`
+- **Other apps & shared packages:**
+  - `apps/slime_synth/main.slime`: **`1,807 B`** `.wasm` / **`39,476 B`** `.html` / **`16,464 B`** native
+  - `apps/slime_physics_widget/lib.slime`: **`3,056 B`** (`1,567 B` gz) `.wasm` / **`5,662 B`** C `liblib.a`
+  - `packages/order_policy`: **`1,174 B`** (`709 B` gz) `.wasm` / **`3,832 B`** C `.a` — verified across Slime CLI, C11, C++17, and Web/Node
+  - `apps/slime_importer`: **`16,752 B`** (`14,520 B` stripped) native CLI + **`32/32`** bounded-failure & lost-reply matrix
+- **Live X11 native size ladder (`tools/measure_native_ladder.sh`, stripped):** `14,360 B` startup → `14,720 B` window → `18,808 B` triangle → `22,912 B` SoA table + text.
+- **Matched optimized Rust vs. Slime (`bench/results.json`, checked overflow in both):**
+  - Wins: `particles_100k_40ticks` vs Rust AoS (**`8.200 ms` vs `12.059 ms`, 32.0% faster**).
+  - Ties: 48 kHz 4-voice DSP (`1.014×` at 128f, `1.002×` at 256f).
+  - Honest losses: `particles` vs hand-written Rust SoA (**`1.190×`**), `retain_filter_50k` (**`1.455×` AoS / `1.359×` SoA**), `order_policy_100k` (**`1.348×`**).
+- **Real-time DSP & live editing (`slime-cranelift --release`):** `0` underruns / `0` allocs at 64/128/256f (`p99` `0.031`/`0.060`/`0.216 ms`); epoch-pinned live body edit **`p50 = 0.487 ms` (`p95 = 0.564 ms`)**; atomic swap `0.009 ms`.
+- **CI & verification:** **`./tools/ci.sh` 10/10 gates**, **17 Rust crates** (`16` `#![forbid(unsafe_code)]`; all `unsafe` isolated in `crates/slime-cranelift/src/trampoline.rs`), **1,000/1,000** VM == native `-O3` differential fuzz, **200/200** negative fuzz, **10,000-input** parser fuzz, and **25-step** warm == cold multi-package test.
 
 ## All 15 `slime` CLI Commands
 
 | Command | Purpose |
 | :--- | :--- |
 | `slime new <name> [--template app\|game\|lib]` | Scaffold a new Slime project |
-| `slime check <file> [--json]` | Parse, resolve, and type/safety-check source |
+| `slime check <file\|pkg> [--locked] [--offline] [--json]` | Parse, resolve, and type/safety-check source or package |
 | `slime fmt <file> [--check]` | Format source canonically (or verify formatting) |
 | `slime run <file> [--fn F] [--arg T:V] [--backend vm\|jit\|native] [--json]` | Compile and execute a Slime function |
-| `slime test <file> [--filter PAT] [--json]` | Run all `test "name" { ... }` blocks in `slime-vm` |
-| `slime build <file> [--target native\|web\|c] [--lib] [--out DIR] [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-kb N] [--gzip-budget-kb N] [--json]` | Build native, WebAssembly, shader, single-file HTML, or C-ABI output |
-| `slime size <binary> [--budget-kb N] [--gzip-budget-kb N] [--json]` | Inspect WASM or ELF binary section & function size breakdown |
+| `slime test <file\|pkg> [--filter PAT] [--locked] [--offline] [--json]` | Run all `test "name" { ... }` blocks in `slime-vm` |
+| `slime build <file\|pkg> [--target native\|web\|c] [--lib] [--window] [--release\|--dev] [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]` | Build native/X11, WebAssembly, shader, single-file HTML, or C-ABI output |
+| `slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]` | Inspect decimal bytes, attribution ledger, or build diff |
 | `slime inspect draw <file> [--json]` | Inspect SoA draw bindings, pruned columns & Naga shaders |
 | `slime query <file> <kind> [--offset N] [--json]` | Incremental `slime-db` semantic queries for IDEs & agents |
 | `slime dev <file> [--fn F] [--once\|--watch] [--max-reloads N] [--json]` | Live Cranelift hot-swap + Naga shader reload |
-| `slime lsp` | Run Slime LSP 3.17 language server over stdio |
+| `slime lsp` | Run Slime LSP 3.17 language server over stdio (workspace + overlays) |
 | `slime replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]` | Opt-in: replay a `.tape` and inspect tick `N` |
 | `slime branch <orig> --tape T --after N --candidate C [--observe F] [--json]` | Opt-in: branch from tick `N` onto edited code & trace diff |
 | `slime compare <orig> <edited> --tape T [--after N] [--observe F] [--json]` | Opt-in: diff baseline vs edited outcome over a `.tape` |
 | `slime keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]` | Opt-in: emit a runnable `.slime` regression test |
 
-## Opt-In Deterministic Replay & Verification
+## Opt-In Developer Tools (`--dev` Only)
 
-Most libraries and kernels never touch history and link **zero** recorder or snapshot code into release builds. When a simulation, game, or DSP pipeline opts into `@world` + `@step` + typed `@params`, Slime's flat pointer-free memory and explicit capabilities let you record tiny input streams (`Tape<I>`), inspect past ticks, branch onto edited code or parameters, pinpoint exact write-trace divergences, and pin scenarios as regression tests—using strict **0-based ticks** (`state[0]` is initial state; `inputs[t]` transitions `state[t] -> state[t + 1]`):
-
-```slime
-let base = simulate(launch(), braking_at(12u32), ticks: 40, params: original_params())
-let mut experiment = base.branch(after: 12u32)?
-experiment.set_params(floor_params())?
-let outcome = experiment.run(28u32)?
-
-let diff = base.diff(outcome, |s| s.speed)?.expect("expected divergence")
-assert diff.tick == 13u32 && diff.left == 16 && diff.right == 14
-```
+Libraries, CLIs, DSP kernels, and `--release` builds link **zero** recorder or snapshot machinery. Programs that opt into `@world` + `@step` + typed `@params` during development can record `Tape<I>` input streams, inspect past ticks, branch onto edited code, pinpoint write-trace divergences, and export regression tests—strictly excluded when compiling with `--release` (see [docs/spec/04-capabilities-and-worlds.md](docs/spec/04-capabilities-and-worlds.md)).
 
 ## Repository Layout
 
 | Path | Contents |
 | :--- | :--- |
-| [docs/spec/](docs/spec/00-overview.md) | Frozen v0.1 language specification (`00-overview` through `05-interop-and-budgets`) |
-| [docs/architecture.md](docs/architecture.md) | Compiler pipeline, 16-crate workspace map, MIR design, trap ABI & verification strategy |
-| [docs/benchmarks.md](docs/benchmarks.md) | Reproduced sizes, latencies, fuzzing evidence & honest known v0.1 limitations |
-| `crates/` | 16 Rust crates: `slime-diagnostics`, `slime-syntax`, `slime-hir`, `slime-check`, `slime-lower`, `slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-gpu`, `slime-replay`, `slime-interop`, `slime-db`, `slime-lsp`, `slime-stdlib`, `slime-cli` |
-| `std/` | Pure Slime standard library: `math.slime`, `color.slime`, `ui.slime`, `audio.slime`, `physics2d.slime` |
-| `apps/` | 3 flagship apps: `slime_asteroids` (GPU game), `slime_synth` (48 kHz DSP + shader), `slime_physics_widget` (drop-in `<2 KB gz` web physics lib) |
-| `examples/` | 5 golden `.slime` specs (`01_hello_math`, `02_particle_arena`, `03_audio_synth`, `04_landing_flight`, `05_web_physics_lib`) |
-| `runtime/` | `slime-rt-web` (`slime_host.mjs`, `run_wasm.mjs`, `slime_app.mjs` interactive shell), `slime-rt-c`, `slime-rt-native` (`.ppm`/`.png`/`.wav` headless host) |
+| [docs/v0.2-report.md](docs/v0.2-report.md) | Ticket 12 v0.2 report: closure table, byte ledger, Rust benchmarks, safety catalogue & v0.3 gaps |
+| [docs/spec/](docs/spec/00-overview.md) | Language specification (`00-overview` through `05-interop-and-budgets`) |
+| [docs/architecture.md](docs/architecture.md) | 17-crate workspace map, target ABI, release invariant & 10-gate CI |
+| [docs/benchmarks.md](docs/benchmarks.md) | Reproduced sizes, latencies, fuzzing evidence & limitations |
+| `crates/` | 17 Rust crates: `slime-diagnostics`, `slime-syntax`, `slime-hir`, `slime-check`, `slime-lower`, `slime-pkg`, `slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-gpu`, `slime-replay`, `slime-interop`, `slime-db`, `slime-lsp`, `slime-stdlib`, `slime-cli` |
+| `std/` | 8 stdlib modules: `math`, `color`, `ui`, `audio`, `physics2d`, `io`, `utf8`, `collections` |
+| `packages/` | `order_policy` (shared Section 6 policy, CSV parser, C/WASM ABI) |
+| `apps/` | `slime_asteroids` (dual-target X11 + Web), `slime_synth`, `slime_physics_widget`, `slime_importer` |
+| `bench/` | Matched optimized Rust vs. Slime CPU benchmark suite + `results.json` |
+| `examples/` | 5 golden `.slime` specs (`01_hello_math` through `05_web_physics_lib`) |
+| `runtime/` | `slime-rt-web` (`slime_host.mjs`, `slime_app_release.mjs`, `slime_app.mjs`), `slime-rt-c`, `slime-rt-native` (headless + live X11) |
 | `editors/vscode-slime/` | Zero-dependency VS Code extension (TextMate grammar + LSP 3.17 client) |
-| `tools/` | `check_env.sh`, `bundle_web.mjs`, `validate_editor.mjs`, `ci.sh` |
+| `tools/` | `check_env.sh`, `bundle_web.mjs`, `measure_native_ladder.sh`, `validate_editor.mjs`, `ci.sh` |
 
 ## License
 

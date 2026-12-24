@@ -11,6 +11,7 @@ slime-diagnostics = { path = "../slime-diagnostics" }
 slime-syntax = { path = "../slime-syntax" }
 slime-hir = { path = "../slime-hir" }
 slime-check = { path = "../slime-check" }
+slime-pkg = { path = "../slime-pkg" }
 
 [lints]
 workspace = true

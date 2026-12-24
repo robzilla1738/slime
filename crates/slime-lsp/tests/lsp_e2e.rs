@@ -378,3 +378,141 @@ fn utf16_positions_and_json_edge_cases() {
     assert!(parse_json("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]").is_err());
     assert!(parse_json("{\"a\":1} trailing").is_err());
 }
+
+#[test]
+fn workspace_lsp_cross_package_overlays_and_navigation() {
+    let dir = std::env::temp_dir().join(format!("slime_lsp_ws_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("packages/policy/src")).unwrap();
+    fs::create_dir_all(dir.join("apps/client/src")).unwrap();
+    fs::write(
+        dir.join("slime.toml"),
+        "[workspace]\nmembers = [\"packages/policy\", \"apps/client\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/policy/slime.toml"),
+        "[package]\nname = \"policy\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .unwrap();
+    let policy_path = dir.join("packages/policy/src/lib.slime");
+    let policy_orig = "fn helper() -> i32 { 5 }\npub fn score_fn(x: i32) -> i32 { x + helper() }\n";
+    fs::write(&policy_path, policy_orig).unwrap();
+
+    fs::write(
+        dir.join("apps/client/slime.toml"),
+        "[package]\nname = \"client\"\nversion = \"0.1.0\"\n\n[dependencies]\npolicy = { path = \"../../packages/policy\" }\n\n[[bin]]\nname = \"client\"\npath = \"src/main.slime\"\n",
+    )
+    .unwrap();
+    let client_path = dir.join("apps/client/src/main.slime");
+    let client_src = "use policy.{score_fn}\npub fn main_fn() -> i32 { score_fn(7) }\n";
+    fs::write(&client_path, client_src).unwrap();
+
+    let root_uri = format!("file://{}", fs::canonicalize(&dir).unwrap().to_string_lossy());
+    let policy_uri = format!("file://{}", fs::canonicalize(&policy_path).unwrap().to_string_lossy());
+    let client_uri = format!("file://{}", fs::canonicalize(&client_path).unwrap().to_string_lossy());
+
+    let mut srv = LspServer::new();
+    let (init_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("id", JsonValue::Number(1.0)),
+            ("method", JsonValue::String("initialize".to_string())),
+            ("params", obj([("rootUri", JsonValue::String(root_uri))])),
+        ])
+        .to_json_string(),
+    );
+    assert_eq!(init_out.len(), 1);
+    assert!(srv.db().workspace().is_some());
+
+    // Cross-package go-to-definition from client `score_fn(7)` jumps to `policy/src/lib.slime`!
+    let call_off = client_src.find("score_fn(7)").unwrap();
+    let (cl, cc) = offset_to_lsp_pos(client_src, call_off);
+    let (def_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("id", JsonValue::Number(2.0)),
+            ("method", JsonValue::String("textDocument/definition".to_string())),
+            (
+                "params",
+                obj([
+                    ("textDocument", obj([("uri", JsonValue::String(client_uri.clone()))])),
+                    ("position", obj([("line", JsonValue::Number(cl as f64)), ("character", JsonValue::Number(cc as f64))])),
+                ]),
+            ),
+        ])
+        .to_json_string(),
+    );
+    assert_eq!(
+        def_out[0].get("result").unwrap().get("uri").unwrap().as_str(),
+        Some(policy_uri.as_str())
+    );
+
+    // Unsaved overlay edit hiding `score_fn` publishes E0210 on `client` without touching disk!
+    let (chg_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("method", JsonValue::String("textDocument/didChange".to_string())),
+            (
+                "params",
+                obj([
+                    ("textDocument", obj([("uri", JsonValue::String(policy_uri.clone()))])),
+                    (
+                        "contentChanges",
+                        JsonValue::Array(vec![obj([(
+                            "text",
+                            JsonValue::String("fn helper() -> i32 { 5 }\nfn score_fn(x: i32) -> i32 { x + helper() }\n".to_string()),
+                        )])]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json_string(),
+    );
+    assert_eq!(fs::read_to_string(&policy_path).unwrap(), policy_orig);
+    let client_diag_msg = chg_out
+        .iter()
+        .find(|m| {
+            m.get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(JsonValue::as_str)
+                == Some(client_uri.as_str())
+        })
+        .unwrap();
+    let diags = client_diag_msg.get("params").unwrap().get("diagnostics").unwrap().as_array().unwrap();
+    assert!(diags.iter().any(|d| d.get("code").and_then(JsonValue::as_str) == Some("E0210")));
+
+    // Closing unsaved overlay cleanly reverts back to disk (clearing E0210)!
+    let (cls_out, _) = srv.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("method", JsonValue::String("textDocument/didClose".to_string())),
+            ("params", obj([("textDocument", obj([("uri", JsonValue::String(policy_uri))]))])),
+        ])
+        .to_json_string(),
+    );
+    let reverted_client = cls_out
+        .iter()
+        .find(|m| {
+            m.get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(JsonValue::as_str)
+                == Some(client_uri.as_str())
+        })
+        .unwrap();
+    let reverted_diags = reverted_client
+        .get("params")
+        .unwrap()
+        .get("diagnostics")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert!(
+        !reverted_diags
+            .iter()
+            .any(|d| d.get("code").and_then(JsonValue::as_str) == Some("E0210")),
+        "expected E0210 cleared after revert, got {reverted_diags:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

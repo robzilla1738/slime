@@ -24,8 +24,11 @@ pub use abi::{
 pub use c_emit::{emit_c_header, CEmitOptions};
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
 pub use size_report::{
-    evaluate_budgets, format_size_json, format_size_table, BudgetCheck, BudgetOutcome,
-    SectionEntry, SizeKind, SizeReport, SymbolSize,
+    build_byte_ledger, diff_size_reports, evaluate_budgets, evaluate_byte_budgets,
+    format_ledger_json, format_size_diff_human, format_size_diff_json, format_size_json,
+    format_size_table, BudgetCheck, BudgetOutcome, ByteBudget, ByteBudgetCheck, ByteBudgetOutcome,
+    ByteLedger, ByteLedgerEntry, SectionEntry, SizeDelta, SizeDiff, SizeKind, SizeReport,
+    SymbolSize, DECIMAL_MB_BYTES,
 };
 pub use ts_emit::{emit_mjs_wrapper, emit_ts_declarations, TsEmitOptions};
 pub use wasm_size::{

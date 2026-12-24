@@ -1,83 +1,80 @@
-# Slime v0.1 — Verified Measurements, Benchmarks & Known Limitations
+# Slime v0.2 — Verified Measurements, Benchmarks & Known Limitations
 
-Every figure below comes directly from running the Slime v0.1 reference compiler, runtime hosts, and `./tools/ci.sh` (8/8 gates) on Linux x86-64 (Ubuntu 24.04, `rustc 1.100.0`, `clang`/`lld`/`wasm-ld`/`llvm 18.1.3`, `binaryen wasm-opt 108`, `wabt 1.0.34`, `node v22.23.5`, `python3 3.12.16`). No speculative or projected numbers are listed as measured results.
-
----
-
-## 1. Freestanding WebAssembly & Bundle Sizes (`-Oz`, Zero Libc)
-
-Measured via `slime-interop` (`parse_wasm_size`, pure-Rust `miniz_oxide` level-9 gzip) and `tools/bundle_web.mjs`:
-
-| Artifact | Raw `.wasm` | Gzip `.wasm` | Additional Output | `@budget` Status |
-| :--- | ---: | ---: | :--- | :--- |
-| `fib.wasm` (differential MIR kernel) | 146 B | — | — | `< 15 KB` |
-| `energy_lib.wasm` (compiled `.slime` lib) | 154 B | 153 B | — | PASS |
-| `add_mul.wasm` (0 imports, 1 func 71 B) | 199 B | — | — | `< 15 KB` |
-| `vec_kernel.wasm` (vector math kernel) | 254 B | — | — | `< 15 KB` |
-| `apps/slime_asteroids/main.slime` (`--target web --emit-shaders --bundle-html`) | 534 B | 344 B | `main.html` **48,792 B**, WGSL 1,837 B, SPIR-V 4,160 B, MSL 3,067 B, HLSL 3,186 B | PASS (`<= 1024 KiB`) |
-| `calc_e2e.wasm` (structs, enums, `Result`, loops) | 574 B | 403 B | — | `< 15 KB` |
-| `particles_e2e.wasm` (SoA `table<T>` + `retain_mut` closure) | 1,149 B | — | — | `< 15 KB` |
-| `examples/05_web_physics_lib.slime` (`--lib --target web`) | 1,749 B | 971 B | `.d.ts` 2,696 B + `.mjs` 11,287 B (`code` 1,396 B) | PASS (`0.95 KiB <= 32 KiB`) |
-| `apps/slime_synth/main.slime` (`--target web --emit-shaders --bundle-html`) | 1,807 B | 1,061 B | `main.html` **49,990 B**, WGSL 1,639 B, SPIR-V 3,964 B, MSL 2,869 B, HLSL 2,880 B | PASS (`<= 1024 KiB`) |
-| `particle_soa.wasm` (full SoA table + alloc + `retain_mut` + `pair_mut`) | 2,665 B | — | — | `< 15 KB` |
-| `apps/slime_physics_widget/lib.slime` (`--lib --target web`) | 3,056 B | 1,558 B | `.d.ts` 3,051 B + `.mjs` 13,694 B (`code` 2,712 B) | PASS (`1.52 KiB <= 50 KiB`) |
-
-Web/Native runtime footprints:
-- `runtime/slime-rt-web/slime_app.mjs` (WebGPU + Canvas2D fallback + `.tape` scrubber + telemetry): **17,117 B** raw / **5,907 B** gzip (target `<20 KiB` / `<7 KiB`).
-- `runtime/slime-rt-c/slime_rt.c` (`-DSLIME_FREESTANDING -ffreestanding` `.o`): **574–672 B** `.text`, **0 B** `.data`, **8 B** `.bss`, zero undefined symbols.
-- `runtime/slime-rt-native/slime_native_host.c` (`.o`, no `-lm`): **6,564 B** `.text`, **0 B** `.data`, **0 B** `.bss`.
-- Standalone native C-ABI test binary (`clang -O3`): **~16–17 KB**.
+Every figure below comes directly from running the Slime v0.2 toolchain, `bench/run_benchmarks.mjs`, `tools/measure_native_ladder.sh`, and `./tools/ci.sh` (**10/10 gates passed**) on Linux `6.18.65` x86-64 (`INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.10GHz`, 4 cores, `rustc 1.100.0`, `clang`/`lld`/`wasm-ld 18.1.3`, `binaryen wasm-opt 108`, `node v22.23.5`, `python3 3.12.16`). For the full Ticket 12 engineering report and §11 trusted-boundary catalogue, see [v0.2-report.md](v0.2-report.md).
 
 ---
 
-## 2. Shader Validation & SoA Column Pruning (`slime-gpu`)
+## 1. Delivered Artifacts (Decimal Bytes, `1 MB = 1,000,000 B`)
 
-Powered by `naga 24.0` with `ValidationFlags::all()` and WGSL round-trip re-validation:
-- Verified emission across **all 4 backends**: **WGSL**, **SPIR-V** (`0x07230203`), **MSL**, and **HLSL**.
-- Verified on `examples/02_particle_arena.slime` (`slime inspect draw`: WGSL **2,179 B**, SPIR-V **1,223 words**, MSL **3,502 B**, HLSL **3,594 B**), `apps/slime_asteroids/main.slime`, and `apps/slime_synth/main.slime`.
-- Example zero-copy SoA column pruning (`Particle` in `02_particle_arena.slime`, 100,000 rows): `vel` (8 B) is unused in `particle_vert` and pruned automatically — active vertex row stride **28 B** (`pos` 8 B + `life` 4 B + `color` 16 B = **2.80 MB** logical upload per 100k instances).
-- `std140` / `std430` layout parity verified for `vec3` (16 B align / 12 B size), `mat2` (`std430`: 16 B, `std140`: 32 B classic GLSL rounding), `mat3` (48 B), `mat4` (64 B), and `vec3+f32` (16 B) vs `f32+vec3` (32 B).
+Measured via `/tmp/slime_v02_measurements/` (`gzip -9 -c` for gzip column; internal `slime size` uses pure-Rust deflate within ~18 B):
 
----
+| Project / Artifact | Target | Raw Bytes | Gzip-9 Bytes | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| `energy_lib.wasm` (compute kernel) | Web `-Oz` | 154 B | 153 B | Zero libc |
+| `calc_e2e.wasm` (structs, enums, `Result`, loops) | Web `-Oz` | 574 B | 403 B | Zero libc |
+| `particles_e2e.wasm` (SoA `table<T>` + `retain_mut`) | Web `-Oz` | 1,149 B | — | Zero libc |
+| `packages/order_policy` (`order_policy.wasm`) | Web `--lib --release` | 1,174 B | 709 B | `.d.ts` 2,179 B, `.mjs` 4,768 B, `.slime.iface.json` 3,983 B |
+| `packages/order_policy` (`liborder_policy.a` / `.h`) | C `--lib --release` | 3,832 B / 4,065 B | 1,368 B / 1,160 B | `.text` 1,071 B; `liborder_policy.o` 3,352 B |
+| `apps/slime_importer` (`slime_importer`) | Native `--release` | 16,752 B (14,520 B stripped) | — | `.text` 1,315 B; `libm`/`libc` only |
+| `examples/05_web_physics_lib.slime` | Web `--lib` | 1,749 B | 971 B | `.d.ts` 2,696 B, `.mjs` 11,287 B |
+| `apps/slime_synth/main.slime` (`main.wasm` / `main.html`) | Web `--release` | 1,807 B / 39,476 B | 1,072 B / 12,579 B | `wgsl` 1,639 B, `manifest` 637 B |
+| `apps/slime_synth/main.slime` (`main`) | Native `--release` | 16,464 B | 4,129 B | `libm`/`libc` only |
+| `apps/slime_physics_widget/lib.slime` (`lib.wasm`) | Web `--lib --release` | 3,056 B | 1,567 B | `.d.ts` 3,051 B, `.mjs` 13,694 B |
+| `apps/slime_physics_widget/lib.slime` (`liblib.a` / `.h`) | C `--lib --release` | 5,662 B / 10,452 B | 2,278 B / 1,997 B | `.text` 2,525 B; `liblib.o` 5,240 B |
+| `apps/slime_asteroids/main.slime` (`main.wasm`) | Web `--release` | 10,702 B | 5,215 B | `slime_app_step` 3,575 B, `slime_app_init` 2,325 B, `func[14]` 1,545 B, `unassigned` 12 B |
+| `apps/slime_asteroids/main.slime` (`main.html`) | Web `--release` | **52,819 B** | **18,402 B** | 0 dev/tape/scrub/HUD code (**18.9× under 1,000,000 B**) |
+| `apps/slime_asteroids/main.slime` (`main.html`) | Web `--dev` | 64,600 B | 22,381 B | Includes HUD/dock/scrubber (**+11,781 B raw / +3,979 B gz**) |
+| `apps/slime_asteroids/main.slime` (`main` stripped) | Native X11 `--window --release` | **31,160 B** | **14,164 B** | `text` 22,952 B, `data` 880 B, `bss` 8,568 B; 0 private libs (`libX11`, `libm`, `libc`) |
 
-## 3. Iteration & Live Hot-Swap Latency
-
-Measured in **unoptimized debug builds** (target `<20 ms` warm swap, `<30 ms` warm LSP edit):
-- **`slime-cranelift` warm single-function hot-swap (`n=10`, transactional verify + recompile + atomic `DispatchTable::store`):**
-  - Across CI runs (`13/13` tests): **~2.3–4.2 ms median** (latest recorded run: min **2.85 ms**, median **4.16 ms**, max **7.30 ms** — well under `<20 ms`).
-- **`slime-db` / `slime-lsp` warm incremental edit on `examples/02_particle_arena.slime`:** verified under **<30 ms** (comment/whitespace edits skip `slime-check` completely while refreshing shifted spans).
-
----
-
-## 4. Soundness, Fuzzing & CI Verification Evidence
-
-*(Fuzzing provides empirical evidence and counterexamples—never a formal proof of soundness.)*
-
-- **Unified CI (`./tools/ci.sh`):** **8/8 gates passed, 0 failed** — toolchain checks, **105/105** Rust workspace tests across all **16 crates**, `cargo clippy --workspace --all-targets -- -D warnings` (exit 0, 0 manifest warnings), `slime-rt-web`, `slime-rt-c`, `slime-rt-native`, and `tools/validate_editor.mjs`.
-- **Differential Oracle (VM == Cranelift JIT == LLVM Native `-O3` == LLVM Freestanding `wasm32`):**
-  - `slime-replay` deterministic fuzzer: **1,000 / 1,000** randomly generated valid MIR programs match bit-identically between `slime-vm` and `slime-llvm` native `-O3` (**872 OK**, **128 exact `TrapCode` matches**).
-  - `slime-replay` negative fuzzer: **200 / 200** invalid MIR programs rejected with expected codes (`E_USE_AFTER_MOVE`, `E_ALIAS_CONFLICT`, `E_ALLOC_IN_NO_ALLOC`, `E_GPU_RECURSION`, `E_TYPE_MISMATCH`).
-  - `slime-cranelift`: **13 / 13** tests green (incl. `TableTryInsert` `@no_alloc`, recursive table drop/move, trap span preservation, live hot-swap + rollback).
-  - `slime-llvm`: **11 / 11** tests green (incl. nested enums, `fminf`/`fmaxf` zero-libm inline IR, `Slice` len/bounds, `>4 GiB` `wasm32` allocator overflow guards).
-- **Sanitizer Checks (ASan + UBSan):**
-  - Native 200-row SoA table insert/grow/`retain_mut` + checked math passed under `clang -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` with zero findings.
-  - `runtime/slime-rt-c/test_slime_rt.c` and `runtime/slime-rt-native/test_native_host.c` pass under `clang`, `gcc`, `clang++ -std=c++17` header checks, and ASan+UBSan (`fb_hash=0x39223324318c9bd6`, `audio_hash=0xb11cb3d1a1049a7a`, zero leaked bytes).
-- **Parser Adversarial Fuzzing (`slime-syntax`):**
-  - **2,500-input** token-soup fuzz test inside CI suite + independent **10,000-input** adversarial token-soup fuzz run completed in `<1 s` with **zero panics and zero hangs**.
-- **Standard Library, Examples, Flagship Apps & Replay CLI:**
-  - `std/{math,color,ui,audio,physics2d}.slime` (**5/5** parse, format round-trip, and type-check cleanly).
-  - `examples/01..05*.slime` and `apps/*/*.slime` (**8/8** parse, format round-trip, type-check, and lower to verified MIR).
-  - Live `target/debug/slime test`: **8/8 files, 23/23 tests passed, 0 failed, 0 skipped** — `examples/01_hello_math.slime` (3/3), `examples/02_particle_arena.slime` (1/1), `examples/03_audio_synth.slime` (3/3), `examples/04_landing_flight.slime` (5/5 live Replay tests), `examples/05_web_physics_lib.slime` (2/2), `apps/slime_asteroids/main.slime` (3/3), `apps/slime_synth/main.slime` (3/3), `apps/slime_physics_widget/lib.slime` (3/3).
-  - `slime-cli` E2E (**5/5** passed): verifies all 15 commands including `slime replay --tick 12` (`h=114, v=16`) → `slime branch --after 12 --observe speed` (tick `13`, `transition_tick: 12`, `16` vs `14`, write trace) → `slime compare` → `slime keep` → `slime check` → `slime test` on the generated test file, plus empty-tape/UTF-8/finite-int/`cand_params` guards.
-  - VS Code extension (`editors/vscode-slime/`): validated via `tools/validate_editor.mjs` (**43** regexes, **34/34** spec keywords, `extension.js` syntax OK, atomic operator precedence).
+Runtime footprints:
+- `runtime/slime-rt-web/slime_app_release.mjs`: **11,170 B** raw / **3,991 B** gzip.
+- `runtime/slime-rt-web/slime_app.mjs` (dev shell): **17,117 B** raw / **5,907 B** gzip.
+- `runtime/slime-rt-c/slime_rt.c` (`-DSLIME_FREESTANDING`): **574–672 B** `.text`, **0 B** `.data`, **8 B** `.bss`.
+- `runtime/slime-rt-native/slime_native_host.c`: **6,564 B** `.text`, **0 B** `.data`, **0 B** `.bss`.
+- Live X11 4-step ladder (`tools/measure_native_ladder.sh`, stripped): `01_startup` **14,360 B** → `02_window` **14,720 B** → `03_triangle` **18,808 B** → `04_table_text` **22,912 B**.
 
 ---
 
-## 5. Honest Known v0.1 Limitations
+## 2. Matched Optimized Rust vs. Slime (`bench/results.json`)
 
-- **Native windowing / live `wgpu` runtime:** The native host (`runtime/slime-rt-native/`) currently uses a deterministic headless software rasterizer (`.ppm`/`.png`) and PCM `.wav` writer; a live `wgpu` native window host is post-v0.1. Browser rendering uses `runtime/slime-rt-web/slime_app.mjs` (WebGPU with Canvas 2D fallback).
-- **`slime-llvm` `Type::Slice` representation:** `emit.rs` emits `Type::Slice` as `{ ptr, i32 }` (matching `slime-interop`'s `wasm32` `SlimeSlice_*` ABI), while on 64-bit native `llvm_type_size_align` reserves `(16, 8)` and `slime-cranelift` uses `{ ptr, i64 }` — safe internally, flagged for exact alignment before passing slice-bearing structs across external 64-bit C host boundaries.
-- **`slime-check` incremental granularity:** `SlimeDb` skips `slime-check` entirely on exact or whitespace/comment-only edits and computes exact `reused_callers` / `affected_tests` from `sig_hash` vs `body_hash`, while full per-definition partial re-typechecking inside `slime-check` is planned for Phase 4.
-- **`slime bench` & `slime inspect layout`:** Documented in the broader roadmap (`docs/spec/05-interop-and-budgets.md`) and not yet implemented in the v0.1 `slime` binary (15 commands shipped).
-- **No package registry, multi-threaded job scheduler, or rollback networking protocol:** v0.1 ships the local compiler, deterministic single-threaded replay/branch/compare core, and drop-in library emitters; GGPO-style multiplayer sync, package distribution, and self-hosting remain post-v0.1 roadmap items.
-- **Hardware scope of measurements:** All latencies and sizes above were recorded on a single Linux x86-64 dev container (debug builds for Rust compiler/JIT timings; `-O3`/`-Oz` for LLVM native/WASM artifacts). GPU shader timings (`frame_ms`) have not yet been benchmarked on physical Vulkan/Metal/DX12/WebGPU hardware.
+Compiled with matched checked overflow (`slime build --lib --target c` LLVM 18 `-O3` vs `rustc -C opt-level=3 -C overflow-checks=on`), dual-seed checksum verification before timing, and **2 warm-ups + 16 interleaved ABBA independent process trials**:
+
+| Workload | Slime `p50` (`p95`) | Rust `p50` (`p95`) | Ratio (Slime/Rust) |
+| :--- | ---: | ---: | ---: |
+| `particles_100k_40ticks` vs Rust AoS | **8.200 ms** (`8.568 ms`) | 12.059 ms (`12.347 ms`) | **`0.680×` (Slime 32.0% faster)** |
+| `particles_100k_40ticks` vs Rust SoA | 8.200 ms (`8.568 ms`) | **6.889 ms** (`7.155 ms`) | **`1.190×` (loss: +19.0%)** |
+| `retain_filter_50k` vs Rust AoS / SoA | 1.373 ms (`1.541 ms`) | **0.944 ms** / **1.010 ms** | **`1.455×` / `1.359×` (loss)** |
+| `dsp_48khz_128f_200blk` (`@no_alloc`) | **0.317 ms** (`0.349 ms`) | **0.313 ms** (`0.363 ms`) | **`1.014×` (tie)** |
+| `dsp_48khz_256f_200blk` (`@no_alloc`) | **0.631 ms** (`0.677 ms`) | **0.630 ms** (`0.672 ms`) | **`1.002×` (tie)** |
+| `order_policy_100k` (`@no_alloc`, checked `i64`) | 0.383 ms (`0.415 ms`) | **0.284 ms** (`0.308 ms`) | **`1.348×` (loss: +34.8%)** |
+
+---
+
+## 3. Shader Validation, DSP Deadlines & Live Hot-Swap Latency
+
+- **Naga 24 (`ValidationFlags::all()`):** emits **WGSL**, **SPIR-V** (`0x07230203`), **MSL**, and **HLSL**. On `examples/02_particle_arena.slime`: WGSL **2,179 B**, SPIR-V **1,223 words**, MSL **3,502 B**, HLSL **3,594 B**, `vel` pruned (**28 B** active stride = **2.80 MB** per 100k rows).
+- **48 kHz DSP (`slime-cranelift --release`, `dsp_and_live_audit`, 0 underruns, 0 allocs):**
+  - `64f` (`1.333 ms` budget): `p50=0.015 ms`, `p95=0.018 ms`, `p99=0.031 ms`, worst `0.069 ms`
+  - `128f` (`2.667 ms` budget): `p50=0.029 ms`, `p95=0.039 ms`, `p99=0.060 ms`, worst `0.380 ms`
+  - `256f` (`5.333 ms` budget): `p50=0.056 ms`, `p95=0.075 ms`, `p99=0.216 ms`, worst `0.461 ms`
+- **Live body edit (`n=25`, `--release`):** **`p50 = 0.487 ms`**, **`p95 = 0.564 ms`** (`verify 0.120 ms`, `compile 0.358 ms`, `swap 0.009 ms`). Rejected ABI edit (`n=10`): `p50 = 0.001 ms`, `p95 = 0.005 ms`.
+- **Incremental `slime-db` / `slime-lsp`:** warm single-file edit `<30 ms`; 25-step randomized multi-package edit sequence matches cold builds identically (`slime-db` `6/6`, `slime-lsp` `3/3`).
+
+---
+
+## 4. Soundness, Fuzzing & 10-Gate CI Evidence
+
+- **`./tools/ci.sh`:** **10/10 gates passed, 0 failed** across all **17 Rust crates** (`clippy --workspace --all-targets -- -D warnings` exit 0), web/C/native runtimes, live X11 ladder, `32/32` bounded-failure matrix, and VS Code validator.
+- **Differential & Negative Fuzzing:** `1,000/1,000` valid MIR programs bit-identical VM == native `-O3` (`872` OK, `128` exact `TrapCode`s); `200/200` invalid MIR rejected; `10,000-input` adversarial parser fuzz clean.
+- **Sanitizers:** Native 200-row SoA table, `slime-rt-c`, `slime-rt-native`, and `04_table_text` X11 window pass ASan+UBSan with zero findings.
+- **Live Tests:** **8/8** `std/*.slime` pass parse/format/check; **23/23** tests across `examples/` + `apps/` pass live in `slime test` (plus `order_policy` `3/3` and `slime_importer` `1/1` = **27/27**); `slime-cli` `v02_e2e` (`2/2`) + `cli_e2e` (`5/5`) green.
+
+---
+
+## 5. Honest Known v0.2 Limitations
+
+- **Native windowing:** Linux x86-64 X11 only today; macOS and Windows native window hosts remain post-v0.2.
+- **Physical GPU timings:** No hardware Vulkan/Metal/DX12/WebGPU `frame_ms` benchmarks yet.
+- **Optimizer parity vs hand-written Rust:** `retain_filter_50k` (`1.36–1.46×`), `order_policy_100k` (`1.35×`), and `particles` vs Rust SoA (`1.19×`) are slower today; closing these gaps is a v0.3 priority.
+- **Deferred tooling & ecosystem:** `slime bench`, `slime inspect layout`, DWARF debug info, native async/thread-pool runtime, HTTP/TLS/SQLite adapters, package registry, and intra-file partial re-typechecking inside `slime-check`.
+- **Measurement scope:** Single Linux x86-64 dev VM (4-core Xeon).

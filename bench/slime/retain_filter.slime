@@ -1,0 +1,61 @@
+//! Workload 2: Stable Table Filtering (retain_mut, N = 50,000 rows, ~50% survival).
+
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    life: f32,
+}
+
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0 / 65536.0)
+}
+
+@export
+pub fn bench_retain_filter(n: u32, seed: u32) -> i32 {
+    let mut particles = table.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 40.0
+        let life = if (i & 1u32) == 0u32 { 0.05 } else { 2.0 }
+        let _ = particles.try_insert(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: life,
+        })
+    }
+
+    let dt = 0.25
+    particles.retain_mut(|mut p| {
+        p.pos = p.pos + p.vel * dt
+        p.life = p.life - dt
+        p.life > 0.0
+    })
+
+    let mut checksum = particles.len().to_i32()
+    for _, p in particles {
+        let qx = (p.pos.x * 16.0).trunc_i32()
+        let qy = (p.pos.y * 16.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qx).wrapping_add(qy)
+    }
+    checksum
+}

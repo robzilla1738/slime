@@ -11,6 +11,7 @@
 pub mod db;
 pub mod hash;
 pub mod index;
+pub mod workspace;
 
 pub use db::{QueryError, SlimeDb, UpdateReport};
 pub use hash::{compute_def_fingerprints, DefFingerprint, FileFingerprints};
@@ -18,3 +19,4 @@ pub use index::{
     CompletionItem, CompletionKind, DocumentSymbol, FileIndex, HoverInfo, Location,
     SymbolKind, SymbolOccurrence,
 };
+pub use workspace::{LoadedPackage, PackageDiagnostics, PackageUpdateReport, WorkspaceState};

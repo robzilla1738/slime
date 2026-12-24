@@ -1,22 +1,31 @@
-//! Compiled Cranelift JIT execution session and `<20 ms` live hot-swap engine.
+//! Compiled Cranelift JIT execution session and `<20 ms` epoch-pinned live hot-swap engine.
 //!
-//! Zero `unsafe` code lives in this module; finalized function pointers are stored
-//! and invoked strictly through [`crate::trampoline`].
+//! Zero `unsafe` code lives in this module; finalized `JITModule` lifetimes are
+//! pinned through [`PinnedCodeGen`] inside immutable [`CodeEpoch`] snapshots and
+//! invoked strictly through [`crate::trampoline`].
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::isa::OwnedTargetIsa;
+use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
-use slime_mir::{FuncId, FuncSig, Function, MirDiagnostic, Module, Span, TrapCode};
+use slime_mir::{
+    compute_struct_layout, FuncId, FuncSig, Function, LayoutRule, MirDiagnostic, Module, Span,
+    StructId, TrapCode, Type,
+};
 use slime_vm::{CapabilityProvider, NullCapabilities, Value};
 
-use crate::layout::{encode_direct_arg, is_direct_arg_type, marshal_value, type_size_abi, unmarshal_value};
+use crate::layout::{
+    array_elem_stride, encode_direct_arg, is_direct_arg_type, marshal_value, type_size_abi,
+    unmarshal_value, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
+};
 use crate::lower::{compile_function, RuntimeImports};
 use crate::runtime::JitHostState;
-use crate::trampoline::{call_dispatch, read_trap_span, with_scoped_host, DispatchTable};
+use crate::trampoline::{
+    call_dispatch, read_trap_span, with_scoped_host, AlignedBuf, DispatchTable, PinnedCodeGen,
+};
 
 /// Static verification policy applied when compiling or hot-swapping MIR functions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,33 +126,99 @@ pub struct SwapReport {
     pub verify_time: Duration,
     /// Time spent lowering, compiling, and finalizing native code with Cranelift.
     pub compile_time: Duration,
-    /// Time spent atomically updating the dispatch table.
+    /// Time spent publishing the new epoch snapshot.
     pub swap_time: Duration,
     /// End-to-end swap latency (`verify + compile + swap`).
     pub total_time: Duration,
 }
 
-/// Live Cranelift JIT session with an indirect function dispatch table enabling
-/// transactional single-function hot-swapping in `<20 ms` while keeping globals
-/// and runtime state intact.
+/// Safe host-side argument supporting native 64-bit `Type::Slice` values
+/// (`{ ptr: *mut T, len: u64 }`, 16 B, align 8) and structs containing slices
+/// without exposing raw pointers in the public API.
+#[derive(Clone, Debug)]
+pub enum HostArg {
+    /// Any standard `slime_vm::Value`.
+    Value(Value),
+    /// Contiguous typed slice backed by host-managed 8-byte aligned storage.
+    Slice {
+        /// Element MIR type.
+        elem_ty: Type,
+        /// Element values (updated in place after a successful call for `mutable: true` slices).
+        elems: Vec<Value>,
+    },
+    /// Struct whose fields may include slices or nested structs.
+    Struct {
+        /// Struct definition ID in the active module.
+        id: StructId,
+        /// Ordered field values matching `StructDef::fields`.
+        fields: Vec<HostArg>,
+    },
+}
+
+/// Immutable compiled code snapshot for a single hot-swap generation.
+///
+/// Every slot in `dispatch` points exclusively into one of the `Arc<PinnedCodeGen>`
+/// bundles stored in `modules`, so holding a [`PinnedEpoch`] keeps all reachable
+/// executable pages alive for the full duration of any in-flight call.
+struct CodeEpoch {
+    generation: u64,
+    module: Arc<Module>,
+    dispatch: DispatchTable,
+    /// Deduplicated set of code bundles referenced by `slot_owners`.
+    modules: Vec<Arc<PinnedCodeGen>>,
+    /// Maps each `FuncId` index to its owning entry in `modules`.
+    slot_owners: Vec<usize>,
+}
+
+/// Thread-safe handle pinning a consistent [`CodeEpoch`] across in-flight calls
+/// (including concurrent worker threads and re-entrant callbacks).
+///
+/// Dropping the last `PinnedEpoch` referencing a retired code bundle automatically
+/// reclaims its executable JIT memory pages.
+#[derive(Clone)]
+pub struct PinnedEpoch {
+    inner: Arc<CodeEpoch>,
+}
+
+impl PinnedEpoch {
+    /// Returns the monotonic hot-swap generation ID pinned by this handle.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
+    /// Returns the number of distinct compiled code bundles retained by this epoch.
+    pub fn module_count(&self) -> usize {
+        self.inner.modules.len()
+    }
+
+    /// Returns a weak reference to the code bundle currently backing `func_id`.
+    pub fn func_module_weak(&self, func_id: FuncId) -> Option<Weak<PinnedCodeGen>> {
+        let owner = *self.inner.slot_owners.get(func_id.index())?;
+        self.inner.modules.get(owner).map(Arc::downgrade)
+    }
+
+    /// Returns the current strong reference count of the underlying epoch snapshot.
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+}
+
+/// Live Cranelift JIT session with epoch-pinned indirect dispatch enabling
+/// transactional single-function hot-swapping in `<20 ms` while keeping globals,
+/// runtime state, and in-flight calls completely safe and intact.
 pub struct LiveSession {
     options: JitOptions,
     isa: OwnedTargetIsa,
-    dispatch: DispatchTable,
     host: JitHostState,
-    /// Retained finalized `JITModule` instances referenced by active dispatch slots.
-    modules: Vec<Option<JITModule>>,
-    /// Maps each `FuncId` index to the owning slot in `self.modules`.
-    func_owner: Vec<usize>,
+    /// Active immutable dispatch epoch; cloned on entry to every call.
+    epoch: Arc<CodeEpoch>,
     /// Reusable Cranelift function builder context across hot-swaps.
     fb_ctx: FunctionBuilderContext,
-    /// Monotonic swap counter (0 = initial compile).
-    generation: u64,
 }
 
 impl LiveSession {
     /// Verifies and JIT-compiles every function in `module`, installing finalized
-    /// machine code pointers into the live indirect dispatch table.
+    /// machine code pointers into epoch `0`.
     pub fn new(mut module: Module, options: JitOptions) -> Result<Self, CraneliftError> {
         verify_module_with_mode(&mut module, options.verify_mode)?;
 
@@ -179,26 +254,54 @@ impl LiveSession {
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
+        let pinned = Arc::new(PinnedCodeGen::new(jit, 0));
+        let epoch = Arc::new(CodeEpoch {
+            generation: 0,
+            module: module_arc,
+            dispatch,
+            modules: vec![pinned],
+            slot_owners: vec![0; func_count],
+        });
+
         Ok(Self {
             options,
             isa,
-            dispatch,
             host,
-            modules: vec![Some(jit)],
-            func_owner: vec![0; func_count],
+            epoch,
             fb_ctx,
-            generation: 0,
         })
     }
 
     /// Returns the currently active verified MIR module.
     pub fn module(&self) -> &Module {
-        &self.host.module
+        &self.epoch.module
     }
 
     /// Returns the current swap generation (`0` before any hot-swap).
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.epoch.generation
+    }
+
+    /// Pins and returns an immutable snapshot of the currently active code epoch.
+    ///
+    /// In-flight calls holding this [`PinnedEpoch`] remain safe across concurrent
+    /// or re-entrant [`Self::hot_swap_function`] calls.
+    pub fn pin_epoch(&self) -> PinnedEpoch {
+        PinnedEpoch {
+            inner: Arc::clone(&self.epoch),
+        }
+    }
+
+    /// Returns the number of distinct compiled code bundles in the active epoch.
+    pub fn active_module_count(&self) -> usize {
+        self.epoch.modules.len()
+    }
+
+    /// Returns a weak handle to the active code bundle owning `func_id`.
+    /// Useful for verifying retired code is reclaimed once all pinned epochs drop.
+    pub fn epoch_module_weak(&self, func_id: FuncId) -> Option<Weak<PinnedCodeGen>> {
+        let owner = *self.epoch.slot_owners.get(func_id.index())?;
+        self.epoch.modules.get(owner).map(Arc::downgrade)
     }
 
     /// Returns total allocation events observed by the host runtime.
@@ -231,12 +334,13 @@ impl LiveSession {
     /// Atomically recompiles and hot-swaps a single function matched by `candidate.id`.
     ///
     /// Transactional safety: if signature checking, MIR verification, or Cranelift
-    /// compilation fails, the previously active function and live state remain
-    /// completely untouched.
+    /// compilation fails, the previously active epoch and live state remain
+    /// completely untouched. Any previously pinned [`PinnedEpoch`] continues to
+    /// execute its prior consistent code generation until dropped.
     pub fn hot_swap_function(&mut self, candidate: Function) -> Result<SwapReport, CraneliftError> {
         let fid = candidate.id;
         let existing = self
-            .host
+            .epoch
             .module
             .functions
             .get(fid.index())
@@ -257,7 +361,7 @@ impl LiveSession {
         mut candidate: Function,
     ) -> Result<SwapReport, CraneliftError> {
         let fid = self
-            .host
+            .epoch
             .module
             .func_by_name(name)
             .map(|f| f.id)
@@ -273,7 +377,7 @@ impl LiveSession {
 
         // Enforce exact ABI signature compatibility before verification/compilation.
         let expected_sig = self
-            .host
+            .epoch
             .module
             .func_sig(fid)
             .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", fid)))?;
@@ -296,7 +400,7 @@ impl LiveSession {
         }
 
         // Verify on a cloned module so any failure leaves active state untouched.
-        let mut candidate_mod = (*self.host.module).clone();
+        let mut candidate_mod = (*self.epoch.module).clone();
         candidate_mod.functions[fid.index()] = candidate;
         verify_module_with_mode(&mut candidate_mod, self.options.verify_mode)?;
         let verify_time = verify_start.elapsed();
@@ -319,32 +423,58 @@ impl LiveSession {
         let code_ptr = jit.get_finalized_function(cl_fid);
         let compile_time = compile_start.elapsed();
 
-        // Commit new module metadata and atomically swap dispatch slot.
+        // Build a brand-new immutable epoch retaining only still-referenced code bundles.
         let swap_start = Instant::now();
+        let next_gen = self.epoch.generation + 1;
         let func_name = candidate_mod.functions[fid.index()].name.clone();
-        self.host.module = Arc::new(candidate_mod);
+        let module_arc = Arc::new(candidate_mod);
 
-        let new_owner = self.modules.len();
-        self.modules.push(Some(jit));
-        let old_owner = self.func_owner[fid.index()];
-        self.func_owner[fid.index()] = new_owner;
-        self.dispatch.store(fid, code_ptr);
-        self.generation += 1;
+        let func_count = module_arc.functions.len();
+        let new_dispatch = DispatchTable::new(func_count);
+        let mut new_modules: Vec<Arc<PinnedCodeGen>> = Vec::new();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; self.epoch.modules.len()];
+        let mut new_slot_owners = Vec::with_capacity(func_count);
 
-        // Reclaim any old JITModule no longer referenced by any dispatch slot.
-        // Because `swap_at_id` holds `&mut self`, no JIT call is active on the stack.
-        if old_owner != new_owner && !self.func_owner.contains(&old_owner) {
-            if let Some(slot) = self.modules.get_mut(old_owner) {
-                *slot = None;
+        for i in 0..func_count {
+            if i == fid.index() {
+                new_dispatch.store(FuncId(i as u32), code_ptr);
+                new_slot_owners.push(usize::MAX); // Patched right below.
+            } else {
+                let prev_ptr = self.epoch.dispatch.load(FuncId(i as u32)) as *const u8;
+                new_dispatch.store(FuncId(i as u32), prev_ptr);
+                let old_owner = self.epoch.slot_owners[i];
+                let mapped = match old_to_new[old_owner] {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = new_modules.len();
+                        new_modules.push(Arc::clone(&self.epoch.modules[old_owner]));
+                        old_to_new[old_owner] = Some(idx);
+                        idx
+                    }
+                };
+                new_slot_owners.push(mapped);
             }
         }
+        let fresh_idx = new_modules.len();
+        new_modules.push(Arc::new(PinnedCodeGen::new(jit, next_gen)));
+        new_slot_owners[fid.index()] = fresh_idx;
+
+        let new_epoch = Arc::new(CodeEpoch {
+            generation: next_gen,
+            module: Arc::clone(&module_arc),
+            dispatch: new_dispatch,
+            modules: new_modules,
+            slot_owners: new_slot_owners,
+        });
+        self.epoch = new_epoch;
+        self.host.module = module_arc;
         let swap_time = swap_start.elapsed();
         let total_time = total_start.elapsed();
 
         Ok(SwapReport {
             func_id: fid,
             func_name,
-            generation: self.generation,
+            generation: next_gen,
             verify_time,
             compile_time,
             swap_time,
@@ -366,7 +496,7 @@ impl LiveSession {
         caps: &mut dyn CapabilityProvider,
     ) -> Result<Value, CraneliftError> {
         let fid = self
-            .host
+            .epoch
             .module
             .func_by_name(name)
             .map(|f| f.id)
@@ -374,16 +504,72 @@ impl LiveSession {
         self.call(fid, args, caps)
     }
 
-    /// Calls a compiled function by `FuncId` through the live indirect dispatch table.
+    /// Calls a compiled function by `FuncId`, pinning the currently active epoch
+    /// for the entire duration of the call.
     pub fn call(
         &mut self,
         func_id: FuncId,
         args: Vec<Value>,
         caps: &mut dyn CapabilityProvider,
     ) -> Result<Value, CraneliftError> {
-        let func = self
-            .host
-            .module
+        let epoch = self.pin_epoch();
+        self.call_in_epoch(&epoch, func_id, args, caps)
+    }
+
+    /// Calls a compiled function against an explicitly pinned [`PinnedEpoch`],
+    /// preserving the epoch's consistent code and module metadata even if newer
+    /// hot-swaps have already been published.
+    pub fn call_in_epoch(
+        &mut self,
+        epoch: &PinnedEpoch,
+        func_id: FuncId,
+        args: Vec<Value>,
+        caps: &mut dyn CapabilityProvider,
+    ) -> Result<Value, CraneliftError> {
+        let prev_host_mod = Arc::clone(&self.host.module);
+        self.host.module = Arc::clone(&epoch.inner.module);
+        let res = invoke_on_host(
+            &mut self.host,
+            &epoch.inner,
+            self.options.max_call_depth,
+            func_id,
+            args,
+            caps,
+        );
+        self.host.module = prev_host_mod;
+        res
+    }
+
+    /// Executes a stateless function concurrently on any thread using a fresh
+    /// thread-local [`JitHostState`] bound strictly to `epoch`.
+    ///
+    /// Multiple OS threads can invoke this simultaneously against a pinned old
+    /// epoch while the owning thread performs live hot-swaps without risking
+    /// use-after-free or mixed code generations.
+    pub fn invoke_stateless_in_epoch(
+        epoch: &PinnedEpoch,
+        max_call_depth: u32,
+        func_id: FuncId,
+        args: Vec<Value>,
+    ) -> Result<Value, CraneliftError> {
+        let mut host =
+            JitHostState::new(Arc::clone(&epoch.inner.module)).map_err(CraneliftError::Compile)?;
+        let mut caps = NullCapabilities;
+        invoke_on_host(&mut host, &epoch.inner, max_call_depth, func_id, args, &mut caps)
+    }
+
+    /// Calls a compiled function supporting native 64-bit `Type::Slice` values
+    /// (`{ ptr: *mut T, len: u64 }`, 16 B, align 8) and structs containing slices.
+    /// Mutable slices are written back into `args` on success.
+    pub fn call_with_host_args(
+        &mut self,
+        func_id: FuncId,
+        args: &mut [HostArg],
+        caps: &mut dyn CapabilityProvider,
+    ) -> Result<Value, CraneliftError> {
+        let epoch = self.pin_epoch();
+        let module = Arc::clone(&epoch.inner.module);
+        let func = module
             .functions
             .get(func_id.index())
             .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
@@ -395,32 +581,43 @@ impl LiveSession {
                 args.len()
             )));
         }
-        let param_tys: Vec<_> = func.locals.iter().take(func.param_count).map(|l| l.ty.clone()).collect();
+        let param_tys: Vec<_> = func
+            .locals
+            .iter()
+            .take(func.param_count)
+            .map(|l| l.ty.clone())
+            .collect();
         let ret_ty = func.ret_ty.clone();
-        let module = Arc::clone(&self.host.module);
 
-        let mut raw_args = Vec::with_capacity(args.len());
-        let mut agg_bufs: Vec<Vec<u8>> = Vec::new();
         let mut arg_table_ids: Vec<u64> = Vec::new();
-        for (ty, val) in param_tys.iter().zip(args.iter()) {
+        let mut slice_backings: Vec<(usize, Type, AlignedBuf, bool, Vec<usize>)> = Vec::new();
+        let mut header_bufs: Vec<AlignedBuf> = Vec::new();
+        let mut raw_args: Vec<u64> = Vec::with_capacity(args.len());
+
+        for (pi, (ty, arg)) in param_tys.iter().zip(args.iter()).enumerate() {
             if is_direct_arg_type(ty) {
+                let HostArg::Value(val) = arg else {
+                    self.host.release_tables(&arg_table_ids);
+                    return Err(CraneliftError::Compile(format!(
+                        "direct param {} ({:?}) requires HostArg::Value",
+                        pi, ty
+                    )));
+                };
                 let raw = match (ty, val) {
-                    (slime_mir::Type::Table(_), Value::Table(tbl)) => {
-                        match self.host.register_table(tbl) {
-                            Ok(id) => {
-                                arg_table_ids.push(id);
-                                id
-                            }
-                            Err(code) => {
-                                self.host.release_tables(&arg_table_ids);
-                                return Err(CraneliftError::Trap {
-                                    code,
-                                    message: format!("invalid input table id {}", tbl.table_id),
-                                    span: Span::synthetic(),
-                                });
-                            }
+                    (Type::Table(_), Value::Table(tbl)) => match self.host.register_table(tbl) {
+                        Ok(id) => {
+                            arg_table_ids.push(id);
+                            id
                         }
-                    }
+                        Err(code) => {
+                            self.host.release_tables(&arg_table_ids);
+                            return Err(CraneliftError::Trap {
+                                code,
+                                message: format!("invalid input table id {}", tbl.table_id),
+                                span: Span::synthetic(),
+                            });
+                        }
+                    },
                     _ => encode_direct_arg(ty, val).map_err(|code| {
                         self.host.release_tables(&arg_table_ids);
                         CraneliftError::Trap {
@@ -436,29 +633,24 @@ impl LiveSession {
                     self.host.release_tables(&arg_table_ids);
                     CraneliftError::Compile(e)
                 })? as usize;
-                let mut buf = vec![0u8; sz.max(1)];
-                if let Err(code) = marshal_value(&module, ty, val, &mut buf[..sz], &mut |tbl| {
-                    let id = self.host.register_table(tbl)?;
-                    arg_table_ids.push(id);
-                    Ok(id)
-                }) {
+                let mut buf = AlignedBuf::new_zeroed(sz);
+                let path = vec![pi];
+                if let Err(err) = marshal_host_arg(
+                    &mut self.host,
+                    &module,
+                    ty,
+                    arg,
+                    buf.as_bytes_mut(),
+                    &path,
+                    &mut arg_table_ids,
+                    &mut slice_backings,
+                ) {
                     self.host.release_tables(&arg_table_ids);
-                    return Err(CraneliftError::Trap {
-                        code,
-                        message: format!("failed to marshal aggregate argument for {:?}", ty),
-                        span: Span::synthetic(),
-                    });
+                    return Err(err);
                 }
-                agg_bufs.push(buf);
-                raw_args.push(0); // Patched below once `agg_bufs` stops reallocating.
-            }
-        }
-        // Populate aggregate pointers after `agg_bufs` has its final capacity.
-        let mut agg_idx = 0usize;
-        for (slot, ty) in raw_args.iter_mut().zip(param_tys.iter()) {
-            if !is_direct_arg_type(ty) {
-                *slot = agg_bufs[agg_idx].as_ptr() as u64;
-                agg_idx += 1;
+                let ptr = buf.as_mut_ptr() as u64;
+                header_bufs.push(buf);
+                raw_args.push(ptr);
             }
         }
 
@@ -466,22 +658,19 @@ impl LiveSession {
             self.host.release_tables(&arg_table_ids);
             CraneliftError::Compile(e)
         })? as usize;
-        let mut ret_buf = vec![0u8; ret_sz.max(1)];
-        let ret_slice = if ret_sz == 0 {
-            &mut ret_buf[..0]
-        } else {
-            &mut ret_buf[..ret_sz]
-        };
+        let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
 
+        let prev_host_mod = Arc::clone(&self.host.module);
+        self.host.module = Arc::clone(&module);
         let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
         let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
             self.host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
-                &self.dispatch,
+                &epoch.inner.dispatch,
                 &mut self.host,
                 self.options.max_call_depth,
                 |ctx_ptr| {
-                    let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_slice);
+                    let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_buf.as_bytes_mut());
                     (st, read_trap_span(ctx_ptr))
                 },
             );
@@ -489,9 +678,11 @@ impl LiveSession {
             res
         });
         self.host.caps_slot = caps_slot;
-
-        // Flush any pending `TableGetMut` writebacks before decoding return value or exiting.
         let flush_res = self.host.end_invocation();
+        self.host.module = prev_host_mod;
+
+        // Keep `header_bufs` and `slice_backings` alive strictly past `call_dispatch`.
+        drop(header_bufs);
 
         if status != 0 {
             self.host.release_tables(&arg_table_ids);
@@ -511,7 +702,47 @@ impl LiveSession {
             });
         }
 
-        let decoded = unmarshal_value(&self.host.module, &ret_ty, ret_slice, &|id| {
+        // Write back mutated elements for any `mutable: true` slice parameters/fields.
+        for (_, elem_ty, backing, mutable, path) in slice_backings {
+            if !mutable {
+                continue;
+            }
+            let Some(target) = lookup_host_arg_mut(args, &path) else {
+                continue;
+            };
+            if let HostArg::Slice { elems, .. } = target {
+                let Some(stride) = array_elem_stride(&module, &elem_ty) else {
+                    self.host.release_tables(&arg_table_ids);
+                    return Err(CraneliftError::Compile("invalid slice stride".into()));
+                };
+                let esize = type_size_abi(&module, &elem_ty).map_err(|e| {
+                    self.host.release_tables(&arg_table_ids);
+                    CraneliftError::Compile(e)
+                })? as usize;
+                let bytes = backing.as_bytes();
+                for (i, slot) in elems.iter_mut().enumerate() {
+                    let start = i * (stride as usize);
+                    let end = start + esize;
+                    let slice = bytes.get(start..end).ok_or_else(|| {
+                        self.host.release_tables(&arg_table_ids);
+                        CraneliftError::Compile("slice writeback out of bounds".into())
+                    })?;
+                    *slot = unmarshal_value(&module, &elem_ty, slice, &|id| {
+                        self.host.fetch_table(id)
+                    })
+                    .map_err(|code| {
+                        self.host.release_tables(&arg_table_ids);
+                        CraneliftError::Trap {
+                            code,
+                            message: "failed to decode slice writeback".into(),
+                            span: Span::synthetic(),
+                        }
+                    })?;
+                }
+            }
+        }
+
+        let decoded = unmarshal_value(&module, &ret_ty, ret_buf.as_bytes(), &|id| {
             self.host.fetch_table(id)
         })
         .map_err(|code| CraneliftError::Trap {
@@ -522,6 +753,280 @@ impl LiveSession {
         self.host.release_tables(&arg_table_ids);
         decoded
     }
+}
+
+type SliceBackingList = Vec<(usize, Type, AlignedBuf, bool, Vec<usize>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn marshal_host_arg(
+    host: &mut JitHostState,
+    module: &Module,
+    ty: &Type,
+    arg: &HostArg,
+    dst: &mut [u8],
+    path: &[usize],
+    arg_table_ids: &mut Vec<u64>,
+    slice_backings: &mut SliceBackingList,
+) -> Result<(), CraneliftError> {
+    match (ty, arg) {
+        (Type::Slice { mutable, elem }, HostArg::Slice { elem_ty, elems }) => {
+            if elem.as_ref() != elem_ty {
+                return Err(CraneliftError::Compile(format!(
+                    "slice element type mismatch: expected {:?}, found {:?}",
+                    elem, elem_ty
+                )));
+            }
+            if dst.len() < NATIVE_SLICE_SIZE as usize {
+                return Err(CraneliftError::Compile("slice destination buffer too small".into()));
+            }
+            let stride = array_elem_stride(module, elem_ty)
+                .ok_or_else(|| CraneliftError::Compile("invalid slice element stride".into()))?;
+            let esize = type_size_abi(module, elem_ty).map_err(CraneliftError::Compile)? as usize;
+            let total = (stride as usize)
+                .checked_mul(elems.len())
+                .ok_or_else(|| CraneliftError::Compile("slice backing byte size overflow".into()))?;
+            let mut backing = AlignedBuf::new_zeroed(total);
+            {
+                let bytes = backing.as_bytes_mut();
+                for (i, ev) in elems.iter().enumerate() {
+                    let start = i * (stride as usize);
+                    let end = start + esize;
+                    let slot = bytes.get_mut(start..end).ok_or_else(|| {
+                        CraneliftError::Compile("slice backing write out of bounds".into())
+                    })?;
+                    marshal_value(module, elem_ty, ev, slot, &mut |tbl| {
+                        let id = host.register_table(tbl)?;
+                        arg_table_ids.push(id);
+                        Ok(id)
+                    })
+                    .map_err(|code| CraneliftError::Trap {
+                        code,
+                        message: "failed to marshal slice element".into(),
+                        span: Span::synthetic(),
+                    })?;
+                }
+            }
+            let ptr = if elems.is_empty() {
+                0u64
+            } else {
+                backing.as_mut_ptr() as u64
+            };
+            let len = elems.len() as u64;
+            dst.fill(0);
+            let p_off = NATIVE_SLICE_PTR_OFF as usize;
+            let l_off = NATIVE_SLICE_LEN_OFF as usize;
+            dst[p_off..p_off + 8].copy_from_slice(&ptr.to_ne_bytes());
+            dst[l_off..l_off + 8].copy_from_slice(&len.to_ne_bytes());
+            slice_backings.push((elems.len(), elem_ty.clone(), backing, *mutable, path.to_vec()));
+            Ok(())
+        }
+        (Type::Struct(sid), HostArg::Struct { id, fields }) if sid == id => {
+            let def = module
+                .structs
+                .get(sid.index())
+                .ok_or_else(|| CraneliftError::Compile(format!("unknown struct {:?}", sid)))?;
+            let layout = compute_struct_layout(module, *sid, LayoutRule::Abi)
+                .ok_or_else(|| CraneliftError::Compile(format!("invalid struct layout {:?}", sid)))?;
+            if fields.len() != def.fields.len() {
+                return Err(CraneliftError::Compile(format!(
+                    "struct `{}` field count mismatch: expected {}, got {}",
+                    def.name,
+                    def.fields.len(),
+                    fields.len()
+                )));
+            }
+            dst.fill(0);
+            for (fi, ((fd, fl), fv)) in def
+                .fields
+                .iter()
+                .zip(layout.fields.iter())
+                .zip(fields.iter())
+                .enumerate()
+            {
+                let start = fl.offset as usize;
+                let end = start + fl.size as usize;
+                let slot = dst
+                    .get_mut(start..end)
+                    .ok_or_else(|| CraneliftError::Compile("struct field slice out of bounds".into()))?;
+                let mut child_path = path.to_vec();
+                child_path.push(fi);
+                marshal_host_arg(
+                    host,
+                    module,
+                    &fd.ty,
+                    fv,
+                    slot,
+                    &child_path,
+                    arg_table_ids,
+                    slice_backings,
+                )?;
+            }
+            Ok(())
+        }
+        (_, HostArg::Value(val)) => marshal_value(module, ty, val, dst, &mut |tbl| {
+            let id = host.register_table(tbl)?;
+            arg_table_ids.push(id);
+            Ok(id)
+        })
+        .map_err(|code| CraneliftError::Trap {
+            code,
+            message: format!("failed to marshal argument for {:?}", ty),
+            span: Span::synthetic(),
+        }),
+        _ => Err(CraneliftError::Compile(format!(
+            "host arg does not match expected type {:?}",
+            ty
+        ))),
+    }
+}
+
+fn lookup_host_arg_mut<'a>(args: &'a mut [HostArg], path: &[usize]) -> Option<&'a mut HostArg> {
+    let (&first, rest) = path.split_first()?;
+    let mut cur = args.get_mut(first)?;
+    for &idx in rest {
+        match cur {
+            HostArg::Struct { fields, .. } => cur = fields.get_mut(idx)?,
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn invoke_on_host(
+    host: &mut JitHostState,
+    epoch: &CodeEpoch,
+    max_call_depth: u32,
+    func_id: FuncId,
+    args: Vec<Value>,
+    caps: &mut dyn CapabilityProvider,
+) -> Result<Value, CraneliftError> {
+    let module = Arc::clone(&epoch.module);
+    let func = module
+        .functions
+        .get(func_id.index())
+        .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
+    if args.len() != func.param_count {
+        return Err(CraneliftError::Compile(format!(
+            "function `{}` expects {} args, got {}",
+            func.name,
+            func.param_count,
+            args.len()
+        )));
+    }
+    let param_tys: Vec<_> = func
+        .locals
+        .iter()
+        .take(func.param_count)
+        .map(|l| l.ty.clone())
+        .collect();
+    let ret_ty = func.ret_ty.clone();
+
+    let mut raw_args = Vec::with_capacity(args.len());
+    let mut agg_bufs: Vec<AlignedBuf> = Vec::new();
+    let mut arg_table_ids: Vec<u64> = Vec::new();
+    for (ty, val) in param_tys.iter().zip(args.iter()) {
+        if is_direct_arg_type(ty) {
+            let raw = match (ty, val) {
+                (Type::Table(_), Value::Table(tbl)) => match host.register_table(tbl) {
+                    Ok(id) => {
+                        arg_table_ids.push(id);
+                        id
+                    }
+                    Err(code) => {
+                        host.release_tables(&arg_table_ids);
+                        return Err(CraneliftError::Trap {
+                            code,
+                            message: format!("invalid input table id {}", tbl.table_id),
+                            span: Span::synthetic(),
+                        });
+                    }
+                },
+                _ => encode_direct_arg(ty, val).map_err(|code| {
+                    host.release_tables(&arg_table_ids);
+                    CraneliftError::Trap {
+                        code,
+                        message: format!("failed to encode argument for {:?}", ty),
+                        span: Span::synthetic(),
+                    }
+                })?,
+            };
+            raw_args.push(raw);
+        } else {
+            let sz = type_size_abi(&module, ty).map_err(|e| {
+                host.release_tables(&arg_table_ids);
+                CraneliftError::Compile(e)
+            })? as usize;
+            let mut buf = AlignedBuf::new_zeroed(sz);
+            if let Err(code) = marshal_value(&module, ty, val, buf.as_bytes_mut(), &mut |tbl| {
+                let id = host.register_table(tbl)?;
+                arg_table_ids.push(id);
+                Ok(id)
+            }) {
+                host.release_tables(&arg_table_ids);
+                return Err(CraneliftError::Trap {
+                    code,
+                    message: format!("failed to marshal aggregate argument for {:?}", ty),
+                    span: Span::synthetic(),
+                });
+            }
+            let ptr = buf.as_mut_ptr() as u64;
+            agg_bufs.push(buf);
+            raw_args.push(ptr);
+        }
+    }
+
+    let ret_sz = type_size_abi(&module, &ret_ty).map_err(|e| {
+        host.release_tables(&arg_table_ids);
+        CraneliftError::Compile(e)
+    })? as usize;
+    let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
+
+    let mut caps_slot = std::mem::take(&mut host.caps_slot);
+    let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
+        host.caps_slot = std::mem::take(installed);
+        let res = with_scoped_host(&epoch.dispatch, host, max_call_depth, |ctx_ptr| {
+            let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_buf.as_bytes_mut());
+            (st, read_trap_span(ctx_ptr))
+        });
+        *installed = std::mem::take(&mut host.caps_slot);
+        res
+    });
+    host.caps_slot = caps_slot;
+
+    // Keep `agg_bufs` alive strictly past `call_dispatch`.
+    drop(agg_bufs);
+
+    // Flush any pending `TableGetMut` writebacks before decoding return value or exiting.
+    let flush_res = host.end_invocation();
+
+    if status != 0 {
+        host.release_tables(&arg_table_ids);
+        let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+        return Err(CraneliftError::Trap {
+            code,
+            message: code.as_str().to_string(),
+            span: trap_span,
+        });
+    }
+    if let Err(code) = flush_res {
+        host.release_tables(&arg_table_ids);
+        return Err(CraneliftError::Trap {
+            code,
+            message: code.as_str().to_string(),
+            span: Span::synthetic(),
+        });
+    }
+
+    let decoded = unmarshal_value(&module, &ret_ty, ret_buf.as_bytes(), &|id| {
+        host.fetch_table(id)
+    })
+    .map_err(|code| CraneliftError::Trap {
+        code,
+        message: format!("failed to decode return value for {:?}", ret_ty),
+        span: Span::synthetic(),
+    });
+    host.release_tables(&arg_table_ids);
+    decoded
 }
 
 fn verify_module_with_mode(module: &mut Module, mode: VerifyMode) -> Result<(), CraneliftError> {
@@ -557,4 +1062,83 @@ fn new_jit_module(isa: OwnedTargetIsa) -> Result<JITModule, CraneliftError> {
         builder.symbol(name, ptr);
     }
     Ok(JITModule::new(builder))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_mir::{Operand, Place, Rvalue, Statement, Terminator};
+
+    #[test]
+    fn slice_header_guards_overflow_len_and_null_base() {
+        let sp = Span::new(0, 1, 2);
+        let mut m = Module::new("slice_guards");
+
+        let mut get_len = Function::new("get_len", Type::U32, sp);
+        let ps = get_len.add_param(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::I32),
+            },
+            false,
+            sp,
+        );
+        let out = get_len.add_local("out", Type::U32, false, sp);
+        let b0 = get_len.add_block();
+        get_len.block_mut(b0).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Len(Place::local(ps)),
+            span: sp,
+        });
+        get_len.block_mut(b0).set_term(Terminator::Return {
+            value: Operand::copy_local(out),
+            span: sp,
+        });
+        let len_fid = m.add_function(get_len);
+
+        let mut read_at = Function::new("read_at", Type::I32, sp);
+        let ps2 = read_at.add_param(
+            "s",
+            Type::Slice {
+                mutable: false,
+                elem: Box::new(Type::I32),
+            },
+            false,
+            sp,
+        );
+        let idx = read_at.add_param("idx", Type::U32, false, sp);
+        let b0 = read_at.add_block();
+        read_at.block_mut(b0).set_term(Terminator::Return {
+            value: Operand::Copy(Place::local(ps2).index(idx)),
+            span: sp,
+        });
+        let read_fid = m.add_function(read_at);
+
+        let mut session = match LiveSession::new(m, JitOptions::default()) {
+            Ok(s) => s,
+            Err(e) => panic!("compile failed: {}", e),
+        };
+
+        // Header with len = u32::MAX + 1 must trap IntegerOverflow on Rvalue::Len.
+        let mut ovf_hdr = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
+        let l_off = NATIVE_SLICE_LEN_OFF as usize;
+        ovf_hdr.as_bytes_mut()[l_off..l_off + 8]
+            .copy_from_slice(&((u32::MAX as u64) + 1).to_ne_bytes());
+        let mut ret4 = [0u8; 4];
+        let raw_args = [ovf_hdr.as_mut_ptr() as u64];
+        let st = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx_ptr| {
+            call_dispatch(ctx_ptr, len_fid.0, &raw_args, &mut ret4)
+        });
+        assert_eq!(st, TrapCode::IntegerOverflow as u32);
+
+        // Header with null ptr and len = 4 must trap OutOfBounds before dereferencing.
+        let mut null_hdr = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
+        null_hdr.as_bytes_mut()[l_off..l_off + 8].copy_from_slice(&4u64.to_ne_bytes());
+        let read_args = [null_hdr.as_mut_ptr() as u64, 0u64];
+        let st2 = with_scoped_host(&session.epoch.dispatch, &mut session.host, 64, |ctx_ptr| {
+            call_dispatch(ctx_ptr, read_fid.0, &read_args, &mut ret4)
+        });
+        assert_eq!(st2, TrapCode::OutOfBounds as u32);
+    }
 }

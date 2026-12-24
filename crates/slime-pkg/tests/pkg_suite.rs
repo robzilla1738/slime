@@ -1,0 +1,412 @@
+//! Comprehensive test suite for Ticket 06 (`slime-pkg`) and §8 Type Projections.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use slime_lower::BuildProfile;
+use slime_mir::verify_all;
+use slime_pkg::{
+    compile_package, compile_workspace, find_shortest_cycle, resolve_package_graph, sha256_hex,
+    CompilePkgOptions, Lockfile, TargetKind, PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,
+};
+use slime_vm::{Value, Vm};
+
+fn temp_ws(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("slime_pkg_{label}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp ws");
+    dir
+}
+
+fn write_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, contents).expect("write file");
+}
+
+#[test]
+fn sha256_matches_fips_180_4_vector() {
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn diamond_dependency_symlink_alias_disambiguation_and_vm_exec() {
+    let ws = temp_ws("diamond");
+    // shared_core
+    write_file(
+        &ws.join("shared_core/slime.toml"),
+        "[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &ws.join("shared_core/src/lib.slime"),
+        "fn secret_bias() -> i32 { 3 }\npub fn core_scale(x: i32) -> i32 { x * 2 + secret_bias() }\n",
+    );
+
+    // Symlink pointing to shared_core so right depends via symlink (tests canonicalization!).
+    let shared_link = ws.join("shared_core_link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.join("shared_core"), &shared_link).expect("symlink");
+
+    // left -> shared_core, exports `parse`
+    write_file(
+        &ws.join("left/slime.toml"),
+        "[package]\nname = \"left\"\nversion = \"0.1.0\"\n[dependencies]\nshared_core = { path = \"../shared_core\" }\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &ws.join("left/src/lib.slime"),
+        "use shared_core.core_scale\npub fn parse(x: i32) -> i32 { core_scale(x) + 10 }\n",
+    );
+
+    // right -> shared_core_link, ALSO exports `parse`
+    let right_dep = if shared_link.exists() {
+        "../shared_core_link"
+    } else {
+        "../shared_core"
+    };
+    write_file(
+        &ws.join("right/slime.toml"),
+        &format!(
+            "[package]\nname = \"right\"\nversion = \"0.1.0\"\n[dependencies]\nshared_core = \"{right_dep}\"\n[lib]\npath = \"src/lib.slime\"\n"
+        ),
+    );
+    write_file(
+        &ws.join("right/src/lib.slime"),
+        "use shared_core.{core_scale as scale_fn}\npub fn parse(x: i32) -> i32 { scale_fn(x) + 100 }\n",
+    );
+
+    // app -> left + right, disambiguating `parse` via aliases!
+    write_file(
+        &ws.join("app/slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nleft = \"../left\"\nright = \"../right\"\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &ws.join("app/src/main.slime"),
+        "use left.{parse as parse_left}\nuse right.{parse as parse_right}\npub fn main() -> i32 {\n    parse_left(5) + parse_right(5)\n}\n",
+    );
+
+    let mut compiled = compile_package(
+        &ws.join("app"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile diamond app");
+
+    // Diamond unified: shared_core loaded exactly once!
+    assert_eq!(compiled.graph.packages.len(), 4);
+    verify_all(&mut compiled.mir).expect("verify diamond mir");
+
+    let mut vm = Vm::new(&compiled.mir);
+    // parse_left(5) = (5*2+3)+10 = 23; parse_right(5) = (5*2+3)+100 = 113; sum = 136!
+    assert_eq!(vm.call_by_name("main", Vec::new()), Ok(Value::I32(136)));
+
+    // Generate deterministic slime.lock and verify `--locked --offline` succeeds!
+    let lock_path = ws.join("app/slime.lock");
+    compiled.lockfile.save(&lock_path).expect("save lockfile");
+    let locked_ok = compile_package(
+        &ws.join("app"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    );
+    assert!(locked_ok.is_ok(), "locked offline build must pass: {locked_ok:?}");
+
+    // Tamper with shared_core source and confirm `--locked --offline` rejects naming `shared_core`!
+    write_file(
+        &ws.join("shared_core/src/lib.slime"),
+        "fn secret_bias() -> i32 { 99 }\npub fn core_scale(x: i32) -> i32 { x * 2 + secret_bias() }\n",
+    );
+    let corrupt_errs = compile_package(
+        &ws.join("app"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: true,
+            offline: true,
+        },
+    )
+    .expect_err("corrupt cache must fail --locked");
+    assert!(corrupt_errs.iter().any(|d| d.message.contains("shared_core") && d.message.contains("hash mismatch")));
+
+    // Validate Lockfile parse round-trip determinism.
+    let reparsed = Lockfile::parse(&compiled.lockfile.to_toml()).expect("reparse lockfile");
+    assert_eq!(reparsed, compiled.lockfile);
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn rejects_private_export_ambiguous_import_and_shortest_cycle() {
+    let ws = temp_ws("errors");
+
+    // 1. Private export rejection across BOTH Native and Web targets.
+    write_file(
+        &ws.join("lib_priv/slime.toml"),
+        "[package]\nname = \"lib_priv\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &ws.join("lib_priv/src/lib.slime"),
+        "fn hidden() -> i32 { 1 }\npub fn shown() -> i32 { hidden() }\n",
+    );
+    write_file(
+        &ws.join("bad_priv/slime.toml"),
+        "[package]\nname = \"bad_priv\"\nversion = \"0.1.0\"\n[dependencies]\nlib_priv = \"../lib_priv\"\n",
+    );
+    write_file(
+        &ws.join("bad_priv/src/main.slime"),
+        "use lib_priv.hidden\npub fn main() -> i32 { hidden() }\n",
+    );
+    for target in [TargetKind::Native, TargetKind::Web] {
+        let errs = resolve_package_graph(&ws.join("bad_priv"), target)
+            .expect_err("private import must fail");
+        assert!(errs.iter().any(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0210")));
+    }
+
+    // 2. Ambiguous unaliased import rejection (E0211).
+    write_file(
+        &ws.join("dep_a/slime.toml"),
+        "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&ws.join("dep_a/src/lib.slime"), "pub fn parse() -> i32 { 1 }\n");
+    write_file(
+        &ws.join("dep_b/slime.toml"),
+        "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&ws.join("dep_b/src/lib.slime"), "pub fn parse() -> i32 { 2 }\n");
+    write_file(
+        &ws.join("bad_ambig/slime.toml"),
+        "[package]\nname = \"bad_ambig\"\nversion = \"0.1.0\"\n[dependencies]\ndep_a = \"../dep_a\"\ndep_b = \"../dep_b\"\n",
+    );
+    write_file(
+        &ws.join("bad_ambig/src/main.slime"),
+        "use dep_a.parse\nuse dep_b.parse\npub fn main() -> i32 { parse() }\n",
+    );
+    let ambig = resolve_package_graph(&ws.join("bad_ambig"), TargetKind::Native)
+        .expect_err("ambiguous import must fail");
+    assert!(ambig.iter().any(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0211")));
+
+    // 3. Shortest-path cycle detection (a -> b -> c -> a, E0212).
+    write_file(
+        &ws.join("cyc_a/slime.toml"),
+        "[package]\nname = \"cyc_a\"\nversion = \"0.1.0\"\n[dependencies]\ncyc_b = \"../cyc_b\"\n",
+    );
+    write_file(&ws.join("cyc_a/src/lib.slime"), "pub fn fa() -> i32 { 0 }\n");
+    write_file(
+        &ws.join("cyc_b/slime.toml"),
+        "[package]\nname = \"cyc_b\"\nversion = \"0.1.0\"\n[dependencies]\ncyc_c = \"../cyc_c\"\n",
+    );
+    write_file(&ws.join("cyc_b/src/lib.slime"), "pub fn fb() -> i32 { 0 }\n");
+    write_file(
+        &ws.join("cyc_c/slime.toml"),
+        "[package]\nname = \"cyc_c\"\nversion = \"0.1.0\"\n[dependencies]\ncyc_a = \"../cyc_a\"\n",
+    );
+    write_file(&ws.join("cyc_c/src/lib.slime"), "pub fn fc() -> i32 { 0 }\n");
+    let cyc = resolve_package_graph(&ws.join("cyc_a"), TargetKind::Native)
+        .expect_err("cyclic deps must fail");
+    assert!(cyc.iter().any(|d| d.code.as_ref().is_some_and(|c| c.0 == "E0212")));
+    assert!(cyc.iter().any(|d| d.message.contains("->")));
+
+    // Verify shortest-cycle helper directly on a graph with a 2-cycle and a 4-cycle.
+    let mut g = std::collections::BTreeMap::new();
+    g.insert("a".to_owned(), vec!["b".to_owned(), "x".to_owned()]);
+    g.insert("b".to_owned(), vec!["a".to_owned()]);
+    g.insert("x".to_owned(), vec!["y".to_owned()]);
+    g.insert("y".to_owned(), vec!["z".to_owned()]);
+    g.insert("z".to_owned(), vec!["a".to_owned()]);
+    assert_eq!(
+        find_shortest_cycle(&g),
+        Some(vec!["a".to_owned(), "b".to_owned(), "a".to_owned()])
+    );
+
+    // 4. Missing dependency error names exact missing item.
+    write_file(
+        &ws.join("bad_miss/slime.toml"),
+        "[package]\nname = \"bad_miss\"\nversion = \"0.1.0\"\n[dependencies]\nghost_dep = \"../does_not_exist\"\n",
+    );
+    write_file(&ws.join("bad_miss/src/main.slime"), "pub fn main() -> i32 { 0 }\n");
+    let miss = resolve_package_graph(&ws.join("bad_miss"), TargetKind::Native)
+        .expect_err("missing dep must fail");
+    assert!(miss.iter().any(|d| d.message.contains("ghost_dep")));
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn workspace_two_clients_share_order_policy_and_emit_iface_json() {
+    let ws = temp_ws("workspace");
+    write_file(
+        &ws.join("slime.toml"),
+        "[workspace]\nmembers = [\"cli_client\", \"web_client\"]\n",
+    );
+    write_file(
+        &ws.join("order_policy/slime.toml"),
+        "[package]\nname = \"order_policy\"\nversion = \"0.2.0\"\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &ws.join("order_policy/src/lib.slime"),
+        r#"
+@copy
+pub struct Order {
+    pub id: u64,
+    pub cents: i64,
+}
+
+@copy
+pub enum Decision {
+    Insert,
+    Unchanged,
+    RejectNegative,
+    ReviewConflict,
+}
+
+pub fn decide_cents(existing_cents: i64, incoming_cents: i64) -> i32 {
+    if incoming_cents < 0i64 {
+        return 2
+    }
+    if existing_cents == 0i64 {
+        return 0
+    }
+    if existing_cents == incoming_cents {
+        1
+    } else {
+        3
+    }
+}
+"#,
+    );
+    write_file(
+        &ws.join("cli_client/slime.toml"),
+        "[package]\nname = \"cli_client\"\nversion = \"0.2.0\"\n[dependencies]\norder_policy = \"../order_policy\"\n[[bin]]\nname = \"cli\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &ws.join("cli_client/src/main.slime"),
+        "use order_policy.decide_cents\npub fn check_conflict() -> i32 { decide_cents(1250i64, 1275i64) }\n",
+    );
+    write_file(
+        &ws.join("web_client/slime.toml"),
+        "[package]\nname = \"web_client\"\nversion = \"0.2.0\"\n[dependencies]\norder_policy = \"../order_policy\"\n[target.web.dependencies]\nweb_only = \"../web_only\"\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &ws.join("web_client/src/lib.slime"),
+        "use order_policy.decide_cents\npub fn check_conflict() -> i32 { decide_cents(1250i64, 1275i64) }\n",
+    );
+    write_file(
+        &ws.join("web_only/slime.toml"),
+        "[package]\nname = \"web_only\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(&ws.join("web_only/src/lib.slime"), "pub fn web_tag() -> i32 { 7 }\n");
+
+    let mut native_results = compile_workspace(
+        &ws,
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile native workspace");
+    assert_eq!(native_results.len(), 2);
+    // Native target excludes `web_only` target-specific dep!
+    assert!(!native_results[1].graph.packages.contains_key("web_only"));
+
+    for pkg in &mut native_results {
+        verify_all(&mut pkg.mir).expect("verify client mir");
+        let mut vm = Vm::new(&pkg.mir);
+        assert_eq!(
+            vm.call_by_name("check_conflict", Vec::new()),
+            Ok(Value::I32(3))
+        );
+    }
+
+    // Web target includes `web_only`!
+    let web_pkg = compile_package(
+        &ws.join("web_client"),
+        &CompilePkgOptions {
+            target: TargetKind::Web,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile web_client");
+    assert!(web_pkg.graph.packages.contains_key("web_only"));
+
+    // Verify `.slime.iface.json` and §8 Type Projection JSON via python3 `json.loads`.
+    let iface = &native_results[0].interfaces["order_policy"];
+    assert_eq!(iface.iface_version, PACKAGE_IFACE_VERSION);
+    assert!(iface.types.iter().any(|t| {
+        t.name == "Order"
+            && t.schema_version == TYPE_PROJECTION_VERSION
+            && t.layout_promise == "copy"
+            && t.fields.iter().any(|f| f.stable_id == "order_policy.Order.cents")
+    }));
+    let json = iface.to_json();
+    let py = Command::new("python3")
+        .arg("-c")
+        .arg("import json, sys; d = json.loads(sys.stdin.read()); assert d['iface_version'] == 1; assert any(t['name']=='Order' for t in d['types'])")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(json.as_bytes())?;
+            }
+            child.wait()
+        })
+        .expect("python3 json check");
+    assert!(py.success(), "invalid iface JSON: {json}");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn preserves_utf8_comments_raw_strings_and_rejects_truncated_lock_version() {
+    // 1. Reject 64-bit truncated lock_version = (1 << 32) + 1 = 4294967297!
+    let bad_lock = "lock_version = 4294967297\ntoolchain = \"slime-0.2.0\"\ntarget = \"native\"\n";
+    let err = Lockfile::parse(bad_lock).expect_err("truncated lock_version must be rejected");
+    assert!(err.contains("4294967297"), "unexpected error: {err}");
+
+    // 2. Preserve multi-byte UTF-8, nested block comments, and raw strings during mangling.
+    let ws = temp_ws("utf8_mangle");
+    write_file(
+        &ws.join("dep/slime.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &ws.join("dep/src/lib.slime"),
+        "// café ✓ parse\n/* outer /* inner parse */ parse */\npub fn parse(x: i32) -> i32 {\n    let _s = \"café parse\"\n    let _r = r#\"raw parse\"#\n    x + 1\n}\n",
+    );
+    write_file(
+        &ws.join("app/slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = \"../dep\"\n",
+    );
+    write_file(
+        &ws.join("app/src/main.slime"),
+        "use dep.parse\npub fn main() -> i32 { parse(41) }\n",
+    );
+    let compiled = compile_package(&ws.join("app"), &CompilePkgOptions::default())
+        .expect("compile utf8/raw dep");
+    assert!(compiled.linked_source.contains("// café ✓ parse"));
+    assert!(compiled.linked_source.contains("/* outer /* inner parse */ parse */"));
+    assert!(compiled.linked_source.contains("\"café parse\""));
+    assert!(compiled.linked_source.contains("r#\"raw parse\"#"));
+    assert!(compiled.linked_source.contains("pub fn __pkg_dep__parse"));
+
+    let _ = fs::remove_dir_all(&ws);
+}

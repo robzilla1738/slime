@@ -1,0 +1,302 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use slime_db::SlimeDb;
+use slime_pkg::TargetKind;
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "slime_pkg_inc_{tag}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn setup_workspace(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let root = tmp.path();
+    write_file(
+        &root.join("slime.toml"),
+        "[workspace]\nmembers = [\"packages/base\", \"packages/policy\", \"apps/client\"]\n",
+    );
+
+    let base_slime = root.join("packages/base/src/lib.slime");
+    write_file(
+        &root.join("packages/base/slime.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &base_slime,
+        "fn base_priv(x: i32) -> i32 { x + 1 }\npub fn double(x: i32) -> i32 { base_priv(x) * 2 }\n",
+    );
+
+    let policy_slime = root.join("packages/policy/src/lib.slime");
+    write_file(
+        &root.join("packages/policy/slime.toml"),
+        "[package]\nname = \"policy\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &policy_slime,
+        "use base.{double}\nfn secret_bias() -> i32 { 5 }\npub fn compute(x: i32) -> i32 { double(x) + secret_bias() }\n",
+    );
+
+    let client_slime = root.join("apps/client/src/main.slime");
+    write_file(
+        &root.join("apps/client/slime.toml"),
+        "[package]\nname = \"client\"\nversion = \"0.1.0\"\n\n[dependencies]\npolicy = { path = \"../../packages/policy\" }\n\n[[bin]]\nname = \"client\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &client_slime,
+        "use policy.{compute}\npub fn run() -> i32 { compute(10) }\n",
+    );
+
+    (base_slime, policy_slime, client_slime)
+}
+
+fn diag_fingerprint(db: &SlimeDb) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = Vec::new();
+    for pd in db.workspace_diagnostics() {
+        let mut ds: Vec<(String, String)> = pd
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let code = d.code.map(|c| c.as_str().to_string()).unwrap_or_default();
+                (code, d.message.clone())
+            })
+            .collect();
+        ds.sort();
+        out.push((pd.package, ds));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn sym_fingerprint(db: &SlimeDb) -> Vec<(String, Vec<String>)> {
+    let ws = db.workspace().unwrap();
+    let mut out = Vec::new();
+    for (pkg_name, pkg) in &ws.packages {
+        let key = fs::canonicalize(&pkg.entry_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let fid = db.file_id(&key).unwrap();
+        let mut syms: Vec<String> = db
+            .document_symbols(fid)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        syms.sort();
+        out.push((pkg_name.clone(), syms));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+type DiagFp = Vec<(String, Vec<(String, String)>)>;
+type SymFp = Vec<(String, Vec<String>)>;
+type ColdResult = Result<(DiagFp, SymFp), Vec<(String, String)>>;
+
+fn cold_build_fingerprint(base_txt: &str, policy_txt: &str, client_txt: &str) -> ColdResult {
+    let cold_tmp = TempDir::new("cold");
+    let (cb, cp, cc) = setup_workspace(&cold_tmp);
+    write_file(&cb, base_txt);
+    write_file(&cp, policy_txt);
+    write_file(&cc, client_txt);
+    let mut cold = SlimeDb::new();
+    match cold.load_workspace(cold_tmp.path(), TargetKind::Native) {
+        Ok(_) => Ok((diag_fingerprint(&cold), sym_fingerprint(&cold))),
+        Err(graph_diags) => {
+            let mut codes: Vec<(String, String)> = graph_diags
+                .into_iter()
+                .map(|d| {
+                    let c = d.code.map(|x| x.as_str().to_string()).unwrap_or_default();
+                    (c, d.message)
+                })
+                .collect();
+            codes.sort();
+            Err(codes)
+        }
+    }
+}
+
+#[test]
+fn private_body_vs_public_sig_and_effect_invalidation_plus_overlay_isolation() {
+    let tmp = TempDir::new("invalidation");
+    let (_base_p, policy_p, client_p) = setup_workspace(&tmp);
+    let disk_policy_before = fs::read_to_string(&policy_p).unwrap();
+
+    let mut db = SlimeDb::new();
+    let loaded = db.load_workspace(tmp.path(), TargetKind::Native).unwrap();
+    assert_eq!(loaded.len(), 3);
+
+    // 1. Private function body edit in `policy` -> `client` MUST be reused!
+    let priv_edit = disk_policy_before.replace("secret_bias() -> i32 { 5 }", "secret_bias() -> i32 { 42 }");
+    let r_priv = db.update_overlay(&policy_p, &priv_edit);
+    assert!(!r_priv.pub_iface_changed);
+    assert!(r_priv.private_body_changed);
+    assert!(r_priv.invalidated_dependents.is_empty());
+    assert_eq!(r_priv.reused_dependents, vec!["client"]);
+    // Unsaved overlay must NEVER touch disk!
+    assert_eq!(fs::read_to_string(&policy_p).unwrap(), disk_policy_before);
+
+    // 2. Public signature change in `policy` -> `client` MUST be invalidated!
+    let sig_edit = priv_edit.replace(
+        "pub fn compute(x: i32) -> i32",
+        "pub fn compute(x: i32, bias: i32) -> i32",
+    );
+    let r_sig = db.update_overlay(&policy_p, &sig_edit);
+    assert!(r_sig.pub_iface_changed);
+    assert_eq!(r_sig.invalidated_dependents, vec!["client"]);
+
+    // 3. Effect (`needs { Fs }`) change in `policy` -> `client` MUST be invalidated!
+    let eff_edit = sig_edit.replace(
+        "pub fn compute(x: i32, bias: i32) -> i32",
+        "pub fn compute(x: i32, bias: i32) -> i32 needs { Fs }",
+    );
+    let r_eff = db.update_overlay(&policy_p, &eff_edit);
+    assert!(r_eff.pub_iface_changed);
+    assert_eq!(r_eff.invalidated_dependents, vec!["client"]);
+
+    // 4. Making `compute` private in `policy` emits E0210 on `client`!
+    let hide_edit = eff_edit.replace("pub fn compute", "fn compute");
+    let r_hide = db.update_overlay(&policy_p, &hide_edit);
+    assert!(r_hide.pub_iface_changed);
+    let client_key = fs::canonicalize(&client_p).unwrap().to_string_lossy().into_owned();
+    let client_fid = db.file_id(&client_key).unwrap();
+    let client_cross = db.cross_pkg_diagnostics_for_file(client_fid);
+    assert!(
+        client_cross.iter().any(|d| d.code.map(|c| c.as_str()) == Some("E0210")),
+        "expected E0210 on client, got {client_cross:?}"
+    );
+
+    // 5. Cross-package go-to-definition from `client`'s `compute` call after reverting `policy`!
+    let _ = db.revert_overlay(&policy_p).unwrap();
+    let client_src = fs::read_to_string(&client_p).unwrap();
+    let call_off = client_src.find("compute(10)").unwrap() as u32;
+    let loc = db.goto_definition_cross_pkg(client_fid, call_off).unwrap();
+    let policy_key = fs::canonicalize(&policy_p).unwrap().to_string_lossy().into_owned();
+    assert_eq!(db.file_path(loc.file), Some(policy_key.as_str()));
+    let comps = db.completions_cross_pkg(client_fid, call_off);
+    assert!(comps.iter().any(|c| c.label == "compute"));
+}
+
+#[test]
+fn randomized_25_edit_sequence_warm_equals_clean_cold_build_every_step() {
+    let tmp = TempDir::new("rand25");
+    let (base_p, policy_p, client_p) = setup_workspace(&tmp);
+
+    let mut base_txt = fs::read_to_string(&base_p).unwrap();
+    let mut policy_txt = fs::read_to_string(&policy_p).unwrap();
+    let mut client_txt = fs::read_to_string(&client_p).unwrap();
+
+    let mut db = SlimeDb::new();
+    db.load_workspace(tmp.path(), TargetKind::Native).unwrap();
+
+    // Deterministic xorshift32 sequence driving 25 diverse multi-package edits.
+    let mut rng: u32 = 0xC0FF_EE42;
+    let mut next_u32 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng
+    };
+
+    for step in 0..25u32 {
+        let pick = next_u32() % 7;
+        match pick {
+            0 => {
+                base_txt = format!("// step {step}\n{base_txt}");
+                let _ = db.update_overlay(&base_p, &base_txt);
+            }
+            1 => {
+                let n = (next_u32() % 50) + 1;
+                policy_txt = format!(
+                    "use base.{{double}}\nfn secret_bias() -> i32 {{ {n} }}\npub fn compute(x: i32) -> i32 {{ double(x) + secret_bias() }}\n"
+                );
+                let _ = db.update_overlay(&policy_p, &policy_txt);
+            }
+            2 => {
+                base_txt = "fn base_priv(x: i32) -> i32 { x + 1 }\nfn double(x: i32) -> i32 { base_priv(x) * 2 }\n".to_string();
+                let _ = db.update_overlay(&base_p, &base_txt);
+            }
+            3 => {
+                let k = (next_u32() % 9) + 1;
+                base_txt = format!("fn base_priv(x: i32) -> i32 {{ x + {k} }}\npub fn double(x: i32) -> i32 {{ base_priv(x) * 2 }}\n");
+                let _ = db.update_overlay(&base_p, &base_txt);
+            }
+            4 => {
+                policy_txt = "use base.{double}\npub fn compute_v2(x: i32) -> i32 { double(x) }\n".to_string();
+                let _ = db.update_overlay(&policy_p, &policy_txt);
+            }
+            5 => {
+                policy_txt = "use base.{double}\npub fn compute(x: i32) -> i32 needs { Clock } { double(x) }\n".to_string();
+                let _ = db.update_overlay(&policy_p, &policy_txt);
+            }
+            _ => {
+                let v = (next_u32() % 20) + 1;
+                client_txt = if next_u32() % 2 == 0 {
+                    format!("use policy.{{compute}}\npub fn run() -> i32 {{ compute({v}) }}\n")
+                } else {
+                    format!("use policy.{{missing_sym}}\npub fn run() -> i32 {{ {v} }}\n")
+                };
+                let _ = db.update_overlay(&client_p, &client_txt);
+            }
+        }
+
+        let warm_diags = diag_fingerprint(&db);
+        let warm_syms = sym_fingerprint(&db);
+        match cold_build_fingerprint(&base_txt, &policy_txt, &client_txt) {
+            Ok((cold_diags, cold_syms)) => {
+                assert_eq!(warm_diags, cold_diags, "step {step} (pick={pick}) diag mismatch!");
+                assert_eq!(warm_syms, cold_syms, "step {step} (pick={pick}) symbol mismatch!");
+            }
+            Err(cold_graph_errs) => {
+                let mut warm_cross: Vec<(String, String)> = db
+                    .workspace()
+                    .unwrap()
+                    .packages
+                    .values()
+                    .flat_map(|p| p.cross_diagnostics.iter())
+                    .map(|d| {
+                        let c = d.code.map(|x| x.as_str().to_string()).unwrap_or_default();
+                        (c, d.message.clone())
+                    })
+                    .collect();
+                warm_cross.sort();
+                assert_eq!(
+                    warm_cross, cold_graph_errs,
+                    "step {step} (pick={pick}) cross-pkg graph error mismatch!"
+                );
+            }
+        }
+    }
+}

@@ -491,3 +491,92 @@ fn rejects_wrong_table_handle_statically() {
     let errs = verify_all(&mut m).expect_err("must reject wrong-table handle");
     assert!(errs.iter().any(|d| d.code == "E_TYPE_MISMATCH"), "{errs:?}");
 }
+
+#[test]
+fn ticket03_no_alloc_reports_shortest_call_path_and_ticket02_layouts() {
+    let mut m = Module::new("shortest_path");
+    let etid = m.add_table_type("i32", Type::I32);
+    let tid = m.add_table("items", etid);
+
+    // Target ABI layouts: Native 64-bit Slice = (16, 8), Wasm32 Slice = (8, 4).
+    let sl = Type::Slice { mutable: false, elem: Box::new(Type::I32) };
+    let pkt = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Packet".into(),
+        fields: vec![
+            FieldDef { name: "tag".into(), ty: Type::I32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "data".into(), ty: sl.clone(), span: sp(0, 1), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 1),
+    });
+    assert_eq!(type_size_align(&m, &sl, LayoutRule::Abi), Some((16, 8)));
+    assert_eq!(type_size_align(&m, &sl, LayoutRule::Wasm32Abi), Some((8, 4)));
+    let nat_pkt = compute_struct_layout(&m, pkt, LayoutRule::Abi).unwrap();
+    let wasm_pkt = compute_struct_layout(&m, pkt, LayoutRule::Wasm32Abi).unwrap();
+    assert_eq!((nat_pkt.size, nat_pkt.fields[1].offset), (24, 8));
+    assert_eq!((wasm_pkt.size, wasm_pkt.fields[1].offset), (12, 4));
+
+    // Diamond graph: entry -> mid -> leaf (3 hops) vs entry -> d1 -> d2 -> leaf (4 hops).
+    let mut leaf = Function::new("alloc_leaf", Type::Unit, sp(100, 120));
+    let tbl = leaf.add_param("t", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, true, sp(0, 1));
+    let _h = leaf.add_local("h", Type::Handle(tid), false, sp(0, 1));
+    let lb = leaf.add_block();
+    leaf.block_mut(lb).push(Statement::Assign {
+        place: Place::local(_h),
+        rvalue: Rvalue::TableInsert { table: Place::local(tbl).deref(), value: Operand::Const(ConstValue::I32(1)) },
+        span: sp(105, 115),
+    });
+    leaf.block_mut(lb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(116, 119) });
+    let leaf_id = m.add_function(leaf);
+
+    let mut d2 = Function::new("detour2", Type::Unit, sp(0, 1));
+    let d2t = d2.add_param("t", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, true, sp(0, 1));
+    let d2b0 = d2.add_block();
+    let d2b1 = d2.add_block();
+    d2.block_mut(d2b0).set_term(Terminator::Call { callee: Operand::FuncRef(leaf_id), args: vec![Operand::move_local(d2t)], dst: None, next: d2b1, span: sp(0, 1) });
+    d2.block_mut(d2b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    let d2_id = m.add_function(d2);
+
+    let mut d1 = Function::new("detour1", Type::Unit, sp(0, 1));
+    let d1t = d1.add_param("t", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, true, sp(0, 1));
+    let d1b0 = d1.add_block();
+    let d1b1 = d1.add_block();
+    d1.block_mut(d1b0).set_term(Terminator::Call { callee: Operand::FuncRef(d2_id), args: vec![Operand::move_local(d1t)], dst: None, next: d1b1, span: sp(0, 1) });
+    d1.block_mut(d1b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    let d1_id = m.add_function(d1);
+
+    let mut mid = Function::new("short_mid", Type::Unit, sp(0, 1));
+    let mt = mid.add_param("t", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, true, sp(0, 1));
+    let mb0 = mid.add_block();
+    let mb1 = mid.add_block();
+    mid.block_mut(mb0).set_term(Terminator::Call { callee: Operand::FuncRef(leaf_id), args: vec![Operand::move_local(mt)], dst: None, next: mb1, span: sp(0, 1) });
+    mid.block_mut(mb1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    let mid_id = m.add_function(mid);
+
+    let mut entry = Function::new("entry", Type::Unit, sp(0, 1));
+    entry.is_no_alloc = true;
+    let et = entry.add_param("t", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, true, sp(0, 1));
+    let eb0 = entry.add_block();
+    let eb1 = entry.add_block();
+    let eb2 = entry.add_block();
+    let eb3 = entry.add_block();
+    // Call longer detour1 FIRST to prove BFS picks the strictly shorter path through short_mid!
+    let et_m = entry.add_local("tm", Type::Ref { mutable: true, inner: Box::new(Type::Table(etid)) }, false, sp(0, 1));
+    entry.block_mut(eb0).push(Statement::Assign { place: Place::local(et_m), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(et).deref() }, span: sp(0, 1) });
+    entry.block_mut(eb0).set_term(Terminator::Call { callee: Operand::FuncRef(d1_id), args: vec![Operand::move_local(et_m)], dst: None, next: eb1, span: sp(0, 1) });
+    entry.block_mut(eb1).push(Statement::Assign { place: Place::local(et_m), rvalue: Rvalue::Borrow { mutable: true, place: Place::local(et).deref() }, span: sp(0, 1) });
+    entry.block_mut(eb1).set_term(Terminator::Call { callee: Operand::FuncRef(mid_id), args: vec![Operand::move_local(et_m)], dst: None, next: eb2, span: sp(0, 1) });
+    entry.block_mut(eb2).set_term(Terminator::Goto(eb3));
+    entry.block_mut(eb3).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    m.add_function(entry);
+
+    let errs = check_no_alloc(&m).unwrap_err();
+    assert_eq!(errs.len(), 1);
+    assert!(
+        errs[0].message.contains("entry -> short_mid -> alloc_leaf [allocates via TableInsert]"),
+        "expected shortest BFS path, got: {}",
+        errs[0].message
+    );
+}

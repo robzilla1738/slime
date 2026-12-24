@@ -1,0 +1,85 @@
+//! Order Importer CLI (`apps/slime_importer`).
+//! Multi-package client consuming `order_policy` with bounded batch state,
+//! checked totals, old-vs-new policy diff review (IDs 70..=73, -25 cents delta),
+//! and idempotent retry semantics.
+
+use order_policy.{Order, Decision, PolicyDiff, decide, diff_policy, decision_code, checked_add_total}
+
+@copy
+pub struct ImportSummary {
+    pub inserted: u32,
+    pub unchanged: u32,
+    pub rejected_negative: u32,
+    pub review_conflicts: u32,
+    pub policy_changes: u32,
+    pub total_cents: i64,
+    pub legacy_cents_delta: i64,
+    pub overflowed: bool,
+}
+
+@no_alloc
+pub fn empty_summary() -> ImportSummary {
+    ImportSummary { inserted: 0u32, unchanged: 0u32, rejected_negative: 0u32, review_conflicts: 0u32, policy_changes: 0u32, total_cents: 0i64, legacy_cents_delta: 0i64, overflowed: false }
+}
+
+@no_alloc
+pub fn apply_row(mut summary: ImportSummary, incoming: Order, existing: Option<Order>) -> Decision {
+    let d = decide(incoming, existing)
+    let diff = diff_policy(incoming, existing)
+    if diff.changed {
+        summary.policy_changes = summary.policy_changes.saturating_add(1u32)
+    }
+    match checked_add_total(summary.legacy_cents_delta, diff.cents_delta) {
+        .Some(v) => {
+            summary.legacy_cents_delta = v
+        },
+        .None => {
+            summary.overflowed = true
+        },
+    }
+    match d {
+        .Insert(ord) => {
+            summary.inserted = summary.inserted.saturating_add(1u32)
+            match checked_add_total(summary.total_cents, ord.cents) {
+                .Some(v) => {
+                    summary.total_cents = v
+                },
+                .None => {
+                    summary.overflowed = true
+                },
+            }
+        },
+        .Unchanged => {
+            summary.unchanged = summary.unchanged.saturating_add(1u32)
+        },
+        .RejectNegative => {
+            summary.rejected_negative = summary.rejected_negative.saturating_add(1u32)
+        },
+        .ReviewConflict => {
+            summary.review_conflicts = summary.review_conflicts.saturating_add(1u32)
+        },
+    }
+    d
+}
+
+pub fn run_section6_fixture() -> ImportSummary {
+    let mut s = empty_summary()
+    let _ = apply_row(mut s, Order { id: 70u64, cents: 500i64 }, .None)
+    let _ = apply_row(mut s, Order { id: 71u64, cents: 1275i64 }, .Some(Order { id: 71u64, cents: 1250i64 }))
+    let _ = apply_row(mut s, Order { id: 72u64, cents: 900i64 }, .Some(Order { id: 72u64, cents: 900i64 }))
+    let _ = apply_row(mut s, Order { id: 73u64, cents: -50i64 }, .None)
+    s
+}
+
+test "section 6 importer fixture tallies decisions and -25 cents policy delta" {
+    let s = run_section6_fixture()
+    assert !s.overflowed
+    assert s.inserted == 1u32
+    assert s.unchanged == 1u32
+    assert s.rejected_negative == 1u32
+    assert s.review_conflicts == 1u32
+    assert s.policy_changes == 1u32
+    assert s.total_cents == 500i64
+    assert s.legacy_cents_delta == -25i64
+    assert decision_code(decide(Order { id: 70u64, cents: 500i64 }, .None)) == 1u32
+}

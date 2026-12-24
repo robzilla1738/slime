@@ -178,6 +178,8 @@ run_step "runtime-web: self_test.mjs" node runtime/slime-rt-web/self_test.mjs
 run_step "runtime-web: test_app_bundle.mjs" node runtime/slime-rt-web/test_app_bundle.mjs
 run_step "runtime-c: clang/gcc/C++17/freestanding/ASan+UBSan" run_c_suite
 run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV" run_native_suite
+run_step "runtime-native-x11: tools/measure_native_ladder.sh" ./tools/measure_native_ladder.sh
+run_step "importer: 32-config bounded failures" node apps/slime_importer/clients/test_bounded_failures.mjs
 run_step "editor: tools/validate_editor.mjs" node tools/validate_editor.mjs
 
 echo ""

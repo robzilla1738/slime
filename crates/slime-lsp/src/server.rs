@@ -1,9 +1,12 @@
 //! LSP 3.17 JSON-RPC request/notification server backed by [`slime_db::SlimeDb`].
 
+use std::fs;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use slime_db::{CompletionKind, DocumentSymbol, SlimeDb, SymbolKind};
 use slime_diagnostics::{Diagnostic, Severity, Span};
+use slime_pkg::TargetKind;
 
 use crate::json::{obj, parse_json, JsonValue};
 use crate::transport::{read_message, write_message, TransportError};
@@ -49,7 +52,6 @@ impl LspServer {
                 Ok(Some(msg)) => msg,
                 Ok(None) => return Ok(if self.shutdown_requested { 0 } else { 1 }),
                 Err(e) => {
-                    // Attempt to keep stderr diagnostic clean; return error to caller.
                     return Err(e);
                 }
             };
@@ -103,6 +105,11 @@ impl LspServer {
         match method {
             "initialize" => {
                 self.initialized = true;
+                if let Some(root_path) = extract_workspace_root(params) {
+                    if root_path.join("slime.toml").is_file() {
+                        let _ = self.db.load_workspace(&root_path, TargetKind::Native);
+                    }
+                }
                 let result = obj([
                     (
                         "serverInfo",
@@ -149,6 +156,17 @@ impl LspServer {
                     .and_then(|td| td.get("uri"))
                     .and_then(JsonValue::as_str)
                 {
+                    if let Some(path) = self.workspace_path_for_uri(uri) {
+                        if let Ok(rep) = self.db.revert_overlay(&path) {
+                            let mut out = vec![self.publish_diagnostics_for_uri(uri)];
+                            for dep_name in &rep.invalidated_dependents {
+                                if let Some(dep_uri) = self.uri_for_package(dep_name) {
+                                    out.push(self.publish_diagnostics_for_uri(&dep_uri));
+                                }
+                            }
+                            return (out, false);
+                        }
+                    }
                     let _ = self.db.remove_file(uri);
                     return (
                         vec![obj([
@@ -178,9 +196,9 @@ impl LspServer {
                 {
                     if let Some(text) = params.and_then(|p| p.get("text")).and_then(JsonValue::as_str)
                     {
-                        let _ = self.db.set_file(uri, text);
+                        return (self.apply_text_update(uri, text), false);
                     }
-                    return (vec![self.publish_diagnostics(uri)], false);
+                    return (vec![self.publish_diagnostics_for_uri(uri)], false);
                 }
                 (Vec::new(), false)
             }
@@ -238,6 +256,59 @@ impl LspServer {
         }
     }
 
+    fn file_id_for_uri(&self, uri: &str) -> Option<slime_diagnostics::FileId> {
+        if let Some(fid) = self.db.file_id(uri) {
+            return Some(fid);
+        }
+        let path = file_uri_to_path(uri)?;
+        let canon = fs::canonicalize(&path).unwrap_or(path);
+        self.db.file_id(&canon.to_string_lossy())
+    }
+
+    fn workspace_path_for_uri(&self, uri: &str) -> Option<PathBuf> {
+        let ws = self.db.workspace()?;
+        let path = file_uri_to_path(uri)?;
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let key = canon.to_string_lossy();
+        if ws.path_to_pkg.contains_key(key.as_ref()) {
+            Some(canon)
+        } else {
+            None
+        }
+    }
+
+    fn uri_for_package(&self, pkg_name: &str) -> Option<String> {
+        let ws = self.db.workspace()?;
+        let pkg = ws.packages.get(pkg_name)?;
+        let canon = fs::canonicalize(&pkg.entry_file).unwrap_or_else(|_| pkg.entry_file.clone());
+        Some(path_to_file_uri(&canon))
+    }
+
+    fn uri_for_db_path(&self, db_path: &str, fallback: &str) -> String {
+        if db_path.starts_with("file://") {
+            db_path.to_string()
+        } else if Path::new(db_path).is_absolute() {
+            path_to_file_uri(Path::new(db_path))
+        } else {
+            fallback.to_string()
+        }
+    }
+
+    fn apply_text_update(&mut self, uri: &str, text: &str) -> Vec<JsonValue> {
+        if let Some(path) = self.workspace_path_for_uri(uri) {
+            let rep = self.db.update_overlay(&path, text);
+            let mut out = vec![self.publish_diagnostics_for_uri(uri)];
+            for dep_name in &rep.invalidated_dependents {
+                if let Some(dep_uri) = self.uri_for_package(dep_name) {
+                    out.push(self.publish_diagnostics_for_uri(&dep_uri));
+                }
+            }
+            return out;
+        }
+        let _ = self.db.set_file(uri, text);
+        vec![self.publish_diagnostics_for_uri(uri)]
+    }
+
     fn on_did_open(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
         let Some(td) = params.and_then(|p| p.get("textDocument")) else {
             return Vec::new();
@@ -248,8 +319,7 @@ impl LspServer {
         let Some(text) = td.get("text").and_then(JsonValue::as_str) else {
             return Vec::new();
         };
-        let _ = self.db.set_file(uri, text);
-        vec![self.publish_diagnostics(uri)]
+        self.apply_text_update(uri, text)
     }
 
     fn on_did_change(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
@@ -267,8 +337,7 @@ impl LspServer {
             return Vec::new();
         };
         let mut text = self
-            .db
-            .file_id(uri)
+            .file_id_for_uri(uri)
             .and_then(|fid| self.db.source(fid))
             .unwrap_or("")
             .to_string();
@@ -289,13 +358,12 @@ impl LspServer {
             }
             text = new_part.to_string();
         }
-        let _ = self.db.set_file(uri, text);
-        vec![self.publish_diagnostics(uri)]
+        self.apply_text_update(uri, &text)
     }
 
     fn on_hover(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
         let (uri, line, col) = extract_text_pos(params)?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Null);
         };
         let Some(src) = self.db.source(fid) else {
@@ -304,9 +372,10 @@ impl LspServer {
         let Some(off) = lsp_pos_to_offset(src, line, col) else {
             return Ok(JsonValue::Null);
         };
-        let Some(h) = self.db.hover(fid, off as u32) else {
+        let Some(h) = self.db.hover_cross_pkg(fid, off as u32) else {
             return Ok(JsonValue::Null);
         };
+        let range_src = self.db.source(h.span.file).unwrap_or(src);
         Ok(obj([
             (
                 "contents",
@@ -315,13 +384,13 @@ impl LspServer {
                     ("value", JsonValue::String(h.markdown)),
                 ]),
             ),
-            ("range", span_to_lsp_range(src, h.span)),
+            ("range", span_to_lsp_range(range_src, h.span)),
         ]))
     }
 
     fn on_definition(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
         let (uri, line, col) = extract_text_pos(params)?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Null);
         };
         let Some(src) = self.db.source(fid) else {
@@ -330,20 +399,24 @@ impl LspServer {
         let Some(off) = lsp_pos_to_offset(src, line, col) else {
             return Ok(JsonValue::Null);
         };
-        let Some(loc) = self.db.goto_definition(fid, off as u32) else {
+        let Some(loc) = self.db.goto_definition_cross_pkg(fid, off as u32) else {
             return Ok(JsonValue::Null);
         };
-        let target_uri = self.db.file_path(loc.file).unwrap_or(uri);
+        let target_uri = self
+            .db
+            .file_path(loc.file)
+            .map(|p| self.uri_for_db_path(p, uri))
+            .unwrap_or_else(|| uri.to_string());
         let target_src = self.db.source(loc.file).unwrap_or(src);
         Ok(obj([
-            ("uri", JsonValue::String(target_uri.to_string())),
+            ("uri", JsonValue::String(target_uri)),
             ("range", span_to_lsp_range(target_src, loc.span)),
         ]))
     }
 
     fn on_references(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
         let (uri, line, col) = extract_text_pos(params)?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let Some(src) = self.db.source(fid) else {
@@ -356,10 +429,14 @@ impl LspServer {
         let items: Vec<JsonValue> = locs
             .into_iter()
             .map(|loc| {
-                let target_uri = self.db.file_path(loc.file).unwrap_or(uri);
+                let target_uri = self
+                    .db
+                    .file_path(loc.file)
+                    .map(|p| self.uri_for_db_path(p, uri))
+                    .unwrap_or_else(|| uri.to_string());
                 let target_src = self.db.source(loc.file).unwrap_or(src);
                 obj([
-                    ("uri", JsonValue::String(target_uri.to_string())),
+                    ("uri", JsonValue::String(target_uri)),
                     ("range", span_to_lsp_range(target_src, loc.span)),
                 ])
             })
@@ -373,7 +450,7 @@ impl LspServer {
             .and_then(|td| td.get("uri"))
             .and_then(JsonValue::as_str)
             .ok_or("missing textDocument.uri")?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let Some(src) = self.db.source(fid) else {
@@ -387,7 +464,7 @@ impl LspServer {
 
     fn on_completion(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
         let (uri, line, col) = extract_text_pos(params)?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let Some(src) = self.db.source(fid) else {
@@ -398,7 +475,7 @@ impl LspServer {
         };
         let items: Vec<JsonValue> = self
             .db
-            .completions(fid, off as u32)
+            .completions_cross_pkg(fid, off as u32)
             .into_iter()
             .map(|c| {
                 let kind = match c.kind {
@@ -435,7 +512,7 @@ impl LspServer {
             .and_then(|td| td.get("uri"))
             .and_then(JsonValue::as_str)
             .ok_or("missing textDocument.uri")?;
-        let Some(fid) = self.db.file_id(uri) else {
+        let Some(fid) = self.file_id_for_uri(uri) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let Some(src) = self.db.source(fid) else {
@@ -460,14 +537,12 @@ impl LspServer {
         ])]))
     }
 
-    fn publish_diagnostics(&self, uri: &str) -> JsonValue {
-        let diags = if let Some(fid) = self.db.file_id(uri) {
+    fn publish_diagnostics_for_uri(&self, uri: &str) -> JsonValue {
+        let diags = if let Some(fid) = self.file_id_for_uri(uri) {
             let src = self.db.source(fid).unwrap_or("");
-            self.db
-                .diagnostics(fid)
-                .into_iter()
-                .map(|d| diag_to_lsp(src, &d))
-                .collect()
+            let mut all = self.db.diagnostics(fid);
+            all.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+            all.into_iter().map(|d| diag_to_lsp(src, &d)).collect()
         } else {
             Vec::new()
         };
@@ -646,4 +721,73 @@ pub fn lsp_pos_to_offset(text: &str, target_line: usize, target_utf16: usize) ->
         return Some(text.len());
     }
     None
+}
+
+fn extract_workspace_root(params: Option<&JsonValue>) -> Option<PathBuf> {
+    let p = params?;
+    if let Some(uri) = p.get("rootUri").and_then(JsonValue::as_str) {
+        if let Some(path) = file_uri_to_path(uri) {
+            return Some(path);
+        }
+    }
+    if let Some(folders) = p.get("workspaceFolders").and_then(JsonValue::as_array) {
+        for f in folders {
+            if let Some(uri) = f.get("uri").and_then(JsonValue::as_str) {
+                if let Some(path) = file_uri_to_path(uri) {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    p.get("rootPath").and_then(JsonValue::as_str).map(PathBuf::from)
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_str = if rest.starts_with("localhost/") {
+        rest.strip_prefix("localhost")?
+    } else {
+        rest
+    };
+    let bytes = path_str.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let mut out = String::from("file://");
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b >> 4;
+            let lo = b & 0x0F;
+            out.push(if hi < 10 { (b'0' + hi) as char } else { (b'A' + hi - 10) as char });
+            out.push(if lo < 10 { (b'0' + lo) as char } else { (b'A' + lo - 10) as char });
+        }
+    }
+    out
 }

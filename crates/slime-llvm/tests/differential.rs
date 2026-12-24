@@ -2185,7 +2185,11 @@ fn slice_len_and_bounds_checked_index_emit_and_table_type_only_emit() {
         Some(
             r#"#include <stdio.h>
                #include <stdint.h>
-               typedef struct { const int32_t *ptr; uint32_t len; } SliceI32;
+               #include <stddef.h>
+               typedef struct { const int32_t *ptr; size_t len; } SliceI32;
+               _Static_assert(sizeof(SliceI32) == 16, "native SliceI32 must be 16 B");
+               _Static_assert(_Alignof(SliceI32) == 8, "native SliceI32 must be 8 B aligned");
+               _Static_assert(offsetof(SliceI32, len) == 8, "native SliceI32.len offset must be 8");
                extern int32_t slice_sum2(SliceI32 s);
                int main(void) { int32_t arr[3] = { 10, 20, 30 }; SliceI32 s = { arr, 3 }; printf("%d\n", slice_sum2(s)); return 0; }"#,
         ),
@@ -2237,4 +2241,587 @@ fn slice_len_and_bounds_checked_index_emit_and_table_type_only_emit() {
     let w_path = temp_out("world_type_only.wasm");
     compile_wasm(&w_em.llvm_ir, &w_path, &w_opts).unwrap();
     let _ = fs::remove_file(&w_path);
+}
+
+#[test]
+fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
+    let mut m = Module::new("slice_abi_t02");
+    let sl_ty = Type::Slice {
+        mutable: false,
+        elem: Box::new(Type::I32),
+    };
+    let pkt_sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Packet".into(),
+        fields: vec![
+            FieldDef { name: "tag".into(), ty: Type::I32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "data".into(), ty: sl_ty.clone(), span: sp(0, 1), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 1),
+    });
+
+    // By-value nested struct-with-slice -> returns tag + len + data[1]
+    let mut f = Function::new("pkt_sum", Type::I32, sp(0, 1));
+    f.is_pub = true;
+    f.is_no_alloc = true;
+    let p = f.add_param("p", Type::Struct(pkt_sid), false, sp(0, 1));
+    let tag = f.add_local("tag", Type::I32, false, sp(0, 1));
+    let len = f.add_local("len", Type::U32, false, sp(0, 1));
+    let len_i = f.add_local("leni", Type::I32, false, sp(0, 1));
+    let idx1 = f.add_local("i1", Type::U32, false, sp(0, 1));
+    let v1 = f.add_local("v1", Type::I32, false, sp(0, 1));
+    let t0 = f.add_local("t0", Type::I32, false, sp(0, 1));
+    let out = f.add_local("out", Type::I32, false, sp(0, 1));
+    let b0 = f.add_block();
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(tag), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).field(0))), span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(len), rvalue: Rvalue::Len(Place::local(p).field(1)), span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(len_i), rvalue: Rvalue::Cast { kind: CastKind::U32ToI32Checked, operand: Operand::copy_local(len) }, span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(idx1), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))), span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(v1), rvalue: Rvalue::Use(Operand::Copy(Place::local(p).field(1).index(idx1))), span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(t0), rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(tag), rhs: Operand::copy_local(len_i) }, span: sp(0, 1) });
+    f.block_mut(b0).push(Statement::Assign { place: Place::local(out), rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(t0), rhs: Operand::copy_local(v1) }, span: sp(0, 1) });
+    f.block_mut(b0).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp(0, 1) });
+    let fid = m.add_function(f);
+
+    // By-value slice pass-through (param AND return)
+    let mut id_fn = Function::new("slice_id", sl_ty.clone(), sp(0, 1));
+    id_fn.is_pub = true;
+    id_fn.is_no_alloc = true;
+    let sp0 = id_fn.add_param("s", sl_ty, false, sp(0, 1));
+    let ib = id_fn.add_block();
+    id_fn.block_mut(ib).set_term(Terminator::Return { value: Operand::copy_local(sp0), span: sp(0, 1) });
+    let id_fid = m.add_function(id_fn);
+    m.entry_points = vec![fid, id_fid];
+    // Non-escaping borrow invariant remains enforced by `verify_all`!
+    let escape_errs = verify_all(&mut m).unwrap_err();
+    assert!(escape_errs.iter().filter(|d| d.code == "E_BORROW_ESCAPE").count() == 2);
+
+    // Native 64-bit: { ptr, i64 } (16 B, align 8), Packet = 24 B with data at offset 8!
+    let n_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: true,
+        ..Default::default()
+    };
+    let n_em = emit_module(&m, &n_opts).unwrap();
+    assert!(n_em.llvm_ir.contains("%slime.Slice = type { ptr, i64 }"));
+    let n_exe = temp_out("t02_slice_native");
+    compile_native(
+        &n_em.llvm_ir,
+        &n_exe,
+        &n_opts,
+        Some(
+            r#"#include <stdio.h>
+               #include <stdint.h>
+               #include <stddef.h>
+               typedef struct { const int32_t *ptr; size_t len; } SliceI32;
+               typedef struct { int32_t tag; SliceI32 data; } Packet;
+               _Static_assert(sizeof(SliceI32) == 16, "native SliceI32 size");
+               _Static_assert(offsetof(SliceI32, len) == 8, "native SliceI32.len offset");
+               _Static_assert(sizeof(Packet) == 24, "native Packet size");
+               _Static_assert(offsetof(Packet, data) == 8, "native Packet.data offset");
+               extern int32_t pkt_sum(Packet p);
+               extern SliceI32 slice_id(SliceI32 s);
+               int main(void) {
+                   int32_t arr[3] = { 10, 20, 30 };
+                   SliceI32 s = slice_id((SliceI32){ arr, 3 });
+                   Packet p = { 7, s };
+                   printf("%d:%zu\n", pkt_sum(p), s.len);
+                   return 0;
+               }"#,
+        ),
+    )
+    .unwrap();
+    let n_out = Command::new(&n_exe).output().unwrap();
+    let _ = fs::remove_file(&n_exe);
+    assert!(
+        n_out.status.success(),
+        "status={:?} stdout={} stderr={}\nIR:\n{}",
+        n_out.status.code(),
+        String::from_utf8_lossy(&n_out.stdout),
+        String::from_utf8_lossy(&n_out.stderr),
+        n_em.llvm_ir
+    );
+    assert_eq!(String::from_utf8_lossy(&n_out.stdout).trim(), "30:3");
+
+    // Native len > u32::MAX traps cleanly with IntegerOverflow!
+    let n_ovf = run_native_harness(
+        &m,
+        r#"#include <stdint.h>
+           #include <stddef.h>
+           typedef struct { const int32_t *ptr; size_t len; } SliceI32;
+           typedef struct { int32_t tag; SliceI32 data; } Packet;
+           extern int32_t pkt_sum(Packet p);
+           int main(void) {
+               int32_t arr[2] = { 1, 2 };
+               Packet p = { 0, { arr, ((size_t)UINT32_MAX) + 1 } };
+               return pkt_sum(p);
+           }"#,
+        "t02_slice_len_ovf",
+    );
+    assert_eq!(n_ovf, Err(100 + TrapCode::IntegerOverflow as i32));
+
+    // Wasm32: { ptr, i32 } (8 B, align 4) matching slime-interop WASM32 & slime_host.mjs!
+    let w_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: true,
+        strip_wasm: true,
+        wasm_exports: vec!["pkt_sum".into(), "slice_id".into()],
+        ..Default::default()
+    };
+    let w_em = emit_module(&m, &w_opts).unwrap();
+    assert!(w_em.llvm_ir.contains("%slime.Slice = type { ptr, i32 }"));
+    let w_path = temp_out("t02_slice.wasm");
+    compile_wasm(&w_em.llvm_ir, &w_path, &w_opts).unwrap();
+    let _ = fs::remove_file(&w_path);
+}
+
+#[test]
+fn ticket03_release_invariant_and_byte_identical_wasm() {
+    use slime_mir::BuildProfile;
+
+    let make_kernel = |m: &mut Module| -> FuncId {
+        let mut f = Function::new("kernel", Type::I32, sp(0, 1));
+        f.is_pub = true;
+        f.is_no_alloc = true;
+        let x = f.add_param("x", Type::I32, false, sp(0, 1));
+        let y = f.add_param("y", Type::I32, false, sp(0, 1));
+        let t = f.add_local("t", Type::I32, false, sp(0, 1));
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(t),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(x),
+                rhs: Operand::copy_local(y),
+            },
+            span: sp(0, 1),
+        });
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::copy_local(t),
+            span: sp(0, 1),
+        });
+        m.add_function(f)
+    };
+
+    // Module A: has kernel PLUS unreachable Replay test & trace helper.
+    let mut mod_a = Module::new("same_mod");
+    let ka = make_kernel(&mut mod_a);
+    let mut trace_helper = Function::new("debug_trace_helper", Type::I32, sp(10, 20));
+    let tb = trace_helper.add_block();
+    trace_helper.block_mut(tb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(999)),
+        span: sp(10, 20),
+    });
+    let th_id = mod_a.add_function(trace_helper);
+    let mut dev_test = Function::new("__test_0_replay_check", Type::I32, sp(30, 50));
+    dev_test.needs.insert("Replay");
+    let tr = dev_test.add_local("tr", Type::U64, false, sp(35, 45));
+    let hr = dev_test.add_local("hr", Type::I32, false, sp(35, 45));
+    let db0 = dev_test.add_block();
+    let db1 = dev_test.add_block();
+    dev_test.block_mut(db0).push(Statement::CapabilityCall {
+        cap: "Replay".into(),
+        method: "run_branch".into(),
+        args: vec![Operand::Const(ConstValue::U64(1)), Operand::Const(ConstValue::U32(0))],
+        dst: Some(Place::local(tr)),
+        span: sp(35, 45),
+    });
+    dev_test.block_mut(db0).set_term(Terminator::Call {
+        callee: Operand::FuncRef(th_id),
+        args: vec![],
+        dst: Some(Place::local(hr)),
+        next: db1,
+        span: sp(46, 49),
+    });
+    dev_test.block_mut(db1).set_term(Terminator::Return {
+        value: Operand::copy_local(hr),
+        span: sp(46, 49),
+    });
+    let _dt = mod_a.add_function(dev_test);
+    mod_a.entry_points = vec![ka];
+    verify_all(&mut mod_a).unwrap();
+
+    // Module B: pure kernel ONLY (zero Replay / test / trace code ever present).
+    let mut mod_b = Module::new("same_mod");
+    let kb = make_kernel(&mut mod_b);
+    mod_b.entry_points = vec![kb];
+    verify_all(&mut mod_b).unwrap();
+
+    let rel_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        trap_mode: TrapMode::Unreachable,
+        tree_shake: false, // Release MUST still strip all test/dev items!
+        strip_wasm: true,
+        wasm_exports: vec!["kernel".into()],
+        profile: BuildProfile::Release,
+        ..Default::default()
+    };
+    let em_a = emit_module(&mod_a, &rel_opts).unwrap();
+    let em_b = emit_module(&mod_b, &rel_opts).unwrap();
+    assert_eq!(em_a.llvm_ir, em_b.llvm_ir, "Release LLVM IR must be identical");
+    let wa = temp_out("t03_rel_a.wasm");
+    let wb = temp_out("t03_rel_b.wasm");
+    compile_wasm(&em_a.llvm_ir, &wa, &rel_opts).unwrap();
+    compile_wasm(&em_b.llvm_ir, &wb, &rel_opts).unwrap();
+    let bytes_a = fs::read(&wa).unwrap();
+    let bytes_b = fs::read(&wb).unwrap();
+    let _ = fs::remove_file(&wa);
+    let _ = fs::remove_file(&wb);
+    assert_eq!(
+        bytes_a, bytes_b,
+        "§13 hard release invariant: .wasm must be byte-identical with or without unreachable Replay tests"
+    );
+
+    // Module C: release root transitively reaches Replay.run_branch -> MUST FAIL loudly with shortest path!
+    let mut mod_c = Module::new("bad_release");
+    let mut leaf = Function::new("replay_leaf", Type::Unit, sp(100, 120));
+    leaf.needs.insert("Replay");
+    let lr = leaf.add_local("r", Type::U64, false, sp(105, 115));
+    let lb = leaf.add_block();
+    leaf.block_mut(lb).push(Statement::CapabilityCall {
+        cap: "Replay".into(),
+        method: "run_branch".into(),
+        args: vec![Operand::Const(ConstValue::U64(1)), Operand::Const(ConstValue::U32(2))],
+        dst: Some(Place::local(lr)),
+        span: sp(105, 115),
+    });
+    leaf.block_mut(lb).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(116, 119) });
+    let leaf_id = mod_c.add_function(leaf);
+
+    let mut mid = Function::new("mid_helper", Type::Unit, sp(50, 60));
+    mid.needs.insert("Replay");
+    let mb0 = mid.add_block();
+    let mb1 = mid.add_block();
+    mid.block_mut(mb0).set_term(Terminator::Call { callee: Operand::FuncRef(leaf_id), args: vec![], dst: None, next: mb1, span: sp(52, 58) });
+    mid.block_mut(mb1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(59, 60) });
+    let mid_id = mod_c.add_function(mid);
+
+    let mut app_update = Function::new("update", Type::Unit, sp(1, 20));
+    app_update.is_pub = true;
+    app_update.needs.insert("Replay");
+    let ub0 = app_update.add_block();
+    let ub1 = app_update.add_block();
+    app_update.block_mut(ub0).set_term(Terminator::Call { callee: Operand::FuncRef(mid_id), args: vec![], dst: None, next: ub1, span: sp(5, 15) });
+    app_update.block_mut(ub1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(16, 19) });
+    let up_id = mod_c.add_function(app_update);
+    mod_c.entry_points = vec![up_id];
+    verify_all(&mut mod_c).unwrap();
+
+    let err = emit_module(
+        &mod_c,
+        &CodegenOptions {
+            target: Target::Wasm32,
+            wasm_exports: vec!["update".into()],
+            profile: BuildProfile::Release,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("E_RELEASE_DEV_CAP")
+            && err.message.contains("update -> mid_helper -> replay_leaf -> Replay.run_branch"),
+        "expected shortest Replay chain diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn app_adapter_single_owner_native_and_wasm32_distinct_inputs() {
+    // Minimal real world-owning module matching apps/slime_asteroids/main.slime's exact ABI:
+    // - World { x: f32, score: u32 }
+    // - RenderInstance (32 B): { pos: vec2, radius: f32, kind: u32, color: vec4 }
+    // - app_init(seed: u32) -> World
+    // - app_step(mut world: &mut World, input_bits: u32, dt: f32)
+    // - app_dispose(world: World)
+    // - app_render_pack(world: World, mut out: &mut Slice<RenderInstance>) -> u32
+    // - app_ship_x(world: World) -> f32
+    // - app_score(world: World) -> u32
+    let mut m = Module::new("app_adapter_e2e");
+    let w_sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "World".into(),
+        fields: vec![
+            FieldDef { name: "x".into(), ty: Type::F32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "score".into(), ty: Type::U32, span: sp(0, 1), default_value: None },
+        ],
+        is_copy: true,
+        is_world: true,
+        span: sp(0, 1),
+    });
+    let r_sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "RenderInstance".into(),
+        fields: vec![
+            FieldDef { name: "pos".into(), ty: Type::Vec2, span: sp(0, 1), default_value: None },
+            FieldDef { name: "radius".into(), ty: Type::F32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "kind".into(), ty: Type::U32, span: sp(0, 1), default_value: None },
+            FieldDef { name: "color".into(), ty: Type::Vec4, span: sp(0, 1), default_value: None },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(0, 1),
+    });
+    let sl_ty = Type::Slice {
+        mutable: true,
+        elem: Box::new(Type::Struct(r_sid)),
+    };
+
+    let mut init_f = Function::new("app_init", Type::Struct(w_sid), sp(0, 1));
+    let seed = init_f.add_param("seed", Type::U32, false, sp(0, 1));
+    let w0 = init_f.add_local("w", Type::Struct(w_sid), false, sp(0, 1));
+    let ib = init_f.add_block();
+    init_f.block_mut(ib).push(Statement::Assign {
+        place: Place::local(w0),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Struct(w_sid),
+            operands: vec![Operand::Const(ConstValue::F32(10.0)), Operand::copy_local(seed)],
+        },
+        span: sp(0, 1),
+    });
+    init_f.block_mut(ib).set_term(Terminator::Return { value: Operand::copy_local(w0), span: sp(0, 1) });
+    m.add_function(init_f);
+
+    let mut step_f = Function::new("app_step", Type::Unit, sp(0, 1));
+    step_f.is_step = true;
+    step_f.is_no_alloc = true;
+    let wp = step_f.add_param("world", Type::Ref { mutable: true, inner: Box::new(Type::Struct(w_sid)) }, true, sp(0, 1));
+    let inp = step_f.add_param("input_bits", Type::U32, false, sp(0, 1));
+    let dt = step_f.add_param("dt", Type::F32, false, sp(0, 1));
+    let has_thrust = step_f.add_local("ht", Type::U32, false, sp(0, 1));
+    let is_on = step_f.add_local("on", Type::Bool, false, sp(0, 1));
+    let dx = step_f.add_local("dx", Type::F32, false, sp(0, 1));
+    let nx = step_f.add_local("nx", Type::F32, false, sp(0, 1));
+    let ns = step_f.add_local("ns", Type::U32, false, sp(0, 1));
+    let b0 = step_f.add_block();
+    let b_on = step_f.add_block();
+    let b_done = step_f.add_block();
+    step_f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(has_thrust),
+        rvalue: Rvalue::BinaryOp { op: BinOp::BitAnd, lhs: Operand::copy_local(inp), rhs: Operand::Const(ConstValue::U32(1)) },
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b0).push(Statement::Assign {
+        place: Place::local(is_on),
+        rvalue: Rvalue::BinaryOp { op: BinOp::Ne, lhs: Operand::copy_local(has_thrust), rhs: Operand::Const(ConstValue::U32(0)) },
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b0).set_term(Terminator::Branch { cond: Operand::copy_local(is_on), then_block: b_on, else_block: b_done, span: sp(0, 1) });
+    step_f.block_mut(b_on).push(Statement::Assign {
+        place: Place::local(dx),
+        rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: Operand::copy_local(dt), rhs: Operand::Const(ConstValue::F32(60.0)) },
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b_on).push(Statement::Assign {
+        place: Place::local(nx),
+        rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs: Operand::Copy(Place::local(wp).deref().field(0)), rhs: Operand::copy_local(dx) },
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b_on).push(Statement::Assign {
+        place: Place::local(wp).deref().field(0),
+        rvalue: Rvalue::Use(Operand::copy_local(nx)),
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b_on).push(Statement::Assign {
+        place: Place::local(ns),
+        rvalue: Rvalue::BinaryOp { op: BinOp::SatAdd, lhs: Operand::Copy(Place::local(wp).deref().field(1)), rhs: Operand::Const(ConstValue::U32(50)) },
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b_on).push(Statement::Assign {
+        place: Place::local(wp).deref().field(1),
+        rvalue: Rvalue::Use(Operand::copy_local(ns)),
+        span: sp(0, 1),
+    });
+    step_f.block_mut(b_on).set_term(Terminator::Goto(b_done));
+    step_f.block_mut(b_done).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    m.add_function(step_f);
+
+    let mut disp_f = Function::new("app_dispose", Type::Unit, sp(0, 1));
+    let _dw = disp_f.add_param("world", Type::Struct(w_sid), false, sp(0, 1));
+    let db = disp_f.add_block();
+    disp_f.block_mut(db).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: sp(0, 1) });
+    m.add_function(disp_f);
+
+    let mut pack_f = Function::new("app_render_pack", Type::U32, sp(0, 1));
+    let pw = pack_f.add_param("world", Type::Struct(w_sid), false, sp(0, 1));
+    let pout = pack_f.add_param("out", Type::Ref { mutable: true, inner: Box::new(sl_ty) }, true, sp(0, 1));
+    let idx0 = pack_f.add_local("i0", Type::U32, false, sp(0, 1));
+    let pos_v = pack_f.add_local("pos", Type::Vec2, false, sp(0, 1));
+    let col_v = pack_f.add_local("col", Type::Vec4, false, sp(0, 1));
+    let inst = pack_f.add_local("inst", Type::Struct(r_sid), false, sp(0, 1));
+    let pb = pack_f.add_block();
+    pack_f.block_mut(pb).push(Statement::Assign { place: Place::local(idx0), rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))), span: sp(0, 1) });
+    pack_f.block_mut(pb).push(Statement::Assign {
+        place: Place::local(pos_v),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Vec2,
+            operands: vec![Operand::Copy(Place::local(pw).field(0)), Operand::Const(ConstValue::F32(25.0))],
+        },
+        span: sp(0, 1),
+    });
+    pack_f.block_mut(pb).push(Statement::Assign {
+        place: Place::local(col_v),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Vec4,
+            operands: vec![
+                Operand::Const(ConstValue::F32(0.75)),
+                Operand::Const(ConstValue::F32(1.0)),
+                Operand::Const(ConstValue::F32(0.5)),
+                Operand::Const(ConstValue::F32(1.0)),
+            ],
+        },
+        span: sp(0, 1),
+    });
+    pack_f.block_mut(pb).push(Statement::Assign {
+        place: Place::local(inst),
+        rvalue: Rvalue::Aggregate {
+            kind: AggregateKind::Struct(r_sid),
+            operands: vec![
+                Operand::copy_local(pos_v),
+                Operand::Const(ConstValue::F32(12.0)),
+                Operand::Const(ConstValue::U32(1)),
+                Operand::copy_local(col_v),
+            ],
+        },
+        span: sp(0, 1),
+    });
+    pack_f.block_mut(pb).push(Statement::Assign {
+        place: Place::local(pout).deref().index(idx0),
+        rvalue: Rvalue::Use(Operand::copy_local(inst)),
+        span: sp(0, 1),
+    });
+    pack_f.block_mut(pb).set_term(Terminator::Return { value: Operand::Const(ConstValue::U32(1)), span: sp(0, 1) });
+    m.add_function(pack_f);
+
+    let mut obs_x = Function::new("obs_ship_x", Type::F32, sp(0, 1));
+    let oxw = obs_x.add_param("w", Type::Struct(w_sid), false, sp(0, 1));
+    let oxb = obs_x.add_block();
+    obs_x.block_mut(oxb).set_term(Terminator::Return { value: Operand::Copy(Place::local(oxw).field(0)), span: sp(0, 1) });
+    m.add_function(obs_x);
+
+    let mut obs_s = Function::new("obs_score", Type::U32, sp(0, 1));
+    let osw = obs_s.add_param("w", Type::Struct(w_sid), false, sp(0, 1));
+    let osb = obs_s.add_block();
+    obs_s.block_mut(osb).set_term(Terminator::Return { value: Operand::Copy(Place::local(osw).field(1)), span: sp(0, 1) });
+    m.add_function(obs_s);
+
+    verify_all(&mut m).unwrap();
+
+    let spec = AppAdapterSpec {
+        init_fn: "app_init".into(),
+        step_fn: "app_step".into(),
+        dispose_fn: Some("app_dispose".into()),
+        render_pack_fn: Some("app_render_pack".into()),
+        render_elem_bytes: 32,
+        render_capacity: 256,
+        observers: vec![
+            AppAdapterObserver { mir_fn: "obs_ship_x".into(), export_name: "slime_app_ship_x".into() },
+            AppAdapterObserver { mir_fn: "obs_score".into(), export_name: "slime_app_score".into() },
+        ],
+    };
+
+    // 1. Native x86-64 test proving distinct inputs -> distinct state & 32-byte RenderInstance row!
+    let n_opts = CodegenOptions {
+        target: Target::Native,
+        opt_level: OptLevel::O3,
+        trap_mode: TrapMode::TrapCode,
+        tree_shake: true,
+        export_aliases: vec![("app_init".into(), "slime_app_init".into())], // must not collide!
+        app_adapter: Some(spec.clone()),
+        ..Default::default()
+    };
+    let n_em = emit_module(&m, &n_opts).unwrap();
+    let n_exe = temp_out("app_adapter_native");
+    compile_native(
+        &n_em.llvm_ir,
+        &n_exe,
+        &n_opts,
+        Some(
+            r#"#include <stdio.h>
+               #include <stdint.h>
+               typedef struct { float px, py, radius; uint32_t kind; float r, g, b, a; } RenderInst;
+               _Static_assert(sizeof(RenderInst) == 32, "RenderInstance must be 32 B");
+               extern int32_t slime_app_init(uint32_t seed);
+               extern int32_t slime_app_step(uint32_t input_bits, float dt);
+               extern void slime_app_dispose(void);
+               extern const RenderInst* slime_app_render_ptr(void);
+               extern uint32_t slime_app_render_count(void);
+               extern float slime_app_ship_x(void);
+               extern uint32_t slime_app_score(void);
+               int main(void) {
+                   if (slime_app_step(1, 0.5f) != -1) return 2;
+                   slime_app_init(5);
+                   slime_app_step(0, 0.5f);
+                   float x_idle = slime_app_ship_x();
+                   uint32_t s_idle = slime_app_score();
+                   slime_app_step(1, 0.5f);
+                   const RenderInst *inst = slime_app_render_ptr();
+                   printf("%.0f:%u:%.0f:%u:%u:%.0f\n",
+                          x_idle, s_idle, slime_app_ship_x(), slime_app_score(),
+                          slime_app_render_count(), inst[0].px);
+                   slime_app_dispose();
+                   return 0;
+               }"#,
+        ),
+    )
+    .unwrap();
+    let n_out = Command::new(&n_exe).output().unwrap();
+    let _ = fs::remove_file(&n_exe);
+    assert!(n_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&n_out.stdout).trim(), "10:5:40:55:1:40");
+
+    // 2. Freestanding wasm32 test executed in Node.js verifying identical flat exports & RenderInstance bytes!
+    let w_opts = CodegenOptions {
+        target: Target::Wasm32,
+        opt_level: OptLevel::Oz,
+        trap_mode: TrapMode::Unreachable,
+        tree_shake: true,
+        strip_wasm: true,
+        app_adapter: Some(spec),
+        ..Default::default()
+    };
+    let w_em = emit_module(&m, &w_opts).unwrap();
+    let w_path = temp_out("app_adapter.wasm");
+    let w_art = compile_wasm(&w_em.llvm_ir, &w_path, &w_opts).unwrap();
+    assert!(w_art.bytes < 10_000, "adapter wasm must stay tiny: {} B", w_art.bytes);
+
+    let js = format!(
+        r#"import fs from 'node:fs';
+           const bytes = fs.readFileSync({});
+           const {{ instance }} = await WebAssembly.instantiate(bytes, {{}});
+           const e = instance.exports;
+           if (e.slime_app_step(1, 0.5) !== -1) process.exit(2);
+           e.slime_app_init(5);
+           e.slime_app_step(0, 0.5);
+           const xi = e.slime_app_ship_x();
+           const si = e.slime_app_score();
+           e.slime_app_step(1, 0.5);
+           const ptr = e.slime_app_render_ptr();
+           const cnt = e.slime_app_render_count();
+           const f32 = new Float32Array(e.memory.buffer, ptr, 8);
+           console.log(`${{xi}}:${{si}}:${{e.slime_app_ship_x()}}:${{e.slime_app_score()}}:${{cnt}}:${{f32[0]}}`);
+           e.slime_app_dispose();"#,
+        serde_json_quote(&w_path.display().to_string())
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &js])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&w_path);
+    assert!(
+        node_out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&node_out.stdout).trim(), "10:5:40:55:1:40");
+}
+
+fn serde_json_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }

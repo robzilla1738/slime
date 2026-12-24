@@ -1,0 +1,96 @@
+//! Workload 3: 48 kHz 4-voice polyphonic DSP synth block (@no_alloc).
+//! Mirrors crates/slime-cranelift/tests/dsp_and_live_audit.rs equations verbatim.
+
+@copy
+struct Voice {
+    phase: f32,
+    inc: f32,
+    env: f32,
+    stage: u32,
+    lp1: f32,
+    lp2: f32,
+    amp: f32,
+}
+
+@no_alloc
+fn soft_clip(x: f32) -> f32 {
+    let mut c = x
+    if c < -1.0 {
+        c = -1.0
+    }
+    if c > 1.0 {
+        c = 1.0
+    }
+    c - (c * c * c) / 3.0
+}
+
+@no_alloc
+fn step_voice(v: Voice, cutoff: f32) -> (Voice, f32) {
+    let mut ph = v.phase + v.inc
+    if ph >= 1.0 {
+        ph = ph - 1.0
+    }
+    let mut env = v.env
+    let mut stg = v.stage
+    if stg == 0u32 {
+        env = env + 0.002
+        if env >= 1.0 {
+            env = 1.0
+            stg = 1u32
+        }
+    } else if stg == 1u32 {
+        env = env - 0.0005
+        if env <= 0.65 {
+            env = 0.65
+            stg = 2u32
+        }
+    } else if stg == 3u32 {
+        env = env - 0.001
+        if env <= 0.0 {
+            env = 0.0
+        }
+    }
+    let saw = ph * 2.0 - 1.0
+    let raw = saw * env * v.amp
+    let lp1 = v.lp1 + (raw - v.lp1) * cutoff
+    let lp2 = v.lp2 + (lp1 - v.lp2) * cutoff
+    let next_v = Voice {
+        phase: ph,
+        inc: v.inc,
+        env: env,
+        stage: stg,
+        lp1: lp1,
+        lp2: lp2,
+        amp: v.amp,
+    }
+    (next_v, lp2)
+}
+
+@export
+@no_alloc
+pub fn bench_dsp(frames: u32, blocks: u32, base_hz: f32) -> i32 {
+    let sr = 48000.0
+    let cutoff = 0.18
+    let mut v0 = Voice { phase: 0.0, inc: base_hz / sr, env: 0.25, stage: 0u32, lp1: 0.0, lp2: 0.0, amp: 0.25 }
+    let mut v1 = Voice { phase: 0.0, inc: (base_hz * 1.2599) / sr, env: 0.25, stage: 0u32, lp1: 0.0, lp2: 0.0, amp: 0.25 }
+    let mut v2 = Voice { phase: 0.0, inc: (base_hz * 1.4983) / sr, env: 0.25, stage: 0u32, lp1: 0.0, lp2: 0.0, amp: 0.25 }
+    let mut v3 = Voice { phase: 0.0, inc: (base_hz * 2.0) / sr, env: 0.25, stage: 0u32, lp1: 0.0, lp2: 0.0, amp: 0.25 }
+
+    let mut checksum = 0i32
+    for _ in 0u32..blocks {
+        for _ in 0u32..frames {
+            let (nv0, s0) = step_voice(v0, cutoff)
+            let (nv1, s1) = step_voice(v1, cutoff)
+            let (nv2, s2) = step_voice(v2, cutoff)
+            let (nv3, s3) = step_voice(v3, cutoff)
+            v0 = nv0
+            v1 = nv1
+            v2 = nv2
+            v3 = nv3
+            let out = soft_clip(s0 + s1 + s2 + s3)
+            let q = (out * 10000.0).trunc_i32()
+            checksum = checksum.wrapping_mul(31).wrapping_add(q)
+        }
+    }
+    checksum
+}

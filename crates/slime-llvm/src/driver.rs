@@ -121,6 +121,16 @@ pub fn compile_wasm(
             explicit_exports.push(sym.as_str());
         }
     }
+    let adapter_owned = options
+        .app_adapter
+        .as_ref()
+        .map(|a| a.exported_symbols())
+        .unwrap_or_default();
+    for sym in &adapter_owned {
+        if !explicit_exports.contains(&sym.as_str()) {
+            explicit_exports.push(sym.as_str());
+        }
+    }
     if explicit_exports.is_empty() {
         cmd.arg("-Wl,--export-all");
     } else {

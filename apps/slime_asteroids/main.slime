@@ -344,16 +344,185 @@ pub fn draw(world: GameWorld) needs { Gpu } {
     Gpu.draw_instanced(glow_vert, glow_frag, world.particles, world.camera)
 }
 
-@export
+@copy
+pub struct RenderInstance {
+    pub pos: vec2,
+    pub radius: f32 where self >= 0.0,
+    pub kind: u32,
+    pub color: vec4,
+}
+
+@export("slime_app_init")
+pub fn app_init(seed: u32) -> GameWorld {
+    let mut world = GameWorld.new(seed)
+    let _ = world.asteroids.try_insert(Asteroid {
+        pos: vec2(96.0, 24.0),
+        vel: vec2(-18.0, 12.0),
+        radius: 18.0,
+        hp: 2u32,
+        tier: 2u32,
+    })
+    let _ = world.asteroids.try_insert(Asteroid {
+        pos: vec2(-110.0, 64.0),
+        vel: vec2(22.0, -14.0),
+        radius: 22.0,
+        hp: 2u32,
+        tier: 2u32,
+    })
+    let _ = world.asteroids.try_insert(Asteroid {
+        pos: vec2(40.0, -120.0),
+        vel: vec2(-10.0, 28.0),
+        radius: 14.0,
+        hp: 1u32,
+        tier: 1u32,
+    })
+    let _ = world.asteroids.try_insert(Asteroid {
+        pos: vec2(-80.0, -90.0),
+        vel: vec2(15.0, 18.0),
+        radius: 16.0,
+        hp: 1u32,
+        tier: 1u32,
+    })
+    world
+}
+
+@export("slime_app_step")
+@no_alloc
+pub fn app_step(mut world: GameWorld, input_bits: u32, dt: f32) {
+    let mut turn = 0.0
+    if (input_bits & 1u32) != 0u32 {
+        turn -= 1.0
+    }
+    if (input_bits & 2u32) != 0u32 {
+        turn += 1.0
+    }
+    let thrust = (input_bits & 4u32) != 0u32
+    let fire = (input_bits & 8u32) != 0u32
+    let safe_dt = if dt > 0.0 { clamp(dt, 0.0, 0.1) } else { 0.0 }
+    let params = GameParams {
+        turn_rate: 3.8,
+        thrust_accel: 240.0,
+        linear_drag: 0.992,
+        bullet_speed: 420.0,
+        fire_interval: 0.14,
+        arena_half: 320.0,
+        fixed_dt: safe_dt,
+    }
+    step_game(mut world, GameInput { turn, thrust, fire }, params)
+}
+
+@export("slime_app_dispose")
+pub fn app_dispose(world: GameWorld) {
+    let _ = world.score
+}
+
+@export("slime_app_ship_x")
 @no_alloc
 pub fn asteroids_ship_x(world: GameWorld) -> f32 {
     world.ship.pos.x
 }
 
-@export
+@export("slime_app_ship_y")
+@no_alloc
+pub fn app_ship_y(world: GameWorld) -> f32 {
+    world.ship.pos.y
+}
+
+@export("slime_app_ship_angle")
+@no_alloc
+pub fn app_ship_angle(world: GameWorld) -> f32 {
+    world.ship.angle
+}
+
+@export("slime_app_score")
 @no_alloc
 pub fn asteroids_score(world: GameWorld) -> u32 {
     world.score
+}
+
+@export("slime_app_lives")
+@no_alloc
+pub fn app_lives(world: GameWorld) -> u32 {
+    world.lives
+}
+
+@export("slime_app_asteroid_count")
+@no_alloc
+pub fn app_asteroid_count(world: GameWorld) -> usize {
+    world.asteroids.len()
+}
+
+@export("slime_app_bullet_count")
+@no_alloc
+pub fn app_bullet_count(world: GameWorld) -> usize {
+    world.bullets.len()
+}
+
+@export("slime_app_particle_count")
+@no_alloc
+pub fn app_particle_count(world: GameWorld) -> usize {
+    world.particles.len()
+}
+
+@export("slime_app_render_count")
+@no_alloc
+pub fn app_render_count(world: GameWorld) -> usize {
+    1usize.saturating_add(world.asteroids.len())
+        .saturating_add(world.bullets.len())
+        .saturating_add(world.particles.len())
+}
+
+@export("slime_app_render_pack")
+@no_alloc
+pub fn app_render_pack(world: GameWorld, mut out: [RenderInstance]) -> usize {
+    let cap = out.len()
+    let mut n = 0usize
+    if n < cap {
+        out[n] = RenderInstance {
+            pos: world.ship.pos,
+            radius: 10.0,
+            kind: 0u32,
+            color: vec4(0.25, 0.95, 1.0, 1.0),
+        }
+        n += 1
+    }
+    for _, a in world.asteroids {
+        if n >= cap {
+            break
+        }
+        out[n] = RenderInstance {
+            pos: a.pos,
+            radius: a.radius,
+            kind: 1u32,
+            color: vec4(1.0, 0.58, 0.28, 1.0),
+        }
+        n += 1
+    }
+    for _, b in world.bullets {
+        if n >= cap {
+            break
+        }
+        out[n] = RenderInstance {
+            pos: b.pos,
+            radius: 3.0,
+            kind: 2u32,
+            color: vec4(1.0, 0.98, 0.65, 1.0),
+        }
+        n += 1
+    }
+    for _, p in world.particles {
+        if n >= cap {
+            break
+        }
+        out[n] = RenderInstance {
+            pos: p.pos,
+            radius: p.size,
+            kind: 3u32,
+            color: neon_fade(p.color, clamp(p.life * 2.0, 0.0, 1.0)),
+        }
+        n += 1
+    }
+    n
 }
 
 @export
