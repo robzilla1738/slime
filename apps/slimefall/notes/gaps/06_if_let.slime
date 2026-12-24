@@ -1,0 +1,2 @@
+@no_alloc @export("f")
+pub fn f(i: u32) -> u32 { let o = Some(i); if let Some(x) = o { x } else { 0u32 } }

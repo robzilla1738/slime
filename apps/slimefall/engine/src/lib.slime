@@ -7,8 +7,8 @@
 //! `post` turns it into bloom and then writes a solid alpha.
 //!
 //! The scene buffers are stored column by column (index = x * h + y), because
-//! terrain is drawn a column at a time; that alone made frames about a third
-//! faster. `post` turns the picture the right way round for the canvas.
+//! terrain is drawn a column at a time and neighbours should sit together in
+//! memory. `post` turns the picture the right way round for the canvas.
 
 // ---------------------------------------------------------------- layout
 
@@ -1050,7 +1050,7 @@ pub fn blob(v: View, mut px: [u32], mut zb: [f32], p: vec3, r: f32, sy: f32, g: 
                     sp = sp * sp * g.spec
                     let mut c = mix3(g.b, g.a, dif) * (0.35 + 0.8 * dif) + g.a * (thr * 0.9) + vec3(sp + g.flash, sp + g.flash, sp + g.flash)
                     if g.fog > 0.0 { c = mix3(c, g.fog_col, g.fog) }
-                    px[o] = pack(c, (g.glow + sp * 0.4 + g.flash * 0.4) * (1.0 - g.fog))
+                    px[o] = pack(c, (g.glow + sp * 0.4 + g.flash * 0.2) * (1.0 - g.fog))
                 }
             }
             o += 1u32

@@ -53,7 +53,7 @@ fn draw_ent(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent,
     if q.z < 0.0 && dist > e.r * 4.0 { return }
     if q.z > 0.0 && (q.x < 0.0 - size || q.x > v.wf + size || q.y < 0.0 - size || q.y > v.hf + size) { return }
     let fog = haze(env, dist)
-    let fl = sat(e.flash) * 0.32
+    let fl = sat(e.flash) * 0.14
     let look = norm3(to_vec(c, pl.p))
     let ga = env.goo_a
     let gb = env.goo_b
@@ -217,7 +217,7 @@ fn queen(v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent, lo
 
 @no_alloc
 fn wyrm(g: Game, v: View, mut px: [u32], mut zb: [f32], rom: [f32], env: Env, e: Ent) {
-    let fl = sat(e.flash) * 0.5
+    let fl = sat(e.flash) * 0.2
     let hot = vec3(1.0, 0.35, 0.10)
     let rage = 1.0 - e.hp / e.max
     let dir = norm3(e.v)

@@ -1,0 +1,4 @@
+@no_alloc @export("f")
+pub fn f(mut m: [f32]) -> f32 {
+    match m.split_at_mut(100usize) { Some((mut a, mut b)) => { a[3] = 4.0; b[0] = 2.0; a[3] + b[0] }, None => 0.0 }
+}

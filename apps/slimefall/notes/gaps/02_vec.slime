@@ -1,0 +1,3 @@
+// Vec passes `check` but not `build`.
+@export("f")
+pub fn f() -> u32 { let mut v: Vec<u32> = Vec.new(); v.push(3u32); v[0] }

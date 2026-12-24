@@ -1,5 +1,12 @@
-# splits tests.txt on "=== name" and builds each
-rm -f /tmp/p/m/t_*.slime
-awk '/^=== /{f="/tmp/p/m/t_"$2".slime"; print "//! t" > f; next} {print >> f}' /tmp/p/m/tests.txt
-t1(){ n=$(basename $1 .slime); o=$(/home/user/slime/target/release/slime build $1 --lib --target web --release --out /tmp/p/m/o_$n 2>&1); if [ $? = 0 ]; then echo "OK   $n"; else echo "FAIL $n: $(echo "$o" | grep -v '^$' | grep "error\|  -" | head -3 | tr '\n' ' ')"; fi; }
-export -f t1; ls /tmp/p/m/t_*.slime | xargs -P4 -I{} bash -c 't1 {}'
+#!/bin/sh
+# Shows what the compiler does with each small program here.
+cd "$(dirname "$0")"; S=../../../../target/release/slime; T=$(mktemp -d)
+for f in [0-9]*.slime; do
+  n=${f%.slime}
+  if [ "$n" = 01_or_pattern ]; then o=$($S test "$f" 2>&1); else
+    $S check "$f" > /dev/null 2>&1 && c="check passes" || c="check fails"
+    o=$($S build "$f" --lib --target web --release --out "$T/$n" 2>&1) && o="$c, build passes" || o="$c, build fails: $(echo "$o" | grep -E "error|undefined|cannot" | head -1)"
+  fi
+  echo "$n: $(echo "$o" | tail -1)"
+done
+$S build host_heap --lib --target web --release --out host_heap/out > /dev/null 2>&1 && node host_heap/t.mjs 2>&1 | grep -E "sum|Error"

@@ -1,0 +1,5 @@
+// A slice lent as mut cannot be read by a function that takes a plain slice.
+@no_alloc
+fn second(a: [f32]) -> f32 { a[1] }
+@no_alloc @export("f")
+pub fn f(mut a: [f32]) -> f32 { a[0] = 1.0; second(a) }

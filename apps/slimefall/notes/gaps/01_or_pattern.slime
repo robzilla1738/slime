@@ -1,0 +1,4 @@
+// WRONG ANSWER, no error. An integer or-pattern always matches.
+@no_alloc
+fn width(g: u32) -> f32 { match g { 9u32 | 37u32 => 0.5, _ => 1.0 } }
+test "3 is neither 9 nor 37" { assert(width(3u32) == 1.0) }

@@ -951,6 +951,12 @@ fn options(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
         g.save_now = true
         set_screen(mut g, TITLE)
     }
+    // What this device manages: time to make a frame, and the scene's size.
+    let e0 = number(ui, mut out, rom, (g.cost + 0.5).trunc_i32().to_u32(), 1u32, r.l + 92.0 * u, r.t + 11.0 * u, 7.5 * u, 0.0, k.white, 0.9, 2.4)
+    let _ = text(ui, mut out, rom, [__, M, S, __, A, __, F, R, A, M, E], e0, r.t + 11.0 * u, 7.5 * u, 0.0, k.mute, 0.9, 2.4)
+    let e1 = number(ui, mut out, rom, g.w, 1u32, r.l + 92.0 * u, r.t + 23.0 * u, 7.5 * u, 0.0, k.white, 0.9, 2.4)
+    let e2 = text(ui, mut out, rom, [__, X, __], e1, r.t + 23.0 * u, 7.5 * u, 0.0, k.mute, 0.9, 2.4)
+    let _ = number(ui, mut out, rom, g.h, 1u32, e2, r.t + 23.0 * u, 7.5 * u, 0.0, k.white, 0.9, 2.4)
     let w = if r.wide { r.w * 0.7 } else { r.w }
     let x = r.l + (r.w - w) * 0.5
     let mut y = r.t + 62.0 * u

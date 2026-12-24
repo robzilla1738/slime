@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Slimefall</title>
+<meta name="claude:search" content="Slimefall, a 3D flight shooter that runs in the browser with touch, mouse or keyboard. Fly a small fighter over six alien worlds and burn the living slime before it covers the land. Campaign, endless outbreak mode, upgrades and bosses, all drawn in software. Written in the Slime programming language and compiled to WebAssembly.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #0b0710; }
+body { position: fixed; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#edge { position: absolute; visibility: hidden; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+#wait:not([hidden]) { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; font: 600 17px/1.5 system-ui, sans-serif; color: #b6ff4d; }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<canvas id="glass" role="img" aria-label="Slimefall, a flight game"></canvas>
+<div id="edge"></div>
+<p id="wait">Growing the slime</p>
+<script>
+/*HOST*/
+run(Uint8Array.from(atob("/*WASM*/"), c => c.charCodeAt(0))).catch(halt);
+</script>
+</body>
+</html>

@@ -1,0 +1,2 @@
+@no_alloc @export("f")
+pub fn f(m: [f32]) -> f32 { let a = m[10usize..20usize]; a[1] }

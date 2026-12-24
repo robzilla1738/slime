@@ -1036,6 +1036,8 @@ pub const K_SPIN_R: u32 = 512u32
 pub const K_OK: u32 = 1024u32
 pub const K_BACK: u32 = 2048u32
 pub const K_PAUSE: u32 = 4096u32
+/// The page went out of sight.
+const K_AWAY: u32 = 8192u32
 
 /// Touch buttons: 0 rocket, 1 bomb, 2 boost, 3 roll, 4 pause.
 /// Gives the centre and radius on the canvas.
@@ -2136,6 +2138,7 @@ pub fn advance_frame(mut g: Game, inp: [f32], mut goo: [f32], hgt: [f32]) {
     }
     if g.screen == PLAY {
         if (g.hit & (K_PAUSE | K_BACK)) != 0u32 && g.phase == FIGHT { g.paused = !g.paused }
+        if (g.hit & K_AWAY) != 0u32 && g.phase == FIGHT { g.paused = true }
         if g.touch && !g.paused && g.phase == FIGHT {
             for i in 0u32..6u32 {
                 let q = g.ptr[i]

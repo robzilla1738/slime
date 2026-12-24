@@ -1,0 +1,2 @@
+@no_alloc @export("f")
+pub fn f(x: f32) -> f32 { let v = vec3(x); v.y }
