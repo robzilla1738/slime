@@ -1,0 +1,48 @@
+//! Runs the racing with nothing drawn, for the tests: laps in seconds.
+use vela_race.{Race, Car, Hands, new_race, begin, step, guide, M_RACE, rescue}
+use vela_world.{lap_shape, lap_sides, lap_line, lap_speed, lap_len, along, sm, S_LINE, S_HALF, S_K, wall_at, place_at}
+
+@no_alloc @export("ground")
+pub fn ground(mut l: [f32], mut z: [f32]) {
+    lap_shape(mut l, mut z)
+    lap_sides(mut l, mut z)
+    lap_line(mut l, mut z)
+    lap_speed(mut l, mut z)
+}
+@no_alloc @export("grid")
+pub fn grid(mut r: Race, l: [f32], mode: u32, team: u32, slot: u32, seed: u32, laps: u32, level: u32, help: u32, robot: u32) {
+    r = new_race()
+    r.laps = laps
+    r.level = level
+    r.help = help
+    r.robot = robot == 1u32
+    begin(mut r, l, mode, team, slot, seed)
+}
+/// Drive on by `n` steps. `how` 0: hands as given; 1: a simple driver that
+/// looks at the line and turns the wheel, for the player's own car.
+@no_alloc @export("run")
+pub fn run(mut r: Race, l: [f32], n: u32, how: u32, turn: f32, gas: f32, brake: f32) {
+    for i in 0u32..n {
+        let mut h = Hands { turn: turn, gas: gas, brake: brake, push: false, up: false, down: false }
+        if how == 1u32 {
+            let c = r.car[0]
+            let g = guide(l, c)
+            h.turn = g.x
+            let v = g.y * gas
+            h.gas = if c.v < v { 1.0 } else { 0.0 }
+            h.brake = if c.v > v + 0.5 { clamp((c.v - v) * 0.4, 0.0, 1.0) } else { 0.0 }
+        }
+        step(mut r, l, h, 1.0 / 240.0)
+    }
+}
+@no_alloc @export("get")
+pub fn get(r: Race, l: [f32], i: u32, k: u32) -> f32 {
+    let c = r.car[i.to_usize()]
+    match k {
+        0u32 => c.s, 1u32 => c.o, 2u32 => c.v, 3u32 => c.u, 4u32 => c.w, 5u32 => c.lap, 6u32 => c.last, 7u32 => c.best, 8u32 => c.rank.to_f32(),
+        9u32 => c.under.to_f32(), 10u32 => c.hit, 11u32 => c.gear.to_f32(), 12u32 => c.rpm, 13u32 => c.steer, 14u32 => c.slide, 15u32 => if c.done { 1.0 } else { 0.0 },
+        16u32 => c.time, 17u32 => r.phase.to_f32(), 18u32 => r.clock, 19u32 => c.aim, 20u32 => c.number.to_f32(), 21u32 => c.wear, 22u32 => c.ax, 23u32 => c.ay,
+        24u32 => c.p.y, 25u32 => c.pitch, 26u32 => c.roll, 27u32 => c.sink, 28u32 => c.vo, 29u32 => c.tow, 30u32 => c.gas, 31u32 => c.brake, 32u32 => c.yaw,
+        33u32 => lap_len(l), 34u32 => c.stuck, _ => 0.0
+    }
+}

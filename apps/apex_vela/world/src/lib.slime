@@ -697,3 +697,34 @@ pub fn wire(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
         }
     }
 }
+
+// ---------------------------------------------------------------- what the cars feel
+
+/// What lies under a wheel `o` metres right of the middle at stored place `i`:
+/// 0 tarmac, 1 kerb, 2 painted run-off, 3 gravel, 4 grass.
+@no_alloc
+pub fn zone(l: [f32], i: u32, o: f32) -> u32 {
+    let g = if o < 0.0 { 0u32 } else { 1u32 }
+    let q = o.abs()
+    let h = sm(l, i, S_HALF)
+    if q <= h { return 0u32 }
+    let a = h + sm(l, i, S_KERB + g)
+    if q <= a { return 1u32 }
+    let b = a + sm(l, i, S_PAINT + g)
+    if q <= b || sm(l, i, S_OUTL + g) > 0.5 { return 2u32 }
+    if q <= b + sm(l, i, S_GRAVEL + g) { return 3u32 }
+    4u32
+}
+/// The height of the ground under a car, between barriers.
+@no_alloc
+pub fn road_y(l: [f32], s: f32, o: f32) -> f32 {
+    let h = along(l, s, S_HALF)
+    let q = o.abs()
+    let bank = along(l, s, S_BANK)
+    let side = if o < 0.0 { -1.0 } else { 1.0 }
+    if q <= h { return along(l, s, S_Y) - bank * o }
+    along(l, s, S_Y) - bank * side * (h + (q - h) * 0.4) - (q - h) * 0.012
+}
+/// The stored place at `s` metres.
+@no_alloc
+pub fn place_at(l: [f32], s: f32) -> u32 { (((s / l[LENGTH] * N.to_f32()).floor().trunc_i32() + N.to_i32() * 4) % N.to_i32()).to_u32() }
