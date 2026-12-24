@@ -16,17 +16,22 @@ reviewer must approve this interpretation before formal scoring.
 node bench/v03/w7/public.mjs verify
 node bench/v03/w7/public.mjs create slime_importer_with_order_policy 1000 /new/case-directory
 node bench/v03/w7/public.mjs advance /new/case-directory
+node bench/v03/w7/public.mjs verify-case /new/case-directory
 node --test bench/v03/w7/test_public.mjs
 ```
 
-`advance` enforces these exact transitions and rejects any source edit outside
-the registered stage:
+`prepareRepairTrial` validates the current case and loads all four exact edit
+buffers **before** the first timed write. `writeAdvance` writes only the
+prepared source file and returns its monotonic write timestamp. The `advance`
+CLI combines those calls for development use. `verify-case` checks the exact
+file inventory and every pinned source hash; an extra header, input file or
+precompiled header invalidates the case. The transitions are:
 
 | Stage | Dependency | Consumer | Expected observation |
 | --- | --- | --- | --- |
 | `baseline` | Original API and behavior | Original call | Package and consumer pass |
-| `api_break` | Renamed public Slime symbol or C export | Original call | Importer E0203 or Lens C++ missing symbol |
-| `repair` | Same API change | Updated call | Consumer passes |
+| `api_break` | Importer accepts `+` cents and renames `decision_code`; Lens exports a new exclusive-end filter | Original call | Importer E0203 or Lens C++ missing symbol |
+| `repair` | Same dependency change | Updated call | Fresh importer accepts `1,+5`; fresh Lens CLI excludes a row exactly at the end boundary |
 | `private_body` | Deliberately wrong private implementation | Updated call | Existing financial/hash test fails |
 | `revert_private` | Correct private implementation restored | Updated call | Exact repaired result returns |
 
@@ -36,6 +41,30 @@ reaches downstream consumers even when its public signature stays the same.
 The scored scripted repair ends at the first **independently tested pass**
 after the API change. The fault-injection and revert checks are correctness
 gates, never faster substitute endpoints for the primary metric.
+The public probes distinguish a stale pre-edit executable: it rejects `1,+5`
+and includes the Lens end-boundary row. Both repaired behaviors and the exact
+probe arguments are pinned in `public-pin.json`.
+
+## Fresh consumer build
+
+Use a new output directory **outside the case** for every build. The public
+builder compiles the actual Slime package and its C++ host. Its receipt pins
+the edited source hashes, compiler binary hash, exact compiler and C++ argv,
+output artifact path and bytes, stage, and source-write timestamp.
+
+```sh
+node bench/v03/w7/build.mjs build /case /new/output /absolute/path/to/slime
+node bench/v03/w7/build.mjs verify /case /new/output/w7-build-receipt.json
+```
+
+For a formal timed trial, use `prepareConsumerBuild` before the dependency
+edit. It checks source and compiler identity once. Pass its result to
+`buildConsumer` after repair; source and artifact hashes are checked again
+**after** the hidden test's pass clock by `verifyBuildReceipt`. The CLI above
+is a convenience control and includes preflight audit time. A scored hidden
+test requires a `repair` receipt from an executable built after that stage's
+source write. A receipt for a baseline binary, a different artifact path or a
+changed source file is rejected.
 
 ## Hidden consumer registration
 
@@ -51,7 +80,8 @@ public project and added-line stratum:
     {
       "project": "slime_importer_with_order_policy",
       "nominal_added_lines": 1000,
-      "command": ["node", "tests/importer-1000.mjs"],
+      "entrypoint": "tests/importer-1000.mjs",
+      "command": ["node", "tests/importer-1000.mjs", "slime_importer_with_order_policy", "1000"],
       "expected_exit_code": 0,
       "files": [{"path": "tests/importer-1000.mjs", "sha256": "64 lowercase hex characters"}]
     }
@@ -60,11 +90,17 @@ public project and added-line stratum:
 ```
 
 The one-entry example shows the shape; registration requires all six cases.
-`command` is an argument vector, not a shell command. Every command must
-reference a hashed test file. The reviewer also checks that each test uses
+`command` is the exact standalone Node entrypoint and argument vector; inline
+evaluation and shell commands are rejected. The hidden test receives
+`W7_CONSUMER` (absolute fresh executable), `W7_BUILD_RECEIPT` and
+`W7_CASE_DIR`. The reviewer also checks that each test uses
 an independent expected result and actually fails at the API break or private
 fault as appropriate. The registration validator checks coverage, source pin,
 file hashes and containment. It does not prove an oracle's independence.
+`prepareHiddenRun` verifies the private registration before the first timed
+edit; `executeHiddenRun` runs the registered test and timestamps its first
+pass. It then checks the build receipt, public semantic probe and unchanged
+private test hashes outside the pass clock.
 
 Before the hidden tests or measured results are disclosed, the reviewer runs:
 
@@ -80,11 +116,14 @@ baselines for all arms. No private tests or seeds are included here.
 
 ## Timing and release boundary
 
-The primary W7 duration starts **after the dependency edit is written** and
-ends when the registered hidden consumer first passes after repair. Record
+The primary W7 duration starts **after the `api_break` dependency edit is
+written** and ends when the registered hidden consumer first passes after
+repair. Record
 file write → diagnostic JSON, body edit → completed live swap, and save →
 validated visible output as separate durations. Report cold database startup
 separately from the warm edit loop, and record correctness and completion for
 each project and stratum. Do not substitute diagnostic latency for the primary
-time to a passing consumer. The 1,000-edit editor differential trial and formal
+time to a passing consumer. `diagnostic_latency_ns: null` in a hidden result
+means no diagnostic timing was supplied; it is never inferred from the primary
+duration. The 1,000-edit editor differential trial and formal
 W7 timing remain release-candidate work.
