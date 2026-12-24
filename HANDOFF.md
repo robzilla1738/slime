@@ -30,7 +30,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 18 | Compiled [CLI and editor parity](docs/v0.3-cost-api.md), ELF and WebAssembly body sizes | Inlining and missing symbol extents still limit attribution. |
 | 19 | [Offline Linux kit](docs/v0.3-install.md) | Two independent install and shipping exercises. |
 | 20 | [Lens native clients](docs/v0.3-lens-native.md) and offline browser | Repeat full workload and deployment comparisons. |
-| 21 | [GPU readbacks](docs/v0.3-metal.md) and [DSP trials](docs/v0.3-dsp-review.md) | Physical presentation and sustained 48 kHz output. Deadline misses remain open. |
+| 21 | [GPU readbacks](docs/v0.3-metal.md), [typed resource contract](docs/v0.3-gpu-resources.md) and [DSP trials](docs/v0.3-dsp-review.md) | Implement typed textures and samplers, port Apex Vela, verify physical presentation and sustained 48 kHz output. Deadline misses remain open. |
 | 22 | Experimental Apple hardware evidence | Second machine, app, ABI and installer reproduction before support expansion. |
 
 The [roadmap delivery sequence](docs/v0.3-roadmap.md#11-delivery-sequence) defines the dev.2, alpha, beta and release-candidate gates. Maintain supported native claims for Linux x86-64 until another platform has the required evidence.
