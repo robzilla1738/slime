@@ -312,3 +312,39 @@ fn capability_provider_swapping() {
         span: sp(0, 1),
     }));
 }
+#[test]
+fn moving_copy_data_keeps_the_original_value() {
+    let span = Span::synthetic();
+    for projected in [false, true] {
+        let mut m = Module::new("copy_move");
+        let mut f = Function::new("twice", Type::I32, span);
+        let (ty, input) = if projected {
+            (Type::Tuple(vec![Type::I32]), Value::Tuple(vec![Value::I32(21)]))
+        } else {
+            (Type::I32, Value::I32(21))
+        };
+        let x = f.add_param("x", ty, false, span);
+        let src = if projected { Place::local(x).field(0) } else { Place::local(x) };
+        let total = f.add_local("sum", Type::I32, false, span);
+        let b = f.add_block();
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(total),
+            span,
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::Move(src.clone()),
+                rhs: Operand::Copy(src),
+            },
+        });
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::copy_local(total),
+            span,
+        });
+        m.add_function(f);
+        verify_all(&mut m).expect("copy data stays initialized");
+        assert_eq!(
+            Vm::new(&m).call_by_name("twice", vec![input]),
+            Ok(Value::I32(42))
+        );
+    }
+}

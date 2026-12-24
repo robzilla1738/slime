@@ -882,6 +882,20 @@ impl<'m> Vm<'m> {
             Operand::FuncRef(fid) => Ok(Value::Func(*fid)),
             Operand::Copy(p) => self.read_place(frame_idx, p, span),
             Operand::Move(p) => {
+                // The ownership pass treats a Move of Copy data as a read.
+                // Check the projected type: an owning aggregate can contain
+                // scalars that remain readable after a field access.
+                let function = &self.module.functions[self.frames[frame_idx].func_id.index()];
+                let copy = if p.is_plain_local() {
+                    self.module.is_type_copy(&function.locals[p.local.index()].ty)
+                } else {
+                    let (ty, _) = slime_mir::place_type(self.module, function, p)
+                        .map_err(VmError::Runtime)?;
+                    self.module.is_type_copy(&ty)
+                };
+                if copy {
+                    return self.read_place(frame_idx, p, span);
+                }
                 if p.is_plain_local() {
                     let val = self.frames[frame_idx].locals[p.local.index()]
                         .take()
@@ -890,7 +904,7 @@ impl<'m> Vm<'m> {
                 } else {
                     let val = self.read_place(frame_idx, p, span)?;
                     let mut no_trace = None;
-                    let _ = self.write_place(frame_idx, p, Value::Unit, span, &mut no_trace);
+                    self.write_place(frame_idx, p, Value::Unit, span, &mut no_trace)?;
                     Ok(val)
                 }
             }
