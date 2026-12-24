@@ -872,7 +872,12 @@ pub fn v10_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1
     let r = (frame.r.xyz).normalize()
     let u = (frame.u.xyz).normalize()
     let mut w = a.xyz
-    if c.w > 0.5 {
+    if c.w > 1.5 && c.w < 3.5 {
+        // Lying on the road, along c.
+        let d = c.xyz
+        let s = cross(vec3(0.0, 1.0, 0.0), d).normalize()
+        w += d * (y * 0.5) + s * (x * a.w)
+    } else if c.w > 0.5 && c.w < 1.5 {
         // A spark is a streak along the way it flies.
         let d = c.xyz
         let s = cross(d, frame.cam.xyz - a.xyz).normalize()
@@ -880,16 +885,35 @@ pub fn v10_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1
     } else { w += r * (x * a.w * cos(c.x) - y * a.w * sin(c.x)) + u * (x * a.w * sin(c.x) + y * a.w * cos(c.x)) }
     Puff { clip: frame.vp * vec4(w, 1.0), uv: vec2(x, y), c: b, w: w, k: vec2(c.w, c.y) }
 }
+/// Kinds, in k.x: 0 smoke, 1 spark, 2 an arrow painted in light, 3 rubber
+/// left on the road, 4 a lamp.
 @gpu(fragment)
 pub fn f10_puff(i: Puff, @uniform frame: Frame) -> @location(0) vec4 {
     let r = i.uv.len()
-    if i.k.x > 0.5 {
+    let kind = i.k.x
+    if kind > 3.5 {
+        let core = ramp(0.62, 0.40, r)
+        let halo = ramp(1.0, 0.0, r)
+        return vec4(squeeze(i.c.xyz * (3.0 + core * 9.0)), s01(core + halo * halo * 0.35) * i.c.w)
+    }
+    if kind > 2.5 {
+        let n = gpu_tex(NOISE, REPEAT, i.w.xz * 0.9)
+        let g = ramp(1.0, 0.7, abs(i.uv.x)) * (0.55 + 0.45 * n.x)
+        return vec4(squeeze(haze(frame, vec3(0.010, 0.010, 0.012), i.w)), g * i.c.w)
+    }
+    if kind > 1.5 {
+        // A chevron: how far behind the point of the arrow.
+        let q = (i.uv.y + 1.0) * 0.5 + abs(i.uv.x) * 0.5
+        let g = ramp(0.50, 0.58, q) * ramp(1.02, 0.94, q) * ramp(1.0, 0.92, abs(i.uv.x))
+        return vec4(squeeze(haze(frame, i.c.xyz * 1.7, i.w)), g * i.c.w)
+    }
+    if kind > 0.5 {
         let g = ramp(1.0, 0.0, abs(i.uv.x)) * ramp(1.0, 0.6, abs(i.uv.y))
         return vec4(squeeze(i.c.xyz * 14.0), g * i.c.w)
     }
     let n = gpu_tex(NOISE, REPEAT, i.uv * 0.16 + vec2(i.k.y, i.k.y * 1.7))
     let body = ramp(1.0, 0.15, r + (n.y - 0.5) * 0.9)
-    let nn = (frame.u.xyz.normalize() * (0.0 - i.uv.y * -1.0) + frame.r.xyz.normalize() * i.uv.x - frame.f.xyz * (1.0 - r * 0.6)).normalize()
+    let nn = (frame.u.xyz.normalize() * i.uv.y + frame.r.xyz.normalize() * i.uv.x - frame.f.xyz * (1.0 - r * 0.6)).normalize()
     let l = s01(dot(nn, frame.sun.xyz) * 0.55 + 0.45)
     let c = i.c.xyz * (frame.sunc.xyz * (0.22 * l) + ambient(frame, nn))
     vec4(squeeze(haze(frame, c, i.w)), body * i.c.w)

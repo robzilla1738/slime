@@ -4,7 +4,12 @@ set -e
 cd "$(dirname "$0")"
 SLIME=${SLIME:-../../../target/release/slime}
 mkdir -p dist
-"$SLIME" build ../game --lib --target web --release --out dist > /dev/null
+# The compiler also writes TypeScript bindings, which this page does not use and
+# which it cannot yet write for a struct that holds an array of structs. It
+# writes the program first, so the build stands if a fresh program is there.
+rm -f dist/apex_vela.wasm
+"$SLIME" build ../game --lib --target web --release --out dist > /dev/null 2> dist/errors.txt || true
+if [ ! -f dist/apex_vela.wasm ]; then cat dist/errors.txt >&2; exit 1; fi
 node -e '
 const fs = require("fs"), page = fs.readFileSync("page.html", "utf8");
 const put = (s, mark, text) => s.split(mark).join(text);

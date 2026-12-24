@@ -13,3 +13,9 @@ vela_view = { path = "../view" }
 vela_world = { path = "../world" }
 vela_kit = { path = "../kit" }
 vela_stage = { path = "../stage" }
+
+vela_race = { path = "../race" }
+vela_fx = { path = "../fx" }
+vela_hud = { path = "../hud" }
+vela_cam = { path = "../cam" }
+vela_sound = { path = "../sound" }

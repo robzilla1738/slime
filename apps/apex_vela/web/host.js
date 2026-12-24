@@ -30,7 +30,7 @@ async function run(bytes, shaders) {
   const x = instance.exports;
   const sizes = Array.from({ length: 6 }, (_, i) => x.need(i));
   let top = x.memory.buffer.byteLength + (1 << 20);
-  x.memory.grow(Math.ceil((sizes.reduce((a, n) => a + n * 4 + 64, 1 << 18) + (1 << 20)) / 65536));
+  x.memory.grow(Math.ceil((sizes.reduce((a, n) => a + n * 4 + 64, 1 << 18) + (2 << 20)) / 65536));
   const ram = x.memory.buffer;
   const take = n => { const p = top; top += (n + 15) & ~15; return p; };
   const lend = n => {
@@ -50,13 +50,13 @@ async function run(bytes, shaders) {
   // ---- the drawing list
   const FORMATS = [undefined, "rgba8unorm", "rgba16float", "depth32float", format, "r8unorm", "rgba8unorm-srgb"];
   const buf = {}, tex = {}, samp = {}, layout = {}, pipe = {};
-  let waiting = 0, serial = 0, groups = new Map();
+  let waiting = 0, serial = 0, begun = false, groups = new Map();
   const viewOf = (t, o, key) => t.views[key] ??= t.t.createView(o);
   const face = (id, layer, mip) => id === 0 ? ctx.getCurrentTexture().createView() :
     viewOf(tex[id], { dimension: "2d", baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: mip, mipLevelCount: 1 }, layer * 32 + mip);
   const NONE = 9999;
   function play() {
-    let i = 1, pass, enc, p;
+    let i = 1, pass, enc, p, shown;
     const end = list[0] + 1, next = () => list[i++];
     while (i < end) {
       const op = next();
@@ -97,7 +97,7 @@ async function run(bytes, shaders) {
       else if (op === 6) { const id = next(), at = next(), s = src[next()], first = next(), n = next(); dev.queue.writeBuffer(buf[id].b, at, ram, s.at + first * 4, n * 4); }
       else if (op === 7) {
         const color = next(), layer = next(), mip = next(), res = next(), dep = next(), load = next(), loadD = next(), keepD = next(), vx = next(), vy = next(), vw = next(), vh = next();
-        enc ??= dev.createCommandEncoder();
+        enc ??= dev.createCommandEncoder(); shown ||= color === 0;
         pass = enc.beginRenderPass({
           colorAttachments: color === NONE ? [] : [{ view: face(color, layer, mip), resolveTarget: res === NONE ? undefined : face(res, 0, 0), loadOp: load ? "load" : "clear", storeOp: res === NONE ? "store" : "discard", clearValue: [0, 0, 0, 0] }],
           ...(dep === NONE ? {} : { depthStencilAttachment: { view: face(dep, 0, 0), depthClearValue: 0, depthLoadOp: loadD ? "load" : "clear", depthStoreOp: keepD ? "store" : "discard" } }),
@@ -136,6 +136,7 @@ async function run(bytes, shaders) {
       else throw new Error("unknown drawing step " + op + " at " + i);
     }
     if (enc) dev.queue.submit([enc.finish()]);
+    if (shown && !begun) { begun = true; document.getElementById("wait").hidden = true; }
     return !!enc;
   }
 
@@ -215,7 +216,7 @@ async function run(bytes, shaders) {
     if (m) try { localStorage.setItem(SAVE, btoa(String.fromCharCode(...saved.subarray(0, m)))); } catch {}
     cost = performance.now() - t0;
   }
-  requestAnimationFrame(t => { last = t; document.getElementById("wait").hidden = true; frame(t); });
+  requestAnimationFrame(t => { last = t; frame(t); });
 }
 
 const tell = text => { const p = document.getElementById("wait"); p.hidden = false; p.textContent = text; };

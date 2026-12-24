@@ -188,7 +188,7 @@ pub fn step(mut r: Race, l: [f32], hands: Hands, dt: f32) {
     r.wait += dt
     r.crossed = false
     if r.phase == GRID {
-        if r.wait > 2.2 {
+        if r.wait > 5.4 {
             r.phase = LIGHTS
             r.wait = 0.0
         }

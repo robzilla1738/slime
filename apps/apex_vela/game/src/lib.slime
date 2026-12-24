@@ -1,174 +1,811 @@
-//! studio
+//! Apex Vela: one race weekend by the sea. This file joins the parts: it
+//! builds the place, steps the race, picks the view, writes each frame's
+//! drawing list and keeps what the player chose.
 use vela_shade.{v01_mesh}
-use vela_stage.{build, BUILD_STEPS, plain, pick, sight_of, sight_round, draw_world, draw_wire, draw_shade, reflect}
-use vela_core.{put3, Pen, pen, c_buf, c_upload, c_pass, c_end, c_vtx, c_idx, c_draw, c_flat, c_tex, target, NONE, dyn_reset, dyn_take, dyn_at, dyn_inst, fu, axes_look, axes_id, axes_yaw, fsin, fcos, norm3, B_INDEX, B_VERTEX, SRC_VERT, SRC_INDEX, SRC_DYN, O_SIZE, m4mul, vert, tri, quat_of}
-use vela_world.{N, S_X, S_Y, S_LINE, LAP, lap_len, spot, heading, along, lap_shape, lap_sides, lap_line, lap_speed, land_rows, NZ, patch, PATCHES, sea, road, walls, wire, CHUNKS, ground}
-use vela_view.{T_SIGNS, P_PROPS, P_SEA, P_FENCE, PE_GROUND, PE_PROPS, PE_SEA, G_VERT, G_INDEX, G_DYN, T_ENV, T_SKY, P_SKY, P_CAR, P_GROUND, P_UNDER, P_SHADE, Look, Eye, evening, look_from, uni, sun_view, setup, resize, bind, ART_STEPS, art, sky_cube, shade_pass, scene_pass, finish, overlay, mesh_put, mesh, M_BODY, M_FRONT, M_REAR, M_UNDER, CAR_STEPS, car_step, Stance, stance_body, stance_wheel}
+use vela_stage.{build, BUILD_STEPS, plain, pick, Sight, sight_of, sight_round, draw_world, draw_wire, draw_shade, reflect}
+use vela_core.{put3, c_upload, c_pass, c_end, c_vtx, c_idx, c_flat, target, NONE, dyn_reset, dyn_take, dyn_at, dyn_inst, fu, fsin, fcos, sat, lerpf, len3, damp, toward, norm3, Axes, SRC_DYN, O_SIZE, quat_of, M4, rng, Rng}
+use vela_world.{S_HALF, S_X, S_Z, lap_len, spot, heading, along, road_y}
+use vela_view.{G_VERT, G_INDEX, G_DYN, T_ENV, T_SKY, P_SKY, P_CAR, P_UNDER, P_SHADE, P_PUFF, Look, Eye, evening, look_from, uni, sun_view, setup, resize, bind, ART_STEPS, art, sky_cube, shade_pass, scene_pass, finish, overlay, mesh, M_BODY, M_FRONT, M_REAR, M_UNDER, Stance, stance_body, stance_wheel}
+use vela_race.{Race, Car, Hands, new_race, begin, step, number_of, attitude, rescue, guide, GRID, LIGHTS, RUN, OVER, M_RACE, M_TRIAL, M_QUALI}
+use vela_fx.{Fx, new_fx, throw_up, rubber, move_on, clear_fx, puffs}
+use vela_cam.{Cam, new_cam, film, V_CHASE, V_TV, V_GRID, V_SHOW, V_NOSE}
+use vela_hud.{Ui, Options, new_ui, new_options, listen, done_rows, hands_of, corner, display, title_page, setup_page, options_page, pause_page, result_page, intro, loading, camera_word, laps_of, tapped, K_C, K_ESC, K_R, K_AWAY, K_ENTER, K_SPACE, W_FINAL, W_FASTEST, W_BEST, W_UP, W_DOWN, W_LIMITS, W_FLYING, W_FLAG}
+use vela_sound.{Synth, new_synth, play, render, S_CLICK, S_MOVE, S_LAMP, S_GO, S_CRASH, S_SHIFT, S_CHIME, S_CHEER, S_BOOST, S_DOWN}
 
-struct Game { step: u32, time: f32, v: u32, i: u32, cw: u32, ch: u32, yaw: f32, pitch: f32, dist: f32, ty: f32, tx: f32, tz: f32, th: f32, lod: u32, s: f32, o: f32 }
+const TITLE: u32 = 1u32
+const SETUP: u32 = 2u32
+const CHOICES: u32 = 3u32
+const DRIVE: u32 = 4u32
+const PAUSE: u32 = 5u32
+const RESULT: u32 = 6u32
+/// Making the world, painting its pictures, ready.
+const READY: u32 = 100u32
+
+struct Game {
+    phase_: u32, made: u32, v: u32, i: u32, seed: u32,
+    time: f32, page: u32, from: u32, age: f32, trial: bool,
+    r: Race, q: Ui, o: Options, x: Fx, m: Cam, s: Synth,
+    left: f32, slot: u32, sent: bool, shot: u32, shot_age: f32, dirty: bool, watch: u32,
+    what: u32, what_age: f32, cam_age: f32, rank: u32, rank_t: f32, lit: u32, gear: u32, pushed: bool, hit: f32, was_lap: f32, cut: bool, over: f32, wait: f32,
+    cw: u32, ch: u32, sw: u32, sh: u32, budget: f32, slow: f32, n: u32, since: f32, still: f32,
+    pv: M4, far_at: vec3, far: M4, far_n: u32, face: u32, fresh: u32,
+    first: [u32; 9], many: [u32; 9], under: u32, cars: u32,
+    demo: f32, free: bool, eye: Eye,
+}
 
 @no_alloc @export("need")
 pub fn need(k: u32) -> u32 {
-    match k { 0u32 => 6000000u32, 1u32 => 2400000u32, 2u32 => 1200000u32, 3u32 => 200000u32, 4u32 => 600000u32, _ => 1024u32 }
+    match k { 0u32 => 6000000u32, 1u32 => 2400000u32, 2u32 => 1200000u32, 3u32 => 200000u32, 4u32 => 600000u32, _ => 65536u32 }
 }
 @no_alloc @export("start")
 pub fn start(mut g: Game, seed: u32) {
-    g.step = 0u32
-    g.time = 0.0
+    g.phase_ = 0u32
+    g.made = 0u32
     g.v = 0u32
     g.i = 0u32
+    g.seed = seed
+    g.time = 0.0
+    g.page = TITLE
+    g.from = TITLE
+    g.age = 0.0
+    g.trial = false
+    g.r = new_race()
+    g.q = new_ui()
+    g.o = new_options()
+    g.x = new_fx()
+    g.m = new_cam()
+    g.s = new_synth()
+    g.left = 0.0
+    g.slot = 9u32
+    g.sent = false
+    g.shot = V_TV
+    g.shot_age = 0.0
+    g.dirty = false
+    g.watch = 0u32
+    quiet_words(mut g)
     g.cw = 0u32
-    g.yaw = 2.4
-    g.pitch = 0.2
-    g.dist = 7.0
-    g.ty = 0.32
-    g.tx = 0.0
-    g.tz = 0.0
-    g.th = 0.4
-    g.lod = 0u32
-    g.s = 0.0
-    g.o = 0.0
+    g.ch = 0u32
+    g.sw = 0u32
+    g.sh = 0u32
+    g.budget = 0.95
+    g.slow = 16.0
+    g.n = 0u32
+    g.since = 0.0
+    g.still = 0.0
+    g.far_n = 0u32
+    g.far_at = vec3(100000.0, 0.0, 0.0)
+    g.face = 0u32
+    g.fresh = 0u32
+    g.under = 0u32
+    g.cars = 0u32
+    g.demo = 0.0
+    g.free = false
 }
+@no_alloc
+fn quiet_words(mut g: Game) {
+    g.what = 0u32
+    g.what_age = 9.0
+    g.cam_age = 9.0
+    g.rank = 99u32
+    g.rank_t = 0.0
+    g.lit = 0u32
+    g.gear = 0u32
+    g.pushed = false
+    g.hit = 0.0
+    g.was_lap = -1.0
+    g.cut = false
+    g.over = 0.0
+    g.wait = 0.0
+}
+
+// ---------------------------------------------------------------- what is kept
+
+@no_alloc
+fn opt(o: Options, i: u32) -> u32 {
+    match i {
+        0u32 => o.team, 1u32 => o.laps, 2u32 => o.level, 3u32 => o.start_at, 4u32 => o.soft, 5u32 => o.help, 6u32 => o.trail, 7u32 => o.manual_gas, 8u32 => o.taps,
+        9u32 => o.manual_box, 10u32 => o.cam, 11u32 => o.picture, 12u32 => o.mph, 13u32 => o.volume, 14u32 => fu(o.best * 1000.0), 15u32 => o.wins, 16u32 => o.races, _ => o.podiums
+    }
+}
+const MAGIC: u32 = 0x56454C41u32
 @no_alloc @export("resume")
-pub fn resume(mut g: Game, s: [u32]) { }
+pub fn resume(mut g: Game, s: [u32]) {
+    if s[0] != MAGIC { return }
+    let mut o = new_options()
+    o.team = s[1] % 10u32
+    o.laps = s[2] % 5u32
+    o.level = s[3] % 4u32
+    o.start_at = s[4] % 4u32
+    o.soft = s[5] % 3u32
+    o.help = s[6] % 3u32
+    o.trail = s[7] % 2u32
+    o.manual_gas = s[8] % 2u32
+    o.taps = s[9] % 2u32
+    o.manual_box = s[10] % 2u32
+    o.cam = s[11] % 5u32
+    o.picture = s[12] % 4u32
+    o.mph = s[13] % 2u32
+    o.volume = s[14] % 5u32
+    o.best = min(s[15].to_f32(), 900000.0) * 0.001
+    o.wins = min(s[16], 9999u32)
+    o.races = min(s[17], 9999u32)
+    o.podiums = min(s[18], 9999u32)
+    g.o = o
+}
 @no_alloc @export("save")
-pub fn save(mut g: Game, mut s: [u32]) -> u32 { 0u32 }
+pub fn save(mut g: Game, mut s: [u32]) -> u32 {
+    if !g.dirty { return 0u32 }
+    g.dirty = false
+    s[0] = MAGIC
+    for i in 0u32..18u32 { s[i + 1u32] = opt(g.o, i) }
+    76u32
+}
 @no_alloc @export("sound")
-pub fn sound(mut g: Game, mut e: [f32], mut o: [f32], n: u32, rate: f32) { }
+pub fn sound(mut g: Game, mut e: [f32], mut o: [f32], n: u32, rate: f32) { render(mut g.s, mut e, mut o, n, rate) }
+/// For tests: set or read one number.
 @no_alloc @export("poke")
 pub fn poke(mut g: Game, k: u32, v: f32) {
-    if k == 0u32 { g.yaw = v }
-    if k == 1u32 { g.pitch = v }
-    if k == 2u32 { g.dist = v }
-    if k == 3u32 { g.ty = v }
-    if k == 4u32 { g.tx = v }
-    if k == 5u32 { g.th = v }
-    if k == 6u32 { g.tz = v }
-    if k == 7u32 { g.lod = fu(v) }
-    if k == 8u32 { g.s = v }
-    if k == 9u32 { g.o = v }
+    if k == 0u32 { g.demo = v }
+    if k == 1u32 { g.budget = v }
+    if k == 2u32 { g.o.cam = fu(v) }
+    if k == 3u32 { g.shot_age = v }
+    if k == 4u32 { g.o.picture = fu(v) }
+    if k == 5u32 { g.free = v > 0.5 }
+    if k == 6u32 { g.r.car[0].s = v }
+    if k == 7u32 { g.r.car[0].o = v }
+    if k == 8u32 { g.watch = fu(v) }
 }
 @no_alloc @export("probe")
-pub fn probe(g: Game, k: u32) -> f32 { if k == 0u32 { g.step.to_f32() } else if k == 1u32 { g.v.to_f32() } else if k == 3u32 { g.lod.to_f32() } else { g.i.to_f32() } }
-@no_alloc
-fn ground_quad(mut vb: [f32], mut ib: [u32], mut p: Pen, x0: f32, x1: f32, m: f32) {
-    p.m = m
-    p.k0 = 7.0
-    p.k1 = 0.0
-    let a = vert(mut vb, mut p, vec3(x0, 0.0, -100.0), vec3(0.0, 1.0, 0.0), x0, 500.0)
-    let b = vert(mut vb, mut p, vec3(x0, 0.0, 200.0), vec3(0.0, 1.0, 0.0), x0, 800.0)
-    let c = vert(mut vb, mut p, vec3(x1, 0.0, 200.0), vec3(0.0, 1.0, 0.0), x1, 800.0)
-    let d = vert(mut vb, mut p, vec3(x1, 0.0, -100.0), vec3(0.0, 1.0, 0.0), x1, 500.0)
-    tri(mut ib, mut p, a, b, c)
-    tri(mut ib, mut p, a, c, d)
+pub fn probe(g: Game, k: u32) -> f32 {
+    let c = g.r.car[0]
+    match k {
+        0u32 => g.phase_.to_f32(), 1u32 => g.page.to_f32(), 2u32 => g.r.phase.to_f32(), 3u32 => c.v, 4u32 => c.s, 5u32 => c.lap, 6u32 => c.rank.to_f32(), 7u32 => c.o,
+        8u32 => g.r.clock, 9u32 => c.best, 10u32 => g.budget, 11u32 => g.sw.to_f32(), 12u32 => g.sh.to_f32(), 13u32 => g.q.focus.to_f32(), 14u32 => g.r.wait, 15u32 => g.r.mode.to_f32(),
+        16u32 => g.v.to_f32(), 17u32 => g.i.to_f32(), 18u32 => c.wear, 19u32 => g.o.team.to_f32(), 20u32 => c.hit, 21u32 => c.slide, 22u32 => g.r.laps.to_f32(), 23u32 => g.o.best, 24u32 => g.slot.to_f32(), 25u32 => c.steer, 26u32 => c.brake, _ => 0.0
+    }
 }
-@no_alloc @export("frame")
-pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32], mut l: [f32]) {
-    dyn_reset(mut d)
-    g.time += 0.016
-    let cw = fu(inp[1])
-    let ch = fu(inp[2])
-    let k0 = evening(g.time)
-    if g.step == 0u32 {
-        setup(mut w, true)
-        g.step = 1u32
-        return
+
+// ---------------------------------------------------------------- moving between pages
+
+@no_alloc
+fn go_to(mut g: Game, page: u32) {
+    g.page = page
+    g.age = 0.0
+    g.q.focus = 0u32
+    g.q.rows = 1u32
+}
+/// The race that runs behind the title.
+@no_alloc
+fn attract(mut g: Game, l: [f32]) {
+    g.r.level = 3u32
+    g.r.laps = 40u32
+    g.r.robot = true
+    g.r.help = 1u32
+    g.seed = g.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    begin(mut g.r, l, M_RACE, g.o.team, 5u32, g.seed)
+    g.r.wait = 9.0
+    let h = Hands { turn: 0.0, gas: 0.0, brake: 0.0, push: false, up: false, down: false }
+    for i in 0u32..5200u32 { step(mut g.r, l, h, 0.0041666667) }
+    g.watch = g.r.order[3]
+    g.shot = V_TV
+    g.m = new_cam()
+    clear_fx(mut g.x)
+    quiet_words(mut g)
+    go_to(mut g, TITLE)
+}
+/// One car by itself on the straight, for choosing a team.
+@no_alloc
+fn show_car(mut g: Game, l: [f32]) {
+    g.r.robot = false
+    begin(mut g.r, l, M_TRIAL, g.o.team, 0u32, 5u32)
+    let mut c = g.r.car[0]
+    c.s = 46.0
+    c.o = 2.2
+    c.v = 0.0
+    c.yaw = heading(l, c.s)
+    c.p = spot(l, c.s, c.o)
+    c.p.y = road_y(l, c.s, c.o)
+    g.r.car[0] = c
+    g.shot = V_SHOW
+    g.watch = 0u32
+    clear_fx(mut g.x)
+    quiet_words(mut g)
+}
+@no_alloc
+fn start_race(mut g: Game, l: [f32], mode: u32) {
+    let o = g.o
+    g.r.level = o.level
+    g.r.laps = laps_of(o.laps)
+    g.r.robot = false
+    g.r.help = o.help
+    if mode != M_RACE || g.trial { g.r.has_top = false }
+    g.seed = g.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    begin(mut g.r, l, mode, o.team, g.slot, g.seed)
+    g.r.has_top = false
+    g.r.car[0].soft = o.soft
+    g.watch = 0u32
+    g.left = 0.0
+    g.sent = false
+    g.shot = if mode == M_RACE { V_GRID } else { o.cam }
+    g.shot_age = 0.0
+    g.m = new_cam()
+    clear_fx(mut g.x)
+    quiet_words(mut g)
+    g.q.turn = 0.0
+    go_to(mut g, DRIVE)
+}
+@no_alloc
+fn slot_of(start_at: u32) -> u32 { match start_at { 1u32 => 2u32, 2u32 => 10u32, _ => 19u32 } }
+/// Where a lap of `t` puts you, against what the others manage.
+@no_alloc
+fn qualified(r: Race, t: f32, seed: u32) -> u32 {
+    let mut n = 0u32
+    let mut g = rng(seed)
+    for i in 1usize..20usize {
+        let other = 59.4 + (1.0 - r.car[i].pace) * 34.0 + g.range(-0.35, 0.55)
+        if other < t { n += 1u32 }
     }
-    if g.step == 1u32 {
-        let mut v = g.v
-        let mut i = g.i
-        build(g.lod, mut vb, mut ib, mut d, mut w, mut l, mut v, mut i)
-        g.v = v
-        g.i = i
-        g.lod += 1u32
-        if g.lod == BUILD_STEPS {
-            g.lod = 0u32
-            g.step = 6u32
+    min(n, 19u32)
+}
+
+// ---------------------------------------------------------------- one frame of the race
+
+@no_alloc
+fn say_word(mut g: Game, what: u32) {
+    g.what = what
+    g.what_age = 0.0
+}
+@no_alloc
+fn run_race(mut g: Game, l: [f32], hands: Hands, dt: f32) {
+    let mut h = hands
+    let was_hit = g.r.car[0].hit
+    g.left = min(g.left + dt, 0.12)
+    let one = 0.0041666667
+    while g.left >= one {
+        g.left -= one
+        step(mut g.r, l, h, one)
+        h.up = false
+        h.down = false
+    }
+    let near_eye = g.m.eye.p
+    for i in 0usize..20usize {
+        if i < g.r.n {
+            let c = g.r.car[i]
+            let d = len3(c.p - near_eye)
+            if d < 130.0 {
+                let ax = attitude(c, l)
+                throw_up(mut g.x, c, ax, 1.0 - d / 160.0, dt)
+                if i == 0usize { rubber(mut g.x, c, ax, dt) }
+            }
         }
-        return
     }
-    if inp[9] > 0.0 { return }
-    if g.step < 6u32 + ART_STEPS {
-        art(mut w, mut d, k0, g.step - 6u32)
-        c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
-        g.step += 1u32
-        return
+    move_on(mut g.x, dt)
+    if g.r.robot || g.page != DRIVE { return }
+    // What to tell the driver, and what to make them hear.
+    let c = g.r.car[0]
+    if g.r.phase == LIGHTS && g.r.lit != g.lit {
+        play(mut g.s, S_LAMP, 0.7, 1.0)
+        g.lit = g.r.lit
     }
-    if g.step == 6u32 + ART_STEPS {
-        sky_cube(mut w, mut d, k0, T_SKY)
-        c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
-        g.step += 1u32
-        return
+    if g.r.phase == RUN && g.lit > 0u32 {
+        play(mut g.s, S_GO, 0.8, 1.0)
+        play(mut g.s, S_CHEER, 0.55, 1.0)
+        g.lit = 0u32
     }
-    if cw != g.cw || ch != g.ch {
-        g.cw = cw
-        g.ch = ch
-        put3(mut w, O_SIZE, cw, ch)
-        resize(mut w, cw, ch)
+    if c.gear != g.gear {
+        if c.gear > g.gear { play(mut g.s, S_SHIFT, 0.35, 1.0) } else { play(mut g.s, S_DOWN, 0.30, 1.0) }
+        g.gear = c.gear
     }
+    let push = c.push > 0.5
+    if push && !g.pushed { play(mut g.s, S_BOOST, 0.4, 1.0) }
+    g.pushed = push
+    if c.hit > g.hit + 0.12 { play(mut g.s, S_CRASH, min(c.hit, 1.0), 1.0) }
+    g.hit = c.hit
+    if g.r.mode == M_RACE && g.r.phase == RUN && g.r.clock > 5.0 {
+        if g.rank == 99u32 { g.rank = c.rank }
+        if c.rank != g.rank { g.rank_t += dt } else { g.rank_t = 0.0 }
+        if g.rank_t > 0.9 && g.what_age > 1.2 {
+            let up = c.rank < g.rank
+            say_word(mut g, if up { W_UP } else { W_DOWN })
+            g.rank = c.rank
+            g.rank_t = 0.0
+        }
+    }
+    if c.lap != g.was_lap {
+        if c.lap > g.was_lap && c.lap >= 1.0 && !c.done {
+            if g.r.fastest && g.r.mode == M_RACE { say_word(mut g, W_FASTEST) } else if c.best == c.last && c.lap > 1.0 { say_word(mut g, W_BEST) }
+            if g.r.mode == M_RACE && c.lap + 1.0 == g.r.laps.to_f32() { say_word(mut g, W_FINAL) }
+            play(mut g.s, S_CHIME, 0.35, 1.0)
+        }
+        if c.lap == 0.0 && g.r.mode != M_RACE { say_word(mut g, W_FLYING) }
+        g.was_lap = c.lap
+    }
+    if c.best > 0.0 && (g.o.best == 0.0 || c.best < g.o.best) {
+        g.o.best = c.best
+        g.dirty = true
+    }
+    if c.cut && !g.cut && g.r.clock > 1.0 { say_word(mut g, W_LIMITS) }
+    g.cut = c.cut
+    if g.r.phase == OVER && !g.sent {
+        g.sent = true
+        g.over = 0.0
+        play(mut g.s, S_CHEER, 0.9, 1.0)
+        play(mut g.s, S_CHIME, 0.5, 1.0)
+        say_word(mut g, W_FLAG)
+        if g.r.mode == M_RACE {
+            g.o.races += 1u32
+            if c.rank == 0u32 { g.o.wins += 1u32 }
+            if c.rank < 3u32 { g.o.podiums += 1u32 }
+            g.dirty = true
+        } else { g.slot = qualified(g.r, c.last, g.seed) }
+    }
+}
+/// What the machine should sound like now.
+@no_alloc
+fn tell_sound(mut g: Game, l: [f32]) {
+    let on = g.page == DRIVE
+    let loud = match g.o.volume { 0u32 => 0.0, 1u32 => 0.25, 2u32 => 0.5, 3u32 => 0.75, _ => 1.0 }
+    let away = g.page == PAUSE || (g.page == CHOICES && g.from == PAUSE)
+    g.s.all = if g.wait > 0.0 { 0.0 } else { loud }
+    g.s.music = if on || away { 0.0 } else if g.page == RESULT { 0.6 } else { 0.85 }
+    let c = g.r.car[g.watch.to_usize()]
+    let near = g.m.eye.p
+    let hush = if away { 0.0 } else if on { 1.0 } else if g.page == RESULT { 0.35 } else { 0.30 }
+    let aboard = g.shot < V_TV
+    let d0 = len3(c.p - near)
+    let own = if g.shot == V_SHOW { 0.0 } else if aboard { 0.62 } else { 0.8 / (1.0 + d0 * 0.05) }
+    g.s.m[0].rpm = c.rpm * (if aboard { 1.0 } else { doppler(c, near) })
+    g.s.m[0].gas = c.gas
+    g.s.m[0].vol = own * hush
+    g.s.m[0].pan = if aboard { 0.0 } else { clamp((c.p - near).dot(g.m.eye.ax.r) / (d0 + 4.0), -1.0, 1.0) }
+    // The four nearest others.
+    let mut used: [bool; 20] = [false; 20]
+    used[g.watch.to_usize()] = true
+    for k in 1usize..5usize {
+        let mut best = 99usize
+        let mut bd = 150.0
+        for i in 0usize..20usize {
+            if i < g.r.n && !used[i] {
+                let d = len3(g.r.car[i].p - near)
+                if d < bd {
+                    bd = d
+                    best = i
+                }
+            }
+        }
+        if best < 20usize {
+            used[best] = true
+            let e = g.r.car[best]
+            g.s.m[k].rpm = e.rpm * doppler(e, near) * (0.96 + 0.02 * k.to_f32())
+            g.s.m[k].gas = max(e.gas, 0.35)
+            g.s.m[k].vol = 0.55 / (1.0 + bd * bd * 0.006) * hush
+            g.s.m[k].pan = clamp((e.p - near).dot(g.m.eye.ax.r) / (bd + 3.0), -1.0, 1.0)
+        } else { g.s.m[k].vol = 0.0 }
+    }
+    let me = if aboard { hush } else { hush * 0.3 }
+    g.s.wind = sat(c.v / 92.0) * me
+    g.s.squeal = if c.under < 3u32 { sat(max(c.slide * 0.9 - 0.18, c.lock * 0.8)) * sat(c.v / 10.0) * me } else { 0.0 }
+    g.s.kerb = if c.under == 1u32 { sat(c.v / 30.0) * me } else { 0.0 }
+    g.s.loose = if c.under >= 3u32 { sat(c.v.abs() / 25.0) * me } else { 0.0 }
+    g.s.push = c.push * me
+    // The stands: the straight, the first corner, the hairpin, the last bends.
+    let len = lap_len(l)
+    let s = c.s
+    let crowd = max(max(around(s, len - 100.0, 260.0, len), around(s, 625.0, 150.0, len)), max(around(s, 1090.0, 150.0, len), max(around(s, 2270.0, 150.0, len), around(s, 3140.0, 150.0, len))))
+    g.s.crowd = (0.10 + 0.55 * crowd) * hush * (if g.r.phase < RUN || g.sent { 1.3 } else { 1.0 })
+}
+@no_alloc
+fn around(s: f32, at: f32, wide: f32, len: f32) -> f32 {
+    let mut d = (s - at).abs()
+    if d > len * 0.5 { d = len - d }
+    sat(1.0 - d / wide)
+}
+@no_alloc
+fn doppler(c: Car, ear: vec3) -> f32 {
+    let to = ear - c.p
+    let v = vec3(fsin(c.yaw), 0.0, fcos(c.yaw)) * c.v
+    1.0 / (1.0 - clamp(v.dot(to) / max(len3(to), 4.0) / 340.0, -0.4, 0.4))
+}
+
+// ---------------------------------------------------------------- the picture
+
+/// Fit the pictures to the screen and to what this machine can draw.
+@no_alloc
+fn fit(mut g: Game, mut w: [u32], inp: [f32], dt: f32) {
+    let dpr = clamp(inp[15], 1.0, 3.0)
+    let mut cw = inp[1] * dpr
+    let mut ch = inp[2] * dpr
+    // No more than about two and a half million dots on the glass.
+    let over = (cw * ch / 2600000.0).sqrt()
+    if over > 1.0 {
+        cw = cw / over
+        ch = ch / over
+    }
+    let nw = max(fu(cw + 0.5), 16u32)
+    let nh = max(fu(ch + 0.5), 16u32)
+    let mut again = false
+    if nw != g.cw || nh != g.ch {
+        g.cw = nw
+        g.ch = nh
+        put3(mut w, O_SIZE, nw, nh)
+        again = true
+    }
+    // How long frames take, leaving out the odd stumble.
+    if dt < 0.09 { g.slow += (dt * 1000.0 - g.slow) * 0.03 }
+    g.since += dt
+    let want = match g.o.picture { 1u32 => 0.50, 2u32 => 1.10, 3u32 => 2.30, _ => g.budget }
+    if g.o.picture == 0u32 && g.since > 2.4 && g.phase_ == READY && !g.free {
+        if g.slow > 20.5 && g.budget > 0.34 {
+            g.budget = max(g.budget * (if g.slow > 30.0 { 0.62 } else { 0.80 }), 0.33)
+            g.still = 0.0
+            again = true
+        } else if g.slow < 17.4 && inp[11] < 13.0 && g.budget < 2.2 {
+            // Only climb after a good while, so that it does not see-saw.
+            g.still += g.since
+            if g.still > 9.0 {
+                g.budget = min(g.budget * 1.22, 2.2)
+                g.still = 0.0
+                again = true
+            }
+        }
+        g.since = 0.0
+    }
+    let k = min((want * 1000000.0 / (cw * ch)).sqrt(), 1.0)
+    let sw = max(fu(cw * k * 0.125) * 8u32, 64u32)
+    let sh = max(fu(ch * k * 0.125) * 8u32, 64u32)
+    if again || g.sw == 0u32 || (g.o.picture != 0u32 && (sw != g.sw || sh != g.sh)) {
+        if sw != g.sw || sh != g.sh {
+            g.sw = sw
+            g.sh = sh
+            resize(mut w, sw, sh)
+            g.since = 0.0
+        }
+    }
+}
+/// Set the cars out as instances: near ones in full, far ones simply.
+@no_alloc
+fn set_cars(mut g: Game, mut d: [f32], l: [f32], seen: Sight, e: Eye) {
+    let mut lod: [u32; 20] = [9u32; 20]
+    for i in 0usize..20usize {
+        if i < g.r.n {
+            let c = g.r.car[i]
+            let far = len3(c.p - e.p) * e.ty * 2.4
+            lod[i] = if far < 11.0 || i == g.watch.to_usize() && far < 30.0 { 0u32 } else if far < 42.0 { 1u32 } else { 2u32 }
+        }
+    }
+    for k in 0u32..3u32 {
+        for part in 0u32..3u32 {
+            let from = dyn_take(mut d, 0u32, 12u32) / 12u32
+            for i in 0usize..20usize {
+                if lod[i] == k {
+                    let c = g.r.car[i]
+                    let s = stance(c, l, g.time)
+                    if part == 0u32 { stance_body(mut d, s) } else {
+                        let a = (part - 1u32) * 2u32
+                        stance_wheel(mut d, s, a)
+                        stance_wheel(mut d, s, a + 1u32)
+                    }
+                }
+            }
+            let at = (k * 3u32 + part).to_usize()
+            g.first[at] = from
+            g.many[at] = dyn_at(d) / 12u32 - from
+        }
+    }
+    g.under = dyn_take(mut d, 0u32, 12u32) / 12u32
+    for i in 0usize..20usize {
+        if lod[i] < 9u32 {
+            let c = g.r.car[i]
+            let mut q = c
+            q.pitch = 0.0
+            q.roll = 0.0
+            dyn_inst(mut d, c.p + vec3(0.0, 0.018, 0.0), 1.0, quat_of(attitude(q, l)), vec4(1.0, 1.0, 1.0, 0.0))
+        }
+    }
+    g.cars = dyn_at(d) / 12u32 - g.under
+}
+@no_alloc
+fn stance(c: Car, l: [f32], time: f32) -> Stance {
+    let ax = attitude(c, l)
+    let drop = c.sink
+    let blink = if (time * 7.0) - (time * 7.0).floor() < 0.5 { 1.0 } else { 0.15 }
+    let lamp = if c.brake > 0.3 && c.v > 8.0 { blink } else { 0.0 }
+    Stance {
+        p: c.p + vec3(0.0, drop, 0.0), ax: ax, steer: c.steer, spin: c.front, blur: sat((c.v.abs() - 6.0) / 26.0), team: c.team.to_f32(), number: c.number.to_f32(),
+        light: lamp, compound: c.soft.to_f32(), heat: sat(c.brake * c.v / 46.0),
+        w0: drop + 0.8 * c.roll - 1.7 * c.pitch, w1: drop - 0.8 * c.roll - 1.7 * c.pitch, w2: drop + 0.8 * c.roll + 1.7 * c.pitch, w3: drop - 0.8 * c.roll + 1.7 * c.pitch, far: 0u32
+    }
+}
+@no_alloc
+fn draw_cars(mut w: [u32], l: [f32], g: Game) {
+    c_vtx(mut w, 0u32, G_VERT, 0u32)
+    c_vtx(mut w, 1u32, G_DYN, 0u32)
+    for k in 0u32..3u32 {
+        let at = (k * 3u32).to_usize()
+        mesh(mut w, l, M_BODY + k, g.many[at], g.first[at])
+        mesh(mut w, l, M_FRONT + k, g.many[at + 1usize], g.first[at + 1usize])
+        mesh(mut w, l, M_REAR + k, g.many[at + 2usize], g.first[at + 2usize])
+    }
+}
+@no_alloc
+fn draw_all(mut g: Game, mut d: [f32], mut w: [u32], mut l: [f32], k0: Look, e: Eye, trail: bool) {
+    let aspect = g.cw.to_f32() / g.ch.to_f32()
+    let car = g.r.car[g.watch.to_usize()]
+    let rich = g.sw * g.sh > 620000u32
     let mut k = k0
-    let base = spot(l, g.s, g.o)
-    k.s0 = sun_view(base, 18.0, 80.0)
-    k.s1 = sun_view(base, 200.0, 800.0)
-    let dir = vec3(fsin(g.yaw) * fcos(g.pitch), fsin(g.pitch), fcos(g.yaw) * fcos(g.pitch))
-    let at = base + vec3(g.tx, g.th, g.tz)
-    let e = Eye { p: at + dir * g.dist, ax: axes_look(dir * -1.0, vec3(0.0, 1.0, 0.0)), ty: g.ty }
-    k = look_from(k, e, cw.to_f32() / ch.to_f32(), 0.1)
-    k.pv = k.vp
+    // Sharp shadows sit where the eye looks, not far ahead of it.
+    let to = len3(car.p - e.p)
+    let mid = if to < 40.0 { car.p + e.ax.f * 5.0 } else { car.p }
+    k.s0 = sun_view(mid, if to < 40.0 { 19.0 } else { 24.0 }, 90.0)
+    let moved = len3(g.far_at - car.p)
+    g.far_n += 1u32
+    let redo = moved > 26.0 || g.fresh < 2u32
+    if redo {
+        g.far_at = car.p + e.ax.f * 30.0
+        g.far = sun_view(g.far_at, 200.0, 800.0)
+    }
+    k.s1 = g.far
+    k = look_from(k, e, aspect, 0.12)
+    k.pv = if g.m.cut || g.fresh == 0u32 { k.vp } else { g.pv }
+    g.pv = k.vp
     k.par = vec4(1.0, lap_len(l), 0.0, 1.0)
-    let first = dyn_take(mut d, 0u32, 12u32)
-    for i in 0u32..3u32 {
-        let s = Stance { p: spot(l, g.s + i.to_f32() * 9.0, g.o + (if i == 1u32 { -4.8 } else { 0.0 })), ax: axes_yaw(heading(l, g.s + i.to_f32() * 9.0)), steer: 0.12, spin: 0.3, blur: 0.0, team: i.to_f32(), number: 27.0 + i.to_f32() * 5.0, light: 0.0, compound: i.to_f32(), heat: 0.0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0, far: 0u32 }
-        stance_body(mut d, s)
-        for j in 0u32..4u32 { stance_wheel(mut d, s, j) }
-    }
-    let here = plain(mut d)
-    dyn_inst(mut d, base + vec3(0.0, 0.015, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
-    let aspect = cw.to_f32() / ch.to_f32()
-    let near = sight_round(base, 42.0)
-    let far = sight_round(base, 215.0)
+    k.fx.z = if g.page == PAUSE || !rich && g.sw * g.sh < 420000u32 { 0.0 } else { 0.5 }
     let seen = sight_of(e, aspect, 3000.0)
+    set_cars(mut g, mut d, l, seen, e)
+    let here = plain(mut d)
+    let keen = clamp(0.62 / e.ty * 0.55, 0.9, 5.0) * (if rich { 1.0 } else { 0.72 })
+    let near = sight_round(mid, 44.0)
     pick(mut l, mut d, near, 1u32, 1.0, 1u32)
-    pick(mut l, mut d, far, 2u32, 1.0, 2u32)
-    pick(mut l, mut d, sight_round(base, 400.0), 3u32, 0.5, 2u32)
-    pick(mut l, mut d, seen, 0u32, 1.0, 0u32)
+    if redo { pick(mut l, mut d, sight_round(g.far_at, 215.0), 2u32, 1.0, 2u32) }
+    pick(mut l, mut d, sight_round(car.p, 400.0), 3u32, 0.5, 2u32)
+    pick(mut l, mut d, seen, 0u32, keen, 0u32)
+    let wide = sight_round(g.far_at, 215.0)
     for q in 0u32..2u32 {
-        let mut s = k
-        s.vp = if q == 0u32 { k.s0 } else { k.s1 }
-        let at = uni(mut d, s)
-        shade_pass(mut w, q == 1u32)
-        draw_shade(mut w, l, if q == 0u32 { near } else { far }, 1u32 + q, at, here)
-        bind(mut w, P_SHADE, at, NONE, NONE)
-        c_vtx(mut w, 0u32, G_VERT, 0u32)
-        c_vtx(mut w, 1u32, G_DYN, 0u32)
-        cars(mut w, l, first / 12u32, g.lod)
-        c_end(mut w)
+        if q == 0u32 || redo {
+            let mut s = k
+            s.vp = if q == 0u32 { k.s0 } else { k.s1 }
+            let at = uni(mut d, s)
+            shade_pass(mut w, q == 1u32)
+            draw_shade(mut w, l, if q == 0u32 { near } else { wide }, 1u32 + q, at, here)
+            if q == 0u32 {
+                bind(mut w, P_SHADE, at, NONE, NONE)
+                draw_cars(mut w, l, g)
+            }
+            c_end(mut w)
+        }
     }
-    for i in 0u32..6u32 { reflect(mut w, mut d, l, k, base + vec3(0.0, 1.0, 0.0), i, 3u32, here) }
+    // One side of the reflections each frame, all of them after a cut.
+    let up = car.p + vec3(0.0, 1.1, 0.0)
+    if g.fresh == 0u32 || (g.m.cut && moved > 120.0) { for i in 0u32..6u32 { reflect(mut w, mut d, l, k, up, i, 3u32, here) } } else {
+        reflect(mut w, mut d, l, k, up, g.face, 3u32, here)
+        g.face = (g.face + 1u32) % 6u32
+    }
+    if g.fresh < 9u32 { g.fresh += 1u32 }
     let main = uni(mut d, k)
+    let gantry = lamps_at(l)
+    let gy = heading(l, 2.0)
+    let from = dyn_take(mut d, 0u32, 12u32)
+    let lit = if g.r.phase == LIGHTS { g.r.lit } else { 0u32 }
+    let n = puffs(mut d, g.x, l, g.r, trail, e.p, gantry, vec3(fcos(gy), 0.0, 0.0 - fsin(gy)), lit)
     scene_pass(mut w)
     c_idx(mut w, G_INDEX)
     bind(mut w, P_CAR, main, T_ENV, NONE)
-    c_vtx(mut w, 0u32, G_VERT, 0u32)
-    c_vtx(mut w, 1u32, G_DYN, 0u32)
-    cars(mut w, l, first / 12u32, g.lod)
+    draw_cars(mut w, l, g)
     draw_world(mut w, l, seen, 0u32, main, T_SKY, here, false)
     bind(mut w, P_UNDER, main, NONE, NONE)
-    mesh(mut w, l, M_UNDER, 1u32, here + 1u32)
+    c_vtx(mut w, 0u32, G_VERT, 0u32)
+    c_vtx(mut w, 1u32, G_DYN, 0u32)
+    mesh(mut w, l, M_UNDER, g.cars, g.under)
     bind(mut w, P_SKY, main, NONE, NONE)
     c_flat(mut w, 3u32, 1u32, 0u32, 0u32)
     draw_wire(mut w, l, seen, main, here)
+    if n > 0u32 {
+        bind(mut w, P_PUFF, main, NONE, NONE)
+        c_vtx(mut w, 0u32, G_DYN, from * 4u32)
+        c_flat(mut w, 6u32, n, 0u32, 0u32)
+    }
     c_end(mut w)
-    finish(mut w, mut d, k, cw, ch, 2u32)
-    c_end(mut w)
-    c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+    finish(mut w, mut d, k, g.sw, g.sh, 2u32)
 }
 @no_alloc
-fn cars(mut w: [u32], l: [f32], first: u32, lod: u32) {
-    for i in 0u32..3u32 {
-        let a = first + i * 5u32
-        mesh(mut w, l, M_BODY + lod, 1u32, a)
-        mesh(mut w, l, M_FRONT + lod, 2u32, a + 1u32)
-        mesh(mut w, l, M_REAR + lod, 2u32, a + 3u32)
+fn lamps_at(l: [f32]) -> vec3 {
+    let h = heading(l, 2.0)
+    let mut p = spot(l, 2.0, 0.0)
+    p.y += 5.75
+    p - vec3(fsin(h), 0.0, fcos(h)) * 0.62
+}
+
+// ---------------------------------------------------------------- every frame
+
+@no_alloc @export("frame")
+pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32], mut l: [f32]) {
+    dyn_reset(mut d)
+    let dt = clamp(inp[0], 0.0, 0.1)
+    g.time += dt
+    if g.time > 3600.0 { g.time -= 3600.0 }
+    let k0 = evening(g.time)
+    if g.phase_ == 0u32 { setup(mut w, true) }
+    fit(mut g, mut w, inp, dt)
+    listen(mut g.q, inp, g.cw.to_f32(), g.ch.to_f32(), dt)
+    if g.phase_ < READY {
+        make(mut g, inp, mut vb, mut ib, mut d, mut w, mut l, k0)
+        if inp[9] == 0.0 && g.phase_ > 0u32 {
+            let from = dyn_take(mut d, 0u32, 4u32)
+            loading(mut d, g.q, sat(g.made.to_f32() / (BUILD_STEPS + ART_STEPS + 1u32).to_f32()))
+            c_pass(mut w, target(0u32))
+            overlay(mut w, mut d, k0, from, g.cw.to_f32(), g.ch.to_f32())
+            c_end(mut w)
+        }
+        if g.phase_ == 0u32 { g.phase_ = 1u32 }
+        c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+        return
+    }
+    g.age += dt
+    g.shot_age += dt
+    g.what_age += dt
+    g.cam_age += dt
+    if g.sent { g.over += dt }
+    let away = g.q.keys & K_AWAY != 0u32
+    // ---- what the player does
+    let mut h = Hands { turn: 0.0, gas: 0.0, brake: 0.0, push: false, up: false, down: false }
+    if g.page == DRIVE {
+        h = hands_of(mut g.q, g.o, dt)
+        if g.demo > 0.5 { h = autopilot(l, g.r.car[0]) }
+        if away && g.r.phase < OVER {
+            go_to(mut g, PAUSE)
+            g.from = DRIVE
+        }
+        if g.q.hit & K_R != 0u32 && g.r.phase == RUN {
+            let mut c = g.r.car[0]
+            rescue(mut c, l)
+            g.r.car[0] = c
+        }
+        if g.r.phase == GRID && g.r.mode == M_RACE && g.age > 0.4 && (g.q.tap_any || g.q.hit & (K_ENTER | K_SPACE) != 0u32) { g.r.wait = 9.0 }
+    }
+    let run = g.page != PAUSE && g.page != SETUP && !(g.page == CHOICES && g.from != TITLE)
+    g.r.auto_gas = (g.o.manual_gas == 0u32 && g.q.touch) || g.o.help == 2u32
+    g.r.manual = g.o.manual_box == 1u32
+    g.r.help = g.o.help
+    if run { run_race(mut g, l, h, dt) }
+    // ---- where to look from
+    if g.page == DRIVE {
+        let old = g.shot
+        g.shot = if g.r.phase == GRID && g.r.mode == M_RACE { V_GRID } else if g.sent && g.over > 1.6 { V_TV } else { g.o.cam }
+        if g.shot != old && !(old == V_GRID && g.shot == V_CHASE) { g.shot_age = 0.0 }
+    }
+    let car = g.r.car[g.watch.to_usize()]
+    let aspect = g.cw.to_f32() / g.ch.to_f32()
+    let age = g.shot_age
+    if g.page == PAUSE || (g.page == CHOICES && g.from == PAUSE) { g.m.cut = false } else { film(mut g.m, l, car, g.shot, aspect, if g.shot == V_GRID { g.r.wait } else { age }, dt) }
+    let e = if g.free { g.eye } else { g.m.eye }
+    tell_sound(mut g, l)
+    // ---- the picture, and the words over it
+    let trail = g.o.trail == 1u32 && g.page == DRIVE && g.shot < V_TV && g.r.phase == RUN
+    draw_all(mut g, mut d, mut w, mut l, k0, e, trail)
+    let from = dyn_take(mut d, 0u32, 4u32)
+    pages(mut g, mut d, l, h)
+    overlay(mut w, mut d, k0, from, g.cw.to_f32(), g.ch.to_f32())
+    c_end(mut w)
+    c_upload(mut w, G_DYN, 0u32, SRC_DYN, 0u32, dyn_at(d))
+    if g.q.blip == 1u32 { play(mut g.s, S_CLICK, 0.7, 1.0) }
+    if g.q.blip == 2u32 {
+        play(mut g.s, S_MOVE, 0.7, 1.0)
+        g.dirty = true
+    }
+}
+/// A steady driver for tests and recordings.
+@no_alloc
+fn autopilot(l: [f32], c: Car) -> Hands {
+    let t = guide(l, c)
+    let fast = c.v - t.y * 0.965
+    Hands { turn: t.x, gas: if fast < 0.0 { 1.0 } else { 0.0 }, brake: sat(fast * 0.35), push: c.v > 55.0 && t.x.abs() < 0.25 && c.store > 0.1 && fast < -4.0, up: false, down: false }
+}
+@no_alloc
+fn make(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32], mut l: [f32], k0: Look) {
+    if g.phase_ == 0u32 { return }
+    if g.phase_ == 1u32 {
+        let mut v = g.v
+        let mut i = g.i
+        build(g.made, mut vb, mut ib, mut d, mut w, mut l, mut v, mut i)
+        g.v = v
+        g.i = i
+        g.made += 1u32
+        dyn_reset(mut d)
+        if g.made == BUILD_STEPS { g.phase_ = 2u32 }
+        return
+    }
+    if inp[9] > 0.0 { return }
+    if g.phase_ == 2u32 {
+        art(mut w, mut d, k0, g.made - BUILD_STEPS)
+        g.made += 1u32
+        if g.made == BUILD_STEPS + ART_STEPS { g.phase_ = 3u32 }
+        return
+    }
+    sky_cube(mut w, mut d, k0, T_SKY)
+    attract(mut g, l)
+    g.phase_ = READY
+}
+@no_alloc
+fn pages(mut g: Game, mut d: [f32], l: [f32], h: Hands) {
+    let p = g.page
+    if p == TITLE {
+        let go = title_page(mut d, mut g.q, g.o)
+        done_rows(mut g.q)
+        if go == 1u32 || go == 2u32 {
+            g.trial = go == 2u32
+            show_car(mut g, l)
+            go_to(mut g, SETUP)
+        }
+        if go == 3u32 {
+            g.from = TITLE
+            go_to(mut g, CHOICES)
+        }
+    } else if p == SETUP {
+        let trial = g.trial
+        let was = g.o.team
+        let go = setup_page(mut d, mut g.q, mut g.o, trial)
+        done_rows(mut g.q)
+        if was != g.o.team {
+            g.r.car[0].team = g.o.team
+            g.r.car[0].man = g.o.team * 2u32
+            g.r.car[0].number = number_of(g.o.team * 2u32)
+        }
+        g.r.car[0].soft = g.o.soft
+        if go == 1u32 {
+            g.slot = if g.o.start_at == 0u32 { 9u32 } else { slot_of(g.o.start_at) }
+            let mode = if trial { M_TRIAL } else if g.o.start_at == 0u32 { M_QUALI } else { M_RACE }
+            start_race(mut g, l, mode)
+        }
+        if go == 2u32 { attract(mut g, l) }
+    } else if p == CHOICES {
+        let back = g.from == PAUSE
+        let done = options_page(mut d, mut g.q, mut g.o, back)
+        done_rows(mut g.q)
+        if done {
+            let to = g.from
+            go_to(mut g, to)
+            if to == PAUSE { g.from = DRIVE }
+        }
+    } else if p == DRIVE {
+        let grid = g.r.phase == GRID && g.r.mode == M_RACE
+        if grid { intro(mut d, g.q, g.r, g.r.wait) } else if !g.sent || g.over < 1.6 { display(mut d, g.q, g.r, l, g.o, h, g.what, g.what_age) }
+        camera_word(mut d, g.q, g.o.cam, g.cam_age)
+        let k = corner(mut d, g.q)
+        if k == 1u32 {
+            g.from = DRIVE
+            go_to(mut g, PAUSE)
+        }
+        if k == 2u32 {
+            g.o.cam = (g.o.cam + 1u32) % 5u32
+            g.cam_age = 0.0
+            g.dirty = true
+        }
+        if g.sent && g.over > 3.4 { go_to(mut g, RESULT) }
+    } else if p == PAUSE {
+        let go = pause_page(mut d, mut g.q)
+        done_rows(mut g.q)
+        if go == 1u32 { g.page = DRIVE }
+        if go == 2u32 {
+            let mode = g.r.mode
+            start_race(mut g, l, mode)
+        }
+        if go == 3u32 {
+            g.from = PAUSE
+            go_to(mut g, CHOICES)
+        }
+        if go == 4u32 { attract(mut g, l) }
+    } else if p == RESULT {
+        let go = result_page(mut d, mut g.q, g.r, g.o, g.age, g.slot)
+        done_rows(mut g.q)
+        if g.r.mode == M_RACE {
+            if go == 2u32 {
+                let quali = g.o.start_at == 0u32
+                start_race(mut g, l, if quali { M_QUALI } else { M_RACE })
+            }
+        } else {
+            if go == 1u32 { start_race(mut g, l, M_RACE) }
+            if go == 2u32 { start_race(mut g, l, M_QUALI) }
+        }
+        if go == 3u32 { attract(mut g, l) }
     }
 }
