@@ -2,6 +2,7 @@
 // Enforces contract integrity, required features/strata, exact independent oracle
 // parity, count-once decimal byte accounting, client checks, and execution timeouts.
 
+import { isDeepStrictEqual } from "node:util";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -29,6 +30,16 @@ export function verifyContractManifest(repoRoot) {
     throw new EvaluationError("CONTRACT_MISSING", `missing contract manifest at ${manifestPath}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  for (const id of ["W1", "W2", "W3", "W4", "W5", "W6", "W10"]) {
+    if (!manifest.contracts?.[id]) {
+      throw new EvaluationError("CONTRACT_MISSING", `missing registered workload ${id}`);
+    }
+  }
+  for (const id of ["w1_sample", "w6_graphs", "expected_oracles"]) {
+    if (!manifest.public_dev_fixtures?.[id]) {
+      throw new EvaluationError("FIXTURE_MISSING", `missing registered fixture ${id}`);
+    }
+  }
   for (const [wid, entry] of Object.entries(manifest.contracts ?? {})) {
     const fp = path.join(repoRoot, entry.file);
     if (!fs.existsSync(fp)) {
@@ -40,6 +51,10 @@ export function verifyContractManifest(repoRoot) {
         "CONTRACT_TAMPERED",
         `contract ${wid} (${entry.file}) sha256 mismatch: expected ${entry.sha256}, actual ${actual}`,
       );
+    }
+    const contract = JSON.parse(fs.readFileSync(fp, "utf8"));
+    if (contract.workload_id !== wid || contract.contract_revision !== manifest.contract_revision) {
+      throw new EvaluationError("CONTRACT_TAMPERED", `workload or revision mismatch for ${wid}`);
     }
   }
   for (const [k, entry] of Object.entries(manifest.public_dev_fixtures ?? {})) {
@@ -91,65 +106,39 @@ export function evaluateSubmission({
   }
 
   // 2. Oracle exact output checks.
+  if (oracleChecks.length === 0) {
+    failures.push({ code: "WRONG_ANSWER", message: "missing oracle evidence" });
+  }
   for (const chk of oracleChecks) {
-    if (String(chk.observed) !== String(chk.expected)) {
+    const { expected, observed, label } = chk ?? {};
+    if (expected === undefined || observed === undefined ||
+        !isDeepStrictEqual(observed, expected)) {
       failures.push({
         code: "WRONG_ANSWER",
-        message: `${chk.label}: observed '${chk.observed}' != expected oracle '${chk.expected}'`,
+        message: `${label ?? "unlabelled check"}: missing or unequal oracle result`,
       });
     }
   }
 
   // 3. Count-once decimal byte accounting check.
-  if (byteLedger) {
-    const seenIds = new Set();
-    const embeddedIds = new Set();
-    for (const item of byteLedger.items ?? []) {
-      if (seenIds.has(item.id)) {
-        failures.push({
-          code: "DUPLICATED_ASSET",
-          message: `duplicate byte-ledger item id '${item.id}'`,
-        });
-      }
-      seenIds.add(item.id);
-      for (const emb of item.embeds ?? []) {
-        embeddedIds.add(emb);
-      }
-    }
-    for (const item of byteLedger.items ?? []) {
-      if (item.counted_in_total !== false && embeddedIds.has(item.id)) {
-        failures.push({
-          code: "DUPLICATED_ASSET",
-          message: `resource '${item.id}' is already embedded inside another counted artifact (double-counting forbidden)`,
-        });
-      }
-    }
-    const countedSum = (byteLedger.items ?? [])
-      .filter((x) => x.counted_in_total !== false)
-      .reduce((acc, x) => acc + x.bytes, 0);
-    if (
-      typeof byteLedger.reported_total_bytes === "number" &&
-      byteLedger.reported_total_bytes !== countedSum
-    ) {
-      failures.push({
-        code: "DUPLICATED_ASSET",
-        message: `reported_total_bytes (${byteLedger.reported_total_bytes}) != deduplicated sum (${countedSum})`,
-      });
-    }
-    if (
-      typeof byteLedger.budget_bytes === "number" &&
-      countedSum > byteLedger.budget_bytes
-    ) {
-      failures.push({
-        code: "BUDGET_EXCEEDED",
-        message: `total delivered bytes (${countedSum} B) exceeds decimal ceiling (${byteLedger.budget_bytes} B)`,
-      });
+  if (byteLedger !== null) {
+    const validBytes = n => Number.isSafeInteger(n) && n >= 0;
+    if (!Array.isArray(byteLedger.items) || !byteLedger.items.length ||
+        !validBytes(byteLedger.reported_total_bytes) ||
+        (byteLedger.budget_bytes !== undefined && !validBytes(byteLedger.budget_bytes)) ||
+        byteLedger.items.some(item =>
+          !item || typeof item.id !== "string" || !item.id.trim() || !validBytes(item.bytes) ||
+          (item.counted_in_total !== undefined && typeof item.counted_in_total !== "boolean") ||
+          (item.embeds !== undefined && !Array.isArray(item.embeds)))) {
+      failures.push({ code: "INVALID_LEDGER", message: "expected named assets and nonnegative integral byte counts" });
+    } else {
+      checkLedger(byteLedger, failures);
     }
   }
 
   // 4. Client integration checks (C11, C++17, TS/Web, CLI).
   for (const client of clientChecks) {
-    if (!client.passed) {
+    if (client.passed !== true) {
       failures.push({
         code: "BROKEN_CLIENT",
         message: `client '${client.name}' failed: ${client.reason ?? "non-zero exit"}`,
@@ -160,6 +149,10 @@ export function evaluateSubmission({
   // 5. Watchdog-bounded command execution.
   for (const spec of commands) {
     const timeoutMs = spec.timeoutMs ?? 5000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+      failures.push({ code: "TIMEOUT", message: "watchdog requires a positive timeout in ms" });
+      continue;
+    }
     const res = spawnSync(spec.cmd, spec.args ?? [], {
       cwd: spec.cwd,
       encoding: "utf8",
@@ -198,4 +191,63 @@ export function evaluateSubmission({
     failure_count: failures.length,
     failures,
   };
+}
+
+function checkLedger(byteLedger, failures) {
+  const seenIds = new Set();
+  const embeddedIds = new Set();
+  for (const item of byteLedger.items) {
+    if (seenIds.has(item.id)) {
+      failures.push({
+        code: "DUPLICATED_ASSET",
+        message: `duplicate byte-ledger item id '${item.id}'`,
+      });
+    }
+    seenIds.add(item.id);
+    for (const emb of item.embeds ?? []) {
+      embeddedIds.add(emb);
+    }
+  }
+  for (const item of byteLedger.items) {
+    if (item.counted_in_total !== false && embeddedIds.has(item.id)) {
+      failures.push({
+        code: "DUPLICATED_ASSET",
+        message: `resource '${item.id}' is already embedded inside another counted artifact (double-counting forbidden)`,
+      });
+    }
+  }
+  // Only assets reachable from a delivered file can be excluded as embedded.
+  const assets = new Map(byteLedger.items.map(item => [item.id, item]));
+  const pending = byteLedger.items.filter(item => item.counted_in_total !== false);
+  const covered = new Set();
+  while (pending.length) {
+    const item = pending.pop();
+    if (covered.has(item.id)) continue;
+    covered.add(item.id);
+    for (const id of item.embeds ?? []) {
+      if (assets.has(id)) pending.push(assets.get(id));
+      else failures.push({ code: "INVALID_LEDGER", message: `unknown embedded asset '${id}'` });
+    }
+  }
+  if (covered.size !== assets.size) {
+    failures.push({ code: "INVALID_LEDGER", message: "uncounted assets outside delivered files" });
+  }
+  const countedSum = byteLedger.items
+    .filter((x) => x.counted_in_total !== false)
+    .reduce((acc, x) => acc + x.bytes, 0);
+  if (byteLedger.reported_total_bytes !== countedSum) {
+    failures.push({
+      code: "DUPLICATED_ASSET",
+      message: `reported_total_bytes (${byteLedger.reported_total_bytes}) != deduplicated sum (${countedSum})`,
+    });
+  }
+  if (
+    typeof byteLedger.budget_bytes === "number" &&
+    countedSum > byteLedger.budget_bytes
+  ) {
+    failures.push({
+      code: "BUDGET_EXCEEDED",
+      message: `total delivered bytes (${countedSum} B) exceeds decimal ceiling (${byteLedger.budget_bytes} B)`,
+    });
+  }
 }

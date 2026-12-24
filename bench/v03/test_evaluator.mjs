@@ -10,6 +10,7 @@
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { evaluateSubmission, verifyContractManifest } from "./evaluate.mjs";
@@ -29,6 +30,28 @@ const manifest = verifyContractManifest(repoRoot);
 assert.equal(manifest.contract_revision, "v0.3-contract-1");
 assert.equal(Object.keys(manifest.contracts).length, 7);
 
+// Missing entries must fail even if the remaining file digests match.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "slime-contract-"));
+try {
+  const dir = path.join(scratch, "bench/v03");
+  for (const name of ["contracts", "fixtures"]) {
+    fs.cpSync(path.join(__dirname, name), path.join(dir, name), { recursive: true });
+  }
+  for (const [mutate, code] of [
+    [m => delete m.contracts.W2, "CONTRACT_MISSING"],
+    [m => delete m.public_dev_fixtures.expected_oracles, "FIXTURE_MISSING"],
+    [m => { m.contracts.W2 = m.contracts.W3; }, "CONTRACT_TAMPERED"],
+    [m => { m.contract_revision = "wrong"; }, "CONTRACT_TAMPERED"],
+  ]) {
+    const changed = structuredClone(manifest);
+    mutate(changed);
+    fs.writeFileSync(path.join(dir, "contracts/manifest.json"), JSON.stringify(changed));
+    assert.throws(() => verifyContractManifest(scratch), { code });
+  }
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}
+
 const w3Contract = JSON.parse(
   fs.readFileSync(path.join(repoRoot, manifest.contracts.W3.file), "utf8"),
 );
@@ -38,7 +61,7 @@ const expectedDev = JSON.parse(
 
 // Positive baseline check: passing contract submission succeeds.
 const goodW3 = oracleW3Particles(64, 10, 1234567);
-const posRes = evaluateSubmission({
+const positive = {
   contract: w3Contract,
   declaredFeatures: w3Contract.required_features,
   oracleChecks: [
@@ -70,13 +93,32 @@ const posRes = evaluateSubmission({
       expectedStdout: "ok",
     },
   ],
-});
+};
+const posRes = evaluateSubmission(positive);
 assert.equal(posRes.passed, true, `positive submission failed: ${JSON.stringify(posRes.failures)}`);
 
 // Negative 1: Known wrong answer / checksum drift.
+const control = { ...positive, commands: [] };
+for (const oracleChecks of [
+  [], [{}], [null], [{ expected: 1, observed: "1" }],
+  [{ expected: { rows: [1, 2] }, observed: { rows: [2, 1] } }],
+]) {
+  const result = evaluateSubmission({ ...control, oracleChecks });
+  assert.deepEqual(result.failures.map(f => f.code), ["WRONG_ANSWER"]);
+}
+const rows = { rows: [1, 2] };
+assert.ok(evaluateSubmission({
+  ...control, oracleChecks: [{ expected: rows, observed: structuredClone(rows) }],
+}).passed);
+assert.equal(evaluateSubmission({
+  ...control, clientChecks: [{ name: "c11", passed: "false" }],
+}).failures[0].code, "BROKEN_CLIENT");
+assert.equal(evaluateSubmission({
+  ...control, commands: [{ cmd: process.execPath, args: ["--version"], timeoutMs: 0 }],
+}).failures[0].code, "TIMEOUT");
+
 const negWrong = evaluateSubmission({
-  contract: w3Contract,
-  declaredFeatures: w3Contract.required_features,
+  ...control,
   oracleChecks: [
     {
       label: "W3_corrupted_life",
@@ -93,7 +135,7 @@ assert.ok(
 
 // Negative 2: Missing required feature (e.g., omitted `full_pos_vel_life_checksum`).
 const negMissing = evaluateSubmission({
-  contract: w3Contract,
+  ...control,
   declaredFeatures: w3Contract.required_features.filter((f) => f !== "full_pos_vel_life_checksum"),
 });
 assert.equal(negMissing.passed, false);
@@ -106,8 +148,7 @@ assert.ok(
 
 // Negative 3: Duplicated asset double-counting (counting both main.html AND its embedded main.wasm!).
 const negDup = evaluateSubmission({
-  contract: w3Contract,
-  declaredFeatures: w3Contract.required_features,
+  ...control,
   byteLedger: {
     budget_bytes: 1_000_000,
     reported_total_bytes: 63_521,
@@ -123,10 +164,21 @@ assert.ok(
   `expected DUPLICATED_ASSET, got ${JSON.stringify(negDup.failures)}`,
 );
 
+for (const byteLedger of [
+  { items: [], reported_total_bytes: 0 },
+  { items: [{ id: "x", bytes: -1 }], reported_total_bytes: -1 },
+  { items: [{ id: "x", bytes: 0.5 }], reported_total_bytes: 0.5 },
+  { items: [{ id: "x", bytes: 1 }], reported_total_bytes: "1" },
+  { items: [{ id: "x", bytes: 1, counted_in_total: false }], reported_total_bytes: 0 },
+  { items: [{ id: "x", bytes: 1, embeds: ["lost"] }], reported_total_bytes: 1 },
+]) {
+  const result = evaluateSubmission({ ...control, byteLedger });
+  assert.deepEqual(result.failures.map(f => f.code), ["INVALID_LEDGER"]);
+}
+
 // Negative 4: Broken client integration.
 const negClient = evaluateSubmission({
-  contract: w3Contract,
-  declaredFeatures: w3Contract.required_features,
+  ...control,
   clientChecks: [
     { name: "c11", passed: true },
     { name: "cpp17", passed: false, reason: "ABI offsetof static_assert failed" },
@@ -140,8 +192,7 @@ assert.ok(
 
 // Negative 5: Hung / timed-out benchmark process killed cleanly by watchdog.
 const negTimeout = evaluateSubmission({
-  contract: w3Contract,
-  declaredFeatures: w3Contract.required_features,
+  ...control,
   commands: [
     {
       label: "intentional_hang",
