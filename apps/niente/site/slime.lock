@@ -7,7 +7,7 @@ target = "web"
 name = "niente"
 version = "1.0.0"
 source = "path:site"
-sha256 = "04ca23eddbb7261e296e339b1a801513269e977dc28b439ce529ef4f78cb6e29"
+sha256 = "348da13725aa98552bcd3ca21acac8b70be9207d2daba4377bd640933ec12637"
 dependencies = ["nt_kit", "nt_shade", "nt_sheet", "nt_sound", "nt_stage", "nt_still"]
 
 [[package]]
@@ -42,7 +42,7 @@ dependencies = ["nt_kit"]
 name = "nt_stage"
 version = "1.0.0"
 source = "path:stage"
-sha256 = "678d9f9492eecae1ebf9d5343ba0e636dcb8ade95b19d28fff3ea1d6f6b95db8"
+sha256 = "2a02df5e6201fe5857bf68ea949435c1707fc876f10c878c3a6af415e825aad5"
 dependencies = ["nt_kit", "nt_shade", "nt_sheet"]
 
 [[package]]

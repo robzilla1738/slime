@@ -28,7 +28,7 @@ pub struct Stage {
     /// Where the bar sits in the street's and the night's picture.
     pub sill: f32,
     /// What each picture was last drawn with, so a still one is drawn once.
-    pub last: [f32; 4],
+    pub last: [f32; 4], pub since: [f32; 4],
 }
 /// The colours of the day or of the night.
 @copy
@@ -60,6 +60,7 @@ pub fn wake_up(mut s: Stage, mut d: [u32]) {
     for i in 0u32..4u32 {
         s.made[i] = false
         s.last[i] = -99.0
+        s.since[i] = 0.0
     }
 }
 /// A new window size: every picture is set up again when it next shows.
@@ -79,6 +80,7 @@ pub fn resize(mut s: Stage, w: f32, h: f32, dpr: f32, sill: f32) {
     for i in 0u32..4u32 {
         s.made[i] = false
         s.last[i] = -99.0
+        s.since[i] = 0.0
     }
 }
 @no_alloc

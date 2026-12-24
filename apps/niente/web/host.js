@@ -131,7 +131,10 @@ async function run(bytes, shaders) {
 
   // ---- sound: Slime makes it, this keeps a tenth of a second queued
   let audio, due = 0, loud = 0;
-  function wake() { try { audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {} }
+  function wake() {
+    try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch {}  // heard with the iPhone's silent switch on: they pressed Listen
+    try { audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {}
+  }
   function pump() {
     if (!audio) return;
     if (!loud || document.hidden) { if (audio.state === "running" && due < audio.currentTime) audio.suspend(); return; }

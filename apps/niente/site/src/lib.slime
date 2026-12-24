@@ -314,9 +314,11 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
     let m = if big { max(wd * 0.055, 48.0) } else { 22.0 }
     let col = min(wd - m * 2.0, 460.0)
     let huge = Type { size: if big { min(wd * 0.068, hg * 0.125) } else { min(wd * 0.122, hg * 0.088) }, weight: 240.0, track: -0.035, lead: 1.03 }
-    let head = Type { size: if big { clamp(wd * 0.052, 48.0, 88.0) } else { min(wd * 0.112, 52.0) }, weight: 240.0, track: -0.03, lead: 1.06 }
+    let head = Type { size: if big { min(clamp(wd * 0.052, 48.0, 88.0), hg * 0.108) } else { min(wd * 0.112, 52.0) }, weight: 240.0, track: -0.03, lead: 1.06 }
     let body = Type { size: if big { clamp(wd * 0.0145, 18.0, 22.0) } else { 17.0 }, weight: 330.0, track: -0.005, lead: 1.45 }
     let small = Type { size: if big { 16.0 } else { 15.0 }, weight: 380.0, track: 0.0, lead: 1.4 }
+    // A phone on its side: wide, and hardly any height.
+    let low = big && hg < 520.0
     css_rgb(mut w, 0u32, "color", ink)
     for i in 0u32..64u32 { g.done[i] = false }
 
@@ -342,17 +344,18 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
     let y0 = hg * sill + (if big { hg * 0.065 } else { 38.0 })
     place(mut w, TITLE1, 0.0, 0.0, wd, hg)
     css(mut w, TITLE1, "pointer-events", "none")
-    let y1 = para(mut g, gl, mut w, H1, 0.0, m, y0, 9999.0, huge, ink, "Open the window. ")
-    let y2 = para(mut g, gl, mut w, H1B, 0.0, m, y1, 9999.0, huge, ink, "Keep the quiet.")
+    let y1 = para(mut g, gl, mut w, H1, 0.0, m, y0, wd - m - 5.0, huge, ink, "Open the window. ")
+    let y2 = para(mut g, gl, mut w, H1B, 0.0, m, y1, wd - m - 5.0, huge, ink, "Keep the quiet.")
     let lede = "The Sill is a slim bar for your window sill. It hears the street and plays it back upside down. The two cancel out."
-    if big { let _ = para(mut g, gl, mut w, HERO_P, 0.0, wd - m - col * 0.86, y0 + huge.size * 0.20, col * 0.86, body, soft, lede) }
+    let side = min(col * 0.86, wd * 0.36)
+    if big { let _ = para(mut g, gl, mut w, HERO_P, 0.0, wd - m - side, y0 + huge.size * 0.20, side, body, soft, lede) }
     else { let _ = para(mut g, gl, mut w, HERO_P, 0.0, m, y2 + 18.0, col, body, soft, lede) }
 
     // Two waves.
     band(mut g, mut w, S_HOW, hg, hg)
     place(mut w, C_HOW, 0.0, 0.0, wd, hg)
     let how = "The Sill\u{2019}s wave is the street\u{2019}s wave, turned over. Slide one onto the other."
-    let mut y = para(mut g, gl, mut w, HOW_T, hg, m, hg * (if big { 0.12 } else { 0.09 }), if big { head.size * 7.3 } else { wd - m * 2.0 }, head, ink, "Every sound has an opposite.")
+    let mut y = para(mut g, gl, mut w, HOW_T, hg, m, hg * (if big && !low { 0.12 } else { 0.08 }), if big { head.size * 7.3 } else { wd - m * 2.0 }, head, ink, "Every sound has an opposite.")
     if big { let _ = para(mut g, gl, mut w, HOW_P, hg, wd - m - col * 0.80, hg * 0.12 + head.size * 0.22, col * 0.80, body, soft, how) }
     else { let _ = para(mut g, gl, mut w, HOW_P, hg, m, y + 14.0, col, body, soft, how) }
     g.dial_w = min(wd - m * 2.0, 620.0)
@@ -403,10 +406,11 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
     place(mut w, C_SILL, 0.0, 0.0, wd, hg)
     let _ = para(mut g, gl, mut w, SILL_T, top4, m, hg * (if big { 0.12 } else { 0.09 }), wd - m * 2.0, head, ink, "All there is to it.")
     let title = Type { size: if big { 30.0 } else { 26.0 }, weight: 280.0, track: -0.02, lead: 1.2 }
-    let py = hg - (if big { 190.0 } else { 168.0 })
-    part(mut g, gl, mut w, 0u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "A shell", "One length of aluminium, cut to your window.")
-    part(mut g, gl, mut w, 1u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "Ears", "A row of microphones hears the street first.")
-    part(mut g, gl, mut w, 2u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "A voice", "A row of speakers answers before the sound gets in.")
+    let py = hg - (if low { 134.0 } else if big { 190.0 } else { 168.0 })
+    let tell = if low { 236.0 } else if big { body.size * 27.0 } else { col }
+    part(mut g, gl, mut w, 0u32, m, py, tell, title, body, ink, soft, "A shell", "One length of aluminium, cut to your window.")
+    part(mut g, gl, mut w, 1u32, m, py, tell, title, body, ink, soft, "Ears", "A row of microphones hears the street first.")
+    part(mut g, gl, mut w, 2u32, m, py, tell, title, body, ink, soft, "A voice", "A row of speakers answers before the sound gets in.")
 
     // The night, dark whatever the page is.
     let top5 = top4 + hg * 3.6
@@ -420,17 +424,18 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
 
     // The visitor's own window.
     let top6 = top5 + hg
-    y = para(mut g, gl, mut w, YOURS_T, top6, m, gap, wd - m * 2.0, head, ink, "Which window is yours?")
-    let art = if big { min(hg * 0.52, 420.0) } else { min(wd - m * 2.0, 300.0) }
+    let art = if big { min(clamp(hg * 0.52, 260.0, 420.0), wd * 0.38) } else { min(wd - m * 2.0, 300.0) }
+    let ax = if big { wd - m - art * 1.25 } else { (wd - art * 0.9) * 0.5 }
+    let beside = if big { ax - m - 36.0 } else { wd - m * 2.0 }
+    y = para(mut g, gl, mut w, YOURS_T, top6, m, gap, beside, head, ink, "Which window is yours?")
     if big {
-        let ax = wd - m - art * 1.25
         place(mut w, WIN_ART, ax, gap + head.size * 0.3, art, art * 1.12)
         y += 40.0
         for i in 0u32..4u32 {
             option(mut w, PICK + i, m, y, 260.0, 64.0, 34.0, ink)
             y += 64.0
         }
-        y = about(mut g, gl, mut w, top6, m, y + 28.0, 480.0, body, soft)
+        y = about(mut g, gl, mut w, top6, m, y + 28.0, min(beside, body.size * 27.0), body, soft)
         y = max(y, gap + head.size * 0.3 + art * 1.12)
     } else {
         y += 26.0
@@ -438,7 +443,7 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
             option(mut w, PICK + i, m + (i % 2u32).to_f32() * (wd - m * 2.0) * 0.5, y + (i / 2u32).to_f32() * 54.0, (wd - m * 2.0) * 0.5, 54.0, 25.0, ink)
         }
         y += 108.0 + 34.0
-        place(mut w, WIN_ART, (wd - art * 0.9) * 0.5, y, art * 0.9, art)
+        place(mut w, WIN_ART, ax, y, art * 0.9, art)
         y += art + 30.0
         y = about(mut g, gl, mut w, top6, m, y, col, body, soft)
     }
@@ -891,9 +896,12 @@ fn hang(mut g: Site, mut d: [u32], mut m: [u32]) {
 @no_alloc
 fn stale(mut g: Site, k: u32, num_: f32) -> bool {
     if !g.calm { return true }
-    if g.g.last[k] == num_ { return false }
-    if g.g.made[k] { g.g.last[k] = num_ }
-    true
+    if !g.g.made[k] || g.g.last[k] != num_ {
+        g.g.last[k] = num_
+        g.g.since[k] = g.now
+    }
+    // For half a second, so that it also lands on a slow start.
+    g.now - g.g.since[k] < 0.5
 }
 @no_alloc
 fn pictures(mut g: Site, inp: [f32], mut d: [u32], mut u: [f32], mut m: [u32]) {

@@ -12,7 +12,7 @@ html { color-scheme: light dark; -webkit-text-size-adjust: 100%; scroll-behavior
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 html[data-theme="light"] { background: #f4f2ee; } html[data-theme="dark"] { background: #12100e; }
 body { margin: 0; overflow-x: clip; }
-#page { position: relative; font-family: Face, system-ui, sans-serif; font-kerning: normal; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
+#page { position: relative; overflow-x: clip; font-family: Face, system-ui, sans-serif; font-kerning: normal; -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; }
 #page * { position: absolute; margin: 0; padding: 0; border: 0; box-sizing: border-box; font: inherit; color: inherit; background: none; text-decoration: none; appearance: none; -webkit-appearance: none; white-space: pre; outline-offset: 6px; }
 #page b { position: static; } #page canvas, #page svg { display: block; } #page :focus-visible { outline: 2px solid currentColor; } #page input { cursor: grab; touch-action: pan-y; }
 #page input::-webkit-slider-thumb { -webkit-appearance: none; width: 64px; height: 88px; } #page input::-moz-range-thumb { width: 64px; height: 88px; opacity: 0; }

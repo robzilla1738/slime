@@ -39,7 +39,7 @@ export async function open({ w = 390, h = 700, dpr = 2, dark = false, calm = fal
     }
   }
   const page = P.page = new El("main"), edge = { get offsetHeight() { return P.h; } };
-  const navigator = g ? { gpu: { requestAdapter: async o => { const a = await g.requestAdapter(o); return a && { requestDevice: async () => { dev = P.dev = await a.requestDevice(); dev.destroy = () => {}; /* here it locks up */ dev.addEventListener("uncapturederror", e => { P.errors.push(e.error.message); P.failed ??= e.error; if (P.errors.length < 3) process.stderr.write(e.error.message.slice(0, 600) + '\n'); }); return dev; } }; }, getPreferredCanvasFormat: () => "bgra8unorm" } } : {};
+  const navigator = g ? { gpu: { requestAdapter: async o => { const a = await g.requestAdapter(o); return a && { requestDevice: async () => { dev = P.dev = await a.requestDevice(); dev.destroy = () => {}; /* here it locks up */ Object.defineProperty(dev, "lost", { value: new Promise(done => { P.lose = done; }) }); dev.addEventListener("uncapturederror", e => { P.errors.push(e.error.message); P.failed ??= e.error; if (P.errors.length < 3) process.stderr.write(e.error.message.slice(0, 600) + '\n'); }); return dev; } }; }, getPreferredCanvasFormat: () => "bgra8unorm" } } : {};
   const listen = (t, f) => (P.heard[t] ??= []).push(f);
   class Sound { constructor() { this.state = "running"; this.sampleRate = 48000; } get currentTime() { return P.clock / 1000; } resume() { this.state = "running"; } suspend() { this.state = "suspended"; }
     createBuffer(c, n) { const d = [new Float32Array(n), new Float32Array(n)]; return { getChannelData: i => d[i], d }; } createBufferSource() { return { connect() {}, start() { P.sounds.push(this.buffer.d); } }; } }
