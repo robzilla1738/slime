@@ -53,28 +53,51 @@ test("submit, concurrent duplicate, acknowledged commit, query and conflict", as
     [200, '{"req_id":"C","decisions":[2,4,3],"total_cents":"18"}']);
 });
 
-test("SIGKILL after durable commit loses the reply. Restart and retry preserve one outcome", async t => {
-  const database = join(temp, "crash.lost");
+async function recoverLostReply(t, request, original) {
+  const id = request.req_id;
+  const database = join(temp, `crash-${id}.lost`);
   const first = await launch(database, true);
-  const lost = assert.rejects(call(first.port, "/import", a));
+  let state = step(initial, ["submit", id]);
+  const lost = assert.rejects(call(first.port, "/import", request));
   try {
     await paused(database);
-    const committed = step(step(initial, ["submit", "A"]), ["lost", "A"]);
-    verify(database, committed);
+    state = step(state, ["lost", id]);
+    verify(database, state);
     const db = new DatabaseSync(database, { readOnly: true });
-    assert.equal(db.prepare("SELECT outcome FROM requests WHERE req_id=?").get("A").outcome, reply[1]);
-    db.close();
+    try {
+      assert.equal(db.prepare("SELECT outcome FROM requests WHERE req_id=?").get(id).outcome, original[1]);
+    } finally {
+      db.close();
+    }
   } finally {
     await first.stop("SIGKILL");
   }
   await lost;
   const next = await launch(database);
   t.after(() => next.stop());
-  const state = step("L0", ["restart"]);
+  state = step(state, ["restart"]);
   verify(database, state);
-  assert.deepEqual(await call(next.port, "/requests/A"), reply);
-  assert.deepEqual(await call(next.port, "/import", a), reply);
-  verify(database, step(state, ["duplicate", "A"]));
+  assert.deepEqual(await call(next.port, `/requests/${id}`), original);
+  return { database, port: next.port, state };
+}
+
+test("SIGKILL after durable commit preserves the lost response across another write", async t => {
+  const { database, port, state } = await recoverLostReply(t, a, reply);
+  assert.deepEqual(await call(port, "/import", b),
+    [200, '{"req_id":"B","decisions":[1],"total_cents":"18"}']);
+  const both = step(step(state, ["submit", "B"]), ["commit", "B"]);
+  verify(database, both);
+  // A must still return seven cents despite the later balance of eighteen.
+  assert.deepEqual(await call(port, "/import", a), reply);
+  verify(database, step(both, ["duplicate", "A"]));
+});
+
+test("a lost B reply recovers the B-only database projection and its exact total", async t => {
+  const original = [200, '{"req_id":"B","decisions":[1],"total_cents":"11"}'];
+  const { database, port, state } = await recoverLostReply(t, b, original);
+  assert.deepEqual(await call(port, "/requests/A"), problem(404, "unknown_request"));
+  assert.deepEqual(await call(port, "/import", b), original);
+  verify(database, step(state, ["duplicate", "B"]));
 });
 
 test("process death immediately before COMMIT leaves no orphan rows after recovery", async t => {

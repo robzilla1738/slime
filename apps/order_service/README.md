@@ -142,6 +142,11 @@ IDs and ledger total for selected transitions. They overlap identical
 submissions, cancel a request while the writer holds a transaction, and
 inspect the database through another connection before killing the process
 at the post-COMMIT boundary. A fresh process reads the outcome and retries.
+The lost-reply witnesses cover both IDs. In one witness B commits before
+the retry of A. A must return its original total of 7 cents while the ledger
+holds 18. Across witnesses the HTTP tests observe all four committed row sets
+(empty, A only, B only, both). These projections are coarser than the 16
+model states, which distinguish pending and lost replies.
 The suite also creates a real writer lock and uses SQLite's maximum page
 count to force SQLITE_FULL. [Fault interception](test/faults.mjs) loads only
 in the tests. Production has no fault endpoint.
@@ -170,15 +175,58 @@ rustc --edition 2021 --target wasm32-unknown-unknown --crate-type cdylib -C opt-
 env IMPORTER_WASM=target/w5/importer/rust_importer.wasm node --test apps/order_service/test/*.test.mjs
 node bench/v03/w5_service.mjs --pilot > target/w5/pilot.jsonl
 node bench/v03/w5_service.mjs > target/w5/full.jsonl
+node apps/order_service/test/trial-report.mjs target/w5/full.jsonl
+node apps/order_service/test/endurance.mjs > target/w5/endurance.json
 ```
 
 Each client submits a unique decimal request ID, a matching order ID and
 one cent. The driver checks HTTP results and every persisted outcome and
-order, including uniqueness of all cumulative totals. It alternates execution
-order by concurrency and trial. A fixed pool reuses HTTP connections. Each
+order, including uniqueness of all cumulative totals. It runs SQLite
+`quick_check`, recomputes the normalized SHA-256 for each ID and counts
+committed requests without a matching successful HTTP response separately.
+It alternates execution order by concurrency and trial. A fixed pool reuses HTTP connections. Each
 server runs in its own process to exclude the driver's CPU and memory. Peak
 RSS includes server startup and warm-up. CPU time covers the measured window.
 p99 includes failed attempts. A ceiling miss or any warm-up or measurement
 error leaves the primary metric null. Result records include startup time,
 actual elapsed time, backend digest, rejected attempts, committed operations,
-throughput and resource use. See [the pilot record](../../docs/v0.3-order-service.md).
+throughput and resource use. An independent five-second client socket timeout
+bounds stalled connections. The service deadline remains two seconds. Use
+`W5_OUT` to select an alternate directory for the paired wasm files and
+bindings. Set `IMPORTER_WASM` to select a single module for the tests or
+endurance run.
+
+### Reading the trial
+
+`trial-report.mjs` accepts exactly the registered 40 runs in their original
+order. It checks request accounting and recomputes the error and latency gates.
+A missing run, fabricated score or kernel change invalidates the input. Each
+kernel and concurrency cell reports raw rates for all five runs. The cell
+goodput is the median only when every run qualifies. Paired comparisons need
+all five valid pairs at that concurrency. They use the repository bootstrap
+over whole run pairs. A partial cell never becomes a favorable comparison by
+dropping failures.
+
+The host records whole-process RSS in KiB once per second plus both endpoints.
+This includes the database worker. The V8 heap and external memory fields
+cover the main isolate only. Samples use monotonic elapsed milliseconds.
+The run-level RSS change compares the median of the first five seconds with
+the median of the last five. The peak is the OS high-water mark, which can
+exceed every sampled value. The recorded one-minute host load average at the
+measurement boundary helps identify contention.
+
+### Separate endurance control
+
+Run `endurance.mjs` after the ladder, with no second load generator. It starts
+one Slime server, commits 256 distinct one-cent imports, checks the database,
+then replays those same identities for five minutes. Four clients each wait
+at least 20 ms between starts, with one outstanding request per client. They
+never send catch-up bursts. Every reply must reproduce the originally stored
+decision and total. Shutdown is followed by another full database check.
+The script retains the JSON output and fails on any replay error.
+
+This control bounds the logical database size and client demand. It exercises
+HTTP handling, normalized parsing, transaction replay and response cleanup.
+It cannot characterize indefinite growth under new writes. RSS change
+compares the first and last 30-second medians without forcing garbage
+collection. See [the measured evidence](../../docs/v0.3-order-service.md).

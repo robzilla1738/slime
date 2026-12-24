@@ -25,7 +25,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Check cleanup failures and disjoint borrows. Build JSON now reports specialization costs. |
 | 11, 13 | [Bounded native importer](docs/v0.3-native-importer.md) | Repeat worker, memory and throughput trials on independent hosts. |
 | 12 | [Vendoring](docs/v0.3-offline-packages.md) and [upgrades](docs/v0.3-upgrade.md) | Independent package compatibility trials. |
-| 14–15 | [Service and failure model](docs/v0.3-order-service.md) | Repeat latency trials and validate sustained load and power loss. |
+| 14–15 | [Service and failure model](docs/v0.3-order-service.md) passed the fixed-identity endurance check. Only 11 of 40 shared-Mac runs qualified. | Repeat on an isolated host and investigate deadlines and queue saturation. Physical power loss remains untested. |
 | 16–17 | [Editing](docs/v0.3-incremental.md) and [debugging](docs/v0.3-debugging.md) | Reduce large-file latency and extend debugger coverage. |
 | 18 | Compiled [CLI and editor parity](docs/v0.3-cost-api.md), ELF and WebAssembly body sizes | Inlining and missing symbol extents still limit attribution. |
 | 19 | [Offline Linux kit](docs/v0.3-install.md) | Two independent install and shipping exercises. |
