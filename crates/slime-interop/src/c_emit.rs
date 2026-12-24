@@ -28,6 +28,16 @@ impl Default for CEmitOptions {
 
 /// Emits a self-contained C11 / C++17 compatible `.h` header for `module`.
 pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<String, AbiError> {
+    emit_slime_c_header(module, options, |_, _| crate::Passing::Value)
+}
+
+/// Emit native bindings using the compiler's actual parameter modes. Slice
+/// descriptors are passed by value even when their elements are writable.
+pub fn emit_slime_c_header(
+    module: &ExportModule,
+    options: &CEmitOptions,
+    passing: impl Fn(&str, usize) -> crate::Passing,
+) -> Result<String, AbiError> {
     module.validate()?;
 
     let guard = format!(
@@ -225,7 +235,16 @@ pub fn emit_c_header(module: &ExportModule, options: &CEmitOptions) -> Result<St
         } else {
             f.params
                 .iter()
-                .map(|p| format!("{} {}", c_type_name(module, &p.ty), p.name))
+                .enumerate()
+                .map(|(i, p)| {
+                    let ty = c_type_name(module, &p.ty);
+                    match passing(&f.name, i) {
+                        _ if p.ty.is_fat_ptr() => format!("{ty} {}", p.name),
+                        crate::Passing::Value => format!("{ty} {}", p.name),
+                        crate::Passing::ReadRef => format!("const {ty} *{}", p.name),
+                        crate::Passing::MutRef => format!("{ty} *{}", p.name),
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };

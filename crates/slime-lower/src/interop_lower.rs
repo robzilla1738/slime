@@ -184,7 +184,15 @@ impl<'a> InteropLowerer<'a> {
                             return self.lower_type(target, is_mut_param, span);
                         }
                     }
-                    if self.hir.structs.contains_key(def_id) {
+                    if let Some(record) = self.hir.structs.get(def_id) {
+                        if !record.generics.is_empty() {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!("generic struct `{name}` has no stable ABI name"))
+                                    .with_code("E0611")
+                                    .with_primary(span, "export a non-generic record with explicit field types"),
+                            );
+                            return AbiType::Void;
+                        }
                         return self.ensure_struct_or_handle(*def_id);
                     }
                     if self.hir.enums.contains_key(def_id) {

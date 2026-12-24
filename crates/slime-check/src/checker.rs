@@ -11,10 +11,76 @@ use slime_hir::{
 };
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp};
 
+#[path = "collections.rs"]
+mod collections;
+
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
 pub use slime_hir::PointerWidth;
+
+/// Resolves declared types, including alias arguments, before concrete substitution.
+pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
+    match &hty.kind {
+        HirTypeKind::Named { res, args, .. } => {
+            let lowered_args: Vec<Ty> = args.iter().map(|a| resolve_hir_type(hir, a)).collect();
+            match res {
+                Resolution::Def(def_id) => {
+                    if let Some(alias) = hir.type_aliases.get(def_id) {
+                        if let Some(target) = &alias.target {
+                            return subst_ty(&resolve_hir_type(hir, target), &lowered_args);
+                        }
+                    }
+                    Ty::Named(*def_id, lowered_args)
+                }
+                Resolution::TypeParam(idx, name) => Ty::TypeParam(*idx, name.clone()),
+                Resolution::SelfType(Some(def_id)) => self_type_for_def(hir, *def_id),
+                Resolution::Builtin(b) => {
+                    if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
+                        ty
+                    } else if let Some(cap) = b.capability_name() {
+                        Ty::Capability(cap.to_owned())
+                    } else {
+                        Ty::Error
+                    }
+                }
+                _ => Ty::Error,
+            }
+        }
+        HirTypeKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
+        HirTypeKind::Tuple(elems) => {
+            Ty::Tuple(elems.iter().map(|e| resolve_hir_type(hir, e)).collect())
+        }
+        HirTypeKind::Array { elem, len } => {
+            Ty::Array(Box::new(resolve_hir_type(hir, elem)), *len)
+        }
+        HirTypeKind::Slice(elem) => Ty::Slice(Box::new(resolve_hir_type(hir, elem))),
+        HirTypeKind::Fn { params, ret, needs } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|(m, t)| (*m, resolve_hir_type(hir, t)))
+                .collect(),
+            ret: Box::new(resolve_hir_type(hir, ret)),
+            needs: needs.clone(),
+        },
+        HirTypeKind::Infer | HirTypeKind::Error => Ty::Error,
+    }
+}
+
+fn self_type_for_def(hir: &HirModule, def_id: DefId) -> Ty {
+    let gparams = if let Some(s) = hir.structs.get(&def_id) {
+        &s.generics[..]
+    } else if let Some(e) = hir.enums.get(&def_id) {
+        &e.generics[..]
+    } else {
+        &[]
+    };
+    let args = gparams
+        .iter()
+        .map(|g| Ty::TypeParam(g.index, g.name.clone()))
+        .collect();
+    Ty::Named(def_id, args)
+}
 
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
@@ -23,6 +89,8 @@ pub struct CheckResult {
     pub pointer_width: PointerWidth,
     /// Resolved, zonked type assigned to each HIR node ID.
     pub expr_types: HashMap<HirId, Ty>,
+    /// Resolved semantic arguments for direct generic calls, keyed by call expression.
+    pub call_type_args: HashMap<HirId, Vec<Ty>>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
     pub diagnostics: DiagnosticBag,
 }
@@ -154,6 +222,7 @@ struct Checker<'a> {
     tctx: TypeCtx,
     diagnostics: DiagnosticBag,
     expr_types: HashMap<HirId, Ty>,
+    call_type_args: HashMap<HirId, Vec<Ty>>,
     local_types: HashMap<LocalId, Ty>,
     fn_sigs: HashMap<DefId, FnSigInfo>,
     const_types: HashMap<DefId, Ty>,
@@ -191,6 +260,7 @@ impl<'a> Checker<'a> {
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
             expr_types: HashMap::new(),
+            call_type_args: HashMap::new(),
             integers: Vec::new(),
             local_types: HashMap::new(),
             fn_sigs: HashMap::new(),
@@ -216,6 +286,9 @@ impl<'a> Checker<'a> {
         for ty in self.expr_types.values_mut() {
             *ty = self.tctx.zonk(ty, true);
         }
+        for ty in self.call_type_args.values_mut().flatten() {
+            *ty = self.tctx.zonk(ty, true);
+        }
         for literal in self.integers {
             let Some(Ty::Int(ty)) = self.expr_types.get(&literal.id) else { continue };
             if !literal.fits(*ty, pointer_width) {
@@ -229,70 +302,13 @@ impl<'a> Checker<'a> {
         CheckResult {
             pointer_width,
             expr_types: self.expr_types,
+            call_type_args: self.call_type_args,
             diagnostics: self.diagnostics,
         }
     }
 
     fn lower_hir_type(&self, hty: &HirType) -> Ty {
-        match &hty.kind {
-            HirTypeKind::Named { res, args, .. } => {
-                let lowered_args: Vec<Ty> = args.iter().map(|a| self.lower_hir_type(a)).collect();
-                match res {
-                    Resolution::Def(def_id) => {
-                        if let Some(alias) = self.hir.type_aliases.get(def_id) {
-                            if let Some(target) = &alias.target {
-                                return subst_ty(&self.lower_hir_type(target), &lowered_args);
-                            }
-                        }
-                        Ty::Named(*def_id, lowered_args)
-                    }
-                    Resolution::TypeParam(idx, name) => Ty::TypeParam(*idx, name.clone()),
-                    Resolution::SelfType(Some(def_id)) => self.self_type_for_def(*def_id),
-                    Resolution::Builtin(b) => {
-                        if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
-                            ty
-                        } else if let Some(cap) = b.capability_name() {
-                            Ty::Capability(cap.to_owned())
-                        } else {
-                            Ty::Error
-                        }
-                    }
-                    _ => Ty::Error,
-                }
-            }
-            HirTypeKind::Tuple(elems) if elems.is_empty() => Ty::Unit,
-            HirTypeKind::Tuple(elems) => {
-                Ty::Tuple(elems.iter().map(|e| self.lower_hir_type(e)).collect())
-            }
-            HirTypeKind::Array { elem, len } => {
-                Ty::Array(Box::new(self.lower_hir_type(elem)), *len)
-            }
-            HirTypeKind::Slice(elem) => Ty::Slice(Box::new(self.lower_hir_type(elem))),
-            HirTypeKind::Fn { params, ret, needs } => Ty::Fn {
-                params: params
-                    .iter()
-                    .map(|(m, t)| (*m, self.lower_hir_type(t)))
-                    .collect(),
-                ret: Box::new(self.lower_hir_type(ret)),
-                needs: needs.clone(),
-            },
-            HirTypeKind::Infer | HirTypeKind::Error => Ty::Error,
-        }
-    }
-
-    fn self_type_for_def(&self, def_id: DefId) -> Ty {
-        let gparams = if let Some(s) = self.hir.structs.get(&def_id) {
-            &s.generics[..]
-        } else if let Some(e) = self.hir.enums.get(&def_id) {
-            &e.generics[..]
-        } else {
-            &[]
-        };
-        let args = gparams
-            .iter()
-            .map(|g| Ty::TypeParam(g.index, g.name.clone()))
-            .collect();
-        Ty::Named(def_id, args)
+        resolve_hir_type(self.hir, hty)
     }
 
     fn resolve_generic_bounds(&self, f: &HirFn) -> Vec<Vec<(Option<DefId>, String, Span)>> {
@@ -323,7 +339,7 @@ impl<'a> Checker<'a> {
                     self.lower_hir_type(t)
                 } else if p.is_self {
                     f.owner
-                        .map(|o| self.self_type_for_def(o))
+                        .map(|o| self_type_for_def(self.hir, o))
                         .unwrap_or(Ty::Error)
                 } else {
                     Ty::Error
@@ -1132,6 +1148,13 @@ impl<'a> Checker<'a> {
                     _ => None,
                 });
                 let vt = self.check_expr(value, exp_elem.as_ref());
+                let repeated = self.tctx.zonk(&vt, true);
+                if const_len.is_some_and(|n| n > 1) && !repeated.is_copy(self.hir) && !matches!(repeated, Ty::TypeParam(..)) {
+                    self.diagnostics.push(Diagnostic::error(format!(
+                        "array repetition would copy a non-Copy value of type `{}`", repeated.display(self.hir)))
+                        .with_code("E0407").with_primary(value.span, "this initializer is evaluated once")
+                        .with_help("construct each element separately or mark the type @copy when all fields can be copied"));
+                }
                 let ct = self.check_expr(count, Some(&Ty::Int(IntTy::Usize)));
                 let _ = self.tctx.unify(&ct, &Ty::Int(IntTy::Usize));
                 Ty::Array(Box::new(vt), *const_len)
@@ -1288,12 +1311,16 @@ impl<'a> Checker<'a> {
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
                 if let HirExprKind::Path {
-                    res: Resolution::Builtin(BuiltinSym::Table),
+                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Vec | BuiltinSym::Map)),
                     ..
                 } = &inner.kind
                 {
-                    let elem = lowered.into_iter().next().unwrap_or(Ty::Error);
-                    return Ty::TypeRef(Box::new(Ty::Table(Box::new(elem))));
+                    let count = if *sym == BuiltinSym::Map { 2 } else { 1 };
+                    if lowered.len() != count {
+                        self.diagnostics.push(Diagnostic::error(format!("expected {count} type arguments"))
+                            .with_code("E0309").with_primary(expr.span,"incorrect type argument count"));
+                    }
+                    return Ty::TypeRef(Box::new(Ty::from_builtin(*sym, lowered).unwrap_or(Ty::Error)));
                 }
                 self.check_expr(inner, None)
             }
@@ -1301,7 +1328,7 @@ impl<'a> Checker<'a> {
                 callee,
                 type_args,
                 args,
-            } => self.check_call(callee, type_args, args, expected, expr.span),
+            } => self.check_call(expr.id, callee, type_args, args, expected, expr.span),
             HirExprKind::Index { base, index } => {
                 let bty = self.check_expr(base, None);
                 if let HirExprKind::Range { start, end, inclusive } = &index.kind {
@@ -1505,10 +1532,12 @@ impl<'a> Checker<'a> {
                 if let Some(&moved_at) = self.moved_locals.get(lid) {
                     let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
                     self.diagnostics.push(
-                        Diagnostic::error(format!("use of moved value `{name}`"))
+                        Diagnostic::error(format!("use of moved value `{name}` of type `{}`",
+                            self.local_types.get(lid).unwrap_or(&Ty::Error).display(self.hir)))
                             .with_code("E0407")
                             .with_primary(span, "value used here after move")
-                            .with_secondary(moved_at, "value moved here"),
+                            .with_secondary(moved_at, "value moved here")
+                            .with_help("use the value before moving it, or mark the type @copy if its fields support copying"),
                     );
                 }
                 if let Some(vinfo) = self.borrowed_views.get(lid).cloned() {
@@ -1989,6 +2018,7 @@ impl<'a> Checker<'a> {
 
     fn check_call(
         &mut self,
+        call_id: HirId,
         callee: &HirExpr,
         type_args: &[HirType],
         args: &[HirCallArg],
@@ -2033,6 +2063,9 @@ impl<'a> Checker<'a> {
                 self.check_call_against_sig(&fn_name, &sig, &g_vars, args, false, call_span);
                 self.verify_trait_bounds(&fn_name, &sig.generic_bounds, &g_vars, call_span);
                 let ret = subst_ty(&sig.ret, &g_vars);
+                if !g_vars.is_empty() {
+                    self.call_type_args.insert(call_id, g_vars);
+                }
                 return ret;
             }
         }
@@ -2401,6 +2434,10 @@ impl<'a> Checker<'a> {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
+        if let Some(result) = self.collection_method(base, &resolved, method, args, call_span) {
+            return result;
+        }
+
         if let Ty::Array(elem, _) | Ty::Slice(elem) = &resolved {
             let writes = matches!(method, "fill" | "copy_from" | "swap" | "split_at_mut");
             if writes || matches!(method, "get" | "split_at") {
@@ -2585,28 +2622,6 @@ impl<'a> Checker<'a> {
                             .with_primary(method_span, "unknown associated function"),
                     );
                     return Ty::Error;
-                }
-                (Ty::VecList(_), "new" | "with_capacity") => {
-                    let elem = self.tctx.fresh(InferKind::General);
-                    for a in args {
-                        let _ = self.check_expr(&a.value, None);
-                    }
-                    return Ty::VecList(Box::new(elem));
-                }
-                (Ty::Map(_, _), "new" | "with_random_seed") => {
-                    for a in args {
-                        let _ = self.check_expr(&a.value, None);
-                    }
-                    return Ty::Map(
-                        Box::new(self.tctx.fresh(InferKind::General)),
-                        Box::new(self.tctx.fresh(InferKind::General)),
-                    );
-                }
-                (Ty::String, "new" | "from") => {
-                    for a in args {
-                        let _ = self.check_expr(&a.value, Some(&Ty::Str));
-                    }
-                    return Ty::String;
                 }
                 (Ty::Set(_), "new") => {
                     return Ty::Set(Box::new(self.tctx.fresh(InferKind::General)));
@@ -2998,30 +3013,9 @@ impl<'a> Checker<'a> {
             (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "is_empty") => {
                 Some(Ty::Bool)
             }
-            (Ty::VecList(elem), "get") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
-                }
-                Some(Ty::Option(elem.clone()))
-            }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "as_slice" | "as_mut_slice") => {
                 Some(Ty::Slice(elem.clone()))
             }
-            (Ty::VecList(elem), "push") => {
-                if let Some(v) = args.first() {
-                    let vt = self.check_expr(&v.value, Some(elem));
-                    let _ = self.tctx.unify(&vt, elem);
-                }
-                Some(Ty::Unit)
-            }
-            (Ty::VecList(elem), "pop") => Some(Ty::Option(elem.clone())),
-            (Ty::VecList(_), "clear" | "reserve") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
-                }
-                Some(Ty::Unit)
-            }
-
             // Tape<I>, Run<W, I>, Branch<W, I, P>
             (Ty::Tape(_), "len") => Some(Ty::Int(IntTy::Usize)),
             (Ty::Tape(i), "get") => {
@@ -3141,6 +3135,9 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let sc_resolved = self.tctx.resolve(&sc_ty);
+        if matches!(&sc_resolved, Ty::Named(id, _) if self.hir.enums.contains_key(id)) {
+            self.mark_moved_if_non_copy(scrutinee, &sc_resolved);
+        }
         let mut out_ty = expected
             .cloned()
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
@@ -3197,6 +3194,23 @@ impl<'a> Checker<'a> {
         let iter_res = self.tctx.resolve(&iter_ty);
         let mut pushed_mut_iter = false;
 
+        if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::String) {
+            if let Some((mutable, _)) = binders.first() {
+                if *mutable && (binders.len() > 1 || matches!(iter_res, Ty::String)) {
+                    self.diagnostics.push(Diagnostic::error("cannot mutate a collection key, index or UTF-8 byte")
+                        .with_code("E0405").with_primary(for_span, "read-only binding"));
+                }
+            }
+            if binders.iter().any(|(m, _)| *m) && !self.place_root_local(iter)
+                .is_some_and(|id| self.hir.local(id).is_some_and(|l| l.is_mut)) {
+                self.diagnostics.push(Diagnostic::error("mutable iteration requires a mutable collection")
+                    .with_code("E0405").with_primary(iter.span, "read-only collection"));
+            }
+            if let Some(place) = self.extract_place_path(iter) {
+                self.active_mut_iters.push(ActiveMutIter { place, binder: "collection".into(), for_span });
+                pushed_mut_iter = true;
+            }
+        }
         match (&iter_res, binders.len()) {
             (Ty::Table(elem), 2) => {
                 self.bind_pattern(&binders[0].1, &Ty::Id(elem.clone()));
@@ -3244,7 +3258,7 @@ impl<'a> Checker<'a> {
                     self.bind_pattern(pat, elem);
                 }
             }
-            (Ty::Str, 1) if !binders[0].0 => {
+            (Ty::Str | Ty::String, 1) if !binders[0].0 => {
                 self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::U8));
             }
             (Ty::Range(elem) | Ty::Option(elem), 1) => {
@@ -3905,6 +3919,7 @@ impl<'a> Checker<'a> {
                 | "retain_mut"
                 | "retain_id_mut"
                 | "push"
+                | "push_str"
                 | "pop"
         );
         if !is_structural {

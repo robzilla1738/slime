@@ -374,6 +374,7 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
 | `Result<T, E>` | Built-in enum | `Ok(T)` \| `Err(E)` — single error channel |
 | `[T; N]` | Fixed array | Inline stack/struct storage; `@copy` if `T: Copy` |
 | `[T]` | Slice view | Contiguous borrowed view `(ptr, len)` |
+| `Range<T>` | Integer sequence | `start..end` excludes the endpoint. `start..=end` includes it. |
 | `Vec<T>` | Owned growable array | Deterministic RAII drop |
 | `table<T>` | First-class SoA table | Dense parallel columns + generational `Id<T>` (see [02-memory-and-tables.md](02-memory-and-tables.md)) |
 | `Id<T>` | Generational handle | `@copy`, `(table_tag: u32, slot: u32, gen: u32)` |
@@ -383,11 +384,15 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
 | `Run<W, I>` | Recorded execution | Initial state, tape, pinned metadata, query/branch API |
 | `Branch<W, I, P>` | Mutable experiment | Private fork of a `Run` with optional typed `@params` `P` |
 
+A range can be stored, passed to a function or used directly in a loop. If the start exceeds the end, the sequence is empty. Calling `.rev()` reverses the current sequence. Calling `.step_by(n)` keeps its first element and then every nth element. A zero or negative step traps with `InvalidRefinement`. Adapter order matters. For example, `(0..8).step_by(3).rev()` yields 6, 3, 0 while `(0..8).rev().step_by(3)` yields 7, 4, 1.
+
 ### 3.4 Numeric Conversions & Checked Overflow
 - **No implicit numeric widening or narrowing.** `i32` and `u32`, or `i32` and `f32`, never mix implicitly.
 - **Explicit conversion methods:**
   - Integer conversions such as `.to_i32()`, `.to_u32()`, `.to_i64()`, `.to_u64()` and `.to_usize()` trap with `IntegerOverflow` when the destination cannot represent the value. Integer-to-float conversions `.to_f32()` and `.to_f64()` round directly to the requested IEEE format.
-  - Checked narrowing: `i32.try_from(x) -> Option<i32>`, `u8.try_from(x) -> Option<u8>`.
+  - For any integer destination `T`, `T.try_from(x)` returns `Some(value)` when the integer fits and `None` otherwise. For example, `u8.try_from(256u32)` returns `None`.
+  - The integer methods `.count_ones()`, `.leading_zeros()` and `.trailing_zeros()` return `u32` counts over the declared bit width. Both zero counts return the full width for zero. The methods `.rotate_left(n)` and `.rotate_right(n)` take a `u32` count modulo that width.
+  - Floating-point `.to_bits()` preserves the exact IEEE representation as `u32` for `f32` and `u64` for `f64`.
   - Explicit lossy/truncating conversions: `.trunc_i32()`, `.round_i32()`, `.clamp_u8()`, `.wrap_u8()`.
 - **Checked arithmetic everywhere:**
   - `+`, `-`, `*`, `/`, `%`, and unary `-` on integer types **always trap on overflow or division/modulo by zero** in both debug and release builds (deterministic trap codes in release, source spans in dev/VM).
@@ -401,6 +406,7 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
 - **Bounds checking:** Indexing `a[i]` traps if `i >= a.len()` unless range analysis proves safety (in which case the compiler may elide the redundant check). Use `.get(i) -> Option<T>` for non-trapping access.
 
 ### 3.5 Generics & Traits
+- A struct literal infers generic arguments from its fields and the expected type. The compiler shares a layout for all uses of the same concrete instance. Distinct types such as `B<u8>` and `B<u32>` retain their declared field widths in native storage. For C and WebAssembly exports, expose a named non-generic record or scalar signature. Generic records can be used inside the exported function.
 - Generic functions, structs, enums, traits, and `impl` blocks are statically monomorphized (zero vtable overhead in v0.1).
 - Built-in marker/core traits: `Copy`, `Eq`, `Ord`, `Hash`, `Default`, `Display`, `Debug`.
 - Applying `@copy` to a struct or enum validates that every field/payload type implements `Copy` and generates the `Copy` implementation automatically.

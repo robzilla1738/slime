@@ -51,3 +51,29 @@ pub fn is_greeting(s: str) -> bool { s == "héllo" }
 
 @no_alloc @export
 pub fn byte_at(s: str, index: usize) -> u32 { s.as_bytes()[index].to_u32() }
+
+fn alter(mut xs: [u8]) -> u32 {
+    match xs.split_at_mut(2usize) {
+        Some((mut a, mut b)) => {
+            a.fill(3u8)
+            b.copy_from(a)
+            b[1] = 7u8
+            b.swap(0usize, 1usize)
+            b[0].to_u32()
+        },
+        None => 0u32
+    }
+}
+
+@export
+pub fn split_bytes() -> u32 {
+    let mut a = [1u8,2u8,3u8,4u8]
+    let n = alter(mut a)
+    n + a[0].to_u32() + a[1].to_u32() + a[2].to_u32() + a[3].to_u32()
+}
+
+@no_alloc @export("edit")
+pub fn edit_record(mut px: Px, mut counter: u32) {
+    counter += px.n
+    px.n = counter
+}

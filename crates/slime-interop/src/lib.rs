@@ -25,7 +25,7 @@ pub use abi::{
     BudgetDecl, EnumId, ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId,
     TargetAbi, TrapCode, TypeLayout, VariantLayout,
 };
-pub use c_emit::{emit_c_header, CEmitOptions};
+pub use c_emit::{emit_c_header, emit_slime_c_header, CEmitOptions};
 pub use cost_report::{
     build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
     build_struct_layout_report, format_allocation_report_human, format_allocation_report_json,

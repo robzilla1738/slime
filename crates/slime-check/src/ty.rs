@@ -163,7 +163,7 @@ pub struct InferVar {
 }
 
 /// Semantic type representation used throughout `slime-check`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     /// Unit `()`.
     Unit,

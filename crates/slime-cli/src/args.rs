@@ -31,6 +31,8 @@ pub enum Command {
     UpgradeDiff(crate::upgrade::UpgradeArgs),
     /// Print help text.
     Help,
+    /// Usage and options for a specific subcommand.
+    Usage(String),
     /// Print version info.
     Version,
     /// Copy a package into a client's offline cache.
@@ -296,6 +298,18 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     };
     let rest = &args[1..];
 
+    if matches!(rest, [flag] if flag == "-h" || flag == "--help") {
+        let prefix = format!("  {sub} ");
+        let mut lines = HELP_TEXT.lines().skip_while(|s| !s.starts_with(&prefix));
+        if let Some(first) = lines.next() {
+            let mut usage = format!("slime {}", first.trim_start());
+            for line in lines.take_while(|s| s.starts_with("    ")) {
+                usage.push('\n');
+                usage.push_str(line);
+            }
+            return Ok(Command::Usage(usage));
+        }
+    }
     match sub.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),

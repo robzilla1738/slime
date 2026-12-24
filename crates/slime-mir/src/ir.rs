@@ -13,6 +13,8 @@ pub struct Module {
     /// Physical integer widths (bits) at ABI boundaries. Values in MIR registers
     /// are still sign- or zero-extended to 32 bits for arithmetic.
     pub narrow_fields: std::collections::BTreeMap<(StructId, usize), u32>,
+    /// Decoded assertion messages retained for VM test diagnostics.
+    pub assertion_messages: std::collections::BTreeMap<Span, String>,
     pub enums: Vec<EnumDef>,
     pub table_types: Vec<TableTypeDef>,
     pub tables: Vec<TableDef>,
@@ -31,6 +33,7 @@ impl Module {
             name: name.into(),
             structs: Vec::new(),
             narrow_fields: Default::default(),
+            assertion_messages: Default::default(),
             enums: Vec::new(),
             table_types: Vec::new(),
             tables: Vec::new(),

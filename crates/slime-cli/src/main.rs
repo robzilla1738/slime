@@ -20,6 +20,10 @@ fn main() {
 
     let res = match cmd {
         Command::UpgradeDiff(args) => args.run(),
+        Command::Usage(usage) => {
+            println!("{usage}");
+            Ok(0)
+        }
         Command::Help => {
             print!("{HELP_TEXT}");
             Ok(0)

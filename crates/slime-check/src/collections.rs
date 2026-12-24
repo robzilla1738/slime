@@ -1,0 +1,115 @@
+//! Constructor inference and method signatures for owned collections.
+use super::*;
+
+impl Checker<'_> {
+    pub(super) fn collection_method(
+        &mut self,
+        base: &HirExpr,
+        receiver: &Ty,
+        method: &str,
+        args: &[HirCallArg],
+        span: Span,
+    ) -> Option<Ty> {
+        let index = Ty::Int(IntTy::Usize);
+        let (params, result, write) = match receiver {
+            Ty::TypeRef(ty) if matches!(ty.as_ref(), Ty::VecList(_) | Ty::Map(..) | Ty::String) => {
+                let mut infer = |arg: &Ty| {
+                    if *arg == Ty::Error {
+                        self.tctx.fresh(InferKind::General)
+                    } else {
+                        arg.clone()
+                    }
+                };
+                let ty = match ty.as_ref() {
+                    Ty::VecList(t) => Ty::VecList(Box::new(infer(t))),
+                    Ty::Map(k, v) => Ty::Map(Box::new(infer(k)), Box::new(infer(v))),
+                    _ => Ty::String,
+                };
+                let params = match method {
+                    "new" => vec![],
+                    "with_capacity" => vec![index],
+                    "from" if ty == Ty::String => vec![Ty::Str],
+                    _ => return None,
+                };
+                (params, ty, false)
+            }
+            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "len" => (vec![], index, false),
+            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "is_empty" => {
+                (vec![], Ty::Bool, false)
+            }
+            Ty::VecList(_) | Ty::Map(..) | Ty::String if method == "clear" => {
+                (vec![], Ty::Unit, true)
+            }
+            Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
+            Ty::VecList(t) => match method {
+                "push" => (vec![*t.clone()], Ty::Unit, true),
+                "get" => (vec![index], Ty::Option(t.clone()), false),
+                "pop" => (vec![], Ty::Option(t.clone()), true),
+                _ => return None,
+            },
+            Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
+            Ty::Map(k, v) => {
+                if !matches!(
+                    self.tctx.resolve(k),
+                    Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Infer(_) | Ty::Error
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error("unsupported ordered map key")
+                            .with_code("E0301")
+                            .with_primary(base.span, "use an integer, bool or char key"),
+                    );
+                }
+                match method {
+                    "insert" => (vec![*k.clone(), *v.clone()], Ty::Unit, true),
+                    "get" => (vec![*k.clone()], Ty::Option(v.clone()), false),
+                    "contains_key" => (vec![*k.clone()], Ty::Bool, false),
+                    "remove" | "swap_remove" => (vec![*k.clone()], Ty::Option(v.clone()), true),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if args.len() != params.len() {
+            self.diagnostics.push(
+                Diagnostic::error(format!("{method} expects {} argument(s)", params.len()))
+                    .with_code("E0309")
+                    .with_primary(span, "incorrect argument count"),
+            );
+        }
+        for (a, want) in args.iter().zip(params) {
+            let got = self.check_expr(&a.value, Some(&want));
+            if !self.tctx.unify(&got, &want) {
+                self.type_mismatch(a.span, &want, &got);
+            }
+        }
+        if write {
+            if let Some(owner) = self
+                .place_root_local(base)
+                .filter(|id| self.hir.local(*id).is_some_and(|l| l.is_mut))
+            {
+                self.check_receiver_mut_exclusivity(base, args, span);
+                self.invalidate_borrowed_views(owner, span);
+            } else {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("{method} requires a mutable collection"))
+                        .with_code("E0405")
+                        .with_primary(base.span, "declare the collection with let mut"),
+                );
+            }
+        }
+        let elem = match receiver {
+            Ty::VecList(t) | Ty::Map(_, t) => Some(self.tctx.zonk(t, true)),
+            _ => None,
+        };
+        if elem.is_some_and(|ty| {
+            !matches!(ty, Ty::Infer(_) | Ty::TypeParam(..)) && !ty.is_copy(self.hir)
+        }) {
+            self.diagnostics.push(
+                Diagnostic::error("collection rows must be Copy")
+                    .with_code("E0401")
+                    .with_primary(base.span, "owned or borrowed rows cannot be duplicated"),
+            );
+        }
+        Some(result)
+    }
+}

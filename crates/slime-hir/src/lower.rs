@@ -35,12 +35,21 @@ pub enum PointerWidth {
 }
 
 /// Resolve target-width constant expressions before constructing fixed array types.
-pub fn lower_module_for_target(id: ModuleId, module: &Module, width: PointerWidth) -> crate::hir::HirModule {
+pub fn lower_module_for_target(
+    id: ModuleId,
+    module: &Module,
+    width: PointerWidth,
+) -> crate::hir::HirModule {
     lower_scoped_module(id, module, width, &crate::ModuleScopes::default())
 }
 
 /// Lower parsed source modules with their own import scopes and source spans.
-pub fn lower_scoped_module(id: ModuleId, module: &Module, width: PointerWidth, names: &crate::ModuleScopes) -> crate::hir::HirModule {
+pub fn lower_scoped_module(
+    id: ModuleId,
+    module: &Module,
+    width: PointerWidth,
+    names: &crate::ModuleScopes,
+) -> crate::hir::HirModule {
     let mut ctx = LowerCtx::new(id, module, width, names);
     ctx.register_top_level(module);
     ctx.lower_all(module);
@@ -173,14 +182,18 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lexical(&self, name: &str) -> Option<(usize, Resolution)> {
-        self.scopes.iter().enumerate().rev().find_map(|(i,scope)| scope.get(name).cloned().map(|res| (i,res)))
+        self.scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, scope)| scope.get(name).cloned().map(|res| (i, res)))
     }
 
     fn pattern_def(&self, span: Span, name: &str) -> Option<DefId> {
         match self.lexical(name) {
-            Some((_,Resolution::Def(did))) => Some(did),
+            Some((_, Resolution::Def(did))) => Some(did),
             Some(_) => None,
-            None => self.lookup_def(span,name),
+            None => self.lookup_def(span, name),
         }
     }
 
@@ -939,13 +952,21 @@ impl<'a> LowerCtx<'a> {
 
     fn array_length(&mut self, expr: &Expr) -> Option<usize> {
         let scopes = &self.scopes;
-        match self.constants.length(expr, &|name| matches!(scopes.iter().rev().find_map(|s| s.get(name)), Some(Resolution::Local(_)))) {
+        match self.constants.length(expr, &|name| {
+            matches!(
+                scopes.iter().rev().find_map(|s| s.get(name)),
+                Some(Resolution::Local(_))
+            )
+        }) {
             Ok(n) => Some(n),
             Err(reason) => {
                 self.diagnostics.push(
                     Diagnostic::error(format!("invalid array length: {reason}"))
                         .with_code("E0320")
-                        .with_primary(expr.span, "use a nonnegative integer constant that fits in u32"),
+                        .with_primary(
+                            expr.span,
+                            "use a nonnegative integer constant that fits in u32",
+                        ),
                 );
                 None
             }
@@ -1108,11 +1129,12 @@ impl<'a> LowerCtx<'a> {
             }
         }
         if segments.len() == 1 {
-            if let Some((depth,res)) = self.lexical(first) {
-                if depth < self.capture_boundary && matches!(res,Resolution::Local(_)) {
+            if let Some((depth, res)) = self.lexical(first) {
+                if depth < self.capture_boundary && matches!(res, Resolution::Local(_)) {
                     self.diagnostics.push(
                         Diagnostic::error(format!("a local item cannot capture `{first}`"))
-                            .with_code("E0324").with_primary(span,"pass this value as a parameter"),
+                            .with_code("E0324")
+                            .with_primary(span, "pass this value as a parameter"),
                     );
                     return Resolution::Error;
                 }
@@ -1150,60 +1172,91 @@ impl<'a> LowerCtx<'a> {
         let integer = match self.constants.declaration(&name) {
             Ok(value) => value,
             Err(reason) => {
-                self.diagnostics.push(Diagnostic::error(format!("invalid constant `{}`: {reason}", c.name.name))
-                    .with_code("E0321").with_primary(span, reason));
+                self.diagnostics.push(
+                    Diagnostic::error(format!("invalid constant `{}`: {reason}", c.name.name))
+                        .with_code("E0321")
+                        .with_primary(span, reason),
+                );
                 None
             }
         };
-        self.consts.insert(def_id,HirConst {integer,def_id,name,ty,value,span});
+        self.consts.insert(
+            def_id,
+            HirConst {
+                integer,
+                def_id,
+                name,
+                ty,
+                value,
+                span,
+            },
+        );
         self.items.push(HirItem::Const(def_id));
     }
 
     fn register_block_item(&mut self, item: &Item, block: Span) -> Option<DefId> {
-        let (ident,kind) = match &item.kind {
+        let (ident, kind) = match &item.kind {
             ItemKind::Fn(f) if f.body.is_some() => (&f.name, DefKind::Fn),
             ItemKind::Const(c) => (&c.name, DefKind::Const),
             _ => {
-                self.diagnostics.push(Diagnostic::error("unsupported block item")
-                    .with_code("E0324").with_primary(item.span,"expected a function with a body or a constant"));
+                self.diagnostics.push(
+                    Diagnostic::error("unsupported block item")
+                        .with_code("E0324")
+                        .with_primary(item.span, "expected a function with a body or a constant"),
+                );
                 return None;
             }
         };
-        let attrs = validate_attrs(&item.attrs,false,&mut self.diagnostics);
+        let attrs = validate_attrs(&item.attrs, false, &mut self.diagnostics);
         if item.vis.is_pub() || attrs.export.is_some() {
-            self.diagnostics.push(Diagnostic::error("block items cannot be exported")
-                .with_code("E0324").with_primary(item.span,"declare this item at module scope"));
+            self.diagnostics.push(
+                Diagnostic::error("block items cannot be exported")
+                    .with_code("E0324")
+                    .with_primary(item.span, "declare this item at module scope"),
+            );
         }
-        if self.scopes.last().is_some_and(|scope|scope.contains_key(&ident.name)) {
-            self.diagnostics.push(Diagnostic::error(format!("duplicate block item `{}`",ident.name))
-                .with_code("E0210").with_primary(ident.span,"redefined here"));
+        if self
+            .scopes
+            .last()
+            .is_some_and(|scope| scope.contains_key(&ident.name))
+        {
+            self.diagnostics.push(
+                Diagnostic::error(format!("duplicate block item `{}`", ident.name))
+                    .with_code("E0210")
+                    .with_primary(ident.span, "redefined here"),
+            );
             return None;
         }
-        let mut key = format!("__slime_local_{}_{}",self.defs.len(),ident.name);
-        while self.symbols.contains_key(&key) { key.push('_'); }
-        if let ItemKind::Const(c) = &item.kind {
-            self.constants.register_local(block,key.clone(),c);
+        let mut key = format!("__slime_local_{}_{}", self.defs.len(), ident.name);
+        while self.symbols.contains_key(&key) {
+            key.push('_');
         }
-        let did = self.alloc_def(key,kind,item.vis,attrs,item.span,hash_item(item));
-        self.scopes.last_mut()?.insert(ident.name.clone(),Resolution::Def(did));
+        if let ItemKind::Const(c) = &item.kind {
+            self.constants.register_local(block, key.clone(), c);
+        }
+        let did = self.alloc_def(key, kind, item.vis, attrs, item.span, hash_item(item));
+        self.scopes
+            .last_mut()?
+            .insert(ident.name.clone(), Resolution::Def(did));
         Some(did)
     }
 
-    fn lower_block_item(&mut self, item:&Item, did:DefId) {
+    fn lower_block_item(&mut self, item: &Item, did: DefId) {
         // Nested items have a static identity. They share lexical item bindings
         // with their enclosing scope but have their own parameters and generics.
-        let boundary = std::mem::replace(&mut self.capture_boundary,self.scopes.len());
+        let boundary = std::mem::replace(&mut self.capture_boundary, self.scopes.len());
         let types = std::mem::take(&mut self.type_param_scopes);
         let owners = std::mem::take(&mut self.self_type_stack);
         match &item.kind {
             ItemKind::Fn(f) => {
                 let attrs = self.def_attrs(did);
-                let mut function = self.lower_fn(did,f,item.vis,attrs,None,None,&[],item.span);
+                let mut function =
+                    self.lower_fn(did, f, item.vis, attrs, None, None, &[], item.span);
                 function.name = self.defs[did.0 as usize].name.clone();
-                self.fns.insert(did,function);
+                self.fns.insert(did, function);
                 self.items.push(HirItem::Fn(did));
             }
-            ItemKind::Const(c) => self.lower_constant(did,c,item.span),
+            ItemKind::Const(c) => self.lower_constant(did, c, item.span),
             _ => unreachable!("only registered block items are lowered"),
         }
         self.self_type_stack = owners;
@@ -1217,21 +1270,25 @@ impl<'a> LowerCtx<'a> {
         let mut items = HashMap::new();
         for stmt in &block.stmts {
             if let StmtKind::Item(item) = &stmt.kind {
-                if let Some(did) = self.register_block_item(item,block.span) {
-                    items.insert(stmt.span,did);
+                if let Some(did) = self.register_block_item(item, block.span) {
+                    items.insert(stmt.span, did);
                 }
             }
         }
-        let stmts = block.stmts.iter().filter_map(|stmt| {
-            if let StmtKind::Item(item) = &stmt.kind {
-                if let Some(&did) = items.get(&stmt.span) {
-                    self.lower_block_item(item,did);
+        let stmts = block
+            .stmts
+            .iter()
+            .filter_map(|stmt| {
+                if let StmtKind::Item(item) = &stmt.kind {
+                    if let Some(&did) = items.get(&stmt.span) {
+                        self.lower_block_item(item, did);
+                    }
+                    None
+                } else {
+                    Some(self.lower_stmt(stmt))
                 }
-                None
-            } else {
-                Some(self.lower_stmt(stmt))
-            }
-        }).collect();
+            })
+            .collect();
         let tail = block.tail.as_ref().map(|e| Box::new(self.lower_expr(e)));
         self.pop_scope();
         HirBlock {

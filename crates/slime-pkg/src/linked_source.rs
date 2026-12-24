@@ -28,6 +28,7 @@ struct Resolver {
     diagnostics: Vec<Diagnostic>,
     declarations: BTreeMap<FileId, Vec<(Span, String)>>,
     exports: BTreeMap<String, Names>,
+    private: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl LinkedSource {
@@ -62,9 +63,12 @@ impl LinkedSource {
             let exports = unit.resolve(parsed.items, parsed.span, &directory, "");
             unit.pkg.public_items.extend(exports.keys().cloned());
             unit.pkg.sources.clear();
+            linker
+                .private
+                .insert(name.clone(), pkg.private_items.clone());
             linker.exports.insert(name.clone(), exports);
         }
-        if !linker.diagnostics.is_empty() {
+        if linker.diagnostics.iter().any(Diagnostic::is_error) {
             return Err(linker.diagnostics);
         }
         module.items = linker.items;
@@ -140,7 +144,7 @@ impl Unit<'_> {
             match item.kind {
                 ItemKind::Mod(m) => {
                     let child = m.name.name;
-                    if !modules.insert(child.clone()) {
+                    if names.contains_key(&child) || !modules.insert(child.clone()) {
                         self.error(item.span, "E0211", format!("duplicate module `{child}`"));
                         continue;
                     }
@@ -186,6 +190,8 @@ impl Unit<'_> {
                         names.insert(key.clone(), target.clone());
                         if public {
                             exports.insert(key, target);
+                        } else {
+                            self.pkg.private_items.insert(format!("{prefix}{key}"));
                         }
                     }
                     continue;
@@ -222,6 +228,14 @@ impl Unit<'_> {
             }
             if let Some(ident) = declaration(&mut item) {
                 let original = ident.name.clone();
+                if modules.contains(&original) {
+                    self.error(
+                        ident.span,
+                        "E0211",
+                        format!("item `{original}` conflicts with a module"),
+                    );
+                    continue;
+                }
                 let path = format!("{prefix}{original}");
                 if !public {
                     self.pkg.private_items.insert(path.clone());
@@ -298,16 +312,42 @@ impl Unit<'_> {
         } else {
             let key = format!("{prefix}{}", imp.item);
             let Some(target) = table.get(&key) else {
-                return self.error(
-                    span,
-                    "E0210",
-                    format!("cannot import private or missing item `{key}` from `{first}`"),
-                );
+                let private = if modules.contains(first) {
+                    self.pkg.private_items.contains(&key)
+                } else {
+                    self.pkg
+                        .deps
+                        .get(first)
+                        .and_then(|dep| self.linker.private.get(dep))
+                        .is_some_and(|items| items.contains(&key))
+                };
+                return if private {
+                    self.error(
+                        span,
+                        "E0210",
+                        format!("cannot import private item `{key}` from `{first}`"),
+                    )
+                } else {
+                    self.error(
+                        span,
+                        "E0203",
+                        format!("item `{key}` is not exported by `{first}`"),
+                    )
+                };
             };
             vec![(imp.alias.clone(), target.clone())]
         };
+        if imported.is_empty() && !prefix.is_empty() {
+            return self.error(
+                span,
+                "E0203",
+                format!("no visible items in module `{}`", imp.path.join(".")),
+            );
+        }
         for (name, target) in imported {
-            if names.get(&name).is_some_and(|existing| *existing != target) {
+            if modules.contains(&name)
+                || names.get(&name).is_some_and(|existing| *existing != target)
+            {
                 self.error(
                     span,
                     "E0211",

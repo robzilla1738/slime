@@ -137,7 +137,13 @@ console.log(lines.join("\n"));
 console.log("\n" + Object.entries(count).map(([k, v]) => `${v} ${k}`).join(", "));
 
 const required = new Set(fs.readFileSync(path.join(here, "passing.txt"), "utf8").trim().split(/\s+/));
+const diagnostics = new Map([
+  ["packages/undeclared_module", "error[E0203]: cannot find module"],
+  ["cases/11_match_mut_binding", "error[E0407]: use of moved value `e` of type `E`"],
+  ["cases/11_repeat_non_copy", "error[E0407]: array repetition would copy a non-Copy value of type `S`"],
+]);
 if (!filter) {
+  for (const name of diagnostics.keys()) if (!res[name]) throw new Error("missing negative case " + name);
   for (const name of required) if (!res[name]) throw new Error("missing case " + name);
 }
 if (!order.length || order.some(name => {
@@ -145,7 +151,7 @@ if (!order.length || order.some(name => {
   if (state === "wrong" || state === "late") return true;
   if (name.startsWith("shaders/") || name.startsWith("picture/") || name.startsWith("webapp/"))
     return state !== "ok" && state !== "compiled";
-  if (name === "packages/undeclared_module") return state !== "rejected";
+  if (diagnostics.has(name)) return state !== "rejected" || !note.includes(diagnostics.get(name));
   if (state === "rejected" && !note.includes("error")) return true;
   return (before[name] === "ok" || required.has(name)) && state !== "ok";
 })) process.exitCode = 1;

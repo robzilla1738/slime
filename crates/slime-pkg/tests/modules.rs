@@ -161,3 +161,26 @@ fn errors_point_at_original_dependency_file_and_module_declaration() {
     assert_eq!(file.name(), "dep/src/lib.slime");
     assert_eq!((start.line, start.column), (1, 1));
 }
+
+#[test]
+fn a_module_prefix_must_resolve_and_be_visible_to_importers() {
+    for (case, import, code) in [
+        ("private_module", "use dep.hidden.double", "E0210"),
+        ("unknown_module", "use dep.unknown.double", "E0203"),
+        ("unknown_glob", "use dep.unknown.*", "E0203"),
+        ("ambiguous_module", "mod x {}\nuse dep.double as x", "E0211"),
+    ] {
+        let root = app(
+            case,
+            import,
+            "mod hidden { pub fn double() -> u32 { 1u32 } }\npub fn double() -> u32 { 2u32 }",
+        );
+        let errors = compile_package(&root, &CompilePkgOptions::default()).expect_err(case);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code.is_some_and(|c| c.as_str() == code)),
+            "{case}: {errors:?}"
+        );
+    }
+}

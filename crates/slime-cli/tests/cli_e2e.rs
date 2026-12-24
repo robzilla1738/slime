@@ -609,7 +609,12 @@ fn c_slice_headers_and_narrow_storage_match_the_linked_library() {
 #include <assert.h>
 int main(void) {
     Px pixels[2] = {{1,2,3},{1,2,3}};
+    uint32_t counter = 5;
+    edit(&pixels[0], &counter);
+    assert(counter == 8 && pixels[0].n == 8);
+    pixels[0].n = 3;
     assert(local_view() == 10);
+    assert(split_bytes() == 23);
     SlimeStr hello = greeting();
     assert(hello.len == 6 && (unsigned char)hello.ptr[2] == 0xa9);
     assert(is_greeting(hello) && classify(hello) == 1);
@@ -635,4 +640,20 @@ int main(void) {
     assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
     assert!(Command::new(tmp.join("probe")).status().expect("run C consumer").success());
     fs::remove_dir_all(tmp).expect("cleanup");
+}
+
+#[test]
+fn build_help_and_test_failures_are_actionable() {
+    let usage = run_slime(&["build", "--help"], None);
+    assert!(usage.status.success());
+    let text = String::from_utf8_lossy(&usage.stdout);
+    assert!(text.starts_with("slime build") && text.contains("--target"));
+    let dir = unique_tmp("assert_message");
+    fs::write(dir.join("fail.slime"), "test \"failure\" {\n    assert false, \"wrong position\"\n}\n").expect("fixture");
+    for flags in [vec!["test", "fail.slime"], vec!["test", "fail.slime", "--json"]] {
+        let run = run_slime(&flags, Some(&dir));
+        assert!(!run.status.success());
+        let text = String::from_utf8_lossy(&run.stdout);
+        assert!(text.contains("fail.slime:2:5") && text.contains("wrong position"), "{text}");
+    }
 }

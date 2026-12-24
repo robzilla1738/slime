@@ -177,8 +177,10 @@ impl<'a> Constants<'a> {
                     if let Some(value) = &field.value {
                         self.validate(value)?;
                     } else {
-                        let name = self.symbol(field.name.span, &field.name.name)
-                            .ok_or("unknown constant")?.to_owned();
+                        let name = self
+                            .symbol(field.name.span, &field.name.name)
+                            .ok_or("unknown constant")?
+                            .to_owned();
                         self.declaration(&name)?;
                     }
                 }

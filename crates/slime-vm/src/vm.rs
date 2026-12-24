@@ -535,7 +535,8 @@ impl<'m> Vm<'m> {
                 if !as_bool(&c, *span)? {
                     return Err(VmError::Trap {
                         code: *code,
-                        message: format!("assertion failed ({})", code.as_str()),
+                        message: self.module.assertion_messages.get(span).cloned()
+                            .unwrap_or_else(|| format!("assertion failed ({})", code.as_str())),
                         span: *span,
                     });
                 }
