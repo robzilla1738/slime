@@ -59,7 +59,7 @@ fn type_size_align_inner(
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
         Type::Table(_) => match rule {
-            LayoutRule::Abi => Some((48, 8)),
+            LayoutRule::Abi => Some((72, 8)),
             LayoutRule::Wasm32Abi => Some((48, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },

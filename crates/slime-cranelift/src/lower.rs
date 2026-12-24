@@ -36,8 +36,10 @@ pub struct RuntimeImports {
     write_global: ClFuncId,
     f32_min: ClFuncId,
     f32_max: ClFuncId,
+    f32_pow: ClFuncId,
     f64_min: ClFuncId,
     f64_max: ClFuncId,
+    f64_pow: ClFuncId,
     alloc: ClFuncId,
     drop_table: ClFuncId,
     drop_heap_ptr: ClFuncId,
@@ -91,8 +93,10 @@ impl RuntimeImports {
             write_global: decl(jit, "slime_rt_write_global", &[ptr_ty, i32_t, ptr_ty, i32_t], Some(i32_t))?,
             f32_min: decl(jit, "slime_rt_f32_min", &[f32_t, f32_t], Some(f32_t))?,
             f32_max: decl(jit, "slime_rt_f32_max", &[f32_t, f32_t], Some(f32_t))?,
+            f32_pow: decl(jit, "slime_rt_f32_pow", &[f32_t, f32_t], Some(f32_t))?,
             f64_min: decl(jit, "slime_rt_f64_min", &[f64_t, f64_t], Some(f64_t))?,
             f64_max: decl(jit, "slime_rt_f64_max", &[f64_t, f64_t], Some(f64_t))?,
+            f64_pow: decl(jit, "slime_rt_f64_pow", &[f64_t, f64_t], Some(f64_t))?,
             alloc: decl(jit, "slime_rt_alloc", &[ptr_ty, i32_t, i32_t, ptr_ty], Some(i32_t))?,
             drop_table: decl(jit, "slime_rt_drop_table", &[ptr_ty, i64_t], Some(i32_t))?,
             drop_heap_ptr: decl(jit, "slime_rt_drop_heap_ptr", &[ptr_ty, i64_t], Some(i32_t))?,
@@ -237,8 +241,10 @@ pub fn compile_function(
         write_global: jit.declare_func_in_func(imports.write_global, builder.func),
         f32_min: jit.declare_func_in_func(imports.f32_min, builder.func),
         f32_max: jit.declare_func_in_func(imports.f32_max, builder.func),
+        f32_pow: jit.declare_func_in_func(imports.f32_pow, builder.func),
         f64_min: jit.declare_func_in_func(imports.f64_min, builder.func),
         f64_max: jit.declare_func_in_func(imports.f64_max, builder.func),
+        f64_pow: jit.declare_func_in_func(imports.f64_pow, builder.func),
         alloc: jit.declare_func_in_func(imports.alloc, builder.func),
         drop_table: jit.declare_func_in_func(imports.drop_table, builder.func),
         drop_heap_ptr: jit.declare_func_in_func(imports.drop_heap_ptr, builder.func),
@@ -407,8 +413,10 @@ struct FnRuntimeRefs {
     write_global: cranelift_codegen::ir::FuncRef,
     f32_min: cranelift_codegen::ir::FuncRef,
     f32_max: cranelift_codegen::ir::FuncRef,
+    f32_pow: cranelift_codegen::ir::FuncRef,
     f64_min: cranelift_codegen::ir::FuncRef,
     f64_max: cranelift_codegen::ir::FuncRef,
+    f64_pow: cranelift_codegen::ir::FuncRef,
     alloc: cranelift_codegen::ir::FuncRef,
     drop_table: cranelift_codegen::ir::FuncRef,
     drop_heap_ptr: cranelift_codegen::ir::FuncRef,
@@ -1988,6 +1996,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.imports.f32_min
                 } else {
                     self.imports.f64_min
+                };
+                let call = self.builder.ins().call(fref, &[l, r]);
+                (self.builder.inst_results(call)[0], ty.clone())
+            }
+            BinOp::FPow => {
+                let fref = if *ty == Type::F32 {
+                    self.imports.f32_pow
+                } else {
+                    self.imports.f64_pow
                 };
                 let call = self.builder.ins().call(fref, &[l, r]);
                 (self.builder.inst_results(call)[0], ty.clone())

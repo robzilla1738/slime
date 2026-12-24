@@ -610,6 +610,7 @@ name = "slime-lower"
 version = "0.2.0"
 dependencies = [
  "slime-check",
+ "slime-cranelift",
  "slime-diagnostics",
  "slime-gpu",
  "slime-hir",

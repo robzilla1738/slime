@@ -490,9 +490,12 @@ impl<'a> MirLowerCtx<'a> {
                             elem,
                         }
                     }
-                } else if p.mode == ParamMode::Mut {
+                } else if p.mode == ParamMode::Mut
+                    || (p.mode == ParamMode::Read && matches!(base_ty, Type::Struct(_))
+                        && !self.module.is_type_copy(&base_ty))
+                {
                     Type::Ref {
-                        mutable: true,
+                        mutable: p.mode == ParamMode::Mut,
                         inner: Box::new(base_ty),
                     }
                 } else {
@@ -587,7 +590,7 @@ impl<'a> MirLowerCtx<'a> {
         for (i, p) in hfn.params.iter().enumerate() {
             let ml = LocalId(i as u32);
             bc.locals.insert(p.local, ml);
-            if p.mode == ParamMode::Mut {
+            if matches!(bc.func.locals[i].ty, Type::Ref { .. }) {
                 bc.is_ref_param.insert(ml, true);
             }
         }
@@ -1744,7 +1747,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Operand::Const(ConstValue::Bool(true))
             }
-            HirPatternKind::TupleStruct { res, .. } => {
+            HirPatternKind::TupleStruct { res, .. } | HirPatternKind::Struct { res, .. } => {
                 let target_tag = match res {
                     Resolution::Builtin(BuiltinSym::Some) => Some(1u32),
                     Resolution::Builtin(BuiltinSym::None) => Some(0u32),
@@ -1830,6 +1833,11 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
+            HirPatternKind::Struct { res: Resolution::Variant(_, index), fields, .. } => {
+                if let Type::Enum(eid) = ty {
+                    self.bind_variant_fields(bc, place, *eid, *index, fields, span);
+                }
+            }
             HirPatternKind::EnumShorthand { name, payload } => {
                 if let Type::Enum(eid) = ty {
                     if let Some(vidx) = self.module.enums[eid.index()]
@@ -1853,36 +1861,49 @@ impl<'a> MirLowerCtx<'a> {
                                 }
                             }
                             HirEnumPatPayload::Struct { fields, .. } => {
-                                let fmap = self
-                                    .enum_variant_fields
-                                    .get(&(*eid, vidx as u32))
-                                    .cloned()
-                                    .unwrap_or_default();
-                                for f in fields {
-                                    if let Some(&fi) = fmap.get(&f.name) {
-                                        let fty = p_tys.get(fi).cloned().unwrap_or(Type::Unit);
-                                        let fplace = place.clone().downcast(vidx as u32).field(fi as u32);
-                                        if let Some(hl) = f.shorthand_local {
-                                            let ml = bc.func.add_local(f.name.clone(), fty, f.is_mut, span);
-                                            bc.locals.insert(hl, ml);
-                                            bc.emit(Statement::Assign {
-                                                place: Place::local(ml),
-                                                rvalue: Rvalue::Use(
-                                                    self.read_place_op(&bc.func, fplace),
-                                                ),
-                                                span,
-                                            });
-                                        } else if let Some(ref sub) = f.pattern {
-                                            self.bind_pattern_mir(bc, fplace, &fty, sub, span);
-                                        }
-                                    }
-                                }
+                                self.bind_variant_fields(bc, place, *eid, vidx, fields, span);
                             }
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    fn bind_variant_fields(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        eid: EnumId,
+        vidx: usize,
+        fields: &[slime_hir::HirStructPatField],
+        span: MirSpan,
+    ) {
+        let p_tys = self.module.enums[eid.index()].variants[vidx].payload.clone();
+        let fmap = self
+            .enum_variant_fields
+            .get(&(eid, vidx as u32))
+            .cloned()
+            .unwrap_or_default();
+        for f in fields {
+            if let Some(&fi) = fmap.get(&f.name) {
+                let fty = p_tys.get(fi).cloned().unwrap_or(Type::Unit);
+                let fplace = place.clone().downcast(vidx as u32).field(fi as u32);
+                if let Some(hl) = f.shorthand_local {
+                    let ml = bc.func.add_local(f.name.clone(), fty, f.is_mut, span);
+                    bc.locals.insert(hl, ml);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(ml),
+                        rvalue: Rvalue::Use(
+                            self.read_place_op(&bc.func, fplace),
+                        ),
+                        span,
+                    });
+                } else if let Some(ref sub) = f.pattern {
+                    self.bind_pattern_mir(bc, fplace, &fty, sub, span);
+                }
+            }
         }
     }
 
@@ -2487,88 +2508,7 @@ impl<'a> MirLowerCtx<'a> {
         } = &callee.kind
         {
             if let Some(&fid) = self.func_map.get(did) {
-                let mut call_args = Vec::new();
-                let mut needs_slice_spec = false;
-                let mut spec_param_tys = Vec::new();
-                let hfn = self.hir.fns[did].clone();
-                for (i, p) in hfn.params.iter().enumerate() {
-                    let matched = args
-                        .iter()
-                        .find(|a| a.label.as_deref() == Some(p.name.as_str()))
-                        .or_else(|| args.iter().filter(|a| a.label.is_none()).nth(i));
-                    let expected_pty = self.module.functions[fid.index()]
-                        .locals
-                        .get(i)
-                        .map(|l| l.ty.clone())
-                        .unwrap_or(Type::Unit);
-                    if let Some(a) = matched {
-                        if a.mode == ArgMode::Mut || p.mode == ParamMode::Mut {
-                            if let Some(place) = self.lower_place(bc, &a.value) {
-                                let inner = self.place_ty(&bc.func, &place);
-                                let ref_ty = Type::Ref {
-                                    mutable: true,
-                                    inner: Box::new(inner.clone()),
-                                };
-                                if matches!(expected_pty, Type::Ref { inner: e, .. } if matches!(e.as_ref(), Type::Slice { .. }))
-                                    && matches!(inner, Type::Array(_, _))
-                                {
-                                    needs_slice_spec = true;
-                                }
-                                let ref_tmp = bc.new_temp(ref_ty.clone(), span);
-                                bc.emit(Statement::Assign {
-                                    place: Place::local(ref_tmp),
-                                    rvalue: Rvalue::Borrow {
-                                        mutable: true,
-                                        place,
-                                    },
-                                    span,
-                                });
-                                spec_param_tys.push(ref_ty);
-                                call_args.push(Operand::Move(Place::local(ref_tmp)));
-                                continue;
-                            }
-                        }
-                        let arg_op = self.lower_expr(bc, &a.value);
-                        let arg_ty = self.operand_ty(&bc.func, &arg_op);
-                        if matches!(expected_pty, Type::Slice { .. })
-                            && matches!(arg_ty, Type::Array(_, _))
-                        {
-                            needs_slice_spec = true;
-                        }
-                        spec_param_tys.push(arg_ty);
-                        call_args.push(arg_op);
-                    } else if let Some(ref def_expr) = p.default {
-                        let def_op = self.lower_expr(bc, def_expr);
-                        spec_param_tys.push(self.operand_ty(&bc.func, &def_op));
-                        call_args.push(def_op);
-                    } else {
-                        spec_param_tys.push(expected_pty);
-                    }
-                }
-                let target_fid = if needs_slice_spec && hfn.body.is_some() {
-                    let ret_ty = self.module.functions[fid.index()].ret_ty.clone();
-                    self.monomorphize_fn(&hfn, &spec_param_tys, ret_ty)
-                } else {
-                    fid
-                };
-                let ret_ty = self.module.functions[target_fid.index()].ret_ty.clone();
-                let dst = if ret_ty != Type::Unit {
-                    Some(bc.new_temp(ret_ty, span))
-                } else {
-                    None
-                };
-                let next_bb = bc.func.add_block();
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                    callee: Operand::FuncRef(target_fid),
-                    args: call_args,
-                    dst: dst.map(Place::local),
-                    next: next_bb,
-                    span,
-                });
-                bc.cur_block = next_bb;
-                return dst
-                    .map(|l| self.read_place_op(&bc.func, Place::local(l)))
-                    .unwrap_or(Operand::Const(ConstValue::Unit));
+                return self.lower_known_call(bc, fid, &self.hir.fns[did].clone(), args, span);
             } else if let Some(hfn) = self.hir.fns.get(did).cloned() {
                 // On-demand monomorphization for generic functions (e.g. `clamp_ord<T>(x, lo, hi)`).
                 if !hfn.generics.is_empty() && hfn.body.is_some() {
@@ -2604,6 +2544,99 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
         Operand::Const(ConstValue::Unit)
+    }
+
+    fn lower_known_call(
+        &mut self,
+        bc: &mut BodyCtx,
+        fid: FuncId,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let mut call_args = Vec::new();
+        let mut needs_slice_spec = false;
+        let mut spec_param_tys = Vec::new();
+        for (i, p) in hfn.params.iter().enumerate() {
+            let matched = args
+                .iter()
+                .find(|a| a.label.as_deref() == Some(p.name.as_str()))
+                .or_else(|| args.iter().filter(|a| a.label.is_none()).nth(i));
+            let expected_pty = self.module.functions[fid.index()]
+                .locals
+                .get(i)
+                .map(|l| l.ty.clone())
+                .unwrap_or(Type::Unit);
+            if let Some(a) = matched {
+                if let Type::Ref { mutable, inner: expected } = &expected_pty {
+                    let place = match self.lower_place(bc, &a.value) {
+                        Some(place) => place,
+                        None => {
+                            let value = self.lower_expr(bc, &a.value);
+                            let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(value),
+                                span,
+                            });
+                            Place::local(tmp)
+                        }
+                    };
+                    let inner = self.place_ty(&bc.func, &place);
+                    needs_slice_spec |= matches!(expected.as_ref(), Type::Slice { .. })
+                        && matches!(inner, Type::Array(_, _));
+                    let ref_ty = Type::Ref { mutable: *mutable, inner: Box::new(inner) };
+                    let ref_tmp = bc.new_temp(ref_ty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(ref_tmp),
+                        rvalue: Rvalue::Borrow { mutable: *mutable, place },
+                        span,
+                    });
+                    spec_param_tys.push(ref_ty);
+                    call_args.push(Operand::Move(Place::local(ref_tmp)));
+                    continue;
+                }
+                let arg_op = self.lower_expr(bc, &a.value);
+                let arg_ty = self.operand_ty(&bc.func, &arg_op);
+                if matches!(expected_pty, Type::Slice { .. })
+                    && matches!(arg_ty, Type::Array(_, _))
+                {
+                    needs_slice_spec = true;
+                }
+                spec_param_tys.push(arg_ty);
+                call_args.push(arg_op);
+            } else if let Some(ref def_expr) = p.default {
+                let def_op = self.lower_expr(bc, def_expr);
+                spec_param_tys.push(self.operand_ty(&bc.func, &def_op));
+                call_args.push(def_op);
+            } else {
+                spec_param_tys.push(expected_pty);
+            }
+        }
+        let target_fid = if needs_slice_spec && hfn.body.is_some() {
+            let ret_ty = self.module.functions[fid.index()].ret_ty.clone();
+            self.monomorphize_fn(hfn, &spec_param_tys, ret_ty)
+        } else {
+            fid
+        };
+        let ret_ty = self.module.functions[target_fid.index()].ret_ty.clone();
+        let dst = if ret_ty != Type::Unit {
+            Some(bc.new_temp(ret_ty, span))
+        } else {
+            None
+        };
+        let next_bb = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(target_fid),
+            args: call_args,
+            dst: dst.map(Place::local),
+            next: next_bb,
+            span,
+        });
+        bc.cur_block = next_bb;
+        dst
+            .map(|l| self.read_place_op(&bc.func, Place::local(l)))
+            .unwrap_or(Operand::Const(ConstValue::Unit))
     }
 
     fn lower_method_call(
@@ -3253,6 +3286,33 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
 
+        // User-defined inherent or trait impl methods.
+        if let Some(Ty::Named(did, _)) = self.check.expr_types.get(&base.id).cloned() {
+            if let Some(&mid) = self
+                .hir
+                .inherent_methods
+                .get(&(did, method.to_owned()))
+                .or_else(|| {
+                    self.hir
+                        .trait_impl_methods
+                        .get(&(did, method.to_owned()))
+                        .map(|(_, f)| f)
+                })
+            {
+                if let Some(&fid) = self.func_map.get(&mid) {
+                    let mut actual = Vec::with_capacity(args.len() + 1);
+                    actual.push(HirCallArg {
+                        label: None,
+                        mode: ArgMode::Normal,
+                        value: base.clone(),
+                        span: base.span,
+                    });
+                    actual.extend_from_slice(args);
+                    return self.lower_known_call(bc, fid, &self.hir.fns[&mid].clone(), &actual, span);
+                }
+            }
+        }
+
         // SoA `table<T>` and array/slice instance methods on places.
         if let Some(place) = self.lower_place(bc, base) {
             let bty = self.place_ty(&bc.func, &place);
@@ -3452,6 +3512,26 @@ impl<'a> MirLowerCtx<'a> {
         let recv = self.lower_expr(bc, base);
         let rty = self.operand_ty(&bc.func, &recv);
         match (method, &rty) {
+            ("pow", Type::F32 | Type::F64) if args.len() == 1 => {
+                let rhs = self.lower_expr(bc, &args[0].value);
+                let tmp = bc.new_temp(rty, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::BinaryOp { op: BinOp::FPow, lhs: recv, rhs },
+                    span,
+                });
+                return Operand::Copy(Place::local(tmp));
+            }
+            ("dot", t) if t.is_vec() && args.len() == 1 => {
+                let rhs = self.lower_expr(bc, &args[0].value);
+                let tmp = bc.new_temp(Type::F32, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::BinaryOp { op: BinOp::VecDot, lhs: recv, rhs },
+                    span,
+                });
+                return Operand::Copy(Place::local(tmp));
+            }
             ("len_sq", t) if t.is_vec() => {
                 let tmp = bc.new_temp(Type::F32, span);
                 bc.emit(Statement::Assign {
@@ -3836,6 +3916,14 @@ impl<'a> MirLowerCtx<'a> {
                 let hi = self.lower_expr(bc, &args[1].value);
                 return emit_clamp(bc, rty.clone(), recv, lo, hi, span);
             }
+            ("to_f32", Type::F32) | ("to_f64", Type::F64)
+            | ("to_i64", Type::I64) | ("to_u64", Type::U64) => return recv,
+            ("to_f64", Type::I32) => return emit_cast(bc, CastKind::I32ToF64, recv, Type::F64, span),
+            ("to_f64", Type::I64) => return emit_cast(bc, CastKind::I64ToF64, recv, Type::F64, span),
+            ("to_f64", Type::U32) => return emit_cast(bc, CastKind::U32ToF64, recv, Type::F64, span),
+            ("to_i32", Type::I64) => return emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span),
+            ("to_u32" | "to_usize", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
+            ("to_i64" | "trunc_i64", Type::F64) => return emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span),
             ("to_i64", Type::I32) => return emit_cast(bc, CastKind::I32ToI64, recv, Type::I64, span),
             ("to_i64", Type::U32) => {
                 let kind = if matches!(
@@ -3913,46 +4001,6 @@ impl<'a> MirLowerCtx<'a> {
                 return self.read_place_op(&bc.func, Place::local(out));
             }
             _ => {}
-        }
-
-        // User-defined inherent or trait impl methods.
-        if let Some(Ty::Named(did, _)) = self.check.expr_types.get(&base.id).cloned() {
-            if let Some(&mid) = self
-                .hir
-                .inherent_methods
-                .get(&(did, method.to_owned()))
-                .or_else(|| {
-                    self.hir
-                        .trait_impl_methods
-                        .get(&(did, method.to_owned()))
-                        .map(|(_, f)| f)
-                })
-            {
-                if let Some(&fid) = self.func_map.get(&mid) {
-                    let mut call_args = vec![recv];
-                    for a in args {
-                        call_args.push(self.lower_expr(bc, &a.value));
-                    }
-                    let ret_ty = self.module.functions[fid.index()].ret_ty.clone();
-                    let dst = if ret_ty != Type::Unit {
-                        Some(bc.new_temp(ret_ty, span))
-                    } else {
-                        None
-                    };
-                    let next_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                        callee: Operand::FuncRef(fid),
-                        args: call_args,
-                        dst: dst.map(Place::local),
-                        next: next_bb,
-                        span,
-                    });
-                    bc.cur_block = next_bb;
-                    return dst
-                        .map(|l| self.read_place_op(&bc.func, Place::local(l)))
-                        .unwrap_or(Operand::Const(ConstValue::Unit));
-                }
-            }
         }
 
         Operand::Const(ConstValue::Unit)
@@ -4631,7 +4679,14 @@ fn default_const_for_type(ty: &Type) -> Operand {
 fn lower_literal(lit: &Literal, ty: &Ty) -> ConstValue {
     match lit {
         Literal::Bool(b) => ConstValue::Bool(*b),
-        Literal::Int { text, suffix, .. } => {
+        Literal::Int { text, suffix, base } => {
+            use slime_syntax::token::IntBase;
+            let radix = match base {
+                IntBase::Binary => 2,
+                IntBase::Octal => 8,
+                IntBase::Decimal => 10,
+                IntBase::Hex => 16,
+            };
             let clean = text.replace('_', "");
             match suffix.as_deref().or(match ty {
                 Ty::Int(IntTy::U32 | IntTy::Usize | IntTy::U8 | IntTy::U16) => Some("u32"),
@@ -4639,10 +4694,10 @@ fn lower_literal(lit: &Literal, ty: &Ty) -> ConstValue {
                 Ty::Int(IntTy::U64) => Some("u64"),
                 _ => None,
             }) {
-                Some("u32" | "usize" | "u8" | "u16") => ConstValue::U32(clean.parse().unwrap_or(0)),
-                Some("i64") => ConstValue::I64(clean.parse().unwrap_or(0)),
-                Some("u64") => ConstValue::U64(clean.parse().unwrap_or(0)),
-                _ => ConstValue::I32(clean.parse().unwrap_or(0)),
+                Some("u32" | "usize" | "u8" | "u16") => ConstValue::U32(u32::from_str_radix(&clean, radix).unwrap_or(0)),
+                Some("i64") => ConstValue::I64(i64::from_str_radix(&clean, radix).unwrap_or(0)),
+                Some("u64") => ConstValue::U64(u64::from_str_radix(&clean, radix).unwrap_or(0)),
+                _ => ConstValue::I32(i32::from_str_radix(&clean, radix).unwrap_or(0)),
             }
         }
         Literal::Float { text, suffix } => {

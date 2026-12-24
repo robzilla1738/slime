@@ -1751,6 +1751,8 @@ fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, VmErro
         (BinOp::FRem, Value::F64(a), Value::F64(b)) => Value::F64(a - (a / b).trunc() * b),
         (BinOp::FMin, Value::F32(a), Value::F32(b)) => Value::F32(a.min(b)),
         (BinOp::FMin, Value::F64(a), Value::F64(b)) => Value::F64(a.min(b)),
+        (BinOp::FPow, Value::F32(a), Value::F32(b)) => Value::F32(a.powf(b)),
+        (BinOp::FPow, Value::F64(a), Value::F64(b)) => Value::F64(a.powf(b)),
         (BinOp::FMax, Value::F32(a), Value::F32(b)) => Value::F32(a.max(b)),
         (BinOp::FMax, Value::F64(a), Value::F64(b)) => Value::F64(a.max(b)),
         // Vector & Matrix ops

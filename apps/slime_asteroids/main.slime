@@ -412,7 +412,7 @@ pub fn app_step(mut world: GameWorld, input_bits: u32, dt: f32) {
 }
 
 @export("slime_app_dispose")
-pub fn app_dispose(world: GameWorld) {
+pub fn app_dispose(take world: GameWorld) {
     let _ = world.score
 }
 

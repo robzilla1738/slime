@@ -517,6 +517,7 @@ pub enum BinOp {
     FRem,
     FMin,
     FMax,
+    FPow,
     // Vector & Matrix arithmetic
     VecAdd,
     VecSub,

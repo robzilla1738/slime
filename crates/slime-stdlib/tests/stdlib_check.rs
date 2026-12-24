@@ -275,3 +275,25 @@ fn utf8_slice_validation_and_json_escape_vm_execution_zero_alloc() {
 
     assert_eq!(vm.alloc_count, 0, "std/utf8 must perform zero heap allocations");
 }
+
+#[test]
+fn execute_all_bundled_tests() {
+    let mut failures = Vec::new();
+    for module in ALL_MODULES {
+        let mir = compile_to_mir(module.name, module.source).expect("lower bundled module");
+        let tests: Vec<_> = mir.functions.iter().filter(|f| f.name.starts_with("__test_")).collect();
+        let expected = module.source.lines().filter(|s| s.trim_start().starts_with("test \"")).count();
+        assert!(expected > 0, "no tests in {}", module.name);
+        assert_eq!(tests.len(), expected, "missing tests in {}", module.name);
+        for f in tests {
+            let mut vm = Vm::new(&mir);
+            if let Err(error) = vm.call_by_name(&f.name, vec![]) {
+                failures.push(format!("{} {}: {error:?}", module.name, f.name));
+            }
+            if matches!(module.layer, StdLayer::TextData | StdLayer::Freestanding) {
+                assert_eq!(vm.alloc_count, 0, "{} {}", module.name, f.name);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

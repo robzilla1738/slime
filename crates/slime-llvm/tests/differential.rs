@@ -2217,10 +2217,12 @@ fn slice_len_and_bounds_checked_index_emit_and_table_type_only_emit() {
     });
     let mut wf = Function::new("get_score", Type::I32, sp(0, 1));
     wf.is_pub = true;
-    let wp = wf.add_param("w", Type::Struct(wid), false, sp(0, 1));
+    // A by-value World is an owner and needs drop glue even without a table operation.
+    let borrowed = Type::Ref { mutable: false, inner: Box::new(Type::Struct(wid)) };
+    let wp = wf.add_param("w", borrowed, false, sp(0, 1));
     let wb = wf.add_block();
     wf.block_mut(wb).set_term(Terminator::Return {
-        value: Operand::Copy(Place::local(wp).field(1)),
+        value: Operand::Copy(Place::local(wp).deref().field(1)),
         span: sp(0, 1),
     });
     let wfid = wm.add_function(wf);

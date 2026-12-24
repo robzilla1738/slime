@@ -1251,7 +1251,7 @@ fn check_binop(op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
                 Err(format!("{:?} expects (int, U32), got {:?} and {:?}", op, lt, rt))
             }
         }
-        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem | BinOp::FMin | BinOp::FMax => {
+        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem | BinOp::FMin | BinOp::FMax | BinOp::FPow => {
             if lt == rt && lt.is_float() {
                 Ok(lt.clone())
             } else {

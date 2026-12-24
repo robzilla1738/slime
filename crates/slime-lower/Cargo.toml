@@ -16,6 +16,7 @@ slime-mir = { path = "../slime-mir" }
 slime-syntax = { path = "../slime-syntax" }
 
 [dev-dependencies]
+slime-cranelift = { path = "../slime-cranelift" }
 slime-llvm = { path = "../slime-llvm" }
 slime-replay = { path = "../slime-replay" }
 slime-vm = { path = "../slime-vm" }

@@ -165,7 +165,7 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Partial,
         llvm_wasm32: SupportLevel::Partial,
-        notes: "Direct Table & heap Ref drops work on all 4 backends; recursive Table-in-Struct drops in LLVM await slime-lower lowering ParamMode::Borrow non-Copy structs by Ref so read-only observers do not drop caller tables.",
+        notes: "LLVM walks owned struct and tuple fields. Read-only non-Copy structs borrow their storage. Array and enum payload drops still need separate LLVM coverage.",
     },
     SemanticsMatrixEntry {
         category: "enum",

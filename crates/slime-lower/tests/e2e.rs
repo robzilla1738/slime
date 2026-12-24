@@ -478,3 +478,71 @@ pub fn kinetic_energy_x2(mass: f32, vx: f32, vy: f32) -> f32 {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn radix_and_forwarded_mutation() {
+    use slime_cranelift::{JitOptions, LiveSession};
+    let src = r#"
+@copy
+struct State { n: i32, }
+fn bump(mut st: State) {
+    st.n = st.n + 0xF_f + 0b10 + 0o10
+}
+fn forward(mut st: State) {
+    bump(mut st)
+}
+pub fn probe() -> i32 {
+    let mut state = State { n: 1 }
+    forward(mut state)
+    if 0xffu32 != 255u32 || 0x80u32 != 128u32 { return -1 }
+    state.n
+}
+"#;
+    let mut mir = compile_to_mir("forward", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("probe", vec![]), Ok(Value::I32(266)));
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+    assert_eq!(jit.call_by_name("probe", vec![]).expect("run"), Value::I32(266));
+    let dir = temp_dir("forward");
+    let harness = "#include <stdio.h>\nextern int probe(void);\nint main(void){printf(\"%d\\n\",probe());}";
+    for opt_level in [OptLevel::O0, OptLevel::O3] {
+        let opts = CodegenOptions { target: Target::Native, opt_level, ..Default::default() };
+        let ir = emit_module(&mir, &opts).expect("native");
+        let bin = compile_native(&ir.llvm_ir, &dir.join("probe"), &opts, Some(harness)).expect("link");
+        assert_eq!(run_native_bin(&bin.path, &[]), (0, 266));
+    }
+    let opts = CodegenOptions { target: Target::Wasm32, wasm_exports: vec!["probe".into()], ..Default::default() };
+    let ir = emit_module(&mir, &opts).expect("wasm");
+    let wasm = compile_wasm(&ir.llvm_ir, &dir.join("probe.wasm"), &opts).expect("link");
+    assert_eq!(run_node_wasm(&wasm.path, "probe", &[]), (0, 266));
+}
+
+#[test]
+fn observer_borrows_nested_table_and_owner_drops_once() {
+    let src = r#"
+@copy
+struct Row { x: i32, }
+struct Bag { rows: table<Row>, }
+struct Outer { bag: Bag, }
+fn count(b: Bag) -> usize { b.rows.len() }
+fn observe(o: Outer) -> usize { count(o.bag) }
+pub fn nested() -> usize {
+    let mut rows = table.<Row>.with_capacity(4u32)
+    let _ = rows.insert(Row { x: 42 })
+    let o = Outer { bag: Bag { rows } }
+    observe(o) + observe(o)
+}
+"#;
+    let mut mir = compile_to_mir("nested", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("nested", vec![]), Ok(Value::U32(2)));
+    assert_eq!(vm.drop_count, 1);
+    let opts = CodegenOptions { target: Target::Native, ..Default::default() };
+    let ir = emit_module(&mir, &opts).expect("native");
+    let dir = temp_dir("nested");
+    let harness = "#include <stdio.h>\nextern unsigned nested(void);\nint main(void){printf(\"%u\\n\",nested());}";
+    let bin = compile_native(&ir.llvm_ir, &dir.join("nested"), &opts, Some(harness)).expect("link");
+    assert_eq!(run_native_bin(&bin.path, &[]), (0, 2));
+}

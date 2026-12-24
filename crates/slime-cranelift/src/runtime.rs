@@ -238,8 +238,10 @@ impl JitHostState {
             ("slime_rt_write_global", rt_write_global as *const u8),
             ("slime_rt_f32_min", rt_f32_min as *const u8),
             ("slime_rt_f32_max", rt_f32_max as *const u8),
+            ("slime_rt_f32_pow", rt_f32_pow as *const u8),
             ("slime_rt_f64_min", rt_f64_min as *const u8),
             ("slime_rt_f64_max", rt_f64_max as *const u8),
+            ("slime_rt_f64_pow", rt_f64_pow as *const u8),
             ("slime_rt_alloc", rt_alloc as *const u8),
             ("slime_rt_drop_table", rt_drop_table as *const u8),
             ("slime_rt_drop_heap_ptr", rt_drop_heap_ptr as *const u8),
@@ -327,6 +329,14 @@ extern "C" fn rt_write_global(ctx: *mut JitContext, gid: u32, in_ptr: *const u8,
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_f32_pow(a: f32, b: f32) -> f32 {
+    a.powf(b)
+}
+
+extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {
+    a.powf(b)
 }
 
 extern "C" fn rt_f32_min(a: f32, b: f32) -> f32 {

@@ -270,6 +270,8 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
     let _ = writeln!(out, "declare float @llvm.sqrt.f32(float)");
+    let _ = writeln!(out, "declare float @llvm.pow.f32(float, float)");
+    let _ = writeln!(out, "declare double @llvm.pow.f64(double, double)");
     let _ = writeln!(out, "declare float @llvm.trunc.f32(float)");
     let _ = writeln!(out, "declare double @llvm.trunc.f64(double)");
     let _ = writeln!(out);
@@ -400,7 +402,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
 
 fn module_uses_tables(m: &Module) -> bool {
     for f in &m.functions {
-        if f.locals.iter().any(|l| matches!(l.ty, Type::Table(_))) {
+        if f.locals.iter().any(|l| m.type_needs_drop(&l.ty)) {
             return true;
         }
         for b in &f.blocks {
@@ -1511,7 +1513,7 @@ pub(crate) fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u3
         },
         Type::Table(_) => match target {
             Target::Native => (72, 8),
-            Target::Wasm32 => (56, 4),
+            Target::Wasm32 => (48, 4),
         },
         Type::Array(elem, len) => {
             let (es, ea) = llvm_type_size_align(m, elem, target);
@@ -2158,8 +2160,8 @@ impl<'a> FnEmitter<'a> {
                 let lty = llvm_type(self.m, &ty);
                 let t = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = load {}, ptr {}", t, lty, ptr);
-                if matches!(ty, Type::Table(_)) {
-                    let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {}", ptr);
+                if self.m.type_needs_drop(&ty) {
+                    let _ = writeln!(self.out, "  store {} zeroinitializer, ptr {}", lty, ptr);
                 }
                 Ok((t, ty))
             }
@@ -2172,6 +2174,29 @@ impl<'a> FnEmitter<'a> {
         }
         let lty = llvm_type(self.m, ty);
         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, val, ptr);
+    }
+
+    // Only follow owned fields. References always leave destruction to the owner.
+    fn emit_table_drops(&mut self, ptr: &str, ty: &Type) {
+        let fields: Vec<_> = match ty {
+            Type::Table(id) => {
+                let columns = self.m.soa_columns_for(&self.m.table_types[id.index()].elem_ty).len();
+                let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
+                return;
+            }
+            Type::Struct(id) => self.m.structs[id.index()].fields.iter().map(|f| &f.ty).collect(),
+            Type::Tuple(fields) => fields.iter().collect(),
+            _ => return,
+        };
+        for (index, field) in fields.into_iter().enumerate() {
+            if self.m.type_needs_drop(field) {
+                let child = self.next_tmp();
+                let layout = llvm_type(self.m, ty);
+                let _ = writeln!(self.out,
+                    "  {child} = getelementptr {layout}, ptr {ptr}, i32 0, i32 {index}");
+                self.emit_table_drops(&child, field);
+            }
+        }
     }
 
     fn emit_stmt(&mut self, stmt: &Statement) -> Result<(), CodegenError> {
@@ -2593,16 +2618,8 @@ impl<'a> FnEmitter<'a> {
             Statement::Drop { place, .. } => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
                 match ty {
-                    Type::Table(etid) => {
-                        let col_count = self
-                            .m
-                            .soa_columns_for(&self.m.table_types[etid.index()].elem_ty)
-                            .len();
-                        let _ = writeln!(
-                            self.out,
-                            "  call void @__slime_tbl_drop(ptr {}, i32 {})",
-                            ptr, col_count
-                        );
+                    Type::Table(_) | Type::Struct(_) | Type::Tuple(_) => {
+                        self.emit_table_drops(&ptr, &ty);
                     }
                     Type::Ref { .. }
                         if place.is_plain_local() && self.alloc_locals[place.local.index()] =>
@@ -3240,6 +3257,12 @@ impl<'a> FnEmitter<'a> {
             }
             BinOp::FDiv => {
                 let _ = writeln!(self.out, "  {} = fdiv {} {}, {}", out, lty, l, r);
+                out
+            }
+            BinOp::FPow => {
+                let suffix = if *lt == Type::F32 { "f32" } else { "f64" };
+                let _ = writeln!(self.out,
+                    "  {out} = call {lty} @llvm.pow.{suffix}({lty} {l}, {lty} {r})");
                 out
             }
             BinOp::FRem => {
