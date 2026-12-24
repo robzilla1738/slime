@@ -2416,6 +2416,14 @@ fn write_const_ir(builder: &mut FunctionBuilder<'_>, c: &ConstValue, dst: ClValu
         ConstValue::Vec3(arr) => write_f32_slice_ir(builder, arr, dst),
         ConstValue::Vec4(arr) => write_f32_slice_ir(builder, arr, dst),
         ConstValue::Mat4(arr) => write_f32_slice_ir(builder, arr, dst),
+        ConstValue::Str(text) => {
+            // The code runs in this process and may outlive the module, so its text stays for good.
+            let nums: &'static [u32] = Box::leak(text.chars().map(u32::from).collect());
+            let at = builder.ins().iconst(types::I64, nums.as_ptr() as i64);
+            let len = builder.ins().iconst(types::I64, nums.len() as i64);
+            builder.ins().store(MemFlagsData::new(), at, dst, 0);
+            builder.ins().store(MemFlagsData::new(), len, dst, 8);
+        }
     }
 }
 

@@ -1282,6 +1282,8 @@ impl<'a> Checker<'a> {
                 }
                 match self.tctx.resolve(&bty) {
                     Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => *elem,
+                    // Text is read one character at a time, as its Unicode number.
+                    Ty::Str => Ty::Int(IntTy::U32),
                     Ty::Error | Ty::Never => Ty::Error,
                     other => {
                         self.diagnostics.push(

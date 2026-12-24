@@ -1657,6 +1657,8 @@ fn fmt_f64(v: f64) -> String {
 fn llvm_const(c: &ConstValue) -> String {
     match c {
         ConstValue::Unit => "zeroinitializer".into(),
+        // Text is only ever an operand, and `eval_operand` gives it a place of its own.
+        ConstValue::Str(_) => "zeroinitializer".into(),
         ConstValue::Bool(b) => if *b { "true" } else { "false" }.into(),
         ConstValue::I32(x) => x.to_string(),
         ConstValue::I64(x) => x.to_string(),
@@ -1694,6 +1696,9 @@ struct FnEmitter<'a> {
     lbl: u32,
     /// Tracks locals that came from `Alloc` so `Drop` frees them (vs non-owning borrows).
     alloc_locals: Vec<bool>,
+    /// The constants behind this function's text, written after its body.
+    texts: String,
+    text_count: u32,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1706,7 +1711,21 @@ impl<'a> FnEmitter<'a> {
             tmp: 0,
             lbl: 0,
             alloc_locals: vec![false; f.locals.len()],
+            texts: String::new(),
+            text_count: 0,
         }
+    }
+
+    /// Gives `text` a constant of its own and returns the slice that views it.
+    /// LLVM folds equal constants into one.
+    fn text_operand(&mut self, text: &str) -> String {
+        let name = format!("@.text.{}.{}", self.f.id.0, self.text_count);
+        self.text_count += 1;
+        let nums: Vec<String> = text.chars().map(|c| format!("i32 {}", u32::from(c))).collect();
+        let init = if nums.is_empty() { "zeroinitializer".to_string() } else { format!("[{}]", nums.join(", ")) };
+        let _ = writeln!(self.texts, "{name} = private unnamed_addr constant [{} x i32] {init}, align 4", nums.len());
+        let len = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
+        format!("{{ ptr {name}, {len} {} }}", nums.len())
     }
 
     fn next_tmp(&mut self) -> String {
@@ -2187,6 +2206,7 @@ impl<'a> FnEmitter<'a> {
 
     fn eval_operand(&mut self, op: &Operand) -> Result<(String, Type), CodegenError> {
         match op {
+            Operand::Const(c @ ConstValue::Str(text)) => Ok((self.text_operand(text), c.ty())),
             Operand::Const(c) => Ok((llvm_const(c), c.ty())),
             Operand::FuncRef(fid) => {
                 let target = &self.m.functions[fid.index()];
@@ -4117,6 +4137,7 @@ fn emit_function(
 
     out.push_str(&em.out);
     let _ = writeln!(out, "}}");
+    out.push_str(&em.texts);
     let _ = writeln!(out);
     Ok(())
 }

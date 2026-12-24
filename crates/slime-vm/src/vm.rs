@@ -1511,6 +1511,7 @@ pub fn const_to_value(c: &ConstValue) -> Value {
         ConstValue::Vec3(v) => Value::Vec3(*v),
         ConstValue::Vec4(v) => Value::Vec4(*v),
         ConstValue::Mat4(m) => Value::Mat4(*m),
+        ConstValue::Str(s) => Value::Array(s.chars().map(|c| Value::U32(u32::from(c))).collect()),
     }
 }
 

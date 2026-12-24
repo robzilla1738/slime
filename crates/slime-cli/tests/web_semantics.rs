@@ -252,3 +252,44 @@ pub fn lend(v: f32) -> f32 {
     );
     fs::remove_file(&file).expect("clean up test source");
 }
+
+#[test]
+fn text_keeps_its_characters() {
+    let file = std::env::temp_dir().join(format!("slime-text-{}.slime", std::process::id()));
+    fs::write(
+        &file,
+        r#"
+@no_alloc
+fn put(mut out: [u32], at: u32, s: str) -> u32 {
+    let n = s.len().to_u32()
+    for i in 0u32..n { out[at + i] = s[i] }
+    at + n
+}
+@no_alloc @export("say")
+pub fn say(mut out: [u32], k: u32) -> u32 {
+    let held = "kept"
+    let n = match k { 0u32 => put(mut out, 0u32, "Traffic"), 1u32 => put(mut out, 0u32, "café — “3 am”"), _ => put(mut out, 0u32, "") }
+    put(mut out, n, held)
+}
+"#,
+    )
+    .expect("write test source");
+    check_web(
+        file.to_str().expect("a UTF-8 path"),
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const wasm = fs.readdirSync('.').find(f => f.endsWith('.wasm'));
+        const {instance:{exports}} = await WebAssembly.instantiate(fs.readFileSync(wasm));
+        exports.memory.grow(1);
+        const at = exports.memory.buffer.byteLength - 4096, words = new Uint32Array(exports.memory.buffer, at, 1000);
+        words[0] = at + 16; words[1] = 200;
+        const say = k => { const n = exports.say(at, k); return String.fromCodePoint(...words.subarray(4, 4 + n)); };
+        assert.equal(say(0), 'Traffickept');
+        assert.equal(say(1), 'café — “3 am”kept');
+        assert.equal(say(2), 'kept');
+    "#,
+    );
+    fs::remove_file(&file).expect("clean up test source");
+}

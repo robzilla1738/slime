@@ -244,6 +244,7 @@ pub fn write_const_bytes(c: &ConstValue, dst: &mut [u8]) -> Result<(), String> {
         ConstValue::Vec3(v) => write_f32_array(dst, v),
         ConstValue::Vec4(v) => write_f32_array(dst, v),
         ConstValue::Mat4(m) => write_f32_array(dst, m),
+        ConstValue::Str(_) => Err("text cannot be the starting value of a global".into()),
     }
 }
 

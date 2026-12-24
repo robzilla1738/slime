@@ -438,12 +438,15 @@ pub enum ConstValue {
     Vec3([f32; 3]),
     Vec4([f32; 4]),
     Mat4([f32; 16]),
+    /// Text known when compiling: a read-only view of its characters' numbers.
+    Str(String),
 }
 
 impl PartialEq for ConstValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (ConstValue::Unit, ConstValue::Unit) => true,
+            (ConstValue::Str(a), ConstValue::Str(b)) => a == b,
             (ConstValue::Bool(a), ConstValue::Bool(b)) => a == b,
             (ConstValue::I32(a), ConstValue::I32(b)) => a == b,
             (ConstValue::I64(a), ConstValue::I64(b)) => a == b,
@@ -483,6 +486,7 @@ impl ConstValue {
             ConstValue::Vec3(_) => Type::Vec3,
             ConstValue::Vec4(_) => Type::Vec4,
             ConstValue::Mat4(_) => Type::Mat4,
+            ConstValue::Str(_) => Type::Slice { mutable: false, elem: Box::new(Type::U32) },
         }
     }
 }

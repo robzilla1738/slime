@@ -90,6 +90,11 @@ struct MirLowerCtx<'a> {
     monos: HashMap<String, FuncId>,
 }
 
+/// `str` is a read-only view of characters, one number each.
+fn str_type() -> Type {
+    Type::Slice { mutable: false, elem: Box::new(Type::U32) }
+}
+
 impl<'a> MirLowerCtx<'a> {
     fn new(name: &str, hir: &'a HirModule, check: &'a CheckResult) -> Self {
         let mut module = Module::new(name);
@@ -286,6 +291,8 @@ impl<'a> MirLowerCtx<'a> {
                     BuiltinSym::Vec3f | BuiltinSym::Vec3i | BuiltinSym::Vec3u => Type::Vec3,
                     BuiltinSym::Vec4f | BuiltinSym::Vec4i | BuiltinSym::Vec4u => Type::Vec4,
                     BuiltinSym::Mat4 => Type::Mat4,
+                    BuiltinSym::Char => Type::U32,
+                    BuiltinSym::Str => str_type(),
                     BuiltinSym::Option => {
                         let inner = args
                             .first()
@@ -379,6 +386,8 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Vec(_, 3) => Type::Vec3,
             Ty::Vec(_, 4) => Type::Vec4,
             Ty::Mat(4) => Type::Mat4,
+            Ty::Char => Type::U32,
+            Ty::Str => str_type(),
             Ty::Named(did, _) => {
                 if let Some(&sid) = self.struct_map.get(did) {
                     Type::Struct(sid)
@@ -827,7 +836,9 @@ impl<'a> MirLowerCtx<'a> {
                     ConstValue::F32(if negated { -value } else { value })
                 }
             }
-            _ => ConstValue::Unit,
+            Literal::String(text) => ConstValue::Str(text.clone()),
+            Literal::RawString { value, .. } => ConstValue::Str(value.clone()),
+            Literal::Char(c) => ConstValue::U32(u32::from(*c)),
         }
     }
 
