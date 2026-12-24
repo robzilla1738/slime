@@ -8,12 +8,14 @@
 //   separate `cold_process` and `warm_process` series, and independent JS oracle checks.
 
 import { execFileSync, spawnSync } from "node:child_process";
+import { finished } from "node:stream/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   collectHostEnvironment,
+  sha256File,
   inspectGitProvenance,
   ProvenanceError,
   resolveAndVerifySlimeCli,
@@ -107,6 +109,10 @@ function parseCliArgs(argv) {
   if (!Number.isInteger(opts.warmReps) || opts.warmReps < 0 || opts.warmReps >= 10000) {
     throw new Error("warm repeats must be an integer in 0..9999");
   }
+  if (!Number.isSafeInteger(opts.resamples) || opts.resamples < 1 ||
+      (opts.publish && opts.resamples !== 10000)) {
+    throw new Error("invalid resample count (publication requires 10000)");
+  }
   if (opts.publish && opts.allowDirty) {
     throw new ProvenanceError(
       "INVALID_MODE",
@@ -141,11 +147,18 @@ function invokeHarnessLines(exe, args, timeoutMs) {
     throw new Error(`empty output from ${exe} ${args.join(" ")}`);
   }
   return out.split("\n").map((line) => {
-    const [chkStr, nsStr, rssStr] = line.trim().split(/\s+/);
+    const [chkStr, nsStr, rssStr, extra] = line.trim().split(/\s+/);
+    const bytes = Number(rssStr) * (process.platform === "darwin" ? 1 : 1024);
+    if (extra !== undefined || !/^-?\d+$/.test(chkStr) ||
+        !Number.isSafeInteger(Number(nsStr)) || Number(nsStr) <= 0 ||
+        !Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new Error(`invalid harness record: ${line}`);
+    }
     return {
       checksum: chkStr,
       elapsed_ns: Number(nsStr),
-      peak_rss_kb: Number(rssStr ?? 0),
+      peak_rss_kb: bytes / 1024,
+      peak_rss_bytes: bytes,
     };
   });
 }
@@ -265,6 +278,9 @@ function runBalancedWorkload({
           elapsed_ns: rec.elapsed_ns,
           exit_code: 0,
           peak_rss_kb: rec.peak_rss_kb,
+          peak_rss_bytes: rec.peak_rss_bytes,
+          status: "ok",
+          perm_idx: b % cycle,
           timestamp_ns: Number(process.hrtime.bigint()),
         })}\n`,
       );
@@ -310,6 +326,9 @@ function runBalancedWorkload({
               elapsed_ns: rec.elapsed_ns,
               exit_code: 0,
               peak_rss_kb: rec.peak_rss_kb,
+              peak_rss_bytes: rec.peak_rss_bytes,
+              status: "ok",
+              perm_idx: b % cycle,
               timestamp_ns: Number(process.hrtime.bigint()),
             })}\n`,
           );
@@ -321,11 +340,12 @@ function runBalancedWorkload({
   return { checksum: refPrimary.checksum, blocks };
 }
 
-function main() {
+async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
 
   // Verify frozen Ticket 03 contracts before running v03 suite.
   const contractManifest = verifyContractManifest(repoRoot);
+  const contractDigest = sha256File(path.join(__dirname, "v03/contracts/manifest.json"));
 
   // Enforce Ticket 01 provenance gates.
   const harness = inspectGitProvenance(repoRoot);
@@ -366,6 +386,7 @@ function main() {
   }
   fs.mkdirSync(outDir, { recursive: true });
 
+  if (fs.readdirSync(outDir).length) throw new Error(`output directory is not empty: ${outDir}`);
   const buildTmp = fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_build_"));
   const invocations = [];
   const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on"];
@@ -713,6 +734,7 @@ function main() {
     }
 
     trialStream.end();
+    await finished(trialStream);
     // Reject changes during compilation or timing, including a checkout switch.
     if (opts.publish) {
       for (const [root, before] of [[repoRoot, harness], [opts.compilerRoot, provenance.git]]) {
@@ -723,9 +745,25 @@ function main() {
       }
     }
     const manifest = {
-      schema_version: 3,
+      schema_version: 4,
       contract_revision: CONTRACT_REVISION,
-      contract_manifest_sha256: contractManifest.contracts,
+      contract_manifest_sha256: contractDigest,
+      contracts: contractManifest.contracts,
+      trials_sha256: sha256File(trialsPath),
+      git_sha: provenance.git.git_rev,
+      git_tree_sha: provenance.git.git_tree_sha,
+      dirty: provenance.git.git_dirty,
+      untracked_source_files: provenance.git.untracked_files,
+      cli_path: provenance.cli.path,
+      cli_version: provenance.cli.version,
+      cli_profile: provenance.cli.profile,
+      cli_sha256: provenance.cli.sha256,
+      comparators: contractManifest.comparators_available,
+      unavailable_comparators: contractManifest.comparators_unavailable,
+      toolchains: host.toolchains,
+      allocator: host.allocator,
+      linker: host.toolchains.linker,
+      lockfiles: { "Cargo.lock_sha256": host.toolchains.cargo_lock_sha256 },
       run_id: runId,
       timestamp_utc: new Date().toISOString(),
       suite: opts.suite,
@@ -739,6 +777,7 @@ function main() {
       host,
       config: {
         blocks_requested: opts.blocks,
+        bootstrap_resamples: opts.resamples,
         resampling_unit: "balanced_block",
         full_strata: opts.v03FullStrata,
         warmup_blocks: opts.warmup,
@@ -755,37 +794,34 @@ function main() {
     fs.rmSync(buildTmp, { recursive: true, force: true });
   }
 
-  // Wait for trialStream flush cleanly before independent summarization.
-  trialStream.on("finish", () => {
-    const { summary, outPath: summaryPath } = summarizeRunDir(outDir, { resamples: opts.resamples });
-    console.log(`\nRun directory: ${outDir}`);
-    console.log(`  manifest:    ${path.join(outDir, "manifest.json")}`);
-    console.log(`  trials:      ${trialsPath} (${summary.total_trials} raw chronological trials)`);
-    console.log(`  summary:     ${summaryPath}`);
-    console.log(`  publishable: ${summary.publishable} (run_class=${summary.run_class})`);
+  const { summary, outPath: summaryPath } = summarizeRunDir(outDir, { resamples: opts.resamples });
+  console.log(`\nRun directory: ${outDir}`);
+  console.log(`  manifest:    ${path.join(outDir, "manifest.json")}`);
+  console.log(`  trials:      ${trialsPath} (${summary.total_trials} raw chronological trials)`);
+  console.log(`  summary:     ${summaryPath}`);
+  console.log(`  publishable: ${summary.publishable} (run_class=${summary.run_class})`);
 
-    if (opts.archive) {
-      if (!provenance.publishable) {
-        throw new ProvenanceError("UNPUBLISHABLE", "refusing to archive non-publishable run");
-      }
-      const archiveDir = path.join(
-        __dirname,
-        "v03",
-        "runs",
-        provenance.git.git_rev_short,
-        host.host_id,
-      );
-      fs.mkdirSync(archiveDir, { recursive: true });
-      for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
-        fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
-      }
-      console.log(`  archived:    ${archiveDir}`);
+  if (opts.archive) {
+    if (!provenance.publishable) {
+      throw new ProvenanceError("UNPUBLISHABLE", "refusing to archive non-publishable run");
     }
-  });
+    const archiveDir = path.join(
+      __dirname,
+      "v03",
+      "runs",
+      provenance.git.git_rev_short,
+      host.host_id,
+    );
+    fs.mkdirSync(archiveDir, { recursive: true });
+    for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
+      fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
+    }
+    console.log(`  archived:    ${archiveDir}`);
+  }
 }
 
 try {
-  main();
+  await main();
 } catch (err) {
   if (err instanceof ProvenanceError) {
     console.error(`PROVENANCE GATE REJECTED: ${err.message}`);

@@ -4,6 +4,7 @@
 // Produces `<run_dir>/summary.json` with per-variant quantiles, paired block ratios,
 // deterministic 10,000-resample 95% bootstrap CIs, and Holm-Bonferroni adjusted p-values.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -69,6 +70,7 @@ function verifyBalancedGroup(rows, config) {
  * Deterministically summarizes a benchmark run directory from raw chronological JSONL trials.
  */
 export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 0.05 } = {}) {
+  if (manifest.schema_version >= 4 && trials.length === 0) throw new Error("empty trial set");
   // Group chronologically by (workload_id, phase, stratum, process_mode).
   const groups = new Map();
   for (const row of trials) {
@@ -85,6 +87,16 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
       };
       groups.set(key, g);
     }
+    if (manifest.schema_version >= 4 && (
+      row.run_id !== manifest.run_id || row.contract_revision !== manifest.contract_revision ||
+      row.host_id !== manifest.host.host_id || row.status !== "ok" || row.exit_code !== 0 ||
+      row.seed !== g.seed || row.perm_idx !== row.permutation_idx ||
+      !["cold_process", "warm_process"].includes(row.process_mode) ||
+      !Number.isSafeInteger(row.elapsed_ns) || row.elapsed_ns <= 0 ||
+      !Number.isSafeInteger(row.peak_rss_bytes) || row.peak_rss_bytes < 0 ||
+      row.peak_rss_bytes !== row.peak_rss_kb * 1024 ||
+      typeof row.checksum !== "string" || !/^-?\d+$/.test(row.checksum)
+    )) throw new Error(`invalid trial in ${key} at index ${g.rows.length}`);
     g.rows.push(row);
   }
 
@@ -117,7 +129,12 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
       const vRows = byVariant.get(v);
       const timing = summarizeSeries(vRows.map((x) => x.elapsed_ns));
       const rssVals = vRows.map((x) => x.peak_rss_kb ?? 0);
+      const bytes = vRows.map(x => x.peak_rss_bytes);
       variantStats[v] = {
+        ...(manifest.schema_version >= 4 ? {
+          peak_rss_bytes_p50: Math.round(quantileType7(bytes, 0.5)),
+          peak_rss_bytes_max: Math.max(...bytes),
+        } : {}),
         ...timing,
         peak_rss_kb_p50: Math.round(quantileType7(rssVals, 0.5)),
         peak_rss_kb_max: Math.max(...rssVals),
@@ -267,11 +284,18 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
   };
 }
 
-export function summarizeRunDir(runDir, { outPath = null, resamples = 10000 } = {}) {
+export function summarizeRunDir(runDir, { outPath = null, resamples = null } = {}) {
   const manifestPath = path.join(runDir, "manifest.json");
   const trialsPath = path.join(runDir, "trials.jsonl");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const trials = parseTrialsJsonl(fs.readFileSync(trialsPath, "utf8"));
+  const raw = fs.readFileSync(trialsPath);
+  if (manifest.schema_version >= 4 &&
+      createHash("sha256").update(raw).digest("hex") !== manifest.trials_sha256) {
+    throw new Error("trial digest mismatch: raw evidence changed or is incomplete");
+  }
+  resamples ??= manifest.config?.bootstrap_resamples ?? 10000;
+  if (!Number.isSafeInteger(resamples) || resamples < 1) throw new Error("invalid resample count");
+  const trials = parseTrialsJsonl(raw.toString("utf8"));
   const summary = summarizeRunData(manifest, trials, { resamples });
   const target = outPath ?? path.join(runDir, "summary.json");
   fs.writeFileSync(target, `${JSON.stringify(summary, null, 2)}\n`);
@@ -283,7 +307,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   let runDir = null;
   let outPath = null;
-  let resamples = 10000;
+  let resamples = null;
   let quiet = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--out" && i + 1 < args.length) {

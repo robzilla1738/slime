@@ -469,6 +469,37 @@ try {
   assert.equal(comparison.equal_weight_geomean_ratio, Number((4 ** (2 / 7)).toFixed(4)));
   assert.throws(() => summarizeRunData(full, filterRows.slice(rows.length), { resamples: 10 }), /incomplete W2/);
 
+  // Schema 4 binds the exact trial bytes and records the resampling settings.
+  const rawPath = path.join(tmpRun, "trials.jsonl");
+  const v4Rows = rows.map(row => ({
+    ...row, status: "ok", perm_idx: row.permutation_idx, peak_rss_bytes: row.peak_rss_kb * 1024,
+  }));
+  const raw = v4Rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+  fs.writeFileSync(rawPath, raw);
+  const v4 = {
+    ...v3, schema_version: 4, trials_sha256: sha256File(rawPath),
+    config: { ...v3.config, bootstrap_resamples: 100 },
+  };
+  fs.writeFileSync(path.join(tmpRun, "manifest.json"), JSON.stringify(v4));
+  const replay = summarizeRunDir(tmpRun, { outPath: outA }).summary;
+  assert.equal(replay.bootstrap_resamples, 100);
+  assert.equal(replay.groups[0].variants.slime_soa.peak_rss_bytes_max, 8388608);
+  for (const patch of [
+    { run_id: "different" }, { host_id: "different" }, { contract_revision: "different" },
+    { status: "timeout" }, { seed: 0 }, { elapsed_ns: 0 }, { peak_rss_bytes: 8192 },
+    { perm_idx: 1 }, { checksum: null }, { process_mode: "unknown" },
+  ]) {
+    const changed = v4Rows.slice();
+    changed[0] = { ...changed[0], ...patch };
+    assert.throws(() => summarizeRunData(v4, changed), /invalid trial/);
+  }
+  assert.throws(() => summarizeRunData(v4, []), /empty trial/);
+  for (const changed of ["", raw + raw, raw.replace("8000000", "8000001")]) {
+    fs.writeFileSync(rawPath, changed);
+    assert.throws(() => summarizeRunDir(tmpRun, { outPath: outA }), /trial digest mismatch/);
+  }
+  fs.writeFileSync(path.join(tmpRun, "manifest.json"), JSON.stringify(manifest));
+
   // Verify checksum mismatch inside trials.jsonl is rejected loudly by summarizeRunDir!
   const corrupted = lines.map((l, idx) =>
     idx === 5 ? JSON.stringify({ ...JSON.parse(l), checksum: "999999" }) : l,
