@@ -4,5 +4,5 @@ set -e
 cd "$(dirname "$0")"
 SLIME=${SLIME:-../../../target/release/slime}
 mkdir -p dist
-"$SLIME" build ../game --lib --target web --release --out dist
+"$SLIME" build ../game --lib --target web --release --host-allocator --out dist
 node bundle.mjs

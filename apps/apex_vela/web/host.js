@@ -25,27 +25,39 @@ async function run(bytes, shaders, manifest) {
   if (errors.length) throw Error(errors.map(m => `line ${m.lineNum}: ${m.message}`).join("\n"));
   const entry = bindings.entry;
 
-  // ---- memory: Slime's allocator owns the first pages and grows upward
+  // ---- memory: host reservations and Slime tables share one allocator
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const x = instance.exports;
   const sizes = Array.from({ length: 6 }, (_, i) => x.need(i));
-  let top = x.memory.buffer.byteLength + (1 << 20);
-  x.memory.grow(Math.ceil((sizes.reduce((a, n) => a + n * 4 + 64, 1 << 18) + (2 << 20)) / 65536));
-  const ram = x.memory.buffer;
-  const take = n => { const p = top; top += (n + 15) & ~15; return p; };
+  if (typeof x.__slime_bump_alloc !== "function") throw Error("Slime module has no shared allocator");
+  const take = (n, align = 16) => {
+    if (!Number.isSafeInteger(n) || n < 0 || n > 0xffffffff) throw RangeError("invalid host reservation");
+    return x.__slime_bump_alloc(n, align) >>> 0;
+  };
   const lend = n => {
     const at = take(n * 4), ref = take(8);
-    new Uint32Array(ram, ref, 2).set([at, n]);
+    new Uint32Array(x.memory.buffer, ref, 2).set([at, n]);
     return { at, ref, n };
   };
   const [vert, index, dyn, cmd, land, echo] = sizes.map(lend);
   const src = [vert, index, dyn];
   const inp = lend(48), wave = lend(4096), save = lend(256);
-  const input = new Float32Array(ram, inp.at, 48), list = new Uint32Array(ram, cmd.at, cmd.n), saved = new Uint8Array(ram, save.at, 1024);
+  let ram, input, list, saved;
+  const refresh = () => {
+    if (ram === x.memory.buffer) return;
+    ram = x.memory.buffer;
+    input = new Float32Array(ram, inp.at, 48);
+    list = new Uint32Array(ram, cmd.at, cmd.n);
+    saved = new Uint8Array(ram, save.at, 1024);
+  };
+  refresh();
   const g = take(262144);
+  refresh();
   x.start(g, (Date.now() ^ (Math.random() * 1e9)) >>> 0);
+  refresh();
   try { saved.set(Uint8Array.from(atob(localStorage.getItem(SAVE) || ""), c => c.charCodeAt(0)).subarray(0, 1024)); } catch {}
   x.resume(g, save.at, 256);
+  refresh();
 
   // ---- the drawing list
   const FORMATS = [undefined, "rgba8unorm", "rgba16float", "depth32float", format, "r8unorm", "rgba8unorm-srgb"];
@@ -191,6 +203,7 @@ async function run(bytes, shaders, manifest) {
     if (due < audio.currentTime) due = audio.currentTime + 0.03;
     while (due < audio.currentTime + 0.12) {
       x.sound(g, echo.ref, wave.ref, n, rate);
+      refresh();
       const b = audio.createBuffer(2, n, rate);
       b.getChannelData(0).set(new Float32Array(ram, wave.at, n));
       b.getChannelData(1).set(new Float32Array(ram, wave.at + n * 4, n));
@@ -210,6 +223,7 @@ async function run(bytes, shaders, manifest) {
   }
   function draw(now) {
     const t0 = performance.now(), pad = getComputedStyle(edge);
+    refresh();
     input.fill(0);
     input.set([Math.min(0.1, (now - last) / 1000), document.body.clientWidth, document.body.clientHeight,
       parseFloat(pad.paddingLeft), parseFloat(pad.paddingTop), parseFloat(pad.paddingRight), parseFloat(pad.paddingBottom),
@@ -223,9 +237,11 @@ async function run(bytes, shaders, manifest) {
     input[14] = n;
     list[0] = 0;
     x.frame(g, inp.at, 48, vert.ref, index.ref, dyn.ref, cmd.ref, land.ref);
+    refresh();
     if (play()) { inFlight++; dev.queue.onSubmittedWorkDone().then(() => { inFlight--; gpuCost = performance.now() - t0; }); }
     pump();
     const m = x.save(g, save.ref);
+    refresh();
     if (m) try { localStorage.setItem(SAVE, btoa(String.fromCharCode(...saved.subarray(0, m)))); } catch {}
     cost = performance.now() - t0;
   }

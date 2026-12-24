@@ -20,7 +20,7 @@ export async function open({ w = 852, h = 393, dpr = 2, pad = [59, 0, 59, 21], f
   const html = fs.readFileSync(file, "utf8");
   const shaders = html.match(/<script id="shaders"[^>]*>([\s\S]*?)<\/script>/)[1];
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  const P = { errors: [], clock: 1000, queue: [], heard: {}, w, h, dpr, pad, storage, sounds: [], frames: 0 };
+  const P = { errors: [], clock: 1000, queue: [], heard: {}, w, h, dpr, pad, storage, sounds: [], frames: 0, reservations: [] };
   const el = id => ({ id, hidden: id !== "wait", textContent: id === "wait" ? "Warming the tyres" : "", style: {} });
   const els = { view: el("view"), edge: el("edge"), wait: el("wait"), note: el("note") };
   els.view.hidden = false;
@@ -58,7 +58,28 @@ export async function open({ w = 852, h = 393, dpr = 2, pad = [59, 0, 59, 21], f
     requestAnimationFrame: f => P.queue.push(f), getComputedStyle: () => ({ paddingLeft: P.pad[0] + "px", paddingTop: P.pad[1] + "px", paddingRight: P.pad[2] + "px", paddingBottom: P.pad[3] + "px" }),
     localStorage: { getItem: k => P.storage[k] ?? null, setItem: (k, v) => { P.storage[k] = v; } },
     performance: { now: () => P.clock }, devicePixelRatio: dpr,
-    WebAssembly: { instantiate: async (...a) => { const r = await WebAssembly.instantiate(...a); P.x = r.instance.exports; const start = P.x.start, step = P.x.frame; P.x = { ...P.x, start: (s, seed) => { P.state = s; return start(s, P.seed ?? seed); }, frame: (...a) => { const t = process.hrtime.bigint(); step(...a); P.args = a; P.cpu = Number(process.hrtime.bigint() - t) / 1e6; if (P.blind) new Uint32Array(P.x.memory.buffer)[new Uint32Array(P.x.memory.buffer)[a[6] >> 2] >> 2] = 0; } }; return { instance: { exports: P.x } }; } },
+    WebAssembly: { instantiate: async (...a) => {
+      const r = await WebAssembly.instantiate(...a);
+      P.x = r.instance.exports;
+      const start = P.x.start, step = P.x.frame, alloc = P.x.__slime_bump_alloc;
+      P.x = {
+        ...P.x,
+        __slime_bump_alloc: alloc && ((size, align) => {
+          const at = alloc(size, align);
+          P.reservations.push({ at, size });
+          return at;
+        }),
+        start: (s, seed) => { P.state = s; return start(s, P.seed ?? seed); },
+        frame: (...args) => {
+          const t = process.hrtime.bigint();
+          step(...args);
+          P.args = args;
+          P.cpu = Number(process.hrtime.bigint() - t) / 1e6;
+          if (P.blind) new Uint32Array(P.x.memory.buffer)[new Uint32Array(P.x.memory.buffer)[args[6] >> 2] >> 2] = 0;
+        },
+      };
+      return { instance: { exports: P.x } };
+    } },
   };
   P.els = els;
   new Function(...Object.keys(env), script)(...Object.values(env));
