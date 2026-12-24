@@ -1,0 +1,2 @@
+@no_alloc @export("fill")
+pub fn fill(mut a: [u32], v: u32) { for i in 0usize..a.len() { a[i] = v } }

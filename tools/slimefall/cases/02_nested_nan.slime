@@ -1,0 +1,11 @@
+// expect f(3) = 1
+@export("f")
+pub fn f(i: u32) -> u32 {
+    let zero = i.to_f32() - 3.0
+    let x = Some(Some(zero / zero))
+    if x != x { 1u32 } else { 0u32 }
+}
+test "NaN is unequal even inside two variants" {
+    assert f(3u32) == 1u32
+    assert f(4u32) == 0u32
+}

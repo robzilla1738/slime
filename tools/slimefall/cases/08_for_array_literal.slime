@@ -1,0 +1,6 @@
+// finding 8
+// expect f(3) = 6
+@export("f") pub fn f(i: u32) -> u32 { let mut n = 0u32
+ for k in [1u32, 2u32, 3u32] { n += k }
+ n }
+test "v" { assert f(3u32) == 6u32 }

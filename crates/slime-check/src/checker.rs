@@ -14,14 +14,7 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
-/// Pointer width of the target program, independent of the compiler host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PointerWidth {
-    /// WebAssembly linear memory.
-    W32,
-    /// Supported native targets.
-    W64,
-}
+pub use slime_hir::PointerWidth;
 
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
@@ -41,11 +34,11 @@ pub fn check_module(hir: &HirModule) -> CheckResult {
 
 /// Checks a module for the selected target, including pointer-sized literal bounds.
 pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> CheckResult {
-    let mut checker = Checker::new(hir);
+    let mut checker = Checker::new(hir, pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items();
-    checker.finish(pointer_width)
+    checker.finish()
 }
 
 /// Single projection step in a [`PlacePath`].
@@ -144,16 +137,7 @@ struct IntegerLiteral {
 impl IntegerLiteral {
     fn fits(&self, ty: IntTy, pointer_width: PointerWidth) -> bool {
         let Some(value) = self.magnitude else { return false };
-        let bits = match ty {
-            IntTy::I8 | IntTy::U8 => 8,
-            IntTy::I16 | IntTy::U16 => 16,
-            IntTy::I32 | IntTy::U32 => 32,
-            IntTy::Isize | IntTy::Usize => match pointer_width {
-                PointerWidth::W32 => 32,
-                PointerWidth::W64 => 64,
-            },
-            IntTy::I64 | IntTy::U64 => 64,
-        };
+        let bits = ty.bits(pointer_width);
         if ty.is_signed() {
             let limit = 1u64 << (bits - 1);
             value < limit || (self.negated && value == limit)
@@ -164,6 +148,7 @@ impl IntegerLiteral {
 }
 
 struct Checker<'a> {
+    pointer_width: PointerWidth,
     integers: Vec<IntegerLiteral>,
     hir: &'a HirModule,
     tctx: TypeCtx,
@@ -190,13 +175,18 @@ struct Checker<'a> {
     moved_locals: HashMap<LocalId, Span>,
     /// Borrowed slice/view locals tracked back to their owner for refill/escape checks.
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
+    split_scrutinee: Option<HirId>,
+    split_owners: Vec<(LocalId, Span)>,
+    shared_slices: HashSet<LocalId>,
     /// Whether inside a loop (for `break`/`continue`).
-    loop_depth: usize,
+    // None for while/for, Some((result type, saw break)) for value-producing loops.
+    loops: Vec<Option<(Ty, bool)>>,
 }
 
 impl<'a> Checker<'a> {
-    fn new(hir: &'a HirModule) -> Self {
+    fn new(hir: &'a HirModule, pointer_width: PointerWidth) -> Self {
         Self {
+            pointer_width,
             hir,
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
@@ -214,11 +204,15 @@ impl<'a> Checker<'a> {
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
-            loop_depth: 0,
+            split_scrutinee: None,
+            split_owners: Vec::new(),
+            shared_slices: HashSet::new(),
+            loops: Vec::new(),
         }
     }
 
-    fn finish(mut self, pointer_width: PointerWidth) -> CheckResult {
+    fn finish(mut self) -> CheckResult {
+        let pointer_width = self.pointer_width;
         for ty in self.expr_types.values_mut() {
             *ty = self.tctx.zonk(ty, true);
         }
@@ -334,6 +328,10 @@ impl<'a> Checker<'a> {
                 } else {
                     Ty::Error
                 };
+                if matches!(&ty, Ty::Range(elem) if !matches!(elem.as_ref(), Ty::Int(_) | Ty::TypeParam(..))) {
+                    self.diagnostics.push(Diagnostic::error("Range requires an integer element type")
+                        .with_code("E0304").with_primary(p.span, "expected Range of integers"));
+                }
                 self.local_types.insert(p.local, ty.clone());
                 params.push((
                     p.name.clone(),
@@ -928,6 +926,9 @@ impl<'a> Checker<'a> {
         }
         if let Some(ref tail) = block.tail {
             self.check_expr(tail, expected)
+        } else if matches!(block.stmts.last().map(|s| &s.kind), Some(HirStmtKind::Expr { expr, .. })
+            if self.expr_types.get(&expr.id) == Some(&Ty::Never)) {
+            Ty::Never
         } else {
             Ty::Unit
         }
@@ -936,7 +937,7 @@ impl<'a> Checker<'a> {
     fn check_stmt(&mut self, stmt: &HirStmt) {
         match &stmt.kind {
             HirStmtKind::Let {
-                pattern, ty, init, ..
+                pattern, ty, init, else_branch, ..
             } => {
                 let ann_ty = ty.as_ref().map(|t| self.lower_hir_type(t));
                 let init_ty = self.check_expr(init, ann_ty.as_ref());
@@ -948,6 +949,14 @@ impl<'a> Checker<'a> {
                 } else {
                     init_ty
                 };
+                if let Some(fallback) = else_branch {
+                    let result = self.check_block(fallback, None);
+                    if self.tctx.resolve(&result) != Ty::Never {
+                        self.diagnostics.push(Diagnostic::error("the else block must exit on pattern mismatch")
+                            .with_code("E0314").with_primary(fallback.span, "bindings would be uninitialized")
+                            .with_help("return, break, continue, or use match to produce a value"));
+                    }
+                }
                 // Moving a non-Copy local into a new `let` binding marks the source moved.
                 if let HirExprKind::Path {
                     segments,
@@ -959,11 +968,12 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.bind_pattern(pattern, &final_ty);
+                if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_)) {
+                    collect_pat_locals(pattern, &mut self.shared_slices);
+                }
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety.
                 let resolved_final = self.tctx.resolve(&final_ty);
-                if matches!(resolved_final, Ty::Slice(_))
-                    || matches!(&resolved_final, Ty::Tuple(ts) if ts.iter().any(|t| matches!(self.tctx.resolve(t), Ty::Slice(_))))
-                {
+                if contains_view(&self.tctx.zonk(&resolved_final, false)) {
                     if let Some(owner) = self.extract_view_owner(init) {
                         self.record_borrowed_view_pattern(pattern, owner);
                     }
@@ -992,7 +1002,11 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(root) = self.place_root_local(target) {
                     if let Some(info) = self.hir.local(root) {
-                        if !info.is_mut {
+                        if self.is_shared_view(target) {
+                            self.diagnostics.push(Diagnostic::error("cannot write through a shared slice")
+                                .with_code("E0405").with_primary(target.span, "read-only view")
+                                .with_help("use split_at_mut to obtain disjoint mutable views"));
+                        } else if !info.is_mut {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot mutate immutable binding `{}`",
@@ -1174,6 +1188,10 @@ impl<'a> Checker<'a> {
                 self.check_binary_types(*op, &l_ty, &r_ty, expr.span)
             }
             HirExprKind::Range { start, end, .. } => {
+                if start.is_none() || end.is_none() {
+                    self.diagnostics.push(Diagnostic::error("a range value requires both endpoints")
+                        .with_code("E0322").with_primary(expr.span,"missing endpoint"));
+                }
                 let elem = self.tctx.fresh(InferKind::Int);
                 if let Some(s) = start {
                     let st = self.check_expr(s, Some(&elem));
@@ -1259,7 +1277,14 @@ impl<'a> Checker<'a> {
                 method_span,
                 type_args,
                 args,
-            } => self.check_method_call(base, method, *method_span, type_args, args, expr.span),
+            } => {
+                if method == "split_at_mut" && self.split_scrutinee != Some(expr.id) {
+                    self.diagnostics.push(Diagnostic::error("mutable split views must stay inside a match arm")
+                        .with_code("E0409").with_primary(expr.span, "match the split result here")
+                        .with_help("use match buffer.split_at_mut(mid) { Some((mut left, mut right)) => { ... }, None => { ... } }"));
+                }
+                self.check_method_call(base, method, *method_span, type_args, args, expr.span)
+            }
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
                 if let HirExprKind::Path {
@@ -1279,6 +1304,26 @@ impl<'a> Checker<'a> {
             } => self.check_call(callee, type_args, args, expected, expr.span),
             HirExprKind::Index { base, index } => {
                 let bty = self.check_expr(base, None);
+                if let HirExprKind::Range { start, end, inclusive } = &index.kind {
+                    let width = Ty::Int(IntTy::Usize);
+                    for bound in start.iter().chain(end.iter()) {
+                        let got = self.check_expr(bound, Some(&width));
+                        if !self.tctx.unify(&got, &width) {
+                            self.type_mismatch(bound.span, &width, &got);
+                        }
+                    }
+                    self.expr_types.insert(index.id, Ty::Range(Box::new(width)));
+                    if *inclusive && end.is_none() {
+                        self.diagnostics.push(Diagnostic::error("an inclusive slice needs an end index")
+                            .with_code("E0304").with_primary(index.span, "provide an upper bound or use .."));
+                    }
+                    if let Ty::Array(elem, _) | Ty::Slice(elem) = self.tctx.resolve(&bty) {
+                        return Ty::Slice(elem);
+                    }
+                    self.diagnostics.push(Diagnostic::error("range indexing requires an array or slice")
+                        .with_code("E0304").with_primary(base.span, "not contiguous storage"));
+                    return Ty::Error;
+                }
                 let ity = self.check_expr(index, None);
                 let ir = self.tctx.resolve(&ity);
                 if !matches!(
@@ -1301,6 +1346,8 @@ impl<'a> Checker<'a> {
                     );
                 }
                 match self.tctx.resolve(&bty) {
+                    Ty::Vec(elem, _) => elem.scalar_ty(),
+                    Ty::Str => Ty::Int(IntTy::U8),
                     Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => *elem,
                     Ty::Error | Ty::Never => Ty::Error,
                     other => {
@@ -1332,7 +1379,7 @@ impl<'a> Checker<'a> {
                     if !self.tctx.unify(&then_ty, &else_ty) {
                         self.type_mismatch(eb.span, &then_ty, &else_ty);
                     }
-                    then_ty
+                    if then_ty == Ty::Never { else_ty } else { then_ty }
                 } else {
                     Ty::Unit
                 }
@@ -1350,32 +1397,45 @@ impl<'a> Checker<'a> {
                 if !self.tctx.unify(&cty, &Ty::Bool) {
                     self.type_mismatch(cond.span, &Ty::Bool, &cty);
                 }
-                self.loop_depth += 1;
+                self.loops.push(None);
                 let _ = self.check_block(body, Some(&Ty::Unit));
-                self.loop_depth -= 1;
+                self.loops.pop();
                 Ty::Unit
             }
             HirExprKind::Loop(body) => {
-                self.loop_depth += 1;
+                let result = expected.cloned().unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+                self.loops.push(Some((result.clone(), false)));
                 let _ = self.check_block(body, None);
-                self.loop_depth -= 1;
-                Ty::Unit
+                match self.loops.pop() {
+                    Some(Some((_, true))) => self.tctx.resolve(&result),
+                    _ => Ty::Never,
+                }
             }
             HirExprKind::Break(val) => {
-                if self.loop_depth == 0 {
-                    self.diagnostics.push(
-                        Diagnostic::error("`break` outside of a loop")
-                            .with_code("E0314")
-                            .with_primary(expr.span, "not inside a loop"),
-                    );
-                }
-                if let Some(v) = val {
-                    let _ = self.check_expr(v, None);
+                let result = match self.loops.last_mut() {
+                    Some(Some((ty, seen))) => {
+                        *seen = true;
+                        Some(ty.clone())
+                    }
+                    Some(None) if val.is_none() => None,
+                    other => {
+                        let message = if other.is_none() { "`break` outside of a loop" }
+                            else { "only `loop` can yield a break value" };
+                        self.diagnostics.push(Diagnostic::error(message)
+                            .with_code("E0314").with_primary(expr.span, "invalid break"));
+                        None
+                    }
+                };
+                let actual = val.as_ref().map(|v| self.check_expr(v, result.as_ref())).unwrap_or(Ty::Unit);
+                if let Some(ty) = result {
+                    if !self.tctx.unify_coerce(&actual, &ty) {
+                        self.type_mismatch(expr.span, &ty, &actual);
+                    }
                 }
                 Ty::Never
             }
             HirExprKind::Continue => {
-                if self.loop_depth == 0 {
+                if self.loops.is_empty() {
                     self.diagnostics.push(
                         Diagnostic::error("`continue` outside of a loop")
                             .with_code("E0314")
@@ -1408,7 +1468,9 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(m) = message {
                     let mty = self.check_expr(m, Some(&Ty::Str));
-                    let _ = self.tctx.unify_coerce(&mty, &Ty::Str);
+                    if !self.tctx.unify_coerce(&mty, &Ty::Str) {
+                        self.type_mismatch(m.span, &Ty::Str, &mty);
+                    }
                 }
                 Ty::Unit
             }
@@ -1434,6 +1496,12 @@ impl<'a> Checker<'a> {
     fn check_path_res(&mut self, segments: &[String], res: &Resolution, span: Span) -> Ty {
         match res {
             Resolution::Local(lid) => {
+                if let Some((_, split)) = self.split_owners.iter().find(|(owner, _)| owner == lid) {
+                    self.diagnostics.push(Diagnostic::error("cannot use the original buffer during a mutable split")
+                        .with_code("E0404").with_primary(span, "access overlaps the split views")
+                        .with_secondary(*split, "exclusive split begins here")
+                        .with_help("use the left or right view inside this arm"));
+                }
                 if let Some(&moved_at) = self.moved_locals.get(lid) {
                     let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
                     self.diagnostics.push(
@@ -2073,7 +2141,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(root) = self.place_root_local(&arg.value) {
                     if let Some(linfo) = self.hir.local(root) {
-                        if !linfo.is_mut {
+                        if !linfo.is_mut || self.is_shared_view(&arg.value) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot pass immutable binding `{}` as `mut`",
@@ -2117,39 +2185,40 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         span: Span,
     ) -> Option<Ty> {
+        if let Some(Ty::Vec(elem, width)) = Ty::from_builtin(sym, vec![]) {
+            let component = elem.scalar_ty();
+            let mut lanes = 0;
+            for arg in args {
+                let got = self.check_expr(&arg.value, None);
+                match self.tctx.resolve(&got) {
+                    Ty::Vec(e, n) => {
+                        if e != elem {
+                            self.type_mismatch(arg.span, &component, &e.scalar_ty());
+                        }
+                        lanes += usize::from(n);
+                    }
+                    _ => {
+                        if !self.tctx.unify(&component, &got) {
+                            self.type_mismatch(arg.span, &component, &got);
+                        }
+                        lanes += 1;
+                    }
+                }
+            }
+            if lanes != 1 && lanes != usize::from(width) {
+                self.diagnostics.push(Diagnostic::error(format!("expected one scalar or {width} components, found {lanes}"))
+                    .with_code("E0309").with_primary(span, "incorrect vector width"));
+            }
+            return Some(Ty::Vec(elem, width));
+        }
         match sym {
-            BuiltinSym::Vec2f | BuiltinSym::Vec3f | BuiltinSym::Vec4f => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
+            BuiltinSym::FnNormalize => {
+                let ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
+                if args.len() != 1 || !matches!(self.tctx.resolve(&ty), Ty::Vec(VecElem::F32, _)) {
+                    self.diagnostics.push(Diagnostic::error("normalize expects a single floating-point vector")
+                        .with_code("E0309").with_primary(span, "expected vec2, vec3 or vec4"));
                 }
-                let dim = match sym {
-                    BuiltinSym::Vec2f => 2,
-                    BuiltinSym::Vec3f => 3,
-                    _ => 4,
-                };
-                Some(Ty::Vec(VecElem::F32, dim))
-            }
-            BuiltinSym::Vec2i | BuiltinSym::Vec3i | BuiltinSym::Vec4i => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
-                }
-                let dim = match sym {
-                    BuiltinSym::Vec2i => 2,
-                    BuiltinSym::Vec3i => 3,
-                    _ => 4,
-                };
-                Some(Ty::Vec(VecElem::I32, dim))
-            }
-            BuiltinSym::Vec2u | BuiltinSym::Vec3u | BuiltinSym::Vec4u => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, None);
-                }
-                let dim = match sym {
-                    BuiltinSym::Vec2u => 2,
-                    BuiltinSym::Vec3u => 3,
-                    _ => 4,
-                };
-                Some(Ty::Vec(VecElem::U32, dim))
+                Some(ty)
             }
             BuiltinSym::Some => {
                 let inner_exp = expected.and_then(|e| match self.tctx.resolve(e) {
@@ -2197,13 +2266,31 @@ impl<'a> Checker<'a> {
                 Some(Ty::Result(Box::new(ok), Box::new(err)))
             }
             BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp => {
-                let first_ty = args
-                    .first()
-                    .map(|a| self.check_expr(&a.value, None))
-                    .unwrap_or(Ty::Float(FloatTy::F32));
-                for a in args.iter().skip(1) {
-                    let at = self.check_expr(&a.value, Some(&first_ty));
-                    let _ = self.tctx.unify(&at, &first_ty);
+                let arity = if matches!(sym, BuiltinSym::FnMin | BuiltinSym::FnMax) { 2 } else { 3 };
+                if args.len() != arity {
+                    self.diagnostics.push(Diagnostic::error(format!("expected {arity} operands"))
+                        .with_code("E0309").with_primary(span, "incorrect argument count"));
+                }
+                let first_ty = args.first().map(|a| self.check_expr(&a.value, None)).unwrap_or(Ty::Error);
+                let first = self.tctx.resolve(&first_ty);
+                let lerp = sym == BuiltinSym::FnLerp;
+                let valid = match self.tctx.zonk(&first, true) {
+                    Ty::Float(_) | Ty::Vec(VecElem::F32, _) | Ty::Error => true,
+                    Ty::Int(_) | Ty::Vec(..) => !lerp,
+                    _ => false,
+                };
+                if !valid {
+                    self.diagnostics.push(Diagnostic::error("invalid math operand")
+                        .with_code("E0301").with_primary(span, if lerp { "expected floating-point values" } else { "expected numeric values" }));
+                }
+                for (i, a) in args.iter().enumerate().skip(1) {
+                    let got = self.check_expr(&a.value, Some(&first_ty));
+                    let scalar_weight = i == 2 && lerp && matches!(first, Ty::Vec(..))
+                        && !matches!(self.tctx.resolve(&got), Ty::Vec(..));
+                    let want = if scalar_weight { &Ty::Float(FloatTy::F32) } else { &first_ty };
+                    if !self.tctx.unify(&got, want) {
+                        self.type_mismatch(a.span, want, &got);
+                    }
                 }
                 Some(first_ty)
             }
@@ -2314,6 +2401,54 @@ impl<'a> Checker<'a> {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
 
+        if let Ty::Array(elem, _) | Ty::Slice(elem) = &resolved {
+            let writes = matches!(method, "fill" | "copy_from" | "swap" | "split_at_mut");
+            if writes || matches!(method, "get" | "split_at") {
+                let arity = if method == "swap" { 2 } else { 1 };
+                if args.len() != arity {
+                    self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} argument(s)"))
+                        .with_code("E0304").with_primary(call_span, "wrong number of arguments"));
+                    return Ty::Error;
+                }
+                if writes {
+                    if let Some(owner) = self.place_root_local(base).filter(|id|
+                        !self.is_shared_view(base) && self.hir.local(*id).is_some_and(|l| l.is_mut)
+                    ) {
+                        if method == "copy_from" && self.extract_view_owner(&args[0].value) == Some(owner) {
+                            self.diagnostics.push(Diagnostic::error("copy source overlaps destination")
+                                .with_code("E0404").with_primary(call_span, "overlapping slice copy")
+                                .with_help("use split_at_mut for disjoint views"));
+                        }
+                        self.invalidate_borrowed_views(owner, call_span);
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(format!("{method} requires mutable storage"))
+                            .with_code("E0405").with_primary(base.span, "cannot borrow this buffer mutably")
+                            .with_help("supply a mutable buffer or use a read-only operation"));
+                    }
+                }
+                if matches!(method, "get" | "fill" | "copy_from" | "swap") && !self.tctx.zonk(elem, true).is_copy(self.hir) {
+                    self.diagnostics.push(Diagnostic::error(format!("{method} requires Copy elements"))
+                        .with_code("E0401").with_primary(base.span, "cannot duplicate owned storage"));
+                }
+                let expected = match method {
+                    "fill" => *elem.clone(),
+                    "copy_from" => Ty::Slice(elem.clone()),
+                    _ => Ty::Int(IntTy::Usize),
+                };
+                for arg in args {
+                    let got = self.check_expr(&arg.value, Some(&expected));
+                    if !self.tctx.unify_coerce(&got, &expected) {
+                        self.type_mismatch(arg.span, &expected, &got);
+                    }
+                }
+                return match method {
+                    "get" => Ty::Option(elem.clone()),
+                    "split_at" | "split_at_mut" => Ty::Option(Box::new(Ty::Tuple(vec![Ty::Slice(elem.clone()); 2]))),
+                    _ => Ty::Unit,
+                };
+            }
+        }
+
         // Capability calls: `Clock.delta_secs()`, `Input.held(.Space)`, `Gpu.draw_instanced(...)`, `Gpu.Null`, etc.
         if let Ty::Capability(cap_name) = &resolved {
             self.require_capabilities(std::slice::from_ref(cap_name), call_span);
@@ -2372,8 +2507,16 @@ impl<'a> Checker<'a> {
                     return Ty::Mat(n);
                 }
                 (Ty::Int(ity), "try_from") => {
+                    if args.len() != 1 {
+                        self.diagnostics.push(Diagnostic::error("try_from expects one integer argument")
+                            .with_code("E0309").with_primary(call_span, "incorrect argument count"));
+                    }
                     for a in args {
-                        let _ = self.check_expr(&a.value, None);
+                        let got = self.check_expr(&a.value, None);
+                        if !matches!(self.tctx.zonk(&got, true), Ty::Int(_) | Ty::Error) {
+                            self.diagnostics.push(Diagnostic::error("try_from requires an integer")
+                                .with_code("E0304").with_primary(a.span, "expected an integer"));
+                        }
                     }
                     return Ty::Option(Box::new(Ty::Int(ity)));
                 }
@@ -2595,6 +2738,22 @@ impl<'a> Checker<'a> {
             }
         }
 
+        if matches!(resolved, Ty::Range(_)) && matches!(method, "step_by" | "rev") {
+            let arity = usize::from(method == "step_by");
+            if args.len() != arity {
+                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
+                    .with_code("E0309").with_primary(call_span, "incorrect argument count"));
+            }
+            for arg in args {
+                let ty = self.check_expr(&arg.value, None);
+                if !matches!(self.tctx.zonk(&ty, true), Ty::Int(_) | Ty::Error) {
+                    self.diagnostics.push(Diagnostic::error("step_by requires a positive integer")
+                        .with_code("E0304").with_primary(arg.span, "expected integer"));
+                }
+            }
+            return resolved;
+        }
+
         // The method and free-function forms must agree on operand precision.
         let float_method = matches!(method, "pow" | "exp" | "log" | "tan" | "sin" | "cos" | "abs" | "sqrt"
             | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32");
@@ -2618,14 +2777,14 @@ impl<'a> Checker<'a> {
         if integer_receiver && matches!(method,
             "checked_add" | "checked_sub" | "checked_mul" | "checked_div" | "checked_rem"
             | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
-            | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul")
+            | "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right" | "saturating_add" | "saturating_sub" | "saturating_mul")
         {
             let arity = usize::from(method != "wrapping_neg");
             if args.len() != arity {
                 self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
                     .with_code("E0309").with_primary(call_span, "incorrect argument count"));
             }
-            let operand = if matches!(method, "wrapping_shl" | "wrapping_shr") {
+            let operand = if matches!(method, "wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right") {
                 Ty::Int(IntTy::U32)
             } else {
                 resolved.clone()
@@ -2692,6 +2851,15 @@ impl<'a> Checker<'a> {
             }
             (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
 
+            (Ty::Bool | Ty::Char, "to_u32") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
+            (Ty::Named(id, _), "to_u32") if args.is_empty() && self.hir.enums.get(id)
+                .is_some_and(|e| e.variants.iter().all(|v| matches!(v.kind, HirVariantKind::Unit))) =>
+                Some(Ty::Int(IntTy::U32)),
+            (Ty::Int(_), "count_ones" | "leading_zeros" | "trailing_zeros") if args.is_empty() =>
+                Some(Ty::Int(IntTy::U32)),
+            (Ty::Float(FloatTy::F32), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U32)),
+            (Ty::Float(FloatTy::F64), "to_bits") if args.is_empty() => Some(Ty::Int(IntTy::U64)),
+
             // Integer conversions
             (Ty::Int(_), "to_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
             (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
@@ -2710,7 +2878,7 @@ impl<'a> Checker<'a> {
                 Some(Ty::Float(*fty))
             }
             (Ty::Float(_), "trunc_i64" | "to_i64") if args.is_empty() => Some(Ty::Int(IntTy::I64)),
-            (Ty::Float(_), "clamp_u8" | "wrap_u8") => Some(Ty::Int(IntTy::U8)),
+            (Ty::Int(_) | Ty::Float(_), "clamp_u8" | "wrap_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
             (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
             (Ty::Float(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
@@ -2823,13 +2991,14 @@ impl<'a> Checker<'a> {
             (Ty::Table(_), "stats") => Some(Ty::TableStats),
 
             // Arrays, Slices, Vec<T>, String/str
+            (Ty::Str, "as_bytes") if args.is_empty() => Some(Ty::Slice(Box::new(Ty::Int(IntTy::U8)))),
             (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "len") => {
                 Some(Ty::Int(IntTy::Usize))
             }
             (Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_) | Ty::String | Ty::Str, "is_empty") => {
                 Some(Ty::Bool)
             }
-            (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "get") => {
+            (Ty::VecList(elem), "get") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
                 }
@@ -2837,15 +3006,6 @@ impl<'a> Checker<'a> {
             }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "as_slice" | "as_mut_slice") => {
                 Some(Ty::Slice(elem.clone()))
-            }
-            (Ty::Array(elem, _) | Ty::Slice(elem), "split_at" | "split_at_mut") => {
-                for a in args {
-                    let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
-                }
-                Some(Ty::Option(Box::new(Ty::Tuple(vec![
-                    Ty::Slice(elem.clone()),
-                    Ty::Slice(elem.clone()),
-                ]))))
             }
             (Ty::VecList(elem), "push") => {
                 if let Some(v) = args.first() {
@@ -2972,13 +3132,36 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
         match_span: Span,
     ) -> Ty {
+        let previous = self.split_scrutinee.replace(scrutinee.id);
         let sc_ty = self.check_expr(scrutinee, None);
+        self.split_scrutinee = previous;
+        let split = match &scrutinee.kind {
+            HirExprKind::MethodCall { base, method, .. } if method == "split_at_mut" || method == "split_at" =>
+                self.place_root_local(base).map(|owner| (owner, method == "split_at_mut")),
+            _ => None,
+        };
         let sc_resolved = self.tctx.resolve(&sc_ty);
         let mut out_ty = expected
             .cloned()
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
         for arm in arms {
             self.bind_pattern(&arm.pattern, &sc_resolved);
+            let depth = self.split_owners.len();
+            if let Some((owner, mutable)) = split {
+                let mut locals = HashSet::new();
+                collect_pat_locals(&arm.pattern, &mut locals);
+                if mutable && !locals.is_empty() {
+                    self.split_owners.push((owner, scrutinee.span));
+                }
+                for local in locals {
+                    // Mutable halves are distinct owners until the arm ends.
+                    // A nested view must be invalidated only by writes to its own half.
+                    if !mutable {
+                        self.shared_slices.insert(local);
+                        self.borrowed_views.insert(local, BorrowedViewInfo { owner, invalidated_at: None });
+                    }
+                }
+            }
             if let Some(ref g) = arm.guard {
                 let gty = self.check_expr(g, Some(&Ty::Bool));
                 if !self.tctx.unify(&gty, &Ty::Bool) {
@@ -2986,6 +3169,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let bty = self.check_expr(&arm.body, Some(&out_ty));
+            self.split_owners.truncate(depth);
             if !self.tctx.unify(&out_ty, &bty) {
                 self.type_mismatch(arm.body.span, &out_ty, &bty);
             }
@@ -2993,7 +3177,12 @@ impl<'a> Checker<'a> {
                 out_ty = bty;
             }
         }
-        check_match_exhaustiveness(self.hir, &sc_resolved, arms, match_span, &mut self.diagnostics);
+        let ty = self.tctx.zonk(&sc_resolved, true);
+        if let Some(diagnostic) = check_match_exhaustiveness(
+            self.hir, &ty, arms, match_span, self.pointer_width, &|t| self.lower_hir_type(t),
+        ) {
+            self.diagnostics.push(diagnostic);
+        }
         out_ty
     }
 
@@ -3044,12 +3233,21 @@ impl<'a> Checker<'a> {
                         for ((_, pat), t) in binders.iter().zip(ts.iter()) {
                             self.bind_pattern(pat, t);
                         }
+                    } else if n == 2 {
+                        self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                        self.bind_pattern(&binders[1].1, elem);
+                    } else {
+                        self.diagnostics.push(Diagnostic::error("expected one value or an index and value")
+                            .with_code("E0322").with_primary(for_span, "invalid loop bindings"));
                     }
                 } else if let Some((_, pat)) = binders.first() {
                     self.bind_pattern(pat, elem);
                 }
             }
-            (Ty::Range(elem), 1) => {
+            (Ty::Str, 1) if !binders[0].0 => {
+                self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::U8));
+            }
+            (Ty::Range(elem) | Ty::Option(elem), 1) => {
                 self.bind_pattern(&binders[0].1, elem);
             }
             (Ty::Map(k, v), 2) => {
@@ -3068,9 +3266,9 @@ impl<'a> Checker<'a> {
             }
         }
 
-        self.loop_depth += 1;
+        self.loops.push(None);
         let _ = self.check_block(body, Some(&Ty::Unit));
-        self.loop_depth -= 1;
+        self.loops.pop();
         if pushed_mut_iter {
             let _ = self.active_mut_iters.pop();
         }
@@ -3105,7 +3303,9 @@ impl<'a> Checker<'a> {
         let exp_ret = ret_ann
             .map(|r| self.lower_hir_type(r))
             .or_else(|| exp_fn.map(|(_, r, _)| r));
+        let outer_loops = std::mem::take(&mut self.loops);
         let body_ty = self.check_expr(body, exp_ret.as_ref());
+        self.loops = outer_loops;
         let ret_ty = if let Some(ref er) = exp_ret {
             let _ = self.tctx.unify_coerce(&body_ty, er);
             er.clone()
@@ -3298,6 +3498,16 @@ impl<'a> Checker<'a> {
                     self.bind_pattern(a, &resolved);
                 }
             }
+            HirPatternKind::Path(Resolution::Def(did), _) if self.const_types.contains_key(did) => {
+                let ty = self.const_types[did].clone();
+                if !matches!(ty, Ty::Int(_) | Ty::Float(_) | Ty::Bool) {
+                    self.diagnostics.push(Diagnostic::error("constant patterns require a scalar value")
+                        .with_code("E0301").with_primary(pat.span, "expected an integer, float or bool"));
+                } else if !self.tctx.unify(&ty, &resolved) {
+                    self.type_mismatch(pat.span, &resolved, &ty);
+                }
+                self.expr_types.insert(pat.id, ty);
+            }
             HirPatternKind::Path(res, _) => {
                 if let (Resolution::Variant(enum_id, _), Ty::Named(exp_id, _)) = (res, &resolved) {
                     if enum_id != exp_id {
@@ -3328,7 +3538,9 @@ impl<'a> Checker<'a> {
             }
             HirPatternKind::Range { start, end, .. } => {
                 for bound in start.iter().chain(end) {
-                    if matches!(bound.kind, HirPatternKind::Literal { lit: Literal::Int { .. } | Literal::Float { .. }, .. }) {
+                    let numeric_constant = matches!(&bound.kind, HirPatternKind::Path(Resolution::Def(did), _)
+                        if matches!(self.const_types.get(did), Some(Ty::Int(_) | Ty::Float(_))));
+                    if numeric_constant || matches!(bound.kind, HirPatternKind::Literal { lit: Literal::Int { .. } | Literal::Float { .. }, .. }) {
                         self.bind_pattern(bound, &resolved);
                     } else {
                         self.diagnostics.push(
@@ -3652,6 +3864,10 @@ impl<'a> Checker<'a> {
                     self.diagnostics.push(diag);
                 }
             }
+        } else if contains_view(&self.tctx.zonk(ret_ty, true)) {
+            self.diagnostics.push(Diagnostic::error("a nested borrowed view cannot escape this function")
+                .with_code("E0409").with_primary(expr.span, "returning a value containing borrowed storage")
+                .with_help("return owned elements or write to a caller-provided buffer"));
         } else if let HirExprKind::Closure { params, body, .. } = &expr.kind {
             let mut bound = HashSet::new();
             for (_, pat, _) in params {
@@ -3758,6 +3974,17 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn is_shared_view(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Index { base, index } => {
+                matches!(index.kind, HirExprKind::Range { .. }) || self.is_shared_view(base)
+            }
+            HirExprKind::Field { base, .. } => self.is_shared_view(base),
+            HirExprKind::Path { res: Resolution::Local(id), .. } => self.shared_slices.contains(id),
+            _ => false,
+        }
+    }
+
     fn place_root_local(&self, expr: &HirExpr) -> Option<LocalId> {
         let mut cur = expr;
         loop {
@@ -3820,6 +4047,16 @@ fn op_to_bin(op: AssignOp) -> BinaryOp {
         AssignOp::ShlAssign => BinaryOp::Shl,
         AssignOp::ShrAssign => BinaryOp::Shr,
         AssignOp::Assign => BinaryOp::Eq,
+    }
+}
+
+fn contains_view(ty: &Ty) -> bool {
+    match ty {
+        Ty::Slice(_) => true,
+        Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
+        Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Set(t) => contains_view(t),
+        Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),
+        _ => false,
     }
 }
 
@@ -4022,8 +4259,9 @@ fn collect_block_free_locals(
     let mut local_bound = bound.clone();
     for s in &block.stmts {
         match &s.kind {
-            HirStmtKind::Let { pattern, init, .. } => {
+            HirStmtKind::Let { pattern, init, else_branch, .. } => {
                 collect_expr_free_locals(init, &local_bound, out);
+                if let Some(block) = else_branch { collect_block_free_locals(block, &local_bound, out); }
                 collect_pat_locals(pattern, &mut local_bound);
             }
             HirStmtKind::Assign { target, value, .. } => {

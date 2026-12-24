@@ -33,7 +33,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
             verify_world_type(module, &Type::Struct(s.id), &s.name, s.span, &mut diags, &mut HashSet::new());
         }
         for f in &s.fields {
-            if f.ty.is_scoped_borrow() {
+            if contains_borrow(module, &f.ty) {
                 diags.push(MirDiagnostic::error(
                     "E_BORROW_ESCAPE",
                     format!(
@@ -95,7 +95,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     }
 
     for tt in &module.table_types {
-        if tt.elem_ty.is_scoped_borrow() {
+        if contains_borrow(module, &tt.elem_ty) {
             diags.push(MirDiagnostic::error(
                 "E_BORROW_ESCAPE",
                 format!(
@@ -109,7 +109,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
 
     // 4. Validate globals.
     for g in &module.globals {
-        if g.ty.is_scoped_borrow() {
+        if contains_borrow(module, &g.ty) {
             diags.push(MirDiagnostic::error(
                 "E_BORROW_ESCAPE",
                 format!("global `{}` cannot have scoped borrow type {:?}", g.name, g.ty),
@@ -248,6 +248,81 @@ fn verify_world_type(
     }
 }
 
+// A split can be held locally in Option<(Slice, Slice)>. Check its full
+// payload whenever it crosses a storage or return boundary.
+fn contains_borrow(module: &Module, ty: &Type) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![ty];
+    while let Some(next) = pending.pop() {
+        match next {
+            Type::Enum(id) if seen.insert(*id) => {
+                if let Some(def) = module.enums.get(id.index()) {
+                    pending.extend(def.variants.iter().flat_map(|v| &v.payload));
+                }
+            }
+            Type::Tuple(fields) => pending.extend(fields),
+            Type::Array(elem, _) => pending.push(elem),
+            _ if next.is_scoped_borrow() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// Only literal-backed immutable byte slices may cross a return boundary.
+// Every definition must have static provenance, including other branches.
+// Direct callees are subject to the same module-wide rule.
+fn returns_static_bytes(func: &Function) -> bool {
+    if !matches!(&func.ret_ty, Type::Slice { mutable: false, elem } if **elem == Type::U32) {
+        return false;
+    }
+    let mut pending = Vec::new();
+    for block in &func.blocks {
+        if let Terminator::Return { value, .. } = &block.terminator {
+            match value {
+                Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => pending.push(p.local),
+                _ => return false,
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) { continue; }
+        if id.index() < func.param_count || func.locals.get(id.index()).map(|l| &l.ty) != Some(&func.ret_ty) { return false; }
+        let mut defined = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::Assign { rvalue: Rvalue::Borrow { mutable: true, place }, .. }
+                        if place.local == id => return false,
+                    Statement::Assign { place, rvalue, .. } if place.local == id => {
+                        defined = true;
+                        match rvalue {
+                            Rvalue::StaticBytes(_) => {}
+                            Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                            | Rvalue::Subslice { place: p, mutable: false, .. }
+                                if p.is_plain_local() => pending.push(p.local),
+                            _ => return false,
+                        }
+                    }
+                    Statement::CapabilityCall { dst: Some(p), .. }
+                    | Statement::TableRemove { dst: Some(p), .. }
+                    | Statement::TableSwapRemove { dst: Some(p), .. } if p.local == id => return false,
+                    _ => {}
+                }
+            }
+            if let Terminator::Call { callee, dst: Some(p), .. } = &block.terminator {
+                if p.local == id {
+                    if !matches!(callee, Operand::FuncRef(_)) { return false; }
+                    defined = true;
+                }
+            }
+        }
+        if !defined { return false; }
+    }
+    !seen.is_empty()
+}
+
 fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnostic>) {
     let err = |code: &'static str, msg: String, span: crate::span::Span| {
         MirDiagnostic::error(code, msg, span).with_func(&func.name)
@@ -276,7 +351,7 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
         }
     }
 
-    if func.ret_ty.is_scoped_borrow() {
+    if contains_borrow(module, &func.ret_ty) && !returns_static_bytes(func) {
         diags.push(err(
             "E_BORROW_ESCAPE",
             format!("function `{}` cannot return non-escaping borrow {:?}", func.name, func.ret_ty),
@@ -1067,6 +1142,27 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                 Err(format!("EnumTag expects Enum, got {:?}", ty))
             }
         }
+        Rvalue::StaticBytes(bytes) => {
+            if bytes.len() > u32::MAX as usize || std::str::from_utf8(bytes).is_err() {
+                return Err("expected valid UTF-8 within the slice length limit".into());
+            }
+            Ok(Type::Slice { mutable: false, elem: Box::new(Type::U32) })
+        }
+        Rvalue::Subslice { place, start, end, mutable } => {
+            let (ty, writable) = place_type(module, func, place)?;
+            if *mutable && (!writable || matches!(ty, Type::Slice { mutable: false, .. })) {
+                return Err("cannot split immutable storage mutably".into());
+            }
+            for bound in [start, end] {
+                if operand_type(module, func, bound)? != Type::U64 {
+                    return Err("subslice bounds must be u64".into());
+                }
+            }
+            match ty {
+                Type::Array(elem, _) | Type::Slice { elem, .. } => Ok(Type::Slice { elem, mutable: *mutable }),
+                _ => Err("subslice expects array or slice".into()),
+            }
+        }
         Rvalue::Len(place) => {
             let (ty, _) = place_type(module, func, place)?;
             if matches!(ty, Type::Array(..) | Type::Slice { .. } | Type::Table(_)) {
@@ -1348,6 +1444,13 @@ fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
                 Err(format!("Not expects Bool, got {:?}", t))
             }
         }
+        UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {
+            if t.is_unsigned_int() {
+                Ok(t.clone())
+            } else {
+                Err(format!("{op:?} expects unsigned bits, got {t:?}"))
+            }
+        }
         UnOp::BitNot => {
             if t.is_int() {
                 Ok(t.clone())
@@ -1395,6 +1498,10 @@ fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
         CastKind::F64ToF32 => (Type::F64, Type::F32),
         CastKind::F32ToI32Checked => (Type::F32, Type::I32),
         CastKind::F64ToI64Checked => (Type::F64, Type::I64),
+        CastKind::I64ToU64Wrap => (Type::I64, Type::U64),
+        CastKind::U64ToI64Wrap => (Type::U64, Type::I64),
+        CastKind::F32ToBits => (Type::F32, Type::U32),
+        CastKind::F64ToBits => (Type::F64, Type::U64),
         CastKind::BoolToU32 => (Type::Bool, Type::U32),
         CastKind::U32ToBool => (Type::U32, Type::Bool),
     };

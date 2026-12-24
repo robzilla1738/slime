@@ -1,0 +1,8 @@
+// finding 14
+// expect f(3) = 12
+@export("f")
+pub fn f(i: u32) -> u32 {
+ const K: u32 = 9u32
+ K + i
+}
+test "v" { assert(f(3u32) == 12u32) }

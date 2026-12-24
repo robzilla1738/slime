@@ -214,8 +214,8 @@ pub fn compare_upgrade(
             }
             matched = true;
             let mut sources = SourceMap::new();
-            let result = resolve_with_replacement(root, target, Some((&dep.root, &replacement)))
-                .and_then(|graph| compile_graph(graph, &options, Some(&mut sources)));
+            let result = resolve_with_replacement(root, target, Some((&dep.root, &replacement)), &mut sources)
+                .and_then(|(graph, linked)| compile_graph(graph, linked, &options, &sources));
             report.consumers.push(ConsumerImpact {
                 name: consumer.name.clone(),
                 target,
@@ -285,7 +285,9 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
             format!("{}{} {{ {} }}", ty.kind, ty.generics, members.join(", ")),
         );
     }
-    let public = |name: &String| root.public_items.contains(name);
+    let names: BTreeMap<_,_> = root.public_items.iter()
+        .map(|name| (pkg.graph.symbol(&root.name, name),name)).collect();
+    let public = |name: &String| names.contains_key(name);
     for alias in pkg.hir.type_aliases.values().filter(|a| public(&a.name)) {
         let ty = alias
             .target
@@ -293,13 +295,13 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
             .map(format_hir_ty)
             .unwrap_or_else(|| "opaque".into());
         out.insert(
-            (alias.name.clone(), "alias"),
+            (names[&alias.name].clone(), "alias"),
             format!("{} = {ty}", format_generics(&alias.generics)),
         );
     }
     for tr in pkg.hir.traits.values().filter(|t| public(&t.name)) {
         out.insert(
-            (tr.name.clone(), "trait"),
+            (names[&tr.name].clone(), "trait"),
             format!("trait {}", format_generics(&tr.generics)),
         );
     }
@@ -307,10 +309,10 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
         let value = c
             .value
             .as_ref()
-            .map(|v| &pkg.linked_source[v.span.start as usize..v.span.end as usize])
+            .and_then(|v| pkg.sources.get(v.span.file)?.source().get(v.span.start as usize..v.span.end as usize))
             .unwrap_or("");
         out.insert(
-            (c.name.clone(), "constant"),
+            (names[&c.name].clone(), "constant"),
             format!("{} = {value}", format_hir_ty(&c.ty)),
         );
     }

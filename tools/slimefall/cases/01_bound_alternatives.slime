@@ -1,0 +1,14 @@
+// expect f(3) = 10
+@copy enum E { A(u32), B(u32), C }
+@export("f")
+pub fn f(i: u32) -> u32 {
+    let e = if i == 3u32 { E.B(i) } else { E.A(i) }
+    match e {
+        .A(x) | .B(x) if x == 3u32 => x + 7u32,
+        _ => 0u32,
+    }
+}
+test "binding comes from the matching alternative" {
+    assert f(3u32) == 10u32
+    assert f(4u32) == 0u32
+}

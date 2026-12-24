@@ -1,0 +1,141 @@
+//! Slice operations must use the same backing storage and bounds in every backend.
+use slime_check::PointerWidth;
+use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
+use slime_lower::{compile_to_mir_for_target, BuildProfile};
+use slime_mir::{verify_all, TrapCode};
+use slime_vm::{Value, Vm, VmError};
+
+const SOURCE: &str = r#"
+    fn first(xs: [u32]) -> u32 { xs[0] }
+    fn add(mut x: u32, y: u32) { x += y }
+    fn edit(mut xs: [u32]) -> u32 {
+        match xs.split_at_mut(2usize) {
+            Some((mut a, mut b)) => {
+                a.fill(3u32)
+                b.copy_from(a)
+                b[1] = 7u32
+                b.swap(0usize, 1usize)
+                first(b)
+            },
+            None => 0u32
+        }
+    }
+    pub fn exercise() -> u32 {
+        let mut xs = [1u32, 2u32, 3u32, 4u32]
+        let n = edit(mut xs)
+        add(mut xs[0usize], xs[2usize])
+        let mid = xs[1usize..=2usize]
+        match mid.split_at(1usize) {
+            Some((a, b)) => xs[0] + n + first(a) + first(b) + xs[3],
+            None => 0u32
+        }
+    }
+    pub fn edges() -> u32 {
+        let a = [1u32, 2u32]
+        let n = match a.get(5usize) { Some(x) => x, None => 9u32 }
+        match a.split_at(2usize) {
+            Some((left, right)) => {
+                if right.len() != 0usize { return 0u32 }
+                match left[0usize..1usize].get(0usize) { Some(x) => x + n, None => 0u32 }
+            },
+            None => 0u32
+        }
+    }
+    pub fn reversed() -> usize {
+        let a = [1u32, 2u32]
+        a[2usize..1usize].len()
+    }
+    pub fn past_end() -> usize {
+        let a = [1u32, 2u32]
+        a[0usize..=2usize].len()
+    }
+    pub fn unequal() {
+        let mut a = [1u32, 2u32]
+        let b = [2u32]
+        a.copy_from(b)
+    }
+    struct S { v: vec3 }
+    pub fn swizzle() -> u32 {
+        let mut s = S { v: vec3(1.0, 2.0, 3.0) }
+        s.v.xy = s.v.yx
+        s.v.xz += vec2(3.0, 4.0)
+        (s.v.x * 100.0 + s.v.y * 10.0 + s.v.z).round_i32().to_u32()
+    }
+"#;
+
+#[test]
+fn disjoint_writes_and_checked_views() {
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("views", SOURCE, BuildProfile::Release, width)
+            .expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+        for (name, result) in [("exercise", 30), ("edges", 10), ("swizzle", 517)] {
+            assert_eq!(
+                vm.call_by_name(name, vec![]),
+                Ok(Value::U32(result)),
+                "{name}"
+            );
+            assert_eq!(
+                jit.call_by_name(name, vec![]).expect(name),
+                Value::U32(result)
+            );
+        }
+        for name in ["reversed", "past_end", "unequal"] {
+            assert!(
+                matches!(
+                    vm.call_by_name(name, vec![]),
+                    Err(VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        ..
+                    })
+                ),
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    jit.call_by_name(name, vec![]),
+                    Err(CraneliftError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        ..
+                    })
+                ),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reject_aliases_and_illegal_writes() {
+    for (body, code) in [
+        ("a[0usize..1usize].fill(2u32)", "E0405"),
+        ("let mut b = a[0usize..1usize]; b[0] = 3u32", "E0405"),
+        (
+            "match a.split_at_mut(1usize) { Some((x,y)) => a[0], None => 0u32 }",
+            "E0404",
+        ),
+        ("a.copy_from(a)", "E0404"),
+        ("match a.split_at_mut(1usize) { Some((mut x, mut y)) => { let z = x[0usize..1usize]; x.fill(2u32); z[0] }, None => 0u32 }", "E0409"),
+        ("let mut v = vec2(1.0, 2.0); v.xx = v", "E0306"),
+    ] {
+        let src = format!("fn bad(mut a: [u32]) {{ {body}; }}");
+        let errors = slime_lower::compile_source(&src).expect_err(body);
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code.is_some_and(|c| c.as_str() == code)),
+            "{body} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn split_result_cannot_outlive_local_storage() {
+    let src = "fn escape() -> Option<([u32], [u32])> { let a = [1u32, 2u32]; a.split_at(1usize) }";
+    let errors = slime_lower::compile_source(src).expect_err("escaping pair");
+    assert!(errors
+        .iter()
+        .any(|d| d.code.is_some_and(|c| c.as_str() == "E0409")));
+}

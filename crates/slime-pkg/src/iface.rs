@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use slime_hir::{HirGenericParam, HirModule, HirTypeKind, HirVariantKind};
 use slime_syntax::ast::ParamMode;
 
-use crate::{mangle_sym, PackageGraph, TargetKind};
+use crate::{PackageGraph, TargetKind};
 
 /// Schema version for `.slime.iface.json`.
 pub const PACKAGE_IFACE_VERSION: u32 = 1;
@@ -108,13 +108,9 @@ impl PackageInterface {
     /// package keeps its canonical qualifier even when it was imported under an alias.
     pub(crate) fn from_graph(graph: &PackageGraph, hir: &HirModule) -> BTreeMap<String, Self> {
         let mut names = BTreeMap::new();
-        for pkg in graph
-            .packages
-            .values()
-            .filter(|pkg| pkg.name != graph.root_name)
-        {
+        for pkg in graph.packages.values() {
             for item in pkg.public_items.iter().chain(&pkg.private_items) {
-                names.insert(mangle_sym(&pkg.name, item), (&pkg.name, item));
+                names.insert(graph.symbol(&pkg.name, item), (&pkg.name, item));
             }
         }
         let mut interfaces = BTreeMap::new();
@@ -124,23 +120,15 @@ impl PackageInterface {
                 Some((owner, item)) => format!("{owner}.{item}"),
                 None => symbol.to_owned(),
             };
-            let linked;
-            let public = if pkg.name == graph.root_name {
-                &pkg.public_items
-            } else {
-                linked = pkg
-                    .public_items
-                    .iter()
-                    .map(|item| mangle_sym(&pkg.name, item))
-                    .collect();
-                &linked
-            };
+            let public = pkg.public_items.iter()
+                .map(|item| graph.symbol(&pkg.name, item))
+                .collect();
             let interface = Self::project(
                 &pkg.name,
                 &pkg.version,
                 &[graph.target],
                 hir,
-                public,
+                &public,
                 &display,
             );
             interfaces.insert(pkg.name.clone(), interface);

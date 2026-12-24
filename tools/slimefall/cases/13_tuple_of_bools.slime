@@ -1,0 +1,7 @@
+// finding 13
+// expect f(3) = 2
+@export("f")
+pub fn f(i: u32) -> u32 {
+ match (i > 5u32, true) { (true, _) => 1u32, (false, _) => 2u32 }
+}
+test "v" { assert(f(3u32) == 2u32) }

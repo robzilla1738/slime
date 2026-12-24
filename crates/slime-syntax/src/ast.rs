@@ -644,6 +644,8 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         /// Initializer expression.
         init: Expr,
+        /// Diverging fallback on pattern mismatch.
+        else_branch: Option<Box<Block>>,
     },
     /// Assignment or compound assignment (`target = value`, `p.pos += v * dt`).
     Assign {
@@ -973,6 +975,8 @@ pub enum ExprKind {
     Block(Block),
     /// Conditional expression (`if cond { ... } else { ... }`).
     If {
+        /// Pattern for a conditional binding, scoped to the successful branch.
+        pattern: Option<Box<Pattern>>,
         /// Condition expression.
         cond: Box<Expr>,
         /// Then branch block.
@@ -998,6 +1002,8 @@ pub enum ExprKind {
     },
     /// `while` loop (`while cond { ... }`).
     While {
+        /// Pattern matched against each condition value in a while-let loop.
+        pattern: Option<Box<Pattern>>,
         /// Loop condition.
         cond: Box<Expr>,
         /// Loop body.

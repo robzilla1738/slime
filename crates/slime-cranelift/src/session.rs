@@ -171,6 +171,35 @@ struct CodeEpoch {
     slot_owners: Vec<usize>,
 }
 
+impl CodeEpoch {
+    // Recover a literal by matching its address against this pinned generation.
+    // Never dereference a returned pointer or leak JIT storage to the host.
+    fn decode_result(&self, host: &JitHostState, ty: &Type, raw: &[u8]) -> Result<Value, TrapCode> {
+        if !matches!(ty, Type::Slice { mutable: false, elem } if **elem == Type::U32) {
+            return unmarshal_value(&self.module, ty, raw, &|id| host.fetch_table(id));
+        }
+        let word = |offset: u32| {
+            let start = offset as usize;
+            let bytes = raw.get(start..start + 8).ok_or(TrapCode::OutOfBounds)?;
+            Ok::<_, TrapCode>(u64::from_ne_bytes(bytes.try_into().map_err(|_| TrapCode::OutOfBounds)?) as usize)
+        };
+        let ptr = word(NATIVE_SLICE_PTR_OFF)?;
+        let len = word(NATIVE_SLICE_LEN_OFF)?;
+        for (base, bytes) in self.modules.iter().flat_map(|m| &m.literals) {
+            let Some(offset) = ptr.checked_sub(*base) else { continue; };
+            let start = offset / 4;
+            if offset % 4 == 0 && start <= bytes.len() && len <= bytes.len() - start {
+                return Ok(Value::Slice {
+                    target: slime_vm::RefTarget::StaticBytes { bytes: Arc::clone(bytes), steps: Vec::new() },
+                    start,
+                    len,
+                });
+            }
+        }
+        Err(TrapCode::OutOfBounds)
+    }
+}
+
 /// Thread-safe handle pinning a consistent [`CodeEpoch`] across in-flight calls
 /// (including concurrent worker threads and re-entrant callbacks).
 ///
@@ -230,6 +259,7 @@ impl LiveSession {
 
         let mut owner = new_jit_module(isa.clone());
         let jit = owner.building();
+        let mut literals = Vec::new();
         let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
         let mut fb_ctx = FunctionBuilderContext::new();
 
@@ -243,6 +273,7 @@ impl LiveSession {
                 &module_arc,
                 func,
                 &mut |ty| host.intern_type(ty),
+                &mut literals,
             )
             .map_err(CraneliftError::Compile)?;
             cl_fids.push(cl_fid);
@@ -257,7 +288,7 @@ impl LiveSession {
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
-        let pinned = Arc::new(PinnedCodeGen::new(owner, 0));
+        let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
         let epoch = Arc::new(CodeEpoch {
             generation: 0,
             module: module_arc,
@@ -413,6 +444,7 @@ impl LiveSession {
         let compile_start = Instant::now();
         let mut owner = new_jit_module(self.isa.clone());
         let jit = owner.building();
+        let mut literals = Vec::new();
         let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
         let cl_fid = compile_function(
             jit,
@@ -421,6 +453,7 @@ impl LiveSession {
             &candidate_mod,
             &candidate_mod.functions[fid.index()],
             &mut |ty| self.host.intern_type(ty),
+            &mut literals,
         )
         .map_err(CraneliftError::Compile)?;
         jit.finalize_definitions()
@@ -461,7 +494,7 @@ impl LiveSession {
             }
         }
         let fresh_idx = new_modules.len();
-        new_modules.push(Arc::new(PinnedCodeGen::new(owner, next_gen)));
+        new_modules.push(Arc::new(PinnedCodeGen::new(owner, next_gen, literals)));
         new_slot_owners[fid.index()] = fresh_idx;
 
         let new_epoch = Arc::new(CodeEpoch {
@@ -794,9 +827,7 @@ impl LiveSession {
             }
         }
 
-        let decoded = unmarshal_value(&module, &ret_ty, ret_buf.as_bytes(), &|id| {
-            self.host.fetch_table(id)
-        })
+        let decoded = epoch.inner.decode_result(&self.host, &ret_ty, ret_buf.as_bytes())
         .map_err(|code| CraneliftError::Trap {
             code,
             message: format!("failed to decode return value for {:?}", ret_ty),
@@ -1069,9 +1100,7 @@ fn invoke_on_host(
         });
     }
 
-    let decoded = unmarshal_value(&module, &ret_ty, ret_buf.as_bytes(), &|id| {
-        host.fetch_table(id)
-    })
+    let decoded = epoch.decode_result(host, &ret_ty, ret_buf.as_bytes())
     .map_err(|code| CraneliftError::Trap {
         code,
         message: format!("failed to decode return value for {:?}", ret_ty),

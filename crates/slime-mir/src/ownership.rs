@@ -173,6 +173,11 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                 Rvalue::Use(op)
                 | Rvalue::UnaryOp { operand: op, .. }
                 | Rvalue::Cast { operand: op, .. } => add_op_locals(op, &mut uses),
+                Rvalue::Subslice { place, start, end, .. } => {
+                    place_read_locals(place, &mut uses);
+                    add_op_locals(start, &mut uses);
+                    add_op_locals(end, &mut uses);
+                }
                 Rvalue::Borrow { place: bp, .. } | Rvalue::EnumTag(bp) | Rvalue::Len(bp) => {
                     place_read_locals(bp, &mut uses)
                 }
@@ -185,7 +190,7 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                         add_op_locals(op, &mut uses);
                     }
                 }
-                Rvalue::ReadGlobal(_) => {}
+                Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
                 Rvalue::TableNew { capacity, .. } => add_op_locals(capacity, &mut uses),
                 Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
                 Rvalue::TableContains { table, handle }
@@ -674,11 +679,17 @@ fn check_stmt(
                         });
                     }
                 }
+                Rvalue::Subslice { place: source, start, end, mutable } => {
+                    check_place_initialized(func, source, state, *span, diags);
+                    check_borrow_exclusivity(func, source, *mutable, state, *span, diags);
+                    check_operand(module, func, start, state, *span, diags);
+                    check_operand(module, func, end, state, *span, diags);
+                }
                 Rvalue::EnumTag(p) | Rvalue::Len(p) | Rvalue::TableLen { table: p } => {
                     check_place_initialized(func, p, state, *span, diags);
                     check_read_exclusivity(func, p, state, *span, diags);
                 }
-                Rvalue::ReadGlobal(_) => {}
+                Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
                 Rvalue::TableNew { capacity, .. } => {
                     check_operand(module, func, capacity, state, *span, diags);
                 }

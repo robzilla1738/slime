@@ -1,0 +1,8 @@
+// finding 1
+// expect f(3) = 0
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let t = (i, 5u32)
+ match t { (9u32, _) => 1u32, (_, 6u32) => 2u32, _ => 0u32 }
+}
+test "v" { assert(f(3u32) == 0u32) }

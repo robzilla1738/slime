@@ -20,7 +20,7 @@ pub(crate) fn widen(ty: &mut AbiType) {
         I8 | I16 => *ty = I32,
         U8 | U16 => *ty = U32,
         Tuple(items) => items.iter_mut().for_each(widen),
-        Slice { elem, .. } | Option(elem) => widen(elem),
+        Slice { elem, .. } | Array(elem, _) | Option(elem) => widen(elem),
         Result { ok, err } => {
             widen(ok);
             widen(err);
@@ -67,6 +67,10 @@ pub(crate) fn layout(m: &ExportModule, ty: &AbiType) -> TypeLayout {
                     .map(|f| (f.name.clone(), &f.ty))
                     .collect(),
             )
+        }
+        Array(elem, len) => {
+            let l = layout(m, elem);
+            return TypeLayout::scalar(l.size.saturating_mul(*len), l.align);
         }
         Tuple(items) => {
             return record(
@@ -117,6 +121,12 @@ pub(crate) fn lanes(
         Struct(id) => {
             for (f, field) in m.structs[id.0].fields.iter().zip(l.fields) {
                 lanes(m, &f.ty, offset + field.offset, out);
+            }
+        }
+        Array(elem, len) => {
+            let stride = layout(m, elem).size;
+            for i in 0..*len {
+                lanes(m, elem, offset + i * stride, out);
             }
         }
         Tuple(types) => {

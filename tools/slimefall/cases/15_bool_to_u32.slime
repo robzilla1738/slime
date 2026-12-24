@@ -1,0 +1,7 @@
+// finding 15
+// expect f(3) = 1
+@export("f")
+pub fn f(i: u32) -> u32 {
+ (i > 1u32).to_u32()
+}
+test "v" { assert(f(3u32) == 1u32) }

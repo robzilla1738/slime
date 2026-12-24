@@ -199,7 +199,7 @@ pub fn emit_mjs_wrapper(
     module: &ExportModule,
     options: &TsEmitOptions,
 ) -> Result<String, AbiError> {
-    emit_wrapper(module, options, None)
+    emit_wrapper(module, options, None, &|_| None)
 }
 
 /// Bind Slime's LLVM exports directly. Read parameter modes from the actual MIR
@@ -208,6 +208,7 @@ pub fn emit_slime_mjs_wrapper(
     module: &ExportModule,
     options: &TsEmitOptions,
     passing: impl Fn(&str, usize) -> Passing,
+    handle_layout: impl Fn(&str) -> Option<(u32, u32)>,
 ) -> Result<String, AbiError> {
     let mut m = module.clone();
     for s in &mut m.structs {
@@ -222,7 +223,7 @@ pub fn emit_slime_mjs_wrapper(
         slime_wasm::widen(&mut f.ret);
         for p in &mut f.params { slime_wasm::widen(&mut p.ty); }
     }
-    emit_wrapper(&m, options, Some(&passing))
+    emit_wrapper(&m, options, Some(&passing), &handle_layout)
 }
 
 type ParamMode<'a> = &'a dyn Fn(&str, usize) -> Passing;
@@ -231,6 +232,7 @@ fn emit_wrapper(
     module: &ExportModule,
     options: &TsEmitOptions,
     passing: Option<ParamMode<'_>>,
+    handle_layout: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> Result<String, AbiError> {
     let slime = passing.is_some();
     let layout_of = |ty: &AbiType| if slime {
@@ -260,6 +262,18 @@ fn emit_wrapper(
         "const _DISPOSE = typeof Symbol.dispose === \"symbol\" ? Symbol.dispose : Symbol.for(\"Symbol.dispose\");"
     );
     let _ = writeln!(out, "const _textEncoder = new TextEncoder();");
+    if slime && module.functions.iter().any(|f| matches!(f.ret, AbiType::Str)) {
+        out.push_str(r#"const _textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function _readStr(mem, header) {
+  const dv = mem.view;
+  const ptr = dv.getUint32(header, true);
+  const len = dv.getUint32(header + 4, true);
+  mem.checkRange(ptr, len * 4);
+  const words = new Uint32Array(mem.buffer, ptr, len);
+  return _textDecoder.decode(Uint8Array.from(words));
+}
+"#);
+    }
     let _ = writeln!(out);
 
     // Emit enum constants (unit-only enums).
@@ -406,6 +420,21 @@ fn emit_wrapper(
         let m = module.mangle_type_name(&ty);
         let layout = layout_of(&ty)?;
         match &ty {
+            AbiType::Array(elem, len) => {
+                let stride = layout_of(elem)?.size;
+                let ptr = format!("ptr + i * {stride}");
+                let write = emit_write_expr(module, elem, &ptr, "v[i]", options.target)?;
+                let read = emit_read_expr(module, elem, &ptr, options.target)?;
+                let _ = writeln!(out, r#"function _write_{m}(mem, ptr, v) {{
+  if (v?.length !== {len}) throw new RangeError("expected {len} elements");
+  const dv = mem.view;
+  for (let i = 0; i < {len}; i++) {{ {write}; }}
+}}
+function _read_{m}(mem, ptr, handles) {{
+  const dv = mem.view;
+  return Array.from({{length: {len}}}, (_, i) => {read});
+}}"#);
+            }
             AbiType::Tuple(elems) => {
                 let _ = writeln!(out, "function _write_{m}(mem, ptr, v) {{");
                 let _ = writeln!(out, "  const dv = mem.view;");
@@ -506,13 +535,37 @@ fn emit_wrapper(
     );
     let _ = writeln!(out, "  const host = await loadSlimeWasm(source, options);");
     let _ = writeln!(out, "  const {{ exports, memory: mem }} = host;");
+    // Slime returns the actual record by sret. The JS handle owns that storage
+    // until disposal and may only be borrowed by this particular instance.
+    if slime && !module.handles.is_empty() {
+        out.push_str(r#"  const _live = new WeakMap();
+  function _borrow(handle, kind) {
+    const entry = _live.get(handle);
+    if (entry?.kind !== kind) throw new TypeError("foreign or disposed " + kind + " handle");
+    return entry.ptr;
+  }
+"#);
+    }
     let _ = writeln!(out, "  const handles = {{");
-    for h in &module.handles {
-        let _ = writeln!(
-            out,
-            "    {}: (id) => new {}(id, exports.{}),",
-            h.name, h.name, h.destroy_symbol
-        );
+    let mut handle_layouts = Vec::with_capacity(module.handles.len());
+    for (id, h) in module.handles.iter().enumerate() {
+        let name = &h.name;
+        if slime {
+            let (size, align) = handle_layout(name).ok_or(AbiError::UnknownTypeId {
+                kind: "Slime handle layout", id,
+            })?;
+            handle_layouts.push((size, align));
+            let _ = writeln!(out, r#"    {name}: (ptr) => {{
+      const h = new {name}(ptr, () => {{
+        _live.delete(h);
+        mem.slabFree(ptr, {size}, {align});
+      }});
+      _live.set(h, {{kind: "{name}", ptr}});
+      return h;
+    }},"#);
+        } else {
+            let _ = writeln!(out, "    {name}: (id) => new {name}(id, exports.{}),", h.destroy_symbol);
+        }
     }
     let _ = writeln!(out, "  }};");
     let _ = writeln!(out);
@@ -525,9 +578,25 @@ fn emit_wrapper(
 
     for f in &module.functions {
         let js_name = fn_js_name(&f.name, options.camel_case_functions);
+        let invoke = |args: Vec<String>| {
+            if slime {
+                let mut all = vec![format!(r#""{}""#, f.export_symbol)];
+                all.extend(args);
+                format!("host.call({})", all.join(", "))
+            } else {
+                format!("exports.{}({})", f.export_symbol, args.join(", "))
+            }
+        };
         let param_list: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let mode = |pi| passing.map_or(Passing::Value, |get| get(&f.name, pi));
-        let needs_mem = f.ret.is_indirect_wasm()
+        let owned = match f.ret {
+            AbiType::Handle(id) if slime => Some(id.0),
+            _ => None,
+        };
+        let returns_str = slime && matches!(f.ret, AbiType::Str);
+        let indirect = f.ret.is_indirect_wasm() || returns_str;
+        let needs_mem = owned.is_some() || indirect
+            || (slime && f.params.iter().any(|p| matches!(p.ty, AbiType::Handle(_))))
             || (0..f.params.len()).any(|i| mode(i) != Passing::Value)
             || f.params.iter().any(|p| p.ty.is_indirect_wasm() || p.ty.is_fat_ptr());
 
@@ -538,7 +607,7 @@ fn emit_wrapper(
                 .iter()
                 .map(|p| marshal_scalar_arg(&p.name, &p.ty))
                 .collect();
-            let call = format!("exports.{}({})", f.export_symbol, call_args.join(", "));
+            let call = invoke(call_args);
             let ret_stmt = unmarshal_scalar_ret(&call, &f.ret, module);
             let _ = writeln!(out, "      {ret_stmt}");
             let _ = writeln!(out, "    }},");
@@ -551,7 +620,12 @@ fn emit_wrapper(
 
         let mut wasm_args = Vec::new();
         let mut single_return = None;
-        if f.ret.is_indirect_wasm() {
+        if let Some(id) = owned {
+            let (size, align) = handle_layouts[id];
+            let _ = writeln!(out, "        const _retPtr = mem.slabAlloc({size}, {align});");
+            let _ = writeln!(out, "        _scratch.push([_retPtr, {size}, {align}]);");
+            wasm_args.push("_retPtr".to_string());
+        } else if indirect {
             let rl = layout_of(&f.ret)?;
             let _ = writeln!(
                 out,
@@ -566,7 +640,7 @@ fn emit_wrapper(
                 rl.align.max(1)
             );
             let mut lanes = Vec::new();
-            if slime {
+            if slime && !returns_str {
                 slime_wasm::lanes(module, &f.ret, 0, &mut lanes);
             }
             if let [(offset, accessor)] = lanes.as_slice() {
@@ -584,9 +658,15 @@ fn emit_wrapper(
                     let _ = writeln!(out, "        const _len{pi} = _sb{pi}.byteLength;");
                     let _ = writeln!(out, "        let _ptr{pi} = 0;");
                     let _ = writeln!(out, "        if (_len{pi} > 0) {{");
-                    let _ = writeln!(out, "          _ptr{pi} = mem.slabAlloc(_len{pi}, 1);");
-                    let _ = writeln!(out, "          _scratch.push([_ptr{pi}, _len{pi}, 1]);");
-                    let _ = writeln!(out, "          mem.writeBytes(_ptr{pi}, _sb{pi});");
+                    if slime {
+                        let _ = writeln!(out, "          _ptr{pi} = mem.slabAlloc(_len{pi} * 4, 4);");
+                        let _ = writeln!(out, "          _scratch.push([_ptr{pi}, _len{pi} * 4, 4]);");
+                        let _ = writeln!(out, "          new Uint32Array(mem.buffer, _ptr{pi}, _len{pi}).set(_sb{pi});");
+                    } else {
+                        let _ = writeln!(out, "          _ptr{pi} = mem.slabAlloc(_len{pi}, 1);");
+                        let _ = writeln!(out, "          _scratch.push([_ptr{pi}, _len{pi}, 1]);");
+                        let _ = writeln!(out, "          mem.writeBytes(_ptr{pi}, _sb{pi});");
+                    }
                     let _ = writeln!(out, "        }}");
                     wasm_args.push(format!("_ptr{pi}"));
                     wasm_args.push(format!("_len{pi}"));
@@ -660,6 +740,14 @@ fn emit_wrapper(
                         writebacks.push(wb);
                     }
                 }
+                AbiType::Handle(id) if slime => {
+                    for (other, alias) in f.params[..pi].iter().enumerate() {
+                        if p.ty == alias.ty && (mode(pi) == Passing::MutRef || mode(other) == Passing::MutRef) {
+                            let _ = writeln!(out, r#"        if ({} === {}) throw new SlimeTrapError(SLIME_TRAP.EXCLUSIVITY, "aliased handle", "{}");"#, p.name, alias.name, f.export_symbol);
+                        }
+                    }
+                    wasm_args.push(format!(r#"_borrow({}, "{}")"#, p.name, module.handles[id.0].name));
+                }
                 t if t.is_indirect_wasm() || mode(pi) != Passing::Value => {
                     let pl = layout_of(t)?;
                     let _ = writeln!(
@@ -684,7 +772,7 @@ fn emit_wrapper(
                         }
                     } else {
                         wasm_args.push(format!("_p{pi}"));
-                        if mode(pi) == Passing::MutRef && matches!(t, AbiType::Struct(_) | AbiType::Vec2 | AbiType::Vec3 | AbiType::Vec4) {
+                        if mode(pi) == Passing::MutRef && matches!(t, AbiType::Struct(_) | AbiType::Array(_, _) | AbiType::Vec2 | AbiType::Vec3 | AbiType::Vec4) {
                             let value = emit_read_expr(module, t, &format!("_p{pi}"), options.target)?;
                             writebacks.push(format!("        const dv = mem.view; Object.assign({}, {value});\n", p.name));
                         }
@@ -696,8 +784,8 @@ fn emit_wrapper(
             }
         }
 
-        let call = format!("exports.{}({})", f.export_symbol, wasm_args.join(", "));
-        if f.ret.is_indirect_wasm() {
+        let call = invoke(wasm_args);
+        if owned.is_some() || indirect {
             if let Some((offset, accessor)) = single_return {
                 let _ = writeln!(out, "        const _scalar = {call};");
                 let _ = writeln!(out, "        mem.view.set{accessor}(_retPtr + {offset}, _scalar, true);");
@@ -709,9 +797,18 @@ fn emit_wrapper(
                 out.push_str(wb);
                 let _ = writeln!(out, "        }}");
             }
-            let rexpr = emit_read_expr(module, &f.ret, "_retPtr", options.target)?;
-            let _ = writeln!(out, "        const dv = mem.view;");
-            let _ = writeln!(out, "        return {rexpr};");
+            if let Some(id) = owned {
+                let name = &module.handles[id].name;
+                let _ = writeln!(out, "        const _owned = handles.{name}(_retPtr);");
+                let _ = writeln!(out, "        _scratch.shift();");
+                let _ = writeln!(out, "        return _owned;");
+            } else if returns_str {
+                let _ = writeln!(out, "        return _readStr(mem, _retPtr);");
+            } else {
+                let rexpr = emit_read_expr(module, &f.ret, "_retPtr", options.target)?;
+                let _ = writeln!(out, "        const dv = mem.view;");
+                let _ = writeln!(out, "        return {rexpr};");
+            }
         } else if matches!(f.ret, AbiType::Void) {
             let _ = writeln!(out, "        {call};");
             for wb in &writebacks {
@@ -826,7 +923,7 @@ fn emit_write_expr(
         AbiType::Enum(id) => {
             format!("_write_{}(mem, {ptr_expr}, {val_expr})", module.enums[id.0].name)
         }
-        AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
+        AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
             format!("_write_{}(mem, {ptr_expr}, {val_expr})", module.mangle_type_name(ty))
         }
         AbiType::Str | AbiType::Slice { .. } => {
@@ -873,7 +970,7 @@ fn emit_read_expr(
         AbiType::Enum(id) => {
             format!("_read_{}(mem, {ptr_expr}, handles)", module.enums[id.0].name)
         }
-        AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
+        AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
             format!(
                 "_read_{}(mem, {ptr_expr}, handles)",
                 module.mangle_type_name(ty)
@@ -924,6 +1021,7 @@ fn ts_type_name(module: &ExportModule, ty: &AbiType) -> String {
             let parts: Vec<String> = elems.iter().map(|e| ts_type_name(module, e)).collect();
             format!("[{}]", parts.join(", "))
         }
+        AbiType::Array(elem, len) => format!("Array<{}> & {{ length: {len} }}", ts_type_name(module, elem)),
         AbiType::Option(inner) => format!("{} | null", ts_type_name(module, inner)),
         AbiType::Result { ok, err } => format!(
             "SlimeResult<{}, {}>",

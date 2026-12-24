@@ -218,10 +218,10 @@ impl<'a> InteropLowerer<'a> {
                 elem: Box::new(self.lower_type(elem, false, elem.span)),
                 mutable: is_mut_param,
             },
-            HirTypeKind::Array { elem, .. } => AbiType::Slice {
-                elem: Box::new(self.lower_type(elem, false, elem.span)),
-                mutable: is_mut_param,
-            },
+            HirTypeKind::Array { elem, len } => AbiType::Array(
+                Box::new(self.lower_type(elem, false, elem.span)),
+                len.unwrap_or_default(),
+            ),
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error("closures and inferred types cannot cross the ABI boundary")

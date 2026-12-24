@@ -1,0 +1,9 @@
+use liba.{heat}
+
+pub struct Lamp { heat: u32 }
+
+@export("f")
+pub fn f(x: u32) -> u32 {
+    let l = Lamp { heat: x }
+    heat(l.heat)
+}

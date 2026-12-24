@@ -519,6 +519,7 @@ fn abi_type_label(ty: &AbiType) -> String {
         AbiType::Struct(id) => format!("struct_{}", id.0),
         AbiType::Enum(id) => format!("enum_{}", id.0),
         AbiType::Handle(id) => format!("handle_{}", id.0),
+        AbiType::Array(elem, n) => format!("[{}; {n}]", abi_type_label(elem)),
         AbiType::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(abi_type_label).collect();
             format!("({})", parts.join(","))

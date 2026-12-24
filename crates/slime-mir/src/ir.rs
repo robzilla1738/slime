@@ -10,6 +10,9 @@ use crate::types::{
 pub struct Module {
     pub name: String,
     pub structs: Vec<StructDef>,
+    /// Physical integer widths (bits) at ABI boundaries. Values in MIR registers
+    /// are still sign- or zero-extended to 32 bits for arithmetic.
+    pub narrow_fields: std::collections::BTreeMap<(StructId, usize), u32>,
     pub enums: Vec<EnumDef>,
     pub table_types: Vec<TableTypeDef>,
     pub tables: Vec<TableDef>,
@@ -27,6 +30,7 @@ impl Module {
         Self {
             name: name.into(),
             structs: Vec::new(),
+            narrow_fields: Default::default(),
             enums: Vec::new(),
             table_types: Vec::new(),
             tables: Vec::new(),
@@ -265,6 +269,7 @@ pub struct Function {
     pub is_render: bool,
     pub needs: CapabilitySet,
     pub param_count: usize,
+    pub narrow_views: std::collections::BTreeMap<LocalId, u32>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
     pub blocks: Vec<BasicBlock>,
@@ -290,6 +295,7 @@ impl Function {
             is_render: false,
             needs: CapabilitySet::new(),
             param_count: 0,
+            narrow_views: Default::default(),
             locals: Vec::new(),
             ret_ty,
             blocks: Vec::new(),
@@ -558,6 +564,9 @@ pub enum UnOp {
     FCos,
     Not,
     BitNot,
+    CountOnes,
+    LeadingZeros,
+    TrailingZeros,
     VecNeg,
     VecLen,
     VecNormalize,
@@ -589,6 +598,10 @@ pub enum CastKind {
     F64ToF32,
     F32ToI32Checked,
     F64ToI64Checked,
+    I64ToU64Wrap,
+    U64ToI64Wrap,
+    F32ToBits,
+    F64ToBits,
     BoolToU32,
     U32ToBool,
 }
@@ -614,6 +627,10 @@ pub enum Rvalue {
     Cast { kind: CastKind, operand: Operand },
     Aggregate { kind: AggregateKind, operands: Vec<Operand> },
     EnumTag(Place),
+    /// Immutable module-lifetime UTF-8. Each element uses the U32 register carrier.
+    StaticBytes(Vec<u8>),
+    /// Checked, non-owning half-open view. Both bounds are u64 on every backend.
+    Subslice { place: Place, start: Operand, end: Operand, mutable: bool },
     Len(Place),
     ReadGlobal(GlobalId),
     /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).

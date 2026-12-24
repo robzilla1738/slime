@@ -1,0 +1,24 @@
+pub struct Row { a: u32, b: u32 }
+pub struct Box { rows: table<Row>, n: u32 }
+
+@export
+pub fn fresh() -> Box {
+    Box { rows: table.<Row>.with_capacity(20000), n: 0u32 }
+}
+
+@export
+pub fn fill(mut b: Box, n: u32) {
+    for i in 0u32..n {
+        let _ = b.rows.try_insert(Row { a: 7u32, b: 7u32 })
+    }
+}
+
+@export
+pub fn count(b: Box) -> u32 { b.rows.len().to_u32() }
+
+@export
+pub fn total(v: [u32]) -> u32 {
+    let mut s = 0u32
+    for i in 0usize..v.len() { s += v[i] }
+    s
+}

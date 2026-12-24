@@ -723,3 +723,63 @@ pub fn shift(x: i64) -> i64 {
     verify_all(&mut mir).expect("verify");
     assert_eq!(Vm::new(&mir).call_by_name("shift", vec![Value::I64(-5)]), Ok(Value::I64(-10)));
 }
+
+#[test]
+fn alternatives_conditional_bindings_and_vector_splats() {
+    use slime_cranelift::{JitOptions, LiveSession};
+
+    let src = r#"
+@no_alloc
+fn width(g: u32) -> f32 {
+    match g { 9u32 | 37u32 => 0.5, _ => 1.0 }
+}
+
+fn choose(i: u32) -> Option<u32> {
+    if i == 0u32 { return None }
+    Some(i)
+}
+
+@export("classify")
+pub fn classify(i: u32) -> i32 {
+    let a = vec2(width(i))
+    let b = vec3(a.x)
+    let c = vec4(b.y)
+    if a.y != b.z || b.x != c.w { return -100 }
+    if let Some(x) = choose(i) {
+        if c.z == 0.5 { return 1 }
+        match x { 3u32 | 5u32 | 7u32 if x != 5u32 => 2, _ => 3 }
+    } else { 4 }
+}
+"#;
+    let cases = [(0, 4), (3, 2), (5, 3), (7, 2), (9, 1), (37, 1), (38, 3)];
+    let formatted = slime_syntax::format_source(src).expect("format if let");
+    assert!(formatted.contains("if let Some(x) = choose(i)"));
+    let mut mir = compile_to_mir("classify", &formatted).expect("compile");
+    verify_all(&mut mir).expect("verify");
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+    let mut vm = Vm::new(&mir);
+    let dir = temp_dir("alternatives");
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let native = emit_module(&mir, &opts).expect("native IR");
+    let driver = r#"
+#include <stdio.h>
+#include <stdlib.h>
+extern int classify(unsigned);
+int main(int argc, char **argv) { printf("%d\n", classify(atoi(argv[1]))); }
+"#;
+    let binary = compile_native(&native.llvm_ir, &dir.join("classify"), &opts, Some(driver)).expect("native");
+    let web = compile_to_mir_for_target("classify", src, BuildProfile::Release, PointerWidth::W32).expect("web");
+    let opts = CodegenOptions {
+        target: Target::Wasm32, opt_level: OptLevel::Oz,
+        wasm_exports: vec!["classify".into()], ..Default::default()
+    };
+    let emitted = emit_module(&web, &opts).expect("web IR");
+    let wasm = compile_wasm(&emitted.llvm_ir, &dir.join("classify.wasm"), &opts).expect("wasm");
+    for (input, expected) in cases {
+        let args = vec![Value::U32(input)];
+        assert_eq!(vm.call_by_name("classify", args.clone()), Ok(Value::I32(expected)));
+        assert_eq!(jit.call_by_name("classify", args).expect("jit call"), Value::I32(expected));
+        assert_eq!(run_native_bin(&binary.path, &[input.into()]), (0, expected));
+        assert_eq!(run_node_wasm(&wasm.path, "classify", &[input.into()]), (0, expected));
+    }
+}

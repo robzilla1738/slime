@@ -1155,6 +1155,7 @@ fn describe_slime_ty(module: &ExportModule, ty: &AbiType) -> String {
             .get(id.0)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| format!("Enum#{}", id.0)),
+        AbiType::Array(elem, len) => format!("[{}; {len}]", describe_slime_ty(module, elem)),
         AbiType::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(|e| describe_slime_ty(module, e)).collect();
             format!("({})", parts.join(", "))

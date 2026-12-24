@@ -2,6 +2,11 @@
 //! shared `@copy` structs, `@uniform`/`@storage` bindings, and SoA vertex column views into
 //! [`slime_gpu::GpuModule`].
 
+#[path = "gpu_range.rs"]
+mod gpu_range;
+#[path = "gpu_values.rs"]
+mod gpu_values;
+
 use std::collections::{HashMap, HashSet};
 
 use slime_check::{CheckResult, FloatTy, IntTy, Ty, VecElem};
@@ -68,6 +73,7 @@ struct GpuLowerer<'a> {
 
 struct FnCtx {
     param_index: HashMap<LocalId, u32>,
+    mutable_params: HashSet<LocalId>,
     local_index: HashMap<LocalId, u32>,
     next_local: u32,
     /// Tracks which fields of vertex input struct params were actually read (for SoA column pruning).
@@ -79,6 +85,7 @@ impl FnCtx {
     fn new() -> Self {
         Self {
             param_index: HashMap::new(),
+            mutable_params: HashSet::new(),
             local_index: HashMap::new(),
             next_local: 0,
             vert_param_struct: HashMap::new(),
@@ -145,7 +152,11 @@ impl<'a> GpuLowerer<'a> {
             let hty = p.ty.as_ref()?;
             let ty = self.lower_hir_type(hty, p.span)?;
             ctx.param_index.insert(p.local, i as u32);
+            if p.mode == slime_syntax::ast::ParamMode::Mut {
+                ctx.mutable_params.insert(p.local);
+            }
             params.push(GpuParam {
+                mutable: p.mode == slime_syntax::ast::ParamMode::Mut,
                 name: p.name.clone(),
                 ty,
                 binding: None,
@@ -156,6 +167,7 @@ impl<'a> GpuLowerer<'a> {
             .as_ref()
             .and_then(|r| self.lower_hir_type(r, r.span))
             .unwrap_or(GpuType::Unit);
+        let return_tail = ret_ty != GpuType::Unit;
         // Reserve function slot first to avoid duplicate lowering (cycles caught by slime-gpu validator).
         let fid = self.module.add_function(GpuFunction {
             name: f.name.clone(),
@@ -171,7 +183,7 @@ impl<'a> GpuLowerer<'a> {
         self.func_map.insert(def_id, fid);
 
         if let Some(ref body) = f.body {
-            let stmts = self.lower_block_body(body, &mut ctx, true);
+            let stmts = self.lower_block_body(body, &mut ctx, return_tail);
             self.module.functions[fid.0 as usize].body = stmts;
         }
         Some(fid)
@@ -209,11 +221,8 @@ impl<'a> GpuLowerer<'a> {
                 };
                 let binding = self.next_binding;
                 self.next_binding += 1;
-                let source_table = if p.attrs.storage.is_some() {
-                    Some("particles".to_owned())
-                } else {
-                    None
-                };
+                // Storage bindings are independent of any particular host table.
+                let source_table = None;
                 let source_column = if p.attrs.storage.is_some() {
                     Some(p.name.clone())
                 } else {
@@ -247,6 +256,7 @@ impl<'a> GpuLowerer<'a> {
                         ctx.param_index.insert(p.local, idx);
                         let _ = sid;
                         params.push(GpuParam {
+                            mutable: false,
                             name: p.name.clone(),
                             ty,
                             binding: None,
@@ -271,6 +281,7 @@ impl<'a> GpuLowerer<'a> {
             let idx = params.len() as u32;
             ctx.param_index.insert(p.local, idx);
             params.push(GpuParam {
+                mutable: false,
                 name: p.name.clone(),
                 ty,
                 binding,
@@ -328,6 +339,7 @@ impl<'a> GpuLowerer<'a> {
                                 if is_used {
                                     let f_param_idx = new_params.len() as u32;
                                     new_params.push(GpuParam {
+                                        mutable: false,
                                         name: format!("{pname}_{}", fdef.name),
                                         ty: fty.clone(),
                                         binding: Some(GpuIoBinding::Location(new_loc)),
@@ -416,12 +428,11 @@ impl<'a> GpuLowerer<'a> {
             self.lower_stmt(s, ctx, &mut out);
         }
         if let Some(ref tail) = block.tail {
-            if return_tail {
+            if return_tail && !matches!(tail.kind, HirExprKind::Return(_)) {
                 let expr = self.lower_expr(tail, ctx);
                 out.push(GpuStmt::Return(Some(expr)));
             } else {
-                let expr = self.lower_expr(tail, ctx);
-                out.push(GpuStmt::Expr(expr));
+                self.lower_effect(tail, ctx, &mut out);
             }
         }
         out
@@ -429,31 +440,21 @@ impl<'a> GpuLowerer<'a> {
 
     fn lower_stmt(&mut self, stmt: &HirStmt, ctx: &mut FnCtx, out: &mut Vec<GpuStmt>) {
         match &stmt.kind {
+            HirStmtKind::Let { else_branch: Some(_), .. } => {
+                self.unsupported(stmt.span, "refutable bindings in shaders");
+            }
             HirStmtKind::Let {
                 is_mut,
                 pattern,
                 init,
                 ..
             } => {
-                if let HirPatternKind::Binding { local, name, .. } = &pattern.kind {
-                    let init_expr = self.lower_expr(init, ctx);
-                    let ty = self
-                        .check
-                        .expr_types
-                        .get(&init.id)
-                        .and_then(|t| self.lower_checked_ty(t))
-                        .unwrap_or(GpuType::f32());
-                    let id = ctx.alloc_local(*local);
-                    out.push(GpuStmt::Let {
-                        id,
-                        name: name.clone(),
-                        ty,
-                        init: init_expr,
-                        mutable: *is_mut,
-                    });
-                }
+                self.bind_value(pattern, init, *is_mut, ctx, out);
             }
             HirStmtKind::Assign { target, op, value } => {
+                if *op == AssignOp::Assign && self.write_swizzle(target, value, ctx, out) {
+                    return;
+                }
                 let rhs = self.lower_expr(value, ctx);
                 if let Some(place) = self.lower_place(target, ctx) {
                     let val = match op {
@@ -481,67 +482,86 @@ impl<'a> GpuLowerer<'a> {
                         }
                     };
                     out.push(GpuStmt::Assign { target: place, value: val });
-                }
-            }
-            HirStmtKind::Expr { expr, .. } => {
-                if let HirExprKind::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                } = &expr.kind
-                {
-                    let c = self.lower_expr(cond, ctx);
-                    let tb = self.lower_block_body(then_branch, ctx, false);
-                    let eb = if let Some(ref e) = else_branch {
-                        match &e.kind {
-                            HirExprKind::Block(b) => self.lower_block_body(b, ctx, false),
-                            _ => {
-                                let mut v = Vec::new();
-                                self.lower_stmt(
-                                    &HirStmt {
-                                        id: e.id,
-                                        kind: HirStmtKind::Expr {
-                                            expr: (**e).clone(),
-                                            has_semi: false,
-                                        },
-                                        span: e.span,
-                                    },
-                                    ctx,
-                                    &mut v,
-                                );
-                                v
-                            }
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    out.push(GpuStmt::If {
-                        cond: c,
-                        then_body: tb,
-                        else_body: eb,
-                    });
-                } else if let HirExprKind::Return(val) = &expr.kind {
-                    let v = val.as_ref().map(|e| self.lower_expr(e, ctx));
-                    out.push(GpuStmt::Return(v));
-                } else if let HirExprKind::Break(_) = &expr.kind {
-                    out.push(GpuStmt::Break);
-                } else if let HirExprKind::Continue = &expr.kind {
-                    out.push(GpuStmt::Continue);
-                } else if let HirExprKind::While { cond, body } = &expr.kind {
-                    let c = self.lower_expr(cond, ctx);
-                    let b = self.lower_block_body(body, ctx, false);
-                    out.push(GpuStmt::For {
-                        init: None,
-                        cond: c,
-                        step: None,
-                        body: b,
-                    });
                 } else {
-                    let e = self.lower_expr(expr, ctx);
-                    out.push(GpuStmt::Expr(e));
+                    self.unsupported(target.span, "invalid shader assignment target");
                 }
             }
-            HirStmtKind::Item => {}
+            HirStmtKind::Expr { expr, .. } => self.lower_effect(expr, ctx, out),
+            HirStmtKind::Item => self.unsupported(stmt.span, "local items in shaders"),
+        }
+    }
+
+    fn unsupported(&mut self, span: Span, reason: &str) {
+        self.diagnostics.push(Diagnostic::error(format!("cannot compile shader: {reason}"))
+            .with_code("E0529").with_primary(span, "unsupported GPU operation"));
+    }
+
+    fn invalid_expr(&mut self, expr: &HirExpr, reason: &str) -> GpuExpr {
+        self.unsupported(expr.span, reason);
+        // Recovery only. lower_to_gpu discards the entire module on diagnostics.
+        GpuExpr::Literal(GpuLiteral::F32(0.0))
+    }
+
+    fn lower_effect(&mut self, expr: &HirExpr, ctx: &mut FnCtx, out: &mut Vec<GpuStmt>) {
+        if matches!(expr.kind, HirExprKind::For { .. }) {
+            self.lower_range_loop(expr, ctx, out);
+        } else if let HirExprKind::Loop(body) = &expr.kind {
+            out.push(GpuStmt::Loop { body: self.lower_block_body(body, ctx, false), continuing: Vec::new() });
+        } else if let HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } = &expr.kind
+        {
+            let c = self.lower_expr(cond, ctx);
+            let tb = self.lower_block_body(then_branch, ctx, false);
+            let eb = if let Some(ref e) = else_branch {
+                match &e.kind {
+                    HirExprKind::Block(b) => self.lower_block_body(b, ctx, false),
+                    _ => {
+                        let mut v = Vec::new();
+                        self.lower_stmt(
+                            &HirStmt {
+                                id: e.id,
+                                kind: HirStmtKind::Expr {
+                                    expr: (**e).clone(),
+                                    has_semi: false,
+                                },
+                                span: e.span,
+                            },
+                            ctx,
+                            &mut v,
+                        );
+                        v
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            out.push(GpuStmt::If {
+                cond: c,
+                then_body: tb,
+                else_body: eb,
+            });
+        } else if let HirExprKind::Return(val) = &expr.kind {
+            let v = val.as_ref().map(|e| self.lower_expr(e, ctx));
+            out.push(GpuStmt::Return(v));
+        } else if let HirExprKind::Break(_) = &expr.kind {
+            out.push(GpuStmt::Break);
+        } else if let HirExprKind::Continue = &expr.kind {
+            out.push(GpuStmt::Continue);
+        } else if let HirExprKind::While { cond, body } = &expr.kind {
+            let c = self.lower_expr(cond, ctx);
+            let b = self.lower_block_body(body, ctx, false);
+            out.push(GpuStmt::For {
+                init: None,
+                cond: c,
+                step: None,
+                body: b,
+            });
+        } else {
+            let e = self.lower_expr(expr, ctx);
+            out.push(GpuStmt::Expr(e));
         }
     }
 
@@ -555,6 +575,12 @@ impl<'a> GpuLowerer<'a> {
                     ..
                 } => {
                     projs.reverse();
+                    if ctx.mutable_params.contains(lid) {
+                        return Some(GpuPlace {
+                            root: GpuPlaceRoot::Param(ctx.param_index[lid]),
+                            projections: projs,
+                        });
+                    }
                     if let Some(&gid) = self.global_by_param.get(lid) {
                         return Some(GpuPlace {
                             root: GpuPlaceRoot::Global(gid),
@@ -574,7 +600,14 @@ impl<'a> GpuLowerer<'a> {
                     cur = base;
                 }
                 HirExprKind::Field { base, field, .. } => {
-                    let fidx = self.field_index_for_expr(base.id, field).unwrap_or(0);
+                    let fidx = match self.check.expr_types.get(&base.id) {
+                        Some(Ty::Vec(_, _)) => match field.as_str() {
+                            "x" | "r" => 0, "y" | "g" => 1,
+                            "z" | "b" => 2, "w" | "a" => 3,
+                            _ => return None,
+                        },
+                        _ => self.field_index_for_expr(base.id, field)?,
+                    };
                     projs.push(GpuPlaceProj::Field(fidx));
                     cur = base;
                 }
@@ -589,7 +622,7 @@ impl<'a> GpuLowerer<'a> {
                 Literal::Bool(b) => GpuExpr::Literal(GpuLiteral::Bool(*b)),
                 Literal::Int { text, suffix, base } => {
                     let clean = text.replace('_', "");
-                    if suffix.as_deref() == Some("u32") {
+                    if suffix.as_deref() == Some("u32") || matches!(self.check.expr_types.get(&expr.id), Some(Ty::Int(IntTy::U32))) {
                         GpuExpr::Literal(GpuLiteral::U32(u32::from_str_radix(&clean, base.radix()).unwrap_or(0)))
                     } else {
                         GpuExpr::Literal(GpuLiteral::I32(i32::from_str_radix(&clean, base.radix()).unwrap_or(0)))
@@ -599,7 +632,7 @@ impl<'a> GpuLowerer<'a> {
                     let clean = text.replace('_', "");
                     GpuExpr::Literal(GpuLiteral::F32(clean.parse().unwrap_or(0.0)))
                 }
-                _ => GpuExpr::Literal(GpuLiteral::F32(0.0)),
+                _ => self.invalid_expr(expr, "unsupported literal"),
             },
             HirExprKind::Path {
                 res: Resolution::Local(lid),
@@ -612,10 +645,18 @@ impl<'a> GpuLowerer<'a> {
                 } else if let Some(&pidx) = ctx.param_index.get(lid) {
                     GpuExpr::Param(pidx)
                 } else {
-                    GpuExpr::Literal(GpuLiteral::F32(0.0))
+                    self.invalid_expr(expr, "unresolved local")
                 }
             }
-            HirExprKind::Path { .. } => GpuExpr::Literal(GpuLiteral::F32(0.0)),
+            HirExprKind::Path { res: Resolution::Def(did), .. } if self.hir.consts.contains_key(did) => {
+                let c = &self.hir.consts[did];
+                match (c.integer, self.check.expr_types.get(&expr.id)) {
+                    (Some(n), Some(Ty::Int(IntTy::U32))) => GpuExpr::Literal(GpuLiteral::U32(n as u32)),
+                    (Some(n), Some(Ty::Int(IntTy::I32))) => GpuExpr::Literal(GpuLiteral::I32(n as i32)),
+                    _ => self.lower_expr(c.value.as_ref().expect("validated constant initializer"), ctx),
+                }
+            }
+            HirExprKind::Path { .. } => self.invalid_expr(expr, "unresolved path"),
             HirExprKind::Unary { op, expr: inner } => {
                 let inner_e = self.lower_expr(inner, ctx);
                 let gop = match op {
@@ -685,7 +726,9 @@ impl<'a> GpuLowerer<'a> {
                         components,
                     };
                 }
-                let idx = self.field_index_for_expr(base.id, field).unwrap_or(0);
+                let Some(idx) = self.field_index_for_expr(base.id, field) else {
+                    return self.invalid_expr(expr, "unresolved field");
+                };
                 GpuExpr::Field {
                     base: Box::new(base_e),
                     index: idx,
@@ -713,7 +756,7 @@ impl<'a> GpuLowerer<'a> {
                 ..
             } => {
                 let Some(sid) = self.ensure_struct(*def_id) else {
-                    return GpuExpr::Literal(GpuLiteral::F32(0.0));
+                    return self.invalid_expr(expr, "invalid struct");
                 };
                 let sdef = self.hir.structs[def_id].clone();
                 let mut args = Vec::new();
@@ -738,7 +781,42 @@ impl<'a> GpuLowerer<'a> {
                 args,
                 ..
             } => {
+                if method == "identity" && args.is_empty()
+                    && matches!(self.check.expr_types.get(&expr.id), Some(Ty::Mat(4))) {
+                    let size = GpuVecSize::Quad;
+                    let columns = (0..4).map(|col| GpuExpr::VectorCompose {
+                        size, scalar: GpuScalar::F32,
+                        args: (0..4).map(|row| GpuExpr::Literal(GpuLiteral::F32(
+                            if row == col { 1.0 } else { 0.0 }
+                        ))).collect(),
+                    }).collect();
+                    return GpuExpr::MatrixCompose { cols: size, rows: size, columns };
+                }
                 let base_e = self.lower_expr(base, ctx);
+                if args.is_empty() {
+                    let to = match method.as_str() {
+                        "to_f32" => Some(GpuScalar::F32),
+                        "to_i32" => Some(GpuScalar::I32),
+                        "to_u32" => Some(GpuScalar::U32),
+                        _ => None,
+                    };
+                    if let Some(to) = to {
+                        return GpuExpr::Cast { expr: Box::new(base_e), to };
+                    }
+                }
+                if method == "saturating_add" && args.len() == 1
+                    && matches!(self.check.expr_types.get(&base.id), Some(Ty::Int(IntTy::U32))) {
+                    let rhs = self.lower_expr(&args[0].value, ctx);
+                    // min(x, MAX - y) + y cannot overflow. Avoid duplicating calls.
+                    if matches!(rhs, GpuExpr::Literal(_) | GpuExpr::Local(_) | GpuExpr::Param(_)) {
+                        let limit = GpuExpr::Binary { op: GpuBinaryOp::Sub,
+                            lhs: Box::new(GpuExpr::Literal(GpuLiteral::U32(u32::MAX))),
+                            rhs: Box::new(rhs.clone()) };
+                        let safe = GpuExpr::Math { func: GpuMathFn::Min, args: vec![base_e, limit] };
+                        return GpuExpr::Binary { op: GpuBinaryOp::Add, lhs: Box::new(safe), rhs: Box::new(rhs) };
+                    }
+                    return self.invalid_expr(expr, "saturating_add requires a scalar value argument");
+                }
                 let mut gargs = vec![base_e];
                 for a in args {
                     gargs.push(self.lower_expr(&a.value, ctx));
@@ -749,7 +827,7 @@ impl<'a> GpuLowerer<'a> {
                         args: gargs,
                     }
                 } else {
-                    GpuExpr::Literal(GpuLiteral::F32(0.0))
+                    self.invalid_expr(expr, "unsupported method")
                 }
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -780,6 +858,13 @@ impl<'a> GpuLowerer<'a> {
                 } = &callee.kind
                 {
                     if let Some(fid) = self.ensure_helper(*def_id) {
+                        for (param, arg) in self.module.functions[fid.0 as usize].params.iter().zip(args) {
+                            if param.mutable && !matches!(&arg.value.kind,
+                                HirExprKind::Path { res: Resolution::Local(id), .. }
+                                    if ctx.local_index.contains_key(id) || ctx.mutable_params.contains(id)) {
+                                return self.invalid_expr(&arg.value, "a mutable shader argument must be a function-local variable");
+                            }
+                        }
                         let gargs: Vec<GpuExpr> =
                             args.iter().map(|a| self.lower_expr(&a.value, ctx)).collect();
                         return GpuExpr::Call {
@@ -788,9 +873,9 @@ impl<'a> GpuLowerer<'a> {
                         };
                     }
                 }
-                GpuExpr::Literal(GpuLiteral::F32(0.0))
+                self.invalid_expr(expr, "unsupported function call")
             }
-            _ => GpuExpr::Literal(GpuLiteral::F32(0.0)),
+            _ => self.invalid_expr(expr, "unsupported expression"),
         }
     }
 

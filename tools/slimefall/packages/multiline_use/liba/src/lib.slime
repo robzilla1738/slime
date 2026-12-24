@@ -1,0 +1,2 @@
+pub fn one() -> u32 { 1u32 }
+pub fn two() -> u32 { 2u32 }

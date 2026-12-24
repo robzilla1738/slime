@@ -13,7 +13,7 @@ fn check_web(source: &str, library: bool, test: &str) {
         .current_dir(&root)
         .args(["build", source])
         .args(library.then_some("--lib"))
-        .args(["--target", "web", "--release", "--out"])
+        .args(["--target", "web", "--release", "--emit-llvm", "--out"])
         .arg(&dir)
         .output()
         .expect("run Slime compiler");
@@ -208,6 +208,110 @@ fn math_builtins_use_their_operands_in_freestanding_wasm() {
                 assert.equal(smooth(2,2,x),step(2,x));
             }
         }
+    "#,
+    );
+}
+
+#[test]
+fn web_host_and_table_storage_share_a_checked_allocator() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/heap.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        import {loadHeap, SlimeTrapError, SLIME_TRAP} from './heap.mjs';
+        const bytes = fs.readFileSync('heap.wasm');
+        const m = await loadHeap(bytes);
+        const mem = m.memory, alloc = m.exports.__slime_bump_alloc;
+        const marker = mem.alloc(64, 64);
+        assert.equal(marker % 64, 0);
+        mem.u8.fill(0xa5, marker, marker+64);
+        const boxes = [];
+        const ones = new Uint32Array(60000).fill(1);
+        for (let i=0; i<4; i++) {
+            const box = m.fresh();
+            m.fill(box,20000);
+            boxes.push(box);
+            assert.equal(m.total(ones),60000);
+        }
+        assert.ok(mem.u8.subarray(marker,marker+64).every(x => x===0xa5));
+        assert.equal(new Set(boxes.map(b=>b.id)).size,4);
+        for (const box of boxes) assert.equal(m.count(box),20000);
+        const other = await loadHeap(bytes);
+        assert.throws(()=>other.count(boxes[0]), TypeError);
+        assert.throws(()=>m.fill({id:boxes[0].id},1), TypeError);
+        const id = boxes[0].id;
+        boxes[0].dispose();
+        boxes[0].dispose();
+        const again = m.fresh();
+        assert.equal(again.id,id);
+        assert.equal(m.count(again),0);
+        assert.throws(()=>m.fill(boxes[0],1),TypeError);
+        assert.throws(()=>mem.reset(),SlimeTrapError);
+        assert.throws(()=>mem.slabFree(marker,64,64),SlimeTrapError);
+        const end = alloc(1,1) >>> 0;
+        for (const [n,a,code] of [[4,0,SLIME_TRAP.ALIGNMENT],[4,3,SLIME_TRAP.ALIGNMENT],[-1,1,SLIME_TRAP.OOM]]) {
+            assert.throws(()=>alloc(n,a),WebAssembly.RuntimeError);
+            assert.equal(mem.view.getUint32(m.exports.__slime_trap_code.value,true),code);
+        }
+        assert.throws(()=>mem.alloc(2**32),SlimeTrapError);
+        assert.throws(()=>mem.alloc(1,2**32),SlimeTrapError);
+        assert.equal(alloc(1,1) >>> 0,end+1);
+    "#,
+    );
+}
+
+#[test]
+fn web_inline_arrays_and_mvp_memory_operations() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/inline.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        import {execFileSync} from 'node:child_process';
+        import {loadInline,SlimeTrapError,SLIME_TRAP} from './inline.mjs';
+        const m = await loadInline(fs.readFileSync('inline.wasm'));
+        const p = {a:[1,2,3,4],n:9};
+        assert.equal(m.read(p),11);
+        assert.deepEqual(m.echo(p),p);
+        assert.throws(()=>m.read({a:[1,2],n:9}),RangeError);
+        assert.throws(()=>m.zeroed(400),err=>err instanceof SlimeTrapError &&
+            err.code === SLIME_TRAP.BOUNDS && err.loc==='zeroed' &&
+            err.message.includes('BOUNDS') && err.message.includes('zeroed'));
+        assert.equal(m.zeroed(7),4);
+        // Force a target where LLVM must lower memset without memory.fill.
+        execFileSync('clang',['--target=wasm32-unknown-unknown','-mcpu=mvp','-Oz','-nostdlib',
+            '-Wl,--no-entry','-Wl,--export=zeroed','-x','ir','inline.ll','-o','mvp.wasm']);
+        const {instance,module} = await WebAssembly.instantiate(fs.readFileSync('mvp.wasm'));
+        assert.deepEqual(WebAssembly.Module.imports(module),[]);
+        for (const i of [399,7,0]) assert.equal(instance.exports.zeroed(i),i===7?4:2);
+    "#,
+    );
+}
+
+#[test]
+fn web_strings_preserve_utf8_bytes_and_empty_results() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/views.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        import {loadViews} from './views.mjs';
+        const m = await loadViews(fs.readFileSync('views.wasm'));
+        assert.equal(m.greeting(),'héllo');
+        assert.equal(m.empty(),'');
+        assert.equal(m.classify(m.greeting()),1);
+        assert.equal(m.classify(''),2);
+        assert.equal(m.classify('hallo!'),3);
+        assert.equal(m.is_greeting('héllo'),true);
+        const s = "hél🍵lo";
+        const bytes = new TextEncoder().encode(s);
+        for (let i=0; i<bytes.length; i++) assert.equal(m.byte_at(s,i),bytes[i]);
+        assert.equal(m.byte_at("a".repeat(70000)+"b",70000),98);
+        assert.equal(m.greeting(),'héllo');
     "#,
     );
 }

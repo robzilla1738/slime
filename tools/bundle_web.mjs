@@ -5,7 +5,7 @@
  * Profiles:
  *   --dev      (default) Includes `slime_app.mjs` with HUD badges, Play/Pause/Step/Reset
  *              dock, and `.tape` frame scrubber.
- *   --release  Shipping profile: inlines ONLY `slime_host.mjs` + `slime_app_release.mjs`
+ *   --release  Shipping profile: inlines the host, shared renderer and release app
  *              and a bare full-viewport `<canvas>` — ZERO tape recorder, ZERO scrub
  *              controls, ZERO dev HUD/telemetry, ZERO timeline UI.
  *
@@ -18,9 +18,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { validateDescriptorExports } from "../runtime/slime-rt-web/slime_renderer.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const HOST_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_host.mjs");
+const RENDERER_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_renderer.mjs");
 const DEV_APP_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_app.mjs");
 const REL_APP_PATH = resolve(__dirname, "../runtime/slime-rt-web/slime_app_release.mjs");
 
@@ -108,40 +110,32 @@ function measure(bytesOrStr) {
   return { raw_bytes: raw.byteLength, gzip_bytes: gzipSync(raw, { level: 9 }).byteLength };
 }
 
-function buildInlineRuntime(hostSrc, appSrc) {
-  const cleanHost = hostSrc.replaceAll(/^export /gm, "");
-  const cleanApp = appSrc
-    .replace(/^import\s+\{[^}]*\}\s+from\s+"\.\/slime_host\.mjs";\s*/m, "")
-    .replaceAll(/^export /gm, "");
-  return `${cleanHost}\n\n${cleanApp}`;
+function buildInlineRuntime(...modules) {
+  return modules.map(source => source
+    .replaceAll(/^import .* from "\.\/slime_(?:host|renderer)\.mjs";$/gm, "")
+    .replaceAll(/^export \{[^}]*\};$/gm, "")
+    .replaceAll(/^export /gm, "")
+  ).join("\n\n");
 }
 
-function validateWasmDescriptor(wasmBytes, descriptor) {
-  if (!descriptor) return [];
-  if (typeof descriptor !== "object" || descriptor.abi_version !== 1) {
-    throw new Error(`Invalid AppDescriptor abi_version: ${descriptor?.abi_version}`);
-  }
+function resolveWasmDescriptor(wasmBytes, descriptor, release) {
   const mod = new WebAssembly.Module(wasmBytes);
-  const actual = new Set(WebAssembly.Module.exports(mod).filter((e) => e.kind === "function").map((e) => e.name));
-  for (const key of ["init_export", "step_export"]) {
-    if (typeof descriptor[key] !== "string" || descriptor[key].trim() === "") {
-      throw new Error(`AppDescriptor "${descriptor.app_name}" missing required field "${key}"`);
-    }
+  const exports = new Set(WebAssembly.Module.exports(mod).filter(e => e.kind === "function").map(e => e.name));
+  if (!descriptor) {
+    const legacy = !release && exports.has("slime_init") && exports.has("slime_step");
+    const optional = symbol => exports.has(symbol) ? symbol : null;
+    descriptor = {
+      abi_version: 1, app_name: "slime_app",
+      init_export: legacy ? "slime_init" : "slime_app_init",
+      step_export: legacy ? "slime_step" : "slime_app_step",
+      input_layout: legacy ? "dt_only" : "bitmask_u32",
+      dispose_export: optional("slime_app_dispose"),
+      render_buffer_export: optional("slime_app_render_ptr"),
+      render_count_export: optional("slime_app_render_count"),
+    };
   }
-  const declared = [
-    descriptor.init_export,
-    descriptor.step_export,
-    descriptor.dispose_export,
-    descriptor.render_buffer_export,
-    descriptor.render_count_export,
-    ...(descriptor.observe_exports ?? []).map((o) => (typeof o === "string" ? o : o?.export_symbol)),
-  ].filter(Boolean);
-  for (const sym of declared) {
-    if (!actual.has(sym)) {
-      throw new Error(`AppDescriptor "${descriptor.app_name}" missing WASM export "${sym}"`);
-    }
-  }
-  return [...actual].sort();
+  validateDescriptorExports(descriptor, exports);
+  return { descriptor, wasmExports: [...exports].sort() };
 }
 
 const RELEASE_CSS = `*{box-sizing:border-box}html,body{margin:0;height:100%;background:#0b0e14;overflow:hidden}canvas{display:block;width:100vw;height:100vh;outline:none}`;
@@ -240,8 +234,8 @@ syncDock(app);
 app.start();
 `;
 
-function buildSingleFileHtml({ title, wasmBase64, wgsl, manifest, descriptor, hostSrc, appSrc, release }) {
-  const runtimeJs = buildInlineRuntime(hostSrc, appSrc);
+function buildSingleFileHtml({ title, wasmBase64, wgsl, manifest, descriptor, hostSrc, rendererSrc, appSrc, release }) {
+  const runtimeJs = buildInlineRuntime(hostSrc, rendererSrc, appSrc);
   const css = release ? RELEASE_CSS : DEV_CSS;
   const body = release ? RELEASE_BODY : DEV_BODY;
   const boot = release ? RELEASE_BOOT_JS : DEV_BOOT_JS;
@@ -305,23 +299,24 @@ async function main() {
   const wgsl = opts.wgsl ? await readFile(opts.wgsl, "utf8") : null;
   const manifestRaw = opts.manifest ? await readFile(opts.manifest, "utf8") : null;
   const manifest = manifestRaw ? JSON.parse(manifestRaw) : null;
-  const descRaw = opts.descriptor ? await readFile(opts.descriptor, "utf8") : null;
-  const descriptor = descRaw ? JSON.parse(descRaw) : null;
-
-  const wasmExports = validateWasmDescriptor(wasmBytes, descriptor);
+  const supplied = opts.descriptor ? await readFile(opts.descriptor, "utf8") : null;
+  const { descriptor, wasmExports } = resolveWasmDescriptor(wasmBytes, supplied && JSON.parse(supplied), opts.release);
+  const descRaw = supplied ?? JSON.stringify(descriptor);
 
   const hostSrc = await readFile(HOST_PATH, "utf8");
+  const rendererSrc = await readFile(RENDERER_PATH, "utf8");
   const appPath = opts.release ? REL_APP_PATH : DEV_APP_PATH;
   const appSrc = await readFile(appPath, "utf8");
 
   const assets = {
     wasm: measure(wasmBytes),
     host_js: measure(hostSrc),
+    renderer_js: measure(rendererSrc),
     [opts.release ? "app_release_js" : "app_dev_js"]: measure(appSrc),
   };
   if (wgsl !== null) assets.wgsl = measure(wgsl);
   if (manifestRaw !== null) assets.manifest = measure(manifestRaw);
-  if (descRaw !== null) assets.descriptor = measure(descRaw);
+  assets.descriptor = measure(descRaw);
 
   let totalRawBytes = 0;
   let totalGzipBytes = 0;
@@ -330,7 +325,7 @@ async function main() {
     const html = buildSingleFileHtml({
       title: opts.title,
       wasmBase64: wasmBytes.toString("base64"),
-      wgsl, manifest, descriptor, hostSrc, appSrc,
+      wgsl, manifest, descriptor, hostSrc, rendererSrc, appSrc,
       release: opts.release,
     });
     await mkdir(dirname(resolve(opts.out)), { recursive: true });
@@ -344,13 +339,14 @@ async function main() {
     await mkdir(outDir, { recursive: true });
     await writeFile(join(outDir, "app.wasm"), wasmBytes);
     await writeFile(join(outDir, "slime_host.mjs"), hostSrc, "utf8");
+    await writeFile(join(outDir, "slime_renderer.mjs"), rendererSrc, "utf8");
     await writeFile(join(outDir, opts.release ? "slime_app_release.mjs" : "slime_app.mjs"), appSrc, "utf8");
     if (wgsl !== null) await writeFile(join(outDir, "shader.wgsl"), wgsl, "utf8");
     if (manifestRaw !== null) await writeFile(join(outDir, "manifest.json"), manifestRaw, "utf8");
-    if (descRaw !== null) await writeFile(join(outDir, "descriptor.json"), descRaw, "utf8");
+    await writeFile(join(outDir, "descriptor.json"), descRaw, "utf8");
     const indexHtml = buildDirIndexHtml({
       title: opts.title, hasWgsl: wgsl !== null, hasManifest: manifestRaw !== null,
-      hasDescriptor: descRaw !== null, release: opts.release,
+      hasDescriptor: true, release: opts.release,
     });
     await writeFile(join(outDir, "index.html"), indexHtml, "utf8");
     assets.index_html = measure(indexHtml);

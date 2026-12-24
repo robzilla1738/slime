@@ -19,7 +19,7 @@ pub use mir_lower::{lower_to_mir, lower_to_mir_with_profile};
 
 use slime_check::{check_module_for_target, CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
-use slime_hir::{lower_module, HirModule, ModuleId};
+use slime_hir::{lower_module_for_target, HirModule, ModuleId};
 use slime_syntax::parse;
 
 /// Compiler build profile controlling release invariants and dev-only stripping.
@@ -56,7 +56,7 @@ pub fn compile_source_for_target(
     if parsed.diagnostics.has_errors() {
         return Err(parsed.diagnostics.into_vec());
     }
-    let hir = lower_module(ModuleId(0), &parsed.module);
+    let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
@@ -106,4 +106,24 @@ pub fn compile_to_interop(
 ) -> Result<slime_interop::ExportModule, Vec<Diagnostic>> {
     let (hir, check) = compile_source(source)?;
     lower_to_interop(name, &hir, &check)
+}
+
+/// Run the same ownership, effect and MIR checks for editor, CLI and package builds.
+/// Successful verification also inserts the drops required for execution.
+pub fn verify_mir(module: &mut slime_mir::Module) -> Result<(), Vec<Diagnostic>> {
+    slime_mir::verify_all(module).map(|_| ()).map_err(|errors| {
+        errors.into_iter().map(|error| {
+            let span = error.span;
+            let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);
+            let context = error.func.map_or_else(
+                || "in this expression".to_owned(),
+                |name| format!("in function `{name}`"),
+            );
+            let mut diagnostic = Diagnostic::error(error.message)
+                .with_code(error.code)
+                .with_primary(location, context);
+            diagnostic.notes = error.notes;
+            diagnostic
+        }).collect()
+    })
 }

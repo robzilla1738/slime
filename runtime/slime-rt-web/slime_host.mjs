@@ -19,6 +19,13 @@ export const SLIME_TRAP = Object.freeze({
   UNREACHABLE: 8,
   EXCLUSIVITY: 9,
   ALIGNMENT: 10,
+  WRONG_TABLE: 11,
+  GENERATION_EXHAUSTED: 12,
+  INVALID_ENUM_TAG: 13,
+  MISSING_CAPABILITY: 14,
+  INVALID_REFINEMENT: 15,
+  ALLOCATION_IN_NO_ALLOC: 16,
+  WORLD_CONSTRAINT: 17,
 });
 
 const TRAP_NAMES = Object.freeze(
@@ -30,7 +37,7 @@ export function trapName(code) {
 }
 
 /** Error thrown when a Slime WebAssembly module traps via host import. */
-export class SlimeTrapError extends Error {
+export class SlimeTrapError extends WebAssembly.RuntimeError {
   constructor(code, message = "", loc = "") {
     const name = trapName(code);
     const detail = [name, message, loc].filter(Boolean).join(": ");
@@ -39,6 +46,31 @@ export class SlimeTrapError extends Error {
     this.code = code;
     this.trapKind = name;
     this.loc = loc;
+  }
+}
+
+// wasm-ld exports a data symbol as an immutable Global containing its
+// *address*. Read the cell from the current buffer, even after memory.grow.
+function invoke(exports, memory, name, args) {
+  const fn = exports[name];
+  if (typeof fn !== "function") throw new Error(`Export "${name}" is not a callable function`);
+  const cell = exports.__slime_trap_code;
+  if (!(cell instanceof WebAssembly.Global) || !memory) return fn(...args);
+  const offset = cell.value >>> 0;
+  if (offset + 4 > memory.buffer.byteLength) return fn(...args);
+  new DataView(memory.buffer).setUint32(offset, 0, true);
+  try {
+    return fn(...args);
+  } catch (error) {
+    if (error instanceof WebAssembly.RuntimeError && !(error instanceof SlimeTrapError)) {
+      const code = new DataView(memory.buffer).getUint32(offset, true);
+      if (code !== 0) {
+        const trap = new SlimeTrapError(code, "", name);
+        trap.cause = error;
+        throw trap;
+      }
+    }
+    throw error;
   }
 }
 
@@ -53,8 +85,8 @@ function isPowerOfTwo(n) {
 }
 
 function validateAlign(align) {
-  if (align === 0 || align === 1) return 1;
-  if (!isPowerOfTwo(align)) {
+  if (align === 1) return 1;
+  if (align > 0x80000000 || !isPowerOfTwo(align)) {
     throw new SlimeTrapError(SLIME_TRAP.ALIGNMENT, `invalid alignment ${align} (must be power of two)`);
   }
   return align;
@@ -121,6 +153,9 @@ function readExportNumber(val) {
  * at `__slime_heap_base` / `__heap_base` (or end of initial static pages).
  */
 export class SlimeLinearMemory {
+  #liveSlabs = new Map();
+  #freeLists = new Map();
+
   /**
    * @param {WebAssembly.Memory} memory
    * @param {Record<string, unknown>} exports
@@ -139,7 +174,6 @@ export class SlimeLinearMemory {
 
     this.heapBase = alignUp(heapBase, 16);
     this.bumpCursor = this.heapBase;
-    this.freeLists = new Map(); // slab sizeClass -> number[]
     this.highWater = this.heapBase;
   }
 
@@ -194,12 +228,15 @@ export class SlimeLinearMemory {
    * Delegates to wasm export `__slime_bump_alloc(size, align)` when present.
    */
   alloc(size, align = 8) {
-    if (!Number.isSafeInteger(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid allocation size ${size}`);
     }
     const effAlign = validateAlign(align);
     if (typeof this.exports.__slime_bump_alloc === "function") {
-      const ptr = Number(this.exports.__slime_bump_alloc(size, effAlign));
+      const ptr = invoke(this.exports, this.memory, "__slime_bump_alloc", [size, effAlign]) >>> 0;
+      this.checkRange(ptr, size);
+      if (ptr % effAlign !== 0) throw new SlimeTrapError(SLIME_TRAP.ALIGNMENT);
+      this.highWater = Math.max(this.highWater, ptr + size);
       if (ptr === 0 && size > 0) {
         throw new SlimeTrapError(SLIME_TRAP.OOM, `module bump alloc returned null for ${size} bytes`);
       }
@@ -220,18 +257,26 @@ export class SlimeLinearMemory {
    * Reset the bump allocator back to `mark` (defaults to `heapBase`).
    */
   reset(mark = this.heapBase) {
+    if (this.#liveSlabs.size) {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, "cannot reset with live slabs");
+    }
     if (typeof this.exports.__slime_bump_reset === "function") {
+      this.#freeLists.clear();
       this.exports.__slime_bump_reset(mark);
       return;
     }
-    if (mark < this.heapBase || mark > this.bumpCursor) {
+    if (typeof this.exports.__slime_bump_alloc === "function") {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, "shared heap cannot be reset by the host");
+    }
+    if (!Number.isSafeInteger(mark) || mark < this.heapBase || mark > this.bumpCursor) {
       throw new SlimeTrapError(SLIME_TRAP.BOUNDS, `invalid bump reset mark ${mark}`);
     }
+    this.#freeLists.clear();
     this.bumpCursor = mark;
   }
 
   #slabSizeClass(size, align) {
-    if (!Number.isSafeInteger(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab allocation size ${size}`);
     }
     const effAlign = validateAlign(align);
@@ -255,7 +300,7 @@ export class SlimeLinearMemory {
    */
   slabAlloc(size, align = 8) {
     const effAlign = validateAlign(align);
-    if (!Number.isSafeInteger(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab allocation size ${size}`);
     }
     if (typeof this.exports.__slime_slab_alloc === "function") {
@@ -266,11 +311,11 @@ export class SlimeLinearMemory {
       return ptr;
     }
     const sizeClass = this.#slabSizeClass(size, effAlign);
-    const list = this.freeLists.get(sizeClass);
-    if (list && list.length > 0) {
-      return list.pop();
-    }
-    return this.alloc(sizeClass, Math.max(8, effAlign));
+    const alignment = Math.max(8, effAlign);
+    const key = `${sizeClass}/${alignment}`;
+    const ptr = this.#freeLists.get(key)?.pop() ?? this.alloc(sizeClass, alignment);
+    this.#liveSlabs.set(ptr, key);
+    return ptr;
   }
 
   /**
@@ -280,7 +325,7 @@ export class SlimeLinearMemory {
    */
   slabFree(ptr, size, align = 8) {
     if (ptr === 0) return;
-    if (!Number.isSafeInteger(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab free size ${size}`);
     }
     if (typeof this.exports.__slime_slab_free === "function") {
@@ -288,10 +333,15 @@ export class SlimeLinearMemory {
       return;
     }
     const sizeClass = this.#slabSizeClass(size, align);
-    let list = this.freeLists.get(sizeClass);
+    const key = `${sizeClass}/${Math.max(8, align)}`;
+    if (this.#liveSlabs.get(ptr) !== key) {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, "invalid slab free");
+    }
+    this.#liveSlabs.delete(ptr);
+    let list = this.#freeLists.get(key);
     if (!list) {
       list = [];
-      this.freeLists.set(sizeClass, list);
+      this.#freeLists.set(key, list);
     }
     list.push(ptr);
   }
@@ -653,11 +703,7 @@ export async function loadSlimeWasm(source, options = {}) {
     listExports: () => exportList,
     measure: (level = 9) => measureWasmBytes(rawBytes, level),
     call(name, ...args) {
-      const fn = exports[name];
-      if (typeof fn !== "function") {
-        throw new Error(`Export "${name}" is not a callable function`);
-      }
-      return fn(...args);
+      return invoke(exports, wasmMemory, name, args);
     },
     /**
      * Attach Canvas/WebGPU bootstrap hooks and start a requestAnimationFrame loop.

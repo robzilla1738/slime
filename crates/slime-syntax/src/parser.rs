@@ -1756,17 +1756,16 @@ impl<'a> Parser<'a> {
                 span: self.cur_span(),
             }
         };
-        let end = if let Some(semi) = self.eat(&TokenKind::Semi) {
-            semi.span
-        } else {
-            init.span
-        };
+        let else_branch = self.eat(&TokenKind::Else).map(|_| Box::new(self.parse_block()));
+        let end = self.eat(&TokenKind::Semi).map(|t| t.span)
+            .or_else(|| else_branch.as_ref().map(|b| b.span)).unwrap_or(init.span);
         Stmt {
             kind: StmtKind::Let {
                 is_mut,
                 pattern,
                 ty,
                 init,
+                else_branch,
             },
             span: start.merge(end),
         }
@@ -2629,6 +2628,13 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self) -> Expr {
         let start = self.bump().span; // `if`
+        let pattern = if self.eat(&TokenKind::Let).is_some() {
+            let pattern = self.parse_pattern();
+            let _ = self.expect(&TokenKind::Eq, " after the `if let` pattern");
+            Some(Box::new(pattern))
+        } else {
+            None
+        };
         let cond = self.parse_expr(false);
         let then_branch = self.parse_block();
         let else_branch = if self.eat(&TokenKind::Else).is_some() {
@@ -2647,6 +2653,7 @@ impl<'a> Parser<'a> {
         };
         Expr {
             kind: ExprKind::If {
+                pattern,
                 cond: Box::new(cond),
                 then_branch,
                 else_branch,
@@ -2811,11 +2818,17 @@ impl<'a> Parser<'a> {
 
     fn parse_while_expr(&mut self) -> Expr {
         let start = self.bump().span; // `while`
+        let pattern = self.eat(&TokenKind::Let).map(|_| {
+            let pat = self.parse_pattern();
+            let _ = self.expect(&TokenKind::Eq, " after the `while let` pattern");
+            Box::new(pat)
+        });
         let cond = self.parse_expr(false);
         let body = self.parse_block();
         let span = start.merge(body.span);
         Expr {
             kind: ExprKind::While {
+                pattern,
                 cond: Box::new(cond),
                 body,
             },
@@ -2890,13 +2903,19 @@ impl<'a> Parser<'a> {
 
     fn parse_assert_expr(&mut self) -> Expr {
         let start = self.bump().span; // `assert`
-        let cond = self.parse_expr(true);
+        let mut cond = self.parse_expr(true);
+        let mut end = cond.span;
         let message = if self.eat(&TokenKind::Comma).is_some() {
-            Some(Box::new(self.parse_expr(true)))
-        } else {
-            None
-        };
-        let end = message.as_ref().map(|m| m.span).unwrap_or(cond.span);
+            let message = self.parse_expr(true);
+            end = message.span;
+            Some(Box::new(message))
+        } else if let ExprKind::Tuple(args) = &mut cond.kind {
+            if args.len() == 2 {
+                let message = args.pop().map(Box::new);
+                cond = args.pop().expect("two assertion arguments");
+                message
+            } else { None }
+        } else { None };
         Expr {
             kind: ExprKind::Assert {
                 cond: Box::new(cond),
@@ -2997,6 +3016,14 @@ impl<'a> Parser<'a> {
                 Pattern {
                     kind: PatternKind::EnumShorthand { name, payload },
                     span: dot.span.merge(self.prev_span()),
+                }
+            }
+            TokenKind::DotDot | TokenKind::DotDotEq => {
+                let inclusive = matches!(self.bump().kind, TokenKind::DotDotEq);
+                let end = self.parse_pattern_bound();
+                Pattern {
+                    span: start.merge(end.span),
+                    kind: PatternKind::Range { start: None, end: Some(Box::new(end)), inclusive },
                 }
             }
             TokenKind::Minus => {
@@ -3109,6 +3136,11 @@ impl<'a> Parser<'a> {
                         },
                         span: start.merge(self.prev_span()),
                     }
+                } else if matches!(self.cur_kind(), TokenKind::DotDot | TokenKind::DotDotEq) {
+                    self.maybe_pattern_range(Pattern {
+                        span: path.span,
+                        kind: PatternKind::Path(path),
+                    })
                 } else if path.segments.len() == 1 {
                     let name = path.segments[0].ident.clone();
                     let subpattern = if self.eat(&TokenKind::At).is_some() {
@@ -3197,6 +3229,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_pattern_bound(&mut self) -> Pattern {
+        let end_start = self.cur_span();
+        if self.eat(&TokenKind::Minus).is_some() {
+            self.parse_literal_pattern(end_start, true)
+        } else if matches!(self.cur_kind(), TokenKind::Ident(_)) {
+            let path = self.parse_path(false).expect("identifier starts a path");
+            Pattern { span: path.span, kind: PatternKind::Path(path) }
+        } else {
+            self.parse_literal_pattern(end_start, false)
+        }
+    }
+
     fn maybe_pattern_range(&mut self, start_pat: Pattern) -> Pattern {
         let inclusive = if self.eat(&TokenKind::DotDotEq).is_some() {
             true
@@ -3205,12 +3249,14 @@ impl<'a> Parser<'a> {
         } else {
             return start_pat;
         };
-        let end_start = self.cur_span();
-        let end_pat = if self.eat(&TokenKind::Minus).is_some() {
-            self.parse_literal_pattern(end_start, true)
-        } else {
-            self.parse_literal_pattern(end_start, false)
-        };
+        if !inclusive && matches!(self.cur_kind(), TokenKind::FatArrow | TokenKind::If | TokenKind::Pipe
+            | TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace | TokenKind::Eq) {
+            return Pattern {
+                span: start_pat.span.merge(self.prev_span()),
+                kind: PatternKind::Range { start: Some(Box::new(start_pat)), end: None, inclusive },
+            };
+        }
+        let end_pat = self.parse_pattern_bound();
         let span = start_pat.span.merge(end_pat.span);
         Pattern {
             kind: PatternKind::Range {

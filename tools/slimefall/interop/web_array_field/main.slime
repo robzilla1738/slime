@@ -1,0 +1,5 @@
+@copy
+pub struct P { a: [f32; 4], n: u32 }
+
+@export("f")
+pub fn f(p: P) -> f32 { p.a[1usize] + p.n.to_f32() }

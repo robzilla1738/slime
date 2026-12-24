@@ -190,7 +190,9 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
 
     // Emit struct types.
     for s in &m.structs {
-        let fields: Vec<String> = s.fields.iter().map(|f| llvm_type(m, &f.ty)).collect();
+        let fields: Vec<String> = s.fields.iter().enumerate().map(|(i, f)| {
+            storage_type(m, &f.ty, field_width(m, s.id, i, options.target))
+        }).collect();
         if fields.is_empty() {
             let _ = writeln!(out, "%struct.S{} = type {{}}", s.id.0);
         } else {
@@ -220,6 +222,11 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     let _ = writeln!(out);
 
     // Trap declarations / globals.
+    for t in ["i32", "i64"] {
+        let _ = writeln!(out, "declare {t} @llvm.ctpop.{t}({t})");
+        let _ = writeln!(out, "declare {t} @llvm.ctlz.{t}({t}, i1 immarg)");
+        let _ = writeln!(out, "declare {t} @llvm.cttz.{t}({t}, i1 immarg)");
+    }
     let _ = writeln!(out, "declare void @llvm.trap() noreturn nounwind");
     match (options.target, options.trap_mode) {
         (Target::Wasm32, TrapMode::TrapCode) => {
@@ -289,7 +296,9 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     } else if options.target == Target::Wasm32 && uses_slices {
         let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
     }
-    if options.target == Target::Wasm32 && (uses_alloc || options.app_adapter.is_some()) {
+    // LLVM may lower any aggregate initialization or copy to a libc call,
+    // including allocation-free kernels on targets without bulk memory.
+    if options.target == Target::Wasm32 {
         emit_wasm32_libc_shims(&mut out);
     }
 
@@ -355,7 +364,9 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
             .enumerate()
             .map(|(i, l)| {
                 let lty = llvm_type(m, &l.ty);
-                if is_native_byval(m, &l.ty, options.target) {
+                if native_slice_ref(&l.ty, options.target) {
+                    format!("%slime.Slice %p{i}")
+                } else if is_native_byval(m, &l.ty, options.target) {
                     let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
                     format!("ptr byval({}) align({}) %p{}", lty, al, i)
                 } else {
@@ -575,59 +586,79 @@ fn collect_used_table_elem_types(
 fn emit_allocator(out: &mut String, target: Target) {
     match target {
         Target::Wasm32 => {
-            let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
-            let _ = writeln!(out, "declare i32 @llvm.wasm.memory.grow.i32(i32, i32)");
-            let _ = writeln!(out, "@__heap_base = external global i8");
-            let _ = writeln!(out, "@__slime_heap_ptr = internal global i32 0, align 4");
-            let _ = writeln!(out, "define internal ptr @__slime_alloc(i64 %bytes) nounwind {{");
-            let _ = writeln!(out, "entry:");
-            let _ = writeln!(out, "  %cur0 = load i32, ptr @__slime_heap_ptr, align 4");
-            let _ = writeln!(out, "  %uninit = icmp eq i32 %cur0, 0");
-            let _ = writeln!(out, "  br i1 %uninit, label %init, label %ready");
-            let _ = writeln!(out, "init:");
-            let _ = writeln!(out, "  %base_i = ptrtoint ptr @__heap_base to i32");
-            let _ = writeln!(out, "  %base_a0 = add i32 %base_i, 7");
-            let _ = writeln!(out, "  %base_a = and i32 %base_a0, -8");
-            let _ = writeln!(out, "  br label %ready");
-            let _ = writeln!(out, "ready:");
-            let _ = writeln!(out, "  %cur = phi i32 [ %cur0, %entry ], [ %base_a, %init ]");
-            let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 4294967288");
-            let _ = writeln!(out, "  br i1 %too_big, label %oom, label %sz_ok");
-            let _ = writeln!(out, "sz_ok:");
-            let _ = writeln!(out, "  %req32 = trunc i64 %bytes to i32");
-            let _ = writeln!(out, "  %sz0 = add i32 %req32, 7");
-            let _ = writeln!(out, "  %sz = and i32 %sz0, -8");
-            let _ = writeln!(out, "  %is_z = icmp eq i32 %sz, 0");
-            let _ = writeln!(out, "  %sz_nz = select i1 %is_z, i32 8, i32 %sz");
-            let _ = writeln!(out, "  %add_res = call {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32 %cur, i32 %sz_nz)");
-            let _ = writeln!(out, "  %next = extractvalue {{ i32, i1 }} %add_res, 0");
-            let _ = writeln!(out, "  %ovf = extractvalue {{ i32, i1 }} %add_res, 1");
-            let _ = writeln!(out, "  br i1 %ovf, label %oom, label %chk_mem");
-            let _ = writeln!(out, "chk_mem:");
-            let _ = writeln!(out, "  %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)");
-            let _ = writeln!(out, "  %cap = shl i32 %pages, 16");
-            let _ = writeln!(out, "  %need_grow = icmp ugt i32 %next, %cap");
-            let _ = writeln!(out, "  br i1 %need_grow, label %grow, label %commit");
-            let _ = writeln!(out, "grow:");
-            let _ = writeln!(out, "  %deficit = sub i32 %next, %cap");
-            let _ = writeln!(out, "  %dm1 = sub i32 %deficit, 1");
-            let _ = writeln!(out, "  %dp = lshr i32 %dm1, 16");
-            let _ = writeln!(out, "  %grow_pages = add i32 %dp, 1");
-            let _ = writeln!(out, "  %gr = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %grow_pages)");
-            let _ = writeln!(out, "  %gr_fail = icmp eq i32 %gr, -1");
-            let _ = writeln!(out, "  br i1 %gr_fail, label %oom, label %commit");
-            let _ = writeln!(out, "commit:");
-            let _ = writeln!(out, "  store i32 %next, ptr @__slime_heap_ptr, align 4");
-            let _ = writeln!(out, "  %ret = inttoptr i32 %cur to ptr");
-            let _ = writeln!(out, "  ret ptr %ret");
-            let _ = writeln!(out, "oom:");
-            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
-            let _ = writeln!(out, "  unreachable");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out, "define internal void @__slime_free(ptr %p) nounwind {{");
-            let _ = writeln!(out, "  ret void");
-            let _ = writeln!(out, "}}");
-            let _ = writeln!(out);
+            // All heap users share one cursor. Compute the exclusive end in i64
+            // so the final wasm32 page and alignment padding cannot wrap.
+            let _ = writeln!(out, r#"
+declare i32 @llvm.wasm.memory.size.i32(i32)
+declare i32 @llvm.wasm.memory.grow.i32(i32, i32)
+@__heap_base = external global i8
+@__slime_heap_ptr = internal global i64 0, align 8
+
+define internal ptr @__slime_alloc(i64 %bytes) nounwind {{
+  %p = call ptr @__slime_alloc_aligned(i64 %bytes, i32 8)
+  ret ptr %p
+}}
+
+define ptr @__slime_bump_alloc(i32 %size, i32 %align) nounwind "wasm-export-name"="__slime_bump_alloc" {{
+  %n = zext i32 %size to i64
+  %p = call ptr @__slime_alloc_aligned(i64 %n, i32 %align)
+  ret ptr %p
+}}
+
+define internal ptr @__slime_alloc_aligned(i64 %bytes, i32 %align) nounwind {{
+entry:
+  %mask32 = sub i32 %align, 1
+  %extra = and i32 %align, %mask32
+  %notpow2 = icmp ne i32 %extra, 0
+  %zeroalign = icmp eq i32 %align, 0
+  %invalid = or i1 %notpow2, %zeroalign
+  br i1 %invalid, label %badalign, label %check
+badalign:
+  call void @__slime_trap(i32 {alignment})
+  unreachable
+check:
+  %too_big = icmp ugt i64 %bytes, 4294967295
+  br i1 %too_big, label %oom, label %reserve
+reserve:
+  %cursor = load i64, ptr @__slime_heap_ptr, align 8
+  %uninit = icmp eq i64 %cursor, 0
+  %base32 = ptrtoint ptr @__heap_base to i32
+  %base = zext i32 %base32 to i64
+  %cur = select i1 %uninit, i64 %base, i64 %cursor
+  %mask = zext i32 %mask32 to i64
+  %inv = xor i64 %mask, -1
+  %padded = add i64 %cur, %mask
+  %start = and i64 %padded, %inv
+  %empty = icmp eq i64 %bytes, 0
+  %len = select i1 %empty, i64 1, i64 %bytes
+  %end = add i64 %start, %len
+  %overflow = icmp ugt i64 %end, 4294967296
+  br i1 %overflow, label %oom, label %capacity
+capacity:
+  %rounded = add i64 %end, 65535
+  %required64 = lshr i64 %rounded, 16
+  %required = trunc i64 %required64 to i32
+  %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)
+  %need_grow = icmp ugt i32 %required, %pages
+  br i1 %need_grow, label %grow, label %commit
+grow:
+  %delta = sub i32 %required, %pages
+  %old = call i32 @llvm.wasm.memory.grow.i32(i32 0, i32 %delta)
+  %failed = icmp eq i32 %old, -1
+  br i1 %failed, label %oom, label %commit
+commit:
+  store i64 %end, ptr @__slime_heap_ptr, align 8
+  %ret = inttoptr i64 %start to ptr
+  ret ptr %ret
+oom:
+  call void @__slime_trap(i32 {oom})
+  unreachable
+}}
+
+define internal void @__slime_free(ptr %p) nounwind {{
+  ret void
+}}
+"#, alignment = TrapCode::Alignment as u32, oom = TrapCode::OutOfMemory as u32);
         }
         Target::Native => {
             let _ = writeln!(out, "declare ptr @malloc(i64)");
@@ -954,9 +985,14 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
     let is_struct = matches!(tt.elem_ty, Type::Struct(_));
     let col_meta: Vec<(String, u64)> = col_specs
         .iter()
-        .map(|(_, ty)| {
-            let (sz, _) = llvm_type_size_align(m, ty, target);
-            (llvm_type(m, ty), sz.max(1) as u64)
+        .enumerate()
+        .map(|(i, (_, ty))| {
+            let width = match tt.elem_ty {
+                Type::Struct(id) => field_width(m, id, i, target),
+                _ => None,
+            };
+            let (sz, _) = storage_layout(m, ty, target, width);
+            (storage_type(m, ty, width), sz.max(1) as u64)
         })
         .collect();
 
@@ -1518,7 +1554,33 @@ fn math_symbol(target: Target, name: &str, single: bool) -> String {
     format!("{prefix}{name}{suffix}")
 }
 
-pub(crate) fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32) {
+fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target: Target) -> Option<u32> {
+    if target == Target::Native { m.narrow_fields.get(&(id, i)).copied() } else { None }
+}
+
+fn storage_type(m: &Module, ty: &Type, width: Option<u32>) -> String {
+    match (width, ty) {
+        (Some(bits), Type::Array(_, n)) => format!("[{n} x i{bits}]"),
+        (Some(bits), ty) if ty.is_int() => format!("i{bits}"),
+        _ => llvm_type(m, ty),
+    }
+}
+
+fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> (u32, u32) {
+    match (width, ty) {
+        (Some(bits), Type::Array(_, n)) => (n.saturating_mul(bits / 8), bits / 8),
+        (Some(bits), ty) if ty.is_int() => (bits / 8, bits / 8),
+        _ => llvm_type_size_align(m, ty, target),
+    }
+}
+
+// The descriptor is passed by value in C even for a writeable view. Only
+// its pointee is mutable. Slime code still borrows the descriptor internally.
+fn native_slice_ref(ty: &Type, target: Target) -> bool {
+    target == Target::Native && matches!(ty, Type::Ref { inner, .. } if inner.is_slice())
+}
+
+pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32) {
     match ty {
         Type::Unit => (0, 1),
         Type::Bool => (1, 1),
@@ -1563,8 +1625,8 @@ pub(crate) fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u3
             };
             let mut off = 0u32;
             let mut max_a = 1u32;
-            for f in &def.fields {
-                let (s, a) = llvm_type_size_align(m, &f.ty, target);
+            for (i, f) in def.fields.iter().enumerate() {
+                let (s, a) = storage_layout(m, &f.ty, target, field_width(m, *sid, i, target));
                 off = align_up(off, a);
                 off = off.saturating_add(s);
                 max_a = max_a.max(a);
@@ -1680,6 +1742,41 @@ fn llvm_const(c: &ConstValue) -> String {
     }
 }
 
+// Subviews and reborrows preserve the stride of their originating slice.
+fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
+    let mut widths = vec![None; f.locals.len()];
+    if target != Target::Native {
+        return widths;
+    }
+    for (&local, &width) in &f.narrow_views {
+        widths[local.index()] = Some(width);
+    }
+    loop {
+        let mut changed = false;
+        for stmt in f.blocks.iter().flat_map(|b| &b.stmts) {
+            let Statement::Assign { place, rvalue, .. } = stmt else { continue };
+            let dst = place.local.index();
+            if !place.is_plain_local() || widths[dst].is_some() || !(f.locals[dst].ty.is_scoped_borrow() || matches!(f.locals[dst].ty, Type::Array(..))) {
+                continue;
+            }
+            let src = match rvalue {
+                Rvalue::StaticBytes(_) => {
+                    widths[dst] = Some(8);
+                    changed = true;
+                    continue;
+                }
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                | Rvalue::Borrow { place: p, .. }
+                | Rvalue::Subslice { place: p, .. } => p.local.index(),
+                _ => continue,
+            };
+            widths[dst] = widths[src];
+            changed |= widths[dst].is_some();
+        }
+        if !changed { return widths; }
+    }
+}
+
 struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
@@ -1689,6 +1786,8 @@ struct FnEmitter<'a> {
     lbl: u32,
     /// Tracks locals that came from `Alloc` so `Drop` frees them (vs non-owning borrows).
     alloc_locals: Vec<bool>,
+    view_widths: Vec<Option<u32>>,
+    literals: std::collections::BTreeMap<Vec<u8>, usize>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1701,6 +1800,8 @@ impl<'a> FnEmitter<'a> {
             tmp: 0,
             lbl: 0,
             alloc_locals: vec![false; f.locals.len()],
+            view_widths: view_widths(f, opts.target),
+            literals: Default::default(),
         }
     }
 
@@ -1732,6 +1833,7 @@ impl<'a> FnEmitter<'a> {
         &mut self,
         slice_ptr: &str,
         elem_ty: &Type,
+        width: Option<u32>,
     ) -> (String, String, String) {
         let len_p = self.next_tmp();
         let _ = writeln!(
@@ -1764,7 +1866,7 @@ impl<'a> FnEmitter<'a> {
             }
         };
 
-        let (elem_sz, elem_align) = llvm_type_size_align(self.m, elem_ty, self.opts.target);
+        let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
         let stride = align_up(elem_sz, elem_align);
 
         let bytes = self.next_tmp();
@@ -2054,7 +2156,7 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
                             let _ = writeln!(self.out, "{}:", ok);
-                            let qty = llvm_type(self.m, &ty);
+                            let qty = storage_type(self.m, &ty, self.place_width(place));
                             let np = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -2099,7 +2201,7 @@ impl<'a> FnEmitter<'a> {
                             ty = Type::F32;
                         }
                         Type::Slice { ref elem, .. } => {
-                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem);
+                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()]);
                             let oob = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -2116,7 +2218,7 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
                             let _ = writeln!(self.out, "{}:", ok);
-                            let elty = llvm_type(self.m, elem);
+                            let elty = storage_type(self.m, elem, self.view_widths[place.local.index()]);
                             let np = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -2169,6 +2271,51 @@ impl<'a> FnEmitter<'a> {
         Ok((ptr, ty))
     }
 
+    fn place_width(&self, place: &Place) -> Option<u32> {
+        if self.opts.target != Target::Native { return None; }
+        let Some(last) = place.projections.last() else { return self.view_widths[place.local.index()] };
+        match last {
+            Projection::Field(i) => {
+                let mut base = place.clone();
+                base.projections.pop();
+                let (Type::Struct(sid), _) = place_type(self.m, self.f, &base).ok()? else { return None };
+                field_width(self.m, sid, *i as usize, self.opts.target)
+            }
+            Projection::Index(_) => {
+                let mut base = place.clone();
+                base.projections.pop();
+                self.place_width(&base)
+            }
+            Projection::Deref => self.view_widths[place.local.index()],
+            _ => None,
+        }
+    }
+
+    // MIR arithmetic and by-value calls use i32 carriers. Convert at the
+    // storage boundary so array views and C slices agree on element stride.
+    fn convert_storage(&mut self, val: &str, ty: &Type, bits: u32, load: bool) -> String {
+        let wide = llvm_type(self.m, ty);
+        let packed = storage_type(self.m, ty, Some(bits));
+        let (src, dst) = if load { (packed, wide) } else { (wide, packed) };
+        if let Type::Array(elem, n) = ty {
+            let mut array = "zeroinitializer".to_owned();
+            let item_ty = storage_type(self.m, elem, (!load).then_some(bits));
+            for i in 0..*n {
+                let item = self.next_tmp();
+                let _ = writeln!(self.out, "  {item} = extractvalue {src} {val}, {i}");
+                let converted = self.convert_storage(&item, elem, bits, load);
+                let next = self.next_tmp();
+                let _ = writeln!(self.out, "  {next} = insertvalue {dst} {array}, {item_ty} {converted}, {i}");
+                array = next;
+            }
+            return array;
+        }
+        let result = self.next_tmp();
+        let op = if !load { "trunc" } else if ty.is_signed_int() { "sext" } else { "zext" };
+        let _ = writeln!(self.out, "  {result} = {op} {src} {val} to {dst}");
+        result
+    }
+
     fn load_local(&mut self, l: LocalId) -> String {
         let ty = &self.f.locals[l.index()].ty;
         if is_zst(self.m, ty, self.opts.target) {
@@ -2195,29 +2342,33 @@ impl<'a> FnEmitter<'a> {
                     .unwrap_or(slime_mir::FuncSigId(0));
                 Ok((format!("@{}", target.name), Type::Func(sig_id)))
             }
-            Operand::Copy(p) => {
+            Operand::Copy(p) | Operand::Move(p) => {
                 let (ptr, ty) = self.emit_place_ptr(p)?;
                 if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
                 }
-                let lty = llvm_type(self.m, &ty);
+                let width = self.place_width(p).filter(|_| ty.is_int() || matches!(ty, Type::Array(..)));
+                let lty = storage_type(self.m, &ty, width);
                 let t = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load {}, ptr {}", t, lty, ptr);
-                Ok((t, ty))
-            }
-            Operand::Move(p) => {
-                let (ptr, ty) = self.emit_place_ptr(p)?;
-                if is_zst(self.m, &ty, self.opts.target) {
-                    return Ok(("zeroinitializer".into(), ty));
+                let _ = writeln!(self.out, "  {t} = load {lty}, ptr {ptr}");
+                if let Some(bits) = width {
+                    return Ok((self.convert_storage(&t, &ty, bits, true), ty));
                 }
-                let lty = llvm_type(self.m, &ty);
-                let t = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load {}, ptr {}", t, lty, ptr);
-                if self.m.type_needs_drop(&ty) {
+                if matches!(op, Operand::Move(_)) && self.m.type_needs_drop(&ty) {
                     let _ = writeln!(self.out, "  store {} zeroinitializer, ptr {}", lty, ptr);
                 }
                 Ok((t, ty))
             }
+        }
+    }
+
+    fn store_place(&mut self, place: &Place, ptr: &str, ty: &Type, val: &str) {
+        if let Some(bits) = self.place_width(place).filter(|_| ty.is_int() || matches!(ty, Type::Array(..))) {
+            let v = self.convert_storage(val, ty, bits, false);
+            let lty = storage_type(self.m, ty, Some(bits));
+            let _ = writeln!(self.out, "  store {lty} {v}, ptr {ptr}");
+        } else {
+            self.store_value(ptr, ty, val);
         }
     }
 
@@ -2335,7 +2486,7 @@ impl<'a> FnEmitter<'a> {
                         self.alloc_locals[place.local.index()] = true;
                     }
                 }
-                self.store_value(&lhs_ptr, &actual_ty, &val);
+                self.store_place(place, &lhs_ptr, &actual_ty, &val);
             }
             Statement::WriteGlobal { global, value, .. } => {
                 let (v, ty) = self.eval_operand(value)?;
@@ -2418,7 +2569,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 if let Some(d) = dst {
                     let (dp, dt) = self.emit_place_ptr(d)?;
-                    self.store_value(&dp, &dt, &res);
+                    self.store_place(d, &dp, &dt, &res);
                 }
             }
             Statement::TableSwapRemove {
@@ -2436,7 +2587,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 if let Some(d) = dst {
                     let (dp, dt) = self.emit_place_ptr(d)?;
-                    self.store_value(&dp, &dt, &res);
+                    self.store_place(d, &dp, &dt, &res);
                 }
             }
             Statement::TableRetainMut {
@@ -2815,7 +2966,9 @@ impl<'a> FnEmitter<'a> {
                         let sty = format!("%struct.S{}", sid.0);
                         let mut acc = "undef".to_string();
                         for (i, (v, vt)) in vals.iter().enumerate() {
-                            let lty = llvm_type(self.m, vt);
+                            let width = field_width(self.m, *sid, i, self.opts.target);
+                            let lty = storage_type(self.m, vt, width);
+                            let v = width.map_or_else(|| v.clone(), |bits| self.convert_storage(v, vt, bits, false));
                             let next = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -2938,6 +3091,52 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{}:", ok);
                 Ok(tv)
             }
+            Rvalue::StaticBytes(bytes) => {
+                let next = self.literals.len();
+                let id = self.literals.entry(bytes.clone()).or_insert(next);
+                let word = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
+                Ok(format!("{{ ptr @.slime.str.{}.{id}, {word} {} }}", self.f.id.0, bytes.len()))
+            }
+            Rvalue::Subslice { place, start, end, .. } => {
+                let (ptr, ty) = self.emit_place_ptr(place)?;
+                let (data, len, elem) = match ty {
+                    Type::Array(elem, n) => (ptr, n.to_string(), elem),
+                    Type::Slice { elem, .. } => {
+                        let (data, len, _) = self.emit_validate_slice(&ptr, &elem, self.view_widths[place.local.index()]);
+                        (data, len, elem)
+                    }
+                    _ => return Err(CodegenError::new("subslice requires contiguous storage")),
+                };
+                let (lo, _) = self.eval_operand(start)?;
+                let (hi, _) = self.eval_operand(end)?;
+                let reversed = self.next_tmp();
+                let past_end = self.next_tmp();
+                let invalid = self.next_tmp();
+                let trap = self.next_lbl("range_bad");
+                let ok = self.next_lbl("range_ok");
+                let _ = writeln!(self.out, "  {reversed} = icmp ugt i64 {lo}, {hi}");
+                let _ = writeln!(self.out, "  {past_end} = icmp ugt i64 {hi}, {len}");
+                let _ = writeln!(self.out, "  {invalid} = or i1 {reversed}, {past_end}");
+                let _ = writeln!(self.out, "  br i1 {invalid}, label %{trap}, label %{ok}\n{trap}:");
+                self.emit_trap(TrapCode::OutOfBounds);
+                let _ = writeln!(self.out, "{ok}:");
+                let base = self.next_tmp();
+                let count = self.next_tmp();
+                let header = self.next_tmp();
+                let result = self.next_tmp();
+                let _ = writeln!(self.out, "  {base} = getelementptr {}, ptr {data}, i64 {lo}", storage_type(self.m, &elem, self.place_width(place)));
+                let _ = writeln!(self.out, "  {count} = sub i64 {hi}, {lo}");
+                let _ = writeln!(self.out, "  {header} = insertvalue %slime.Slice undef, ptr {base}, 0");
+                let length = if self.opts.target == Target::Wasm32 {
+                    let narrow = self.next_tmp();
+                    let _ = writeln!(self.out, "  {narrow} = trunc i64 {count} to i32");
+                    format!("i32 {narrow}")
+                } else {
+                    format!("i64 {count}")
+                };
+                let _ = writeln!(self.out, "  {result} = insertvalue %slime.Slice {header}, {length}, 1");
+                Ok(result)
+            }
             Rvalue::Len(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
                 match ty {
@@ -2954,7 +3153,7 @@ impl<'a> FnEmitter<'a> {
                         Ok(lv)
                     }
                     Type::Slice { ref elem, .. } => {
-                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem);
+                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()]);
                         Ok(len_i32)
                     }
                     _ => Err(CodegenError::new("Len on unsupported type")),
@@ -3717,6 +3916,15 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = xor i1 {}, true", out, v);
                 out
             }
+            UnOp::CountOnes | UnOp::LeadingZeros | UnOp::TrailingZeros => {
+                let (name, extra) = match op {
+                    UnOp::CountOnes => ("ctpop", ""),
+                    UnOp::LeadingZeros => ("ctlz", ", i1 false"),
+                    _ => ("cttz", ", i1 false"),
+                };
+                let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{lty}({lty} {v}{extra})");
+                out
+            }
             UnOp::BitNot => {
                 let _ = writeln!(self.out, "  {} = xor {} {}, -1", out, lty, v);
                 out
@@ -3908,6 +4116,12 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = fptosi double {} to i64", out, v);
                 out
             }
+            CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v.to_string(),
+            CastKind::F32ToBits | CastKind::F64ToBits => {
+                let (from, to) = if kind == CastKind::F32ToBits { ("float", "i32") } else { ("double", "i64") };
+                let _ = writeln!(self.out, "  {out} = bitcast {from} {v} to {to}");
+                out
+            }
             CastKind::BoolToU32 => {
                 let _ = writeln!(self.out, "  {} = zext i1 {} to i32", out, v);
                 out
@@ -3983,7 +4197,11 @@ impl<'a> FnEmitter<'a> {
                 for a in args {
                     let (v, t) = self.eval_operand(a)?;
                     let lty = llvm_type(self.m, &t);
-                    if is_native_byval(self.m, &t, self.opts.target) {
+                    if native_slice_ref(&t, self.opts.target) {
+                        let header = self.next_tmp();
+                        let _ = writeln!(self.out, "  {header} = load %slime.Slice, ptr {v}");
+                        arg_strs.push(format!("%slime.Slice {header}"));
+                    } else if is_native_byval(self.m, &t, self.opts.target) {
                         let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
                         let slot = self.next_tmp();
                         let _ = writeln!(self.out, "  {} = alloca {}, align {}", slot, lty, al);
@@ -4012,7 +4230,7 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.join(", ")
                     );
                     let (dp, dt) = self.emit_place_ptr(d)?;
-                    self.store_value(&dp, &dt, &res);
+                    self.store_place(d, &dp, &dt, &res);
                 } else {
                     let _ = writeln!(
                         self.out,
@@ -4058,7 +4276,9 @@ fn emit_function(
         .enumerate()
         .map(|(i, l)| {
             let lty = llvm_type(m, &l.ty);
-            if is_native_byval(m, &l.ty, options.target) {
+            if native_slice_ref(&l.ty, options.target) {
+                format!("%slime.Slice %p{i}")
+            } else if is_native_byval(m, &l.ty, options.target) {
                 let (_, al) = llvm_type_size_align(m, &l.ty, options.target);
                 format!("ptr byval({}) align({}) %p{}", lty, al, i)
             } else {
@@ -4087,7 +4307,7 @@ fn emit_function(
     let _ = writeln!(out, "entry_allocas:");
     let mut em = FnEmitter::new(m, f, options);
     for l in &f.locals {
-        let lty = llvm_type(m, &l.ty);
+        let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
         if lty != "{}" {
             let _ = writeln!(em.out, "  %l{} = alloca {}", l.id.0, lty);
         }
@@ -4095,12 +4315,16 @@ fn emit_function(
     for (i, local) in f.locals.iter().enumerate().take(f.param_count) {
         let lty = llvm_type(m, &local.ty);
         if lty != "{}" {
-            if is_native_byval(m, &local.ty, options.target) {
+            if native_slice_ref(&local.ty, options.target) {
+                let _ = writeln!(em.out, "  %slice{i} = alloca %slime.Slice");
+                let _ = writeln!(em.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
+                let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
+            } else if is_native_byval(m, &local.ty, options.target) {
                 let loaded = em.next_tmp();
                 let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
-                let _ = writeln!(em.out, "  store {} {}, ptr %l{}", lty, loaded, i);
+                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
             } else {
-                let _ = writeln!(em.out, "  store {} %p{}, ptr %l{}", lty, i, i);
+                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
             }
         }
     }
@@ -4116,6 +4340,17 @@ fn emit_function(
 
     out.push_str(&em.out);
     let _ = writeln!(out, "}}");
+    for (bytes, id) in em.literals {
+        let n = bytes.len().max(1);
+        let (ty, align) = if options.target == Target::Native { ("i8", 1) } else { ("i32", 4) };
+        let _ = write!(out, "@.slime.str.{}.{id} = private unnamed_addr constant [{n} x {ty}] [", f.id.0);
+        if bytes.is_empty() { let _ = write!(out, "{ty} 0"); }
+        for (i, byte) in bytes.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            let _ = write!(out, "{ty} {byte}");
+        }
+        let _ = writeln!(out, "], align {align}");
+    }
     let _ = writeln!(out);
     Ok(())
 }

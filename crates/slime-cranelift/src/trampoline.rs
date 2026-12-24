@@ -64,14 +64,24 @@ impl Drop for OwnedJitModule {
 /// pages remain valid until the last in-flight call drains and drops its `Arc`.
 pub struct PinnedCodeGen {
     _module: OwnedJitModule,
+    pub(crate) literals: Vec<(usize, std::sync::Arc<[u8]>)>,
     /// Monotonic generation ID in which this bundle was compiled.
     pub generation: u64,
 }
 
 impl PinnedCodeGen {
     /// Wraps an already-finalized `JITModule` for epoch-pinned shared execution.
-    pub(crate) fn new(module: OwnedJitModule, generation: u64) -> Self {
+    pub(crate) fn new(
+        mut module: OwnedJitModule,
+        generation: u64,
+        literals: Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
+    ) -> Self {
+        let literals = literals.into_iter().map(|(id, bytes)| {
+            let (ptr, _) = module.building().get_finalized_data(id);
+            (ptr as usize, bytes)
+        }).collect();
         Self {
+            literals,
             _module: module,
             generation,
         }

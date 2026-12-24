@@ -634,6 +634,10 @@ impl TableInstance {
 /// Scoped target of a VM `Ref` value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefTarget {
+    StaticBytes {
+        bytes: std::sync::Arc<[u8]>,
+        steps: Vec<RefStep>,
+    },
     Local {
         frame: usize,
         local: u32,
@@ -692,11 +696,17 @@ pub enum Value {
     Handle(HandleValue),
     Func(FuncId),
     Ref(RefTarget),
+    /// A bounded window into existing VM storage. Nested windows are flattened.
+    Slice { target: RefTarget, start: usize, len: usize },
 }
 
 impl Value {
     pub fn bit_eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Value::Slice { target: a, start: ai, len: an },
+                Value::Slice { target: b, start: bi, len: bn },
+            ) => an == bn && ai == bi && a == b,
             (Value::Unit, Value::Unit) => true,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::I32(a), Value::I32(b)) => a == b,

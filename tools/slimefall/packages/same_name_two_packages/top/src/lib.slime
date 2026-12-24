@@ -1,0 +1,6 @@
+use liba.{quarter}
+
+fn half(x: u32) -> u32 { x + 1u32 }
+
+@export("f")
+pub fn f(x: u32) -> u32 { half(x) + quarter(8u32) }

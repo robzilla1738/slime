@@ -301,11 +301,102 @@ async function testWebGPUMockAndDirtyColumns(wasmBytes) {
   console.log("  [pass] WebGPU mock pipeline, SoA column pruning, dirty uploads, and telemetry");
 }
 
+async function testPackedRenderer(wasm) {
+  const descriptor = {
+    ...ASTEROIDS_DESCRIPTOR,
+    observe_exports: ASTEROIDS_DESCRIPTOR.observe_exports.map(export_symbol => ({ export_symbol })),
+    vertex_shader_entry: "glow_vert", fragment_shader_entry: "glow_frag",
+  };
+  const manifest = {
+    uniforms: [{ name: "cam", group: 0, binding: 0, byte_size: 80,
+      struct_layout: { fields: [{ name: "view_proj", size: 64, offset: 0 }, { name: "time", size: 4, offset: 64 }] } }],
+    storage_columns: [{ name: "tint", column_name: "color", referenced: true, elem_stride: 16, group: 1, binding: 0 }],
+    vertex_columns: [
+      ...PARTICLE_MANIFEST.vertex_columns,
+      { column_name: "size", location: 3, format: "float32", active: true, stride_bytes: 4 },
+    ],
+  };
+  const writes = new Map(), draws = [], bound = [];
+  let pipeline;
+  const device = {
+    createShaderModule: () => ({}),
+    createBuffer: spec => ({ ...spec, destroy() { this.destroyed = true; } }),
+    createBindGroupLayout: spec => spec,
+    createPipelineLayout: spec => spec,
+    createBindGroup: spec => spec,
+    createRenderPipelineAsync: async spec => (pipeline = spec),
+    queue: {
+      writeBuffer(buffer, offset, data, start, length) {
+        assert.ok(!buffer.destroyed && offset + length <= buffer.size);
+        writes.set(buffer.label, [...new Float32Array(data, start, length / 4)]);
+      },
+      submit() {},
+    },
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setBindGroup(i, group) { bound[i] = group.entries[0].resource.buffer; },
+        setVertexBuffer() {},
+        draw(...args) { draws.push(args); },
+        end() {},
+      }),
+      finish() {},
+    }),
+  };
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const gpu = { getPreferredCanvasFormat: () => "bgra8unorm", requestAdapter: async () => ({ requestDevice: async () => device }) };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu } });
+  try {
+    const canvas = { width: 640, height: 360, getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }) };
+    const opts = { wasm, descriptor, wgsl: PARTICLE_WGSL, manifest, canvas, initialCapacity: 1 };
+    for (const create of [createSlimeReleaseApp, createSlimeApp]) {
+      const app = await create(opts);
+      assert.equal(app.activeBackend ?? app.backend, "webgpu");
+      assert.equal(pipeline.vertex.entryPoint, "glow_vert");
+      assert.equal(pipeline.fragment.entryPoint, "glow_frag");
+      assert.deepEqual(pipeline.vertex.buffers.map(b => b.arrayStride), [8, 4, 16, 4]);
+      if (app.seek) {
+        app.step(1 / 60, { keys: ["Space"] });
+        app.seek(1);
+        assert.equal(app.host.exports.slime_app_score(), 10);
+      } else app.step(0, 1 / 60);
+      app.render();
+      assert.deepEqual(draws.at(-1), [4, 2, 0, 0]);
+      assert.deepEqual(writes.get("vertex:pos"), [0, 0, 32, -12]);
+      assert.deepEqual(writes.get("vertex:size"), [8, 14]);
+      assert.deepEqual(writes.get("vertex:life"), [1, 1]);
+      assert.equal(writes.get("uniform:cam")[0], Math.fround(2 / canvas.width));
+      assert.equal(writes.get("uniform:cam")[5], Math.fround(2 / canvas.height));
+      assert.equal(writes.get("uniform:cam")[16], Math.fround(1 / 60));
+      assert.deepEqual(writes.get("read-only-storage:tint"), writes.get("vertex:color"));
+      assert.ok(bound[1].size >= 32 && !bound[1].destroyed);
+      await app.dispose();
+      assert.ok(bound[1].destroyed);
+    }
+
+    // A canvas cannot switch context types after claiming WebGPU. Reject a
+    // broken pipeline before that point and verify the 2D path still draws.
+    device.createRenderPipelineAsync = async () => { throw new Error("invalid shader"); };
+    const pixelCanvas = createPixelCanvas(160, 120);
+    const fallback = await createSlimeReleaseApp({ ...opts, canvas: pixelCanvas });
+    assert.equal(fallback.activeBackend, "canvas2d");
+    assert.match(fallback.gpu.reason, /invalid shader/);
+    fallback.step();
+    assert.equal(fallback.render(), 2);
+    fallback.dispose();
+  } finally {
+    if (old) Object.defineProperty(globalThis, "navigator", old);
+    else delete globalThis.navigator;
+  }
+  console.log("  [pass] packed rows, camera, storage growth, descriptor replay and GPU failure fallback");
+}
+
 async function testShippingReleaseAndPlayfieldProofs(tmpDir) {
   const astWasmPath = compileC(tmpDir, "asteroids", ASTEROIDS_KERNEL_C);
   const badWasmPath = compileC(tmpDir, "asteroids_no_step", ASTEROIDS_NO_STEP_C);
   const astBytes = readFileSync(astWasmPath);
   const badBytes = readFileSync(badWasmPath);
+  await testPackedRenderer(astBytes);
   const descPath = join(tmpDir, "descriptor.json");
   writeFileSync(descPath, JSON.stringify(ASTEROIDS_DESCRIPTOR, null, 2), "utf8");
 
@@ -400,7 +491,9 @@ async function testShippingReleaseAndPlayfieldProofs(tmpDir) {
     execFileSync(process.execPath, [BUNDLE_CLI, "--wasm", astWasmPath, "--wgsl", wgslPath, "--manifest", manifestPath, "--out", dirOut, "--json"], { encoding: "utf8" })
   );
   assert.equal(dirJson.mode, "directory");
-  for (const f of ["index.html", "app.wasm", "shader.wgsl", "manifest.json", "slime_host.mjs", "slime_app.mjs"]) {
+  assert.equal(dirJson.assets.renderer_js.raw_bytes, readFileSync(join(dirOut, "slime_renderer.mjs")).length);
+  assert.equal(dirJson.total.raw_bytes, Object.values(dirJson.assets).reduce((sum,asset) => sum + asset.raw_bytes, 0));
+  for (const f of ["index.html", "app.wasm", "shader.wgsl", "manifest.json", "slime_host.mjs", "slime_renderer.mjs", "slime_app.mjs"]) {
     assert.ok(existsSync(join(dirOut, f)), `missing ${f} in dev dir bundle`);
   }
 

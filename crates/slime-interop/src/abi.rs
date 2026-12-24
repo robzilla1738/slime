@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// Standardized Slime runtime trap codes (0..=10), kept in exact sync with
+/// Standardized Slime runtime trap codes (0..=17), kept in exact sync with
 /// `runtime/slime-rt-c/slime_rt.h` and `runtime/slime-rt-web/slime_host.mjs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -30,11 +30,25 @@ pub enum TrapCode {
     Exclusivity = 9,
     /// Misaligned memory or GPU buffer access.
     Alignment = 10,
+    /// Wrong table.
+    WrongTable = 11,
+    /// Generation exhausted.
+    GenerationExhausted = 12,
+    /// Invalid enum tag.
+    InvalidEnumTag = 13,
+    /// Missing capability.
+    MissingCapability = 14,
+    /// Invalid refinement.
+    InvalidRefinement = 15,
+    /// Allocation in no alloc.
+    AllocationInNoAlloc = 16,
+    /// World constraint.
+    WorldConstraint = 17,
 }
 
 impl TrapCode {
     /// All standardized trap codes in ascending discriminant order.
-    pub const ALL: [TrapCode; 11] = [
+    pub const ALL: [TrapCode; 18] = [
         TrapCode::Ok,
         TrapCode::Overflow,
         TrapCode::DivZero,
@@ -46,6 +60,13 @@ impl TrapCode {
         TrapCode::Unreachable,
         TrapCode::Exclusivity,
         TrapCode::Alignment,
+        TrapCode::WrongTable,
+        TrapCode::GenerationExhausted,
+        TrapCode::InvalidEnumTag,
+        TrapCode::MissingCapability,
+        TrapCode::InvalidRefinement,
+        TrapCode::AllocationInNoAlloc,
+        TrapCode::WorldConstraint,
     ];
 
     /// Symbolic uppercase name matching `SLIME_TRAP` in JS and `SlimeTrapCode` in C.
@@ -62,6 +83,13 @@ impl TrapCode {
             TrapCode::Unreachable => "UNREACHABLE",
             TrapCode::Exclusivity => "EXCLUSIVITY",
             TrapCode::Alignment => "ALIGNMENT",
+            TrapCode::WrongTable => "WRONG_TABLE",
+            TrapCode::GenerationExhausted => "GENERATION_EXHAUSTED",
+            TrapCode::InvalidEnumTag => "INVALID_ENUM_TAG",
+            TrapCode::MissingCapability => "MISSING_CAPABILITY",
+            TrapCode::InvalidRefinement => "INVALID_REFINEMENT",
+            TrapCode::AllocationInNoAlloc => "ALLOCATION_IN_NO_ALLOC",
+            TrapCode::WorldConstraint => "WORLD_CONSTRAINT",
         }
     }
 }
@@ -155,6 +183,8 @@ pub enum AbiType {
     Enum(EnumId),
     /// Fixed-length tuple `(T0, T1, ...)`.
     Tuple(Vec<AbiType>),
+    /// Fixed-size inline array, distinct from a borrowed slice descriptor.
+    Array(Box<AbiType>, usize),
     /// `Option<T>` (`uint8_t is_some` + aligned payload).
     Option(Box<AbiType>),
     /// `Result<T, E>` (`uint8_t is_ok` + aligned union payload).
@@ -626,7 +656,10 @@ impl ExportModule {
                 }
                 Ok(())
             }
-            AbiType::Option(inner) => self.validate_type(inner, false),
+            AbiType::Array(_, 0) => Err(AbiError::EmptyAggregate {
+                kind: "array", name: "[_; 0]".to_string(),
+            }),
+            AbiType::Array(inner, _) | AbiType::Option(inner) => self.validate_type(inner, false),
             AbiType::Result { ok, err } => {
                 self.validate_type(ok, true)?;
                 self.validate_type(err, true)
@@ -697,7 +730,7 @@ impl ExportModule {
                 }
                 Ok(())
             }
-            AbiType::Option(inner) => self.check_type_cycle(inner, visiting, visited),
+            AbiType::Array(inner, _) | AbiType::Option(inner) => self.check_type_cycle(inner, visiting, visited),
             AbiType::Result { ok, err } => {
                 self.check_type_cycle(ok, visiting, visited)?;
                 self.check_type_cycle(err, visiting, visited)
@@ -726,6 +759,10 @@ impl ExportModule {
             AbiType::Vec3 => TypeLayout::scalar(12, 4),
             AbiType::Vec4 => TypeLayout::scalar(16, 4),
             AbiType::Mat4 => TypeLayout::scalar(64, 4),
+            AbiType::Array(elem, len) => {
+                let l = self.layout_unchecked(elem, target);
+                TypeLayout::scalar(l.size.saturating_mul(*len), l.align)
+            }
             AbiType::Str | AbiType::Slice { .. } => {
                 let ptr_size = target.ptr_bytes;
                 let align = target.ptr_bytes;
@@ -958,7 +995,7 @@ impl ExportModule {
                     ordered.push(ty.clone());
                 }
             }
-            AbiType::Option(inner) => {
+            AbiType::Array(inner, _) | AbiType::Option(inner) => {
                 self.visit_helpers(inner, seen, ordered);
                 let key = self.mangle_type_name(ty);
                 if seen.insert(key, ()).is_none() {
@@ -1010,6 +1047,7 @@ impl ExportModule {
                 let parts: Vec<String> = elems.iter().map(|e| self.mangle_type_name(e)).collect();
                 format!("Tuple_{}", parts.join("_"))
             }
+            AbiType::Array(elem, len) => format!("Array_{len}_{}", self.mangle_type_name(elem)),
             AbiType::Option(inner) => format!("Option_{}", self.mangle_type_name(inner)),
             AbiType::Result { ok, err } => {
                 format!(
@@ -1064,7 +1102,7 @@ pub struct TypeLayout {
 }
 
 impl TypeLayout {
-    fn scalar(size: usize, align: usize) -> Self {
+    pub(crate) fn scalar(size: usize, align: usize) -> Self {
         Self {
             size,
             align,

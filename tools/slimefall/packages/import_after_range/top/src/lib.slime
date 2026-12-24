@@ -1,0 +1,9 @@
+use liba.{M}
+
+// `0u32 .. M` with spaces fails too. `0u32..(M)` works.
+@export("f")
+pub fn f(x: u32) -> u32 {
+    let mut n = 0u32
+    for i in 0u32..M { n += 1u32 }
+    n + x
+}

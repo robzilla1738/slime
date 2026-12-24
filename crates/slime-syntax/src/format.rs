@@ -730,6 +730,7 @@ impl Formatter {
                 pattern,
                 ty,
                 init,
+                else_branch,
             } => {
                 self.write_indent();
                 self.out.push_str(if *is_mut { "let mut " } else { "let " });
@@ -740,6 +741,10 @@ impl Formatter {
                 }
                 self.out.push_str(" = ");
                 self.fmt_expr(init, ExprCtx::Normal);
+                if let Some(fallback) = else_branch {
+                    self.out.push_str(" else ");
+                    self.fmt_block(fallback);
+                }
                 self.out.push('\n');
             }
             StmtKind::Assign { target, op, value } => {
@@ -924,11 +929,17 @@ impl Formatter {
             }
             ExprKind::Block(b) => self.fmt_block(b),
             ExprKind::If {
+                pattern,
                 cond,
                 then_branch,
                 else_branch,
             } => {
                 self.out.push_str("if ");
+                if let Some(pattern) = pattern {
+                    self.out.push_str("let ");
+                    self.fmt_pattern(pattern);
+                    self.out.push_str(" = ");
+                }
                 self.fmt_expr(cond, ExprCtx::NoStruct);
                 self.out.push(' ');
                 self.fmt_block(then_branch);
@@ -973,8 +984,13 @@ impl Formatter {
                 self.out.push(' ');
                 self.fmt_block(body);
             }
-            ExprKind::While { cond, body } => {
+            ExprKind::While { pattern, cond, body } => {
                 self.out.push_str("while ");
+                if let Some(pat) = pattern {
+                    self.out.push_str("let ");
+                    self.fmt_pattern(pat);
+                    self.out.push_str(" = ");
+                }
                 self.fmt_expr(cond, ExprCtx::NoStruct);
                 self.out.push(' ');
                 self.fmt_block(body);

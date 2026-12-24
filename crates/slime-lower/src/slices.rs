@@ -1,0 +1,309 @@
+//! Borrowed views use wide indices until the bounds check, even on wasm32.
+use super::*;
+
+impl MirLowerCtx<'_> {
+    fn wide_index(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> Operand {
+        let index = self.lower_expr(bc, expr);
+        match self.operand_ty(&bc.func, &index) {
+            Type::U64 => bc.value(Type::U64, Rvalue::Use(index), span),
+            _ => emit_cast(bc, CastKind::U32ToU64, index, Type::U64, span),
+        }
+    }
+
+    pub(super) fn slice_source(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        span: MirSpan,
+    ) -> Place {
+        self.lower_place(bc, base).unwrap_or_else(|| {
+            let data = self.lower_expr(bc, base);
+            let tmp = bc.new_temp(self.operand_ty(&bc.func, &data), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Use(data),
+                span,
+            });
+            Place::local(tmp)
+        })
+    }
+
+    pub(super) fn lower_range_view(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        index: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        let HirExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } = &index.kind
+        else {
+            unreachable!()
+        };
+        let place = self.slice_source(bc, base, span);
+        let (Type::Array(elem, _) | Type::Slice { elem, .. }) = self.place_ty(&bc.func, &place)
+        else {
+            unreachable!("checked slice source")
+        };
+        let start = start
+            .as_ref()
+            .map_or(Operand::Const(ConstValue::U64(0)), |x| {
+                self.wide_index(bc, x, span)
+            });
+        let mut end = match end {
+            Some(x) => self.wide_index(bc, x, span),
+            None => slice_len(bc, &place, span),
+        };
+        if *inclusive {
+            let len = slice_len(bc, &place, span);
+            let valid = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Lt,
+                    lhs: end.clone(),
+                    rhs: len,
+                },
+                span,
+            );
+            bc.emit(Statement::Assert {
+                cond: valid,
+                code: TrapCode::OutOfBounds,
+                span,
+            });
+            end = bc.value(
+                Type::U64,
+                Rvalue::BinaryOp {
+                    op: BinOp::CheckedAdd,
+                    lhs: end,
+                    rhs: Operand::Const(ConstValue::U64(1)),
+                },
+                span,
+            );
+        }
+        bc.value(
+            Type::Slice {
+                elem,
+                mutable: false,
+            },
+            Rvalue::Subslice {
+                place,
+                start,
+                end,
+                mutable: false,
+            },
+            span,
+        )
+    }
+
+    pub(super) fn lower_checked_slice_access(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        elem: Type,
+        method: &str,
+        index: &HirExpr,
+        span: MirSpan,
+    ) -> Operand {
+        let at = self.wide_index(bc, index, span);
+        let len = slice_len(bc, &place, span);
+        let get = method == "get";
+        let mutable = method == "split_at_mut";
+        let view = Type::Slice {
+            elem: Box::new(elem.clone()),
+            mutable,
+        };
+        let payload = if get {
+            elem
+        } else {
+            Type::Tuple(vec![view.clone(), view.clone()])
+        };
+        let enum_id = self.ensure_option_enum(payload.clone());
+        let out = bc.new_temp(Type::Enum(enum_id), span);
+        let cond = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: if get { BinOp::Lt } else { BinOp::Le },
+                lhs: at.clone(),
+                rhs: len.clone(),
+            },
+            span,
+        );
+        let some = bc.func.add_block();
+        let none = bc.func.add_block();
+        let join = bc.func.add_block();
+        bc.func
+            .block_mut(bc.cur_block)
+            .set_term(Terminator::Branch {
+                cond,
+                then_block: some,
+                else_block: none,
+                span,
+            });
+        bc.cur_block = some;
+        let value = if get {
+            let i = bc.new_temp(Type::U64, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(i),
+                rvalue: Rvalue::Use(at),
+                span,
+            });
+            Operand::Copy(place.index(i))
+        } else {
+            let mut halves = Vec::with_capacity(2);
+            for (start, end) in [(Operand::Const(ConstValue::U64(0)), at.clone()), (at, len)] {
+                let half = bc.new_temp(view.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(half),
+                    rvalue: Rvalue::Subslice {
+                        place: place.clone(),
+                        start,
+                        end,
+                        mutable,
+                    },
+                    span,
+                });
+                halves.push(self.read_place_op(&bc.func, Place::local(half)));
+            }
+            let pair = bc.new_temp(payload, span);
+            bc.emit(Statement::Assign {
+                place: Place::local(pair),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    operands: halves,
+                },
+                span,
+            });
+            self.read_place_op(&bc.func, Place::local(pair))
+        };
+        for (block, variant, operands) in [(some, 1, vec![value]), (none, 0, vec![])] {
+            bc.cur_block = block;
+            bc.emit(Statement::Assign {
+                place: Place::local(out),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Enum { enum_id, variant },
+                    operands,
+                },
+                span,
+            });
+            bc.func.block_mut(block).set_term(Terminator::Goto(join));
+        }
+        bc.cur_block = join;
+        self.read_place_op(&bc.func, Place::local(out))
+    }
+}
+
+fn slice_len(bc: &mut BodyCtx, place: &Place, span: MirSpan) -> Operand {
+    let len = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
+    emit_cast(bc, CastKind::U32ToU64, len, Type::U64, span)
+}
+
+impl MirLowerCtx<'_> {
+    pub(super) fn lower_slice_write(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        elem: Type,
+        method: &str,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) {
+        if method == "swap" {
+            let mut indexed = |arg: &HirCallArg| {
+                let index = self.wide_index(bc, &arg.value, span);
+                let slot = bc.new_temp(Type::U64, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(slot),
+                    rvalue: Rvalue::Use(index),
+                    span,
+                });
+                place.clone().index(slot)
+            };
+            let left = indexed(&args[0]);
+            let right = indexed(&args[1]);
+            let old = bc.value(elem, Rvalue::Use(Operand::Copy(left.clone())), span);
+            bc.emit(Statement::Assign {
+                place: left,
+                rvalue: Rvalue::Use(Operand::Copy(right.clone())),
+                span,
+            });
+            bc.emit(Statement::Assign {
+                place: right,
+                rvalue: Rvalue::Use(old),
+                span,
+            });
+            return;
+        }
+        let arg = &args[0].value;
+        let len = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
+        let i = bc.new_temp(Type::U32, span);
+        let value = if method == "copy_from" {
+            let source = self.slice_source(bc, arg, span);
+            let n = bc.value(Type::U32, Rvalue::Len(source.clone()), span);
+            let equal = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Eq,
+                    lhs: len.clone(),
+                    rhs: n,
+                },
+                span,
+            );
+            bc.emit(Statement::Assert {
+                cond: equal,
+                code: TrapCode::OutOfBounds,
+                span,
+            });
+            Operand::Copy(source.index(i))
+        } else {
+            let input = self.lower_expr(bc, arg);
+            bc.value(elem, Rvalue::Use(input), span)
+        };
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+            span,
+        });
+        let head = bc.func.add_block();
+        let body = bc.func.add_block();
+        let done = bc.func.add_block();
+        bc.func
+            .block_mut(bc.cur_block)
+            .set_term(Terminator::Goto(head));
+        bc.cur_block = head;
+        let cond = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Lt,
+                lhs: Operand::copy_local(i),
+                rhs: len,
+            },
+            span,
+        );
+        bc.func.block_mut(head).set_term(Terminator::Branch {
+            cond,
+            then_block: body,
+            else_block: done,
+            span,
+        });
+        bc.cur_block = body;
+        bc.emit(Statement::Assign {
+            place: place.index(i),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(i),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+            span,
+        });
+        bc.func.block_mut(body).set_term(Terminator::Goto(head));
+        bc.cur_block = done;
+    }
+}

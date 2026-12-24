@@ -1,0 +1,8 @@
+// finding 15
+// expect f(3) = 1
+@copy enum E { A, B }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ E.B.to_u32()
+}
+test "v" { assert(f(3u32) == 1u32) }

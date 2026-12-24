@@ -375,6 +375,8 @@ pub enum GpuStage {
 /// Function parameter definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuParam {
+    /// A helper parameter borrowed from function-local storage.
+    pub mutable: bool,
     /// Parameter name.
     pub name: String,
     /// Parameter type.
@@ -621,6 +623,8 @@ pub enum GpuPlaceProj {
 /// Root storage for an assignment target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPlaceRoot {
+    /// A mutable pointer parameter of a GPU helper.
+    Param(u32),
     /// Mutable local variable declared in the current function.
     Local(u32),
     /// Writable `@storage(read_write)` buffer global.

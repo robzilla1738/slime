@@ -594,3 +594,45 @@ fn binary_budgets_apply_to_build_size_diff_and_ledger() {
     }
     fs::remove_dir_all(tmp).expect("cleanup");
 }
+
+#[test]
+fn c_slice_headers_and_narrow_storage_match_the_linked_library() {
+    let tmp = unique_tmp("c_views");
+    let source = repo_root().join("crates/slime-cli/tests/fixtures/views.slime");
+    let build = run_slime(&[
+        "build", source.to_str().expect("source"), "--lib", "--target", "c",
+        "--release", "--out", tmp.to_str().expect("out"),
+    ], None);
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    fs::write(tmp.join("host.c"), r#"
+#include "views.h"
+#include <assert.h>
+int main(void) {
+    Px pixels[2] = {{1,2,3},{1,2,3}};
+    assert(local_view() == 10);
+    SlimeStr hello = greeting();
+    assert(hello.len == 6 && (unsigned char)hello.ptr[2] == 0xa9);
+    assert(is_greeting(hello) && classify(hello) == 1);
+    assert(empty().len == 0 && classify(empty()) == 2);
+    SlimeStr foreign = {"h\xc3\xa9llo",6};
+    assert(classify(foreign) == 1 && byte_at(foreign,1) == 0xc3);
+    assert(classify((SlimeStr){"hallo!",6}) == 3);
+    assert(total((SlimeSlice_Px){pixels,2}) == 642);
+    uint32_t words[4] = {0};
+    fill((SlimeMutSlice_U32){words,4},7);
+    for (int i = 0; i < 4; ++i) assert(words[i] == 7);
+    _Alignas(4) uint8_t bytes[] = {99,1,2,3,255};
+    assert(sum((SlimeSlice_U8){bytes+1,4}) == 261);
+    int16_t values[] = {55,-512,256,33};
+    swap((SlimeMutSlice_I16){values+1,2});
+    assert(values[0]==55 && values[1]==256 && values[2]==-512 && values[3]==33);
+    return 0;
+}
+"#).expect("write host");
+    let link = Command::new("clang").current_dir(&tmp)
+        .args(["-std=c11","-Wall","-Werror","host.c","libviews.a","-o","probe"])
+        .output().expect("compile C consumer");
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    assert!(Command::new(tmp.join("probe")).status().expect("run C consumer").success());
+    fs::remove_dir_all(tmp).expect("cleanup");
+}

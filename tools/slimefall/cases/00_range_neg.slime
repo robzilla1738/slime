@@ -1,0 +1,6 @@
+// finding none: this works today, keep it working
+// expect f(3) = 6
+@export("f") pub fn f(i: u32) -> u32 { let mut n = 0u32
+ for k in -3i32..3i32 { n += 1u32 }
+ n }
+test "v" { assert f(3u32) == 6u32 }

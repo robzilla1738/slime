@@ -97,6 +97,16 @@ async function testMinimalEmbedded(tmpDir) {
   const b2 = host.memory.slabAlloc(24, 8);
   assert.equal(b2, b1, "slab allocator should reuse freed size-class block");
 
+  assert.throws(() => host.memory.reset(), SlimeTrapError);
+  host.memory.slabFree(b2, 24, 8);
+  assert.throws(() => host.memory.slabFree(b2, 24, 8), SlimeTrapError);
+  const aligned = host.memory.slabAlloc(24, 32);
+  assert.equal(aligned % 32, 0);
+  host.memory.slabFree(aligned, 24, 32);
+  host.memory.reset(mark);
+  host.memory.alloc(64);
+  assert.ok(host.memory.slabAlloc(24, 8) >= mark+64, "reset must invalidate slab freelists");
+
   // Memory growth should not break subsequent views or bump allocations.
   const prevBytes = host.memory.byteLength;
   const bigPtr = host.memory.alloc(prevBytes, 16);

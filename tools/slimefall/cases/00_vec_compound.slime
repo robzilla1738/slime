@@ -1,0 +1,7 @@
+// finding none: this works today, keep it working
+// expect f(3) = 6
+@export("f") pub fn f(i: u32) -> u32 { let mut v = vec3(1.0, 1.0, 1.0)
+ v += vec3(1.0, 1.0, 1.0)
+ v *= 1.0
+ (v.x + v.y + v.z).round_i32().to_u32() }
+test "v" { assert f(3u32) == 6u32 }

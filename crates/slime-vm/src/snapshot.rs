@@ -191,7 +191,7 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
             }
         }
         // Refs and Func pointers cannot appear inside a canonical @world snapshot.
-        Value::Ref(_) | Value::Func(_) => return Err(TrapCode::WorldConstraint),
+        Value::Ref(_) | Value::Slice { .. } | Value::Func(_) => return Err(TrapCode::WorldConstraint),
     }
     Ok(())
 }

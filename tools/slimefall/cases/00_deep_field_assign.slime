@@ -1,0 +1,8 @@
+// finding none: this works today, keep it working
+// expect f(3) = 5
+@copy struct Q { a: [u32; 3] }
+@copy struct P { q: [Q; 2] }
+@export("f") pub fn f(i: u32) -> u32 { let mut p = P { q: [Q { a: [0u32; 3] }; 2] }
+ p.q[1usize].a[2usize] = 5u32
+ p.q[1usize].a[2usize] }
+test "v" { assert f(3u32) == 5u32 }

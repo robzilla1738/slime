@@ -1,0 +1,22 @@
+// works today
+// expect f(3) = 6
+// shader text /length/
+@copy
+struct P { at: vec3, r: f32 }
+
+@no_alloc
+fn near(p: P, d: f32) -> bool { abs(p.at.len() - p.r - exp(0.0) - 0.5) < 0.001 && clamp(d, 0.0, 1.0) == 1.0 && p.at.zyx.z == 1.0 }
+
+@no_alloc @export("f")
+pub fn f(x: u32) -> u32 {
+    let p = P { at: vec3(1.0, 2.0, 2.0), r: 1.5 }
+    let mut n = x
+    if near(p, 1.4) { n = 6u32 } else { n = 1u32 }
+    n
+}
+
+@gpu(compute)
+@workgroup_size(1)
+fn on_gpu(@storage(read_write) out: [u32]) { out[0u32] = f(3u32) }
+
+test "same on the CPU" { assert f(3u32) == 6u32 }

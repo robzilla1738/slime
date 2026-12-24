@@ -92,11 +92,13 @@ fn make_particle_arena_graphics_module() -> (GpuModule, GpuFuncId, GpuFuncId) {
         name: "fade_color".into(),
         params: vec![
             GpuParam {
+                mutable: false,
                 name: "color".into(),
                 ty: GpuType::vec4(),
                 binding: None,
             },
             GpuParam {
+                mutable: false,
                 name: "opacity".into(),
                 ty: GpuType::f32(),
                 binding: None,
@@ -140,21 +142,25 @@ fn make_particle_arena_graphics_module() -> (GpuModule, GpuFuncId, GpuFuncId) {
         name: "particle_vert".into(),
         params: vec![
             GpuParam {
+                mutable: false,
                 name: "p_pos".into(),
                 ty: GpuType::vec2(),
                 binding: Some(GpuIoBinding::Location(0)),
             },
             GpuParam {
+                mutable: false,
                 name: "p_life".into(),
                 ty: GpuType::f32(),
                 binding: Some(GpuIoBinding::Location(1)),
             },
             GpuParam {
+                mutable: false,
                 name: "p_color".into(),
                 ty: GpuType::vec4(),
                 binding: Some(GpuIoBinding::Location(2)),
             },
             GpuParam {
+                mutable: false,
                 name: "vi".into(),
                 ty: GpuType::u32(),
                 binding: Some(GpuIoBinding::Builtin(GpuBuiltin::VertexIndex)),
@@ -282,6 +288,7 @@ fn make_particle_arena_graphics_module() -> (GpuModule, GpuFuncId, GpuFuncId) {
     let frag_id = m.add_function(GpuFunction {
         name: "particle_frag".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "input".into(),
             ty: GpuType::Struct(varying_ty),
             binding: None,
@@ -515,6 +522,7 @@ fn compute_advect_particles_emits_all_four_backends() {
     m.add_function(GpuFunction {
         name: "advect_particles".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "gid".into(),
             ty: GpuType::vec3u(),
             binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
@@ -610,6 +618,7 @@ fn compute_control_flow_math_and_mat2_storage() {
     m.add_function(GpuFunction {
         name: "kernel_math".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "gid".into(),
             ty: GpuType::vec3u(),
             binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
@@ -753,6 +762,7 @@ fn negative_validation_rejects_illegal_gpu_programs() {
     rec.add_function(GpuFunction {
         name: "self_rec".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "x".into(),
             ty: GpuType::f32(),
             binding: None,
@@ -939,6 +949,7 @@ fn negative_validation_rejects_illegal_gpu_programs() {
     let fid = stage.add_function(GpuFunction {
         name: "fs".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "uv".into(),
             ty: GpuType::vec4(),
             binding: Some(GpuIoBinding::Location(0)),
@@ -1063,6 +1074,7 @@ fn mat2_uniform_dual_layout_and_direct_lower_safety() {
     m.add_function(GpuFunction {
         name: "apply_xform".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "gid".into(),
             ty: GpuType::vec3u(),
             binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
@@ -1244,6 +1256,7 @@ fn external_spirv_val_validates_graphics_and_compute_shaders() {
     cm.add_function(GpuFunction {
         name: "double_elems".into(),
         params: vec![GpuParam {
+            mutable: false,
             name: "gid".into(),
             ty: GpuType::vec3u(),
             binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),

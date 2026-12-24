@@ -558,6 +558,7 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
             pattern,
             ty,
             init,
+            else_branch,
         } => {
             h.write_u64(1);
             h.write_bool(*is_mut);
@@ -569,6 +570,10 @@ fn hash_stmt(h: &mut Hasher, hir: &HirModule, s: &HirStmt) {
                 h.write_bool(false);
             }
             hash_expr(h, hir, init);
+            if let Some(fallback) = else_branch {
+                h.write_bool(true);
+                hash_block(h, hir, fallback);
+            }
         }
         HirStmtKind::Assign { target, op, value } => {
             h.write_u64(2);

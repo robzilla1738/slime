@@ -1,0 +1,10 @@
+// finding 11
+// expect f(3) = 3
+fn g(mut a: u32, b: u32) { a += b }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let mut a = [1u32, 2u32]
+ g(mut a[0usize], a[1usize])
+ a[0usize]
+}
+test "v" { assert(f(3u32) == 3u32) }

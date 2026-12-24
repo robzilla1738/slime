@@ -1,0 +1,7 @@
+// finding 1
+// expect f(3) = 0
+@export("f")
+pub fn f(i: u32) -> u32 {
+ match i { 9u32 | 37u32 => 1u32, _ => 0u32 }
+}
+test "v" { assert(f(3u32) == 0u32) }

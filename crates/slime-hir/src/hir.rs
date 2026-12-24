@@ -72,6 +72,8 @@ pub enum BuiltinSym {
     Mat4,
 
     // Built-in generic & collection types
+    /// `Range<T>`
+    Range,
     /// `Option<T>`
     Option,
     /// `Result<T, E>`
@@ -168,6 +170,8 @@ pub enum BuiltinSym {
     FnExp,
     /// `log(x)`
     FnLog,
+    /// `normalize(x)`
+    FnNormalize,
     /// `dot(a, b)`
     FnDot,
     /// `cross(a, b)`
@@ -218,6 +222,7 @@ impl BuiltinSym {
             "mat2" => Self::Mat2,
             "mat3" => Self::Mat3,
             "mat4" => Self::Mat4,
+            "Range" => Self::Range,
             "Option" => Self::Option,
             "Result" => Self::Result,
             "Vec" => Self::Vec,
@@ -264,6 +269,7 @@ impl BuiltinSym {
             "pow" => Self::FnPow,
             "exp" => Self::FnExp,
             "log" => Self::FnLog,
+            "normalize" => Self::FnNormalize,
             "dot" => Self::FnDot,
             "cross" => Self::FnCross,
             "lerp" | "mix" => Self::FnLerp,
@@ -751,6 +757,8 @@ pub struct HirTypeAlias {
 /// Resolved constant declaration.
 #[derive(Clone, Debug)]
 pub struct HirConst {
+    /// Folded integer initializer with checked intermediate values.
+    pub integer: Option<i128>,
     /// Definition ID.
     pub def_id: DefId,
     /// Name.
@@ -815,6 +823,8 @@ pub enum HirStmtKind {
         ty: Option<HirType>,
         /// Initializer expression.
         init: HirExpr,
+        /// Diverging fallback on pattern mismatch.
+        else_branch: Option<Box<HirBlock>>,
     },
     /// Assignment or compound assignment.
     Assign {

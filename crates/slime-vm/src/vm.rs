@@ -70,6 +70,7 @@ pub struct Vm<'m> {
     pub free_count: u64,
     pub drop_count: u64,
     frames: Vec<Frame>,
+    literals: HashMap<&'m [u8], std::sync::Arc<[u8]>>,
     temp_cells: HashMap<u64, Value>,
     next_temp_id: u64,
     heap_cells: HashMap<u64, Value>,
@@ -83,7 +84,14 @@ impl<'m> Vm<'m> {
 
     pub fn with_config(module: &'m Module, config: VmConfig) -> Self {
         let globals = module.globals.iter().map(|g| const_to_value(&g.init)).collect();
+        let mut literals = HashMap::new();
+        for stmt in module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.stmts) {
+            if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
+                literals.entry(bytes.as_slice()).or_insert_with(|| std::sync::Arc::from(bytes.as_slice()));
+            }
+        }
         Self {
+            literals,
             module,
             config,
             globals,
@@ -259,12 +267,12 @@ impl<'m> Vm<'m> {
             let block = &func.blocks[block_id.index()];
 
             if stmt_idx < block.stmts.len() {
-                let stmt = block.stmts[stmt_idx].clone();
+                let stmt = &block.stmts[stmt_idx];
                 self.frames[frame_idx].stmt_idx += 1;
-                self.exec_stmt(frame_idx, &stmt, caps, tracer)?;
+                self.exec_stmt(frame_idx, stmt, caps, tracer)?;
             } else {
-                let term = block.terminator.clone();
-                if let Some(ret_val) = self.exec_term(frame_idx, &term, caps, tracer)?
+                let term = &block.terminator;
+                if let Some(ret_val) = self.exec_term(frame_idx, term, caps, tracer)?
                 {
                     if self.frames.len() == target_depth {
                         return Ok(ret_val);
@@ -738,13 +746,40 @@ impl<'m> Vm<'m> {
                     _ => Err(VmError::Runtime("EnumTag on non-enum".into())),
                 }
             }
-            Rvalue::Len(place) => {
-                let v = self.read_place(frame_idx, place, span)?;
-                match v {
-                    Value::Array(a) => Ok(Value::U32(a.len() as u32)),
-                    Value::Table(t) => Ok(Value::U32(t.len())),
-                    _ => Err(VmError::Runtime("Len on unsupported value".into())),
+            Rvalue::StaticBytes(bytes) => Ok(Value::Slice {
+                target: RefTarget::StaticBytes {
+                    bytes: self.literals[bytes.as_slice()].clone(),
+                    steps: Vec::new(),
+                },
+                start: 0,
+                len: bytes.len(),
+            }),
+            Rvalue::Subslice { place, start, end, .. } => {
+                let target = self.make_ref_target(frame_idx, place, span)?;
+                let (backing, offset, len) = self.slice_window(&target, span)?;
+                let target = backing.unwrap_or(target);
+                let (Value::U64(lo), Value::U64(hi)) = (
+                    self.eval_operand(frame_idx, start, span)?,
+                    self.eval_operand(frame_idx, end, span)?,
+                ) else {
+                    return Err(VmError::Runtime("expected u64 slice bounds".into()));
+                };
+                if lo > hi || hi > len as u64 {
+                    return Err(trap(TrapCode::OutOfBounds, "invalid slice range", span));
                 }
+                Ok(Value::Slice { target, start: offset + lo as usize, len: (hi - lo) as usize })
+            }
+            Rvalue::Len(place) => {
+                let target = self.make_ref_target(frame_idx, place, span)?;
+                self.inspect_target(&target, span, |root, path| {
+                    let len = match step_ref(root, path, span)? {
+                        Value::Array(a) => a.len(),
+                        Value::Slice { len, .. } => *len,
+                        Value::Table(t) => t.len() as usize,
+                        _ => return Err(VmError::Runtime("Len on unsupported value".into())),
+                    };
+                    Ok(Value::U32(len as u32))
+                })
             }
             Rvalue::ReadGlobal(gid) => self
                 .globals
@@ -964,37 +999,40 @@ impl<'m> Vm<'m> {
         place: &Place,
         span: Span,
     ) -> Result<RefTarget, VmError> {
-        if let Some(dpos) = place.projections.iter().position(|p| matches!(p, Projection::Deref)) {
-            if dpos != 0 {
-                return Err(VmError::Runtime("nested Deref not yet supported".into()));
+        let frame = &self.frames[frame_idx];
+        let decl = &self.module.functions[frame.func_id.index()].locals[place.local.index()];
+        let (mut target, ty, projections) = match place.projections.split_first() {
+            Some((Projection::Deref, rest)) => {
+                let (Some(Value::Ref(target)), Type::Ref { inner, .. }) =
+                    (&frame.locals[place.local.index()], &decl.ty)
+                else {
+                    return Err(VmError::Runtime("cannot deref non-ref".into()));
+                };
+                (target.clone(), inner.as_ref(), rest)
             }
-            let base = self.frames[frame_idx].locals[place.local.index()]
-                .as_ref()
-                .ok_or_else(|| VmError::Runtime("deref of uninit local".into()))?;
-            let tail = self.eval_steps(frame_idx, &place.projections[1..], span)?;
-            match base {
-                Value::Ref(rt) => {
-                    let mut rt = rt.clone();
-                    match &mut rt {
-                        RefTarget::Local { steps, .. }
-                        | RefTarget::TableRow {
-                            row_steps: steps, ..
-                        }
-                        | RefTarget::Temp { steps, .. }
-                        | RefTarget::Heap { steps, .. } => steps.extend(tail),
+            _ => (RefTarget::Local { frame: frame_idx, local: place.local.0, steps: Vec::new() },
+                &decl.ty, place.projections.as_slice()),
+        };
+        let mut tail = self.eval_steps(frame_idx, projections, span)?;
+        if ty.is_slice() {
+            if let Some(RefStep::Index(index)) = tail.first_mut() {
+                if let (Some(storage), start, len) = self.slice_window(&target, span)? {
+                    if *index >= len {
+                        return Err(trap(TrapCode::OutOfBounds, "slice index out of bounds", span));
                     }
-                    Ok(rt)
+                    *index += start;
+                    target = storage;
                 }
-                _ => Err(VmError::Runtime("cannot deref non-ref".into())),
             }
-        } else {
-            let steps = self.eval_steps(frame_idx, &place.projections, span)?;
-            Ok(RefTarget::Local {
-                frame: frame_idx,
-                local: place.local.0,
-                steps,
-            })
         }
+        match &mut target {
+            RefTarget::StaticBytes { steps, .. }
+            | RefTarget::Local { steps, .. }
+            | RefTarget::TableRow { row_steps: steps, .. }
+            | RefTarget::Temp { steps, .. }
+            | RefTarget::Heap { steps, .. } => steps.extend(tail),
+        }
+        Ok(target)
     }
 
     fn resolve_table_root(
@@ -1020,7 +1058,32 @@ impl<'m> Vm<'m> {
     }
 
     fn read_ref_target(&self, rt: &RefTarget, span: Span) -> Result<Value, VmError> {
+        self.inspect_target(rt, span, |root, path| step_read(root, path, span))
+    }
+
+    // Taking a view or inspecting its bounds must never clone the backing array.
+    fn slice_window(&self, rt: &RefTarget, span: Span) -> Result<(Option<RefTarget>, usize, usize), VmError> {
+        self.inspect_target(rt, span, |root, path| match step_ref(root, path, span)? {
+            Value::Array(a) => Ok((None, 0, a.len())),
+            Value::Slice { target, start, len } => Ok((Some(target.clone()), *start, *len)),
+            _ => Err(VmError::Runtime("expected array or slice".into())),
+        })
+    }
+
+    fn inspect_target<T>(
+        &self,
+        rt: &RefTarget,
+        span: Span,
+        inspect: impl FnOnce(&Value, &[RefStep]) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
         match rt {
+            RefTarget::StaticBytes { bytes, steps } => {
+                let [RefStep::Index(i)] = steps.as_slice() else {
+                    return Err(VmError::Runtime("expected a string byte index".into()));
+                };
+                let byte = bytes.get(*i).ok_or_else(|| trap(TrapCode::OutOfBounds, "string index", span))?;
+                inspect(&Value::U32(u32::from(*byte)), &[])
+            }
             RefTarget::Local {
                 frame,
                 local,
@@ -1029,7 +1092,7 @@ impl<'m> Vm<'m> {
                 let root = self.frames[*frame].locals[*local as usize]
                     .as_ref()
                     .ok_or_else(|| VmError::Runtime("read of uninitialized/moved local".into()))?;
-                step_read(root, steps, span)
+                inspect(root, steps)
             }
             RefTarget::Temp { id, steps } => {
                 let root = self
@@ -1040,7 +1103,7 @@ impl<'m> Vm<'m> {
                         message: "temp cell expired".into(),
                         span,
                     })?;
-                step_read(root, steps, span)
+                inspect(root, steps)
             }
             RefTarget::Heap { alloc_id, steps } => {
                 let root = self.heap_cells.get(alloc_id).ok_or_else(|| VmError::Trap {
@@ -1048,7 +1111,7 @@ impl<'m> Vm<'m> {
                     message: "heap allocation already dropped".into(),
                     span,
                 })?;
-                step_read(root, steps, span)
+                inspect(root, steps)
             }
             RefTarget::TableRow {
                 frame,
@@ -1064,8 +1127,8 @@ impl<'m> Vm<'m> {
                         message: "table missing".into(),
                         span,
                     })?;
-                let tbl_val = step_read(root, table_steps, span)?;
-                let Value::Table(ref tbl) = tbl_val else {
+                let tbl_val = step_ref(root, table_steps, span)?;
+                let Value::Table(tbl) = tbl_val else {
                     return Err(VmError::Runtime("expected table".into()));
                 };
                 let entry = tbl.slots.get(*slot as usize).ok_or_else(|| VmError::Trap {
@@ -1081,7 +1144,7 @@ impl<'m> Vm<'m> {
                     });
                 }
                 let row = tbl.read_row(entry.dense_idx as usize);
-                step_read(&row, row_steps, span)
+                inspect(&row, row_steps)
             }
         }
     }
@@ -1105,6 +1168,7 @@ impl<'m> Vm<'m> {
             None
         };
         match &rt {
+            RefTarget::StaticBytes { .. } => return Err(trap(TrapCode::AliasedPairMut, "immutable string", span)),
             RefTarget::Local {
                 frame,
                 local,
@@ -1893,6 +1957,12 @@ fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
         (UnOp::FCos, Value::F64(x)) => Value::F64(x.cos()),
         (UnOp::FNeg, Value::F64(x)) => Value::F64(-x),
         (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+        (UnOp::CountOnes, Value::U32(x)) => Value::U32(x.count_ones()),
+        (UnOp::LeadingZeros, Value::U32(x)) => Value::U32(x.leading_zeros()),
+        (UnOp::TrailingZeros, Value::U32(x)) => Value::U32(x.trailing_zeros()),
+        (UnOp::CountOnes, Value::U64(x)) => Value::U64(x.count_ones().into()),
+        (UnOp::LeadingZeros, Value::U64(x)) => Value::U64(x.leading_zeros().into()),
+        (UnOp::TrailingZeros, Value::U64(x)) => Value::U64(x.trailing_zeros().into()),
         (UnOp::BitNot, Value::I32(x)) => Value::I32(!x),
         (UnOp::BitNot, Value::I64(x)) => Value::I64(!x),
         (UnOp::BitNot, Value::U32(x)) => Value::U32(!x),
@@ -1967,6 +2037,10 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
             }
             Value::I64(x.trunc() as i64)
         }
+        (CastKind::I64ToU64Wrap, Value::I64(x)) => Value::U64(x as u64),
+        (CastKind::U64ToI64Wrap, Value::U64(x)) => Value::I64(x as i64),
+        (CastKind::F32ToBits, Value::F32(x)) => Value::U32(x.to_bits()),
+        (CastKind::F64ToBits, Value::F64(x)) => Value::U64(x.to_bits()),
         (CastKind::BoolToU32, Value::Bool(b)) => Value::U32(b as u32),
         (CastKind::U32ToBool, Value::U32(x)) => Value::Bool(x != 0),
         _ => return Err(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span))),

@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Definition-addressed incremental query engine and semantic index for Slime."
 
 [dependencies]
+slime-lower = { path = "../slime-lower" }
 slime-diagnostics = { path = "../slime-diagnostics" }
 slime-syntax = { path = "../slime-syntax" }
 slime-hir = { path = "../slime-hir" }

@@ -2,7 +2,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
 
 const K: [u32; 64] = [
     0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
@@ -109,14 +110,14 @@ pub fn hash_package_dir(pkg_root: &Path) -> Result<String, String> {
     } else {
         None
     };
-    hash_sources(pkg_root, bytes.as_deref(), None).map(|(digest, _)| digest)
+    hash_sources(pkg_root, bytes.as_deref(), false).map(|(digest, _)| digest)
 }
 
 pub(crate) fn hash_sources(
     root: &Path,
     manifest: Option<&[u8]>,
-    entry: Option<&Path>,
-) -> Result<(String, Option<String>), String> {
+    snapshot: bool,
+) -> Result<(String, BTreeMap<PathBuf, String>), String> {
     let mut files = Vec::new();
     collect_slime_files(root, root, &mut files)?;
     files.sort();
@@ -132,18 +133,18 @@ pub(crate) fn hash_sources(
     if let Some(bytes) = manifest {
         append("slime.toml", bytes);
     }
-    let mut source = None;
+    let mut sources = BTreeMap::new();
     for rel in files {
         let full = root.join(&rel);
         let bytes = fs::read(&full)
             .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
         append(&rel, &bytes);
-        if entry == Some(full.as_path()) {
-            source = Some(String::from_utf8(bytes)
+        if snapshot {
+            sources.insert(full, String::from_utf8(bytes)
                 .map_err(|e| format!("invalid UTF-8 in `{rel}`: {e}"))?);
         }
     }
-    Ok((sha256_hex(&buf), source))
+    Ok((sha256_hex(&buf), sources))
 }
 
 pub(crate) fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {

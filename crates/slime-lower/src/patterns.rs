@@ -1,0 +1,474 @@
+use super::*;
+
+impl BodyCtx {
+    /// Continue in a fresh block only when the condition holds.
+    fn require(&mut self, cond: Operand, fail: BlockId, span: MirSpan) {
+        let pass = self.func.add_block();
+        self.func
+            .block_mut(self.cur_block)
+            .set_term(Terminator::Branch {
+                cond,
+                then_block: pass,
+                else_block: fail,
+                span,
+            });
+        self.cur_block = pass;
+    }
+
+    pub(super) fn compare(&mut self, lhs: Operand, op: BinOp, rhs: Operand, fail: BlockId, span: MirSpan) {
+        let test = self.value(Type::Bool, Rvalue::BinaryOp { op, lhs, rhs }, span);
+        self.require(test, fail, span);
+    }
+}
+
+impl MirLowerCtx<'_> {
+    pub(super) fn pattern_error(&mut self, pat: &HirPattern, reason: &str) {
+        self.diagnostics.push(
+            Diagnostic::error(reason)
+                .with_code("E0320")
+                .with_primary(pat.span, "cannot lower this pattern"),
+        );
+    }
+
+    pub(super) fn require_pattern(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        ty: &Type,
+        pat: &HirPattern,
+        fail: BlockId,
+    ) {
+        use HirPatternKind as P;
+        let span = Self::mir_span(pat.span);
+        match &pat.kind {
+            P::Wildcard
+            | P::Binding {
+                subpattern: None, ..
+            } => {}
+            P::Error => self.pattern_error(pat, "invalid pattern"),
+            P::Binding {
+                subpattern: Some(inner),
+                ..
+            } => self.require_pattern(bc, place, ty, inner, fail),
+            P::Or(alts) => {
+                let pass = bc.func.add_block();
+                let mut names = Vec::new();
+                collect_pattern_locals(pat, &mut names);
+                let selector = (!names.is_empty()).then(|| bc.new_temp(Type::U32, span));
+                if let Some(id) = selector {
+                    bc.selectors.insert(pat.id, id);
+                }
+                for (i, alt) in alts.iter().enumerate() {
+                    let next = if i + 1 == alts.len() {
+                        fail
+                    } else {
+                        bc.func.add_block()
+                    };
+                    self.require_pattern(bc, place.clone(), ty, alt, next);
+                    if let Some(id) = selector {
+                        bc.emit(Statement::Assign {
+                            place: Place::local(id),
+                            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i as u32))),
+                            span,
+                        });
+                    }
+                    bc.func
+                        .block_mut(bc.cur_block)
+                        .set_term(Terminator::Goto(pass));
+                    bc.cur_block = next;
+                }
+                bc.cur_block = pass;
+            }
+            P::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                let upper = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                for (bound, op) in [(start, BinOp::Ge), (end, upper)] {
+                    if let Some(bound) = bound {
+                        let rhs = self.pattern_bound(bc, bound);
+                        bc.compare(Operand::Copy(place.clone()), op, rhs, fail, span);
+                    }
+                }
+            }
+            P::Literal { lit: Literal::String(value) | Literal::RawString { value, .. }, .. } => {
+                let id = bc.new_temp(text_type(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(id),
+                    rvalue: Rvalue::StaticBytes(value.as_bytes().to_vec()),
+                    span,
+                });
+                self.require_equal(bc, place, Place::local(id), ty, fail, span);
+            }
+            P::Literal { lit, negated } => {
+                let value = self.lower_literal(lit, pat.id, pat.span, *negated);
+                bc.compare(
+                    Operand::Copy(place),
+                    BinOp::Eq,
+                    Operand::Const(value),
+                    fail,
+                    span,
+                );
+            }
+            P::Path(Resolution::Def(did), _) if self.hir.consts.contains_key(did) => {
+                let rhs = self.lower_constant(bc, *did);
+                bc.compare(Operand::Copy(place), BinOp::Eq, rhs, fail, span);
+            }
+            P::Slice(items) => {
+                let (Type::Array(elem, _) | Type::Slice { elem, .. }) = ty else {
+                    return self.pattern_error(pat, "expected array or slice");
+                };
+                let len = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
+                bc.compare(
+                    len,
+                    BinOp::Eq,
+                    Operand::Const(ConstValue::U32(items.len() as u32)),
+                    fail,
+                    span,
+                );
+                for (i, item) in items.iter().enumerate() {
+                    let index = bc.literal_index(i, span);
+                    self.require_pattern(bc, place.clone().index(index), elem, item, fail);
+                }
+            }
+            P::Tuple(items) => {
+                let Type::Tuple(types) = ty else {
+                    return self.pattern_error(pat, "expected tuple");
+                };
+                for (i, (item, t)) in items.iter().zip(types).enumerate() {
+                    self.require_pattern(bc, place.clone().field(i as u32), t, item, fail);
+                }
+            }
+            P::Struct { fields, .. } if matches!(ty, Type::Struct(_)) => {
+                let Type::Struct(sid) = ty else {
+                    unreachable!()
+                };
+                for field in fields {
+                    let Some(&i) = self.struct_fields[sid].get(&field.name) else {
+                        return self.pattern_error(pat, "unknown field");
+                    };
+                    if let Some(inner) = &field.pattern {
+                        let t = self.module.structs[sid.index()].fields[i].ty.clone();
+                        self.require_pattern(bc, place.clone().field(i as u32), &t, inner, fail);
+                    }
+                }
+            }
+            P::TupleStruct { .. } | P::Path(..) | P::Struct { .. } | P::EnumShorthand { .. } => {
+                let Type::Enum(eid) = ty else {
+                    return self.pattern_error(pat, "expected enum");
+                };
+                let variants = &self.module.enums[eid.index()].variants;
+                let index = match &pat.kind {
+                    P::EnumShorthand { name, .. } => variants.iter().position(|v| &v.name == name),
+                    P::TupleStruct { res, .. } | P::Struct { res, .. } | P::Path(res, _) => {
+                        match res {
+                            Resolution::Variant(_, i) => Some(*i),
+                            Resolution::Builtin(BuiltinSym::None | BuiltinSym::Ok) => Some(0),
+                            Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Err) => Some(1),
+                            _ => None,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let Some(i) = index.filter(|i| *i < variants.len()) else {
+                    return self.pattern_error(pat, "unresolved variant");
+                };
+                let types = variants[i].payload.clone();
+                let tag = bc.value(Type::U32, Rvalue::EnumTag(place.clone()), span);
+                bc.compare(
+                    tag,
+                    BinOp::Eq,
+                    Operand::Const(ConstValue::U32(i as u32)),
+                    fail,
+                    span,
+                );
+                // A downcast is valid only along the successful tag edge.
+                let payload = place.downcast(i as u32);
+                match &pat.kind {
+                    P::TupleStruct { fields, .. }
+                    | P::EnumShorthand {
+                        payload: HirEnumPatPayload::Tuple(fields),
+                        ..
+                    } => {
+                        for (j, (field, t)) in fields.iter().zip(&types).enumerate() {
+                            self.require_pattern(
+                                bc,
+                                payload.clone().field(j as u32),
+                                t,
+                                field,
+                                fail,
+                            );
+                        }
+                    }
+                    P::Struct { fields, .. }
+                    | P::EnumShorthand {
+                        payload: HirEnumPatPayload::Struct { fields, .. },
+                        ..
+                    } => {
+                        for field in fields {
+                            let Some(&j) = self
+                                .enum_variant_fields
+                                .get(&(*eid, i as u32))
+                                .and_then(|map| map.get(&field.name))
+                            else {
+                                return self.pattern_error(pat, "unknown variant field");
+                            };
+                            if let Some(inner) = &field.pattern {
+                                self.require_pattern(
+                                    bc,
+                                    payload.clone().field(j as u32),
+                                    &types[j],
+                                    inner,
+                                    fail,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl BodyCtx {
+    pub(super) fn literal_index(&mut self, i: usize, span: MirSpan) -> LocalId {
+        let id = self.new_temp(Type::U32, span);
+        self.emit(Statement::Assign {
+            place: Place::local(id),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i as u32))),
+            span,
+        });
+        id
+    }
+}
+
+impl MirLowerCtx<'_> {
+    // Bind only after the entire pattern has succeeded, so a failed later
+    // field never consumes a value required by another arm.
+    pub(super) fn bind_alternatives(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        ty: &Type,
+        pat: &HirPattern,
+        alts: &[HirPattern],
+        span: MirSpan,
+    ) {
+        let Some(&selector) = bc.selectors.get(&pat.id) else {
+            return;
+        };
+        let join = bc.func.add_block();
+        let dispatch = bc.cur_block;
+        let mut targets = Vec::new();
+        let mut shared = HashMap::new();
+        for (i, alt) in alts.iter().enumerate() {
+            bc.cur_block = bc.func.add_block();
+            targets.push((i as u64, bc.cur_block));
+            self.bind_pattern_mir(bc, place.clone(), ty, alt, span);
+            let mut ids = Vec::new();
+            collect_pattern_locals(alt, &mut ids);
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                let Some(&src) = bc.locals.get(&id) else {
+                    return self.pattern_error(alt, "missing pattern binding");
+                };
+                let decl = bc.func.locals[src.index()].clone();
+                let key = (decl.name, decl.ty, decl.mutable);
+                if i == 0 {
+                    shared.entry(key.clone()).or_insert_with(|| {
+                        bc.func.add_local(key.0.clone(), key.1.clone(), key.2, span)
+                    });
+                }
+                let Some(&dest) = shared.get(&key) else {
+                    return self.pattern_error(
+                        alt,
+                        "alternatives must bind the same names with matching types and mutability",
+                    );
+                };
+                if seen.insert(key) {
+                    bc.emit(Statement::Assign {
+                        place: Place::local(dest),
+                        rvalue: Rvalue::Use(self.read_place_op(&bc.func, Place::local(src))),
+                        span,
+                    });
+                }
+                bc.locals.insert(id, dest);
+            }
+            if seen.len() != shared.len() {
+                return self.pattern_error(alt, "alternatives must bind the same names");
+            }
+            bc.func
+                .block_mut(bc.cur_block)
+                .set_term(Terminator::Goto(join));
+        }
+        let otherwise = bc.func.add_block();
+        bc.func.block_mut(otherwise).set_term(Terminator::Trap {
+            code: TrapCode::Unreachable,
+            span,
+        });
+        bc.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+            discr: Operand::Copy(Place::local(selector)),
+            targets,
+            otherwise,
+            span,
+        });
+        bc.cur_block = join;
+    }
+}
+
+impl MirLowerCtx<'_> {
+    pub(super) fn aggregate_eq(
+        &self,
+        bc: &mut BodyCtx,
+        l: Operand,
+        r: Operand,
+        ty: &Type,
+        equal: bool,
+        span: MirSpan,
+    ) -> Operand {
+        let lhs = bc.new_temp(ty.clone(), span);
+        let rhs = bc.new_temp(ty.clone(), span);
+        for (id, value) in [(lhs, l), (rhs, r)] {
+            bc.emit(Statement::Assign {
+                place: Place::local(id),
+                rvalue: Rvalue::Use(value),
+                span,
+            });
+        }
+        let fail = bc.func.add_block();
+        let join = bc.func.add_block();
+        let result = bc.new_temp(Type::Bool, span);
+        self.require_equal(bc, Place::local(lhs), Place::local(rhs), ty, fail, span);
+        for (block, value) in [(bc.cur_block, equal), (fail, !equal)] {
+            bc.cur_block = block;
+            bc.emit(Statement::Assign {
+                place: Place::local(result),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::Bool(value))),
+                span,
+            });
+            bc.func.block_mut(block).set_term(Terminator::Goto(join));
+        }
+        bc.cur_block = join;
+        Operand::copy_local(result)
+    }
+
+    fn require_equal(
+        &self,
+        bc: &mut BodyCtx,
+        l: Place,
+        r: Place,
+        ty: &Type,
+        fail: BlockId,
+        span: MirSpan,
+    ) {
+        match ty {
+            Type::Enum(id) => {
+                let left = bc.value(Type::U32, Rvalue::EnumTag(l.clone()), span);
+                let right = bc.value(Type::U32, Rvalue::EnumTag(r.clone()), span);
+                bc.compare(left.clone(), BinOp::Eq, right, fail, span);
+                let variants = &self.module.enums[id.index()].variants;
+                if variants.iter().all(|v| v.payload.is_empty()) {
+                    return;
+                }
+                let dispatch = bc.cur_block;
+                let pass = bc.func.add_block();
+                let mut targets = Vec::new();
+                for (i, v) in variants.iter().enumerate() {
+                    if v.payload.is_empty() {
+                        continue;
+                    }
+                    bc.cur_block = bc.func.add_block();
+                    targets.push((i as u64, bc.cur_block));
+                    for (j, t) in v.payload.iter().enumerate() {
+                        let project = |p: Place| p.downcast(i as u32).field(j as u32);
+                        self.require_equal(
+                            bc,
+                            project(l.clone()),
+                            project(r.clone()),
+                            t,
+                            fail,
+                            span,
+                        );
+                    }
+                    bc.func
+                        .block_mut(bc.cur_block)
+                        .set_term(Terminator::Goto(pass));
+                }
+                bc.func.block_mut(dispatch).set_term(Terminator::SwitchInt {
+                    discr: left,
+                    targets,
+                    otherwise: pass,
+                    span,
+                });
+                bc.cur_block = pass;
+            }
+            Type::Array(elem, _) | Type::Slice { elem, .. } => {
+                let length = match ty {
+                    Type::Array(_, len) => Operand::Const(ConstValue::U32(*len)),
+                    _ => {
+                        let left = bc.value(Type::U32, Rvalue::Len(l.clone()), span);
+                        let right = bc.value(Type::U32, Rvalue::Len(r.clone()), span);
+                        bc.compare(left.clone(), BinOp::Eq, right, fail, span);
+                        left
+                    }
+                };
+                let index = bc.literal_index(0, span);
+                let head = bc.func.add_block();
+                let done = bc.func.add_block();
+                bc.func
+                    .block_mut(bc.cur_block)
+                    .set_term(Terminator::Goto(head));
+                bc.cur_block = head;
+                bc.compare(
+                    Operand::copy_local(index),
+                    BinOp::Lt,
+                    length,
+                    done,
+                    span,
+                );
+                self.require_equal(bc, l.index(index), r.index(index), elem, fail, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(index),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::CheckedAdd,
+                        lhs: Operand::copy_local(index),
+                        rhs: Operand::Const(ConstValue::U32(1)),
+                    },
+                    span,
+                });
+                bc.func
+                    .block_mut(bc.cur_block)
+                    .set_term(Terminator::Goto(head));
+                bc.cur_block = done;
+            }
+            Type::Struct(id) => {
+                for (i, f) in self.module.structs[id.index()].fields.iter().enumerate() {
+                    self.require_equal(
+                        bc,
+                        l.clone().field(i as u32),
+                        r.clone().field(i as u32),
+                        &f.ty,
+                        fail,
+                        span,
+                    );
+                }
+            }
+            Type::Tuple(types) => {
+                for (i, t) in types.iter().enumerate() {
+                    self.require_equal(
+                        bc,
+                        l.clone().field(i as u32),
+                        r.clone().field(i as u32),
+                        t,
+                        fail,
+                        span,
+                    );
+                }
+            }
+            Type::Unit => {}
+            _ => bc.compare(Operand::Copy(l), BinOp::Eq, Operand::Copy(r), fail, span),
+        }
+    }
+}

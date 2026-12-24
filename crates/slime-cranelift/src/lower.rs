@@ -179,6 +179,7 @@ pub fn compile_function(
     mir_module: &Module,
     mir_func: &Function,
     intern_type: &mut impl FnMut(&Type) -> u32,
+    literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
 ) -> Result<ClFuncId, String> {
     let sig = unified_signature(jit);
     let sym_name = format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name));
@@ -193,9 +194,24 @@ pub fn compile_function(
     let call_conv = jit.isa().default_call_conv();
 
     // Intern string literals referenced by CapabilityCall instructions before borrowing FunctionBuilder.
+    let mut literal_data = HashMap::new();
     let mut ro_strings: HashMap<String, cranelift_module::DataId> = HashMap::new();
     for bb in &mir_func.blocks {
         for stmt in &bb.stmts {
+            if let Statement::Assign { rvalue: Rvalue::StaticBytes(bytes), .. } = stmt {
+                if !literal_data.contains_key(bytes) {
+                    let did = jit.declare_anonymous_data(false, false).map_err(|e| e.to_string())?;
+                    let mut desc = DataDescription::new();
+                    let mut data: Vec<u8> = bytes.iter().flat_map(|&b| u32::from(b).to_ne_bytes()).collect();
+                    // Keep even the empty string backed by an aligned, non-null address.
+                    if data.is_empty() { data.resize(4, 0); }
+                    desc.define(data.into_boxed_slice());
+                    desc.set_align(4);
+                    jit.define_data(did, &desc).map_err(|e| e.to_string())?;
+                    literals.push((did, std::sync::Arc::from(bytes.as_slice())));
+                    literal_data.insert(bytes.clone(), did);
+                }
+            }
             if let Statement::CapabilityCall { cap, method, .. } = stmt {
                 for s in [cap, method] {
                     if !ro_strings.contains_key(s) {
@@ -314,6 +330,9 @@ pub fn compile_function(
     for (s, did) in &ro_strings {
         ro_globals.insert(s.clone(), jit.declare_data_in_func(*did, builder.func));
     }
+    let literal_globals = literal_data.into_iter()
+        .map(|(bytes, did)| (bytes, jit.declare_data_in_func(did, builder.func)))
+        .collect();
     let mut cap_type_globals: Vec<cranelift_codegen::ir::GlobalValue> = Vec::new();
     for did in &cap_type_data {
         cap_type_globals.push(jit.declare_data_in_func(*did, builder.func));
@@ -420,6 +439,7 @@ pub fn compile_function(
         imports: import_refs,
         indirect_sig_ref,
         ro_globals,
+        literal_globals,
         cap_type_globals,
         cap_call_idx: 0,
         alloc_type_ids,
@@ -509,6 +529,7 @@ struct FnLowerer<'a, 'f> {
     mir_blocks: Vec<Block>,
     imports: FnRuntimeRefs,
     indirect_sig_ref: SigRef,
+    literal_globals: HashMap<Vec<u8>, cranelift_codegen::ir::GlobalValue>,
     ro_globals: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     cap_type_globals: Vec<cranelift_codegen::ir::GlobalValue>,
     cap_call_idx: usize,
@@ -1474,6 +1495,37 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.builder.ins().store(MemFlagsData::new(), tag, dst_addr, 0);
                 Ok(())
             }
+            Rvalue::StaticBytes(bytes) => {
+                let ptr = self.builder.ins().symbol_value(self.ptr_ty, self.literal_globals[bytes]);
+                let len = self.builder.ins().iconst(types::I64, bytes.len() as i64);
+                self.builder.ins().store(MemFlagsData::new(), ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
+                self.builder.ins().store(MemFlagsData::new(), len, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
+                Ok(())
+            }
+            Rvalue::Subslice { place, start, end, .. } => {
+                let (addr, ty) = self.compute_place_addr(place, span)?;
+                let (base, len, stride) = match ty {
+                    Type::Slice { elem, .. } => self.validate_slice(addr, &elem, span)?,
+                    Type::Array(elem, n) => (
+                        addr,
+                        self.builder.ins().iconst(types::I64, i64::from(n)),
+                        array_elem_stride(self.module, &elem).ok_or("array stride")?,
+                    ),
+                    _ => return Err("subslice requires contiguous storage".into()),
+                };
+                let (lo, _) = self.eval_operand_scalar(start, span)?;
+                let (hi, _) = self.eval_operand_scalar(end, span)?;
+                let reversed = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, lo, hi);
+                let past_end = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, hi, len);
+                let invalid = self.builder.ins().bor(reversed, past_end);
+                self.emit_trap_if(invalid, TrapCode::OutOfBounds, span);
+                let offset = self.builder.ins().imul_imm_s(lo, i64::from(stride));
+                let ptr = self.builder.ins().iadd(base, offset);
+                let count = self.builder.ins().isub(hi, lo);
+                self.builder.ins().store(MemFlagsData::new(), ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
+                self.builder.ins().store(MemFlagsData::new(), count, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
+                Ok(())
+            }
             Rvalue::Len(place) => {
                 let (addr, ty) = self.compute_place_addr(place, span)?;
                 match ty {
@@ -2233,6 +2285,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         self.builder.inst_results(call)[0]
                     }
                     UnOp::Not => self.builder.ins().bxor_imm_s(v, 1),
+                    UnOp::CountOnes => self.builder.ins().popcnt(v),
+                    UnOp::LeadingZeros => self.builder.ins().clz(v),
+                    UnOp::TrailingZeros => self.builder.ins().ctz(v),
                     UnOp::BitNot => self.builder.ins().bnot(v),
                     _ => unreachable!(),
                 };
@@ -2311,6 +2366,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
                 self.builder.ins().fcvt_to_sint(types::I64, v)
             }
+            CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v,
+            CastKind::F32ToBits => self.builder.ins().bitcast(types::I32, MemFlagsData::new(), v),
+            CastKind::F64ToBits => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
             CastKind::BoolToU32 => self.builder.ins().uextend(types::I32, v),
             CastKind::U32ToBool => self.builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
         })

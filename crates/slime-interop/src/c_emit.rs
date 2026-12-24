@@ -247,17 +247,9 @@ fn emit_core_runtime_defs(out: &mut String) {
     let _ = writeln!(out, "#define SLIME_CORE_TYPES_DEFINED");
     let _ = writeln!(out, "/* Keep in exact sync with runtime/slime-rt-c/slime_rt.h. */");
     let _ = writeln!(out, "typedef enum SlimeTrapCode {{");
-    let _ = writeln!(out, "    SLIME_TRAP_OK = 0,");
-    let _ = writeln!(out, "    SLIME_TRAP_OVERFLOW = 1,");
-    let _ = writeln!(out, "    SLIME_TRAP_DIV_ZERO = 2,");
-    let _ = writeln!(out, "    SLIME_TRAP_BOUNDS = 3,");
-    let _ = writeln!(out, "    SLIME_TRAP_GENERATION = 4,");
-    let _ = writeln!(out, "    SLIME_TRAP_PANIC = 5,");
-    let _ = writeln!(out, "    SLIME_TRAP_ASSERT = 6,");
-    let _ = writeln!(out, "    SLIME_TRAP_OOM = 7,");
-    let _ = writeln!(out, "    SLIME_TRAP_UNREACHABLE = 8,");
-    let _ = writeln!(out, "    SLIME_TRAP_EXCLUSIVITY = 9,");
-    let _ = writeln!(out, "    SLIME_TRAP_ALIGNMENT = 10");
+    for trap in crate::abi::TrapCode::ALL {
+        let _ = writeln!(out, "    SLIME_TRAP_{} = {},", trap.name(), trap as i32);
+    }
     let _ = writeln!(out, "}} SlimeTrapCode;");
     let _ = writeln!(out);
     let _ = writeln!(out, "typedef struct SlimeVec2 {{ float x; float y; }} SlimeVec2;");
@@ -306,7 +298,13 @@ fn emit_struct_deps(
         if let Some(doc) = &f.doc {
             let _ = writeln!(out, "    /* {doc} */");
         }
-        let _ = writeln!(out, "    {} {};", c_type_name(module, &f.ty), f.name);
+        let mut field = &f.ty;
+        let mut name = f.name.clone();
+        while let AbiType::Array(elem, len) = field {
+            let _ = write!(name, "[{len}]");
+            field = elem;
+        }
+        let _ = writeln!(out, "    {} {name};", c_type_name(module, field));
     }
     let _ = writeln!(out, "}} {};", s.name);
     if options.emit_static_asserts {
@@ -392,7 +390,7 @@ fn emit_type_deps(
             }
             Ok(())
         }
-        AbiType::Option(inner) => emit_type_deps(module, inner, options, emitted, out),
+        AbiType::Array(inner, _) | AbiType::Option(inner) => emit_type_deps(module, inner, options, emitted, out),
         AbiType::Result { ok, err } => {
             emit_type_deps(module, ok, options, emitted, out)?;
             emit_type_deps(module, err, options, emitted, out)
@@ -410,6 +408,16 @@ fn emit_helper_type(
     let cname = c_type_name(module, ty);
     let cguard = format!("{}_DEFINED", cname.to_ascii_uppercase());
     match ty {
+        AbiType::Array(elem, len) => {
+            let _ = writeln!(out, "#ifndef {cguard}");
+            let _ = writeln!(out, "#define {cguard}");
+            let _ = writeln!(out, "typedef struct {cname} {{ {} data[{len}]; }} {cname};", c_type_name(module, elem));
+            if options.emit_static_asserts {
+                let l = module.layout_of(ty, options.target)?;
+                emit_assert_size_align(out, &cname, l.size, l.align);
+            }
+            let _ = writeln!(out, "#endif");
+        }
         AbiType::Tuple(elems) => {
             let _ = writeln!(out, "#ifndef {cguard}");
             let _ = writeln!(out, "#define {cguard}");
@@ -524,7 +532,7 @@ fn c_type_name(module: &ExportModule, ty: &AbiType) -> String {
         AbiType::Struct(id) => module.structs[id.0].name.clone(),
         AbiType::Enum(id) => module.enums[id.0].name.clone(),
         AbiType::Handle(id) => module.handles[id.0].name.clone(),
-        AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
+        AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
             format!("Slime{}", module.mangle_type_name(ty))
         }
     }
@@ -538,7 +546,7 @@ fn uses_str(module: &ExportModule) -> bool {
         }
         match ty {
             AbiType::Str => *found = true,
-            AbiType::Slice { elem, .. } | AbiType::Option(elem) => scan(elem, found),
+            AbiType::Slice { elem, .. } | AbiType::Array(elem, _) | AbiType::Option(elem) => scan(elem, found),
             AbiType::Tuple(elems) => elems.iter().for_each(|e| scan(e, found)),
             AbiType::Result { ok, err } => {
                 scan(ok, found);

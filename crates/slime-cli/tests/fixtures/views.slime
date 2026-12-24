@@ -1,0 +1,53 @@
+@copy
+pub struct Px { r: u8, g: u8, n: u32 }
+
+@no_alloc @export
+pub fn total(ps: [Px]) -> u32 {
+    let mut s = 0u32
+    for i in 0usize..ps.len() {
+        s += ps[i].r.to_u32() + ps[i].g.to_u32() * 10u32 + ps[i].n * 100u32
+    }
+    s
+}
+
+@no_alloc @export("fill")
+pub fn fill_words(mut a: [u32], v: u32) {
+    for i in 0usize..a.len() { a[i] = v }
+}
+
+@no_alloc @export
+pub fn sum(a: [u8]) -> u32 {
+    let mut s = 0u32
+    for i in 0usize..a.len() { s += a[i].to_u32() }
+    s
+}
+
+@no_alloc @export
+pub fn swap(mut a: [i16]) {
+    let first = a[0]
+    a[0] = a[1]
+    a[1] = first
+}
+
+@no_alloc @export
+pub fn local_view() -> u32 {
+    let bytes = [42u8, 1u8, 2u8, 3u8, 4u8]
+    sum(bytes[1usize..5usize])
+}
+
+@no_alloc @export
+pub fn greeting() -> str { "héllo" }
+
+@no_alloc @export
+pub fn empty() -> str { "" }
+
+@no_alloc @export
+pub fn classify(s: str) -> u32 {
+    match s { "héllo" => 1u32, "" => 2u32, _ => 3u32 }
+}
+
+@no_alloc @export
+pub fn is_greeting(s: str) -> bool { s == "héllo" }
+
+@no_alloc @export
+pub fn byte_at(s: str, index: usize) -> u32 { s.as_bytes()[index].to_u32() }

@@ -164,6 +164,7 @@ impl SlimeDb {
             // Skip `slime-check` entirely while refreshing spans in HIR and index.
             if prev.fingerprints.combined_hash == fingerprints.combined_hash
                 && prev.parse_diags.len() == parse_diags.len()
+                && prev.check.diagnostics.as_slice().is_empty()
                 && prev.parse_diags.is_empty()
                 && parse_diags.is_empty()
             {
@@ -209,7 +210,20 @@ impl SlimeDb {
             ),
         };
 
-        let check = check_module(&hir);
+        let mut check = check_module(&hir);
+        if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
+            let result = slime_lower::lower_to_mir_with_profile(
+                &path, &hir, &check, slime_lower::BuildProfile::Dev,
+            ).and_then(|mut module| slime_lower::verify_mir(&mut module));
+            if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
+                if let Err(errors) = slime_lower::lower_to_gpu(&path, &hir, &check) {
+                    check.diagnostics.extend(errors);
+                }
+            }
+            if let Err(errors) = result {
+                check.diagnostics.extend(errors);
+            }
+        }
         self.total_checks_run += 1;
         let index = FileIndex::build(&hir, &check);
 

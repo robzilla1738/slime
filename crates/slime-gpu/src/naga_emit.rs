@@ -473,7 +473,17 @@ impl<'a> NagaLowerer<'a> {
 
         let mut param_tys = Vec::with_capacity(src_fn.params.len());
         for p in &src_fn.params {
-            let pty = self.intern_type(&p.ty, None)?;
+            let mut pty = self.intern_type(&p.ty, None)?;
+            if p.mutable {
+                if is_entry {
+                    return Err(GpuError::with_context(GpuErrorKind::Lowering, &src_fn.name,
+                        "entry-point arguments cannot be mutable pointers"));
+                }
+                pty = self.naga.types.insert(Type {
+                    name: None,
+                    inner: TypeInner::Pointer { base: pty, space: AddressSpace::Function },
+                }, Span::UNDEFINED);
+            }
             let binding = if is_entry {
                 p.binding
                     .map(|b| Self::lower_binding(b, &p.ty, is_vertex_entry))
@@ -870,6 +880,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn lower_place_ptr(&mut self, place: &GpuPlace, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
         let mut ptr = match place.root {
+            GpuPlaceRoot::Param(i) => self.append_no_emit(Expression::FunctionArgument(i)),
             GpuPlaceRoot::Local(id) => {
                 let (lv, _) = self.locals.get(&id).ok_or_else(|| {
                     GpuError::with_context(
@@ -930,8 +941,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 )
             })?;
             let mut arg_hs = Vec::with_capacity(args.len());
-            for a in args {
-                arg_hs.push(self.lower_expr_val(a, block)?);
+            for (i, a) in args.iter().enumerate() {
+                let mutable = self.lowerer.src.functions[callee.0 as usize].params
+                    .get(i).is_some_and(|p| p.mutable);
+                let arg = if mutable {
+                    self.lower_expr_ptr(a, block)?.ok_or_else(|| GpuError::with_context(
+                        GpuErrorKind::Lowering, self.func_name, "expected an addressable shader argument"
+                    ))?
+                } else {
+                    self.lower_expr_val(a, block)?
+                };
+                arg_hs.push(arg);
             }
             if ret_ty == GpuType::Unit {
                 block.push(
@@ -960,10 +980,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Some(self.lower_expr_val(expr, block)?))
     }
 
+    fn is_pointer_param(&self, index: u32) -> bool {
+        self.func.arguments.get(index as usize).is_some_and(|arg| {
+            matches!(self.lowerer.naga.types[arg.ty].inner, TypeInner::Pointer { .. })
+        })
+    }
+
     /// Lower an expression that may originate from a `@storage`/`Local` pointer
     /// (avoiding illegal whole-`RuntimeArray` loads).
     fn lower_expr_ptr(&mut self, expr: &GpuExpr, block: &mut Block) -> Result<Option<Handle<Expression>>, GpuError> {
         match expr {
+            GpuExpr::Param(i) if self.is_pointer_param(*i) => {
+                Ok(Some(self.append_no_emit(Expression::FunctionArgument(*i))))
+            }
             GpuExpr::Local(id) => {
                 let (lv, _) = self.locals.get(id).ok_or_else(|| {
                     GpuError::with_context(
@@ -1026,7 +1055,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 };
                 Ok(self.append_no_emit(Expression::Literal(nl)))
             }
-            GpuExpr::Param(idx) => Ok(self.append_no_emit(Expression::FunctionArgument(*idx))),
+            GpuExpr::Param(idx) => {
+                let arg = self.append_no_emit(Expression::FunctionArgument(*idx));
+                Ok(if self.is_pointer_param(*idx) {
+                    self.emit_expr(block, Expression::Load { pointer: arg })
+                } else { arg })
+            }
             GpuExpr::Const(cid) => {
                 let ch = self.lowerer.const_handles.get(cid.0 as usize).ok_or_else(|| {
                     GpuError::with_context(
@@ -1458,18 +1492,46 @@ pub fn lower_and_emit(
     let spirv_words = naga::back::spv::write_vec(&naga_module, &module_info, &spv_opts, None)
         .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "spirv", e.to_string()))?;
 
+    // Metal uses one buffer namespace. Pack resources in (group, binding)
+    // order, reserving slot 30 for Naga's runtime-array byte lengths.
+    let mut bindings = naga::back::msl::EntryPointResources {
+        sizes_buffer: Some(30),
+        ..Default::default()
+    };
+    let mut buffers: Vec<_> = module.globals.iter().collect();
+    buffers.sort_by_key(|g| (g.group, g.binding));
+    for (slot, g) in buffers.into_iter().enumerate() {
+        if slot >= 30 {
+            return Err(GpuError::with_context(GpuErrorKind::BackendEmit, "msl",
+                "Metal buffer slots exhausted (slot 30 holds runtime array lengths)"));
+        }
+        bindings.resources.insert(
+            naga::ResourceBinding { group: g.group, binding: g.binding },
+            naga::back::msl::BindTarget {
+                buffer: Some(slot as u8),
+                mutable: g.space == GpuAddressSpace::StorageReadWrite,
+                ..Default::default()
+            },
+        );
+    }
     let msl_opts = naga::back::msl::Options {
+        fake_missing_bindings: false,
+        per_entry_point_map: naga_module.entry_points.iter()
+            .map(|entry| (entry.name.clone(), bindings.clone())).collect(),
         lang_version: options.msl_version,
         ..Default::default()
     };
     let msl_pipeline_opts = naga::back::msl::PipelineOptions::default();
-    let (msl, _) = naga::back::msl::write_string(
+    let (msl, translation) = naga::back::msl::write_string(
         &naga_module,
         &module_info,
         &msl_opts,
         &msl_pipeline_opts,
     )
     .map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "msl", e.to_string()))?;
+    for result in translation.entry_point_names {
+        result.map_err(|e| GpuError::with_context(GpuErrorKind::BackendEmit, "msl", e.to_string()))?;
+    }
 
     let hlsl_opts = naga::back::hlsl::Options {
         shader_model: options.hlsl_shader_model,

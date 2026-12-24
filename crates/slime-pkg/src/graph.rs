@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use slime_diagnostics::{Diagnostic, FileId};
+use slime_diagnostics::{Diagnostic, FileId, SourceMap};
+use crate::linked_source::LinkedSource;
 use slime_syntax::ast::{Ident, ItemKind, UseSuffix};
 use slime_syntax::parse;
 
@@ -30,6 +31,8 @@ pub struct ResolvedPackage {
     pub entry_file: PathBuf,
     /// Exact entry bytes covered by the lockfile digest.
     pub entry_source: String,
+    // Only files covered by the same digest as the entry may be loaded as modules.
+    pub(crate) sources: BTreeMap<PathBuf, String>,
     /// Deterministic SHA-256 content digest.
     pub sha256: String,
     /// Active dependencies (`dep_alias -> canonical_pkg_name`) for the selected target.
@@ -69,6 +72,15 @@ pub struct PackageGraph {
 }
 
 impl PackageGraph {
+    pub(crate) fn symbol(&self, pkg: &str, item: &str) -> String {
+        if self.root_name == pkg && !item.contains('.') {
+            item.to_owned()
+        } else {
+            crate::mangle_sym(pkg, item)
+        }
+    }
+
+
     /// Builds a deterministic [`Lockfile`] from this resolved graph.
     pub fn to_lockfile(&self) -> Lockfile {
         let mut packages = Vec::with_capacity(self.packages.len());
@@ -101,14 +113,15 @@ pub fn resolve_package_graph(
     root_dir: &Path,
     target: TargetKind,
 ) -> Result<PackageGraph, Vec<Diagnostic>> {
-    resolve_with_replacement(root_dir, target, None)
+    resolve_with_replacement(root_dir, target, None, &mut SourceMap::new()).map(|(graph, _)| graph)
 }
 
 pub(crate) fn resolve_with_replacement(
     root_dir: &Path,
     target: TargetKind,
     replacement: Option<(&Path, &Path)>,
-) -> Result<PackageGraph, Vec<Diagnostic>> {
+    sources: &mut SourceMap,
+) -> Result<(PackageGraph, LinkedSource), Vec<Diagnostic>> {
     let canonical_root = canonicalize_dir(root_dir).map_err(|msg| {
         vec![Diagnostic::error(msg).with_code("E0201")]
     })?;
@@ -151,117 +164,9 @@ pub(crate) fn resolve_with_replacement(
     // Compute deterministic topological order (dependencies before dependents).
     let topo_order = topo_sort(&edges);
 
-    // Validate every `use` import (missing dep, private-by-default E0210, ambiguous E0211).
-    for pkg_name in &topo_order {
-        let Some(pkg) = packages.get(pkg_name) else {
-            continue;
-        };
-        let mut seen_aliases: BTreeMap<String, String> = BTreeMap::new();
-        for imp in &pkg.imports {
-            let Some(dep_alias) = imp.path.first() else {
-                continue;
-            };
-            let Some(target_pkg_name) = pkg.deps.get(dep_alias) else {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "package `{pkg_name}` imports unknown dependency `{dep_alias}` (line {})",
-                        imp.line
-                    ))
-                    .with_code("E0202"),
-                );
-                continue;
-            };
-            let Some(target_pkg) = packages.get(target_pkg_name) else {
-                continue;
-            };
-            if imp.item == "*" {
-                for pub_sym in &target_pkg.public_items {
-                    check_alias_collision(
-                        &mut seen_aliases,
-                        pub_sym,
-                        target_pkg_name,
-                        pub_sym,
-                        imp.line,
-                        pkg_name,
-                        &mut diagnostics,
-                    );
-                }
-                continue;
-            }
-            if target_pkg.private_items.contains(&imp.item) {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "cannot import private item `{}` from package `{target_pkg_name}` into `{pkg_name}` (line {})",
-                        imp.item, imp.line
-                    ))
-                    .with_code("E0210")
-                    .with_help(format!(
-                        "mark `{}` as `pub` in `{}` to export it across package boundaries",
-                        imp.item,
-                        target_pkg.entry_file.display()
-                    )),
-                );
-                continue;
-            }
-            if !target_pkg.public_items.contains(&imp.item) {
-                diagnostics.push(
-                    Diagnostic::error(format!(
-                        "item `{}` is not exported by package `{target_pkg_name}` (imported by `{pkg_name}` at line {})",
-                        imp.item, imp.line
-                    ))
-                    .with_code("E0203"),
-                );
-                continue;
-            }
-            check_alias_collision(
-                &mut seen_aliases,
-                &imp.alias,
-                target_pkg_name,
-                &imp.item,
-                imp.line,
-                pkg_name,
-                &mut diagnostics,
-            );
-        }
-    }
-
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-
-    Ok(PackageGraph {
-        target,
-        root_name,
-        packages,
-        topo_order,
-    })
-}
-
-fn check_alias_collision(
-    seen: &mut BTreeMap<String, String>,
-    alias: &str,
-    target_pkg: &str,
-    item: &str,
-    line: usize,
-    importer: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let origin = format!("{target_pkg}.{item}");
-    if let Some(prev) = seen.get(alias) {
-        if prev != &origin {
-            diagnostics.push(
-                Diagnostic::error(format!(
-                    "ambiguous import `{alias}` in `{importer}` (line {line}): imported from both `{prev}` and `{origin}`"
-                ))
-                .with_code("E0211")
-                .with_help(format!(
-                    "disambiguate with an alias, e.g. `use {target_pkg}.{{{item} as {target_pkg}_{item}}}`"
-                )),
-            );
-        }
-    } else {
-        seen.insert(alias.to_owned(), origin);
-    }
+    let mut graph = PackageGraph {target, root_name, packages, topo_order};
+    let linked = LinkedSource::resolve(&mut graph, sources)?;
+    Ok((graph, linked))
 }
 
 struct Resolver<'a> {
@@ -325,13 +230,13 @@ fn load_recursive(
         ))
         .with_code("E0201")]
     })?;
-    let (sha256, source) = hash_sources(
+    let (sha256, mut sources) = hash_sources(
         canonical_dir,
         Some(manifest_source.as_bytes()),
-        Some(&entry_file),
+        true,
     )
     .map_err(|e| vec![Diagnostic::error(e).with_code("E0201")])?;
-    let src = source.ok_or_else(|| {
+    let src = sources.remove(&entry_file).ok_or_else(|| {
         let path = entry_file.strip_prefix(canonical_dir).unwrap_or(&entry_file);
         vec![Diagnostic::error(format!(
             "entry `{}` is missing from the package digest for `{}`",
@@ -341,8 +246,6 @@ fn load_recursive(
         .with_help("use a package-local .slime file with matching case outside hidden and target directories")]
     })?;
 
-    let (public_items, private_items) = scan_top_level_visibility(&src);
-    let imports = parse_use_lines(&src);
 
     // Register placeholder before recursing so cycles are captured cleanly by DFS.
     path_to_name.insert(canonical_dir.to_path_buf(), meta.name.clone());
@@ -355,9 +258,10 @@ fn load_recursive(
         entry_source: src,
         sha256,
         deps: BTreeMap::new(),
-        public_items,
-        private_items,
-        imports,
+        sources,
+        public_items: BTreeSet::new(),
+        private_items: BTreeSet::new(),
+        imports: Vec::new(),
     };
     packages.insert(meta.name.clone(), pkg.clone());
     edges.entry(meta.name.clone()).or_default();
@@ -477,7 +381,7 @@ pub fn parse_use_lines(source: &str) -> Vec<ImportDecl> {
     out
 }
 
-fn collect_imports(
+pub(crate) fn collect_imports(
     mut path: Vec<String>,
     suffix: Option<&UseSuffix>,
     alias: Option<&Ident>,

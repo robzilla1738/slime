@@ -32,6 +32,15 @@ pub struct CompiledGpuBundle {
     pub shaders: EmittedShaders,
 }
 
+impl CompiledGpuBundle {
+    /// Names of the actual validated draw stages in the emitted module.
+    pub fn draw_entries(&self) -> (Option<&str>, Option<&str>) {
+        let entry = |stage| self.shaders.naga_module.entry_points.iter()
+            .find(|f| f.stage == stage).map(|f| f.name.as_str());
+        (entry(naga::ShaderStage::Vertex), entry(naga::ShaderStage::Fragment))
+    }
+}
+
 /// Validate a [`GpuModule`], build its SoA/uniform binding manifest, lower it to
 /// Naga IR, run strict Naga validation, and emit WGSL, SPIR-V, MSL, and HLSL.
 pub fn compile_gpu_module(

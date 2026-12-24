@@ -1,0 +1,7 @@
+// finding 8
+// expect f(3) = 3
+fn a(i: u32) -> [u32; 2] { [i, 0u32] }
+@export("f") pub fn f(i: u32) -> u32 { let mut n = 0u32
+ for k in a(i) { n += k }
+ n }
+test "v" { assert f(3u32) == 3u32 }

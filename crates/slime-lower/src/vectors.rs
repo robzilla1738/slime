@@ -1,0 +1,255 @@
+//! Typed lanes for math intrinsics, constructors and swizzles.
+use super::*;
+
+pub(super) fn lane(base: Place, ty: &Type, i: u32, bc: &mut BodyCtx, span: MirSpan) -> Place {
+    if matches!(ty, Type::Array(..)) {
+        let index = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(index),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(i))),
+            span,
+        });
+        base.index(index)
+    } else {
+        base.field(i)
+    }
+}
+
+pub(super) fn shape(ty: &Type, width: usize) -> (AggregateKind, Type) {
+    if let Type::Array(elem, _) = ty {
+        (
+            AggregateKind::Array(*elem.clone()),
+            Type::Array(elem.clone(), width as u32),
+        )
+    } else {
+        vector_shape(width)
+    }
+}
+
+fn width(ty: &Type) -> Option<u32> {
+    match ty {
+        Type::Vec2 => Some(2),
+        Type::Vec3 => Some(3),
+        Type::Vec4 => Some(4),
+        Type::Array(_, n) => Some(*n),
+        _ => None,
+    }
+}
+
+impl MirLowerCtx<'_> {
+    // Evaluate each expression exactly once, before reading the next argument.
+    fn components(&mut self, bc: &mut BodyCtx, arg: &HirExpr, span: MirSpan) -> Vec<Operand> {
+        let value = self.lower_expr(bc, arg);
+        let ty = self.operand_ty(&bc.func, &value);
+        let tmp = bc.new_temp(ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        match width(&ty) {
+            None => vec![Operand::copy_local(tmp)],
+            Some(n) => (0..n)
+                .map(|i| Operand::Copy(lane(Place::local(tmp), &ty, i, bc, span)))
+                .collect(),
+        }
+    }
+
+    pub(super) fn construct_vector(
+        &mut self,
+        bc: &mut BodyCtx,
+        ty: Type,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let n = width(&ty).expect("checked vector width") as usize;
+        let (kind, ty) = shape(&ty, n);
+        let mut operands: Vec<_> = args
+            .iter()
+            .flat_map(|a| self.components(bc, &a.value, span))
+            .collect();
+        if operands.len() == 1 {
+            operands.resize(n, operands[0].clone());
+        }
+        bc.value(ty, Rvalue::Aggregate { kind, operands }, span)
+    }
+
+    pub(super) fn lower_math(
+        &mut self,
+        bc: &mut BodyCtx,
+        sym: BuiltinSym,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) -> Operand {
+        let values: Vec<_> = args
+            .iter()
+            .map(|a| self.components(bc, &a.value, span))
+            .collect();
+        let source = self.check.expr_types.get(&args[0].value.id);
+        let elem = self.operand_ty(&bc.func, &values[0][0]);
+        let n = values[0].len();
+        let mut operands = Vec::with_capacity(n);
+        for i in 0..n {
+            let args: Vec<_> = values
+                .iter()
+                .map(|v| v[if v.len() == 1 { 0 } else { i }].clone())
+                .collect();
+            operands.push(scalar_math(bc, sym, elem.clone(), source, &args, span));
+        }
+        if n == 1 {
+            return operands.pop().expect("scalar result");
+        }
+        let (kind, ty) = if elem.is_int() {
+            (
+                AggregateKind::Array(elem.clone()),
+                Type::Array(Box::new(elem), n as u32),
+            )
+        } else {
+            vector_shape(n)
+        };
+        bc.value(ty, Rvalue::Aggregate { kind, operands }, span)
+    }
+}
+
+fn scalar_math(
+    bc: &mut BodyCtx,
+    sym: BuiltinSym,
+    ty: Type,
+    source: Option<&Ty>,
+    args: &[Operand],
+    span: MirSpan,
+) -> Operand {
+    use BuiltinSym::{FnAtan2, FnClamp, FnLerp, FnMax, FnMin, FnPow, FnSmoothstep, FnStep};
+    let x = args[0].clone();
+    if let Some(op) = unary_float_op(sym) {
+        if op == UnOp::FAbs && ty.is_int() {
+            return emit_int_abs(bc, ty, source, x, span);
+        }
+        return bc.value(ty, Rvalue::UnaryOp { op, operand: x }, span);
+    }
+    let y = args[1].clone();
+    let mut binary = |op, lhs, rhs| bc.value(ty.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span);
+    match sym {
+        FnPow => binary(BinOp::FPow, x, y),
+        FnAtan2 => binary(BinOp::FAtan2, x, y),
+        FnMin if ty.is_float() => binary(BinOp::FMin, x, y),
+        FnMax if ty.is_float() => binary(BinOp::FMax, x, y),
+        FnMin | FnMax => {
+            let op = if sym == FnMin { BinOp::Lt } else { BinOp::Gt };
+            let cond = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op,
+                    lhs: x.clone(),
+                    rhs: y.clone(),
+                },
+                span,
+            );
+            bc.select_operand(ty, cond, span, |_| x, |_| y)
+        }
+        FnLerp => {
+            let delta = binary(BinOp::FSub, y, x.clone());
+            let weighted = binary(BinOp::FMul, delta, args[2].clone());
+            binary(BinOp::FAdd, x, weighted)
+        }
+        FnClamp => emit_clamp(bc, ty, x, y, args[2].clone(), span),
+        FnSmoothstep => emit_smoothstep(bc, ty, x, y, args[2].clone(), span),
+        FnStep => emit_step(bc, ty, x, y, span),
+        _ => unreachable!("component-wise math builtin"),
+    }
+}
+
+pub(super) fn binary(
+    bc: &mut BodyCtx,
+    elem: Type,
+    n: u32,
+    op: BinOp,
+    left: (Operand, Type),
+    right: (Operand, Type),
+    span: MirSpan,
+) -> Operand {
+    let mut snapshot = |(value, ty): (Operand, Type)| {
+        let tmp = bc.new_temp(ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(value),
+            span,
+        });
+        (tmp, ty)
+    };
+    let a = snapshot(left);
+    let b = snapshot(right);
+    let mut operands = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let mut read = |(tmp, ty): &(LocalId, Type)| {
+            if ty.is_int() {
+                Operand::copy_local(*tmp)
+            } else {
+                Operand::Copy(lane(Place::local(*tmp), ty, i, bc, span))
+            }
+        };
+        let lhs = read(&a);
+        let rhs = read(&b);
+        operands.push(bc.value(elem.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span));
+    }
+    bc.value(
+        Type::Array(Box::new(elem.clone()), n),
+        Rvalue::Aggregate {
+            kind: AggregateKind::Array(elem),
+            operands,
+        },
+        span,
+    )
+}
+
+impl MirLowerCtx<'_> {
+    pub(super) fn assign_swizzle(
+        &self,
+        bc: &mut BodyCtx,
+        dst: Place,
+        field: &str,
+        op: AssignOp,
+        rhs: Operand,
+        span: MirSpan,
+    ) {
+        // Snapshot the whole RHS before writing any lane, including for v.yx = v.
+        let ty = self.place_ty(&bc.func, &dst);
+        let rhs_ty = self.operand_ty(&bc.func, &rhs);
+        let tmp = bc.new_temp(rhs_ty.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(rhs),
+            span,
+        });
+        let mut writes = Vec::with_capacity(field.len());
+        for (i, component) in field.chars().enumerate() {
+            let place = lane(dst.clone(), &ty, swizzle_lane(component), bc, span);
+            let mut value = if width(&rhs_ty).is_some() {
+                Operand::Copy(lane(Place::local(tmp), &rhs_ty, i as u32, bc, span))
+            } else {
+                Operand::copy_local(tmp)
+            };
+            if op != AssignOp::Assign {
+                let elem = self.place_ty(&bc.func, &place);
+                let op = assign_op_to_binop(op, &elem, &elem);
+                value = bc.value(
+                    elem,
+                    Rvalue::BinaryOp {
+                        op,
+                        lhs: Operand::Copy(place.clone()),
+                        rhs: value,
+                    },
+                    span,
+                );
+            }
+            writes.push(Statement::Assign {
+                place,
+                rvalue: Rvalue::Use(value),
+                span,
+            });
+        }
+        for write in writes {
+            bc.emit(write);
+        }
+    }
+}

@@ -30,7 +30,7 @@ use slime_lower::{
     compile_to_gpu, compile_to_interop, compile_to_mir_for_target, BuildProfile,
 };
 use slime_lsp::LspServer;
-use slime_mir::{verify_all, Module as MirModule, TrapCode, Type as MirType};
+use slime_mir::{ Module as MirModule, TrapCode, Type as MirType};
 use slime_pkg::{compile_package_with_sources, CompilePkgOptions, TargetKind};
 use slime_syntax::ast::ItemKind;
 use slime_syntax::{format_source, parse};
@@ -143,13 +143,8 @@ fn compile_verified_mir_with_profile(
     let stem = module_stem(file);
     let mut mir = compile_to_mir_for_target(&stem, source, profile, target.pointer_width())
         .map_err(|diags| render_diags(file, source, &diags, false))?;
-    if let Err(m_diags) = verify_all(&mut mir) {
-        let mut msg = String::from("MIR verification failed:\n");
-        for d in &m_diags {
-            let _ = writeln!(msg, "  - {}", d.message);
-        }
-        return Err(msg);
-    }
+    slime_lower::verify_mir(&mut mir)
+        .map_err(|diags| render_diags(file, source, &diags, false))?;
     Ok(mir)
 }
 
@@ -243,7 +238,7 @@ fn adapter_descriptor_json(
     app_name: &str,
     profile: BuildProfile,
     adapter: &slime_llvm::AppAdapterSpec,
-    mir: &MirModule,
+    shaders: Option<&slime_gpu::CompiledGpuBundle>,
 ) -> String {
     let mut obs = String::from("[");
     for (i, o) in adapter.observers.iter().enumerate() {
@@ -259,18 +254,10 @@ fn adapter_descriptor_json(
     }
     obs.push(']');
 
-    let vs = mir
-        .functions
-        .iter()
-        .find(|f| f.gpu_stage == Some(slime_mir::GpuStage::Vertex))
-        .map(|f| format!("\"{}\"", json_escape(&f.name)))
+    let (vertex, fragment) = shaders.map(|s| s.draw_entries()).unwrap_or_default();
+    let entry = |name: Option<&str>| name.map(|s| format!("\"{}\"", json_escape(s)))
         .unwrap_or_else(|| "null".to_owned());
-    let fs = mir
-        .functions
-        .iter()
-        .find(|f| f.gpu_stage == Some(slime_mir::GpuStage::Fragment))
-        .map(|f| format!("\"{}\"", json_escape(&f.name)))
-        .unwrap_or_else(|| "null".to_owned());
+    let (vs, fs) = (entry(vertex), entry(fragment));
 
     format!(
         "{{\"abi_version\":1,\"app_name\":\"{}\",\"profile\":\"{}\",\"init_export\":\"slime_app_init\",\"step_export\":\"slime_app_step\",\"dispose_export\":\"slime_app_dispose\",\"observe_exports\":{obs},\"render_buffer_export\":\"slime_app_render_ptr\",\"render_count_export\":\"slime_app_render_count\",\"vertex_shader_entry\":{vs},\"fragment_shader_entry\":{fs},\"soa_columns\":[],\"input_layout\":\"bitmask_u32\"}}",
@@ -756,7 +743,7 @@ pub fn cmd_test(
     offline: bool,
     json: bool,
 ) -> Result<i32, String> {
-    let (source, mir_opt) = if let Some(pkg_dir) = resolve_package_dir(file) {
+    let (ast_names, mir): (Vec<String>, _) = if let Some(pkg_dir) = resolve_package_dir(file) {
         let mut sources = SourceMap::new();
         let pkg = compile_package_with_sources(
             &pkg_dir,
@@ -769,39 +756,19 @@ pub fn cmd_test(
             &mut sources,
         )
         .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
-        let mut mir = pkg.mir;
-        if let Err(m_diags) = verify_all(&mut mir) {
-            let mut msg = String::from("MIR verification failed:\n");
-            for d in &m_diags {
-                let _ = writeln!(msg, "  - {}", d.message);
-            }
-            return Err(msg);
-        }
-        (pkg.linked_source, Some(mir))
+        (pkg.hir.tests.into_iter().map(|t| t.name).collect(), pkg.mir)
     } else {
-        (read_source(file)?, None)
-    };
-    let parsed = parse(FileId(0), &source);
-    if parsed.diagnostics.has_errors() {
-        eprint!("{}", render_diags(file, &source, parsed.diagnostics.as_slice(), json));
-        return Ok(1);
-    }
-
-    // Build idx -> human-readable test name map straight from the AST.
-    let ast_names: Vec<String> = parsed
-        .module
-        .items
-        .iter()
-        .filter_map(|item| match &item.kind {
+        let source = read_source(file)?;
+        let parsed = parse(FileId(0), &source);
+        if parsed.diagnostics.has_errors() {
+            eprint!("{}", render_diags(file, &source, parsed.diagnostics.as_slice(), json));
+            return Ok(1);
+        }
+        let names = parsed.module.items.iter().filter_map(|item| match &item.kind {
             ItemKind::Test(t) => Some(t.name.clone()),
             _ => None,
-        })
-        .collect();
-
-    // Lower via `slime-lower`'s real `lower_tests()` (preserves `?`, `Result`, and `provide { ... }`).
-    let mir = match mir_opt {
-        Some(m) => m,
-        None => compile_verified_mir(file, &source)?,
+        }).collect();
+        (names, compile_verified_mir(file, &source)?)
     };
     let mut tests: Vec<(String, String)> = Vec::new();
     for f in &mir.functions {
@@ -955,7 +922,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     };
 
     let pkg_dir_opt = resolve_package_dir(req.file);
-    let (stem, source, mut mir, interop_opt, pkg_ifaces) =
+    let (stem, source, package_gpu, mut mir, interop_opt, pkg_ifaces) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
             let mut sources = SourceMap::new();
             let pkg = compile_package_with_sources(
@@ -969,14 +936,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 &mut sources,
             )
             .map_err(|diags| render_mapped_diags(&sources, &diags, req.json))?;
-            let mut m = pkg.mir;
-            if let Err(m_diags) = verify_all(&mut m) {
-                let mut msg = String::from("MIR verification failed:\n");
-                for d in &m_diags {
-                    let _ = writeln!(msg, "  - {}", d.message);
-                }
-                return Err(msg);
-            }
+            let m = pkg.mir;
             if !req.locked {
                 let lock_path = pkg_dir.join("slime.lock");
                 if let Err(e) = pkg.lockfile.save(&lock_path) {
@@ -990,13 +950,13 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             } else {
                 Some(pkg.interop)
             };
-            (stem, pkg.linked_source, m, interop, Some(pkg.interfaces))
+            (stem, None, pkg.gpu, m, interop, Some(pkg.interfaces))
         } else {
             let src = read_source(req.file)?;
             let stem = module_stem(req.file);
             let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
             let interop = try_compile_interop(req.file, &src)?;
-            (stem, src, m, interop, None)
+            (stem, Some(src), None, m, interop, None)
         };
 
     if req.emit_iface {
@@ -1015,6 +975,10 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     } else {
         None
     };
+
+    if req.bundle_html && app_adapter.is_none() {
+        return Err("--bundle-html requires a runnable Slime app with init and step exports".into());
+    }
 
     let mut export_aliases = Vec::new();
     let mut wasm_exports = Vec::new();
@@ -1055,7 +1019,14 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     }
 
     let shaders = if req.emit_shaders || req.bundle_html || req.target == BuildTarget::Web {
-        try_compile_shaders(req.file, &source)?
+        if let Some(src) = &source {
+            try_compile_shaders(req.file, src)?
+        } else {
+            package_gpu.as_ref().map(|gpu| {
+                compile_gpu_module(gpu, &BackendLimits::default(), &CompileOptions::default())
+                    .map_err(|e| format!("shader compile failed: {e}"))
+            }).transpose()?
+        }
     } else {
         None
     };
@@ -1097,7 +1068,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
     // Write generated AppDescriptor JSON when an app adapter is active.
     let descriptor_path = if let Some(ref ad) = app_adapter {
-        let desc_json = adapter_descriptor_json(&stem, profile, ad, &mir);
+        let desc_json = adapter_descriptor_json(&stem, profile, ad, shaders.as_ref());
         let dp = out_dir.join(format!("{stem}.descriptor.json"));
         fs::write(&dp, desc_json)
             .map_err(|e| format!("failed to write {}: {e}", dp.display()))?;
@@ -1154,6 +1125,10 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                             Some(MirType::Ref { .. }) => Passing::ReadRef,
                             _ => Passing::Value,
                         }
+                    }, |name| {
+                        mir.structs.iter().find(|s| s.name == name).map(|s| {
+                            slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Wasm32)
+                        })
                     }).map_err(|e| e.to_string())?;
                     let dts_path = out_dir.join(format!("{stem}.d.ts"));
                     let mjs_path = out_dir.join(format!("{stem}.mjs"));
@@ -1208,6 +1183,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             wasm_out
         }
         (BuildTarget::C, _, _) | (BuildTarget::Native, true, _) => {
+            // An explicit root list overrides implicit public roots. Include
+            // ordinary names even when only one export requests a custom name.
+            export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             let opts = CodegenOptions {
                 target: Target::Native,
                 opt_level: OptLevel::O3,

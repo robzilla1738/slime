@@ -1,0 +1,7 @@
+// finding 15
+// expect f(3) = 44
+@export("f")
+pub fn f(i: u32) -> u32 {
+ (300i32).wrap_u8().to_u32()
+}
+test "v" { assert(f(3u32) == 44u32) }

@@ -22,13 +22,34 @@ use crate::ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 
 /// Lowers a parsed [`Module`] into a resolved [`crate::hir::HirModule`].
 pub fn lower_module(id: ModuleId, module: &Module) -> crate::hir::HirModule {
-    let mut ctx = LowerCtx::new(id, module);
+    lower_module_for_target(id, module, PointerWidth::W64)
+}
+
+/// Pointer width of the target program, independent of the compiler host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerWidth {
+    /// WebAssembly linear memory.
+    W32,
+    /// Supported native targets.
+    W64,
+}
+
+/// Resolve target-width constant expressions before constructing fixed array types.
+pub fn lower_module_for_target(id: ModuleId, module: &Module, width: PointerWidth) -> crate::hir::HirModule {
+    lower_scoped_module(id, module, width, &crate::ModuleScopes::default())
+}
+
+/// Lower parsed source modules with their own import scopes and source spans.
+pub fn lower_scoped_module(id: ModuleId, module: &Module, width: PointerWidth, names: &crate::ModuleScopes) -> crate::hir::HirModule {
+    let mut ctx = LowerCtx::new(id, module, width, names);
     ctx.register_top_level(module);
     ctx.lower_all(module);
     ctx.finish()
 }
 
-struct LowerCtx {
+struct LowerCtx<'a> {
+    names: &'a crate::ModuleScopes,
+    constants: crate::constants::Constants<'a>,
     module_id: ModuleId,
     mod_attrs: ValidatedAttrs,
     defs: Vec<DefInfo>,
@@ -51,19 +72,25 @@ struct LowerCtx {
     duplicate_inherent_methods: Vec<(DefId, String, Span, Span)>,
     enum_variant_ids: HashMap<(DefId, String), (DefId, usize)>,
     locals: Vec<LocalInfo>,
-    scopes: Vec<HashMap<String, LocalId>>,
+    scopes: Vec<HashMap<String, Resolution>>,
+    capture_boundary: usize,
     type_param_scopes: Vec<HashMap<String, u32>>,
     self_type_stack: Vec<Option<DefId>>,
     next_hir_id: u32,
     diagnostics: DiagnosticBag,
 }
 
-impl LowerCtx {
-    fn new(module_id: ModuleId, module: &Module) -> Self {
+impl<'a> LowerCtx<'a> {
+    fn new(module_id: ModuleId, module: &'a Module, width: PointerWidth, names: &'a crate::ModuleScopes) -> Self {
         let mut diagnostics = DiagnosticBag::new();
         let mod_attrs = validate_attrs(&module.attrs, true, &mut diagnostics);
         Self {
             module_id,
+            names,
+            constants: crate::constants::Constants::new(module, names, match width {
+                PointerWidth::W32 => 32,
+                PointerWidth::W64 => 64,
+            }),
             mod_attrs,
             defs: Vec::new(),
             symbols: HashMap::new(),
@@ -86,6 +113,7 @@ impl LowerCtx {
             enum_variant_ids: HashMap::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
+            capture_boundary: 0,
             type_param_scopes: Vec::new(),
             self_type_stack: Vec::new(),
             next_hir_id: 0,
@@ -131,7 +159,7 @@ impl LowerCtx {
             span,
         });
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, id);
+            scope.insert(name, Resolution::Local(id));
         }
         id
     }
@@ -144,13 +172,16 @@ impl LowerCtx {
         let _ = self.scopes.pop();
     }
 
-    fn lookup_local(&self, name: &str) -> Option<LocalId> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&id) = scope.get(name) {
-                return Some(id);
-            }
+    fn lexical(&self, name: &str) -> Option<(usize, Resolution)> {
+        self.scopes.iter().enumerate().rev().find_map(|(i,scope)| scope.get(name).cloned().map(|res| (i,res)))
+    }
+
+    fn pattern_def(&self, span: Span, name: &str) -> Option<DefId> {
+        match self.lexical(name) {
+            Some((_,Resolution::Def(did))) => Some(did),
+            Some(_) => None,
+            None => self.lookup_def(span,name),
         }
-        None
     }
 
     fn lookup_type_param(&self, name: &str) -> Option<(u32, String)> {
@@ -368,14 +399,14 @@ impl LowerCtx {
                         TypeKind::Path(p) => p
                             .segments
                             .first()
-                            .and_then(|s| self.symbols.get(&s.ident.name).copied()),
+                            .and_then(|s| self.lookup_def(s.span, &s.ident.name)),
                         _ => None,
                     };
                     let trait_id = imp.trait_ref.as_ref().and_then(|tr| match &tr.kind {
                         TypeKind::Path(p) => p
                             .segments
                             .first()
-                            .and_then(|s| self.symbols.get(&s.ident.name).copied()),
+                            .and_then(|s| self.lookup_def(s.span, &s.ident.name)),
                         _ => None,
                     });
                     if let (Some(tdef), Some(tid)) = (target_def, trait_id) {
@@ -693,21 +724,7 @@ impl LowerCtx {
                 }
                 ItemKind::Const(c) => {
                     if let Some(&def_id) = self.symbols.get(&c.name.name) {
-                        let ty = self.lower_type(&c.ty);
-                        self.push_scope();
-                        let value = c.value.as_ref().map(|v| self.lower_expr(v));
-                        self.pop_scope();
-                        self.consts.insert(
-                            def_id,
-                            HirConst {
-                                def_id,
-                                name: c.name.name.clone(),
-                                ty,
-                                value,
-                                span: item.span,
-                            },
-                        );
-                        self.items.push(HirItem::Const(def_id));
+                        self.lower_constant(def_id, c, item.span);
                     }
                 }
                 ItemKind::Extern(ext) => {
@@ -921,17 +938,14 @@ impl LowerCtx {
     }
 
     fn array_length(&mut self, expr: &Expr) -> Option<usize> {
-        let ExprKind::Literal(Literal::Int { text, base, .. }) = &expr.kind else {
-            return None;
-        };
-        // MIR array lengths are u32 on both targets. Check before expanding a repeat.
-        match u32::from_str_radix(&text.replace('_', ""), base.radix()) {
-            Ok(n) => Some(n as usize),
-            Err(_) => {
+        let scopes = &self.scopes;
+        match self.constants.length(expr, &|name| matches!(scopes.iter().rev().find_map(|s| s.get(name)), Some(Resolution::Local(_)))) {
+            Ok(n) => Some(n),
+            Err(reason) => {
                 self.diagnostics.push(
-                    Diagnostic::error("array length exceeds the 32-bit array representation")
+                    Diagnostic::error(format!("invalid array length: {reason}"))
                         .with_code("E0320")
-                        .with_primary(expr.span, "use smaller arrays or process input in chunks"),
+                        .with_primary(expr.span, "use a nonnegative integer constant that fits in u32"),
                 );
                 None
             }
@@ -954,8 +968,8 @@ impl LowerCtx {
             TypeKind::Path(path) => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segments);
-                let args = path
+                let res = self.resolve_type_path(&segments, path.span);
+                let args: Vec<HirType> = path
                     .segments
                     .last()
                     .map(|s| {
@@ -968,7 +982,14 @@ impl LowerCtx {
                             .collect()
                     })
                     .unwrap_or_default();
-                let name = segments.join(".");
+                if res == Resolution::Builtin(BuiltinSym::Range) && args.len() != 1 {
+                    self.diagnostics.push(Diagnostic::error("Range expects one integer type")
+                        .with_code("E0309").with_primary(ty.span, "write Range<T>"));
+                }
+                let name = match &res {
+                    Resolution::Def(id) => self.defs[id.0 as usize].name.clone(),
+                    _ => segments.join("."),
+                };
                 (HirTypeKind::Named { res, name, args }, ValidatedAttrs::default())
             }
             TypeKind::Tuple(elems) => (
@@ -1037,11 +1058,20 @@ impl LowerCtx {
         }
     }
 
-    fn resolve_type_path(&self, segments: &[String]) -> Resolution {
+    fn lookup_def(&self, span: Span, name: &str) -> Option<DefId> {
+        self.symbols.get(self.names.symbol(span, name)?).copied()
+    }
+
+    fn resolve_type_path(&self, segments: &[String], span: Span) -> Resolution {
         if segments.is_empty() {
             return Resolution::Error;
         }
         let first = &segments[0];
+        if let Some(name) = self.names.qualified(span, segments) {
+            if let Some(&id) = self.symbols.get(&name) {
+                return Resolution::Def(id);
+            }
+        }
         if segments.len() == 1 {
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
@@ -1049,13 +1079,13 @@ impl LowerCtx {
             if let Some((idx, name)) = self.lookup_type_param(first) {
                 return Resolution::TypeParam(idx, name);
             }
-            if let Some(&def_id) = self.symbols.get(first) {
+            if let Some(def_id) = self.lookup_def(span, first) {
                 return Resolution::Def(def_id);
             }
             if let Some(b) = BuiltinSym::from_name(first) {
                 return Resolution::Builtin(b);
             }
-        } else if let Some(&def_id) = self.symbols.get(first) {
+        } else if let Some(def_id) = self.lookup_def(span, first) {
             if segments.len() == 2 {
                 if let Some(&(_, vidx)) = self.enum_variant_ids.get(&(def_id, segments[1].clone()))
                 {
@@ -1067,25 +1097,37 @@ impl LowerCtx {
         Resolution::Error
     }
 
-    fn resolve_value_path(&self, segments: &[String]) -> Resolution {
+    fn resolve_value_path(&mut self, segments: &[String], span: Span) -> Resolution {
         if segments.is_empty() {
             return Resolution::Error;
         }
         let first = &segments[0];
+        if let Some(name) = self.names.qualified(span, segments) {
+            if let Some(&id) = self.symbols.get(&name) {
+                return Resolution::Def(id);
+            }
+        }
         if segments.len() == 1 {
-            if let Some(local) = self.lookup_local(first) {
-                return Resolution::Local(local);
+            if let Some((depth,res)) = self.lexical(first) {
+                if depth < self.capture_boundary && matches!(res,Resolution::Local(_)) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("a local item cannot capture `{first}`"))
+                            .with_code("E0324").with_primary(span,"pass this value as a parameter"),
+                    );
+                    return Resolution::Error;
+                }
+                return res;
             }
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
             }
-            if let Some(&def_id) = self.symbols.get(first) {
+            if let Some(def_id) = self.lookup_def(span, first) {
                 return Resolution::Def(def_id);
             }
             if let Some(b) = BuiltinSym::from_name(first) {
                 return Resolution::Builtin(b);
             }
-        } else if let Some(&def_id) = self.symbols.get(first) {
+        } else if let Some(def_id) = self.lookup_def(span, first) {
             if segments.len() == 2 {
                 if let Some(&(_, vidx)) = self.enum_variant_ids.get(&(def_id, segments[1].clone()))
                 {
@@ -1099,10 +1141,97 @@ impl LowerCtx {
         Resolution::Error
     }
 
+    fn lower_constant(&mut self, def_id: DefId, c: &slime_syntax::ast::ConstItem, span: Span) {
+        let name = self.defs[def_id.0 as usize].name.clone();
+        let ty = self.lower_type(&c.ty);
+        self.push_scope();
+        let value = c.value.as_ref().map(|v| self.lower_expr(v));
+        self.pop_scope();
+        let integer = match self.constants.declaration(&name) {
+            Ok(value) => value,
+            Err(reason) => {
+                self.diagnostics.push(Diagnostic::error(format!("invalid constant `{}`: {reason}", c.name.name))
+                    .with_code("E0321").with_primary(span, reason));
+                None
+            }
+        };
+        self.consts.insert(def_id,HirConst {integer,def_id,name,ty,value,span});
+        self.items.push(HirItem::Const(def_id));
+    }
+
+    fn register_block_item(&mut self, item: &Item, block: Span) -> Option<DefId> {
+        let (ident,kind) = match &item.kind {
+            ItemKind::Fn(f) if f.body.is_some() => (&f.name, DefKind::Fn),
+            ItemKind::Const(c) => (&c.name, DefKind::Const),
+            _ => {
+                self.diagnostics.push(Diagnostic::error("unsupported block item")
+                    .with_code("E0324").with_primary(item.span,"expected a function with a body or a constant"));
+                return None;
+            }
+        };
+        let attrs = validate_attrs(&item.attrs,false,&mut self.diagnostics);
+        if item.vis.is_pub() || attrs.export.is_some() {
+            self.diagnostics.push(Diagnostic::error("block items cannot be exported")
+                .with_code("E0324").with_primary(item.span,"declare this item at module scope"));
+        }
+        if self.scopes.last().is_some_and(|scope|scope.contains_key(&ident.name)) {
+            self.diagnostics.push(Diagnostic::error(format!("duplicate block item `{}`",ident.name))
+                .with_code("E0210").with_primary(ident.span,"redefined here"));
+            return None;
+        }
+        let mut key = format!("__slime_local_{}_{}",self.defs.len(),ident.name);
+        while self.symbols.contains_key(&key) { key.push('_'); }
+        if let ItemKind::Const(c) = &item.kind {
+            self.constants.register_local(block,key.clone(),c);
+        }
+        let did = self.alloc_def(key,kind,item.vis,attrs,item.span,hash_item(item));
+        self.scopes.last_mut()?.insert(ident.name.clone(),Resolution::Def(did));
+        Some(did)
+    }
+
+    fn lower_block_item(&mut self, item:&Item, did:DefId) {
+        // Nested items have a static identity. They share lexical item bindings
+        // with their enclosing scope but have their own parameters and generics.
+        let boundary = std::mem::replace(&mut self.capture_boundary,self.scopes.len());
+        let types = std::mem::take(&mut self.type_param_scopes);
+        let owners = std::mem::take(&mut self.self_type_stack);
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                let attrs = self.def_attrs(did);
+                let mut function = self.lower_fn(did,f,item.vis,attrs,None,None,&[],item.span);
+                function.name = self.defs[did.0 as usize].name.clone();
+                self.fns.insert(did,function);
+                self.items.push(HirItem::Fn(did));
+            }
+            ItemKind::Const(c) => self.lower_constant(did,c,item.span),
+            _ => unreachable!("only registered block items are lowered"),
+        }
+        self.self_type_stack = owners;
+        self.type_param_scopes = types;
+        self.capture_boundary = boundary;
+    }
+
     fn lower_block(&mut self, block: &Block) -> HirBlock {
         let id = self.alloc_hir_id();
         self.push_scope();
-        let stmts = block.stmts.iter().map(|s| self.lower_stmt(s)).collect();
+        let mut items = HashMap::new();
+        for stmt in &block.stmts {
+            if let StmtKind::Item(item) = &stmt.kind {
+                if let Some(did) = self.register_block_item(item,block.span) {
+                    items.insert(stmt.span,did);
+                }
+            }
+        }
+        let stmts = block.stmts.iter().filter_map(|stmt| {
+            if let StmtKind::Item(item) = &stmt.kind {
+                if let Some(&did) = items.get(&stmt.span) {
+                    self.lower_block_item(item,did);
+                }
+                None
+            } else {
+                Some(self.lower_stmt(stmt))
+            }
+        }).collect();
         let tail = block.tail.as_ref().map(|e| Box::new(self.lower_expr(e)));
         self.pop_scope();
         HirBlock {
@@ -1121,16 +1250,19 @@ impl LowerCtx {
                 pattern,
                 ty,
                 init,
+                else_branch,
             } => {
                 // Lower initializer BEFORE binding the new local so `let x = x + 1` works cleanly!
                 let init = self.lower_expr(init);
                 let ty = ty.as_ref().map(|t| self.lower_type(t));
-                let pattern = self.lower_pattern(pattern, *is_mut);
+                let else_branch = else_branch.as_ref().map(|b| Box::new(self.lower_block(b)));
+                let pattern = self.lower_pattern_inner(pattern, *is_mut, else_branch.is_some());
                 HirStmtKind::Let {
                     is_mut: *is_mut,
                     pattern,
                     ty,
                     init,
+                    else_branch,
                 }
             }
             StmtKind::Assign { target, op, value } => HirStmtKind::Assign {
@@ -1142,7 +1274,8 @@ impl LowerCtx {
                 expr: self.lower_expr(expr),
                 has_semi: *has_semi,
             },
-            StmtKind::Item(_) | StmtKind::Empty => HirStmtKind::Item,
+            StmtKind::Item(_) => unreachable!("items lowered separately"),
+            StmtKind::Empty => HirStmtKind::Item,
         };
         HirStmt {
             id,
@@ -1157,7 +1290,7 @@ impl LowerCtx {
             ExprKind::Literal(l) => HirExprKind::Literal(l.clone()),
             ExprKind::Path(p) => {
                 let segments: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_value_path(&segments);
+                let res = self.resolve_value_path(&segments, p.span);
                 HirExprKind::Path { segments, res }
             }
             ExprKind::EnumShorthand { name, args } => HirExprKind::EnumShorthand {
@@ -1186,7 +1319,7 @@ impl LowerCtx {
             ExprKind::StructLit { path, fields, rest } => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segments);
+                let res = self.resolve_type_path(&segments, path.span);
                 let lowered_fields = fields
                     .iter()
                     .map(|f| {
@@ -1195,7 +1328,7 @@ impl LowerCtx {
                         } else {
                             // Field shorthand punning `Particle { pos }` resolves local `pos`.
                             let segs = vec![f.name.name.clone()];
-                            let fres = self.resolve_value_path(&segs);
+                            let fres = self.resolve_value_path(&segs, f.name.span);
                             HirExpr {
                                 id: self.alloc_hir_id(),
                                 kind: HirExprKind::Path {
@@ -1238,8 +1371,19 @@ impl LowerCtx {
                 // If base is an enum name and field is a variant name (`Shape.Unit`),
                 // resolve cleanly to `HirExprKind::Path(Variant)`.
                 if let Some(segs) = expr_segments_with_field(base, &field.name) {
-                    if segs.len() == 2 {
-                        if let Some(&enum_id) = self.symbols.get(&segs[0]) {
+                    if self.lexical(&segs[0]).is_none() {
+                        if let Some(name) = self.names.qualified(expr.span, &segs) {
+                            if let Some(&did) = self.symbols.get(&name) {
+                                return HirExpr {
+                                    id,
+                                    kind: HirExprKind::Path { segments: vec![name], res: Resolution::Def(did) },
+                                    span: expr.span,
+                                };
+                            }
+                        }
+                    }
+                    if segs.len() == 2 && self.lexical(&segs[0]).is_none() {
+                        if let Some(enum_id) = self.lookup_def(expr.span, &segs[0]) {
                             if let Some(&(_, vidx)) =
                                 self.enum_variant_ids.get(&(enum_id, segs[1].clone()))
                             {
@@ -1274,6 +1418,28 @@ impl LowerCtx {
                         GenericArg::Const(_) => None,
                     })
                     .collect();
+                if let Some(segs) = expr_segments_with_field(base, &method.name) {
+                    if self.lexical(&segs[0]).is_none() {
+                        if let Some(name) = self.names.qualified(expr.span, &segs) {
+                            if let Some(&did) = self.symbols.get(&name) {
+                                let callee = HirExpr {
+                                    id: self.alloc_hir_id(),
+                                    kind: HirExprKind::Path { segments: vec![name], res: Resolution::Def(did) },
+                                    span: base.span.merge(method.span),
+                                };
+                                return HirExpr {
+                                    id,
+                                    kind: HirExprKind::Call {
+                                        callee: Box::new(callee),
+                                        type_args,
+                                        args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
+                                    },
+                                    span: expr.span,
+                                };
+                            }
+                        }
+                    }
+                }
                 HirExprKind::MethodCall {
                     base: Box::new(self.lower_expr(base)),
                     method: method.name.clone(),
@@ -1313,12 +1479,16 @@ impl LowerCtx {
             },
             ExprKind::Block(b) => HirExprKind::Block(self.lower_block(b)),
             ExprKind::If {
+                pattern,
                 cond,
                 then_branch,
                 else_branch,
             } => {
                 let c = Box::new(self.lower_expr(cond));
+                self.push_scope();
+                let binding = pattern.as_ref().map(|pat| self.lower_pattern_inner(pat, false, true));
                 let tb = self.lower_block(then_branch);
+                self.pop_scope();
                 let eb = else_branch.as_ref().map(|e| match e {
                     slime_syntax::ast::ElseBranch::Block(b) => {
                         let hb = self.lower_block(b);
@@ -1331,10 +1501,34 @@ impl LowerCtx {
                     }
                     slime_syntax::ast::ElseBranch::If(ie) => Box::new(self.lower_expr(ie)),
                 });
-                HirExprKind::If {
-                    cond: c,
-                    then_branch: tb,
-                    else_branch: eb,
+                if let Some(pattern) = binding {
+                    let span = then_branch.span;
+                    let success = HirExpr {
+                        id: self.alloc_hir_id(),
+                        kind: HirExprKind::Block(tb),
+                        span,
+                    };
+                    let fallback = eb.map(|body| *body).unwrap_or_else(|| HirExpr {
+                        id: self.alloc_hir_id(),
+                        kind: HirExprKind::Block(HirBlock {
+                            id: self.alloc_hir_id(), stmts: Vec::new(), tail: None, span,
+                        }),
+                        span,
+                    });
+                    HirExprKind::Match {
+                        scrutinee: c,
+                        arms: vec![
+                            HirMatchArm { pattern, guard: None, body: success, span },
+                            HirMatchArm {
+                                pattern: HirPattern {
+                                    id: self.alloc_hir_id(), kind: HirPatternKind::Wildcard, span,
+                                },
+                                guard: None, span: fallback.span, body: fallback,
+                            },
+                        ],
+                    }
+                } else {
+                    HirExprKind::If { cond: c, then_branch: tb, else_branch: eb }
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -1342,7 +1536,7 @@ impl LowerCtx {
                 let mut h_arms = Vec::new();
                 for arm in arms {
                     self.push_scope();
-                    let pat = self.lower_pattern(&arm.pattern, false);
+                    let pat = self.lower_pattern_inner(&arm.pattern, false, true);
                     let guard = arm.guard.as_ref().map(|g| self.lower_expr(g));
                     let body = self.lower_expr(&arm.body);
                     self.pop_scope();
@@ -1377,7 +1571,36 @@ impl LowerCtx {
                     body: h_body,
                 }
             }
-            ExprKind::While { cond, body } => HirExprKind::While {
+            ExprKind::While { pattern: Some(pat), cond, body } => {
+                // Re-evaluate the scrutinee on every iteration. Bindings live
+                // only in the success arm, including on continue and break.
+                let span = expr.span;
+                let scrutinee = Box::new(self.lower_expr(cond));
+                self.push_scope();
+                let pattern = self.lower_pattern_inner(pat, false, true);
+                let success = HirExpr {
+                    id: self.alloc_hir_id(), kind: HirExprKind::Block(self.lower_block(body)), span: body.span,
+                };
+                self.pop_scope();
+                let arms = vec![
+                    HirMatchArm { pattern, guard: None, body: success, span },
+                    HirMatchArm {
+                        pattern: HirPattern { id: self.alloc_hir_id(), kind: HirPatternKind::Wildcard, span },
+                        guard: None,
+                        body: HirExpr { id: self.alloc_hir_id(), kind: HirExprKind::Break(None), span },
+                        span,
+                    },
+                ];
+                let tail = HirExpr { id: self.alloc_hir_id(), kind: HirExprKind::Match { scrutinee, arms }, span };
+                HirExprKind::While {
+                    cond: Box::new(HirExpr {
+                        id: self.alloc_hir_id(),
+                        kind: HirExprKind::Literal(slime_syntax::ast::Literal::Bool(true)), span,
+                    }),
+                    body: HirBlock { id: self.alloc_hir_id(), stmts: Vec::new(), tail: Some(Box::new(tail)), span },
+                }
+            }
+            ExprKind::While { pattern: None, cond, body } => HirExprKind::While {
                 cond: Box::new(self.lower_expr(cond)),
                 body: self.lower_block(body),
             },
@@ -1437,6 +1660,10 @@ impl LowerCtx {
     }
 
     fn lower_pattern(&mut self, pat: &Pattern, default_mut: bool) -> HirPattern {
+        self.lower_pattern_inner(pat, default_mut, false)
+    }
+
+    fn lower_pattern_inner(&mut self, pat: &Pattern, default_mut: bool, refutable: bool) -> HirPattern {
         let id = self.alloc_hir_id();
         let kind = match &pat.kind {
             PatternKind::Wildcard => HirPatternKind::Wildcard,
@@ -1447,6 +1674,17 @@ impl LowerCtx {
             } => {
                 // Recognize built-in unit enum constructors (`None`) in pattern position.
                 if subpattern.is_none() && !*is_mut && !default_mut {
+                    if refutable {
+                        if let Some(did) = self.pattern_def(name.span, &name.name) {
+                            if matches!(self.defs[did.0 as usize].kind, DefKind::Const) {
+                                return HirPattern {
+                                    id,
+                                    kind: HirPatternKind::Path(Resolution::Def(did), vec![name.name.clone()]),
+                                    span: pat.span,
+                                };
+                            }
+                        }
+                    }
                     if let Some(BuiltinSym::None) = BuiltinSym::from_name(&name.name) {
                         return HirPattern {
                             id,
@@ -1471,7 +1709,7 @@ impl LowerCtx {
                 );
                 let sub = subpattern
                     .as_ref()
-                    .map(|s| Box::new(self.lower_pattern(s, eff_mut)));
+                    .map(|s| Box::new(self.lower_pattern_inner(s, eff_mut, refutable)));
                 HirPatternKind::Binding {
                     local,
                     name: name.name.clone(),
@@ -1490,15 +1728,15 @@ impl LowerCtx {
             } => HirPatternKind::Range {
                 start: start
                     .as_ref()
-                    .map(|s| Box::new(self.lower_pattern(s, default_mut))),
+                    .map(|s| Box::new(self.lower_pattern_inner(s, default_mut, refutable))),
                 end: end
                     .as_ref()
-                    .map(|e| Box::new(self.lower_pattern(e, default_mut))),
+                    .map(|e| Box::new(self.lower_pattern_inner(e, default_mut, refutable))),
                 inclusive: *inclusive,
             },
             PatternKind::Path(p) => {
                 let segs: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs);
+                let res = self.resolve_type_path(&segs, pat.span);
                 HirPatternKind::Path(res, segs)
             }
             PatternKind::EnumShorthand { name, payload } => {
@@ -1506,11 +1744,11 @@ impl LowerCtx {
                     slime_syntax::ast::EnumPatPayload::Unit => HirEnumPatPayload::Unit,
                     slime_syntax::ast::EnumPatPayload::Tuple(fs) => HirEnumPatPayload::Tuple(
                         fs.iter()
-                            .map(|f| self.lower_pattern(f, default_mut))
+                            .map(|f| self.lower_pattern_inner(f, default_mut, refutable))
                             .collect(),
                     ),
                     slime_syntax::ast::EnumPatPayload::Struct { fields, has_rest } => {
-                        let hf = self.lower_struct_pat_fields(fields, default_mut);
+                        let hf = self.lower_struct_pat_fields(fields, default_mut, refutable);
                         HirEnumPatPayload::Struct {
                             fields: hf,
                             has_rest: *has_rest,
@@ -1525,10 +1763,10 @@ impl LowerCtx {
             PatternKind::TupleStruct { path, fields } => {
                 let segs: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs);
+                let res = self.resolve_type_path(&segs, pat.span);
                 let h_fields = fields
                     .iter()
-                    .map(|f| self.lower_pattern(f, default_mut))
+                    .map(|f| self.lower_pattern_inner(f, default_mut, refutable))
                     .collect();
                 HirPatternKind::TupleStruct {
                     res,
@@ -1543,8 +1781,8 @@ impl LowerCtx {
             } => {
                 let segs: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segs);
-                let hf = self.lower_struct_pat_fields(fields, default_mut);
+                let res = self.resolve_type_path(&segs, pat.span);
+                let hf = self.lower_struct_pat_fields(fields, default_mut, refutable);
                 HirPatternKind::Struct {
                     res,
                     segments: segs,
@@ -1555,18 +1793,18 @@ impl LowerCtx {
             PatternKind::Tuple(elems) => HirPatternKind::Tuple(
                 elems
                     .iter()
-                    .map(|e| self.lower_pattern(e, default_mut))
+                    .map(|e| self.lower_pattern_inner(e, default_mut, refutable))
                     .collect(),
             ),
             PatternKind::Slice(elems) => HirPatternKind::Slice(
                 elems
                     .iter()
-                    .map(|e| self.lower_pattern(e, default_mut))
+                    .map(|e| self.lower_pattern_inner(e, default_mut, refutable))
                     .collect(),
             ),
             PatternKind::Or(alts) => HirPatternKind::Or(
                 alts.iter()
-                    .map(|a| self.lower_pattern(a, default_mut))
+                    .map(|a| self.lower_pattern_inner(a, default_mut, refutable))
                     .collect(),
             ),
             PatternKind::Error => HirPatternKind::Error,
@@ -1582,13 +1820,14 @@ impl LowerCtx {
         &mut self,
         fields: &[slime_syntax::ast::StructPatField],
         default_mut: bool,
+        refutable: bool,
     ) -> Vec<HirStructPatField> {
         fields
             .iter()
             .map(|f| {
                 let eff_mut = f.is_mut || default_mut;
                 let (shorthand_local, pattern) = if let Some(sub) = &f.pattern {
-                    (None, Some(self.lower_pattern(sub, eff_mut)))
+                    (None, Some(self.lower_pattern_inner(sub, eff_mut, refutable)))
                 } else {
                     let lid = self.alloc_local(
                         f.name.name.clone(),
@@ -1641,12 +1880,17 @@ impl LowerCtx {
     }
 }
 
-fn expr_segments_with_field(base: &Expr, field: &str) -> Option<Vec<String>> {
+pub(crate) fn expr_segments_with_field(base: &Expr, field: &str) -> Option<Vec<String>> {
     match &base.kind {
         ExprKind::Path(p) => {
             let mut segs: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
             segs.push(field.to_owned());
             Some(segs)
+        }
+        ExprKind::Field { base, field: inner } => {
+            let mut segments = expr_segments_with_field(base, &inner.name)?;
+            segments.push(field.to_owned());
+            Some(segments)
         }
         _ => None,
     }
@@ -1770,15 +2014,23 @@ fn hash_block(h: &mut Hasher, b: &Block) {
     h.write_u64(b.stmts.len() as u64);
     for s in &b.stmts {
         match &s.kind {
-            StmtKind::Let { is_mut, init, .. } => {
+            StmtKind::Let { is_mut, init, else_branch, .. } => {
                 h.write_str("let");
                 h.write_bool(*is_mut);
                 hash_expr(h, init);
+                if let Some(fallback) = else_branch {
+                    h.write_str("else");
+                    hash_block(h, fallback);
+                }
             }
             StmtKind::Assign { target, op, value } => {
                 h.write_str(op.as_str());
                 hash_expr(h, target);
                 hash_expr(h, value);
+            }
+            StmtKind::Item(item) => {
+                h.write_str("item");
+                h.write_u64(hash_item(item).0);
             }
             StmtKind::Expr { expr, .. } => {
                 h.write_str("expr");

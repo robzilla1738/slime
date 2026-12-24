@@ -824,12 +824,15 @@ impl<'a> IndexBuilder<'a> {
     fn visit_stmt(&mut self, stmt: &HirStmt) {
         match &stmt.kind {
             HirStmtKind::Let {
-                pattern, ty, init, ..
+                pattern, ty, init, else_branch, ..
             } => {
                 if let Some(t) = ty {
                     self.visit_type(t);
                 }
                 self.visit_expr(init);
+                if let Some(fallback) = else_branch {
+                    self.visit_block(fallback);
+                }
                 let init_ty = self
                     .ty_str(init.id)
                     .or_else(|| ty.as_ref().map(|t| format_hir_type(self.hir, t)))

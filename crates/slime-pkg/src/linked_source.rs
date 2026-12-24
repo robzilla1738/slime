@@ -1,122 +1,329 @@
-//! Map the compiler's linked byte offsets back to package source files.
-
-use std::collections::BTreeMap;
-use std::ops::Range;
+//! Resolve each parsed source module in its own namespace. Only declarations
+//! receive canonical names. References are looked up by HIR after local scope
+//! resolution, and every syntax node keeps its original file and byte range.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use slime_diagnostics::{Diagnostic, FileId, SourceMap, Span};
-use slime_syntax::{lex, token::TokenKind};
+use slime_hir::ModuleScopes;
+use slime_syntax::{
+    ast::{Ident, Item, ItemKind, Module},
+    parse,
+};
 
-use crate::ResolvedPackage;
+use crate::{graph::collect_imports, mangle_sym, ImportDecl, PackageGraph, ResolvedPackage};
 
-struct Edit {
-    linked: Range<usize>,
-    original: Range<usize>,
-}
+type Names = BTreeMap<String, String>;
 
-struct Section {
-    start: usize,
-    end: usize,
-    file: FileId,
-    edits: Vec<Edit>,
-}
-
-impl Section {
-    fn original_offset(&self, offset: usize) -> usize {
-        let offset = offset.min(self.end);
-        let next = self
-            .edits
-            .partition_point(|edit| edit.linked.start < offset);
-        if next == 0 {
-            return offset - self.start;
-        }
-        let edit = &self.edits[next - 1];
-        edit.original.end + offset.saturating_sub(edit.linked.end)
-    }
+pub(crate) struct LinkedSource {
+    pub module: Module,
+    pub scopes: ModuleScopes,
+    pub text: String,
 }
 
 #[derive(Default)]
-pub(crate) struct LinkedSource {
-    pub text: String,
-    sections: Vec<Section>,
+struct Resolver {
+    scopes: ModuleScopes,
+    items: Vec<Item>,
+    diagnostics: Vec<Diagnostic>,
+    declarations: BTreeMap<FileId, Vec<(Span, String)>>,
+    exports: BTreeMap<String, Names>,
 }
 
 impl LinkedSource {
-    pub fn append(
+    pub fn resolve(
+        graph: &mut PackageGraph,
+        sources: &mut SourceMap,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        let mut linker = Resolver::default();
+        let mut module = Module {
+            span: Span::DUMMY,
+            inner_docs: vec![],
+            attrs: vec![],
+            items: vec![],
+        };
+        for name in &graph.topo_order {
+            let pkg = graph.packages.get_mut(name).expect("resolved package");
+            let root = *name == graph.root_name;
+            let entry = pkg.entry_file.clone();
+            let parsed = linker.parse_file(pkg, &entry, &pkg.entry_source, sources);
+            if root {
+                module.span = parsed.span;
+                module.inner_docs = parsed.inner_docs;
+                module.attrs = parsed.attrs;
+            }
+            let directory = entry.parent().unwrap_or(&pkg.root).to_owned();
+            let mut unit = Unit {
+                pkg,
+                root,
+                sources,
+                linker: &mut linker,
+            };
+            let exports = unit.resolve(parsed.items, parsed.span, &directory, "");
+            unit.pkg.public_items.extend(exports.keys().cloned());
+            unit.pkg.sources.clear();
+            linker.exports.insert(name.clone(), exports);
+        }
+        if !linker.diagnostics.is_empty() {
+            return Err(linker.diagnostics);
+        }
+        module.items = linker.items;
+        // Retain a human-readable listing for API consumers. It is never
+        // reparsed, and plays no part in resolution or source locations.
+        let mut text = String::new();
+        for (id, mut edits) in linker.declarations {
+            let file = sources.get(id).expect("registered source");
+            text.push_str(&format!("// === {} ===\n", file.name()));
+            let mut cursor = 0;
+            edits.sort_by_key(|(span, _)| span.start);
+            for (span, name) in edits {
+                text.push_str(&file.source()[cursor..span.start as usize]);
+                text.push_str(&name);
+                cursor = span.end as usize;
+            }
+            text.push_str(&file.source()[cursor..]);
+            text.push('\n');
+        }
+        Ok(Self {
+            module,
+            scopes: linker.scopes,
+            text,
+        })
+    }
+}
+
+impl Resolver {
+    fn parse_file(
         &mut self,
         pkg: &ResolvedPackage,
+        path: &Path,
         source: &str,
-        names: &BTreeMap<String, String>,
-        sources: Option<&mut SourceMap>,
-    ) {
-        if !self.text.is_empty() {
-            self.text.push_str("\n\n");
-        }
-        self.text
-            .push_str(&format!("// === package `{}` ===\n", pkg.name));
-        let start = self.text.len();
-        let mut edits = Vec::new();
-        let mut cursor = 0;
-        if !names.is_empty() {
-            let mut protected = false;
-            for token in lex(FileId(0), source).tokens {
-                if let TokenKind::Ident(name) = &token.kind {
-                    if let Some(replacement) = names.get(name).filter(|_| !protected) {
-                        let original = token.span.start as usize..token.span.end as usize;
-                        self.text.push_str(&source[cursor..original.start]);
-                        let from = self.text.len();
-                        self.text.push_str(replacement);
-                        cursor = original.end;
-                        if sources.is_some() {
-                            edits.push(Edit {
-                                linked: from..self.text.len(),
-                                original,
-                            });
+        sources: &mut SourceMap,
+    ) -> Module {
+        let path = path.strip_prefix(&pkg.root).unwrap_or(path);
+        let id = sources.add_file(format!("{}/{}", pkg.name, path.display()), source);
+        self.declarations.entry(id).or_default();
+        let parsed = parse(id, source);
+        self.diagnostics.extend(parsed.diagnostics);
+        parsed.module
+    }
+}
+
+struct Unit<'a> {
+    pkg: &'a mut ResolvedPackage,
+    root: bool,
+    sources: &'a mut SourceMap,
+    linker: &'a mut Resolver,
+}
+
+fn declaration(item: &mut Item) -> Option<&mut Ident> {
+    match &mut item.kind {
+        ItemKind::Fn(f) => Some(&mut f.name),
+        ItemKind::Struct(s) => Some(&mut s.name),
+        ItemKind::Enum(e) => Some(&mut e.name),
+        ItemKind::Trait(t) => Some(&mut t.name),
+        ItemKind::TypeAlias(t) => Some(&mut t.name),
+        ItemKind::Const(c) => Some(&mut c.name),
+        ItemKind::Capability(c) => Some(&mut c.name),
+        _ => None,
+    }
+}
+
+impl Unit<'_> {
+    fn resolve(&mut self, items: Vec<Item>, span: Span, directory: &Path, prefix: &str) -> Names {
+        let mut names = Names::new();
+        let mut exports = Names::new();
+        let mut modules = BTreeSet::new();
+        let mut imports = Vec::new();
+        for mut item in items {
+            let public = item.vis.is_pub();
+            match item.kind {
+                ItemKind::Mod(m) => {
+                    let child = m.name.name;
+                    if !modules.insert(child.clone()) {
+                        self.error(item.span, "E0211", format!("duplicate module `{child}`"));
+                        continue;
+                    }
+                    let child_dir = directory.join(&child);
+                    let (body, child_span) = if let Some(items) = m.body {
+                        (items, item.span)
+                    } else {
+                        let candidates = [
+                            child_dir.with_extension("slime"),
+                            child_dir.join("mod.slime"),
+                        ];
+                        let mut files = candidates
+                            .iter()
+                            .filter(|p| self.pkg.sources.contains_key(*p));
+                        let Some(path) = files.next() else {
+                            self.error(
+                                item.span,
+                                "E0203",
+                                format!("cannot find module `{child}` in `{}`", self.pkg.name),
+                            );
+                            continue;
+                        };
+                        if files.next().is_some() {
+                            self.error(
+                                item.span,
+                                "E0211",
+                                format!(
+                                    "ambiguous module `{child}`: both file and directory exist"
+                                ),
+                            );
+                            continue;
+                        }
+                        let source = self.pkg.sources.remove(path).expect("hashed module");
+                        let parsed = self
+                            .linker
+                            .parse_file(self.pkg, path, &source, self.sources);
+                        (parsed.items, parsed.span)
+                    };
+                    let children =
+                        self.resolve(body, child_span, &child_dir, &format!("{prefix}{child}."));
+                    for (name, target) in children {
+                        let key = format!("{child}.{name}");
+                        names.insert(key.clone(), target.clone());
+                        if public {
+                            exports.insert(key, target);
                         }
                     }
+                    continue;
                 }
-                protected = matches!(
-                    token.kind,
-                    TokenKind::Dot | TokenKind::At | TokenKind::AtBang
-                );
+                ItemKind::Use(import) => {
+                    let line = self
+                        .sources
+                        .locate(item.span)
+                        .map_or(1, |(_, pos, _)| pos.line);
+                    let path = import
+                        .path
+                        .segments
+                        .into_iter()
+                        .map(|s| s.ident.name)
+                        .collect();
+                    let mut group = Vec::new();
+                    collect_imports(
+                        path,
+                        import.suffix.as_ref(),
+                        import.alias.as_ref(),
+                        line,
+                        &mut group,
+                    );
+                    for imp in group {
+                        if prefix.is_empty() {
+                            self.pkg.imports.push(imp.clone());
+                        }
+                        imports.push((imp, item.span));
+                    }
+                    continue;
+                }
+                ItemKind::Test(_) if !self.root => continue,
+                _ => {}
             }
+            if let Some(ident) = declaration(&mut item) {
+                let original = ident.name.clone();
+                let path = format!("{prefix}{original}");
+                if !public {
+                    self.pkg.private_items.insert(path.clone());
+                }
+                if !self.root || !prefix.is_empty() {
+                    ident.name = mangle_sym(&self.pkg.name, &path);
+                    self.linker
+                        .declarations
+                        .entry(ident.span.file)
+                        .or_default()
+                        .push((ident.span, ident.name.clone()));
+                }
+                if public {
+                    exports.insert(original.clone(), ident.name.clone());
+                }
+                names.insert(original, ident.name.clone());
+            } else if let ItemKind::Extern(ext) = &item.kind {
+                for sub in &ext.items {
+                    if let ItemKind::Fn(f) = &sub.kind {
+                        names.insert(f.name.name.clone(), f.name.name.clone());
+                    }
+                }
+            }
+            self.linker.items.push(item);
         }
-        self.text.push_str(&source[cursor..]);
-        if let Some(map) = sources {
-            let entry = pkg
-                .entry_file
-                .strip_prefix(&pkg.root)
-                .unwrap_or(&pkg.entry_file);
-            let file = map.add_file(
-                format!("{}/{}", pkg.name, entry.display()),
-                &pkg.entry_source,
+        for (imp, span) in imports {
+            self.import(&imp, span, &modules, &mut names);
+        }
+        self.linker.scopes.insert(span, names);
+        exports
+    }
+
+    fn import(
+        &mut self,
+        imp: &ImportDecl,
+        span: Span,
+        modules: &BTreeSet<String>,
+        names: &mut Names,
+    ) {
+        let Some((first, rest)) = imp.path.split_first() else {
+            return self.error(
+                span,
+                "E0202",
+                format!("import `{}` requires a module or dependency", imp.item),
             );
-            self.sections.push(Section {
-                start,
-                end: self.text.len(),
-                file,
-                edits,
-            });
+        };
+        let (table, path) = if modules.contains(first) {
+            (&*names, imp.path.join("."))
+        } else if let Some(dep) = self.pkg.deps.get(first) {
+            (&self.linker.exports[dep], rest.join("."))
+        } else {
+            return self.error(
+                span,
+                "E0202",
+                format!(
+                    "package `{}` imports unknown dependency or module `{first}`",
+                    self.pkg.name
+                ),
+            );
+        };
+        let prefix = if path.is_empty() {
+            path
+        } else {
+            format!("{path}.")
+        };
+        let imported: Vec<_> = if imp.item == "*" {
+            table
+                .iter()
+                .filter_map(|(key, target)| {
+                    let name = key.strip_prefix(&prefix)?;
+                    (!name.contains('.')).then(|| (name.to_owned(), target.clone()))
+                })
+                .collect()
+        } else {
+            let key = format!("{prefix}{}", imp.item);
+            let Some(target) = table.get(&key) else {
+                return self.error(
+                    span,
+                    "E0210",
+                    format!("cannot import private or missing item `{key}` from `{first}`"),
+                );
+            };
+            vec![(imp.alias.clone(), target.clone())]
+        };
+        for (name, target) in imported {
+            if names.get(&name).is_some_and(|existing| *existing != target) {
+                self.error(
+                    span,
+                    "E0211",
+                    format!("ambiguous import `{name}` in `{}`", self.pkg.name),
+                );
+            } else {
+                names.insert(name, target);
+            }
         }
     }
 
-    pub fn remap(&self, mut errors: Vec<Diagnostic>) -> Vec<Diagnostic> {
-        for error in &mut errors {
-            let labels = error.labels.iter_mut().map(|label| &mut label.span);
-            let suggestions = error.suggestions.iter_mut().map(|fix| &mut fix.span);
-            for span in labels.chain(suggestions) {
-                let start = span.start as usize;
-                if span.file.is_dummy() {
-                    continue;
-                }
-                if let Some(section) = self.sections.iter().rev().find(|s| start >= s.start) {
-                    *span = Span::from_usize(
-                        section.file,
-                        section.original_offset(start),
-                        section.original_offset(span.end as usize),
-                    );
-                }
-            }
-        }
-        errors
+    fn error(&mut self, span: Span, code: &'static str, message: String) {
+        self.linker.diagnostics.push(
+            Diagnostic::error(message)
+                .with_code(code)
+                .with_primary(span, "while resolving this declaration"),
+        );
     }
 }

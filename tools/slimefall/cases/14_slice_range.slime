@@ -1,0 +1,7 @@
+// finding 14
+// expect f(3) = 5
+fn g(m: [u32]) -> u32 { let a = m[1usize..3usize]
+ a[1usize] }
+@export("f") pub fn f(i: u32) -> u32 { let a = [i, 4u32, 5u32]
+ g(a) }
+test "v" { assert f(3u32) == 5u32 }

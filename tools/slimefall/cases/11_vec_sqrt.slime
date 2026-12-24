@@ -1,0 +1,5 @@
+// finding 11
+// expect f(3) = 3
+@export("f") pub fn f(i: u32) -> u32 { let a = sqrt(vec3(9.0, 9.0, 9.0))
+ a.x.round_i32().to_u32() }
+test "v" { assert f(3u32) == 3u32 }

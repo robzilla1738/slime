@@ -1,0 +1,7 @@
+// finding 9
+// expect f(3) = 5
+struct S { v: vec3 }
+@export("f") pub fn f(i: u32) -> u32 { let mut s = S { v: vec3(1.0, 1.0, 1.0) }
+ s.v.xy = vec2(2.0, 2.0)
+ (s.v.x + s.v.y + s.v.z).round_i32().to_u32() }
+test "v" { assert f(3u32) == 5u32 }

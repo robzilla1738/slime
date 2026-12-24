@@ -1,0 +1,6 @@
+// finding none: this works today, keep it working
+// expect f(3) = 3
+struct S { a: u32 = 1u32, b: u32 = 2u32 }
+@export("f") pub fn f(i: u32) -> u32 { let s = S {}
+ s.a + s.b }
+test "v" { assert f(3u32) == 3u32 }

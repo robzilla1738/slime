@@ -1,0 +1,15 @@
+@copy
+pub struct P { a: [f32; 4], n: u32 }
+
+@export
+pub fn read(p: P) -> f32 { p.a[1usize] + p.n.to_f32() }
+
+@export
+pub fn echo(p: P) -> P { p }
+
+@no_alloc @export
+pub fn zeroed(i: u32) -> f32 {
+    let mut a: [f32; 400] = [0.0; 400]
+    a[i] = 2.0
+    a[i] + a[7]
+}

@@ -1,0 +1,4 @@
+use liba.{lamp}
+
+@export("f")
+pub fn f(x: u32) -> u32 { lamp(x) }

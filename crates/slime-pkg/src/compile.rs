@@ -7,18 +7,17 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use slime_check::CheckResult;
-use slime_diagnostics::{Diagnostic, FileId, SourceMap};
-use slime_syntax::{ast::ItemKind, parse};
+use slime_diagnostics::{Diagnostic, SourceMap};
 use crate::linked_source::LinkedSource;
 use slime_gpu::GpuModule;
 use slime_hir::HirModule;
 use slime_interop::ExportModule;
 use slime_lower::{
-    compile_source_for_target, lower_to_gpu, lower_to_interop, lower_to_mir_with_profile, BuildProfile,
+    lower_to_gpu, lower_to_interop, lower_to_mir_with_profile, BuildProfile,
 };
 use slime_mir::Module as MirModule;
 
-use crate::graph::{resolve_package_graph, PackageGraph, ResolvedPackage};
+use crate::graph::{resolve_with_replacement, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile, Lockfile};
 use crate::manifest::{Manifest, TargetKind};
@@ -41,8 +40,10 @@ pub struct CompilePkgOptions {
 pub struct CompiledPackage {
     /// Validated topological package graph.
     pub graph: PackageGraph,
-    /// Linked source text passed to the frontend.
+    /// Diagnostic listing with canonical declaration names. Compilation uses the AST directly.
     pub linked_source: String,
+    /// Original source files for HIR spans.
+    pub sources: SourceMap,
     /// Resolved lockfile matching the compiled graph.
     pub lockfile: Lockfile,
     /// Checked HIR of the linked program.
@@ -64,8 +65,7 @@ pub fn compile_package(
     pkg_dir: &Path,
     options: &CompilePkgOptions,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let graph = resolve_package_graph(pkg_dir, options.target)?;
-    compile_graph(graph, options, None)
+    compile_package_with_sources(pkg_dir, options, &mut SourceMap::new())
 }
 
 /// Compile with diagnostics mapped back to the original source files.
@@ -74,14 +74,15 @@ pub fn compile_package_with_sources(
     options: &CompilePkgOptions,
     sources: &mut SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
-    let graph = resolve_package_graph(pkg_dir, options.target)?;
-    compile_graph(graph, options, Some(sources))
+    let (graph,linked) = resolve_with_replacement(pkg_dir, options.target, None, sources)?;
+    compile_graph(graph, linked, options, sources)
 }
 
 pub(crate) fn compile_graph(
     graph: PackageGraph,
+    linked: LinkedSource,
     options: &CompilePkgOptions,
-    mut sources: Option<&mut SourceMap>,
+    sources: &SourceMap,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let lockfile = graph.to_lockfile();
 
@@ -104,43 +105,31 @@ pub(crate) fn compile_graph(
         }
     }
 
-    let mut linked = LinkedSource::default();
-    for pkg_name in &graph.topo_order {
-        let pkg = &graph.packages[pkg_name];
-        let is_root = pkg_name == &graph.root_name;
-
-        let mut stripped = pkg.entry_source.clone();
-        for item in parse(FileId(0), &pkg.entry_source).module.items {
-            if matches!(item.kind, ItemKind::Use(_)) || (!is_root && matches!(item.kind, ItemKind::Test(_))) {
-                let range = item.span.start as usize..item.span.end as usize;
-                stripped.replace_range(range.clone(), &" ".repeat(range.len()));
-            }
-        }
-        let mut names = import_names(pkg, &graph);
-        if !is_root {
-            for name in pkg.public_items.iter().chain(&pkg.private_items) {
-                names.entry(name.clone()).or_insert_with(|| mangle_sym(pkg_name, name));
-            }
-        }
-        linked.append(pkg, &stripped, &names, sources.as_deref_mut());
+    let width = options.target.pointer_width();
+    let hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
+    if hir.diagnostics.has_errors() {
+        return Err(hir.diagnostics.into_vec());
     }
-
-    let remap = |errors| linked.remap(errors);
-    let (hir, check) = compile_source_for_target(&linked.text, options.target.pointer_width()).map_err(remap)?;
+    let check = slime_check::check_module_for_target(&hir,width);
+    if check.diagnostics.has_errors() {
+        return Err(check.diagnostics.into_vec());
+    }
     let interfaces = PackageInterface::from_graph(&graph, &hir);
 
-    let mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile).map_err(remap)?;
+    let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
+    slime_lower::verify_mir(&mut mir)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some());
     let gpu = if has_gpu {
-        Some(lower_to_gpu(&graph.root_name, &hir, &check).map_err(remap)?)
+        Some(lower_to_gpu(&graph.root_name, &hir, &check)?)
     } else {
         None
     };
-    let interop = lower_to_interop(&graph.root_name, &hir, &check).map_err(remap)?;
+    let interop = lower_to_interop(&graph.root_name, &hir, &check)?;
 
     Ok(CompiledPackage {
         graph,
         linked_source: linked.text,
+        sources: sources.clone(),
         lockfile,
         hir,
         check,
@@ -170,30 +159,15 @@ pub fn compile_workspace(
     Ok(out)
 }
 
-fn import_names(pkg: &ResolvedPackage, graph: &PackageGraph) -> BTreeMap<String, String> {
-    let mut rewrites: BTreeMap<String, String> = BTreeMap::new();
-    for imp in &pkg.imports {
-        let Some(dep_alias) = imp.path.first() else {
-            continue;
-        };
-        let Some(target_name) = pkg.deps.get(dep_alias) else {
-            continue;
-        };
-        let Some(target_pkg) = graph.packages.get(target_name) else {
-            continue;
-        };
-        if imp.item == "*" {
-            for pub_sym in &target_pkg.public_items {
-                rewrites.insert(pub_sym.clone(), mangle_sym(target_name, pub_sym));
-            }
-        } else {
-            rewrites.insert(imp.alias.clone(), mangle_sym(target_name, &imp.item));
-        }
-    }
-    rewrites
-}
-
 /// Canonical collision-free identifier for a package item.
 pub fn mangle_sym(pkg_name: &str, item_name: &str) -> String {
-    format!("__pkg_{pkg_name}__{item_name}")
+    if !item_name.contains('.') {
+        return format!("__pkg_{pkg_name}__{item_name}");
+    }
+    // Length prefixes distinguish "a.b" from identifiers containing delimiters.
+    let mut name = format!("__module_{}_{pkg_name}", pkg_name.len());
+    for part in item_name.split('.') {
+        name.push_str(&format!("_{}_{part}", part.len()));
+    }
+    name
 }

@@ -1,0 +1,8 @@
+// finding 11: a slice lent as `mut` cannot be passed on to a function that only reads it
+// expect f(3) = 4
+fn second(a: [u32]) -> u32 { a[1usize] }
+fn g(mut a: [u32]) -> u32 { a[0usize] = 1u32
+ second(a) }
+@export("f") pub fn f(i: u32) -> u32 { let mut a = [i, 4u32]
+ g(mut a) }
+test "v" { assert f(3u32) == 4u32 }

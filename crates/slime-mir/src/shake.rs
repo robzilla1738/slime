@@ -216,7 +216,12 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             );
                             visit_op(count);
                         }
-                        Rvalue::Borrow { .. }
+                        Rvalue::Subslice { start, end, .. } => {
+                            visit_op(start);
+                            visit_op(end);
+                        }
+                        Rvalue::StaticBytes(_)
+                        | Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
                         | Rvalue::Len(_)
                         | Rvalue::TableLen { .. } => {}
@@ -350,6 +355,11 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     let mut out = Module::new(module.name.clone());
     out.budget_binary_kb = module.budget_binary_kb;
     out.budget_frame_ms = module.budget_frame_ms;
+    for (&(sid, field), &width) in &module.narrow_fields {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.narrow_fields.insert((new, field), width);
+        }
+    }
     out.world_type = module.world_type.and_then(|w| struct_map.get(&w).copied());
 
     for &old in &live_structs {
@@ -492,7 +502,14 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                     operands: operands.iter().map(remap_op).collect(),
                                 },
                                 Rvalue::EnumTag(p) => Rvalue::EnumTag(p.clone()),
+                                Rvalue::Subslice { place, start, end, mutable } => Rvalue::Subslice {
+                                    place: place.clone(),
+                                    start: remap_op(start),
+                                    end: remap_op(end),
+                                    mutable: *mutable,
+                                },
                                 Rvalue::Len(p) => Rvalue::Len(p.clone()),
+                                Rvalue::StaticBytes(bytes) => Rvalue::StaticBytes(bytes.clone()),
                                 Rvalue::ReadGlobal(gid) => Rvalue::ReadGlobal(global_map[gid]),
                                 Rvalue::TableNew { table_id, capacity } => Rvalue::TableNew {
                                     table_id: table_map[table_id],

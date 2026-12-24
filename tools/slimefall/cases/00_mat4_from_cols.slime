@@ -1,0 +1,6 @@
+// finding none: this works today, keep it working
+// expect f(3) = 2
+@export("f") pub fn f(i: u32) -> u32 { let c = vec4(2.0, 0.0, 0.0, 0.0)
+ let a = mat4.from_cols(c, c, c, c) * vec4(1.0, 0.0, 0.0, 0.0)
+ a.x.round_i32().to_u32() }
+test "v" { assert f(3u32) == 2u32 }

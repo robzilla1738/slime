@@ -1,0 +1,4 @@
+// finding none: this works today, keep it working
+// expect f(3) = 8
+@export("f") pub fn f(i: u32) -> u32 { match Some(i) { Some(x) if x > 5u32 => 1u32, Some(x) if x == 3u32 => 8u32, Some(_) => 2u32, None => 3u32 } }
+test "v" { assert f(3u32) == 8u32 }

@@ -1,0 +1,17 @@
+// finding 20
+// expect f(3) = 5
+// shader text /f32\(/
+
+@no_alloc @export("f")
+pub fn f(x: u32) -> u32 {
+    let r = x.to_f32() + 2.0
+    let mut n = 0u32
+    if r > 4.5 { n = 5u32 }
+    n
+}
+
+@gpu(compute)
+@workgroup_size(1)
+fn on_gpu(@storage(read_write) out: [u32]) { out[0u32] = f(3u32) }
+
+test "same on the CPU" { assert f(3u32) == 5u32 }

@@ -4,7 +4,8 @@
  * with Input/Clock/Audio capabilities, `.tape` replay, Canvas 2D fallback,
  * and p50/p95/p99 + upload-byte telemetry.
  */
-import { alignUp, bootstrapWebGPU, loadSlimeWasm } from "./slime_host.mjs";
+import { loadSlimeWasm } from "./slime_host.mjs";
+import { createRenderer, drawBindings, isBitmask, renderInstancesCanvas2D, validateDescriptorExports } from "./slime_renderer.mjs";
 
 /** Rolling frame-time and GPU upload-byte telemetry. */
 export class FrameTelemetry {
@@ -121,54 +122,6 @@ export function createTapeRecorder({ maxTicks = 65536, initialTape = null } = {}
 }
 
 const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
-const vBufUsage = () => (globalThis.GPUBufferUsage?.VERTEX ?? 0x20) | (globalThis.GPUBufferUsage?.COPY_DST ?? 0x08);
-
-async function initWebGPUPipeline(canvas, wgsl, manifest, opts) {
-  const gpu = await bootstrapWebGPU(canvas, opts.gpuOptions);
-  if (!gpu.supported || !gpu.device || !wgsl || !manifest) {
-    return { gpu, ready: false, pipeline: null, uniformBuffers: [], vertexBuffers: new Map(), storageBuffers: new Map(), bindGroup: null, activeCols: [] };
-  }
-  const dev = gpu.device, mod = gpu.registerShader(manifest.module_name ?? "slime", wgsl);
-  const U = globalThis.GPUBufferUsage ?? {}, S = globalThis.GPUShaderStage ?? {};
-  const uDst = U.COPY_DST ?? 0x08, vis = (S.VERTEX ?? 1) | (S.FRAGMENT ?? 2) | (S.COMPUTE ?? 4), cap = opts.initialCapacity ?? 1024;
-  const uniformBuffers = [], storageBuffers = new Map(), layoutEntries = [], bindEntries = [];
-  const addBinding = (group, binding, label, size, usage, bufType) => {
-    if ((group ?? 0) !== 0) throw new Error(`${label}: @group(${group}) unsupported (group 0 only)`);
-    const buffer = dev.createBuffer({ label, size, usage });
-    layoutEntries.push({ binding, visibility: vis, buffer: { type: bufType } });
-    bindEntries.push({ binding, resource: { buffer } });
-    return buffer;
-  };
-  for (const u of manifest.uniforms ?? []) {
-    const size = Math.max(16, alignUp(u.byte_size, 16));
-    uniformBuffers.push({ spec: u, buffer: addBinding(u.group, u.binding, `uniform:${u.name}`, size, (U.UNIFORM ?? 0x40) | uDst, "uniform"), size });
-  }
-  for (const s of manifest.storage_columns ?? []) {
-    if (!s.referenced) continue;
-    const size = Math.max(16, s.elem_stride * cap);
-    const buffer = addBinding(s.group, s.binding, `storage:${s.name}`, size, (U.STORAGE ?? 0x80) | uDst, s.read_write ? "storage" : "read-only-storage");
-    storageBuffers.set(s.name, { spec: s, buffer, capacityBytes: size });
-  }
-  const activeCols = (manifest.vertex_columns ?? []).filter((c) => c.active && c.location !== null && c.format).sort((a, b) => a.location - b.location);
-  const vertexBuffers = new Map();
-  const buffers = activeCols.map((c) => {
-    const size = Math.max(16, c.stride_bytes * cap);
-    const buffer = dev.createBuffer({ label: `soa:${c.table_name}.${c.column_name}`, size, usage: vBufUsage() });
-    vertexBuffers.set(c.column_name, { spec: c, buffer, capacityBytes: size });
-    return { arrayStride: c.stride_bytes, stepMode: "instance", attributes: [{ shaderLocation: c.location, offset: 0, format: c.format }] };
-  });
-  const bgl = dev.createBindGroupLayout({ entries: layoutEntries });
-  const bindGroup = dev.createBindGroup({ layout: bgl, entries: bindEntries });
-  const pipeline = dev.createRenderPipeline({
-    label: `${manifest.module_name ?? "slime"}_pipeline`,
-    layout: dev.createPipelineLayout({ bindGroupLayouts: [bgl] }),
-    vertex: { module: mod, entryPoint: opts.vertexEntry ?? "particle_vert", buffers },
-    fragment: { module: mod, entryPoint: opts.fragmentEntry ?? "particle_frag", targets: [{ format: gpu.format ?? opts.format ?? "bgra8unorm" }] },
-    primitive: { topology: opts.topology ?? "triangle-strip" },
-  });
-  return { gpu, ready: true, pipeline, uniformBuffers, vertexBuffers, storageBuffers, bindGroup, activeCols };
-}
-
 function renderCanvas2D(ctx, canvas, host, b) {
   const w = canvas?.width ?? 640, h = canvas?.height ?? 360;
   ctx.fillStyle = "#0e1116";
@@ -187,11 +140,11 @@ function renderCanvas2D(ctx, canvas, host, b) {
 /** Instantiate an interactive Slime WebGPU/WASM application. */
 export async function createSlimeApp(opts) {
   const {
-    wasm, wgsl = null, manifest = null, descriptor = null, canvas = null, eventTarget = globalThis, fixedDt = 1 / 60,
+    wasm, descriptor = null, canvas = null, eventTarget = globalThis, fixedDt = 1 / 60,
     stepExport = descriptor?.step_export ?? "slime_step",
     initExport = descriptor?.init_export ?? "slime_init",
     replayTape = null,
-    getDrawBindings = null, onStep = null, onRender2D = null, onTelemetry = null,
+    onStep = null, onRender2D = null, onTelemetry = null,
   } = opts;
   const input = opts.input ?? createInputProvider(eventTarget);
   const clock = opts.clock ?? createClockProvider({ fixedDt });
@@ -206,41 +159,16 @@ export async function createSlimeApp(opts) {
       ...(opts.extraSlimeImports ?? {}),
     },
   });
-  if (descriptor) {
-    if (descriptor.abi_version !== 1) throw new Error(`Unsupported AppDescriptor abi_version: ${descriptor.abi_version}`);
-    for (const sym of [descriptor.init_export, descriptor.step_export, descriptor.dispose_export, descriptor.render_buffer_export, descriptor.render_count_export, ...(descriptor.observe_exports ?? [])].filter(Boolean)) {
-      if (typeof host.exports[sym] !== "function") throw new Error(`AppDescriptor "${descriptor.app_name}" missing WASM export "${sym}"`);
-    }
-  }
+  if (descriptor) validateDescriptorExports(descriptor, host.exports);
   host.exports[initExport]?.();
-  const gs = await initWebGPUPipeline(canvas, wgsl, manifest, {
-    ...opts,
-    vertexEntry: opts.vertexEntry ?? descriptor?.vertex_shader_entry,
-    fragmentEntry: opts.fragmentEntry ?? descriptor?.fragment_shader_entry,
-  });
+  const gs = await createRenderer(opts);
   const ctx2d = !gs.ready && canvas?.getContext ? canvas.getContext("2d") : null;
   const backend = gs.ready ? "webgpu" : ctx2d ? "canvas2d" : "headless";
   let tick = 0, rafId = 0, running = false;
 
-  const resolveBindings = () => {
-    if (getDrawBindings) return getDrawBindings(host);
-    const e = host.exports;
-    if (typeof e.get_count !== "function") return null;
-    const p = (n) => (typeof e[n] === "function" ? Number(e[n]()) : undefined);
-    const pp = p("get_pos_ptr"), lp = p("get_life_ptr"), cp = p("get_color_ptr");
-    const c = (ptr, stride) => (ptr !== undefined ? { ptr, stride } : undefined);
-    return {
-      count: Number(e.get_count()), uniformPtr: p("get_camera_ptr"),
-      posPtr: pp, lifePtr: lp, colorPtr: cp,
-      columns: { pos: c(pp, 8), life: c(lp, 4), color: c(cp, 16) },
-      dirtyColumns: opts.dirtyColumns ?? null,
-    };
-  };
-  const step = (dt = clock.fixedDt, expIn = null) => {
-    const snap = replayTape ? tape.getInput(tick) ?? input.snapshot() : expIn ?? input.snapshot();
-    if (!replayTape) { if (tick < tape.length) tape.truncate(tick); tape.record(tick, snap); }
+  const advance = (snap, dt) => {
     if (onStep) onStep({ tick, dt, input: snap, host });
-    else if (descriptor?.input_layout === "bitmask_u32") {
+    else if (descriptor && isBitmask(descriptor)) {
       const kb = (snap.keys ?? []);
       let bits = 0;
       if (kb.includes("ArrowLeft") || kb.includes("KeyA")) bits |= 1;
@@ -250,6 +178,11 @@ export async function createSlimeApp(opts) {
       if (kb.includes("ArrowDown") || kb.includes("KeyS")) bits |= 16;
       host.exports[stepExport]?.(bits >>> 0, dt);
     } else host.exports[stepExport]?.(dt);
+  };
+  const step = (dt = clock.fixedDt, expIn = null) => {
+    const snap = replayTape ? tape.getInput(tick) ?? input.snapshot() : expIn ?? input.snapshot();
+    if (!replayTape) { if (tick < tape.length) tape.truncate(tick); tape.record(tick, snap); }
+    advance(snap, dt);
     tick += 1; input.endFrame();
   };
   let paused = false, lastRafTs = null, rafFps = 0;
@@ -266,45 +199,20 @@ export async function createSlimeApp(opts) {
     tick = 0; clock.reset();
     for (let i = 0; i < maxT; i++) {
       const rec = tape.getInput(i) ?? input.snapshot();
-      if (onStep) onStep({ tick: i, dt, input: rec, host }); else host.exports[stepExport]?.(dt);
+      advance(rec, dt);
       tick = i + 1;
     }
     return render();
   };
   const render = () => {
-    const t0 = nowMs(), b = resolveBindings();
+    const t0 = nowMs(), b = drawBindings(host, opts);
     let uploadBytes = 0;
     if (gs.ready && host.memory) {
-      const { gpu, pipeline, uniformBuffers, vertexBuffers, bindGroup, activeCols } = gs;
-      const dev = gpu.device, cnt = b?.count ?? 0;
-      const upload = (buf, ptr, len) => { host.memory.checkRange(ptr, len); dev.queue.writeBuffer(buf, 0, host.memory.buffer, ptr, len); uploadBytes += len; };
-      for (const ub of uniformBuffers) {
-        const ptr = b?.uniforms?.[ub.spec.name] ?? b?.uniformPtr;
-        if (ptr !== undefined) upload(ub.buffer, ptr, ub.spec.byte_size);
-      }
-      const dirty = b?.dirtyColumns ? new Set(b.dirtyColumns) : null;
-      for (const col of activeCols) {
-        const vb = vertexBuffers.get(col.column_name), src = b?.columns?.[col.column_name];
-        if (!vb || !src || cnt <= 0 || (dirty && !dirty.has(col.column_name))) continue;
-        const n = cnt * (src.stride ?? col.stride_bytes);
-        if (n > vb.capacityBytes) {
-          vb.buffer.destroy?.();
-          vb.capacityBytes = Math.max(n, vb.capacityBytes * 2);
-          vb.buffer = dev.createBuffer({ label: `soa:${col.table_name}.${col.column_name}`, size: vb.capacityBytes, usage: vBufUsage() });
-        }
-        upload(vb.buffer, src.ptr, n);
-      }
-      const view = gpu.context?.getCurrentTexture?.().createView();
-      if (view) {
-        const enc = dev.createCommandEncoder();
-        const pass = enc.beginRenderPass({ colorAttachments: [{ view, clearValue: opts.clearColor ?? { r: 0.05, g: 0.07, b: 0.1, a: 1 }, loadOp: "clear", storeOp: "store" }] });
-        pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup);
-        activeCols.forEach((c, i) => { const vb = vertexBuffers.get(c.column_name); if (vb) pass.setVertexBuffer(i, vb.buffer); });
-        if (cnt > 0) pass.draw(opts.vertexCount ?? 4, cnt, 0, 0);
-        pass.end(); dev.queue.submit([enc.finish()]);
-      }
+      uploadBytes = gs.draw(host, b, tick * fixedDt);
     } else if (ctx2d) {
-      uploadBytes = onRender2D ? onRender2D({ ctx: ctx2d, canvas, host, bindings: b, tick }) ?? 0 : renderCanvas2D(ctx2d, canvas, host, b);
+      if (onRender2D) uploadBytes = onRender2D({ ctx: ctx2d, canvas, host, bindings: b, tick }) ?? 0;
+      else if (b?.packedPtr !== undefined) renderInstancesCanvas2D(ctx2d, canvas, host, descriptor);
+      else uploadBytes = renderCanvas2D(ctx2d, canvas, host, b);
     }
     const frameMs = Math.max(0, nowMs() - t0);
     telemetry.record(frameMs, uploadBytes);
@@ -339,6 +247,12 @@ export async function createSlimeApp(opts) {
     start() { if (!running) { running = true; if (typeof requestAnimationFrame === "function") rafId = requestAnimationFrame(frame); } },
     stop() { running = false; if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId); },
     async snapshot() { return { tick, paused, backend, tapeLength: tape.length, telemetry: { ...telemetry.summary(), fps: rafFps }, size: await host.measure(9) }; },
-    async dispose() { this.stop(); input.dispose(); await audio.dispose(); },
+    async dispose() {
+      this.stop();
+      gs.dispose?.();
+      input.dispose();
+      if (descriptor?.dispose_export) host.exports[descriptor.dispose_export]();
+      await audio.dispose();
+    },
   };
 }

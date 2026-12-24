@@ -1,0 +1,6 @@
+// finding 11
+// expect f(3) = 1
+struct S { a: u32 }
+@export("f") pub fn f(i: u32) -> u32 { let s = [S { a: 1u32 }; 2]
+ s[0usize].a }
+test "v" { assert f(3u32) == 1u32 }

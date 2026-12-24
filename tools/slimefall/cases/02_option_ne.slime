@@ -1,0 +1,5 @@
+// finding 2
+// expect f(3) = 1
+fn o(i: u32) -> Option<u32> { Some(i) }
+@export("f") pub fn f(i: u32) -> u32 { if o(i) != o(4u32) { 1u32 } else { 0u32 } }
+test "v" { assert f(3u32) == 1u32 }

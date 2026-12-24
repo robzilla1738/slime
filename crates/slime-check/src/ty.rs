@@ -31,6 +31,19 @@ pub enum IntTy {
 }
 
 impl IntTy {
+    pub(crate) fn bits(self, pointer_width: slime_hir::PointerWidth) -> u32 {
+        match self {
+            IntTy::I8 | IntTy::U8 => 8,
+            IntTy::I16 | IntTy::U16 => 16,
+            IntTy::I32 | IntTy::U32 => 32,
+            IntTy::Isize | IntTy::Usize => match pointer_width {
+                slime_hir::PointerWidth::W32 => 32,
+                slime_hir::PointerWidth::W64 => 64,
+            },
+            IntTy::I64 | IntTy::U64 => 64,
+        }
+    }
+
     /// Returns the Slime surface name.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -270,6 +283,7 @@ impl Ty {
             BuiltinSym::Mat2 => Self::Mat(2),
             BuiltinSym::Mat3 => Self::Mat(3),
             BuiltinSym::Mat4 => Self::Mat(4),
+            BuiltinSym::Range => Self::Range(Box::new(arg0(Self::Error))),
             BuiltinSym::Option => Self::Option(Box::new(arg0(Self::Error))),
             BuiltinSym::Result => Self::Result(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Vec => Self::VecList(Box::new(arg0(Self::Error))),

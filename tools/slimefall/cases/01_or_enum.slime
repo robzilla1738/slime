@@ -1,0 +1,9 @@
+// finding 1
+// expect f(3) = 0
+@copy enum E { A, B, C }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let e = if i == 3u32 { E.C } else { E.A }
+ match e { .A | .B => 1u32, .C => 0u32 }
+}
+test "v" { assert(f(3u32) == 0u32) }

@@ -1,0 +1,10 @@
+// finding none: this works today, keep it working
+// expect f(3) = 9
+fn s(mut a: [u32]) { a[1usize] = 9u32 }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let mut a = [1u32, 2u32, 3u32]
+ s(mut a)
+ a[1usize]
+}
+test "v" { assert(f(3u32) == 9u32) }

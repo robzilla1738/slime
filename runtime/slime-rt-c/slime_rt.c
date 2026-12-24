@@ -44,6 +44,13 @@ const char *slime_trap_name(int32_t code) {
         case SLIME_TRAP_UNREACHABLE: return "UNREACHABLE";
         case SLIME_TRAP_EXCLUSIVITY: return "EXCLUSIVITY";
         case SLIME_TRAP_ALIGNMENT:   return "ALIGNMENT";
+        case SLIME_TRAP_WRONG_TABLE: return "WRONG_TABLE";
+        case SLIME_TRAP_GENERATION_EXHAUSTED: return "GENERATION_EXHAUSTED";
+        case SLIME_TRAP_INVALID_ENUM_TAG: return "INVALID_ENUM_TAG";
+        case SLIME_TRAP_MISSING_CAPABILITY: return "MISSING_CAPABILITY";
+        case SLIME_TRAP_INVALID_REFINEMENT: return "INVALID_REFINEMENT";
+        case SLIME_TRAP_ALLOCATION_IN_NO_ALLOC: return "ALLOCATION_IN_NO_ALLOC";
+        case SLIME_TRAP_WORLD_CONSTRAINT: return "WORLD_CONSTRAINT";
         default:                     return "UNKNOWN";
     }
 }

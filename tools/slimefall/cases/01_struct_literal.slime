@@ -1,0 +1,9 @@
+// finding 1
+// expect f(3) = 0
+@copy struct P { x: u32, y: u32 }
+@export("f")
+pub fn f(i: u32) -> u32 {
+ let s = P { x: i, y: 1u32 }
+ match s { P { x: 9u32, .. } => 1u32, _ => 0u32 }
+}
+test "v" { assert(f(3u32) == 0u32) }

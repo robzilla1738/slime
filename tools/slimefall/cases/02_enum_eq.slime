@@ -1,0 +1,7 @@
+// finding 2
+// expect f(3) = 0
+enum E { A(u32), B }
+@export("f") pub fn f(i: u32) -> u32 { let x = E.A(i)
+ let y = E.A(4u32)
+ if x == y { 1u32 } else { 0u32 } }
+test "v" { assert f(3u32) == 0u32 }
