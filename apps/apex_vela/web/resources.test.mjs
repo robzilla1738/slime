@@ -23,7 +23,7 @@ assert.equal(resources.length, 8);
 assert.ok(resources.some(r => r.name === "sky_reflection"));
 assert.ok(resources.some(r => r.name === "near_shadow"));
 const device = { limits: { minUniformBufferOffsetAlignment: 256 }, createBindGroup: group => group };
-const pipeline = { p: { getBindGroupLayout: i => i }, resources };
+const pipeline = { fragment: car, p: { getBindGroupLayout: i => i }, resources };
 const fields = Uint32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 0);
 const image = (depth = false, cube = false) => ({
   t: { sampleCount: 1, usage: 20, format: depth ? "depth32float" : "rgba8unorm", depthOrArrayLayers: cube ? 6 : 1, mipLevelCount: 2 },
@@ -34,6 +34,16 @@ const samplers = [null, { comparison: false }, { comparison: false }, { comparis
 const groups = (offset = 0) => apexBindGroups(device, pipeline, layout, { size: 1024 }, offset, 480, fields, textures, samplers, (_, view) => view);
 assert.equal(groups().flatMap(group => group.entries).length, 9);
 assert.throws(() => groups(4), /frame uniform/);
+assert.throws(() => apexBindGroups(device, pipeline, layout, undefined, 0, 0, fields), /frame uniform/);
+const shifted = structuredClone(manifest);
+shifted.uniforms.find(u => u.name === "frame").struct_layout.fields[0].offset = 32;
+assert.throws(() => apexBindings(shifted), /field layout for vp/);
+const unrelated = structuredClone(manifest);
+unrelated.resources.find(r => r.name === "sky_reflection").entries = [layout.entry.f07];
+assert.throws(() => apexBindings(unrelated), /unexpected shader resource/);
+textures[1].t.format = "rgba8uint";
+assert.throws(groups, /filterable color texture for noise_map/);
+textures[1].t.format = "rgba8unorm";
 for (const [field, id, error] of [[0, 99, /noise_map/], [3, 1, /sky_reflection/], [4, 1, /near_shadow/], [10, 2, /depth_sampler/]]) {
   const saved = fields[field];
   fields[field] = id;

@@ -106,7 +106,7 @@ async function run(bytes, shaders, manifest) {
           primitive: { topology: "triangle-list", frontFace: "cw", cullMode: ["none", "back", "front"][cull] },
           ...(depth ? { depthStencil: { format: "depth32float", depthWriteEnabled: !!(depth & 1), depthCompare: depth & 2 ? "greater-equal" : "always", ...(depth & 4 ? { depthBias: -2, depthBiasSlopeScale: -2.5 } : {}) } } : {}),
           multisample: { count, alphaToCoverageEnabled: !!a2c },
-        }).then(p => { replace(); pipe[id] = { p, id, resources }; waiting--; }, e => {
+        }).then(p => { replace(); pipe[id] = { p, id, resources, fragment }; waiting--; }, e => {
           over = true;
           halt(Error(`pipeline ${id}: ${e.message}`));
         });
