@@ -116,7 +116,8 @@ fn type_layout_report_matches_c11_and_wasm32_offsets_and_rejects_wrong_offset() 
     assert_eq!(rep64.fields[2].cpu_offset, 16);
     assert_eq!(rep64.fields[2].cpu_size, 16);
     assert_eq!(rep64.fields[3].cpu_offset, 32);
-    assert_eq!(rep64.exported_abi.as_ref().unwrap().passing_mode, "sysv_byval_ptr");
+    let native_mode = if cfg!(target_arch = "aarch64") { "aapcs64_indirect" } else { "sysv_byval_ptr" };
+    assert_eq!(rep64.exported_abi.as_ref().unwrap().passing_mode, native_mode);
     assert!(rep64.gpu_std140.is_none()); // contains slice => non-GPU
     assert!(rep64.fields.iter().all(|f| f.observed_upload_bytes_per_row.is_none()));
 
@@ -134,7 +135,7 @@ fn type_layout_report_matches_c11_and_wasm32_offsets_and_rejects_wrong_offset() 
     assert_eq!((rep32.cpu_size_bytes, rep32.cpu_align_bytes, rep32.total_padding_bytes), (28, 4, 3));
     assert_eq!(rep32.fields[2].cpu_size, 8);
     assert_eq!(rep32.fields[3].cpu_offset, 24);
-    assert_eq!(rep32.exported_abi.as_ref().unwrap().passing_mode, "indirect_wasm_ptr");
+    assert_eq!(rep32.exported_abi.as_ref().unwrap().passing_mode, "by_value");
 
     // Verify generated C11 & WASM32 headers agree byte-for-byte with TypeLayoutReport!
     let tmp = TempDir::new("c11_check");
@@ -374,4 +375,64 @@ fn allocation_report_formats_valid_json_and_bounded_alternatives() {
     assert!(human.contains("try_insert"));
     let json = format_allocation_report_json(&rep);
     assert_valid_json(&json);
+}
+
+#[test]
+fn layout_distinguishes_wasm_boundary_and_native_homogeneous_records() {
+    let mut m = ExportModule::new("passing");
+    let mut add = |name: &str, ty| {
+        m.add_struct(AbiStruct {
+            name: name.to_owned(),
+            fields: vec![AbiField { name: "values".into(), ty, doc: None }],
+            doc: None,
+        })
+    };
+    let triple = add("Triple", AbiType::Array(Box::new(AbiType::F64), 3));
+    let quartet = add("Quartet", AbiType::Tuple(vec![AbiType::Struct(triple), AbiType::F64]));
+    let direct = add("Direct", AbiType::Array(Box::new(AbiType::U32), 16));
+    let indirect = add("Indirect", AbiType::Array(Box::new(AbiType::U32), 17));
+    let mode = |id, target| {
+        build_struct_layout_report(&m, id, target, "passing", "abi.slime", (0, 0), None)
+            .unwrap()
+            .exported_abi
+            .unwrap()
+            .passing_mode
+    };
+    assert_eq!(mode(direct, InspectTarget::Web), "by_value");
+    assert_eq!(mode(indirect, InspectTarget::Web), "indirect_wasm_ptr");
+    let expected = if cfg!(target_arch = "aarch64") { "by_value" } else { "sysv_byval_ptr" };
+    assert_eq!(mode(triple, InspectTarget::Native), expected);
+    assert_eq!(mode(quartet, InspectTarget::Native), expected);
+}
+
+#[test]
+fn shader_conversion_tracks_nested_fields_and_array_strides_without_predicting_uploads() {
+    let mut m = ExportModule::new("buffers");
+    let mut add = |name: &str, types: Vec<AbiType>| {
+        m.add_struct(AbiStruct {
+            name: name.to_owned(),
+            fields: types.into_iter().enumerate().map(|(i, ty)| AbiField {
+                name: format!("field{i}"), ty, doc: None,
+            }).collect(),
+            doc: None,
+        })
+    };
+    let inner = add("Inner", vec![AbiType::Bool, AbiType::U32]);
+    let outer = add("Outer", vec![AbiType::Struct(inner)]);
+    let samples = add("Samples", vec![AbiType::Array(Box::new(AbiType::F32), 3)]);
+    let layout = |id| {
+        build_struct_layout_report(&m, id, InspectTarget::Web, "buffers", "a.slime", (0,0), None).unwrap()
+    };
+    let nested = layout(outer);
+    let storage = nested.gpu_std430.unwrap();
+    assert_eq!(storage.size_bytes, nested.cpu_size_bytes);
+    assert!(storage.requires_conversion, "nested bool needs widening despite identical outer sizes");
+    let samples = layout(samples);
+    let uniform = samples.gpu_std140.unwrap();
+    let storage = samples.gpu_std430.unwrap();
+    assert_eq!((uniform.size_bytes, uniform.align_bytes), (48, 16));
+    assert_eq!((storage.size_bytes, storage.align_bytes), (12, 4));
+    assert!(uniform.requires_conversion && !storage.requires_conversion);
+    assert!(samples.fields[0].shader_status.contains("std430 12 B"));
+    assert_eq!(samples.fields[0].observed_upload_bytes_per_row, None);
 }

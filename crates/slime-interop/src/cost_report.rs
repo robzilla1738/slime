@@ -16,7 +16,7 @@ pub const COST_REPORT_SCHEMA_VERSION: u32 = 1;
 /// Target ABI selector for layout and size inspection (`native` vs `web`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InspectTarget {
-    /// 64-bit LP64 / SysV native target (`ptr = 8 B`, `slice = 16 B`, `align = 8 B`).
+    /// 64-bit LP64 native target (`ptr = 8 B`, `slice = 16 B`, `align = 8 B`).
     Native,
     /// Freestanding `wasm32-unknown-unknown` target (`ptr = 4 B`, `slice = 8 B`, `align = 4 B`).
     Web,
@@ -58,7 +58,7 @@ pub struct ExportedAbiSummary {
     pub abi_size_bytes: u32,
     /// Exported ABI byte alignment on the selected target.
     pub abi_align_bytes: u32,
-    /// Calling convention passing mode (`"scalar"`, `"by_value"`, `"sysv_byval_ptr"`, `"indirect_wasm_ptr"`).
+    /// Value parameter transport, excluding explicit references and return slots.
     pub passing_mode: String,
 }
 
@@ -345,6 +345,43 @@ impl SizeWhyReport {
     }
 }
 
+// An AArch64 homogeneous floating-point aggregate may occupy up to four
+// FP registers. Only f64 can exceed 16 bytes while satisfying that bound.
+fn homogeneous_doubles(module: &ExportModule, ty: &AbiType) -> Option<usize> {
+    match ty {
+        AbiType::F64 => Some(1),
+        AbiType::Array(elem, len) => homogeneous_doubles(module, elem)?.checked_mul(*len),
+        AbiType::Tuple(fields) => fields.iter().try_fold(0usize, |n, elem| {
+            n.checked_add(homogeneous_doubles(module, elem)?)
+        }),
+        AbiType::Struct(id) => module.structs.get(id.0)?.fields.iter().try_fold(0usize, |n, f| {
+            n.checked_add(homogeneous_doubles(module, &f.ty)?)
+        }),
+        _ => None,
+    }
+}
+
+fn aggregate_passing(
+    module: &ExportModule,
+    ty: &AbiType,
+    target: InspectTarget,
+    size: u32,
+) -> &'static str {
+    match target {
+        InspectTarget::Web if size > slime_mir::WASM_DIRECT_AGGREGATE_BYTES => "indirect_wasm_ptr",
+        InspectTarget::Web => "by_value",
+        InspectTarget::Native if size <= 16 => "by_value",
+        InspectTarget::Native if cfg!(target_arch = "aarch64") => {
+            if matches!(homogeneous_doubles(module, ty), Some(3 | 4)) {
+                "by_value"
+            } else {
+                "aapcs64_indirect"
+            }
+        }
+        InspectTarget::Native => "sysv_byval_ptr",
+    }
+}
+
 /// Builds a [`TypeLayoutReport`] for an [`ExportModule`] struct, verifying CPU layout,
 /// padding, SoA column stride, exported ABI, and GPU `std140`/`std430` conversions.
 pub fn build_struct_layout_report(
@@ -420,19 +457,10 @@ pub fn build_struct_layout_report(
     let trailing_pad = cpu_size.saturating_sub(prev_end);
     let total_padding_bytes = internal_pad.saturating_add(trailing_pad);
 
-    let passing_mode = match target {
-        InspectTarget::Native => {
-            if cpu_size > 16 {
-                "sysv_byval_ptr"
-            } else {
-                "by_value"
-            }
-        }
-        InspectTarget::Web => "indirect_wasm_ptr",
-    };
+    let passing_mode = aggregate_passing(module, &ty, target, cpu_size);
 
-    let gpu_std140 = compute_abi_struct_gpu_summary(module, struct_id, true, cpu_size, cpu_align, &fields);
-    let gpu_std430 = compute_abi_struct_gpu_summary(module, struct_id, false, cpu_size, cpu_align, &fields);
+    let gpu_std140 = compute_abi_struct_gpu_summary(module, struct_id, true, cpu_size, cpu_align);
+    let gpu_std430 = compute_abi_struct_gpu_summary(module, struct_id, false, cpu_size, cpu_align);
 
     Ok(TypeLayoutReport {
         schema_version: COST_REPORT_SCHEMA_VERSION,
@@ -524,12 +552,11 @@ pub fn build_enum_layout_report(
     let total_padding_bytes = cpu_size.saturating_sub(data_bytes);
     let passing_mode = if e.is_unit_only() {
         "scalar"
-    } else if target == InspectTarget::Native && cpu_size > 16 {
-        "sysv_byval_ptr"
     } else if target == InspectTarget::Native {
+        // Native tagged enums take the direct enum path in LLVM lowering.
         "by_value"
     } else {
-        "indirect_wasm_ptr"
+        aggregate_passing(module, &AbiType::Enum(enum_id), target, cpu_size)
     };
 
     Ok(TypeLayoutReport {
@@ -1202,30 +1229,52 @@ fn describe_abi_repr(
     Ok(format!("{label} ({} B, align {})", l.size, l.align))
 }
 
-fn gpu_type_size_align(module: &ExportModule, ty: &AbiType, std140: bool) -> Option<(u32, u32)> {
-    match ty {
-        AbiType::Bool | AbiType::I32 | AbiType::U32 | AbiType::F32 => Some((4, 4)),
-        AbiType::Vec2 => Some((8, 8)),
-        AbiType::Vec3 => Some((12, 16)),
-        AbiType::Vec4 => Some((16, 16)),
-        AbiType::Mat4 => Some((64, 16)),
-        AbiType::Struct(id) => {
-            let s = module.structs.get(id.0)?;
-            let mut off = 0u32;
-            let mut max_a = 1u32;
-            for f in &s.fields {
-                let (fs, fa) = gpu_type_size_align(module, &f.ty, std140)?;
-                off = align_up_u32(off, fa);
-                off = off.checked_add(fs)?;
-                max_a = max_a.max(fa);
-            }
-            if std140 {
-                max_a = max_a.max(16);
-            }
-            Some((align_up_u32(off, max_a), max_a))
+// Only fixed-width values have a buffer representation here. None of the
+// supported scalar layouts depend on the host pointer width.
+struct BufferLayout {
+    size: u32,
+    align: u32,
+    repack_fields: bool,
+}
+
+fn buffer_layout(module: &ExportModule, ty: &AbiType, std140: bool) -> Option<BufferLayout> {
+    let mut repack_fields = false;
+    let (size, align) = match ty {
+        AbiType::Bool => {
+            repack_fields = true;
+            (4, 4)
         }
-        _ => None,
-    }
+        AbiType::I32 | AbiType::U32 | AbiType::F32 => (4, 4),
+        AbiType::Vec2 => (8, 8),
+        AbiType::Vec3 => (12, 16),
+        AbiType::Vec4 => (16, 16),
+        AbiType::Mat4 => (64, 16),
+        AbiType::Array(elem, len) => {
+            let item = buffer_layout(module, elem, std140)?;
+            let align = if std140 { item.align.max(16) } else { item.align };
+            let stride = align_up_u32(item.size, align);
+            repack_fields = item.repack_fields || stride != item.size;
+            (stride.checked_mul(u32::try_from(*len).ok()?)?, align)
+        }
+        AbiType::Struct(id) => {
+            let record = module.structs.get(id.0)?;
+            let cpu = module.layout_of(ty, TargetAbi::NATIVE64).ok()?;
+            let mut offset = 0;
+            let mut align = if std140 { 16 } else { 1 };
+            for (field, original) in record.fields.iter().zip(cpu.fields) {
+                let nested = buffer_layout(module, &field.ty, std140)?;
+                offset = align_up_u32(offset, nested.align);
+                repack_fields |= nested.repack_fields
+                    || offset as usize != original.offset
+                    || nested.size as usize != original.size;
+                offset = offset.checked_add(nested.size)?;
+                align = align.max(nested.align);
+            }
+            (align_up_u32(offset, align), align)
+        }
+        _ => return None,
+    };
+    Some(BufferLayout { size, align, repack_fields })
 }
 
 fn compute_abi_struct_gpu_summary(
@@ -1234,31 +1283,15 @@ fn compute_abi_struct_gpu_summary(
     std140: bool,
     cpu_size: u32,
     cpu_align: u32,
-    cpu_fields: &[FieldCostEntry],
 ) -> Option<GpuLayoutSummary> {
-    let s = module.structs.get(struct_id.0)?;
-    let mut off = 0u32;
-    let mut max_a = 1u32;
-    let mut offset_diff = false;
-    for (f, cf) in s.fields.iter().zip(cpu_fields.iter()) {
-        let (fs, fa) = gpu_type_size_align(module, &f.ty, std140)?;
-        off = align_up_u32(off, fa);
-        if off != cf.cpu_offset || fs != cf.cpu_size {
-            offset_diff = true;
-        }
-        off = off.checked_add(fs)?;
-        max_a = max_a.max(fa);
-    }
-    if std140 {
-        max_a = max_a.max(16);
-    }
-    let total = align_up_u32(off, max_a);
+    let BufferLayout { size: total, align: max_a, repack_fields: offset_diff } =
+        buffer_layout(module, &AbiType::Struct(struct_id), std140)?;
     let requires_conversion = offset_diff || total != cpu_size || max_a != cpu_align;
     let note = if !requires_conversion {
         "matches CPU layout byte-for-byte".to_string()
     } else if offset_diff {
         format!(
-            "field offset/size differs from CPU ({cpu_size} B align {cpu_align} -> {total} B align {max_a}; packing/conversion required)"
+            "field offset/size differs from CPU ({cpu_size} B align {cpu_align} -> {total} B align {max_a}, packing/conversion required)"
         )
     } else {
         format!(
@@ -1282,13 +1315,25 @@ fn describe_field_shader_status(
     if let Some(map) = active_shader_fields {
         return match map.get(name) {
             Some(binding) => binding.clone(),
-            None => "PRUNED (unused by shader, 0 upload bytes)".to_string(),
+            None => "PRUNED (unused by shader)".to_string(),
         };
     }
-    match gpu_type_size_align(module, ty, true) {
-        Some((12, 16)) => "GPU-legal (vec3: 12 B size, 16 B align in std140/std430)".to_string(),
-        Some((s, a)) => format!("GPU-legal ({s} B, align {a} in std140/std430)"),
-        None => "non-GPU (CPU/ABI only)".to_string(),
+    let (Some(uniform), Some(storage)) = (
+        buffer_layout(module, ty, true),
+        buffer_layout(module, ty, false),
+    ) else {
+        return "non-GPU (CPU/ABI only)".to_string();
+    };
+    if matches!(ty, AbiType::Bool) {
+        return "convert bool to 4-byte buffer word".to_owned();
+    }
+    if (uniform.size, uniform.align) == (storage.size, storage.align) {
+        format!("{} B, align {} in std140/std430", uniform.size, uniform.align)
+    } else {
+        format!(
+            "std140 {} B, align {} / std430 {} B, align {}",
+            uniform.size, uniform.align, storage.size, storage.align
+        )
     }
 }
 

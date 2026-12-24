@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "TypeScript/WASM bindings, C11/C++17 ABI headers, binary size analyzer, and @budget enforcer for Slime."
 
 [dependencies]
+slime-mir = { path = "../slime-mir" }
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 
 [lints]
