@@ -1,0 +1,312 @@
+//! What every part of the site is written with: numbers, the list that builds
+//! page elements, the list that draws, and the measuring of words.
+
+pub const TAU: f32 = 6.2831853
+
+// ---------------------------------------------------------------- numbers
+
+@no_alloc
+pub fn sat(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@no_alloc
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@no_alloc
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+/// Move towards `b` at the same pace whatever the frame rate.
+@no_alloc
+pub fn damp(a: f32, b: f32, rate: f32, dt: f32) -> f32 { a + (b - a) * (1.0 - (0.0 - rate * dt).exp()) }
+@no_alloc
+pub fn fu(x: f32) -> u32 { if x <= 0.0 { 0u32 } else { x.trunc_i32().to_u32() } }
+@no_alloc
+pub fn norm3(v: vec3) -> vec3 { v * (1.0 / max(v.dot(v), 0.0000001).sqrt()) }
+@no_alloc
+pub fn cross3(a: vec3, b: vec3) -> vec3 { vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+@copy
+pub struct Dice { pub s: u32 }
+@no_alloc
+pub fn roll(mut d: Dice) -> f32 {
+    let mut x = d.s | 1u32
+    x = x ^ x.wrapping_mul(8192u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ x.wrapping_mul(32u32)
+    d.s = x
+    (x >> 8u32).to_f32() / 16777216.0
+}
+
+// ---------------------------------------------------------------- lists
+// Word 0 counts the words that follow; the page plays them in order.
+
+@no_alloc
+pub fn put(mut w: [u32], v: u32) {
+    let n = w[0] + 1u32
+    w[n] = v
+    w[0] = n
+}
+@no_alloc
+pub fn put2(mut w: [u32], a: u32, b: u32) {
+    put(mut w, a)
+    put(mut w, b)
+}
+@no_alloc
+pub fn put3(mut w: [u32], a: u32, b: u32, c: u32) {
+    put2(mut w, a, b)
+    put(mut w, c)
+}
+@no_alloc
+pub fn put4(mut w: [u32], a: u32, b: u32, c: u32, d: u32) {
+    put2(mut w, a, b)
+    put2(mut w, c, d)
+}
+
+// ---------------------------------------------------------------- the page
+
+/// Start a string: returns where its length goes. Add pieces, then `shut` it.
+@no_alloc
+pub fn open(mut w: [u32]) -> u32 {
+    put(mut w, 0u32)
+    w[0]
+}
+@no_alloc
+pub fn shut(mut w: [u32], at: u32) { w[at] = w[0] - at }
+@no_alloc
+pub fn add(mut w: [u32], s: str) {
+    let n = s.len().to_u32()
+    let at = w[0] + 1u32
+    for i in 0u32..n { w[at + i] = s[i] }
+    w[0] = at + n - 1u32
+}
+/// A whole string.
+@no_alloc
+pub fn say(mut w: [u32], s: str) {
+    let at = open(mut w)
+    add(mut w, s)
+    shut(mut w, at)
+}
+/// A number, to a thousandth.
+@no_alloc
+pub fn num(mut w: [u32], v: f32) {
+    let mut n = fu(v.abs() * 1000.0 + 0.5)
+    if v < 0.0 && n > 0u32 { put(mut w, 45u32) }
+    let whole = n / 1000u32
+    let mut k = 1u32
+    while whole / k >= 10u32 { k = k * 10u32 }
+    while k > 0u32 {
+        put(mut w, 48u32 + whole / k % 10u32)
+        k = k / 10u32
+    }
+    n = n % 1000u32
+    if n > 0u32 {
+        put(mut w, 46u32)
+        put(mut w, 48u32 + n / 100u32)
+        if n % 100u32 > 0u32 { put(mut w, 48u32 + n / 10u32 % 10u32) }
+        if n % 10u32 > 0u32 { put(mut w, 48u32 + n % 10u32) }
+    }
+}
+@no_alloc
+pub fn make(mut w: [u32], id: u32, up: u32, tag: str) {
+    put3(mut w, 1u32, id, up)
+    say(mut w, tag)
+}
+@no_alloc
+pub fn words(mut w: [u32], id: u32, s: str) {
+    put2(mut w, 2u32, id)
+    say(mut w, s)
+}
+@no_alloc
+pub fn attr(mut w: [u32], id: u32, k: str, v: str) {
+    put2(mut w, 3u32, id)
+    say(mut w, k)
+    say(mut w, v)
+}
+@no_alloc
+pub fn css(mut w: [u32], id: u32, k: str, v: str) {
+    put2(mut w, 4u32, id)
+    say(mut w, k)
+    say(mut w, v)
+}
+/// A style that is one number, with its unit.
+@no_alloc
+pub fn css_n(mut w: [u32], id: u32, k: str, v: f32, unit: str) {
+    put2(mut w, 4u32, id)
+    say(mut w, k)
+    let at = open(mut w)
+    num(mut w, v)
+    add(mut w, unit)
+    shut(mut w, at)
+}
+@no_alloc
+pub fn css_rgb(mut w: [u32], id: u32, k: str, c: vec3) {
+    put2(mut w, 4u32, id)
+    say(mut w, k)
+    let at = open(mut w)
+    add(mut w, "rgb(")
+    num(mut w, c.x)
+    add(mut w, " ")
+    num(mut w, c.y)
+    add(mut w, " ")
+    num(mut w, c.z)
+    add(mut w, ")")
+    shut(mut w, at)
+}
+@no_alloc
+pub fn place(mut w: [u32], id: u32, x: f32, y: f32, wide: f32, high: f32) {
+    css_n(mut w, id, "left", x, "px")
+    css_n(mut w, id, "top", y, "px")
+    css_n(mut w, id, "width", wide, "px")
+    css_n(mut w, id, "height", high, "px")
+}
+/// Move, turn and fade, without touching the layout.
+@no_alloc
+pub fn pose(mut w: [u32], id: u32, x: f32, y: f32, turn: f32, seen_: f32) {
+    put2(mut w, 4u32, id)
+    say(mut w, "transform")
+    let at = open(mut w)
+    add(mut w, "translate3d(")
+    num(mut w, x)
+    add(mut w, "px,")
+    num(mut w, y)
+    add(mut w, "px,0) rotate(")
+    num(mut w, turn)
+    add(mut w, "deg)")
+    shut(mut w, at)
+    css_n(mut w, id, "opacity", seen_, "")
+}
+
+// ---------------------------------------------------------------- words, measured
+
+@no_alloc
+fn glyph(g: [f32], c: u32, weight: f32) -> f32 {
+    let i = if c < 256u32 { if c < 32u32 { 0u32 } else { c - 32u32 } } else if c >= 8192u32 && c < 8240u32 { c - 7968u32 } else { 0u32 }
+    let k = clamp(weight / 100.0 - 1.0, 0.0, 3.999)
+    let a = fu(k)
+    lerpf(g[a * 272u32 + i], g[(a + 1u32) * 272u32 + i], k - a.to_f32())
+}
+@no_alloc
+pub fn wide(g: [f32], s: str, size: f32, weight: f32, track: f32) -> f32 {
+    let mut x = 0.0
+    for i in 0u32..s.len().to_u32() { x += glyph(g, s[i], weight) * size + track * size }
+    x
+}
+/// Write `s` into element `id`, broken into lines no wider than `most`.
+/// Returns how many lines it took.
+@no_alloc
+pub fn flow(mut w: [u32], g: [f32], id: u32, s: str, size: f32, weight: f32, track: f32, most: f32) -> u32 {
+    put2(mut w, 2u32, id)
+    let at = open(mut w)
+    let n = s.len().to_u32()
+    let mut lines = 1u32
+    let mut x = 0.0
+    let mut gap = 0u32
+    let mut since = 0.0
+    for i in 0u32..n {
+        let c = s[i]
+        let a = glyph(g, c, weight) * size + track * size
+        x += a
+        since += a
+        put(mut w, c)
+        if c == 32u32 {
+            gap = w[0]
+            since = 0.0
+        } else if c == 10u32 {
+            lines += 1u32
+            x = 0.0
+            gap = 0u32
+        } else if x > most && gap > 0u32 {
+            w[gap] = 10u32
+            gap = 0u32
+            lines += 1u32
+            x = since
+        }
+    }
+    shut(mut w, at)
+    lines
+}
+
+// ---------------------------------------------------------------- drawing
+
+pub const MEMORY: u32 = 9999u32
+@no_alloc
+pub fn d_buf(mut d: [u32], id: u32, bytes: u32, kind: u32) { put4(mut d, 1u32, id, bytes, kind) }
+/// A texture of half floats, four to a dot, filled from the words at `first`.
+@no_alloc
+pub fn d_fill(mut d: [u32], id: u32, w: u32, h: u32, first: u32) {
+    put4(mut d, 2u32, id, w, h)
+    put(mut d, first)
+}
+@no_alloc
+pub fn d_pipe(mut d: [u32], id: u32) { put2(mut d, 4u32, id) }
+@no_alloc
+pub fn d_send(mut d: [u32], id: u32, at: u32, first: u32, n: u32) {
+    put3(mut d, 5u32, id, at)
+    put2(mut d, first, n)
+}
+/// Draw one picture over the whole of canvas `node`: shader `pipe`, the
+/// numbers at `at` in buffer `buf`, and textures `a`, `b` and `c`.
+@no_alloc
+pub fn d_draw(mut d: [u32], node: u32, pipe: u32, buf: u32, at: u32, bytes: u32, a: u32, b: u32, c: u32) {
+    put4(mut d, 6u32, node, pipe, buf)
+    put4(mut d, at, bytes, a, b)
+    put(mut d, c)
+}
+@no_alloc
+pub fn d_size(mut d: [u32], node: u32, w: u32, h: u32) { put4(mut d, 12u32, node, w, h) }
+@no_alloc
+pub fn d_still(mut d: [u32], node: u32, w: u32, h: u32) { put4(mut d, 13u32, node, w, h) }
+/// Start a sheet of print: words set in the page's own type, in up to three
+/// inks. To texture `id`, or back into memory. Returns where its lines are counted.
+@no_alloc
+pub fn print(mut d: [u32], id: u32, w: u32, h: u32) -> u32 {
+    put4(mut d, 14u32, id, w, h)
+    put(mut d, 0u32)
+    d[0]
+}
+/// One line on that sheet, in dots; `y` is the foot of the letters.
+@no_alloc
+pub fn line(mut d: [u32], sheet: u32, x: f32, y: f32, size: f32, weight: f32, track: f32, ink: u32, s: str) {
+    d[sheet] = d[sheet] + 1u32
+    put4(mut d, above(x), above(y), above(size * 10.0), above(weight))
+    put2(mut d, above(track * 1000.0), ink)
+    say(mut d, s)
+}
+/// Set element `id` with `flow`, and put the same words on a sheet of print,
+/// exactly over it. `x`, `y` is its top left corner in points, `lead` the line
+/// height as a share of the size. Returns how high it came out.
+@no_alloc
+pub fn both(mut w: [u32], g: [f32], mut d: [u32], sheet: u32, id: u32, s: str, x: f32, y: f32, size: f32, weight: f32, track: f32, lead: f32, most: f32, ink: u32, dots: f32) -> f32 {
+    let from = w[0] + 4u32
+    let n = flow(mut w, g, id, s, size, weight, track, most)
+    let end = w[0] + 1u32
+    css_n(mut w, id, "font-size", size, "px")
+    css_n(mut w, id, "font-weight", weight, "")
+    css_n(mut w, id, "letter-spacing", track, "em")
+    css_n(mut w, id, "line-height", lead, "")
+    place(mut w, id, x, y, most + size, n.to_f32() * size * lead)
+    let mut i = from
+    let mut foot = y + size * (lead * 0.5 + 0.343)
+    while i < end {
+        d[sheet] = d[sheet] + 1u32
+        put4(mut d, above(x * dots), above(foot * dots), above(size * dots * 10.0), above(weight))
+        put2(mut d, above(track * 1000.0), ink)
+        let at = open(mut d)
+        while i < end && w[i] != 10u32 {
+            put(mut d, w[i])
+            i += 1u32
+        }
+        shut(mut d, at)
+        i += 1u32
+        foot += size * lead
+    }
+    n.to_f32() * size * lead
+}
+/// Whole numbers that may be below zero travel with 100000 added.
+@no_alloc
+fn above(x: f32) -> u32 { fu(x + 100000.5) }
+@no_alloc
+pub fn vec_at(mut f: [f32], at: u32, v: vec4) {
+    f[at] = v.x
+    f[at + 1u32] = v.y
+    f[at + 2u32] = v.z
+    f[at + 3u32] = v.w
+}

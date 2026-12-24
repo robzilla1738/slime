@@ -1,0 +1,709 @@
+/**
+ * Zero-dependency freestanding WebAssembly loader and runtime host for Slime.
+ *
+ * Works identically in Node.js (v18+) and modern browsers with WebGPU/Canvas.
+ * Designed for ultra-lean freestanding Slime modules (<15 KB kernels,
+ * <1 MB full games/apps) compiled with `-nostdlib`.
+ */
+
+/** Deterministic Slime trap codes matching `runtime/slime-rt-c/slime_rt.h`. */
+export const SLIME_TRAP = Object.freeze({
+  OK: 0,
+  OVERFLOW: 1,
+  DIV_ZERO: 2,
+  BOUNDS: 3,
+  GENERATION: 4,
+  PANIC: 5,
+  ASSERT: 6,
+  OOM: 7,
+  UNREACHABLE: 8,
+  EXCLUSIVITY: 9,
+  ALIGNMENT: 10,
+});
+
+const TRAP_NAMES = Object.freeze(
+  Object.fromEntries(Object.entries(SLIME_TRAP).map(([k, v]) => [v, k]))
+);
+
+export function trapName(code) {
+  return TRAP_NAMES[code] ?? `UNKNOWN(${code})`;
+}
+
+/** Error thrown when a Slime WebAssembly module traps via host import. */
+export class SlimeTrapError extends Error {
+  constructor(code, message = "", loc = "") {
+    const name = trapName(code);
+    const detail = [name, message, loc].filter(Boolean).join(": ");
+    super(`Slime trap [${code}] ${detail}`);
+    this.name = "SlimeTrapError";
+    this.code = code;
+    this.trapKind = name;
+    this.loc = loc;
+  }
+}
+
+const textDecoder = new TextDecoder("utf-8");
+const textEncoder = new TextEncoder();
+
+function isPowerOfTwo(n) {
+  if (!Number.isSafeInteger(n) || n <= 0) return false;
+  let x = n;
+  while (x % 2 === 0) x /= 2;
+  return x === 1;
+}
+
+function validateAlign(align) {
+  if (align === 0 || align === 1) return 1;
+  if (!isPowerOfTwo(align)) {
+    throw new SlimeTrapError(SLIME_TRAP.ALIGNMENT, `invalid alignment ${align} (must be power of two)`);
+  }
+  return align;
+}
+
+/**
+ * Align `value` up to a power-of-two `align` using exact safe-integer math
+ * (avoids signed 32-bit truncation for offsets >= 0x80000000).
+ */
+export function alignUp(value, align = 8) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid alignment input offset ${value}`);
+  }
+  const effAlign = validateAlign(align);
+  if (effAlign <= 1) return value;
+  const rem = value % effAlign;
+  const aligned = rem === 0 ? value : value + (effAlign - rem);
+  if (!Number.isSafeInteger(aligned)) {
+    throw new SlimeTrapError(SLIME_TRAP.OOM, `alignment overflow for ${value} (align ${effAlign})`);
+  }
+  return aligned;
+}
+
+/**
+ * Measure raw and gzipped byte sizes of a `.wasm` binary.
+ * Uses `node:zlib` in Node.js and `CompressionStream("gzip")` in browsers.
+ */
+export async function measureWasmBytes(bytes, level = 9) {
+  const raw = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let gzipBytes = null;
+
+  if (typeof process !== "undefined" && process.versions?.node) {
+    const { gzipSync } = await import("node:zlib");
+    gzipBytes = gzipSync(raw, { level }).byteLength;
+  } else if (typeof CompressionStream === "function") {
+    const stream = new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"));
+    const buf = await new Response(stream).arrayBuffer();
+    gzipBytes = buf.byteLength;
+  }
+
+  return {
+    rawBytes: raw.byteLength,
+    gzipBytes,
+    rawKb: raw.byteLength / 1024,
+    gzipKb: gzipBytes === null ? null : gzipBytes / 1024,
+  };
+}
+
+/**
+ * Read a WebAssembly Global or numeric export value as a JS number.
+ */
+function readExportNumber(val) {
+  if (typeof val === "number") return val;
+  if (typeof val === "bigint") return Number(val);
+  if (val && typeof val.value === "number") return val.value;
+  if (val && typeof val.value === "bigint") return Number(val.value);
+  return undefined;
+}
+
+/**
+ * Host-side bump/slab allocator backed by a module's exported linear memory.
+ * If the `.wasm` module exports `__slime_bump_alloc` / `__slime_bump_reset`
+ * those are delegated to directly; otherwise this manages the region starting
+ * at `__slime_heap_base` / `__heap_base` (or end of initial static pages).
+ */
+export class SlimeLinearMemory {
+  /**
+   * @param {WebAssembly.Memory} memory
+   * @param {Record<string, unknown>} exports
+   * @param {{ initialHeapOffset?: number, growable?: boolean }} [options]
+   */
+  constructor(memory, exports = {}, options = {}) {
+    this.memory = memory;
+    this.exports = exports;
+    this.growable = options.growable ?? true;
+
+    const heapBase =
+      readExportNumber(options.initialHeapOffset) ??
+      readExportNumber(exports.__slime_heap_base) ??
+      readExportNumber(exports.__heap_base) ??
+      memory.buffer.byteLength;
+
+    this.heapBase = alignUp(heapBase, 16);
+    this.bumpCursor = this.heapBase;
+    this.freeLists = new Map(); // slab sizeClass -> number[]
+    this.highWater = this.heapBase;
+  }
+
+  get buffer() {
+    return this.memory.buffer;
+  }
+
+  get byteLength() {
+    return this.memory.buffer.byteLength;
+  }
+
+  get u8() {
+    return new Uint8Array(this.memory.buffer);
+  }
+
+  get i32() {
+    return new Int32Array(this.memory.buffer);
+  }
+
+  get u32() {
+    return new Uint32Array(this.memory.buffer);
+  }
+
+  get f32() {
+    return new Float32Array(this.memory.buffer);
+  }
+
+  get f64() {
+    return new Float64Array(this.memory.buffer);
+  }
+
+  get view() {
+    return new DataView(this.memory.buffer);
+  }
+
+  ensureCapacity(endOffset) {
+    const current = this.memory.buffer.byteLength;
+    if (endOffset <= current) return;
+    if (!this.growable) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `linear memory limit ${current} < ${endOffset}`);
+    }
+    const pageSize = 65536;
+    const neededPages = Math.ceil((endOffset - current) / pageSize);
+    const prev = this.memory.grow(neededPages);
+    if (prev < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `failed to grow memory by ${neededPages} pages`);
+    }
+  }
+
+  /**
+   * Allocate `size` bytes aligned to `align` (power of two).
+   * Delegates to wasm export `__slime_bump_alloc(size, align)` when present.
+   */
+  alloc(size, align = 8) {
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid allocation size ${size}`);
+    }
+    const effAlign = validateAlign(align);
+    if (typeof this.exports.__slime_bump_alloc === "function") {
+      const ptr = Number(this.exports.__slime_bump_alloc(size, effAlign));
+      if (ptr === 0 && size > 0) {
+        throw new SlimeTrapError(SLIME_TRAP.OOM, `module bump alloc returned null for ${size} bytes`);
+      }
+      return ptr;
+    }
+    const start = alignUp(this.bumpCursor, effAlign);
+    const end = start + size;
+    if (!Number.isSafeInteger(end)) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `allocation overflow for ${size} bytes`);
+    }
+    this.ensureCapacity(end);
+    this.bumpCursor = end;
+    if (end > this.highWater) this.highWater = end;
+    return start;
+  }
+
+  /**
+   * Reset the bump allocator back to `mark` (defaults to `heapBase`).
+   */
+  reset(mark = this.heapBase) {
+    if (typeof this.exports.__slime_bump_reset === "function") {
+      this.exports.__slime_bump_reset(mark);
+      return;
+    }
+    if (mark < this.heapBase || mark > this.bumpCursor) {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, `invalid bump reset mark ${mark}`);
+    }
+    this.bumpCursor = mark;
+  }
+
+  #slabSizeClass(size, align) {
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab allocation size ${size}`);
+    }
+    const effAlign = validateAlign(align);
+    const MAX_WASM_MEM = 0x100000000; // 4 GiB wasm32 linear memory ceiling
+    let sizeClass = Math.max(8, effAlign);
+    if (size > MAX_WASM_MEM || sizeClass > MAX_WASM_MEM) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `slab size ${size} exceeds wasm32 address space`);
+    }
+    while (sizeClass < size) {
+      sizeClass *= 2;
+      if (sizeClass > MAX_WASM_MEM) {
+        throw new SlimeTrapError(SLIME_TRAP.OOM, `slab size class overflow for ${size}`);
+      }
+    }
+    return sizeClass;
+  }
+
+  /**
+   * Allocate a fixed-size slab block (rounded up to power-of-two >= 8 bytes).
+   * Useful for host-staged scratch buffers reused across frames.
+   */
+  slabAlloc(size, align = 8) {
+    const effAlign = validateAlign(align);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab allocation size ${size}`);
+    }
+    if (typeof this.exports.__slime_slab_alloc === "function") {
+      const ptr = Number(this.exports.__slime_slab_alloc(size, effAlign));
+      if (ptr === 0 && size > 0) {
+        throw new SlimeTrapError(SLIME_TRAP.OOM, `module slab alloc returned null for ${size} bytes`);
+      }
+      return ptr;
+    }
+    const sizeClass = this.#slabSizeClass(size, effAlign);
+    const list = this.freeLists.get(sizeClass);
+    if (list && list.length > 0) {
+      return list.pop();
+    }
+    return this.alloc(sizeClass, Math.max(8, effAlign));
+  }
+
+  /**
+   * Return a block allocated with `slabAlloc` back to its size-class freelist.
+   * When delegated to a wasm module export, calls `__slime_slab_free(ptr, size)`
+   * (matching the 2-argument `slime_free(ptr, size)` contract in `slime_rt.h`).
+   */
+  slabFree(ptr, size, align = 8) {
+    if (ptr === 0) return;
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid slab free size ${size}`);
+    }
+    if (typeof this.exports.__slime_slab_free === "function") {
+      this.exports.__slime_slab_free(ptr, size);
+      return;
+    }
+    const sizeClass = this.#slabSizeClass(size, align);
+    let list = this.freeLists.get(sizeClass);
+    if (!list) {
+      list = [];
+      this.freeLists.set(sizeClass, list);
+    }
+    list.push(ptr);
+  }
+
+  checkRange(offset, byteLength) {
+    if (offset < 0 || byteLength < 0 || offset + byteLength > this.memory.buffer.byteLength) {
+      throw new SlimeTrapError(
+        SLIME_TRAP.BOUNDS,
+        `memory access [${offset}, ${offset + byteLength}) out of bounds (${this.memory.buffer.byteLength})`
+      );
+    }
+  }
+
+  readBytes(offset, length) {
+    this.checkRange(offset, length);
+    return new Uint8Array(this.memory.buffer, offset, length).slice();
+  }
+
+  writeBytes(offset, data) {
+    const src = data instanceof Uint8Array ? data : new Uint8Array(data);
+    this.checkRange(offset, src.byteLength);
+    new Uint8Array(this.memory.buffer, offset, src.byteLength).set(src);
+    return src.byteLength;
+  }
+
+  readUtf8(offset, length) {
+    this.checkRange(offset, length);
+    return textDecoder.decode(new Uint8Array(this.memory.buffer, offset, length));
+  }
+
+  readCString(offset, maxLen = 4096) {
+    const bytes = new Uint8Array(this.memory.buffer);
+    if (offset < 0 || offset >= bytes.length) {
+      throw new SlimeTrapError(SLIME_TRAP.BOUNDS, `cstr offset ${offset} out of bounds`);
+    }
+    const endLimit = Math.min(bytes.length, offset + maxLen);
+    let end = offset;
+    while (end < endLimit && bytes[end] !== 0) end++;
+    return textDecoder.decode(bytes.subarray(offset, end));
+  }
+
+  writeUtf8(str, { nullTerminate = false, align = 1 } = {}) {
+    const encoded = textEncoder.encode(str);
+    const total = encoded.byteLength + (nullTerminate ? 1 : 0);
+    const ptr = this.alloc(total, align);
+    const dst = new Uint8Array(this.memory.buffer, ptr, total);
+    dst.set(encoded);
+    if (nullTerminate) dst[encoded.byteLength] = 0;
+    return { ptr, len: encoded.byteLength, byteLength: total };
+  }
+
+  /**
+   * Read typed elements from linear memory as a copied JS array.
+   * Supported types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`, `f64`, `i64`, `u64`.
+   */
+  readTyped(offset, count, type = "u8") {
+    const dv = this.view;
+    const out = new Array(count);
+    switch (type) {
+      case "u8":
+        this.checkRange(offset, count);
+        for (let i = 0; i < count; i++) out[i] = dv.getUint8(offset + i);
+        return out;
+      case "i8":
+        this.checkRange(offset, count);
+        for (let i = 0; i < count; i++) out[i] = dv.getInt8(offset + i);
+        return out;
+      case "u16":
+        this.checkRange(offset, count * 2);
+        for (let i = 0; i < count; i++) out[i] = dv.getUint16(offset + i * 2, true);
+        return out;
+      case "i16":
+        this.checkRange(offset, count * 2);
+        for (let i = 0; i < count; i++) out[i] = dv.getInt16(offset + i * 2, true);
+        return out;
+      case "u32":
+        this.checkRange(offset, count * 4);
+        for (let i = 0; i < count; i++) out[i] = dv.getUint32(offset + i * 4, true);
+        return out;
+      case "i32":
+        this.checkRange(offset, count * 4);
+        for (let i = 0; i < count; i++) out[i] = dv.getInt32(offset + i * 4, true);
+        return out;
+      case "f32":
+        this.checkRange(offset, count * 4);
+        for (let i = 0; i < count; i++) out[i] = dv.getFloat32(offset + i * 4, true);
+        return out;
+      case "f64":
+        this.checkRange(offset, count * 8);
+        for (let i = 0; i < count; i++) out[i] = dv.getFloat64(offset + i * 8, true);
+        return out;
+      case "i64":
+        this.checkRange(offset, count * 8);
+        for (let i = 0; i < count; i++) out[i] = dv.getBigInt64(offset + i * 8, true);
+        return out;
+      case "u64":
+        this.checkRange(offset, count * 8);
+        for (let i = 0; i < count; i++) out[i] = dv.getBigUint64(offset + i * 8, true);
+        return out;
+      default:
+        throw new Error(`Unsupported memory read type: ${type}`);
+    }
+  }
+
+  /**
+   * Zero-copy typed-array view into a SoA column slice in linear memory.
+   * Note: views become detached after `memory.grow()`.
+   */
+  columnView(offset, count, type = "f32") {
+    const checkAlign = (align) => {
+      if (offset % align !== 0) {
+        throw new SlimeTrapError(
+          SLIME_TRAP.ALIGNMENT,
+          `columnView(${type}) offset ${offset} is not ${align}-byte aligned`
+        );
+      }
+    };
+    switch (type) {
+      case "u8":
+        this.checkRange(offset, count);
+        return new Uint8Array(this.memory.buffer, offset, count);
+      case "i32":
+        checkAlign(4);
+        this.checkRange(offset, count * 4);
+        return new Int32Array(this.memory.buffer, offset, count);
+      case "u32":
+        checkAlign(4);
+        this.checkRange(offset, count * 4);
+        return new Uint32Array(this.memory.buffer, offset, count);
+      case "f32":
+        checkAlign(4);
+        this.checkRange(offset, count * 4);
+        return new Float32Array(this.memory.buffer, offset, count);
+      case "f64":
+        checkAlign(8);
+        this.checkRange(offset, count * 8);
+        return new Float64Array(this.memory.buffer, offset, count);
+      default:
+        throw new Error(`Unsupported columnView type: ${type}`);
+    }
+  }
+}
+
+/**
+ * Create the minimal freestanding `slime` import namespace expected by
+ * Slime WebAssembly modules that opt into traps, logging, or timing.
+ */
+export function createSlimeImports(getMemory, options = {}) {
+  const onLog = options.onLog ?? ((msg) => console.log(msg));
+  const onTrap =
+    options.onTrap ??
+    ((err) => {
+      throw err;
+    });
+  const nowFn =
+    options.now ??
+    (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+
+  const readMsg = (ptr, len) => {
+    const mem = getMemory();
+    if (!mem || len <= 0) return "";
+    return mem.readUtf8(ptr, len);
+  };
+
+  const slime = {
+    trap(code) {
+      onTrap(new SlimeTrapError(code | 0));
+    },
+    panic(code, ptr, len) {
+      const msg = readMsg(ptr, len);
+      onTrap(new SlimeTrapError(code | 0, msg));
+    },
+    assert_fail(ptr, len, line) {
+      const msg = readMsg(ptr, len);
+      onTrap(new SlimeTrapError(SLIME_TRAP.ASSERT, msg, line ? `line ${line}` : ""));
+    },
+    abort() {
+      onTrap(new SlimeTrapError(SLIME_TRAP.PANIC, "abort"));
+    },
+    log_utf8(ptr, len) {
+      onLog(readMsg(ptr, len));
+    },
+    log_i32(value) {
+      onLog(String(value | 0));
+    },
+    log_f32(value) {
+      onLog(String(value));
+    },
+    log_f64(value) {
+      onLog(String(value));
+    },
+    now_ms() {
+      return nowFn();
+    },
+    ...(options.extraSlimeImports ?? {}),
+  };
+
+  return {
+    slime,
+    env: {
+      __slime_trap: slime.trap,
+      __slime_panic: slime.panic,
+      abort: slime.abort,
+      ...(options.extraEnvImports ?? {}),
+    },
+    ...(options.extraImports ?? {}),
+  };
+}
+
+/**
+ * Bootstrap a Canvas + WebGPU context and register shader/render hooks.
+ * Safely degrades with structured diagnostics when running headless (e.g. Node).
+ */
+export async function bootstrapWebGPU(canvas, options = {}) {
+  const result = {
+    canvas: canvas ?? null,
+    context: null,
+    adapter: null,
+    device: null,
+    format: null,
+    shaders: new Map(),
+    supported: false,
+    reason: null,
+  };
+
+  if (typeof navigator === "undefined" || !navigator.gpu) {
+    result.reason = "WebGPU unavailable in current environment";
+    return result;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter(options.adapterOptions);
+  if (!adapter) {
+    result.reason = "No WebGPU adapter found";
+    return result;
+  }
+
+  const device = await adapter.requestDevice(options.deviceDescriptor);
+  if (options.onUncapturedError) {
+    device.addEventListener("uncapturederror", options.onUncapturedError);
+  }
+
+  result.adapter = adapter;
+  result.device = device;
+  result.supported = true;
+
+  if (canvas && typeof canvas.getContext === "function") {
+    const context = canvas.getContext("webgpu");
+    if (context) {
+      const format = options.format ?? navigator.gpu.getPreferredCanvasFormat();
+      context.configure({
+        device,
+        format,
+        alphaMode: options.alphaMode ?? "opaque",
+      });
+      result.context = context;
+      result.format = format;
+    }
+  }
+
+  /**
+   * Register and compile a WGSL shader module emitted by Slime/Naga.
+   */
+  result.registerShader = (label, wgslSource) => {
+    const shaderModule = device.createShaderModule({ label, code: wgslSource });
+    result.shaders.set(label, shaderModule);
+    return shaderModule;
+  };
+
+  /**
+   * Upload a linear-memory SoA column range into a GPU buffer.
+   */
+  result.uploadColumn = (gpuBuffer, dstOffset, mem, srcOffset, byteLength) => {
+    mem.checkRange(srcOffset, byteLength);
+    device.queue.writeBuffer(gpuBuffer, dstOffset, mem.buffer, srcOffset, byteLength);
+  };
+
+  return result;
+}
+
+/**
+ * Instantiate a Slime `.wasm` module from bytes, ArrayBuffer, or Response.
+ */
+export async function loadSlimeWasm(source, options = {}) {
+  let rawBytes;
+  if (source instanceof Uint8Array) {
+    rawBytes = source;
+  } else if (source instanceof ArrayBuffer) {
+    rawBytes = new Uint8Array(source);
+  } else if (typeof Response !== "undefined" && source instanceof Response) {
+    rawBytes = new Uint8Array(await source.arrayBuffer());
+  } else {
+    throw new TypeError("loadSlimeWasm expects Uint8Array, ArrayBuffer, or Response");
+  }
+
+  /** @type {SlimeLinearMemory | null} */
+  let memoryHelper = null;
+  const externalMemory = options.memory ?? null;
+
+  const imports = createSlimeImports(() => memoryHelper, options);
+  if (externalMemory) {
+    imports.env.memory = externalMemory;
+  }
+
+  const module = await WebAssembly.compile(rawBytes);
+  // Only supply imports declared by the module so standalone modules link cleanly.
+  const requiredImports = WebAssembly.Module.imports(module);
+  const filteredImports = {};
+  for (const imp of requiredImports) {
+    const ns = imports[imp.module];
+    if (!ns || !(imp.name in ns)) {
+      if (imp.kind === "memory" && imp.module === "env" && imp.name === "memory") {
+        const mem = new WebAssembly.Memory({
+          initial: options.initialPages ?? 1,
+          maximum: options.maximumPages,
+        });
+        imports.env.memory = mem;
+      } else {
+        continue;
+      }
+    }
+    if (!filteredImports[imp.module]) filteredImports[imp.module] = {};
+    filteredImports[imp.module][imp.name] = imports[imp.module][imp.name];
+  }
+
+  const instance = await WebAssembly.instantiate(module, filteredImports);
+  const exports = instance.exports;
+  const wasmMemory =
+    exports.memory instanceof WebAssembly.Memory
+      ? exports.memory
+      : externalMemory ?? imports.env.memory ?? null;
+
+  if (wasmMemory) {
+    memoryHelper = new SlimeLinearMemory(wasmMemory, exports, {
+      initialHeapOffset: options.initialHeapOffset,
+      growable: options.growable ?? true,
+    });
+  }
+
+  const exportList = Object.entries(exports).map(([name, val]) => ({
+    name,
+    kind:
+      typeof val === "function"
+        ? "function"
+        : val instanceof WebAssembly.Memory
+          ? "memory"
+          : val instanceof WebAssembly.Table
+            ? "table"
+            : val instanceof WebAssembly.Global
+              ? "global"
+              : typeof val,
+  }));
+
+  return {
+    module,
+    instance,
+    exports,
+    memory: memoryHelper,
+    rawBytes,
+    listExports: () => exportList,
+    measure: (level = 9) => measureWasmBytes(rawBytes, level),
+    call(name, ...args) {
+      const fn = exports[name];
+      if (typeof fn !== "function") {
+        throw new Error(`Export "${name}" is not a callable function`);
+      }
+      return fn(...args);
+    },
+    /**
+     * Attach Canvas/WebGPU bootstrap hooks and start a requestAnimationFrame loop.
+     */
+    async mountWebGPU(canvas, gpuOptions = {}) {
+      const gpu = await bootstrapWebGPU(canvas, gpuOptions);
+      let rafId = 0;
+      let running = false;
+      let tick = 0;
+
+      const stepFn =
+        typeof exports[gpuOptions.stepExport ?? "slime_step"] === "function"
+          ? exports[gpuOptions.stepExport ?? "slime_step"]
+          : null;
+      const renderFn =
+        typeof exports[gpuOptions.renderExport ?? "slime_render"] === "function"
+          ? exports[gpuOptions.renderExport ?? "slime_render"]
+          : null;
+
+      const frame = (ts) => {
+        if (!running) return;
+        if (stepFn) stepFn(tick, ts);
+        if (renderFn) renderFn(tick, ts);
+        if (gpuOptions.onFrame) gpuOptions.onFrame({ tick, ts, gpu, host: this });
+        tick += 1;
+        if (typeof requestAnimationFrame === "function") {
+          rafId = requestAnimationFrame(frame);
+        }
+      };
+
+      return {
+        gpu,
+        start() {
+          if (running) return;
+          running = true;
+          if (typeof requestAnimationFrame === "function") {
+            rafId = requestAnimationFrame(frame);
+          }
+        },
+        stop() {
+          running = false;
+          if (rafId && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(rafId);
+          }
+        },
+      };
+    },
+  };
+}

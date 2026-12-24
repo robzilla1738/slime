@@ -1,0 +1,10 @@
+[package]
+name = "pane"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+pn_kit = { path = "../kit" }
+pn_type = { path = "../type" }
+pn_shade = { path = "../shade" }

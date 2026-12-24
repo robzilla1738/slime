@@ -1,0 +1,240 @@
+//! Pane: the site. What is said, where it stands and how it moves.
+use pn_kit.{TAU, sat, lerpf, sstep, damp, fu, put, put2, make, words, attr, css, css_n, css_rgb, place, pose, flow, both, print, wide, open, add, num, shut, d_buf, d_pipe, d_send, d_draw, d_size, vec_at}
+use pn_type.{Foundry, pour, T_ONE, T_TWO}
+use pn_shade.{v01_pane}
+
+const S_HERO: u32 = 1u32
+const C_HERO: u32 = 2u32
+const N_NAME: u32 = 3u32
+const N_TRY: u32 = 4u32
+const H_HEAD: u32 = 5u32
+const H_LEDE: u32 = 6u32
+const H_DROP: u32 = 7u32
+
+const T_HERO: u32 = 3u32
+
+/// A drop of glass on a spring: where it is, how fast, where it wants to be.
+@copy
+struct Drop { x: f32, y: f32, u: f32, v: f32, r: f32 }
+
+struct Site {
+    w: f32, h: f32, night: f32, now: f32, y: f32, dt: f32, fresh: bool, calm: bool, begun: f32, dpr: f32,
+    on: bool, cast: bool, f: Foundry,
+    big: bool, t: f32,
+    a: Drop, b: Drop, c: Drop,
+    /// Where the visitor has put the drop, and how they hold it.
+    hx: f32, hy: f32, held: bool, gx: f32, gy: f32, touched: f32,
+    press: f32,
+}
+@no_alloc @export("need")
+pub fn need(k: u32) -> u32 {
+    match k { 0u32 => 8000u32, 1u32 => 64u32, 2u32 => 1400u32, 3u32 => 60000u32, 4u32 => 8000u32, 5u32 => 500000u32, _ => 500000u32 }
+}
+@no_alloc @export("start")
+pub fn start(mut g: Site) {
+    g.w = 0.0
+    g.now = 0.0
+    g.fresh = true
+    g.on = false
+    g.cast = false
+    g.f.stage = 0u32
+    g.t = 0.0
+    g.touched = -1.0
+    g.press = 0.0
+    g.held = false
+}
+@no_alloc
+fn build(mut w: [u32]) {
+    make(mut w, S_HERO, 0u32, "section")
+    make(mut w, C_HERO, S_HERO, "canvas")
+    attr(mut w, C_HERO, "aria-hidden", "true")
+    make(mut w, H_HEAD, S_HERO, "h1")
+    make(mut w, H_LEDE, S_HERO, "p")
+    make(mut w, H_DROP, S_HERO, "div")
+    attr(mut w, H_DROP, "data-grab", "")
+    attr(mut w, H_DROP, "tabindex", "0")
+    attr(mut w, H_DROP, "role", "application")
+    attr(mut w, H_DROP, "aria-label", "A drop of glass. Drag it, or move it with the arrow keys. Every greeting under it reads hello.")
+    make(mut w, N_NAME, S_HERO, "a")
+    attr(mut w, N_NAME, "href", "#top")
+    words(mut w, N_NAME, "Pane")
+    make(mut w, N_TRY, S_HERO, "a")
+    attr(mut w, N_TRY, "href", "#try")
+    words(mut w, N_TRY, "Try it")
+}
+@no_alloc
+fn layout(mut g: Site, gl: [f32], mut w: [u32], mut d: [u32]) {
+    css_n(mut w, 0u32, "height", g.h, "px")
+    place(mut w, S_HERO, 0.0, 0.0, g.w, g.h)
+    place(mut w, C_HERO, 0.0, 0.0, g.w, g.h)
+    d_size(mut d, C_HERO, fu(g.w * g.dpr), fu(g.h * g.dpr))
+    let m = if g.big { 48.0 } else { 24.0 }
+    let sheet = print(mut d, T_HERO, fu(g.w * g.dpr), fu(g.h * g.dpr))
+    let hs = if g.big { min(g.w * 0.052, 84.0) } else { min(g.w * 0.122, 56.0) }
+    let ls = if g.big { 20.0 } else { 18.0 }
+    let lw = if g.big { 270.0 } else { g.w - m * 2.0 }
+    let dpr = g.dpr
+    if g.big {
+        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, g.h - m - hs * 2.0, hs, 350.0, -0.045, 1.0, g.w * 0.6, 0u32, dpr)
+        both(mut w, gl, mut d, sheet, H_LEDE, "Pane is a piece of glass\nfor words you can’t read.\nLay it on top and read them.", g.w - m - lw, g.h - m - ls * 1.4 * 3.0, ls, 400.0, -0.012, 1.4, lw, 0u32, dpr)
+    } else {
+        let y = g.h - 28.0 - ls * 1.4 * 2.0
+        both(mut w, gl, mut d, sheet, H_LEDE, "A piece of glass for words you can’t read. Lay it on top and read them.", m, y, ls, 400.0, -0.012, 1.4, lw, 0u32, dpr)
+        both(mut w, gl, mut d, sheet, H_HEAD, "See through\nany language.", m, y - 16.0 - hs * 2.04, hs, 350.0, -0.045, 1.02, g.w - m, 0u32, dpr)
+    }
+    css(mut w, H_HEAD, "color", "transparent")
+    css(mut w, H_LEDE, "color", "transparent")
+    pill(mut w, N_NAME, 16.0, 16.0, 84.0)
+    pill(mut w, N_TRY, g.w - 16.0 - 88.0, 16.0, 88.0)
+    let r = if g.big { min(g.h * 0.20, 190.0) } else { min(g.w * 0.30, 150.0) }
+    g.a.r = r
+    g.b.r = r * 0.42
+    g.c.r = r * 0.27
+    g.hx = g.w * (if g.big { 0.60 } else { 0.58 })
+    g.hy = g.h * (if g.big { 0.53 } else { 0.377 })
+    let tab = r * 2.0
+    place(mut w, H_DROP, 0.0 - r, 0.0 - r, tab, tab)
+    g.a.x = g.hx
+    g.a.y = g.hy
+    g.b.x = g.hx
+    g.b.y = g.hy
+    g.c.x = g.hx - r * 1.2
+    g.c.y = g.hy + r * 1.1
+}
+@no_alloc
+fn pill(mut w: [u32], id: u32, x: f32, y: f32, wide_: f32) {
+    place(mut w, id, x, y, wide_, 44.0)
+    css(mut w, id, "font-size", "17px")
+    css(mut w, id, "font-weight", "500")
+    css(mut w, id, "line-height", "44px")
+    css(mut w, id, "text-align", "center")
+    css(mut w, id, "letter-spacing", "-0.015em")
+}
+/// Pull a drop towards a place: `k` is how stiff, `z` how soon it settles.
+@no_alloc
+fn spring(mut p: Drop, x: f32, y: f32, k: f32, z: f32, dt: f32) {
+    let ax = (x - p.x) * k - p.u * z
+    let ay = (y - p.y) * k - p.v * z
+    p.u = p.u + ax * dt
+    p.v = p.v + ay * dt
+    p.x = p.x + p.u * dt
+    p.y = p.y + p.v * dt
+}
+@no_alloc
+fn send_drop(mut u: [f32], at: u32, p: Drop, r: f32) {
+    vec_at(mut u, at, vec4(p.x, p.y, r, 0.0))
+    let v = max((p.u * p.u + p.v * p.v).sqrt(), 0.001)
+    vec_at(mut u, at + 12u32, vec4(p.u / v, p.v / v, min(v / 2600.0, 0.34), 0.0))
+}
+@no_alloc @export("frame")
+pub fn frame(mut g: Site, inp: [f32], gl: [f32], mut w: [u32], mut d: [u32], mut u: [f32], mut m: [u32]) -> u32 {
+    g.dt = clamp(inp[0] - g.now, 0.0, 0.05)
+    g.now = inp[0]
+    g.y = inp[4]
+    g.calm = inp[7] > 0.5
+    if !g.calm { g.t = g.t + g.dt }
+    if g.fresh {
+        build(mut w)
+        g.fresh = false
+        g.begun = g.now
+    }
+    if inp[8] < 0.5 { return 0u32 }
+    if g.w != inp[1] || g.h != inp[3] || g.night != inp[6] {
+        g.w = inp[1]
+        g.h = inp[3]
+        g.night = inp[6]
+        g.big = g.w > 760.0
+        g.dpr = min(min(inp[5], 3.0), (1900000.0 / (g.w * g.h)).sqrt())
+        layout(mut g, gl, mut w, mut d)
+        css(mut w, N_NAME, "color", if g.night > 0.5 { "#fff" } else { "#0b0b0d" })
+        css(mut w, N_TRY, "color", if g.night > 0.5 { "#fff" } else { "#0b0b0d" })
+    }
+    if !g.on {
+        g.on = true
+        d_buf(mut d, 1u32, 4096u32, 72u32)
+        d_pipe(mut d, 1u32)
+        return 0u32
+    }
+    if inp[9] > 0.5 || inp[10] > 2.5 { return 0u32 }
+    if !g.cast {
+        g.cast = pour(mut g.f, mut d, mut u, mut m)
+        return 0u32
+    }
+    hero(mut g, inp, mut w, mut d, mut u)
+    0u32
+}
+@no_alloc
+fn hero(mut g: Site, inp: [f32], mut w: [u32], mut d: [u32], mut u: [f32]) {
+    let t = g.t
+    let dark = g.night > 0.5
+    let px = inp[11]
+    let py = inp[12] + g.y
+    // ---- the hand
+    let hold = inp[19] == H_DROP.to_f32()
+    if hold && !g.held {
+        g.gx = g.a.x - px
+        g.gy = g.a.y - py
+    }
+    g.held = hold
+    if hold {
+        g.hx = px + g.gx
+        g.hy = py + g.gy
+        g.touched = g.now
+    }
+    if inp[24] != 0.0 || inp[25] != 0.0 {
+        g.hx = g.hx + inp[24] * 28.0
+        g.hy = g.hy + inp[25] * 28.0
+        g.touched = g.now
+    }
+    let r = g.a.r
+    g.hx = clamp(g.hx, r * 0.35, g.w - r * 0.35)
+    g.hy = clamp(g.hy, r * 0.5, g.h - r * 0.5)
+    g.press = damp(g.press, if hold { 1.0 } else { 0.0 }, 12.0, g.dt)
+    // Left alone, it goes for a slow walk over the words.
+    let idle = if g.touched < 0.0 { 1.0 } else { sstep(3.0, 6.0, g.now - g.touched) * 0.25 }
+    let wx = g.hx + idle * (t * 0.42).sin() * g.w * 0.07
+    let wy = g.hy + idle * (t * 0.31 + 0.6).sin() * r * 0.16
+    let step = g.dt * 0.25
+    for i in 0u32..4u32 {
+        spring(mut g.a, wx, wy, if hold { 420.0 } else { 120.0 }, if hold { 30.0 } else { 14.0 }, step)
+        // The tail keeps up as best it can, and is let go when it cannot.
+        let ax = g.a.x
+        let ay = g.a.y
+        spring(mut g.b, ax, ay, 46.0, 9.0, step)
+        let cx = ax + (t * 0.23 + 2.2).cos() * r * 1.42
+        let cy = ay + (t * 0.23 + 2.2).sin() * r * 1.30
+        spring(mut g.c, cx, cy, 12.0, 5.0, step)
+    }
+    pose(mut w, H_DROP, g.a.x, g.a.y, 0.0, 1.0)
+    // ---- the picture
+    vec_at(mut u, 0u32, vec4(g.w, g.h, g.dpr, t))
+    let cw = if g.big { g.w * 0.5 } else { g.w * 1.15 }
+    vec_at(mut u, 4u32, vec4(if g.big { 32.0 } else { 6.0 }, if g.big { 84.0 } else { 74.0 }, cw, if g.big { 2.0 } else { 3.0 }))
+    vec_at(mut u, 8u32, vec4(0.40, t * 0.13, 0.016, g.y * 0.0009))
+    if dark {
+        vec_at(mut u, 12u32, vec4(0.043, 0.043, 0.051, 1.0))
+        vec_at(mut u, 20u32, vec4(0.96, 0.96, 0.97, 0.0))
+    } else {
+        vec_at(mut u, 12u32, vec4(0.906, 0.914, 0.922, 0.0))
+        vec_at(mut u, 20u32, vec4(0.043, 0.043, 0.051, 0.0))
+    }
+    vec_at(mut u, 16u32, vec4(0.80, 1.0, 0.16, 0.0))
+    vec_at(mut u, 24u32, vec4(0.03, 0.04, 0.02, sstep(0.0, 0.0 - g.a.r * 0.5, g.a.y - (if g.big { 84.0 + g.w * 0.3625 } else { 74.0 + g.w * 1.25 }))))
+    let a = g.a
+    let b = g.b
+    let c = g.c
+    send_drop(mut u, 28u32, a, r * (1.0 + 0.05 * g.press))
+    send_drop(mut u, 32u32, b, b.r)
+    send_drop(mut u, 36u32, c, c.r)
+    vec_at(mut u, 52u32, vec4(16.0 + 42.0, 38.0, 42.0, 22.0))
+    vec_at(mut u, 56u32, vec4(g.w - 16.0 - 44.0, 38.0, 44.0, 22.0))
+    vec_at(mut u, 60u32, vec4(-900.0, -900.0, 40.0, 22.0))
+    vec_at(mut u, 64u32, vec4(px, py, if inp[13] > 0.5 && !hold { 1.0 } else { 0.0 }, 0.0))
+    // The word under the glass keeps to the middle of it, and rows click past.
+    let row = (a.y - (if g.big { 84.0 } else { 74.0 })) / (cw * 0.3625)
+    let q = row - row.floor()
+    let s = r * 1.75
+    vec_at(mut u, 68u32, vec4(lerpf(a.x, g.w * 0.5, 0.03), a.y, s, row.floor() + sstep(0.80, 1.20, q) + sstep(-0.20, 0.20, q) - 1.0))
+    d_send(mut d, 1u32, 0u32, 0u32, 72u32)
+    d_draw(mut d, C_HERO, 1u32, 1u32, 0u32, 288u32, T_ONE, T_TWO, T_HERO)
+}

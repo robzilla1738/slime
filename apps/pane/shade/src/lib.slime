@@ -1,0 +1,237 @@
+//! Glass and metal, flat on the page. A picture is a ground with something on
+//! it; pieces of glass lie on top, and what shows through them is bent, split
+//! into colours, and said in another language.
+
+// The graphics chip's own operations: the compiler replaces these.
+fn gpu_mix3(a: vec3, b: vec3, t: f32) -> vec3 { a }
+fn gpu_tex_lod(slot: u32, smp: u32, uv: vec2, lod: f32) -> vec4 { vec4(uv.x, uv.y, 0.0, 1.0) }
+fn gpu_max3(a: vec3, b: vec3) -> vec3 { a }
+
+const ONE: u32 = 0u32
+const TWO: u32 = 1u32
+const PRINT: u32 = 2u32
+const LIN: u32 = 0u32
+
+@copy
+struct Look {
+    /// Width, height, dots to a point, time.
+    size: vec4,
+    /// The wall of words: its corner, how wide a word's cell is, how many rows.
+    wall: vec4,
+    /// How full the metal is poured, how fast words change, how strong the
+    /// colours split at the edge of the metal, and how far the page has moved.
+    pour: vec4,
+    /// The ground outside and in the glass; paper.w is 1 in the dark.
+    paper: vec4, hue: vec4,
+    /// Ink of the plain words outside and in the glass.
+    ink: vec4, say: vec4,
+    /// Drops: middle, radius. Then how each is stretched: which way, how much.
+    a: vec4, b: vec4, c: vec4,
+    sa: vec4, sb: vec4, sc: vec4,
+    /// Glass buttons: middle and half sizes.
+    p: vec4, q: vec4, r: vec4,
+    /// The hand: where, how hard.
+    hand: vec4,
+    /// The word in the glass: its middle, how wide its cell is, and how far
+    /// the rows have turned.
+    said: vec4,
+}
+@copy
+struct Flat { @builtin(position) clip: vec4, @location(0) p: vec2 }
+
+fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = s01((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@gpu(vertex)
+pub fn v01_pane(@builtin(vertex_index) vi: u32, @uniform look: Look) -> Flat {
+    let x = if vi == 1u32 { 3.0 } else { -1.0 }
+    let y = if vi == 2u32 { 3.0 } else { -1.0 }
+    Flat { clip: vec4(x, y, 0.0, 1.0), p: vec2((x + 1.0) * 0.5 * look.size.x, (1.0 - y) * 0.5 * look.size.y) }
+}
+
+// ---------------------------------------------------------------- metal
+
+/// One band of liquid metal, dark to bright and back, for a place 0 to 1 in it.
+fn band(x: f32) -> f32 {
+    let t = x - floor(x)
+    let mut v = 0.05 + 0.95 * ramp(0.00, 0.05, t)
+    v = v - 0.24 * ramp(0.10, 0.40, t)
+    v = v - 0.68 * ramp(0.42, 0.60, t)
+    v = v + 0.52 * ramp(0.66, 0.80, t)
+    v = v - 0.55 * ramp(0.86, 0.99, t)
+    v
+}
+fn pick(i: f32) -> vec4 {
+    vec4(if i == 0.0 { 1.0 } else { 0.0 }, if i == 1.0 { 1.0 } else { 0.0 }, if i == 2.0 { 1.0 } else { 0.0 }, if i == 3.0 { 1.0 } else { 0.0 })
+}
+/// How high the metal stands at a place: above 0 is metal. Every cell of the
+/// wall says its greeting, and now and then melts into the next one.
+fn metal(look: Look, at: vec2) -> f32 {
+    let cw = look.wall.z
+    let ch = cw * 0.3625
+    let x = (at.x - look.wall.x) / cw
+    let y = (at.y - look.wall.y) / ch
+    if y < 0.0 || y >= look.wall.w { return -0.4 }
+    let col = floor(x)
+    let row = floor(y)
+    let uv = vec2(x - col, y - row)
+    let a = gpu_tex_lod(ONE, LIN, uv, 0.0)
+    let b = gpu_tex_lod(TWO, LIN, uv, 0.0)
+    let turn = look.pour.y + row * 1.27 + col * 2.41
+    let k = ramp(0.80, 1.0, turn - floor(turn))
+    let now = floor(turn)
+    let n0 = now - floor(now / 5.0) * 5.0
+    let n1 = now + 1.0 - floor((now + 1.0) / 5.0) * 5.0
+    let f0 = if n0 == 4.0 { b.w } else { dot(a, pick(n0)) }
+    let f1 = if n1 == 4.0 { b.w } else { dot(a, pick(n1)) }
+    let near = f0 + (f1 - f0) * k + 0.40 * k * (1.0 - k) * min(f0, f1)
+    // Metal swells towards a hand.
+    let hx = at.x - look.hand.x
+    let hy = at.y - look.hand.y
+    let swell = look.hand.z * 0.34 * exp(0.0 - (hx * hx + hy * hy) / (cw * cw * 0.020))
+    near + swell * ramp(0.02, 0.36, near) - look.pour.x
+}
+/// The same word in every language, once it is under the glass.
+fn hello(look: Look, at: vec2) -> f32 {
+    let cw = look.said.z
+    let x = (at.x - look.said.x) / cw + 0.4125
+    let y = (at.y - look.said.y) / (cw * 0.66) + 0.5 + look.said.w
+    let v = (y - floor(y) - 0.5) * 1.82 + 0.565
+    if x < 0.0 || x > 1.0 || v < 0.0 || v > 1.0 { return -0.4 }
+    gpu_tex_lod(TWO, LIN, vec2(x, v), 0.0).x - 0.40
+}
+fn plain(look: Look, at: vec2) -> f32 {
+    gpu_tex_lod(PRINT, LIN, vec2(at.x / look.size.x, at.y / look.size.y), 0.0).x
+}
+/// What the glass shows: flat colour, and words that make sense.
+fn sense(look: Look, at: vec2) -> vec3 {
+    let e = look.said.z / 500.0
+    let f = hello(look, at)
+    let g = vec2(hello(look, vec2(at.x + e, at.y)) - f, hello(look, vec2(at.x, at.y + e)) - f).len() / e
+    let cover = s01(f / (g / look.size.z + 0.00001) + 0.5)
+    gpu_mix3(look.hue.xyz, look.say.xyz, max(cover * look.say.w, plain(look, at)))
+}
+/// The picture without any glass on it.
+fn scene(look: Look, at: vec2) -> vec3 {
+    let e = look.wall.z / 420.0
+    let l = metal(look, vec2(at.x - e, at.y))
+    let r = metal(look, vec2(at.x + e, at.y))
+    let u = metal(look, vec2(at.x, at.y - e))
+    let d = metal(look, vec2(at.x, at.y + e))
+    let f = (l + r + u + d) * 0.25
+    let gx = (r - l) / (2.0 * e)
+    let gy = (d - u) / (2.0 * e)
+    let mut c = look.paper.xyz
+    let px = 1.0 / look.size.z
+    let cover = s01(f / (vec2(gx, gy).len() * px + 0.00001) + 0.5)
+    if cover > 0.0 {
+        let unit = look.wall.z
+        let t = look.size.w
+        // Metal lies flat. What moves is the light in it: bands that run the
+        // length of the wall, and wrap round every edge they meet.
+        let edge = ramp(0.34, 0.0, f)
+        let sx = at.x / unit
+        let sy = at.y / unit
+        let drift = 0.16 * sin(sx * 5.2 + t * 0.34) + 0.12 * sin(sy * 9.0 - t * 0.27 + sx * 3.0)
+        let lean = (gx * 0.55 + gy * 0.83) * unit * 0.034
+        let phase = sx * 0.85 + sy * 2.3 + drift - t * 0.055 + look.pour.w - lean * (0.35 + 0.65 * edge) - edge * 0.06
+        let split = look.pour.z * (0.25 + 1.0 * edge)
+        let m = vec3(band(phase + split), band(phase), band(phase - split))
+        let steel = vec3(0.06, 0.065, 0.075)
+        let bright = vec3(0.985, 0.99, 1.0)
+        c = gpu_mix3(c, (steel + (bright - steel) * m) * (0.70 + 0.30 * ramp(0.0, 0.07, f)), cover)
+    }
+    gpu_mix3(c, look.ink.xyz, plain(look, at))
+}
+
+// ---------------------------------------------------------------- glass
+
+fn blob(p: vec2, d: vec4, s: vec4) -> f32 {
+    // Stretched along its way, and as much thinner across it.
+    let q = p - d.xy
+    let along = q.x * s.x + q.y * s.y
+    let k = 1.0 / (1.0 + s.z)
+    let j = 1.0 + s.z * 0.7
+    let x = along * k
+    let y = (q.y * s.x - q.x * s.y) * j
+    (vec2(x, y).len() - d.z) * min(k, 1.0) 
+}
+fn slab(p: vec2, b: vec4) -> f32 {
+    let r = min(b.z, b.w)
+    let x = max(abs(p.x - b.x) - b.z + r, 0.0)
+    let y = max(abs(p.y - b.y) - b.w + r, 0.0)
+    vec2(x, y).len() - r
+}
+/// Two surfaces that pull into one where they come near.
+fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / k
+    min(a, b) - h * h * h * k / 6.0
+}
+fn drops(look: Look, p: vec2) -> f32 {
+    let k = 46.0
+    join(join(blob(p, look.a, look.sa), blob(p, look.b, look.sb), k), blob(p, look.c, look.sc), k)
+}
+fn pills(look: Look, p: vec2) -> f32 { min(min(slab(p, look.p), slab(p, look.q)), slab(p, look.r)) }
+fn glass(look: Look, p: vec2) -> f32 { join(drops(look, p), pills(look, p), 34.0) }
+
+@gpu(fragment)
+pub fn f01_pane(i: Flat, @uniform look: Look) -> @location(0) vec4 {
+    let p = i.p
+    let px = 1.0 / look.size.z
+    let g = glass(look, p)
+    let e = 0.75
+    let gx = glass(look, vec2(p.x + e, p.y)) - glass(look, vec2(p.x - e, p.y))
+    let gy = glass(look, vec2(p.x, p.y + e)) - glass(look, vec2(p.x, p.y - e))
+    let n = vec2(gx, gy) / max(vec2(gx, gy).len(), 0.0001)
+    let d = drops(look, p)
+    // How much of this glass is a drop, and so how much it reads.
+    let deep = ramp(16.0, 1.0, d - g)
+    let mut c = vec3(0.0, 0.0, 0.0)
+    if g > 0.8 {
+        c = scene(look, p)
+        // Shade below the glass, and the colour it throws beside it.
+        let s = glass(look, vec2(p.x, p.y - 10.0)) + 10.0
+        c = c * (1.0 - (0.13 + 0.25 * look.paper.w) * exp(0.0 - s * s / 420.0))
+        let glow = drops(look, vec2(p.x, p.y - 18.0)) + 18.0
+        c = gpu_mix3(c, look.hue.xyz, 0.42 * exp(0.0 - glow * glow / 1100.0))
+    } else {
+        let wide_ = 12.0 + 32.0 * deep
+        let t = s01((0.0 - g) / wide_)
+        // The side of the glass is a quarter circle: steep at the rim, flat inside.
+        let bend = (1.0 - sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0))) * wide_ * 1.55
+        let pr = p - n * (bend * 0.91)
+        let pm = p - n * bend
+        let pb = p - n * (bend * 1.09)
+        if deep > 0.0 { c = vec3(sense(look, pr).x, sense(look, pm).y, sense(look, pb).z) }
+        // Near the rim the glass is steep, and the world outside runs along it.
+        let rim = ramp(0.62, 0.10, t) * 0.80
+        if deep > 0.0 && rim > 0.0 {
+            let far = n * (bend * 1.9)
+            let o = vec3(scene(look, p - far * 0.95).x, scene(look, p - far).y, scene(look, p - far * 1.05).z)
+            c = gpu_mix3(c, o * gpu_mix3(look.hue.xyz, vec3(1.0, 1.0, 1.0), 0.35) + look.hue.xyz * 0.10, rim * deep)
+        }
+        if deep < 1.0 { c = gpu_mix3(vec3(scene(look, pr).x, scene(look, pm).y, scene(look, pb).z), c, deep) }
+        // Buttons are milky, so that a word on them can be read.
+        c = gpu_mix3(c, if look.paper.w > 0.5 { vec3(0.20, 0.20, 0.22) } else { vec3(1.0, 1.0, 1.0) }, 0.50 * (1.0 - deep))
+        // Light runs along the edge, from the top left and again opposite.
+        let l = n.x * -0.60 + n.y * -0.80
+        let in_ = 0.0 - g
+        let line_ = ramp(2.4, 0.4, in_)
+        let soft = exp(0.0 - in_ / (3.0 + 6.0 * deep)) * ramp(1.0, 0.5, t)
+        let one = pow(max(l, 0.0), 1.6)
+        let two = pow(max(0.0 - l, 0.0), 2.2)
+        c = c + vec3(1.0, 1.0, 1.0) * (line_ * (0.18 + 0.95 * one + 0.75 * two) + soft * (0.22 * one + 0.26 * two))
+        c = c * (1.0 - 0.16 * soft * (1.0 - one) * (1.0 - two))
+        // A long bright window near the top of a drop.
+        let shine = ramp(0.10, 0.34, t) * ramp(0.62, 0.40, t) * pow(max(l, 0.0), 5.0) * deep
+        c = c + vec3(1.0, 1.0, 1.0) * (shine * 0.34)
+        if g > 0.0 - px {
+            let out = scene(look, p)
+            c = gpu_mix3(c, out, s01(g / (2.0 * px) + 0.5))
+        }
+    }
+    vec4(c.x, c.y, c.z, 1.0)
+}

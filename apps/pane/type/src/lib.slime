@@ -1,0 +1,108 @@
+//! Words as poured metal. The page prints a word flat; here it is turned into
+//! a height: full inside the strokes, falling away smoothly outside them, so
+//! one word can melt into the next and every edge is round.
+use pn_kit.{print, line, d_fill, MEMORY}
+
+pub const TW: u32 = 640u32
+pub const TH: u32 = 232u32
+const DOTS: u32 = 148480u32
+/// Where the print lands in the page's memory, and where the heights go.
+const OUT: u32 = 200000u32
+pub const T_ONE: u32 = 1u32
+pub const T_TWO: u32 = 2u32
+
+pub struct Foundry { pub stage: u32 }
+
+/// Print the next words, or work out the next height. True once all are done.
+/// Texture one holds ciao, hola, hallo, ol\u{e1}; two holds hello, pane, bread, salut.
+@no_alloc
+pub fn pour(mut f: Foundry, mut d: [u32], mut u: [f32], mut m: [u32]) -> bool {
+    let s = f.stage
+    if s > 10u32 { return true }
+    f.stage = s + 1u32
+    let foot = 192.0
+    let size = 232.0
+    if s == 0u32 {
+        let p = print(mut d, MEMORY, TW, TH)
+        set(mut d, p, foot, size, 0u32, "ciao")
+        set(mut d, p, foot, size, 1u32, "hola")
+        set(mut d, p, foot, size, 2u32, "hallo")
+    } else if s == 4u32 {
+        let p = print(mut d, MEMORY, TW, TH)
+        set(mut d, p, foot, size, 0u32, "ol\u{e1}")
+        set(mut d, p, foot, size, 1u32, "hello")
+        set(mut d, p, foot - 24.0, size, 2u32, "pane")
+    } else if s == 8u32 {
+        d_fill(mut d, T_TWO, TW, TH, OUT)
+        let p = print(mut d, MEMORY, TW, TH)
+        set(mut d, p, foot, size * 0.94, 0u32, "bread")
+        set(mut d, p, foot, size, 1u32, "salut")
+    }
+    if s >= 1u32 && s <= 3u32 { heights(mut u, mut m, s - 1u32, s - 1u32) }
+    if s == 5u32 {
+        heights(mut u, mut m, 0u32, 3u32)
+        d_fill(mut d, T_ONE, TW, TH, OUT)
+    }
+    if s == 6u32 { heights(mut u, mut m, 1u32, 0u32) }
+    if s == 7u32 { heights(mut u, mut m, 2u32, 1u32) }
+    if s == 9u32 { heights(mut u, mut m, 0u32, 2u32) }
+    if s == 10u32 {
+        heights(mut u, mut m, 1u32, 3u32)
+        d_fill(mut d, T_TWO, TW, TH, OUT)
+    }
+    s == 10u32
+}
+@no_alloc
+fn set(mut d: [u32], sheet: u32, foot: f32, size: f32, ink: u32, s: str) {
+    line(mut d, sheet, 24.0, foot, size, 500.0, -0.035, ink, s)
+}
+/// Ink `ink` of the print, as a height, into channel `to` of the texture.
+@no_alloc
+fn heights(mut u: [f32], mut m: [u32], ink: u32, to: u32) {
+    let shift = ink * 8u32
+    for i in 0u32..DOTS {
+        let v = ((m[i] >> shift) & 255u32).to_f32() / 255.0
+        u[i] = v
+        u[DOTS + i] = v
+    }
+    for k in 0u32..3u32 { soften(mut u, 0u32, 5u32) }
+    for k in 0u32..3u32 { soften(mut u, DOTS, 17u32) }
+    let half_ = (to & 1u32) * 16u32
+    let keep = if half_ == 0u32 { 4294901760u32 } else { 65535u32 }
+    let word = OUT + to / 2u32
+    for i in 0u32..DOTS {
+        let at = word + i * 2u32
+        m[at] = (m[at] & keep) | (half(u[i] * 0.56 + u[DOTS + i] * 0.44) << half_)
+    }
+}
+/// A running average over 2r + 1 dots, across and then down. Three make a bell.
+@no_alloc
+fn soften(mut u: [f32], at: u32, r: u32) {
+    for y in 0u32..TH { slide(mut u, at + y * TW, 1u32, TW, r) }
+    for x in 0u32..TW { slide(mut u, at + x, TW, TH, r) }
+}
+@no_alloc
+fn slide(mut u: [f32], from: u32, step: u32, n: u32, r: u32) {
+    let tmp = DOTS * 2u32
+    let k = 1.0 / (2u32 * r + 1u32).to_f32()
+    let mut sum = 0.0
+    for i in 0u32..n { u[tmp + i] = u[from + i * step] }
+    for i in 0u32..(r + 1u32) { sum += u[tmp + i] }
+    for i in 0u32..n {
+        u[from + i * step] = sum * k
+        if i + r + 1u32 < n { sum += u[tmp + i + r + 1u32] }
+        if i >= r { sum -= u[tmp + i - r] }
+    }
+}
+/// A number from 0 to 2 as a half float.
+@no_alloc
+fn half(x: f32) -> u32 {
+    if x < 0.0001 { return 0u32 }
+    let mut v = x
+    let mut e = 15u32
+    while v < 1.0 {
+        v = v * 2.0
+        e -= 1u32
+    }
+    (e << 10u32) | ((v - 1.0) * 1023.0).trunc_i32().to_u32()
+}
