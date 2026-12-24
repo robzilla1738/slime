@@ -10,14 +10,21 @@ work=$(mktemp -d)
 git archive HEAD | tar xf - -C "$work"
 out="$PWD/dist"
 mkdir -p "$out"
+# An explicit cargo target directory may hold cached third-party crates.
+# Use a fresh source tree and force a rebuild of all workspace crates. Git
+# archive file timestamps alone cannot distinguish two pinned revisions.
+target=${CARGO_TARGET_DIR:-$work/target}
+[[ "$target" = /* ]] || target="$PWD/$target"
 cd "$work"
-cargo build --release --locked --offline -p slime-cli
-version=$(target/release/slime --version | awk '{print $2}')
+find crates -type f -exec touch {} +
+cargo build --target-dir "$target" --release --locked --offline -p slime-cli
+compiler="$target/release/slime"
+version=$("$compiler" --version | awk '{print $2}')
 name="slime-$version-${rev:0:12}-linux-x86_64"
 root="$work/$name"
 data="$root/share/slime"
 mkdir -p "$root/bin" "$data/tools" "$data/runtime"/{slime-rt-native,slime-rt-web,slime-rt-c}
-install -m755 target/release/slime "$root/bin/"
+install -m755 "$compiler" "$root/bin/"
 install -m755 tools/dist/verify.sh "$root/bin/slime-verify"
 install -m755 tools/dist/smoke.sh "$root/bin/slime-smoke"
 cp LICENSE docs/v0.3-install.md docs/v0.3-debugging.md docs/errors.md "$root/"
