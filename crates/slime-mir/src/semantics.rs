@@ -165,7 +165,7 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Partial,
         llvm_wasm32: SupportLevel::Partial,
-        notes: "LLVM walks owned struct and tuple fields. Read-only non-Copy structs borrow their storage. Array and enum payload drops still need separate LLVM coverage.",
+        notes: "LLVM walks owned struct and tuple fields. Read-only non-Copy structs borrow their storage. Arrays drop in index order and enums drop only the active payload. WASM32 free remains monotonic.",
     },
     SemanticsMatrixEntry {
         category: "enum",

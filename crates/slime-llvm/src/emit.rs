@@ -2184,6 +2184,75 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
+            Type::Array(elem, count) => {
+                // A dedicated latch keeps the phi predecessor stable even when an
+                // element's drop branches (nested arrays and enum variants).
+                if *count == 0 || !self.m.type_needs_drop(elem) {
+                    return;
+                }
+                let init = self.next_lbl("drop_init");
+                let body = self.next_lbl("drop_element");
+                let latch = self.next_lbl("drop_latch");
+                let done = self.next_lbl("drop_done");
+                let index = self.next_tmp();
+                let next = self.next_tmp();
+                let child = self.next_tmp();
+                let more = self.next_tmp();
+                let layout = llvm_type(self.m, ty);
+                let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{body}\n{body}:");
+                let _ = writeln!(self.out, "  {index} = phi i32 [0, %{init}], [{next}, %{latch}]");
+                let _ = writeln!(self.out, "  {child} = getelementptr {layout}, ptr {ptr}, i32 0, i32 {index}");
+                self.emit_table_drops(&child, elem);
+                let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
+                let _ = writeln!(self.out, "  {next} = add i32 {index}, 1");
+                let _ = writeln!(self.out, "  {more} = icmp ult i32 {next}, {count}");
+                let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}\n{done}:");
+                return;
+            }
+            Type::Enum(id) => {
+                let variants = &self.m.enums[id.index()].variants;
+                let invalid = self.next_lbl("drop_invalid");
+                let done = self.next_lbl("drop_done");
+                let tag = self.next_tmp();
+                let _ = writeln!(self.out, "  {tag} = load i32, ptr {ptr}");
+                let _ = writeln!(self.out, "  switch i32 {tag}, label %{invalid} [");
+                let mut arms = Vec::new();
+                for (i, variant) in variants.iter().enumerate() {
+                    let label = if variant.payload.iter().any(|t| self.m.type_needs_drop(t)) {
+                        let label = self.next_lbl("drop_variant");
+                        arms.push((label.clone(), &variant.payload));
+                        label
+                    } else {
+                        done.clone()
+                    };
+                    let _ = writeln!(self.out, "    i32 {i}, label %{label}");
+                }
+                let _ = writeln!(self.out, "  ]\n{invalid}:");
+                self.emit_trap(TrapCode::InvalidEnumTag);
+                for (label, fields) in arms {
+                    let payload = self.next_tmp();
+                    let _ = writeln!(self.out, "{label}:");
+                    let _ = writeln!(self.out,
+                        "  {payload} = getelementptr %enum.E{}, ptr {ptr}, i32 0, i32 1", id.0);
+                    let mut offset = 0;
+                    for field in fields {
+                        let (size, align) = llvm_type_size_align(self.m, field, self.opts.target);
+                        if size == 0 {
+                            continue;
+                        }
+                        offset = align_up(offset, align);
+                        if self.m.type_needs_drop(field) {
+                            let child = self.next_tmp();
+                            let _ = writeln!(self.out, "  {child} = getelementptr i8, ptr {payload}, i32 {offset}");
+                            self.emit_table_drops(&child, field);
+                        }
+                        offset += size;
+                    }
+                    let _ = writeln!(self.out, "  br label %{done}");
+                }
+                let _ = writeln!(self.out, "{done}:");
+                return;
+            }
             Type::Struct(id) => self.m.structs[id.index()].fields.iter().map(|f| &f.ty).collect(),
             Type::Tuple(fields) => fields.iter().collect(),
             _ => return,
@@ -2618,7 +2687,7 @@ impl<'a> FnEmitter<'a> {
             Statement::Drop { place, .. } => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
                 match ty {
-                    Type::Table(_) | Type::Struct(_) | Type::Tuple(_) => {
+                    _ if self.m.type_needs_drop(&ty) => {
                         self.emit_table_drops(&ptr, &ty);
                     }
                     Type::Ref { .. }
