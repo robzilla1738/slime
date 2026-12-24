@@ -15,7 +15,7 @@ pub use app_descriptor::{
 };
 pub use gpu_lower::lower_to_gpu;
 pub use interop_lower::{inspect_type, lower_to_interop};
-pub use mir_lower::{lower_to_mir, lower_to_mir_with_profile};
+pub use mir_lower::{lower_to_mir, lower_to_mir_reusing, lower_to_mir_with_profile, MirReuse};
 
 use slime_check::{check_module_for_target, CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};
@@ -111,7 +111,16 @@ pub fn compile_to_interop(
 /// Run the same ownership, effect and MIR checks for editor, CLI and package builds.
 /// Successful verification also inserts the drops required for execution.
 pub fn verify_mir(module: &mut slime_mir::Module) -> Result<(), Vec<Diagnostic>> {
-    slime_mir::verify_all(module).map(|_| ()).map_err(|errors| {
+    verify_mir_reusing(module, &[])
+}
+
+/// Verify a revision whose selected functions were already verified with
+/// matching module contracts in the previous revision.
+pub fn verify_mir_reusing(
+    module: &mut slime_mir::Module,
+    reused: &[slime_mir::FuncId],
+) -> Result<(), Vec<Diagnostic>> {
+    slime_mir::verify_all_reusing(module, reused).map(|_| ()).map_err(|errors| {
         errors.into_iter().map(|error| {
             let span = error.span;
             let location = slime_diagnostics::Span::new(FileId(span.file), span.start, span.end);

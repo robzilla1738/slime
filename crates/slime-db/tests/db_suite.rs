@@ -84,6 +84,7 @@ test "unrelated test" {
     assert!(r_ws.changed_sigs.is_empty());
     assert!(r_ws.changed_bodies.is_empty());
     assert!(r_ws.affected_tests.is_empty());
+    assert_eq!(r_ws.mir_reused_functions, 3);
     assert_eq!(db.stats().2, 1);
     // Hover spans must track the shifted line number (+2 lines)!
     let call_off = find_offset(&v_ws, "helper(y)");
@@ -98,6 +99,7 @@ test "unrelated test" {
     assert_eq!(r_body.changed_sigs, Vec::<String>::new());
     assert_eq!(r_body.changed_bodies, vec!["fn:helper"]);
     assert!(r_body.reused_callers.contains(&"fn:caller".to_string()));
+    assert_eq!(r_body.mir_reused_functions, 2);
     assert_eq!(r_body.affected_tests, vec!["uses helper transitively"]);
     assert_eq!(db.stats().2, 2);
 

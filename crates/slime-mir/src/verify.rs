@@ -11,6 +11,22 @@ use crate::types::{FuncId, FuncSig, StructId, Type};
 /// `@copy`/`@world` invariants, non-escaping borrows, and exact typing of every
 /// instruction and terminator in `module`.
 pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
+    verify_module_reusing(module, &[])
+}
+
+/// Verify module contracts and bodies not already verified in the previous
+/// revision. Callers must establish stable types, signatures, function IDs,
+/// and byte-identical relocated bodies before marking a function reusable.
+pub fn verify_module_reusing(
+    module: &Module,
+    reused: &[FuncId],
+) -> Result<(), Vec<MirDiagnostic>> {
+    let mut already_verified = vec![false; module.functions.len()];
+    for id in reused {
+        if let Some(slot) = already_verified.get_mut(id.index()) {
+            *slot = true;
+        }
+    }
     let mut diags = Vec::new();
 
     // 1. Validate struct @copy and @world invariants.
@@ -175,7 +191,9 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
                 .with_func(&func.name),
             );
         }
-        verify_function(module, func, &mut diags);
+        if !already_verified[idx] {
+            verify_function(module, func, &mut diags);
+        }
     }
 
     if diags.is_empty() {

@@ -49,5 +49,19 @@ pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), V
     Ok((own, gpu))
 }
 
+/// Verify a revision with selected functions already verified in an earlier
+/// revision. Global contracts and transitive effect checks always run.
+/// The lowering caller must prove stable IDs, types, and function contracts.
+pub fn verify_all_reusing(
+    module: &mut Module,
+    reused: &[FuncId],
+) -> Result<(OwnershipReport, GpuReport), Vec<MirDiagnostic>> {
+    verify::verify_module_reusing(module, reused)?;
+    let own = ownership::check_and_insert_drops_reusing(module, reused)?;
+    check_no_alloc(module)?;
+    let gpu = check_gpu(module)?;
+    Ok((own, gpu))
+}
+
 /// Maximum record size passed as flattened lanes in the Slime web ABI.
 pub const WASM_DIRECT_AGGREGATE_BYTES: u32 = 64;

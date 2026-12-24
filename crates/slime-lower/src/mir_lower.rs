@@ -1,6 +1,6 @@
 //! Lowers type-checked Slime HIR into a verified [`slime_mir::Module`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use slime_check::{CheckResult, FloatTy, IntTy, PointerWidth, Ty};
 use slime_diagnostics::{Diagnostic, Span as SrcSpan};
@@ -58,6 +58,33 @@ pub fn lower_to_mir_with_profile(
     check: &CheckResult,
     profile: BuildProfile,
 ) -> Result<Module, Vec<Diagnostic>> {
+    lower_to_mir_reusing(name, hir, check, profile, None).map(|(module, _)| module)
+}
+
+/// Previous verified revision and definitions whose HIR contracts were reused.
+/// Source equality and MIR module compatibility are checked again here.
+pub struct MirReuse<'a> {
+    /// Previously verified MIR for the same file and target.
+    pub previous: &'a Module,
+    /// HIR that produced the previous MIR.
+    pub previous_hir: &'a HirModule,
+    /// Complete previous source, used to require byte-identical bodies.
+    pub previous_text: &'a str,
+    /// Complete current source.
+    pub text: &'a str,
+    /// Stable definitions validated by incremental type checking.
+    pub definitions: &'a BTreeSet<DefId>,
+}
+
+/// Lower a development revision while preserving verified, byte-identical
+/// function bodies. Returns the IDs whose prior ownership checks remain valid.
+pub fn lower_to_mir_reusing(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    reuse: Option<&MirReuse<'_>>,
+) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
     let mut ctx = MirLowerCtx::new(name, hir, check);
     if profile == BuildProfile::Release {
         let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
@@ -81,14 +108,118 @@ pub fn lower_to_mir_with_profile(
     }
     ctx.register_types();
     ctx.register_functions();
-    ctx.lower_all_bodies();
+    let mut reused = Vec::new();
+    let reuse = reuse.filter(|old| registered_contracts_match(&ctx.module, old.previous, hir.tests.len()));
+    ctx.lower_all_bodies(reuse, &mut reused);
     if profile == BuildProfile::Dev {
         ctx.lower_tests();
     }
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
     }
-    Ok(ctx.module)
+    Ok((ctx.module, reused))
+}
+
+fn registered_contracts_match(registered: &Module, previous: &Module, tests: usize) -> bool {
+    previous.name == registered.name
+        && previous.functions.len() >= registered.functions.len() + tests
+        && previous.structs.len() == registered.structs.len()
+        && previous.enums.len() == registered.enums.len()
+        && previous.table_types == registered.table_types
+        && previous.tables == registered.tables
+        && previous.func_sigs == registered.func_sigs
+        && previous.narrow_fields == registered.narrow_fields
+        && previous.entry_points.starts_with(&registered.entry_points)
+        && previous.world_type == registered.world_type
+        && previous.budget_binary_kb == registered.budget_binary_kb
+        && previous.budget_frame_ms == registered.budget_frame_ms
+        && previous.structs.iter().zip(&registered.structs).all(|(a, b)| {
+            a.id == b.id && a.name == b.name && a.is_copy == b.is_copy
+                && a.is_world == b.is_world && a.fields.len() == b.fields.len()
+                && a.fields.iter().zip(&b.fields).all(|(x, y)| {
+                    x.name == y.name && x.ty == y.ty && x.default_value == y.default_value
+                })
+        })
+        && previous.enums.iter().zip(&registered.enums).all(|(a, b)| {
+            a.id == b.id && a.name == b.name && a.is_copy == b.is_copy
+                && a.variants.len() == b.variants.len()
+                && a.variants.iter().zip(&b.variants).all(|(x, y)| {
+                    x.name == y.name && x.payload == y.payload
+                })
+        })
+        && previous.globals.len() == registered.globals.len()
+        && previous.globals.iter().zip(&registered.globals).all(|(a, b)| {
+            a.id == b.id && a.name == b.name && a.ty == b.ty && a.init == b.init
+                && a.is_param == b.is_param && a.is_mut == b.is_mut
+        })
+}
+
+fn registered_function_matches(previous: &Function, registered: &Function) -> bool {
+    previous.id == registered.id
+        && previous.name == registered.name
+        && previous.is_pub == registered.is_pub
+        && previous.is_no_alloc == registered.is_no_alloc
+        && previous.gpu_stage == registered.gpu_stage
+        && previous.is_world_ctor == registered.is_world_ctor
+        && previous.is_step == registered.is_step
+        && previous.is_render == registered.is_render
+        && previous.needs == registered.needs
+        && previous.param_count == registered.param_count
+        && previous.narrow_views == registered.narrow_views
+        && previous.ret_ty == registered.ret_ty
+        && previous.gpu_io == registered.gpu_io
+        && previous.param_locals() == registered.param_locals()
+}
+
+fn references_generated_function(function: &Function, registered_count: usize) -> bool {
+    let operand = |value: &Operand| {
+        matches!(value, Operand::FuncRef(id) if id.index() >= registered_count)
+    };
+    let rvalue = |value: &Rvalue| match value {
+        Rvalue::Use(value) | Rvalue::UnaryOp { operand: value, .. }
+        | Rvalue::Cast { operand: value, .. } => operand(value),
+        Rvalue::BinaryOp { lhs, rhs, .. } => operand(lhs) || operand(rhs),
+        Rvalue::Aggregate { operands, .. } => operands.iter().any(operand),
+        Rvalue::Subslice { start, end, .. } => operand(start) || operand(end),
+        Rvalue::TableNew { capacity, .. } | Rvalue::Alloc { count: capacity, .. }
+        | Rvalue::TableContains { handle: capacity, .. }
+        | Rvalue::TableInsert { value: capacity, .. }
+        | Rvalue::TableTryInsert { value: capacity, .. }
+        | Rvalue::TableGet { handle: capacity, .. }
+        | Rvalue::TableGetMut { handle: capacity, .. }
+        | Rvalue::TableGetAt { dense_index: capacity, .. }
+        | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity),
+        Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
+        | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
+        | Rvalue::BufferView { .. } => false,
+    };
+    function.blocks.iter().any(|block| {
+        block.stmts.iter().any(|statement| match statement {
+            Statement::Assign { rvalue: value, .. } => rvalue(value),
+            Statement::WriteGlobal { value, .. } | Statement::TableReserve { additional: value, .. }
+            | Statement::Assert { cond: value, .. } => operand(value),
+            Statement::TableSet { handle, value, .. } => operand(handle) || operand(value),
+            Statement::TableRemove { handle, .. }
+            | Statement::TableSwapRemove { handle, .. } => operand(handle),
+            Statement::TableSetAt { dense_index, value, .. } => operand(dense_index) || operand(value),
+            Statement::TableRetainMut { callback, extra_args, .. }
+            | Statement::TableForEachPairMut { callback, extra_args, .. } => {
+                callback.index() >= registered_count || extra_args.iter().any(operand)
+            }
+            Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
+                callback.index() >= registered_count || operand(handle_a) || operand(handle_b)
+                    || extra_args.iter().any(operand)
+            }
+            Statement::CapabilityCall { args, .. } => args.iter().any(operand),
+            Statement::Drop { .. } | Statement::StorageLive { .. }
+            | Statement::StorageDead { .. } | Statement::Nop { .. } => false,
+        }) || match &block.terminator {
+            Terminator::Branch { cond, .. } | Terminator::SwitchInt { discr: cond, .. }
+            | Terminator::Return { value: cond, .. } => operand(cond),
+            Terminator::Call { callee, args, .. } => operand(callee) || args.iter().any(operand),
+            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => false,
+        }
+    })
 }
 
 struct MirLowerCtx<'a> {
@@ -630,7 +761,8 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    fn lower_all_bodies(&mut self) {
+    fn lower_all_bodies(&mut self, reuse: Option<&MirReuse<'_>>, reused: &mut Vec<FuncId>) {
+        let registered_count = self.module.functions.len();
         let entries: Vec<(DefId, FuncId)> = {
             let mut v: Vec<_> = self.func_map.iter().map(|(&d, &f)| (d, f)).collect();
             v.sort_by_key(|(d, _)| d.0);
@@ -638,6 +770,37 @@ impl<'a> MirLowerCtx<'a> {
         };
         for (did, fid) in entries {
             let hfn = self.hir.fns[&did].clone();
+            if let Some(old) = reuse.filter(|old| old.definitions.contains(&did)) {
+                let previous = old.previous_hir.fns.get(&did);
+                let previous_fn = old.previous.functions.get(fid.index());
+                if let (Some(previous), Some(previous_fn)) = (previous, previous_fn) {
+                    let old_source = old.previous_text.get(previous.span.start as usize..previous.span.end as usize);
+                    let new_source = old.text.get(hfn.span.start as usize..hfn.span.end as usize);
+                    if old_source.is_some() && old_source == new_source
+                        && !references_generated_function(previous_fn, registered_count) {
+                        let old_span = Self::mir_span(previous.span);
+                        let new_span = Self::mir_span(hfn.span);
+                        if let Some(function) = previous_fn.relocated_source_spans(old_span, new_span) {
+                            if registered_function_matches(&function, &self.module.functions[fid.index()]) {
+                                for (span, message) in old.previous.assertion_messages.range(old_span..) {
+                                    if span.start >= old_span.end || span.end > old_span.end
+                                        || span.file != old_span.file {
+                                        break;
+                                    }
+                                    let start = new_span.start + (span.start - old_span.start);
+                                    let end = new_span.start + (span.end - old_span.start);
+                                    self.module.assertion_messages.insert(
+                                        MirSpan::new(new_span.file, start, end), message.clone(),
+                                    );
+                                }
+                                self.module.functions[fid.index()] = function;
+                                reused.push(fid);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(ref body) = hfn.body {
                 self.lower_fn_body(&hfn, fid, body);
             }

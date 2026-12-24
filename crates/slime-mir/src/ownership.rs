@@ -445,11 +445,29 @@ fn stage_call_results(module: &mut Module, fi: usize) {
 /// deterministic RAII `Statement::Drop` instructions on overwrites, `StorageDead`,
 /// `Return`, and asymmetric CFG merge edges.
 pub fn check_and_insert_drops(module: &mut Module) -> Result<OwnershipReport, Vec<MirDiagnostic>> {
+    check_and_insert_drops_reusing(module, &[])
+}
+
+/// Analyze fresh bodies while retaining the drops already inserted in
+/// verified, unchanged bodies from a previous revision.
+pub fn check_and_insert_drops_reusing(
+    module: &mut Module,
+    reused: &[crate::types::FuncId],
+) -> Result<OwnershipReport, Vec<MirDiagnostic>> {
     let mut diags = Vec::new();
     let mut report = OwnershipReport::default();
 
     let func_count = module.functions.len();
+    let mut already_verified = vec![false; func_count];
+    for id in reused {
+        if let Some(slot) = already_verified.get_mut(id.index()) {
+            *slot = true;
+        }
+    }
     for fi in 0..func_count {
+        if already_verified[fi] {
+            continue;
+        }
         stage_call_results(module, fi);
         // Check against immutable snapshot of module for type/copy/drop queries.
         let (func_diags, plan) = {

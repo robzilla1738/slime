@@ -41,6 +41,8 @@ pub struct UpdateReport {
     pub rechecked_defs: Vec<String>,
     /// Definitions whose checked results were retained.
     pub reused_defs: Vec<String>,
+    /// Verified MIR function bodies retained from the preceding revision.
+    pub mir_reused_functions: usize,
     /// Changes to generic parameters and constraints.
     pub changed_generics: Vec<String>,
     /// Changes to function or test capability and allocation contracts.
@@ -166,6 +168,7 @@ impl SlimeDb {
                         changed_bodies: Vec::new(),
                         rechecked_defs: Vec::new(),
                         reused_defs: entry.fingerprints.defs.keys().cloned().collect(),
+                        mir_reused_functions: entry.verified.as_ref().map_or(0, |mir| mir.functions.len()),
                         changed_generics: Vec::new(),
                         changed_effects: Vec::new(),
                         target_changed: false,
@@ -226,14 +229,27 @@ impl SlimeDb {
             self.total_checks_run += 1;
         }
         let mut verified = None;
+        let mut mir_reused_functions = 0;
         let mut gpu_functions = BTreeSet::new();
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
-            // MIR includes source spans and whole-program contracts. Rebuild it
-            // even after trivia edits so the saved artifact always matches.
-            let result = slime_lower::lower_to_mir_with_profile(
-                &path, &hir, &check, slime_lower::BuildProfile::Dev,
-            ).and_then(|mut module| {
-                slime_lower::verify_mir(&mut module)?;
+            let reusable_functions: BTreeSet<_> = hir.fns.iter()
+                .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
+                .map(|(id, _)| *id)
+                .collect();
+            let mir_reuse = prev
+                .filter(|_| !reusable_functions.is_empty())
+                .and_then(|old| old.verified.as_ref().map(|previous| slime_lower::MirReuse {
+                    previous,
+                    previous_hir: &old.hir,
+                    previous_text: &old.text,
+                    text: &text,
+                    definitions: &reusable_functions,
+                }));
+            let result = slime_lower::lower_to_mir_reusing(
+                &path, &hir, &check, slime_lower::BuildProfile::Dev, mir_reuse.as_ref(),
+            ).and_then(|(mut module, reused)| {
+                slime_lower::verify_mir_reusing(&mut module, &reused)?;
+                mir_reused_functions = reused.len();
                 Ok(module)
             });
             if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
@@ -297,6 +313,7 @@ impl SlimeDb {
             changed_bodies: bodies.into_iter().collect(),
             rechecked_defs: fingerprints.defs.keys().filter(|k| !reuse.keys.contains(*k)).cloned().collect(),
             reused_defs: reuse.keys.into_iter().collect(),
+            mir_reused_functions,
             affected_tests: affected.into_iter().collect(),
             elapsed_us: 0,
         };

@@ -298,6 +298,49 @@ pub struct Function {
 }
 
 impl Function {
+    /// Copy a verified function after its byte-identical source moved in the
+    /// file. Every retained source location must belong to that function;
+    /// generated locations stay synthetic. A caller can fall back to lowering
+    /// when an embedded location does not satisfy that invariant.
+    pub fn relocated_source_spans(&self, old: Span, new: Span) -> Option<Self> {
+        if old.is_synthetic()
+            || new.is_synthetic()
+            || old.file != new.file
+            || old.end.checked_sub(old.start)? != new.end.checked_sub(new.start)?
+        {
+            return None;
+        }
+        let shift = |span: &mut Span| -> Option<()> {
+            if span.is_synthetic() {
+                return Some(());
+            }
+            if span.file != old.file || span.start < old.start || span.end > old.end {
+                return None;
+            }
+            let start = new.start.checked_add(span.start - old.start)?;
+            let end = new.start.checked_add(span.end - old.start)?;
+            *span = Span::new(new.file, start, end);
+            Some(())
+        };
+        let mut function = self.clone();
+        shift(&mut function.span)?;
+        for span in &mut function.lexical_scopes {
+            shift(span)?;
+        }
+        for local in &mut function.locals {
+            shift(&mut local.span)?;
+        }
+        for block in &mut function.blocks {
+            for statement in &mut block.stmts {
+                shift(statement.span_mut())?;
+            }
+            if let Some(span) = block.terminator.span_mut() {
+                shift(span)?;
+            }
+        }
+        Some(function)
+    }
+
     pub fn new(
         name: impl Into<String>,
         ret_ty: Type,
@@ -728,6 +771,27 @@ pub enum Statement {
 }
 
 impl Statement {
+    fn span_mut(&mut self) -> &mut Span {
+        match self {
+            Statement::Assign { span, .. }
+            | Statement::WriteGlobal { span, .. }
+            | Statement::TableReserve { span, .. }
+            | Statement::TableSet { span, .. }
+            | Statement::TableSetAt { span, .. }
+            | Statement::TableRemove { span, .. }
+            | Statement::TableSwapRemove { span, .. }
+            | Statement::TableRetainMut { span, .. }
+            | Statement::TablePairMut { span, .. }
+            | Statement::TableForEachPairMut { span, .. }
+            | Statement::CapabilityCall { span, .. }
+            | Statement::Drop { span, .. }
+            | Statement::StorageLive { span, .. }
+            | Statement::StorageDead { span, .. }
+            | Statement::Assert { span, .. }
+            | Statement::Nop { span } => span,
+        }
+    }
+
     pub fn span(&self) -> Span {
         match self {
             Statement::Assign { span, .. }
@@ -778,6 +842,18 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    fn span_mut(&mut self) -> Option<&mut Span> {
+        match self {
+            Terminator::Goto(_) => None,
+            Terminator::Branch { span, .. }
+            | Terminator::SwitchInt { span, .. }
+            | Terminator::Call { span, .. }
+            | Terminator::Return { span, .. }
+            | Terminator::Trap { span, .. }
+            | Terminator::Unreachable { span } => Some(span),
+        }
+    }
+
     pub fn successors(&self) -> Vec<BlockId> {
         match self {
             Terminator::Goto(b) => vec![*b],
@@ -827,5 +903,39 @@ impl BasicBlock {
 
     pub fn set_term(&mut self, term: Terminator) {
         self.terminator = term;
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+
+    #[test]
+    fn moves_every_function_location_and_rejects_foreign_spans() {
+        let old = Span::new(3, 100, 150);
+        let new = Span::new(3, 200, 250);
+        let mut function = Function::new("f", Type::Unit, old);
+        function.lexical_scopes.push(Span::new(3, 110, 140));
+        function.add_local("x", Type::U32, false, Span::new(3, 112, 113));
+        let block = function.add_block();
+        function.block_mut(block).push(Statement::StorageLive {
+            local: LocalId(0),
+            span: Span::new(3, 113, 114),
+        });
+        function.block_mut(block).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: Span::new(3, 145, 149),
+        });
+
+        let moved = function.relocated_source_spans(old, new).expect("all spans relocate");
+        assert_eq!(moved.span, new);
+        assert_eq!(moved.lexical_scopes, [Span::new(3, 210, 240)]);
+        assert_eq!(moved.locals[0].span, Span::new(3, 212, 213));
+        assert_eq!(moved.blocks[0].stmts[0].span(), Span::new(3, 213, 214));
+        assert_eq!(moved.blocks[0].terminator.span(), Span::new(3, 245, 249));
+        assert_eq!(function.span, old);
+
+        function.locals[0].span = Span::new(3, 99, 100);
+        assert!(function.relocated_source_spans(old, new).is_none());
     }
 }
