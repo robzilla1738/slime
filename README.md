@@ -6,6 +6,8 @@
 
 *(Full v0.2 engineering report, matched optimized Rust benchmarks including losses, and safety catalogue in [docs/v0.2-report.md](docs/v0.2-report.md).)*
 
+**Release status.** The latest stable release is v0.2.0. Development on `main` is at the first [v0.3 checkpoint](docs/v0.3-dev1-verification.md). Independent benchmark review and timing checks remain open. The [roadmap](docs/v0.3-roadmap.md#11-delivery-sequence) lists the later milestones.
+
 ## Four Ways to Use Slime Today
 
 All four workflows run directly from the shipped `slime` binary (`cargo build -p slime-cli`) with zero GC, zero `'a` lifetime annotations, and verified outputs:
