@@ -1,4 +1,4 @@
-# Slime v0.1 Specification — 03: Unified CPU + GPU & Shaders
+# Slime v0.2 Specification — 03: Unified CPU + GPU & Shaders
 
 Slime compiles pure, `@no_alloc` functions directly into GPU shaders via **Naga IR**, outputting **WGSL** (WebGPU), **SPIR-V** (Vulkan), **MSL** (Metal), and **HLSL** (Direct3D 12). Host CPU code and GPU shader code live in the same `.slime` module, share exact struct definitions and pure helper functions, and bind `table<T>` SoA columns directly with compile-time verified layouts.
 

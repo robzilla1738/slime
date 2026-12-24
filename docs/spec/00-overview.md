@@ -43,19 +43,19 @@ Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`, `slime replay`/`b
 
 ## 2. Differentiation Matrix
 
-| Dimension | **Rust** | **Zig / Odin** | **Mun** | **Blood** | **Slang / WGSL** | **Slime v0.1** |
+| Dimension | **Rust** | **Zig / Odin** | **Mun** | **Blood** | **Slang / WGSL** | **Slime v0.2** |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Primary role** | General systems | Manual systems | Embedded scripting | General monorepo systems | Shaders only | Interactive native, web, GPU, DSP, & drop-in libraries |
 | **Memory safety** | Borrow checker + `'a` + `unsafe` | Manual (`alloc`/`free`) | Tracing GC (`struct(gc)`) | Value semantics + inferred borrows | Fixed GPU buffers | Zero-GC value semantics + exclusivity + SoA `table<T>` + `Id<T>` |
 | **CPU + GPU** | External (`rust-gpu`) | Separate shaders | No | Separate WGSL/wgpu | GPU only | First-class `@gpu` via Naga IR sharing structs, helpers, & SoA columns |
 | **Error handling** | `Result<T, E>` + `?` | Error unions | Runtime errors | Effects / handlers | None / flags | Single channel: `Result<T, E>` + `Option<T>` + `?` |
-| **Live coding** | Rebuild / relink | Manual DLL reload | GC heap-patching + heuristics | Fast `check` & VM `test` | Shader reload | **~3 ms** fn swap + shader rebuild + opt-in `.tape` replay |
+| **Live coding** | Rebuild / relink | Manual DLL reload | GC heap-patching + heuristics | Fast `check` & VM `test` | Shader reload | **~0.5–4 ms** fn swap + shader rebuild + opt-in `.tape` replay |
 | **Programmable history** | External crates | Manual | No | Deterministic `Fs`/`Clock` | No | Opt-in `@world`, `Tape<I>`, `Run<W, I>`, `branch`, `diff`, zero release cost |
-| **Web / drop-in libs** | Heavy unless tuned | Native / WASM | Native host only | Binaries / WASM | WebGPU shaders | `<1 MB` standalone native/web, typed TS/WASM & C-ABI libs |
+| **Web / drop-in libs** | Heavy unless tuned | Native / WASM | Native host only | Binaries / WASM | WebGPU shaders | `< 1,000,000 B` standalone native/web, typed TS/WASM & C-ABI libs |
 
 ---
 
-## 3. Explicit Non-Goals (v0.1)
+## 3. Explicit Non-Goals (v0.2)
 
 To keep the language small, auditable (~10–15 pages of spec), and shippable:
 
@@ -63,9 +63,9 @@ To keep the language small, auditable (~10–15 pages of spec), and shippable:
 - **No garbage collector and no heuristic heap-patching.**
 - **No lifetime annotations (`'a`), no inheritance, no `null`, no exceptions, no `unsafe` blocks in `.slime` source** (foreign code lives strictly behind `extern "c"` host adapter declarations).
 - **No separate `fails` effect channel** (`Result<T, E>` + `?` is the single error channel).
-- **No user macros or arbitrary compile-time I/O** in v0.1.
+- **No user macros or arbitrary compile-time I/O** in v0.2.
 - **No implicit numeric narrowing or hidden coercions.**
-- **No self-hosting in v0.1:** The reference compiler is written in Rust.
+- **No self-hosting in v0.2:** The reference compiler is written in Rust.
 
 ---
 

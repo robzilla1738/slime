@@ -519,7 +519,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slime-check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-diagnostics",
  "slime-hir",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "slime-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-check",
  "slime-cranelift",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "slime-cranelift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "slime-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -573,18 +573,18 @@ dependencies = [
 
 [[package]]
 name = "slime-diagnostics"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "slime-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "slime-hir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-diagnostics",
  "slime-syntax",
@@ -592,14 +592,14 @@ dependencies = [
 
 [[package]]
 name = "slime-interop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "slime-llvm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-mir",
  "slime-vm",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lower"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "slime-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-db",
  "slime-diagnostics",
@@ -633,11 +633,11 @@ dependencies = [
 
 [[package]]
 name = "slime-mir"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "slime-pkg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "slime-replay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-llvm",
  "slime-mir",
@@ -661,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "slime-stdlib"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-check",
  "slime-diagnostics",
@@ -671,14 +671,14 @@ dependencies = [
 
 [[package]]
 name = "slime-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-diagnostics",
 ]
 
 [[package]]
 name = "slime-vm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "slime-mir",
 ]

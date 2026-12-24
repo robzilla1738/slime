@@ -1,4 +1,4 @@
-# Slime v0.1 Specification — 05: Interop, Budgets & Live Development
+# Slime v0.2 Specification — 05: Interop, Budgets & Live Development
 
 Slime is built to ship real, tiny binaries directly to end users **and** drop cleanly into existing TypeScript/Web, Rust, C/C++, or game-engine codebases with zero friction.
 

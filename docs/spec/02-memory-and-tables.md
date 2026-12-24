@@ -1,4 +1,4 @@
-# Slime v0.1 Specification — 02: Memory Model, Exclusivity & SoA Tables
+# Slime v0.2 Specification — 02: Memory Model, Exclusivity & SoA Tables
 
 Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values and contiguous Structure-of-Arrays (SoA) `table<T>` collections addressed by generational handles (`Id<T>`).
 

@@ -9,5 +9,9 @@
 *.ll
 *.bc
 *.tmp
+*.wasm
+*.slime.iface.json
+*.tape
+/dist/
 .DS_Store
 node_modules/

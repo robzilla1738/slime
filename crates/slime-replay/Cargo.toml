@@ -1,6 +1,6 @@
 [package]
 name = "slime-replay"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Programmable history, deterministic .tape replay, divergence tracing, and zero-heuristic schema validation for Slime"

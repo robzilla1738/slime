@@ -1,6 +1,6 @@
 [package]
 name = "slime-llvm"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Self-contained LLVM 18 IR codegen backend targeting native x86-64 (-O3) and freestanding wasm32"

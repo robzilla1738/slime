@@ -1,6 +1,6 @@
-# Slime v0.1 Specification — 01: Grammar & Type System
+# Slime v0.2 Specification — 01: Grammar & Type System
 
-This document defines the exact lexical rules, unambiguous EBNF grammar, operator precedence, core type system, pattern matching, generics, checked arithmetic, and error handling for Slime v0.1.
+This document defines the exact lexical rules, unambiguous EBNF grammar, operator precedence, core type system, pattern matching, generics, checked arithmetic, and error handling for Slime v0.2.
 
 ---
 

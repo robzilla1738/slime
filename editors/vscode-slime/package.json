@@ -2,7 +2,7 @@
   "name": "vscode-slime",
   "displayName": "Slime Language Support",
   "description": "Syntax highlighting, language configuration, and zero-dependency LSP client for the Slime systems language.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "slime-lang",
   "license": "MIT OR Apache-2.0",
   "engines": {

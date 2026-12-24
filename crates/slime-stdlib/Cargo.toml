@@ -1,9 +1,9 @@
 [package]
 name = "slime-stdlib"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Embedded Slime standard library sources (math, color, ui, audio, physics2d) and verification suite"
+description = "Embedded Slime standard library sources (math, color, ui, audio, physics2d, io, utf8, collections) and verification suite"
 
 [dev-dependencies]
 slime-diagnostics = { path = "../slime-diagnostics" }

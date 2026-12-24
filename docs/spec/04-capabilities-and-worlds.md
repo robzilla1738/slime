@@ -1,4 +1,4 @@
-# Slime v0.1 Specification — 04: Capabilities, Worlds & Programmable History
+# Slime v0.2 Specification — 04: Capabilities, Worlds & Programmable History
 
 Slime keeps side effects explicit through statically specialized capabilities (`needs` / `provide`) and provides **opt-in programmable history** (`@world`, `@step`, `@render`, `@params`, `Tape<I>`, `Run<W, I>`) with **zero release-build overhead** for programs that do not use it.
 

@@ -115,7 +115,7 @@ impl LspServer {
                         "serverInfo",
                         obj([
                             ("name", JsonValue::String("slime-lsp".to_string())),
-                            ("version", JsonValue::String("0.1.0".to_string())),
+                            ("version", JsonValue::String(env!("CARGO_PKG_VERSION").to_string())),
                         ]),
                     ),
                     (
