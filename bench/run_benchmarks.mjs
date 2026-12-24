@@ -21,6 +21,7 @@ import {
   resolveAndVerifySlimeCli,
 } from "./lib/provenance.mjs";
 import { balancedBlockOrder, blockCycleLength } from "./lib/stats.mjs";
+import { particleGroups } from "./v03/particle_groups.mjs";
 import { summarizeRunDir } from "./summarize_run.mjs";
 import { registeredManifestSha256, verifyContractManifest } from "./v03/evaluate.mjs";
 import {
@@ -556,39 +557,34 @@ async function main() {
         v03Exes[k] = exe;
       }
 
-      // W3: Particles — combined, update_only, construction_only, checksum_only
-      const w3RowStrata = opts.v03FullStrata ? [63, 64, 65, 1023, 1024, 16384, 100000] : [100000];
-      for (const n of w3RowStrata) {
-        const ticks = 40;
-        const oMain = oracleW3Particles(n, ticks, 1234567);
-        const oAlt = oracleW3Particles(Math.min(n, 256), 5, 9876543);
-        const w3Arms4 = ["slime_soa", "rust_aos", "rust_vec_soa", "rust_scalar_soa"];
-        for (const phase of ["combined", "update_only", "construction_only", "checksum_only"]) {
-          const expMain = phase === "construction_only" ? oMain.construction_checksum : oMain.checksum;
-          const expAlt = phase === "construction_only" ? oAlt.construction_checksum : oAlt.checksum;
-          const warm = phase === "construction_only" ? 0 : opts.warmReps;
-          process.stdout.write(`[v03] W3_particles ${phase} n=${n} ... `);
-          const res = runBalancedWorkload({
-            trialStream,
-            meta,
-            exe: v03Exes.w3,
-            workloadId: "W3_particles",
-            phase,
-            stratum: `n=${n}_ticks=${ticks}`,
-            variants: w3Arms4,
-            seed: 1234567,
-            buildArgs: (v) => [phase, v, String(n), String(ticks), "1234567"],
-            altBuildArgs: (v) => [phase, v, String(Math.min(n, 256)), "5", "9876543"],
-            expectedOracleChecksum: expMain,
-            altExpectedOracleChecksum: expAlt,
-            blocks: opts.blocks,
-            warmup: opts.warmup,
-            warmReps: warm,
-            timeoutMs: opts.timeoutMs,
-            invocations,
-          });
-          console.log(`OK chk=${res.checksum} (${res.blocks} blocks)`);
+      // W3 layout, primary and identity comparisons each have a distinct
+      // ordering cycle. Keep them separate in the raw and aggregated data.
+      const w3 = JSON.parse(fs.readFileSync(
+        path.join(repoRoot, contractManifest.contracts.W3.file), "utf8",
+      ));
+      const [particleSeed, alternate] = w3.public_dev_seeds;
+      const ticks = w3.default_ticks;
+      const checksums = new Map();
+      for (const { n, phase, variants, workloadId } of particleGroups(w3, opts.v03FullStrata)) {
+        if (!checksums.has(n)) {
+          checksums.set(n, [oracleW3Particles(n, ticks, particleSeed), oracleW3Particles(n, 5, alternate)]);
         }
+        const [main, alt] = checksums.get(n);
+        const field = phase === "construction_only" ? "construction_checksum" : "checksum";
+        process.stdout.write(`[v03] ${workloadId} ${phase} n=${n} ... `);
+        const res = runBalancedWorkload({
+          trialStream, meta, exe: v03Exes.w3, workloadId, phase, variants,
+          stratum: `n=${n}_ticks=${ticks}`,
+          seed: particleSeed,
+          buildArgs: v => [phase, v, String(n), String(ticks), String(particleSeed)],
+          altBuildArgs: v => [phase, v, String(n), "5", String(alternate)],
+          expectedOracleChecksum: main[field],
+          altExpectedOracleChecksum: alt[field],
+          blocks: opts.blocks, warmup: opts.warmup,
+          warmReps: phase === "construction_only" ? 0 : opts.warmReps,
+          timeoutMs: opts.timeoutMs, invocations,
+        });
+        console.log(`OK chk=${res.checksum} (${res.blocks} blocks)`);
       }
 
       // W2: Stable Table Filtering — all 7 survival fractions, plain + identity-preserving arms

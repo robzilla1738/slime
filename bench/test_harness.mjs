@@ -41,6 +41,7 @@ import {
   rowsPerSec,
   summarizeSeries,
 } from "./lib/stats.mjs";
+import { particleGroups } from "./v03/particle_groups.mjs";
 import { verifyFilterCoverage } from "./v03/verify_w2.mjs";
 import { oracleW2StableFilter } from "./v03/oracles/oracles.mjs";
 import { parseTrialsJsonl, summarizeRunData, summarizeRunDir } from "./summarize_run.mjs";
@@ -472,6 +473,7 @@ try {
   assert.throws(() => summarizeRunData(full, filterRows.slice(rows.length), { resamples: 10 }), /incomplete W2/);
 
   testFilterCoverage(w2);
+  testParticleGroups();
 
   // Schema 4 binds the exact trial bytes and records the resampling settings.
   const rawPath = path.join(tmpRun, "trials.jsonl");
@@ -576,4 +578,24 @@ function testFilterCoverage(w2) {
     /incorrect W2 checksum/);
   assert.throws(() => verify(groups, [{ ...probes[0], checksum: "bad" }, ...probes.slice(1)]),
     /incorrect W2 handle checksum/);
+}
+
+function testParticleGroups() {
+  const contract = JSON.parse(fs.readFileSync(path.join(__dirname, "v03/contracts/w3_particles.json"), "utf8"));
+  for (const full of [true, false]) {
+    const groups = [...particleGroups(contract, full)];
+    const sizes = full ? [63, 64, 65, 1023, 1024, 16384, 100000] : [100000];
+    assert.equal(groups.length, sizes.length * 12);
+    for (const n of sizes) {
+      for (const phase of ["combined_full", "update_only", "construction_only", "checksum_only"]) {
+        const matches = groups.filter(g => g.n === n && g.phase === phase);
+        assert.equal(new Set(matches.map(g => g.workloadId)).size, 3);
+        assert.deepEqual(matches.find(g => g.variants.length === 2).variants, ["slime_soa", "rust_id_soa"]);
+        assert.deepEqual(matches.find(g => g.variants.length === 3).variants,
+          ["slime_soa", "rust_aos", "rust_scalar_soa"]);
+        assert.deepEqual(matches.find(g => g.variants.length === 4).variants,
+          ["slime_soa", "rust_aos", "rust_vec_soa", "rust_scalar_soa"]);
+      }
+    }
+  }
 }
