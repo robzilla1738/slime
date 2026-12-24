@@ -73,8 +73,10 @@ pub fn press(mut s: Field, x: f32, z: f32, r: f32, by: f32) {
     s.live = 1.0
 }
 /// One step of the wave equation. In front of the bar the paper hardly gives.
+/// `loss` stills the waves, `fade` takes their colour away again.
+/// `gain` is how little it takes to colour them.
 @no_alloc
-pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, quiet: f32) {
+pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, fade: f32, gain: f32, quiet: f32) {
     if s.live <= 0.0 { return }
     let c = min(speed * dt / s.d, 0.62)
     let k = c * c / dt
@@ -82,7 +84,7 @@ pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, quiet: f32) {
     for j in 1u32..(s.nz - 1u32) {
         let z = s.z0 + j.to_f32() * s.d
         let keep = (0.0 - dt * lerpf(loss, quiet, sstep(-0.12, 0.06, z))).exp()
-        let cool = (0.0 - dt * lerpf(loss * 2.1, 5.0, sstep(-0.12, 0.06, z))).exp()
+        let cool = (0.0 - dt * lerpf(fade, 5.0, sstep(-0.12, 0.06, z))).exp()
         let row = j * s.nx
         for i in 1u32..(s.nx - 1u32) {
             let a = row + i
@@ -91,7 +93,7 @@ pub fn step(mut s: Field, dt: f32, speed: f32, loss: f32, quiet: f32) {
         }
         for i in 1u32..(s.nx - 1u32) {
             let a = row + i
-            let m = max(s.h[a].abs() * 16.0, s.v[a].abs() * 5.0)
+            let m = max(s.h[a].abs() * 16.0, s.v[a].abs() * 5.0) * gain
             s.e[a] = max(s.e[a] * cool, m)
             most = max(most, s.e[a])
         }

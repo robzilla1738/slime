@@ -198,7 +198,7 @@ fn opened(s: Stage, now: f32, m: Mood, open_: f32, turn: f32, mut u: [f32], at: 
 pub fn ripple(mut s: Stage, k: u32, dt: f32) {
     s.acc = min(s.acc + dt, 0.034)
     while s.acc > 0.0 {
-        step(mut s.f[k], TICK, if k == NIGHT { 2.1 } else { 1.5 }, if k == NIGHT { 1.5 } else { 0.7 }, if k == WAVES { 1.2 } else { 7.0 })
+        step(mut s.f[k], TICK, if k == NIGHT { 1.3 } else { 1.5 }, if k == NIGHT { 1.3 } else { 0.7 }, if k == NIGHT { 6.0 } else { 1.5 }, if k == NIGHT { 0.42 } else { 1.0 }, if k == WAVES { 1.2 } else { 7.0 })
         s.acc -= TICK
     }
 }

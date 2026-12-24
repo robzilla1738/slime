@@ -1,7 +1,7 @@
 //! Niente: the site. This file holds what is said, where it stands and how
 //! it moves. The page only plays the lists written here.
 use nt_kit.{TAU, sat, lerpf, sstep, damp, fu, norm3, put, put2, put3, put4, make, words, attr, css, css_n, css_rgb, place, pose, flow, wide, open, add, num, shut, Dice, roll}
-use nt_stage.{Stage, Mood, mood, wake_up, resize, show, ripple, stir, STREET, WAVES, NIGHT, OPENED}
+use nt_stage.{aim, Stage, Mood, mood, wake_up, resize, show, ripple, stir, STREET, WAVES, NIGHT, OPENED}
 use nt_still.{still}
 use nt_sound.{Sound, hush, play}
 use nt_sheet.{press}
@@ -404,9 +404,9 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
     let _ = para(mut g, gl, mut w, SILL_T, top4, m, hg * (if big { 0.12 } else { 0.09 }), wd - m * 2.0, head, ink, "All there is to it.")
     let title = Type { size: if big { 30.0 } else { 26.0 }, weight: 280.0, track: -0.02, lead: 1.2 }
     let py = hg - (if big { 190.0 } else { 168.0 })
-    part(mut g, gl, mut w, 0u32, m, py, min(col, 380.0), title, body, ink, soft, "A shell", "One length of aluminium, cut to your window.")
-    part(mut g, gl, mut w, 1u32, m, py, min(col, 380.0), title, body, ink, soft, "Ears", "A row of microphones hears the street first.")
-    part(mut g, gl, mut w, 2u32, m, py, min(col, 380.0), title, body, ink, soft, "A voice", "A row of speakers answers before the sound gets in.")
+    part(mut g, gl, mut w, 0u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "A shell", "One length of aluminium, cut to your window.")
+    part(mut g, gl, mut w, 1u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "Ears", "A row of microphones hears the street first.")
+    part(mut g, gl, mut w, 2u32, m, py, if big { 480.0 } else { col }, title, body, ink, soft, "A voice", "A row of speakers answers before the sound gets in.")
 
     // The night, dark whatever the page is.
     let top5 = top4 + hg * 3.6
@@ -430,7 +430,7 @@ fn lay(mut g: Site, gl: [f32], mut w: [u32], safe: f32) {
             option(mut w, PICK + i, m, y, 260.0, 64.0, 34.0, ink)
             y += 64.0
         }
-        y = about(mut g, gl, mut w, top6, m, y + 28.0, 360.0, body, soft)
+        y = about(mut g, gl, mut w, top6, m, y + 28.0, 480.0, body, soft)
         y = max(y, gap + head.size * 0.3 + art * 1.12)
     } else {
         y += 26.0
@@ -879,6 +879,11 @@ fn hang(mut g: Site, mut d: [u32], mut m: [u32]) {
     if g.hung > 3u32 { return }
     let k = g.hung
     let me = if k == NIGHT { mood(true) } else { mood(g.night > 0.5) }
+    if k != OPENED { aim(mut g.g, k) }
+    if k == NIGHT {
+        let half = if g.w > 760.0 { 6.5 } else { 3.4 }
+        for i in 0u32..100u32 { pass_by(mut g, lerpf(0.0 - half, half * 0.35, i.to_f32() / 99.0), 1.0) }
+    }
     still(mut g.g, k, me, mut d, mut m)
     g.hung += 1u32
 }
@@ -939,7 +944,7 @@ fn ride(mut g: Site) {
         // One still picture of it, half way along.
         if g.bike < 100.0 {
             g.bike = 100.0
-            for i in 0u32..100u32 { pass_by(mut g, lerpf(0.0 - half, half * 0.35, i.to_f32() / 99.0)) }
+            for i in 0u32..100u32 { pass_by(mut g, lerpf(0.0 - half, half * 0.35, i.to_f32() / 99.0), 1.0) }
         }
         return
     }
@@ -948,12 +953,14 @@ fn ride(mut g: Site) {
     let k = g.bike / 3.0
     if g.bike > 8.0 { g.bike = 0.0 }
     if k >= 1.0 { g.bike_x = -30.0 }
-    if k < 1.0 { pass_by(mut g, lerpf(0.0 - half, half, k)) }
+    let much = g.dt * 60.0
+    if k < 1.0 { pass_by(mut g, lerpf(0.0 - half, half, k), much) }
 }
 @no_alloc
-fn pass_by(mut g: Site, x: f32) {
+fn pass_by(mut g: Site, x: f32, much: f32) {
     g.bike_x = x
     let z = -1.55 + 0.10 * (x * 0.8).sin()
-    press(mut g.g.f[2], x, z, 0.15, -1.5 * g.dt * 60.0)
-    if g.calm { ripple(mut g.g, NIGHT, 0.0167) }
+    // The engine beats, so the wake is one arrowhead inside another.
+    press(mut g.g.f[2], x, z, 0.14, (0.0 - 0.3 - 1.25 * (x * 6.0).sin()) * much)
+    if g.calm || g.stills { ripple(mut g.g, NIGHT, 0.0167) }
 }

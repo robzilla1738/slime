@@ -7,7 +7,7 @@ target = "web"
 name = "niente"
 version = "1.0.0"
 source = "path:site"
-sha256 = "68f783d872e64b686d77513aa413e603c6d8b76b5e60c13ef370dd7a8c4f5595"
+sha256 = "04ca23eddbb7261e296e339b1a801513269e977dc28b439ce529ef4f78cb6e29"
 dependencies = ["nt_kit", "nt_shade", "nt_sheet", "nt_sound", "nt_stage", "nt_still"]
 
 [[package]]
@@ -21,14 +21,14 @@ dependencies = []
 name = "nt_shade"
 version = "1.0.0"
 source = "path:shade"
-sha256 = "75fb35a135483ad740a1b313e81aa40a71283498af56600c14c7a8b523fb1e2b"
+sha256 = "6ee6e8e44ef787d58c0dc1f3eb656b7c779e68f2a83b6af12eedeb69607be630"
 dependencies = []
 
 [[package]]
 name = "nt_sheet"
 version = "1.0.0"
 source = "path:sheet"
-sha256 = "559fcac7d33ba8fd6e53d005159223f03fbc509c6f259173c1f0bbe6eeb1ecc1"
+sha256 = "526c28e82ff68270b4816a0614cb00fe460a070530093dad5972c8efffcd0683"
 dependencies = ["nt_kit"]
 
 [[package]]
@@ -42,12 +42,12 @@ dependencies = ["nt_kit"]
 name = "nt_stage"
 version = "1.0.0"
 source = "path:stage"
-sha256 = "a2cebbac0b4388edbae402671c566c88db5bf515df86db8f468bc8c46bc9bfc8"
+sha256 = "678d9f9492eecae1ebf9d5343ba0e636dcb8ade95b19d28fff3ea1d6f6b95db8"
 dependencies = ["nt_kit", "nt_shade", "nt_sheet"]
 
 [[package]]
 name = "nt_still"
 version = "1.0.0"
 source = "path:still"
-sha256 = "214b1424c8d34900ff0304b5886633f7cc9f707c9378b72cf31814b7e679ca7e"
+sha256 = "66b8baf4385b2e31903738cee59c863e212e83f1206dc56d1319e997796d7a76"
 dependencies = ["nt_kit", "nt_shade", "nt_sheet", "nt_stage"]

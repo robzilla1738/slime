@@ -113,6 +113,13 @@ pub fn f01_sheet(i: Sheet, @uniform look: Look) -> @location(0) vec4 {
         s = s * 1.32 + 0.012
     }
     lit = ramp(0.0, 1.0, lit)
+    // On the paper in front of the ribbon the shade has one clean edge: where
+    // the way to the light passes under the ribbon's rim.
+    if look.paper.w > 0.5 && look.paper.w < 1.5 && z > look.fold.y - look.grid.z {
+        let way = max(z - look.fold.y, 0.0) / abs(side.y)
+        let rim_ = (pair(x + side.x * way, look.fold.y, look.eye.w, look.fold.w) + abs(cos(look.fold.w * 0.5))) * look.fold.x
+        lit = 1.0 - ramp(-0.4, 1.0, (rim_ - way * rise) / (0.02 + way * 0.16)) * exp(0.0 - way * 1.1)
+    }
     let amp = max(look.fold.x, 0.001)
     let left = if look.paper.w < 0.5 { 1.0 } else if look.paper.w < 1.5 { ramp(0.0, 0.40, abs(cos(look.fold.w * 0.5))) } else { 0.0 }
     let w = max(gpu_fwidth(z), 0.0001)

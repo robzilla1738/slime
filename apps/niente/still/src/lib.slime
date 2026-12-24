@@ -3,7 +3,7 @@
 use nt_kit.{sat, sstep, lerpf, norm3, cross3, fu, d_still}
 use nt_sheet.{View}
 use nt_shade.{folds, pair, parts}
-use nt_stage.{Stage, Mood, aim, as_light, STREET, WAVES, NIGHT, OPENED, BAR_H, BAR_D}
+use nt_stage.{Stage, Mood, as_light, STREET, WAVES, NIGHT, OPENED, BAR_H, BAR_D}
 
 /// Where a point of the picture meets the sheet at height `h`.
 @no_alloc
@@ -22,10 +22,25 @@ fn meet(v: View, nx: f32, ny: f32, h: f32) -> vec2 {
     vec2((e * d - b * f) / k, (a * f - e * c) / k)
 }
 @no_alloc
-fn high(k: u32, x: f32, z: f32) -> f32 {
+fn high(s: Stage, k: u32, x: f32, z: f32) -> f32 {
+    if k == NIGHT { return ripples(s, x, z).x }
     if k == STREET { folds(x * 1.15, z * 1.15, 3.0) * 0.21 * sstep(-0.05, -0.25, z) }
-    else if k == WAVES { if z > -0.95 && z < 0.95 { (pair(x, z, 3.0, 0.0) + 1.0) * 0.20 } else { 0.0 } }
+    else if k == WAVES { if z > -0.78 && z < 0.78 { (pair(x, z, 3.0, 0.0) + 1.0) * 0.20 } else { 0.0 } }
     else { 0.0 }
+}
+/// Height and loudness of the night's own ripples, between the corners.
+@no_alloc
+fn ripples(s: Stage, x: f32, z: f32) -> vec2 {
+    let nx = s.f[2].nx
+    let a = (x - s.f[2].x0) / s.f[2].d
+    let b = (z - s.f[2].z0) / s.f[2].d
+    if a < 1.0 || b < 1.0 || a > nx.to_f32() - 3.0 || b > s.f[2].nz.to_f32() - 3.0 { return vec2(0.0, 0.0) }
+    let i = fu(b) * nx + fu(a)
+    let p = a - a.floor()
+    let q = b - b.floor()
+    let h = lerpf(lerpf(s.f[2].h[i], s.f[2].h[i + 1u32], p), lerpf(s.f[2].h[i + nx], s.f[2].h[i + nx + 1u32], p), q)
+    let e = lerpf(lerpf(s.f[2].e[i], s.f[2].e[i + 1u32], p), lerpf(s.f[2].e[i + nx], s.f[2].e[i + nx + 1u32], p), q)
+    vec2(h, e)
 }
 @no_alloc
 fn over(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
@@ -40,7 +55,6 @@ pub fn still(mut s: Stage, k: u32, me: Mood, mut d: [u32], mut out: [u32]) {
     let w = fu(s.w * scale)
     let h = fu(s.h * scale)
     d_still(mut d, s.node[k], w, h)
-    if k != OPENED { aim(mut s, k) }
     let p4 = as_light(me.paper, 1.0)
     let paper = vec3(p4.x, p4.y, p4.z)
     let v = if k == OPENED { s.v[0] } else { s.v[k] }
@@ -49,13 +63,13 @@ pub fn still(mut s: Stage, k: u32, me: Mood, mut d: [u32], mut out: [u32]) {
         let ny = 1.0 - (j.to_f32() + 0.5) / h.to_f32() * 2.0
         for i in 0u32..w {
             let nx = (i.to_f32() + 0.5) / w.to_f32() * 2.0 - 1.0
-            let c = if k == OPENED { object(s, me, nx, ny, paper) } else { sheet(k, v, me, nx, ny, l, paper) }
+            let c = if k == OPENED { object(s, me, nx, ny, paper) } else { sheet(s, k, v, me, nx, ny, l, paper) }
             out[j * w + i] = byte(c.x) + byte(c.y) * 256u32 + byte(c.z) * 65536u32 + 4278190080u32
         }
     }
 }
 @no_alloc
-fn sheet(k: u32, v: View, me: Mood, nx: f32, ny: f32, l: vec3, paper: vec3) -> vec3 {
+fn sheet(s: Stage, k: u32, v: View, me: Mood, nx: f32, ny: f32, l: vec3, paper: vec3) -> vec3 {
     let hot = vec3(0.923, 0.042, 0.0091)
     let deep = vec3(0.15, 0.002, 0.003)
     let pale = vec3(1.0, 0.552, 0.352)
@@ -75,17 +89,35 @@ fn sheet(k: u32, v: View, me: Mood, nx: f32, ny: f32, l: vec3, paper: vec3) -> v
     }
     let mut hh = 0.1
     let mut q = meet(v, nx, ny, hh)
-    for n in 0u32..5u32 {
-        hh = lerpf(hh, high(k, q.x, q.y), 0.75)
-        q = meet(v, nx, ny, hh)
+    if k == WAVES {
+        // Down the line of sight, until the ribbon is there.
+        hh = 0.43
+        let mut n = 0u32
+        let mut before = false
+        while n < 34u32 {
+            q = meet(v, nx, ny, hh)
+            let there = high(s, k, q.x, q.y)
+            if there > hh + 0.07 && !before {
+                // In under its front edge.
+                hh = -1.0
+                n = 34u32
+            } else if q.y < 0.78 && there + 0.0045 >= hh { n = 34u32 } else if hh <= 0.0 { n = 34u32 } else { hh = max(hh - min(max((hh - there) * 0.4, 0.004), 0.05), 0.0) }
+            before = q.y < 0.78
+            n += 1u32
+        }
+    } else {
+        for n in 0u32..5u32 {
+            hh = lerpf(hh, high(s, k, q.x, q.y), 0.75)
+            q = meet(v, nx, ny, hh)
+        }
     }
     let e = 0.012
-    let gx = (high(k, q.x + e, q.y) - high(k, q.x - e, q.y)) / (2.0 * e)
-    let gz = if k == WAVES { 0.0 } else { (high(k, q.x, q.y + e) - high(k, q.x, q.y - e)) / (2.0 * e) }
+    let gx = (high(s, k, q.x + e, q.y) - high(s, k, q.x - e, q.y)) / (2.0 * e)
+    let gz = if k == WAVES { 0.0 } else { (high(s, k, q.x, q.y + e) - high(s, k, q.x, q.y - e)) / (2.0 * e) }
     let n = norm3(vec3(0.0 - gx, 1.0, 0.0 - gz))
-    let loud = if k == STREET { sstep(0.0, 1.0, sat(sstep(-0.05, -0.25, q.y) * sstep(v.far, v.far + 2.2, q.y) * 1.6)) } else if k == WAVES { if q.y > -0.78 && q.y < 0.78 { 1.0 } else { 0.0 } } else { 0.0 }
+    let loud = if k == STREET { sstep(0.0, 1.0, sat(sstep(-0.05, -0.25, q.y) * sstep(v.far, v.far + 2.2, q.y) * 1.6)) } else if k == WAVES { if hh > -0.1 && q.y > -0.78 && q.y < 0.78 { 1.0 } else { 0.0 } } else { sat(ripples(s, q.x, q.y).y) * sstep(0.02, -0.16, q.y) }
     let t = max(n.dot(l), 0.0)
-    let cave = sstep(-0.23, 0.15, hh)
+    let cave = if k == NIGHT { 0.6 } else { sstep(-0.23, 0.15, hh) }
     let c = over(over(deep * (0.3 + 0.7 * cave), hot, sstep(-0.05, 0.66, t)), pale, sstep(0.62, 1.02, t) * 0.9)
     let mut flat = paper
     if k != WAVES && q.y > 0.0 { flat = flat * (1.0 - 0.42 * (1.0 - sstep(0.0, 0.28, q.y - BAR_D * 0.5))) }
