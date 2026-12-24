@@ -580,3 +580,50 @@ fn ticket03_no_alloc_reports_shortest_call_path_and_ticket02_layouts() {
         errs[0].message
     );
 }
+
+#[test]
+fn partial_moves_keep_siblings_readable_but_reject_a_second_move() {
+    let span = Span::synthetic();
+    for indexed in [false, true] {
+        for same in [false, true] {
+            let mut m = Module::new("projected_moves");
+            let elem = m.add_table_type("items", Type::I32);
+            let ty = Type::Table(elem);
+            let root = if indexed {
+                Type::Array(Box::new(ty.clone()), 2)
+            } else {
+                Type::Tuple(vec![ty.clone(), ty.clone()])
+            };
+            let mut f = Function::new("take_fields", Type::Unit, span);
+            let owner = f.add_param("owner", root, true, span);
+            let index = f.add_param("index", Type::U32, false, span);
+            let other = f.add_param("other", Type::U32, false, span);
+            let b = f.add_block();
+            for (i, field) in [0, u32::from(!same)].into_iter().enumerate() {
+                let dst = f.add_local(format!("taken{i}"), ty.clone(), false, span);
+                let source = if indexed {
+                    Place::local(owner).index(if field == 0 { index } else { other })
+                } else {
+                    Place::local(owner).field(field)
+                };
+                f.block_mut(b).push(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Use(Operand::Move(source)),
+                    span,
+                });
+            }
+            f.block_mut(b).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::Unit),
+                span,
+            });
+            m.add_function(f);
+            // Distinct runtime index variables can still refer to the same element.
+            if indexed || same {
+                let errors = verify_all(&mut m).expect_err("cannot take twice");
+                assert!(errors.iter().any(|d| d.code == "E_USE_AFTER_MOVE"), "{errors:?}");
+            } else {
+                verify_all(&mut m).expect("disjoint fields");
+            }
+        }
+    }
+}

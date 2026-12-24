@@ -100,17 +100,252 @@ fn owners() -> Module {
 
 #[test]
 fn array_of_alternating_enum_payloads_drops_exactly_twice() {
-    let m = owners();
+    check_drops(owners(), "owners", 44);
+}
+
+#[test]
+fn moving_one_field_keeps_the_other_owned_until_exit() {
+    check_drops(partial(Scenario::Field), "partial", 54);
+}
+
+#[test]
+fn moving_one_element_keeps_the_other_owned_until_exit() {
+    check_drops(partial(Scenario::Index), "indexed", 54);
+}
+
+#[test]
+fn returning_a_field_releases_the_sibling_before_the_callers_result() {
+    check_drops(partial(Scenario::Return), "return", 45);
+}
+
+#[test]
+fn storage_dead_releases_only_remaining_fields() {
+    check_drops(partial(Scenario::Dead), "dead", 45);
+}
+
+#[test]
+fn reinitializing_a_field_retains_its_new_owner() {
+    check_drops(partial(Scenario::Restore), "restore", 546);
+}
+
+#[test]
+fn replacing_a_live_field_drops_its_old_value_first() {
+    check_drops(partial(Scenario::Replace), "replace", 456);
+}
+
+#[test]
+fn rebuilding_from_the_same_aggregate_reads_fields_before_cleanup() {
+    check_drops(partial(Scenario::Rebuild), "rebuild", 54);
+}
+
+#[test]
+fn call_result_replaces_a_live_sibling_after_argument_evaluation() {
+    check_drops(partial(Scenario::Call), "call", 45);
+}
+
+#[test]
+fn conditional_call_cleans_up_its_result_only_after_return() {
+    check_drops(partial(Scenario::Branch(true)), "taken", 54);
+    check_drops(partial(Scenario::Branch(false)), "skipped", 45);
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Field,
+    Index,
+    Return,
+    Dead,
+    Restore,
+    Replace,
+    Rebuild,
+    Call,
+    Branch(bool),
+}
+
+fn partial(mode: Scenario) -> Module {
+    let indexed = matches!(mode, Scenario::Index);
+    let mut m = Module::new("partial");
+    let span = Span::synthetic();
+    let elem = m.add_table_type("items", Type::I32);
+    let table = m.add_table("items", elem);
+    let ty = Type::Table(elem);
+    let mut f = Function::new("release_all", Type::I32, span);
+    f.is_pub = true;
+    let b = f.add_block();
+    let mut operands = Vec::new();
+    for capacity in [4, 5] {
+        let t = f.add_local(format!("table{capacity}"), ty.clone(), true, span);
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(t),
+            span,
+            rvalue: Rvalue::TableNew {
+                table_id: table,
+                capacity: Operand::Const(ConstValue::U32(capacity)),
+            },
+        });
+        operands.push(Operand::move_local(t));
+    }
+    let (pair_ty, kind) = if indexed {
+        (
+            Type::Array(Box::new(ty.clone()), 2),
+            AggregateKind::Array(ty.clone()),
+        )
+    } else {
+        (
+            Type::Tuple(vec![ty.clone(), ty.clone()]),
+            AggregateKind::Tuple,
+        )
+    };
+    let pair = f.add_local("pair", pair_ty, true, span);
+    f.block_mut(b).push(Statement::Assign {
+        place: Place::local(pair),
+        span,
+        rvalue: Rvalue::Aggregate { kind, operands },
+    });
+    let src = if indexed {
+        let index = f.add_local("index", Type::U32, false, span);
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(index),
+            span,
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))),
+        });
+        Place::local(pair).index(index)
+    } else {
+        Place::local(pair).field(1)
+    };
+    let (mut f, b) = if matches!(mode, Scenario::Return) {
+        f.name = "extract".into();
+        f.is_pub = false;
+        f.ret_ty = ty.clone();
+        f.block_mut(b).set_term(Terminator::Return {
+            value: Operand::Move(src),
+            span,
+        });
+        let extract = m.add_function(f);
+        let mut caller = Function::new("release_all", Type::I32, span);
+        caller.is_pub = true;
+        let start = caller.add_block();
+        let end = caller.add_block();
+        let result = caller.add_local("result", ty, false, span);
+        caller.block_mut(start).set_term(Terminator::Call {
+            callee: Operand::FuncRef(extract),
+            args: vec![],
+            dst: Some(Place::local(result)),
+            next: end,
+            span,
+        });
+        (caller, end)
+    } else if matches!(mode, Scenario::Call | Scenario::Branch(_)) {
+        let mut pass = Function::new("pass_table", ty.clone(), span);
+        let input = pass.add_param("input", ty, false, span);
+        let start = pass.add_block();
+        pass.block_mut(start).set_term(Terminator::Return {
+            value: Operand::move_local(input),
+            span,
+        });
+        let target = m.add_function(pass);
+        let end = f.add_block();
+        let (call, dst) = if let Scenario::Branch(taken) = mode {
+            let call = f.add_block();
+            let result = f.add_local("conditional_result", Type::Table(elem), false, span);
+            f.block_mut(b).set_term(Terminator::Branch {
+                cond: Operand::Const(ConstValue::Bool(taken)),
+                then_block: call,
+                else_block: end,
+                span,
+            });
+            (call, Place::local(result))
+        } else {
+            (b, Place::local(pair).field(0))
+        };
+        f.block_mut(call).set_term(Terminator::Call {
+            callee: Operand::FuncRef(target),
+            args: vec![Operand::Move(src)],
+            dst: Some(dst),
+            next: end,
+            span,
+        });
+        (f, end)
+    } else if matches!(mode, Scenario::Rebuild) {
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(pair),
+            span,
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Tuple,
+                operands: vec![
+                    Operand::Move(src),
+                    Operand::Move(Place::local(pair).field(0)),
+                ],
+            },
+        });
+        (f, b)
+    } else if matches!(mode, Scenario::Replace) {
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(pair).field(0),
+            span,
+            rvalue: Rvalue::TableNew {
+                table_id: table,
+                capacity: Operand::Const(ConstValue::U32(6)),
+            },
+        });
+        let moved = f.add_local("moved", ty, true, span);
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(moved),
+            span,
+            rvalue: Rvalue::Use(Operand::Move(src)),
+        });
+        (f, b)
+    } else {
+        let moved = f.add_local("moved", ty, true, span);
+        f.block_mut(b).push(Statement::Assign {
+            place: Place::local(moved),
+            span,
+            rvalue: Rvalue::Use(Operand::Move(src.clone())),
+        });
+        if matches!(mode, Scenario::Dead) {
+            f.block_mut(b)
+                .push(Statement::StorageDead { local: pair, span });
+        }
+        if matches!(mode, Scenario::Restore) {
+            f.block_mut(b).push(Statement::Assign {
+                place: src,
+                span,
+                rvalue: Rvalue::TableNew {
+                    table_id: table,
+                    capacity: Operand::Const(ConstValue::U32(6)),
+                },
+            });
+        }
+        (f, b)
+    };
+    f.block_mut(b).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::I32(0)),
+        span,
+    });
+    let id = m.add_function(f);
+    m.entry_points.push(id);
+    verify_all(&mut m).expect("valid partial move");
+    let (again, _) = verify_all(&mut m).expect("verify inserted drops");
+    assert_eq!(
+        again.drops_inserted, 0,
+        "second pass must not duplicate drops"
+    );
+    m
+}
+
+// Each table capacity contributes a digit in actual destruction order.
+fn check_drops(m: Module, label: &str, expected: u64) {
+    let count = expected.to_string().len() as u64;
     let mut vm = Vm::new(&m);
     assert_eq!(vm.call_by_name("release_all", vec![]), Ok(Value::I32(0)));
-    assert_eq!(vm.drop_count, 2);
+    assert_eq!(vm.drop_count, count);
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("jit");
     assert_eq!(
         jit.call_by_name("release_all", vec![]).expect("run"),
         Value::I32(0)
     );
-    assert_eq!(jit.drop_count(), 2);
-    let dir = std::env::temp_dir().join(format!("slime-drop-{}", std::process::id()));
+    assert_eq!(jit.drop_count(), count);
+    let dir = std::env::temp_dir().join(format!("slime-drop-{label}-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("temporary directory");
     for (target, opt_level) in [
         (Target::Native, OptLevel::O0),
@@ -128,7 +363,7 @@ fn array_of_alternating_enum_payloads_drops_exactly_twice() {
         let marker = "  call void @__slime_free(ptr %cols)";
         assert_eq!(emitted.llvm_ir.matches(marker).count(), 1);
         let mut ir = emitted.llvm_ir.replace(marker,&format!(
-            "  %before = load i32, ptr @drops\n  %after = add i32 %before, 1\n  store i32 %after, ptr @drops\n{marker}"
+            "  %before = load i32, ptr @drops\n  %digit_p = getelementptr %slime.Table, ptr %t, i32 0, i32 2\n  %digit = load i32, ptr %digit_p\n  %scaled = mul i32 %before, 10\n  %after = add i32 %scaled, %digit\n  store i32 %after, ptr @drops\n{marker}"
         ));
         ir.push_str(
             r#"
@@ -157,7 +392,7 @@ define i32 @probe() {
         );
         assert_eq!(
             String::from_utf8_lossy(&result.stdout).trim(),
-            "2",
+            expected.to_string(),
             "{target:?} {opt_level:?}"
         );
     }

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     BasicBlock, Function, Module, Operand, Place, Projection, Rvalue, Statement, Terminator,
 };
 use crate::span::{MirDiagnostic, Span};
-use crate::types::{BlockId, LocalId};
+use crate::types::{BlockId, LocalId, Type};
 use crate::verify::place_type;
 
 #[derive(Clone, Debug, Default)]
@@ -20,9 +20,16 @@ enum MoveState {
     Moved,
     MaybeMoved,
     PartialMoved(BTreeSet<u32>),
+    // A nested or dynamic projection was moved. We cannot prove further
+    // reads disjoint, but the root still owns its remaining fields.
+    PartialUnknown,
 }
 
 impl MoveState {
+    fn owns_storage(&self) -> bool {
+        matches!(self, Self::Init | Self::PartialMoved(_) | Self::PartialUnknown)
+    }
+
     fn join(&self, other: &Self) -> Self {
         if self == other {
             return self.clone();
@@ -40,6 +47,9 @@ impl MoveState {
             }
             (MoveState::Moved, MoveState::Uninit) | (MoveState::Uninit, MoveState::Moved) => {
                 MoveState::Moved
+            }
+            (Self::PartialUnknown, other) | (other, Self::PartialUnknown) => {
+                if other.owns_storage() { Self::PartialUnknown } else { Self::MaybeMoved }
             }
             (MoveState::PartialMoved(a), MoveState::PartialMoved(b)) => {
                 MoveState::PartialMoved(a.union(b).copied().collect())
@@ -392,6 +402,38 @@ fn compute_liveness(func: &Function) -> Liveness {
     }
 }
 
+// A call writes its destination only after the callee has consumed the
+// arguments. Make the write explicit when the destination owns resources and
+// either aliases an argument or is a projection. The normal assignment pass
+// then handles reinitialization, overwrite drops and borrow checking.
+fn stage_call_results(module: &mut Module, fi: usize) {
+    for b in 0..module.functions[fi].blocks.len() {
+        let f = &module.functions[fi];
+        let term = &f.blocks[b].terminator;
+        let Terminator::Call { dst: Some(dst), next, span, .. } = term else {
+            continue;
+        };
+        let Ok((ty, _)) = place_type(module, f, dst) else { continue };
+        if !module.type_needs_drop(&ty)
+            || (dst.is_plain_local() && !term_uses_and_def(term).0.contains(&dst.local))
+        {
+            continue;
+        }
+        let (place, next, span) = (dst.clone(), *next, *span);
+        let f = &mut module.functions[fi];
+        let tmp = f.add_local("call_result", ty, false, span);
+        let write = f.add_block();
+        f.block_mut(write).push(Statement::Assign {
+            place, rvalue: Rvalue::Use(Operand::move_local(tmp)), span,
+        });
+        f.block_mut(write).set_term(Terminator::Goto(next));
+        if let Terminator::Call { dst, next, .. } = &mut f.blocks[b].terminator {
+            *dst = Some(Place::local(tmp));
+            *next = write;
+        }
+    }
+}
+
 /// Checks ownership (no use-after-move, no copy of non-copy types, no move out
 /// of borrow), enforces the Law of Exclusivity (rejects overlapping mutable/shared
 /// borrows and conflicting call arguments with NLL precision), and inserts
@@ -403,6 +445,7 @@ pub fn check_and_insert_drops(module: &mut Module) -> Result<OwnershipReport, Ve
 
     let func_count = module.functions.len();
     for fi in 0..func_count {
+        stage_call_results(module, fi);
         // Check against immutable snapshot of module for type/copy/drop queries.
         let (func_diags, plan) = {
             let func = &module.functions[fi];
@@ -425,8 +468,8 @@ pub fn check_and_insert_drops(module: &mut Module) -> Result<OwnershipReport, Ve
 }
 
 struct DropPlan {
-    /// Insert `Drop(local)` immediately before statement index `stmt_idx` in block `block_idx`.
-    before_stmt: Vec<(usize, usize, LocalId, Span)>,
+    /// (block, statement) -> (old destination, optional RHS staging type).
+    before_stmt: BTreeMap<(usize, usize), (Place, Option<Type>)>,
     /// Insert `Drop(local)` right before the terminator of block `block_idx`.
     before_term: Vec<(usize, LocalId, Span)>,
     /// Insert `Drop(local)` along CFG edge `(pred, succ)`.
@@ -486,7 +529,7 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
 
     // Final pass: collect exact diagnostics and drop insertion plan.
     let mut plan = DropPlan {
-        before_stmt: Vec::new(),
+        before_stmt: BTreeMap::new(),
         before_term: Vec::new(),
         on_edge: Vec::new(),
     };
@@ -518,7 +561,7 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
                     if !needs_drop {
                         continue;
                     }
-                    if state.moves[l_idx] == MoveState::Init
+                    if state.moves[l_idx].owns_storage()
                         && matches!(succ_in.moves[l_idx], MoveState::Moved | MoveState::MaybeMoved)
                         && !liveness.live_in[s].contains(&lid)
                     {
@@ -682,9 +725,11 @@ fn check_stmt(
                 // Overwriting a previously initialized owning local drops the old value deterministically.
                 let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                     || state.heap_allocs.contains(&place.local);
-                if needs_drop && state.moves[l_idx] == MoveState::Init {
+                if needs_drop && state.moves[l_idx].owns_storage() {
                     if let Some(p) = plan {
-                        p.before_stmt.push((b, si, place.local, *span));
+                        let stage = stmt_uses_and_def(stmt).0.contains(&place.local)
+                            .then(|| func.locals[l_idx].ty.clone());
+                        p.before_stmt.insert((b, si), (place.clone(), stage));
                     }
                 }
                 // Ending previous borrow held by `place.local`.
@@ -705,6 +750,26 @@ fn check_stmt(
                 // Note: writing through `*r = ...` where `r` is a mutable Ref borrows `r` itself,
                 // not conflicting with `r`'s own target borrow!
                 check_write_exclusivity(func, place, state, *span, diags);
+                // Overwriting an owned field must also destroy its old contents.
+                // An earlier move cleared the slot, so cleanup is safe on either
+                // side of a join where only one predecessor moved the field.
+                if let Some(p) = plan {
+                    let already_dropped = si > 0 && matches!(
+                        &func.blocks[b].stmts[si - 1],
+                        Statement::Drop { place: prev, .. } if prev == place
+                    );
+                    if state.moves[place.local.index()].owns_storage() && !already_dropped {
+                        if let Ok((ty, _)) = place_type(module, func, place) {
+                            if module.type_needs_drop(&ty) {
+                                let stage = match rvalue {
+                                    Rvalue::Use(Operand::Move(src)) if src.is_plain_local() && src.local != place.local => None,
+                                    _ => Some(ty),
+                                };
+                                p.before_stmt.insert((b, si), (place.clone(), stage));
+                            }
+                        }
+                    }
+                }
                 // Re-initializing a moved field restores it if PartialMoved.
                 if let [Projection::Field(k)] = place.projections.as_slice() {
                     if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
@@ -875,13 +940,13 @@ fn check_stmt(
             state.borrows.remove(local);
             state.heap_allocs.remove(local);
         }
-        Statement::StorageDead { local, span } => {
+        Statement::StorageDead { local, .. } => {
             let l_idx = local.index();
             let needs_drop =
                 module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
-            if needs_drop && state.moves[l_idx] == MoveState::Init {
+            if needs_drop && state.moves[l_idx].owns_storage() {
                 if let Some(p) = plan {
-                    p.before_stmt.push((b, si, *local, *span));
+                    p.before_stmt.insert((b, si), (Place::local(*local), None));
                 }
             }
             state.moves[l_idx] = MoveState::Uninit;
@@ -929,7 +994,7 @@ fn check_terminator(
                     let l_idx = d.local.index();
                     let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                         || state.heap_allocs.contains(&d.local);
-                    if needs_drop && state.moves[l_idx] == MoveState::Init {
+                    if needs_drop && state.moves[l_idx].owns_storage() {
                         if let Some(p) = plan {
                             p.before_term.push((b, d.local, *span));
                         }
@@ -947,7 +1012,7 @@ fn check_terminator(
                     let lid = LocalId(l_idx as u32);
                     let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                         || state.heap_allocs.contains(&lid);
-                    if needs_drop && state.moves[l_idx] == MoveState::Init {
+                    if needs_drop && state.moves[l_idx].owns_storage() {
                         p.before_term.push((b, lid, *span));
                     }
                 }
@@ -1021,7 +1086,7 @@ fn check_operand(
                     _ => {}
                 }
             } else {
-                state.moves[place.local.index()] = MoveState::Moved;
+                state.moves[place.local.index()] = MoveState::PartialUnknown;
             }
         }
     }
@@ -1044,7 +1109,7 @@ fn check_place_initialized(
             "E_USE_UNINIT",
             format!("use of possibly uninitialized local `{}`", name),
         )),
-        MoveState::Moved => diags.push(err(
+        MoveState::Moved | MoveState::PartialUnknown => diags.push(err(
             "E_USE_AFTER_MOVE",
             format!("use of moved value `{}`", name),
         )),
@@ -1211,22 +1276,44 @@ fn check_call_arg_aliasing(
 }
 
 fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipReport) {
-    // 1. Insert before-stmt drops in reverse statement order per block so indices stay valid.
-    let mut by_block: HashMap<usize, Vec<(usize, LocalId, Span)>> = HashMap::new();
-    for (b, si, l, span) in plan.before_stmt {
-        by_block.entry(b).or_default().push((si, l, span));
+    // Work backwards so inserting cleanup never shifts the next insertion.
+    for ((b, si), (place, stage)) in plan.before_stmt.into_iter().rev() {
+        let span = func.blocks[b].stmts[si].span();
+        if let Some(ty) = stage {
+            // Evaluate before dropping: the RHS may move fields out of the
+            // destination, or a projected write may alias its source.
+            let tmp = func.add_local("replacement", ty, false, span);
+            let stmts = &mut func.blocks[b].stmts;
+            let Statement::Assign { rvalue, .. } = &mut stmts[si] else {
+                unreachable!("only assignments stage a replacement")
+            };
+            let original = std::mem::replace(rvalue, Rvalue::Use(Operand::move_local(tmp)));
+            stmts.insert(si, Statement::Assign {
+                place: Place::local(tmp), rvalue: original, span,
+            });
+            stmts.insert(si + 1, Statement::Drop { place, span });
+        } else {
+            func.blocks[b].stmts.insert(si, Statement::Drop { place, span });
+        }
+        report.drops_inserted += 1;
     }
-    for (b, mut items) in by_block {
-        items.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (si, lid, span) in items {
-            func.blocks[b].stmts.insert(
-                si,
-                Statement::Drop {
-                    place: Place::local(lid),
-                    span,
-                },
-            );
-            report.drops_inserted += 1;
+
+    // A return projection has to be evaluated before destroying its owner.
+    // Stage it before *all* return drops, including any index dependencies.
+    for &(b, lid, span) in &plan.before_term {
+        if let Terminator::Return { value: Operand::Move(p) | Operand::Copy(p), .. } =
+            &func.blocks[b].terminator
+        {
+            if p.local == lid && !p.is_plain_local() {
+                let tmp = func.add_local("return_value", func.ret_ty.clone(), false, span);
+                let block = &mut func.blocks[b];
+                if let Terminator::Return { value, .. } = &mut block.terminator {
+                    let original = std::mem::replace(value, Operand::move_local(tmp));
+                    block.stmts.push(Statement::Assign {
+                        place: Place::local(tmp), rvalue: Rvalue::Use(original), span,
+                    });
+                }
+            }
         }
     }
 
@@ -1245,8 +1332,9 @@ fn apply_drop_plan(func: &mut Function, plan: DropPlan, report: &mut OwnershipRe
         edge_groups.entry((pred, succ)).or_default().push((lid, span));
     }
     for ((pred, succ), drops) in edge_groups {
-        let succ_count = func.blocks[pred].terminator.successors().len();
-        if succ_count == 1 {
+        // A call has a single successor, but its result is not initialized
+        // until the call returns. Only an unconditional jump can be folded.
+        if matches!(func.blocks[pred].terminator, Terminator::Goto(_)) {
             for (lid, span) in drops {
                 func.blocks[pred].stmts.push(Statement::Drop {
                     place: Place::local(lid),
