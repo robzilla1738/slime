@@ -1635,8 +1635,8 @@ fn expr_segments_with_field(base: &Expr, field: &str) -> Option<Vec<String>> {
 }
 
 fn eval_const_usize(expr: &Expr) -> Option<usize> {
-    if let ExprKind::Literal(Literal::Int { text, .. }) = &expr.kind {
-        text.replace('_', "").parse::<usize>().ok()
+    if let ExprKind::Literal(Literal::Int { text, base, .. }) = &expr.kind {
+        usize::from_str_radix(&text.replace('_', ""), base.radix()).ok()
     } else {
         None
     }
@@ -1785,8 +1785,9 @@ fn hash_block(h: &mut Hasher, b: &Block) {
 
 fn hash_expr(h: &mut Hasher, e: &Expr) {
     match &e.kind {
-        ExprKind::Literal(Literal::Int { text, suffix, .. }) => {
+        ExprKind::Literal(Literal::Int { text, suffix, base }) => {
             h.write_str("int");
+            h.write_str(base.prefix());
             h.write_str(text);
             h.write_str(suffix.as_deref().unwrap_or(""));
         }

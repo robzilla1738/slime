@@ -247,3 +247,11 @@ fn rejects_refutable_payloads_and_recursive_value_types() {
     let unit_ok = "enum E { Fail }\nfn f() -> Result<(), E> { Ok(()) }\nfn g() -> () { () }";
     assert!(check_src(unit_ok).is_empty(), "empty tuple `()` must have type `()`: {:?}", check_src(unit_ok));
 }
+
+#[test]
+fn exclusivity_compares_index_values_across_radices() {
+    let source = "fn pair(mut x: i32, mut y: i32) {}\nfn f(mut xs: [i32; 0x20]) { pair(mut xs[0x10], mut xs[16]) }";
+    assert_rejected_with(source, "E0404", "overlap");
+    let disjoint = source.replace("xs[16]", "xs[10]");
+    assert!(check_src(&disjoint).is_empty(), "hex 10 and decimal 10 are distinct");
+}

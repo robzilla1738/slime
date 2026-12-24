@@ -4705,13 +4705,7 @@ fn lower_literal(lit: &Literal, ty: &Ty) -> ConstValue {
     match lit {
         Literal::Bool(b) => ConstValue::Bool(*b),
         Literal::Int { text, suffix, base } => {
-            use slime_syntax::token::IntBase;
-            let radix = match base {
-                IntBase::Binary => 2,
-                IntBase::Octal => 8,
-                IntBase::Decimal => 10,
-                IntBase::Hex => 16,
-            };
+            let radix = base.radix();
             let clean = text.replace('_', "");
             match suffix.as_deref().or(match ty {
                 Ty::Int(IntTy::U32 | IntTy::Usize | IntTy::U8 | IntTy::U16) => Some("u32"),

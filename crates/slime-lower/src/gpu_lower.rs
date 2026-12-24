@@ -587,12 +587,12 @@ impl<'a> GpuLowerer<'a> {
         match &expr.kind {
             HirExprKind::Literal(lit) => match lit {
                 Literal::Bool(b) => GpuExpr::Literal(GpuLiteral::Bool(*b)),
-                Literal::Int { text, suffix, .. } => {
+                Literal::Int { text, suffix, base } => {
                     let clean = text.replace('_', "");
                     if suffix.as_deref() == Some("u32") {
-                        GpuExpr::Literal(GpuLiteral::U32(clean.parse().unwrap_or(0)))
+                        GpuExpr::Literal(GpuLiteral::U32(u32::from_str_radix(&clean, base.radix()).unwrap_or(0)))
                     } else {
-                        GpuExpr::Literal(GpuLiteral::I32(clean.parse().unwrap_or(0)))
+                        GpuExpr::Literal(GpuLiteral::I32(i32::from_str_radix(&clean, base.radix()).unwrap_or(0)))
                     }
                 }
                 Literal::Float { text, .. } => {

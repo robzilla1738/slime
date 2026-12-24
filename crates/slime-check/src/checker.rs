@@ -3666,7 +3666,9 @@ fn extract_provider_cap(expr: &HirExpr) -> Option<String> {
 
 fn eval_const_f64(expr: &HirExpr) -> Option<f64> {
     match &expr.kind {
-        HirExprKind::Literal(Literal::Int { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        HirExprKind::Literal(Literal::Int { text, base, .. }) => {
+            u64::from_str_radix(&text.replace('_', ""), base.radix()).ok().map(|n| n as f64)
+        }
         HirExprKind::Literal(Literal::Float { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
         HirExprKind::Unary {
             op: UnaryOp::Neg,
@@ -3744,8 +3746,8 @@ fn is_builtin_mutating_method(method: &str) -> bool {
 
 fn eval_const_i64(expr: &HirExpr) -> Option<i64> {
     match &expr.kind {
-        HirExprKind::Literal(Literal::Int { text, .. }) => {
-            text.replace('_', "").parse::<i64>().ok()
+        HirExprKind::Literal(Literal::Int { text, base, .. }) => {
+            i64::from_str_radix(&text.replace('_', ""), base.radix()).ok()
         }
         HirExprKind::Unary {
             op: UnaryOp::Neg,

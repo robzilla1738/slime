@@ -326,8 +326,8 @@ fn arg_as_ident(expr: &slime_syntax::ast::Expr) -> Option<&str> {
 }
 
 fn arg_as_u32(expr: &slime_syntax::ast::Expr) -> Option<u32> {
-    if let ExprKind::Literal(Literal::Int { text, .. }) = &expr.kind {
-        text.replace('_', "").parse::<u32>().ok()
+    if let ExprKind::Literal(Literal::Int { text, base, .. }) = &expr.kind {
+        u32::from_str_radix(&text.replace('_', ""), base.radix()).ok()
     } else {
         None
     }
@@ -335,7 +335,9 @@ fn arg_as_u32(expr: &slime_syntax::ast::Expr) -> Option<u32> {
 
 fn arg_as_f64(expr: &slime_syntax::ast::Expr) -> Option<f64> {
     match &expr.kind {
-        ExprKind::Literal(Literal::Int { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
+        ExprKind::Literal(Literal::Int { text, base, .. }) => {
+            u64::from_str_radix(&text.replace('_', ""), base.radix()).ok().map(|n| n as f64)
+        }
         ExprKind::Literal(Literal::Float { text, .. }) => text.replace('_', "").parse::<f64>().ok(),
         _ => None,
     }

@@ -58,6 +58,16 @@ pub enum IntBase {
 }
 
 impl IntBase {
+    /// Radix for parsing the prefix-free digits stored in integer tokens.
+    pub const fn radix(self) -> u32 {
+        match self {
+            Self::Binary => 2,
+            Self::Octal => 8,
+            Self::Decimal => 10,
+            Self::Hex => 16,
+        }
+    }
+
     /// Prefix string used when formatting this radix.
     pub const fn prefix(self) -> &'static str {
         match self {
