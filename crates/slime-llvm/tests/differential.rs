@@ -2246,6 +2246,115 @@ fn slice_len_and_bounds_checked_index_emit_and_table_type_only_emit() {
 }
 
 #[test]
+fn wasm_slice_must_fit_current_linear_memory_before_len_read_or_write() {
+    let mut m = Module::new("slice_memory");
+    let span = sp(0, 1);
+    for name in ["length", "read_first", "write_first"] {
+        let write = name == "write_first";
+        let mut f = Function::new(name, Type::U32, span);
+        f.is_pub = true;
+        f.is_no_alloc = true;
+        let s = f.add_param(
+            "s",
+            Type::Slice {
+                mutable: write,
+                elem: Box::new(Type::U32),
+            },
+            write,
+            span,
+        );
+        let block = f.add_block();
+        let result = f.add_local("result", Type::U32, false, span);
+        let rvalue = if name == "length" {
+            Rvalue::Len(Place::local(s))
+        } else {
+            let index = f.add_local("index", Type::U32, false, span);
+            f.block_mut(block).push(Statement::Assign {
+                place: Place::local(index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                span,
+            });
+            let first = Place::local(s).index(index);
+            if write {
+                f.block_mut(block).push(Statement::Assign {
+                    place: first,
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(99))),
+                    span,
+                });
+                Rvalue::Use(Operand::Const(ConstValue::U32(1)))
+            } else {
+                Rvalue::Use(Operand::Copy(first))
+            }
+        };
+        f.block_mut(block).push(Statement::Assign {
+            place: Place::local(result),
+            rvalue,
+            span,
+        });
+        f.block_mut(block).set_term(Terminator::Return {
+            value: Operand::copy_local(result),
+            span,
+        });
+        let id = m.add_function(f);
+        m.entry_points.push(id);
+    }
+    verify_all(&mut m).unwrap();
+
+    let script = r#"
+        const assert = require('node:assert/strict');
+        const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));
+        for (const name of ['length', 'read_first', 'write_first']) {
+            const ex = new WebAssembly.Instance(m).exports;
+            const ptr = ex.memory.buffer.byteLength - 4;
+            const word = () => new DataView(ex.memory.buffer);
+            const code = ex.__slime_trap_code.value;
+            const reject = (base, len) => {
+                word().setUint32(code, 0, true);
+                assert.throws(() => ex[name](base, len), WebAssembly.RuntimeError,
+                    name + ' accepted invalid slice at ' + base + ' length ' + len);
+                assert.equal(word().getUint32(code, true), 3, name + ' must trap OutOfBounds');
+                assert.equal(word().getUint32(ptr, true), 42, name + ' changed memory before rejection');
+            };
+            word().setUint32(ptr, 42, true);
+            // The first element fits, but the entire declared slice does not.
+            reject(ptr, 2);
+            reject(ptr + 4, 1);
+            if (name === 'length') {
+                assert.equal(ex.length(0, 0), 0);
+                assert.equal(ex.length(ptr + 4, 0), 0);
+            } else {
+                reject(ptr, 0);
+            }
+            const accept = len => {
+                word().setUint32(ptr, 42, true);
+                assert.equal(ex[name](ptr, len),
+                    name === 'length' ? len : name === 'read_first' ? 42 : 1);
+                assert.equal(word().getUint32(ptr, true), name === 'write_first' ? 99 : 42);
+            };
+            accept(1);
+            ex.memory.grow(1);
+            accept(2);
+            accept(1 + 65536 / 4);
+        }
+    "#;
+    for opt_level in [OptLevel::O0, OptLevel::O3] {
+        let opts = CodegenOptions {
+            target: Target::Wasm32,
+            opt_level,
+            trap_mode: TrapMode::TrapCode,
+            wasm_exports: vec!["length".into(), "read_first".into(), "write_first".into()],
+            ..Default::default()
+        };
+        let ir = emit_module(&m, &opts).unwrap();
+        let path = temp_out("slice_memory.wasm");
+        compile_wasm(&ir.llvm_ir, &path, &opts).unwrap();
+        let output = Command::new("node").arg("-e").arg(script).arg(&path).output().unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(output.status.success(), "{opt_level:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
 fn ticket02_slice_abi_native64_vs_wasm32_and_nested_struct() {
     let mut m = Module::new("slice_abi_t02");
     let sl_ty = Type::Slice {

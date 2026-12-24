@@ -286,6 +286,8 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
     if uses_alloc {
         emit_allocator(&mut out, options.target);
+    } else if options.target == Target::Wasm32 && uses_slices {
+        let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
     }
     if options.target == Target::Wasm32 && (uses_alloc || options.app_adapter.is_some()) {
         emit_wasm32_libc_shims(&mut out);
@@ -1873,6 +1875,27 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "{wrap_bad}:");
             self.emit_trap(TrapCode::OutOfBounds);
             let _ = writeln!(self.out, "{range_ok}:");
+
+            if self.opts.target == Target::Wasm32 {
+                // Representable addresses can still exceed the current memory.
+                // Validate the entire span before reading any slice element.
+                let pages = self.next_tmp();
+                let pages64 = self.next_tmp();
+                let capacity = self.next_tmp();
+                let end64 = self.next_tmp();
+                let outside = self.next_tmp();
+                let memory_bad = self.next_lbl("slice_memory_bad");
+                let memory_ok = self.next_lbl("slice_memory_ok");
+                let _ = writeln!(self.out, "  {pages} = call i32 @llvm.wasm.memory.size.i32(i32 0)");
+                let _ = writeln!(self.out, "  {pages64} = zext i32 {pages} to i64");
+                let _ = writeln!(self.out, "  {capacity} = shl i64 {pages64}, 16");
+                let _ = writeln!(self.out, "  {end64} = zext i32 {end} to i64");
+                let _ = writeln!(self.out, "  {outside} = icmp ugt i64 {end64}, {capacity}");
+                let _ = writeln!(self.out, "  br i1 {outside}, label %{memory_bad}, label %{memory_ok}");
+                let _ = writeln!(self.out, "{memory_bad}:");
+                self.emit_trap(TrapCode::OutOfBounds);
+                let _ = writeln!(self.out, "{memory_ok}:");
+            }
 
             if elem_align > 1 {
                 let rem = self.next_tmp();
