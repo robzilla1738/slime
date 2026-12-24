@@ -1,13 +1,15 @@
 //! studio
 use vela_shade.{v01_mesh}
+use vela_stage.{build, BUILD_STEPS, plain, pick, sight_of, sight_round, draw_world, draw_wire, draw_shade, reflect}
 use vela_core.{put3, Pen, pen, c_buf, c_upload, c_pass, c_end, c_vtx, c_idx, c_draw, c_flat, c_tex, target, NONE, dyn_reset, dyn_take, dyn_at, dyn_inst, fu, axes_look, axes_id, axes_yaw, fsin, fcos, norm3, B_INDEX, B_VERTEX, SRC_VERT, SRC_INDEX, SRC_DYN, O_SIZE, m4mul, vert, tri, quat_of}
-use vela_view.{G_VERT, G_INDEX, G_DYN, T_ENV, T_SKY, P_SKY, P_CAR, P_GROUND, P_UNDER, P_SHADE, Look, Eye, evening, look_from, uni, sun_view, setup, resize, bind, ART_STEPS, art, sky_cube, shade_pass, scene_pass, finish, overlay, mesh_put, mesh, M_BODY, M_FRONT, M_REAR, M_UNDER, CAR_STEPS, car_step, Stance, stance_body, stance_wheel}
+use vela_world.{N, S_X, S_Y, S_LINE, LAP, lap_len, spot, heading, along, lap_shape, lap_sides, lap_line, lap_speed, land_rows, NZ, patch, PATCHES, sea, road, walls, wire, CHUNKS, ground}
+use vela_view.{T_SIGNS, P_PROPS, P_SEA, P_FENCE, PE_GROUND, PE_PROPS, PE_SEA, G_VERT, G_INDEX, G_DYN, T_ENV, T_SKY, P_SKY, P_CAR, P_GROUND, P_UNDER, P_SHADE, Look, Eye, evening, look_from, uni, sun_view, setup, resize, bind, ART_STEPS, art, sky_cube, shade_pass, scene_pass, finish, overlay, mesh_put, mesh, M_BODY, M_FRONT, M_REAR, M_UNDER, CAR_STEPS, car_step, Stance, stance_body, stance_wheel}
 
-struct Game { step: u32, time: f32, v: u32, i: u32, cw: u32, ch: u32, yaw: f32, pitch: f32, dist: f32, ty: f32, tx: f32, tz: f32, th: f32, lod: u32 }
+struct Game { step: u32, time: f32, v: u32, i: u32, cw: u32, ch: u32, yaw: f32, pitch: f32, dist: f32, ty: f32, tx: f32, tz: f32, th: f32, lod: u32, s: f32, o: f32 }
 
 @no_alloc @export("need")
 pub fn need(k: u32) -> u32 {
-    match k { 0u32 => 6000000u32, 1u32 => 2400000u32, 2u32 => 1200000u32, 3u32 => 200000u32, 4u32 => 400000u32, _ => 1024u32 }
+    match k { 0u32 => 6000000u32, 1u32 => 2400000u32, 2u32 => 1200000u32, 3u32 => 200000u32, 4u32 => 600000u32, _ => 1024u32 }
 }
 @no_alloc @export("start")
 pub fn start(mut g: Game, seed: u32) {
@@ -24,6 +26,8 @@ pub fn start(mut g: Game, seed: u32) {
     g.tz = 0.0
     g.th = 0.4
     g.lod = 0u32
+    g.s = 0.0
+    g.o = 0.0
 }
 @no_alloc @export("resume")
 pub fn resume(mut g: Game, s: [u32]) { }
@@ -41,9 +45,11 @@ pub fn poke(mut g: Game, k: u32, v: f32) {
     if k == 5u32 { g.th = v }
     if k == 6u32 { g.tz = v }
     if k == 7u32 { g.lod = fu(v) }
+    if k == 8u32 { g.s = v }
+    if k == 9u32 { g.o = v }
 }
 @no_alloc @export("probe")
-pub fn probe(g: Game, k: u32) -> f32 { if k == 0u32 { g.step.to_f32() } else if k == 1u32 { g.v.to_f32() } else { g.i.to_f32() } }
+pub fn probe(g: Game, k: u32) -> f32 { if k == 0u32 { g.step.to_f32() } else if k == 1u32 { g.v.to_f32() } else if k == 3u32 { g.lod.to_f32() } else { g.i.to_f32() } }
 @no_alloc
 fn ground_quad(mut vb: [f32], mut ib: [u32], mut p: Pen, x0: f32, x1: f32, m: f32) {
     p.m = m
@@ -68,27 +74,17 @@ pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32]
         g.step = 1u32
         return
     }
-    if g.step <= CAR_STEPS {
-        let mut p = pen(g.v, g.i)
-        car_step(mut vb, mut ib, mut d, mut l, mut p, g.step - 1u32)
-        g.v = p.v
-        g.i = p.i
-        g.step += 1u32
-        return
-    }
-    if g.step == 5u32 {
-        let mut p = pen(g.v, g.i)
-        ground_quad(mut vb, mut ib, mut p, -7.0, 7.0, 0.0)
-        ground_quad(mut vb, mut ib, mut p, -40.0, -7.0, 2.0)
-        ground_quad(mut vb, mut ib, mut p, 7.0, 40.0, 2.0)
-        mesh_put(mut l, 11u32, g.i, p.i - g.i)
-        g.v = p.v
-        g.i = p.i
-        c_buf(mut w, G_VERT, g.v * 48u32, B_VERTEX)
-        c_buf(mut w, G_INDEX, g.i * 4u32, B_INDEX)
-        c_upload(mut w, G_VERT, 0u32, SRC_VERT, 0u32, g.v * 12u32)
-        c_upload(mut w, G_INDEX, 0u32, SRC_INDEX, 0u32, g.i)
-        g.step = 6u32
+    if g.step == 1u32 {
+        let mut v = g.v
+        let mut i = g.i
+        build(g.lod, mut vb, mut ib, mut d, mut w, mut l, mut v, mut i)
+        g.v = v
+        g.i = i
+        g.lod += 1u32
+        if g.lod == BUILD_STEPS {
+            g.lod = 0u32
+            g.step = 6u32
+        }
         return
     }
     if inp[9] > 0.0 { return }
@@ -111,47 +107,57 @@ pub fn frame(mut g: Game, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32]
         resize(mut w, cw, ch)
     }
     let mut k = k0
-    k.s0 = sun_view(vec3(0.0, 0.0, 0.0), 14.0, 60.0)
-    k.s1 = sun_view(vec3(0.0, 0.0, 0.0), 160.0, 600.0)
+    let base = spot(l, g.s, g.o)
+    k.s0 = sun_view(base, 18.0, 80.0)
+    k.s1 = sun_view(base, 200.0, 800.0)
     let dir = vec3(fsin(g.yaw) * fcos(g.pitch), fsin(g.pitch), fcos(g.yaw) * fcos(g.pitch))
-    let at = vec3(g.tx, g.th, g.tz)
+    let at = base + vec3(g.tx, g.th, g.tz)
     let e = Eye { p: at + dir * g.dist, ax: axes_look(dir * -1.0, vec3(0.0, 1.0, 0.0)), ty: g.ty }
     k = look_from(k, e, cw.to_f32() / ch.to_f32(), 0.1)
     k.pv = k.vp
-    k.par = vec4(1.0, 4000.0, 0.0, 1.0)
+    k.par = vec4(1.0, lap_len(l), 0.0, 1.0)
     let first = dyn_take(mut d, 0u32, 12u32)
     for i in 0u32..3u32 {
-        let s = Stance { p: vec3(if i == 0u32 { 0.0 } else if i == 1u32 { -2.8 } else { 2.9 }, 0.0, if i == 0u32 { 0.0 } else if i == 1u32 { 9.0 } else { 16.0 }), ax: axes_yaw(0.0), steer: 0.12, spin: 0.3, blur: 0.0, team: i.to_f32(), number: 27.0 + i.to_f32() * 5.0, light: 0.0, compound: i.to_f32(), heat: 0.0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0, far: 0u32 }
+        let s = Stance { p: spot(l, g.s + i.to_f32() * 9.0, g.o + (if i == 1u32 { -4.8 } else { 0.0 })), ax: axes_yaw(heading(l, g.s + i.to_f32() * 9.0)), steer: 0.12, spin: 0.3, blur: 0.0, team: i.to_f32(), number: 27.0 + i.to_f32() * 5.0, light: 0.0, compound: i.to_f32(), heat: 0.0, w0: 0.0, w1: 0.0, w2: 0.0, w3: 0.0, far: 0u32 }
         stance_body(mut d, s)
         for j in 0u32..4u32 { stance_wheel(mut d, s, j) }
     }
-    dyn_inst(mut d, vec3(0.0, 0.0, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
-    dyn_inst(mut d, vec3(0.0, 0.015, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
+    let here = plain(mut d)
+    dyn_inst(mut d, base + vec3(0.0, 0.015, 0.0), 1.0, vec4(0.0, 0.0, 0.0, 1.0), vec4(1.0, 1.0, 1.0, 0.0))
+    let aspect = cw.to_f32() / ch.to_f32()
+    let near = sight_round(base, 42.0)
+    let far = sight_round(base, 215.0)
+    let seen = sight_of(e, aspect, 3000.0)
+    pick(mut l, mut d, near, 1u32, 1.0, 1u32)
+    pick(mut l, mut d, far, 2u32, 1.0, 2u32)
+    pick(mut l, mut d, sight_round(base, 400.0), 3u32, 0.5, 2u32)
+    pick(mut l, mut d, seen, 0u32, 1.0, 0u32)
     for q in 0u32..2u32 {
         let mut s = k
         s.vp = if q == 0u32 { k.s0 } else { k.s1 }
         let at = uni(mut d, s)
         shade_pass(mut w, q == 1u32)
+        draw_shade(mut w, l, if q == 0u32 { near } else { far }, 1u32 + q, at, here)
         bind(mut w, P_SHADE, at, NONE, NONE)
         c_vtx(mut w, 0u32, G_VERT, 0u32)
         c_vtx(mut w, 1u32, G_DYN, 0u32)
-        c_idx(mut w, G_INDEX)
         cars(mut w, l, first / 12u32, g.lod)
         c_end(mut w)
     }
+    for i in 0u32..6u32 { reflect(mut w, mut d, l, k, base + vec3(0.0, 1.0, 0.0), i, 3u32, here) }
     let main = uni(mut d, k)
     scene_pass(mut w)
     c_idx(mut w, G_INDEX)
-    bind(mut w, P_CAR, main, T_SKY, NONE)
+    bind(mut w, P_CAR, main, T_ENV, NONE)
     c_vtx(mut w, 0u32, G_VERT, 0u32)
     c_vtx(mut w, 1u32, G_DYN, 0u32)
     cars(mut w, l, first / 12u32, g.lod)
-    bind(mut w, P_GROUND, main, T_SKY, NONE)
-    mesh(mut w, l, 11u32, 1u32, first / 12u32 + 15u32)
+    draw_world(mut w, l, seen, 0u32, main, T_SKY, here, false)
     bind(mut w, P_UNDER, main, NONE, NONE)
-    mesh(mut w, l, M_UNDER, 1u32, first / 12u32 + 16u32)
+    mesh(mut w, l, M_UNDER, 1u32, here + 1u32)
     bind(mut w, P_SKY, main, NONE, NONE)
     c_flat(mut w, 3u32, 1u32, 0u32, 0u32)
+    draw_wire(mut w, l, seen, main, here)
     c_end(mut w)
     finish(mut w, mut d, k, cw, ch, 2u32)
     c_end(mut w)

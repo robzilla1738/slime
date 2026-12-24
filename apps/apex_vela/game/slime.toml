@@ -10,3 +10,6 @@ vela_core = { path = "../core" }
 vela_car = { path = "../car" }
 vela_paint = { path = "../paint" }
 vela_view = { path = "../view" }
+vela_world = { path = "../world" }
+vela_kit = { path = "../kit" }
+vela_stage = { path = "../stage" }

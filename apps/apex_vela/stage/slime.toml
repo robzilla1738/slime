@@ -1,0 +1,11 @@
+[package]
+name = "vela_stage"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+vela_core = { path = "../core" }
+vela_world = { path = "../world" }
+vela_view = { path = "../view" }
+vela_kit = { path = "../kit" }

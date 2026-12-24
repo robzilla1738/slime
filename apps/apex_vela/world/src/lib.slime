@@ -1,0 +1,683 @@
+//! Costa Vela: the circuit and the coast it runs along. Everything is worked
+//! out from a few points of the lap: the road, kerbs, run-off, barriers, the
+//! line the cars drive and how fast, and the hills and sea around it.
+use vela_core.{Axes, Pen, VERT, TAU, vert, tri, weave, sat, lerpf, sstep, fl_i, fu, fsin, fcos, wrap_angle, crom, norm3, cross3, len3, fbm, vnoise, ridge, hash2, axes_look}
+
+/// How many places along the lap are stored, and how many numbers for each.
+pub const N: u32 = 2048u32
+pub const SPAN: u32 = 24u32
+/// Where the lap starts in `land`, after the table of meshes.
+pub const LAP: u32 = 1024u32
+/// Heights of the land, and how far each place is from the road.
+pub const HIGH: u32 = 52000u32
+pub const NEARBY: u32 = 78000u32
+pub const NX: u32 = 141u32
+pub const NZ: u32 = 181u32
+/// One number: metres in a lap.
+pub const LENGTH: u32 = 51500u32
+
+pub const S_X: u32 = 0u32
+pub const S_Y: u32 = 1u32
+pub const S_Z: u32 = 2u32
+pub const S_YAW: u32 = 3u32
+pub const S_K: u32 = 4u32
+pub const S_GRADE: u32 = 5u32
+pub const S_HALF: u32 = 6u32
+pub const S_LINE: u32 = 7u32
+pub const S_SPEED: u32 = 8u32
+pub const S_BANK: u32 = 9u32
+pub const S_OUTL: u32 = 10u32
+pub const S_OUTR: u32 = 11u32
+pub const S_KERB: u32 = 12u32
+pub const S_PAINT: u32 = 14u32
+pub const S_GRAVEL: u32 = 16u32
+pub const S_BAR: u32 = 18u32
+pub const S_KIND: u32 = 20u32
+pub const S_FENCE: u32 = 22u32
+
+@no_alloc
+pub fn sm(l: [f32], i: u32, f: u32) -> f32 { l[LAP + (i % N) * SPAN + f] }
+@no_alloc
+fn sm_put(mut l: [f32], i: u32, f: u32, v: f32) { l[LAP + (i % N) * SPAN + f] = v }
+@no_alloc
+pub fn lap_len(l: [f32]) -> f32 { l[LENGTH] }
+/// A value between two stored places, `s` metres along the lap.
+@no_alloc
+pub fn along(l: [f32], s: f32, f: u32) -> f32 {
+    let q = s / l[LENGTH] * N.to_f32()
+    let i = q.floor()
+    let a = (i.trunc_i32() + N.to_i32() * 4).to_u32()
+    lerpf(sm(l, a, f), sm(l, a + 1u32, f), q - i)
+}
+/// Which way the road goes there.
+@no_alloc
+pub fn heading(l: [f32], s: f32) -> f32 {
+    let q = s / l[LENGTH] * N.to_f32()
+    let i = q.floor()
+    let a = (i.trunc_i32() + N.to_i32() * 4).to_u32()
+    let y = sm(l, a, S_YAW)
+    y + wrap_angle(sm(l, a + 1u32, S_YAW) - y) * (q - i)
+}
+/// The place `s` metres along and `o` metres right of the middle, on the road.
+@no_alloc
+pub fn spot(l: [f32], s: f32, o: f32) -> vec3 {
+    let a = heading(l, s)
+    vec3(along(l, s, S_X) + fcos(a) * o, along(l, s, S_Y) - along(l, s, S_BANK) * o, along(l, s, S_Z) - fsin(a) * o)
+}
+
+// ---------------------------------------------------------------- the lap
+
+const PTS: u32 = 26u32
+@no_alloc
+fn lay(mut z: [f32]) {
+    let q = [0.0, -120.0, 4.0, 0.0, 40.0, 4.0, 0.0, 190.0, 4.2, 3.0, 330.0, 5.0, 34.0, 404.0, 6.6, 112.0, 420.0, 8.6, 196.0, 440.0, 11.0,
+        268.0, 500.0, 14.0, 330.0, 570.0, 17.0, 392.0, 592.0, 19.0, 430.0, 556.0, 20.4, 408.0, 488.0, 22.0, 366.0, 420.0, 24.0,
+        364.0, 338.0, 26.5, 432.0, 286.0, 29.0, 530.0, 262.0, 31.5, 608.0, 196.0, 32.5, 612.0, 86.0, 31.0, 612.0, -20.0, 27.0,
+        680.0, -104.0, 22.5, 752.0, -180.0, 18.5, 742.0, -268.0, 16.0, 652.0, -306.0, 14.6, 530.0, -306.0, 13.0, 400.0, -318.0, 11.4, 280.0, -338.0, 9.8]
+    let r = [216.0, -396.0, 8.6, 196.0, -470.0, 7.4, 128.0, -520.0, 6.0, 44.0, -490.0, 4.8, 4.0, -400.0, 4.2, 0.0, -270.0, 4.0]
+    for i in 0u32..78u32 { z[i] = q[i] * (if i % 3u32 == 2u32 { 1.0 } else { 1.12 }) }
+    for i in 0u32..18u32 { z[78u32 + i] = r[i] * (if i % 3u32 == 2u32 { 1.0 } else { 1.12 }) }
+}
+const DENSE: u32 = 8192u32
+/// Step 0: the curve through the points, then even places along it.
+@no_alloc
+pub fn lap_shape(mut l: [f32], mut z: [f32]) {
+    let n = PTS + 6u32
+    lay(mut z)
+    let at = 200u32
+    let mut len = 0.0
+    for i in 0u32..(DENSE) + 1u32 {
+        let u = i.to_f32() * n.to_f32() / DENSE.to_f32()
+        let k = fu(u)
+        let t = u - k.to_f32()
+        let a = (k + n - 1u32) % n * 3u32
+        let b = k % n * 3u32
+        let c = (k + 1u32) % n * 3u32
+        let d = (k + 2u32) % n * 3u32
+        for j in 0u32..3u32 { z[at + i * 4u32 + j] = crom(z[a + j], z[b + j], z[c + j], z[d + j], t) }
+        if i > 0u32 {
+            let e = at + i * 4u32
+            let dx = z[e] - z[e - 4u32]
+            let dz = z[e + 1u32] - z[e - 3u32]
+            len += (dx * dx + dz * dz).sqrt()
+        }
+        z[at + i * 4u32 + 3u32] = len
+    }
+    let ds = len / N.to_f32()
+    let mut j = 0u32
+    for i in 0u32..(N) {
+        let s = i.to_f32() * ds
+        while z[at + (j + 1u32) * 4u32 + 3u32] < s { j += 1u32 }
+        let e = at + j * 4u32
+        let f = (s - z[e + 3u32]) / max(z[e + 7u32] - z[e + 3u32], 0.0001)
+        sm_put(mut l, i, S_X, lerpf(z[e], z[e + 4u32], f))
+        sm_put(mut l, i, S_Z, lerpf(z[e + 1u32], z[e + 5u32], f))
+        sm_put(mut l, i, S_Y, lerpf(z[e + 2u32], z[e + 6u32], f))
+    }
+    for k in 0u32..24u32 {
+        blur(mut l, mut z, S_X)
+        blur(mut l, mut z, S_Z)
+        blur(mut l, mut z, S_Y)
+    }
+    for k in 0u32..60u32 { blur(mut l, mut z, S_Y) }
+    len = 0.0
+    for i in 0u32..(N) {
+        let dx = sm(l, i + 1u32, S_X) - sm(l, i, S_X)
+        let dz = sm(l, i + 1u32, S_Z) - sm(l, i, S_Z)
+        len += (dx * dx + dz * dz).sqrt()
+    }
+    l[LENGTH] = len
+    let st = len / N.to_f32()
+    for i in 0u32..(N) {
+        let a = i + N - 1u32
+        let put1 = atan2(sm(l, i + 1u32, S_X) - sm(l, a, S_X), sm(l, i + 1u32, S_Z) - sm(l, a, S_Z))
+        sm_put(mut l, i, S_YAW, put1)
+        let put2 = (sm(l, i + 1u32, S_Y) - sm(l, a, S_Y)) / (2.0 * st)
+        sm_put(mut l, i, S_GRADE, put2)
+    }
+    for i in 0u32..(N) {
+        let put3 = wrap_angle(sm(l, i + 3u32, S_YAW) - sm(l, i + N - 3u32, S_YAW)) / (6.0 * st)
+        sm_put(mut l, i, S_K, put3)
+    }
+    for k in 0u32..6u32 { blur(mut l, mut z, S_K) }
+}
+/// Average each place with its neighbours.
+@no_alloc
+fn blur(mut l: [f32], mut z: [f32], f: u32) {
+    for i in 0u32..(N) { z[40000u32 + i] = (sm(l, i + N - 1u32, f) + sm(l, i, f) * 2.0 + sm(l, i + 1u32, f)) * 0.25 }
+    for i in 0u32..(N) { sm_put(mut l, i, f, z[40000u32 + i]) }
+}
+/// Average over `r` places each way.
+@no_alloc
+fn spread(mut l: [f32], mut z: [f32], f: u32, r: u32) {
+    let w = (r * 2u32 + 1u32).to_f32()
+    let mut t = 0.0
+    for i in 0u32..r * 2u32 + 1u32 { t += sm(l, i + N - r, f) }
+    for i in 0u32..(N) {
+        z[40000u32 + i] = t / w
+        t += sm(l, i + r + 1u32, f) - sm(l, i + N - r, f)
+    }
+    for i in 0u32..(N) { sm_put(mut l, i, f, z[40000u32 + i]) }
+}
+/// Metres from the start line, less than nothing behind it.
+@no_alloc
+fn from_start(l: [f32], i: u32) -> f32 {
+    let s = i.to_f32() / N.to_f32() * l[LENGTH]
+    if s > l[LENGTH] * 0.5 { s - l[LENGTH] } else { s }
+}
+/// Step 1: how wide, where the kerbs are, how far off the barriers stand.
+@no_alloc
+pub fn lap_sides(mut l: [f32], mut z: [f32]) {
+    for i in 0u32..(N) {
+        let s = from_start(l, i)
+        let home = sstep(-330.0, -270.0, s) * (1.0 - sstep(420.0, 500.0, s))
+        sm_put(mut l, i, S_HALF, lerpf(6.4, 7.4, home))
+        let put4 = clamp(sm(l, i, S_K) * 1.9, -0.055, 0.055)
+        sm_put(mut l, i, S_BANK, put4)
+        for g in 0u32..2u32 {
+            // How hard the bend is that a car running wide here comes from.
+            let sg = if g == 0u32 { 1.0 } else { -1.0 }
+            let mut wide = 0.0
+            let mut apex = 0.0
+            let mut exit = 0.0
+            for q in 0u32..52u32 {
+                let k = sm(l, i + N - 38u32 + q, S_K)
+                wide = max(wide, sat((k * sg - 0.0035) * 80.0))
+                if q > 6u32 && q < 52u32 { exit = max(exit, k * sg) }
+                if q > 28u32 && q < 48u32 { apex = max(apex, 0.0 - k * sg) }
+            }
+            let kerb = max(sstep(0.0050, 0.0085, apex) * 1.15, sstep(0.0050, 0.0085, exit) * 1.55)
+            sm_put(mut l, i, S_KERB + g, kerb)
+            sm_put(mut l, i, S_PAINT + g, wide * 5.5)
+            sm_put(mut l, i, S_GRAVEL + g, wide * 9.0)
+            let mut bar = 13.0 + wide * 13.0
+            let flank = if g == 0u32 { 11.4 } else { 10.4 }
+            bar = lerpf(bar, flank, home)
+            sm_put(mut l, i, S_BAR + g, bar)
+            let mut kind = 1.0
+            if home > 0.3 { kind = 2.0 } else if wide > 0.55 { kind = 3.0 }
+            sm_put(mut l, i, S_KIND + g, kind)
+            sm_put(mut l, i, S_FENCE + g, if g == 1u32 && home > 0.3 { 0.0 } else if home > 0.3 || wide > 0.30 { 1.0 } else { 0.0 })
+            sm_put(mut l, i, S_OUTL + g, home)
+        }
+    }
+    for g in 0u32..2u32 {
+        spread(mut l, mut z, S_KERB + g, 5u32)
+        spread(mut l, mut z, S_PAINT + g, 9u32)
+        spread(mut l, mut z, S_GRAVEL + g, 9u32)
+        spread(mut l, mut z, S_BAR + g, 14u32)
+        spread(mut l, mut z, S_BAR + g, 14u32)
+    }
+    spread(mut l, mut z, S_BANK, 14u32)
+}
+/// Step 2: the quickest way round, by letting a stretched line find it.
+@no_alloc
+pub fn lap_line(mut l: [f32], mut z: [f32]) {
+    // z: x, z, offset for each place.
+    for i in 0u32..(N) { sm_put(mut l, i, S_LINE, 0.0) }
+    let strides = [24u32, 16u32, 10u32, 6u32, 3u32]
+    for r in 0u32..5u32 {
+        let h = strides[r]
+        for k in 0u32..160u32 {
+            for i in 0u32..(N) {
+                let a = i + N - h
+                let b = i + h
+                let pa = line_at(l, a)
+                let pb = line_at(l, b)
+                let paa = line_at(l, a + N - h)
+                let pbb = line_at(l, b + h)
+                // Flat curvature, with a little pull towards the shorter way.
+                let mx = (pa.x + pb.x) * 0.64 - (paa.x + pbb.x) * 0.14
+                let mz = (pa.y + pb.y) * 0.64 - (paa.y + pbb.y) * 0.14
+                let yaw = sm(l, i, S_YAW)
+                let o = (mx - sm(l, i, S_X)) * fcos(yaw) - (mz - sm(l, i, S_Z)) * fsin(yaw)
+                let m = sm(l, i, S_HALF) - 1.15
+                let put5 = clamp(lerpf(sm(l, i, S_LINE), o, 0.55), 0.0 - m, m)
+                sm_put(mut l, i, S_LINE, put5)
+            }
+        }
+    }
+    for k in 0u32..10u32 { blur(mut l, mut z, S_LINE) }
+}
+@no_alloc
+fn line_at(l: [f32], i: u32) -> vec2 {
+    let o = sm(l, i, S_LINE)
+    let yaw = sm(l, i, S_YAW)
+    vec2(sm(l, i, S_X) + fcos(yaw) * o, sm(l, i, S_Z) - fsin(yaw) * o)
+}
+/// Curvature of the driven line at place `i`.
+@no_alloc
+pub fn line_k(l: [f32], i: u32) -> f32 {
+    let a = line_at(l, i + N - 4u32)
+    let b = line_at(l, i)
+    let c = line_at(l, i + 4u32)
+    let u = b - a
+    let v = c - b
+    let t = u.y * v.x - u.x * v.y
+    let m = u.len() * v.len() * (c - a).len()
+    if m < 0.001 { 0.0 } else { 2.0 * t / m }
+}
+/// Grip in every direction, in metres a second a second, at a speed.
+@no_alloc
+pub fn grip_at(v: f32) -> f32 { 15.5 + 0.0062 * v * v }
+/// Step 3: how fast each place can be taken.
+@no_alloc
+pub fn lap_speed(mut l: [f32], mut z: [f32]) {
+    let ds = l[LENGTH] / N.to_f32()
+    for i in 0u32..(N) { z[i] = line_k(l, i).abs() }
+    for i in 0u32..(N) {
+        let mut k = 0.0
+        for j in 0u32..5u32 { k += z[(i + N - 2u32 + j) % N] * 0.2 }
+        // v*v*k = 15.5 + 0.0062*v*v
+        let free = k - 0.0062
+        let v = if free < 0.0021 { 92.0 } else { min((15.5 / free).sqrt(), 92.0) }
+        sm_put(mut l, i, S_SPEED, v)
+    }
+    for r in 0u32..2u32 {
+        for q in 0u32..(N) {
+            let i = N - 1u32 - q
+            let v = sm(l, i, S_SPEED)
+            let w = sm(l, i + 1u32, S_SPEED)
+            let k = z[i]
+            let g = grip_at(w)
+            let side = min(w * w * k, g * 0.98)
+            let brake = (g * g - side * side).sqrt() * 0.86 + 0.0011 * w * w
+            sm_put(mut l, i, S_SPEED, min(v, (w * w + 2.0 * brake * ds).sqrt()))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the land
+
+const CELL: f32 = 12.0
+const RING: u32 = 20u32
+const X0: f32 = -180.0
+const Z0: f32 = -780.0
+const X1: f32 = 1020.0
+const Z1: f32 = 900.0
+/// Where grid line `i` runs: even in the middle, wider and wider outside.
+@no_alloc
+fn line_x(i: u32) -> f32 { grid_line(i, X0, 100u32) }
+@no_alloc
+fn line_z(i: u32) -> f32 { grid_line(i, Z0, 140u32) }
+@no_alloc
+fn grid_line(i: u32, a: f32, n: u32) -> f32 {
+    if i < RING { a - out_by(RING - i) } else if i > RING + n { a + n.to_f32() * CELL + out_by(i - RING - n) } else { a + (i - RING).to_f32() * CELL }
+}
+@no_alloc
+fn out_by(k: u32) -> f32 {
+    let mut t = 0.0
+    let mut s = CELL
+    for i in 0u32..k {
+        s *= 1.2
+        t += s
+    }
+    t
+}
+/// How far inland a place is. Below nothing is sea.
+@no_alloc
+pub fn inland(x: f32, z: f32) -> f32 {
+    let head = (0.0 - ((z - 830.0) / 170.0) * ((z - 830.0) / 170.0)).exp()
+    let cw = -84.0 + 12.0 * fsin(z * 0.012 + 0.6) + 9.0 * fsin(z * 0.031) - head * 300.0 - sstep(1100.0, 2600.0, z) * 500.0
+    let bay = sstep(250.0, 470.0, x)
+    let cs = lerpf(-706.0, -478.0, bay) + 14.0 * fsin(x * 0.018) + 8.0 * fsin(x * 0.047 + 1.0) - sstep(900.0, 1500.0, x) * 700.0
+    let a = x - cw + (vnoise(x * 0.03, z * 0.03, 5) - 0.5) * 22.0
+    let b = z - cs + (vnoise(x * 0.03, z * 0.03, 9) - 0.5) * 22.0
+    // The smaller of the two, rounded where they meet.
+    let h = max(60.0 - (a - b).abs(), 0.0) / 60.0
+    min(a, b) - h * h * 15.0
+}
+/// Height of the land for grid rows `r0` to `r1`.
+@no_alloc
+pub fn land_rows(mut l: [f32], r0: u32, r1: u32) {
+    for j in r0..r1 {
+        let z = line_z(j)
+        for i in 0u32..(NX) {
+            let x = line_x(i)
+            let mut best = 1000000000.0
+            let mut near = 0u32
+            let mut sum = 0.0
+            let mut w = 0.0
+            for q in 0u32..256u32 {
+                let k = q * 8u32
+                let dx = sm(l, k, S_X) - x
+                let dz = sm(l, k, S_Z) - z
+                let d = dx * dx + dz * dz
+                if d < best {
+                    best = d
+                    near = k
+                }
+                let c = 1.0 / ((d + 400.0) * (d + 400.0))
+                sum += sm(l, k, S_Y) * c
+                w += c
+            }
+            for q in 0u32..17u32 {
+                let k = near + N - 8u32 + q
+                let dx = sm(l, k, S_X) - x
+                let dz = sm(l, k, S_Z) - z
+                let d = dx * dx + dz * dz
+                if d < best {
+                    best = d
+                    near = k % N
+                }
+            }
+            let d = best.sqrt()
+            let mut h = sum / w
+            h += sstep(30.0, 170.0, d) * (fbm(x * 0.0085, z * 0.0085, 4u32, 3) * 46.0 - 17.0)
+            h += sstep(130.0, 1000.0, d) * (ridge(x * 0.0011 + 3.1, z * 0.0011, 5u32, 11) * 330.0 + 10.0)
+            h = lerpf(sm(l, near, S_Y), h, sstep(24.0, 80.0, d))
+            // Down to the water, steeply where the land is high.
+            let shore = inland(x, z)
+            let c = sstep(-26.0, 34.0, shore)
+            h = lerpf(-9.0 - sat((0.0 - shore) / 200.0) * 20.0, h, c)
+            // Two islands out at sea.
+            h += isle(x, z, -1500.0, 1250.0, 420.0, 170.0) + isle(x, z, -1150.0, -950.0, 300.0, 95.0)
+            l[HIGH + j * NX + i] = h
+            l[NEARBY + j * NX + i] = d
+        }
+    }
+}
+@no_alloc
+fn isle(x: f32, z: f32, cx: f32, cz: f32, r: f32, h: f32) -> f32 {
+    let dx = (x - cx) / r
+    let dz = (z - cz) / (r * 0.6)
+    let d = dx * dx + dz * dz
+    if d > 6.0 { 0.0 } else { (0.0 - d).exp() * h * (0.7 + 0.6 * vnoise(x * 0.006, z * 0.006, 21)) }
+}
+/// Read a grid of heights (or distances) anywhere inside its even part.
+@no_alloc
+fn grid(l: [f32], at: u32, x: f32, z: f32) -> f32 {
+    let u = clamp((x - X0) / CELL + RING.to_f32(), 0.0, (NX - 2u32).to_f32())
+    let v = clamp((z - Z0) / CELL + RING.to_f32(), 0.0, (NZ - 2u32).to_f32())
+    let i = fu(u)
+    let j = fu(v)
+    let a = at + j * NX + i
+    let fx = u - i.to_f32()
+    let fz = v - j.to_f32()
+    lerpf(lerpf(l[a], l[a + 1u32], fx), lerpf(l[a + NX], l[a + NX + 1u32], fx), fz)
+}
+@no_alloc
+pub fn ground(l: [f32], x: f32, z: f32) -> f32 { grid(l, HIGH, x, z) }
+/// Metres from the middle of the road.
+@no_alloc
+pub fn off_road(l: [f32], x: f32, z: f32) -> f32 { grid(l, NEARBY, x, z) }
+
+/// One patch of land: 14 x 18 cells, numbered 0 to 99.
+pub const PATCHES: u32 = 100u32
+@no_alloc
+pub fn patch(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
+    let i0 = id % 10u32 * 14u32
+    let j0 = id / 10u32 * 18u32
+    p.m = 5.0
+    p.k0 = 0.0
+    p.k1 = 0.0
+    let first = p.v
+    for j in j0..j0 + 19u32 {
+        for i in i0..i0 + 15u32 {
+            let a = HIGH + j * NX + i
+            let x = line_x(i)
+            let z = line_z(j)
+            let il = max(i, 1u32) - 1u32
+            let ir = min(i + 1u32, NX - 1u32)
+            let jl = max(j, 1u32) - 1u32
+            let jr = min(j + 1u32, NZ - 1u32)
+            let gx = (l[HIGH + j * NX + ir] - l[HIGH + j * NX + il]) / (line_x(ir) - line_x(il))
+            let gz = (l[HIGH + jr * NX + i] - l[HIGH + jl * NX + i]) / (line_z(jr) - line_z(jl))
+            let d = l[NEARBY + j * NX + i]
+            // Hollow out what the road's own strips cover.
+            let cut = if d < 44.0 { cut_at(l, x, z, d) } else { 0.0 }
+            vert(mut vb, mut p, vec3(x, l[a] - cut, z), norm3(vec3(0.0 - gx, 1.0, 0.0 - gz)), x, z)
+        }
+    }
+    weave(mut ib, mut p, first, 19u32, 15u32)
+}
+/// How far to sink the land under the road's strips.
+@no_alloc
+fn cut_at(l: [f32], x: f32, z: f32, d: f32) -> f32 {
+    let mut best = 1000000000.0
+    let mut near = 0u32
+    for q in 0u32..512u32 {
+        let dx = sm(l, q * 4u32, S_X) - x
+        let dz = sm(l, q * 4u32, S_Z) - z
+        if dx * dx + dz * dz < best {
+            best = dx * dx + dz * dz
+            near = q * 4u32
+        }
+    }
+    let yaw = sm(l, near, S_YAW)
+    let o = (x - sm(l, near, S_X)) * fcos(yaw) - (z - sm(l, near, S_Z)) * fsin(yaw)
+    let g = if o > 0.0 { 1u32 } else { 0u32 }
+    if d < reach(l, near, g) - 13.0 { 3.5 } else { 0.0 }
+}
+/// The sea, wherever land lies near or below it.
+@no_alloc
+pub fn sea(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen) {
+    p.m = 0.0
+    p.k1 = 0.0
+    let first = p.v
+    for j in 0u32..(NZ) {
+        for i in 0u32..(NX) {
+            p.k0 = 0.0 - l[HIGH + j * NX + i]
+            let x = line_x(i)
+            let z = line_z(j)
+            vert(mut vb, mut p, vec3(x, 0.0, z), vec3(0.0, 1.0, 0.0), x, z)
+        }
+    }
+    for j in 0u32..(NZ - 1u32) {
+        for i in 0u32..(NX - 1u32) {
+            let a = HIGH + j * NX + i
+            if min(min(l[a], l[a + 1u32]), min(l[a + NX], l[a + NX + 1u32])) < 1.2 {
+                let q = first + j * NX + i
+                tri(mut ib, mut p, q, q + NX, q + 1u32)
+                tri(mut ib, mut p, q + 1u32, q + NX, q + NX + 1u32)
+            }
+        }
+    }
+    p.k0 = 0.0
+}
+
+// ---------------------------------------------------------------- the road and what runs beside it
+
+pub const CHUNKS: u32 = 64u32
+const ROWS: u32 = 33u32
+
+/// How far out the strips beside the road go before the open land takes over.
+@no_alloc
+fn reach(l: [f32], i: u32, g: u32) -> f32 {
+    let far = sm(l, i, S_BAR + g) + 30.0
+    // Not past the middle of a tight bend.
+    let mut k = 0.0
+    let sg = if g == 0u32 { -1.0 } else { 1.0 }
+    for q in 0u32..9u32 { k = max(k, sm(l, i + N - 24u32 + q * 6u32, S_K) * sg) }
+    if k > 0.001 { min(far, 0.84 / k) } else { far }
+}
+/// Edges of the strips on one side, from the road outwards.
+@no_alloc
+fn edge(l: [f32], i: u32, g: u32, e: u32) -> f32 {
+    let h = sm(l, i, S_HALF)
+    let bar = min(sm(l, i, S_BAR + g), reach(l, i, g) - 3.0)
+    let kerb = sm(l, i, S_KERB + g)
+    let a = min(h + kerb, bar - 0.6)
+    let b = min(a + sm(l, i, S_PAINT + g), bar - 0.4)
+    let c = min(b + sm(l, i, S_GRAVEL + g), bar - 0.2)
+    if e == 0u32 { return h }
+    if e == 1u32 { return h + (a - h) * 0.30 }
+    if e == 2u32 { return a }
+    if e == 3u32 { return a + 0.05 }
+    if e == 4u32 { return b }
+    if e == 5u32 { return c }
+    if e == 6u32 { return bar }
+    let r = reach(l, i, g)
+    if e == 7u32 { return bar + (r - bar) * 0.16 }
+    if e == 8u32 { return bar + (r - bar) * 0.42 }
+    if e == 9u32 { return bar + (r - bar) * 0.75 }
+    r
+}
+/// Where the barrier stands at place `i`; side 0 is left.
+@no_alloc
+pub fn wall_at(l: [f32], i: u32, g: u32) -> f32 { edge(l, i, g, 6u32) }
+/// A place beside stored place `i`: `o` metres from the middle on side `g`.
+@no_alloc
+pub fn beside(l: [f32], i: u32, g: u32, o: f32) -> vec3 {
+    let yaw = sm(l, i, S_YAW)
+    let q = if g == 0u32 { 0.0 - o } else { o }
+    let x = sm(l, i, S_X) + fcos(yaw) * q
+    let z = sm(l, i, S_Z) - fsin(yaw) * q
+    let h = sm(l, i, S_HALF)
+    let bar = edge(l, i, g, 6u32)
+    let mut y = sm(l, i, S_Y) - sm(l, i, S_BANK) * (if o > h { (if g == 0u32 { 0.0 - h } else { h }) + (q - (if g == 0u32 { 0.0 - h } else { h })) * 0.4 } else { q })
+    if o > h { y -= (o - h) * 0.012 }
+    if o > bar { y = lerpf(y, ground(l, x, z) + 0.10, sstep(bar + 0.5, bar + (if sm(l, i, S_OUTL + g) > 0.5 { 60.0 } else { 15.0 }), o)) }
+    vec3(x, y, z)
+}
+@no_alloc
+fn beside_n(l: [f32], i: u32, g: u32, o: f32) -> vec3 {
+    let a = beside(l, i + 1u32, g, o) - beside(l, i + N - 1u32, g, o)
+    let b = beside(l, i, g, o + 0.8) - beside(l, i, g, max(o - 0.8, 0.0))
+    let n = norm3(cross3(a, b))
+    if n.y < 0.0 { n * -1.0 } else { n }
+}
+/// Lay one strip between edges `e0` and `e1` of side `g`.
+@no_alloc
+fn strip(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, i0: u32, g: u32, e0: u32, e1: u32, m: f32) {
+    let first = p.v
+    p.m = m
+    for r in 0u32..(ROWS) {
+        let i = i0 + r
+        let s = i.to_f32() / N.to_f32() * l[LENGTH]
+        for c in 0u32..2u32 {
+            let outer = (c == 1u32) == (g == 1u32)
+            let e = if outer { e1 } else { e0 }
+            let o = edge(l, i, g, e)
+            let mut q = beside(l, i, g, o)
+            let mut n = beside_n(l, i, g, o)
+            if e == 1u32 { q.y += 0.045 * sat(sm(l, i, S_KERB + g)) }
+            if e == 2u32 && m == 1.0 {
+                q.y += 0.075 * sat(sm(l, i, S_KERB + g))
+                if e0 == 2u32 { n = norm3(n + (beside(l, i, g, o + 1.0) - beside(l, i, g, o)) * 1.4) }
+            }
+            if e == 10u32 { q.y -= 2.0 }
+            vert(mut vb, mut p, q, n, if g == 0u32 { 0.0 - o } else { o }, s)
+        }
+    }
+    weave(mut ib, mut p, first, ROWS, 2u32)
+}
+/// The ground of one stretch of 32 places.
+@no_alloc
+pub fn road(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
+    let i0 = id * 32u32
+    p.m = 0.0
+    let first = p.v
+    for r in 0u32..(ROWS) {
+        let i = i0 + r
+        let s = i.to_f32() / N.to_f32() * l[LENGTH]
+        let h = sm(l, i, S_HALF)
+        p.k0 = h
+        p.k1 = sm(l, i, S_LINE)
+        for c in 0u32..5u32 {
+            let o = (c.to_f32() * 0.5 - 1.0) * h
+            let g = if o < 0.0 { 0u32 } else { 1u32 }
+            vert(mut vb, mut p, beside(l, i, g, o.abs()), beside_n(l, i, g, max(o.abs(), 0.9)), o, s)
+        }
+    }
+    weave(mut ib, mut p, first, ROWS, 5u32)
+    for g in 0u32..2u32 {
+        p.k0 = 0.0
+        p.k1 = if id > 32u32 && id < 50u32 { 1.0 } else { 0.0 }
+        if any(l, i0, S_KERB + g) {
+            strip(l, mut vb, mut ib, mut p, i0, g, 0u32, 1u32, 1.0)
+            strip(l, mut vb, mut ib, mut p, i0, g, 1u32, 2u32, 1.0)
+            strip(l, mut vb, mut ib, mut p, i0, g, 2u32, 3u32, 1.0)
+        }
+        p.k1 = 1.0
+        if any(l, i0, S_PAINT + g) { strip(l, mut vb, mut ib, mut p, i0, g, 3u32, 4u32, 4.0) }
+        if any(l, i0, S_GRAVEL + g) { strip(l, mut vb, mut ib, mut p, i0, g, 4u32, 5u32, 3.0) }
+        let paved = sm(l, i0 + 16u32, S_OUTL + g) > 0.5
+        strip(l, mut vb, mut ib, mut p, i0, g, 5u32, 6u32, if paved { 4.0 } else { 2.0 })
+        let out = if paved { 6.0 } else { 5.0 }
+        strip(l, mut vb, mut ib, mut p, i0, g, 6u32, 7u32, if paved { 6.0 } else { 2.0 })
+        strip(l, mut vb, mut ib, mut p, i0, g, 7u32, 8u32, out)
+        strip(l, mut vb, mut ib, mut p, i0, g, 8u32, 9u32, out)
+        strip(l, mut vb, mut ib, mut p, i0, g, 9u32, 10u32, 5.0)
+    }
+    p.k0 = 0.0
+    p.k1 = 0.0
+}
+@no_alloc
+fn any(l: [f32], i0: u32, f: u32) -> bool {
+    for r in 0u32..(ROWS) { if sm(l, i0 + r, f) > 0.03 { return true } }
+    false
+}
+/// Rails, walls and tyres beside one stretch.
+@no_alloc
+pub fn walls(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
+    let i0 = id * 32u32
+    for g in 0u32..2u32 {
+        for r in 0u32..32u32 {
+            let i = i0 + r
+            let kind = sm(l, i, S_KIND + g)
+            if kind == 1.0 {
+                p.m = 9.0
+                plate(l, mut vb, mut ib, mut p, i, g, 0.0, 0.16, 0.0, 1.15, true)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.09, 0.16, 0.09, 1.15, false)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.0, 1.15, 0.09, 1.15, true)
+            } else if kind == 2.0 {
+                p.m = 7.0
+                p.k0 = 1.0
+                plate(l, mut vb, mut ib, mut p, i, g, 0.0, -0.1, 0.05, 1.10, true)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.35, -0.1, 0.30, 1.10, false)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.05, 1.10, 0.30, 1.10, true)
+                p.k0 = 0.0
+            } else {
+                p.m = 8.0
+                p.k0 = 1.0
+                plate(l, mut vb, mut ib, mut p, i, g, -0.7, 0.0, -0.7, 1.04, true)
+                plate(l, mut vb, mut ib, mut p, i, g, -0.7, 1.04, 0.0, 1.04, true)
+                p.m = 7.0
+                plate(l, mut vb, mut ib, mut p, i, g, 0.0, 0.0, 0.0, 1.25, true)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.25, 0.0, 0.25, 1.25, false)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.0, 1.25, 0.25, 1.25, true)
+                p.k0 = 0.0
+            }
+        }
+    }
+}
+/// A sheet from (o0, y0) to (o1, y1) out from the barrier, one place long.
+@no_alloc
+fn plate(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, i: u32, g: u32, o0: f32, y0: f32, o1: f32, y1: f32, inner: bool) {
+    let st = l[LENGTH] / N.to_f32()
+    let up = vec3(0.0, 1.0, 0.0)
+    let a0 = beside(l, i, g, edge(l, i, g, 6u32) + o0) + up * y0
+    let a1 = beside(l, i, g, edge(l, i, g, 6u32) + o1) + up * y1
+    let b0 = beside(l, i + 1u32, g, edge(l, i + 1u32, g, 6u32) + o0) + up * y0
+    let b1 = beside(l, i + 1u32, g, edge(l, i + 1u32, g, 6u32) + o1) + up * y1
+    let swap = (g == 0u32) == inner
+    let mut n = norm3(cross3(a1 - a0, b0 - a0))
+    if swap { n = n * -1.0 }
+    let s = i.to_f32() * st
+    let v0 = vert(mut vb, mut p, a0, n, s, y0 + 0.0)
+    vert(mut vb, mut p, a1, n, s, y1)
+    vert(mut vb, mut p, b1, n, s + st, y1)
+    vert(mut vb, mut p, b0, n, s + st, y0)
+    if swap {
+        tri(mut ib, mut p, v0, v0 + 2u32, v0 + 1u32)
+        tri(mut ib, mut p, v0, v0 + 3u32, v0 + 2u32)
+    } else {
+        tri(mut ib, mut p, v0, v0 + 1u32, v0 + 2u32)
+        tri(mut ib, mut p, v0, v0 + 2u32, v0 + 3u32)
+    }
+}
+/// The wire fence above the barriers of one stretch.
+@no_alloc
+pub fn wire(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
+    let i0 = id * 32u32
+    for g in 0u32..2u32 {
+        for r in 0u32..32u32 {
+            let i = i0 + r
+            if sm(l, i, S_FENCE + g) > 0.5 {
+                plate(l, mut vb, mut ib, mut p, i, g, 0.45, 0.9, 0.45, 3.2, true)
+                plate(l, mut vb, mut ib, mut p, i, g, 0.45, 3.2, -0.15, 3.9, true)
+            }
+        }
+    }
+}

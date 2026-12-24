@@ -176,8 +176,8 @@ fn shadow(@uniform frame: Frame, w: vec3, n: vec3) -> f32 {
     let ea = max(abs(a.x), abs(a.y))
     let eb = max(abs(b.x), abs(b.y))
     let mut s = 1.0
-    if eb < 0.99 { s = mix(shade_far(pb), 1.0, ramp(0.9, 0.99, eb)) }
-    if ea < 0.98 { s = mix(min(shade_near(pa), 1.0), s, ramp(0.88, 0.98, ea)) }
+    if eb < 0.99 && pb.z < 0.998 && pb.z > 0.0 { s = mix(shade_far(pb), 1.0, ramp(0.9, 0.99, eb)) }
+    if ea < 0.98 && pa.z < 0.998 && pa.z > 0.0 { s = mix(min(shade_near(pa), 1.0), s, ramp(0.88, 0.98, ea)) }
     s
 }
 
@@ -459,6 +459,12 @@ fn bump(w: vec3, n: vec3, h: f32) -> vec3 {
 }
 fn signum(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
 
+/// Noise over open country: two turned copies, so that no pattern repeats.
+fn wide(p: vec2, k: f32) -> vec4 {
+    let q = vec2(p.x * 0.819 - p.y * 0.574, p.x * 0.574 + p.y * 0.819)
+    let t = gpu_tex(NOISE, REPEAT, p * k) + gpu_tex(NOISE, REPEAT, q * (k * 0.617) + vec2(0.37, 0.71))
+    (t * 0.5 - vec4(0.5, 0.5, 0.5, 0.5)) * 1.35 + vec4(0.5, 0.5, 0.5, 0.5)
+}
 /// Tarmac. `uv` is metres from the middle and metres along the lap; `half` is
 /// half the road; `line` is where the cars drive.
 fn tarmac(uv: vec2, half: f32, line: f32, dist: f32) -> vec4 {
@@ -491,9 +497,10 @@ pub fn f01_ground(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     let mut rough = 0.85
     let mut f0 = 0.04
     let near = 1.0 - ramp(18.0, 70.0, dist)
-    let a = gpu_tex(NOISE, REPEAT, i.w.xz * 0.23)
-    let b = gpu_tex(NOISE, REPEAT, i.w.xz * 0.021)
-    let c = gpu_tex(NOISE, REPEAT, i.w.xz * 0.0043)
+    let a = wide(i.w.xz, 0.23)
+    let mut b = wide(i.w.xz, 0.021)
+    let c = wide(i.w.xz, 0.0043)
+    b = gpu_mix4(b, c, ramp(250.0, 1100.0, dist) * 0.8)
     if id == 0.0 {
         let half = i.m.z
         let t = tarmac(i.uv, half, i.m.w, dist)
@@ -545,7 +552,7 @@ pub fn f01_ground(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
         let dry = ramp(0.42, 0.72, b.y * 0.6 + c.z * 0.4)
         alb = gpu_mix3(vec3(0.060, 0.105, 0.022), vec3(0.170, 0.150, 0.055), dry) * (0.62 + 0.55 * g.x + 0.35 * a.y)
         alb = alb * (0.92 + 0.16 * band)
-        n = bump(i.w, n, (g.x * 0.05 + a.y * 0.05) * near)
+        n = bump(i.w, n, (g.x * 0.02 + a.y * 0.04) * near)
         rough = 0.9
         f0 = 0.03
     } else if id == 3.0 {
@@ -584,7 +591,7 @@ pub fn f01_ground(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
         alb = gpu_mix3(alb, gpu_mix3(vec3(0.30, 0.235, 0.17), vec3(0.42, 0.36, 0.28), strata) * (0.6 + 0.6 * a.y), rock)
         // Beach.
         alb = gpu_mix3(vec3(0.46, 0.38, 0.27) * (0.8 + 0.3 * a.y), alb, ramp(0.7, 2.6, i.w.y + (b.y - 0.5) * 1.4))
-        n = bump(i.w, n, (a.y * 0.30 + g.x * 0.10) * (1.0 - ramp(40.0, 160.0, dist)))
+        n = bump(i.w, n, (a.y * 0.16 + g.x * 0.03) * (1.0 - ramp(14.0, 90.0, dist)))
         rough = 0.92
         f0 = 0.03
     }
@@ -614,6 +621,18 @@ fn person(uv: vec2, t: f32) -> vec4 {
     vec4(gpu_mix3(cloth, hat, head), max(head, body) * step(0.10, gpu_fract(h * 13.0)))
 }
 
+/// Colours a model carries itself; 0 takes the colour of the instance.
+fn pal(n: f32) -> vec3 {
+    if n < 1.5 { return vec3(0.72, 0.71, 0.68) }
+    if n < 2.5 { return vec3(0.035, 0.037, 0.042) }
+    if n < 3.5 { return vec3(0.020, 0.060, 0.130) }
+    if n < 4.5 { return vec3(0.42, 0.37, 0.30) }
+    if n < 5.5 { return vec3(0.16, 0.090, 0.045) }
+    if n < 6.5 { return vec3(0.30, 0.29, 0.28) }
+    if n < 7.5 { return vec3(0.80, 0.19, 0.035) }
+    if n < 8.5 { return vec3(0.02, 0.25, 0.27) }
+    vec3(0.95, 0.80, 0.55)
+}
 @gpu(fragment)
 pub fn f02_props(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     let id = floor(i.m.x + 0.5)
@@ -624,7 +643,8 @@ pub fn f02_props(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     if dot(n, v) < 0.0 { n = n * -1.0 }
     let a = gpu_tex(NOISE, REPEAT, i.w.xz * 0.13 + vec2(i.w.y * 0.11, i.w.y * 0.17))
     let near = 1.0 - ramp(25.0, 90.0, dist)
-    let tint = i.k.xyz
+    let mut tint = i.k.xyz
+    if i.m.w > 0.5 { tint = pal(i.m.w) }
     let mut alb = tint * i.m.z
     let mut rough = 0.6
     let mut f0 = vec3(0.04, 0.04, 0.04)
@@ -810,13 +830,14 @@ pub fn f09_sea(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     let v = to / dist
     let t = frame.cam.w
     let p = i.w.xz
-    let a = gpu_tex(NOISE, REPEAT, p * 0.013 + vec2(t * 0.0045, t * 0.0021))
-    let b = gpu_tex(NOISE, REPEAT, p * 0.051 + vec2(0.0 - t * 0.011, t * 0.008))
+    let a = wide(p + vec2(t * 0.35, t * 0.16), 0.0117)
+    let b = wide(p + vec2(0.0 - t * 0.22, t * 0.16), 0.047)
     let c = gpu_tex(NOISE, REPEAT, p * 0.19 + vec2(t * 0.026, 0.0 - t * 0.021))
-    let calm = 1.0 / (1.0 + dist * 0.0035)
+    let calm = 1.0 / (1.0 + dist * 0.0045)
+    let swell = 1.0 / (1.0 + dist * 0.0009)
     // Slopes from pairs of independent noise channels.
-    let sx = (a.y - 0.5) * 0.30 + (b.y - 0.5) * 0.34 * calm + (c.y - 0.5) * 0.30 * calm
-    let sz = (a.z - 0.5) * 0.30 + (b.z - 0.5) * 0.34 * calm + (c.z - 0.5) * 0.30 * calm
+    let sx = (a.y - 0.5) * 0.26 * swell + (b.y - 0.5) * 0.34 * calm + (c.y - 0.5) * 0.30 * calm
+    let sz = (a.z - 0.5) * 0.26 * swell + (b.z - 0.5) * 0.34 * calm + (c.z - 0.5) * 0.30 * calm
     let n = vec3(sx, 1.0, sz).normalize()
     let nv = max(dot(n, v), 0.02)
     let fres = 0.02 + 0.98 * pow(1.0 - nv, 5.0)

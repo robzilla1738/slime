@@ -20,7 +20,7 @@ const T_MSC: u32 = 8u32
 const T_MSD: u32 = 9u32
 pub const T_SCENE: u32 = 10u32
 const T_BLOOM: u32 = 11u32
-const T_SIGNS: u32 = 12u32
+pub const T_SIGNS: u32 = 12u32
 const T_ENVD: u32 = 13u32
 
 pub const P_SKY: u32 = 1u32
