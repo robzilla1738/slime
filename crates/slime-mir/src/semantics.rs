@@ -128,6 +128,16 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
         notes: "NaN payload bits are not part of the cross-backend equality contract (any NaN == any NaN in differential oracle).",
     },
     SemanticsMatrixEntry {
+        category: "float",
+        feature: "Scalar f32/f64 pow, exp, log, tan, atan2, step and smoothstep",
+        contract: "Natural logarithm, radians and atan2(y,x). Step is one for x >= edge, otherwise zero. Smoothstep uses clamped cubic interpolation, with a hard step for equal edges.",
+        vm: SupportLevel::Partial,
+        cranelift: SupportLevel::Partial,
+        llvm_native: SupportLevel::Partial,
+        llvm_wasm32: SupportLevel::Partial,
+        notes: "Exact parity on the integer power and dyadic interpolation corpus. Transcendentals use system math or freestanding musl with tolerance checks. No bit-exact portable libm guarantee.",
+    },
+    SemanticsMatrixEntry {
         category: "vectors",
         feature: "Vec2 / Vec3 / Vec4 / Mat4 arithmetic, dot, cross, len, normalize, mat*vec, mat*mat",
         contract: "Component-wise IEEE-754 f32 (no fast-math); column-major Mat4; VecNormalize(0) returns zero vector.",

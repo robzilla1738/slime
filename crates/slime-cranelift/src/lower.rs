@@ -37,9 +37,17 @@ pub struct RuntimeImports {
     f32_min: ClFuncId,
     f32_max: ClFuncId,
     f32_pow: ClFuncId,
+    f32_exp: ClFuncId,
+    f32_log: ClFuncId,
+    f32_tan: ClFuncId,
+    f32_atan2: ClFuncId,
     f64_min: ClFuncId,
     f64_max: ClFuncId,
     f64_pow: ClFuncId,
+    f64_exp: ClFuncId,
+    f64_log: ClFuncId,
+    f64_tan: ClFuncId,
+    f64_atan2: ClFuncId,
     alloc: ClFuncId,
     drop_table: ClFuncId,
     drop_heap_ptr: ClFuncId,
@@ -94,9 +102,17 @@ impl RuntimeImports {
             f32_min: decl(jit, "slime_rt_f32_min", &[f32_t, f32_t], Some(f32_t))?,
             f32_max: decl(jit, "slime_rt_f32_max", &[f32_t, f32_t], Some(f32_t))?,
             f32_pow: decl(jit, "slime_rt_f32_pow", &[f32_t, f32_t], Some(f32_t))?,
+            f32_exp: decl(jit, "slime_rt_f32_exp", &[f32_t], Some(f32_t))?,
+            f32_log: decl(jit, "slime_rt_f32_log", &[f32_t], Some(f32_t))?,
+            f32_tan: decl(jit, "slime_rt_f32_tan", &[f32_t], Some(f32_t))?,
+            f32_atan2: decl(jit, "slime_rt_f32_atan2", &[f32_t, f32_t], Some(f32_t))?,
             f64_min: decl(jit, "slime_rt_f64_min", &[f64_t, f64_t], Some(f64_t))?,
             f64_max: decl(jit, "slime_rt_f64_max", &[f64_t, f64_t], Some(f64_t))?,
             f64_pow: decl(jit, "slime_rt_f64_pow", &[f64_t, f64_t], Some(f64_t))?,
+            f64_exp: decl(jit, "slime_rt_f64_exp", &[f64_t], Some(f64_t))?,
+            f64_log: decl(jit, "slime_rt_f64_log", &[f64_t], Some(f64_t))?,
+            f64_tan: decl(jit, "slime_rt_f64_tan", &[f64_t], Some(f64_t))?,
+            f64_atan2: decl(jit, "slime_rt_f64_atan2", &[f64_t, f64_t], Some(f64_t))?,
             alloc: decl(jit, "slime_rt_alloc", &[ptr_ty, i32_t, i32_t, ptr_ty], Some(i32_t))?,
             drop_table: decl(jit, "slime_rt_drop_table", &[ptr_ty, i64_t], Some(i32_t))?,
             drop_heap_ptr: decl(jit, "slime_rt_drop_heap_ptr", &[ptr_ty, i64_t], Some(i32_t))?,
@@ -242,9 +258,17 @@ pub fn compile_function(
         f32_min: jit.declare_func_in_func(imports.f32_min, builder.func),
         f32_max: jit.declare_func_in_func(imports.f32_max, builder.func),
         f32_pow: jit.declare_func_in_func(imports.f32_pow, builder.func),
+        f32_exp: jit.declare_func_in_func(imports.f32_exp, builder.func),
+        f32_log: jit.declare_func_in_func(imports.f32_log, builder.func),
+        f32_tan: jit.declare_func_in_func(imports.f32_tan, builder.func),
+        f32_atan2: jit.declare_func_in_func(imports.f32_atan2, builder.func),
         f64_min: jit.declare_func_in_func(imports.f64_min, builder.func),
         f64_max: jit.declare_func_in_func(imports.f64_max, builder.func),
         f64_pow: jit.declare_func_in_func(imports.f64_pow, builder.func),
+        f64_exp: jit.declare_func_in_func(imports.f64_exp, builder.func),
+        f64_log: jit.declare_func_in_func(imports.f64_log, builder.func),
+        f64_tan: jit.declare_func_in_func(imports.f64_tan, builder.func),
+        f64_atan2: jit.declare_func_in_func(imports.f64_atan2, builder.func),
         alloc: jit.declare_func_in_func(imports.alloc, builder.func),
         drop_table: jit.declare_func_in_func(imports.drop_table, builder.func),
         drop_heap_ptr: jit.declare_func_in_func(imports.drop_heap_ptr, builder.func),
@@ -414,9 +438,17 @@ struct FnRuntimeRefs {
     f32_min: cranelift_codegen::ir::FuncRef,
     f32_max: cranelift_codegen::ir::FuncRef,
     f32_pow: cranelift_codegen::ir::FuncRef,
+    f32_exp: cranelift_codegen::ir::FuncRef,
+    f32_log: cranelift_codegen::ir::FuncRef,
+    f32_tan: cranelift_codegen::ir::FuncRef,
+    f32_atan2: cranelift_codegen::ir::FuncRef,
     f64_min: cranelift_codegen::ir::FuncRef,
     f64_max: cranelift_codegen::ir::FuncRef,
     f64_pow: cranelift_codegen::ir::FuncRef,
+    f64_exp: cranelift_codegen::ir::FuncRef,
+    f64_log: cranelift_codegen::ir::FuncRef,
+    f64_tan: cranelift_codegen::ir::FuncRef,
+    f64_atan2: cranelift_codegen::ir::FuncRef,
     alloc: cranelift_codegen::ir::FuncRef,
     drop_table: cranelift_codegen::ir::FuncRef,
     drop_heap_ptr: cranelift_codegen::ir::FuncRef,
@@ -2016,6 +2048,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let call = self.builder.ins().call(fref, &[l, r]);
                 (self.builder.inst_results(call)[0], ty.clone())
             }
+            BinOp::FAtan2 => {
+                let fref = if *ty == Type::F32 { self.imports.f32_atan2 } else { self.imports.f64_atan2 };
+                let call = self.builder.ins().call(fref, &[l, r]);
+                (self.builder.inst_results(call)[0], ty.clone())
+            }
             BinOp::FPow => {
                 let fref = if *ty == Type::F32 {
                     self.imports.f32_pow
@@ -2127,6 +2164,19 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     }
                     UnOp::WrapNeg => self.builder.ins().ineg(v),
                     UnOp::FNeg => self.builder.ins().fneg(v),
+                    UnOp::FExp | UnOp::FLog | UnOp::FTan => {
+                        let fref = match (op, &ty) {
+                            (UnOp::FExp, Type::F32) => self.imports.f32_exp,
+                            (UnOp::FExp, Type::F64) => self.imports.f64_exp,
+                            (UnOp::FLog, Type::F32) => self.imports.f32_log,
+                            (UnOp::FLog, Type::F64) => self.imports.f64_log,
+                            (UnOp::FTan, Type::F32) => self.imports.f32_tan,
+                            (UnOp::FTan, Type::F64) => self.imports.f64_tan,
+                            _ => unreachable!("verified float operand"),
+                        };
+                        let call = self.builder.ins().call(fref, &[v]);
+                        self.builder.inst_results(call)[0]
+                    }
                     UnOp::Not => self.builder.ins().bxor_imm_s(v, 1),
                     UnOp::BitNot => self.builder.ins().bnot(v),
                     _ => unreachable!(),

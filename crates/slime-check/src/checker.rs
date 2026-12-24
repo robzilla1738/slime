@@ -2109,7 +2109,7 @@ impl<'a> Checker<'a> {
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 Some(Ty::Result(Box::new(ok), Box::new(err)))
             }
-            BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
+            BuiltinSym::FnMin | BuiltinSym::FnMax | BuiltinSym::FnClamp | BuiltinSym::FnLerp => {
                 let first_ty = args
                     .first()
                     .map(|a| self.check_expr(&a.value, None))
@@ -2120,21 +2120,34 @@ impl<'a> Checker<'a> {
                 }
                 Some(first_ty)
             }
-            BuiltinSym::FnPow => {
-                if args.len() != 2 {
-                    self.diagnostics.push(Diagnostic::error("pow expects two floating-point operands")
-                        .with_code("E0309").with_primary(span, "expected a base and an exponent"));
+            BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan
+            | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
+                let (name, arity) = match sym {
+                    BuiltinSym::FnPow => ("pow", 2),
+                    BuiltinSym::FnExp => ("exp", 1),
+                    BuiltinSym::FnLog => ("log", 1),
+                    BuiltinSym::FnTan => ("tan", 1),
+                    BuiltinSym::FnAtan2 => ("atan2", 2),
+                    BuiltinSym::FnSmoothstep => ("smoothstep", 3),
+                    _ => ("step", 2),
+                };
+                if args.len() != arity {
+                    self.diagnostics.push(Diagnostic::error(format!("{name} expects {arity} floating-point operands"))
+                        .with_code("E0309").with_primary(span, "incorrect argument count"));
                 }
-                let ty = self.tctx.fresh(InferKind::Float);
-                for a in args {
+                let mut ty = self.tctx.fresh(InferKind::Float);
+                for (index, a) in args.iter().enumerate() {
                     let got = self.check_expr(&a.value, Some(&ty));
-                    if !self.tctx.unify(&got, &ty) {
+                    // GPU built-ins also accept matching vector arguments.
+                    if index == 0 && matches!(self.tctx.resolve(&got), Ty::Vec(VecElem::F32, _)) {
+                        ty = got;
+                    } else if !self.tctx.unify(&got, &ty) {
                         self.type_mismatch(a.span, &ty, &got);
                     }
                 }
                 Some(ty)
             }
-            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnTan | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnAtan2 => {
+            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound => {
                 let first_ty = args
                     .first()
                     .map(|a| self.check_expr(&a.value, Some(&Ty::Float(FloatTy::F32))))
@@ -2486,10 +2499,11 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        if method == "pow" && matches!(resolved, Ty::Float(_)) {
-            if args.len() != 1 {
-                self.diagnostics.push(Diagnostic::error("pow expects one exponent")
-                    .with_code("E0309").with_primary(call_span, "expected one exponent"));
+        if matches!(method, "pow" | "exp" | "log" | "tan") && matches!(resolved, Ty::Float(_)) {
+            let arity = usize::from(method == "pow");
+            if args.len() != arity {
+                self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
+                    .with_code("E0309").with_primary(call_span, "incorrect argument count"));
             }
             for a in args {
                 let got = self.check_expr(&a.value, Some(&resolved));
@@ -2576,7 +2590,7 @@ impl<'a> Checker<'a> {
             (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
             // Float methods
-            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "exp" | "log" | "min" | "max" | "clamp") => {
+            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "floor" | "ceil" | "round" | "min" | "max" | "clamp") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
                 }

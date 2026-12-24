@@ -2491,23 +2491,37 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(out));
                 }
-                BuiltinSym::FnPow if args.len() == 2 => {
+                BuiltinSym::FnPow | BuiltinSym::FnAtan2 if args.len() == 2 => {
                     let lhs = self.lower_expr(bc, &args[0].value);
+                    let ty = self.operand_ty(&bc.func, &lhs);
+                    let lhs = bc.value(ty.clone(), Rvalue::Use(lhs), span);
                     let rhs = self.lower_expr(bc, &args[1].value);
-                    let tmp = bc.new_temp(self.operand_ty(&bc.func, &lhs), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tmp),
-                        rvalue: Rvalue::BinaryOp { op: BinOp::FPow, lhs, rhs },
-                        span,
-                    });
-                    return Operand::Copy(Place::local(tmp));
+                    let op = if *sym == BuiltinSym::FnPow { BinOp::FPow } else { BinOp::FAtan2 };
+                    return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
                 }
-                BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
-                    let first = args.first().map(|a| self.lower_expr(bc, &a.value));
-                    for a in args.iter().skip(1) {
-                        let _ = self.lower_expr(bc, &a.value);
+                BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan if args.len() == 1 => {
+                    let operand = self.lower_expr(bc, &args[0].value);
+                    let ty = self.operand_ty(&bc.func, &operand);
+                    let op = match sym {
+                        BuiltinSym::FnExp => UnOp::FExp,
+                        BuiltinSym::FnLog => UnOp::FLog,
+                        _ => UnOp::FTan,
+                    };
+                    return bc.value(ty, Rvalue::UnaryOp { op, operand }, span);
+                }
+                BuiltinSym::FnSmoothstep | BuiltinSym::FnStep
+                    if matches!((sym, args.len()), (BuiltinSym::FnSmoothstep, 3) | (BuiltinSym::FnStep, 2)) => {
+                    let low = self.lower_expr(bc, &args[0].value);
+                    let ty = self.operand_ty(&bc.func, &low);
+                    let low = bc.value(ty.clone(), Rvalue::Use(low), span);
+                    if *sym == BuiltinSym::FnStep {
+                        let x = self.lower_expr(bc, &args[1].value);
+                        return emit_step(bc, ty, low, x, span);
                     }
-                    return first.unwrap_or(Operand::Const(ConstValue::F32(0.0)));
+                    let high = self.lower_expr(bc, &args[1].value);
+                    let high = bc.value(ty.clone(), Rvalue::Use(high), span);
+                    let x = self.lower_expr(bc, &args[2].value);
+                    return emit_smoothstep(bc, ty, low, high, x, span);
                 }
                 _ => {}
             }
@@ -3523,7 +3537,16 @@ impl<'a> MirLowerCtx<'a> {
         let recv = self.lower_expr(bc, base);
         let rty = self.operand_ty(&bc.func, &recv);
         match (method, &rty) {
+            ("exp" | "log" | "tan", Type::F32 | Type::F64) if args.is_empty() => {
+                let op = match method {
+                    "exp" => UnOp::FExp,
+                    "log" => UnOp::FLog,
+                    _ => UnOp::FTan,
+                };
+                return bc.value(rty, Rvalue::UnaryOp { op, operand: recv }, span);
+            }
             ("pow", Type::F32 | Type::F64) if args.len() == 1 => {
+                let recv = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let rhs = self.lower_expr(bc, &args[0].value);
                 let tmp = bc.new_temp(rty, span);
                 bc.emit(Statement::Assign {
@@ -4336,6 +4359,36 @@ impl BodyCtx {
         self.func.add_local(name, ty, true, span)
     }
 
+    fn value(&mut self, ty: Type, rvalue: Rvalue, span: MirSpan) -> Operand {
+        let tmp = self.new_temp(ty, span);
+        self.emit(Statement::Assign { place: Place::local(tmp), rvalue, span });
+        Operand::copy_local(tmp)
+    }
+
+    fn select_float(
+        &mut self, ty: Type, cond: Operand, span: MirSpan,
+        yes: impl FnOnce(&mut Self) -> Operand,
+        no: impl FnOnce(&mut Self) -> Operand,
+    ) -> Operand {
+        let dst = self.new_temp(ty, span);
+        let then_block = self.func.add_block();
+        let else_block = self.func.add_block();
+        let join = self.func.add_block();
+        self.func.block_mut(self.cur_block).set_term(Terminator::Branch {
+            cond, then_block, else_block, span,
+        });
+        self.cur_block = then_block;
+        let a = yes(self);
+        self.emit(Statement::Assign { place: Place::local(dst), rvalue: Rvalue::Use(a), span });
+        self.func.block_mut(self.cur_block).set_term(Terminator::Goto(join));
+        self.cur_block = else_block;
+        let b = no(self);
+        self.emit(Statement::Assign { place: Place::local(dst), rvalue: Rvalue::Use(b), span });
+        self.func.block_mut(self.cur_block).set_term(Terminator::Goto(join));
+        self.cur_block = join;
+        Operand::copy_local(dst)
+    }
+
     fn emit(&mut self, stmt: Statement) {
         self.func.block_mut(self.cur_block).push(stmt);
     }
@@ -4349,6 +4402,38 @@ fn emit_cast(bc: &mut BodyCtx, kind: CastKind, operand: Operand, out_ty: Type, s
         span,
     });
     Operand::Copy(Place::local(tmp))
+}
+
+fn float_const(ty: &Type, n: f64) -> Operand {
+    Operand::Const(if *ty == Type::F64 { ConstValue::F64(n) } else { ConstValue::F32(n as f32) })
+}
+
+fn emit_step(bc: &mut BodyCtx, ty: Type, edge: Operand, x: Operand, span: MirSpan) -> Operand {
+    let test = Rvalue::BinaryOp { op: BinOp::Ge, lhs: x, rhs: edge };
+    let cond = bc.value(Type::Bool, test, span);
+    bc.select_float(ty.clone(), cond, span, |_| float_const(&ty, 1.0), |_| float_const(&ty, 0.0))
+}
+
+fn emit_smoothstep(
+    bc: &mut BodyCtx, ty: Type, low: Operand, high: Operand, x: Operand, span: MirSpan,
+) -> Operand {
+    let test = Rvalue::BinaryOp { op: BinOp::Eq, lhs: low.clone(), rhs: high.clone() };
+    let equal = bc.value(Type::Bool, test, span);
+    bc.select_float(ty.clone(), equal, span,
+        |bc| emit_step(bc, ty.clone(), high.clone(), x.clone(), span),
+        |bc| {
+            let bin = |bc: &mut BodyCtx, op, lhs, rhs| {
+                bc.value(ty.clone(), Rvalue::BinaryOp { op, lhs, rhs }, span)
+            };
+            let width = bin(bc, BinOp::FSub, high.clone(), low.clone());
+            let delta = bin(bc, BinOp::FSub, x.clone(), low.clone());
+            let ratio = bin(bc, BinOp::FDiv, delta, width);
+            let t = emit_clamp(bc, ty.clone(), ratio, float_const(&ty, 0.0), float_const(&ty, 1.0), span);
+            let square = bin(bc, BinOp::FMul, t.clone(), t.clone());
+            let twice = bin(bc, BinOp::FMul, float_const(&ty, 2.0), t);
+            let slope = bin(bc, BinOp::FSub, float_const(&ty, 3.0), twice);
+            bin(bc, BinOp::FMul, square, slope)
+        })
 }
 
 fn emit_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {

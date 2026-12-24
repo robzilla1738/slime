@@ -518,6 +518,7 @@ pub enum BinOp {
     FMin,
     FMax,
     FPow,
+    FAtan2,
     // Vector & Matrix arithmetic
     VecAdd,
     VecSub,
@@ -545,6 +546,9 @@ pub enum UnOp {
     CheckedNeg,
     WrapNeg,
     FNeg,
+    FExp,
+    FLog,
+    FTan,
     Not,
     BitNot,
     VecNeg,

@@ -395,6 +395,17 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
         }
     }
 
+    // Only declare helpers referenced by this translation unit. Native links
+    // libm, while wasm32 uses the embedded freestanding implementation.
+    for name in ["exp", "log", "tan", "atan2"] {
+        for (suffix, ty) in [("f", "float"), ("", "double")] {
+            let symbol = math_symbol(options.target, name, suffix == "f");
+            if out.contains(&format!("call {ty} @{symbol}(")) {
+                let second = if name == "atan2" { format!(", {ty}") } else { String::new() };
+                let _ = writeln!(out, "declare {ty} @{symbol}({ty}{second})");
+            }
+        }
+    }
     Ok(EmittedModule {
         llvm_ir: out,
         target: options.target,
@@ -1494,6 +1505,12 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     Ok(())
+}
+
+fn math_symbol(target: Target, name: &str, single: bool) -> String {
+    let prefix = if target == Target::Wasm32 { "__slime_" } else { "" };
+    let suffix = if single { "f" } else { "" };
+    format!("{prefix}{name}{suffix}")
 }
 
 pub(crate) fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32) {
@@ -3338,6 +3355,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = fdiv {} {}, {}", out, lty, l, r);
                 out
             }
+            BinOp::FAtan2 => {
+                let symbol = math_symbol(self.opts.target, "atan2", *lt == Type::F32);
+                let _ = writeln!(self.out, "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})");
+                out
+            }
             BinOp::FPow => {
                 let symbol = match (self.opts.target, lt) {
                     (Target::Wasm32, Type::F32) => "__slime_powf",
@@ -3635,6 +3657,16 @@ impl<'a> FnEmitter<'a> {
             }
             UnOp::WrapNeg => {
                 let _ = writeln!(self.out, "  {} = sub {} 0, {}", out, lty, v);
+                out
+            }
+            UnOp::FExp | UnOp::FLog | UnOp::FTan => {
+                let name = match op {
+                    UnOp::FExp => "exp",
+                    UnOp::FLog => "log",
+                    _ => "tan",
+                };
+                let symbol = math_symbol(self.opts.target, name, *t == Type::F32);
+                let _ = writeln!(self.out, "  {out} = call {lty} @{symbol}({lty} {v})");
                 out
             }
             UnOp::FNeg => {

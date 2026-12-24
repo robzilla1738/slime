@@ -273,3 +273,27 @@ fn pow_rejects_missing_extra_and_incompatible_operands() {
         );
     }
 }
+
+#[test]
+fn scalar_math_checks_arity_and_operand_types() {
+    for expr in [
+        "exp()", "log(x, x)", "tan()", "atan2(x)", "step(x)", "smoothstep(x,x)",
+        "x.exp(x)", "x.log(x)", "x.tan(x)",
+    ] {
+        assert_rejected_with(
+            &format!("fn f(x: f32) -> f32 {{ {expr} }}"),
+            "E0309",
+            "expects",
+        );
+    }
+    for expr in [
+        "exp(true)", "log(false)", "tan(1u32)", "atan2(x,y)",
+        "step(x,false)", "smoothstep(x,x,y)",
+    ] {
+        assert_rejected_with(
+            &format!("fn f(x: f32, y: f64) -> f32 {{ {expr} }}"),
+            "E0301",
+            "type mismatch",
+        );
+    }
+}

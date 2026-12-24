@@ -157,7 +157,7 @@ pub fn compile_wasm(
         )));
     }
     if math {
-        crate::wasm_math::add_notice(out_path)
+        crate::wasm_math::add_notice(out_path, llvm_ir)
             .map_err(|e| CodegenError::new(format!("cannot append wasm math notice: {e}")))?;
     }
     let bytes = fs::metadata(out_path).map(|m| m.len() as usize).unwrap_or(0);
