@@ -143,6 +143,8 @@ pub fn compile_wasm(
     }
 
     cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(out_path);
+    let math = crate::wasm_math::prepare(&mut cmd, &tmp, llvm_ir)
+        .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
 
     let output = cmd
         .output()
@@ -153,6 +155,10 @@ pub fn compile_wasm(
             "clang wasm32 build failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         )));
+    }
+    if math {
+        crate::wasm_math::add_notice(out_path)
+            .map_err(|e| CodegenError::new(format!("cannot append wasm math notice: {e}")))?;
     }
     let bytes = fs::metadata(out_path).map(|m| m.len() as usize).unwrap_or(0);
     Ok(CompileArtifact {

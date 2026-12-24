@@ -87,3 +87,34 @@ fn generated_physics_wrapper_round_trips() {
     "#,
     );
 }
+
+#[test]
+fn wasm_pow_special_cases_and_widths() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/power.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const {instance,module} = await WebAssembly.instantiate(fs.readFileSync('power.wasm'));
+        assert.equal(WebAssembly.Module.imports(module).length,0);
+        assert.equal(WebAssembly.Module.customSections(module, 'slime.musl.license').length,1);
+        const {power32,power64,method64} = instance.exports;
+        for (const f of [power32,power64,method64]) {
+            for (const [x,y,want] of [[-2,3,-8],[-2,2,4],[-2,0.5,NaN],[NaN,0,1],
+                [-0,-3,-Infinity],[-0,3,-0],[0,0,1],[Infinity,-2,0],
+                [2,-2000,0],[-2,-2001,-0],[2,2000,Infinity],[-2,2001,-Infinity],
+                [25,0.5,5],[0.25,-0.5,2]]) {
+                assert.equal(f(x,y),want, JSON.stringify({x,y}));
+            }
+        }
+        for (let i=1;i<300;i++) {
+            const x=i/256, y=(i-150)/16;
+            const want=x**y;
+            assert.ok(Math.abs(power32(x,y)/want-1)<2e-7);
+            assert.ok(Math.abs(power64(x,y)/want-1)<5e-16);
+            assert.equal(power64(x,y),method64(x,y));
+        }
+    "#,
+    );
+}

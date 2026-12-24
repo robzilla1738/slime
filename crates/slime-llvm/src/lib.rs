@@ -4,6 +4,7 @@
 pub mod app_adapter;
 pub mod driver;
 pub mod emit;
+mod wasm_math;
 
 pub use app_adapter::{AppAdapterObserver, AppAdapterSpec};
 pub use driver::{compile_native, compile_wasm, CompileArtifact};

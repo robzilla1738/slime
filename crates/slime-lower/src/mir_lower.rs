@@ -2491,7 +2491,18 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(out));
                 }
-                BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
+                BuiltinSym::FnPow if args.len() == 2 => {
+                    let lhs = self.lower_expr(bc, &args[0].value);
+                    let rhs = self.lower_expr(bc, &args[1].value);
+                    let tmp = bc.new_temp(self.operand_ty(&bc.func, &lhs), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::BinaryOp { op: BinOp::FPow, lhs, rhs },
+                        span,
+                    });
+                    return Operand::Copy(Place::local(tmp));
+                }
+                BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                     let first = args.first().map(|a| self.lower_expr(bc, &a.value));
                     for a in args.iter().skip(1) {
                         let _ = self.lower_expr(bc, &a.value);

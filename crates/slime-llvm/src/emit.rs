@@ -270,6 +270,10 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
     let _ = writeln!(out, "declare float @llvm.sqrt.f32(float)");
+    if options.target == Target::Wasm32 {
+        let _ = writeln!(out, "declare float @__slime_powf(float, float)");
+        let _ = writeln!(out, "declare double @__slime_pow(double, double)");
+    }
     let _ = writeln!(out, "declare float @llvm.pow.f32(float, float)");
     let _ = writeln!(out, "declare double @llvm.pow.f64(double, double)");
     let _ = writeln!(out, "declare float @llvm.trunc.f32(float)");
@@ -3335,9 +3339,14 @@ impl<'a> FnEmitter<'a> {
                 out
             }
             BinOp::FPow => {
-                let suffix = if *lt == Type::F32 { "f32" } else { "f64" };
+                let symbol = match (self.opts.target, lt) {
+                    (Target::Wasm32, Type::F32) => "__slime_powf",
+                    (Target::Wasm32, _) => "__slime_pow",
+                    (Target::Native, Type::F32) => "llvm.pow.f32",
+                    (Target::Native, _) => "llvm.pow.f64",
+                };
                 let _ = writeln!(self.out,
-                    "  {out} = call {lty} @llvm.pow.{suffix}({lty} {l}, {lty} {r})");
+                    "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})");
                 out
             }
             BinOp::FRem => {

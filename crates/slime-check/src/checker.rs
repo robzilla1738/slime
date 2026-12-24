@@ -2120,7 +2120,21 @@ impl<'a> Checker<'a> {
                 }
                 Some(first_ty)
             }
-            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnTan | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnPow | BuiltinSym::FnAtan2 => {
+            BuiltinSym::FnPow => {
+                if args.len() != 2 {
+                    self.diagnostics.push(Diagnostic::error("pow expects two floating-point operands")
+                        .with_code("E0309").with_primary(span, "expected a base and an exponent"));
+                }
+                let ty = self.tctx.fresh(InferKind::Float);
+                for a in args {
+                    let got = self.check_expr(&a.value, Some(&ty));
+                    if !self.tctx.unify(&got, &ty) {
+                        self.type_mismatch(a.span, &ty, &got);
+                    }
+                }
+                Some(ty)
+            }
+            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnTan | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnAtan2 => {
                 let first_ty = args
                     .first()
                     .map(|a| self.check_expr(&a.value, Some(&Ty::Float(FloatTy::F32))))

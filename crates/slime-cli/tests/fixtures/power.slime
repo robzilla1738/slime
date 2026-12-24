@@ -1,0 +1,14 @@
+@export
+pub fn power32(x: f32, y: f32) -> f32 { pow(x, y) }
+
+@export
+pub fn power64(x: f64, y: f64) -> f64 { pow(x, y) }
+
+@export
+pub fn method64(x: f64, y: f64) -> f64 { x.pow(y) }
+
+test "power values" {
+    assert power32(2.0, -2.0) == 0.25
+    assert power64(-2.0, 3.0) == -8.0
+    assert method64(25.0, 0.5) == 5.0
+}
