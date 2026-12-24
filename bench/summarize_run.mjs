@@ -8,6 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   bootstrapPairedRatioCI,
+  balancedBlockOrder,
+  blockCycleLength,
   extractPairedBlockRatios,
   geometricMean,
   holmBonferroni,
@@ -38,6 +40,31 @@ export function parseTrialsJsonl(jsonlText) {
   return rows;
 }
 
+// Version 3 records the permutation and repeat separately from the resampling unit.
+function verifyBalancedGroup(rows, config) {
+  const first = rows[0].order_perm;
+  const cycle = blockCycleLength(first.length);
+  if (new Set(first).size !== first.length) throw new Error("duplicate benchmark arm");
+  const variants = [];
+  // Invert the first ordering (the four-arm Williams design starts nontrivially).
+  const indices = balancedBlockOrder(first.map((_, i) => i), 0);
+  indices.forEach((index, pos) => { variants[index] = first[pos]; });
+  const repeats = rows[0].process_mode === "warm_process" ? config.warm_process_reps : 1;
+  const expected = config.blocks_requested * cycle * first.length * repeats;
+  if (rows.length !== expected) throw new Error(`incomplete balanced blocks: ${rows.length}/${expected}`);
+  for (const [index, row] of rows.entries()) {
+    const pos = Math.floor(index / repeats) % first.length;
+    const perm = Math.floor(index / (repeats * first.length));
+    const order = balancedBlockOrder(variants, perm);
+    if (row.block_idx !== Math.floor(perm / cycle) || row.permutation_idx !== perm % cycle ||
+        row.pos_in_block !== pos || row.variant !== order[pos] ||
+        JSON.stringify(row.order_perm) !== JSON.stringify(order) ||
+        (row.repeat_idx ?? 0) !== index % repeats) {
+      throw new Error(`invalid balanced ordering at row ${index}`);
+    }
+  }
+}
+
 /**
  * Deterministically summarizes a benchmark run directory from raw chronological JSONL trials.
  */
@@ -62,9 +89,11 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
   }
 
   const summaries = [];
+  const rawRatios = new Map();
   const familyHypotheses = [];
 
   for (const g of groups.values()) {
+    if (manifest.schema_version >= 3) verifyBalancedGroup(g.rows, manifest.config);
     // Checksum agreement across EVERY variant and EVERY trial in this group.
     const expectedChecksum = g.rows[0].checksum;
     const byVariant = new Map();
@@ -119,6 +148,7 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
           4,
         ),
       };
+      rawRatios.set(pairedComparisons[compKey], ratiosOnly);
       if (g.process_mode === "cold_process") {
         familyHypotheses.push({
           id: `${g.workload_id}|${g.phase}|${g.stratum}|${compKey}`,
@@ -169,6 +199,35 @@ export function summarizeRunData(manifest, trials, { resamples = 10000, alpha = 
     }
     const agg = {};
     for (const ck of compKeys) {
+      if (manifest.schema_version >= 3 && list[0].workload_id === "W2_stable_filter") {
+        const fractions = new Map();
+        for (const item of list) {
+          const pct = item.stratum.match(/_pct=(\d+)_pat=/)?.[1];
+          const samples = rawRatios.get(item.paired_comparisons[ck]);
+          if (!pct || !samples) throw new Error("missing W2 stratum or arm");
+          if (!fractions.has(pct)) fractions.set(pct, []);
+          fractions.get(pct).push(samples);
+        }
+        const byFraction = {};
+        for (const pct of [0, 1, 10, 50, 90, 99, 100]) {
+          const patterns = fractions.get(String(pct));
+          const expected = manifest.config.full_strata && pct > 0 && pct < 100 ? 3 : 1;
+          if (patterns?.length !== expected) throw new Error(`incomplete W2 fraction ${pct}`);
+          byFraction[pct] = patterns[0].map((_, i) => geometricMean(patterns.map((p) => p[i])));
+        }
+        const blocks = byFraction[0].map((_, i) =>
+          geometricMean(Object.values(byFraction).map((samples) => samples[i])),
+        );
+        agg[ck] = {
+          strata_count: list.length,
+          fraction_geomeans: Object.fromEntries(Object.entries(byFraction).map(
+            ([pct, samples]) => [pct, roundTo(geometricMean(samples), 4)],
+          )),
+          equal_weight_geomean_ratio: roundTo(geometricMean(blocks), 4),
+          paired_blocks: bootstrapPairedRatioCI(blocks, { resamples, alpha, margin: 0.1 }),
+        };
+        continue;
+      }
       const gms = list
         .map((item) => item.paired_comparisons[ck]?.geomean_ratio)
         .filter((x) => Number.isFinite(x));

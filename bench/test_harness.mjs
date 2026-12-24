@@ -41,7 +41,7 @@ import {
   rowsPerSec,
   summarizeSeries,
 } from "./lib/stats.mjs";
-import { parseTrialsJsonl, summarizeRunDir } from "./summarize_run.mjs";
+import { parseTrialsJsonl, summarizeRunData, summarizeRunDir } from "./summarize_run.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -435,6 +435,39 @@ try {
   assert.equal(resA.summary.total_trials, 18);
   assert.equal(resB.summary.groups[0].paired_comparisons.slime_soa_vs_rust_aos.n_blocks, 6);
   assert.deepEqual(resA.summary.groups[0].position_balance.slime_soa, { 0: 2, 1: 2, 2: 2 });
+
+  // A complete six-permutation cycle is one independent sample.
+  const v3 = { ...manifest, schema_version: 3, config: { blocks_requested: 2 } };
+  const rows = [0, 1].flatMap((block_idx) => lines.map((line) => {
+    const row = JSON.parse(line);
+    return { ...row, permutation_idx: row.block_idx, block_idx };
+  }));
+  const balanced = summarizeRunData(v3, rows, { resamples: 100 });
+  assert.equal(balanced.groups[0].paired_comparisons.slime_soa_vs_rust_aos.n_blocks, 2);
+  assert.throws(() => summarizeRunData(v3, rows.slice(1)), /incomplete balanced blocks/);
+  const duplicate = rows.slice();
+  duplicate[1] = duplicate[0];
+  assert.throws(() => summarizeRunData(v3, duplicate), /invalid balanced ordering/);
+
+  // Give the two endpoint fractions a different ratio. Flat weighting
+  // across 17 strata would yield 4^(2/17), not the registered 4^(2/7).
+  const w2 = JSON.parse(fs.readFileSync(path.join(__dirname, "v03/contracts/w2_stable_filter.json"), "utf8"));
+  const filterRows = w2.survival_pct_strata.flatMap((pct) =>
+    w2.patterns_by_survival_pct[pct].flatMap((pat) => rows.map((row) => ({
+      ...row,
+      workload_id: "W2_stable_filter",
+      phase: "predicate_and_compact",
+      stratum: `n=50000_pct=${pct}_pat=${pat.name}`,
+      elapsed_ns: row.variant === "slime_soa" && (pct === 0 || pct === 100) ? 400 : 100,
+    }))),
+  );
+  const full = { ...v3, config: { ...v3.config, full_strata: true } };
+  const result = summarizeRunData(full, filterRows, { resamples: 100 });
+  const comparison = Object.values(result.multi_stratum_aggregates)[0].slime_soa_vs_rust_aos;
+  assert.equal(comparison.strata_count, 17);
+  assert.equal(comparison.paired_blocks.n_blocks, 2);
+  assert.equal(comparison.equal_weight_geomean_ratio, Number((4 ** (2 / 7)).toFixed(4)));
+  assert.throws(() => summarizeRunData(full, filterRows.slice(rows.length), { resamples: 10 }), /incomplete W2/);
 
   // Verify checksum mismatch inside trials.jsonl is rejected loudly by summarizeRunDir!
   const corrupted = lines.map((l, idx) =>

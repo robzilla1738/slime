@@ -101,6 +101,12 @@ function parseCliArgs(argv) {
   if (!Number.isInteger(opts.blocks) || opts.blocks < 2) {
     throw new Error(`--blocks must be an integer >= 2, got ${opts.blocks}`);
   }
+  if (!Number.isInteger(opts.warmup) || opts.warmup < (opts.publish ? 2 : 0)) {
+    throw new Error("invalid warm-up count (publication requires two full warm-up blocks)");
+  }
+  if (!Number.isInteger(opts.warmReps) || opts.warmReps < 0 || opts.warmReps >= 10000) {
+    throw new Error("warm repeats must be an integer in 0..9999");
+  }
   if (opts.publish && opts.allowDirty) {
     throw new ProvenanceError(
       "INVALID_MODE",
@@ -164,7 +170,8 @@ function runBalancedWorkload({
   invocations,
 }) {
   const cycle = blockCycleLength(variants.length);
-  const actualBlocks = blocks % cycle === 0 ? blocks : Math.ceil(blocks / cycle) * cycle;
+  // Method §6.1 defines a block as one complete cycle of orderings.
+  const permutations = blocks * cycle;
 
   // 1. Pre-timing correctness & oracle parity check across TWO distinct seeds.
   const refPrimary = invokeHarnessLines(exe, buildArgs(variants[0]), timeoutMs)[0];
@@ -217,15 +224,18 @@ function runBalancedWorkload({
   }
 
   // 2. Excluded warm-up blocks.
-  for (let w = 0; w < warmup; w++) {
+  for (let w = 0; w < warmup * cycle; w++) {
     const order = balancedBlockOrder(variants, w);
     for (const v of order) {
-      invokeHarnessLines(exe, buildArgs(v), timeoutMs);
+      const [warm] = invokeHarnessLines(exe, buildArgs(v), timeoutMs);
+      if (warm.checksum !== refPrimary.checksum) {
+        throw new ProvenanceError("CHECKSUM_MISMATCH", `warm-up drift in ${workloadId}/${v}`);
+      }
     }
   }
 
   // 3. Primary series: independent cold OS processes in balanced permutation blocks.
-  for (let b = 0; b < actualBlocks; b++) {
+  for (let b = 0; b < permutations; b++) {
     const perm = balancedBlockOrder(variants, b);
     for (let pos = 0; pos < perm.length; pos++) {
       const v = perm[pos];
@@ -245,7 +255,8 @@ function runBalancedWorkload({
           phase,
           stratum,
           seed,
-          block_idx: b,
+          block_idx: Math.floor(b / cycle),
+          permutation_idx: b % cycle,
           order_perm: perm,
           pos_in_block: pos,
           variant: v,
@@ -262,12 +273,14 @@ function runBalancedWorkload({
 
   // 4. Separate warm-process series (if warmReps > 0 and phase supports --repeat).
   if (warmReps > 0) {
-    for (let b = 0; b < Math.min(cycle, actualBlocks); b++) {
+    for (let b = 0; b < permutations; b++) {
       const perm = balancedBlockOrder(variants, b);
       for (let pos = 0; pos < perm.length; pos++) {
         const v = perm[pos];
-        const lines = invokeHarnessLines(exe, ["--repeat", String(warmReps), ...buildArgs(v)], timeoutMs);
-        // Drop first warm-up iteration inside the process if warmReps > 1, record remaining.
+        const lines = invokeHarnessLines(exe, ["--repeat", String(warmReps + 1), ...buildArgs(v)], timeoutMs);
+        if (lines.length !== warmReps + 1) {
+          throw new Error(`wrong warm repeat count for ${workloadId}/${v}`);
+        }
         for (let r = 0; r < lines.length; r++) {
           const rec = lines[r];
           if (rec.checksum !== refPrimary.checksum) {
@@ -276,6 +289,7 @@ function runBalancedWorkload({
               `checksum drift during warm trial on ${workloadId}/${v}: ${rec.checksum} != ${refPrimary.checksum}`,
             );
           }
+          if (r === 0) continue; // Checked warm-up in this process.
           trialStream.write(
             `${JSON.stringify({
               contract_revision: CONTRACT_REVISION,
@@ -285,7 +299,9 @@ function runBalancedWorkload({
               phase,
               stratum,
               seed,
-              block_idx: b * warmReps + r,
+              block_idx: Math.floor(b / cycle),
+              permutation_idx: b % cycle,
+              repeat_idx: r - 1,
               order_perm: perm,
               pos_in_block: pos,
               variant: v,
@@ -302,7 +318,7 @@ function runBalancedWorkload({
     }
   }
 
-  return { checksum: refPrimary.checksum, blocks: actualBlocks };
+  return { checksum: refPrimary.checksum, blocks };
 }
 
 function main() {
@@ -554,17 +570,13 @@ function main() {
       }
 
       // W2: Stable Table Filtering — all 7 survival fractions, plain + identity-preserving arms
-      const w2Survivals = [0, 1, 10, 50, 90, 99, 100];
-      const w2Patterns = opts.v03FullStrata
-        ? [
-            { id: 0, name: "alternating" },
-            { id: 1, name: "clustered" },
-            { id: 2, name: "seeded_random" },
-          ]
-        : [{ id: 0, name: "alternating" }];
-      const w2N = 50000;
-      for (const pat of w2Patterns) {
-        for (const pct of w2Survivals) {
+      const w2 = JSON.parse(fs.readFileSync(
+        path.join(__dirname, "v03/contracts/w2_stable_filter.json"), "utf8",
+      ));
+      const w2N = w2.default_n;
+      for (const pct of w2.survival_pct_strata) {
+        const patterns = w2.patterns_by_survival_pct[pct];
+        for (const pat of opts.v03FullStrata ? patterns : patterns.slice(0, 1)) {
           const oMain = oracleW2StableFilter(w2N, pct, pat.id, 424242);
           const oAlt = oracleW2StableFilter(503, pct, pat.id, 77777);
 
@@ -711,7 +723,7 @@ function main() {
       }
     }
     const manifest = {
-      schema_version: 2,
+      schema_version: 3,
       contract_revision: CONTRACT_REVISION,
       contract_manifest_sha256: contractManifest.contracts,
       run_id: runId,
@@ -727,6 +739,8 @@ function main() {
       host,
       config: {
         blocks_requested: opts.blocks,
+        resampling_unit: "balanced_block",
+        full_strata: opts.v03FullStrata,
         warmup_blocks: opts.warmup,
         warm_process_reps: opts.warmReps,
         rust_flags: rustFlags,
