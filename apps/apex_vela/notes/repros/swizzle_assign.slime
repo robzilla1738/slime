@@ -1,0 +1,7 @@
+// Expected: go(3) is 3. The assignment is dropped without a word.
+@export("go")
+pub fn go(v: f32) -> f32 {
+    let mut p = vec3(0.0, 0.0, 0.0)
+    p.xy = vec2(v, v)
+    p.x
+}

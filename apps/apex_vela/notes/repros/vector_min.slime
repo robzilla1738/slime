@@ -1,0 +1,2 @@
+// Expected: min of two vectors, as in shaders. On the processor only the f32 form exists.
+pub fn go(a: vec3, b: vec3) -> vec3 { min(a, b) }

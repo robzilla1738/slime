@@ -410,3 +410,48 @@ fn preserves_utf8_comments_raw_strings_and_rejects_truncated_lock_version() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn imported_names_end_ranges_and_fields_keep_their_names() {
+    let ws = temp_ws("ranges_fields");
+    write_file(
+        &ws.join("things/slime.toml"),
+        "[package]\nname = \"things\"\nversion = \"0.1.0\"\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &ws.join("things/src/lib.slime"),
+        "pub const LAST: u32 = 5u32\n\
+         pub struct Car {\n    pub wear: u32,\n    laps: u32\n}\n\
+         pub fn new_car(wear: u32) -> Car {\n    let laps: u32 = LAST\n    Car { wear: wear, laps: laps }\n}\n\
+         pub fn laps(c: Car) -> u32 { c.laps }\n\
+         pub fn wear(x: u32) -> u32 { x * 2u32 }\n",
+    );
+    write_file(
+        &ws.join("app/slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nthings = { path = \"../things\" }\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &ws.join("app/src/main.slime"),
+        "use things.{LAST, new_car, wear, laps}\n\
+         pub fn main() -> u32 {\n    let mut s = 0u32\n\
+         for i in 0u32..LAST { s += i }\n\
+         for i in 0u32..=LAST { s += i }\n\
+         for i in 0u32..wear(2u32) { s += i }\n\
+         let c = new_car(100u32)\n    s + wear(c.wear) + laps(c) * 1000u32\n}\n",
+    );
+    let mut compiled = compile_package(
+        &ws.join("app"),
+        &CompilePkgOptions {
+            target: TargetKind::Native,
+            profile: BuildProfile::Release,
+            locked: false,
+            offline: true,
+        },
+    )
+    .expect("compile app");
+    verify_all(&mut compiled.mir).expect("verify");
+    let mut vm = Vm::new(&compiled.mir);
+    // 10 + 15 + 6 + 200 + 5000
+    assert_eq!(vm.call_by_name("main", Vec::new()), Ok(Value::U32(5231)));
+    let _ = fs::remove_dir_all(&ws);
+}

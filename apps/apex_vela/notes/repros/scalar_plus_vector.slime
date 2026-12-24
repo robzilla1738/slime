@@ -1,0 +1,2 @@
+// Expected: vec3(1.5, 1.5, 1.5) as in every shading language. `v + v` and `v * 2.0` work.
+pub fn lift(v: vec3) -> vec3 { 1.0 + v }

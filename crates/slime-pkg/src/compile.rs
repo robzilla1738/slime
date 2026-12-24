@@ -327,7 +327,8 @@ pub fn mangle_sym(pkg_name: &str, item_name: &str) -> String {
 }
 
 /// Token-aware identifier replacer that skips string literals, line comments, attributes,
-/// and `.field` / `.Variant` member accesses.
+/// `.field` / `.Variant` member accesses, and the `field:` of a struct, its literals and
+/// its patterns. The name after a range's `..` is a name like any other.
 fn replace_identifiers(
     source: &str,
     rewrites: &BTreeMap<String, String>,
@@ -337,6 +338,10 @@ fn replace_identifiers(
     let mut out = String::with_capacity(source.len() + 64);
     let mut i = 0usize;
     let mut prev_non_ws: u8 = 0;
+    // Whether `prev_non_ws` ends a range's `..`, the brackets open here, and the word before.
+    let mut after_range = false;
+    let mut open: Vec<u8> = Vec::new();
+    let mut prev_word = "";
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -428,7 +433,13 @@ fn replace_identifiers(
                 i += 1;
             }
             let ident = &source[start..i];
-            if prev_non_ws != b'.' && prev_non_ws != b'@' {
+            let rest = source[i..].trim_start();
+            let field = open.last() == Some(&b'{')
+                && rest.starts_with(':')
+                && !rest.starts_with("::")
+                && !matches!(prev_word, "let" | "mut" | "const" | "static");
+            let member = prev_non_ws == b'.' && !after_range;
+            if !member && !field && prev_non_ws != b'@' {
                 if let Some(repl) = rewrites.get(ident) {
                     out.push_str(repl);
                 } else {
@@ -438,12 +449,22 @@ fn replace_identifiers(
                 out.push_str(ident);
             }
             prev_non_ws = bytes[i - 1];
+            prev_word = ident;
             continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => open.push(b),
+            b')' | b']' | b'}' => {
+                open.pop();
+            }
+            _ => {}
         }
         let ch = source[i..].chars().next().unwrap_or('\0');
         out.push(ch);
         if !ch.is_ascii_whitespace() {
+            after_range = b == b'.' && i > 0 && bytes[i - 1] == b'.';
             prev_non_ws = b;
+            prev_word = "";
         }
         i += ch.len_utf8();
     }

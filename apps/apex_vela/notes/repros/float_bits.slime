@@ -1,0 +1,2 @@
+// Expected: some way to see a float's bits. Needed to pack a vertex, to hash, to save.
+pub fn go(v: f32) -> u32 { v.to_bits() }

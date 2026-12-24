@@ -1,0 +1,4 @@
+// Expected: [u8] for both. Arrays of two lengths can't be the two arms of an `if`,
+// even where only a slice is wanted, and there is no string to use instead.
+fn width(s: [u8]) -> u32 { s.len().to_u32() }
+pub fn go(on: bool) -> u32 { width(if on { [1u8, 2u8] } else { [1u8, 2u8, 3u8] }) }
