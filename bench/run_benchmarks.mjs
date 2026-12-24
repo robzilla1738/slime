@@ -22,7 +22,7 @@ import {
 } from "./lib/provenance.mjs";
 import { balancedBlockOrder, blockCycleLength } from "./lib/stats.mjs";
 import { summarizeRunDir } from "./summarize_run.mjs";
-import { verifyContractManifest } from "./v03/evaluate.mjs";
+import { registeredManifestSha256, verifyContractManifest } from "./v03/evaluate.mjs";
 import {
   oracleW2StableFilter,
   oracleW3Particles,
@@ -345,7 +345,6 @@ async function main() {
 
   // Verify frozen Ticket 03 contracts before running v03 suite.
   const contractManifest = verifyContractManifest(repoRoot);
-  const contractDigest = sha256File(path.join(__dirname, "v03/contracts/manifest.json"));
 
   // Enforce Ticket 01 provenance gates.
   const harness = inspectGitProvenance(repoRoot);
@@ -747,7 +746,7 @@ async function main() {
     const manifest = {
       schema_version: 4,
       contract_revision: CONTRACT_REVISION,
-      contract_manifest_sha256: contractDigest,
+      contract_manifest_sha256: registeredManifestSha256,
       contracts: contractManifest.contracts,
       trials_sha256: sha256File(trialsPath),
       git_sha: provenance.git.git_rev,

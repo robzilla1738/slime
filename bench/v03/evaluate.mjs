@@ -21,15 +21,13 @@ function sha256File(p) {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-/**
- * Verifies every frozen contract and dev fixture digest listed in `bench/v03/contracts/manifest.json`.
- */
-export function verifyContractManifest(repoRoot) {
-  const manifestPath = path.join(repoRoot, "bench", "v03", "contracts", "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new EvaluationError("CONTRACT_MISSING", `missing contract manifest at ${manifestPath}`);
-  }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+// Registered bytes at 65d3a2b. Updating this pin requires a new revision
+// and fresh baselines. The fixture generator must never rewrite this value.
+export const registeredManifestSha256 =
+  "2e444b5c53ddaf34ac504ceecf8a16ac98b08db2262ff88869755cee241d9162";
+
+export function parseRegisteredManifest(bytes) {
+  const manifest = JSON.parse(bytes);
   for (const id of ["W1", "W2", "W3", "W4", "W5", "W6", "W10"]) {
     if (!manifest.contracts?.[id]) {
       throw new EvaluationError("CONTRACT_MISSING", `missing registered workload ${id}`);
@@ -40,6 +38,25 @@ export function verifyContractManifest(repoRoot) {
       throw new EvaluationError("FIXTURE_MISSING", `missing registered fixture ${id}`);
     }
   }
+  // Reject changes to the protocol, fixture identities or re-generated file
+  // digests before trusting any manifest-supplied paths.
+  const actual = crypto.createHash("sha256").update(bytes).digest("hex");
+  if (actual !== registeredManifestSha256) {
+    throw new EvaluationError("CONTRACT_TAMPERED",
+      `manifest differs from the registered v0.3-contract-1 bytes (got ${actual})`);
+  }
+  return manifest;
+}
+
+/**
+ * Verifies every frozen contract and dev fixture digest listed in `bench/v03/contracts/manifest.json`.
+ */
+export function verifyContractManifest(repoRoot) {
+  const manifestPath = path.join(repoRoot, "bench", "v03", "contracts", "manifest.json");
+  if (!fs.existsSync(manifestPath)) {
+    throw new EvaluationError("CONTRACT_MISSING", `missing contract manifest at ${manifestPath}`);
+  }
+  const manifest = parseRegisteredManifest(fs.readFileSync(manifestPath));
   for (const [wid, entry] of Object.entries(manifest.contracts ?? {})) {
     const fp = path.join(repoRoot, entry.file);
     if (!fs.existsSync(fp)) {

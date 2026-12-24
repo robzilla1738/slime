@@ -61,10 +61,23 @@ try {
     [m => delete m.public_dev_fixtures.expected_oracles, "FIXTURE_MISSING"],
     [m => { m.contracts.W2 = m.contracts.W3; }, "CONTRACT_TAMPERED"],
     [m => { m.contract_revision = "wrong"; }, "CONTRACT_TAMPERED"],
+    [m => { m.statistical_protocol.formal_min_blocks = 1; }, "CONTRACT_TAMPERED"],
+    [m => { m.public_dev_fixtures.w1_sample = m.public_dev_fixtures.w6_graphs; }, "CONTRACT_TAMPERED"],
+    [m => {
+      // Simulate accidental re-registration after editing a contract. All
+      // individual file digests match, but the revision was never advanced.
+      const entry = m.contracts.W3;
+      const file = path.join(scratch, entry.file);
+      const w3 = JSON.parse(fs.readFileSync(file, "utf8"));
+      w3.required_features.pop();
+      const bytes = JSON.stringify(w3);
+      fs.writeFileSync(file, bytes);
+      entry.sha256 = createHash("sha256").update(bytes).digest("hex");
+    }, "CONTRACT_TAMPERED"],
   ]) {
     const changed = structuredClone(manifest);
     mutate(changed);
-    fs.writeFileSync(path.join(dir, "contracts/manifest.json"), JSON.stringify(changed));
+    fs.writeFileSync(path.join(dir, "contracts/manifest.json"), JSON.stringify(changed, null, 2) + "\n");
     assert.throws(() => verifyContractManifest(scratch), { code });
   }
 } finally {
