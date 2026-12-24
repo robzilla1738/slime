@@ -1,0 +1,23 @@
+{
+  "contract_revision": "v0.3-contract-2",
+  "workload_id": "W9",
+  "name": "Ship the complete offline Lens GUI",
+  "primary_metric": "total_delivered_bytes_per_platform",
+  "direction": "lower_is_better",
+  "practical_margin": 0.25,
+  "platforms": ["linux_x86_64_x11", "offline_web"],
+  "platform_rule": "each_platform_must_pass_separately_without_bootstrapping",
+  "budget_bytes_exclusive": 1000000,
+  "required_features": [
+    "network_disabled_local_chunked_jsonl",
+    "valid_malformed_non_ascii_empty_and_very_long_records",
+    "visible_error_locations",
+    "severity_and_component_filters",
+    "time_histogram_and_spike_selection",
+    "virtualized_rows_keyboard_navigation_and_clipboard",
+    "equivalent_font_coverage_and_interaction",
+    "independent_oracle_row_ids_bins_and_exact_export_bytes",
+    "include_private_libraries_fonts_assets_and_shaders_once",
+    "list_system_dependencies_and_report_rss_separately"
+  ]
+}

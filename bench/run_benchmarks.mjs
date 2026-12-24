@@ -17,6 +17,7 @@ import {
   collectHostEnvironment,
   sha256File,
   inspectGitProvenance,
+  prepareRunDirectory,
   ProvenanceError,
   resolveAndVerifySlimeCli,
 } from "./lib/provenance.mjs";
@@ -33,7 +34,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
-const CONTRACT_REVISION = "v0.3-contract-1";
+
 
 function parseCliArgs(argv) {
   const opts = {
@@ -264,7 +265,7 @@ function runBalancedWorkload({
       }
       trialStream.write(
         `${JSON.stringify({
-          contract_revision: CONTRACT_REVISION,
+          contract_revision: meta.contract_revision,
           run_id: meta.run_id,
           host_id: meta.host_id,
           workload_id: workloadId,
@@ -311,7 +312,7 @@ function runBalancedWorkload({
           if (r === 0) continue; // Checked warm-up in this process.
           trialStream.write(
             `${JSON.stringify({
-              contract_revision: CONTRACT_REVISION,
+              contract_revision: meta.contract_revision,
               run_id: meta.run_id,
               host_id: meta.host_id,
               workload_id: workloadId,
@@ -354,8 +355,14 @@ async function main() {
   if (harness.git_dirty && (opts.publish || !opts.allowDirty)) {
     throw new ProvenanceError("DIRTY_WORKTREE", "benchmark harness has uncommitted inputs");
   }
+  const tsStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const outDir = prepareRunDirectory(
+    opts.outDir ?? path.join(os.tmpdir(), "slime_v03_runs", tsStamp),
+    [repoRoot, opts.compilerRoot],
+  );
   const provenance = resolveAndVerifySlimeCli(opts.compilerRoot, {
     profile: opts.profile,
+    outputDir: outDir,
     rebuild: opts.rebuild,
     slimeBin: opts.slimeBin,
     expectedRev: opts.expectedRev,
@@ -367,36 +374,15 @@ async function main() {
 
   provenance.harness = harness;
   const host = collectHostEnvironment(opts.compilerRoot);
-  const tsStamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
   const runId = `${tsStamp}-${provenance.git.git_rev_short}`;
-
-  // Output lives OUTSIDE the source tree by default (never mutates bench/results.json!).
-  const outDir = opts.outDir
-    ? path.resolve(opts.outDir)
-    : path.join(os.tmpdir(), "slime_v03_runs", runId);
-
-  // Stage trials outside both trees. --archive copies completed evidence afterwards.
-  const insideRepo = [repoRoot, opts.compilerRoot].some((root) => {
-    const rel = path.relative(root, outDir);
-    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-  });
-  if (insideRepo) {
-    throw new ProvenanceError(
-      "UNPUBLISHABLE_IN_TREE",
-      `refusing to write ordinary benchmark output inside source tree (${outDir}); use /tmp/slime_v03_runs/...`,
-    );
-  }
-  fs.mkdirSync(outDir, { recursive: true });
-
-  if (fs.readdirSync(outDir).length) throw new Error(`output directory is not empty: ${outDir}`);
   const buildTmp = fs.mkdtempSync(path.join(os.tmpdir(), "slime_bench_build_"));
   const invocations = [];
   const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on"];
-  const clangBaseFlags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"];
+  const clangBaseFlags = ["-std=c11", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"];
   const trialsPath = path.join(outDir, "trials.jsonl");
   const trialStream = fs.createWriteStream(trialsPath, { encoding: "utf8" });
 
-  const meta = { run_id: runId, host_id: host.host_id };
+  const meta = { contract_revision: contractManifest.contract_revision, run_id: runId, host_id: host.host_id };
   let jitDsp = null;
 
   try {
@@ -738,6 +724,9 @@ async function main() {
     await finished(trialStream);
     // Reject changes during compilation or timing, including a checkout switch.
     if (opts.publish) {
+      if (sha256File(provenance.cli.path) !== provenance.cli.sha256) {
+        throw new ProvenanceError("CHECKSUM_MISMATCH", "compiler binary changed during measurement");
+      }
       for (const [root, before] of [[repoRoot, harness], [opts.compilerRoot, provenance.git]]) {
         const after = inspectGitProvenance(root);
         if (after.git_dirty || after.git_rev !== before.git_rev) {
@@ -747,7 +736,7 @@ async function main() {
     }
     const manifest = {
       schema_version: 4,
-      contract_revision: CONTRACT_REVISION,
+      contract_revision: meta.contract_revision,
       contract_manifest_sha256: registeredManifestSha256,
       contracts: contractManifest.contracts,
       trials_sha256: sha256File(trialsPath),
@@ -769,11 +758,9 @@ async function main() {
       timestamp_utc: new Date().toISOString(),
       suite: opts.suite,
       publishable: provenance.publishable,
-      run_class: opts.publish
-        ? opts.blocks >= 30
-          ? "formal_publication"
-          : "clean_verified"
-        : "dev_scratch",
+      // The runner consumes public fixtures even when provenance is verified.
+      input_class: "public_development",
+      run_class: opts.publish ? "clean_verified" : "dev_scratch",
       provenance,
       host,
       config: {
@@ -812,8 +799,10 @@ async function main() {
       "runs",
       provenance.git.git_rev_short,
       host.host_id,
+      runId,
     );
-    fs.mkdirSync(archiveDir, { recursive: true });
+    fs.mkdirSync(path.dirname(archiveDir), { recursive: true });
+    fs.mkdirSync(archiveDir);
     for (const fname of ["manifest.json", "trials.jsonl", "summary.json"]) {
       fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
     }

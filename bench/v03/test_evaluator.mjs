@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createDraw, verifyDraw } from "./reviewer_draw.mjs";
 import { developmentSeedPolicy } from "./verify_dev_seeds.mjs";
 import { developmentGraphs } from "./fixtures/w6_development.mjs";
 import { evaluateSubmission, verifyContractManifest } from "./evaluate.mjs";
@@ -30,8 +31,8 @@ const repoRoot = path.resolve(__dirname, "..", "..");
 
 // 0. Verify frozen contract manifest SHA-256 digests.
 const manifest = verifyContractManifest(repoRoot);
-assert.equal(manifest.contract_revision, "v0.3-contract-1");
-assert.equal(Object.keys(manifest.contracts).length, 7);
+assert.equal(manifest.contract_revision, "v0.3-contract-2");
+assert.equal(Object.keys(manifest.contracts).length, 10);
 
 // Missing entries must fail even if the remaining file digests match.
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "slime-contract-"));
@@ -58,6 +59,8 @@ try {
   }
   assert.deepEqual(verifyContractManifest(scratch), manifest);
   for (const [mutate, code] of [
+    [m => delete m.contracts.W9, "CONTRACT_MISSING"],
+    [m => { m.tuning_person_minutes_per_ecosystem_per_workload++; }, "CONTRACT_TAMPERED"],
     [m => delete m.contracts.W2, "CONTRACT_MISSING"],
     [m => delete m.public_dev_fixtures.expected_oracles, "FIXTURE_MISSING"],
     [m => { m.contracts.W2 = m.contracts.W3; }, "CONTRACT_TAMPERED"],
@@ -92,13 +95,42 @@ const expectedDev = JSON.parse(
   fs.readFileSync(path.join(repoRoot, manifest.public_dev_fixtures.expected_oracles.file), "utf8"),
 );
 
-// The preview is already in the registered fixture. Keep those values out
-// of development runs even if the seed belongs to a different workload.
+// Retire every exposed seed. Newly drawn inputs must also fail the development allowlist.
+assert.ok(!("held_out_eval_seeds_preview" in expectedDev));
+const digestDraw = bytes => createHash("sha256").update(bytes).digest("hex");
+const draw = createDraw();
+const seeds = verifyDraw(draw, digestDraw(draw));
+assert.equal(Object.keys(seeds).length, 7);
+assert.throws(() => verifyDraw(draw + " ", digestDraw(draw)), /commitment/);
+for (const invalid of [0, 2 ** 32, 0.5, "1", 1234567, manifest.evaluation.retired_public_seeds[0], seeds.W4[0]]) {
+  const changed = JSON.parse(draw);
+  changed.seeds.W2[0] = invalid;
+  const bytes = JSON.stringify(changed);
+  assert.throws(() => verifyDraw(bytes, digestDraw(bytes)), /seed/);
+}
 const policy = developmentSeedPolicy();
 const checkParticleSeed = seed => policy.check({ workload_id: "W3_particles", seed });
 for (const seed of w3Contract.public_dev_seeds) checkParticleSeed(seed);
-for (const seed of Object.values(expectedDev.held_out_eval_seeds_preview)) {
+for (const seed of manifest.evaluation.retired_public_seeds) {
   assert.throws(() => checkParticleSeed(seed), /evaluation seed in development run/);
+}
+for (const seed of Object.values(seeds).flat()) {
+  assert.throws(() => checkParticleSeed(seed), /outside public workload/);
+}
+
+function evidence(id) {
+  const contract = JSON.parse(fs.readFileSync(path.join(repoRoot, manifest.contracts[id].file)));
+  return { contract, declaredFeatures: contract.required_features, oracleChecks: [{ expected: 1, observed: 1 }] };
+}
+const clients = evidence("W8");
+assert.equal(evaluateSubmission(clients).passed, false);
+clients.clientChecks = clients.contract.required_clients.map(name => ({ name, passed: true }));
+assert.equal(evaluateSubmission(clients).passed, true);
+for (const platform of evidence("W9").contract.platforms) {
+  for (const bytes of [0, 999999, 1000000]) {
+    const byteLedger = { platform, reported_total_bytes: bytes, items: [{ id: "app", bytes }] };
+    assert.equal(evaluateSubmission({ ...evidence("W9"), byteLedger }).passed, bytes === 999999);
+  }
 }
 assert.throws(() => checkParticleSeed(424242), /outside public workload/);
 assert.throws(() => checkParticleSeed("1234567"), /malformed seed/);
@@ -308,7 +340,7 @@ const graphs = [...developmentGraphs()];
 assert.equal(graphs.length, 10);
 const serialized = graphs.map(g => JSON.stringify(g) + "\n").join("");
 assert.equal(createHash("sha256").update(serialized).digest("hex"),
-  "e5a52f1026ad145ed5bb2206bf8550e3ed93c2f14f439c13604969d22e01e9d8",
+  "7b2de200a7a4b11804e20ddde0d11c770f8cbc26b81af206b4ae1b58514c391c",
   "full development graph payloads changed");
 assert.deepEqual(new Set(graphs.map(g => g.seed)), new Set([66001, 66002]));
 const sizes = { sparse_random: 200, dense_grid: 256, disconnected: 120, equal_cost_ties: 100, overflow_edge: 64 };

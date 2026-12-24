@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-1",
+  "contract_revision": "v0.3-contract-2",
   "workload_id": "W6",
   "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
   "primary_metric": "elapsed_ns_geomean_across_5_graph_families",
@@ -29,6 +29,6 @@
   ],
   "public_dev_fixtures": "bench/v03/fixtures/w6_dev_graphs.json",
   "public_dev_seeds": [66001, 66002],
-  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W6')",
+  "evaluation_seeds": "reviewer_draw",
   "oracle": "bench/v03/oracles/oracles.mjs#oracleW6Dijkstra"
 }

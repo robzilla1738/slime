@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseTrialsJsonl } from "../summarize_run.mjs";
 import { verifyContractManifest } from "./evaluate.mjs";
-import { deriveHeldOutSeed } from "./oracles/oracles.mjs";
+
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -27,20 +27,12 @@ const workloads = new Map([
 export function developmentSeedPolicy() {
   const registration = verifyContractManifest(root);
   const revision = registration.contract_revision;
-  const fixture = read(path.join(root, registration.public_dev_fixtures.expected_oracles.file));
-  const preview = fixture.held_out_eval_seeds_preview;
-  const ids = Object.keys(registration.contracts);
-  assert.deepEqual(Object.keys(preview).sort(), [...ids].sort());
-  const reserved = new Set();
+  const reserved = new Set(registration.evaluation.retired_public_seeds);
   const allowed = new Map();
-  for (const id of ids) {
-    const seed = deriveHeldOutSeed(revision, id);
-    assert.ok(preview[id] === seed, "evaluation seed derivation mismatch");
-    reserved.add(seed);
-    const contract = read(path.join(root, registration.contracts[id].file));
+  for (const [id, entry] of Object.entries(registration.contracts)) {
+    const contract = read(path.join(root, entry.file));
     allowed.set(id, new Set(contract.public_dev_seeds ?? []));
   }
-  assert.equal(reserved.size, ids.length, "evaluation seed collision");
   for (const seeds of allowed.values()) {
     for (const seed of seeds) assert.ok(!reserved.has(seed), "development and evaluation seeds overlap");
   }
@@ -56,7 +48,7 @@ export function developmentSeedPolicy() {
 
 export function auditRun(dir, policy) {
   const manifest = read(path.join(dir, "manifest.json"));
-  assert.equal(manifest.run_class, "dev_scratch");
+  assert.ok(["dev_scratch", "clean_verified"].includes(manifest.run_class));
   assert.equal(manifest.contract_revision, policy.revision);
   assert.ok([3, 4].includes(manifest.schema_version), "unsupported trial schema");
   const raw = fs.readFileSync(path.join(dir, "trials.jsonl"));

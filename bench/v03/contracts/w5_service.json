@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-1",
+  "contract_revision": "v0.3-contract-2",
   "workload_id": "W5",
   "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
   "primary_metric": "seconds_per_successful_committed_request",
@@ -23,5 +23,5 @@
   ],
   "sampling_unit": "independent_steady_state_run",
   "public_dev_seeds": [55001, 55002],
-  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W5')"
+  "evaluation_seeds": "reviewer_draw"
 }

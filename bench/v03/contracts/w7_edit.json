@@ -1,0 +1,22 @@
+{
+  "contract_revision": "v0.3-contract-2",
+  "workload_id": "W7",
+  "name": "Repair a consumer after an unfamiliar dependency change",
+  "primary_metric": "monotonic_ns_from_dependency_write_to_passing_hidden_consumer_test",
+  "direction": "lower_is_better",
+  "practical_margin": 0.30,
+  "projects": ["slime_importer_with_order_policy", "lens_cli_with_lens_core"],
+  "project_rule": "meet_margin_on_each_project_separately",
+  "line_count_strata": [1000, 10000, 50000],
+  "required_features": [
+    "matching_cold_and_incremental_diagnostics_and_locations",
+    "api_break_and_repair",
+    "private_body_change_observed_by_consumer",
+    "independent_hidden_consumer_test",
+    "unchanged_result_after_revert",
+    "cold_start_separate_from_warm_loop"
+  ],
+  "p95_limits_ms_exclusive": {"diagnostics": 50, "body_swap": 20, "save_to_visible": 100},
+  "sampling_unit": "balanced_block",
+  "human_claims_from_scripted_runs": false
+}

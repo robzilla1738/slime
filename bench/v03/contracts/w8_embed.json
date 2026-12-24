@@ -1,0 +1,24 @@
+{
+  "contract_revision": "v0.3-contract-2",
+  "workload_id": "W8",
+  "name": "Embed the Lens parser from a release archive",
+  "primary_metric": "capped_seconds_from_task_start_to_first_hidden_pass_in_all_clients",
+  "direction": "lower_is_better",
+  "practical_margin": 0.25,
+  "completion_rate_must_not_decrease": true,
+  "sampling_unit": "participant",
+  "timeout_and_failure_seconds": 2700,
+  "required_clients": ["C11", "C++17", "TypeScript/WASM"],
+  "required_features": [
+    "no_ui_dependency",
+    "empty_and_non_ascii_inputs",
+    "invalid_utf8_and_invalid_digits",
+    "checked_lengths_and_capacity",
+    "typed_errors_without_foreign_unwind",
+    "explicit_buffer_ownership_and_destruction",
+    "asan_and_ubsan_clean_native_clients",
+    "refresh_views_after_wasm_memory_growth",
+    "independent_hidden_parser_and_selection_results"
+  ],
+  "human_claims_from_scripted_runs": false
+}

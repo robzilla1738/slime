@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-1",
+  "contract_revision": "v0.3-contract-2",
   "workload_id": "W4",
   "name": "Parse, decide, and aggregate orders (split kernel + legacy continuity)",
   "primary_metric": "seconds_per_100k_decisions",
@@ -27,7 +27,7 @@
   ],
   "arms": ["slime_native", "rust_native"],
   "public_dev_seeds": [314159, 271828],
-  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W4')",
+  "evaluation_seeds": "reviewer_draw",
   "timing_boundaries": {
     "decision_kernel_only": "pre-generated order batch, decision + checked aggregation loop only (zero RNG)",
     "combined_legacy": "v0.2-compatible inline RNG + decision + checked totals"

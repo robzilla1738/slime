@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-1",
+  "contract_revision": "v0.3-contract-2",
   "workload_id": "W1",
   "name": "Stream and filter 1 GiB JSONL log",
   "primary_metric": "seconds_per_gib_useful_input",
@@ -30,7 +30,7 @@
     "min_level": 2,
     "bucket_ms": 1000
   },
-  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W1')",
+  "evaluation_seeds": "reviewer_draw",
   "timing_boundaries": {
     "measured_window": "process_start_to_flush_complete",
     "target_input_bytes": 1073741824

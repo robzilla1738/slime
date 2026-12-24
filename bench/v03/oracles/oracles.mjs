@@ -1,19 +1,10 @@
-// Independent slow reference oracles for Slime v0.3 Frozen Contracts (`v0.3-contract-1`).
+// Independent slow reference oracles for Slime v0.3 comparison contracts.
 // Written in plain JS with IEEE-754 Math.fround / BigInt checked math and textbook
 // reference slot tables — zero shared code with Slime or Rust implementations.
 
 import crypto from "node:crypto";
 
 const f32 = Math.fround;
-
-export function deriveHeldOutSeed(contractRevision, workloadId) {
-  const digest = crypto
-    .createHash("sha256")
-    .update(`slime-v0.3-heldout:${contractRevision}:${workloadId}`, "utf8")
-    .digest();
-  const v = digest.readUInt32LE(0);
-  return v === 0 ? 1 : v;
-}
 
 export function xorshift32(state) {
   let s = state >>> 0;
@@ -51,7 +42,7 @@ function foldParticleChecksum(chk, px, py, vx, vy, life) {
 }
 
 /**
- * Independent slow oracle for W3 · Dense Particles (`v0.3-contract-1`).
+ * Independent slow oracle for W3 · Dense Particles.
  */
 export function oracleW3Particles(n, ticks, seed) {
   let rng = (seed >>> 0) === 0 ? 2463534242 : seed >>> 0;
@@ -132,7 +123,7 @@ function shouldSurviveW2(i, survivalPct, pattern, draw) {
 }
 
 /**
- * Independent slow slot-table oracle for W2 · Stable Table Filtering (`v0.3-contract-1`).
+ * Independent slow slot-table oracle for W2 · Stable Table Filtering.
  * Tracks exact predicate call count (must be strictly 1 per input row), exact survivor
  * insertion order, updated fields, and every live/stale generational handle.
  */
@@ -223,7 +214,7 @@ export function oracleW2StableFilter(n, survivalPct, pattern, seed) {
 }
 
 /**
- * Independent slow BigInt checked-arithmetic oracle for W4 · Order Policy (`v0.3-contract-1`).
+ * Independent slow BigInt checked-arithmetic oracle for W4 · Order Policy.
  */
 export function oracleW4OrderPolicy(n, skewed, seed) {
   let rng = (seed >>> 0) === 0 ? 2463534242 : seed >>> 0;

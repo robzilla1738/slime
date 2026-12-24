@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-1",
+  "contract_revision": "v0.3-contract-2",
   "workload_id": "W2",
   "name": "Stable table filtering with in-place updates",
   "primary_metric": "ns_per_input_row_two_stage_geomean_across_7_survival_fractions",
@@ -43,7 +43,7 @@
   },
   "default_n": 50000,
   "public_dev_seeds": [424242, 77777],
-  "held_out_eval_seed_formula": "sha256('slime-v0.3-heldout:v0.3-contract-1:W2')",
+  "evaluation_seeds": "reviewer_draw",
   "timing_boundaries": {
     "combined": "table_alloc + init + retain_mut + full_field_checksum + teardown",
     "setup": "table_alloc + init only",

@@ -16,6 +16,22 @@ export class ProvenanceError extends Error {
   }
 }
 
+export function prepareRunDirectory(requested, sourceRoots) {
+  // Resolve the existing ancestor first, including symlinks above missing directories.
+  let ancestor = path.resolve(requested);
+  while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
+  const outDir = path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, path.resolve(requested)));
+  for (const root of sourceRoots) {
+    const relative = path.relative(fs.realpathSync(root), outDir);
+    if (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      throw new ProvenanceError("UNPUBLISHABLE_IN_TREE", `benchmark output inside source tree: ${outDir}`);
+    }
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  if (fs.readdirSync(outDir).length) throw new Error(`output directory is not empty: ${outDir}`);
+  return outDir;
+}
+
 export function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
   hash.update(fs.readFileSync(filePath));
@@ -117,13 +133,14 @@ export function sidecarPathForBin(binPath) {
  * Builds `slime` from source via `cargo build [--release] -p slime-cli --message-format=json`
  * and resolves the exact executable from Cargo's JSON build messages.
  */
-export function buildSlimeCliFromSource(repoRoot, { profile = "release", gitInfo }) {
+export function buildSlimeCliFromSource(repoRoot, { profile = "release", gitInfo, targetDir }) {
   const args = ["build", "--locked", "-p", "slime-cli", "--message-format=json"];
   if (profile === "release") {
     args.push("--release");
   } else if (profile !== "debug") {
     throw new ProvenanceError("INVALID_PROFILE", `unsupported build profile '${profile}'`);
   }
+  if (targetDir) args.push("--target-dir", targetDir);
   const res = spawnSync("cargo", args, {
     cwd: repoRoot,
     encoding: "utf8",
@@ -216,6 +233,7 @@ export function resolveAndVerifySlimeCli(
     expectedSha256 = null,
     publish = false,
     allowDirty = false,
+    outputDir = null,
   } = {},
 ) {
   const gitInfo = inspectGitProvenance(repoRoot);
@@ -260,7 +278,9 @@ export function resolveAndVerifySlimeCli(
 
   let cliInfo;
   if (rebuild && !slimeBin) {
-    cliInfo = buildSlimeCliFromSource(repoRoot, { profile, gitInfo });
+    // A fresh Cargo target prevents an incremental cache from supplying a stale executable.
+    const targetDir = publish ? fs.mkdtempSync(path.join(outputDir ?? os.tmpdir(), "compiler-")) : null;
+    cliInfo = buildSlimeCliFromSource(repoRoot, { profile, gitInfo, targetDir });
   } else {
     const candidate = slimeBin
       ? path.resolve(repoRoot, slimeBin)
@@ -349,6 +369,9 @@ export function resolveAndVerifySlimeCli(
     );
   }
 
+  if (publish && !cliInfo.rebuilt) {
+    throw new ProvenanceError("REBUILD_REQUIRED", "publication requires a fresh locked Cargo build");
+  }
   const publishable = publish && !gitInfo.git_dirty && !cliInfo.stale;
   return {
     git: gitInfo,

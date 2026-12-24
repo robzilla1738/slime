@@ -1,7 +1,22 @@
 {
   "schema_version": 1,
-  "contract_revision": "v0.3-contract-1",
-  "frozen_status": "frozen_prior_to_tickets_05_07",
+  "contract_revision": "v0.3-contract-2",
+  "frozen_status": "pending_independent_approval",
+  "tuning_person_minutes_per_ecosystem_per_workload": 480,
+  "evaluation": {
+    "seeds_per_seeded_workload": 2,
+    "retired_public_seeds": [
+      2692399098,
+      3457802320,
+      4022679434,
+      3603175828,
+      3837000408,
+      2169787447,
+      2348501487
+    ],
+    "commitment": "sha256_of_reviewer_draw_file_before_tuning",
+    "reveal": "after_pinning_every_primary_binary_and_tuning_log"
+  },
   "methodology_doc": "docs/v0.3-method.md",
   "byte_accounting_unit": "decimal_bytes (1 MB = 1,000,000 B; count embedded resources once)",
   "statistical_protocol": {
@@ -23,37 +38,52 @@
     "W1": {
       "file": "bench/v03/contracts/w1_stream_log.json",
       "name": "Stream and filter 1 GiB JSONL log",
-      "sha256": "f07dd87965c57a5ac5a5f806c20ab9b913463a113cdefcfde022e687dfc46840"
+      "sha256": "b0a4d4bfc143f548c9afe8a830b00cef8bf376870d6143816ab4745d02d3071a"
     },
     "W2": {
       "file": "bench/v03/contracts/w2_stable_filter.json",
       "name": "Stable table filtering with in-place updates",
-      "sha256": "18b11a8e78c202dbe2705e5416d569780b0e278fd24b3c510676f3662d49fbca"
+      "sha256": "04ad56080db8647b1609dceb4f65b027af8639da8fd389a1739f88339a9dbf59"
     },
     "W3": {
       "file": "bench/v03/contracts/w3_particles.json",
       "name": "Dense particle physics (100k x 40 updates + SIMD/cache/phase strata)",
-      "sha256": "51b2ba07420f129b78437e2e9ebc2fa51ce642e852edbc5d0c55c3f89f4bb593"
+      "sha256": "9f507f2a906c2652ce0cb28899cf4c3d8fa3627306a52b44b13055864957969f"
     },
     "W4": {
       "file": "bench/v03/contracts/w4_order_policy.json",
       "name": "Parse, decide, and aggregate orders (split kernel + legacy continuity)",
-      "sha256": "41b5fc2beba93e9bce9cadce4a431c41fe5b8b33ac2cb84aab375be8fc39c4c3"
+      "sha256": "657c47ace2aba435742c8c1a157f8d49af828b2db977a380a64a097b8f526a86"
     },
     "W5": {
       "file": "bench/v03/contracts/w5_service.json",
       "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
-      "sha256": "2d6bc86e40f3f9be0906ef0d9a9a03a27f02ba9ca51cfc2f76fca5c1420927fe"
+      "sha256": "80552184703cce0bc5f3b2348eef3cd6e1edc09fa44019ce119c04577e22ec94"
     },
     "W6": {
       "file": "bench/v03/contracts/w6_graph_pq.json",
       "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
-      "sha256": "4c31e23d0b0ea85e50ea70c6063bce180615b7747cf0a2094c79c44da423c231"
+      "sha256": "c2ffa8f50a0866d29778bb649f2c4b07ecf164900c955cd8ab1a01bcc82148bf"
+    },
+    "W7": {
+      "file": "bench/v03/contracts/w7_edit.json",
+      "name": "Repair a consumer after an unfamiliar dependency change",
+      "sha256": "ac0de5b1e55c14890f307647d515dc82352c861a8a526305ebd05e2b82f892b9"
+    },
+    "W8": {
+      "file": "bench/v03/contracts/w8_embed.json",
+      "name": "Embed the Lens parser from a release archive",
+      "sha256": "c73fd2499d9ac498dce755f26e283a0c91b2655d5a23446a13c03aa83adcb45d"
+    },
+    "W9": {
+      "file": "bench/v03/contracts/w9_lens.json",
+      "name": "Ship the complete offline Lens GUI",
+      "sha256": "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5"
     },
     "W10": {
       "file": "bench/v03/contracts/w10_dsp.json",
       "name": "Real-time 48 kHz 4-voice polyphonic DSP under load",
-      "sha256": "a9dd7af924cf59b6733eac5c9ab9647e5c37381ce38ef8b640111d6ce40b217c"
+      "sha256": "ef688c1bc5d4f963ddebae384370e75a5483e88cf9ea4f5a4867d2f95c7d507b"
     }
   },
   "public_dev_fixtures": {
@@ -63,11 +93,11 @@
     },
     "w6_graphs": {
       "file": "bench/v03/fixtures/w6_dev_graphs.json",
-      "sha256": "80e780269cb4888db76870096f41b7cc90a5498049b08ca57f08df7c751e9bb0"
+      "sha256": "109926b6e71b9c54e946e589be883709e2e2c368dcb3030aa63460098da7490b"
     },
     "expected_oracles": {
       "file": "bench/v03/fixtures/expected_dev_oracles.json",
-      "sha256": "30cf5dcaf131391b5cb668bda370f072a14c69fd1579afb7184aeed3fad0fbf9"
+      "sha256": "f155d0535216dbfa4021a9ce390301f91f0099d4f0c2ca0358b8f0417f28e890"
     }
   }
 }

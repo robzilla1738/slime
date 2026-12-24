@@ -22,6 +22,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   inspectGitProvenance,
+  prepareRunDirectory,
   ProvenanceError,
   resolveAndVerifySlimeCli,
   sha256File,
@@ -222,16 +223,28 @@ try {
   };
   writeSidecar();
 
-  // Baseline valid clean verification MUST pass!
+  const source = path.join(tmpRepo, "crates");
+  fs.symlinkSync(source, path.join(binDir, "source"));
+  expectProvenanceError(
+    () => prepareRunDirectory(path.join(binDir, "source", "missing", "run"), [source]),
+    "UNPUBLISHABLE_IN_TREE", "symlink into source tree",
+  );
+  assert.ok(!fs.existsSync(path.join(source, "missing")));
+
+  // Even a self-consistent sidecar cannot replace a fresh publication build.
   const okProv = resolveAndVerifySlimeCli(tmpRepo, {
     profile: "release",
     rebuild: false,
     slimeBin: fakeBin,
     expectedRev: cleanGit2.git_rev,
     expectedSha256: binSha,
-    publish: true,
   });
-  assert.equal(okProv.publishable, true);
+  assert.equal(okProv.publishable, false);
+  assert.equal(okProv.cli.stale, false);
+  expectProvenanceError(
+    () => resolveAndVerifySlimeCli(tmpRepo, { slimeBin: fakeBin, publish: true }),
+    "REBUILD_REQUIRED", "valid sidecar without fresh build",
+  );
   assert.equal(okProv.cli.sha256, binSha);
 
   // Restoring the working tree cannot make a dirty binary publishable.

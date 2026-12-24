@@ -21,14 +21,14 @@ function sha256File(p) {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-// Registered bytes at 65d3a2b. Updating this pin requires a new revision
+// Candidate revision 2. Updating this pin requires a new revision
 // and fresh baselines. The fixture generator must never rewrite this value.
 export const registeredManifestSha256 =
-  "2e444b5c53ddaf34ac504ceecf8a16ac98b08db2262ff88869755cee241d9162";
+  "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a";
 
 export function parseRegisteredManifest(bytes) {
   const manifest = JSON.parse(bytes);
-  for (const id of ["W1", "W2", "W3", "W4", "W5", "W6", "W10"]) {
+  for (const id of ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8", "W9", "W10"]) {
     if (!manifest.contracts?.[id]) {
       throw new EvaluationError("CONTRACT_MISSING", `missing registered workload ${id}`);
     }
@@ -43,7 +43,7 @@ export function parseRegisteredManifest(bytes) {
   const actual = crypto.createHash("sha256").update(bytes).digest("hex");
   if (actual !== registeredManifestSha256) {
     throw new EvaluationError("CONTRACT_TAMPERED",
-      `manifest differs from the registered v0.3-contract-1 bytes (got ${actual})`);
+      `manifest differs from the registered v0.3-contract-2 bytes (got ${actual})`);
   }
   return manifest;
 }
@@ -138,6 +138,13 @@ export function evaluateSubmission({
   }
 
   // 3. Count-once decimal byte accounting check.
+  if (contract.platforms) {
+    if (!contract.platforms.includes(byteLedger?.platform) || !byteLedger?.reported_total_bytes) {
+      failures.push({ code: "INVALID_LEDGER", message: "missing platform or empty delivery" });
+    } else if (byteLedger.reported_total_bytes >= contract.budget_bytes_exclusive) {
+      failures.push({ code: "BUDGET_EXCEEDED", message: "delivery must be strictly below the platform ceiling" });
+    }
+  }
   if (byteLedger !== null) {
     const validBytes = n => Number.isSafeInteger(n) && n >= 0;
     if (!Array.isArray(byteLedger.items) || !byteLedger.items.length ||
@@ -154,6 +161,11 @@ export function evaluateSubmission({
   }
 
   // 4. Client integration checks (C11, C++17, TS/Web, CLI).
+  for (const name of contract.required_clients ?? []) {
+    if (!clientChecks.some(client => client.name === name)) {
+      failures.push({ code: "BROKEN_CLIENT", message: `missing required client '${name}'` });
+    }
+  }
   for (const client of clientChecks) {
     if (client.passed !== true) {
       failures.push({
