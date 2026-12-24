@@ -1,0 +1,21 @@
+{
+  "schema": "w9-public-pin-1",
+  "files": [
+    {
+      "path": "bench/v03/contracts/w9_lens.json",
+      "sha256": "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5"
+    },
+    {
+      "path": "bench/v03/w9/registration.mjs",
+      "sha256": "d000fbb7c79673ae690ae77b4366d192f7f911ca5a0434c3f7d8aecacee84dd6"
+    },
+    {
+      "path": "bench/v03/w9/test_public.mjs",
+      "sha256": "6a8f6497495f0f90afc0b405f19b570b2b698ffdb330bb5049e804778546ad5c"
+    },
+    {
+      "path": "bench/v03/w9/pin.mjs",
+      "sha256": "28b2eaf5a47830ae23dc928d28a3409a0e08d357ec499db3086b6ea9517c16e5"
+    }
+  ]
+}
