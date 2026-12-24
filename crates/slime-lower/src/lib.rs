@@ -14,7 +14,7 @@ pub use app_descriptor::{
     ObserveExport, SoaColumnDesc, APP_DESCRIPTOR_ABI_VERSION,
 };
 pub use gpu_lower::lower_to_gpu;
-pub use interop_lower::lower_to_interop;
+pub use interop_lower::{inspect_type, lower_to_interop};
 pub use mir_lower::{lower_to_mir, lower_to_mir_with_profile};
 
 use slime_check::{check_module_for_target, CheckResult, PointerWidth};

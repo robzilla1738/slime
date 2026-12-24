@@ -21,6 +21,16 @@ pub fn lower_to_interop(
     hir: &HirModule,
     _check: &CheckResult,
 ) -> Result<ExportModule, Vec<Diagnostic>> {
+    lower_abi(name, hir, None)
+}
+
+/// Project one named type through the same ABI lowerer, including private types
+/// which are not reachable from any exported function.
+pub fn inspect_type(name: &str, hir: &HirModule, item: DefId) -> Result<ExportModule, Vec<Diagnostic>> {
+    lower_abi(name, hir, Some(item))
+}
+
+fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportModule, Vec<Diagnostic>> {
     let mut lower = InteropLowerer {
         hir,
         module: ExportModule::new(name),
@@ -29,6 +39,16 @@ pub fn lower_to_interop(
         diagnostics: Vec::new(),
         visiting: HashSet::new(),
     };
+
+    if let Some(id) = item {
+        if hir.structs.contains_key(&id) {
+            lower.ensure_struct_or_handle(id);
+        } else if hir.enums.contains_key(&id) {
+            lower.ensure_enum(id);
+        } else {
+            return Err(vec![Diagnostic::error("expected a record or enum")]);
+        }
+    }
 
     // Map module-level @budget(...) declarations.
     let mut budget = BudgetDecl::default();
@@ -51,7 +71,7 @@ pub fn lower_to_interop(
             .is_some_and(|f| f.attrs.export.is_some() && f.attrs.gpu_stage.is_none())
     });
 
-    for fid in fn_ids {
+    for fid in fn_ids.into_iter().filter(|_| item.is_none()) {
         let Some(f) = hir.fns.get(&fid) else {
             continue;
         };

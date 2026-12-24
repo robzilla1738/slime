@@ -97,11 +97,11 @@ impl ProjectTemplate {
                  \x20   vec4(c.rgb, clamp(c.a * alpha, 0.0, 1.0))\n\
                  }}\n\n\
                  @gpu(vertex)\n\
-                 fn vert(p: Particle, @uniform cam: Camera, @builtin(vertex_index) vi: u32) -> Varying {{\n\
-                 \x20   let offset = vec2((vi % 2u32).to_f32() - 0.5, (vi / 2u32).to_f32() - 0.5) * 4.0\n\
+                 fn vert(p: RenderInstance, @uniform cam: Camera, @builtin(vertex_index) vi: u32) -> Varying {{\n\
+                 \x20   let offset = vec2((vi % 2u32).to_f32() - 0.5, (vi / 2u32).to_f32() - 0.5) * (2.0 * p.radius)\n\
                  \x20   Varying {{\n\
                  \x20       clip_pos: cam.view_proj * vec4(p.pos + offset, 0.0, 1.0),\n\
-                 \x20       color: fade_color(p.color, clamp(p.life, 0.0, 1.0)),\n\
+                 \x20       color: p.color,\n\
                  \x20   }}\n\
                  }}\n\n\
                  @gpu(fragment)\n\
@@ -117,6 +117,7 @@ impl ProjectTemplate {
                  \x20       p.life > 0.0\n\
                  \x20   }})\n\
                  }}\n\n\
+                 {host}\n\n\
                  test \"particles advance and expire\" {{\n\
                  \x20   let mut world = GameWorld {{\n\
                  \x20       particles: table.<Particle>.with_capacity(8),\n\
@@ -130,7 +131,8 @@ impl ProjectTemplate {
                  \x20   }})\n\
                  \x20   tick(mut world, 0.5)\n\
                  \x20   assert world.particles.len() == 0\n\
-                 }}\n"
+                 }}\n",
+                host = include_str!("game_host.slime"),
             ),
             Self::Lib => format!(
                 "//! {name} — embeddable Slime library for TypeScript/WASM and C ABI.\n\n\

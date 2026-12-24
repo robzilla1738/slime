@@ -573,7 +573,9 @@ dependencies = [
  "slime-check",
  "slime-diagnostics",
  "slime-hir",
+ "slime-interop",
  "slime-lower",
+ "slime-mir",
  "slime-pkg",
  "slime-syntax",
 ]

@@ -1,0 +1,61 @@
+@copy
+pub struct RenderInstance {
+    pub pos: vec2,
+    pub radius: f32,
+    pub kind: u32,
+    pub color: vec4,
+}
+
+@export("slime_app_init")
+pub fn app_init(seed: u32) -> GameWorld {
+    let mut world = GameWorld {
+        particles: table.<Particle>.with_capacity(192),
+        camera: Camera { view_proj: mat4.identity(), time: (seed % 360u32).to_f32() },
+    }
+    for i in 0u32..96u32 {
+        let angle = i.to_f32() * 2.4
+        let speed = 18.0 + (i % 30u32).to_f32()
+        let velocity = vec2(cos(angle), sin(angle)) * speed
+        let _ = world.particles.try_insert(Particle {
+            pos: velocity * 0.02 * i.to_f32(),
+            vel: velocity,
+            life: 2.0,
+            color: vec4(0.2, 0.7 + 0.3 * cos(angle), 1.0, 1.0),
+        })
+    }
+    world
+}
+
+@no_alloc @export("slime_app_step")
+pub fn app_step(mut world: GameWorld, input: u32, dt: f32) {
+    tick(mut world, dt)
+    let t = world.camera.time
+    let mut x = 0.0
+    if (input & 1u32) != 0u32 { x = -90.0 }
+    if (input & 2u32) != 0u32 { x = 90.0 }
+    let dir = vec2(cos(t * 6.0), sin(t * 6.0))
+    let _ = world.particles.try_insert(Particle {
+        pos: vec2(x, 0.0),
+        vel: dir * 92.0,
+        life: 2.0,
+        color: vec4(0.35 + 0.3 * dir.x, 0.85, 0.8 + 0.2 * dir.y, 1.0),
+    })
+}
+
+@no_alloc @export("slime_app_render_pack")
+pub fn render_pack(world: GameWorld, mut out: [RenderInstance]) -> usize {
+    let mut n = 0usize
+    for _, p in world.particles {
+        if n == out.len() { break }
+        out[n] = RenderInstance {
+            pos: p.pos, radius: 3.0, kind: 1u32, color: fade_color(p.color, p.life),
+        }
+        n += 1
+    }
+    n
+}
+
+@export("slime_app_dispose")
+pub fn dispose(take world: GameWorld) {
+    let _ = world.camera.time
+}

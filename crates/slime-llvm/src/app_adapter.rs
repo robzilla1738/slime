@@ -165,7 +165,7 @@ pub(crate) fn emit_app_adapter(
         } else {
             w_arg
         };
-        let out_arg = if matches!(rp_params[1].ty, Type::Ref { .. }) {
+        let out_arg = if matches!(rp_params[1].ty, Type::Ref { .. }) && !crate::emit::native_slice_ref(&rp_params[1].ty, target) {
             "ptr %sl".to_string()
         } else {
             let _ = writeln!(out, "  %slv = load {}, ptr %sl", slice_lty);

@@ -657,3 +657,55 @@ fn build_help_and_test_failures_are_actionable() {
         assert!(text.contains("fail.slime:2:5") && text.contains("wrong position"), "{text}");
     }
 }
+
+#[test]
+fn cost_queries_agree_with_the_open_editor_buffer() {
+    use slime_lsp::{json::parse_json, JsonValue, LspServer};
+    let tmp = unique_tmp("cost");
+    let src = tmp.join("sample.slime");
+    let path = src.to_str().expect("path");
+    let uri = format!("file://{path}");
+    let program = r#"struct Row { flag: u8, value: u32 }
+fn create() -> u32 {
+    let mut a: Vec<u32> = Vec.new()
+    a.push(42u32)
+    a[0usize]
+}
+fn indirect() -> u32 { create() }
+@export pub fn root() -> u32 { indirect() + create() }
+"#;
+    fs::write(&src,program).expect("source");
+    let cli = |args:&[&str]| {
+        let r = run_slime(args,None);
+        assert!(r.status.success(),"{}",String::from_utf8_lossy(&r.stderr));
+        parse_json(&String::from_utf8_lossy(&r.stdout)).expect("CLI JSON")
+    };
+    let layout=cli(&["inspect","layout",path,"--type","Row","--target","web","--json"]);
+    assert_eq!(layout.get("cpu_size_bytes").and_then(JsonValue::as_u64),Some(8));
+    assert_eq!(layout.get("total_padding_bytes").and_then(JsonValue::as_u64),Some(3));
+    let effects=cli(&["query",path,"--explain-allocation","--fn","root","--json"]);
+    let chains=effects.get("chains").and_then(JsonValue::as_array).expect("chains");
+    assert!(!chains.is_empty());
+    for chain in chains {
+        let hops=chain.get("call_chain").and_then(JsonValue::as_array).expect("hops");
+        assert_eq!(hops.len(),2);
+        assert_eq!(hops[1].get("func_name").and_then(JsonValue::as_str),Some("create"));
+    }
+    let binary=tmp.join("empty.wasm");
+    fs::write(&binary,b"\0asm\x01\0\0\0").expect("minimal module");
+    let artifact=binary.to_str().expect("binary");
+    let size=cli(&["size",artifact,"--why","--source",path,"--json"]);
+    fs::write(&src,"fn changed() {}").expect("disk differs");
+    let mut server=LspServer::new();
+    server.handle_raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let text=JsonValue::String(program.to_string()).to_json_string();
+    server.handle_raw(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","version":1,"languageId":"slime","text":{text}}}}}}}"#));
+    for (method,params,expected) in [
+        ("inspectLayout",format!(r#"{{"uri":"{uri}","typeName":"Row","target":"web"}}"#),layout),
+        ("explainAllocation",format!(r#"{{"uri":"{uri}","position":{{"line":7,"character":18}}}}"#),effects),
+        ("explainSize",format!(r#"{{"binaryPath":"{artifact}","sourceUri":"{uri}"}}"#),size),
+    ]{
+        let (out,_) = server.handle_raw(&format!(r#"{{"jsonrpc":"2.0","id":2,"method":"slime/{method}","params":{params}}}"#));
+        assert_eq!(out[0].get("result"),Some(&expected),"{method}: {out:?}");
+    }
+}

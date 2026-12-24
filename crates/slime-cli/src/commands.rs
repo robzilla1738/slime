@@ -10,7 +10,7 @@ use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
 use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
-use slime_db::SlimeDb;
+use slime_db::{SlimeDb,costs::load_size_report};
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap,
@@ -18,8 +18,8 @@ use slime_diagnostics::{
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_interop::{
     build_byte_ledger, diff_size_reports, emit_slime_c_header, emit_slime_mjs_wrapper, emit_ts_declarations,
-    format_size_diff_human, parse_elf_size, parse_macho_size, parse_wasm_size, SizeChecks,
-    BudgetDecl, ByteBudget, CEmitOptions, SizeReport, TsEmitOptions,
+    format_size_diff_human, SizeChecks,
+    BudgetDecl, ByteBudget, CEmitOptions, TsEmitOptions,
 };
 use slime_interop::size_report::{
     format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
@@ -486,25 +486,6 @@ fn find_repo_bundler() -> Option<PathBuf> {
         return Some(manifest_rel);
     }
     None
-}
-
-fn load_size_report(path: &Path) -> Result<SizeReport, String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-    let label = path.display().to_string();
-    if bytes.starts_with(b"\0asm") {
-        let rep = parse_wasm_size(&bytes).map_err(|e| format!("wasm size parse failed: {e}"))?;
-        Ok(SizeReport::from_wasm(label, &rep))
-    } else if bytes.starts_with(b"\x7fELF") {
-        let rep = parse_elf_size(&bytes).map_err(|e| format!("elf size parse failed: {e}"))?;
-        Ok(SizeReport::from_elf(label, &rep))
-    } else if bytes.starts_with(&0xfeed_facfu32.to_le_bytes()) {
-        parse_macho_size(label, &bytes).map_err(|e| format!("Mach-O size parse failed: {e}"))
-    } else {
-        Err(format!(
-            "`{}` has an unsupported format (expected WebAssembly, ELF or thin 64-bit Mach-O)",
-            path.display()
-        ))
-    }
 }
 
 /// `slime new <name> [--template app|game|lib]`

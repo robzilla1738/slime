@@ -1542,8 +1542,10 @@ fn wasm32_allocator_rejects_oversized_allocation_and_overflow_guards_present() {
         ..Default::default()
     };
     let w_em = emit_module(&m, &w_opts).unwrap();
-    assert!(w_em.llvm_ir.contains("icmp ugt i64 %bytes, 4294967288"));
-    assert!(w_em.llvm_ir.contains("%dm1 = sub i32 %deficit, 1"));
+    assert!(w_em.llvm_ir.contains("icmp ugt i64 %bytes, 4294967295"));
+    assert!(w_em.llvm_ir.contains("icmp ugt i64 %end, 4294967296"));
+    assert!(w_em.llvm_ir.contains("%rounded = add i64 %end, 65535"));
+    assert!(w_em.llvm_ir.contains("%delta = sub i32 %required, %pages"));
     let wasm_path = temp_out("oom_guard.wasm");
     compile_wasm(&w_em.llvm_ir, &wasm_path, &w_opts).unwrap();
 
@@ -1552,7 +1554,7 @@ fn wasm32_allocator_rejects_oversized_allocation_and_overflow_guards_present() {
         run_wasm_export(&wasm_path, "alloc_huge", &["268435457"], true),
         Err(TrapCode::OutOfMemory as u32)
     );
-    // count = 0x0FFF_FFFF -> 0xFFFF_FFF0 bytes -> hits %too_big (4294967280 <= 4294967288, then grows/OOM) -> OutOfMemory (7)!
+    // count = 0x0FFF_FFFF -> 0xFFFF_FFF0 bytes -> the nonzero heap base pushes the end beyond 4 GiB -> OutOfMemory (7)!
     assert_eq!(
         run_wasm_export(&wasm_path, "alloc_huge", &["268435455"], true),
         Err(TrapCode::OutOfMemory as u32)

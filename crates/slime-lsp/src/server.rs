@@ -210,6 +210,13 @@ impl LspServer {
             }
             "textDocument/completion" => (self.handle_req(id, params, Self::on_completion), false),
             "textDocument/formatting" => (self.handle_req(id, params, Self::on_formatting), false),
+            "slime/inspectLayout" | "slime/explainAllocation" | "slime/explainSize" => {
+                let out = id.map(|rid| match self.cost_request(method,params) {
+                    Ok(report)=>vec![rpc_ok(rid,report)],
+                    Err(e)=>vec![rpc_error(rid,-32602,&e)],
+                }).unwrap_or_default();
+                (out,false)
+            }
             "slime/stats" => {
                 let (updates, hits, checks) = self.db.stats();
                 let res = obj([
@@ -256,7 +263,7 @@ impl LspServer {
         }
     }
 
-    fn file_id_for_uri(&self, uri: &str) -> Option<slime_diagnostics::FileId> {
+    pub(crate) fn file_id_for_uri(&self, uri: &str) -> Option<slime_diagnostics::FileId> {
         if let Some(fid) = self.db.file_id(uri) {
             return Some(fid);
         }
@@ -585,7 +592,7 @@ fn rpc_error(id: JsonValue, code: i32, message: &str) -> JsonValue {
     ])
 }
 
-fn extract_pos(val: Option<&JsonValue>) -> Option<(usize, usize)> {
+pub(crate) fn extract_pos(val: Option<&JsonValue>) -> Option<(usize, usize)> {
     let v = val?;
     let line = v.get("line")?.as_usize()?;
     let ch = v.get("character")?.as_usize()?;
@@ -742,7 +749,7 @@ fn extract_workspace_root(params: Option<&JsonValue>) -> Option<PathBuf> {
     p.get("rootPath").and_then(JsonValue::as_str).map(PathBuf::from)
 }
 
-fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path_str = if rest.starts_with("localhost/") {
         rest.strip_prefix("localhost")?

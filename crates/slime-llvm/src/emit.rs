@@ -1576,7 +1576,7 @@ fn storage_layout(m: &Module, ty: &Type, target: Target, width: Option<u32>) -> 
 
 // The descriptor is passed by value in C even for a writeable view. Only
 // its pointee is mutable. Slime code still borrows the descriptor internally.
-fn native_slice_ref(ty: &Type, target: Target) -> bool {
+pub(crate) fn native_slice_ref(ty: &Type, target: Target) -> bool {
     target == Target::Native && matches!(ty, Type::Ref { inner, .. } if inner.is_slice())
 }
 

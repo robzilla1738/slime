@@ -27,6 +27,12 @@ pub enum BuildTarget {
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Inspect a source type.
+    Layout { file:String, name:String, target:String, json:bool },
+    /// Explain reachable allocation effects.
+    Allocation { file:String, func:Option<String>, offset:Option<u32>, json:bool },
+    /// Explain artifact size.
+    Why { binary:String, source:Option<String>, target:Option<String>, json:bool },
     /// Compare two packages and recheck known consumers.
     UpgradeDiff(crate::upgrade::UpgradeArgs),
     /// Print help text.
@@ -582,6 +588,9 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
 
 fn parse_size(args: &[String]) -> Result<Command, String> {
     let mut binary = None;
+    let mut why = false;
+    let mut source = None;
+    let mut target = None;
     let mut ledger = false;
     let mut diff = None;
     let mut budget_bytes = None;
@@ -592,6 +601,9 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--why" => why=true,
+            "--source" => source=Some(next_arg(args,&mut i,"--source")?),
+            "--target" => target=Some(next_arg(args,&mut i,"--target")?),
             "--ledger" => ledger = true,
             "--diff" => diff = Some(next_arg(args, &mut i, "--diff")?),
             "--budget-bytes" => {
@@ -621,6 +633,13 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    if why {
+        if ledger || diff.is_some() || budget_bytes.is_some() || gzip_budget_bytes.is_some() || budget_kb.is_some() || gzip_budget_kb.is_some() {
+            return Err("use --why separately from ledger, diff and budget checks".into());
+        }
+        return Ok(Command::Why {binary:binary.ok_or("missing binary")?, source, target, json});
+    }
+    if source.is_some() || target.is_some() {return Err("--source and --target require --why".into());}
     Ok(Command::Size {
         binary: binary.ok_or_else(|| "missing <binary> for `slime size`".to_owned())?,
         ledger,
@@ -635,10 +654,25 @@ fn parse_size(args: &[String]) -> Result<Command, String> {
 
 fn parse_inspect(args: &[String]) -> Result<Command, String> {
     let Some(kind) = args.first() else {
-        return Err("missing inspect subcommand (expected `draw`)".to_owned());
+        return Err("missing inspect subcommand (expected `draw` or `layout`)".to_owned());
     };
+    if kind == "layout" {
+        let (mut file, mut name, mut target, mut json)=(None,None,String::from("native"),false);
+        let mut i=1;
+        while i<args.len() {
+            match args[i].as_str() {
+                "--type"=>name=Some(next_arg(args,&mut i,"--type")?),
+                "--target"=>target=next_arg(args,&mut i,"--target")?,
+                "--json"=>json=true,
+                path if !path.starts_with('-') && file.is_none()=>file=Some(path.to_owned()),
+                bad=>return Err(format!("unexpected layout argument `{bad}`")),
+            }
+            i+=1;
+        }
+        return Ok(Command::Layout{file:file.ok_or("missing file")?, name:name.ok_or("missing --type")?,target,json});
+    }
     if kind != "draw" {
-        return Err(format!("unknown inspect target `{kind}` (expected `draw`)"));
+        return Err(format!("unknown inspect target `{kind}` (expected `draw` or `layout`)"));
     }
     let mut file = None;
     let mut json = false;
@@ -665,10 +699,13 @@ fn parse_inspect(args: &[String]) -> Result<Command, String> {
 fn parse_query(args: &[String]) -> Result<Command, String> {
     let mut pos = Vec::new();
     let mut offset = None;
-    let mut json = true;
+    let mut json = false;
+    let mut func=None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--fn"=>func=Some(next_arg(args,&mut i,"--fn")?),
+            "--explain-allocation"=>pos.push("explain-allocation".to_owned()),
             "--offset" => {
                 let raw = next_arg(args, &mut i, "--offset")?;
                 let v: u32 = raw
@@ -687,11 +724,15 @@ fn parse_query(args: &[String]) -> Result<Command, String> {
     if pos.len() != 2 {
         return Err("usage: slime query <file> <diagnostics|hover|definition|symbols|completions|references|stats> [--offset N] [--json]".to_owned());
     }
+    if pos[1]=="explain-allocation" {
+        return Ok(Command::Allocation{file:pos[0].clone(),func,offset,json});
+    }
+    if func.is_some() {return Err("--fn requires explain-allocation".into());}
     Ok(Command::Query {
         file: pos[0].clone(),
         query: pos[1].clone(),
         offset,
-        json,
+        json:true,
     })
 }
 
@@ -945,6 +986,9 @@ Commands:
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff
+  size <binary> --why [--source FILE] [--target native|web] [--json]
+  inspect layout <file|pkg> --type NAME [--target native|web] [--json]
+  query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
   inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
   query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
   dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]

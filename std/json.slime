@@ -1085,10 +1085,10 @@ impl JsonParser {
         }
         let end_off = self.total_bytes
         if self.mode == MODE_NUMBER {
-            let ok = self.num_phase == NP_ZERO
-                || self.num_phase == NP_INT
-                || self.num_phase == NP_FRAC
-                || self.num_phase == NP_EXP_DIGITS
+            let ok = self.num_phase == NP_ZERO ||
+                self.num_phase == NP_INT ||
+                self.num_phase == NP_FRAC ||
+                self.num_phase == NP_EXP_DIGITS
             if !ok {
                 return self.fail(end_off, .InvalidNumber)
             }
@@ -1226,5 +1226,26 @@ test "strict json enforces nesting limit and record byte limit" {
     match parse_json_slice_events(arr, rec_lim, mut events) {
         Err(e) => { assert e.kind == .RecordTooLarge && e.offset == 3usize },
         Ok(_) => { assert false },
+    }
+}
+
+test "JSON EOF accepts only complete number phases" {
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [z; 2]
+    match parse_json_slice_events([52u8, 50u8], JsonLimits.strict_default(), mut events) {
+        Ok(n) => { assert n == 2usize && events[0].kind == 4u32 },
+        Err(_) => { assert false },
+    }
+    match parse_json_slice_events([49u8, 46u8, 53u8], JsonLimits.strict_default(), mut events) {
+        Ok(n) => { assert n == 2usize && events[0].len == 3usize },
+        Err(_) => { assert false },
+    }
+    match parse_json_slice_events([49u8, 101u8, 50u8], JsonLimits.strict_default(), mut events) {
+        Ok(n) => { assert n == 2usize && events[0].len == 3usize },
+        Err(_) => { assert false },
+    }
+    match parse_json_slice_events([49u8, 101u8], JsonLimits.strict_default(), mut events) {
+        Ok(_) => { assert false },
+        Err(e) => { assert e.kind == JsonErrorKind.InvalidNumber },
     }
 }

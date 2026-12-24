@@ -8,6 +8,7 @@
 //! - Semantic queries: `diagnostics`, `hover`, `goto_definition`, `references`,
 //!   `document_symbols`, `completions`, `affected_tests`, and `format_file`.
 
+pub mod costs;
 pub mod db;
 pub mod hash;
 pub mod index;

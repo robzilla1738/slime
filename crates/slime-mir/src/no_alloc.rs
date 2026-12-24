@@ -50,7 +50,8 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
     sites
 }
 
-fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
+/// Direct call edges (including callbacks) and unresolved indirect call spans.
+pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
     let mut direct = Vec::new();
     let mut indirect = Vec::new();
     for block in &func.blocks {
@@ -75,6 +76,56 @@ fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
     (direct, indirect)
 }
 
+/// A potential allocation, with each caller's call site and the final operation.
+#[derive(Debug, Clone)]
+pub struct AllocationPath {
+    /// Operation requiring memory or an indirect call with unknown effects.
+    pub kind: &'static str,
+    /// Ordered from the root to the site, including both endpoints.
+    pub hops: Vec<(FuncId, Span)>,
+}
+
+/// Breadth-first search shared by the verifier and cost queries.
+pub fn allocation_paths(module: &Module, root: &Function) -> Vec<AllocationPath> {
+    let mut paths = Vec::new();
+    let mut visited = HashSet::new();
+    let mut parent: HashMap<FuncId, (FuncId, Span)> = HashMap::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root.id);
+    queue.push_back(root.id);
+
+    while let Some(fid) = queue.pop_front() {
+        let Some(f) = module.functions.get(fid.index()) else {
+            continue;
+        };
+        let (direct, indirect) = callees_of(f);
+        let unknown = indirect.into_iter().map(|span| DirectAllocSite {
+            kind: "IndirectCall",
+            span,
+        });
+        for site in direct_alloc_sites(f).into_iter().chain(unknown) {
+            let mut hops = vec![(fid, site.span)];
+            let mut cur = fid;
+            while let Some(&(caller, span)) = parent.get(&cur) {
+                hops.push((caller, span));
+                cur = caller;
+            }
+            hops.reverse();
+            paths.push(AllocationPath {
+                kind: site.kind,
+                hops,
+            });
+        }
+        for (callee, span) in direct {
+            if visited.insert(callee) {
+                parent.insert(callee, (fid, span));
+                queue.push_back(callee);
+            }
+        }
+    }
+    paths
+}
+
 /// Computes the shortest transitive call-graph path from every `@no_alloc` (and `@gpu`)
 /// function to any reachable allocation site (including table growth/reserve),
 /// cleanup allocation, or unprovable indirect call.
@@ -91,71 +142,28 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
             "@no_alloc"
         };
 
-        let mut visited = HashSet::new();
-        let mut parent: HashMap<FuncId, (FuncId, Span)> = HashMap::new();
-        let mut queue = VecDeque::new();
-        visited.insert(root.id);
-        queue.push_back(root.id);
-
-        while let Some(fid) = queue.pop_front() {
-            let Some(f) = module.functions.get(fid.index()) else {
+        for site in allocation_paths(module, root) {
+            let path = site
+                .hops
+                .iter()
+                .map(|(id, _)| module.functions[id.index()].name.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let Some(&(_, span)) = site.hops.last() else {
                 continue;
             };
-            let shortest_chain = |target: FuncId| -> String {
-                let mut chain = vec![module.functions[target.index()].name.clone()];
-                let mut cur = target;
-                while let Some(&(p, _)) = parent.get(&cur) {
-                    chain.push(module.functions[p.index()].name.clone());
-                    cur = p;
-                }
-                chain.reverse();
-                chain.join(" -> ")
+            let (code, message) = if site.kind == "IndirectCall" {
+                ("E_INDIRECT_IN_NO_ALLOC", format!("{attr} function `{}` reaches indirect call via shortest path: {path} (cannot prove allocation-free)", root.name))
+            } else {
+                ("E_ALLOC_IN_NO_ALLOC",format!("{attr} function `{}` reaches `{}` via shortest path: {path} [allocates via {}]",root.name,site.kind,site.kind))
             };
-
-            for site in direct_alloc_sites(f) {
-                let path = shortest_chain(fid);
-                let mut d = MirDiagnostic::error(
-                    "E_ALLOC_IN_NO_ALLOC",
-                    format!(
-                        "{} function `{}` reaches `{}` via shortest path: {} [allocates via {}]",
-                        attr, root.name, site.kind, path, site.kind
-                    ),
-                    site.span,
-                )
-                .with_func(&root.name);
-                if fid != root.id {
-                    d = d.with_note(format!("shortest call path: {}", path));
-                }
-                diags.push(d);
+            let mut d = MirDiagnostic::error(code, message, span).with_func(&root.name);
+            if site.hops.len() > 1 {
+                d = d.with_note(format!("shortest call path: {path}"));
             }
-
-            let (direct, indirect) = callees_of(f);
-            for span in indirect {
-                let path = shortest_chain(fid);
-                let mut d = MirDiagnostic::error(
-                    "E_INDIRECT_IN_NO_ALLOC",
-                    format!(
-                        "{} function `{}` reaches indirect call via shortest path: {} (cannot prove allocation-free)",
-                        attr, root.name, path
-                    ),
-                    span,
-                )
-                .with_func(&root.name);
-                if fid != root.id {
-                    d = d.with_note(format!("shortest call path: {}", path));
-                }
-                diags.push(d);
-            }
-
-            for (callee, span) in direct {
-                if visited.insert(callee) {
-                    parent.insert(callee, (fid, span));
-                    queue.push_back(callee);
-                }
-            }
+            diags.push(d);
         }
     }
-
     if diags.is_empty() {
         Ok(())
     } else {

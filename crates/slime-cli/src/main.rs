@@ -18,7 +18,40 @@ fn main() {
         }
     };
 
+    use slime_db::costs::{explain_size, Program};
+    let show = |report: String| {
+        println!("{report}");
+        0
+    };
     let res = match cmd {
+        Command::Layout {
+            file,
+            name,
+            target,
+            json,
+        } => Program::load(&file, None, &target)
+            .and_then(|p| p.layout(&name, json))
+            .map(show),
+        Command::Allocation {
+            file,
+            func,
+            offset,
+            json,
+        } => Program::load(&file, None, "native")
+            .and_then(|p| p.allocations(func.as_deref(), offset, json))
+            .map(show),
+        Command::Why {
+            binary,
+            source,
+            target,
+            json,
+        } => explain_size(
+            &binary,
+            source.as_deref().map(|s| (s, None)),
+            target.as_deref(),
+            json,
+        )
+        .map(show),
         Command::UpgradeDiff(args) => args.run(),
         Command::Usage(usage) => {
             println!("{usage}");
