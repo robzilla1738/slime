@@ -16,6 +16,7 @@
 //! | 7 | `AlignedBuf::{as_bytes, as_bytes_mut}` | `Box<[u64]>` reinterpreted as `[u8]` | `words` holds `byte_len.max(1).div_ceil(8) * 8 >= byte_len` zero-initialized bytes with 8-byte alignment; exclusive `&mut self` for mutable view. | `runtime.rs` / `session.rs` | `Box<[u64]>` dropped when owning entry clears. | `diff_host_table_arg_nested_struct_and_aligned_alloc`, `ticket02_native_64bit_slice_abi_c11_and_vm_parity` |
 //! | 8 | `tests::dispatch_and_slice_guards_reject_invalid_inputs` | `ptr::add(1)` within local `[u8; 16]` | Stays strictly inside 16-byte stack array to test unaligned rejection. | `trampoline::tests` | Stack frame exit. | `dispatch_and_slice_guards_reject_invalid_inputs` |
 //! | 9 | `OwnedJitModule::drop` | Release Cranelift code and data | Unpublished builds have no external callers. Every published dispatch entry retains its owner for the duration of the call. | Session build or pinned bundle | Failed builds and last strong reference | `retired_code`, `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
+//! | 10 | `allocation_probe` (unit tests only) | Forward the global allocator to `System` | Identical layouts and pointers, nonallocating thread-local counter | Unit test binary | Deallocation forwarded to `System` | `warmed_callback_keeps_host_storage_across_edits` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -529,5 +530,40 @@ mod tests {
         let unaligned_u64 = unsafe { backing.as_ptr().add(1) }.cast::<u64>();
         assert!(with_u32_slice(unaligned_u32, 1, |_| ()).is_none());
         assert!(with_u64_slice(unaligned_u64, 1, |_| ()).is_none());
+    }
+}
+
+// Unit tests only. Count Rust allocations on the calling thread, independently
+// of the Slime heap counter. Thread-local storage has no allocator dependencies.
+#[cfg(test)]
+pub(crate) mod allocation_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingSystem = CountingSystem;
+    struct CountingSystem;
+
+    pub(crate) fn calls() -> usize {
+        CALLS.with(Cell::get)
+    }
+
+    // SAFETY: Forward allocations unchanged to System and deallocate using
+    // exactly the same allocator and layout. The default realloc and
+    // alloc_zeroed methods also go through alloc. No panics or allocations
+    // are permitted in the counter update.
+    unsafe impl GlobalAlloc for CountingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = CALLS.try_with(|n| n.set(n.get().wrapping_add(1)));
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
     }
 }

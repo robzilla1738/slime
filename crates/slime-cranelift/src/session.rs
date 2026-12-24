@@ -1111,7 +1111,50 @@ fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slime_mir::{Operand, Place, Rvalue, Statement, Terminator};
+    use slime_mir::{ConstValue, Operand, Place, Rvalue, Statement, Terminator};
+
+    #[test]
+    fn warmed_callback_keeps_host_storage_across_edits() {
+        use crate::trampoline::allocation_probe::calls;
+
+        let span = Span::synthetic();
+        let render = |result| {
+            let mut f = Function::new("render", Type::I32, span);
+            f.is_no_alloc = true;
+            f.add_param("buffer", Type::Slice {
+                mutable: true, elem: Box::new(Type::F32),
+            }, true, span);
+            let block = f.add_block();
+            f.block_mut(block).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::I32(result)), span,
+            });
+            f
+        };
+        let mut m = Module::new("host_allocations");
+        let id = m.add_function(render(1));
+        let mut session = LiveSession::new(m, JitOptions {
+            verify_mode: VerifyMode::Full,
+            ..Default::default()
+        }).expect("compile callback");
+        let mut args = [HostArg::Slice {
+            elem_ty: Type::F32, elems: vec![Value::F32(1.0); 256],
+        }];
+        let mut call = |session: &mut LiveSession, expected| {
+            let before = calls();
+            let result = session.call_with_host_args(id, &mut args, &mut NullCapabilities);
+            let allocations = calls().wrapping_sub(before);
+            assert_eq!(result.expect("callback"), Value::I32(expected));
+            allocations
+        };
+        assert!(call(&mut session, 1) > 0, "first use must allocate the host frame");
+        assert_eq!(call(&mut session, 1), 0, "warm call allocated");
+        for result in 2..=5 {
+            let mut edit = render(result);
+            edit.id = id;
+            session.hot_swap_function(edit).expect("compatible body edit");
+            assert_eq!(call(&mut session, result), 0, "first call after edit allocated");
+        }
+    }
 
     #[test]
     fn slice_header_guards_length_and_indexing() {
