@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (17 gates).
+# Unified Slime CI / verification ratchet script (19 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -18,6 +18,8 @@
 #   15. Order service durability, faults and independent model
 #   16. Lens CLI, C11 and C++17 against compiled Slime
 #   17. Slime standard library examples and native host services
+#   18. Owned index verification and repeated cleanup
+#   19. Streaming JSON across chunk boundaries
 set -u
 
 RUNTIME_ONLY=0
@@ -25,7 +27,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -245,6 +247,8 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   run_step "native importer and bounded workers" tools/build_importer.sh --test
   run_step "durable order service and failure model" tools/check_order_service.sh
   run_step "Slimefall: expected values and check/build agreement" node tools/slimefall/run.mjs
+  run_step "owned index: VM and WebAssembly" node packages/owned_index/check.mjs
+  run_step "streaming JSON: WebAssembly split inputs" node packages/stream_parser/check.mjs
   run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
 
   # Detect and verify any standalone [workspace] crates not yet joined into root Cargo.toml.

@@ -7,6 +7,8 @@ use crate::abi::{AbiType, ExportModule, FieldLayout, TargetAbi, TypeLayout};
 pub enum Passing {
     /// A by-value parameter, flattened into scalar lanes.
     Value,
+    /// A by-value argument passed in caller-owned scratch storage.
+    IndirectValue,
     /// A borrowed pointer to a read-only value.
     ReadRef,
     /// An exclusive pointer to a value with writeback.

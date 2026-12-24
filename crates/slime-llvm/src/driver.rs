@@ -165,7 +165,26 @@ pub fn compile_wasm_with_simd(
         }
     }
 
-    cmd.arg("-x").arg("ir").arg(&ll_path).arg("-o").arg(out_path);
+    // Measure the final machine frames, including LLVM spills and byval
+    // copies. The default linker stack can be smaller than a single frame.
+    let obj = tmp.join("module.o");
+    let mut compile = Command::new("clang");
+    compile.arg("--target=wasm32-unknown-unknown").arg(options.opt_level.as_flag());
+    if simd128 {
+        compile.arg("-msimd128");
+    }
+    let output = compile.args(["-c", "-fstack-usage", "-x", "ir"]).arg(&ll_path)
+        .arg("-o").arg(&obj).output()
+        .map_err(|e| CodegenError::new(format!("failed to invoke clang wasm32: {e}")))?;
+    if !output.status.success() {
+        return Err(CodegenError::new(format!("clang wasm32 compilation failed:\n{}",
+            String::from_utf8_lossy(&output.stderr))));
+    }
+    let usage = fs::read_to_string(obj.with_extension("su"))
+        .map_err(|e| CodegenError::new(format!("cannot read wasm stack usage: {e}")))?;
+    let stack = wasm_stack_size(&usage)?;
+    cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
+        .arg(&obj).arg("-o").arg(out_path);
     // LLVM can also recognize a checked multiply from a plain mul and
     // division guard, introducing __multi3 during optimization. The linker
     // garbage-collects the helper when the final code does not need it.
@@ -202,4 +221,18 @@ pub fn compile_wasm_with_simd(
         bytes,
         debug_harness: None,
     })
+}
+
+/// Sum one frame per emitted function to cover acyclic paths even through
+/// indirect calls. Allow 16 KiB for runtime helpers and alignment. Recursion
+/// is still bounded by the stack, placed below static data to grow toward 0.
+fn wasm_stack_size(usage: &str) -> Result<u32, CodegenError> {
+    let mut bytes = 16 * 1024u64;
+    for row in usage.lines() {
+        let frame = row.split('\t').nth(1).and_then(|n| n.parse::<u32>().ok())
+            .ok_or_else(|| CodegenError::new(format!("invalid wasm stack usage: {row}")))?;
+        bytes += u64::from(frame);
+    }
+    u32::try_from(bytes.next_multiple_of(65536))
+        .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))
 }

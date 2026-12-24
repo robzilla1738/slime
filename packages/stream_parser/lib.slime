@@ -1,0 +1,21 @@
+use json.{JsonParser, JsonLimits, JsonSummaryEvent, JsonError, feed_json_chunk, finish_json_events, parse_json_slice_events}
+
+@no_alloc
+fn scan(data: [u8], split: usize) -> Result<usize, JsonError> {
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [z; 64]
+    let limits = JsonLimits.strict_default()
+    if split > data.len() {
+        return parse_json_slice_events(data, limits, mut events)
+    }
+    let mut parser = JsonParser.new(limits)
+    let n = feed_json_chunk(mut parser, data[0usize..split], mut events, 0usize)?
+    let m = feed_json_chunk(mut parser, data[split..data.len()], mut events, n)?
+    finish_json_events(mut parser, mut events, m)
+}
+
+@export("count_events")
+@no_alloc
+pub fn count_events(data: [u8], split: usize) -> usize {
+    match scan(data, split) { Ok(n) => n, Err(_) => 0usize }
+}

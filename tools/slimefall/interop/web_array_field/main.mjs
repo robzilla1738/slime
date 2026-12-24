@@ -1,1 +1,11 @@
-console.log("built");
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const out = process.argv[2];
+const { loadMain } = await import(pathToFileURL(path.join(out, "main.mjs")));
+const m = await loadMain(fs.readFileSync(path.join(out, "main.wasm")));
+assert.equal(m.f({ a: [0, 1.5, 2, 3], n: 7 }), 8.5);
+const data = new Uint32Array(1024);
+data[1023] = 0xfedcba98;
+assert.equal(m.probe({ data }), data[1023]);

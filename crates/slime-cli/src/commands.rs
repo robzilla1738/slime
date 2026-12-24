@@ -982,9 +982,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             if lowered.param_locals().len() != f.params.len() {
                 return Err(format!("parameter count mismatch for export `{}`", f.name));
             }
-            let parameters: Vec<_> = lowered.param_locals().iter().map(|p| match &p.ty {
+            let parameters: Vec<_> = lowered.param_locals().iter().zip(&f.params).map(|(p, abi)| match &p.ty {
                 MirType::Ref { mutable: true, .. } => slime_interop::Passing::MutRef,
                 MirType::Ref { .. } => slime_interop::Passing::ReadRef,
+                ty if req.target == BuildTarget::Web
+                    && !matches!(abi.ty, slime_interop::AbiType::Handle(_))
+                    && slime_llvm::emit::uses_byval(&mir, ty, Target::Wasm32) => slime_interop::Passing::IndirectValue,
                 _ => slime_interop::Passing::Value,
             }).collect();
             modes.insert(f.name.as_str(), parameters);

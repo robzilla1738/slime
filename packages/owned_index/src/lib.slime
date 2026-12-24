@@ -1,0 +1,74 @@
+//! One current reading per sensor. First appearance determines scan order.
+@copy
+pub struct Reading {
+    pub sensor: u32,
+    pub value: u32,
+}
+
+pub struct Index {
+    rows: Vec<Reading>,
+    positions: Map<u32, usize>,
+}
+
+pub fn empty() -> Index {
+    let rows: Vec<Reading> = Vec.new()
+    let positions: Map<u32, usize> = Map.new()
+    Index { rows, positions }
+}
+
+/// Replace in place or append. New sensors can grow both stores.
+pub fn record(mut index: Index, reading: Reading) {
+    if let Some(i) = index.positions.get(reading.sensor) {
+        index.rows[i] = reading
+    } else {
+        let i = index.rows.len()
+        index.rows.push(reading)
+        index.positions.insert(reading.sensor, i)
+    }
+}
+
+@no_alloc
+pub fn lookup(index: Index, sensor: u32) -> Option<Reading> {
+    let Some(i) = index.positions.get(sensor) else { return None }
+    Some(index.rows[i])
+}
+
+@no_alloc
+fn count_above(rows: [Reading], threshold: u32) -> u32 {
+    let mut count = 0u32
+    for row in rows {
+        if row.value > threshold { count += 1u32 }
+    }
+    count
+}
+
+/// Count each sensor at most once, using only an immutable view of the rows.
+@no_alloc
+pub fn count_current(index: Index, threshold: u32) -> u32 {
+    count_above(index.rows.as_slice(), threshold)
+}
+
+@export("count_latest")
+pub fn count_latest(ids: [u32], samples: [u32], threshold: u32) -> u32 {
+    assert ids.len() == samples.len()
+    let mut index = empty()
+    for i in 0usize..ids.len() {
+        record(mut index, Reading { sensor: ids[i], value: samples[i] })
+    }
+    count_current(index, threshold)
+}
+
+test "replacement preserves the row and releases the read view before growth" {
+    let mut index = empty()
+    assert count_current(index, 0u32) == 0u32
+    for i in 0u32..65u32 {
+        record(mut index, Reading { sensor: i * 256u32, value: i })
+        assert count_current(index, 0u32) == i
+    }
+    record(mut index, Reading { sensor: 0u32, value: 90u32 })
+    assert index.rows.len() == 65usize
+    assert index.rows[0usize].value == 90u32
+    assert count_current(index, 63u32) == 2u32
+    assert lookup(index, 1u32) == None
+    assert lookup(index, 256u32) == Some(Reading { sensor: 256u32, value: 1u32 })
+}

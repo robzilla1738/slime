@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use slime_mir::{Module, Type};
 
-use crate::emit::{is_native_byval, llvm_type, llvm_type_size_align, CodegenError, Target};
+use crate::emit::{uses_byval, llvm_type, llvm_type_size_align, CodegenError, Target};
 
 /// One zero-arg observer exported by the generated single-owner app host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +71,7 @@ impl AppAdapterSpec {
 fn world_pass_arg(m: &Module, param_ty: &Type, world_ty: &Type, target: Target) -> (String, bool) {
     if matches!(param_ty, Type::Ref { .. }) {
         ("ptr @__slime_app_world".to_string(), false)
-    } else if is_native_byval(m, world_ty, target) {
+    } else if uses_byval(m, world_ty, target) {
         let lty = llvm_type(m, world_ty);
         let (_, al) = llvm_type_size_align(m, world_ty, target);
         (format!("ptr byval({}) align({}) @__slime_app_world", lty, al), false)

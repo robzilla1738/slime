@@ -3,3 +3,9 @@ pub struct P { a: [f32; 4], n: u32 }
 
 @export("f")
 pub fn f(p: P) -> f32 { p.a[1usize] + p.n.to_f32() }
+
+@copy
+pub struct Large { data: [u32; 1024] }
+
+@export("probe")
+pub fn probe(p: Large) -> u32 { p.data[1023usize] }

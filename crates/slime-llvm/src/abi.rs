@@ -40,7 +40,7 @@ impl Parameters {
 // Count the integer components of the LLVM values that precede a descriptor.
 // Large byval parameters occupy stack space only.
 fn integer_words(m: &Module, ty: &Type) -> u32 {
-    if is_native_byval(m, ty, Target::Native) {
+    if uses_byval(m, ty, Target::Native) {
         return 0;
     }
     match ty {
@@ -71,7 +71,7 @@ pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<
                 format!("ptr byval(%slime.Slice) align 8 %p{i}")
             } else if native_slice_ref(&l.ty, opts.target) {
                 format!("%slime.Slice %p{i}")
-            } else if is_native_byval(m, &l.ty, opts.target) {
+            } else if uses_byval(m, &l.ty, opts.target) {
                 let (_, al) = llvm_type_size_align(m, &l.ty, opts.target);
                 format!("ptr byval({lty}) align({al}) %p{i}")
             } else {

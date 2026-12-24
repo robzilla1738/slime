@@ -1698,11 +1698,17 @@ pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
     }
 }
 
-/// System V AMD64 C-ABI passes structs/tuples/arrays larger than 16 bytes on the stack via `byval`.
-pub(crate) fn is_native_byval(m: &Module, ty: &Type, target: Target) -> bool {
-    target == Target::Native
-        && matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _))
-        && llvm_type_size_align(m, ty, target).0 > 16
+/// Keep small wasm records register-friendly, but pass larger by-value
+/// arguments indirectly. Flattening a parser state into one parameter per
+/// field can exceed the WebAssembly engine's function signature limit.
+pub fn uses_byval(m: &Module, ty: &Type, target: Target) -> bool {
+    let limit = match target {
+        Target::Native => 16,
+        Target::Wasm32 => 64,
+    };
+    let aggregate = matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _))
+        || (target == Target::Wasm32 && matches!(ty, Type::Enum(_)));
+    aggregate && llvm_type_size_align(m, ty, target).0 > limit
 }
 
 /// Returns `true` when `ty` occupies zero bytes (e.g. `Unit`, empty struct/tuple, `[Unit; N]`).
@@ -1790,6 +1796,9 @@ struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
     opts: &'a CodegenOptions,
+    // Fixed-size operation scratch belongs in the entry block. An alloca
+    // inside a loop would keep growing the stack until function return.
+    scratch: String,
     out: String,
     tmp: u32,
     lbl: u32,
@@ -1805,6 +1814,7 @@ impl<'a> FnEmitter<'a> {
             m,
             f,
             opts,
+            scratch: String::new(),
             out: String::new(),
             tmp: 0,
             lbl: 0,
@@ -2632,9 +2642,9 @@ impl<'a> FnEmitter<'a> {
                 let row_buf = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1", len_p, tptr);
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}", orig_len, len_p);
-                let _ = writeln!(self.out, "  {} = alloca i32", read_p);
-                let _ = writeln!(self.out, "  {} = alloca i32", write_p);
-                let _ = writeln!(self.out, "  {} = alloca {}", row_buf, row_lty);
+                let _ = writeln!(self.scratch, "  {} = alloca i32", read_p);
+                let _ = writeln!(self.scratch, "  {} = alloca i32", write_p);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", row_buf, row_lty);
                 let _ = writeln!(self.out, "  store i32 0, ptr {}", read_p);
                 let _ = writeln!(self.out, "  store i32 0, ptr {}", write_p);
 
@@ -2786,8 +2796,8 @@ impl<'a> FnEmitter<'a> {
                     "  {} = call {} @__slime_tbl{}_read_at(ptr {}, i32 {})",
                     vb, row_lty, etid.0, tptr, db
                 );
-                let _ = writeln!(self.out, "  {} = alloca {}", ba, row_lty);
-                let _ = writeln!(self.out, "  {} = alloca {}", bb, row_lty);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", ba, row_lty);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", bb, row_lty);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}", row_lty, va, ba);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}", row_lty, vb, bb);
                 let mut call_args = vec![format!("ptr {}", ba), format!("ptr {}", bb)];
@@ -2838,10 +2848,10 @@ impl<'a> FnEmitter<'a> {
                 let bb = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1", len_p, tptr);
                 let _ = writeln!(self.out, "  {} = load i32, ptr {}", len, len_p);
-                let _ = writeln!(self.out, "  {} = alloca i32", ip);
-                let _ = writeln!(self.out, "  {} = alloca i32", jp);
-                let _ = writeln!(self.out, "  {} = alloca {}", ba, row_lty);
-                let _ = writeln!(self.out, "  {} = alloca {}", bb, row_lty);
+                let _ = writeln!(self.scratch, "  {} = alloca i32", ip);
+                let _ = writeln!(self.scratch, "  {} = alloca i32", jp);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", ba, row_lty);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", bb, row_lty);
                 let _ = writeln!(self.out, "  store i32 0, ptr {}", ip);
 
                 let lo_h = self.next_lbl("fp_oh");
@@ -3045,7 +3055,7 @@ impl<'a> FnEmitter<'a> {
                     AggregateKind::Enum { enum_id, variant } => {
                         let ety = format!("%enum.E{}", enum_id.0);
                         let buf = self.next_tmp();
-                        let _ = writeln!(self.out, "  {} = alloca {}", buf, ety);
+                        let _ = writeln!(self.scratch, "  {} = alloca {}", buf, ety);
                         let _ = writeln!(self.out, "  store {} zeroinitializer, ptr {}", ety, buf);
                         let tag_p = self.next_tmp();
                         let _ = writeln!(
@@ -3288,7 +3298,7 @@ impl<'a> FnEmitter<'a> {
                     "  {} = extractvalue {{ i1, %slime.Handle }} {}, 1",
                     h, pair
                 );
-                let _ = writeln!(self.out, "  {} = alloca {}", buf, ety);
+                let _ = writeln!(self.scratch, "  {} = alloca {}", buf, ety);
                 let _ = writeln!(self.out, "  store {} zeroinitializer, ptr {}", ety, buf);
                 let l_ok = self.next_lbl("tins_ok");
                 let l_err = self.next_lbl("tins_err");
@@ -4251,16 +4261,30 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
                         continue;
                     }
+                    // LLVM copies a byval argument. Reuse its address when no
+                    // storage conversion or move cleanup is required.
+                    if let Operand::Copy(p) | Operand::Move(p) = a {
+                        if uses_byval(self.m, ty, self.opts.target)
+                            && self.place_width(p).is_none()
+                            && !self.m.type_needs_drop(ty)
+                        {
+                            let (ptr, _) = self.emit_place_ptr(p)?;
+                            let lty = llvm_type(self.m, ty);
+                            let (_, al) = llvm_type_size_align(self.m, ty, self.opts.target);
+                            arg_strs.push(format!("ptr byval({lty}) align({al}) {ptr}"));
+                            continue;
+                        }
+                    }
                     let (v, t) = self.eval_operand(a)?;
                     let lty = llvm_type(self.m, &t);
                     if native_slice_ref(&t, self.opts.target) {
                         let header = self.next_tmp();
                         let _ = writeln!(self.out, "  {header} = load %slime.Slice, ptr {v}");
                         arg_strs.push(format!("%slime.Slice {header}"));
-                    } else if is_native_byval(self.m, &t, self.opts.target) {
+                    } else if uses_byval(self.m, &t, self.opts.target) {
                         let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
                         let slot = self.next_tmp();
-                        let _ = writeln!(self.out, "  {} = alloca {}, align {}", slot, lty, al);
+                        let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
                         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, v, slot);
                         arg_strs.push(format!("ptr byval({}) align({}) {}", lty, al, slot));
                     } else {
@@ -4373,7 +4397,7 @@ fn emit_function(
                 let _ = writeln!(em.out, "  %slice{i} = alloca %slime.Slice");
                 let _ = writeln!(em.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
-            } else if is_native_byval(m, &local.ty, options.target) {
+            } else if uses_byval(m, &local.ty, options.target) {
                 let loaded = em.next_tmp();
                 let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
                 em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
@@ -4396,6 +4420,7 @@ fn emit_function(
         if let Some(info) = &mut debug { info.annotate(&mut em.out, start, block.terminator.span()); }
     }
 
+    out.push_str(&em.scratch);
     out.push_str(&em.out);
     let _ = writeln!(out, "}}");
     for (bytes, id) in em.literals {

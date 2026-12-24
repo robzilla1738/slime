@@ -288,7 +288,7 @@ fn emit_header(
                     format!("/* consumes */ {ty} *{}", p.name)
                 }
                 _ if p.ty.is_fat_ptr() => format!("{ty} {}", p.name),
-                crate::Passing::Value => format!("{ty} {}", p.name),
+                crate::Passing::Value | crate::Passing::IndirectValue => format!("{ty} {}", p.name),
                 crate::Passing::ReadRef => format!("const {ty} *{}", p.name),
                 crate::Passing::MutRef => format!("{ty} *{}", p.name),
             };
