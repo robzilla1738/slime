@@ -96,24 +96,69 @@ fn differential_pipelines() {
         .collect();
     let m = generate(&programs);
     let names: Vec<_> = (0..PROGRAMS).map(|i| format!("p{i}")).collect();
+    let cases = (0..count)
+        .map(|n| {
+            let i = n % PROGRAMS;
+            let x = match n / PROGRAMS {
+                0 => i32::MIN,
+                1 => i32::MAX,
+                2 => 0,
+                3 => -1,
+                _ => next(&mut seed) as i32,
+            };
+            let y = oracle(&programs[i], x);
+            (i, x, y)
+        })
+        .collect();
+    compare("integers", m, names, cases, 0);
+}
+
+#[test]
+fn all_eight_row_survival_masks() {
+    let src = r#"
+@copy
+struct Row { id: i32, keep: i32, }
+pub fn p0(mask: i32) -> i32 {
+    let mut rows = table.<Row>.with_capacity(8u32)
+    let mut bits = mask
+    for i in 0..8 {
+        let _ = rows.insert(Row { id: i, keep: bits & 1 })
+        bits = bits / 2
+    }
+    rows.retain_mut(|mut r| {
+        r.id = r.id + 1
+        r.keep == 1
+    })
+    let mut result = 0
+    for _, r in rows {
+        result = result * 10 + r.id
+    }
+    result
+}
+"#;
+    let mut m = compile_to_mir("survivors", src).expect("lower filter");
+    verify_all(&mut m).expect("verify filter");
+    // Digits 1 through 8 encode the exact sequence, including callback writes.
+    let cases = (0..256)
+        .map(|mask| {
+            let expected = (0..8)
+                .filter(|i| mask & (1 << i) != 0)
+                .fold(0, |acc, i| acc * 10 + i + 1);
+            (0, mask, expected)
+        })
+        .collect();
+    compare("survivors", m, vec!["p0".to_owned()], cases, 1);
+}
+
+fn compare(label: &str, m: Module, names: Vec<String>, cases: Vec<(usize, i32, i32)>, drops: u64) {
     let mut vm = Vm::new(&m);
     let mut jit = LiveSession::new(m.clone(), JitOptions::default()).expect("JIT");
-    let dir = std::env::temp_dir().join(format!("slime-fuzz-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("slime-fuzz-{label}-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("scratch");
     let mut inputs = String::new();
-    let mut cases = Vec::new();
-    for n in 0..count {
-        let i = n % PROGRAMS;
-        let x = match n / PROGRAMS {
-            0 => i32::MIN,
-            1 => i32::MAX,
-            2 => 0,
-            3 => -1,
-            _ => next(&mut seed) as i32,
-        };
-        let y = oracle(&programs[i], x);
+    for (n, &(i, x, y)) in cases.iter().enumerate() {
+        let before = (vm.drop_count, jit.drop_count());
         writeln!(inputs, "{i} {x}").expect("string");
-        cases.push((i, x, y));
         let args = vec![Value::I32(x)];
         assert_eq!(
             vm.call_by_name(&names[i], args.clone()).expect("VM"),
@@ -125,6 +170,8 @@ fn differential_pipelines() {
             Value::I32(y),
             "JIT case {n}: p{i}({x})"
         );
+        assert_eq!(vm.drop_count - before.0, drops, "VM drops case {n}");
+        assert_eq!(jit.drop_count() - before.1, drops, "JIT drops case {n}");
     }
     let input = dir.join("inputs");
     fs::write(&input, inputs).expect("inputs");
@@ -185,7 +232,7 @@ fn differential_pipelines() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).expect("utf8");
-        assert_eq!(stdout.lines().count(), count);
+        assert_eq!(stdout.lines().count(), cases.len());
         for (n, (line, &(i, x, y))) in stdout.lines().zip(&cases).enumerate() {
             assert_eq!(
                 line.parse::<i32>().expect("integer"),
