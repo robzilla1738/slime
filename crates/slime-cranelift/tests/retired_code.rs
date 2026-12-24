@@ -82,4 +82,57 @@ fn executable_pages_follow_the_last_epoch_pin() {
     assert_eq!(after_edits, two, "superseded code is still mapped");
     assert_eq!(pinned_only, one, "session code is still mapped");
     assert_eq!(after, before, "the last pin leaked executable code");
+    shared_bundle(before);
+}
+
+// A bundle can be shared by slots which are replaced in different swaps.
+// Verify that keeping a sibling slot live delays reclamation and that the
+// worker can observe both old slots after every newer owner disappears.
+fn shared_bundle(before: usize) {
+    let mut m = Module::new("sibling_slots");
+    let first = m.add_function(returning(1));
+    let mut sibling = returning(2);
+    sibling.name = "sibling".into();
+    let second = m.add_function(sibling);
+    let mut jit = LiveSession::new(m, JitOptions::default()).expect("shared session");
+    let initial = jit.epoch_module_weak(first).expect("initial bundle");
+    let mut next = returning(3);
+    next.id = first;
+    jit.hot_swap_function(next).expect("replace first");
+    assert!(initial.upgrade().is_some());
+    assert_eq!(
+        jit.call_by_name("sibling", vec![]).expect("sibling"),
+        Value::I32(2)
+    );
+    assert_eq!(jit.active_module_count(), 2);
+    let mixed = jit.pin_epoch();
+    let mut next = returning(4);
+    next.name = "sibling".into();
+    next.id = second;
+    jit.hot_swap_function(next).expect("replace sibling");
+    assert_eq!(
+        jit.call_by_name("sibling", vec![]).expect("new sibling"),
+        Value::I32(4)
+    );
+    drop(jit);
+    assert!(initial.upgrade().is_some());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let epoch = mixed.clone();
+            scope.spawn(move || {
+                for _ in 0..200 {
+                    for (id, n) in [(first, 3), (second, 2)] {
+                        assert_eq!(
+                            LiveSession::invoke_stateless_in_epoch(&epoch, 64, id, vec![])
+                                .expect("mixed slot"),
+                            Value::I32(n)
+                        );
+                    }
+                }
+            });
+        }
+        drop(mixed);
+    });
+    assert!(initial.upgrade().is_none());
+    assert_eq!(executable_bytes(), before);
 }

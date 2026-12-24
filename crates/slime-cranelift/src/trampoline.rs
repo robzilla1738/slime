@@ -8,14 +8,14 @@
 //! | # | Entry point / item | Unsafe operation | Preconditions & alias invariants | Owner | Teardown path | Covering tests |
 //! |---|---|---|---|---|---|---|
 //! | 1 | `JitFn` (`type` alias) | Foreign C-ABI call target | Compiled strictly by `lower::compile_function` with `(ctx: *mut JitContext, args: *const u64, ret: *mut u8) -> u32`. | `session.rs` | Freed via `PinnedCodeGen` drop once last `Arc<CodeEpoch>` drains. | All `tests/differential.rs` + `tests/dsp_and_live_audit.rs` |
-//! | 2 | `PinnedCodeGen` (`Send`/`Sync` impls) | Cross-thread sharing of finalized `JITModule` | `finalize_definitions()` completed before wrapping; `_module` is never mutated or read via `&self`; only immutable RX pages execute. | `CodeEpoch` (`Arc`) | `Drop` runs on the single thread dropping the final `Arc`. | `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
+//! | 2 | `PinnedCodeGen` (`Sync` impl) | Cross-thread sharing of finalized `JITModule` | `finalize_definitions()` completed before wrapping; `_module` is never mutated or read via `&self`; only immutable RX pages execute. | `CodeEpoch` (`Arc`) | `Drop` runs on the single thread dropping the final `Arc`. | `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
 //! | 3 | `ScopedCapsSlot::{with_caps, call_provider}` | Lifetime erasure of `&mut dyn CapabilityProvider` | `Guard::drop` restores `prev` unconditionally on return or unwind before caller borrow ends; exclusive `&mut` yielded only inside `call_provider`. | `LiveSession::call*` | `Guard::drop` resets `ptr`. | `diff_globals_alloc_caps_and_assert` |
 //! | 4 | `call_dispatch` | `DispatchTable` slot load + `transmute::<usize, JitFn>` + call | `ctx_ptr` comes from `with_scoped_host`; `func_id < dispatch_len`; slot holds a finalized `JitFn` pointer owned by the active `CodeEpoch`. No `&mut JitHostState` held across call. | `runtime.rs` / `session.rs` | Callee unwinds via `u32` trap code (no foreign panic across ABI). | `dispatch_and_slice_guards_reject_invalid_inputs`, all differential tests |
 //! | 5 | `read_trap_span` / `with_host_mut` | Raw pointer field read / scoped `&mut JitHostState` | `ctx_ptr` valid within `with_scoped_host`; `with_host_mut` never re-enters JIT code while `&mut` is live. | `runtime.rs` | Borrow ends at closure exit. | `diff_callback_trap_preserves_inner_span_and_depth_span` |
 //! | 6 | `with_bytes` / `with_bytes_mut` / `with_u64_slice` / `with_u32_slice` | `slice::from_raw_parts{,_mut}` | Non-null, aligned (for `u32`/`u64`), `bytes <= isize::MAX`; scoped closure prevents `'static` escape. | `runtime.rs` | Borrow ends at closure exit. | `dispatch_and_slice_guards_reject_invalid_inputs`, `diff_globals_alloc_caps_and_assert` |
 //! | 7 | `AlignedBuf::{as_bytes, as_bytes_mut}` | `Box<[u64]>` reinterpreted as `[u8]` | `words` holds `byte_len.max(1).div_ceil(8) * 8 >= byte_len` zero-initialized bytes with 8-byte alignment; exclusive `&mut self` for mutable view. | `runtime.rs` / `session.rs` | `Box<[u64]>` dropped when owning entry clears. | `diff_host_table_arg_nested_struct_and_aligned_alloc`, `ticket02_native_64bit_slice_abi_c11_and_vm_parity` |
 //! | 8 | `tests::dispatch_and_slice_guards_reject_invalid_inputs` | `ptr::add(1)` within local `[u8; 16]` | Stays strictly inside 16-byte stack array to test unaligned rejection. | `trampoline::tests` | Stack frame exit. | `dispatch_and_slice_guards_reject_invalid_inputs` |
-
+//! | 9 | `OwnedJitModule::drop` | Release Cranelift code and data | Unpublished builds have no external callers. Every published dispatch entry retains its owner for the duration of the call. | Session build or pinned bundle | Failed builds and last strong reference | `retired_code`, `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -28,20 +28,48 @@ use slime_vm::CapabilityProvider;
 
 use crate::runtime::JitHostState;
 
+/// Cranelift intentionally leaks executable mappings on ordinary module drop.
+/// Own the module from creation, including on compilation or finalization errors.
+pub(crate) struct OwnedJitModule(Option<JITModule>);
+
+impl OwnedJitModule {
+    pub(crate) fn new(builder: cranelift_jit::JITBuilder) -> Self {
+        Self(Some(JITModule::new(builder)))
+    }
+
+    /// Used only during construction, before publishing the dispatch table.
+    pub(crate) fn building(&mut self) -> &mut JITModule {
+        self.0.as_mut().expect("module present until drop")
+    }
+}
+
+impl Drop for OwnedJitModule {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: No pointer from an unpublished build is callable outside
+            // its builder. After publication, each dispatch slot retains its
+            // bundle in CodeEpoch::modules. Dispatch borrows the epoch through
+            // return (including nested callbacks), so the last owner cannot
+            // drop while any of these functions or their data are in use.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
 /// Reference-counted finalized Cranelift `JITModule` kept alive by every
 /// [`crate::session::CodeEpoch`] that references any of its compiled functions.
 ///
 /// No mutation occurs after `finalize_definitions()`, guaranteeing executable
 /// pages remain valid until the last in-flight call drains and drops its `Arc`.
 pub struct PinnedCodeGen {
-    _module: JITModule,
+    _module: OwnedJitModule,
     /// Monotonic generation ID in which this bundle was compiled.
     pub generation: u64,
 }
 
 impl PinnedCodeGen {
     /// Wraps an already-finalized `JITModule` for epoch-pinned shared execution.
-    pub(crate) fn new(module: JITModule, generation: u64) -> Self {
+    pub(crate) fn new(module: OwnedJitModule, generation: u64) -> Self {
         Self {
             _module: module,
             generation,
@@ -54,7 +82,6 @@ impl PinnedCodeGen {
 // invoked through `DispatchTable` pointers kept alive by the owning `CodeEpoch`.
 // `JITModule` itself is `Send`, so dropping it on whichever thread releases the
 // final `Arc<PinnedCodeGen>` is sound.
-unsafe impl Send for PinnedCodeGen {}
 unsafe impl Sync for PinnedCodeGen {}
 
 /// Byte offset of `dispatch_table` within [`JitContext`].

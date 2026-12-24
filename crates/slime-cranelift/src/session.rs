@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
-use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_jit::JITBuilder;
 use slime_mir::{
     compute_struct_layout, FuncId, FuncSig, Function, LayoutRule, MirDiagnostic, Module, Span,
     StructId, TrapCode, Type,
@@ -25,7 +25,7 @@ use crate::layout::{
 use crate::lower::{compile_function, RuntimeImports};
 use crate::runtime::JitHostState;
 use crate::trampoline::{
-    call_dispatch, read_trap_span, with_scoped_host, AlignedBuf, DispatchTable, PinnedCodeGen,
+    call_dispatch, read_trap_span, with_scoped_host, AlignedBuf, DispatchTable, OwnedJitModule, PinnedCodeGen,
 };
 
 /// Static verification policy applied when compiling or hot-swapping MIR functions.
@@ -228,15 +228,16 @@ impl LiveSession {
         let module_arc = Arc::new(module);
         let mut host = JitHostState::new(Arc::clone(&module_arc)).map_err(CraneliftError::Compile)?;
 
-        let mut jit = new_jit_module(isa.clone())?;
-        let imports = RuntimeImports::declare(&mut jit).map_err(CraneliftError::Compile)?;
+        let mut owner = new_jit_module(isa.clone());
+        let jit = owner.building();
+        let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
         let mut fb_ctx = FunctionBuilderContext::new();
 
         let func_count = module_arc.functions.len();
         let mut cl_fids = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
             let cl_fid = compile_function(
-                &mut jit,
+                jit,
                 &imports,
                 &mut fb_ctx,
                 &module_arc,
@@ -256,7 +257,7 @@ impl LiveSession {
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
-        let pinned = Arc::new(PinnedCodeGen::new(jit, 0));
+        let pinned = Arc::new(PinnedCodeGen::new(owner, 0));
         let epoch = Arc::new(CodeEpoch {
             generation: 0,
             module: module_arc,
@@ -410,10 +411,11 @@ impl LiveSession {
 
         // Compile ONLY the single candidate function reusing the cached TargetIsa.
         let compile_start = Instant::now();
-        let mut jit = new_jit_module(self.isa.clone())?;
-        let imports = RuntimeImports::declare(&mut jit).map_err(CraneliftError::Compile)?;
+        let mut owner = new_jit_module(self.isa.clone());
+        let jit = owner.building();
+        let imports = RuntimeImports::declare(jit).map_err(CraneliftError::Compile)?;
         let cl_fid = compile_function(
-            &mut jit,
+            jit,
             &imports,
             &mut self.fb_ctx,
             &candidate_mod,
@@ -459,7 +461,7 @@ impl LiveSession {
             }
         }
         let fresh_idx = new_modules.len();
-        new_modules.push(Arc::new(PinnedCodeGen::new(jit, next_gen)));
+        new_modules.push(Arc::new(PinnedCodeGen::new(owner, next_gen)));
         new_slot_owners[fid.index()] = fresh_idx;
 
         let new_epoch = Arc::new(CodeEpoch {
@@ -1098,12 +1100,12 @@ fn build_host_isa(options: &JitOptions) -> Result<OwnedTargetIsa, CraneliftError
         .map_err(|e| CraneliftError::Compile(format!("ISA finish failed: {}", e)))
 }
 
-fn new_jit_module(isa: OwnedTargetIsa) -> Result<JITModule, CraneliftError> {
+fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
     let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     for &(name, ptr) in JitHostState::symbol_table() {
         builder.symbol(name, ptr);
     }
-    Ok(JITModule::new(builder))
+    OwnedJitModule::new(builder)
 }
 
 #[cfg(test)]
