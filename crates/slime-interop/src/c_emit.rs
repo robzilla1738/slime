@@ -224,8 +224,8 @@ fn emit_header(
     for i in 0..module.structs.len() {
         emit_struct_deps(layouts, i, options, &mut emitted_types, &mut out)?;
     }
-    for i in 0..module.enums.len() {
-        if !module.enums[i].is_unit_only() {
+    for (i, enumeration) in module.enums.iter().enumerate() {
+        if !enumeration.is_unit_only() {
             emit_enum_deps(layouts, i, options, &mut emitted_types, &mut out)?;
         }
     }

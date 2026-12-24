@@ -436,8 +436,14 @@ fn return_through_buffer_view_precedes_owner_cleanup() {
     let mut jit = LiveSession::new(module.clone(), JitOptions::default()).unwrap();
     for (i, expected) in [17, 29].into_iter().enumerate() {
         let args = vec![Value::U64(i as u64)];
-        assert_eq!(vm.call_by_name("pick", args.clone()).unwrap(), Value::U32(expected));
-        assert_eq!(jit.call_by_name("pick", args).unwrap(), Value::U32(expected));
+        assert_eq!(
+            vm.call_by_name("pick", args.clone()).unwrap(),
+            Value::U32(expected)
+        );
+        assert_eq!(
+            jit.call_by_name("pick", args).unwrap(),
+            Value::U32(expected)
+        );
     }
     assert_eq!(vm.drop_count, 2);
     assert_eq!(jit.drop_count(), 2);

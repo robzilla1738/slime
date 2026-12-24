@@ -184,3 +184,19 @@ fn a_module_prefix_must_resolve_and_be_visible_to_importers() {
         );
     }
 }
+
+#[test]
+fn imported_exports_do_not_replace_the_root_abi() {
+    let root = app(
+        "private_abi",
+        "use dep.{value}\npub fn main() -> u32 { value() }",
+        "@export(\"dep_export\") pub fn value() -> u32 { 42u32 }",
+    );
+    let pkg = compile_package(&root, &CompilePkgOptions::default()).unwrap();
+    assert_eq!(pkg.interop.functions.len(), 1);
+    assert_eq!(pkg.interop.functions[0].name, "main");
+    assert_eq!(
+        Vm::new(&pkg.mir).call_by_name("main", vec![]).unwrap(),
+        Value::U32(42)
+    );
+}

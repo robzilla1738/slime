@@ -17,6 +17,7 @@ type Names = BTreeMap<String, String>;
 
 pub(crate) struct LinkedSource {
     pub module: Module,
+    pub dependency_files: BTreeSet<FileId>,
     pub scopes: ModuleScopes,
     pub text: String,
 }
@@ -43,14 +44,18 @@ impl LinkedSource {
             attrs: vec![],
             items: vec![],
         };
+        let mut dependency_files = BTreeSet::new();
         for name in &graph.topo_order {
             let pkg = graph.packages.get_mut(name).expect("resolved package");
             let root = *name == graph.root_name;
+            let start = linker.items.len();
             let (parsed, exports) = linker.resolve_unit(pkg, root, sources);
             if root {
                 module.span = parsed.span;
                 module.inner_docs = parsed.inner_docs;
                 module.attrs = parsed.attrs;
+            } else {
+                dependency_files.extend(linker.items[start..].iter().map(|item| item.span.file));
             }
             linker
                 .private
@@ -80,6 +85,7 @@ impl LinkedSource {
         Ok(Self {
             module,
             scopes: linker.scopes,
+            dependency_files,
             text,
         })
     }

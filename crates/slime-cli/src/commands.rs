@@ -25,7 +25,7 @@ use slime_interop::size_report::{
     format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
     format_size_table_with_checks,
 };
-use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+use slime_llvm::{compile_native, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{
     compile_to_gpu, compile_to_interop, compile_to_mir_for_target, BuildProfile,
 };
@@ -51,6 +51,8 @@ pub struct BuildRequest<'a> {
     pub window: bool,
     /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
     pub release: bool,
+    pub opt: Option<OptLevel>,
+    pub simd128: bool,
     /// Attach native symbols or emit a WebAssembly source map.
     pub debug: bool,
     /// Verify `slime.lock` for package inputs.
@@ -1090,6 +1092,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
     let mut debug_bytes = 0u64;
     let profile_name = if req.debug && !req.release { "debug" } else { profile.as_str() };
+    let opt = req.opt.unwrap_or(match (req.target, req.window, req.release, req.debug) {
+        (_, _, false, true) => OptLevel::O0,
+        (BuildTarget::Web, _, _, _) | (BuildTarget::Native, true, true, _) => OptLevel::Oz,
+        _ => OptLevel::O3,
+    });
     let emit_build = |options: &CodegenOptions| {
         slime_llvm::emit_module_with_sources(&mir, options, req.debug.then_some(&sources))
             .map_err(|error| error.to_string())
@@ -1098,7 +1105,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         (BuildTarget::Web, _, _) => {
             let opts = CodegenOptions {
                 target: Target::Wasm32,
-                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::Oz },
+                opt_level: opt,
                 strip_wasm: !req.debug,
                 profile: mir_profile,
                 wasm_exports,
@@ -1114,7 +1121,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 artifacts.push(ll.display().to_string());
             }
             let wasm_out = out_dir.join(format!("{stem}.wasm"));
-            let _ = compile_wasm(&emitted.llvm_ir, &wasm_out, &opts).map_err(|e| e.to_string())?;
+            let _ = slime_llvm::driver::compile_wasm_with_simd(&emitted.llvm_ir, &wasm_out, &opts, req.simd128).map_err(|e| e.to_string())?;
             if req.debug {
                 debug_bytes = crate::debugging::web_map(&wasm_out, &mut artifacts, (!req.release).then_some(&sources))?;
             }
@@ -1200,7 +1207,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::O3 },
+                opt_level: opt,
                 profile: mir_profile,
                 export_aliases,
                 ..CodegenOptions::default()
@@ -1307,7 +1314,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: if req.release { OptLevel::Oz } else if req.debug { OptLevel::O0 } else { OptLevel::O3 },
+                opt_level: opt,
                 profile: mir_profile,
                 export_aliases,
                 app_adapter: Some(ad),
@@ -1342,7 +1349,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             let mut cmd = ProcessCommand::new("clang");
             if req.debug { cmd.arg("-g"); }
-            cmd.arg(if req.release { "-Oz" } else if req.debug { "-O0" } else { "-O2" })
+            cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
                 .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                 .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()));
             if has_obs {
@@ -1378,10 +1385,16 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             bin_out
         }
         (BuildTarget::Native, false, false) => {
+            // The C shim calls the language entry point even when the
+            // module also defines explicitly named foreign exports.
+            if mir.func_by_name("main").is_some() {
+                wasm_exports.push("main".to_owned());
+            }
             let opts = CodegenOptions {
                 target: Target::Native,
-                opt_level: if req.debug && !req.release { OptLevel::O0 } else { OptLevel::O3 },
+                opt_level: opt,
                 profile: mir_profile,
+                wasm_exports,
                 export_aliases,
                 app_adapter,
                 ..CodegenOptions::default()
@@ -1425,7 +1438,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
                 let mut cmd = ProcessCommand::new("clang");
                 if req.debug { cmd.arg("-g"); }
-                cmd.arg(if req.release { "-O3" } else if req.debug { "-O0" } else { "-O2" })
+                cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
                     .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                     .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
                     .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()))
@@ -1520,8 +1533,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"size\":{size_json}}}",
-            profile_name,
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"size\":{size_json}}}",
+            profile_name, opt.as_flag(), req.simd128,
             size_rep.raw_bytes
         );
     } else {

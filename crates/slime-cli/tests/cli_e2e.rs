@@ -710,3 +710,84 @@ fn indirect() -> u32 { create() }
         assert_eq!(out[0].get("result"),Some(&expected),"{method}: {out:?}");
     }
 }
+
+#[test]
+fn release_profiles_preserve_entrypoints_and_checks() {
+    let tmp = unique_tmp("profile");
+    fs::write(
+        tmp.join("entry.slime"),
+        r#"
+        @export("twice")
+        pub fn scale(x: i32) -> i32 { x * 2 }
+        pub fn main() -> i32 { scale(21) }
+    "#,
+    )
+    .unwrap();
+    for mode in ["size", "speed"] {
+        let result = run_slime(
+            &[
+                "build",
+                "entry.slime",
+                "--release",
+                "--opt",
+                mode,
+                "--out",
+                mode,
+            ],
+            Some(&tmp),
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = Command::new(tmp.join(mode).join("entry")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+        let web = run_slime(
+            &[
+                "build",
+                "entry.slime",
+                "--release",
+                "--opt",
+                mode,
+                "--target",
+                "web",
+                "--simd128",
+                "--lib",
+                "--json",
+                "--out",
+                mode,
+            ],
+            Some(&tmp),
+        );
+        assert!(
+            web.status.success(),
+            "{}",
+            String::from_utf8_lossy(&web.stderr)
+        );
+        let json = String::from_utf8_lossy(&web.stdout);
+        assert!(json.contains(r#""simd128":true"#));
+        assert!(json.contains(if mode == "speed" { "-O3" } else { "-Oz" }));
+        let status = Command::new("node")
+            .current_dir(tmp.join(mode))
+            .args([
+                "-e",
+                r#"
+            const bytes = require('fs').readFileSync('entry.wasm');
+            const x = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+            require('assert').strictEqual(x.twice(21),42);
+            require('assert').throws(()=>x.twice(2147483647),WebAssembly.RuntimeError);
+        "#,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    for flags in [
+        vec!["build", "entry.slime", "--simd128"],
+        vec!["build", "entry.slime", "--opt", "speed"],
+    ] {
+        assert!(!run_slime(&flags, Some(&tmp)).status.success());
+    }
+}

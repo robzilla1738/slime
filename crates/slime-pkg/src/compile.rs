@@ -106,7 +106,7 @@ pub(crate) fn compile_graph(
     }
 
     let width = options.target.pointer_width();
-    let hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
+    let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
     }
@@ -116,6 +116,14 @@ pub(crate) fn compile_graph(
     }
     let interfaces = PackageInterface::from_graph(&graph, &hir);
 
+    // Public names in dependencies participate in source imports and their
+    // package interfaces. Only the root defines this artifact's ABI.
+    for f in hir.fns.values_mut() {
+        if linked.dependency_files.contains(&f.span.file) {
+            f.vis = slime_syntax::ast::Visibility::Private;
+            f.attrs.export = None;
+        }
+    }
     let mut mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
     slime_lower::verify_mir(&mut mir)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some());

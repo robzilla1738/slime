@@ -101,6 +101,17 @@ pub fn compile_wasm(
     out_path: &Path,
     options: &CodegenOptions,
 ) -> Result<CompileArtifact, CodegenError> {
+    compile_wasm_with_simd(llvm_ir, out_path, options, false)
+}
+
+/// Permit LLVM to emit standard wasm SIMD128 operations. Relaxed SIMD and
+/// fast-math stay disabled so the normal arithmetic contract still applies.
+pub fn compile_wasm_with_simd(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    simd128: bool,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Wasm32 {
         return Err(CodegenError::new("compile_wasm requires Target::Wasm32"));
     }
@@ -116,6 +127,9 @@ pub fn compile_wasm(
         .arg("-Wl,--no-entry")
         .arg("-Wl,--gc-sections");
 
+    if simd128 {
+        cmd.arg("-msimd128");
+    }
     if options.strip_wasm {
         cmd.arg("-Wl,--strip-all");
     }
