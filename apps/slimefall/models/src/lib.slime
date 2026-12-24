@@ -24,7 +24,8 @@ fn seal(mut rom: [f32], id: u32, first: u32, n: u32) -> u32 {
 @no_alloc
 pub fn gen_models(mut rom: [f32]) -> u32 {
     let mut at = ROM_MESH + 64u32
-    at = seal(mut rom, M_SHIP, at, ship(mut rom, at))
+    let n_ship = ship(mut rom, at)
+    at = seal(mut rom, M_SHIP, at, n_ship)
     let mut n = add_cone(mut rom, at, 0u32, vec3(0.0, 0.0, 0.0), -0.9, 0.13, 0.6, 0.13, 5u32, 1.0)
     n = add_cone(mut rom, at, n, vec3(0.0, 0.0, 0.0), 0.6, 0.13, 1.0, 0.0, 5u32, 3.0)
     at = seal(mut rom, M_MISSILE, at, n)

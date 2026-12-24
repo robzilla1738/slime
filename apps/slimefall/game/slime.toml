@@ -7,3 +7,9 @@ path = "src/lib.slime"
 [dependencies]
 sf_engine = { path = "../engine" }
 sf_world = { path = "../world" }
+sf_ui = { path = "../ui" }
+sf_models = { path = "../models" }
+sf_audio = { path = "../audio" }
+sf_sim = { path = "../sim" }
+sf_show = { path = "../show" }
+sf_display = { path = "../display" }

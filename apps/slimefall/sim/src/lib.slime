@@ -301,7 +301,13 @@ pub struct Game {
     pub want_boost: bool,
     pub want_spin: f32,
     pub save_now: bool,
-    // Picture.
+    // Picture: the display's size, then the scene's.
+    pub uw: f32,
+    pub uh: f32,
+    pub rows: f32,
+    pub took: f32,
+    /// Seconds left to confirm erasing.
+    pub leave: f32,
     pub w: u32,
     pub h: u32,
     pub s: f32,
@@ -363,7 +369,7 @@ pub fn new_game(seed: u32) -> Game {
         ptr: [Ptr { id: -1.0, x: 0.0, y: 0.0, sx: 0.0, sy: 0.0, on: false, began: false, ended: false, role: 0u32 }; 6],
         keys: 0u32, hit: 0u32, touch: false, mx: 0.0, my: 0.0, mb: 0u32, mouse_t: 0.0, focus: 0u32, items: 0u32,
         stick_x: 0.0, stick_y: 0.0, want_fire: false, want_rocket: false, want_bomb: false, want_boost: false, want_spin: 0.0,
-        save_now: false, w: 390u32, h: 844u32, s: 1.0, il: 0.0, it: 0.0, ir: 0.0, ib: 0.0,
+        save_now: false, uw: 390.0, uh: 844.0, rows: 24.0, took: 0.0, leave: 0.0, w: 390u32, h: 844u32, s: 1.0, il: 0.0, it: 0.0, ir: 0.0, ib: 0.0,
         res: 5u32, cap: 7u32, cap_t: 0.0, cost: 10.0, calm: 0.0
     }
 }
@@ -1027,8 +1033,8 @@ pub const K_PAUSE: u32 = 4096u32
 @no_alloc
 pub fn pad_spot(g: Game, k: u32) -> vec3 {
     let s = g.s
-    let x = g.w.to_f32() - g.ir
-    let y = g.h.to_f32() - g.ib
+    let x = g.uw - g.ir
+    let y = g.uh - g.ib
     match k {
         0u32 => vec3(x - 50.0 * s, y - 128.0 * s, 32.0 * s),
         1u32 => vec3(x - 122.0 * s, y - 62.0 * s, 32.0 * s),
@@ -1038,19 +1044,82 @@ pub fn pad_spot(g: Game, k: u32) -> vec3 {
     }
 }
 
+/// Scene pixels at each step of the sharpness ladder.
+@no_alloc
+fn rung(i: u32) -> f32 {
+    match i {
+        0u32 => 70000.0,
+        1u32 => 100000.0,
+        2u32 => 140000.0,
+        3u32 => 190000.0,
+        4u32 => 255000.0,
+        5u32 => 340000.0,
+        6u32 => 450000.0,
+        _ => 600000.0
+    }
+}
+
+/// Size the display and the scene for this screen, and keep the scene as
+/// sharp as the measured frame time allows. Returns display pixels per page
+/// pixel.
+@no_alloc
+fn picture(mut g: Game, inp: [f32]) -> f32 {
+    let cw = clamp(inp[1], 120.0, 6000.0)
+    let ch = clamp(inp[2], 120.0, 6000.0)
+    let dense = clamp(inp[15], 1.0, 4.0)
+    // Letters and gauges stay sharp whatever the scene does.
+    let mut k = (1400000.0 / (cw * ch)).sqrt()
+    if k > dense { k = dense }
+    if k > 2.0 { k = 2.0 }
+    g.uw = (cw * k).floor()
+    g.uh = (ch * k).floor()
+    g.s = clamp((if cw < ch { cw } else { ch }) / 390.0, 0.72, 1.6) * k
+    let cost = inp[13]
+    g.took = cost
+    if cost > 0.0 && cost < 400.0 { g.cost += (cost - g.cost) * 0.07 }
+    let budget = if g.prof.quality == 1u32 { 27.0 } else if g.prof.quality == 2u32 { 8.0 } else { 13.0 }
+    g.cap_t += g.dt
+    g.calm += g.dt
+    if g.built != g.world { g.calm = 0.0 }
+    if g.calm > 0.7 {
+        if g.cost > budget * 1.12 && g.res > 0u32 {
+            // A step that proved too much stays shut for a while.
+            g.cap = g.res - 1u32
+            g.cap_t = 0.0
+            g.res -= 1u32
+            g.cost = budget * 0.85
+            g.calm = 0.0
+        } else if g.cost < budget * 0.62 && g.res < g.cap {
+            g.res += 1u32
+            g.calm = 0.0
+        }
+    }
+    if g.cap_t > 25.0 && g.cap < 7u32 {
+        g.cap += 1u32
+        g.cap_t = 0.0
+    }
+    let area = rung(g.res)
+    let mut q = (area / (cw * ch)).sqrt()
+    if q > dense { q = dense }
+    g.w = (cw * q).trunc_i32().to_u32()
+    g.h = (ch * q).trunc_i32().to_u32()
+    k
+}
+
 @no_alloc
 fn read_input(mut g: Game, inp: [f32]) {
     g.dt = clamp(inp[0], 0.001, 0.05)
-    g.il = inp[3]
-    g.it = inp[4]
-    g.ir = inp[5]
-    g.ib = inp[6]
-    let k = inp[7].trunc_i32().to_u32()
-    g.hit = k & (k ^ g.keys)
-    g.keys = k
+    let k = picture(mut g, inp)
+    g.il = inp[3] * k
+    g.it = inp[4] * k
+    g.ir = inp[5] * k
+    g.ib = inp[6] * k
+    let keys = inp[7].trunc_i32().to_u32()
+    g.hit = keys & (keys ^ g.keys)
+    g.keys = keys
     g.touch = inp[8] > 0.5
-    g.mx = inp[9]
-    g.my = inp[10]
+    g.mx = inp[9] * k
+    g.my = inp[10] * k
     g.mb = inp[11].trunc_i32().to_u32()
     if inp[12] > 0.5 { g.mouse_t = 4.0 }
     if g.mouse_t > 0.0 { g.mouse_t -= g.dt }
@@ -1065,17 +1134,19 @@ fn read_input(mut g: Game, inp: [f32]) {
         let o = 16u32 + j * 4u32
         let id = inp[o]
         let phase = inp[o + 3u32].trunc_i32()
+        let ix = inp[o + 1u32] * k
+        let iy = inp[o + 2u32] * k
         let mut at = 99u32
         for i in 0u32..6u32 { if g.ptr[i].on && g.ptr[i].id == id { at = i } }
         if at == 99u32 && (phase & 1i32) == 1i32 {
             for i in 0u32..6u32 { if !g.ptr[i].on && at == 99u32 { at = i } }
             if at != 99u32 {
-                g.ptr[at] = Ptr { id: id, x: inp[o + 1u32], y: inp[o + 2u32], sx: inp[o + 1u32], sy: inp[o + 2u32], on: true, began: true, ended: false, role: 0u32 }
+                g.ptr[at] = Ptr { id: id, x: ix, y: iy, sx: ix, sy: iy, on: true, began: true, ended: false, role: 0u32 }
             }
         }
         if at != 99u32 {
-            g.ptr[at].x = inp[o + 1u32]
-            g.ptr[at].y = inp[o + 2u32]
+            g.ptr[at].x = ix
+            g.ptr[at].y = iy
             if (phase & 2i32) == 2i32 { g.ptr[at].ended = true }
             live = live | bit(at)
         }
@@ -1137,8 +1208,8 @@ fn controls(mut g: Game) {
         }
     }
     if !g.touch && g.mouse_t > 0.0 {
-        let hw = g.w.to_f32() * 0.5
-        let hh = g.h.to_f32() * 0.46
+        let hw = g.uw * 0.5
+        let hh = g.uh * 0.46
         let m = (if hw < hh { hw } else { hh }) * 0.8
         x = clamp((g.mx - hw) / m, -1.0, 1.0)
         y = clamp((hh - g.my) / m, -1.0, 1.0)

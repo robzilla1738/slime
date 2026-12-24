@@ -57,6 +57,8 @@ pub const GT: u8 = 47u8
 pub const LT: u8 = 48u8
 pub const GEM: u8 = 49u8
 pub const UP: u8 = 50u8
+/// An empty slot, skipped when drawing.
+pub const NIL: u8 = 255u8
 pub const GLYPHS: u32 = 51u32
 
 // ---------------------------------------------------------------- font
@@ -141,7 +143,7 @@ fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 /// Fill the font atlas: for every texel, distance to the nearest stroke.
 @no_alloc
 pub fn gen_font(mut rom: [f32]) {
-    for g in 1u32..GLYPHS {
+    for g in 1u32..51u32 {
         let mut p: [u32; 24] = [0u32; 24]
         let n = strokes(g, mut p)
         for y in 0u32..32u32 {
@@ -163,6 +165,17 @@ pub fn gen_font(mut rom: [f32]) {
             }
         }
     }
+}
+
+/// Lay colour `k` over a see-through pixel, `a` in 0..256.
+@no_alloc
+pub fn over(d: u32, k: u32, a: u32) -> u32 {
+    let da = d >> 24u32
+    if da == 0u32 { return (k & 0xFFFFFFu32) | (((a * 255u32) >> 8u32) << 24u32) }
+    if da == 255u32 { return blend(d, k, a) | 0xFF000000u32 }
+    if a == 0u32 { return d }
+    let oa = (a * 255u32 + da * (256u32 - a)) >> 8u32
+    (blend(d, k, a * 254u32 / oa) & 0xFFFFFFu32) | (oa << 24u32)
 }
 
 /// Where the canvas picture is and how big a design unit is on it.
@@ -238,11 +251,11 @@ fn glyph(ui: Ui, mut out: [u32], rom: [f32], g: u32, x: f32, y: f32, k: f32, col
             let d = lerpf(lerpf(rom[r + i], rom[r + i + 1u32], fu), lerpf(rom[r + 24u32 + i], rom[r + 25u32 + i], fu), fv)
             let a = (weight - d) * k + 0.5
             if a > 0.0 {
-                out[o] = blend(out[o], col, (sat(a) * alpha * 256.0).trunc_i32().to_u32()) | 0xFF000000u32
+                out[o] = over(out[o], col, (sat(a) * alpha * 256.0).trunc_i32().to_u32())
             } else {
                 // A soft dark edge keeps letters readable over bright skies.
                 let e = (weight + soft - d) * 0.38
-                if e > 0.0 { out[o] = dim(out[o], (256.0 - sat(e) * alpha * 110.0).trunc_i32().to_u32()) | 0xFF000000u32 }
+                if e > 0.0 { out[o] = over(out[o], 0u32, (sat(e) * alpha * 165.0).trunc_i32().to_u32()) }
             }
             o += 1u32
         }
@@ -272,6 +285,51 @@ pub fn number(ui: Ui, mut out: [u32], rom: [f32], n: u32, least: u32, x: f32, y:
     text(ui, mut out, rom, d, x, y, size, align, c, alpha, weight)
 }
 
+/// Text broken between words to fit `wide` pixels. Returns the y below it.
+@no_alloc
+pub fn para(ui: Ui, mut out: [u32], rom: [f32], s: [u8], x: f32, y: f32, size: f32, align: f32, wide: f32, c: vec3, alpha: f32, weight: f32) -> f32 {
+    let n = s.len().to_u32()
+    let mut i = 0u32
+    let mut ly = y
+    while i < n {
+        // Take words while they fit.
+        let mut row: [u8; 64] = [255u8; 64]
+        let mut w = 0.0
+        let mut j = i
+        let mut cut = i
+        while j < n && j - i < 63u32 {
+            let g = s[j]
+            if g != 255u8 { w += advance(g) * size }
+            if w > wide && cut > i { break }
+            j += 1u32
+            if j == n || s[j] == 0u8 || s[j] == 255u8 { cut = j }
+        }
+        if cut == i { cut = j }
+        for k in i..cut { row[k - i] = s[k] }
+        text(ui, mut out, rom, row, x, ly, size, align, c, alpha, weight)
+        ly += size * 1.75
+        i = cut
+        while i < n && (s[i] == 0u8 || s[i] == 255u8) { i += 1u32 }
+    }
+    ly
+}
+
+/// `text`, `number` and `para` for callers that don't need the end position.
+@no_alloc
+pub fn label(ui: Ui, mut out: [u32], rom: [f32], s: [u8], x: f32, y: f32, size: f32, align: f32, c: vec3, alpha: f32, weight: f32) {
+    let _ = text(ui, mut out, rom, s, x, y, size, align, c, alpha, weight)
+}
+
+@no_alloc
+pub fn num(ui: Ui, mut out: [u32], rom: [f32], n: u32, x: f32, y: f32, size: f32, align: f32, c: vec3, alpha: f32, weight: f32) {
+    let _ = number(ui, mut out, rom, n, 1u32, x, y, size, align, c, alpha, weight)
+}
+
+@no_alloc
+pub fn block(ui: Ui, mut out: [u32], rom: [f32], s: [u8], x: f32, y: f32, size: f32, align: f32, wide: f32, c: vec3, alpha: f32, weight: f32) {
+    let _ = para(ui, mut out, rom, s, x, y, size, align, wide, c, alpha, weight)
+}
+
 // ---------------------------------------------------------------- shapes
 
 @no_alloc
@@ -286,7 +344,7 @@ pub fn fill(ui: Ui, mut out: [u32], x: f32, y: f32, w: f32, h: f32, c: vec3, alp
     for j in y0..y1 {
         let mut o = j.to_u32() * ui.w + x0.to_u32()
         for i in x0..x1 {
-            out[o] = blend(out[o], k, a) | 0xFF000000u32
+            out[o] = over(out[o], k, a)
             o += 1u32
         }
     }
@@ -301,12 +359,19 @@ pub fn panel(ui: Ui, mut out: [u32], x: f32, y: f32, w: f32, h: f32, cut: f32, c
     let y1 = clamp(y + h, 0.0, ui.hf).trunc_i32()
     let k = pack(c, 0.0)
     let ke = pack(edge, 0.0)
+    let whole = (sat(alpha) * 256.0).trunc_i32().to_u32()
     let lw = if ui.s > 0.9 { ui.s * 1.2 } else { 1.0 }
     for j in y0..y1 {
         let fy = j.to_f32() + 0.5 - y
         let mut o = j.to_u32() * ui.w + x0.to_u32()
+        let plain = fy > cut + lw && h - fy > cut + lw
         for i in x0..x1 {
             let fx = i.to_f32() + 0.5 - x
+            if plain && fx > lw + 2.0 && w - fx > lw + 2.0 {
+                out[o] = over(out[o], k, whole)
+                o += 1u32
+                continue
+            }
             // Distance inside the shape: sides, then the two cut corners.
             let mut d = if fx < w - fx { fx } else { w - fx }
             if fy < d { d = fy }
@@ -317,8 +382,8 @@ pub fn panel(ui: Ui, mut out: [u32], x: f32, y: f32, w: f32, h: f32, cut: f32, c
             if c2 < d { d = c2 }
             if d > 0.0 {
                 let e = sat(lw - d + 0.5) * ea
-                let cc = blend(out[o], k, (sat(alpha * sat(d)) * 256.0).trunc_i32().to_u32())
-                out[o] = blend(cc, ke, (sat(e) * 256.0).trunc_i32().to_u32()) | 0xFF000000u32
+                let cc = over(out[o], k, (sat(alpha * sat(d)) * 256.0).trunc_i32().to_u32())
+                out[o] = over(cc, ke, (sat(e) * 256.0).trunc_i32().to_u32())
             }
             o += 1u32
         }
@@ -351,7 +416,7 @@ pub fn ring(ui: Ui, mut out: [u32], cx: f32, cy: f32, r: f32, width: f32, frac: 
                         let side = dx * ca + dy * sa
                         on = if frac <= 0.5 { dx >= 0.0 && side <= 0.0 } else { dx >= 0.0 || side <= 0.0 }
                     }
-                    if on { out[o] = blend(out[o], k, (a * 256.0).trunc_i32().to_u32()) | 0xFF000000u32 }
+                    if on { out[o] = over(out[o], k, (a * 256.0).trunc_i32().to_u32()) }
                 }
             }
             o += 1u32
@@ -375,7 +440,7 @@ pub fn disc(ui: Ui, mut out: [u32], cx: f32, cy: f32, r: f32, c: vec3, alpha: f3
             let d2 = dx * dx + dy * dy
             if d2 < m * m {
                 let a = sat(r - d2.sqrt() + 0.5) * alpha
-                out[o] = blend(out[o], k, (a * 256.0).trunc_i32().to_u32()) | 0xFF000000u32
+                out[o] = over(out[o], k, (a * 256.0).trunc_i32().to_u32())
             }
             o += 1u32
         }
@@ -395,7 +460,7 @@ pub fn line(ui: Ui, mut out: [u32], ax: f32, ay: f32, bx: f32, by: f32, width: f
         let mut o = j.to_u32() * ui.w + x0.to_u32()
         for i in x0..x1 {
             let a = sat(width * 0.5 - seg_dist(i.to_f32() + 0.5, j.to_f32() + 0.5, ax, ay, bx, by) + 0.5) * alpha
-            if a > 0.0 { out[o] = blend(out[o], k, (a * 256.0).trunc_i32().to_u32()) | 0xFF000000u32 }
+            if a > 0.0 { out[o] = over(out[o], k, (a * 256.0).trunc_i32().to_u32()) }
             o += 1u32
         }
     }

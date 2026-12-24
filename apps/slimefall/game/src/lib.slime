@@ -1,36 +1,161 @@
-//! renderer check
-use sf_engine.{View, Env, Light, make_view, draw_world, post, gen_noise, height_at, planet, stars, norm3, blob, Goop, flare, puff}
-use sf_world.{env_for, build_rows, Site, goo_pour, goo_tick, goo_ignite}
-use sf_engine.{rng}
-@copy pub struct A { pub hp: f32 }
-pub struct G { pub t: table<A>, pub sites: [Site; 4], pub time: f32 }
-@export("g_init")
-pub fn init() -> G { G { t: table.<A>.with_capacity(4), sites: [Site { p: vec3(0.0, 0.0, 0.0), r: 0.0 }; 4], time: 0.0 } }
-@no_alloc @export("g_noise")
-pub fn noise(mut rom: [f32]) { gen_noise(mut rom) }
-@no_alloc @export("g_build")
-pub fn build(mut g: G, w: u32, r: u32, n: u32, mut hgt: [f32], mut col: [u32]) { build_rows(w, r, n, g.sites, mut hgt, mut col) }
-@no_alloc @export("g_pour")
-pub fn pour(mut goo: [f32], x: f32, z: f32, r: f32) { goo_pour(mut goo, x, z, r, 1.0) }
-@no_alloc @export("g_burn")
-pub fn burn(mut goo: [f32], x: f32, z: f32, r: f32) { let _ = goo_ignite(mut goo, x, z, r, 2.5) }
-@no_alloc @export("g_tick")
-pub fn tick(mut goo: [f32], hgt: [f32], wl: f32, s: u32) { let mut r = rng(s); let _ = goo_tick(mut goo, hgt, wl, false, 0u32, 256u32, 0.3, mut r) }
-@no_alloc @export("g_draw")
-pub fn draw(wi: u32, w: u32, h: u32, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, roll: f32, t: f32, mut sc: [u32], mut zb: [f32], hgt: [f32], col: [u32], goo: [f32], rom: [f32], mut bl: [f32]) {
-    let e = env_for(wi)
-    let gy = height_at(hgt, x, z)
-    let p = vec3(x, (if gy < e.water { e.water } else { gy }) + y, z)
-    let v = make_view(w, h, 1.0, p, yaw, pitch, roll, e.sun, t)
-    let no = Light { p: p, r: 0.0, c: p }
-    draw_world(v, e, no, no, p, 130.0, 0.0140, mut sc, mut zb, hgt, col, goo, rom)
-    if e.night > 0.0 { stars(v, mut sc, mut zb, e.night) }
-    planet(v, mut sc, mut zb, rom, norm3(vec3(0.3, 0.32, 0.9)), 0.16, vec3(0.8, 0.5, 0.4), vec3(0.95, 0.8, 0.6), e.horizon, 1.0)
+//! SLIMEFALL: the exports a page needs to run the game.
+//!
+//! The page lends memory, passes input and shows two canvases: the scene, at
+//! whatever sharpness holds the frame rate, and the display over it, always
+//! sharp. Everything else happens in here.
+use sf_engine.{gen_noise, make_view, post, sat, sstep}
+use sf_ui.{gen_font}
+use sf_models.{gen_models}
+use sf_audio.{render}
+use sf_sim.{Game, new_game, advance_frame, build_more, begin_world, begin_mission, set_screen, store, load, TITLE, BRIEF, PLAY, ENDING, CAMPAIGN, OUTBREAK, DEMO, DEAD, FIGHT}
+use sf_show.{draw_scene, draw_space}
+use sf_display.{draw_display}
 
+/// Items each buffer needs: heights, paint, slime, tables, scene, depth,
+/// picture, bloom, display, echo.
+@no_alloc @export("need")
+pub fn need(k: u32) -> u32 {
+    match k {
+        0u32 => 1376256u32,
+        1u32 => 1376256u32,
+        2u32 => 196608u32,
+        3u32 => 200000u32,
+        4u32 => 604000u32,
+        5u32 => 604000u32,
+        6u32 => 604000u32,
+        7u32 => 250000u32,
+        8u32 => 1404000u32,
+        9u32 => 65536u32,
+        _ => 0u32
+    }
 }
 
-@no_alloc @export("g_post")
-pub fn posted(w: u32, h: u32, sc: [u32], mut px: [u32], mut bl: [f32]) {
-    let v = make_view(w, h, 1.0, vec3(0.0, 0.0, 0.0), 0.0, 0.0, 0.0, vec3(0.0, 1.0, 0.0), 0.0)
-    post(v, sc, mut px, mut bl, 0.8, vec3(0.0, 0.0, 0.0), 0.0)
+@export("start")
+pub fn start(seed: u32) -> Game { new_game(seed) }
+
+/// Fill the read-only tables: noise, letters, models.
+@no_alloc @export("tables")
+pub fn tables(mut rom: [f32]) {
+    gen_noise(mut rom)
+    gen_font(mut rom)
+    gen_models(mut rom)
+}
+
+/// Take back a saved game, if there is one, and wake the title screen.
+@no_alloc @export("resume")
+pub fn resume_game(mut g: Game, bytes: [u8]) {
+    g.prof = load(bytes)
+    let w = if g.prof.open > 6u32 { 5u32 } else { g.prof.open - 1u32 }
+    begin_world(mut g, w, DEMO)
+}
+
+/// Write the save if anything changed. Returns its length, or 0.
+@no_alloc @export("save")
+pub fn save(mut g: Game, mut bytes: [u8]) -> u32 {
+    if !g.save_now { return 0u32 }
+    g.save_now = false
+    store(g.prof, mut bytes)
+}
+
+// One frame is five calls, because each lends the buffers a different way.
+
+/// Read input and move the world on.
+@no_alloc @export("step")
+pub fn step(mut g: Game, inp: [f32], mut goo: [f32], hgt: [f32]) { advance_frame(mut g, inp, mut goo, hgt) }
+
+/// Shape a few more rows of the next world, as many as fit in a frame.
+@no_alloc @export("shape")
+pub fn shape(mut g: Game, mut hgt: [f32], mut col: [u32], mut goo: [f32]) {
+    if g.built == g.world { return }
+    let q = if g.took > 15.0 { 0.80 } else { 1.12 }
+    g.rows = clamp(g.rows * q, 3.0, 160.0)
+    let n = g.rows.trunc_i32().to_u32()
+    build_more(mut g, n, mut hgt, mut col, mut goo)
+    if g.built == g.world && g.screen != BRIEF { g.fade = 1.0 }
+}
+
+/// Paint the scene.
+@no_alloc @export("paint")
+pub fn paint(g: Game, mut px: [u32], mut zb: [f32], hgt: [f32], col: [u32], goo: [f32], rom: [f32]) {
+    let live = g.built == g.world && g.screen != BRIEF
+    if live { draw_scene(g, mut px, mut zb, hgt, col, goo, rom) } else {
+        let near = if g.screen == BRIEF { g.row.to_f32() / 3328.0 } else { 0.0 }
+        draw_space(g, mut px, mut zb, rom, near)
+    }
+}
+
+/// Bloom, flash and fade into the picture the page shows.
+@no_alloc @export("develop")
+pub fn develop(g: Game, px: [u32], mut out: [u32], mut bl: [f32]) {
+    let z = vec3(0.0, 0.0, 0.0)
+    let v = make_view(g.w, g.h, 1.0, z, 0.0, 0.0, 0.0, vec3(0.0, 1.0, 0.0), 0.0)
+    let shade = if g.screen == PLAY { 0.0 } else if g.screen == TITLE || g.screen == BRIEF { 0.12 } else { 0.52 }
+    let fade = shade + (1.0 - shade) * sstep(0.0, 1.0, g.fade)
+    let mut flash = g.fx.flash * 0.6
+    if g.screen == PLAY && g.p.hit > 0.0 {
+        let c = if g.p.shield > 0.0 { vec3(0.02, 0.05, 0.12) } else { vec3(0.30, 0.02, 0.02) }
+        flash = flash + c * sat(g.p.hit * 2.0)
+    }
+    post(v, px, mut out, mut bl, 0.8, flash, fade)
+}
+
+/// Draw the display over the scene, and act on its buttons.
+@no_alloc @export("glass")
+pub fn glass(mut g: Game, mut hud: [u32], rom: [f32], goo: [f32]) { draw_display(mut g, mut hud, rom, goo) }
+
+@no_alloc @export("scene_w")
+pub fn scene_w(g: Game) -> u32 { g.w }
+@no_alloc @export("scene_h")
+pub fn scene_h(g: Game) -> u32 { g.h }
+@no_alloc @export("glass_w")
+pub fn glass_w(g: Game) -> u32 { g.uw.trunc_i32().to_u32() }
+@no_alloc @export("glass_h")
+pub fn glass_h(g: Game) -> u32 { g.uh.trunc_i32().to_u32() }
+
+/// `n` samples of music and effects, left channel then right.
+@no_alloc @export("sound")
+pub fn sound(mut g: Game, mut echo: [f32], mut out: [f32], n: u32, rate: f32) { render(mut g.fx.syn, mut echo, mut out, n, rate) }
+
+/// Hand the stick to the pilot that flies the title screen. The headless
+/// tests play whole missions this way.
+@no_alloc @export("autoplay")
+pub fn autoplay(mut g: Game, world: u32, mode: u32) {
+    g.pilot = true
+    begin_world(mut g, world, mode)
+    g.launch = true
+}
+
+/// Numbers the headless tests read.
+@no_alloc @export("probe")
+pub fn probe(g: Game, k: u32) -> f32 {
+    match k {
+        0u32 => g.screen.to_f32(),
+        1u32 => g.phase.to_f32(),
+        2u32 => g.clock,
+        3u32 => g.spread,
+        4u32 => g.p.hull,
+        5u32 => g.p.shield,
+        6u32 => g.goal.to_f32(),
+        7u32 => g.left.to_f32(),
+        8u32 => g.fx.score.to_f32(),
+        9u32 => g.hives.to_f32(),
+        10u32 => g.drones.to_f32(),
+        11u32 => g.wave.to_f32(),
+        12u32 => g.boss_hp,
+        13u32 => g.r_medal.to_f32(),
+        14u32 => if g.r_won { 1.0 } else { 0.0 },
+        15u32 => g.fx.kills.to_f32(),
+        16u32 => g.lost_pods.to_f32(),
+        17u32 => g.burning,
+        18u32 => g.row.to_f32(),
+        19u32 => g.burnt,
+        20u32 => g.p.rockets,
+        21u32 => g.p.bombs,
+        22u32 => g.res.to_f32(),
+        23u32 => g.prof.open.to_f32(),
+        24u32 => g.prof.credits.to_f32(),
+        25u32 => g.p.p.y,
+        26u32 => g.p.speed,
+        _ => g.time
+    }
 }

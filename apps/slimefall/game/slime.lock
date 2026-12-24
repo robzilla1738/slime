@@ -4,11 +4,53 @@ toolchain = "slime-0.2.0"
 target = "web"
 
 [[package]]
+name = "sf_audio"
+version = "0.1.0"
+source = "path:audio"
+sha256 = "4ec2a599b79bd73db49b2c378b3a828d117cf31bf42868cbbcbc8774797a3f1c"
+dependencies = []
+
+[[package]]
+name = "sf_display"
+version = "0.1.0"
+source = "path:display"
+sha256 = "0d6c532a5d75fc4831b4b5d77876a5fc39b2b328e6b782ea558c8a0d94d02206"
+dependencies = ["sf_audio", "sf_engine", "sf_show", "sf_sim", "sf_ui", "sf_world"]
+
+[[package]]
 name = "sf_engine"
 version = "0.1.0"
 source = "path:engine"
 sha256 = "5d2a6df2943dcfa547ed031ded2f849ff452a321c3ac3855274752472b805092"
 dependencies = []
+
+[[package]]
+name = "sf_models"
+version = "0.1.0"
+source = "path:models"
+sha256 = "bf47f72ec4c837accf4340b72b1f7eaf9d2ea2947dabf500e368826b43b5d4f9"
+dependencies = ["sf_engine"]
+
+[[package]]
+name = "sf_show"
+version = "0.1.0"
+source = "path:show"
+sha256 = "c76aac0eb163d67dc9bee55b3f9d12bf482819cdef63e3eae3940adba578bba9"
+dependencies = ["sf_engine", "sf_models", "sf_sim", "sf_world"]
+
+[[package]]
+name = "sf_sim"
+version = "0.1.0"
+source = "path:sim"
+sha256 = "4349c5d6bfbed8e32ac93dad3eea40ad99e0599bfc24dfa50744b98a7ff39a39"
+dependencies = ["sf_audio", "sf_engine", "sf_world"]
+
+[[package]]
+name = "sf_ui"
+version = "0.1.0"
+source = "path:ui"
+sha256 = "ea6994778524e55a10f5b1cb20e886bfb4e585c1bbc2c03da880660a293da6e3"
+dependencies = ["sf_engine"]
 
 [[package]]
 name = "sf_world"
@@ -21,5 +63,5 @@ dependencies = ["sf_engine"]
 name = "slimefall"
 version = "1.0.0"
 source = "path:game"
-sha256 = "519f4ee2f493d1c6d3562788035419d4056b3b404edba158b8ce2e5bdd682776"
-dependencies = ["sf_engine", "sf_world"]
+sha256 = "d39ffab4e91720b774734c27f1f15fb0baf358025e8e7c4079cd59a8e8d3c8e6"
+dependencies = ["sf_audio", "sf_display", "sf_engine", "sf_models", "sf_show", "sf_sim", "sf_ui", "sf_world"]

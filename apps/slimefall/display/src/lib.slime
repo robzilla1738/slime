@@ -1,0 +1,1093 @@
+//! Everything drawn on the glass: flight display, touch controls and menus.
+//! Menus are immediate mode: a button is drawn and answered in one call.
+use sf_engine.{View, project, basis, sat, lerpf, sstep, mix3, norm3, fsin, fcos, wrapd, hash2, noise_at, pack, height_at, TAU}
+use sf_ui.{Ui, text, para, label, num, block, text_width, number, digits, fill, panel, ring, disc, line, over, __, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, D0, D1, D2, D3, D4, D5, D6, D7, D8, D9, DOT, COMMA, DASH, COLON, SLASH, PCT, PLUS, BANG, QUERY, APOS, GT, LT, GEM, UP, NIL}
+use sf_audio.{S_CLICK, S_BACK, S_PICKUP}
+use sf_sim.{Game, Ent, Ptr, blip, to_vec, centre, forward, hostile, progress, begin_world, set_screen, quit, buy, price, pad_spot, par_time, stage_of, blank_profile, HIVE, SPITTER, DRONE, LEAPER, POD, CARRIER, WYRM, QUEEN, CRATE, TITLE, MAPS, BRIEF, PLAY, RESULT, HANGAR, OPTIONS, ENDING, HOWTO, ARRIVE, FIGHT, WON, DEAD, LOST, CAMPAIGN, OUTBREAK, DEMO, K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_PAUSE}
+use sf_show.{scene_view, globe}
+
+/// The palette of the display.
+@copy
+struct Ink { lime: vec3, white: vec3, mute: vec3, hot: vec3, amber: vec3, blue: vec3, dark: vec3 }
+
+@no_alloc
+fn inks() -> Ink {
+    Ink {
+        lime: vec3(0.66, 1.0, 0.27), white: vec3(0.93, 0.97, 0.95), mute: vec3(0.63, 0.71, 0.74), hot: vec3(1.0, 0.30, 0.40),
+        amber: vec3(1.0, 0.68, 0.22), blue: vec3(0.36, 0.78, 1.0), dark: vec3(0.025, 0.045, 0.06)
+    }
+}
+
+/// The part of the glass that is clear of notches and bars.
+@copy
+struct Area { l: f32, t: f32, r: f32, b: f32, w: f32, h: f32, wide: bool }
+
+@no_alloc
+fn area(g: Game) -> Area {
+    let s = g.s
+    let l = g.il + 16.0 * s
+    let t = g.it + 14.0 * s
+    let r = g.uw - g.ir - 16.0 * s
+    let b = g.uh - g.ib - 14.0 * s
+    Area { l: l, t: t, r: r, b: b, w: r - l, h: b - t, wide: g.uw > g.uh * 1.15 }
+}
+
+// ---------------------------------------------------------------- words
+
+@no_alloc
+fn world_name(w: u32) -> [u8; 10] {
+    match w {
+        0u32 => [O, C, H, R, E, NIL, NIL, NIL, NIL, NIL],
+        1u32 => [H, A, L, D, E, N, NIL, NIL, NIL, NIL],
+        2u32 => [C, I, N, D, E, R, NIL, NIL, NIL, NIL],
+        3u32 => [L, U, M, E, N, NIL, NIL, NIL, NIL, NIL],
+        4u32 => [P, E, L, A, G, O, S, NIL, NIL, NIL],
+        _ => [T, H, E, __, S, O, U, R, C, E]
+    }
+}
+
+@no_alloc
+fn world_line(w: u32) -> [u8; 100] {
+    match w {
+        0u32 => [C, A, N, Y, O, N, __, C, O, U, N, T, R, Y, DOT, __, T, H, R, E, E, __, H, I, V, E, S, __, H, A, V, E, __, T, A, K, E, N, __, R, O, O, T, __, O, N, __, T, H, E, __, M, E, S, A, S, DOT, __, B, U, R, N, __, T, H, E, M, __, O, U, T, __, B, E, F, O, R, E, __, T, H, E, __, S, L, I, M, E, __, J, O, I, N, S, __, U, P, DOT, NIL, NIL],
+        1u32 => [A, __, G, L, A, C, I, E, R, __, W, O, R, L, D, DOT, __, E, S, C, A, P, E, __, P, O, D, S, __, A, R, E, __, D, O, W, N, __, I, N, __, T, H, E, __, I, C, E, DOT, __, L, I, F, T, __, T, H, E, __, C, R, E, W, S, __, O, U, T, COMMA, __, T, H, E, N, __, C, L, E, A, R, __, T, H, E, __, H, I, V, E, S, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        2u32 => [A, S, H, __, A, N, D, __, L, A, V, A, DOT, __, B, R, E, A, K, __, T, H, E, __, H, I, V, E, S, __, A, N, D, __, W, H, A, T, E, V, E, R, __, F, E, E, D, S, __, T, H, E, M, __, W, I, L, L, __, C, O, M, E, __, U, P, __, T, O, __, M, E, E, T, __, Y, O, U, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        3u32 => [T, H, E, __, S, U, N, __, N, E, V, E, R, __, R, I, S, E, S, __, A, N, D, __, T, H, E, __, P, L, A, N, T, S, __, G, L, O, W, DOT, __, S, O, __, D, O, E, S, __, T, H, E, __, S, L, I, M, E, DOT, __, C, R, E, W, S, __, A, R, E, __, W, A, I, T, I, N, G, __, I, N, __, T, H, E, __, D, A, R, K, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        4u32 => [I, S, L, A, N, D, S, __, I, N, __, A, __, W, A, R, M, __, S, E, A, DOT, __, C, A, R, R, I, E, R, S, __, D, R, I, F, T, __, O, V, E, R, H, E, A, D, __, A, N, D, __, S, E, E, D, __, O, N, E, __, S, H, O, R, E, __, A, F, T, E, R, __, A, N, O, T, H, E, R, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        _ => [W, H, E, R, E, __, T, H, E, __, S, L, I, M, E, __, C, O, M, E, S, __, F, R, O, M, DOT, __, H, E, R, __, H, I, V, E, S, __, G, U, A, R, D, __, H, E, R, DOT, __, B, U, R, N, __, T, H, E, M, __, A, N, D, __, S, H, E, __, W, I, L, L, __, W, A, K, E, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+@no_alloc
+fn goal_words(k: u32, many: bool) -> [u8; 20] {
+    match k {
+        1u32 => [B, U, R, N, __, T, H, E, __, H, I, V, E, S, NIL, NIL, NIL, NIL, NIL, NIL],
+        5u32 => [R, E, S, C, U, E, __, T, H, E, __, C, R, E, W, S, NIL, NIL, NIL, NIL],
+        6u32 => [D, O, W, N, __, T, H, E, __, C, A, R, R, I, E, R, S, NIL, NIL, NIL],
+        7u32 => [K, I, L, L, __, T, H, E, __, W, Y, R, M, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        8u32 => [K, I, L, L, __, T, H, E, __, Q, U, E, E, N, NIL, NIL, NIL, NIL, NIL, NIL],
+        30u32 => [W, O, R, L, D, __, S, A, V, E, D, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        _ => [__, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+@no_alloc
+fn tip_words(k: u32, touch: bool) -> [u8; 84] {
+    match k {
+        1u32 => if touch { [D, R, A, G, __, A, N, Y, W, H, E, R, E, __, T, O, __, F, L, Y, DOT, __, T, H, E, __, G, U, N, S, __, F, I, R, E, __, B, Y, __, T, H, E, M, S, E, L, V, E, S, __, W, H, E, N, __, Y, O, U, __, A, R, E, __, O, N, __, T, A, R, G, E, T, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] } else { [M, O, U, S, E, __, O, R, __, A, R, R, O, W, __, K, E, Y, S, __, T, O, __, F, L, Y, DOT, __, C, L, I, C, K, __, O, R, __, S, P, A, C, E, __, T, O, __, F, I, R, E, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] },
+        2u32 => if touch { [H, O, L, D, __, A, __, T, A, R, G, E, T, __, I, N, __, V, I, E, W, __, U, N, T, I, L, __, I, T, __, L, O, C, K, S, COMMA, __, T, H, E, N, __, T, A, P, __, T, H, E, __, R, O, C, K, E, T, __, B, U, T, T, O, N, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] } else { [H, O, L, D, __, A, __, T, A, R, G, E, T, __, I, N, __, V, I, E, W, __, U, N, T, I, L, __, I, T, __, L, O, C, K, S, COMMA, __, T, H, E, N, __, P, R, E, S, S, __, R, __, F, O, R, __, A, __, R, O, C, K, E, T, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] },
+        3u32 => if touch { [D, R, O, P, __, F, I, R, E, B, O, M, B, S, __, O, N, __, T, H, E, __, S, L, I, M, E, DOT, __, T, H, E, __, F, I, R, E, __, S, P, R, E, A, D, S, __, A, N, D, __, B, U, R, N, T, __, G, R, O, U, N, D, __, S, T, A, Y, S, __, C, L, E, A, R, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] } else { [P, R, E, S, S, __, F, __, T, O, __, D, R, O, P, __, A, __, F, I, R, E, B, O, M, B, DOT, __, T, H, E, __, F, I, R, E, __, S, P, R, E, A, D, S, __, A, N, D, __, B, U, R, N, T, __, G, R, O, U, N, D, __, S, T, A, Y, S, __, C, L, E, A, R, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] },
+        4u32 => if touch { [H, O, L, D, __, B, O, O, S, T, __, F, O, R, __, S, P, E, E, D, DOT, __, R, O, L, L, __, T, O, __, T, H, R, O, W, __, S, H, O, T, S, __, B, A, C, K, __, A, T, __, T, H, E, M, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] } else { [S, H, I, F, T, __, T, O, __, B, O, O, S, T, DOT, __, Q, __, A, N, D, __, E, __, T, O, __, R, O, L, L, COMMA, __, W, H, I, C, H, __, T, H, R, O, W, S, __, S, H, O, T, S, __, B, A, C, K, __, A, T, __, T, H, E, M, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL] },
+        5u32 => [W, A, T, C, H, __, T, H, E, __, S, L, I, M, E, __, B, A, R, DOT, __, I, F, __, I, T, __, F, I, L, L, S, COMMA, __, T, H, E, __, W, O, R, L, D, __, I, S, __, L, O, S, T, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        10u32 => [F, L, Y, __, C, L, O, S, E, __, O, V, E, R, __, A, __, P, O, D, __, F, O, R, __, A, __, M, O, M, E, N, T, __, T, O, __, L, I, F, T, __, T, H, E, __, C, R, E, W, __, O, U, T, DOT, __, S, L, I, M, E, __, E, A, T, S, __, P, O, D, S, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        11u32 => [S, P, I, T, T, E, R, S, __, A, I, M, __, W, H, E, R, E, __, Y, O, U, __, A, R, E, __, G, O, I, N, G, DOT, __, K, E, E, P, __, T, U, R, N, I, N, G, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        12u32 => [T, H, E, __, P, O, D, S, __, C, A, R, R, Y, __, T, A, L, L, __, L, I, G, H, T, S, DOT, __, T, U, R, N, __, U, N, T, I, L, __, Y, O, U, __, S, E, E, __, O, N, E, COMMA, __, T, H, E, N, __, F, O, L, L, O, W, __, T, H, E, __, A, R, R, O, W, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        13u32 => [C, A, R, R, I, E, R, S, __, P, O, U, R, __, S, L, I, M, E, __, A, S, __, T, H, E, Y, __, D, R, I, F, T, DOT, __, T, H, E, __, S, H, O, R, E, S, __, T, H, E, Y, __, C, R, O, S, S, __, W, I, L, L, __, N, E, E, D, __, B, U, R, N, I, N, G, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        14u32 => [S, H, O, T, S, __, H, U, R, T, __, T, H, E, __, Q, U, E, E, N, __, M, O, S, T, __, W, H, I, L, E, __, H, E, R, __, M, O, U, T, H, __, G, L, O, W, S, DOT, __, H, E, R, __, B, E, A, M, __, T, U, R, N, S, __, S, L, O, W, L, Y, DOT, __, O, U, T, F, L, Y, __, I, T, DOT, NIL, NIL],
+        20u32 => [C, R, E, W, __, A, B, O, A, R, D, DOT, __, T, H, E, Y, __, S, A, Y, __, T, H, A, N, K, S, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        21u32 => [W, E, __, L, O, S, T, __, A, __, P, O, D, __, T, O, __, T, H, E, __, S, L, I, M, E, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        _ => [__, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+// ---------------------------------------------------------------- buttons
+
+@no_alloc
+fn inside(x: f32, y: f32, ax: f32, ay: f32, w: f32, h: f32) -> bool { x >= ax && x < ax + w && y >= ay && y < ay + h }
+
+/// Was this rectangle tapped this frame? Also moves the keyboard's focus.
+/// Gives (tapped, held, focused).
+@no_alloc
+fn touch_area(mut g: Game, x: f32, y: f32, w: f32, h: f32) -> (bool, bool, bool) {
+    let i = g.items
+    g.items += 1u32
+    let mut hit = false
+    let mut held = false
+    for k in 0u32..6u32 {
+        let q = g.ptr[k]
+        if q.on && inside(q.sx, q.sy, x, y, w, h) && inside(q.x, q.y, x, y, w, h) {
+            held = true
+            if q.ended { hit = true }
+        }
+    }
+    if !g.touch && g.mouse_t > 3.9 && inside(g.mx, g.my, x, y, w, h) { g.focus = i }
+    let on = g.focus == i && !g.touch
+    if on && (g.hit & K_OK) != 0u32 { hit = true }
+    if g.screen_t < 0.12 { hit = false }
+    (hit, held, on)
+}
+
+/// style 0 plain, 1 main, 2 quiet, 3 warning; add 10 when it can't be used.
+@no_alloc
+fn button(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], x: f32, y: f32, w: f32, h: f32, s: [u8], style: u32) -> bool {
+    let k = inks()
+    let off = style >= 10u32
+    let st = style % 10u32
+    let (hit, held, on) = touch_area(mut g, x, y, w, h)
+    let c = if st == 1u32 { k.lime } else if st == 3u32 { k.hot } else { k.white }
+    let lit = held || on
+    let a = if off { 0.35 } else { 1.0 }
+    if st == 1u32 && !off {
+        panel(ui, mut out, x, y, w, h, 10.0 * ui.s, if lit { mix3(k.lime, k.white, 0.45) } else { k.lime }, 0.94, k.white, if on { 1.0 } else { 0.0 })
+        label(ui, mut out, rom, s, x + w * 0.5, y + h * 0.5 - 5.6 * ui.s, 11.2 * ui.s, 0.5, k.dark, 1.0, 2.9)
+    } else {
+        panel(ui, mut out, x, y, w, h, 10.0 * ui.s, if lit { mix3(k.dark, c, 0.30) } else { k.dark }, if st == 2u32 { 0.45 } else { 0.70 } * (if off { 0.7 } else { 1.0 }), c, (if on { 1.0 } else { 0.45 }) * a)
+        label(ui, mut out, rom, s, x + w * 0.5, y + h * 0.5 - 5.0 * ui.s, 10.0 * ui.s, 0.5, c, a, 2.5)
+    }
+    if hit && !off {
+        blip(mut g.fx, S_CLICK)
+        return true
+    }
+    if hit { blip(mut g.fx, S_BACK) }
+    false
+}
+
+/// Keyboard focus, once every button of a screen has been drawn.
+@no_alloc
+fn steer_focus(mut g: Game) {
+    let n = g.items
+    if n > 0u32 {
+        if (g.hit & (K_DOWN | K_RIGHT)) != 0u32 { g.focus = (g.focus + 1u32) % n }
+        if (g.hit & (K_UP | K_LEFT)) != 0u32 { g.focus = (g.focus + n - 1u32) % n }
+        if g.focus >= n { g.focus = 0u32 }
+    }
+}
+
+@no_alloc
+fn title_bar(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], r: Area, s: [u8]) -> bool {
+    let k = inks()
+    let u = ui.s
+    let back = button(mut g, ui, mut out, rom, r.l, r.t, 78.0 * u, 40.0 * u, [B, A, C, K], 2u32) || (g.hit & K_BACK) != 0u32
+    label(ui, mut out, rom, s, r.r, r.t + 12.0 * u, 16.0 * u, 1.0, k.white, 1.0, 2.9)
+    fill(ui, mut out, r.l, r.t + 50.0 * u, r.w, u, k.lime, 0.5)
+    back
+}
+
+@no_alloc
+fn medals(ui: Ui, mut out: [u32], rom: [f32], n: u32, x: f32, y: f32, size: f32, align: f32) {
+    let k = inks()
+    let step = size * 1.35
+    let x0 = x - step * 3.0 * align
+    for i in 0u32..3u32 {
+        let on = i < n
+        label(ui, mut out, rom, [GEM], x0 + i.to_f32() * step, y, size, 0.0, if on { k.amber } else { k.mute }, if on { 1.0 } else { 0.35 }, if on { 3.2 } else { 1.6 })
+    }
+}
+
+/// A small planet for the menus.
+@no_alloc
+fn ball(ui: Ui, mut out: [u32], rom: [f32], cx: f32, cy: f32, r: f32, world: u32, t: f32, shut: bool) {
+    let (ca, cb) = globe(world)
+    let x0 = clamp(cx - r - 1.0, 0.0, ui.wf).trunc_i32()
+    let x1 = clamp(cx + r + 1.0, 0.0, ui.wf).trunc_i32()
+    let y0 = clamp(cy - r - 1.0, 0.0, ui.hf).trunc_i32()
+    let y1 = clamp(cy + r + 1.0, 0.0, ui.hf).trunc_i32()
+    let ir = 1.0 / r
+    for j in y0..y1 {
+        let ny = (cy - j.to_f32() - 0.5) * ir
+        let mut o = j.to_u32() * ui.w + x0.to_u32()
+        for i in x0..x1 {
+            let nx = (i.to_f32() + 0.5 - cx) * ir
+            let d = nx * nx + ny * ny
+            if d < 1.02 {
+                let nz = (if d < 1.0 { 1.0 - d } else { 0.0 }).sqrt()
+                let q = noise_at(rom, 300.0 + (nx * (1.6 - 0.6 * nz) + t * 0.05) * 60.0 + world.to_f32() * 37.0, 300.0 + ny * (1.6 - 0.6 * nz) * 60.0)
+                let lit = sat(0.08 + nx * -0.55 + ny * 0.50 + nz * 0.62)
+                let mut c = mix3(ca, cb, sstep(0.42, 0.60, q)) * (0.10 + 1.05 * lit)
+                c = c + ca * ((1.0 - nz) * (1.0 - nz) * (1.0 - nz) * 0.6 * lit)
+                if shut { c = vec3(0.10, 0.12, 0.14) * (0.3 + lit) }
+                let edge = sat((1.0 - d.sqrt()) * r + 0.5)
+                out[o] = over(out[o], pack(c, 0.0), (edge * 256.0).trunc_i32().to_u32())
+            }
+            o += 1u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------- flight display
+
+@no_alloc
+fn gauge(ui: Ui, mut out: [u32], x: f32, y: f32, w: f32, h: f32, frac: f32, c: vec3) {
+    fill(ui, mut out, x, y, w, h, vec3(0.02, 0.04, 0.05), 0.60)
+    fill(ui, mut out, x, y, w * sat(frac), h, c, 0.95)
+}
+
+@no_alloc
+fn hud(mut g: Game, ui: Ui, mut out: [u32], rom: [f32], goo: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    let v = scene_view(g)
+    let sx = ui.wf / v.wf
+    let sy = ui.hf / v.hf
+    let p = g.p
+    let blink = fsin(g.time * 11.0) > 0.0
+    // Ship and planet.
+    let bw = 138.0 * u
+    let low = p.hull < p.hull_max * 0.3
+    gauge(ui, mut out, r.l, r.t, bw, 9.0 * u, p.hull / p.hull_max, if low && blink { k.hot } else { k.white })
+    gauge(ui, mut out, r.l, r.t + 12.0 * u, bw, 4.5 * u, p.shield / p.shield_max, k.blue)
+    gauge(ui, mut out, r.l, r.t + 19.0 * u, bw, 2.5 * u, p.boost, k.amber)
+    let danger = sat(g.spread / g.limit)
+    let sc = if danger < 0.5 { mix3(k.lime, k.amber, danger * 2.0) } else { mix3(k.amber, k.hot, danger * 2.0 - 1.0) }
+    let y1 = r.t + 30.0 * u
+    label(ui, mut out, rom, [S, L, I, M, E], r.l, y1, 7.5 * u, 0.0, k.white, 0.95, 2.4)
+    let x1 = number(ui, mut out, rom, (danger * 100.0).trunc_i32().to_u32(), 1u32, r.l + bw - 7.5 * u, y1, 7.5 * u, 1.0, if danger > 0.75 && blink { k.hot } else { sc }, 1.0, 2.6)
+    label(ui, mut out, rom, [PCT], x1, y1, 7.5 * u, 0.0, sc, 1.0, 2.4)
+    gauge(ui, mut out, r.l, y1 + 12.0 * u, bw, 6.0 * u, danger, sc)
+    if g.goal != 0u32 {
+        let y2 = y1 + 28.0 * u
+        let e = text(ui, mut out, rom, goal_words(g.goal, true), r.l, y2, 7.5 * u, 0.0, k.white, 0.95, 2.4)
+        if g.total > 1u32 {
+            let done = if g.total > g.left { g.total - g.left } else { 0u32 }
+            let e2 = number(ui, mut out, rom, done, 1u32, e + 6.0 * u + 7.0 * u, y2, 7.5 * u, 1.0, k.lime, 1.0, 2.6)
+            let e3 = text(ui, mut out, rom, [SLASH], e2, y2, 7.5 * u, 0.0, k.mute, 1.0, 2.2)
+            num(ui, mut out, rom, g.total, e3 + 7.0 * u, y2, 7.5 * u, 1.0, k.lime, 1.0, 2.6)
+        }
+        if g.mode == OUTBREAK {
+            let e4 = text(ui, mut out, rom, [W, A, V, E, __], r.l, y2 + 14.0 * u, 7.5 * u, 0.0, k.mute, 1.0, 2.3)
+            num(ui, mut out, rom, g.wave + 1u32, e4 + 14.0 * u, y2 + 14.0 * u, 7.5 * u, 1.0, k.lime, 1.0, 2.6)
+        }
+    }
+    // Score, chain and radar.
+    let sr = r.r - 34.0 * u
+    num(ui, mut out, rom, g.fx.score, sr, r.t + 2.0 * u, 12.0 * u, 1.0, k.white, 1.0, 2.7)
+    if g.fx.chain > 1.05 {
+        let c10 = (g.fx.chain * 10.0 + 0.5).trunc_i32().to_u32()
+        let cx = number(ui, mut out, rom, c10 % 10u32, 1u32, sr, r.t + 20.0 * u, 8.5 * u, 1.0, k.amber, 1.0, 2.6)
+        let a = text(ui, mut out, rom, [DOT], sr - 13.0 * u, r.t + 20.0 * u, 8.5 * u, 0.0, k.amber, 1.0, 2.6)
+        num(ui, mut out, rom, c10 / 10u32, sr - 13.0 * u, r.t + 20.0 * u, 8.5 * u, 1.0, k.amber, 1.0, 2.6)
+        label(ui, mut out, rom, [X], sr - (if c10 >= 100u32 { 29.0 } else { 21.0 }) * u, r.t + 20.0 * u, 8.5 * u, 1.0, k.amber, 1.0, 2.6)
+        fill(ui, mut out, sr - 40.0 * u * sat(g.fx.chain_t * 0.25), r.t + 32.0 * u, 40.0 * u * sat(g.fx.chain_t * 0.25), 2.0 * u, k.amber, 0.9)
+    }
+    pause_mark(g, ui, mut out)
+    radar(g, ui, mut out, rom, goo, r.r - 42.0 * u, r.t + 82.0 * u, 40.0 * u)
+    if g.phase == FIGHT || g.phase == ARRIVE {
+        marks(g, ui, mut out, rom, v, sx, sy, r)
+    }
+    // Scores rising from where they were earned.
+    for i in 0u32..10u32 {
+        let q = g.fx.pops[i]
+        if q.t > 0.0 {
+            let a = project(v, q.p)
+            if a.z > 1.0 { num(ui, mut out, rom, q.n, a.x * sx, a.y * sy, 9.5 * u, 0.5, k.amber, sat(q.t * 2.0), 2.7) }
+        }
+    }
+    // A boss gets its own bar.
+    if g.goal == WYRM || g.goal == QUEEN {
+        let w = if r.wide { 260.0 * u } else { r.w * 0.86 }
+        let x = ui.wf * 0.5 - w * 0.5
+        let y = if r.wide { r.t + 4.0 * u } else { r.t + 146.0 * u }
+        if g.goal == WYRM { label(ui, mut out, rom, [T, H, E, __, W, Y, R, M], ui.wf * 0.5, y, 8.5 * u, 0.5, k.hot, 1.0, 2.6) } else { label(ui, mut out, rom, [T, H, E, __, Q, U, E, E, N], ui.wf * 0.5, y, 8.5 * u, 0.5, k.hot, 1.0, 2.6) }
+        gauge(ui, mut out, x, y + 13.0 * u, w, 6.0 * u, g.boss_hp, k.hot)
+    }
+    let cx = ui.wf * 0.5
+    if g.msg_t > 0.0 && g.phase != DEAD && g.phase != LOST {
+        let a = sat(g.msg_t) * sat((4.0 - g.msg_t) * 3.0 + 0.2)
+        let size = (if r.wide { 24.0 } else { 19.0 }) * u
+        let y = ui.hf * (if r.wide { 0.24 } else { 0.27 })
+        let won = g.msg == 30u32
+        label(ui, mut out, rom, goal_words(g.msg, true), cx, y, if won { size * 1.25 } else { size }, 0.5, if won { k.lime } else { k.white }, a, 3.1)
+        if g.phase == ARRIVE { label(ui, mut out, rom, world_name(g.world), cx, y - 20.0 * u, 9.0 * u, 0.5, k.lime, a, 2.5) }
+    }
+    if g.phase == DEAD || g.phase == LOST {
+        let a = sat(g.phase_t * 1.5 - 0.5)
+        let y = ui.hf * 0.34
+        if g.phase == DEAD { label(ui, mut out, rom, [S, H, I, P, __, D, O, W, N], cx, y, 26.0 * u, 0.5, k.hot, a, 3.2) }
+        else {
+            label(ui, mut out, rom, [W, O, R, L, D, __, L, O, S, T], cx, y, 26.0 * u, 0.5, k.hot, a, 3.2)
+            label(ui, mut out, rom, [T, H, E, __, S, L, I, M, E, __, C, O, V, E, R, E, D, __, T, O, O, __, M, U, C, H, __, O, F, __, I, T], cx, y + 44.0 * u, 8.5 * u, 0.5, k.white, a, 2.4)
+        }
+    }
+    if low && blink && g.phase == FIGHT { label(ui, mut out, rom, [H, U, L, L, __, L, O, W], cx, ui.hf * 0.36, 9.0 * u, 0.5, k.hot, 1.0, 2.7) }
+    if g.tip_t > 0.0 && g.phase == FIGHT {
+        let a = sat(g.tip_t * 2.0)
+        let w = if r.wide { 330.0 * u } else { r.w * 0.94 }
+        let y = if r.wide { r.b - 56.0 * u } else { r.b - 236.0 * u }
+        block(ui, mut out, rom, tip_words(g.tip, g.touch), cx, y, 8.6 * u, 0.5, w, k.white, a, 2.5)
+    }
+    if g.touch { pads(g, ui, mut out, rom) }
+    else { stores(g, ui, mut out, rom, r) }
+}
+
+@no_alloc
+fn pause_mark(g: Game, ui: Ui, mut out: [u32]) {
+    let c = pad_spot(g, 4u32)
+    let k = inks()
+    let u = ui.s
+    fill(ui, mut out, c.x - 6.0 * u, c.y - 7.0 * u, 4.0 * u, 14.0 * u, k.white, 0.85)
+    fill(ui, mut out, c.x + 2.0 * u, c.y - 7.0 * u, 4.0 * u, 14.0 * u, k.white, 0.85)
+}
+
+/// A turning map of the slime around the ship.
+@no_alloc
+fn radar(g: Game, ui: Ui, mut out: [u32], rom: [f32], goo: [f32], cx: f32, cy: f32, r: f32) {
+    let k = inks()
+    let u = ui.s
+    disc(ui, mut out, cx, cy, r, k.dark, 0.62)
+    let range = 330.0
+    let mpp = range / r
+    let s = fsin(g.cam.yaw)
+    let c = fcos(g.cam.yaw)
+    let step = if u > 1.5 { 3i32 } else { 2i32 }
+    let n = (r / step.to_f32()).trunc_i32()
+    let lime = pack(vec3(0.42, 0.82, 0.16), 0.0)
+    let fire = pack(vec3(1.0, 0.55, 0.12), 0.0)
+    for j in (0i32 - n)..n {
+        for i in (0i32 - n)..n {
+            if i * i + j * j < n * n - n {
+                let a = (i * step).to_f32() * mpp
+                let b = 0.0 - (j * step).to_f32() * mpp
+                let wx = g.p.p.x + a * c + b * s
+                let wz = g.p.p.z - a * s + b * c
+                let gi = (((wz * 0.25).floor().trunc_i32()) & 255i32).to_u32() * 256u32 + (((wx * 0.25).floor().trunc_i32()) & 255i32).to_u32()
+                let q = goo[gi]
+                if q > 0.22 {
+                    let col = if goo[65536u32 + gi] > 0.0 { fire } else { lime }
+                    let al = if q > 0.5 { 205u32 } else { 120u32 }
+                    let px = (cx + (i * step).to_f32()).trunc_i32()
+                    let py = (cy + (j * step).to_f32()).trunc_i32()
+                    for y in 0i32..step {
+                        for x in 0i32..step {
+                            let qx = px + x
+                            let qy = py + y
+                            if qx >= 0i32 && qy >= 0i32 && qx < ui.w.to_i32() && qy < ui.h.to_i32() {
+                                let o = (qy * ui.w.to_i32() + qx).to_u32()
+                                out[o] = over(out[o], col, al)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ring(ui, mut out, cx, cy, r, 1.3 * u, 1.0, k.white, 0.45)
+    for id, e in g.ents {
+        let d = to_vec(g.p.p, e.p)
+        let mut x = (d.x * c - d.z * s) / mpp
+        let mut y = 0.0 - (d.x * s + d.z * c) / mpp
+        let far = (x * x + y * y).sqrt()
+        let want = e.kind == g.goal
+        if far < r - 3.0 * u || want {
+            if far > r - 3.0 * u {
+                x = x * (r - 3.0 * u) / far
+                y = y * (r - 3.0 * u) / far
+            }
+            let col = if e.kind == POD { k.blue } else if e.kind == CRATE { k.white } else { k.hot }
+            let rad = if want { 3.6 } else if e.kind == CRATE { 1.2 } else { 1.8 }
+            disc(ui, mut out, cx + x, cy + y, rad * u, col, 1.0)
+            if want { ring(ui, mut out, cx + x, cy + y, (4.5 + 2.0 * fsin(g.time * 5.0)) * u, u, 1.0, col, 0.7) }
+        }
+    }
+    line(ui, mut out, cx, cy - 5.0 * u, cx - 3.6 * u, cy + 4.0 * u, 1.6 * u, k.white, 1.0)
+    line(ui, mut out, cx, cy - 5.0 * u, cx + 3.6 * u, cy + 4.0 * u, 1.6 * u, k.white, 1.0)
+}
+
+/// Reticle, target box and the way to the next objective.
+@no_alloc
+fn marks(g: Game, ui: Ui, mut out: [u32], rom: [f32], v: View, sx: f32, sy: f32, r: Area) {
+    let k = inks()
+    let u = ui.s
+    let f = forward(g.p)
+    let a = project(v, g.p.p + f * 130.0)
+    if a.z > 1.0 {
+        let x = a.x * sx
+        let y = a.y * sy
+        let c = if g.in_cone { k.lime } else { k.white }
+        ring(ui, mut out, x, y, 9.0 * u, 1.4 * u, 1.0, c, 0.80)
+        disc(ui, mut out, x, y, 1.4 * u, c, 1.0)
+        line(ui, mut out, x - 17.0 * u, y, x - 11.0 * u, y, 1.4 * u, c, 0.8)
+        line(ui, mut out, x + 11.0 * u, y, x + 17.0 * u, y, 1.4 * u, c, 0.8)
+    }
+    if g.lock_t > 0.0 {
+        let q = project(v, g.lock_p)
+        if q.z > 1.0 {
+            let x = q.x * sx
+            let y = q.y * sy
+            let full = g.lock_t >= 0.4
+            let zoom = 1.0 + (1.0 - sat(g.lock_t * 2.5)) * 1.2
+            let s = clamp(g.lock_r * 1.15 * v.f / q.z * sx, 12.0 * u, 90.0 * u) * zoom
+            let c = if full { k.hot } else { k.amber }
+            let n = s * 0.42
+            for i in 0i32..4i32 {
+                let hx = if i % 2i32 == 0i32 { -1.0 } else { 1.0 }
+                let hy = if i < 2i32 { -1.0 } else { 1.0 }
+                line(ui, mut out, x + hx * s, y + hy * s, x + hx * (s - n), y + hy * s, 1.8 * u, c, 0.95)
+                line(ui, mut out, x + hx * s, y + hy * s, x + hx * s, y + hy * (s - n), 1.8 * u, c, 0.95)
+            }
+            match g.lock {
+                Some(id) => {
+                    match g.ents.get(id) {
+                        Some(e) => { if e.max > 40.0 && e.kind != WYRM && e.kind != QUEEN { gauge(ui, mut out, x - s, y - s - 7.0 * u, s * 2.0, 3.0 * u, e.hp / e.max, c) } },
+                        None => {}
+                    }
+                },
+                None => {}
+            }
+            let l = project(v, g.lead_p)
+            if l.z > 1.0 && g.in_cone { ring(ui, mut out, l.x * sx, l.y * sy, 4.0 * u, 1.3 * u, 1.0, k.lime, 0.9) }
+        }
+    }
+    // The way to whatever the mission wants.
+    let mx = ui.wf * 0.5
+    let my = ui.hf * 0.46
+    let ex = if r.wide { ui.wf * 0.30 } else { ui.wf * 0.40 }
+    let ey = if r.wide { ui.hf * 0.30 } else { ui.hf * 0.22 }
+    for id, e in g.ents {
+        if e.kind == g.goal && e.kind != 0u32 {
+            let c = centre(e)
+            let d = to_vec(g.p.p, c)
+            let dist = d.len()
+            let q = project(v, c + vec3(0.0, e.r + 7.0, 0.0))
+            let col = if e.kind == POD { k.blue } else { k.hot }
+            let seen = q.z > 1.0 && q.x > 0.0 && q.x < v.wf && q.y > 0.0 && q.y < v.hf
+            if seen {
+                let x = q.x * sx
+                let y = q.y * sy
+                if dist > 60.0 {
+                    let w = 5.0 * u
+                    line(ui, mut out, x - w, y - w, x, y, 2.0 * u, col, 0.95)
+                    line(ui, mut out, x + w, y - w, x, y, 2.0 * u, col, 0.95)
+                    num(ui, mut out, rom, (dist + 0.5).trunc_i32().to_u32(), x, y - 17.0 * u, 7.0 * u, 0.5, k.white, 0.9, 2.4)
+                }
+            } else {
+                // Behind or beside: an arrow on an oval around the middle.
+                let rx = d.x * v.fz - d.z * v.fx
+                let rz = d.x * v.fx + d.z * v.fz
+                let a = atan2(rx, if rz > 0.0 { rz } else { rz * 0.6 })
+                let hx = fsin(a)
+                let hy = 0.0 - fcos(a)
+                let x = mx + hx * ex
+                let y = my + hy * ey * (if hy > 0.0 { 0.9 } else { 1.0 })
+                let w = 8.0 * u
+                line(ui, mut out, x, y, x - hx * w - hy * w * 0.8, y - hy * w + hx * w * 0.8, 2.4 * u, col, 0.95)
+                line(ui, mut out, x, y, x - hx * w + hy * w * 0.8, y - hy * w - hx * w * 0.8, 2.4 * u, col, 0.95)
+                num(ui, mut out, rom, (dist + 0.5).trunc_i32().to_u32(), x - hx * 20.0 * u, y - hy * 17.0 * u - 3.5 * u, 7.0 * u, 0.5, k.white, 0.85, 2.4)
+            }
+            if e.kind == POD && e.a > 3.0 && q.z > 1.0 {
+                ring(ui, mut out, q.x * sx, q.y * sy + 6.0 * u, 16.0 * u, 3.0 * u, sat((e.a - 3.0) / 0.75), k.blue, 1.0)
+            }
+        }
+    }
+}
+
+/// Little pictures for the weapons.
+@no_alloc
+fn icon(ui: Ui, mut out: [u32], k: u32, x: f32, y: f32, z: f32, c: vec3, a: f32) {
+    let w = z * 0.16
+    match k {
+        0u32 => {
+            line(ui, mut out, x, y - z * 0.9, x, y + z * 0.5, w * 2.1, c, a)
+            line(ui, mut out, x - z * 0.5, y + z * 0.75, x, y + z * 0.1, w, c, a)
+            line(ui, mut out, x + z * 0.5, y + z * 0.75, x, y + z * 0.1, w, c, a)
+        },
+        1u32 => {
+            disc(ui, mut out, x, y + z * 0.20, z * 0.55, c, a)
+            line(ui, mut out, x, y, x, y - z * 0.75, w, c, a)
+            line(ui, mut out, x - z * 0.36, y - z * 0.80, x + z * 0.36, y - z * 0.80, w, c, a)
+        },
+        2u32 => {
+            for i in 0i32..3i32 {
+                let q = y - z * 0.55 + i.to_f32() * z * 0.52
+                line(ui, mut out, x - z * 0.55, q + z * 0.38, x, q, w, c, a)
+                line(ui, mut out, x + z * 0.55, q + z * 0.38, x, q, w, c, a)
+            }
+        },
+        _ => {
+            ring(ui, mut out, x, y, z * 0.62, w, 0.78, c, a)
+            line(ui, mut out, x - z * 0.62, y - z * 0.12, x - z * 0.92, y + z * 0.22, w, c, a)
+            line(ui, mut out, x - z * 0.62, y - z * 0.12, x - z * 0.30, y + z * 0.18, w, c, a)
+        }
+    }
+}
+
+@no_alloc
+fn pads(g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    for i in 0u32..4u32 {
+        let c = pad_spot(g, i)
+        let mut held = false
+        for j in 0u32..6u32 { if g.ptr[j].on && g.ptr[j].role == 2u32 + i { held = true } }
+        let (have, most) = if i == 0u32 { (g.p.rockets, g.p.rocket_max) } else if i == 1u32 { (g.p.bombs, g.p.bomb_max) } else if i == 2u32 { (g.p.boost, 1.0) } else { (1.0, 1.0) }
+        let ok = if i < 2u32 { have >= 1.0 } else { have > 0.05 }
+        let col = if !ok { k.mute } else if i == 1u32 { k.amber } else if i == 2u32 { k.blue } else { k.white }
+        disc(ui, mut out, c.x, c.y, c.z, if held { mix3(k.dark, col, 0.45) } else { k.dark }, 0.42)
+        ring(ui, mut out, c.x, c.y, c.z, 1.5 * u, 1.0, col, 0.35)
+        if i < 3u32 { ring(ui, mut out, c.x, c.y, c.z, 3.0 * u, have / most, col, 0.95) }
+        icon(ui, mut out, i, c.x, c.y - (if i < 2u32 { 4.0 * u } else { 0.0 }), c.z * 0.46, col, if ok { 1.0 } else { 0.5 })
+        if i < 2u32 { num(ui, mut out, rom, have.trunc_i32().to_u32(), c.x, c.y + c.z * 0.50, 8.0 * u, 0.5, k.white, 1.0, 2.6) }
+    }
+    for j in 0u32..6u32 {
+        let q = g.ptr[j]
+        if q.on && q.role == 1u32 {
+            ring(ui, mut out, q.sx, q.sy, 54.0 * u, 1.4 * u, 1.0, k.white, 0.30)
+            disc(ui, mut out, q.x, q.y, 20.0 * u, k.white, 0.22)
+        }
+    }
+}
+
+/// Weapon counts for a screen without touch buttons.
+@no_alloc
+fn stores(g: Game, ui: Ui, mut out: [u32], rom: [f32], r: Area) {
+    let k = inks()
+    let u = ui.s
+    for i in 0u32..2u32 {
+        let x = r.r - 60.0 * u + i.to_f32() * 44.0 * u
+        let have = if i == 0u32 { g.p.rockets } else { g.p.bombs }
+        let col = if have < 1.0 { k.mute } else if i == 0u32 { k.white } else { k.amber }
+        icon(ui, mut out, i, x - 10.0 * u, r.b - 14.0 * u, 9.0 * u, col, 1.0)
+        num(ui, mut out, rom, have.trunc_i32().to_u32(), x + 14.0 * u, r.b - 20.0 * u, 11.0 * u, 1.0, col, 1.0, 2.7)
+    }
+}
+
+@no_alloc
+fn pause_menu(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    fill(ui, mut out, 0.0, 0.0, ui.wf, ui.hf, k.dark, 0.55)
+    let w = 230.0 * u
+    let x = ui.wf * 0.5 - w * 0.5
+    let mut y = r.t + r.h * 0.5 - 128.0 * u
+    label(ui, mut out, rom, [P, A, U, S, E, D], ui.wf * 0.5, y, 22.0 * u, 0.5, k.white, 1.0, 3.1)
+    y += 50.0 * u
+    if button(mut g, ui, mut out, rom, x, y, w, 46.0 * u, [R, E, S, U, M, E], 1u32) { g.paused = false }
+    y += 56.0 * u
+    if button(mut g, ui, mut out, rom, x, y, w, 46.0 * u, [S, T, A, R, T, __, A, G, A, I, N], 0u32) {
+        g.launch = true
+        g.paused = false
+    }
+    y += 56.0 * u
+    if button(mut g, ui, mut out, rom, x, y, w, 46.0 * u, [L, E, A, V, E, __, M, I, S, S, I, O, N], 0u32) { quit(mut g) }
+    steer_focus(mut g)
+}
+
+// ---------------------------------------------------------------- menus
+
+/// One stroke of the name: (x0, y0, x1, y1) in cap heights, y down.
+@no_alloc
+fn stroke(i: u32) -> vec4 {
+    match i {
+        0u32 => vec4(0.62, 0.06, 0.18, 0.02),
+        1u32 => vec4(0.18, 0.02, 0.03, 0.24),
+        2u32 => vec4(0.03, 0.24, 0.20, 0.46),
+        3u32 => vec4(0.20, 0.46, 0.50, 0.54),
+        4u32 => vec4(0.50, 0.54, 0.64, 0.76),
+        5u32 => vec4(0.64, 0.76, 0.48, 0.98),
+        6u32 => vec4(0.48, 0.98, 0.02, 0.92),
+        7u32 => vec4(1.00, 0.00, 1.00, 0.97),
+        8u32 => vec4(1.00, 0.97, 1.48, 0.97),
+        9u32 => vec4(1.82, 0.02, 1.82, 0.98),
+        10u32 => vec4(2.18, 0.98, 2.22, 0.03),
+        11u32 => vec4(2.22, 0.03, 2.55, 0.62),
+        12u32 => vec4(2.55, 0.62, 2.88, 0.03),
+        13u32 => vec4(2.88, 0.03, 2.92, 0.98),
+        14u32 => vec4(3.28, 0.02, 3.28, 0.97),
+        15u32 => vec4(3.28, 0.02, 3.78, 0.02),
+        16u32 => vec4(3.28, 0.48, 3.70, 0.48),
+        17u32 => vec4(3.28, 0.97, 3.80, 0.97),
+        18u32 => vec4(4.14, 0.02, 4.14, 0.98),
+        19u32 => vec4(4.14, 0.02, 4.64, 0.02),
+        20u32 => vec4(4.14, 0.50, 4.54, 0.50),
+        21u32 => vec4(4.88, 0.98, 5.22, 0.02),
+        22u32 => vec4(5.22, 0.02, 5.56, 0.98),
+        23u32 => vec4(5.02, 0.66, 5.42, 0.66),
+        24u32 => vec4(5.90, 0.00, 5.90, 0.97),
+        25u32 => vec4(5.90, 0.97, 6.36, 0.97),
+        26u32 => vec4(6.68, 0.00, 6.68, 0.97),
+        _ => vec4(6.68, 0.97, 7.16, 0.97)
+    }
+}
+
+/// The name, dripping.
+@no_alloc
+fn logo(ui: Ui, mut out: [u32], rom: [f32], cx: f32, y: f32, size: f32, t: f32) {
+    let k = inks()
+    let x = cx - 3.59 * size
+    let deep = vec3(0.04, 0.16, 0.04)
+    let body = vec3(0.40, 0.86, 0.12)
+    // Drips first, so the letters sit on top of them.
+    for i in 0u32..14u32 {
+        let e = stroke(i * 2u32)
+        let q = hash2(i.to_i32(), 3i32, 5i32)
+        let dx = x + size * (if e.y > e.w { e.x } else { e.z })
+        let dy = y + size * (if e.y > e.w { e.y } else { e.w })
+        let u = t * (0.09 + 0.09 * hash2(i.to_i32(), 4i32, 5i32)) + q
+        let f = u - u.floor()
+        let len = size * (0.12 + 0.85 * hash2(i.to_i32(), 5i32, 5i32)) * sstep(0.0, 0.75, f)
+        let th = size * (0.05 + 0.04 * hash2(i.to_i32(), 6i32, 5i32))
+        let a = 1.0 - sstep(0.88, 1.0, f)
+        line(ui, mut out, dx, dy, dx, dy + len, th * 1.9, deep, a * 0.8)
+        disc(ui, mut out, dx, dy + len, th * 1.65, deep, a * 0.8)
+        line(ui, mut out, dx, dy, dx, dy + len, th * 1.3, body, a)
+        disc(ui, mut out, dx, dy + len, th * 1.35, body, a)
+        disc(ui, mut out, dx - th * 0.4, dy + len - th * 0.4, th * 0.4, k.white, a * 0.8)
+    }
+    for pass in 0u32..4u32 {
+        for i in 0u32..28u32 {
+            let e = stroke(i)
+            // The letters breathe a little, each at its own pace.
+            let b = 1.0 + 0.05 * fsin(t * 1.7 + e.x * 2.1 + e.y)
+            let (w, c, a, ox, oy) = match pass {
+                0u32 => (0.36, deep, 0.85, 0.0, 0.035),
+                1u32 => (0.27 * b, body, 1.0, 0.0, 0.0),
+                2u32 => (0.17 * b, k.lime, 1.0, -0.015, -0.022),
+                _ => (0.045, vec3(0.95, 1.0, 0.82), 0.85, -0.045, -0.060)
+            }
+            if pass < 3u32 || i % 3u32 == 0u32 || i == 14u32 || i == 26u32 {
+                line(ui, mut out, x + (e.x + ox) * size, y + (e.y + oy) * size, x + (e.z + ox) * size, y + (e.w + oy) * size, w * size, c, a)
+            }
+        }
+    }
+}
+
+@no_alloc
+fn go_brief(mut g: Game, world: u32, mode: u32) {
+    if g.built != world || g.world != world { begin_world(mut g, world, mode) }
+    g.world = world
+    g.mode = mode
+    set_screen(mut g, BRIEF)
+}
+
+@no_alloc
+fn title(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    let w = 220.0 * u
+    let h = 42.0 * u
+    let gap = 9.0 * u
+    let (lx, ly, size, bx, y0) = if r.wide {
+        (r.l + r.w * 0.31, r.t + r.h * 0.34, r.w * 0.56 / 7.5, r.r - w, r.t + r.h * 0.5 - (h + gap) * 2.5)
+    } else {
+        (ui.wf * 0.5, r.t + r.h * 0.16, r.w * 0.97 / 7.5, ui.wf * 0.5 - w * 0.5, r.b - (h + gap) * 5.0 - 26.0 * u)
+    }
+    logo(ui, mut out, rom, lx, ly, size, g.time)
+    label(ui, mut out, rom, [B, U, R, N, __, I, T, __, B, E, F, O, R, E, __, I, T, __, S, P, R, E, A, D, S], lx, ly + size * 2.35, 9.0 * u, 0.5, k.white, 1.0, 2.5)
+    let mut y = y0
+    let next = if g.prof.open > 5u32 { 5u32 } else { g.prof.open - 1u32 }
+    if button(mut g, ui, mut out, rom, bx, y, w, h, [P, L, A, Y], 1u32) {
+        if g.prof.seen { set_screen(mut g, MAPS) } else { go_brief(mut g, next, CAMPAIGN) }
+    }
+    y += h + gap
+    if button(mut g, ui, mut out, rom, bx, y, w, h, [O, U, T, B, R, E, A, K], 0u32) {
+        let far = g_world(g.prof.open)
+        go_brief(mut g, far, OUTBREAK)
+    }
+    y += h + gap
+    if button(mut g, ui, mut out, rom, bx, y, w, h, [H, A, N, G, A, R], 0u32) { set_screen(mut g, HANGAR) }
+    y += h + gap
+    if button(mut g, ui, mut out, rom, bx, y, w, h, [H, O, W, __, T, O, __, P, L, A, Y], 0u32) { set_screen(mut g, HOWTO) }
+    y += h + gap
+    if button(mut g, ui, mut out, rom, bx, y, w, h, [O, P, T, I, O, N, S], 0u32) { set_screen(mut g, OPTIONS) }
+    label(ui, mut out, rom, [W, R, I, T, T, E, N, __, I, N, __, S, L, I, M, E], lx, if r.wide { r.b - 10.0 * u } else { r.b - 8.0 * u }, 6.5 * u, 0.5, k.mute, 0.9, 2.1)
+    steer_focus(mut g)
+}
+
+/// Outbreak is played on the newest world that is open.
+@no_alloc
+fn g_world(open: u32) -> u32 { if open > 6u32 { 5u32 } else { open - 1u32 } }
+
+@no_alloc
+fn maps(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    if title_bar(mut g, ui, mut out, rom, r, [C, H, O, O, S, E, __, A, __, W, O, R, L, D]) { set_screen(mut g, TITLE) }
+    let cols = if r.wide { 3u32 } else { 2u32 }
+    let rows = 6u32 / cols
+    let gap = 10.0 * u
+    let top = r.t + 60.0 * u
+    let cw = (r.w - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+    let mut ch = (r.b - top - gap * (rows.to_f32() - 1.0)) / rows.to_f32()
+    if ch > 210.0 * u { ch = 210.0 * u }
+    for i in 0u32..6u32 {
+        let x = r.l + (i % cols).to_f32() * (cw + gap)
+        let y = top + (i / cols).to_f32() * (ch + gap)
+        let shut = i >= g.prof.open
+        let (hit, held, on) = touch_area(mut g, x, y, cw, ch)
+        let edge = if shut { k.mute } else { k.lime }
+        panel(ui, mut out, x, y, cw, ch, 12.0 * u, if held || on { mix3(k.dark, edge, 0.22) } else { k.dark }, 0.72, edge, if on { 1.0 } else if shut { 0.2 } else { 0.5 })
+        let flat = ch < 150.0 * u
+        let rad = if flat { ch * 0.30 } else { ch * 0.25 }
+        let bx = if flat { x + rad + 12.0 * u } else { x + cw * 0.5 }
+        let by = if flat { y + ch * 0.5 } else { y + rad + 14.0 * u }
+        ball(ui, mut out, rom, bx, by, rad, i, g.time, shut)
+        let tx = if flat { bx + rad + 10.0 * u } else { x + cw * 0.5 }
+        let al = if flat { 0.0 } else { 0.5 }
+        let ty = if flat { y + ch * 0.5 - 24.0 * u } else { by + rad + 14.0 * u }
+        label(ui, mut out, rom, world_name(i), tx, ty, 10.5 * u, al, if shut { k.mute } else { k.white }, 1.0, 2.7)
+        if shut { label(ui, mut out, rom, [L, O, C, K, E, D], tx, ty + 20.0 * u, 7.0 * u, al, k.mute, 0.9, 2.2) } else {
+            medals(ui, mut out, rom, g.prof.medal[i], tx, ty + 18.0 * u, 11.0 * u, al)
+            if g.prof.best[i] > 0u32 { num(ui, mut out, rom, g.prof.best[i], tx, ty + 37.0 * u, 8.0 * u, al, k.lime, 1.0, 2.4) }
+            else { label(ui, mut out, rom, [N, E, W], tx, ty + 37.0 * u, 7.5 * u, al, k.amber, 1.0, 2.4) }
+        }
+        if hit {
+            if shut { blip(mut g.fx, S_BACK) } else {
+                blip(mut g.fx, S_CLICK)
+                go_brief(mut g, i, CAMPAIGN)
+            }
+        }
+    }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn brief(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    let ready = g.built == g.world
+    let wide = r.wide
+    let w = if wide { r.w * 0.52 } else { r.w }
+    let x = r.l
+    let mut y = if wide { r.t + 58.0 * u } else { r.t + r.h * 0.44 }
+    if button(mut g, ui, mut out, rom, r.l, r.t, 78.0 * u, 40.0 * u, [B, A, C, K], 2u32) || (g.hit & K_BACK) != 0u32 {
+        g.mode = DEMO
+        g.total = 0u32
+        g.stage = 0u32
+        let to = if g.prof.seen { MAPS } else { TITLE }
+        set_screen(mut g, to)
+        return
+    }
+    if g.mode == OUTBREAK { label(ui, mut out, rom, [O, U, T, B, R, E, A, K], x, y, 8.5 * u, 0.0, k.hot, 1.0, 2.6) } else { label(ui, mut out, rom, [M, I, S, S, I, O, N], x, y, 8.5 * u, 0.0, k.lime, 1.0, 2.5) }
+    y += 18.0 * u
+    label(ui, mut out, rom, world_name(g.world), x, y, 25.0 * u, 0.0, k.white, 1.0, 3.1)
+    y += 42.0 * u
+    if g.mode == OUTBREAK {
+        y = para(ui, mut out, rom, [N, O, __, E, N, D, __, A, N, D, __, N, O, __, R, E, L, I, E, F, DOT, __, E, A, C, H, __, W, A, V, E, __, O, F, __, H, I, V, E, S, __, G, R, O, W, S, __, F, A, S, T, E, R, __, T, H, A, N, __, T, H, E, __, L, A, S, T, DOT, __, H, O, L, D, __, T, H, E, __, W, O, R, L, D, __, A, S, __, L, O, N, G, __, A, S, __, Y, O, U, __, C, A, N, DOT], x, y, 8.8 * u, 0.0, w, k.white, 0.95, 2.4)
+        if g.prof.outbreak > 0u32 {
+            let e = text(ui, mut out, rom, [B, E, S, T, __, __], x, y + 8.0 * u, 9.0 * u, 0.0, k.mute, 1.0, 2.4)
+            label(ui, mut out, rom, digits(g.prof.outbreak, 1u32), e, y + 8.0 * u, 9.0 * u, 0.0, k.lime, 1.0, 2.6)
+        }
+    } else {
+        y = para(ui, mut out, rom, world_line(g.world), x, y, 8.8 * u, 0.0, w, k.white, 0.95, 2.4)
+        y += 10.0 * u
+        for i in 0u32..2u32 {
+            let (a, n) = stage_of(g.world, i)
+            if a != 0u32 {
+                label(ui, mut out, rom, [GT], x, y, 8.5 * u, 0.0, k.lime, 1.0, 2.6)
+                let e = text(ui, mut out, rom, goal_words(a, true), x + 16.0 * u, y, 8.5 * u, 0.0, k.lime, 1.0, 2.5)
+                if n > 1u32 { num(ui, mut out, rom, n, e + 14.0 * u, y, 8.5 * u, 1.0, k.white, 1.0, 2.6) }
+                y += 17.0 * u
+            }
+        }
+        // What the second and third medal ask for.
+        y += 5.0 * u
+        let par = par_time(g.world).trunc_i32().to_u32()
+        label(ui, mut out, rom, [GEM], x, y, 8.0 * u, 0.0, k.amber, 1.0, 3.0)
+        let e = text(ui, mut out, rom, [F, I, N, I, S, H, __, U, N, D, E, R, __], x + 16.0 * u, y, 7.4 * u, 0.0, k.mute, 1.0, 2.3)
+        clock_text(ui, mut out, rom, par.to_f32(), e, y, 7.4 * u, 0.0, k.white)
+        y += 15.0 * u
+        label(ui, mut out, rom, [GEM], x, y, 8.0 * u, 0.0, k.amber, 1.0, 3.0)
+        label(ui, mut out, rom, [H, A, L, F, __, Y, O, U, R, __, H, U, L, L, __, L, E, F, T, COMMA, __, N, O, __, P, O, D, S, __, L, O, S, T], x + 16.0 * u, y, 7.4 * u, 0.0, k.mute, 1.0, 2.3)
+    }
+    let bw = if wide { 230.0 * u } else { r.w }
+    let bx = if wide { r.r - bw } else { r.l }
+    let by = r.b - 52.0 * u
+    if ready {
+        if button(mut g, ui, mut out, rom, bx, by, bw, 50.0 * u, [L, A, U, N, C, H], 1u32) { g.launch = true }
+    } else {
+        panel(ui, mut out, bx, by, bw, 50.0 * u, 10.0 * u, k.dark, 0.7, k.lime, 0.4)
+        fill(ui, mut out, bx + 12.0 * u, by + 34.0 * u, (bw - 24.0 * u) * progress(g), 4.0 * u, k.lime, 1.0)
+        label(ui, mut out, rom, [S, H, A, P, I, N, G, __, T, H, E, __, W, O, R, L, D], bx + bw * 0.5, by + 14.0 * u, 9.0 * u, 0.5, k.white, 1.0, 2.5)
+    }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn clock_text(ui: Ui, mut out: [u32], rom: [f32], t: f32, x: f32, y: f32, size: f32, align: f32, c: vec3) {
+    let q = t.trunc_i32().to_u32()
+    let m = digits(q / 60u32, 1u32)
+    let s = digits(q % 60u32, 2u32)
+    let row: [u8; 5] = [m[10], m[11], COLON, s[10], s[11]]
+    label(ui, mut out, rom, row, x, y, size, align, c, 1.0, 2.5)
+}
+
+@no_alloc
+fn row_value(ui: Ui, mut out: [u32], rom: [f32], n: u32, x: f32, w: f32, y: f32, c: vec3) {
+    num(ui, mut out, rom, n, x + w, y, 10.0 * ui.s, 1.0, c, 1.0, 2.6)
+    fill(ui, mut out, x, y + 16.0 * ui.s, w, ui.s, vec3(0.6, 0.7, 0.72), 0.25)
+}
+
+@no_alloc
+fn result(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    let w = if r.wide { r.w * 0.44 } else { r.w }
+    let x = r.l
+    let grow = sat(g.screen_t * 0.8)
+    let mut y = if r.wide { r.t + 8.0 * u } else { r.t + r.h * 0.10 }
+    let size = if r.wide { 22.0 * u } else { 25.0 * u }
+    let endless = g.wave > 0u32
+    if g.r_won { label(ui, mut out, rom, [W, O, R, L, D, __, S, A, V, E, D], x, y, size, 0.0, k.lime, 1.0, 3.2) }
+    else if endless { label(ui, mut out, rom, [O, V, E, R, R, U, N], x, y, size, 0.0, k.amber, 1.0, 3.2) }
+    else { label(ui, mut out, rom, [M, I, S, S, I, O, N, __, L, O, S, T], x, y, size, 0.0, k.hot, 1.0, 3.2) }
+    y += size + 14.0 * u
+    if g.r_won { medals(ui, mut out, rom, if g.screen_t > 0.6 { g.r_medal } else { 0u32 }, x, y, 24.0 * u, 0.0) } else {
+        label(ui, mut out, rom, world_name(g.world), x, y + 6.0 * u, 11.0 * u, 0.0, k.mute, 1.0, 2.5)
+    }
+    y += 40.0 * u
+    label(ui, mut out, rom, [S, C, O, R, E], x, y, 9.0 * u, 0.0, k.mute, 1.0, 2.4)
+    if g.r_best { label(ui, mut out, rom, [N, E, W, __, B, E, S, T], x + w * 0.36, y, 8.0 * u, 0.0, k.amber, 1.0, 2.6) }
+    row_value(ui, mut out, rom, (g.r_score.to_f32() * grow).trunc_i32().to_u32(), x, w, y, k.white)
+    y += 25.0 * u
+    label(ui, mut out, rom, [T, I, M, E], x, y, 9.0 * u, 0.0, k.mute, 1.0, 2.4)
+    clock_text(ui, mut out, rom, g.clock, x + w, y, 10.0 * u, 1.0, k.white)
+    fill(ui, mut out, x, y + 16.0 * u, w, u, k.mute, 0.25)
+    y += 25.0 * u
+    label(ui, mut out, rom, [C, R, E, A, T, U, R, E, S, __, B, U, R, N, T], x, y, 9.0 * u, 0.0, k.mute, 1.0, 2.4)
+    row_value(ui, mut out, rom, g.fx.kills, x, w, y, k.white)
+    y += 25.0 * u
+    label(ui, mut out, rom, [C, R, Y, S, T, A, L, S, __, E, A, R, N, E, D], x, y, 9.0 * u, 0.0, k.mute, 1.0, 2.4)
+    row_value(ui, mut out, rom, g.r_credits, x, w, y, k.blue)
+    let bw = if r.wide { 230.0 * u } else { r.w }
+    let bx = r.r - bw
+    let h = 46.0 * u
+    let gap = 9.0 * u
+    let mut by = r.b - (h + gap) * 4.0 + gap
+    let next = g.r_won && g.world < 5u32 && !endless
+    if next {
+        if button(mut g, ui, mut out, rom, bx, by, bw, h, [N, E, X, T, __, W, O, R, L, D], 1u32) {
+            let n = g.world + 1u32
+            go_brief(mut g, n, CAMPAIGN)
+            return
+        }
+    }
+    by += h + gap
+    if button(mut g, ui, mut out, rom, bx, by, bw, h, [P, L, A, Y, __, A, G, A, I, N], if next { 0u32 } else { 1u32 }) {
+        g.mode = if endless { OUTBREAK } else { CAMPAIGN }
+        g.launch = true
+    }
+    by += h + gap
+    if button(mut g, ui, mut out, rom, bx, by, bw, h, [H, A, N, G, A, R], 0u32) { set_screen(mut g, HANGAR) }
+    by += h + gap
+    if button(mut g, ui, mut out, rom, bx, by, bw, h, [M, E, N, U], 2u32) || (g.hit & K_BACK) != 0u32 { set_screen(mut g, TITLE) }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn part_name(i: u32) -> [u8; 12] {
+    match i {
+        0u32 => [C, A, N, N, O, N, NIL, NIL, NIL, NIL, NIL, NIL],
+        1u32 => [R, O, C, K, E, T, S, NIL, NIL, NIL, NIL, NIL],
+        2u32 => [F, I, R, E, B, O, M, B, S, NIL, NIL, NIL],
+        3u32 => [H, U, L, L, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        4u32 => [S, H, I, E, L, D, NIL, NIL, NIL, NIL, NIL, NIL],
+        _ => [B, O, O, S, T, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+@no_alloc
+fn part_line(i: u32) -> [u8; 32] {
+    match i {
+        0u32 => [M, O, R, E, __, D, A, M, A, G, E, __, P, E, R, __, S, H, O, T, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        1u32 => [M, O, R, E, COMMA, __, S, T, R, O, N, G, E, R, COMMA, __, T, H, E, N, __, P, A, I, R, S, NIL, NIL, NIL, NIL, NIL, NIL],
+        2u32 => [M, O, R, E, COMMA, __, W, I, T, H, __, A, __, W, I, D, E, R, __, F, I, R, E, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        3u32 => [T, A, K, E, S, __, M, O, R, E, __, H, I, T, S, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        4u32 => [A, B, S, O, R, B, S, __, M, O, R, E, __, B, E, F, O, R, E, __, I, T, __, F, A, I, L, S, NIL, NIL, NIL, NIL],
+        _ => [L, A, S, T, S, __, L, O, N, G, E, R, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+@no_alloc
+fn hangar(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    if title_bar(mut g, ui, mut out, rom, r, [H, A, N, G, A, R]) {
+        let back = if g.came_from == RESULT { RESULT } else { TITLE }
+        set_screen(mut g, back)
+    }
+    let e = text(ui, mut out, rom, [C, R, Y, S, T, A, L, S, __, __], r.l + 92.0 * u, r.t + 15.0 * u, 8.0 * u, 0.0, k.mute, 1.0, 2.4)
+    label(ui, mut out, rom, digits(g.prof.credits, 1u32), e, r.t + 14.0 * u, 10.0 * u, 0.0, k.blue, 1.0, 2.7)
+    let cols = if r.wide { 2u32 } else { 1u32 }
+    let rows = 6u32 / cols
+    let gap = 9.0 * u
+    let top = r.t + 60.0 * u
+    let cw = (r.w - gap * (cols.to_f32() - 1.0)) / cols.to_f32()
+    let mut ch = (r.b - top - gap * (rows.to_f32() - 1.0)) / rows.to_f32()
+    if ch > 84.0 * u { ch = 84.0 * u }
+    for i in 0u32..6u32 {
+        let x = r.l + (i % cols).to_f32() * (cw + gap)
+        let y = top + (i / cols).to_f32() * (ch + gap)
+        let l = g.prof.up[i]
+        panel(ui, mut out, x, y, cw, ch, 10.0 * u, k.dark, 0.72, k.white, 0.25)
+        let ty = y + ch * 0.5 - 24.0 * u
+        label(ui, mut out, rom, part_name(i), x + 14.0 * u, ty, 10.5 * u, 0.0, k.white, 1.0, 2.7)
+        label(ui, mut out, rom, part_line(i), x + 14.0 * u, ty + 18.0 * u, 6.4 * u, 0.0, k.mute, 1.0, 2.2)
+        for j in 0u32..4u32 {
+            fill(ui, mut out, x + (14.0 + j.to_f32() * 26.0) * u, ty + 34.0 * u, 22.0 * u, 6.0 * u, if j < l { k.lime } else { k.mute }, if j < l { 1.0 } else { 0.3 })
+        }
+        let bw = 86.0 * u
+        let bh = 44.0 * u
+        let bx = x + cw - bw - 10.0 * u
+        let by = y + ch * 0.5 - bh * 0.5
+        if l >= 4u32 { label(ui, mut out, rom, [F, U, L, L], bx + bw * 0.5, by + bh * 0.5 - 4.5 * u, 9.0 * u, 0.5, k.lime, 1.0, 2.6) } else {
+            let cost = price(l)
+            let can = g.prof.credits >= cost
+            if button(mut g, ui, mut out, rom, bx, by, bw, bh, digits(cost, 1u32), if can { 1u32 } else { 10u32 }) {
+                if buy(mut g, i) { blip(mut g.fx, S_PICKUP) }
+            }
+        }
+    }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn options(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    if title_bar(mut g, ui, mut out, rom, r, [O, P, T, I, O, N, S]) {
+        g.save_now = true
+        set_screen(mut g, TITLE)
+    }
+    let w = if r.wide { r.w * 0.7 } else { r.w }
+    let x = r.l + (r.w - w) * 0.5
+    let mut y = r.t + 62.0 * u
+    let step = clamp((r.b - y) / 6.0, 44.0 * u, 60.0 * u)
+    let bw = 48.0 * u
+    let bh = 40.0 * u
+    for i in 0u32..2u32 {
+        if i == 0u32 { label(ui, mut out, rom, [M, U, S, I, C], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6) } else { label(ui, mut out, rom, [S, O, U, N, D, S], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6) }
+        let mut n = if i == 0u32 { g.prof.music } else { g.prof.effects }
+        let bx = x + w - bw * 2.0 - 96.0 * u
+        if button(mut g, ui, mut out, rom, bx, y, bw, bh, [DASH], if n > 0u32 { 0u32 } else { 10u32 }) { n -= 1u32 }
+        for j in 0u32..8u32 { fill(ui, mut out, bx + bw + (10.0 + j.to_f32() * 9.8) * u, y + (24.0 - j.to_f32() * 1.6) * u, 6.0 * u, (8.0 + j.to_f32() * 1.6) * u, if j < n { k.lime } else { k.mute }, if j < n { 1.0 } else { 0.3 }) }
+        if button(mut g, ui, mut out, rom, x + w - bw, y, bw, bh, [PLUS], if n < 8u32 { 0u32 } else { 10u32 }) { n += 1u32 }
+        if i == 0u32 { g.prof.music = n } else { g.prof.effects = n }
+        y += step
+    }
+    let ww = 124.0 * u
+    label(ui, mut out, rom, [G, U, N, S], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6)
+    let auto = if g.prof.auto_fire { [A, U, T, O, M, A, T, I, C] } else { [B, Y, __, H, A, N, D, NIL, NIL] }
+    if button(mut g, ui, mut out, rom, x + w - ww, y, ww, bh, auto, 0u32) { g.prof.auto_fire = !g.prof.auto_fire }
+    y += step
+    label(ui, mut out, rom, [U, P, __, A, N, D, __, D, O, W, N], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6)
+    let inv = if g.prof.invert { [F, L, I, P, P, E, D, NIL, NIL] } else { [N, O, R, M, A, L, NIL, NIL, NIL] }
+    if button(mut g, ui, mut out, rom, x + w - ww, y, ww, bh, inv, 0u32) { g.prof.invert = !g.prof.invert }
+    y += step
+    label(ui, mut out, rom, [P, I, C, T, U, R, E], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6)
+    let q = if g.prof.quality == 0u32 { [B, A, L, A, N, C, E, D, NIL] } else if g.prof.quality == 1u32 { [S, H, A, R, P, NIL, NIL, NIL, NIL] } else { [S, M, O, O, T, H, NIL, NIL, NIL] }
+    if button(mut g, ui, mut out, rom, x + w - ww, y, ww, bh, q, 0u32) {
+        g.prof.quality = (g.prof.quality + 1u32) % 3u32
+        g.cap = 7u32
+        g.cost = 10.0
+    }
+    y += step
+    label(ui, mut out, rom, [P, R, O, G, R, E, S, S], x, y + 15.0 * u, 10.0 * u, 0.0, k.white, 1.0, 2.6)
+    // Two taps, so that nobody loses a campaign by accident.
+    let sure = g.leave > 0.0
+    if g.leave > 0.0 { g.leave -= g.dt }
+    let er = if sure { [S, U, R, E, QUERY, NIL, NIL, NIL, NIL] } else { [E, R, A, S, E, NIL, NIL, NIL, NIL] }
+    if button(mut g, ui, mut out, rom, x + w - ww, y, ww, bh, er, if sure { 3u32 } else { 2u32 }) {
+        if sure {
+            let old = g.prof
+            g.prof = blank_profile()
+            g.prof.music = old.music
+            g.prof.effects = old.effects
+            g.prof.auto_fire = old.auto_fire
+            g.prof.invert = old.invert
+            g.prof.quality = old.quality
+            g.save_now = true
+            g.leave = 0.0
+        } else { g.leave = 3.0 }
+    }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn how_line(i: u32, touch: bool) -> [u8; 84] {
+    if touch {
+        return match i {
+            0u32 => [D, R, A, G, __, A, N, Y, W, H, E, R, E, __, T, O, __, F, L, Y, DOT, __, T, H, E, __, G, U, N, S, __, F, I, R, E, __, B, Y, __, T, H, E, M, S, E, L, V, E, S, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+            1u32 => [R, O, C, K, E, T, S, __, F, O, L, L, O, W, __, W, H, A, T, E, V, E, R, __, I, S, __, L, O, C, K, E, D, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+            2u32 => [F, I, R, E, B, O, M, B, S, __, S, E, T, __, T, H, E, __, S, L, I, M, E, __, A, L, I, G, H, T, DOT, __, B, U, R, N, T, __, G, R, O, U, N, D, __, S, T, A, Y, S, __, C, L, E, A, R, __, F, O, R, __, A, __, W, H, I, L, E, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+            3u32 => [H, O, L, D, __, B, O, O, S, T, __, T, O, __, G, O, __, F, A, S, T, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+            _ => [R, O, L, L, __, T, O, __, T, H, R, O, W, __, S, H, O, T, S, __, B, A, C, K, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+        }
+    }
+    match i {
+        0u32 => [M, O, U, S, E, __, O, R, __, A, R, R, O, W, S, __, T, O, __, F, L, Y, DOT, __, C, L, I, C, K, __, O, R, __, S, P, A, C, E, __, T, O, __, F, I, R, E, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        1u32 => [R, COMMA, __, O, R, __, R, I, G, H, T, __, C, L, I, C, K, COLON, __, A, __, R, O, C, K, E, T, __, T, H, A, T, __, F, O, L, L, O, W, S, __, W, H, A, T, E, V, E, R, __, I, S, __, L, O, C, K, E, D, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        2u32 => [F, COLON, __, A, __, F, I, R, E, B, O, M, B, DOT, __, I, T, __, S, E, T, S, __, T, H, E, __, S, L, I, M, E, __, A, L, I, G, H, T, __, A, N, D, __, B, U, R, N, T, __, G, R, O, U, N, D, __, S, T, A, Y, S, __, C, L, E, A, R, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        3u32 => [S, H, I, F, T, COLON, __, B, O, O, S, T, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL],
+        _ => [Q, __, A, N, D, __, E, COLON, __, R, O, L, L, COMMA, __, W, H, I, C, H, __, T, H, R, O, W, S, __, S, H, O, T, S, __, B, A, C, K, DOT, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL, NIL]
+    }
+}
+
+@no_alloc
+fn howto(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    if title_bar(mut g, ui, mut out, rom, r, [H, O, W, __, T, O, __, P, L, A, Y]) { set_screen(mut g, TITLE) }
+    let mut y = r.t + 66.0 * u
+    let touch = g.touch
+    y = para(ui, mut out, rom, [T, H, E, __, S, L, I, M, E, __, I, S, __, A, L, I, V, E, DOT, __, I, T, __, C, R, E, E, P, S, __, O, V, E, R, __, L, A, N, D, COMMA, __, R, U, N, S, __, D, O, W, N, H, I, L, L, __, A, N, D, __, G, R, O, W, S, __, F, R, O, M, __, I, T, S, __, H, I, V, E, S, DOT, __, B, R, E, A, K, __, T, H, E, __, H, I, V, E, S, __, B, E, F, O, R, E, __, T, H, E, __, S, L, I, M, E, __, B, A, R, __, F, I, L, L, S, DOT], r.l, y, 9.0 * u, 0.0, r.w, k.lime, 1.0, 2.5)
+    y += 14.0 * u
+    let step = clamp((r.b - y) / 5.0, 30.0 * u, 66.0 * u)
+    for i in 0u32..5u32 {
+        let cx = r.l + 17.0 * u
+        let cy = y + 13.0 * u
+        ring(ui, mut out, cx, cy, 15.0 * u, 1.3 * u, 1.0, k.white, 0.5)
+        if i == 0u32 {
+            disc(ui, mut out, cx + 4.0 * u, cy - 3.0 * u, 5.0 * u, k.white, 0.9)
+        } else { icon(ui, mut out, i - 1u32, cx, cy, 8.0 * u, if i == 2u32 { k.amber } else if i == 3u32 { k.blue } else { k.white }, 1.0) }
+        block(ui, mut out, rom, how_line(i, touch), r.l + 44.0 * u, y + 2.0 * u, 8.4 * u, 0.0, r.w - 46.0 * u, k.white, 1.0, 2.4)
+        y += step
+    }
+    steer_focus(mut g)
+}
+
+@no_alloc
+fn ending(mut g: Game, ui: Ui, mut out: [u32], rom: [f32]) {
+    let k = inks()
+    let u = ui.s
+    let r = area(g)
+    let cx = ui.wf * 0.5
+    let a = sat(g.screen_t * 0.7)
+    let mut y = r.t + r.h * (if r.wide { 0.10 } else { 0.18 })
+    label(ui, mut out, rom, [T, H, E, __, S, O, U, R, C, E, __, I, S, __, Q, U, I, E, T], cx, y, (if r.wide { 24.0 } else { 17.5 }) * u, 0.5, k.lime, a, 3.1)
+    y += 54.0 * u
+    y = para(ui, mut out, rom, [S, H, E, __, I, S, __, G, O, N, E, COMMA, __, A, N, D, __, W, I, T, H, O, U, T, __, H, E, R, __, T, H, E, __, S, L, I, M, E, __, I, S, __, O, N, L, Y, __, S, L, I, M, E, DOT, __, O, N, __, S, I, X, __, W, O, R, L, D, S, __, T, H, E, __, G, R, O, U, N, D, __, I, S, __, B, L, A, C, K, COMMA, __, A, N, D, __, T, H, E, N, COMMA, __, I, N, __, A, __, Y, E, A, R, __, O, R, __, S, O, COMMA, __, G, R, E, E, N, __, A, G, A, I, N, DOT, __, T, H, E, __, G, O, O, D, __, K, I, N, D, DOT], cx, y, 9.4 * u, 0.5, (if r.wide { 460.0 } else { 330.0 }) * u, k.white, sat(g.screen_t * 0.7 - 0.7), 2.5)
+    y += 14.0 * u
+    let mut all = 0u32
+    for i in 0u32..6u32 { all += g.prof.medal[i] }
+    let e = text(ui, mut out, rom, [S, C, O, R, E], cx - 80.0 * u, y, 9.0 * u, 0.0, k.mute, a, 2.4)
+    num(ui, mut out, rom, g.r_score, cx + 80.0 * u, y, 10.0 * u, 1.0, k.white, a, 2.6)
+    y += 22.0 * u
+    let e1 = text(ui, mut out, rom, [M, E, D, A, L, S], cx - 80.0 * u, y, 9.0 * u, 0.0, k.mute, a, 2.4)
+    num(ui, mut out, rom, all, cx + 40.0 * u, y, 10.0 * u, 1.0, k.amber, a, 2.6)
+    label(ui, mut out, rom, [SLASH, D1, D8], cx + 80.0 * u, y, 10.0 * u, 1.0, k.mute, a, 2.4)
+    let w = 230.0 * u
+    if button(mut g, ui, mut out, rom, cx - w * 0.5, r.b - 50.0 * u, w, 46.0 * u, [M, E, N, U], 1u32) || (g.hit & K_BACK) != 0u32 { set_screen(mut g, TITLE) }
+    steer_focus(mut g)
+}
+
+/// Draw the current screen's display on a clear canvas and act on it.
+@no_alloc
+pub fn draw_display(mut g: Game, mut out: [u32], rom: [f32], goo: [f32]) {
+    let w = g.uw.trunc_i32().to_u32()
+    let h = g.uh.trunc_i32().to_u32()
+    for i in 0u32..w * h { out[i] = 0u32 }
+    let ui = Ui { w: w, h: h, wf: g.uw, hf: g.uh, s: g.s }
+    g.items = 0u32
+    match g.screen {
+        0u32 => { title(mut g, ui, mut out, rom) },
+        1u32 => { maps(mut g, ui, mut out, rom) },
+        2u32 => { brief(mut g, ui, mut out, rom) },
+        3u32 => {
+            hud(mut g, ui, mut out, rom, goo)
+            if g.paused { pause_menu(mut g, ui, mut out, rom) }
+        },
+        4u32 => { result(mut g, ui, mut out, rom) },
+        5u32 => { hangar(mut g, ui, mut out, rom) },
+        6u32 => { options(mut g, ui, mut out, rom) },
+        7u32 => { ending(mut g, ui, mut out, rom) },
+        _ => { howto(mut g, ui, mut out, rom) }
+    }
+}
