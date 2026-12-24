@@ -7,7 +7,8 @@
   "practical_margin": 0.30,
   "projects": ["slime_importer_with_order_policy", "lens_cli_with_lens_core"],
   "project_rule": "meet_margin_on_each_project_separately",
-  "line_count_strata": [1000, 10000, 50000],
+  "added_line_strata": [1000, 10000, 50000],
+  "strata_rule": "Count valid added Slime lines in the dependency; retain and record each project's full source graph at every stratum, and match that graph across rivals.",
   "required_features": [
     "matching_cold_and_incremental_diagnostics_and_locations",
     "api_break_and_repair",
