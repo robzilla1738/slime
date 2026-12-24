@@ -353,3 +353,35 @@ fn compare(
     fs::remove_dir_all(dir).expect("clean scratch");
     Ok(())
 }
+
+#[test]
+fn exact_powers_across_backends() {
+    // Integer shifts are an independent oracle for powers of two. Scaling by
+    // 2^12 keeps the negative exponent cases exact through the integer return.
+    let src = r#"
+pub fn p0(x: i32) -> i32 {
+    let base: f32 = -2.0
+    (4096.0 * pow(base, x.to_f32())).trunc_i32()
+}
+pub fn p1(x: i32) -> i32 {
+    let base: f64 = -2.0
+    (4096.0f64 * pow(base, x.to_f64())).trunc_i32()
+}
+pub fn p2(x: i32) -> i32 {
+    let base: f64 = -2.0
+    (4096.0f64 * base.pow(x.to_f64())).trunc_i32()
+}
+"#;
+    let mut m = compile_to_mir("power", src).expect("lower powers");
+    verify_all(&mut m).expect("verify powers");
+    let mut cases = Vec::new();
+    for x in -12..=18 {
+        let magnitude = 1 << (x + 12);
+        let signed = if x % 2 == 0 { magnitude } else { -magnitude };
+        for i in 0..3 {
+            cases.push((i, x, signed));
+        }
+    }
+    let names = (0..3).map(|i| format!("p{i}")).collect();
+    compare("pow", m, names, cases, 0).expect("powers across backends");
+}
