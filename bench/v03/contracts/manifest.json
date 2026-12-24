@@ -68,7 +68,7 @@
     "W7": {
       "file": "bench/v03/contracts/w7_edit.json",
       "name": "Repair a consumer after an unfamiliar dependency change",
-      "sha256": "90f2a9b6d161da7b0807e717c37674a9c286b48dfb9adbc9006df612325b5b48"
+      "sha256": "c798f0aa568db328c37482fcce8cdd3375c60f3d008dbfb8be476d05f7fc002e"
     },
     "W8": {
       "file": "bench/v03/contracts/w8_embed.json",

@@ -8,7 +8,7 @@
   "projects": ["slime_importer_with_order_policy", "lens_cli_with_lens_core"],
   "project_rule": "meet_margin_on_each_project_separately",
   "added_line_strata": [1000, 10000, 50000],
-  "strata_rule": "Count valid added Slime lines in the dependency; retain and record each project's full source graph at every stratum, and match that graph across rivals.",
+  "strata_rule": "Count valid added dependency-source lines in each ecosystem. Register equivalent dependency functions, edits and consumer behavior across rivals; record the complete source size and dependency graph of each implementation at every stratum.",
   "required_features": [
     "matching_cold_and_incremental_diagnostics_and_locations",
     "api_break_and_repair",
