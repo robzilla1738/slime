@@ -3652,7 +3652,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
                 out
             }
-            CastKind::U32ToU64 => {
+            CastKind::U32ToU64 | CastKind::U32ToI64 => {
                 let _ = writeln!(self.out, "  {} = zext i32 {} to i64", out, v);
                 out
             }

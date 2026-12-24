@@ -2514,6 +2514,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(Ty::Option(Box::new(Ty::Int(*ity))))
             }
+            (Ty::Int(_), "to_u8") if args.is_empty() => Some(Ty::Int(IntTy::U8)),
             (Ty::Int(_), "to_i64") => Some(Ty::Int(IntTy::I64)),
             (Ty::Int(_), "to_u64") => Some(Ty::Int(IntTy::U64)),
             (Ty::Int(_), "to_i32") => Some(Ty::Int(IntTy::I32)),
@@ -2529,6 +2530,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(Ty::Float(*fty))
             }
+            (Ty::Float(_), "trunc_i64" | "to_i64") if args.is_empty() => Some(Ty::Int(IntTy::I64)),
             (Ty::Float(_), "round_i32" | "trunc_i32") => Some(Ty::Int(IntTy::I32)),
             (Ty::Float(_), "clamp_u8" | "wrap_u8") => Some(Ty::Int(IntTy::U8)),
             (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),

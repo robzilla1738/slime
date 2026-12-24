@@ -558,6 +558,7 @@ pub enum CastKind {
     I64ToI32Checked,
     I64ToI32Trunc,
     U32ToU64,
+    U32ToI64,
     U64ToU32Checked,
     I32ToU32Checked,
     U32ToI32Checked,

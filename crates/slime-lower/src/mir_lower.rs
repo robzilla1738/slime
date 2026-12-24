@@ -3925,17 +3925,42 @@ impl<'a> MirLowerCtx<'a> {
             ("to_u32" | "to_usize", Type::U64) => return emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
             ("to_i64" | "trunc_i64", Type::F64) => return emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span),
             ("to_i64", Type::I32) => return emit_cast(bc, CastKind::I32ToI64, recv, Type::I64, span),
-            ("to_i64", Type::U32) => {
-                let kind = if matches!(
-                    self.check.expr_types.get(&base.id),
-                    Some(Ty::Int(IntTy::U8 | IntTy::U16))
-                ) {
-                    CastKind::U32ToI32Wrap
-                } else {
-                    CastKind::U32ToI32Checked
+            ("to_i64", Type::U32) => return emit_cast(bc, CastKind::U32ToI64, recv, Type::I64, span),
+            ("trunc_i64" | "to_i64", Type::F32) => {
+                let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
+                return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
+            }
+            ("trunc_i32", Type::F64) => {
+                let wide = emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span);
+                return emit_cast(bc, CastKind::I64ToI32Checked, wide, Type::I32, span);
+            }
+            ("to_u8", Type::I32 | Type::U32 | Type::I64 | Type::U64) => {
+                // Byte values use the U32 carrier in MIR. Check before returning it.
+                let carrier = match rty {
+                    Type::I64 => {
+                        let i = emit_cast(bc, CastKind::I64ToI32Checked, recv, Type::I32, span);
+                        emit_cast(bc, CastKind::I32ToU32Checked, i, Type::U32, span)
+                    }
+                    Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, recv, Type::U32, span),
+                    Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, recv, Type::U32, span),
+                    _ => recv,
                 };
-                let i = emit_cast(bc, kind, recv, Type::I32, span);
-                return emit_cast(bc, CastKind::I32ToI64, i, Type::I64, span);
+                let valid = bc.new_temp(Type::Bool, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(valid),
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::Le,
+                        lhs: carrier.clone(),
+                        rhs: Operand::Const(ConstValue::U32(u32::from(u8::MAX))),
+                    },
+                    span,
+                });
+                bc.emit(Statement::Assert {
+                    cond: Operand::copy_local(valid),
+                    code: TrapCode::IntegerOverflow,
+                    span,
+                });
+                return carrier;
             }
             ("to_u64", Type::U32) => return emit_cast(bc, CastKind::U32ToU64, recv, Type::U64, span),
             ("to_u64", Type::I32) => {

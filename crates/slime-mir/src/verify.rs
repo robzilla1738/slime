@@ -1375,6 +1375,7 @@ fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
     let (src, dst) = match kind {
         CastKind::I32ToI64 => (Type::I32, Type::I64),
         CastKind::I64ToI32Checked | CastKind::I64ToI32Trunc => (Type::I64, Type::I32),
+        CastKind::U32ToI64 => (Type::U32, Type::I64),
         CastKind::U32ToU64 => (Type::U32, Type::U64),
         CastKind::U64ToU32Checked => (Type::U64, Type::U32),
         CastKind::I32ToU32Checked | CastKind::I32ToU32Wrap => (Type::I32, Type::U32),

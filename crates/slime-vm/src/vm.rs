@@ -1885,6 +1885,7 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
             Value::I32(i32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i64->i32 overflow", span))?)
         }
         (CastKind::I64ToI32Trunc, Value::I64(x)) => Value::I32(x as i32),
+        (CastKind::U32ToI64, Value::U32(x)) => Value::I64(i64::from(x)),
         (CastKind::U32ToU64, Value::U32(x)) => Value::U64(x as u64),
         (CastKind::U64ToU32Checked, Value::U64(x)) => {
             Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->u32 overflow", span))?)

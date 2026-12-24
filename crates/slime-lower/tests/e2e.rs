@@ -546,3 +546,56 @@ pub fn nested() -> usize {
     let bin = compile_native(&ir.llvm_ir, &dir.join("nested"), &opts, Some(harness)).expect("link");
     assert_eq!(run_native_bin(&bin.path, &[]), (0, 2));
 }
+
+#[test]
+fn checked_byte_and_unsigned_widening() {
+    use slime_cranelift::{CraneliftError, JitOptions, LiveSession};
+    let src = r#"
+pub fn narrow(x: i32) -> i32 {
+    let n = 0xffff_ffffu32
+    if n.to_i64() != 4294967295i64 { return -1 }
+    let trunc = 42.75f64
+    if trunc.trunc_i64() != 42i64 { return -2 }
+    x.to_i64().to_u8().to_i32()
+}
+"#;
+    let mut mir = compile_to_mir("narrow", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("JIT");
+    let dir = temp_dir("narrow");
+    let harness = r#"
+#include <stdio.h>
+#include <stdlib.h>
+extern int narrow(int);
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    printf("%d\n", narrow(atoi(argv[1])));
+    return 0;
+}
+"#;
+    let native = [OptLevel::O0, OptLevel::O3].map(|opt_level| {
+        let opts = CodegenOptions { target: Target::Native, opt_level, ..Default::default() };
+        let ir = emit_module(&mir, &opts).expect("native");
+        compile_native(&ir.llvm_ir, &dir.join(format!("narrow_{opt_level:?}")), &opts, Some(harness)).expect("link")
+    });
+    let opts = CodegenOptions { target: Target::Wasm32, wasm_exports: vec!["narrow".into()], ..Default::default() };
+    let ir = emit_module(&mir, &opts).expect("wasm");
+    let wasm = compile_wasm(&ir.llvm_ir, &dir.join("narrow.wasm"), &opts).expect("link");
+    for x in [-1, 0, 255, 256, i32::MAX] {
+        let vm = Vm::new(&mir).call_by_name("narrow", vec![Value::I32(x)]);
+        let live = jit.call_by_name("narrow", vec![Value::I32(x)]);
+        let expected = if u8::try_from(x).is_ok() {
+            assert_eq!(vm, Ok(Value::I32(x)));
+            assert_eq!(live.expect("valid byte"), Value::I32(x));
+            (0, x)
+        } else {
+            assert!(matches!(vm, Err(VmError::Trap { code: TrapCode::IntegerOverflow, .. })));
+            assert!(matches!(live, Err(CraneliftError::Trap { code: TrapCode::IntegerOverflow, .. })));
+            (TrapCode::IntegerOverflow as i32, 0)
+        };
+        for bin in &native {
+            assert_eq!(run_native_bin(&bin.path, &[i64::from(x)]), expected);
+        }
+        assert_eq!(run_node_wasm(&wasm.path, "narrow", &[i64::from(x)]), expected);
+    }
+}

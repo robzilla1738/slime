@@ -2146,7 +2146,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.builder.ins().ireduce(types::I32, v)
             }
             CastKind::I64ToI32Trunc => self.builder.ins().ireduce(types::I32, v),
-            CastKind::U32ToU64 => self.builder.ins().uextend(types::I64, v),
+            CastKind::U32ToU64 | CastKind::U32ToI64 => self.builder.ins().uextend(types::I64, v),
             CastKind::U64ToU32Checked => {
                 let too_hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, u32::MAX as i64);
                 self.emit_trap_if(too_hi, TrapCode::IntegerOverflow, span);
