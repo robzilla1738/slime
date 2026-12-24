@@ -86,6 +86,8 @@ struct MirLowerCtx<'a> {
     func_map: HashMap<DefId, FuncId>,
     diagnostics: Vec<Diagnostic>,
     synth_counter: u32,
+    /// Functions already copied for a set of parameter types.
+    monos: HashMap<String, FuncId>,
 }
 
 impl<'a> MirLowerCtx<'a> {
@@ -112,6 +114,7 @@ impl<'a> MirLowerCtx<'a> {
             func_map: HashMap::new(),
             diagnostics: Vec::new(),
             synth_counter: 0,
+            monos: HashMap::new(),
         }
     }
 
@@ -3860,6 +3863,13 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn monomorphize_fn(&mut self, hfn: &HirFn, param_tys: &[Type], ret_ty: Type) -> FuncId {
+        // One copy per set of parameter types, however many places call it. Without
+        // this, copies nest and multiply: a text helper three calls deep, used in a
+        // hundred places, became twenty thousand functions.
+        let key = format!("{:?} {param_tys:?} {ret_ty:?}", hfn.def_id);
+        if let Some(&made) = self.monos.get(&key) {
+            return made;
+        }
         let name = format!("__{}_mono_{}", hfn.name, self.synth_counter);
         self.synth_counter += 1;
         let span = Self::mir_span(hfn.span);
@@ -3897,7 +3907,9 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
-        self.module.add_function(bc.func)
+        let made = self.module.add_function(bc.func);
+        self.monos.insert(key, made);
+        made
     }
 
     #[allow(clippy::too_many_arguments)]
