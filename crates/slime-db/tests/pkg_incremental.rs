@@ -300,3 +300,45 @@ fn randomized_25_edit_sequence_warm_equals_clean_cold_build_every_step() {
         }
     }
 }
+
+#[test]
+fn overlay_imports_share_module_visibility_aliases_and_diagnostics_with_clean_builds() {
+    let tmp = TempDir::new("modules");
+    let (_, policy, client) = setup_workspace(&tmp);
+    let source = "pub mod tax\npub fn compute(x: i32) -> i32 { x }\n";
+    write_file(&policy, source);
+    write_file(
+        &policy.with_file_name("tax.slime"),
+        "pub fn rate() -> i32 { 1 }\nfn secret() -> i32 { 2 }\n",
+    );
+    let mut db = SlimeDb::new();
+    db.load_workspace(tmp.path(), TargetKind::Native).unwrap();
+    let valid = "use policy.tax.{rate as local}\npub fn run() -> i32 { local() }\n";
+    let file = db.update_overlay(&client, valid).file;
+    assert!(db.cross_pkg_diagnostics_for_file(file).is_empty());
+    for (import, code) in [
+        ("use policy.tax.secret", "E0210"),
+        ("use policy.tax.absent", "E0203"),
+        ("use policy.missing.*", "E0203"),
+        ("use unknown.compute", "E0202"),
+        ("use policy.tax.{rate as run}", "E0211"),
+    ] {
+        let text = format!("{import}\npub fn run() -> i32 {{ 0 }}\n");
+        db.update_overlay(&client, &text);
+        let diagnostics = db.cross_pkg_diagnostics_for_file(file);
+        assert_eq!(diagnostics.len(), 1, "{import}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].labels[0].span.file, file);
+        assert_eq!(diagnostics[0].code.unwrap().as_str(), code);
+        write_file(&client, &text);
+        let errors = SlimeDb::new().load_workspace(tmp.path(), TargetKind::Native).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(diagnostics[0].message, errors[0].message);
+        assert_eq!(diagnostics[0].code, errors[0].code);
+    }
+    db.update_overlay(&client, valid);
+    db.update_overlay(&policy, source.replace("pub mod", "mod"));
+    let diagnostics = db.cross_pkg_diagnostics_for_file(file);
+    assert_eq!(diagnostics[0].code.unwrap().as_str(), "E0210");
+    db.revert_overlay(&policy).unwrap();
+    assert!(db.cross_pkg_diagnostics_for_file(file).is_empty());
+}

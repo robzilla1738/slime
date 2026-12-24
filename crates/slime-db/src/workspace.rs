@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use slime_diagnostics::{Diagnostic, FileId};
 use slime_hir::{DefHash, Hasher, HirModule};
 use slime_pkg::{
-    parse_use_lines, resolve_package_graph, scan_top_level_visibility, ImportDecl, Manifest,
-    PackageInterface, TargetKind,
+    resolve_package_graph, ImportDecl, Manifest, OverlayBindings, PackageInterface,
+    ResolvedPackage, TargetKind,
 };
 
 use crate::db::{SlimeDb, UpdateReport};
@@ -44,6 +44,8 @@ pub struct PackageUpdateReport {
 /// Snapshot of one loaded package inside [`WorkspaceState`].
 #[derive(Clone, Debug)]
 pub struct LoadedPackage {
+    // Immutable package-local files used by the same resolver as the batch compiler.
+    snapshot: ResolvedPackage,
     /// Canonical package name.
     pub name: String,
     /// Package semantic version.
@@ -122,8 +124,8 @@ impl SlimeDb {
         for pkg_name in &graph.topo_order {
             let rp = &graph.packages[pkg_name];
             let entry_canon = canonical_path_string(&rp.entry_file);
-            let text = fs::read_to_string(&rp.entry_file).unwrap_or_default();
-            let report = self.set_file(entry_canon.clone(), &text);
+            let text = rp.entry_source.as_str();
+            let report = self.set_file(entry_canon.clone(), text);
             let (pub_hash, body_hash) = self.compute_pkg_hashes(&rp.name, &rp.version, target, report.file, &rp.public_items);
             ws.path_to_pkg.insert(entry_canon.clone(), rp.name.clone());
             for dep_canon in rp.deps.values() {
@@ -135,6 +137,7 @@ impl SlimeDb {
             ws.packages.insert(
                 rp.name.clone(),
                 LoadedPackage {
+                    snapshot: rp.clone(),
                     name: rp.name.clone(),
                     version: rp.version.clone(),
                     root: rp.root.clone(),
@@ -199,8 +202,8 @@ impl SlimeDb {
                 }
                 let rp = &graph.packages[pkg_name];
                 let entry_canon = canonical_path_string(&rp.entry_file);
-                let text = fs::read_to_string(&rp.entry_file).unwrap_or_default();
-                let report = self.set_file(entry_canon.clone(), &text);
+                let text = rp.entry_source.as_str();
+                let report = self.set_file(entry_canon.clone(), text);
                 let (pub_hash, body_hash) = self.compute_pkg_hashes(&rp.name, &rp.version, target, report.file, &rp.public_items);
                 ws.path_to_pkg.insert(entry_canon, rp.name.clone());
                 for dep_canon in rp.deps.values() {
@@ -212,6 +215,7 @@ impl SlimeDb {
                 ws.packages.insert(
                     rp.name.clone(),
                     LoadedPackage {
+                        snapshot: rp.clone(),
                         name: rp.name.clone(),
                         version: rp.version.clone(),
                         root: rp.root.clone(),
@@ -282,8 +286,8 @@ impl SlimeDb {
             .map(|p| p.version.clone())
             .unwrap_or_else(|| "0.1.0".to_string());
 
-        let (public_items, private_items) = scan_top_level_visibility(&text);
-        let imports = parse_use_lines(&text);
+        let OverlayBindings { public_items, private_items, imports, diagnostics } =
+            self.resolve_bindings(&pkg_name, fid, &text);
         let (new_pub_hash, new_body_hash) =
             self.compute_pkg_hashes(&pkg_name, &version, target, fid, &public_items);
 
@@ -301,6 +305,7 @@ impl SlimeDb {
                 };
             };
             ws.overlays.insert(key);
+            ws.cross_checks_run += 1;
             let dependents = transitive_dependents(&ws.rev_deps, &pkg_name);
             let Some(pkg) = ws.packages.get_mut(&pkg_name) else {
                 return PackageUpdateReport {
@@ -323,18 +328,16 @@ impl SlimeDb {
             pkg.public_items = public_items;
             pkg.private_items = private_items;
             pkg.imports = imports;
+            pkg.cross_diagnostics = diagnostics;
             (pub_changed, body_changed, dependents)
         };
 
-        // Always refresh the edited package's own cross-package checks (in case its `use` lines changed).
-        let mut to_recheck = vec![pkg_name.clone()];
         let (invalidated_dependents, reused_dependents) = if pub_iface_changed {
-            to_recheck.extend(all_deps.iter().cloned());
+            self.recheck_cross_pkg_set(&all_deps);
             (all_deps, Vec::new())
         } else {
             (Vec::new(), all_deps)
         };
-        self.recheck_cross_pkg_set(&to_recheck);
 
         PackageUpdateReport {
             package: Some(pkg_name),
@@ -520,51 +523,28 @@ impl SlimeDb {
         (ph.finish(), body_hash)
     }
 
+    fn resolve_bindings(&self, name: &str, file: FileId, source: &str) -> OverlayBindings {
+        let ws = self.workspace.as_ref().expect("tracked workspace package");
+        let pkg = &ws.packages[name];
+        let deps = pkg.deps.values().map(|dep| {
+            let target = &ws.packages[dep];
+            (dep.as_str(), &target.public_items, &target.private_items)
+        });
+        pkg.snapshot.overlay_bindings(source, file, deps)
+    }
+
     fn recheck_cross_pkg_set(&mut self, pkg_names: &[String]) {
-        let Some(ws) = self.workspace.as_mut() else {
-            return;
-        };
-        for pkg_name in pkg_names {
-            ws.cross_checks_run += 1;
-            let Some(pkg) = ws.packages.get(pkg_name) else {
-                continue;
-            };
-            let imports = pkg.imports.clone();
-            let deps = pkg.deps.clone();
-            let mut diags = Vec::new();
-            for imp in &imports {
-                let Some(dep_alias) = imp.path.first() else {
-                    continue;
-                };
-                let Some(dep_canon) = deps.get(dep_alias) else {
-                    continue;
-                };
-                let Some(dep_pkg) = ws.packages.get(dep_canon) else {
-                    continue;
-                };
-                if imp.item == "*" {
-                    continue;
+        for name in pkg_names {
+            let Some(ws) = self.workspace.as_ref() else { return };
+            let Some(pkg) = ws.packages.get(name) else { continue };
+            let Some(file) = self.file_id(&canonical_path_string(&pkg.entry_file)) else { continue };
+            let Some(text) = self.source(file) else { continue };
+            let bindings = self.resolve_bindings(name, file, text);
+            if let Some(ws) = &mut self.workspace {
+                ws.cross_checks_run += 1;
+                if let Some(pkg) = ws.packages.get_mut(name) {
+                    pkg.cross_diagnostics = bindings.diagnostics;
                 }
-                if dep_pkg.private_items.contains(&imp.item) {
-                    diags.push(
-                        Diagnostic::error(format!(
-                            "cannot import private item `{}` from package `{dep_canon}` into `{pkg_name}` (line {})",
-                            imp.item, imp.line
-                        ))
-                        .with_code("E0210"),
-                    );
-                } else if !dep_pkg.public_items.contains(&imp.item) {
-                    diags.push(
-                        Diagnostic::error(format!(
-                            "item `{}` is not exported by package `{dep_canon}` (imported by `{pkg_name}` at line {})",
-                            imp.item, imp.line
-                        ))
-                        .with_code("E0203"),
-                    );
-                }
-            }
-            if let Some(pkg_mut) = ws.packages.get_mut(pkg_name) {
-                pkg_mut.cross_diagnostics = diags;
             }
         }
     }

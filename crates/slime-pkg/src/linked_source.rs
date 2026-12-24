@@ -46,23 +46,12 @@ impl LinkedSource {
         for name in &graph.topo_order {
             let pkg = graph.packages.get_mut(name).expect("resolved package");
             let root = *name == graph.root_name;
-            let entry = pkg.entry_file.clone();
-            let parsed = linker.parse_file(pkg, &entry, &pkg.entry_source, sources);
+            let (parsed, exports) = linker.resolve_unit(pkg, root, sources);
             if root {
                 module.span = parsed.span;
                 module.inner_docs = parsed.inner_docs;
                 module.attrs = parsed.attrs;
             }
-            let directory = entry.parent().unwrap_or(&pkg.root).to_owned();
-            let mut unit = Unit {
-                pkg,
-                root,
-                sources,
-                linker: &mut linker,
-            };
-            let exports = unit.resolve(parsed.items, parsed.span, &directory, "");
-            unit.pkg.public_items.extend(exports.keys().cloned());
-            unit.pkg.sources.clear();
             linker
                 .private
                 .insert(name.clone(), pkg.private_items.clone());
@@ -97,6 +86,31 @@ impl LinkedSource {
 }
 
 impl Resolver {
+    fn resolve_unit(
+        &mut self,
+        pkg: &mut ResolvedPackage,
+        root: bool,
+        sources: &mut SourceMap,
+    ) -> (Module, Names) {
+        let entry = pkg.entry_file.clone();
+        let mut parsed = self.parse_file(pkg, &entry, &pkg.entry_source, sources);
+        let directory = entry.parent().unwrap_or(&pkg.root).to_owned();
+        let mut unit = Unit {
+            pkg,
+            root,
+            sources,
+            linker: self,
+        };
+        let exports = unit.resolve(
+            std::mem::take(&mut parsed.items),
+            parsed.span,
+            &directory,
+            "",
+        );
+        unit.pkg.public_items.extend(exports.keys().cloned());
+        (parsed, exports)
+    }
+
     fn parse_file(
         &mut self,
         pkg: &ResolvedPackage,
@@ -177,10 +191,8 @@ impl Unit<'_> {
                             );
                             continue;
                         }
-                        let source = self.pkg.sources.remove(path).expect("hashed module");
-                        let parsed = self
-                            .linker
-                            .parse_file(self.pkg, path, &source, self.sources);
+                        let source = self.pkg.sources.get(path).expect("hashed module");
+                        let parsed = self.linker.parse_file(self.pkg, path, source, self.sources);
                         (parsed.items, parsed.span)
                     };
                     let children =
@@ -285,7 +297,10 @@ impl Unit<'_> {
         let (table, path) = if modules.contains(first) {
             (&*names, imp.path.join("."))
         } else if let Some(dep) = self.pkg.deps.get(first) {
-            (&self.linker.exports[dep], rest.join("."))
+            let Some(exports) = self.linker.exports.get(dep) else {
+                return self.error(span, "E0202", format!("unresolved dependency `{first}`"));
+            };
+            (exports, rest.join("."))
         } else {
             return self.error(
                 span,
@@ -365,5 +380,70 @@ impl Unit<'_> {
                 .with_code(code)
                 .with_primary(span, "while resolving this declaration"),
         );
+    }
+}
+
+/// Names and diagnostics for one unsaved entry file. The verified graph and
+/// lockfile digest always refer to the original snapshot.
+pub struct OverlayBindings {
+    /// Public declarations including module-qualified names.
+    pub public_items: BTreeSet<String>,
+    /// Non-exported declarations.
+    pub private_items: BTreeSet<String>,
+    /// Imports at the package root.
+    pub imports: Vec<ImportDecl>,
+    /// Diagnostics from parsing and resolving this unit.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ResolvedPackage {
+    /// Resolve an entry buffer against live dependency names, using the same
+    /// syntax, scope and visibility rules as a clean package build. Other files
+    /// are read from the original package snapshot, never from disk.
+    pub fn overlay_bindings<'a>(
+        &self,
+        source: &str,
+        file: FileId,
+        dependencies: impl Iterator<Item = (&'a str, &'a BTreeSet<String>, &'a BTreeSet<String>)>,
+    ) -> OverlayBindings {
+        let mut resolver = Resolver::default();
+        for (name, public, private) in dependencies {
+            let exports = public
+                .iter()
+                .map(|key| (key.clone(), mangle_sym(name, key)))
+                .collect();
+            resolver.exports.insert(name.to_owned(), exports);
+            resolver.private.insert(name.to_owned(), private.clone());
+        }
+        let mut unit = self.clone();
+        unit.public_items.clear();
+        unit.private_items.clear();
+        unit.imports.clear();
+        source.clone_into(&mut unit.entry_source);
+        let mut sources = SourceMap::new();
+        resolver.resolve_unit(&mut unit, true, &mut sources);
+        for diagnostic in &mut resolver.diagnostics {
+            // The editor indexes the entry separately. Module-local spans
+            // cannot be interpreted as offsets within that entry.
+            diagnostic.labels.retain_mut(|label| {
+                if label.span.file == FileId(0) {
+                    label.span.file = file;
+                    true
+                } else {
+                    if let Some((name, pos, _)) = sources.locate(label.span) {
+                        diagnostic
+                            .notes
+                            .push(format!("in {} at line {}", name.name(), pos.line));
+                    }
+                    false
+                }
+            });
+        }
+        OverlayBindings {
+            public_items: unit.public_items,
+            private_items: unit.private_items,
+            imports: unit.imports,
+            diagnostics: resolver.diagnostics,
+        }
     }
 }

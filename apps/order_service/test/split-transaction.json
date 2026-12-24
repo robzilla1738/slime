@@ -1,0 +1,6 @@
+{
+  "input": { "req_id": "A", "csv": "7,7" },
+  "trace": [["submit", "A"], ["commit", "A"]],
+  "expected": { "requests": [], "orders": [], "total": 0 },
+  "observed": { "requests": [], "orders": [["7", 7]], "total": 7 }
+}

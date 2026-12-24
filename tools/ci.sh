@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (13 gates).
+# Unified Slime CI / verification ratchet script (15 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -13,8 +13,9 @@
 #   10. importer: 32-config bounded failures on compiled order_policy.wasm + negative checks
 #   11. editor: VS Code extension grammar & syntax check (tools/validate_editor.mjs)
 #   12. Priority queue graph oracle in the VM and compiled WebAssembly
-
 #   13. Slimefall compiler, VM, WebAssembly, C and JavaScript regressions
+#   14. Native importer workers and exact deduplication
+#   15. Order service durability, faults and independent model
 set -u
 
 RUNTIME_ONLY=0
@@ -22,7 +23,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -233,6 +234,8 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
       cargo clippy --workspace --all-targets -- -D warnings
   fi
 
+  run_step "native importer and bounded workers" tools/build_importer.sh --test
+  run_step "durable order service and failure model" tools/check_order_service.sh
   run_step "Slimefall: expected values and check/build agreement" node tools/slimefall/run.mjs
   run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
 

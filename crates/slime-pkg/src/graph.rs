@@ -32,7 +32,7 @@ pub struct ResolvedPackage {
     /// Exact entry bytes covered by the lockfile digest.
     pub entry_source: String,
     // Only files covered by the same digest as the entry may be loaded as modules.
-    pub(crate) sources: BTreeMap<PathBuf, String>,
+    pub(crate) sources: std::sync::Arc<BTreeMap<PathBuf, String>>,
     /// Deterministic SHA-256 content digest.
     pub sha256: String,
     /// Active dependencies (`dep_alias -> canonical_pkg_name`) for the selected target.
@@ -258,7 +258,7 @@ fn load_recursive(
         entry_source: src,
         sha256,
         deps: BTreeMap::new(),
-        sources,
+        sources: sources.into(),
         public_items: BTreeSet::new(),
         private_items: BTreeSet::new(),
         imports: Vec::new(),

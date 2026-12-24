@@ -13,6 +13,7 @@ mod toml;
 mod upgrade;
 mod vendor;
 
+pub use linked_source::OverlayBindings;
 pub use vendor::vendor_package;
 
 pub use compile::{compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
