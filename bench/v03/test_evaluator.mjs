@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { developmentSeedPolicy } from "./verify_dev_seeds.mjs";
 import { developmentGraphs } from "./fixtures/w6_development.mjs";
 import { evaluateSubmission, verifyContractManifest } from "./evaluate.mjs";
 import {
@@ -90,6 +91,19 @@ const w3Contract = JSON.parse(
 const expectedDev = JSON.parse(
   fs.readFileSync(path.join(repoRoot, manifest.public_dev_fixtures.expected_oracles.file), "utf8"),
 );
+
+// The preview is already in the registered fixture. Keep those values out
+// of development runs even if the seed belongs to a different workload.
+const policy = developmentSeedPolicy();
+const checkParticleSeed = seed => policy.check({ workload_id: "W3_particles", seed });
+for (const seed of w3Contract.public_dev_seeds) checkParticleSeed(seed);
+for (const seed of Object.values(expectedDev.held_out_eval_seeds_preview)) {
+  assert.throws(() => checkParticleSeed(seed), /evaluation seed in development run/);
+}
+assert.throws(() => checkParticleSeed(424242), /outside public workload/);
+assert.throws(() => checkParticleSeed("1234567"), /malformed seed/);
+assert.throws(() => checkParticleSeed(undefined), /missing or malformed/);
+assert.throws(() => policy.check({ workload_id: "unknown", seed: 1234567 }), /unregistered/);
 
 // Positive baseline check: passing contract submission succeeds.
 const goodW3 = oracleW3Particles(64, 10, 1234567);
