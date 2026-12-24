@@ -29,7 +29,7 @@ fn object(target: &str) -> Vec<u8> {
     child
         .stdin
         .take()
-        .unwrap()
+        .expect("piped clang input")
         .write_all(
             br#"
         int specialize_u32(unsigned x) { return x * 5 + 9; }
@@ -39,8 +39,8 @@ fn object(target: &str) -> Vec<u8> {
         int global_data = 42;
     "#,
         )
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
+        .expect("write fixture source");
+    let output = child.wait_with_output().expect("collect ELF bytes");
     assert!(output.status.success());
     output.stdout
 }
@@ -77,13 +77,17 @@ fn functions_keep_their_sections_and_count_weak_aliases_once() {
         let report = report(&object(target));
         assert_eq!(report.functions.len(), 3);
         for name in ["specialize_u32", "local", "exported"] {
-            let function = report.functions.iter().find(|f| f.name == name).unwrap();
+            let function = report
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .expect("compiled function");
             assert_eq!(function.section, format!(".text.{name}"));
             let section = report
                 .sections
                 .iter()
                 .find(|s| s.name == function.section)
-                .unwrap();
+                .expect("function section");
             assert_eq!(function.bytes, section.bytes);
         }
     }
@@ -92,9 +96,9 @@ fn functions_keep_their_sections_and_count_weak_aliases_once() {
 #[test]
 fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
     let dir = std::env::temp_dir().join(format!("slime-elf-functions-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&dir).expect("create link directory");
     let obj = object("x86_64-linux-gnu");
-    fs::write(dir.join("fixture.o"), &obj).unwrap();
+    fs::write(dir.join("fixture.o"), &obj).expect("write fixture object");
     let original = report(&obj);
     for stripped in [false, true] {
         let status = Command::new("ld.lld")
@@ -104,7 +108,7 @@ fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
             .status()
             .expect("ld.lld");
         assert!(status.success());
-        let linked = report(&fs::read(dir.join("fixture.so")).unwrap());
+        let linked = report(&fs::read(dir.join("fixture.so")).expect("read shared library"));
         assert_eq!(linked.functions.len(), if stripped { 2 } else { 3 });
         assert!(linked.sections.iter().any(|s| s.name == ".dynsym"));
         assert_eq!(
@@ -119,7 +123,7 @@ fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
                     .functions
                     .iter()
                     .find(|old| old.name == f.name)
-                    .unwrap()
+                    .expect("original symbol")
                     .bytes
             );
         }
@@ -129,11 +133,15 @@ fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
             !stripped
         );
     }
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).expect("clean fixture directory");
 }
 
 fn word(bytes: &[u8], index: usize) -> usize {
-    u64::from_le_bytes(bytes[index..index + 8].try_into().unwrap()) as usize
+    u64::from_le_bytes(
+        bytes[index..index + 8]
+            .try_into()
+            .expect("eight-byte ELF word"),
+    ) as usize
 }
 
 #[test]
@@ -143,14 +151,16 @@ fn overlapping_elf64_functions_and_corrupt_metadata() {
     let table = (sections..bytes.len())
         .step_by(64)
         .find(|&i| bytes[i + 4] == 2)
-        .unwrap();
+        .expect("symbol table");
     let start = word(&bytes, table + 24);
     let end = start + word(&bytes, table + 32);
     let symbols = || (start..end).step_by(24);
-    let alias = symbols().find(|&i| bytes[i + 4] == 0x22).unwrap();
+    let alias = symbols()
+        .find(|&i| bytes[i + 4] == 0x22)
+        .expect("weak alias");
     let main = symbols()
         .find(|&i| bytes[i + 4] == 0x12 && bytes[i + 6] == bytes[alias + 6])
-        .unwrap();
+        .expect("aliased function");
     let size = word(&bytes, main + 16) as u64;
     assert!(size >= 3);
     // Two overlapping definitions whose union is the original range.
