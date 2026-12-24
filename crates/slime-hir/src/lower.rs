@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_syntax::ast::{
-    AttrArgOp, Block, EnumVariantKind, Expr, ExprKind, FnItem, GenericArg, GenericParam, Item,
+    Attribute, Block, EnumVariantKind, Expr, ExprKind, FnItem, GenericArg, GenericParam, Item,
     ItemKind, Literal, Module, ParamMode, Pattern, PatternKind, Stmt, StmtKind, StructBody,
     StructField, TypeExpr, TypeKind, UseSuffix,
 };
@@ -61,6 +61,7 @@ struct LowerCtx<'a> {
     constants: crate::constants::Constants<'a>,
     module_id: ModuleId,
     mod_attrs: ValidatedAttrs,
+    has_shader_operations: bool,
     defs: Vec<DefInfo>,
     symbols: HashMap<String, DefId>,
     imports: Vec<HirImport>,
@@ -101,6 +102,7 @@ impl<'a> LowerCtx<'a> {
                 PointerWidth::W64 => 64,
             }),
             mod_attrs,
+            has_shader_operations: false,
             defs: Vec::with_capacity(module.items.len()),
             symbols: HashMap::with_capacity(module.items.len()),
             imports: Vec::new(),
@@ -893,8 +895,9 @@ impl<'a> LowerCtx<'a> {
 
         let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            let pattrs = validate_attrs(&p.attrs, false, &mut self.diagnostics);
-            let ty = p.ty.as_ref().map(|t| self.lower_type(t));
+            let pattrs = crate::attrs::validate_param_attrs(&p.attrs, &mut self.diagnostics);
+            self.has_shader_operations |= pattrs.binding.is_some();
+            let ty = p.ty.as_ref().map(|t| self.lower_type_at(t, true));
             let local = self.alloc_local(
                 p.name.name.clone(),
                 p.mode == ParamMode::Mut
@@ -983,6 +986,10 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn lower_type(&mut self, ty: &TypeExpr) -> HirType {
+        self.lower_type_at(ty, false)
+    }
+
+    fn lower_type_at(&mut self, ty: &TypeExpr, parameter: bool) -> HirType {
         let id = self.alloc_hir_id();
         let (kind, attrs) = match &ty.kind {
             TypeKind::Attributed { attrs, inner } => {
@@ -1012,6 +1019,23 @@ impl<'a> LowerCtx<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Resolution::Builtin(BuiltinSym::GpuResource(resource)) = &res {
+                    use crate::GpuResource::{Texture2d, TextureCube};
+                    self.has_shader_operations = true;
+                    let valid = match resource {
+                        Texture2d | TextureCube => matches!(args.as_slice(), [HirType {
+                            kind: HirTypeKind::Named {
+                                res: Resolution::Builtin(BuiltinSym::F32), args, ..
+                            }, ..
+                        }] if args.is_empty()),
+                        _ => args.is_empty(),
+                    };
+                    if !parameter || !valid || path.segments.last().is_some_and(|s| s.generics.len() != args.len()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "GPU resources require a direct shader parameter with a supported type")
+                            .with_code("E0330").with_primary(ty.span, format!("expected `{}`", resource.spelling())));
+                    }
+                }
                 if res == Resolution::Builtin(BuiltinSym::Range) && args.len() != 1 {
                     self.diagnostics.push(Diagnostic::error("Range expects one integer type")
                         .with_code("E0309").with_primary(ty.span, "write Range<T>"));
@@ -1353,6 +1377,9 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Path(p) => {
                 let segments: Vec<String> = p.segments.iter().map(|s| s.ident.name.clone()).collect();
                 let res = self.resolve_value_path(&segments, p.span);
+                self.has_shader_operations |= matches!(res, Resolution::Builtin(
+                    BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard
+                ));
                 HirExprKind::Path { segments, res }
             }
             ExprKind::EnumShorthand { name, args } => HirExprKind::EnumShorthand {
@@ -1918,6 +1945,7 @@ impl<'a> LowerCtx<'a> {
         crate::hir::HirModule {
             id: self.module_id,
             attrs: self.mod_attrs,
+            has_shader_operations: self.has_shader_operations,
             items: self.items,
             defs: self.defs,
             symbols: self.symbols,
@@ -1958,10 +1986,8 @@ pub(crate) fn expr_segments_with_field(base: &Expr, field: &str) -> Option<Vec<S
     }
 }
 
-fn hash_item(item: &Item) -> DefHash {
-    let mut h = Hasher::new();
-    h.write_bool(item.vis.is_pub());
-    for a in &item.attrs {
+fn hash_attrs(h: &mut Hasher, attrs: &[Attribute]) {
+    for a in attrs {
         h.write_str(&a.name.name);
         for arg in &a.args {
             if let Some(n) = &arg.name {
@@ -1970,10 +1996,15 @@ fn hash_item(item: &Item) -> DefHash {
             if let Some(op) = arg.op {
                 h.write_str(op.as_str());
             }
-            let _ = AttrArgOp::Assign;
-            hash_expr(&mut h, &arg.value);
+            hash_expr(h, &arg.value);
         }
     }
+}
+
+fn hash_item(item: &Item) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_bool(item.vis.is_pub());
+    hash_attrs(&mut h, &item.attrs);
     match &item.kind {
         ItemKind::Fn(f) => {
             h.write_str("fn");
@@ -1981,6 +2012,7 @@ fn hash_item(item: &Item) -> DefHash {
             for p in &f.params {
                 h.write_str(&p.name.name);
                 h.write_u64(p.mode as u64);
+                hash_attrs(&mut h, &p.attrs);
                 if let Some(ty) = &p.ty {
                     hash_type(&mut h, ty);
                 }
@@ -2142,6 +2174,16 @@ fn hash_expr(h: &mut Hasher, e: &Expr) {
         ExprKind::Unary { op, expr } => {
             h.write_str(op.as_str());
             hash_expr(h, expr);
+        }
+        ExprKind::MethodCall { base, method, args, .. } => {
+            h.write_str("method");
+            hash_expr(h, base);
+            h.write_str(&method.name);
+            for a in args {
+                h.write_str(a.label.as_ref().map(|l| l.name.as_str()).unwrap_or(""));
+                h.write_u64(a.mode as u64);
+                hash_expr(h, &a.value);
+            }
         }
         ExprKind::Call { callee, args, .. } => {
             h.write_str("call");

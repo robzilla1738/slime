@@ -13,6 +13,8 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 
 #[path = "collections.rs"]
 mod collections;
+#[path = "gpu_resources.rs"]
+mod gpu_resources;
 
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
@@ -863,6 +865,7 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_all_items(&mut self, reused: &HashSet<DefId>) {
+        gpu_resources::validate(self.hir, &mut self.diagnostics);
         let consts: Vec<_> = self.hir.consts.values().cloned().collect();
         for c in &consts {
             if let Some(ref val) = c.value {
@@ -1666,6 +1669,11 @@ impl<'a> Checker<'a> {
                     return Ty::Capability(cap.to_owned());
                 }
                 match b {
+                    BuiltinSym::GpuResource(_) | BuiltinSym::Dpdx | BuiltinSym::Dpdy
+                    | BuiltinSym::Fwidth | BuiltinSym::Discard => {
+                        self.gpu_error(span, "GPU types and operations cannot be used as values");
+                        Ty::Error
+                    }
                     BuiltinSym::None => Ty::Option(Box::new(self.tctx.fresh(InferKind::General))),
                     BuiltinSym::Some => {
                         let t = self.tctx.fresh(InferKind::General);
@@ -2082,6 +2090,9 @@ impl<'a> Checker<'a> {
             ..
         } = &callee.kind
         {
+            if matches!(sym, BuiltinSym::Dpdx | BuiltinSym::Dpdy | BuiltinSym::Fwidth | BuiltinSym::Discard) {
+                return self.check_fragment_builtin(*sym, type_args, args, call_span);
+            }
             if let Some(ret) = self.check_builtin_call(*sym, args, expected, call_span) {
                 return ret;
             }
@@ -2481,6 +2492,10 @@ impl<'a> Checker<'a> {
 
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
+
+        if let Ty::GpuResource(kind) = resolved {
+            return self.check_gpu_method(kind, method, type_args, args, call_span);
+        }
 
         if let Some(result) = self.collection_method(base, &resolved, method, args, call_span) {
             return result;

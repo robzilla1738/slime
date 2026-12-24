@@ -59,6 +59,8 @@ pub struct ValidatedAttrs {
     pub export: Option<Option<String>>,
     /// `@location(index)` shader varying location.
     pub location: Option<u32>,
+    /// Explicit shader resource address as (group, slot).
+    pub binding: Option<(u32, u32)>,
     /// `@builtin(name)` shader built-in binding.
     pub builtin: Option<String>,
     /// `@storage(read | read_write)` shader storage buffer access.
@@ -75,6 +77,22 @@ pub struct ValidatedAttrs {
 pub fn validate_attrs(
     attrs: &[Attribute],
     is_module: bool,
+    diagnostics: &mut DiagnosticBag,
+) -> ValidatedAttrs {
+    validate_for_site(attrs, is_module, false, diagnostics)
+}
+
+pub(crate) fn validate_param_attrs(
+    attrs: &[Attribute],
+    diagnostics: &mut DiagnosticBag,
+) -> ValidatedAttrs {
+    validate_for_site(attrs, false, true, diagnostics)
+}
+
+fn validate_for_site(
+    attrs: &[Attribute],
+    is_module: bool,
+    is_param: bool,
     diagnostics: &mut DiagnosticBag,
 ) -> ValidatedAttrs {
     let mut out = ValidatedAttrs::default();
@@ -105,11 +123,36 @@ pub fn validate_attrs(
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
             }
+            "binding" => {
+                let address = match attr.args.as_slice() {
+                    [group, slot] if group.name.is_none() && slot.name.is_none() => {
+                        arg_as_u32(&group.value).zip(arg_as_u32(&slot.value))
+                    }
+                    _ => None,
+                };
+                let message = match address {
+                    _ if !is_param => "`@binding` belongs on a shader entry parameter",
+                    _ if out.binding.is_some() => "duplicate `@binding` attribute",
+                    None => "expected `@binding(group, slot)` with two unsigned integers",
+                    Some((0..=3, 0..=999)) => {
+                        out.binding = address;
+                        continue;
+                    }
+                    _ => "portable GPU bindings require group 0..=3 and slot 0..=999",
+                };
+                diagnostics.push(Diagnostic::error(message)
+                    .with_code("E0215").with_primary(attr.span, "invalid binding"));
+            }
             "uniform" => {
                 require_no_args(attr, diagnostics);
                 out.is_uniform = true;
             }
             "gpu" => {
+                if out.gpu_stage.is_some() {
+                    diagnostics.push(Diagnostic::error("duplicate shader stage")
+                        .with_code("E0201").with_primary(attr.span, "choose exactly one GPU stage"));
+                    continue;
+                }
                 if attr.args.len() != 1 {
                     diagnostics.push(
                         Diagnostic::error("`@gpu` expects exactly one stage: `vertex`, `fragment`, or `compute`")

@@ -13,7 +13,7 @@ mod scopes;
 
 pub use attrs::{validate_attrs, BudgetAttr, GpuStage, StorageAccess, ValidatedAttrs};
 pub use hir::{
-    BuiltinSym, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability, HirConst, HirEnum,
+    BuiltinSym, DefInfo, DefKind, GpuResource, HirBlock, HirCallArg, HirCapability, HirConst, HirEnum,
     HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl, HirImport,
     HirItem, HirMatchArm, HirModule, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
     HirStruct, HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind,

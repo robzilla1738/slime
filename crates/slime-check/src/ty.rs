@@ -179,6 +179,8 @@ pub enum Ty {
     Str,
     /// Owned heap `String`.
     String,
+    /// Opaque shader parameter, never a CPU value.
+    GpuResource(slime_hir::GpuResource),
     /// Math vector `vec2`/`vec3`/`vec4` (with `f32`, `i32`, or `u32` lanes).
     Vec(VecElem, u8),
     /// Square column-major matrix `mat2`/`mat3`/`mat4`.
@@ -283,6 +285,7 @@ impl Ty {
             BuiltinSym::Mat2 => Self::Mat(2),
             BuiltinSym::Mat3 => Self::Mat(3),
             BuiltinSym::Mat4 => Self::Mat(4),
+            BuiltinSym::GpuResource(kind) => Self::GpuResource(kind),
             BuiltinSym::Range => Self::Range(Box::new(arg0(Self::Error))),
             BuiltinSym::Option => Self::Option(Box::new(arg0(Self::Error))),
             BuiltinSym::Result => Self::Result(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
@@ -320,6 +323,7 @@ impl Ty {
             Self::String => "String".to_owned(),
             Self::Vec(el, n) => format!("vec{n}{}", el.suffix()),
             Self::Mat(n) => format!("mat{n}"),
+            Self::GpuResource(kind) => kind.spelling().to_owned(),
             Self::Named(id, args) => {
                 let name = hir.def(*id).map(|d| d.name.as_str()).unwrap_or("?");
                 if args.is_empty() {
@@ -421,6 +425,7 @@ impl Ty {
                 ok
             }
             Self::Str
+            | Self::GpuResource(_)
             | Self::String
             | Self::VecList(_)
             | Self::Table(_)

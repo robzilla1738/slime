@@ -8,9 +8,47 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 use crate::attrs::ValidatedAttrs;
 use crate::ids::{DefHash, DefId, HirId, LocalId, ModuleId};
 
+/// Opaque GPU resources passed by identity between shader functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuResource {
+    /// Two-dimensional floating-point texture.
+    Texture2d,
+    /// Floating-point cube map.
+    TextureCube,
+    /// Two-dimensional depth texture.
+    DepthTexture2d,
+    /// Filtering sampler.
+    Sampler,
+    /// Depth comparison sampler.
+    ComparisonSampler,
+}
+
+impl GpuResource {
+    /// Canonical spelling including the sample type.
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Texture2d => "texture2d<f32>",
+            Self::TextureCube => "texturecube<f32>",
+            Self::DepthTexture2d => "depth_texture2d",
+            Self::Sampler => "sampler",
+            Self::ComparisonSampler => "comparison_sampler",
+        }
+    }
+}
+
 /// Built-in types, constructors, capabilities, and prelude functions recognized by Slime v0.1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinSym {
+    /// A GPU-only parameter type.
+    GpuResource(GpuResource),
+    /// Horizontal fragment derivative.
+    Dpdx,
+    /// Vertical fragment derivative.
+    Dpdy,
+    /// Sum of absolute fragment derivatives.
+    Fwidth,
+    /// Discard the current fragment.
+    Discard,
     // Scalar primitives
     /// `bool`
     Bool,
@@ -222,6 +260,15 @@ impl BuiltinSym {
             "mat2" => Self::Mat2,
             "mat3" => Self::Mat3,
             "mat4" => Self::Mat4,
+            "texture2d" => Self::GpuResource(GpuResource::Texture2d),
+            "texturecube" => Self::GpuResource(GpuResource::TextureCube),
+            "depth_texture2d" => Self::GpuResource(GpuResource::DepthTexture2d),
+            "sampler" => Self::GpuResource(GpuResource::Sampler),
+            "comparison_sampler" => Self::GpuResource(GpuResource::ComparisonSampler),
+            "dpdx" => Self::Dpdx,
+            "dpdy" => Self::Dpdy,
+            "fwidth" => Self::Fwidth,
+            "discard" => Self::Discard,
             "Range" => Self::Range,
             "Option" => Self::Option,
             "Result" => Self::Result,
@@ -368,6 +415,8 @@ pub enum DefKind {
 /// Complete resolved HIR module.
 #[derive(Clone, Debug)]
 pub struct HirModule {
+    /// Resource declarations or stage-specific builtins require shader call graph validation.
+    pub has_shader_operations: bool,
     /// Module ID.
     pub id: ModuleId,
     /// Validated module-level attributes (`@!budget(...)`, etc.).
