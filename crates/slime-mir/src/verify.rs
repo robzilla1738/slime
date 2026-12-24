@@ -95,6 +95,18 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
     }
 
     for tt in &module.table_types {
+        if let Some(layout) = &tt.buffer {
+            let valid_width = match layout.narrow_bits {
+                None => true,
+                Some(8 | 16) => matches!(tt.elem_ty, Type::I32 | Type::U32),
+                _ => false,
+            };
+            if !valid_width || !module.is_type_copy(&tt.elem_ty) || tt.elem_ty == Type::Unit {
+                diags.push(MirDiagnostic::error("E_BUFFER_LAYOUT",
+                    format!("invalid contiguous storage for {:?}", tt.elem_ty),
+                    crate::span::Span::synthetic()));
+            }
+        }
         if contains_borrow(module, &tt.elem_ty) {
             diags.push(MirDiagnostic::error(
                 "E_BORROW_ESCAPE",
@@ -1188,6 +1200,13 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                 return Err(format!("TableNew capacity expects U32, got {:?}", ct));
             }
             Ok(Type::Table(tdef.elem_type))
+        }
+        Rvalue::BufferView { table, mutable } => {
+            let (id, elem) = check_table_place(module, func, table, *mutable)?;
+            if module.table_types[id.index()].buffer.is_none() || !module.is_type_copy(&elem) {
+                return Err("a slice requires contiguous, Copy elements".into());
+            }
+            Ok(Type::Slice { mutable: *mutable, elem: Box::new(elem) })
         }
         Rvalue::TableLen { table } => {
             check_table_place(module, func, table, false)?;

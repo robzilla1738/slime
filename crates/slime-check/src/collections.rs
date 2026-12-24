@@ -42,11 +42,18 @@ impl Checker<'_> {
             }
             Ty::VecList(_) | Ty::String if method == "reserve" => (vec![index], Ty::Unit, true),
             Ty::VecList(t) => match method {
+                "as_slice" | "as_mut_slice" => {
+                    (vec![], Ty::Slice(t.clone()), method == "as_mut_slice")
+                }
                 "push" => (vec![*t.clone()], Ty::Unit, true),
                 "get" => (vec![index], Ty::Option(t.clone()), false),
                 "pop" => (vec![], Ty::Option(t.clone()), true),
                 _ => return None,
             },
+            Ty::String if method == "as_str" => (vec![], Ty::Str, false),
+            Ty::String if method == "as_bytes" => {
+                (vec![], Ty::Slice(Box::new(Ty::Int(IntTy::U8))), false)
+            }
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
             Ty::Map(k, v) => {
                 if !matches!(
@@ -78,7 +85,7 @@ impl Checker<'_> {
         }
         for (a, want) in args.iter().zip(params) {
             let got = self.check_expr(&a.value, Some(&want));
-            if !self.tctx.unify(&got, &want) {
+            if !self.tctx.unify_coerce(&got, &want) {
                 self.type_mismatch(a.span, &want, &got);
             }
         }

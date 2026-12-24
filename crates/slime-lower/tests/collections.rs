@@ -102,6 +102,18 @@ fn grow_update_iterate_and_release() {
 #[test]
 fn collection_mutators_require_matching_types_and_exclusive_storage() {
     for (body, code) in [
+        (
+            "let mut a: Vec<u32> = Vec.new(); let s = a.as_slice(); a.push(1u32); let n = s.len()",
+            "E0409",
+        ),
+        (
+            "let mut a = String.new(); let s = a.as_str(); a.push_str(\"x\"); let n = s.len()",
+            "E0409",
+        ),
+        (
+            "let a: Vec<u32> = Vec.new(); let s = a.as_mut_slice()",
+            "E0405",
+        ),
         ("let a: Vec<u32> = Vec.new(); a.push(3u32)", "E0405"),
         (
             "let mut m: Map<u32,u32> = Map.new(); m.insert(true, 3u32)",
@@ -146,5 +158,106 @@ fn no_alloc_follows_collection_growth_through_calls() {
             errors.iter().any(|d| d.code == "E_ALLOC_IN_NO_ALLOC"),
             "{errors:?}"
         );
+    }
+}
+
+const VIEWS: &str = r#"
+// expect f(3) = 9
+@copy
+struct Pair { x: u32, y: u32 }
+@no_alloc
+fn update(mut a: [u32]) { a[0usize] += a[1usize] }
+@no_alloc
+fn first(a: [u32]) -> u32 { a[0usize] }
+@no_alloc
+fn byte(a: str) -> u8 { a[1usize] }
+@export("f")
+pub fn f(seed: u32) -> u32 {
+    let mut a: Vec<u32> = Vec.with_capacity(1usize)
+    a.push(seed)
+    a.push(seed)
+    update(mut a)
+    let s: [u32] = a
+    assert(first(s) == 2u32 * seed)
+    assert(first(a) == 2u32 * seed)
+    assert(first(a[1usize..]) == seed)
+    let mut slice = a.as_mut_slice()
+    slice[0usize] += seed
+    let mut rows: Vec<Pair> = Vec.new()
+    rows.push(Pair { x: 4u32, y: 1u32 })
+    rows.push(Pair { x: 8u32, y: 2u32 })
+    let mut all = rows.as_mut_slice()
+    all[1usize].x = 7u32
+    assert(rows[1usize].x == 7u32)
+    assert(rows[1usize].y == 2u32)
+    rows[0usize].x = rows[1usize].x
+    rows[0usize].y += 2u32
+    assert(rows[0usize].x == 7u32)
+    assert(rows[0usize].y == 3u32)
+    let mut text = String.from("hé")
+    let more = String.from("ok")
+    text.push_str(more)
+    assert(text.as_bytes()[2usize] == 169u8)
+    assert(text.as_bytes()[4usize] == 107u8)
+    assert(byte(text.as_str()) == 195u8)
+    assert(byte(text) == 195u8)
+    first(a.as_slice())
+}
+"#;
+
+#[test]
+fn shared_and_exclusive_views_preserve_row_layout() {
+    let mut mir = compile_to_mir("views", VIEWS).expect("lower views");
+    verify_all(&mut mir).expect("verify views");
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("f", vec![Value::U32(3)]), Ok(Value::U32(9)));
+    let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+    assert_eq!(
+        jit.call_by_name("f", vec![Value::U32(3)]).expect("jit f"),
+        Value::U32(9)
+    );
+}
+
+#[test]
+fn native_and_wasm_lend_contiguous_rows_and_utf8_bytes() {
+    use slime_check::PointerWidth;
+    use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
+    use slime_lower::{compile_to_mir_for_target, BuildProfile};
+    use std::{fs, process::Command};
+
+    let dir = std::env::temp_dir().join(format!("slime-buffer-abi-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("scratch");
+    for (source, expected) in [(VIEWS, 9), (SOURCE, 3)] {
+        for (width, target) in [
+            (PointerWidth::W64, Target::Native),
+            (PointerWidth::W32, Target::Wasm32),
+        ] {
+            let mut module =
+                compile_to_mir_for_target("views", source, BuildProfile::Release, width)
+                    .expect("lower");
+            verify_all(&mut module).expect("verify");
+            let opts = CodegenOptions {
+                target,
+                opt_level: OptLevel::O3,
+                wasm_exports: vec!["f".into()],
+                ..Default::default()
+            };
+            let ir = emit_module(&module, &opts).expect("IR");
+            let status=match target{
+            Target::Native=>{
+                let driver = format!("extern unsigned f(unsigned); int main(void){{return f(3)!={expected};}}");
+                let bin=compile_native(&ir.llvm_ir,&dir.join("views"),&opts,Some(&driver)).expect("native");
+                Command::new(bin.path).status()
+            }
+            Target::Wasm32=>{
+                let bin=compile_wasm(&ir.llvm_ir,&dir.join("views.wasm"),&opts).expect("wasm");
+                Command::new("node").arg("-e").arg(r#"
+                    const { f } = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;
+                    require('node:assert/strict').equal(f(3),Number(process.argv[2]));
+                "#).arg(bin.path).arg(expected.to_string()).status()
+            }
+        }.expect("run");
+            assert!(status.success(), "{target:?} {status}");
+        }
     }
 }

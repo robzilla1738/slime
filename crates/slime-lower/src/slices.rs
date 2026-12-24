@@ -43,7 +43,7 @@ impl MirLowerCtx<'_> {
         else {
             unreachable!()
         };
-        let place = self.slice_source(bc, base, span);
+        let place = self.as_view(bc, base, false, span);
         let (Type::Array(elem, _) | Type::Slice { elem, .. }) = self.place_ty(&bc.func, &place)
         else {
             unreachable!("checked slice source")

@@ -796,14 +796,23 @@ impl<'m> Vm<'m> {
                     .ok_or_else(|| VmError::Runtime(format!("invalid table id {:?}", table_id)))?;
                 let tt = &self.module.table_types[tdef.elem_type.index()];
                 let sid = match tt.elem_ty {
-                    Type::Struct(sid) => Some(sid),
+                    Type::Struct(sid) if tt.buffer.is_none() => Some(sid),
                     _ => None,
                 };
-                let cols = self.module.soa_columns_for(&tt.elem_ty);
+                let cols = if tt.buffer.is_some() {
+                    vec![("value".into(), tt.elem_ty.clone())]
+                } else {
+                    self.module.soa_columns_for(&tt.elem_ty)
+                };
                 if cap > 0 {
                     self.alloc_count += 1;
                 }
                 Ok(Value::Table(TableInstance::new(table_id.0, sid, cols, cap)))
+            }
+            Rvalue::BufferView { table, .. } => {
+                let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
+                let target = self.make_ref_target(frame_idx, table, span)?;
+                Ok(Value::Slice { target, start: 0, len: len as usize })
             }
             Rvalue::TableLen { table } => {
                 let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
@@ -1022,6 +1031,19 @@ impl<'m> Vm<'m> {
                         return Err(trap(TrapCode::OutOfBounds, "slice index out of bounds", span));
                     }
                     *index += start;
+                    if let RefTarget::Local { frame, local, steps } = &storage {
+                        let slot = self.inspect_target(&storage, span, |root, path| {
+                            let Value::Table(t) = step_ref(root, path, span)? else { return Ok(None) };
+                            t.handle_at(*index as u32).map(|h| Some(h.slot))
+                                .map_err(|code| trap(code, "invalid buffer index", span))
+                        })?;
+                        if let Some(slot) = slot {
+                            return Ok(RefTarget::TableRow {
+                                frame: *frame, local: *local, table_steps: steps.clone(), slot,
+                                row_steps: tail[1..].to_vec(),
+                            });
+                        }
+                    }
                     target = storage;
                 }
             }

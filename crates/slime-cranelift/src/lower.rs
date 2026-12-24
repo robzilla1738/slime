@@ -59,6 +59,7 @@ pub struct RuntimeImports {
     drop_heap_ptr: ClFuncId,
     table_new: ClFuncId,
     table_len: ClFuncId,
+    buffer_view: ClFuncId,
     table_reserve: ClFuncId,
     table_contains: ClFuncId,
     table_insert: ClFuncId,
@@ -130,6 +131,7 @@ impl RuntimeImports {
             drop_heap_ptr: decl(jit, "slime_rt_drop_heap_ptr", &[ptr_ty, i64_t], Some(i32_t))?,
             table_new: decl(jit, "slime_rt_table_new", &[ptr_ty, i32_t, i32_t, ptr_ty], Some(i32_t))?,
             table_len: decl(jit, "slime_rt_table_len", &[ptr_ty, i64_t, ptr_ty], Some(i32_t))?,
+            buffer_view: decl(jit, "slime_rt_buffer_view", &[ptr_ty, i64_t, ptr_ty], Some(i32_t))?,
             table_reserve: decl(jit, "slime_rt_table_reserve", &[ptr_ty, i64_t, i32_t], Some(i32_t))?,
             table_contains: decl(jit, "slime_rt_table_contains", &[ptr_ty, i64_t, ptr_ty, ptr_ty], Some(i32_t))?,
             table_insert: decl(jit, "slime_rt_table_insert", &[ptr_ty, i64_t, ptr_ty, i32_t, ptr_ty], Some(i32_t))?,
@@ -308,6 +310,7 @@ pub fn compile_function(
         drop_heap_ptr: jit.declare_func_in_func(imports.drop_heap_ptr, builder.func),
         table_new: jit.declare_func_in_func(imports.table_new, builder.func),
         table_len: jit.declare_func_in_func(imports.table_len, builder.func),
+        buffer_view: jit.declare_func_in_func(imports.buffer_view, builder.func),
         table_reserve: jit.declare_func_in_func(imports.table_reserve, builder.func),
         table_contains: jit.declare_func_in_func(imports.table_contains, builder.func),
         table_insert: jit.declare_func_in_func(imports.table_insert, builder.func),
@@ -498,6 +501,7 @@ struct FnRuntimeRefs {
     drop_heap_ptr: cranelift_codegen::ir::FuncRef,
     table_new: cranelift_codegen::ir::FuncRef,
     table_len: cranelift_codegen::ir::FuncRef,
+    buffer_view: cranelift_codegen::ir::FuncRef,
     table_reserve: cranelift_codegen::ir::FuncRef,
     table_contains: cranelift_codegen::ir::FuncRef,
     table_insert: cranelift_codegen::ir::FuncRef,
@@ -1568,6 +1572,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.imports.table_new,
                     &[self.ctx_ptr, tid_val, cap_val, dst_addr],
                 );
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::BufferView { table, .. } => {
+                let th = self.load_table_handle(table, span)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.imports.buffer_view, &[self.ctx_ptr, th, dst_addr]);
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
                 Ok(())

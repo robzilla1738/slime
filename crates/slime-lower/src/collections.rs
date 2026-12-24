@@ -2,6 +2,8 @@
 //! allocation effects and drops go through MIR's typed table operations.
 use super::*;
 
+pub(super) type BufferTypes = HashMap<(Type, Option<u32>), (ElemTypeId, slime_mir::TableId)>;
+
 fn word(x: u32) -> Operand {
     Operand::Const(ConstValue::U32(x))
 }
@@ -279,8 +281,9 @@ impl OrderedMap {
     }
 
     fn reindex(&self, b: &mut BodyCtx, n: Operand, s: MirSpan) {
-        self.slots.clear(b, s);
-        b.dense_loop(n, s, |b, _| self.slots.push(b, word(0), s));
+        b.dense_loop(n, s, |b, i| {
+            self.slots.set(b, Operand::copy_local(i), word(0), s)
+        });
         let len = self.rows.len(b, s);
         b.dense_loop(len, s, |b, i| {
             let row = self.rows.get(b, Operand::copy_local(i), s);
@@ -335,7 +338,8 @@ impl OrderedMap {
         );
         b.fork(full, grow, done, s);
         b.cur_block = grow;
-        let next = b.word_op(BinOp::CheckedMul, cap, word(2), s);
+        let next = b.word_op(BinOp::CheckedMul, cap.clone(), word(2), s);
+        b.dense_loop(cap, s, |b, _| self.slots.push(b, word(0), s));
         self.reindex(b, next, s);
         b.jumps(done);
         b.cur_block = done;
@@ -350,14 +354,73 @@ fn field(row: Operand, index: u32) -> Operand {
 }
 
 impl MirLowerCtx<'_> {
-    fn dense_storage(
+    pub(super) fn buffer_type(&mut self, ty: &Ty) -> (ElemTypeId, slime_mir::TableId) {
+        let (elem, narrow_bits) = match ty {
+            Ty::VecList(t) => (self.lower_checked_ty(t), narrow_width(Some(t))),
+            Ty::String => (Type::U32, Some(8)),
+            _ => unreachable!("checked sequence"),
+        };
+        let key = (elem.clone(), narrow_bits);
+        if let Some(&ids) = self.buffer_types.get(&key) {
+            return ids;
+        }
+        let name = format!("Vec<{}>", short_ty_name(&elem));
+        let etid = self.module.add_table_type(name.clone(), elem);
+        self.module.table_types[etid.index()].buffer =
+            Some(slime_mir::BufferLayout { narrow_bits });
+        let tid = self.module.add_table(name, etid);
+        self.buffer_types.insert(key, (etid, tid));
+        (etid, tid)
+    }
+
+    pub(super) fn buffer_view(
+        &self,
+        b: &mut BodyCtx,
+        table: Place,
+        mutable: bool,
+        span: MirSpan,
+    ) -> LocalId {
+        let Type::Table(id) = self.place_ty(&b.func, &table) else {
+            unreachable!("checked buffer")
+        };
+        let tt = &self.module.table_types[id.index()];
+        let elem = Box::new(tt.elem_ty.clone());
+        let dst = b.new_temp(Type::Slice { elem, mutable }, span);
+        if let Some(bits) = tt.buffer.as_ref().and_then(|buf| buf.narrow_bits) {
+            b.func.narrow_views.insert(dst, bits);
+        }
+        b.emit(Statement::Assign {
+            place: Place::local(dst),
+            rvalue: Rvalue::BufferView { table, mutable },
+            span,
+        });
+        dst
+    }
+
+    pub(super) fn as_view(
         &mut self,
         b: &mut BodyCtx,
-        elem: Type,
+        expr: &HirExpr,
+        mutable: bool,
+        s: MirSpan,
+    ) -> Place {
+        let place = self.slice_source(b, expr, s);
+        if matches!(
+            self.check.expr_types.get(&expr.id),
+            Some(Ty::VecList(_) | Ty::String)
+        ) {
+            Place::local(self.buffer_view(b, place, mutable, s))
+        } else {
+            place
+        }
+    }
+
+    fn dense_storage(
+        b: &mut BodyCtx,
+        (etid, table_id): (ElemTypeId, slime_mir::TableId),
         capacity: Operand,
         s: MirSpan,
     ) -> Operand {
-        let (etid, table_id) = self.ensure_table_type(elem);
         let tmp = b.new_temp(Type::Table(etid), s);
         b.emit(Statement::Assign {
             place: Place::local(tmp),
@@ -398,15 +461,15 @@ impl MirLowerCtx<'_> {
                     "Map needs a concrete integer, char or bool key and a Copy value",
                 );
             }
-            let rows = self.dense_storage(
+            let rows = Self::dense_storage(
                 b,
-                Type::Tuple(vec![key.clone(), value.clone()]),
+                self.ensure_table_type(Type::Tuple(vec![key.clone(), value.clone()])),
                 capacity.clone(),
                 s,
             );
             let count = b.word_op(BinOp::CheckedMul, capacity, word(2), s);
             let cap = b.word_op(BinOp::CheckedAdd, count, word(1), s);
-            let slots = self.dense_storage(b, Type::U32, cap.clone(), s);
+            let slots = Self::dense_storage(b, self.ensure_table_type(Type::U32), cap.clone(), s);
             let tmp = b.new_temp(self.lower_checked_ty(ty), s);
             b.emit(Statement::Assign {
                 place: Place::local(tmp),
@@ -428,19 +491,24 @@ impl MirLowerCtx<'_> {
         if !self.module.is_type_copy(&elem) || elem == Type::Unit {
             return self.unsupported_value(s, "Vec needs a concrete Copy element type");
         }
-        let storage = self.dense_storage(b, elem.clone(), capacity, s);
+        let ids = self.buffer_type(ty);
+        let storage = Self::dense_storage(b, ids, capacity, s);
         if method == "from" {
             let Operand::Move(at) = &storage else {
                 unreachable!("owned string")
             };
-            let rows = Rows::new(self, elem, at.clone());
+            let rows = Rows {
+                elem,
+                at: at.clone(),
+                id: ids.1,
+            };
             self.append_text(b, &rows, &args[0].value, s);
         }
         storage
     }
 
     fn append_text(&mut self, b: &mut BodyCtx, rows: &Rows, arg: &HirExpr, s: MirSpan) {
-        let text = self.slice_source(b, arg, s);
+        let text = self.as_view(b, arg, false, s);
         let n = b.value(Type::U32, Rvalue::Len(text.clone()), s);
         b.emit(Statement::TableReserve {
             table: rows.at.clone(),
@@ -535,10 +603,23 @@ impl MirLowerCtx<'_> {
             } else {
                 Type::U32
             };
-            Rows::new(self, elem, at)
+            Rows {
+                elem,
+                at,
+                id: self.buffer_type(&source).1,
+            }
         };
         let unit = Operand::Const(ConstValue::Unit);
         Some(match method {
+            "as_slice" | "as_mut_slice" | "as_bytes" | "as_str" => {
+                let mutable = method == "as_mut_slice";
+                let view = self.buffer_view(b, rows.at, mutable, s);
+                if mutable {
+                    Operand::move_local(view)
+                } else {
+                    Operand::copy_local(view)
+                }
+            }
             "len" | "is_empty" => {
                 let n = rows.len(b, s);
                 if method == "is_empty" {
@@ -671,64 +752,6 @@ impl MirLowerCtx<'_> {
         })
     }
 
-    pub(super) fn vec_element(
-        &mut self,
-        b: &mut BodyCtx,
-        base: &HirExpr,
-        index: &HirExpr,
-        write: Option<(AssignOp, Operand)>,
-        s: MirSpan,
-    ) -> Operand {
-        let at = self.slice_source(b, base, s);
-        let Type::Table(id) = self.place_ty(&b.func, &at) else {
-            return self.unsupported_value(s, "expected a Vec");
-        };
-        let rows = Rows::new(
-            self,
-            self.module.table_types[id.index()].elem_ty.clone(),
-            at,
-        );
-        let i = self.collection_arg(b, index, s);
-        let i = match self.operand_ty(&b.func, &i) {
-            Type::I32 => emit_cast(b, CastKind::I32ToU32Wrap, i, Type::U32, s),
-            Type::U64 => {
-                let len = rows.len(b, s);
-                let len = emit_cast(b, CastKind::U32ToU64, len, Type::U64, s);
-                let cond = b.value(
-                    Type::Bool,
-                    Rvalue::BinaryOp {
-                        op: BinOp::Lt,
-                        lhs: i.clone(),
-                        rhs: len,
-                    },
-                    s,
-                );
-                b.emit(Statement::Assert {
-                    cond,
-                    code: TrapCode::OutOfBounds,
-                    span: s,
-                });
-                emit_cast(b, CastKind::U64ToU32Checked, i, Type::U32, s)
-            }
-            _ => i,
-        };
-        if let Some((op, rhs)) = write {
-            let value = if op == AssignOp::Assign {
-                rhs
-            } else {
-                let lhs = rows.get(b, i.clone(), s);
-                let op = assign_op_to_binop(op, &rows.elem, &self.operand_ty(&b.func, &rhs));
-                b.value(rows.elem.clone(), Rvalue::BinaryOp { op, lhs, rhs }, s)
-            };
-            rows.set(b, i, value, s);
-            Operand::Const(ConstValue::Unit)
-        } else {
-            rows.get(b, i, s)
-        }
-    }
-}
-
-impl MirLowerCtx<'_> {
     pub(super) fn bind_collection_row(
         &mut self,
         b: &mut BodyCtx,

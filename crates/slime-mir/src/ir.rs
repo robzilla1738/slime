@@ -64,6 +64,7 @@ impl Module {
     pub fn add_table_type(&mut self, name: impl Into<String>, elem_ty: Type) -> ElemTypeId {
         let id = ElemTypeId(self.table_types.len() as u32);
         self.table_types.push(TableTypeDef {
+            buffer: None,
             id,
             name: name.into(),
             elem_ty,
@@ -272,6 +273,8 @@ pub struct Function {
     pub is_render: bool,
     pub needs: CapabilitySet,
     pub param_count: usize,
+    /// Original lexical block ranges, retained across CFG lowering for debuggers.
+    pub lexical_scopes: Vec<Span>,
     pub narrow_views: std::collections::BTreeMap<LocalId, u32>,
     pub locals: Vec<LocalDecl>,
     pub ret_ty: Type,
@@ -298,6 +301,7 @@ impl Function {
             is_render: false,
             needs: CapabilitySet::new(),
             param_count: 0,
+            lexical_scopes: Vec::new(),
             narrow_views: Default::default(),
             locals: Vec::new(),
             ret_ty,
@@ -639,6 +643,8 @@ pub enum Rvalue {
     /// Allocates a new SoA table (counts as an allocation site for `@no_alloc`).
     TableNew { table_id: TableId, capacity: Operand },
     TableLen { table: Place },
+    /// A scoped, zero-copy view of a contiguous collection.
+    BufferView { table: Place, mutable: bool },
     TableContains { table: Place, handle: Operand },
     /// Inserts value into table, returning a generational `Handle(table_id)`.
     /// Counts as an allocation site for `@no_alloc` (may grow backing columns).

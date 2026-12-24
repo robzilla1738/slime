@@ -979,17 +979,19 @@ impl<'a> Checker<'a> {
                     res: Resolution::Local(src_id),
                 } = &init.kind
                 {
-                    if segments.len() == 1 && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
+                    if segments.len() == 1 && !matches!(final_ty, Ty::Slice(_) | Ty::Str)
+                        && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
                         self.moved_locals.insert(*src_id, init.span);
                     }
                 }
                 self.bind_pattern(pattern, &final_ty);
-                if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_)) {
+                if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_))
+                    && !matches!(&init.kind, HirExprKind::MethodCall { method, .. } if method=="as_mut_slice") {
                     collect_pat_locals(pattern, &mut self.shared_slices);
                 }
                 // Track borrowed slice/view bindings back to their owner for refill/escape safety.
                 let resolved_final = self.tctx.resolve(&final_ty);
-                if contains_view(&self.tctx.zonk(&resolved_final, false)) {
+                if resolved_final == Ty::Str || contains_view(&self.tctx.zonk(&resolved_final, false)) {
                     if let Some(owner) = self.extract_view_owner(init) {
                         self.record_borrowed_view_pattern(pattern, owner);
                     }
@@ -1344,7 +1346,7 @@ impl<'a> Checker<'a> {
                         self.diagnostics.push(Diagnostic::error("an inclusive slice needs an end index")
                             .with_code("E0304").with_primary(index.span, "provide an upper bound or use .."));
                     }
-                    if let Ty::Array(elem, _) | Ty::Slice(elem) = self.tctx.resolve(&bty) {
+                    if let Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) = self.tctx.resolve(&bty) {
                         return Ty::Slice(elem);
                     }
                     self.diagnostics.push(Diagnostic::error("range indexing requires an array or slice")

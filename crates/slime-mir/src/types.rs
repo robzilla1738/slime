@@ -177,7 +177,15 @@ pub struct EnumDef {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct BufferLayout {
+    /// Narrow scalar storage in native code. Other targets use MIR carrier widths.
+    pub narrow_bits: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableTypeDef {
+    /// Contiguous rows that may be borrowed as a slice. Ordinary tables use SoA.
+    pub buffer: Option<BufferLayout>,
     pub id: ElemTypeId,
     pub name: String,
     pub elem_ty: Type,

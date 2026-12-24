@@ -32,7 +32,7 @@ pub use types::{
     align_up, BlockId, BuildProfile, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef,
     FieldLayout, FuncId, FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId,
     SoaColumnLayout, StructDef, StructId, StructLayout, TableDef, TableId, TableSoaLayout,
-    TableTypeDef, TrapCode, Type, VariantDef,
+    BufferLayout, TableTypeDef, TrapCode, Type, VariantDef,
 };
 pub use verify::{place_type, verify_module};
 

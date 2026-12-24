@@ -224,7 +224,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         | Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
                         | Rvalue::Len(_)
-                        | Rvalue::TableLen { .. } => {}
+                        | Rvalue::BufferView { .. } | Rvalue::TableLen { .. } => {}
                     },
                     Statement::WriteGlobal { global, value, .. } => {
                         if live_globals.insert(*global) {
@@ -403,6 +403,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     for &old in &live_table_types {
         let tt = &module.table_types[old.index()];
         out.table_types.push(TableTypeDef {
+            buffer: tt.buffer.clone(),
             id: tt_map[&old],
             name: tt.name.clone(),
             elem_ty: remap_ty(&tt.elem_ty),
@@ -514,6 +515,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                 Rvalue::TableNew { table_id, capacity } => Rvalue::TableNew {
                                     table_id: table_map[table_id],
                                     capacity: remap_op(capacity),
+                                },
+                                Rvalue::BufferView { table, mutable } => Rvalue::BufferView {
+                                    table: table.clone(), mutable: *mutable,
                                 },
                                 Rvalue::TableLen { table } => Rvalue::TableLen {
                                     table: table.clone(),

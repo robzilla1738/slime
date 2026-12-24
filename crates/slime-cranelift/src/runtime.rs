@@ -3,6 +3,9 @@
 //! Zero `unsafe` code lives in this module; all raw pointer access is delegated
 //! to the audited scoped helpers in [`crate::trampoline`].
 
+#[path = "buffer.rs"]
+mod buffer;
+use buffer::{Buffer, is_buffer, rt_buffer_view};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -47,6 +50,7 @@ pub struct JitHostState {
     type_intern: HashMap<Type, u32>,
     /// Live SoA table instances keyed by non-zero handle IDs.
     tables: HashMap<u64, HostTable>,
+    buffers: HashMap<u64, Buffer>,
     next_table_handle: u64,
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
     heap_cells: HashMap<u64, AlignedBuf>,
@@ -80,6 +84,7 @@ impl JitHostState {
             type_pool: Vec::new(),
             type_intern: HashMap::new(),
             tables: HashMap::new(),
+            buffers: HashMap::new(),
             next_table_handle: 1,
             heap_cells: HashMap::new(),
             heap_by_ptr: HashMap::new(),
@@ -109,6 +114,10 @@ impl JitHostState {
         let (_, _, elem_ty) = table_elem_ty_for_id(&self.module, tbl.table_id)?;
         let id = self.next_table_handle;
         self.next_table_handle += 1;
+        if is_buffer(&self.module, tbl.table_id) {
+            self.buffers.insert(id, Buffer::from_host(&self.module, tbl, elem_ty)?);
+            return Ok(id);
+        }
         self.tables.insert(
             id,
             HostTable {
@@ -123,12 +132,16 @@ impl JitHostState {
     pub fn release_tables(&mut self, ids: &[u64]) {
         for &id in ids {
             self.tables.remove(&id);
+            self.buffers.remove(&id);
             self.drop_pending_for(id, None);
         }
     }
 
     /// Clones a `TableInstance` out by opaque handle (for marshalling return values).
     pub fn fetch_table(&self, id: u64) -> Option<TableInstance> {
+        if let Some(buf) = self.buffers.get(&id) {
+            return buf.to_host(&self.module).ok();
+        }
         self.tables.get(&id).map(|t| t.instance.clone())
     }
 
@@ -260,6 +273,7 @@ impl JitHostState {
             ("slime_rt_drop_table", rt_drop_table as *const u8),
             ("slime_rt_drop_heap_ptr", rt_drop_heap_ptr as *const u8),
             ("slime_rt_table_new", rt_table_new as *const u8),
+            ("slime_rt_buffer_view", rt_buffer_view as *const u8),
             ("slime_rt_table_len", rt_table_len as *const u8),
             ("slime_rt_table_reserve", rt_table_reserve as *const u8),
             ("slime_rt_table_contains", rt_table_contains as *const u8),
@@ -492,7 +506,7 @@ extern "C" fn rt_drop_table(ctx: *mut JitContext, tbl_handle: u64) -> u32 {
         return ok();
     }
     with_host_mut(ctx, |host| {
-        if host.tables.remove(&tbl_handle).is_some() {
+        if host.tables.remove(&tbl_handle).is_some() || host.buffers.remove(&tbl_handle).is_some() {
             host.drop_pending_for(tbl_handle, None);
             host.drop_count += 1;
             host.free_count += 1;
@@ -534,13 +548,17 @@ extern "C" fn rt_table_new(
         }
         let id = host.next_table_handle;
         host.next_table_handle += 1;
-        host.tables.insert(
-            id,
-            HostTable {
-                instance: TableInstance::new(table_id, sid, cols, capacity),
-                elem_ty,
-            },
-        );
+        if is_buffer(&host.module, table_id) {
+            let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity) {
+                Ok(buf) => buf,
+                Err(code) => return err_code(code),
+            };
+            host.buffers.insert(id, buf);
+        } else {
+            host.tables.insert(id, HostTable {
+                instance: TableInstance::new(table_id, sid, cols, capacity), elem_ty,
+            });
+        }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);
         }
@@ -551,6 +569,9 @@ extern "C" fn rt_table_new(
 
 extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return if write_raw_u32(out_len, buf.len) { ok() } else { err_code(TrapCode::Panic) };
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
@@ -567,6 +588,12 @@ extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut 
 
 extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64, additional: u32) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.reserve(additional).map_or_else(err_code, |grew| {
+                host.alloc_count += u64::from(grew);
+                ok()
+            });
+        }
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
@@ -608,6 +635,12 @@ extern "C" fn rt_table_insert(
     out_h_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.push(val_ptr, val_len, out_h_ptr).map_or_else(err_code, |grew| {
+                host.alloc_count += u64::from(grew);
+                ok()
+            });
+        }
         let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
             return err_code(TrapCode::StaleHandle);
         };
@@ -831,6 +864,9 @@ extern "C" fn rt_table_get_at(
     out_val_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.read(dense_idx, out_val_ptr, out_val_len).map_or_else(err_code, |()| ok());
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
@@ -876,6 +912,9 @@ extern "C" fn rt_table_handle_at(
     out_h_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.handle(dense_idx, out_h_ptr).map_or_else(err_code, |()| ok());
+        }
         let Some(tbl) = host.tables.get(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
@@ -938,6 +977,9 @@ extern "C" fn rt_table_set_at(
     val_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.write(dense_idx, val_ptr, val_len).map_or_else(err_code, |()| ok());
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
@@ -1010,6 +1052,9 @@ extern "C" fn rt_table_swap_remove(
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.pop(h, out_bool).map_or_else(err_code, |()| ok());
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }

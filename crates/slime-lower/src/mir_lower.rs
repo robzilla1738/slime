@@ -103,6 +103,7 @@ struct MirLowerCtx<'a> {
     option_enums: HashMap<Type, EnumId>,
     result_enums: HashMap<(Type, Type), EnumId>,
     table_types: HashMap<Type, (ElemTypeId, slime_mir::TableId)>,
+    buffer_types: collections::BufferTypes,
     func_map: HashMap<DefId, FuncId>,
     specializations: HashMap<callbacks::Specialization, FuncId>,
     type_args: Vec<Ty>,
@@ -132,6 +133,7 @@ impl<'a> MirLowerCtx<'a> {
             option_enums: HashMap::new(),
             result_enums: HashMap::new(),
             table_types: HashMap::new(),
+            buffer_types: HashMap::new(),
             func_map: HashMap::new(),
             specializations: HashMap::new(),
             type_args: Vec::new(),
@@ -485,7 +487,7 @@ impl<'a> MirLowerCtx<'a> {
                 let et = self.lower_checked_ty(err);
                 Type::Enum(self.ensure_result_enum(ot, et))
             }
-            Ty::String => Type::Table(self.ensure_table_type(Type::U32).0),
+            Ty::String | Ty::VecList(_) => Type::Table(self.buffer_type(ty).0),
             Ty::Map(k, v) => {
                 let row = Type::Tuple(vec![self.lower_checked_ty(k), self.lower_checked_ty(v)]);
                 Type::Tuple(vec![
@@ -493,7 +495,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Table(self.ensure_table_type(Type::U32).0),
                 ])
             }
-            Ty::Table(t) | Ty::VecList(t) => {
+            Ty::Table(t) => {
                 let inner = self.lower_checked_ty(t);
                 let (etid, _) = self.ensure_table_type(inner);
                 Type::Table(etid)
@@ -725,6 +727,7 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn lower_block(&mut self, bc: &mut BodyCtx, block: &HirBlock) -> Option<Operand> {
+        bc.func.lexical_scopes.push(Self::mir_span(block.span));
         for stmt in &block.stmts {
             if bc.terminated {
                 break;
@@ -747,7 +750,12 @@ impl<'a> MirLowerCtx<'a> {
                 init,
                 else_branch,
             } => {
-                let init_op = self.lower_expr(bc, init);
+                let init_op = if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
+                    && ty.as_ref().is_some_and(|t| self.lower_hir_type(t).is_slice()) {
+                    Operand::Copy(self.as_view(bc, init, false, span))
+                } else {
+                    self.lower_expr(bc, init)
+                };
                 let init_ty = if let Some(ref hty) = ty {
                     self.lower_hir_type(hty)
                 } else {
@@ -793,21 +801,20 @@ impl<'a> MirLowerCtx<'a> {
             }
             HirStmtKind::Assign { target, op, value } => {
                 let rhs = self.lower_expr(bc, value);
-                if let HirExprKind::Index { base, index } = &target.kind {
-                    if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
-                        self.vec_element(bc, base, index, Some((*op, rhs)), span);
-                        return;
-                    }
-                }
+                // Freeze a projected source before taking a mutable view of
+                // the destination, e.g. rows[i].x = rows[j].y.
+                let rhs = if matches!(&rhs, Operand::Copy(p) if !p.is_plain_local()) {
+                    bc.value(self.operand_ty(&bc.func, &rhs), Rvalue::Use(rhs), span)
+                } else { rhs };
                 if let HirExprKind::Field { base, field, .. } = &target.kind {
                     if field.len() > 1 && matches!(self.check.expr_types.get(&base.id), Some(Ty::Vec(..))) {
-                        if let Some(dst) = self.lower_place(bc, base) {
+                        if let Some(dst) = self.place_for_access(bc, base, true) {
                             self.assign_swizzle(bc, dst, field, *op, rhs, span);
                         }
                         return;
                     }
                 }
-                if let Some(place) = self.lower_place(bc, target) {
+                if let Some(place) = self.place_for_access(bc, target, true) {
                     let final_op = match op {
                         AssignOp::Assign => rhs,
                         other => {
@@ -833,6 +840,10 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn lower_place(&mut self, bc: &mut BodyCtx, expr: &HirExpr) -> Option<Place> {
+        self.place_for_access(bc, expr, false)
+    }
+
+    fn place_for_access(&mut self, bc: &mut BodyCtx, expr: &HirExpr, mutable: bool) -> Option<Place> {
         // Validate the entire path before emitting code. A temporary base (e.g.
         // a constant array) takes the expression path, which evaluates its own indices.
         enum Step<'a> {
@@ -850,8 +861,7 @@ impl<'a> MirLowerCtx<'a> {
                     cur = base;
                 }
                 HirExprKind::Index { base, index } => {
-                    if matches!(index.kind, HirExprKind::Range { .. })
-                        || matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
+                    if matches!(index.kind, HirExprKind::Range { .. }) {
                         return None;
                     }
                     steps.push(Step::Index(index));
@@ -881,6 +891,11 @@ impl<'a> MirLowerCtx<'a> {
                         rvalue: Rvalue::Use(op),
                         span,
                     });
+                    if let Type::Table(id) = self.place_ty(&bc.func, &place) {
+                        if self.module.table_types[id.index()].buffer.is_some() {
+                            place = Place::local(self.buffer_view(bc, place, mutable, span));
+                        }
+                    }
                     Projection::Index(idx)
                 }
             };
@@ -1571,9 +1586,6 @@ impl<'a> MirLowerCtx<'a> {
                 Operand::Copy(vectors::lane(Place::local(tmp), &b_ty, idx, bc, span))
             }
             HirExprKind::Index { base, index } => {
-                if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
-                    return self.vec_element(bc, base, index, None, span);
-                }
                 if matches!(index.kind, HirExprKind::Range { .. }) {
                     return self.lower_range_view(bc, base, index, span);
                 }
@@ -1596,7 +1608,10 @@ impl<'a> MirLowerCtx<'a> {
                     rvalue: Rvalue::Use(i_op),
                     span,
                 });
-                self.read_place_op(&bc.func, Place::local(b_tmp).index(i_tmp))
+                let storage = if matches!(self.check.expr_types.get(&base.id), Some(Ty::VecList(_))) {
+                    self.buffer_view(bc, Place::local(b_tmp), false, span)
+                } else { b_tmp };
+                self.read_place_op(&bc.func, Place::local(storage).index(i_tmp))
             }
             HirExprKind::Block(b) => self
                 .lower_block(bc, b)
@@ -2651,6 +2666,29 @@ impl<'a> MirLowerCtx<'a> {
                     call_args.extend(values);
                     continue;
                 }
+                let slice_param = match &expected_pty {
+                    Some(Type::Ref { inner, .. }) => inner.is_slice(),
+                    Some(ty) => ty.is_slice(),
+                    None => matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Slice(_))),
+                };
+                if slice_param && matches!(self.check.expr_types.get(&a.value.id), Some(Ty::VecList(_) | Ty::String)) {
+                    let mutable = p.mode == ParamMode::Mut;
+                    let place = self.as_view(bc, &a.value, mutable, span);
+                    let ty = self.place_ty(&bc.func, &place);
+                    if mutable {
+                        let ty = Type::Ref { mutable, inner: Box::new(ty) };
+                        let tmp = bc.new_temp(ty.clone(), span);
+                        pending_borrows.push(Statement::Assign {
+                            place: Place::local(tmp), rvalue: Rvalue::Borrow { mutable, place }, span,
+                        });
+                        spec_param_tys.push(ty);
+                        call_args.push(Operand::move_local(tmp));
+                    } else {
+                        spec_param_tys.push(ty);
+                        call_args.push(Operand::Copy(place));
+                    }
+                    continue;
+                }
                 let borrow = match &expected_pty {
                     Some(Type::Ref { mutable, .. }) => Some(*mutable),
                     None if p.mode == ParamMode::Mut => Some(true),
@@ -2664,7 +2702,7 @@ impl<'a> MirLowerCtx<'a> {
                     _ => None,
                 };
                 if let Some(mutable) = borrow {
-                    let place = match self.lower_place(bc, &a.value) {
+                    let place = match self.place_for_access(bc, &a.value, mutable) {
                         Some(place) => place,
                         None => {
                             let value = self.lower_expr(bc, &a.value);

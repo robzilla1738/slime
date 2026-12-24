@@ -442,6 +442,7 @@ fn module_uses_tables(m: &Module) -> bool {
                     Statement::Assign {
                         rvalue:
                             Rvalue::TableNew { .. }
+                            | Rvalue::BufferView { .. }
                             | Rvalue::TableLen { .. }
                             | Rvalue::TableContains { .. }
                             | Rvalue::TableInsert { .. }
@@ -560,7 +561,8 @@ fn collect_used_table_elem_types(
                     out.push(td.elem_type.0);
                 }
             }
-            Rvalue::TableLen { table }
+            Rvalue::BufferView { table, .. }
+            | Rvalue::TableLen { table }
             | Rvalue::TableContains { table, .. }
             | Rvalue::TableInsert { table, .. }
             | Rvalue::TableTryInsert { table, .. }
@@ -977,8 +979,15 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out);
 }
 
+#[path = "buffer.rs"]
+mod buffer;
+
 fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: Target) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
+    if let Some(layout) = &tt.buffer {
+        buffer::emit(out, m, etid, target, layout.narrow_bits);
+        return Ok(());
+    }
     let col_specs = m.soa_columns_for(&tt.elem_ty);
     let col_count = col_specs.len();
     let row_ty = llvm_type(m, &tt.elem_ty);
@@ -1767,6 +1776,7 @@ fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
                 }
                 Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
                 | Rvalue::Borrow { place: p, .. }
+                | Rvalue::BufferView { table: p, .. }
                 | Rvalue::Subslice { place: p, .. } => p.local.index(),
                 _ => continue,
             };
@@ -2384,7 +2394,15 @@ impl<'a> FnEmitter<'a> {
     fn emit_table_drops(&mut self, ptr: &str, ty: &Type) {
         let fields: Vec<_> = match ty {
             Type::Table(id) => {
-                let columns = self.m.soa_columns_for(&self.m.table_types[id.index()].elem_ty).len();
+                let def = &self.m.table_types[id.index()];
+                if def.buffer.is_some() {
+                    let data = self.next_tmp();
+                    let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
+                    let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                    let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
+                    return;
+                }
+                let columns = self.m.soa_columns_for(&def.elem_ty).len();
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
@@ -3177,6 +3195,27 @@ impl<'a> FnEmitter<'a> {
                 );
                 Ok(t)
             }
+            Rvalue::BufferView { table, .. } => {
+                let (tptr, _) = self.emit_place_ptr(table)?;
+                let data = self.next_tmp();
+                let lp = self.next_tmp();
+                let len = self.next_tmp();
+                let _ = writeln!(self.out, "  {data} = load ptr, ptr {tptr}");
+                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {len} = load i32, ptr {lp}");
+                let length = if self.opts.target == Target::Native {
+                    let wide = self.next_tmp();
+                    let _ = writeln!(self.out, "  {wide} = zext i32 {len} to i64");
+                    format!("i64 {wide}")
+                } else {
+                    format!("i32 {len}")
+                };
+                let header = self.next_tmp();
+                let result = self.next_tmp();
+                let _ = writeln!(self.out, "  {header} = insertvalue %slime.Slice undef, ptr {data}, 0");
+                let _ = writeln!(self.out, "  {result} = insertvalue %slime.Slice {header}, {length}, 1");
+                Ok(result)
+            }
             Rvalue::TableLen { table } => {
                 let (tptr, _) = self.emit_place_ptr(table)?;
                 let lp = self.next_tmp();
@@ -3366,9 +3405,16 @@ impl<'a> FnEmitter<'a> {
                 Ok(res)
             }
             Rvalue::TableHandleAt { table, dense_index } => {
-                let (tptr, _) = self.emit_place_ptr(table)?;
+                let (tptr, ty) = self.emit_place_ptr(table)?;
                 let (idx, _) = self.eval_operand(dense_index)?;
                 let res = self.next_tmp();
+                if let Type::Table(id) = ty {
+                    if self.m.table_types[id.index()].buffer.is_some() {
+                        self.emit_table_bounds_check(&tptr, &idx);
+                        let _ = writeln!(self.out, "  {res} = call %slime.Handle @__slime_tbl{}_handle_at(ptr {tptr}, i32 {idx})", id.0);
+                        return Ok(res);
+                    }
+                }
                 let _ = writeln!(
                     self.out,
                     "  {} = call %slime.Handle @__slime_tbl_handle_at(ptr {}, i32 {})",

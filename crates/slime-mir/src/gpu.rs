@@ -230,6 +230,7 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                                 | Rvalue::TableNew { .. }
                                 | Rvalue::TableInsert { .. }
                                 | Rvalue::TableTryInsert { .. }
+                                | Rvalue::BufferView { .. }
                                 | Rvalue::TableLen { .. }
                                 | Rvalue::TableContains { .. }
                                 | Rvalue::TableGet { .. }

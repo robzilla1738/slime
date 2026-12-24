@@ -306,7 +306,8 @@ impl TableInstance {
     pub fn reserve(&mut self, additional: u32) -> bool {
         let needed = self.len().saturating_add(additional);
         if needed > self.capacity {
-            let grow = needed - self.capacity;
+            // Vec::reserve accepts an increment relative to len, not capacity.
+            let grow = additional;
             for col in &mut self.columns {
                 col.reserve(grow as usize);
             }

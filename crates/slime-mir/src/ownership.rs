@@ -192,7 +192,7 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                 }
                 Rvalue::ReadGlobal(_) | Rvalue::StaticBytes(_) => {}
                 Rvalue::TableNew { capacity, .. } => add_op_locals(capacity, &mut uses),
-                Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
+                Rvalue::BufferView { table, .. } | Rvalue::TableLen { table } => place_read_locals(table, &mut uses),
                 Rvalue::TableContains { table, handle }
                 | Rvalue::TableGet { table, handle }
                 | Rvalue::TableGetMut { table, handle } => {
@@ -664,10 +664,8 @@ fn check_stmt(
                         check_operand(module, func, op, state, *span, diags);
                     }
                 }
-                Rvalue::Borrow {
-                    mutable,
-                    place: target,
-                } => {
+                Rvalue::BufferView { mutable, table: target }
+                | Rvalue::Borrow { mutable, place: target } => {
                     check_place_initialized(func, target, state, *span, diags);
                     check_borrow_exclusivity(func, target, *mutable, state, *span, diags);
                     if place.is_plain_local() {
@@ -727,6 +725,18 @@ fn check_stmt(
                 Rvalue::Alloc { count, .. } => {
                     check_operand(module, func, count, state, *span, diags);
                     is_alloc = true;
+                }
+            }
+
+            // Keep the owner live through copies and narrower windows of a
+            // borrowed buffer, even after the initial view temporary dies.
+            if place.is_plain_local() && func.locals[place.local.index()].ty.is_slice() {
+                if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                    | Rvalue::Subslice { place: src, .. } = rvalue
+                {
+                    if let Some(loan) = state.borrows.get(&src.local) {
+                        new_borrow = Some(ActiveBorrow { borrower: place.local, ..loan.clone() });
+                    }
                 }
             }
 

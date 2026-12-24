@@ -426,6 +426,15 @@ pub struct AlignedBuf {
 }
 
 impl AlignedBuf {
+    /// Fallible allocation for capacities supplied by a running program.
+    pub(crate) fn try_new_zeroed(byte_len: usize) -> Option<Self> {
+        let n = byte_len.max(1).div_ceil(std::mem::size_of::<u64>());
+        let mut words = Vec::new();
+        words.try_reserve_exact(n).ok()?;
+        words.resize(n, 0);
+        Some(Self { words: words.into_boxed_slice(), byte_len })
+    }
+
     /// Allocates a zero-initialized 8-byte aligned buffer holding at least `byte_len` bytes.
     pub(crate) fn new_zeroed(byte_len: usize) -> Self {
         let len = byte_len.max(1);
