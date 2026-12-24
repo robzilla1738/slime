@@ -168,6 +168,9 @@ impl Formatter {
         if let Some(suffix) = &u.suffix {
             self.out.push('.');
             self.fmt_use_suffix(suffix);
+        } else if let Some(alias) = &u.alias {
+            self.out.push_str(" as ");
+            self.out.push_str(&alias.name);
         }
         self.out.push('\n');
     }
@@ -198,6 +201,9 @@ impl Formatter {
         if let Some(suffix) = &tree.suffix {
             self.out.push('.');
             self.fmt_use_suffix(suffix);
+        } else if let Some(alias) = &tree.alias {
+            self.out.push_str(" as ");
+            self.out.push_str(&alias.name);
         }
     }
 

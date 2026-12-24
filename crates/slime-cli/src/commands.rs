@@ -18,9 +18,12 @@ use slime_diagnostics::{
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_interop::{
     build_byte_ledger, diff_size_reports, emit_c_header, emit_slime_mjs_wrapper, emit_ts_declarations,
-    evaluate_budgets, evaluate_byte_budgets, format_ledger_json, format_size_diff_human,
-    format_size_diff_json, format_size_json, format_size_table, parse_elf_size, parse_wasm_size,
+    format_size_diff_human, parse_elf_size, parse_macho_size, parse_wasm_size, SizeChecks,
     BudgetDecl, ByteBudget, CEmitOptions, SizeReport, TsEmitOptions,
+};
+use slime_interop::size_report::{
+    format_ledger_json_with_checks, format_size_diff_json_with_checks, format_size_json_with_checks,
+    format_size_table_with_checks,
 };
 use slime_llvm::{compile_native, compile_wasm, emit_module, CodegenOptions, OptLevel, Target};
 use slime_lower::{
@@ -28,7 +31,7 @@ use slime_lower::{
 };
 use slime_lsp::LspServer;
 use slime_mir::{verify_all, Module as MirModule, TrapCode, Type as MirType};
-use slime_pkg::{compile_package, CompilePkgOptions, TargetKind};
+use slime_pkg::{compile_package_with_sources, CompilePkgOptions, TargetKind};
 use slime_syntax::ast::ItemKind;
 use slime_syntax::{format_source, parse};
 use slime_vm::{Value, Vm, VmError};
@@ -109,12 +112,16 @@ pub(crate) fn read_source(file: &str) -> Result<String, String> {
 fn render_diags(file: &str, source: &str, diags: &[Diagnostic], json: bool) -> String {
     let mut sm = SourceMap::new();
     sm.add_file(file, source);
+    render_mapped_diags(&sm, diags, json)
+}
+
+fn render_mapped_diags(sm: &SourceMap, diags: &[Diagnostic], json: bool) -> String {
     if json {
-        render_diagnostics_json(diags, &sm)
+        render_diagnostics_json(diags, sm)
     } else {
         render_diagnostics_human(
             diags,
-            &sm,
+            sm,
             RenderConfig {
                 color: ColorMode::Never,
                 tab_width: 4,
@@ -503,9 +510,11 @@ fn load_size_report(path: &Path) -> Result<SizeReport, String> {
     } else if bytes.starts_with(b"\x7fELF") {
         let rep = parse_elf_size(&bytes).map_err(|e| format!("elf size parse failed: {e}"))?;
         Ok(SizeReport::from_elf(label, &rep))
+    } else if bytes.starts_with(&0xfeed_facfu32.to_le_bytes()) {
+        parse_macho_size(label, &bytes).map_err(|e| format!("Mach-O size parse failed: {e}"))
     } else {
         Err(format!(
-            "`{}` is neither a WebAssembly module nor an ELF binary",
+            "`{}` has an unsupported format (expected WebAssembly, ELF or thin 64-bit Mach-O)",
             path.display()
         ))
     }
@@ -541,7 +550,8 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
             locked,
             offline,
         };
-        return match compile_package(&pkg_dir, &opts) {
+        let mut sources = SourceMap::new();
+        return match compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
             Ok(pkg) => {
                 if json {
                     println!(
@@ -560,9 +570,9 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
             }
             Err(diags) => {
                 if json {
-                    println!("{}", render_diags(file, "", &diags, true));
+                    println!("{}", render_mapped_diags(&sources, &diags, true));
                 } else {
-                    eprint!("{}", render_diags(file, "", &diags, false));
+                    eprint!("{}", render_mapped_diags(&sources, &diags, false));
                 }
                 Ok(1)
             }
@@ -747,7 +757,8 @@ pub fn cmd_test(
     json: bool,
 ) -> Result<i32, String> {
     let (source, mir_opt) = if let Some(pkg_dir) = resolve_package_dir(file) {
-        let pkg = compile_package(
+        let mut sources = SourceMap::new();
+        let pkg = compile_package_with_sources(
             &pkg_dir,
             &CompilePkgOptions {
                 target: TargetKind::Native,
@@ -755,8 +766,9 @@ pub fn cmd_test(
                 locked,
                 offline,
             },
+            &mut sources,
         )
-        .map_err(|diags| render_diags(file, "", &diags, json))?;
+        .map_err(|diags| render_mapped_diags(&sources, &diags, json))?;
         let mut mir = pkg.mir;
         if let Err(m_diags) = verify_all(&mut mir) {
             let mut msg = String::from("MIR verification failed:\n");
@@ -945,7 +957,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let pkg_dir_opt = resolve_package_dir(req.file);
     let (stem, source, mut mir, interop_opt, pkg_ifaces) =
         if let Some(ref pkg_dir) = pkg_dir_opt {
-            let pkg = compile_package(
+            let mut sources = SourceMap::new();
+            let pkg = compile_package_with_sources(
                 pkg_dir,
                 &CompilePkgOptions {
                     target: target_kind,
@@ -953,8 +966,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                     locked: req.locked,
                     offline: req.offline,
                 },
+                &mut sources,
             )
-            .map_err(|diags| render_diags(req.file, "", &diags, req.json))?;
+            .map_err(|diags| render_mapped_diags(&sources, &diags, req.json))?;
             let mut m = pkg.mir;
             if let Err(m_diags) = verify_all(&mut m) {
                 let mut msg = String::from("MIR verification failed:\n");
@@ -1484,17 +1498,16 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     if size_rep.gzip_bytes.is_none() && req.gzip_budget_kb.is_none() {
         budget.max_gzip_kb = None;
     }
-    let kib_outcome = evaluate_budgets(&size_rep, &budget);
     let byte_budget = ByteBudget {
         max_binary_bytes: req.budget_bytes,
         max_gzip_bytes: req.gzip_budget_bytes,
         max_code_bytes: None,
     };
-    let byte_outcome = evaluate_byte_budgets(&size_rep, &byte_budget);
-    let all_passed = kib_outcome.passed && byte_outcome.passed;
+    let checks = SizeChecks::new(&size_rep, &budget, &byte_budget);
+    let all_passed = checks.passed();
 
     if req.json {
-        let size_json = format_size_json(&size_rep, &budget);
+        let size_json = format_size_json_with_checks(&size_rep, &checks);
         let arts = artifacts
             .iter()
             .map(|a| format!("\"{}\"", json_escape(a)))
@@ -1511,12 +1524,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             println!("  {a}");
         }
         println!();
-        print!("{}", format_size_table(&size_rep, &budget));
-        for c in &byte_outcome.checks {
-            let tag = if c.passed { "PASS" } else { "FAIL" };
-            let actual = c.actual_bytes.map(|b| format!("{b} B")).unwrap_or_else(|| "n/a".to_owned());
-            println!("  [{tag}] {}: {actual} <= {} B", c.metric, c.limit_bytes);
-        }
+        print!("{}", format_size_table_with_checks(&size_rep, &checks));
     }
     Ok(if all_passed { 0 } else { 1 })
 }
@@ -1534,20 +1542,29 @@ pub fn cmd_size(
     json: bool,
 ) -> Result<i32, String> {
     let report = load_size_report(Path::new(binary))?;
+    let budget = BudgetDecl {
+        max_binary_kb: budget_kb,
+        max_gzip_kb: gzip_budget_kb,
+        max_code_kb: None,
+    };
+    let byte_budget = ByteBudget {
+        max_binary_bytes: budget_bytes,
+        max_gzip_bytes: gzip_budget_bytes,
+        max_code_bytes: None,
+    };
+    let checks = SizeChecks::new(&report, &budget, &byte_budget);
     if let Some(old_path) = diff {
         let old_rep = load_size_report(Path::new(old_path))?;
         let d = diff_size_reports(&old_rep, &report);
         if json {
-            println!("{}", format_size_diff_json(&d));
+            println!("{}", format_size_diff_json_with_checks(&d, &checks));
         } else {
             print!("{}", format_size_diff_human(&d));
         }
-        return Ok(0);
-    }
-    if ledger {
+    } else if ledger {
         let bl = build_byte_ledger(&report, &BTreeMap::new());
         if json {
-            println!("{}", format_ledger_json(&bl));
+            println!("{}", format_ledger_json_with_checks(&bl, &checks));
         } else {
             println!(
                 "Byte ledger: {} ({}, {} B raw, {} B unassigned)",
@@ -1560,33 +1577,15 @@ pub fn cmd_size(
                 );
             }
         }
-        return Ok(0);
-    }
-
-    let budget = BudgetDecl {
-        max_binary_kb: budget_kb,
-        max_gzip_kb: gzip_budget_kb,
-        max_code_kb: None,
-    };
-    let byte_budget = ByteBudget {
-        max_binary_bytes: budget_bytes,
-        max_gzip_bytes: gzip_budget_bytes,
-        max_code_bytes: None,
-    };
-    let outcome = evaluate_budgets(&report, &budget);
-    let byte_outcome = evaluate_byte_budgets(&report, &byte_budget);
-    let all_passed = outcome.passed && byte_outcome.passed;
-    if json {
-        println!("{}", format_size_json(&report, &budget));
+    } else if json {
+        println!("{}", format_size_json_with_checks(&report, &checks));
     } else {
-        print!("{}", format_size_table(&report, &budget));
-        for c in &byte_outcome.checks {
-            let tag = if c.passed { "PASS" } else { "FAIL" };
-            let actual = c.actual_bytes.map(|b| format!("{b} B")).unwrap_or_else(|| "n/a".to_owned());
-            println!("  [{tag}] {}: {actual} <= {} B", c.metric, c.limit_bytes);
-        }
+        print!("{}", format_size_table_with_checks(&report, &checks));
     }
-    Ok(if all_passed { 0 } else { 1 })
+    if !json && (ledger || diff.is_some()) {
+        print!("{}", checks.human());
+    }
+    Ok(if checks.passed() { 0 } else { 1 })
 }
 
 /// `slime inspect draw <file> [--json]`

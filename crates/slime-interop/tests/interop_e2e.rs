@@ -364,24 +364,30 @@ int main(void) {
         .unwrap();
     assert!(cpp_status.success(), "clang++ C++17 header check failed");
 
-    // Verify ELF64 section analyzer against our freshly compiled native binary.
-    let elf_bytes = fs::read(&exe_path).unwrap();
-    let elf = parse_elf_size(&elf_bytes).unwrap();
-    assert_eq!(elf.class_bits, 64);
-    assert!(elf.text_bytes > 0);
-    assert!(elf.sections.iter().any(|s| s.name == ".text"));
-    let elf_report = SizeReport::from_elf("driver_c", &elf);
-    assert_eq!(elf_report.kind, SizeKind::Elf);
-    let elf_budget = BudgetDecl {
+    let bytes = fs::read(&exe_path).unwrap();
+    let (report, expected) = if cfg!(target_os = "macos") {
+        let report = slime_interop::parse_macho_size("driver_c", &bytes).unwrap();
+        assert!(report.sections.iter().any(|s| s.name == "__TEXT,__text"));
+        (report, SizeKind::MachO)
+    } else {
+        let elf = parse_elf_size(&bytes).unwrap();
+        assert_eq!(elf.class_bits, 64);
+        assert!(elf.sections.iter().any(|s| s.name == ".text"));
+        (SizeReport::from_elf("driver_c", &elf), SizeKind::Elf)
+    };
+    assert_eq!(report.kind, expected);
+    assert!(report.code_bytes > 0);
+    assert_eq!(report.raw_bytes, bytes.len() as u64);
+    let budget = BudgetDecl {
         max_binary_kb: Some(1024.0),
         max_gzip_kb: None,
         max_code_kb: Some(64.0),
     };
-    assert!(evaluate_budgets(&elf_report, &elf_budget).passed);
-    let table = format_size_table(&elf_report, &elf_budget);
+    assert!(evaluate_budgets(&report, &budget).passed);
+    let table = format_size_table(&report, &budget);
     assert!(table.contains("[PASS] binary_kb"));
-    let json = format_size_json(&elf_report, &elf_budget);
-    assert!(json.contains("\"kind\":\"elf\""));
+    let json = format_size_json(&report, &budget);
+    assert!(json.contains(&format!("\"kind\":\"{}\"", expected.as_str())));
     assert!(json.contains("\"budget_passed\":true"));
 }
 

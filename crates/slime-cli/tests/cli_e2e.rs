@@ -523,3 +523,74 @@ fn cli_replay_branch_compare_keep_and_asteroids_3_of_3() {
 }
 
 
+
+#[test]
+fn vendor_installs_only_declared_source_and_rejects_changed_releases() {
+    let ws = unique_tmp("vendor");
+    let source = ws.join("library");
+    let client = ws.join("consumer");
+    fs::create_dir_all(&source).expect("source");
+    fs::create_dir_all(&client).expect("client");
+    fs::write(
+        source.join("slime.toml"),
+        "[package]\nname = \"math\"\nversion = \"1.0.0\"\n",
+    ).expect("manifest");
+    fs::write(source.join("lib.slime"), "pub fn answer() -> i32 { 42 }\n").expect("library");
+    fs::write(source.join("install.sh"), "exit 1\n").expect("unrelated file");
+    fs::write(
+        client.join("slime.toml"),
+        "[package]\nname = \"client\"\n[dependencies]\nmath = { vendor = \"1.0.0\" }\n",
+    ).expect("consumer");
+    fs::write(
+        client.join("main.slime"),
+        "use math.answer\npub fn main() -> i32 { answer() }\n",
+    ).expect("main");
+    let install = || run_slime(&["vendor", "library", "--into", "consumer"], Some(&ws));
+    let check = || run_slime(&["check", "consumer", "--offline"], Some(&ws));
+    assert!(!check().status.success());
+    for _ in 0..2 {
+        let out = install();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let cached = client.join(".slime/vendor/math/1.0.0");
+    assert!(!cached.join("install.sh").exists());
+    let out = check();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    fs::write(source.join("lib.slime"), "pub fn answer() -> i32 { 11 }\n").expect("edit");
+    assert!(!install().status.success());
+    assert_eq!(fs::read_to_string(cached.join("lib.slime")).expect("cached"),
+        "pub fn answer() -> i32 { 42 }\n");
+}
+
+#[test]
+fn binary_budgets_apply_to_build_size_diff_and_ledger() {
+    let tmp = unique_tmp("byte_limits");
+    let source = repo_root().join("crates/slime-cli/tests/fixtures/records.slime");
+    let build = run_slime(&[
+        "build", source.to_str().expect("source"), "--lib", "--target", "c",
+        "--release", "--out", tmp.to_str().expect("out"), "--budget-bytes", "1", "--json",
+    ], None);
+    let body = String::from_utf8_lossy(&build.stdout);
+    assert_eq!(build.status.code(), Some(1), "{body}");
+    assert!(valid_json(&body) && body.contains("\"ok\":false"), "{body}");
+    assert!(body.contains("\"budget_passed\":false"), "{body}");
+    assert!(body.contains("\"metric\":\"binary_bytes\""), "{body}");
+
+    let object = tmp.join("librecords.o");
+    let bytes = fs::metadata(&object).expect("C object").len();
+    let path = object.to_str().expect("path");
+    for mode in [vec![], vec!["--ledger"], vec!["--diff", path]] {
+        for (limit, pass) in [(bytes - 1, false), (bytes, true)] {
+            let limit = limit.to_string();
+            let mut args = vec!["size", path, "--budget-bytes", &limit, "--budget-kib", "1024", "--json"];
+            args.extend(&mode);
+            let out = run_slime(&args, None);
+            let json = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(i32::from(!pass)), "{json}");
+            assert!(valid_json(&json), "{json}");
+            assert!(json.contains(&format!("\"budget_passed\":{pass}")), "{json}");
+            assert!(json.contains(&format!("\"actual_bytes\":{bytes},\"limit_bytes\":{limit},\"passed\":{pass}")), "{json}");
+        }
+    }
+    fs::remove_dir_all(tmp).expect("cleanup");
+}

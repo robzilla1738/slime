@@ -146,7 +146,7 @@ pub(crate) fn hash_sources(
     Ok((sha256_hex(&buf), source))
 }
 
-fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn collect_slime_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
     let rd = fs::read_dir(dir)
         .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
     for entry in rd {

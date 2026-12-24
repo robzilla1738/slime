@@ -49,6 +49,8 @@ pub enum SizeKind {
     Wasm,
     /// Native Linux ELF executable or shared library.
     Elf,
+    /// Thin 64-bit little-endian Mach-O object or image.
+    MachO,
 }
 
 impl SizeKind {
@@ -57,6 +59,7 @@ impl SizeKind {
         match self {
             SizeKind::Wasm => "wasm",
             SizeKind::Elf => "elf",
+            SizeKind::MachO => "macho",
         }
     }
 }
@@ -84,7 +87,7 @@ pub struct SymbolSize {
 pub struct SizeReport {
     /// Display path or artifact label.
     pub artifact: String,
-    /// Artifact format (`wasm` or `elf`).
+    /// Artifact format (`wasm`, `elf` or `macho`).
     pub kind: SizeKind,
     /// Total raw file size on disk in bytes.
     pub raw_bytes: u64,
@@ -136,10 +139,10 @@ impl SizeReport {
         let sections = report
             .sections
             .iter()
-            .filter(|s| s.size > 0)
+            .filter(|s| s.file_bytes > 0)
             .map(|s| SectionEntry {
                 name: s.name.clone(),
-                bytes: s.size,
+                bytes: s.file_bytes,
             })
             .collect();
         Self {
@@ -176,7 +179,7 @@ pub struct ByteLedgerEntry {
 pub struct ByteLedger {
     /// Artifact name.
     pub artifact: String,
-    /// Target label (`wasm` or `elf`).
+    /// Target label (`wasm`, `elf` or `macho`).
     pub target: String,
     /// Total raw delivered file size in decimal bytes.
     pub raw_bytes: u64,
@@ -493,6 +496,12 @@ pub fn evaluate_budgets(report: &SizeReport, budget: &BudgetDecl) -> BudgetOutco
 /// Formats a human-readable section table (raw decimal bytes first, explicit KiB labels),
 /// top functions, and budget status.
 pub fn format_size_table(report: &SizeReport, budget: &BudgetDecl) -> String {
+    let checks = SizeChecks::new(report, budget, &ByteBudget::default());
+    format_size_table_with_checks(report, &checks)
+}
+
+/// Formats the section table with evaluated byte and KiB constraints.
+pub fn format_size_table_with_checks(report: &SizeReport, checks: &SizeChecks) -> String {
     let mut out = String::with_capacity(1024);
     let _ = writeln!(
         out,
@@ -543,27 +552,7 @@ pub fn format_size_table(report: &SizeReport, budget: &BudgetDecl) -> String {
         }
     }
 
-    let outcome = evaluate_budgets(report, budget);
-    if !outcome.checks.is_empty() {
-        let _ = writeln!(out, "\nBudgets:");
-        for c in &outcome.checks {
-            let tag = if c.passed { "PASS" } else { "FAIL" };
-            if c.actual_kb.is_finite() {
-                let _ = writeln!(
-                    out,
-                    "  [{tag}] {}: {:.2} KiB <= {:.2} KiB",
-                    c.metric, c.actual_kb, c.limit_kb
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "  [{tag}] {}: unavailable (limit {:.2} KiB)",
-                    c.metric, c.limit_kb
-                );
-            }
-        }
-    }
-
+    out.push_str(&checks.human());
     out
 }
 
@@ -606,9 +595,110 @@ pub fn format_size_diff_human(diff: &SizeDiff) -> String {
     out
 }
 
+/// Evaluated KiB and byte limits shared by the CLI exit code and every report view.
+#[derive(Default)]
+pub struct SizeChecks {
+    kib: Vec<BudgetCheck>,
+    bytes: Vec<ByteBudgetCheck>,
+}
+
+impl SizeChecks {
+    /// Evaluates both sets of constraints against the same artifact.
+    pub fn new(report: &SizeReport, kib: &BudgetDecl, bytes: &ByteBudget) -> Self {
+        Self {
+            kib: evaluate_budgets(report, kib).checks,
+            bytes: evaluate_byte_budgets(report, bytes).checks,
+        }
+    }
+
+    /// All specified limits must hold, including unavailable metrics.
+    pub fn passed(&self) -> bool {
+        self.kib.iter().all(|c| c.passed) && self.bytes.iter().all(|c| c.passed)
+    }
+
+    /// Formats the checks for human-readable reports.
+    pub fn human(&self) -> String {
+        let mut out = String::new();
+        if !self.kib.is_empty() || !self.bytes.is_empty() {
+            let _ = writeln!(out, "\nBudgets:");
+            for c in &self.kib {
+                let tag = if c.passed { "PASS" } else { "FAIL" };
+                if c.actual_kb.is_finite() {
+                    let _ = writeln!(
+                        out,
+                        "  [{tag}] {}: {:.2} KiB <= {:.2} KiB",
+                        c.metric, c.actual_kb, c.limit_kb
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  [{tag}] {}: unavailable (limit {:.2} KiB)",
+                        c.metric, c.limit_kb
+                    );
+                }
+            }
+        }
+
+        for c in &self.bytes {
+            let tag = if c.passed { "PASS" } else { "FAIL" };
+            let actual = c
+                .actual_bytes
+                .map(|b| format!("{b} B"))
+                .unwrap_or_else(|| "unavailable".to_owned());
+            let _ = writeln!(
+                out,
+                "  [{tag}] {}: {actual} <= {} B",
+                c.metric, c.limit_bytes
+            );
+        }
+        out
+    }
+
+    fn write_json(&self, out: &mut String) {
+        let _ = write!(out, ",\"budget_passed\":{},\"budgets\":[", self.passed());
+        for (i, c) in self.kib.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let actual = if c.actual_kb.is_finite() {
+                format!("{:.4}", c.actual_kb)
+            } else {
+                "null".to_string()
+            };
+            let _ = write!(
+                out,
+                "{{\"metric\":\"{}\",\"actual_kb\":{actual},\"limit_kb\":{:.4},\"passed\":{}}}",
+                c.metric, c.limit_kb, c.passed
+            );
+        }
+        for (i, c) in self.bytes.iter().enumerate() {
+            if i > 0 || !self.kib.is_empty() {
+                out.push(',');
+            }
+            let actual = c
+                .actual_bytes
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".to_owned());
+            let _ = write!(
+                out,
+                r#"{{"metric":"{}","actual_bytes":{actual},"limit_bytes":{},"passed":{}}}"#,
+                c.metric, c.limit_bytes, c.passed
+            );
+        }
+        out.push(']');
+    }
+}
+
 /// Formats a strictly escaped RFC 8259 JSON representation of `report` and `@budget` results.
 pub fn format_size_json(report: &SizeReport, budget: &BudgetDecl) -> String {
-    let outcome = evaluate_budgets(report, budget);
+    format_size_json_with_checks(
+        report,
+        &SizeChecks::new(report, budget, &ByteBudget::default()),
+    )
+}
+
+/// Formats the report with evaluated byte and KiB constraints.
+pub fn format_size_json_with_checks(report: &SizeReport, checks: &SizeChecks) -> String {
     let mut out = String::with_capacity(1024);
     out.push('{');
     let _ = write!(
@@ -653,32 +743,19 @@ pub fn format_size_json(report: &SizeReport, budget: &BudgetDecl) -> String {
             f.bytes
         );
     }
-    let _ = write!(
-        out,
-        "],\"budget_passed\":{},\"budgets\":[",
-        outcome.passed
-    );
-    for (i, c) in outcome.checks.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let actual = if c.actual_kb.is_finite() {
-            format!("{:.4}", c.actual_kb)
-        } else {
-            "null".to_string()
-        };
-        let _ = write!(
-            out,
-            "{{\"metric\":\"{}\",\"actual_kb\":{actual},\"limit_kb\":{:.4},\"passed\":{}}}",
-            c.metric, c.limit_kb, c.passed
-        );
-    }
-    out.push_str("]}");
+    out.push(']');
+    checks.write_json(&mut out);
+    out.push('}');
     out
 }
 
 /// Formats a [`ByteLedger`] as strictly escaped RFC 8259 JSON.
 pub fn format_ledger_json(ledger: &ByteLedger) -> String {
+    format_ledger_json_with_checks(ledger, &SizeChecks::default())
+}
+
+/// Formats the ledger with evaluated byte and KiB constraints.
+pub fn format_ledger_json_with_checks(ledger: &ByteLedger, checks: &SizeChecks) -> String {
     let mut out = String::with_capacity(1024);
     let _ = write!(
         out,
@@ -703,31 +780,40 @@ pub fn format_ledger_json(ledger: &ByteLedger) -> String {
             out.push(',');
         }
         let _ = write!(
-            out,
-            "{{\"target\":\"{}\",\"section\":\"{}\",\"linked_bytes\":{},\"attribution\":\"{}\",\"consumer\":\"{}\",\"reason\":\"{}\"}}",
-            json_escape(&e.target),
-            json_escape(&e.section),
-            e.linked_bytes,
-            json_escape(&e.attribution),
-            json_escape(&e.consumer),
-            json_escape(&e.reason)
-        );
+        out,
+        "{{\"target\":\"{}\",\"section\":\"{}\",\"linked_bytes\":{},\"attribution\":\"{}\",\"consumer\":\"{}\",\"reason\":\"{}\"}}",
+        json_escape(&e.target),
+        json_escape(&e.section),
+        e.linked_bytes,
+        json_escape(&e.attribution),
+        json_escape(&e.consumer),
+        json_escape(&e.reason)
+    );
     }
-    out.push_str("]}");
+    out.push(']');
+    if !checks.kib.is_empty() || !checks.bytes.is_empty() {
+        checks.write_json(&mut out);
+    }
+    out.push('}');
     out
 }
 
 /// Formats a [`SizeDiff`] as strictly escaped RFC 8259 JSON.
 pub fn format_size_diff_json(diff: &SizeDiff) -> String {
+    format_size_diff_json_with_checks(diff, &SizeChecks::default())
+}
+
+/// Formats the diff with evaluated byte and KiB constraints.
+pub fn format_size_diff_json_with_checks(diff: &SizeDiff, checks: &SizeChecks) -> String {
     let mut out = String::with_capacity(1024);
     let _ = write!(
-        out,
-        "{{\"artifact\":\"{}\",\"old_raw_bytes\":{},\"new_raw_bytes\":{},\"raw_delta_bytes\":{},\"old_gzip_bytes\":",
-        json_escape(&diff.artifact),
-        diff.old_raw_bytes,
-        diff.new_raw_bytes,
-        diff.raw_delta_bytes
-    );
+    out,
+    "{{\"artifact\":\"{}\",\"old_raw_bytes\":{},\"new_raw_bytes\":{},\"raw_delta_bytes\":{},\"old_gzip_bytes\":",
+    json_escape(&diff.artifact),
+    diff.old_raw_bytes,
+    diff.new_raw_bytes,
+    diff.raw_delta_bytes
+);
     match diff.old_gzip_bytes {
         Some(v) => {
             let _ = write!(out, "{v}");
@@ -752,7 +838,11 @@ pub fn format_size_diff_json(diff: &SizeDiff) -> String {
     write_deltas_json(&mut out, &diff.section_deltas);
     out.push_str("],\"function_deltas\":[");
     write_deltas_json(&mut out, &diff.function_deltas);
-    out.push_str("]}");
+    out.push(']');
+    if !checks.kib.is_empty() || !checks.bytes.is_empty() {
+        checks.write_json(&mut out);
+    }
+    out.push('}');
     out
 }
 

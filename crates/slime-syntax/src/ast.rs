@@ -171,6 +171,8 @@ pub struct ModItem {
 /// Import declaration (`use ...`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseItem {
+    /// Local binding introduced by an explicit `as` clause.
+    pub alias: Option<Ident>,
     /// Base path segments (`a.b.c`).
     pub path: Path,
     /// Optional trailing import selector (`{x, y.z}` or `*`).
@@ -189,6 +191,8 @@ pub enum UseSuffix {
 /// Entry inside a `use Path.{ ... }` group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UseTree {
+    /// Local binding introduced by an explicit `as` clause.
+    pub alias: Option<Ident>,
     /// Dotted segment chain inside the group.
     pub segments: Vec<Ident>,
     /// Optional nested suffix (`.{...}` or `.*`).

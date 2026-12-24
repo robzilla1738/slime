@@ -124,6 +124,10 @@ fn generated_records_and_tagged_values_preserve_layout() {
         import assert from 'node:assert/strict';
         import {loadRecords} from './records.mjs';
         const m = await loadRecords(fs.readFileSync('records.wasm'));
+        const words = {offset:-2147483648,length:4294967295};
+        assert.deepEqual(m.echo_words(words),words);
+        assert.equal(m.increment_word(4294967294),4294967295);
+        assert.throws(()=>m.increment_word(4294967295),WebAssembly.RuntimeError);
         const item = {a:255,b:-1.25,c:65535};
         assert.deepEqual(m.echo_one({number:4294967295}),{number:4294967295});
         assert.deepEqual(m.echo_mixed(item),item);

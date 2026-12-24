@@ -5,7 +5,7 @@
 //!   targeting `runtime/slime-rt-web/slime_host.mjs`.
 //! - Self-contained C11 / C++17 headers (`.h`) matching `runtime/slime-rt-c/slime_rt.h`
 //!   with compile-time size, alignment, and offset assertions.
-//! - Pure-Rust WebAssembly and ELF binary section analyzers (`slime size`).
+//! - Pure-Rust WebAssembly, ELF and Mach-O binary section analyzers (`slime size`).
 //! - Strict `@budget(binary_kb <= N)` and `@budget(wasm_gz_kb <= N)` enforcement.
 
 pub mod abi;
@@ -13,6 +13,7 @@ pub mod c_emit;
 pub mod cost_report;
 pub mod elf_size;
 pub mod fixtures;
+mod macho_size;
 pub mod size_report;
 mod slime_wasm;
 pub use slime_wasm::Passing;
@@ -34,11 +35,12 @@ pub use cost_report::{
     InclusionReason, InspectTarget, SizeWhyReport, TypeLayoutReport, COST_REPORT_SCHEMA_VERSION,
 };
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
+pub use macho_size::parse_macho_size;
 pub use size_report::{
     build_byte_ledger, diff_size_reports, evaluate_budgets, evaluate_byte_budgets,
     format_ledger_json, format_size_diff_human, format_size_diff_json, format_size_json,
     format_size_table, BudgetCheck, BudgetOutcome, ByteBudget, ByteBudgetCheck, ByteBudgetOutcome,
-    ByteLedger, ByteLedgerEntry, SectionEntry, SizeDelta, SizeDiff, SizeKind, SizeReport,
+    ByteLedger, ByteLedgerEntry, SectionEntry, SizeDelta, SizeDiff, SizeChecks, SizeKind, SizeReport,
     SymbolSize, DECIMAL_MB_BYTES,
 };
 pub use ts_emit::{emit_mjs_wrapper, emit_slime_mjs_wrapper, emit_ts_declarations, TsEmitOptions};

@@ -12,6 +12,7 @@
 #   9. runtime/slime-rt-native/ live X11 4-step native size ladder (tools/measure_native_ladder.sh)
 #   10. importer: 32-config bounded failures on compiled order_policy.wasm + negative checks
 #   11. editor: VS Code extension grammar & syntax check (tools/validate_editor.mjs)
+#   12. Priority queue graph oracle in the VM and compiled WebAssembly
 
 set -u
 
@@ -252,6 +253,7 @@ run_step "runtime-native: clang/gcc/ASan+UBSan/PPM+PNG+WAV/streams" run_native_s
 run_step "runtime-native-x11: tools/measure_native_ladder.sh" ./tools/measure_native_ladder.sh
 run_step "importer: 32-config bounded failures (compiled order_policy.wasm)" run_importer_compiled_gate
 run_step "editor: tools/validate_editor.mjs" node tools/validate_editor.mjs
+run_step "priority queue: VM and compiled WebAssembly graph oracle" node packages/priority_queue/tests/graphs.mjs
 
 echo ""
 echo "=== Slime CI Summary ($PASS passed, $FAIL failed) ==="

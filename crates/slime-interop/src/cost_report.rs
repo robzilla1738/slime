@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::abi::{AbiError, AbiType, EnumId, ExportModule, StructId, TargetAbi};
-use crate::size_report::{SizeKind, SizeReport};
+use crate::size_report::SizeReport;
 
 /// Schema version for Ticket 18 cost, layout, and allocation reports.
 pub const COST_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -556,7 +556,7 @@ pub fn build_enum_layout_report(
     })
 }
 
-/// Builds a [`SizeWhyReport`] from a parsed [`SizeReport`] (WASM or ELF) guaranteeing
+/// Builds a [`SizeWhyReport`] from a parsed [`SizeReport`] (WASM, ELF or Mach-O) guaranteeing
 /// exact shipping byte partitioning (`sum(category_totals) == total_raw_bytes`).
 pub fn build_size_why_report(
     report: &SizeReport,
@@ -639,10 +639,7 @@ pub fn build_size_why_report(
         })
         .collect();
 
-    let target = match report.kind {
-        SizeKind::Wasm => "wasm",
-        SizeKind::Elf => "elf",
-    };
+    let target = report.kind.as_str();
 
     SizeWhyReport {
         schema_version: COST_REPORT_SCHEMA_VERSION,
@@ -1114,7 +1111,7 @@ fn classify_section(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> B
         return cat;
     }
     match name {
-        ".text" | "code" => ByteCategory::Application,
+        ".text" | "__TEXT,__text" | "code" => ByteCategory::Application,
         ".rodata" | "data" => ByteCategory::Application,
         _ => ByteCategory::Unassigned,
     }

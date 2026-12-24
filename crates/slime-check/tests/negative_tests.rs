@@ -361,3 +361,18 @@ fn range_bounds_match_the_element_type() {
         assert_rejected_with(src, "E0301", "type mismatch");
     }
 }
+
+#[test]
+fn generic_ord_requires_a_total_order_at_the_call_site() {
+    let less = "fn less<T: Ord>(a: T, b: T) -> bool { a < b }";
+    for client in [
+        "struct Key { id: i64 } fn cmp(a: Key, b: Key) -> bool { less(a, b) }",
+        "fn cmp(a: f32, b: f32) -> bool { less(a, b) }",
+        "fn cmp() -> bool { less(1.0, 2.0) }",
+        "fn cmp<T>(a: T, b: T) -> bool { less(a, b) }",
+    ] {
+        assert_rejected_with(&format!("{less}\n{client}"), "E0318", "Ord");
+    }
+    let valid = format!("{less}\nfn cmp<T: Ord>(a: T, b: T) -> bool {{ less(a, b) }}\nfn run() -> bool {{ cmp(1i64, 2i64) }}");
+    assert!(check_src(&valid).is_empty());
+}

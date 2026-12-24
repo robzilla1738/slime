@@ -534,6 +534,14 @@ impl<'a> Parser<'a> {
         ModItem { name, body }
     }
 
+    fn parse_import_alias(&mut self) -> Option<Ident> {
+        if matches!(&self.cur().kind, TokenKind::Ident(name) if name == "as") {
+            self.bump();
+            return self.expect_ident(" after `as` in import");
+        }
+        None
+    }
+
     fn parse_use_item(&mut self) -> UseItem {
         let _ = self.bump(); // `use`
         let start = self.cur_span();
@@ -568,8 +576,10 @@ impl<'a> Parser<'a> {
         }
 
         let end = segments.last().map(|s| s.span).unwrap_or(start);
+        let alias = if suffix.is_none() { self.parse_import_alias() } else { None };
         self.eat_term();
         UseItem {
+            alias,
             path: Path {
                 segments,
                 span: start.merge(end),
@@ -603,7 +613,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+                let alias = if suffix.is_none() { self.parse_import_alias() } else { None };
                 trees.push(UseTree {
+                    alias,
                     segments,
                     suffix,
                     span: start.merge(self.prev_span()),

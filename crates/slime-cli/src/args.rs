@@ -27,10 +27,19 @@ pub enum BuildTarget {
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Compare two packages and recheck known consumers.
+    UpgradeDiff(crate::upgrade::UpgradeArgs),
     /// Print help text.
     Help,
     /// Print version info.
     Version,
+    /// Copy a package into a client's offline cache.
+    Vendor {
+        /// Package source directory.
+        source: String,
+        /// Client package directory.
+        client: String,
+    },
     /// `slime new <name> [--template app|game|lib]`
     New {
         /// Project directory and package name.
@@ -121,7 +130,7 @@ pub enum Command {
     },
     /// `slime size <binary> [--ledger] [--diff <other>] [--budget-bytes N] [--budget-kb N] [--gzip-budget-kb N] [--json]`
     Size {
-        /// Path to `.wasm` or ELF binary.
+        /// Path to a WASM, ELF or thin 64-bit Mach-O binary.
         binary: String,
         /// Emit machine-readable decimal ByteLedger.
         ledger: bool,
@@ -291,7 +300,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "lsp" => Ok(Command::Lsp),
+        "vendor" => match rest {
+            [source, flag, client] if flag == "--into" => Ok(Command::Vendor {
+                source: source.clone(),
+                client: client.clone(),
+            }),
+            _ => Err("usage: slime vendor <package> --into <client>".into()),
+        },
         "new" => parse_new(rest),
+        "upgrade-diff" => crate::upgrade::UpgradeArgs::parse(rest).map(Command::UpgradeDiff),
         "check" => parse_check(rest),
         "fmt" => parse_fmt(rest),
         "run" => parse_run(rest),
@@ -890,15 +907,17 @@ fn parse_keep(args: &[String]) -> Result<Command, String> {
 }
 
 /// CLI help banner.
-pub const HELP_TEXT: &str = "\
-Slime v0.1 — native + WebAssembly + unified CPU/GPU systems language toolchain
+pub const HELP_TEXT: &str = concat!("Slime v", env!("CARGO_PKG_VERSION"), " — native + WebAssembly + unified CPU/GPU systems language toolchain
 
 Usage: slime <command> [options]
 
 Commands:
+  vendor <package> --into <client>               Install a pinned source package offline
   new <name> [--template app|game|lib]           Scaffold a new Slime project
   check <file|pkg> [--locked] [--offline] [--json]
                                                  Parse, resolve, and type-check source or package
+  upgrade-diff OLD NEW [--consumer DIR]... [--json]
+                                                 Check package changes and consumers (exit 3 on breakage)
   fmt <file> [--check]                           Format source (or verify formatting)
   run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
                                                  Compile and execute a Slime function
@@ -925,4 +944,4 @@ Commands:
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
   lsp                                            Run Slime LSP 3.17 server over stdio
-";
+");

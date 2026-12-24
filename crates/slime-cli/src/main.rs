@@ -4,6 +4,7 @@ mod args;
 mod commands;
 mod replay;
 mod templates;
+mod upgrade;
 
 use args::{parse_args, Command, HELP_TEXT};
 
@@ -18,6 +19,7 @@ fn main() {
     };
 
     let res = match cmd {
+        Command::UpgradeDiff(args) => args.run(),
         Command::Help => {
             print!("{HELP_TEXT}");
             Ok(0)
@@ -25,6 +27,12 @@ fn main() {
         Command::Version => {
             println!("slime {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
+        }
+        Command::Vendor { source, client } => {
+            slime_pkg::vendor_package(source.as_ref(), client.as_ref()).map(|path| {
+                println!("{}", path.display());
+                0
+            })
         }
         Command::New { name, template } => commands::cmd_new(&name, template),
         Command::Check {

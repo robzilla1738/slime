@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use slime_diagnostics::{Diagnostic, FileId};
-use slime_syntax::ast::ItemKind;
+use slime_syntax::ast::{Ident, ItemKind, UseSuffix};
 use slime_syntax::parse;
 
 use crate::hash::hash_sources;
@@ -101,6 +101,14 @@ pub fn resolve_package_graph(
     root_dir: &Path,
     target: TargetKind,
 ) -> Result<PackageGraph, Vec<Diagnostic>> {
+    resolve_with_replacement(root_dir, target, None)
+}
+
+pub(crate) fn resolve_with_replacement(
+    root_dir: &Path,
+    target: TargetKind,
+    replacement: Option<(&Path, &Path)>,
+) -> Result<PackageGraph, Vec<Diagnostic>> {
     let canonical_root = canonicalize_dir(root_dir).map_err(|msg| {
         vec![Diagnostic::error(msg).with_code("E0201")]
     })?;
@@ -110,9 +118,14 @@ pub fn resolve_package_graph(
     let mut diagnostics = Vec::new();
     let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
+    let resolver = Resolver {
+        replacement,
+        vendor_root: canonical_root.join(".slime/vendor"),
+        target,
+    };
     let root_name = load_recursive(
         &canonical_root,
-        target,
+        &resolver,
         &mut packages,
         &mut path_to_name,
         &mut edges,
@@ -251,14 +264,21 @@ fn check_alias_collision(
     }
 }
 
+struct Resolver<'a> {
+    replacement: Option<(&'a Path, &'a Path)>,
+    vendor_root: PathBuf,
+    target: TargetKind,
+}
+
 fn load_recursive(
     canonical_dir: &Path,
-    target: TargetKind,
+    resolver: &Resolver<'_>,
     packages: &mut BTreeMap<String, ResolvedPackage>,
     path_to_name: &mut BTreeMap<PathBuf, String>,
     edges: &mut BTreeMap<String, Vec<String>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<String, Vec<Diagnostic>> {
+    let target = resolver.target;
     // Diamond unification: if canonical path is already loaded, reuse it immediately!
     if let Some(existing) = path_to_name.get(canonical_dir) {
         return Ok(existing.clone());
@@ -277,6 +297,12 @@ fn load_recursive(
         ))
         .with_code("E0201")]
     })?;
+
+    if !meta.targets.contains(&target) {
+        return Err(vec![Diagnostic::error(format!(
+            "package `{}` does not support target `{}`", meta.name, target.as_str()
+        )).with_code("E0214").with_help("choose a supported target or a compatible dependency version")]);
+    }
 
     if let Some(prev) = packages.get(&meta.name) {
         if prev.root != canonical_dir {
@@ -339,10 +365,9 @@ fn load_recursive(
     let active_deps = manifest.deps_for_target(target);
     let mut dep_names = Vec::new();
     for (dep_alias, spec) in active_deps {
-        let raw_dep_path = if spec.path.is_absolute() {
-            spec.path.clone()
-        } else {
-            canonical_dir.join(&spec.path)
+        let raw_dep_path = match &spec.source {
+            crate::DepSource::Path(path) => canonical_dir.join(path),
+            crate::DepSource::Vendor(version) => resolver.vendor_root.join(&dep_alias).join(version.to_string()),
         };
         let dep_canon = match canonicalize_dir(&raw_dep_path) {
             Ok(p) => p,
@@ -357,9 +382,14 @@ fn load_recursive(
                 continue;
             }
         };
+        // Substitute every edge to the same canonical package, including diamonds.
+        let dep_root = match resolver.replacement {
+            Some((old, new)) if old == dep_canon => new,
+            _ => dep_canon.as_path(),
+        };
         let dep_name = match load_recursive(
-            &dep_canon,
-            target,
+            dep_root,
+            resolver,
             packages,
             path_to_name,
             edges,
@@ -371,6 +401,14 @@ fn load_recursive(
                 continue;
             }
         };
+        if let crate::DepSource::Vendor(version) = &spec.source {
+            let found = &packages[&dep_name].version;
+            if dep_alias != dep_name || *found != version.to_string() {
+                diagnostics.push(Diagnostic::error(format!(
+                    "vendor cache expected `{dep_alias}@{version}`, found `{dep_name}@{found}`"
+                )).with_code("E0213"));
+            }
+        }
         if let Some(required) = spec.version {
             let resolved = &packages[&dep_name];
             if let Some(found) = &resolved.manifest.package {
@@ -423,64 +461,46 @@ pub fn scan_top_level_visibility(source: &str) -> (BTreeSet<String>, BTreeSet<St
 
 /// Parses `use pkg.mod.{item as alias}` / `use pkg.item` import lines from Slime source.
 pub fn parse_use_lines(source: &str) -> Vec<ImportDecl> {
+    let parsed = parse(FileId(0), source);
     let mut out = Vec::new();
-    for (idx, raw) in source.lines().enumerate() {
-        let line = raw.split("//").next().unwrap_or("").trim();
-        let Some(rest) = line.strip_prefix("use ") else {
-            continue;
-        };
-        let rest = rest.trim().trim_end_matches(';').trim();
-        let line_no = idx + 1;
-        if let Some(brace_idx) = rest.find('{') {
-            let prefix = rest[..brace_idx].trim().trim_end_matches('.');
-            let path: Vec<String> = prefix
-                .split('.')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            let inner = rest[brace_idx + 1..].trim_end_matches('}').trim();
-            for entry in inner.split(',') {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    continue;
-                }
-                let (item, alias) = if let Some((orig, al)) = entry.split_once(" as ") {
-                    (orig.trim().to_owned(), al.trim().to_owned())
-                } else {
-                    (entry.to_owned(), entry.to_owned())
-                };
-                out.push(ImportDecl {
-                    path: path.clone(),
-                    item,
-                    alias,
-                    line: line_no,
-                });
-            }
-        } else {
-            let (full, explicit_alias) = if let Some((p, al)) = rest.split_once(" as ") {
-                (p.trim(), Some(al.trim().to_owned()))
-            } else {
-                (rest, None)
-            };
-            let mut segs: Vec<String> = full
-                .split('.')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if let Some(item) = segs.pop() {
-                let alias = explicit_alias.unwrap_or_else(|| item.clone());
-                out.push(ImportDecl {
-                    path: segs,
-                    item,
-                    alias,
-                    line: line_no,
-                });
-            }
+    let mut start = 0;
+    let mut line = 1;
+    for item in parsed.module.items {
+        if let ItemKind::Use(import) = item.kind {
+            let offset = item.span.start as usize;
+            line += source[start..offset].bytes().filter(|&b| b == b'\n').count();
+            start = offset;
+            let path = import.path.segments.into_iter().map(|s| s.ident.name).collect();
+            collect_imports(path, import.suffix.as_ref(), import.alias.as_ref(), line, &mut out);
         }
     }
     out
+}
+
+fn collect_imports(
+    mut path: Vec<String>,
+    suffix: Option<&UseSuffix>,
+    alias: Option<&Ident>,
+    line: usize,
+    out: &mut Vec<ImportDecl>,
+) {
+    let item = match suffix {
+        Some(UseSuffix::Group(trees)) => {
+            for tree in trees {
+                let mut nested = path.clone();
+                nested.extend(tree.segments.iter().map(|s| s.name.clone()));
+                collect_imports(nested, tree.suffix.as_deref(), tree.alias.as_ref(), line, out);
+            }
+            return;
+        }
+        Some(UseSuffix::Glob(_)) => "*".to_owned(),
+        None => match path.pop() {
+            Some(item) => item,
+            None => return,
+        },
+    };
+    let alias = alias.map_or_else(|| item.clone(), |a| a.name.clone());
+    out.push(ImportDecl { path, item, alias, line });
 }
 
 /// Finds the shortest directed cycle in `edges` using BFS from every node, returning

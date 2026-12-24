@@ -84,6 +84,7 @@ struct MirLowerCtx<'a> {
     result_enums: HashMap<(Type, Type), EnumId>,
     table_types: HashMap<Type, (ElemTypeId, slime_mir::TableId)>,
     func_map: HashMap<DefId, FuncId>,
+    specializations: HashMap<(DefId, Vec<Type>, Type), FuncId>,
     diagnostics: Vec<Diagnostic>,
     synth_counter: u32,
 }
@@ -110,6 +111,7 @@ impl<'a> MirLowerCtx<'a> {
             result_enums: HashMap::new(),
             table_types: HashMap::new(),
             func_map: HashMap::new(),
+            specializations: HashMap::new(),
             diagnostics: Vec::new(),
             synth_counter: 0,
         }
@@ -2599,39 +2601,9 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &callee.kind
         {
-            if let Some(&fid) = self.func_map.get(did) {
-                return self.lower_known_call(bc, fid, &self.hir.fns[did].clone(), args, span);
-            } else if let Some(hfn) = self.hir.fns.get(did).cloned() {
-                // On-demand monomorphization for generic functions (e.g. `clamp_ord<T>(x, lo, hi)`).
-                if !hfn.generics.is_empty() && hfn.body.is_some() {
-                    let arg_ops: Vec<Operand> =
-                        args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
-                    let arg_tys: Vec<Type> =
-                        arg_ops.iter().map(|o| self.operand_ty(&bc.func, o)).collect();
-                    let ret_ty = self
-                        .check
-                        .expr_types
-                        .get(&call_hir_id)
-                        .map(|t| self.lower_checked_ty(t))
-                        .unwrap_or_else(|| arg_tys.first().cloned().unwrap_or(Type::Unit));
-                    let fid = self.monomorphize_fn(&hfn, &arg_tys, ret_ty.clone());
-                    let dst = if ret_ty != Type::Unit {
-                        Some(bc.new_temp(ret_ty, span))
-                    } else {
-                        None
-                    };
-                    let next_bb = bc.func.add_block();
-                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Call {
-                        callee: Operand::FuncRef(fid),
-                        args: arg_ops,
-                        dst: dst.map(Place::local),
-                        next: next_bb,
-                        span,
-                    });
-                    bc.cur_block = next_bb;
-                    return dst
-                        .map(|l| self.read_place_op(&bc.func, Place::local(l)))
-                        .unwrap_or(Operand::Const(ConstValue::Unit));
+            if let Some(hfn) = self.hir.fns.get(did).cloned() {
+                if self.func_map.contains_key(did) || (!hfn.generics.is_empty() && hfn.body.is_some()) {
+                    return self.lower_known_call(bc, &hfn, args, call_hir_id, span);
                 }
             }
         }
@@ -2641,11 +2613,12 @@ impl<'a> MirLowerCtx<'a> {
     fn lower_known_call(
         &mut self,
         bc: &mut BodyCtx,
-        fid: FuncId,
         hfn: &HirFn,
         args: &[HirCallArg],
+        call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        let fid = self.func_map.get(&hfn.def_id).copied();
         let mut call_args = Vec::new();
         let mut needs_slice_spec = false;
         let mut spec_param_tys = Vec::new();
@@ -2654,13 +2627,22 @@ impl<'a> MirLowerCtx<'a> {
                 .iter()
                 .find(|a| a.label.as_deref() == Some(p.name.as_str()))
                 .or_else(|| args.iter().filter(|a| a.label.is_none()).nth(i));
-            let expected_pty = self.module.functions[fid.index()]
-                .locals
-                .get(i)
-                .map(|l| l.ty.clone())
-                .unwrap_or(Type::Unit);
+            let expected_pty = fid.and_then(|id| self.module.functions[id.index()].locals.get(i))
+                .map(|l| l.ty.clone());
             if let Some(a) = matched {
-                if let Type::Ref { mutable, inner: expected } = &expected_pty {
+                let borrow = match &expected_pty {
+                    Some(Type::Ref { mutable, .. }) => Some(*mutable),
+                    None if p.mode == ParamMode::Mut => Some(true),
+                    // A generic read slice may be backed by an array or a
+                    // mutable slice. Reborrow both without moving the owner.
+                    None if p.mode == ParamMode::Read
+                        && matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Slice(_))) =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                if let Some(mutable) = borrow {
                     let place = match self.lower_place(bc, &a.value) {
                         Some(place) => place,
                         None => {
@@ -2675,13 +2657,13 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     };
                     let inner = self.place_ty(&bc.func, &place);
-                    needs_slice_spec |= matches!(expected.as_ref(), Type::Slice { .. })
+                    needs_slice_spec |= matches!(&expected_pty, Some(Type::Ref { inner, .. }) if inner.is_slice())
                         && matches!(inner, Type::Array(_, _));
-                    let ref_ty = Type::Ref { mutable: *mutable, inner: Box::new(inner) };
+                    let ref_ty = Type::Ref { mutable, inner: Box::new(inner) };
                     let ref_tmp = bc.new_temp(ref_ty.clone(), span);
                     bc.emit(Statement::Assign {
                         place: Place::local(ref_tmp),
-                        rvalue: Rvalue::Borrow { mutable: *mutable, place },
+                        rvalue: Rvalue::Borrow { mutable, place },
                         span,
                     });
                     spec_param_tys.push(ref_ty);
@@ -2690,7 +2672,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 let arg_op = self.lower_expr(bc, &a.value);
                 let arg_ty = self.operand_ty(&bc.func, &arg_op);
-                if matches!(expected_pty, Type::Slice { .. })
+                if matches!(expected_pty, Some(Type::Slice { .. }))
                     && matches!(arg_ty, Type::Array(_, _))
                 {
                     needs_slice_spec = true;
@@ -2701,15 +2683,22 @@ impl<'a> MirLowerCtx<'a> {
                 let def_op = self.lower_expr(bc, def_expr);
                 spec_param_tys.push(self.operand_ty(&bc.func, &def_op));
                 call_args.push(def_op);
-            } else {
-                spec_param_tys.push(expected_pty);
+            } else if let Some(expected) = expected_pty {
+                spec_param_tys.push(expected);
             }
         }
-        let target_fid = if needs_slice_spec && hfn.body.is_some() {
-            let ret_ty = self.module.functions[fid.index()].ret_ty.clone();
-            self.monomorphize_fn(hfn, &spec_param_tys, ret_ty)
-        } else {
-            fid
+        let target_fid = match fid {
+            Some(id) if !needs_slice_spec || hfn.body.is_none() => id,
+            Some(id) => {
+                let ret_ty = self.module.functions[id.index()].ret_ty.clone();
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty)
+            }
+            None => {
+                let ret_ty = self.check.expr_types.get(&call_hir_id)
+                    .map(|ty| self.lower_checked_ty(ty))
+                    .unwrap_or(Type::Unit);
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty)
+            }
         };
         let ret_ty = self.module.functions[target_fid.index()].ret_ty.clone();
         let dst = if ret_ty != Type::Unit {
@@ -3391,7 +3380,7 @@ impl<'a> MirLowerCtx<'a> {
                         .map(|(_, f)| f)
                 })
             {
-                if let Some(&fid) = self.func_map.get(&mid) {
+                if self.func_map.contains_key(&mid) {
                     let mut actual = Vec::with_capacity(args.len() + 1);
                     actual.push(HirCallArg {
                         label: None,
@@ -3400,7 +3389,7 @@ impl<'a> MirLowerCtx<'a> {
                         span: base.span,
                     });
                     actual.extend_from_slice(args);
-                    return self.lower_known_call(bc, fid, &self.hir.fns[&mid].clone(), &actual, span);
+                    return self.lower_known_call(bc, &self.hir.fns[&mid].clone(), &actual, call_hir_id, span);
                 }
             }
         }
@@ -3870,6 +3859,10 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn monomorphize_fn(&mut self, hfn: &HirFn, param_tys: &[Type], ret_ty: Type) -> FuncId {
+        let key = (hfn.def_id, param_tys.to_vec(), ret_ty.clone());
+        if let Some(&id) = self.specializations.get(&key) {
+            return id;
+        }
         let name = format!("__{}_mono_{}", hfn.name, self.synth_counter);
         self.synth_counter += 1;
         let span = Self::mir_span(hfn.span);
@@ -3895,6 +3888,10 @@ impl<'a> MirLowerCtx<'a> {
                 bc.is_ref_param.insert(ml, true);
             }
         }
+        // Reserve the concrete signature before lowering recursive calls.
+        let id = self.module.add_function(bc.func.clone());
+        bc.func.id = id;
+        self.specializations.insert(key, id);
         let tail_op = hfn.body.as_ref().and_then(|b| self.lower_block(&mut bc, b));
         if !bc.terminated {
             let val = if ret_ty == Type::Unit {
@@ -3907,7 +3904,8 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
-        self.module.add_function(bc.func)
+        self.module.functions[id.index()] = bc.func;
+        id
     }
 
     #[allow(clippy::too_many_arguments)]

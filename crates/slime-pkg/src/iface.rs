@@ -1,11 +1,13 @@
 //! Machine-readable Package Interface (`.slime.iface.json`) and §8 versioned Type Projections
 //! generated directly from checked Slime HIR.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use slime_hir::{HirModule, HirVariantKind};
+use slime_hir::{HirGenericParam, HirModule, HirTypeKind, HirVariantKind};
+use slime_syntax::ast::ParamMode;
 
-use crate::manifest::TargetKind;
+use crate::{mangle_sym, PackageGraph, TargetKind};
 
 /// Schema version for `.slime.iface.json`.
 pub const PACKAGE_IFACE_VERSION: u32 = 1;
@@ -18,6 +20,10 @@ pub const TYPE_PROJECTION_VERSION: u32 = 1;
 pub struct IfaceFn {
     /// Public function name.
     pub name: String,
+    /// Generic parameters including operation constraints.
+    pub generics: String,
+    /// Error payload of a Result return type.
+    pub failure: Option<String>,
     /// Ordered `(param_name, ty_text)` pairs.
     pub params: Vec<(String, String)>,
     /// Return type label.
@@ -57,6 +63,8 @@ pub struct TypeProjection {
     pub schema_version: u32,
     /// Type name.
     pub name: String,
+    /// Generic parameters including operation constraints.
+    pub generics: String,
     /// `"struct"` or `"enum"`.
     pub kind: String,
     /// Layout promise (`"copy"`, `"world"`, `"params"`, or `"value"`).
@@ -91,26 +99,96 @@ impl PackageInterface {
         version: &str,
         targets: &[TargetKind],
         hir: &HirModule,
-        public_items: &std::collections::BTreeSet<String>,
+        public_items: &BTreeSet<String>,
     ) -> Self {
+        Self::project(name, version, targets, hir, public_items, &str::to_owned)
+    }
+
+    /// Project every package from the same checked graph. A type declared by another
+    /// package keeps its canonical qualifier even when it was imported under an alias.
+    pub(crate) fn from_graph(graph: &PackageGraph, hir: &HirModule) -> BTreeMap<String, Self> {
+        let mut names = BTreeMap::new();
+        for pkg in graph
+            .packages
+            .values()
+            .filter(|pkg| pkg.name != graph.root_name)
+        {
+            for item in pkg.public_items.iter().chain(&pkg.private_items) {
+                names.insert(mangle_sym(&pkg.name, item), (&pkg.name, item));
+            }
+        }
+        let mut interfaces = BTreeMap::new();
+        for pkg in graph.packages.values() {
+            let display = |symbol: &str| match names.get(symbol) {
+                Some((owner, item)) if *owner == &pkg.name => (*item).clone(),
+                Some((owner, item)) => format!("{owner}.{item}"),
+                None => symbol.to_owned(),
+            };
+            let linked;
+            let public = if pkg.name == graph.root_name {
+                &pkg.public_items
+            } else {
+                linked = pkg
+                    .public_items
+                    .iter()
+                    .map(|item| mangle_sym(&pkg.name, item))
+                    .collect();
+                &linked
+            };
+            let interface = Self::project(
+                &pkg.name,
+                &pkg.version,
+                &[graph.target],
+                hir,
+                public,
+                &display,
+            );
+            interfaces.insert(pkg.name.clone(), interface);
+        }
+        interfaces
+    }
+
+    fn project(
+        name: &str,
+        version: &str,
+        targets: &[TargetKind],
+        hir: &HirModule,
+        public_items: &BTreeSet<String>,
+        display: &dyn Fn(&str) -> String,
+    ) -> Self {
+        let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
+
         let mut functions = Vec::new();
         let mut fn_ids: Vec<_> = hir.fns.keys().copied().collect();
         fn_ids.sort();
         for did in fn_ids {
             let f = &hir.fns[&did];
-            if !f.vis.is_pub() || f.owner.is_some() {
+            let owner = f.owner.or(f.trait_id).and_then(|id| hir.def(id));
+            let item = owner.map_or(f.name.as_str(), |def| def.name.as_str());
+            if !public_items.contains(item) || (!f.vis.is_pub() && f.trait_id.is_none()) {
                 continue;
             }
+            let name = match (owner, f.trait_id.and_then(|id| hir.def(id))) {
+                (Some(ty), Some(tr)) if f.owner.is_some() => {
+                    format!(
+                        "{} as {}.{}",
+                        display(&ty.name),
+                        display(&tr.name),
+                        display(&f.name)
+                    )
+                }
+                (Some(ty), _) => format!("{}.{}", display(&ty.name), display(&f.name)),
+                _ => display(&f.name),
+            };
             let params = f
                 .params
                 .iter()
                 .map(|p| {
-                    let t = p
-                        .ty
-                        .as_ref()
-                        .map(format_hir_ty)
-                        .unwrap_or_else(|| "inferred".to_owned());
-                    (p.name.clone(), t)
+                    let t =
+                        p.ty.as_ref()
+                            .map(format_hir_ty)
+                            .unwrap_or_else(|| "inferred".to_owned());
+                    (p.name.clone(), format!("{}{t}", mode_prefix(p.mode)))
                 })
                 .collect();
             let ret = f
@@ -121,7 +199,16 @@ impl PackageInterface {
             let mut needs = f.needs.clone();
             needs.sort();
             functions.push(IfaceFn {
-                name: f.name.clone(),
+                name,
+                generics: format_generics(&f.generics),
+                failure: f.ret.as_ref().and_then(|ty| match &ty.kind {
+                    HirTypeKind::Named { name, args, .. }
+                        if name == "Result" && args.len() == 2 =>
+                    {
+                        Some(format_hir_ty(&args[1]))
+                    }
+                    _ => None,
+                }),
                 params,
                 ret,
                 needs,
@@ -130,7 +217,7 @@ impl PackageInterface {
                     .attrs
                     .export
                     .as_ref()
-                    .map(|opt| opt.clone().unwrap_or_else(|| f.name.clone())),
+                    .map(|opt| opt.clone().unwrap_or_else(|| display(&f.name))),
             });
         }
 
@@ -151,19 +238,21 @@ impl PackageInterface {
             } else {
                 "value"
             };
+            let struct_name = display(&s.name);
             let fields = s
                 .fields
                 .iter()
                 .filter(|fl| fl.vis.is_pub())
                 .map(|fl| ProjectionField {
-                    stable_id: format!("{name}.{}.{}", s.name, fl.name),
+                    stable_id: format!("{name}.{struct_name}.{}", fl.name),
                     name: fl.name.clone(),
                     ty: format_hir_ty(&fl.ty),
                 })
                 .collect();
             types.push(TypeProjection {
                 schema_version: TYPE_PROJECTION_VERSION,
-                name: s.name.clone(),
+                name: struct_name,
+                generics: format_generics(&s.generics),
                 kind: "struct".to_owned(),
                 layout_promise: layout_promise.to_owned(),
                 fields,
@@ -185,9 +274,10 @@ impl PackageInterface {
                     let payload = match &v.kind {
                         HirVariantKind::Unit => Vec::new(),
                         HirVariantKind::Tuple(ts) => ts.iter().map(format_hir_ty).collect(),
-                        HirVariantKind::Struct(fs) => {
-                            fs.iter().map(|f| format!("{}:{}", f.name, format_hir_ty(&f.ty))).collect()
-                        }
+                        HirVariantKind::Struct(fs) => fs
+                            .iter()
+                            .map(|f| format!("{}:{}", f.name, format_hir_ty(&f.ty)))
+                            .collect(),
                     };
                     ProjectionVariant {
                         name: v.name.clone(),
@@ -197,7 +287,8 @@ impl PackageInterface {
                 .collect();
             types.push(TypeProjection {
                 schema_version: TYPE_PROJECTION_VERSION,
-                name: e.name.clone(),
+                name: display(&e.name),
+                generics: format_generics(&e.generics),
                 kind: "enum".to_owned(),
                 layout_promise: if e.attrs.is_copy { "copy" } else { "value" }.to_owned(),
                 fields: Vec::new(),
@@ -233,17 +324,22 @@ impl PackageInterface {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{{\"name\":{},\"params\":[", json_str(&f.name));
+            let failure = f
+                .failure
+                .as_deref()
+                .map(json_str)
+                .unwrap_or_else(|| "null".into());
+            let _ = write!(
+                out,
+                "{{\"name\":{},\"generics\":{},\"failure\":{failure},\"params\":[",
+                json_str(&f.name),
+                json_str(&f.generics)
+            );
             for (j, (pn, pt)) in f.params.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
                 }
-                let _ = write!(
-                    out,
-                    "{{\"name\":{},\"ty\":{}}}",
-                    json_str(pn),
-                    json_str(pt)
-                );
+                let _ = write!(out, "{{\"name\":{},\"ty\":{}}}", json_str(pn), json_str(pt));
             }
             let _ = write!(out, "],\"ret\":{},\"needs\":[", json_str(&f.ret));
             for (j, cap) in f.needs.iter().enumerate() {
@@ -270,10 +366,11 @@ impl PackageInterface {
             }
             let _ = write!(
                 out,
-                "{{\"schema_version\":{},\"name\":{},\"kind\":{},\"layout_promise\":{},\"fields\":[",
+                "{{\"schema_version\":{},\"name\":{},\"kind\":{},\"generics\":{},\"layout_promise\":{},\"fields\":[",
                 t.schema_version,
                 json_str(&t.name),
                 json_str(&t.kind),
+                json_str(&t.generics),
                 json_str(&t.layout_promise)
             );
             for (j, fl) in t.fields.iter().enumerate() {
@@ -309,11 +406,43 @@ impl PackageInterface {
     }
 }
 
-fn format_hir_ty(ty: &slime_hir::HirType) -> String {
+fn mode_prefix(mode: ParamMode) -> &'static str {
+    match mode {
+        ParamMode::Read => "",
+        ParamMode::Mut => "mut ",
+        ParamMode::Take => "take ",
+    }
+}
+
+pub(crate) fn format_generics(params: &[HirGenericParam]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = params
+        .iter()
+        .map(|p| {
+            if p.bounds.is_empty() {
+                return p.name.clone();
+            }
+            let mut bounds = p.bounds.clone();
+            bounds.sort();
+            format!("{}: {}", p.name, bounds.join(" + "))
+        })
+        .collect();
+    format!("<{}>", names.join(", "))
+}
+
+pub(crate) fn format_hir_ty(ty: &slime_hir::HirType) -> String {
+    type_label(ty, &str::to_owned)
+}
+
+fn type_label(ty: &slime_hir::HirType, display: &dyn Fn(&str) -> String) -> String {
+    let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
     match &ty.kind {
         slime_hir::HirTypeKind::Named { name, args, .. } => {
+            let name = display(name);
             if args.is_empty() {
-                name.clone()
+                name
             } else {
                 let inner: Vec<String> = args.iter().map(format_hir_ty).collect();
                 format!("{name}<{}>", inner.join(", "))
@@ -328,7 +457,21 @@ fn format_hir_ty(ty: &slime_hir::HirType) -> String {
             format!("[{}; {}]", format_hir_ty(elem), len.unwrap_or(0))
         }
         slime_hir::HirTypeKind::Slice(elem) => format!("[{}]", format_hir_ty(elem)),
-        _ => "inferred".to_owned(),
+        HirTypeKind::Fn { params, ret, needs } => {
+            let args: Vec<_> = params
+                .iter()
+                .map(|(mode, ty)| format!("{}{}", mode_prefix(*mode), format_hir_ty(ty)))
+                .collect();
+            let mut effects = needs.clone();
+            effects.sort();
+            format!(
+                "fn({}) -> {} needs {{{}}}",
+                args.join(", "),
+                format_hir_ty(ret),
+                effects.join(", ")
+            )
+        }
+        HirTypeKind::Infer | HirTypeKind::Error => "inferred".to_owned(),
     }
 }
 

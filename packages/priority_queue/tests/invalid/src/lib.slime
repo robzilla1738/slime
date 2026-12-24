@@ -1,0 +1,27 @@
+use priority_queue.{decrease}
+
+pub fn mixed_priority_types() {
+    let mut heap = [0usize; 2]
+    let mut positions = [0usize; 2]
+    let mut keys = [0i64; 2]
+    let mut size = 0usize
+    let _ = decrease(mut heap, mut positions, mut keys, mut size, 0usize, 3u32)
+}
+
+pub fn aliased_storage() {
+    let mut heap = [0usize; 2]
+    let mut keys = [0i64; 2]
+    let mut size = 0usize
+    let _ = decrease(mut heap, mut heap, mut keys, mut size, 0usize, 3i64)
+}
+
+@copy
+struct Unordered { value: i64 }
+
+pub fn unordered_keys() {
+    let mut heap = [0usize; 2]
+    let mut positions = [0usize; 2]
+    let mut keys = [Unordered { value: 0i64 }; 2]
+    let mut size = 0usize
+    let _ = decrease(mut heap, mut positions, mut keys, mut size, 0usize, Unordered { value: 3i64 })
+}

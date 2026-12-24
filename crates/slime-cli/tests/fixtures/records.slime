@@ -29,3 +29,12 @@ pub fn echo_opt(value: Option<u32>) -> Option<u32> { value }
 
 @export
 pub fn echo_result(value: Result<u32,u32>) -> Result<u32,u32> { value }
+
+@copy
+pub struct Words { pub offset: isize, pub length: usize, }
+
+@export
+pub fn echo_words(words: Words) -> Words { words }
+
+@export
+pub fn increment_word(n: usize) -> usize { n + 1usize }

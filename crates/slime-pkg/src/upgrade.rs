@@ -1,0 +1,398 @@
+//! Compare checked source contracts and replay known consumers without touching their locks.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use slime_diagnostics::{Diagnostic, SourceMap};
+use slime_interop::{AbiType, EnumId, StructId, TargetAbi};
+
+use crate::compile::compile_graph;
+use crate::graph::resolve_with_replacement;
+use crate::iface::{format_generics, format_hir_ty};
+use crate::{
+    compile_package_with_sources, CompilePkgOptions, CompiledPackage, Manifest, PackageMeta,
+    TargetKind,
+};
+
+/// A single changed public contract on a specific target.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ContractChange {
+    /// Platform on which the change was observed.
+    pub target: TargetKind,
+    /// Public name, or package name for target changes.
+    pub item: String,
+    /// Contract dimension, such as signature, failure type or layout.
+    pub aspect: &'static str,
+    /// Previous contract, absent for an addition.
+    pub before: Option<String>,
+    /// Candidate contract, absent for a removal.
+    pub after: Option<String>,
+    /// Whether a previously valid caller may need to change.
+    pub breaking: bool,
+}
+
+/// Recheck of an existing dependency edge with the candidate substituted.
+#[derive(Debug)]
+pub struct ConsumerImpact {
+    /// Consumer package.
+    pub name: String,
+    /// Platform under test.
+    pub target: TargetKind,
+    /// Candidate compilation failures. Empty if the consumer still builds.
+    pub errors: Vec<String>,
+}
+
+/// Public differences and observed consumer compatibility.
+#[derive(Debug)]
+pub struct UpgradeReport {
+    /// Canonical package being upgraded.
+    pub name: String,
+    /// Baseline version.
+    pub from: String,
+    /// Candidate version.
+    pub to: String,
+    /// Deterministic, target-specific changes.
+    pub changes: Vec<ContractChange>,
+    /// Results for supplied downstream packages.
+    pub consumers: Vec<ConsumerImpact>,
+}
+
+impl UpgradeReport {
+    /// True if the public contract may break callers or a consumer actually failed.
+    pub fn breaking(&self) -> bool {
+        self.changes.iter().any(|c| c.breaking)
+            || self.consumers.iter().any(|c| !c.errors.is_empty())
+    }
+}
+
+fn metadata(root: &Path) -> Result<PackageMeta, String> {
+    Manifest::load(&root.join("slime.toml"))?
+        .package
+        .ok_or_else(|| "expected a package directory, found a virtual workspace".to_owned())
+}
+
+fn messages(errors: Vec<Diagnostic>, sources: &SourceMap) -> Vec<String> {
+    errors
+        .into_iter()
+        .map(|d| {
+            let location = d
+                .primary_span()
+                .and_then(|span| sources.locate(span))
+                .map(|(file, start, _)| format!("{}:{start} ", file.name()))
+                .unwrap_or_default();
+            let code = d.code.map(|code| format!("{code} ")).unwrap_or_default();
+            format!("{location}{code}{}", d.message)
+        })
+        .collect()
+}
+
+fn checked(root: &Path, options: &CompilePkgOptions) -> Result<CompiledPackage, String> {
+    let mut sources = SourceMap::new();
+    compile_package_with_sources(root, options, &mut sources).map_err(|errors| {
+        format!(
+            "{} check failed for {}\n{}",
+            options.target.as_str(),
+            root.display(),
+            messages(errors, &sources).join("\n")
+        )
+    })
+}
+
+/// Compare two package directories and compile each supplied consumer with both revisions.
+/// Consumer baselines must resolve the same package contents as `old`.
+pub fn compare_upgrade(
+    old: &Path,
+    new: &Path,
+    consumers: &[PathBuf],
+) -> Result<UpgradeReport, String> {
+    let baseline = metadata(old)?;
+    let candidate = metadata(new)?;
+    if baseline.name != candidate.name {
+        return Err(format!(
+            "cannot compare different packages `{}` and `{}`",
+            baseline.name, candidate.name
+        ));
+    }
+    let mut report = UpgradeReport {
+        name: baseline.name,
+        from: baseline.version.to_string(),
+        to: candidate.version.to_string(),
+        changes: Vec::new(),
+        consumers: Vec::new(),
+    };
+    let mut digests = BTreeMap::new();
+    for target in [TargetKind::Native, TargetKind::Web] {
+        let options = CompilePkgOptions {
+            target,
+            offline: true,
+            ..Default::default()
+        };
+        let before = baseline
+            .targets
+            .contains(&target)
+            .then(|| checked(old, &options))
+            .transpose()?;
+        let after = candidate
+            .targets
+            .contains(&target)
+            .then(|| checked(new, &options))
+            .transpose()?;
+        if let Some(pkg) = &before {
+            digests.insert(target, pkg.graph.packages[&report.name].sha256.clone());
+        }
+        if let (Some(old), Some(new)) = (&before, &after) {
+            let previous = contracts(old)?;
+            let current = contracts(new)?;
+            let keys: BTreeSet<_> = previous.keys().chain(current.keys()).collect();
+            for key in keys {
+                let before = previous.get(key);
+                let after = current.get(key);
+                if before == after {
+                    continue;
+                }
+                // Removing a required capability or adding a guarantee relaxes a contract.
+                let breaking = match key.1 {
+                    "requires" => {
+                        let function = |pkg: &CompiledPackage| {
+                            pkg.interfaces[&report.name]
+                                .functions
+                                .iter()
+                                .find(|f| f.name == key.0)
+                                .map(|f| f.needs.clone())
+                        };
+                        match (function(old), function(new)) {
+                            (Some(a), Some(b)) => b.iter().any(|need| !a.contains(need)),
+                            _ => false,
+                        }
+                    }
+                    "trait method" => key.0.split_once('.').is_some_and(|(owner, _)| {
+                        previous.contains_key(&(owner.to_owned(), "trait"))
+                    }),
+                    _ => before.is_some(),
+                };
+                report.changes.push(ContractChange {
+                    target,
+                    item: key.0.clone(),
+                    aspect: key.1,
+                    before: before.cloned(),
+                    after: after.cloned(),
+                    breaking,
+                });
+            }
+        } else if before.is_some() != after.is_some() {
+            report.changes.push(ContractChange {
+                target,
+                item: report.name.clone(),
+                aspect: "target",
+                breaking: before.is_some(),
+                before: before.map(|_| "enabled".into()),
+                after: after.map(|_| "enabled".into()),
+            });
+        }
+    }
+
+    let replacement = new.canonicalize().map_err(|e| e.to_string())?;
+    for root in consumers {
+        let consumer = metadata(root)?;
+        let mut matched = false;
+        for target in consumer.targets {
+            let options = CompilePkgOptions {
+                target,
+                offline: true,
+                ..Default::default()
+            };
+            let original = checked(root, &options)?;
+            let Some(dep) = original.graph.packages.get(&report.name) else {
+                continue;
+            };
+            if dep.name == consumer.name || digests.get(&target) != Some(&dep.sha256) {
+                return Err(format!(
+                    "consumer `{}` does not resolve the supplied baseline for `{}` on {}",
+                    consumer.name,
+                    report.name,
+                    target.as_str()
+                ));
+            }
+            matched = true;
+            let mut sources = SourceMap::new();
+            let result = resolve_with_replacement(root, target, Some((&dep.root, &replacement)))
+                .and_then(|graph| compile_graph(graph, &options, Some(&mut sources)));
+            report.consumers.push(ConsumerImpact {
+                name: consumer.name.clone(),
+                target,
+                errors: result
+                    .err()
+                    .map(|errors| messages(errors, &sources))
+                    .unwrap_or_default(),
+            });
+        }
+        if !matched {
+            return Err(format!(
+                "consumer `{}` does not depend on `{}`",
+                consumer.name, report.name
+            ));
+        }
+    }
+    Ok(report)
+}
+
+type Contracts = BTreeMap<(String, &'static str), String>;
+
+fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
+    let root = &pkg.graph.packages[&pkg.graph.root_name];
+    let iface = &pkg.interfaces[&root.name];
+    let mut out = Contracts::new();
+    for f in &iface.functions {
+        let args = f
+            .params
+            .iter()
+            .map(|(name, ty)| format!("{name}: {ty}"))
+            .collect::<Vec<_>>();
+        let aspect = match f.name.split_once('.') {
+            Some((owner, _)) if pkg.hir.traits.values().any(|t| t.name == owner) => "trait method",
+            _ => "signature",
+        };
+        out.insert(
+            (f.name.clone(), aspect),
+            format!("{}({}) -> {}", f.generics, args.join(", "), f.ret),
+        );
+        if let Some(failure) = &f.failure {
+            out.insert((f.name.clone(), "failure type"), failure.clone());
+        }
+        if f.no_alloc {
+            out.insert((f.name.clone(), "effect"), "@no_alloc".into());
+        }
+        if !f.needs.is_empty() {
+            out.insert((f.name.clone(), "requires"), f.needs.join(", "));
+        }
+    }
+    for ty in &iface.types {
+        out.insert(
+            (ty.name.clone(), "layout promise"),
+            ty.layout_promise.clone(),
+        );
+        let mut members = ty
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, f.ty))
+            .collect::<Vec<_>>();
+        members.extend(
+            ty.variants
+                .iter()
+                .map(|v| format!("{}({})", v.name, v.payload.join(", "))),
+        );
+        out.insert(
+            (ty.name.clone(), "type"),
+            format!("{}{} {{ {} }}", ty.kind, ty.generics, members.join(", ")),
+        );
+    }
+    let public = |name: &String| root.public_items.contains(name);
+    for alias in pkg.hir.type_aliases.values().filter(|a| public(&a.name)) {
+        let ty = alias
+            .target
+            .as_ref()
+            .map(format_hir_ty)
+            .unwrap_or_else(|| "opaque".into());
+        out.insert(
+            (alias.name.clone(), "alias"),
+            format!("{} = {ty}", format_generics(&alias.generics)),
+        );
+    }
+    for tr in pkg.hir.traits.values().filter(|t| public(&t.name)) {
+        out.insert(
+            (tr.name.clone(), "trait"),
+            format!("trait {}", format_generics(&tr.generics)),
+        );
+    }
+    for c in pkg.hir.consts.values().filter(|c| public(&c.name)) {
+        let value = c
+            .value
+            .as_ref()
+            .map(|v| &pkg.linked_source[v.span.start as usize..v.span.end as usize])
+            .unwrap_or("");
+        out.insert(
+            (c.name.clone(), "constant"),
+            format!("{} = {value}", format_hir_ty(&c.ty)),
+        );
+    }
+
+    // Physical layouts come from the ABI emitter, including private fields observable via FFI.
+    let abi = &pkg.interop;
+    let target = match pkg.graph.target {
+        TargetKind::Native => TargetAbi::NATIVE64,
+        TargetKind::Web => TargetAbi::WASM32,
+    };
+    for func in &abi.functions {
+        let args = func
+            .params
+            .iter()
+            .map(|p| abi.mangle_type_name(&p.ty))
+            .collect::<Vec<_>>();
+        out.insert(
+            (func.name.clone(), "export"),
+            format!(
+                "{}({}) -> {}",
+                func.export_symbol,
+                args.join(", "),
+                abi.mangle_type_name(&func.ret)
+            ),
+        );
+    }
+    for (i, ty) in abi.structs.iter().enumerate() {
+        let layout = abi
+            .layout_of(&AbiType::Struct(StructId(i)), target)
+            .map_err(|e| e.to_string())?;
+        let fields = ty
+            .fields
+            .iter()
+            .zip(layout.fields)
+            .map(|(f, l)| {
+                format!(
+                    "{}: {} at {}",
+                    f.name,
+                    abi.mangle_type_name(&f.ty),
+                    l.offset
+                )
+            })
+            .collect::<Vec<_>>();
+        out.insert(
+            (ty.name.clone(), "ABI layout"),
+            format!(
+                "{} bytes, align {}, {}",
+                layout.size,
+                layout.align,
+                fields.join(", ")
+            ),
+        );
+    }
+    for (i, ty) in abi.enums.iter().enumerate() {
+        let layout = abi
+            .layout_of(&AbiType::Enum(EnumId(i)), target)
+            .map_err(|e| e.to_string())?;
+        let variants = ty
+            .variants
+            .iter()
+            .map(|v| {
+                let payload = v
+                    .payload
+                    .as_ref()
+                    .map(|p| abi.mangle_type_name(p))
+                    .unwrap_or_default();
+                format!("{}({payload}) = {}", v.name, v.tag)
+            })
+            .collect::<Vec<_>>();
+        let payload = layout
+            .payload_offset
+            .map(|offset| format!(", payload at {offset}"))
+            .unwrap_or_default();
+        out.insert(
+            (ty.name.clone(), "ABI layout"),
+            format!(
+                "{} bytes, align {}{payload}, {}",
+                layout.size,
+                layout.align,
+                variants.join(", ")
+            ),
+        );
+    }
+    Ok(out)
+}

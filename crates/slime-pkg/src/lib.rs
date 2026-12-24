@@ -6,11 +6,16 @@ mod compile;
 mod graph;
 mod hash;
 mod iface;
+mod linked_source;
 mod lockfile;
 mod manifest;
 mod toml;
+mod upgrade;
+mod vendor;
 
-pub use compile::{compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
+pub use vendor::vendor_package;
+
+pub use compile::{compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
 pub use graph::{
     find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
     ImportDecl, PackageGraph, ResolvedPackage,
@@ -21,5 +26,6 @@ pub use iface::{
     PACKAGE_IFACE_VERSION, TYPE_PROJECTION_VERSION,
 };
 pub use lockfile::{verify_lockfile, LockedPackage, Lockfile, LOCKFILE_VERSION, TOOLCHAIN_VERSION};
-pub use manifest::{BinTarget, DepSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
+pub use manifest::{BinTarget, DepSource, DepSpec, LibTarget, Manifest, PackageMeta, TargetKind, TestTarget};
 pub use toml::{parse_toml, TomlValue};
+pub use upgrade::{compare_upgrade, ConsumerImpact, ContractChange, UpgradeReport};

@@ -44,6 +44,17 @@ pub struct PackageMeta {
     pub version: semver::Version,
     /// Language edition string (defaults to `"2026"`).
     pub edition: String,
+    /// Platforms enabled by this package, defaulting to native and web.
+    pub targets: Vec<TargetKind>,
+}
+
+/// Explicit local dependency origin. Vendored versions resolve from the client cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DepSource {
+    /// Path relative to the declaring manifest or an absolute path.
+    Path(PathBuf),
+    /// Exact package version under `.slime/vendor/<name>/<version>`.
+    Vendor(semver::Version),
 }
 
 /// Dependency specification inside `[dependencies]` or `[target.<t>.dependencies]`.
@@ -51,8 +62,8 @@ pub struct PackageMeta {
 pub struct DepSpec {
     /// Dependency alias/name as referenced in `use <name>...`.
     pub name: String,
-    /// Local filesystem path relative to the declaring package directory.
-    pub path: PathBuf,
+    /// Local source selected by this manifest.
+    pub source: DepSource,
     /// Optional expected version constraint.
     pub version: Option<semver::VersionReq>,
 }
@@ -149,7 +160,29 @@ impl Manifest {
                 .and_then(TomlValue::as_str)
                 .unwrap_or("2026")
                 .to_owned();
+            let targets = match pkg.get("targets") {
+                None => vec![TargetKind::Native, TargetKind::Web],
+                Some(value) => {
+                    let entries = value.as_array().filter(|entries| !entries.is_empty())
+                        .ok_or("package.targets must be a non-empty array of native or web")?;
+                    let mut targets = Vec::new();
+                    for entry in entries {
+                        let target = match entry.as_str() {
+                            Some("native") => TargetKind::Native,
+                            Some("web") => TargetKind::Web,
+                            _ => return Err("package.targets accepts only native or web".into()),
+                        };
+                        if targets.contains(&target) {
+                            return Err(format!("duplicate package target `{}`", target.as_str()));
+                        }
+                        targets.push(target);
+                    }
+                    targets.sort();
+                    targets
+                }
+            };
             m.package = Some(PackageMeta {
+                targets,
                 name,
                 version,
                 edition,
@@ -288,14 +321,19 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
         let spec = match val {
             TomlValue::Str(p) => DepSpec {
                 name: name.clone(),
-                path: PathBuf::from(p),
+                source: DepSource::Path(PathBuf::from(p)),
                 version: None,
             },
             TomlValue::Table(sub) => {
-                let p = sub
-                    .get("path")
-                    .and_then(TomlValue::as_str)
-                    .ok_or_else(|| format!("dependency `{name}` missing local `path`"))?;
+                let source = match (sub.get("path"), sub.get("vendor")) {
+                    (Some(TomlValue::Str(path)), None) if !path.is_empty() => {
+                        DepSource::Path(PathBuf::from(path))
+                    }
+                    (None, Some(TomlValue::Str(pin))) => DepSource::Vendor(
+                        pin.parse().map_err(|e| format!("invalid vendor pin for `{name}`: {e}"))?
+                    ),
+                    _ => return Err(format!("dependency `{name}` needs either a local path or an exact vendor version")),
+                };
                 let version = sub.get("version").map(|value| {
                     value.as_str()
                         .ok_or_else(|| format!("dependency `{name}` version must be a string"))?
@@ -304,7 +342,7 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
                 }).transpose()?;
                 DepSpec {
                     name: name.clone(),
-                    path: PathBuf::from(p),
+                    source,
                     version,
                 }
             }

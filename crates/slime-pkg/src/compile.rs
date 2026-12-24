@@ -3,11 +3,13 @@
 //! canonically so duplicate public names (`dep_a.parse` vs `dep_b.parse`) coexist cleanly,
 //! and lowers the linked graph into verified MIR, GPU IR, Interop ABI, and Package Interfaces.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use slime_check::CheckResult;
-use slime_diagnostics::Diagnostic;
+use slime_diagnostics::{Diagnostic, FileId, SourceMap};
+use slime_syntax::{ast::ItemKind, parse};
+use crate::linked_source::LinkedSource;
 use slime_gpu::GpuModule;
 use slime_hir::HirModule;
 use slime_interop::ExportModule;
@@ -63,6 +65,24 @@ pub fn compile_package(
     options: &CompilePkgOptions,
 ) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let graph = resolve_package_graph(pkg_dir, options.target)?;
+    compile_graph(graph, options, None)
+}
+
+/// Compile with diagnostics mapped back to the original source files.
+pub fn compile_package_with_sources(
+    pkg_dir: &Path,
+    options: &CompilePkgOptions,
+    sources: &mut SourceMap,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
+    let graph = resolve_package_graph(pkg_dir, options.target)?;
+    compile_graph(graph, options, Some(sources))
+}
+
+pub(crate) fn compile_graph(
+    graph: PackageGraph,
+    options: &CompilePkgOptions,
+    mut sources: Option<&mut SourceMap>,
+) -> Result<CompiledPackage, Vec<Diagnostic>> {
     let lockfile = graph.to_lockfile();
 
     if options.locked {
@@ -84,69 +104,43 @@ pub fn compile_package(
         }
     }
 
-    // Build per-package interfaces directly from each package's own checked source.
-    let mut interfaces = BTreeMap::new();
-    let mut linked_sections = Vec::new();
+    let mut linked = LinkedSource::default();
     for pkg_name in &graph.topo_order {
         let pkg = &graph.packages[pkg_name];
         let is_root = pkg_name == &graph.root_name;
 
-        // Strip `use ...` lines (validated by graph resolver) and mangle non-root definitions
-        // so multiple dependencies exporting the same symbol (`parse`) link with zero collision.
-        let stripped = strip_use_lines(&pkg.entry_source);
-        let section = if is_root {
-            rewrite_imports_in_body(&stripped, pkg, &graph)
-        } else {
-            // Validate interface extraction on the standalone dependency source when it has no deps.
-            if pkg.deps.is_empty() {
-                if let Ok((phir, _)) = compile_source_for_target(&stripped, options.target.pointer_width()) {
-                    let targets = [options.target];
-                    interfaces.insert(
-                        pkg.name.clone(),
-                        PackageInterface::from_hir(
-                            &pkg.name,
-                            &pkg.version,
-                            &targets,
-                            &phir,
-                            &pkg.public_items,
-                        ),
-                    );
-                }
+        let mut stripped = pkg.entry_source.clone();
+        for item in parse(FileId(0), &pkg.entry_source).module.items {
+            if matches!(item.kind, ItemKind::Use(_)) || (!is_root && matches!(item.kind, ItemKind::Test(_))) {
+                let range = item.span.start as usize..item.span.end as usize;
+                stripped.replace_range(range.clone(), &" ".repeat(range.len()));
             }
-            let with_deps = rewrite_imports_in_body(&stripped, pkg, &graph);
-            mangle_package_section(&pkg.name, &with_deps, pkg)
-        };
-        linked_sections.push(format!("// === package `{pkg_name}` ===\n{section}"));
+        }
+        let mut names = import_names(pkg, &graph);
+        if !is_root {
+            for name in pkg.public_items.iter().chain(&pkg.private_items) {
+                names.entry(name.clone()).or_insert_with(|| mangle_sym(pkg_name, name));
+            }
+        }
+        linked.append(pkg, &stripped, &names, sources.as_deref_mut());
     }
 
-    let linked_source = linked_sections.join("\n\n");
-    let (hir, check) = compile_source_for_target(&linked_source, options.target.pointer_width())?;
-    let root_pkg = &graph.packages[&graph.root_name];
-    let targets = [options.target];
-    interfaces
-        .entry(root_pkg.name.clone())
-        .or_insert_with(|| {
-            PackageInterface::from_hir(
-                &root_pkg.name,
-                &root_pkg.version,
-                &targets,
-                &hir,
-                &root_pkg.public_items,
-            )
-        });
+    let remap = |errors| linked.remap(errors);
+    let (hir, check) = compile_source_for_target(&linked.text, options.target.pointer_width()).map_err(remap)?;
+    let interfaces = PackageInterface::from_graph(&graph, &hir);
 
-    let mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
+    let mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile).map_err(remap)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some());
     let gpu = if has_gpu {
-        Some(lower_to_gpu(&graph.root_name, &hir, &check)?)
+        Some(lower_to_gpu(&graph.root_name, &hir, &check).map_err(remap)?)
     } else {
         None
     };
-    let interop = lower_to_interop(&graph.root_name, &hir, &check)?;
+    let interop = lower_to_interop(&graph.root_name, &hir, &check).map_err(remap)?;
 
     Ok(CompiledPackage {
         graph,
-        linked_source,
+        linked_source: linked.text,
         lockfile,
         hir,
         check,
@@ -176,25 +170,7 @@ pub fn compile_workspace(
     Ok(out)
 }
 
-/// Removes `use ...` declaration lines (already parsed & verified by [`resolve_package_graph`]).
-fn strip_use_lines(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    for raw in source.lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with("use ") {
-            out.push_str("// ");
-            out.push_str(raw);
-            out.push('\n');
-        } else {
-            out.push_str(raw);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// Rewrites imported local aliases in `source` to canonical `dep__item` mangled symbols.
-fn rewrite_imports_in_body(source: &str, pkg: &ResolvedPackage, graph: &PackageGraph) -> String {
+fn import_names(pkg: &ResolvedPackage, graph: &PackageGraph) -> BTreeMap<String, String> {
     let mut rewrites: BTreeMap<String, String> = BTreeMap::new();
     for imp in &pkg.imports {
         let Some(dep_alias) = imp.path.first() else {
@@ -214,200 +190,10 @@ fn rewrite_imports_in_body(source: &str, pkg: &ResolvedPackage, graph: &PackageG
             rewrites.insert(imp.alias.clone(), mangle_sym(target_name, &imp.item));
         }
     }
-    if rewrites.is_empty() {
-        return source.to_owned();
-    }
-    replace_identifiers(source, &rewrites, &BTreeSet::new())
-}
-
-/// Mangles every top-level public and private definition in a dependency package to `pkg__item`
-/// and strips `test` blocks from dependencies (keeping dependencies lean and collision-free).
-fn mangle_package_section(pkg_name: &str, source: &str, pkg: &ResolvedPackage) -> String {
-    let mut rewrites: BTreeMap<String, String> = BTreeMap::new();
-    for name in pkg.public_items.iter().chain(pkg.private_items.iter()) {
-        rewrites.insert(name.clone(), mangle_sym(pkg_name, name));
-    }
-    let no_tests = strip_dep_test_blocks(source);
-    // Do not rewrite field access `.name` (leading dot!) or string literals.
-    replace_identifiers(&no_tests, &rewrites, &pkg.public_items)
-}
-
-fn strip_dep_test_blocks(source: &str) -> String {
-    let mut out = String::new();
-    let mut skip_depth = 0i32;
-    let mut in_test = false;
-    for raw in source.lines() {
-        let trimmed = raw.trim_start();
-        if !in_test && trimmed.starts_with("test \"") {
-            in_test = true;
-            skip_depth = count_braces(raw);
-            if skip_depth <= 0 && raw.contains('}') {
-                in_test = false;
-            }
-            continue;
-        }
-        if in_test {
-            skip_depth += count_braces(raw);
-            if skip_depth <= 0 {
-                in_test = false;
-            }
-            continue;
-        }
-        out.push_str(raw);
-        out.push('\n');
-    }
-    out
-}
-
-fn count_braces(line: &str) -> i32 {
-    let mut delta = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for ch in line.chars() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-        } else if ch == '"' {
-            in_str = true;
-        } else if ch == '{' {
-            delta += 1;
-        } else if ch == '}' {
-            delta -= 1;
-        }
-    }
-    delta
+    rewrites
 }
 
 /// Canonical collision-free identifier for a package item.
 pub fn mangle_sym(pkg_name: &str, item_name: &str) -> String {
     format!("__pkg_{pkg_name}__{item_name}")
-}
-
-/// Token-aware identifier replacer that skips string literals, line comments, attributes,
-/// and `.field` / `.Variant` member accesses.
-fn replace_identifiers(
-    source: &str,
-    rewrites: &BTreeMap<String, String>,
-    _unused: &BTreeSet<String>,
-) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len() + 64);
-    let mut i = 0usize;
-    let mut prev_non_ws: u8 = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Line comment (`// ... \n`) — slice as UTF-8 to preserve multi-byte chars.
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&source[start..i]);
-            continue;
-        }
-        // Nested block comment (`/* ... */`) — slice as UTF-8.
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&source[start..i]);
-            continue;
-        }
-        // Raw string literal (`r"..."` or `r#"..."#`).
-        if b == b'r'
-            && prev_non_ws != b'.'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' {
-                let hashes = j - (i + 1);
-                let start = i;
-                i = j + 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let mut k = 0usize;
-                        while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
-                            k += 1;
-                        }
-                        if k == hashes {
-                            i += 1 + hashes;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                out.push_str(&source[start..i]);
-                prev_non_ws = b'"';
-                continue;
-            }
-        }
-        // Normal string literal (`"..."`) — slice as UTF-8 to preserve multi-byte chars.
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            let mut esc = false;
-            while i < bytes.len() {
-                let c = bytes[i];
-                i += 1;
-                if esc {
-                    esc = false;
-                } else if c == b'\\' {
-                    esc = true;
-                } else if c == b'"' {
-                    break;
-                }
-            }
-            out.push_str(&source[start..i]);
-            prev_non_ws = b'"';
-            continue;
-        }
-        // Identifier
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &source[start..i];
-            if prev_non_ws != b'.' && prev_non_ws != b'@' {
-                if let Some(repl) = rewrites.get(ident) {
-                    out.push_str(repl);
-                } else {
-                    out.push_str(ident);
-                }
-            } else {
-                out.push_str(ident);
-            }
-            prev_non_ws = bytes[i - 1];
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        if !ch.is_ascii_whitespace() {
-            prev_non_ws = b;
-        }
-        i += ch.len_utf8();
-    }
-    out
 }

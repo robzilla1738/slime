@@ -484,3 +484,108 @@ fn package_entry_must_be_in_the_locked_source_set() {
     assert_eq!(app.entry_source, source);
     assert_ne!(app.sha256, slime_pkg::hash_package_dir(&root).expect("hash"));
 }
+
+#[test]
+fn offline_vendor_upgrade_downgrade_and_cache_integrity() {
+    let ws = temp_ws("vendor");
+    let release = |root: &Path, version: &str, result: i32| {
+        let dir = root.join(".slime/vendor/math").join(version);
+        write_file(
+            &dir.join("slime.toml"),
+            &format!("[package]\nname = \"math\"\nversion = \"{version}\"\n"),
+        );
+        write_file(
+            &dir.join("src/lib.slime"),
+            &format!("pub fn answer() -> i32 {{ {result} }}\n"),
+        );
+    };
+    let pin = |root: &Path, version: &str| {
+        write_file(
+            &root.join("slime.toml"),
+            &format!(
+                "[package]\nname = \"client\"\n[dependencies]\nmath = {{ vendor = \"{version}\" }}\n"
+            ),
+        );
+        write_file(
+            &root.join("src/main.slime"),
+            "use math.answer\npub fn main() -> i32 { answer() }\n",
+        );
+    };
+    let build = |root: &Path, locked| compile_package(root, &CompilePkgOptions {
+        offline: true,
+        locked,
+        ..Default::default()
+    });
+    let client = ws.join("first/client");
+    let fresh = ws.join("second/client");
+    pin(&client, "1.0.0");
+    assert!(build(&client, false).is_err());
+    release(&client, "1.0.0", 1);
+    let original = build(&client, false).expect("initial install").lockfile;
+    original.save(&client.join("slime.lock")).expect("lock");
+    release(&client, "2.0.0", 2);
+    let verify = |root: &Path, wanted| {
+        let compiled = build(root, true).expect("locked offline rebuild");
+        let mut vm = Vm::new(&compiled.mir);
+        assert_eq!(vm.call_by_name("main", vec![]), Ok(Value::I32(wanted)));
+    };
+    verify(&client, 1);
+    pin(&client, "2.0.0");
+    assert!(build(&client, true).is_err());
+    let upgraded = build(&client, false).expect("upgrade").lockfile;
+    upgraded.save(&client.join("slime.lock")).expect("relock");
+    verify(&client, 2);
+    pin(&client, "1.0.0");
+    original.save(&client.join("slime.lock")).expect("restore lock");
+    verify(&client, 1);
+
+    pin(&fresh, "2.0.0");
+    upgraded.save(&fresh.join("slime.lock")).expect("copy lock");
+    assert!(build(&fresh, true).is_err());
+    release(&fresh, "2.0.0", 2);
+    verify(&fresh, 2);
+    release(&fresh, "2.0.0", 99);
+    let errors = build(&fresh, true).expect_err("modified source");
+    assert!(errors.iter().any(|d| d.message.contains("content hash mismatch")));
+}
+
+#[test]
+fn aliases_round_trip_and_diagnostics_use_original_offsets() {
+    use slime_diagnostics::SourceMap;
+    use slime_pkg::{compile_package_with_sources, parse_use_lines};
+
+    let ws = temp_ws("alias_offsets");
+    let app = ws.join("client");
+    write_file(&ws.join("math/slime.toml"), "[package]\nname = \"math\"\n");
+    write_file(
+        &ws.join("math/lib.slime"),
+        "pub fn twice(x: i32) -> i32 { x * 2 }\npub fn zero() -> i32 { 0 }\n",
+    );
+    write_file(
+        &app.join("slime.toml"),
+        "[package]\nname = \"client\"\n[dependencies]\nmath = \"../math\"\n",
+    );
+    let imports = "/*\nuse ghost.thing\n*/\nuse math.{\n    twice as d,\n}\nuse math.zero as z\n";
+    let formatted = slime_syntax::format_source(imports).expect("format aliases");
+    for text in [imports, &formatted] {
+        let names = parse_use_lines(text);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].alias, "d");
+        assert_eq!(names[1].alias, "z");
+    }
+    let source = format!("{imports}pub fn result() -> i32 {{ d(z()) + missing }}\n");
+    write_file(&app.join("lib.slime"), &source);
+    let mut map = SourceMap::new();
+    let errors = compile_package_with_sources(&app, &CompilePkgOptions::default(), &mut map)
+        .expect_err("unresolved name");
+    let span = errors.iter()
+        .find(|e| e.message.contains("missing"))
+        .and_then(|e| e.primary_span())
+        .unwrap_or_else(|| panic!("missing diagnostic: {errors:?}"));
+    let file = map.get(span.file).expect("registered source");
+    assert_eq!(file.name(), "client/lib.slime");
+    assert_eq!(file.source(), source);
+    assert_eq!(&source[span.start as usize..span.end as usize], "missing");
+    write_file(&app.join("lib.slime"), &source.replace("missing", "1"));
+    compile_package(&app, &CompilePkgOptions::default()).expect("corrected program");
+}

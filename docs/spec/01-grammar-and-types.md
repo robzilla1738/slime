@@ -45,7 +45,7 @@ Design notes:
   - Optional type suffix: `i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`.
   - Unsuffixed integer literals infer their type from context and default to `i32` when unconstrained.
   - After inference, a literal outside the type’s range produces `E0319`. A directly applied minus sign participates in this check. For example, `-128i8` is valid and `128i8` is out of range.
-  - The current compiler represents `isize` and `usize` with 32-bit values even on 64-bit hosts. See the [safety report](../v0.3-safety.md) for this limitation.
+  - Literal bounds for `isize` and `usize` follow the build target. A native program may use `4294967296usize`. A WASM32 build rejects it with E0319. Fixed array lengths must fit in `u32` on both targets (E0320).
   - An integer literal followed by `..` or `.IDENT` is **not** a float literal (`0..10` lexes as `INT_LIT(0)`, `..`, `INT_LIT(10)`; `10.abs()` lexes as `INT_LIT(10)`, `.`, `IDENT(abs)`).
 - **Float literals (`FLOAT_LIT`)**:
   - `[0-9][0-9_]* '.' [0-9][0-9_]* ([eE][+-]?[0-9][0-9_]*)? ('f32' | 'f64')?`
@@ -386,7 +386,7 @@ For scalar `f32` and `f64`, all operands of a math function have the same precis
 ### 3.4 Numeric Conversions & Checked Overflow
 - **No implicit numeric widening or narrowing.** `i32` and `u32`, or `i32` and `f32`, never mix implicitly.
 - **Explicit conversion methods:**
-  - Lossless widening / IEEE float conversions: `.to_i64()`, `.to_u64()`, `.to_f32()`, `.to_f64()`, `.to_usize()`.
+  - Integer conversions such as `.to_i32()`, `.to_u32()`, `.to_i64()`, `.to_u64()` and `.to_usize()` trap with `IntegerOverflow` when the destination cannot represent the value. Integer-to-float conversions `.to_f32()` and `.to_f64()` round directly to the requested IEEE format.
   - Checked narrowing: `i32.try_from(x) -> Option<i32>`, `u8.try_from(x) -> Option<u8>`.
   - Explicit lossy/truncating conversions: `.trunc_i32()`, `.round_i32()`, `.clamp_u8()`, `.wrap_u8()`.
 - **Checked arithmetic everywhere:**

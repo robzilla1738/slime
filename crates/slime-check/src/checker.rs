@@ -3536,23 +3536,27 @@ impl<'a> Checker<'a> {
             let Some(raw_ty) = g_vars.get(i) else {
                 continue;
             };
-            let concrete = self.tctx.resolve(raw_ty);
+            let concrete = self.tctx.zonk(raw_ty, true);
             if matches!(concrete, Ty::Error | Ty::Never | Ty::Infer(_)) {
                 continue;
             }
             for (tid_opt, trait_name, bound_span) in bounds {
-                let Some(tid) = tid_opt else {
+                let builtin_ord = tid_opt.is_none() && trait_name == "Ord";
+                if tid_opt.is_none() && !builtin_ord {
                     continue;
-                };
+                }
                 let satisfied = match &concrete {
-                    Ty::Named(target_def, _) => self
-                        .hir
-                        .trait_impls_by_pair
-                        .contains_key(&(*target_def, *tid)),
                     Ty::TypeParam(tp_idx, _) => self
                         .active_type_param_bounds
                         .get(tp_idx)
-                        .is_some_and(|bs| bs.iter().any(|(bt, _, _)| *bt == Some(*tid))),
+                        .is_some_and(|bounds| bounds.iter().any(|(id, name, _)| {
+                            id == tid_opt && name == trait_name
+                        })),
+                    // NaN means a floating-point key does not define a total order.
+                    _ if builtin_ord => matches!(concrete, Ty::Int(_) | Ty::Bool),
+                    Ty::Named(target_def, _) => tid_opt.is_some_and(|tid| {
+                        self.hir.trait_impls_by_pair.contains_key(&(*target_def, tid))
+                    }),
                     Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Str => matches!(
                         trait_name.as_str(),
                         "Ord" | "Eq" | "Copy" | "Clone" | "Hash" | "Default"
@@ -3568,7 +3572,11 @@ impl<'a> Checker<'a> {
                         .with_code("E0318")
                         .with_primary(call_span, format!("`{ty_disp}` does not implement `{trait_name}`"))
                         .with_secondary(*bound_span, format!("bound `{trait_name}` required here"))
-                        .with_help(format!("implement `impl {trait_name} for {ty_disp} {{ ... }}`")),
+                        .with_help(if builtin_ord {
+                            "use an integer or bool key with a total order, or propagate the Ord bound".to_owned()
+                        } else {
+                            format!("implement `impl {trait_name} for {ty_disp} {{ ... }}`")
+                        }),
                     );
                 }
             }

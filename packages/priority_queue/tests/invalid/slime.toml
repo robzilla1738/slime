@@ -1,0 +1,10 @@
+[package]
+name = "invalid_priority_queue_calls"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+priority_queue = { path = "../.." }
+
+[lib]
+path = "src/lib.slime"

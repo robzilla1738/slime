@@ -1,0 +1,250 @@
+//! Indexed min-heap over caller-owned storage. A node can occur at most once.
+//! Initialize positions and size to zero. Positions are one-based so zero
+//! means absent. Keys remain readable after extraction.
+
+@copy
+pub enum QueueError {
+    InvalidStorage,
+    InvalidNode,
+    Full,
+    Empty,
+    IncreasedKey,
+}
+
+@no_alloc
+fn precedes<T: Ord>(keys: [T], a: usize, b: usize) -> bool {
+    keys[a] < keys[b] || (keys[a] == keys[b] && a < b)
+}
+
+/// Insert or decrease a node's priority in O(log n). Reject increases
+/// before changing either the key or the heap.
+@no_alloc
+pub fn decrease<T: Ord>(mut heap: [usize], mut positions: [usize], mut keys: [T], mut size: usize, node: usize, key: T) -> Result<usize, QueueError> {
+    if keys.len() != positions.len() || size > heap.len() {
+        return Err(.InvalidStorage)
+    }
+    if node >= keys.len() {
+        return Err(.InvalidNode)
+    }
+    let slot = positions[node]
+    let mut i = size
+    if slot == 0usize {
+        if size == heap.len() {
+            return Err(.Full)
+        }
+        size += 1usize
+    } else {
+        if slot > size || heap[slot - 1usize] != node {
+            return Err(.InvalidStorage)
+        }
+        if keys[node] < key {
+            return Err(.IncreasedKey)
+        }
+        i = slot - 1usize
+    }
+    keys[node] = key
+    while i > 0usize {
+        let parent = (i - 1usize) / 2usize
+        let other = heap[parent]
+        if !precedes(keys, node, other) {
+            break
+        }
+        heap[i] = other
+        positions[other] = i + 1usize
+        i = parent
+    }
+    heap[i] = node
+    positions[node] = i + 1usize
+    Ok(node)
+}
+
+/// Extract the lowest priority, breaking ties by lowest node ID.
+@no_alloc
+pub fn pop_min<T: Ord>(mut heap: [usize], mut positions: [usize], keys: [T], mut size: usize) -> Result<usize, QueueError> {
+    if keys.len() != positions.len() || size > heap.len() {
+        return Err(.InvalidStorage)
+    }
+    if size == 0usize {
+        return Err(.Empty)
+    }
+    let top = heap[0]
+    positions[top] = 0usize
+    size -= 1usize
+    if size == 0usize {
+        return Ok(top)
+    }
+    let last = heap[size]
+    let mut i = 0usize
+    while i < size / 2usize {
+        let mut child = i * 2usize + 1usize
+        let right = child + 1usize
+        if right < size && precedes(keys, heap[right], heap[child]) {
+            child = right
+        }
+        let other = heap[child]
+        if !precedes(keys, other, last) {
+            break
+        }
+        heap[i] = other
+        positions[other] = i + 1usize
+        i = child
+    }
+    heap[i] = last
+    positions[last] = i + 1usize
+    Ok(top)
+}
+
+test "decrease moves existing nodes, ties select lowest ID" {
+    let mut heap = [0usize; 4]
+    let mut positions = [0usize; 4]
+    let mut keys = [0i64; 4]
+    let mut size = 0usize
+    assert decrease(mut heap, mut positions, mut keys, mut size, 3usize, 8i64) == Ok(3usize)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 1usize, 8i64) == Ok(1usize)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 0usize, 9i64) == Ok(0usize)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 2usize, 10i64) == Ok(2usize)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 2usize, 4i64) == Ok(2usize)
+    assert size == 4usize
+    assert pop_min(mut heap, mut positions, keys, mut size) == Ok(2usize)
+    assert pop_min(mut heap, mut positions, keys, mut size) == Ok(1usize)
+    assert pop_min(mut heap, mut positions, keys, mut size) == Ok(3usize)
+    assert pop_min(mut heap, mut positions, keys, mut size) == Ok(0usize)
+    assert size == 0usize
+}
+
+test "unsigned priorities and rejected operations preserve contents" {
+    let mut heap = [0usize; 1]
+    let mut positions = [0usize; 2]
+    let mut keys = [0u32; 2]
+    let mut size = 0usize
+    assert pop_min(mut heap, mut positions, keys, mut size) == Err(.Empty)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 1usize, 3u32) == Ok(1usize)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 0usize, 4u32) == Err(.Full)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 1usize, 4u32) == Err(.IncreasedKey)
+    assert decrease(mut heap, mut positions, mut keys, mut size, 2usize, 5u32) == Err(.InvalidNode)
+    assert size == 1usize
+    assert keys[1] == 3u32
+    assert pop_min(mut heap, mut positions, keys, mut size) == Ok(1usize)
+}
+
+@copy
+pub struct PathSummary {
+    pub checksum: i64,
+    pub reachable: u32,
+    pub unreachable: u32,
+    pub overflow_detected: bool,
+}
+
+@copy
+pub enum PathError {
+    InvalidSource,
+    InvalidStorage,
+    InvalidEdges,
+    NegativeWeight,
+    QueueInvariant,
+}
+
+/// Compressed sparse row graph. Distances use -1 for unreachable so even
+/// the largest legal i64 distance can be represented without ambiguity.
+@no_alloc
+pub fn shortest_paths(offsets: [usize], targets: [usize], weights: [i64], source: usize,
+                      mut heap: [usize], mut positions: [usize], mut distances: [i64]) -> Result<PathSummary, PathError> {
+    let n = distances.len()
+    if source >= n {
+        return Err(.InvalidSource)
+    }
+    if positions.len() != n || heap.len() < n {
+        return Err(.InvalidStorage)
+    }
+    if offsets.len() != n + 1usize || targets.len() != weights.len() {
+        return Err(.InvalidEdges)
+    }
+    if offsets[0] != 0usize || offsets[n] != targets.len() {
+        return Err(.InvalidEdges)
+    }
+    let mut i = 0usize
+    while i < n {
+        if offsets[i] > offsets[i + 1usize] {
+            return Err(.InvalidEdges)
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < targets.len() {
+        if targets[i] >= n {
+            return Err(.InvalidEdges)
+        }
+        if weights[i] < 0i64 {
+            return Err(.NegativeWeight)
+        }
+        i += 1usize
+    }
+    i = 0usize
+    while i < n {
+        positions[i] = 0usize
+        distances[i] = -1i64
+        i += 1usize
+    }
+    let mut size = 0usize
+    match decrease(mut heap, mut positions, mut distances, mut size, source, 0i64) {
+        Err(_) => return Err(.QueueInvariant),
+        Ok(_) => {},
+    }
+    let mut overflow = false
+    while size > 0usize {
+        let node = match pop_min(mut heap, mut positions, distances, mut size) {
+            Err(_) => return Err(.QueueInvariant),
+            Ok(id) => id,
+        }
+        let d = distances[node]
+        let mut edge = offsets[node]
+        while edge < offsets[node + 1usize] {
+            let to = targets[edge]
+            let weight = weights[edge]
+            if d > 9223372036854775807i64 - weight {
+                overflow = true
+            } else {
+                let candidate = d + weight
+                if distances[to] < 0i64 || candidate < distances[to] {
+                    match decrease(mut heap, mut positions, mut distances, mut size, to, candidate) {
+                        Err(_) => return Err(.QueueInvariant),
+                        Ok(_) => {},
+                    }
+                }
+            }
+            edge += 1usize
+        }
+    }
+    let mut hash = 0i64
+    let mut reached = 0u32
+    i = 0usize
+    while i < n {
+        let mut value = distances[i]
+        if value < 0i64 {
+            value = (i.to_i64() + 1i64) * 1000003i64
+        } else {
+            reached += 1u32
+        }
+        hash = hash.wrapping_mul(31i64).wrapping_add(value)
+        i += 1usize
+    }
+    Ok(PathSummary { checksum: hash, reachable: reached, unreachable: n.to_u32() - reached, overflow_detected: overflow })
+}
+
+test "overflow edges cannot turn unreachable nodes into short paths" {
+    let mut heap = [0usize; 3]
+    let mut positions = [0usize; 3]
+    let mut distances = [0i64; 3]
+    let offsets = [0usize, 1usize, 2usize, 2usize]
+    let targets = [1usize, 2usize]
+    let summary = shortest_paths(offsets, targets, [9223372036854775807i64, 1i64], 0usize, mut heap, mut positions, mut distances)?
+    assert summary.overflow_detected
+    assert summary.reachable == 2u32
+    assert summary.unreachable == 1u32
+    assert distances[1] == 9223372036854775807i64
+    assert distances[2] == -1i64
+    match shortest_paths(offsets, targets, [-1i64, 2i64], 0usize, mut heap, mut positions, mut distances) {
+        Err(error) => { assert error == .NegativeWeight },
+        Ok(_) => { assert false },
+    }
+}
