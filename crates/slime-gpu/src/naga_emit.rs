@@ -557,6 +557,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         h
     }
 
+    // Give equality predicates their own SSA name at the point of evaluation.
+    // Inlining a parenthesized equality into an if condition otherwise emits
+    // redundant parentheses, rejected by strict DXC builds.
+    fn lower_condition(&mut self, cond: &GpuExpr, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
+        let value = self.lower_expr_val(cond, block)?;
+        if matches!(self.func.expressions[value], Expression::Binary { op: BinaryOperator::Equal, .. }) {
+            self.func.named_expressions.insert(value, format!("predicate_{}", value.index()));
+        }
+        Ok(value)
+    }
+
     fn append_no_emit(&mut self, expr: Expression) -> Handle<Expression> {
         self.func.expressions.append(expr, Span::UNDEFINED)
     }
@@ -798,7 +809,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     then_body,
                     else_body,
                 } => {
-                    let cond_h = self.lower_expr_val(cond, block)?;
+                    let cond_h = self.lower_condition(cond, block)?;
                     let mut accept = Block::new();
                     self.lower_stmts(then_body, &mut accept)?;
                     let mut reject = Block::new();
@@ -836,7 +847,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         self.lower_stmts(std::slice::from_ref(i.as_ref()), block)?;
                     }
                     let mut nbody = Block::new();
-                    let cond_h = self.lower_expr_val(cond, &mut nbody)?;
+                    let cond_h = self.lower_condition(cond, &mut nbody)?;
                     let mut break_block = Block::new();
                     break_block.push(Statement::Break, Span::UNDEFINED);
                     nbody.push(

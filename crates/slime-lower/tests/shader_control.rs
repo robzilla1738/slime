@@ -54,3 +54,18 @@ fn tint() -> @location(0) vec4 {
         "{errors:?}"
     );
 }
+
+#[test]
+fn equality_branches_emit_named_predicates_for_strict_hlsl() {
+    let src = include_str!("../../../tools/slimefall/shaders/20_break_in_if.slime");
+    let module = compile_to_gpu("conditional_break", src).expect("GPU lowering");
+    let bundle = compile_gpu_module(
+        &module,
+        &BackendLimits::default(),
+        &CompileOptions::default(),
+    )
+    .expect("shader validation");
+    let hlsl = bundle.shaders.hlsl;
+    assert!(hlsl.contains(" == 2u"), "{hlsl}");
+    assert!(hlsl.contains("if (predicate_"), "{hlsl}");
+}
