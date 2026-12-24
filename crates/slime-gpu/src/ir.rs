@@ -99,6 +99,35 @@ pub enum GpuType {
     },
     /// Named `@copy` struct.
     Struct(GpuStructId),
+    /// Sampled texture (legal only as the type of a [`GpuAddressSpace::Handle`] global).
+    Texture(GpuTextureKind),
+    /// Texture sampler (legal only as the type of a [`GpuAddressSpace::Handle`] global).
+    Sampler {
+        /// Depth-comparison sampler.
+        comparison: bool,
+    },
+}
+
+/// Shapes of texture a shader can sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuTextureKind {
+    /// `texture_2d<f32>`
+    Float2d,
+    /// `texture_cube<f32>`
+    FloatCube,
+    /// `texture_depth_2d`
+    Depth2d,
+}
+
+/// How a [`GpuExpr::Sample`] chooses its mip level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuSampleMode {
+    /// From screen-space derivatives (fragment stage only). `args = [coord]`.
+    Auto,
+    /// Explicit level. `args = [coord, level]`.
+    Level,
+    /// Depth comparison at level 0, yielding `f32`. `args = [coord, reference]`.
+    Compare,
 }
 
 impl GpuType {
@@ -325,6 +354,8 @@ pub enum GpuAddressSpace {
     StorageRead,
     /// Read-write `@storage(read_write)` buffer (`std430` layout rules).
     StorageReadWrite,
+    /// Texture or sampler handle.
+    Handle,
 }
 
 /// Module-level resource binding (`@uniform` or `@storage` SoA column view).
@@ -493,6 +524,20 @@ pub enum GpuMathFn {
     Ceil,
     /// `round(x)`
     Round,
+    /// `fract(x)`
+    Fract,
+    /// `sign(x)`
+    Sign,
+    /// `reflect(incident, normal)`
+    Reflect,
+    /// `inverseSqrt(x)`
+    InverseSqrt,
+    /// `dpdx(x)` (fragment stage only)
+    Dpdx,
+    /// `dpdy(x)` (fragment stage only)
+    Dpdy,
+    /// `fwidth(x)` (fragment stage only)
+    Fwidth,
 }
 
 /// Pure GPU expression tree node.
@@ -582,6 +627,17 @@ pub enum GpuExpr {
         /// Intrinsic function.
         func: GpuMathFn,
         /// Arguments.
+        args: Vec<GpuExpr>,
+    },
+    /// Texture sample.
+    Sample {
+        /// Texture global.
+        texture: GpuGlobalId,
+        /// Sampler global.
+        sampler: GpuGlobalId,
+        /// Level selection; decides what `args` holds.
+        mode: GpuSampleMode,
+        /// Coordinate, then level or depth reference.
         args: Vec<GpuExpr>,
     },
     /// Call to a pure helper [`GpuFunction`] in the same module.
@@ -717,6 +773,8 @@ pub enum GpuStmt {
     Break,
     /// Jump to innermost loop's continuing block.
     Continue,
+    /// Discard the current fragment.
+    Discard,
     /// Return from the current function.
     Return(Option<GpuExpr>),
     /// Side-effect/discarded expression (e.g. void helper call).

@@ -108,6 +108,10 @@ fn compute_type_layout_inner(
             GpuErrorKind::Layout,
             "unit type `()` has no GPU buffer layout",
         )),
+        GpuType::Texture(_) | GpuType::Sampler { .. } => Err(GpuError::new(
+            GpuErrorKind::Layout,
+            "textures and samplers have no buffer layout",
+        )),
         GpuType::Scalar(_) => Ok(TypeLayout {
             size: Some(4),
             align: 4,
@@ -556,6 +560,7 @@ fn collect_globals_expr(expr: &GpuExpr, out: &mut HashSet<GpuGlobalId>) {
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
         | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. }
         | GpuExpr::Call { args, .. } => {
             for a in args {
                 collect_globals_expr(a, out);
@@ -635,7 +640,7 @@ fn collect_globals_stmts(stmts: &[GpuStmt], out: &mut HashSet<GpuGlobalId>) {
                 collect_globals_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_globals_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
@@ -651,7 +656,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 collect_callees_expr(a, out);
             }
@@ -731,7 +737,7 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
@@ -796,6 +802,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     struct_layout,
                 });
             }
+            GpuAddressSpace::Handle => {}
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
                 let elem_ty = match &g.ty {
                     GpuType::RuntimeArray { elem } => elem.as_ref(),

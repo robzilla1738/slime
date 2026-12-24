@@ -128,7 +128,8 @@ pub fn compile_package(
     }
 
     let linked_source = linked_sections.join("\n\n");
-    let (hir, check) = compile_source(&linked_source)?;
+    let located = |diags: Vec<Diagnostic>| locate_diagnostics(&linked_source, diags);
+    let (hir, check) = compile_source(&linked_source).map_err(located)?;
     let root_pkg = &graph.packages[&graph.root_name];
     let targets = [options.target];
     interfaces
@@ -143,14 +144,15 @@ pub fn compile_package(
             )
         });
 
-    let mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)?;
+    let mir = lower_to_mir_with_profile(&graph.root_name, &hir, &check, options.profile)
+        .map_err(located)?;
     let has_gpu = hir.fns.values().any(|f| f.attrs.gpu_stage.is_some());
     let gpu = if has_gpu {
-        Some(lower_to_gpu(&graph.root_name, &hir, &check)?)
+        Some(lower_to_gpu(&graph.root_name, &hir, &check).map_err(located)?)
     } else {
         None
     };
-    let interop = lower_to_interop(&graph.root_name, &hir, &check)?;
+    let interop = lower_to_interop(&graph.root_name, &hir, &check).map_err(located)?;
 
     Ok(CompiledPackage {
         graph,
@@ -185,6 +187,34 @@ pub fn compile_workspace(
 }
 
 /// Removes `use ...` declaration lines (already parsed & verified by [`resolve_package_graph`]).
+/// Where byte `offset` of a linked package source came from: `package:line` and the line's text.
+///
+/// Sections keep their package's line numbering, because linking rewrites names but never lines.
+pub fn locate_in_linked(linked: &str, offset: usize) -> Option<(String, String)> {
+    let before = linked.get(..offset)?;
+    let head = before.rfind("// === package `")?;
+    let name = before[head..].split('`').nth(1)?;
+    let line = before[head..].matches('\n').count();
+    let start = before.rfind('\n').map_or(0, |i| i + 1);
+    let text = linked[start..].lines().next().unwrap_or("").trim();
+    Some((format!("{name}:{line}"), text.to_owned()))
+}
+
+/// Puts each diagnostic's package, line and source text into its message: spans point into the
+/// linked source, which the caller never sees when compilation fails.
+fn locate_diagnostics(linked: &str, diags: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diags
+        .into_iter()
+        .map(|mut d| {
+            let at = d.labels.first().and_then(|l| locate_in_linked(linked, l.span.start as usize));
+            if let Some((place, text)) = at {
+                d.message = format!("{place}: {}\n    | {text}", d.message);
+            }
+            d
+        })
+        .collect()
+}
+
 fn strip_use_lines(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     for raw in source.lines() {

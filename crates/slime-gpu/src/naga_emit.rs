@@ -6,9 +6,10 @@ use std::num::NonZeroU32;
 
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{
-    AddressSpace, ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, EntryPoint,
-    Expression, Function, FunctionArgument, FunctionResult, GlobalVariable, Handle, Interpolation,
-    Literal, LocalVariable, MathFunction, Module, Range, ResourceBinding, Sampling, Scalar,
+    AddressSpace, ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, DerivativeAxis,
+    DerivativeControl, EntryPoint, Expression, Function, FunctionArgument, FunctionResult,
+    GlobalVariable, Handle, ImageClass, ImageDimension, Interpolation, Literal, LocalVariable,
+    MathFunction, Module, Range, ResourceBinding, SampleLevel, Sampling, Scalar, ScalarKind,
     ShaderStage, Span, Statement, StorageAccess, StructMember, SwizzleComponent, Type, TypeInner,
     UnaryOperator, VectorSize,
 };
@@ -17,7 +18,8 @@ use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId,
     GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuPlace, GpuPlaceProj, GpuPlaceRoot,
-    GpuScalar, GpuStage, GpuStmt, GpuStructId, GpuType, GpuUnaryOp, GpuVecSize,
+    GpuSampleMode, GpuScalar, GpuStage, GpuStmt, GpuStructId, GpuTextureKind, GpuType,
+    GpuUnaryOp, GpuVecSize,
 };
 use crate::layout::{compute_struct_layout, compute_type_layout, LayoutRule};
 
@@ -228,6 +230,29 @@ impl<'a> NagaLowerer<'a> {
                 ))
             }
             GpuType::Struct(sid) => self.intern_struct(*sid, layout_rule),
+            GpuType::Texture(kind) => {
+                let (dim, class) = match kind {
+                    GpuTextureKind::Float2d => (
+                        ImageDimension::D2,
+                        ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
+                    ),
+                    GpuTextureKind::FloatCube => (
+                        ImageDimension::Cube,
+                        ImageClass::Sampled { kind: ScalarKind::Float, multi: false },
+                    ),
+                    GpuTextureKind::Depth2d => {
+                        (ImageDimension::D2, ImageClass::Depth { multi: false })
+                    }
+                };
+                Ok(self.naga.types.insert(
+                    Type { name: None, inner: TypeInner::Image { dim, arrayed: false, class } },
+                    Span::UNDEFINED,
+                ))
+            }
+            GpuType::Sampler { comparison } => Ok(self.naga.types.insert(
+                Type { name: None, inner: TypeInner::Sampler { comparison: *comparison } },
+                Span::UNDEFINED,
+            )),
         }
     }
 
@@ -376,6 +401,7 @@ impl<'a> NagaLowerer<'a> {
                     },
                     LayoutRule::Std430,
                 ),
+                GpuAddressSpace::Handle => (AddressSpace::Handle, LayoutRule::Std430),
             };
             let ty = self.intern_type(&g.ty, Some(rule))?;
             let h = self.naga.global_variables.append(
@@ -727,6 +753,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     })?,
                 ),
             },
+            GpuExpr::Sample { mode, .. } => Ok(match mode {
+                GpuSampleMode::Compare => GpuType::f32(),
+                GpuSampleMode::Auto | GpuSampleMode::Level => GpuType::vec4(),
+            }),
             GpuExpr::Call { func, .. } => self
                 .lowerer
                 .src
@@ -853,6 +883,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 GpuStmt::Break => block.push(Statement::Break, Span::UNDEFINED),
                 GpuStmt::Continue => block.push(Statement::Continue, Span::UNDEFINED),
+                GpuStmt::Discard => block.push(Statement::Kill, Span::UNDEFINED),
                 GpuStmt::Return(opt_expr) => {
                     let value = match opt_expr {
                         Some(e) => Some(self.lower_expr_val(e, block)?),
@@ -1227,6 +1258,19 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         )
                     })
                 };
+                let derivative = match func {
+                    GpuMathFn::Dpdx => Some(DerivativeAxis::X),
+                    GpuMathFn::Dpdy => Some(DerivativeAxis::Y),
+                    GpuMathFn::Fwidth => Some(DerivativeAxis::Width),
+                    _ => None,
+                };
+                if let Some(axis) = derivative {
+                    let expr = pick(0)?;
+                    return Ok(self.emit_expr(
+                        block,
+                        Expression::Derivative { axis, ctrl: DerivativeControl::None, expr },
+                    ));
+                }
                 let (fun, arg, arg1, arg2, arg3) = match func {
                     GpuMathFn::Min => (MathFunction::Min, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Max => (MathFunction::Max, pick(0)?, Some(pick(1)?), None, None),
@@ -1272,6 +1316,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Floor => (MathFunction::Floor, pick(0)?, None, None, None),
                     GpuMathFn::Ceil => (MathFunction::Ceil, pick(0)?, None, None, None),
                     GpuMathFn::Round => (MathFunction::Round, pick(0)?, None, None, None),
+                    GpuMathFn::Fract => (MathFunction::Fract, pick(0)?, None, None, None),
+                    GpuMathFn::Sign => (MathFunction::Sign, pick(0)?, None, None, None),
+                    GpuMathFn::Reflect => {
+                        (MathFunction::Reflect, pick(0)?, Some(pick(1)?), None, None)
+                    }
+                    GpuMathFn::InverseSqrt => {
+                        (MathFunction::InverseSqrt, pick(0)?, None, None, None)
+                    }
+                    GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth => {
+                        unreachable!("derivatives are emitted above")
+                    }
                 };
                 Ok(self.emit_expr(
                     block,
@@ -1281,6 +1336,55 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         arg1,
                         arg2,
                         arg3,
+                    },
+                ))
+            }
+            GpuExpr::Sample { texture, sampler, mode, args } => {
+                let missing = |what: &str| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("texture sample is missing its {what}"),
+                    )
+                };
+                let coord = args.first().ok_or_else(|| missing("coordinate"))?;
+                let extra = args.get(1);
+                if extra.is_none() && *mode != GpuSampleMode::Auto {
+                    return Err(missing("level or depth reference"));
+                }
+                let image = *self
+                    .lowerer
+                    .global_handles
+                    .get(texture.0 as usize)
+                    .ok_or_else(|| missing("texture"))?;
+                let smp = *self
+                    .lowerer
+                    .global_handles
+                    .get(sampler.0 as usize)
+                    .ok_or_else(|| missing("sampler"))?;
+                let coordinate = self.lower_expr_val(coord, block)?;
+                let extra_h = match extra {
+                    Some(e) => Some(self.lower_expr_val(e, block)?),
+                    None => None,
+                };
+                let image = self.append_no_emit(Expression::GlobalVariable(image));
+                let sampler = self.append_no_emit(Expression::GlobalVariable(smp));
+                let (level, depth_ref) = match (mode, extra_h) {
+                    (GpuSampleMode::Level, Some(l)) => (SampleLevel::Exact(l), None),
+                    (GpuSampleMode::Compare, r) => (SampleLevel::Zero, r),
+                    _ => (SampleLevel::Auto, None),
+                };
+                Ok(self.emit_expr(
+                    block,
+                    Expression::ImageSample {
+                        image,
+                        sampler,
+                        gather: None,
+                        coordinate,
+                        array_index: None,
+                        offset: None,
+                        level,
+                        depth_ref,
                     },
                 ))
             }
@@ -1365,7 +1469,7 @@ fn collect_callees(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees(body, out);
             }
             GpuStmt::Return(Some(e)) | GpuStmt::Expr(e) => collect_callees_expr(e, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }
@@ -1381,7 +1485,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 collect_callees_expr(a, out);
             }

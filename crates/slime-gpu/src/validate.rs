@@ -94,6 +94,18 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
     let mut storage_count = 0usize;
 
     for g in &module.globals {
+        if g.space == GpuAddressSpace::Handle {
+            // Several textures may share a slot as long as no entry point uses two of them;
+            // Naga checks that per entry point.
+            if !matches!(g.ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &g.name,
+                    "handle binding must be a texture or a sampler",
+                ));
+            }
+            continue;
+        }
         if let Some(prev) = seen_bindings.insert((g.group, g.binding), g.name.as_str()) {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
@@ -116,6 +128,7 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 }
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
             }
+            GpuAddressSpace::Handle => {}
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
                 storage_count += 1;
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
@@ -489,7 +502,7 @@ fn validate_stmts(
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => {
                 validate_expr(module, func, expr)?;
             }
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
     Ok(())
@@ -536,7 +549,8 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 validate_expr(module, func, a)?;
             }
@@ -586,7 +600,8 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
             for a in args {
                 direct_callees_expr(a, out);
             }
@@ -666,7 +681,7 @@ fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 direct_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => direct_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
         }
     }
 }

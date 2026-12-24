@@ -145,6 +145,16 @@ fn compile_verified_mir_with_profile(
     Ok(mir)
 }
 
+/// A MIR verification message with the function and source line it is about.
+fn located_mir(linked: &str, d: &slime_mir::MirDiagnostic) -> String {
+    match slime_pkg::locate_in_linked(linked, d.span.start as usize) {
+        Some((place, text)) if d.span.end > d.span.start => {
+            format!("{place}: {}\n    | {text}", d.message)
+        }
+        _ => d.message.clone(),
+    }
+}
+
 fn resolve_package_dir(input: &str) -> Option<PathBuf> {
     let p = Path::new(input);
     if p.is_dir() && p.join("slime.toml").is_file() {
@@ -760,7 +770,7 @@ pub fn cmd_test(
         if let Err(m_diags) = verify_all(&mut mir) {
             let mut msg = String::from("MIR verification failed:\n");
             for d in &m_diags {
-                let _ = writeln!(msg, "  - {}", d.message);
+                let _ = writeln!(msg, "  - {}", located_mir(&pkg.linked_source, d));
             }
             return Err(msg);
         }
@@ -958,7 +968,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             if let Err(m_diags) = verify_all(&mut m) {
                 let mut msg = String::from("MIR verification failed:\n");
                 for d in &m_diags {
-                    let _ = writeln!(msg, "  - {}", d.message);
+                    let _ = writeln!(msg, "  - {}", located_mir(&pkg.linked_source, d));
                 }
                 return Err(msg);
             }

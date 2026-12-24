@@ -10,7 +10,9 @@ mod lockfile;
 mod manifest;
 mod toml;
 
-pub use compile::{compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};
+pub use compile::{
+    compile_package, compile_workspace, locate_in_linked, mangle_sym, CompilePkgOptions, CompiledPackage,
+};
 pub use graph::{
     find_shortest_cycle, parse_use_lines, resolve_package_graph, scan_top_level_visibility,
     ImportDecl, PackageGraph, ResolvedPackage,
