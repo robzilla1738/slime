@@ -151,8 +151,17 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
         let base_depth = self.frames.len();
+        let first_temp = self.next_temp_id;
         self.push_frame(func_id, args, None, BlockId(0), true)?;
-        self.run_until_depth(base_depth, caps, tracer)
+        let result = self.run_until_depth(base_depth, caps, tracer);
+        if result.is_err() {
+            // A trap bypasses Return and callback writeback. Discard this
+            // invocation's frames and scratch cells, preserving the caller's
+            // references, cumulative step budget and observable writes.
+            self.frames.truncate(base_depth);
+            self.temp_cells.retain(|&id, _| id < first_temp);
+        }
+        result
     }
 
     /// Calls `func_id` passing `first` via a temporary mutable reference (`mut` param),
@@ -172,9 +181,9 @@ impl<'m> Vm<'m> {
             steps: Vec::new(),
         }));
         args.append(&mut rest);
-        let ret = self.call(func_id, args, caps, tracer)?;
+        let result = self.call(func_id, args, caps, tracer);
         let updated = self.take_temp(tid);
-        Ok((updated, ret))
+        result.map(|ret| (updated, ret))
     }
 
     fn push_frame(
@@ -1953,4 +1962,55 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::U32ToBool, Value::U32(x)) => Value::Bool(x != 0),
         _ => return Err(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_mir::{verify_all, Function};
+
+    #[test]
+    fn callback_trap_reclaims_row_and_mutable_argument_scratch() {
+        let span = Span::synthetic();
+        let mut m = Module::new("trap_scratch");
+        let elem = m.add_table_type("ints", Type::I32);
+        let mut fail = Function::new("fail", Type::Bool, span);
+        let reference = Type::Ref { mutable: true, inner: Box::new(Type::I32) };
+        fail.add_param("row", reference.clone(), false, span);
+        let entry = fail.add_block();
+        fail.block_mut(entry).set_term(Terminator::Trap { code: TrapCode::Panic, span });
+        let callback = m.add_function(fail);
+
+        let mut outer = Function::new("outer", Type::Unit, span);
+        outer.add_param("state", reference, false, span);
+        let rows = outer.add_param("rows", Type::Table(elem), true, span);
+        let entry = outer.add_block();
+        outer.block_mut(entry).push(Statement::TableRetainMut {
+            table: Place::local(rows),
+            callback,
+            extra_args: vec![],
+            span,
+        });
+        outer.block_mut(entry).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span,
+        });
+        let id = m.add_function(outer);
+        verify_all(&mut m).expect("verify");
+        let mut vm = Vm::new(&m);
+        let saved = vm.alloc_temp(Value::I32(99));
+        let mut table = TableInstance::new(0, None, vec![("value".into(), Type::I32)], 1);
+        table.insert(Value::I32(7)).expect("insert");
+        for _ in 0..4 {
+            let before = vm.steps;
+            let result = vm.call_with_mut_first(
+                id, Value::I32(0), vec![Value::Table(table.clone())], &mut NullCapabilities, None,
+            );
+            assert!(matches!(result, Err(VmError::Trap { code: TrapCode::Panic, .. })));
+            assert!(vm.steps > before);
+            assert!(vm.frames.is_empty());
+            assert_eq!(vm.temp_cells.len(), 1);
+            assert_eq!(vm.temp_cells.get(&saved), Some(&Value::I32(99)));
+        }
+    }
 }
