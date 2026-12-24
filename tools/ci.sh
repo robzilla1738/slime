@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (15 gates).
+# Unified Slime CI / verification ratchet script (16 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -16,6 +16,7 @@
 #   13. Slimefall compiler, VM, WebAssembly, C and JavaScript regressions
 #   14. Native importer workers and exact deduplication
 #   15. Order service durability, faults and independent model
+#   16. Lens CLI, C11 and C++17 against compiled Slime
 set -u
 
 RUNTIME_ONLY=0
@@ -23,7 +24,7 @@ for arg in "$@"; do
   case "$arg" in
     --runtime-only) RUNTIME_ONLY=1 ;;
     -h|--help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -225,6 +226,10 @@ run_importer_compiled_gate() {
   return "$rc"
 }
 
+run_lens_gate() {
+  tools/build_lens_native.sh --cli-only && tools/test_lens_native.sh
+}
+
 run_step "toolchain: tools/check_env.sh --verify" ./tools/check_env.sh --verify
 
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
@@ -234,6 +239,7 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
       cargo clippy --workspace --all-targets -- -D warnings
   fi
 
+  run_step "Lens CLI and native embedding" run_lens_gate
   run_step "native importer and bounded workers" tools/build_importer.sh --test
   run_step "durable order service and failure model" tools/check_order_service.sh
   run_step "Slimefall: expected values and check/build agreement" node tools/slimefall/run.mjs
