@@ -35,7 +35,6 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
-
 function parseCliArgs(argv) {
   const opts = {
     suite: "legacy", // legacy | v03 | all
@@ -347,7 +346,7 @@ function runBalancedWorkload({
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
 
-  // Verify frozen Ticket 03 contracts before running v03 suite.
+  // Verify registered Ticket 03 contracts before running v03 suite.
   const contractManifest = verifyContractManifest(repoRoot);
 
   // Enforce Ticket 01 provenance gates.
