@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use slime_mir::{Module, Type};
 
-use crate::emit::{uses_byval, llvm_type, llvm_type_size_align, CodegenError, Target};
+use crate::emit::{abi, llvm_type, CodegenError, CodegenOptions, Target};
 
 /// One zero-arg observer exported by the generated single-owner app host adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,13 +68,11 @@ impl AppAdapterSpec {
     }
 }
 
-fn world_pass_arg(m: &Module, param_ty: &Type, world_ty: &Type, target: Target) -> (String, bool) {
+fn world_pass_arg(m: &Module, param_ty: &Type, world_ty: &Type, options: &CodegenOptions) -> (String, bool) {
     if matches!(param_ty, Type::Ref { .. }) {
         ("ptr @__slime_app_world".to_string(), false)
-    } else if uses_byval(m, world_ty, target) {
-        let lty = llvm_type(m, world_ty);
-        let (_, al) = llvm_type_size_align(m, world_ty, target);
-        (format!("ptr byval({}) align({}) @__slime_app_world", lty, al), false)
+    } else if let Some(prefix) = abi::indirect(m, world_ty, options) {
+        (format!("{prefix} @__slime_app_world"), false)
     } else {
         (llvm_type(m, world_ty), true)
     }
@@ -85,8 +83,9 @@ pub(crate) fn emit_app_adapter(
     out: &mut String,
     m: &Module,
     spec: &AppAdapterSpec,
-    target: Target,
+    options: &CodegenOptions,
 ) -> Result<Vec<String>, CodegenError> {
+    let target = options.target;
     let init_f = m
         .func_by_name(&spec.init_fn)
         .ok_or_else(|| CodegenError::new(format!("app_adapter init_fn `{}` not found", spec.init_fn)))?;
@@ -158,7 +157,7 @@ pub(crate) fn emit_app_adapter(
             "  store {} {}, ptr %sp1",
             slice_len_ty, spec.render_capacity
         );
-        let (w_arg, need_load) = world_pass_arg(m, &rp_params[0].ty, &world_ty, target);
+        let (w_arg, need_load) = world_pass_arg(m, &rp_params[0].ty, &world_ty, options);
         let w_expr = if need_load {
             let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
             format!("{} %wv", w_arg)
@@ -211,7 +210,7 @@ pub(crate) fn emit_app_adapter(
                 disp_name
             )));
         }
-        let (w_arg, need_load) = world_pass_arg(m, &dp[0].ty, &world_ty, target);
+        let (w_arg, need_load) = world_pass_arg(m, &dp[0].ty, &world_ty, options);
         let w_expr = if need_load {
             let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
             format!("{} %wv", w_arg)
@@ -290,7 +289,7 @@ pub(crate) fn emit_app_adapter(
     let _ = writeln!(out, "not_init:");
     let _ = writeln!(out, "  ret i32 -1");
     let _ = writeln!(out, "do_step:");
-    let (w_arg, need_load) = world_pass_arg(m, &step_params[0].ty, &world_ty, target);
+    let (w_arg, need_load) = world_pass_arg(m, &step_params[0].ty, &world_ty, options);
     let w_expr = if need_load {
         let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
         format!("{} %wv", w_arg)
@@ -352,7 +351,7 @@ pub(crate) fn emit_app_adapter(
             ret_hdr, obs.export_name
         );
         let _ = writeln!(out, "entry:");
-        let (w_arg, need_load) = world_pass_arg(m, &op[0].ty, &world_ty, target);
+        let (w_arg, need_load) = world_pass_arg(m, &op[0].ty, &world_ty, options);
         let w_expr = if need_load {
             let _ = writeln!(out, "  %wv = load {}, ptr @__slime_app_world", world_lty);
             format!("{} %wv", w_arg)

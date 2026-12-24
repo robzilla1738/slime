@@ -1,4 +1,4 @@
-//! Adapt owned Slime records at the foreign library boundary.
+//! Adapt owned and by-value Slime records at the foreign library boundary.
 use slime_interop::{AbiType, ExportModule};
 use slime_mir::{ConstValue, Function, Module, Operand, Place, Statement, Terminator, Type};
 
@@ -9,10 +9,14 @@ fn pointer(inner: Type) -> Type {
     }
 }
 
-pub fn bind(mir: &mut Module, api: &ExportModule, exports: &mut Vec<String>) -> Result<(), String> {
-    if api.handles.is_empty() {
-        return Ok(());
-    }
+pub fn bind(
+    mir: &mut Module,
+    api: &ExportModule,
+    exports: &mut Vec<String>,
+    aliases: &mut Vec<(String, String)>,
+    native: bool,
+) -> Result<String, String> {
+    let mut c = String::new();
     for handle in &api.handles {
         let symbol = &handle.destroy_symbol;
         if mir.functions.iter().any(|f| f.name == *symbol)
@@ -50,12 +54,21 @@ pub fn bind(mir: &mut Module, api: &ExportModule, exports: &mut Vec<String>) -> 
             .position(|f| f.name == export.name)
             .ok_or_else(|| format!("missing export `{}`", export.name))?;
         let func = &mir.functions[original];
+        let record = |ty: &AbiType| native && is_record(ty);
+        let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
         let takes = |i: usize| {
-            matches!(export.params[i].ty, AbiType::Handle(_))
-                && matches!(func.param_locals()[i].ty, Type::Struct(_))
+            by_value(i)
+                && (matches!(export.params[i].ty, AbiType::Handle(_))
+                    || record(&export.params[i].ty))
         };
-        let returns_owner = matches!(export.ret, AbiType::Handle(_));
-        if !returns_owner && !(0..func.param_count).any(takes) {
+        let indirect_result = record(&export.ret) || matches!(export.ret, AbiType::Handle(_));
+        let c_entry = record(&export.ret)
+            || export
+                .params
+                .iter()
+                .enumerate()
+                .any(|(i, p)| by_value(i) && record(&p.ty));
+        if !indirect_result && !(0..func.param_count).any(takes) {
             continue;
         }
         // Foreign callers own an address. Move from that address exactly once,
@@ -69,15 +82,38 @@ pub fn bind(mir: &mut Module, api: &ExportModule, exports: &mut Vec<String>) -> 
             ));
         }
         let span = func.span;
-        let ret = if returns_owner {
+        let ret = if indirect_result {
             Type::Unit
         } else {
             func.ret_ty.clone()
         };
-        let mut wrapper = Function::new(&func.name, ret, span);
+        let name = if c_entry {
+            let symbol = format!("__slime_record_{}", func.id.0);
+            if mir.func_by_name(&symbol).is_some()
+                || api.functions.iter().any(|f| f.export_symbol == symbol)
+            {
+                return Err(format!(
+                    "reserved record adapter symbol `{symbol}` is already in use"
+                ));
+            }
+            c.push_str(&c_record_entry(
+                api,
+                export,
+                func,
+                &symbol,
+                record(&export.ret),
+            ));
+            exports.retain(|name| name != &export.name);
+            aliases.retain(|(name, _)| name != &export.name);
+            exports.push(symbol.clone());
+            symbol
+        } else {
+            func.name.clone()
+        };
+        let mut wrapper = Function::new(name, ret, span);
         // The result address is explicit even for single-field records,
         // where the platform ABI could otherwise return a register.
-        let output = returns_owner
+        let output = indirect_result
             .then(|| wrapper.add_param("out", pointer(func.ret_ty.clone()), true, span));
         wrapper.is_pub = true;
         wrapper.needs = func.needs.clone();
@@ -117,5 +153,80 @@ pub fn bind(mir: &mut Module, api: &ExportModule, exports: &mut Vec<String>) -> 
         mir.add_function(wrapper);
     }
     slime_mir::verify_module(mir)
-        .map_err(|errors| format!("invalid library ownership adapter: {errors:?}"))
+        .map_err(|errors| format!("invalid library record adapter: {errors:?}"))?;
+    Ok(c)
+}
+
+/// Let the C frontend classify aggregates for the target ABI. The private
+/// entry has explicit addresses for records, independent of register packing.
+fn c_record_entry(
+    api: &ExportModule,
+    f: &slime_interop::AbiFunc,
+    func: &Function,
+    symbol: &str,
+    record_result: bool,
+) -> String {
+    let spelling = |ty| slime_interop::c_emit::c_type_name(api, ty);
+    let mut params = Vec::new();
+    let mut private = Vec::new();
+    let mut args = Vec::new();
+    let mut ret = spelling(&f.ret);
+    let mut body = String::new();
+    if record_result {
+        body = format!("{ret} result; ");
+        private.push(format!("{ret} *"));
+        args.push("&result".to_owned());
+    } else if matches!(f.ret, AbiType::Handle(_)) {
+        params.push(format!("{ret} *out"));
+        private.push(format!("{ret} *"));
+        args.push("out".to_owned());
+        ret = "void".to_owned();
+    }
+    for (i, p) in f.params.iter().enumerate() {
+        let ty = spelling(&p.ty);
+        let mode = &func.param_locals()[i].ty;
+        let pointer = match mode {
+            Type::Ref { mutable: false, .. } if !p.ty.is_fat_ptr() => format!("const {ty} *"),
+            Type::Ref { .. } if !p.ty.is_fat_ptr() => format!("{ty} *"),
+            _ if matches!(p.ty, AbiType::Handle(_)) => format!("{ty} *"),
+            _ => ty.clone(),
+        };
+        params.push(format!("{pointer} a{i}"));
+        if !matches!(mode, Type::Ref { .. }) && is_record(&p.ty) {
+            private.push(format!("{ty} *"));
+            args.push(format!("&a{i}"));
+        } else {
+            private.push(pointer);
+            args.push(format!("a{i}"));
+        }
+    }
+    let inner_ret = if record_result { "void" } else { &ret };
+    if inner_ret != "void" {
+        body.push_str("return ");
+    }
+    body.push_str(&format!("{symbol}({});", args.join(", ")));
+    if record_result {
+        body.push_str(" return result;");
+    }
+    if params.is_empty() {
+        params.push("void".into());
+    }
+    format!(
+        "extern {inner_ret} {symbol}({});\n{ret} {}({}) {{ {body} }}\n",
+        private.join(", "),
+        f.export_symbol,
+        params.join(", ")
+    )
+}
+
+fn is_record(ty: &AbiType) -> bool {
+    matches!(
+        ty,
+        AbiType::Struct(_)
+            | AbiType::Tuple(_)
+            | AbiType::Vec2
+            | AbiType::Vec3
+            | AbiType::Vec4
+            | AbiType::Mat4
+    )
 }

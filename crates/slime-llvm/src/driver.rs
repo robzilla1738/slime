@@ -112,6 +112,18 @@ pub fn compile_wasm_with_simd(
     options: &CodegenOptions,
     simd128: bool,
 ) -> Result<CompileArtifact, CodegenError> {
+    compile_wasm_with_map(llvm_ir, out_path, options, simd128, None)
+}
+
+/// Capture symbol sizes from the same link that produces the shipped module.
+/// Requesting a map does not retain names or alter stripping or optimization.
+pub fn compile_wasm_with_map(
+    llvm_ir: &str,
+    out_path: &Path,
+    options: &CodegenOptions,
+    simd128: bool,
+    symbols: Option<&mut std::collections::BTreeMap<String, u64>>,
+) -> Result<CompileArtifact, CodegenError> {
     if options.target != Target::Wasm32 {
         return Err(CodegenError::new("compile_wasm requires Target::Wasm32"));
     }
@@ -129,6 +141,9 @@ pub fn compile_wasm_with_simd(
 
     if simd128 {
         cmd.arg("-msimd128");
+    }
+    if symbols.is_some() {
+        cmd.arg("-Wl,--print-map");
     }
     if options.strip_wasm {
         cmd.arg("-Wl,--strip-all");
@@ -211,6 +226,9 @@ pub fn compile_wasm_with_simd(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
+    if let Some(symbols) = symbols {
+        read_wasm_map(&String::from_utf8_lossy(&output.stdout), symbols);
+    }
     if math {
         crate::wasm_math::add_notice(out_path, llvm_ir)
             .map_err(|e| CodegenError::new(format!("cannot append wasm math notice: {e}")))?;
@@ -235,4 +253,51 @@ fn wasm_stack_size(usage: &str) -> Result<u32, CodegenError> {
     }
     u32::try_from(bytes.next_multiple_of(65536))
         .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))
+}
+
+/// wasm-ld emits a section row, then input and symbol rows. Only function
+/// symbols in CODE have both a missing address and an unqualified name.
+fn read_wasm_map(map: &str, symbols: &mut std::collections::BTreeMap<String, u64>) {
+    let mut code = false;
+    for line in map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(addr), Some(_), Some(size), Some(name)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else { continue };
+        if matches!(name, "CODE" | "DATA" | "CUSTOM") {
+            code = name == "CODE";
+        } else if code && addr == "-" && !name.contains(':') && fields.next().is_none() {
+            if let Ok(bytes) = u64::from_str_radix(size, 16) {
+                symbols.insert(name.to_owned(), bytes);
+            }
+        }
+    }
+}
+
+/// Compile C entry points and link their checked declarations with the
+/// Slime bodies before optimizing. Both inputs use the same Clang version.
+pub fn link_c_entries(ir: &str, source: &str) -> Result<String, CodegenError> {
+    let tmp = unique_temp_dir("slime_c_abi");
+    let ll = tmp.join("module.ll");
+    let bc = tmp.join("module.bc");
+    let c = tmp.join("exports.c");
+    let run = |command: &mut Command| {
+        let result = command.output().map_err(|e| CodegenError::new(format!("cannot execute clang: {e}")))?;
+        if !result.status.success() {
+            return Err(CodegenError::new(format!("C ABI compilation failed:\n{}", String::from_utf8_lossy(&result.stderr))));
+        }
+        Ok(result.stdout)
+    };
+    let result = (|| {
+        fs::write(&ll, ir).and_then(|_| fs::write(&c, source))
+            .map_err(|e| CodegenError::new(format!("cannot stage C exports: {e}")))?;
+        run(Command::new("clang").args(["-x", "ir", "-fPIC", "-emit-llvm", "-c"])
+            .arg(&ll).arg("-o").arg(&bc))?;
+        let linked = run(Command::new("clang").current_dir(&tmp)
+            .args(["-std=c11", "-fPIC", "-S", "-emit-llvm", "-O1", "-Xclang", "-disable-llvm-passes",
+                   "-Xclang", "-mlink-bitcode-file", "-Xclang", "module.bc", "exports.c", "-o", "-"]))?;
+        String::from_utf8(linked).map_err(|e| CodegenError::new(format!("invalid LLVM output: {e}")))
+    })();
+    let _ = fs::remove_dir_all(tmp);
+    result
 }

@@ -3,6 +3,44 @@
 //! default aggregate lowering can split the descriptor across the boundary.
 use super::*;
 
+/// AAPCS64 passes a large composite by address, except for homogeneous
+/// floating aggregates. Above 16 bytes only three or four doubles can
+/// qualify in Slime's C representation. The callee copies into its local.
+pub(crate) fn indirect(m: &Module, ty: &Type, opts: &CodegenOptions) -> Option<String> {
+    if !uses_byval(m, ty, opts.target) {
+        return None;
+    }
+    if opts.target == Target::Native
+        && matches!(
+            opts.native_triple.split('-').next(),
+            Some("arm64" | "aarch64")
+        )
+    {
+        if matches!(double_lanes(m, ty), Some(3 | 4)) {
+            return None;
+        }
+        return Some("ptr".into());
+    }
+    let lty = llvm_type(m, ty);
+    let (_, al) = llvm_type_size_align(m, ty, opts.target);
+    Some(format!("ptr byval({lty}) align({al})"))
+}
+
+fn double_lanes(m: &Module, ty: &Type) -> Option<u32> {
+    match ty {
+        Type::F64 => Some(1),
+        Type::Array(elem, n) => double_lanes(m, elem)?.checked_mul(*n),
+        Type::Tuple(fields) => fields
+            .iter()
+            .try_fold(0u32, |n, ty| n.checked_add(double_lanes(m, ty)?)),
+        Type::Struct(id) => m.structs[id.index()]
+            .fields
+            .iter()
+            .try_fold(0u32, |n, field| n.checked_add(double_lanes(m, &field.ty)?)),
+        _ => None,
+    }
+}
+
 pub(super) struct Parameters {
     remaining_gprs: Option<u32>,
 }
@@ -71,9 +109,8 @@ pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<
                 format!("ptr byval(%slime.Slice) align 8 %p{i}")
             } else if native_slice_ref(&l.ty, opts.target) {
                 format!("%slime.Slice %p{i}")
-            } else if uses_byval(m, &l.ty, opts.target) {
-                let (_, al) = llvm_type_size_align(m, &l.ty, opts.target);
-                format!("ptr byval({lty}) align({al}) %p{i}")
+            } else if let Some(prefix) = indirect(m, &l.ty, opts) {
+                format!("{prefix} %p{i}")
             } else {
                 format!("{lty} %p{i}")
             }

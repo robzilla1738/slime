@@ -972,6 +972,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         return Err("--bundle-html requires a runnable Slime app with init and step exports".into());
     }
 
+    let mut c_entries = String::new();
     let mut modes = BTreeMap::new();
     let mut export_aliases = Vec::new();
     let mut wasm_exports = Vec::new();
@@ -998,7 +999,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
         }
         if req.lib || req.target == BuildTarget::C {
-            crate::handles::bind(&mut mir, em, &mut wasm_exports)?;
+            c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, req.target != BuildTarget::Web)?;
         }
     } else if req.target == BuildTarget::Web {
         for f in &mir.functions {
@@ -1100,9 +1101,12 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         (BuildTarget::Web, _, _, _) | (BuildTarget::Native, true, true, _) => OptLevel::Oz,
         _ => OptLevel::O3,
     });
-    let emit_build = |options: &CodegenOptions| {
-        slime_llvm::emit_module_with_sources(&mir, options, req.debug.then_some(&sources))
-            .map_err(|error| error.to_string())
+    let mut costs = crate::specializations::BuildCosts::default();
+    let mut emit_build = |options: &CodegenOptions| {
+        let mut emitted = slime_llvm::emit_module_with_sources(&mir, options, req.debug.then_some(&sources))
+            .map_err(|error| error.to_string())?;
+        costs.emission = std::mem::take(&mut emitted.specializations);
+        Ok::<_, String>(emitted)
     };
     let primary_path = match (req.target, req.lib, req.window) {
         (BuildTarget::Web, _, _) => {
@@ -1124,7 +1128,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 artifacts.push(ll.display().to_string());
             }
             let wasm_out = out_dir.join(format!("{stem}.wasm"));
-            let _ = slime_llvm::driver::compile_wasm_with_simd(&emitted.llvm_ir, &wasm_out, &opts, req.simd128).map_err(|e| e.to_string())?;
+            let map = (req.json && !mir.specializations.is_empty()).then_some(&mut costs.wasm);
+            slime_llvm::driver::compile_wasm_with_map(&emitted.llvm_ir, &wasm_out, &opts, req.simd128, map)
+                .map_err(|e| e.to_string())?;
             if req.debug {
                 debug_bytes = crate::debugging::web_map(&wasm_out, &mut artifacts, (!req.release).then_some(&sources))?;
             }
@@ -1216,7 +1222,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
-            let lib_ir = {
+            let mut lib_ir = {
                 let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
                 let mut replaced = false;
                 for line in emitted.llvm_ir.lines() {
@@ -1237,6 +1243,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 }
                 out_ir
             };
+            if let Some(ref em) = interop_opt {
+                let hdr = emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
+                    mir.structs.iter().find(|s| s.name == name).map(|s| {
+                        slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
+                    })
+                }).map_err(|e| e.to_string())?;
+                let hdr_path = out_dir.join(format!("{stem}.h"));
+                if !c_entries.is_empty() {
+                    let source = format!("{hdr}\n{c_entries}");
+                    lib_ir = slime_llvm::driver::link_c_entries(&lib_ir, &source).map_err(|e| e.to_string())?;
+                }
+                fs::write(&hdr_path, hdr)
+                    .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
+                artifacts.push(hdr_path.display().to_string());
+            }
             let ll = out_dir.join(format!("{stem}.ll"));
             fs::write(&ll, &lib_ir)
                 .map_err(|e| format!("failed to write {}: {e}", ll.display()))?;
@@ -1279,17 +1300,6 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             artifacts.push(archive_out.display().to_string());
 
-            if let Some(ref em) = interop_opt {
-                let hdr = emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
-                    mir.structs.iter().find(|s| s.name == name).map(|s| {
-                        slime_llvm::emit::llvm_type_size_align(&mir, &MirType::Struct(s.id), Target::Native)
-                    })
-                }).map_err(|e| e.to_string())?;
-                let hdr_path = out_dir.join(format!("{stem}.h"));
-                fs::write(&hdr_path, hdr)
-                    .map_err(|e| format!("failed to write {}: {e}", hdr_path.display()))?;
-                artifacts.push(hdr_path.display().to_string());
-            }
             obj_out
         }
         (BuildTarget::Native, false, true) => {
@@ -1530,13 +1540,14 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
     if req.json {
         let size_json = format_size_json_with_checks(&size_rep, &checks);
+        let specializations = costs.json(&mir, &size_rep);
         let arts = artifacts
             .iter()
             .map(|a| format!("\"{}\"", json_escape(a)))
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"size\":{size_json}}}",
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"simd128\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
             profile_name, opt.as_flag(), req.simd128,
             size_rep.raw_bytes
         );

@@ -5,6 +5,16 @@ use crate::types::{
     TrapCode, Type,
 };
 
+/// Build observations, kept outside Function so timing cannot affect IR equality.
+#[derive(Clone, Debug)]
+pub struct SpecializationCost {
+    pub template: String,
+    pub arguments: Vec<String>,
+    pub callbacks: Vec<String>,
+    /// Excludes nested specializations created while lowering this body.
+    pub lowering: std::time::Duration,
+}
+
 /// A typed CFG MIR module.
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -21,6 +31,8 @@ pub struct Module {
     pub func_sigs: Vec<FuncSig>,
     pub globals: Vec<GlobalDef>,
     pub functions: Vec<Function>,
+    /// Keys are generated symbols, stable across function ID renumbering.
+    pub specializations: std::collections::BTreeMap<String, SpecializationCost>,
     pub entry_points: Vec<FuncId>,
     pub world_type: Option<StructId>,
     pub budget_binary_kb: Option<u32>,
@@ -40,6 +52,7 @@ impl Module {
             func_sigs: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
+            specializations: Default::default(),
             entry_points: Vec::new(),
             world_type: None,
             budget_binary_kb: None,

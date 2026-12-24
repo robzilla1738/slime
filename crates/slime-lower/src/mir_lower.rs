@@ -106,6 +106,7 @@ struct MirLowerCtx<'a> {
     buffer_types: collections::BufferTypes,
     func_map: HashMap<DefId, FuncId>,
     specializations: HashMap<callbacks::Specialization, FuncId>,
+    specialization_time: std::time::Duration,
     type_args: Vec<Ty>,
     diagnostics: Vec<Diagnostic>,
     synth_counter: u32,
@@ -136,6 +137,7 @@ impl<'a> MirLowerCtx<'a> {
             buffer_types: HashMap::new(),
             func_map: HashMap::new(),
             specializations: HashMap::new(),
+            specialization_time: std::time::Duration::ZERO,
             type_args: Vec::new(),
             diagnostics: Vec::new(),
             synth_counter: 0,
@@ -4023,6 +4025,8 @@ impl<'a> MirLowerCtx<'a> {
         if let Some(&id) = self.specializations.get(&key) {
             return id;
         }
+        let started = std::time::Instant::now();
+        let prior = self.specialization_time;
         let name = format!("__{}_mono_{}", hfn.name, self.synth_counter);
         self.synth_counter += 1;
         let span = Self::mir_span(hfn.span);
@@ -4067,7 +4071,7 @@ impl<'a> MirLowerCtx<'a> {
         self.specializations.insert(key, id);
         let outer_args = std::mem::replace(&mut self.type_args, type_args);
         let tail_op = hfn.body.as_ref().and_then(|b| self.lower_block(&mut bc, b));
-        self.type_args = outer_args;
+        let concrete_args = std::mem::replace(&mut self.type_args, outer_args);
         if !bc.terminated {
             let val = if ret_ty == Type::Unit {
                 Operand::Const(ConstValue::Unit)
@@ -4079,6 +4083,15 @@ impl<'a> MirLowerCtx<'a> {
                 span,
             });
         }
+        let elapsed = started.elapsed();
+        let lowering = elapsed.saturating_sub(self.specialization_time - prior);
+        self.specialization_time = prior + elapsed;
+        self.module.specializations.insert(bc.func.name.clone(), slime_mir::ir::SpecializationCost {
+            template: hfn.name.clone(),
+            arguments: concrete_args.iter().map(|t| t.display(self.hir)).collect(),
+            callbacks: callbacks.iter().map(|cb| self.module.functions[cb.function.index()].name.clone()).collect(),
+            lowering,
+        });
         self.module.functions[id.index()] = bc.func;
         id
     }

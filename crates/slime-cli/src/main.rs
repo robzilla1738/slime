@@ -5,6 +5,7 @@ mod commands;
 mod debugging;
 mod handles;
 mod replay;
+mod specializations;
 mod templates;
 mod upgrade;
 

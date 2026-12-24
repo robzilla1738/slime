@@ -446,6 +446,9 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
 
     for &old in &live_funcs {
         let f = &module.functions[old.index()];
+        if let Some(cost) = module.specializations.get(&f.name) {
+            out.specializations.insert(f.name.clone(), cost.clone());
+        }
         let mut nf = f.clone();
         nf.id = func_map[&old];
         for l in &mut nf.locals {

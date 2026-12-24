@@ -83,3 +83,51 @@ fn c_and_cpp_own_and_transfer_native_records() {
     }
     fs::remove_dir_all(dir).expect("clean native handle fixture");
 }
+
+#[test]
+fn c_aggregate_registers_stack_and_indirect_returns() {
+    let dir = std::env::temp_dir().join(format!("slime-aggregate-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create C aggregate fixture");
+    fs::write(dir.join("records.slime"), r#"
+@copy
+pub struct Pair { a: u32, b: u32 }
+@copy
+pub struct Triple { x: f64, y: f64, z: f64 }
+@copy
+pub struct Block { p: Pair, q: Pair, r: Pair }
+@export("reverse_pair")
+pub fn swap(p: Pair) -> Pair { Pair { a: p.b, b: p.a } }
+@export
+pub fn measure(p: Triple) -> f64 { p.x + p.y + p.z }
+@export
+pub fn reverse(b: Block) -> Block {
+    Block { p: swap(b.r), q: swap(b.q), r: swap(b.p) }
+}
+@export
+pub fn mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: Pair) -> u32 {
+    p.b
+}
+"#).expect("write Slime exports");
+    fs::write(dir.join("client.c"),r#"
+#include "records.h"
+#include <assert.h>
+int main(void) {
+    Pair p = {3, 9};
+    Pair q = reverse_pair(p);
+    assert(q.a == 9 && q.b == 3);
+    assert(mix(1,2,3,4,5,6,7,8,p) == 9);
+    assert(measure((Triple){1, 2, 4}) == 7);
+    Block b = {{1,2},{3,4},{5,6}};
+    Block r = reverse(b);
+    assert(r.p.a == 6 && r.p.b == 5 && r.q.a == 4 && r.q.b == 3 && r.r.a == 2 && r.r.b == 1);
+    assert(b.p.a == 1 && b.r.b == 6);
+}
+"#).expect("write C caller");
+    for profile in ["--debug", "--release"] {
+        run(Command::new(env!("CARGO_BIN_EXE_slime")).current_dir(&dir)
+            .args(["build","records.slime","--target","c","--lib",profile,"--out","."]));
+        run(Command::new("cc").current_dir(&dir)
+            .args(["-std=c11","-Wall","-Werror","client.c","librecords.a","-lm","-o","client"]));
+        run(Command::new(dir.join("client")).current_dir(&dir));
+    }
+}

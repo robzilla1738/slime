@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 #[path = "abi.rs"]
-mod abi;
+pub(crate) mod abi;
 use crate::debug::DebugInfo;
 
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
@@ -110,7 +110,14 @@ impl std::fmt::Display for CodegenError {
 impl std::error::Error for CodegenError {}
 
 #[derive(Clone, Debug)]
+pub struct EmissionCost {
+    pub ir_bytes: usize,
+    pub elapsed: std::time::Duration,
+}
+
+#[derive(Clone, Debug)]
 pub struct EmittedModule {
+    pub specializations: std::collections::BTreeMap<String, EmissionCost>,
     pub llvm_ir: String,
     pub target: Target,
     pub exported_functions: Vec<String>,
@@ -352,11 +359,20 @@ pub fn emit_module_with_sources(
     // Emit functions.
     let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
     let mut exported = Vec::new();
+    let mut specializations = std::collections::BTreeMap::new();
     for func in &m.functions {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
+        let start = module.specializations.contains_key(&func.name).then(std::time::Instant::now);
+        let offset = out.len();
         emit_function(&mut out, m, func, options, debug.as_mut())?;
+        if let Some(start) = start {
+            specializations.insert(func.name.clone(), EmissionCost {
+                elapsed: start.elapsed(),
+                ir_bytes: out.len() - offset,
+            });
+        }
     }
 
     // Emit external symbol aliases for `@export("custom_sym")`, skipping any symbol owned by `app_adapter`.
@@ -408,7 +424,7 @@ pub fn emit_module_with_sources(
     }
 
     if let Some(ref adapter) = options.app_adapter {
-        let syms = emit_app_adapter(&mut out, m, adapter, options.target)?;
+        let syms = emit_app_adapter(&mut out, m, adapter, options)?;
         for sym in syms {
             if !exported.contains(&sym) {
                 exported.push(sym);
@@ -429,6 +445,7 @@ pub fn emit_module_with_sources(
     }
     if let Some(debug) = debug { debug.finish(&mut out); }
     Ok(EmittedModule {
+        specializations,
         llvm_ir: out,
         target: options.target,
         exported_functions: exported,
@@ -1704,7 +1721,7 @@ pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
 pub fn uses_byval(m: &Module, ty: &Type, target: Target) -> bool {
     let limit = match target {
         Target::Native => 16,
-        Target::Wasm32 => 64,
+        Target::Wasm32 => slime_mir::WASM_DIRECT_AGGREGATE_BYTES,
     };
     let aggregate = matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _))
         || (target == Target::Wasm32 && matches!(ty, Type::Enum(_)));
@@ -4261,17 +4278,13 @@ impl<'a> FnEmitter<'a> {
                         arg_strs.push(format!("ptr byval(%slime.Slice) align 8 {ptr}"));
                         continue;
                     }
-                    // LLVM copies a byval argument. Reuse its address when no
-                    // storage conversion or move cleanup is required.
-                    if let Operand::Copy(p) | Operand::Move(p) = a {
-                        if uses_byval(self.m, ty, self.opts.target)
-                            && self.place_width(p).is_none()
-                            && !self.m.type_needs_drop(ty)
-                        {
+                    let indirect = abi::indirect(self.m, ty, self.opts);
+                    // The callee receives a copy. Reuse the source address
+                    // when no storage conversion or move cleanup is required.
+                    if let (Some(prefix), Operand::Copy(p) | Operand::Move(p)) = (&indirect, a) {
+                        if self.place_width(p).is_none() && !self.m.type_needs_drop(ty) {
                             let (ptr, _) = self.emit_place_ptr(p)?;
-                            let lty = llvm_type(self.m, ty);
-                            let (_, al) = llvm_type_size_align(self.m, ty, self.opts.target);
-                            arg_strs.push(format!("ptr byval({lty}) align({al}) {ptr}"));
+                            arg_strs.push(format!("{prefix} {ptr}"));
                             continue;
                         }
                     }
@@ -4281,12 +4294,12 @@ impl<'a> FnEmitter<'a> {
                         let header = self.next_tmp();
                         let _ = writeln!(self.out, "  {header} = load %slime.Slice, ptr {v}");
                         arg_strs.push(format!("%slime.Slice {header}"));
-                    } else if uses_byval(self.m, &t, self.opts.target) {
+                    } else if let Some(prefix) = indirect {
                         let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
                         let slot = self.next_tmp();
                         let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
                         let _ = writeln!(self.out, "  store {} {}, ptr {}", lty, v, slot);
-                        arg_strs.push(format!("ptr byval({}) align({}) {}", lty, al, slot));
+                        arg_strs.push(format!("{prefix} {slot}"));
                     } else {
                         arg_strs.push(format!("{} {}", lty, v));
                     }
@@ -4397,7 +4410,7 @@ fn emit_function(
                 let _ = writeln!(em.out, "  %slice{i} = alloca %slime.Slice");
                 let _ = writeln!(em.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
-            } else if uses_byval(m, &local.ty, options.target) {
+            } else if abi::indirect(m, &local.ty, options).is_some() {
                 let loaded = em.next_tmp();
                 let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
                 em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
