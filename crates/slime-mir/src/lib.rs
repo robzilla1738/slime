@@ -48,3 +48,6 @@ pub fn verify_all(module: &mut Module) -> Result<(OwnershipReport, GpuReport), V
     let gpu = check_gpu(module)?;
     Ok((own, gpu))
 }
+
+/// Maximum record size passed as flattened lanes in the Slime web ABI.
+pub const WASM_DIRECT_AGGREGATE_BYTES: u32 = 64;
