@@ -657,7 +657,18 @@ fn integer_literal_extrema_across_backends() {
         for suffix in ["", t] {
             let k = format!("K{}", names.len());
             writeln!(src, "const {k}: {t} = {literal}{suffix}").expect("constant");
-            for expr in [format!("{literal}{suffix}"), k] {
+            let helper = format!("get{}", names.len());
+            writeln!(
+                src,
+                "fn {helper}(v: {t} = {literal}{suffix}) -> {t} {{ v }}"
+            )
+            .expect("default");
+            for expr in [
+                format!("{literal}{suffix}"),
+                format!("{helper}()"),
+                format!("match {k} {{ {literal}{suffix} => {k}, _ => 0{t}, }}"),
+                k,
+            ] {
                 let name = format!("p{}", names.len());
                 writeln!(src, "pub fn {name}(x: {t}, y: {t}) -> {t} {{ {expr} }}").expect("expr");
                 names.push(name);

@@ -116,7 +116,36 @@ struct FnSigInfo {
     generic_bounds: Vec<Vec<(Option<DefId>, String, Span)>>,
 }
 
+// Defer range checks until inference has resolved unsuffixed literals. The
+// magnitude of a signed minimum fits in u64 but not in its positive type.
+struct IntegerLiteral {
+    id: HirId,
+    span: Span,
+    magnitude: Option<u64>,
+    negated: bool,
+}
+
+impl IntegerLiteral {
+    fn fits(&self, ty: IntTy) -> bool {
+        let Some(value) = self.magnitude else { return false };
+        // isize/usize currently lower to 32-bit carriers for every target.
+        let bits = match ty {
+            IntTy::I8 | IntTy::U8 => 8,
+            IntTy::I16 | IntTy::U16 => 16,
+            IntTy::I32 | IntTy::U32 | IntTy::Isize | IntTy::Usize => 32,
+            IntTy::I64 | IntTy::U64 => 64,
+        };
+        if ty.is_signed() {
+            let limit = 1u64 << (bits - 1);
+            value < limit || (self.negated && value == limit)
+        } else {
+            (!self.negated || value == 0) && (bits == 64 || value < (1u64 << bits))
+        }
+    }
+}
+
 struct Checker<'a> {
+    integers: Vec<IntegerLiteral>,
     hir: &'a HirModule,
     tctx: TypeCtx,
     diagnostics: DiagnosticBag,
@@ -153,6 +182,7 @@ impl<'a> Checker<'a> {
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
             expr_types: HashMap::new(),
+            integers: Vec::new(),
             local_types: HashMap::new(),
             fn_sigs: HashMap::new(),
             const_types: HashMap::new(),
@@ -172,6 +202,16 @@ impl<'a> Checker<'a> {
     fn finish(mut self) -> CheckResult {
         for ty in self.expr_types.values_mut() {
             *ty = self.tctx.zonk(ty, true);
+        }
+        for literal in self.integers {
+            let Some(Ty::Int(ty)) = self.expr_types.get(&literal.id) else { continue };
+            if !literal.fits(*ty) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("integer literal out of range for `{}`", ty.as_str()))
+                        .with_code("E0319")
+                        .with_primary(literal.span, "value cannot be represented in this type"),
+                );
+            }
         }
         CheckResult {
             expr_types: self.expr_types,
@@ -830,6 +870,15 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
 
+        for p in &f.params {
+            if let Some(default) = &p.default {
+                let ty = self.local_types.get(&p.local).cloned().unwrap_or(Ty::Error);
+                let actual = self.check_expr(default, Some(&ty));
+                if !self.tctx.unify_coerce(&actual, &ty) {
+                    self.type_mismatch(default.span, &ty, &actual);
+                }
+            }
+        }
         let body_ty = self.check_block(body, Some(&ret_ty));
         if ret_ty != Ty::Unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
@@ -965,7 +1014,21 @@ impl<'a> Checker<'a> {
     // Expressions
     // -------------------------------------------------------------------------
 
+    fn record_integer(&mut self, id: HirId, span: Span, literal: &Literal, negated: bool) {
+        if let Literal::Int { base, text, .. } = literal {
+            let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
+            self.integers.push(IntegerLiteral { id, span, magnitude, negated });
+        }
+    }
+
     fn check_expr(&mut self, expr: &HirExpr, expected: Option<&Ty>) -> Ty {
+        self.check_signed_expr(expr, expected, false)
+    }
+
+    fn check_signed_expr(&mut self, expr: &HirExpr, expected: Option<&Ty>, negated: bool) -> Ty {
+        if let HirExprKind::Literal(lit) = &expr.kind {
+            self.record_integer(expr.id, expr.span, lit, negated);
+        }
         let ty = self.check_expr_inner(expr, expected);
         self.expr_types.insert(expr.id, ty.clone());
         ty
@@ -1057,7 +1120,7 @@ impl<'a> Checker<'a> {
                 rest,
             } => self.check_struct_lit(res, name, fields, rest.as_deref(), expr.span),
             HirExprKind::Unary { op, expr: inner } => {
-                let inner_ty = self.check_expr(inner, expected);
+                let inner_ty = self.check_signed_expr(inner, expected, *op == UnaryOp::Neg);
                 match op {
                     UnaryOp::Neg => {
                         let r = self.tctx.resolve(&inner_ty);
@@ -3221,6 +3284,15 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
+            }
+            HirPatternKind::Literal { lit: lit @ Literal::Int { suffix, .. }, negated } => {
+                let pattern_ty = suffix.as_deref().and_then(IntTy::from_suffix)
+                    .map(Ty::Int).unwrap_or_else(|| self.tctx.fresh(InferKind::Int));
+                if !self.tctx.unify(&pattern_ty, &resolved) {
+                    self.type_mismatch(pat.span, &resolved, &pattern_ty);
+                }
+                self.expr_types.insert(pat.id, pattern_ty);
+                self.record_integer(pat.id, pat.span, lit, *negated);
             }
             HirPatternKind::Literal { .. } | HirPatternKind::Range { .. } => {}
         }

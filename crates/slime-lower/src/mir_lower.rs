@@ -165,7 +165,7 @@ impl<'a> MirLowerCtx<'a> {
                     name: f.name.clone(),
                     ty: fty,
                     span: Self::mir_span(f.span),
-                    default_value: f.default.as_ref().and_then(eval_const_value),
+                    default_value: f.default.as_ref().and_then(|e| self.eval_const_value(e)),
                 });
             }
             self.struct_fields.insert(sid, fmap);
@@ -781,17 +781,75 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
+    fn lower_literal(&mut self, lit: &Literal, id: HirId, span: SrcSpan, negated: bool) -> ConstValue {
+        let ty = self.check.expr_types.get(&id).unwrap_or(&Ty::Error);
+        match lit {
+            Literal::Bool(b) => ConstValue::Bool(*b),
+            Literal::Int { text, suffix, base } => {
+                let kind = match ty {
+                    Ty::Int(t) => *t,
+                    _ => suffix.as_deref().and_then(IntTy::from_suffix).unwrap_or(IntTy::I32),
+                };
+                // Parse the unsigned magnitude and apply the sign before
+                // conversion, so -2^63 never needs a positive i64 temporary.
+                let magnitude = u64::from_str_radix(&text.replace('_', ""), base.radix()).ok();
+                let value = magnitude.and_then(|m| {
+                    let n = if negated { -i128::from(m) } else { i128::from(m) };
+                    Some(match kind {
+                        IntTy::I8 => ConstValue::I32(i8::try_from(n).ok()?.into()),
+                        IntTy::I16 => ConstValue::I32(i16::try_from(n).ok()?.into()),
+                        IntTy::I32 | IntTy::Isize => ConstValue::I32(i32::try_from(n).ok()?),
+                        IntTy::I64 => ConstValue::I64(i64::try_from(n).ok()?),
+                        IntTy::U8 => ConstValue::U32(u8::try_from(n).ok()?.into()),
+                        IntTy::U16 => ConstValue::U32(u16::try_from(n).ok()?.into()),
+                        IntTy::U32 | IntTy::Usize => ConstValue::U32(u32::try_from(n).ok()?),
+                        IntTy::U64 => ConstValue::U64(u64::try_from(n).ok()?),
+                    })
+                });
+                value.unwrap_or_else(|| {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("integer literal out of range for `{}`", kind.as_str()))
+                            .with_code("E0319").with_primary(span, "cannot lower integer literal"),
+                    );
+                    ConstValue::Unit
+                })
+            }
+            Literal::Float { text, suffix } => {
+                let clean = text.replace('_', "");
+                if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
+                    ConstValue::F64(clean.parse().unwrap_or(0.0))
+                } else {
+                    ConstValue::F32(clean.parse().unwrap_or(0.0))
+                }
+            }
+            _ => ConstValue::Unit,
+        }
+    }
+
+    fn eval_const_value(&mut self, expr: &HirExpr) -> Option<ConstValue> {
+        match &expr.kind {
+            HirExprKind::Literal(l) => Some(self.lower_literal(l, expr.id, expr.span, false)),
+            HirExprKind::Unary { op: UnaryOp::Neg, expr: inner } => {
+                if let HirExprKind::Literal(l @ Literal::Int { .. }) = &inner.kind {
+                    return Some(self.lower_literal(l, inner.id, expr.span, true));
+                }
+                match self.eval_const_value(inner)? {
+                    ConstValue::I32(v) => v.checked_neg().map(ConstValue::I32),
+                    ConstValue::I64(v) => v.checked_neg().map(ConstValue::I64),
+                    ConstValue::F32(v) => Some(ConstValue::F32(-v)),
+                    ConstValue::F64(v) => Some(ConstValue::F64(-v)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn lower_expr(&mut self, bc: &mut BodyCtx, expr: &HirExpr) -> Operand {
         let span = Self::mir_span(expr.span);
         match &expr.kind {
             HirExprKind::Literal(lit) => {
-                let cty = self
-                    .check
-                    .expr_types
-                    .get(&expr.id)
-                    .cloned()
-                    .unwrap_or(Ty::Int(IntTy::I32));
-                Operand::Const(lower_literal(lit, &cty))
+                Operand::Const(self.lower_literal(lit, expr.id, expr.span, false))
             }
             HirExprKind::Path { res, .. } => match res {
                 Resolution::Local(hl) => {
@@ -808,7 +866,7 @@ impl<'a> MirLowerCtx<'a> {
                 Resolution::Def(did) => {
                     if let Some(cdef) = self.hir.consts.get(did).cloned() {
                         if let Some(ref val) = cdef.value {
-                            if let Some(cv) = eval_const_value(val) {
+                            if let Some(cv) = self.eval_const_value(val) {
                                 return Operand::Const(cv);
                             }
                         }
@@ -1032,6 +1090,9 @@ impl<'a> MirLowerCtx<'a> {
                 _ => Operand::Const(ConstValue::Unit),
             },
             HirExprKind::Unary { op, expr: inner } => {
+                if let (UnaryOp::Neg, HirExprKind::Literal(lit @ Literal::Int { .. })) = (op, &inner.kind) {
+                    return Operand::Const(self.lower_literal(lit, inner.id, expr.span, true));
+                }
                 let operand = self.lower_expr(bc, inner);
                 let ty = self.operand_ty(&bc.func, &operand);
                 let uop = match op {
@@ -1663,12 +1724,7 @@ impl<'a> MirLowerCtx<'a> {
                 Operand::Const(ConstValue::Bool(true))
             }
             HirPatternKind::Literal { lit, negated } => {
-                let mut cv = lower_literal(lit, &Ty::Int(IntTy::I32));
-                if *negated {
-                    if let ConstValue::I32(v) = cv {
-                        cv = ConstValue::I32(-v);
-                    }
-                }
+                let cv = self.lower_literal(lit, pat.id, pat.span, *negated);
                 let t = bc.new_temp(Type::Bool, span);
                 bc.emit(Statement::Assign {
                     place: Place::local(t),
@@ -4428,52 +4484,6 @@ fn default_const_for_type(ty: &Type) -> Operand {
         Type::Vec4 => ConstValue::Vec4([0.0; 4]),
         _ => ConstValue::Unit,
     })
-}
-
-fn lower_literal(lit: &Literal, ty: &Ty) -> ConstValue {
-    match lit {
-        Literal::Bool(b) => ConstValue::Bool(*b),
-        Literal::Int { text, suffix, base } => {
-            let radix = base.radix();
-            let clean = text.replace('_', "");
-            match suffix.as_deref().or(match ty {
-                Ty::Int(IntTy::U32 | IntTy::Usize | IntTy::U8 | IntTy::U16) => Some("u32"),
-                Ty::Int(IntTy::I64) => Some("i64"),
-                Ty::Int(IntTy::U64) => Some("u64"),
-                _ => None,
-            }) {
-                Some("u32" | "usize" | "u8" | "u16") => ConstValue::U32(u32::from_str_radix(&clean, radix).unwrap_or(0)),
-                Some("i64") => ConstValue::I64(i64::from_str_radix(&clean, radix).unwrap_or(0)),
-                Some("u64") => ConstValue::U64(u64::from_str_radix(&clean, radix).unwrap_or(0)),
-                _ => ConstValue::I32(i32::from_str_radix(&clean, radix).unwrap_or(0)),
-            }
-        }
-        Literal::Float { text, suffix } => {
-            let clean = text.replace('_', "");
-            if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
-                ConstValue::F64(clean.parse().unwrap_or(0.0))
-            } else {
-                ConstValue::F32(clean.parse().unwrap_or(0.0))
-            }
-        }
-        _ => ConstValue::Unit,
-    }
-}
-
-fn eval_const_value(expr: &HirExpr) -> Option<ConstValue> {
-    match &expr.kind {
-        HirExprKind::Literal(l) => Some(lower_literal(l, &Ty::Error)),
-        HirExprKind::Unary {
-            op: UnaryOp::Neg,
-            expr: inner,
-        } => match eval_const_value(inner)? {
-            ConstValue::I32(v) => Some(ConstValue::I32(-v)),
-            ConstValue::F32(v) => Some(ConstValue::F32(-v)),
-            ConstValue::F64(v) => Some(ConstValue::F64(-v)),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn binop_for_types(op: BinaryOp, lty: &Type) -> BinOp {

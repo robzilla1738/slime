@@ -334,6 +334,9 @@ fn rejects_out_of_range_integer_literals_after_inference() {
     }
     for src in [
         "const LIMIT: u8 = 256",
+        "fn f(x: u8 = 256) -> u8 { x }",
+        "fn f(x: u8) -> bool { match x { 256 => true, _ => false, } }",
+        "fn f(x: i8) -> bool { match x { -129 => true, _ => false, } }",
         "fn f() -> u8 { let n = 256\nn }",
         "fn f(x: u8) -> u8 { x.wrapping_add(256) }",
         "fn f(x: i8) -> i8 { x - 128 }",
