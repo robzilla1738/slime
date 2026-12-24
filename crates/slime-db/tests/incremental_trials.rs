@@ -253,7 +253,10 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
                 assert_eq!(warm.func_sigs, cold.func_sigs, "{kind} signatures");
                 assert_eq!(warm.globals, cold.globals, "{kind} globals");
                 assert_eq!(warm.entry_points, cold.entry_points, "{kind} entry points");
-                assert_eq!(warm.assertion_messages, cold.assertion_messages, "{kind} asserts");
+                assert_eq!(
+                    warm.assertion_messages, cold.assertion_messages,
+                    "{kind} asserts"
+                );
             }
             (None, None) => {}
             _ => panic!("{lines} {step} {kind}: verified MIR differs"),
@@ -309,7 +312,10 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
         match kind {
             "private body" if step % 12 != 11 => {
                 assert_eq!(report.rechecked_defs, ["fn:price"]);
-                assert!(report.mir_reused_functions > 0, "unchanged MIR bodies were rebuilt");
+                assert!(
+                    report.mir_reused_functions > 0,
+                    "unchanged MIR bodies were rebuilt"
+                );
             }
             "constraint" => assert_eq!(report.changed_generics, ["fn:identity"]),
             "effect" => assert_eq!(report.changed_effects, ["fn:draw"]),
@@ -388,26 +394,43 @@ fn differential_trial() {
 #[test]
 #[ignore = "run separately for an isolated Linux process memory high-water mark"]
 fn cache_peak() {
+    fn kib(status: &str, key: &str) -> u64 {
+        let line = status
+            .lines()
+            .find(|line| line.starts_with(key))
+            .expect("proc status field");
+        let mut words = line.split_ascii_whitespace();
+        assert_eq!(words.next(), Some(key));
+        let value: u64 = words
+            .next()
+            .expect("numeric proc value")
+            .parse()
+            .expect("KiB value");
+        assert_eq!(words.next(), Some("kB"));
+        value.checked_mul(1024).expect("memory byte count")
+    }
     let lines = 50_000;
     let mut buffer = Buffer::new(lines);
     let mut db = SlimeDb::new();
     let mut rng = SEED ^ lines as u32;
     db.set_file_for_target(SOURCE, buffer.render(), buffer.target);
+    let mut peak_rss = 0;
     for step in 0..12 {
         buffer.broken = false;
         let kind = buffer.edit(step, &mut rng);
         let edit = observe(&mut db, &buffer.render(), buffer.target);
         assert_eq!(edit.value.is_none(), buffer.broken, "{kind}");
         let status = std::fs::read_to_string("/proc/self/status").expect("procfs");
-        let peak = status
-            .lines()
-            .find(|line| line.starts_with("VmHWM:"))
-            .expect("VmHWM");
+        let rss = kib(&status, "VmRSS:");
+        let high_water = kib(&status, "VmHWM:");
+        assert!(high_water >= rss);
+        peak_rss = peak_rss.max(high_water);
         println!(
-            "lines={lines} kind={kind} {peak} diagnostic_us={}",
-            edit.diagnostic_us
+            "lines={lines} step={step} kind={kind} rss_bytes={rss} high_water_bytes={high_water} diagnostic_us={} mir_reused={}",
+            edit.diagnostic_us, edit.report.mir_reused_functions,
         );
     }
+    println!("cache_peak_summary lines={lines} edits=12 peak_rss_bytes={peak_rss}");
 }
 
 /// Show where clean-build latency comes from on the same large fixture.
