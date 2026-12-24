@@ -146,69 +146,8 @@ pub fn w3_field_bits(mut w: ParticleWorld, mut out: [u32]) -> u32 {
 
 @export
 pub fn w3_combined(n: u32, ticks: u32, seed: u32) -> i32 {
-    let mut particles = table.<Particle>.with_capacity(n)
-    let mut rng = seed
-    if rng == 0u32 {
-        rng = 2463534242u32
-    }
-    for _ in 0u32..n {
-        rng = xorshift32(rng)
-        let px = unit_f32(rng) * 1000.0
-        rng = xorshift32(rng)
-        let py = unit_f32(rng) * 1000.0
-        rng = xorshift32(rng)
-        let vx = (unit_f32(rng) - 0.5) * 120.0
-        rng = xorshift32(rng)
-        let vy = (unit_f32(rng) - 0.5) * 120.0
-        let _ = particles.try_insert(Particle {
-            pos: vec2(px, py),
-            vel: vec2(vx, vy),
-            life: 10.0,
-        })
-    }
-
-    let dt = 0.016
-    let gravity = -9.81
-    for _ in 0u32..ticks {
-        for _, mut p in particles {
-            let mut vx = p.vel.x
-            let mut vy = p.vel.y + gravity * dt
-            let mut px = p.pos.x + vx * dt
-            let mut py = p.pos.y + vy * dt
-            if px < 0.0 {
-                px = -px
-                vx = -vx
-            }
-            if px > 1000.0 {
-                px = 2000.0 - px
-                vx = -vx
-            }
-            if py < 0.0 {
-                py = -py
-                vy = -vy
-            }
-            if py > 1000.0 {
-                py = 2000.0 - py
-                vy = -vy
-            }
-            p.pos = vec2(px, py)
-            p.vel = vec2(vx, vy)
-            p.life = p.life - dt
-        }
-    }
-
-    let mut checksum = 0i32
-    for _, p in particles {
-        let qpx = (p.pos.x * 16.0).trunc_i32()
-        let qpy = (p.pos.y * 16.0).trunc_i32()
-        let qvx = (p.vel.x * 16.0).trunc_i32()
-        let qvy = (p.vel.y * 16.0).trunc_i32()
-        let qlf = (p.life * 256.0).trunc_i32()
-        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
-    }
-    checksum
+    let mut w = ParticleWorld { particles: table.<Particle>.with_capacity(0u32) }
+    w3_init_into(mut w, n, seed)
+    w3_update(mut w, ticks)
+    w3_checksum(mut w)
 }

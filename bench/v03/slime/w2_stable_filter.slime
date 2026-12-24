@@ -168,6 +168,35 @@ pub fn w2_field_bits(mut w: FilterWorld, mut out: [u32]) -> u32 {
     i
 }
 
+// Verification only: original probe order, expected/live flags, then exact
+// fields for each surviving handle. Removed handles emit five zero words.
+@export
+@no_alloc
+pub fn w2_probe_bits(mut w: FilterWorld, mut out: [u32]) -> u32 {
+    let mut i = 0u32
+    for _, pr in w.probes {
+        out[i] = pr.expected_alive
+        match w.particles.get(pr.h) {
+            .Some(row) => {
+                out[i + 1u32] = 1u32
+                out[i + 2u32] = row.pos.x.to_bits()
+                out[i + 3u32] = row.pos.y.to_bits()
+                out[i + 4u32] = row.vel.x.to_bits()
+                out[i + 5u32] = row.vel.y.to_bits()
+                out[i + 6u32] = row.life.to_bits()
+            }
+            .None => {
+                out[i + 1u32] = 0u32
+                for j in 2u32..7u32 {
+                    out[i + j] = 0u32
+                }
+            }
+        }
+        i += 7u32
+    }
+    i
+}
+
 @export
 @no_alloc
 pub fn w2_checksum_handles(mut w: FilterWorld) -> i32 {
@@ -201,49 +230,11 @@ pub fn w2_checksum_handles(mut w: FilterWorld) -> i32 {
 
 @export
 pub fn w2_combined(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> i32 {
-    let mut particles = table.<Particle>.with_capacity(n)
-    let mut rng = seed
-    if rng == 0u32 {
-        rng = 2463534242u32
+    let mut w = FilterWorld {
+        particles: table.<Particle>.with_capacity(0u32),
+        probes: table.<HandleProbe>.with_capacity(0u32),
     }
-    for i in 0u32..n {
-        rng = xorshift32(rng)
-        let px = unit_f32(rng) * 100.0
-        rng = xorshift32(rng)
-        let py = unit_f32(rng) * 100.0
-        rng = xorshift32(rng)
-        let vx = (unit_f32(rng) - 0.5) * 40.0
-        rng = xorshift32(rng)
-        let vy = (unit_f32(rng) - 0.5) * 40.0
-        rng = xorshift32(rng)
-        let alive = should_survive(i, survival_pct, pattern, rng)
-        let life = if alive { 2.0 } else { 0.05 }
-        let _ = particles.try_insert(Particle {
-            pos: vec2(px, py),
-            vel: vec2(vx, vy),
-            life: life,
-        })
-    }
-
-    let dt = 0.25
-    particles.retain_mut(|mut p| {
-        p.pos = p.pos + p.vel * dt
-        p.life = p.life - dt
-        p.life > 0.0
-    })
-
-    let mut checksum = particles.len().to_i32()
-    for _, p in particles {
-        let qpx = (p.pos.x * 16.0).trunc_i32()
-        let qpy = (p.pos.y * 16.0).trunc_i32()
-        let qvx = (p.vel.x * 16.0).trunc_i32()
-        let qvy = (p.vel.y * 16.0).trunc_i32()
-        let qlf = (p.life * 256.0).trunc_i32()
-        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
-        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
-    }
-    checksum
+    w2_init_plain_into(mut w, n, survival_pct, pattern, seed)
+    w2_filter_only(mut w)
+    w2_checksum_plain(mut w)
 }

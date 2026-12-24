@@ -36,8 +36,9 @@ function initialRows(n, seed, scale, speed, life, predicateDraw = false) {
   }
   return rows;
 }
-export function w3FieldBits(n, ticks, seed) {
+export function w3FieldBits(n, ticks, seed, phase = "updated") {
   const rows = initialRows(n, seed, 1000, 120, () => 10);
+  if (phase === "constructed") return fields(rows);
   const dt = f32(0.016), gdt = f32(f32(-9.81) * dt);
   for (let t = 0; t < ticks; t++) for (const p of rows) {
     let vx = p.vx, vy = f32(p.vy + gdt);
@@ -58,9 +59,10 @@ function survives(i, pct, pattern, draw) {
   if (pattern === 1) return i % 100 < pct;
   return draw % 100 < pct;
 }
-export function w2FieldBits(n, pct, pattern, seed) {
+function w2State(n, pct, pattern, seed) {
   const rows = initialRows(n, seed, 100, 40,
     (i, draw) => survives(i, pct, pattern, draw) ? 2 : 0.05, true);
+  const initial = fields(rows);
   const dt = f32(0.25);
   const survivors = [];
   for (const p of rows) {
@@ -69,5 +71,26 @@ export function w2FieldBits(n, pct, pattern, seed) {
     p.life = f32(p.life - dt);
     if (p.life > 0) survivors.push(p);
   }
-  return fields(survivors);
+  return { initial, rows, survivors };
+}
+export function w2FieldBits(n, pct, pattern, seed, phase = "filtered") {
+  const state = w2State(n, pct, pattern, seed);
+  return phase === "constructed" ? state.initial : fields(state.survivors);
+}
+export function w2ProbeBits(n, pct, pattern, seed) {
+  const { rows } = w2State(n, pct, pattern, seed);
+  const out = new Uint32Array(rows.length * 7);
+  for (const [i, p] of rows.entries()) {
+    const base = i * 7;
+    if (p.life > 0) {
+      out[base] = 1;
+      out[base + 1] = 1;
+      out[base + 2] = bit(p.x);
+      out[base + 3] = bit(p.y);
+      out[base + 4] = bit(p.vx);
+      out[base + 5] = bit(p.vy);
+      out[base + 6] = bit(p.life);
+    }
+  }
+  return out;
 }

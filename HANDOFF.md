@@ -18,7 +18,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | --- | --- | --- |
 | 01 | Implemented, independent audit open | Reproduce clean v0.2 versus candidate benchmarks with pinned binaries and raw replay. Schema 5 preserves exact primary probabilities and explicit unavailable slots; formal comparisons still need approval and fresh baselines. |
 | 02 | Completed compiled-WASM gate | Keep its 32 cases in CI. |
-| 03 | Development contracts and evaluator implemented, freeze open | Review the pinned schema 5 protocol, exposed seeds, W7–W9 definitions and matched comparison rules independently before formal trials. |
+| 03 | Development contracts, evaluator and exact W2/W3 field parity implemented; freeze open | The [full field sweep](docs/v0.3-field-parity-evidence.json) matched 550 cases and 55,569,504 words, including handle lookups and a rejected one-bit control. Complete independent method review, W7–W9 registration and fresh matched baselines before formal trials. |
 | 04 | Corpus and historical reductions implemented, review open | Review the [trust inventory](docs/v0.3-trust-inventory.md) independently and verify timing on a dedicated host. |
 | 05–07 | Waiting for independent benchmark and safety review | Preserve the preregistered comparison and isolate each optimization. |
 | 08 | [Release ledgers and reachability controls](docs/v0.3-release-size.md) | Reconcile remaining unattributed bytes and repeat across platforms. |

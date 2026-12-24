@@ -15,11 +15,9 @@
 #include <sys/resource.h>
 #include <time.h>
 
-typedef struct { uint64_t words[9]; } SlimeTable72;
-typedef struct { SlimeTable72 t0; } SlimeW3World;
-typedef struct { SlimeTable72 t0; SlimeTable72 t1; } SlimeW2World;
-
 #if defined(V03_W3)
+#include "w3_particles.h"
+typedef ParticleWorld SlimeW3World;
 extern void w3_init_into(SlimeW3World *w, uint32_t n, uint32_t seed);
 extern void w3_reset_in_place(SlimeW3World *w, uint32_t seed);
 extern void w3_update(SlimeW3World *w, uint32_t ticks);
@@ -54,6 +52,8 @@ extern void rust_w3_id_soa_update(void *w, uint32_t ticks);
 extern int32_t rust_w3_id_soa_checksum(const void *w);
 extern void rust_w3_id_soa_free(void *w);
 #elif defined(V03_W2)
+#include "w2_stable_filter.h"
+typedef FilterWorld SlimeW2World;
 extern void w2_init_into(SlimeW2World *w, uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
 extern void w2_init_plain_into(SlimeW2World *w, uint32_t n, uint32_t pct, uint32_t pat, uint32_t seed);
 extern void w2_filter_only(SlimeW2World *w);
@@ -250,6 +250,7 @@ int main(int argc, char **argv) {
                     printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
                 }
             }
+            slime_particleworld_destroy(&w);
         } else if (strcmp(var, "rust_aos") == 0) {
             void *w = rust_w3_aos_new(n, seed);
             if (!is_update) rust_w3_aos_update(w, ticks);
@@ -341,6 +342,7 @@ int main(int argc, char **argv) {
             uint64_t t1 = now_ns();
             int32_t chk = w3_checksum(&w);
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
+            slime_particleworld_destroy(&w);
         } else if (strcmp(var, "rust_aos") == 0) {
             uint64_t t0 = now_ns();
             void *w = rust_w3_aos_new(n, seed);
@@ -408,6 +410,7 @@ int main(int argc, char **argv) {
             uint64_t t1 = now_ns();
             int32_t chk = check_handles ? w2_checksum_handles(&w) : w2_checksum_plain(&w);
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
+            slime_filterworld_destroy(&w);
         } else if (strcmp(var, "rust_aos") == 0 && !check_handles) {
             void *w = rust_w2_aos_new(n, pct, pat, seed);
             uint64_t t0 = now_ns();
@@ -449,6 +452,7 @@ int main(int argc, char **argv) {
             uint64_t t1 = now_ns();
             int32_t chk = w2_checksum_plain(&w);
             printf("%lld %llu %llu\n", (long long)chk, (unsigned long long)(t1 - t0), (unsigned long long)peak_rss_kb());
+            slime_filterworld_destroy(&w);
         } else if (strcmp(var, "rust_aos") == 0) {
             uint64_t t0 = now_ns();
             void *w = rust_w2_aos_new(n, pct, pat, seed);

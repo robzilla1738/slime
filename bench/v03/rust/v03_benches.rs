@@ -1023,6 +1023,31 @@ pub unsafe extern "C" fn rust_w2_handle_soa_field_bits(w: *const RustW2HandleSoa
     write_field_bits((0..w.life.len()).map(|i| [w.pos[i][0], w.pos[i][1], w.vel[i][0], w.vel[i][1], w.life[i]]), out, capacity)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn rust_w2_handle_soa_probe_bits(w: *const RustW2HandleSoa, out: *mut u32, capacity: u32) -> u32 {
+    let w = &*w;
+    assert!(capacity as usize >= w.probes.len() * 7);
+    let words = std::slice::from_raw_parts_mut(out, capacity as usize);
+    for (i, &(handle, expected_alive)) in w.probes.iter().enumerate() {
+        let base = i * 7;
+        words[base] = u32::from(expected_alive);
+        let slot = &w.slots[handle.slot as usize];
+        let present = slot.alive && slot.gen_id == handle.gen_id;
+        words[base + 1] = u32::from(present);
+        if present {
+            let row = slot.dense_idx as usize;
+            words[base + 2] = w.pos[row][0].to_bits();
+            words[base + 3] = w.pos[row][1].to_bits();
+            words[base + 4] = w.vel[row][0].to_bits();
+            words[base + 5] = w.vel[row][1].to_bits();
+            words[base + 6] = w.life[row].to_bits();
+        } else {
+            words[base + 2..base + 7].fill(0);
+        }
+    }
+    (w.probes.len() * 7) as u32
+}
+
 #[repr(C)]
 pub struct W4Slice<T> {
     data: *const T,
