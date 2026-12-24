@@ -38,6 +38,11 @@ cp runtime/slime-rt-web/slime_*.mjs "$data/runtime/slime-rt-web/"
 cp runtime/slime-rt-c/slime_rt.{c,h} "$data/runtime/slime-rt-c/"
 cp runtime/slime-rt-native/slime_*.{h,c,hpp} "$data/runtime/slime-rt-native/"
 cp -R std examples "$data/"
+mkdir -p "$data/packages" "$data/bench/v03"/{contracts,fixtures,oracles}
+cp -R packages/{priority_queue,owned_index,stream_parser} "$data/packages/"
+cp bench/v03/contracts/w6_graph_pq.json "$data/bench/v03/contracts/"
+cp bench/v03/fixtures/w6_{dev_graphs.json,development.mjs} "$data/bench/v03/fixtures/"
+cp bench/v03/oracles/oracles.mjs "$data/bench/v03/oracles/"
 printf '%s\n' "$rev" > "$root/revision"
 (cd "$root" && find . -type f ! -name files.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > files.sha256)
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" | gzip -n > "$out/$name.tar.gz"

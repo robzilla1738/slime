@@ -18,7 +18,16 @@ done
 "$slime" build demo_lib/lib.slime --lib --target c --release --out library
 "$slime" build demo_game/main.slime --target web --bundle-html --release --out browser
 test "$(native/main)" = 42
-test -s library/lib.h
+cat >client.c <<'C'
+#include "lib.h"
+int main(void) {
+    VecPair a = {3.0f, 4.0f};
+    VecPair b = {2.0f, -1.0f};
+    return slime_dot2(a, b) == 2.0f && slime_energy_x2(3, 4) == 48 ? 0 : 1;
+}
+C
+clang -std=c11 -Wall -Werror -Ilibrary client.c library/liblib.a -lm -o client
+./client
 test -s browser/main.html
 # Exercise a path dependency and a locked offline rebuild.
 cat >>demo_app/slime.toml <<'TOML'
@@ -43,5 +52,12 @@ if "$slime" check broken.slime >diagnostic.log 2>&1; then
     exit 1
 fi
 grep -F 'broken.slime:1:' diagnostic.log
+# A read-only installation must never receive test outputs or lockfile edits.
+mkdir target
+cp -R "$prefix/share/slime"/{packages,std,bench} .
+SLIME_BIN="$slime" node packages/priority_queue/tests/graphs.mjs
+SLIME="$slime" node packages/owned_index/check.mjs
+SLIME="$slime" node packages/stream_parser/check.mjs
+"$prefix/bin/slime-verify"
 SLIME="$slime" "$prefix/bin/slime-check-upgrade"
 echo "Installed toolchain smoke test passed"
