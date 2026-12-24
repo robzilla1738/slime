@@ -1039,7 +1039,10 @@ fn check_operand(
             check_place_initialized(func, place, state, span, diags);
             check_read_exclusivity(func, place, state, span, diags);
             if let Ok((ty, _)) = place_type(module, func, place) {
-                if !module.is_type_copy(&ty) {
+                // A writable slice is only ever copied to lend it to a reader
+                // (call arguments); the exclusivity check above still applies.
+                let lent = matches!(ty, Type::Slice { mutable: true, .. });
+                if !lent && !module.is_type_copy(&ty) {
                     diags.push(err(
                         "E_COPY_NON_COPY",
                         format!(

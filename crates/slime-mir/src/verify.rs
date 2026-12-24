@@ -1501,7 +1501,7 @@ fn verify_terminator(
             } else {
                 for (i, (a, pt)) in args.iter().zip(&sig.params).enumerate() {
                     match operand_type(module, func, a) {
-                        Ok(at) if at == *pt => {}
+                        Ok(at) if at == *pt || reads_as(&at, pt) => {}
                         Ok(at) => diags.push(err(
                             "E_TYPE_MISMATCH",
                             format!("call arg {} expects {:?}, got {:?}", i, pt, at),
@@ -1533,4 +1533,10 @@ fn verify_terminator(
             Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
         },
     }
+}
+
+/// A slice that may be written may also be lent out for reading: both have the
+/// same header, so handing one to a reader needs no conversion.
+fn reads_as(have: &Type, want: &Type) -> bool {
+    matches!((have, want), (Type::Slice { mutable: true, elem: a }, Type::Slice { mutable: false, elem: b }) if a == b)
 }

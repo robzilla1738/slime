@@ -289,7 +289,12 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     } else if options.target == Target::Wasm32 && uses_slices {
         let _ = writeln!(out, "declare i32 @llvm.wasm.memory.size.i32(i32)");
     }
-    if options.target == Target::Wasm32 && (uses_alloc || options.app_adapter.is_some()) {
+    // Zeroing or copying a large array becomes a call to memset or memcpy even in
+    // a program that never allocates. The linker drops the ones nothing calls.
+    let named_exports = !options.wasm_exports.is_empty() || !options.export_aliases.is_empty();
+    if options.target == Target::Wasm32
+        && (uses_alloc || options.app_adapter.is_some() || named_exports)
+    {
         emit_wasm32_libc_shims(&mut out);
     }
 

@@ -2682,8 +2682,14 @@ impl<'a> MirLowerCtx<'a> {
                     call_args.push(Operand::Move(Place::local(ref_tmp)));
                     continue;
                 }
-                let arg_op = self.lower_expr(bc, &a.value);
+                let mut arg_op = self.lower_expr(bc, &a.value);
                 let arg_ty = self.operand_ty(&bc.func, &arg_op);
+                // Lending a writable slice to a reader leaves it where it is.
+                if let (Type::Slice { mutable: false, .. }, Type::Slice { mutable: true, .. }, Operand::Move(place)) =
+                    (&expected_pty, &arg_ty, &arg_op)
+                {
+                    arg_op = Operand::Copy(place.clone());
+                }
                 if matches!(expected_pty, Type::Slice { .. })
                     && matches!(arg_ty, Type::Array(_, _))
                 {
