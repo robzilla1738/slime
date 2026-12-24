@@ -278,7 +278,8 @@ fn pow_rejects_missing_extra_and_incompatible_operands() {
 fn scalar_math_checks_arity_and_operand_types() {
     for expr in [
         "exp()", "log(x, x)", "tan()", "atan2(x)", "step(x)", "smoothstep(x,x)",
-        "x.exp(x)", "x.log(x)", "x.tan(x)",
+        "x.exp(x)", "x.log(x)", "x.tan(x)", "abs(x,x)", "floor(x,x)",
+        "ceil()", "x.round(x)", "x.sqrt(x)", "x.abs(x)",
     ] {
         assert_rejected_with(
             &format!("fn f(x: f32) -> f32 {{ {expr} }}"),
@@ -296,4 +297,10 @@ fn scalar_math_checks_arity_and_operand_types() {
             "type mismatch",
         );
     }
+}
+
+#[test]
+fn abs_rejects_non_numbers_and_extra_integer_method_arguments() {
+    assert_rejected_with("fn f() -> bool { abs(true) }", "E0301", "type mismatch");
+    assert_rejected_with("fn f(x: u32) -> u32 { x.abs(x) }", "E0309", "abs expects");
 }

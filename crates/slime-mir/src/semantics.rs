@@ -129,7 +129,17 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     },
     SemanticsMatrixEntry {
         category: "float",
-        feature: "Scalar f32/f64 pow, exp, log, tan, atan2, step and smoothstep",
+        feature: "Scalar f32/f64 sqrt, abs, floor, ceil, round and round_i32",
+        contract: "sqrt preserves signed zero and returns NaN for negative inputs. abs clears the sign bit. floor rounds toward negative infinity, ceil toward positive infinity and round to nearest with ties away from zero. round_i32 performs checked conversion after rounding.",
+        vm: SupportLevel::Full,
+        cranelift: SupportLevel::Full,
+        llvm_native: SupportLevel::Full,
+        llvm_wasm32: SupportLevel::Full,
+        notes: "NaN payloads are unspecified. Conversion of non-finite or out-of-range results to i32 traps.",
+    },
+    SemanticsMatrixEntry {
+        category: "float",
+        feature: "Scalar f32/f64 pow, exp, log, sin, cos, tan, atan2, step and smoothstep",
         contract: "Natural logarithm, radians and atan2(y,x). Step is one for x >= edge, otherwise zero. Smoothstep uses clamped cubic interpolation, with a hard step for equal edges.",
         vm: SupportLevel::Partial,
         cranelift: SupportLevel::Partial,

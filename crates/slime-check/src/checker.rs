@@ -2121,12 +2121,20 @@ impl<'a> Checker<'a> {
                 Some(first_ty)
             }
             BuiltinSym::FnPow | BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan
+            | BuiltinSym::FnSqrt | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound
+            | BuiltinSym::FnSin | BuiltinSym::FnCos
             | BuiltinSym::FnAtan2 | BuiltinSym::FnSmoothstep | BuiltinSym::FnStep => {
                 let (name, arity) = match sym {
                     BuiltinSym::FnPow => ("pow", 2),
                     BuiltinSym::FnExp => ("exp", 1),
                     BuiltinSym::FnLog => ("log", 1),
                     BuiltinSym::FnTan => ("tan", 1),
+                    BuiltinSym::FnSqrt => ("sqrt", 1),
+                    BuiltinSym::FnCeil => ("ceil", 1),
+                    BuiltinSym::FnFloor => ("floor", 1),
+                    BuiltinSym::FnRound => ("round", 1),
+                    BuiltinSym::FnSin => ("sin", 1),
+                    BuiltinSym::FnCos => ("cos", 1),
                     BuiltinSym::FnAtan2 => ("atan2", 2),
                     BuiltinSym::FnSmoothstep => ("smoothstep", 3),
                     _ => ("step", 2),
@@ -2147,15 +2155,17 @@ impl<'a> Checker<'a> {
                 }
                 Some(ty)
             }
-            BuiltinSym::FnAbs | BuiltinSym::FnSqrt | BuiltinSym::FnSin | BuiltinSym::FnCos | BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound => {
-                let first_ty = args
-                    .first()
-                    .map(|a| self.check_expr(&a.value, Some(&Ty::Float(FloatTy::F32))))
-                    .unwrap_or(Ty::Float(FloatTy::F32));
-                for a in args.iter().skip(1) {
-                    let _ = self.check_expr(&a.value, Some(&first_ty));
+            BuiltinSym::FnAbs => {
+                if args.len() != 1 {
+                    self.diagnostics.push(Diagnostic::error("abs expects one operand")
+                        .with_code("E0309").with_primary(span, "incorrect argument count"));
                 }
-                Some(first_ty)
+                let ty = args.first().map(|a| self.check_expr(&a.value, expected)).unwrap_or(Ty::Error);
+                if !matches!(self.tctx.resolve(&ty), Ty::Int(_) | Ty::Float(_) | Ty::Vec(..) | Ty::Infer(_) | Ty::Error) {
+                    self.diagnostics.push(Diagnostic::error("type mismatch in abs")
+                        .with_code("E0301").with_primary(span, "expected a numeric operand"));
+                }
+                Some(ty)
             }
             BuiltinSym::FnDot => {
                 let _a = args.first().map(|a| self.check_expr(&a.value, None));
@@ -2499,7 +2509,11 @@ impl<'a> Checker<'a> {
         }
 
         // The method and free-function forms must agree on operand precision.
-        if matches!(method, "pow" | "exp" | "log" | "tan") && matches!(resolved, Ty::Float(_)) {
+        let float_method = matches!(method, "pow" | "exp" | "log" | "tan" | "sin" | "cos" | "abs" | "sqrt"
+            | "floor" | "ceil" | "round" | "round_i32" | "trunc_i32");
+        let float_receiver = matches!(resolved, Ty::Float(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Float, .. }));
+        let integer_receiver = matches!(resolved, Ty::Int(_) | Ty::Infer(crate::ty::InferVar { kind: InferKind::Int, .. }));
+        if (float_method && float_receiver) || (method == "abs" && integer_receiver) {
             let arity = usize::from(method == "pow");
             if args.len() != arity {
                 self.diagnostics.push(Diagnostic::error(format!("{method} expects {arity} arguments"))
@@ -2511,7 +2525,7 @@ impl<'a> Checker<'a> {
                     self.type_mismatch(a.span, &resolved, &got);
                 }
             }
-            return resolved;
+            return if matches!(method, "round_i32" | "trunc_i32") { Ty::Int(IntTy::I32) } else { resolved };
         }
 
         // Built-in instance methods.
@@ -2568,7 +2582,7 @@ impl<'a> Checker<'a> {
             (Ty::Result(_, _), "is_ok" | "is_err") => Some(Ty::Bool),
 
             // Integer methods (wrapping / saturating / checked / conversions)
-            (Ty::Int(ity), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul" | "abs") => {
+            (Ty::Int(ity), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg" | "wrapping_shl" | "wrapping_shr" | "saturating_add" | "saturating_sub" | "saturating_mul") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(&Ty::Int(*ity)));
                 }
@@ -2590,14 +2604,13 @@ impl<'a> Checker<'a> {
             (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
             // Float methods
-            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "floor" | "ceil" | "round" | "min" | "max" | "clamp") => {
+            (Ty::Float(fty), "min" | "max" | "clamp") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
                 }
                 Some(Ty::Float(*fty))
             }
             (Ty::Float(_), "trunc_i64" | "to_i64") if args.is_empty() => Some(Ty::Int(IntTy::I64)),
-            (Ty::Float(_), "round_i32" | "trunc_i32") => Some(Ty::Int(IntTy::I32)),
             (Ty::Float(_), "clamp_u8" | "wrap_u8") => Some(Ty::Int(IntTy::U8)),
             (Ty::Float(_), "to_f32") => Some(Ty::Float(FloatTy::F32)),
             (Ty::Float(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),

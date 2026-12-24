@@ -159,6 +159,19 @@ fn math_builtins_use_their_operands_in_freestanding_wasm() {
         const e = instance.exports;
         assert.deepEqual(WebAssembly.Module.imports(module),[]);
         for (const bits of [32,64]) {
+            for (const form of ['free','method']) {
+                const unsigned = e[form+'_abs_u'+bits], signed = e[form+'_abs_i'+bits];
+                const values = bits===32 ? [0,1,2147483647] : [0n,1n,9223372036854775807n];
+                for (const x of values) {
+                    assert.equal(unsigned(x),x);
+                    assert.equal(signed(-x),x);
+                }
+                // Raw wasm i32/i64 returns expose the high bit as a sign bit in JS.
+                const min = bits===32 ? -2147483648 : -9223372036854775808n;
+                assert.equal(unsigned(min),min);
+                assert.equal(unsigned(bits===32 ? -1 : -1n),bits===32 ? -1 : -1n);
+                assert.throws(()=>signed(min),WebAssembly.RuntimeError);
+            }
             const cast = bits===32 ? Math.fround : Number;
             const eps = bits===32 ? 2**-23 : Number.EPSILON;
             const probe = (op, ...args) => {

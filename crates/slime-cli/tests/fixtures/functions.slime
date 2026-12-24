@@ -141,3 +141,27 @@ pub fn method_cos64(x: f64) -> f64 { x.cos() }
 
 @export
 pub fn rounded64(x: f64) -> i32 { x.round_i32() }
+
+@export
+pub fn free_abs_u32(x: u32) -> u32 { abs(x) }
+
+@export
+pub fn method_abs_u32(x: u32) -> u32 { x.abs() }
+
+@export
+pub fn free_abs_i32(x: i32) -> i32 { abs(x) }
+
+@export
+pub fn method_abs_i32(x: i32) -> i32 { x.abs() }
+
+@export
+pub fn free_abs_u64(x: u64) -> u64 { abs(x) }
+
+@export
+pub fn method_abs_u64(x: u64) -> u64 { x.abs() }
+
+@export
+pub fn free_abs_i64(x: i64) -> i64 { abs(x) }
+
+@export
+pub fn method_abs_i64(x: i64) -> i64 { x.abs() }

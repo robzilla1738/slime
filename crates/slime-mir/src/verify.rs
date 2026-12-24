@@ -1333,7 +1333,8 @@ fn check_unop(op: UnOp, t: &Type) -> Result<Type, String> {
                 Err(format!("{:?} expects integer type, got {:?}", op, t))
             }
         }
-        UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FTan => {
+        UnOp::FNeg | UnOp::FExp | UnOp::FLog | UnOp::FTan
+        | UnOp::FAbs | UnOp::FSqrt | UnOp::FFloor | UnOp::FCeil | UnOp::FRound | UnOp::FSin | UnOp::FCos => {
             if t.is_float() {
                 Ok(t.clone())
             } else {

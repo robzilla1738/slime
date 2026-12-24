@@ -354,6 +354,14 @@ Operations:
 - Swizzling: `.x/.y/.z/.w` and `.r/.g/.b/.a` (e.g., `c.rgb`, `p.xy`, `p.yx`). Duplicate components are read-only (`p.xx` cannot be assigned).
 - Built-in math methods/functions: `dot`, `cross`, `len`, `len_sq`, `normalize`, `lerp`, `clamp`, `min`, `max`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `sin`, `cos`, `tan`, `atan2`, `pow`, `exp`, `log`, `mix`, `smoothstep`, `step`.
 
+#### Scalar math
+
+For scalar `f32` and `f64`, all operands of a math function have the same precision. Angles are in radians. `atan2(y, x)` takes the vertical coordinate first. `log` is the natural logarithm. Native LLVM builds use the system math library (link with `-lm` where required). WebAssembly builds include the needed freestanding math routines. Transcendental results can differ in their last bits across libraries.
+
+- `sqrt` preserves signed zero and returns NaN for a negative argument. Floating-point `abs` clears the sign bit. Unsigned integer `abs` leaves the value unchanged. Signed integer `abs` traps on the minimum representable value.
+- `floor` rounds down, `ceil` rounds up, and `round` rounds to the nearest integer with ties away from zero. They return the input float type. The methods `x.round_i32()` and `x.trunc_i32()` round or truncate toward zero, respectively, before a checked conversion. Non-finite or out-of-range conversion results trap.
+- `step(edge, x)` returns one when `x >= edge` and zero otherwise. With unequal edges, `smoothstep(a, b, x)` evaluates `t*t*(3 - 2*t)` for `t = clamp((x-a)/(b-a), 0, 1)`. Reversed edges give a descending transition. Equal edges use `step(a, x)`.
+
 ### 3.3 Built-In Compound & Standard Types
 
 | Type | Category | Semantics |

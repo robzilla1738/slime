@@ -269,7 +269,10 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
     let _ = writeln!(out, "declare i64 @llvm.ssub.sat.i64(i64, i64)");
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
-    let _ = writeln!(out, "declare float @llvm.sqrt.f32(float)");
+    for op in ["sqrt", "fabs", "floor", "ceil"] {
+        let _ = writeln!(out, "declare float @llvm.{op}.f32(float)");
+        let _ = writeln!(out, "declare double @llvm.{op}.f64(double)");
+    }
     if options.target == Target::Wasm32 {
         let _ = writeln!(out, "declare float @__slime_powf(float, float)");
         let _ = writeln!(out, "declare double @__slime_pow(double, double)");
@@ -397,7 +400,7 @@ pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedM
 
     // Only declare helpers referenced by this translation unit. Native links
     // libm, while wasm32 uses the embedded freestanding implementation.
-    for name in ["exp", "log", "tan", "atan2"] {
+    for name in ["exp", "log", "tan", "atan2", "sin", "cos", "round"] {
         for (suffix, ty) in [("f", "float"), ("", "double")] {
             let symbol = math_symbol(options.target, name, suffix == "f");
             if out.contains(&format!("call {ty} @{symbol}(")) {
@@ -3659,8 +3662,22 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = sub {} 0, {}", out, lty, v);
                 out
             }
-            UnOp::FExp | UnOp::FLog | UnOp::FTan => {
+            UnOp::FSqrt | UnOp::FAbs | UnOp::FFloor | UnOp::FCeil => {
                 let name = match op {
+                    UnOp::FSqrt => "sqrt",
+                    UnOp::FAbs => "fabs",
+                    UnOp::FFloor => "floor",
+                    _ => "ceil",
+                };
+                let width = if *t == Type::F32 { "f32" } else { "f64" };
+                let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
+                out
+            }
+            UnOp::FExp | UnOp::FLog | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
+                let name = match op {
+                    UnOp::FSin => "sin",
+                    UnOp::FCos => "cos",
+                    UnOp::FRound => "round",
                     UnOp::FExp => "exp",
                     UnOp::FLog => "log",
                     _ => "tan",

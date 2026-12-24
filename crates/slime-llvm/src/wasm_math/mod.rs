@@ -9,7 +9,7 @@ use std::{
 pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
     let needs = |name: &str| ir.contains(&format!("call float @__slime_{name}f("));
     let wide = |name: &str| ir.contains(&format!("call double @__slime_{name}("));
-    let names = ["pow", "exp", "log", "atan2", "tan"];
+    let names = ["pow", "exp", "log", "atan2", "tan", "sin", "cos", "round"];
     if !names.iter().any(|name| needs(name) || wide(name)) {
         return Ok(false);
     }
@@ -63,14 +63,46 @@ pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
     if wide("atan2") {
         stage!("atan2.c", "atan.c");
     }
-    if needs("tan") || wide("tan") {
+    if needs("round") {
+        stage!("roundf.c");
+    }
+    if wide("round") {
+        stage!("round.c");
+    }
+    let trig32 = needs("sin") || needs("cos");
+    let trig64 = wide("sin") || wide("cos");
+    if trig32 || trig64 || needs("tan") || wide("tan") {
         stage!("__rem_pio2_large.c", "scalbn.c");
     }
+    if trig32 || needs("tan") {
+        stage!("__rem_pio2f.c");
+    }
+    if trig64 || wide("tan") {
+        stage!("__rem_pio2.c");
+    }
     if needs("tan") {
-        stage!("tanf.c", "__tandf.c", "__rem_pio2f.c");
+        stage!("tanf.c", "__tandf.c");
     }
     if wide("tan") {
-        stage!("tan.c", "__tan.c", "__rem_pio2.c");
+        stage!("tan.c", "__tan.c");
+    }
+    if trig32 {
+        stage!("__sindf.c", "__cosdf.c");
+    }
+    if trig64 {
+        stage!("__sin.c", "__cos.c");
+    }
+    if needs("sin") {
+        stage!("sinf.c");
+    }
+    if needs("cos") {
+        stage!("cosf.c");
+    }
+    if wide("sin") {
+        stage!("sin.c");
+    }
+    if wide("cos") {
+        stage!("cos.c");
     }
     Ok(true)
 }
@@ -82,11 +114,10 @@ pub fn add_notice(path: &Path, ir: &str) -> io::Result<()> {
         .next()
         .expect("splitting the license yields at least one section");
     let mut text = format!("Copyright (c) 2017-2018, Arm Limited.\n{license}");
-    if ir.contains("call float @__slime_tan")
-        || ir.contains("call double @__slime_tan")
-        || ir.contains("call float @__slime_atan2")
-        || ir.contains("call double @__slime_atan2")
-    {
+    if ["sin", "cos", "tan", "atan2"].iter().any(|name| {
+        ir.contains(&format!("call float @__slime_{name}f("))
+            || ir.contains(&format!("call double @__slime_{name}("))
+    }) {
         text.push_str(include_str!("SUN-NOTICES"));
     }
     let name = b"slime.musl.license";

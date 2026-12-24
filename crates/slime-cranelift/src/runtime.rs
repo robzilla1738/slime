@@ -239,6 +239,9 @@ impl JitHostState {
             ("slime_rt_f32_min", rt_f32_min as *const u8),
             ("slime_rt_f32_max", rt_f32_max as *const u8),
             ("slime_rt_f32_pow", rt_f32_pow as *const u8),
+            ("slime_rt_f32_round", rt_f32_round as *const u8),
+            ("slime_rt_f32_sin", rt_f32_sin as *const u8),
+            ("slime_rt_f32_cos", rt_f32_cos as *const u8),
             ("slime_rt_f32_exp", rt_f32_exp as *const u8),
             ("slime_rt_f32_log", rt_f32_log as *const u8),
             ("slime_rt_f32_tan", rt_f32_tan as *const u8),
@@ -246,6 +249,9 @@ impl JitHostState {
             ("slime_rt_f64_min", rt_f64_min as *const u8),
             ("slime_rt_f64_max", rt_f64_max as *const u8),
             ("slime_rt_f64_pow", rt_f64_pow as *const u8),
+            ("slime_rt_f64_round", rt_f64_round as *const u8),
+            ("slime_rt_f64_sin", rt_f64_sin as *const u8),
+            ("slime_rt_f64_cos", rt_f64_cos as *const u8),
             ("slime_rt_f64_exp", rt_f64_exp as *const u8),
             ("slime_rt_f64_log", rt_f64_log as *const u8),
             ("slime_rt_f64_tan", rt_f64_tan as *const u8),
@@ -355,6 +361,18 @@ extern "C" fn rt_f32_atan2(y: f32, x: f32) -> f32 {
     y.atan2(x)
 }
 
+extern "C" fn rt_f32_round(x: f32) -> f32 {
+    x.round()
+}
+
+extern "C" fn rt_f32_sin(x: f32) -> f32 {
+    x.sin()
+}
+
+extern "C" fn rt_f32_cos(x: f32) -> f32 {
+    x.cos()
+}
+
 extern "C" fn rt_f32_pow(a: f32, b: f32) -> f32 {
     a.powf(b)
 }
@@ -373,6 +391,18 @@ extern "C" fn rt_f64_tan(x: f64) -> f64 {
 
 extern "C" fn rt_f64_atan2(y: f64, x: f64) -> f64 {
     y.atan2(x)
+}
+
+extern "C" fn rt_f64_round(x: f64) -> f64 {
+    x.round()
+}
+
+extern "C" fn rt_f64_sin(x: f64) -> f64 {
+    x.sin()
+}
+
+extern "C" fn rt_f64_cos(x: f64) -> f64 {
+    x.cos()
 }
 
 extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {

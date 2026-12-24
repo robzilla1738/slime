@@ -2235,6 +2235,14 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &callee.kind
         {
+            if let (Some(op), [arg]) = (unary_float_op(*sym), args) {
+                let operand = self.lower_expr(bc, &arg.value);
+                let ty = self.operand_ty(&bc.func, &operand);
+                if op == UnOp::FAbs && ty.is_int() {
+                    return emit_int_abs(bc, ty, operand, span);
+                }
+                return bc.value(ty, Rvalue::UnaryOp { op, operand }, span);
+            }
             match sym {
                 BuiltinSym::Vec2f | BuiltinSym::Vec2i | BuiltinSym::Vec2u => {
                     let ops: Vec<Operand> = args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
@@ -2396,37 +2404,6 @@ impl<'a> MirLowerCtx<'a> {
                     let ty = self.operand_ty(&bc.func, &x);
                     return emit_clamp(bc, ty, x, lo, hi, span);
                 }
-                BuiltinSym::FnAbs => {
-                    let x = self.lower_expr(bc, &args[0].value);
-                    let ty = self.operand_ty(&bc.func, &x);
-                    return emit_abs(bc, ty, x, span);
-                }
-                BuiltinSym::FnSqrt => {
-                    let x = self.lower_expr(bc, &args[0].value);
-                    return emit_sqrt_f32(bc, x, span);
-                }
-                BuiltinSym::FnFloor | BuiltinSym::FnCeil | BuiltinSym::FnRound => {
-                    let x = self.lower_expr(bc, &args[0].value);
-                    return emit_floor_f32(bc, x, span);
-                }
-                BuiltinSym::FnSin => {
-                    let x = self.lower_expr(bc, &args[0].value);
-                    return emit_sin_f32(bc, x, span);
-                }
-                BuiltinSym::FnCos => {
-                    let x = self.lower_expr(bc, &args[0].value);
-                    let shifted = bc.new_temp(Type::F32, span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(shifted),
-                        rvalue: Rvalue::BinaryOp {
-                            op: BinOp::FAdd,
-                            lhs: x,
-                            rhs: Operand::Const(ConstValue::F32(std::f32::consts::FRAC_PI_2)),
-                        },
-                        span,
-                    });
-                    return emit_sin_f32(bc, Operand::Copy(Place::local(shifted)), span);
-                }
                 BuiltinSym::FnLerp => {
                     let a = self.lower_expr(bc, &args[0].value);
                     let b = self.lower_expr(bc, &args[1].value);
@@ -2498,16 +2475,6 @@ impl<'a> MirLowerCtx<'a> {
                     let rhs = self.lower_expr(bc, &args[1].value);
                     let op = if *sym == BuiltinSym::FnPow { BinOp::FPow } else { BinOp::FAtan2 };
                     return bc.value(ty, Rvalue::BinaryOp { op, lhs, rhs }, span);
-                }
-                BuiltinSym::FnExp | BuiltinSym::FnLog | BuiltinSym::FnTan if args.len() == 1 => {
-                    let operand = self.lower_expr(bc, &args[0].value);
-                    let ty = self.operand_ty(&bc.func, &operand);
-                    let op = match sym {
-                        BuiltinSym::FnExp => UnOp::FExp,
-                        BuiltinSym::FnLog => UnOp::FLog,
-                        _ => UnOp::FTan,
-                    };
-                    return bc.value(ty, Rvalue::UnaryOp { op, operand }, span);
                 }
                 BuiltinSym::FnSmoothstep | BuiltinSym::FnStep
                     if matches!((sym, args.len()), (BuiltinSym::FnSmoothstep, 3) | (BuiltinSym::FnStep, 2)) => {
@@ -3536,15 +3503,12 @@ impl<'a> MirLowerCtx<'a> {
         // Vector, wrapping, saturating, checked, math, and Option/Result instance methods.
         let recv = self.lower_expr(bc, base);
         let rty = self.operand_ty(&bc.func, &recv);
-        match (method, &rty) {
-            ("exp" | "log" | "tan", Type::F32 | Type::F64) if args.is_empty() => {
-                let op = match method {
-                    "exp" => UnOp::FExp,
-                    "log" => UnOp::FLog,
-                    _ => UnOp::FTan,
-                };
+        if rty.is_float() && args.is_empty() {
+            if let Some(op) = BuiltinSym::from_name(method).and_then(unary_float_op) {
                 return bc.value(rty, Rvalue::UnaryOp { op, operand: recv }, span);
             }
+        }
+        match (method, &rty) {
             ("pow", Type::F32 | Type::F64) if args.len() == 1 => {
                 let recv = bc.value(rty.clone(), Rvalue::Use(recv), span);
                 let rhs = self.lower_expr(bc, &args[0].value);
@@ -3926,25 +3890,7 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 return self.read_place_op(&bc.func, Place::local(out));
             }
-            ("sqrt", Type::F32) => return emit_sqrt_f32(bc, recv, span),
-            ("abs", Type::F32 | Type::I32 | Type::I64 | Type::F64) => {
-                return emit_abs(bc, rty.clone(), recv, span);
-            }
-            ("floor" | "ceil" | "round", Type::F32) => return emit_floor_f32(bc, recv, span),
-            ("sin", Type::F32) => return emit_sin_f32(bc, recv, span),
-            ("cos", Type::F32) => {
-                let s = bc.new_temp(Type::F32, span);
-                bc.emit(Statement::Assign {
-                    place: Place::local(s),
-                    rvalue: Rvalue::BinaryOp {
-                        op: BinOp::FAdd,
-                        lhs: recv,
-                        rhs: Operand::Const(ConstValue::F32(std::f32::consts::FRAC_PI_2)),
-                    },
-                    span,
-                });
-                return emit_sin_f32(bc, Operand::Copy(Place::local(s)), span);
-            }
+            ("abs", ty) if ty.is_int() => return emit_int_abs(bc, rty, recv, span),
             ("clamp", _) if args.len() == 2 => {
                 let lo = self.lower_expr(bc, &args[0].value);
                 let hi = self.lower_expr(bc, &args[1].value);
@@ -3964,7 +3910,10 @@ impl<'a> MirLowerCtx<'a> {
                 let wide = emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span);
                 return emit_cast(bc, CastKind::F64ToI64Checked, wide, Type::I64, span);
             }
-            ("trunc_i32", Type::F64) => {
+            ("trunc_i32" | "round_i32", Type::F64) => {
+                let recv = if method == "round_i32" {
+                    bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span)
+                } else { recv };
                 let wide = emit_cast(bc, CastKind::F64ToI64Checked, recv, Type::I64, span);
                 return emit_cast(bc, CastKind::I64ToI32Checked, wide, Type::I32, span);
             }
@@ -4011,6 +3960,9 @@ impl<'a> MirLowerCtx<'a> {
             ("to_f64", Type::F32) => return emit_cast(bc, CastKind::F32ToF64, recv, Type::F64, span),
             ("to_f32", Type::F64) => return emit_cast(bc, CastKind::F64ToF32, recv, Type::F32, span),
             ("trunc_i32" | "round_i32", Type::F32) => {
+                let recv = if method == "round_i32" {
+                    bc.value(rty, Rvalue::UnaryOp { op: UnOp::FRound, operand: recv }, span)
+                } else { recv };
                 return emit_cast(bc, CastKind::F32ToI32Checked, recv, Type::I32, span);
             }
             ("expect" | "unwrap", Type::Enum(eid)) => {
@@ -4404,6 +4356,22 @@ fn emit_cast(bc: &mut BodyCtx, kind: CastKind, operand: Operand, out_ty: Type, s
     Operand::Copy(Place::local(tmp))
 }
 
+fn unary_float_op(sym: BuiltinSym) -> Option<UnOp> {
+    Some(match sym {
+        BuiltinSym::FnSqrt => UnOp::FSqrt,
+        BuiltinSym::FnAbs => UnOp::FAbs,
+        BuiltinSym::FnFloor => UnOp::FFloor,
+        BuiltinSym::FnCeil => UnOp::FCeil,
+        BuiltinSym::FnRound => UnOp::FRound,
+        BuiltinSym::FnExp => UnOp::FExp,
+        BuiltinSym::FnLog => UnOp::FLog,
+        BuiltinSym::FnTan => UnOp::FTan,
+        BuiltinSym::FnCos => UnOp::FCos,
+        BuiltinSym::FnSin => UnOp::FSin,
+        _ => return None,
+    })
+}
+
 fn float_const(ty: &Type, n: f64) -> Operand {
     Operand::Const(if *ty == Type::F64 { ConstValue::F64(n) } else { ConstValue::F32(n as f32) })
 }
@@ -4436,13 +4404,11 @@ fn emit_smoothstep(
         })
 }
 
-fn emit_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {
-    let is_float = ty.is_float();
-    let zero = if ty == Type::F64 {
-        ConstValue::F64(0.0)
-    } else if is_float {
-        ConstValue::F32(0.0)
-    } else if ty == Type::I64 {
+fn emit_int_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {
+    if matches!(ty, Type::U32 | Type::U64) {
+        return x;
+    }
+    let zero = if ty == Type::I64 {
         ConstValue::I64(0)
     } else {
         ConstValue::I32(0)
@@ -4467,7 +4433,7 @@ fn emit_abs(bc: &mut BodyCtx, ty: Type, x: Operand, span: MirSpan) -> Operand {
     bc.emit(Statement::Assign {
         place: Place::local(out),
         rvalue: Rvalue::UnaryOp {
-            op: if is_float { UnOp::FNeg } else { UnOp::CheckedNeg },
+            op: UnOp::CheckedNeg,
             operand: x.clone(),
         },
         span,
@@ -4547,218 +4513,6 @@ fn emit_clamp(bc: &mut BodyCtx, ty: Type, x: Operand, lo: Operand, hi: Operand, 
         bc.cur_block = join_bb;
         Operand::Copy(Place::local(out))
     }
-}
-
-fn emit_floor_f32(bc: &mut BodyCtx, x: Operand, span: MirSpan) -> Operand {
-    let i = emit_cast(bc, CastKind::F32ToI32Checked, x.clone(), Type::I32, span);
-    let f = emit_cast(bc, CastKind::I32ToF32, i, Type::F32, span);
-    let cond = bc.new_temp(Type::Bool, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(cond),
-        rvalue: Rvalue::BinaryOp { op: BinOp::Gt, lhs: f.clone(), rhs: x },
-        span,
-    });
-    let out = bc.new_temp(Type::F32, span);
-    let sub_bb = bc.func.add_block();
-    let keep_bb = bc.func.add_block();
-    let join_bb = bc.func.add_block();
-    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-        cond: Operand::Copy(Place::local(cond)),
-        then_block: sub_bb,
-        else_block: keep_bb,
-        span,
-    });
-    bc.cur_block = sub_bb;
-    bc.emit(Statement::Assign {
-        place: Place::local(out),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FSub,
-            lhs: f.clone(),
-            rhs: Operand::Const(ConstValue::F32(1.0)),
-        },
-        span,
-    });
-    bc.func.block_mut(sub_bb).set_term(Terminator::Goto(join_bb));
-    bc.cur_block = keep_bb;
-    bc.emit(Statement::Assign { place: Place::local(out), rvalue: Rvalue::Use(f), span });
-    bc.func.block_mut(keep_bb).set_term(Terminator::Goto(join_bb));
-    bc.cur_block = join_bb;
-    Operand::Copy(Place::local(out))
-}
-
-fn emit_sqrt_f32(bc: &mut BodyCtx, x: Operand, span: MirSpan) -> Operand {
-    // Pure-MIR deterministic Newton-Raphson sqrt using VecLen(vec2(g, 0))? No — 6 NR iterations!
-    let guess = bc.new_temp(Type::F32, span);
-    let x_pos = bc.new_temp(Type::Bool, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(x_pos),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::Gt,
-            lhs: x.clone(),
-            rhs: Operand::Const(ConstValue::F32(0.0)),
-        },
-        span,
-    });
-    let zero_bb = bc.func.add_block();
-    let iter_bb = bc.func.add_block();
-    let join_bb = bc.func.add_block();
-    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-        cond: Operand::Copy(Place::local(x_pos)),
-        then_block: iter_bb,
-        else_block: zero_bb,
-        span,
-    });
-    bc.cur_block = zero_bb;
-    bc.emit(Statement::Assign {
-        place: Place::local(guess),
-        rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.0))),
-        span,
-    });
-    bc.func.block_mut(zero_bb).set_term(Terminator::Goto(join_bb));
-    bc.cur_block = iter_bb;
-    bc.emit(Statement::Assign {
-        place: Place::local(guess),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FMax,
-            lhs: x.clone(),
-            rhs: Operand::Const(ConstValue::F32(1.0)),
-        },
-        span,
-    });
-    for _ in 0..6 {
-        let q = bc.new_temp(Type::F32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(q),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::FDiv,
-                lhs: x.clone(),
-                rhs: Operand::Copy(Place::local(guess)),
-            },
-            span,
-        });
-        let sum = bc.new_temp(Type::F32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(sum),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::FAdd,
-                lhs: Operand::Copy(Place::local(guess)),
-                rhs: Operand::Copy(Place::local(q)),
-            },
-            span,
-        });
-        bc.emit(Statement::Assign {
-            place: Place::local(guess),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::FMul,
-                lhs: Operand::Copy(Place::local(sum)),
-                rhs: Operand::Const(ConstValue::F32(0.5)),
-            },
-            span,
-        });
-    }
-    bc.func.block_mut(iter_bb).set_term(Terminator::Goto(join_bb));
-    bc.cur_block = join_bb;
-    Operand::Copy(Place::local(guess))
-}
-
-fn emit_sin_f32(bc: &mut BodyCtx, x: Operand, span: MirSpan) -> Operand {
-    // Range-reduce to [-PI, PI] and evaluate 7th-order Taylor polynomial (max err < 0.0002, zero libm!).
-    let two_pi = std::f32::consts::TAU;
-    let pi = std::f32::consts::PI;
-    let shifted = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(shifted),
-        rvalue: Rvalue::BinaryOp { op: BinOp::FAdd, lhs: x, rhs: Operand::Const(ConstValue::F32(pi)) },
-        span,
-    });
-    let q = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(q),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FDiv,
-            lhs: Operand::Copy(Place::local(shifted)),
-            rhs: Operand::Const(ConstValue::F32(two_pi)),
-        },
-        span,
-    });
-    let fl = emit_floor_f32(bc, Operand::Copy(Place::local(q)), span);
-    let mul = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(mul),
-        rvalue: Rvalue::BinaryOp { op: BinOp::FMul, lhs: fl, rhs: Operand::Const(ConstValue::F32(two_pi)) },
-        span,
-    });
-    let sub1 = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(sub1),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FSub,
-            lhs: Operand::Copy(Place::local(shifted)),
-            rhs: Operand::Copy(Place::local(mul)),
-        },
-        span,
-    });
-    let r = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(r),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FSub,
-            lhs: Operand::Copy(Place::local(sub1)),
-            rhs: Operand::Const(ConstValue::F32(pi)),
-        },
-        span,
-    });
-    let r2 = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(r2),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FMul,
-            lhs: Operand::Copy(Place::local(r)),
-            rhs: Operand::Copy(Place::local(r)),
-        },
-        span,
-    });
-    // Horner: r * (1 - r2 * (1/6 - r2 * (1/120 - r2/5040)))
-    let mut acc = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(acc),
-        rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(-1.0 / 5040.0))),
-        span,
-    });
-    for c in [1.0f32 / 120.0, -1.0 / 6.0, 1.0] {
-        let p = bc.new_temp(Type::F32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(p),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::FMul,
-                lhs: Operand::Copy(Place::local(acc)),
-                rhs: Operand::Copy(Place::local(r2)),
-            },
-            span,
-        });
-        let next = bc.new_temp(Type::F32, span);
-        bc.emit(Statement::Assign {
-            place: Place::local(next),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::FAdd,
-                lhs: Operand::Copy(Place::local(p)),
-                rhs: Operand::Const(ConstValue::F32(c)),
-            },
-            span,
-        });
-        acc = next;
-    }
-    let out = bc.new_temp(Type::F32, span);
-    bc.emit(Statement::Assign {
-        place: Place::local(out),
-        rvalue: Rvalue::BinaryOp {
-            op: BinOp::FMul,
-            lhs: Operand::Copy(Place::local(r)),
-            rhs: Operand::Copy(Place::local(acc)),
-        },
-        span,
-    });
-    Operand::Copy(Place::local(out))
 }
 
 fn short_ty_name(ty: &Type) -> String {
