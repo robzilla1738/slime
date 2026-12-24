@@ -711,7 +711,7 @@ impl ExportModule {
         Ok(self.layout_unchecked(ty, target))
     }
 
-    fn layout_unchecked(&self, ty: &AbiType, target: TargetAbi) -> TypeLayout {
+    pub(crate) fn layout_unchecked(&self, ty: &AbiType, target: TargetAbi) -> TypeLayout {
         match ty {
             AbiType::Void => TypeLayout::scalar(0, 1),
             AbiType::Bool | AbiType::I8 | AbiType::U8 => TypeLayout::scalar(1, 1),

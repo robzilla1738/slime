@@ -17,7 +17,7 @@ use slime_diagnostics::{
 };
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_interop::{
-    build_byte_ledger, diff_size_reports, emit_c_header, emit_mjs_wrapper, emit_ts_declarations,
+    build_byte_ledger, diff_size_reports, emit_c_header, emit_slime_mjs_wrapper, emit_ts_declarations,
     evaluate_budgets, evaluate_byte_budgets, format_ledger_json, format_size_diff_human,
     format_size_diff_json, format_size_json, format_size_table, parse_elf_size, parse_wasm_size,
     BudgetDecl, ByteBudget, CEmitOptions, SizeReport, TsEmitOptions,
@@ -1119,11 +1119,32 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
             if req.lib {
                 if let Some(ref em) = interop_opt {
-                    let ts_opts = TsEmitOptions::default();
+                    // Pin the matching JS runtime and share it between libraries in one
+                    // directory, even if different compiler versions build into it.
+                    const HOST: &[u8] = include_bytes!("../../../runtime/slime-rt-web/slime_host.mjs");
+                    let host_file = format!("slime_host.{}.mjs", slime_pkg::sha256_hex(HOST));
+                    let host_path = out_dir.join(&host_file);
+                    let ts_opts = TsEmitOptions {
+                        host_import_path: format!("./{host_file}"),
+                        ..TsEmitOptions::default()
+                    };
                     let dts = emit_ts_declarations(em, &ts_opts).map_err(|e| e.to_string())?;
-                    let mjs = emit_mjs_wrapper(em, &ts_opts).map_err(|e| e.to_string())?;
+                    let mjs = emit_slime_mjs_wrapper(em, &ts_opts, |name, index| {
+                        use slime_interop::Passing;
+                        match mir.functions.iter().find(|f| f.name == name)
+                            .and_then(|f| f.param_locals().get(index))
+                            .map(|p| &p.ty)
+                        {
+                            Some(MirType::Ref { mutable: true, .. }) => Passing::MutRef,
+                            Some(MirType::Ref { .. }) => Passing::ReadRef,
+                            _ => Passing::Value,
+                        }
+                    }).map_err(|e| e.to_string())?;
                     let dts_path = out_dir.join(format!("{stem}.d.ts"));
                     let mjs_path = out_dir.join(format!("{stem}.mjs"));
+                    fs::write(&host_path, HOST)
+                        .map_err(|e| format!("failed to write {}: {e}", host_path.display()))?;
+                    artifacts.push(host_path.display().to_string());
                     fs::write(&dts_path, dts)
                         .map_err(|e| format!("failed to write {}: {e}", dts_path.display()))?;
                     fs::write(&mjs_path, mjs)

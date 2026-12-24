@@ -14,6 +14,8 @@ pub mod cost_report;
 pub mod elf_size;
 pub mod fixtures;
 pub mod size_report;
+mod slime_wasm;
+pub use slime_wasm::Passing;
 pub mod ts_emit;
 pub mod wasm_size;
 
@@ -39,7 +41,7 @@ pub use size_report::{
     ByteLedger, ByteLedgerEntry, SectionEntry, SizeDelta, SizeDiff, SizeKind, SizeReport,
     SymbolSize, DECIMAL_MB_BYTES,
 };
-pub use ts_emit::{emit_mjs_wrapper, emit_ts_declarations, TsEmitOptions};
+pub use ts_emit::{emit_mjs_wrapper, emit_slime_mjs_wrapper, emit_ts_declarations, TsEmitOptions};
 pub use wasm_size::{
     gzip_len, parse_wasm_size, WasmFunctionSize, WasmSection, WasmSizeError, WasmSizeReport,
 };

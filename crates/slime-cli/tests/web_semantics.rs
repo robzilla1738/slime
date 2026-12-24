@@ -8,7 +8,7 @@ fn check_web(source: &str, library: bool, test: &str) {
         std::process::id(),
         source.replace('/', "-")
     ));
-    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&dir).expect("create web test directory");
     let output = Command::new(env!("CARGO_BIN_EXE_slime"))
         .current_dir(&root)
         .args(["build", source])
@@ -16,23 +16,18 @@ fn check_web(source: &str, library: bool, test: &str) {
         .args(["--target", "web", "--release", "--out"])
         .arg(&dir)
         .output()
-        .unwrap();
+        .expect("run Slime compiler");
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    fs::copy(
-        root.join("runtime/slime-rt-web/slime_host.mjs"),
-        dir.join("slime_host.mjs"),
-    )
-    .unwrap();
     let result = Command::new("node")
         .current_dir(&dir)
         .args(["--input-type=module", "-e", test])
         .output()
-        .unwrap();
-    fs::remove_dir_all(&dir).unwrap();
+        .expect("run Node.js");
+    fs::remove_dir_all(&dir).expect("clean up web test directory");
     assert!(
         result.status.success(),
         "{}",
@@ -114,6 +109,39 @@ fn wasm_pow_special_cases_and_widths() {
             assert.ok(Math.abs(power32(x,y)/want-1)<2e-7);
             assert.ok(Math.abs(power64(x,y)/want-1)<5e-16);
             assert.equal(power64(x,y),method64(x,y));
+        }
+    "#,
+    );
+}
+
+#[test]
+fn generated_records_and_tagged_values_preserve_layout() {
+    check_web(
+        "crates/slime-cli/tests/fixtures/records.slime",
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        import {loadRecords} from './records.mjs';
+        const m = await loadRecords(fs.readFileSync('records.wasm'));
+        const item = {a:255,b:-1.25,c:65535};
+        assert.deepEqual(m.echo_one({number:4294967295}),{number:4294967295});
+        assert.deepEqual(m.echo_mixed(item),item);
+        m.revise(item);
+        assert.deepEqual(item,{a:255,b:-0.75,c:65535});
+        const data = new Uint8Array([7,192,1,9]);
+        m.swap(data.subarray(1,3));
+        assert.deepEqual([...data],[7,1,192,9]);
+        m.swap([]);
+        const large = new Uint8Array(100000);
+        large[0]=33;
+        m.swap(large);
+        assert.equal(large[1],33);
+        for (const value of [53,null,0,4294967295,null]) {
+            assert.equal(m.echo_opt(value),value);
+        }
+        for (const value of [{ok:true,value:32768},{ok:false,error:42}]) {
+            assert.deepEqual(m.echo_result(value),value);
         }
     "#,
     );

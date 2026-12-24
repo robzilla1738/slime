@@ -1,0 +1,31 @@
+@copy
+pub struct Single { pub number: u32, }
+
+@copy
+pub struct Mixed { pub a: u8, pub b: f64, pub c: u16, }
+
+@export
+pub fn echo_one(one: Single) -> Single { one }
+
+@export
+pub fn echo_mixed(input: Mixed) -> Mixed { input }
+
+@export
+pub fn revise(mut input: Mixed) {
+    input.b += 0.5
+}
+
+@export
+pub fn swap(mut items: [u8]) {
+    if items.len() >= 2usize {
+        let first = items[0]
+        items[0] = items[1]
+        items[1] = first
+    }
+}
+
+@export
+pub fn echo_opt(value: Option<u32>) -> Option<u32> { value }
+
+@export
+pub fn echo_result(value: Result<u32,u32>) -> Result<u32,u32> { value }
