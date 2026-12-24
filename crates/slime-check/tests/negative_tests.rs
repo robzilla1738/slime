@@ -255,3 +255,21 @@ fn exclusivity_compares_index_values_across_radices() {
     let disjoint = source.replace("xs[16]", "xs[10]");
     assert!(check_src(&disjoint).is_empty(), "hex 10 and decimal 10 are distinct");
 }
+
+#[test]
+fn pow_rejects_missing_extra_and_incompatible_operands() {
+    for expr in ["pow(x)", "pow(x, x, x)", "x.pow()", "x.pow(x,x)"] {
+        assert_rejected_with(
+            &format!("fn f(x: f32) -> f32 {{ {expr} }}"),
+            "E0309",
+            "pow expects",
+        );
+    }
+    for expr in ["pow(x, y)", "x.pow(y)", "pow(x, true)", "x.pow(true)"] {
+        assert_rejected_with(
+            &format!("fn f(x: f32, y: f64) -> f32 {{ {expr} }}"),
+            "E0301",
+            "type mismatch",
+        );
+    }
+}

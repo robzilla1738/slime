@@ -56,7 +56,7 @@ pub fn add_notice(path: &Path) -> io::Result<()> {
     let license = include_str!("COPYRIGHT")
         .split("Authors/contributors")
         .next()
-        .unwrap();
+        .expect("splitting the license yields at least one section");
     let text = format!("Copyright (c) 2017-2018, Arm Limited.\n{license}");
     let name = b"slime.musl.license";
     let mut file = fs::OpenOptions::new().append(true).open(path)?;

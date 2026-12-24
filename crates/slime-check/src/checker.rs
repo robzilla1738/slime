@@ -2485,6 +2485,21 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // The method and free-function forms must agree on operand precision.
+        if method == "pow" && matches!(resolved, Ty::Float(_)) {
+            if args.len() != 1 {
+                self.diagnostics.push(Diagnostic::error("pow expects one exponent")
+                    .with_code("E0309").with_primary(call_span, "expected one exponent"));
+            }
+            for a in args {
+                let got = self.check_expr(&a.value, Some(&resolved));
+                if !self.tctx.unify(&got, &resolved) {
+                    self.type_mismatch(a.span, &resolved, &got);
+                }
+            }
+            return resolved;
+        }
+
         // Built-in instance methods.
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
@@ -2561,7 +2576,7 @@ impl<'a> Checker<'a> {
             (Ty::Int(_), "to_f64") => Some(Ty::Float(FloatTy::F64)),
 
             // Float methods
-            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "exp" | "log" | "pow" | "min" | "max" | "clamp") => {
+            (Ty::Float(fty), "sqrt" | "abs" | "sin" | "cos" | "tan" | "floor" | "ceil" | "round" | "exp" | "log" | "min" | "max" | "clamp") => {
                 for a in args {
                     let _ = self.check_expr(&a.value, Some(&Ty::Float(*fty)));
                 }
