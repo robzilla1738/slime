@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Produce a relocatable Linux SDK from a pinned git tree.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[[ $(uname -sm) == 'Linux x86_64' ]] || { echo 'Linux x86_64 required' >&2; exit 2; }
+rev=$(git rev-parse HEAD)
+git diff --quiet HEAD -- || { echo 'Build from a clean revision' >&2; exit 2; }
+epoch=$(git show -s --format=%ct HEAD)
+work=$(mktemp -d)
+git archive HEAD | tar xf - -C "$work"
+out="$PWD/dist"
+mkdir -p "$out"
+cd "$work"
+cargo build --release --locked --offline -p slime-cli
+version=$(target/release/slime --version | awk '{print $2}')
+name="slime-$version-${rev:0:12}-linux-x86_64"
+root="$work/$name"
+data="$root/share/slime"
+mkdir -p "$root/bin" "$data/tools" "$data/runtime"/{slime-rt-native,slime-rt-web,slime-rt-c}
+install -m755 target/release/slime "$root/bin/"
+install -m755 tools/dist/verify.sh "$root/bin/slime-verify"
+install -m755 tools/dist/smoke.sh "$root/bin/slime-smoke"
+cp LICENSE docs/v0.3-install.md docs/v0.3-debugging.md docs/errors.md "$root/"
+cp -R tools/debug "$data/tools/"
+ldd "$root/bin/slime" | sed -E 's/ \(0x[0-9a-f]+\)//g' > "$root/dependencies.txt"
+cp tools/bundle_web.mjs "$data/tools/"
+cp runtime/slime-rt-web/slime_*.mjs "$data/runtime/slime-rt-web/"
+cp runtime/slime-rt-c/slime_rt.{c,h} "$data/runtime/slime-rt-c/"
+cp runtime/slime-rt-native/slime_*.{h,c,hpp} "$data/runtime/slime-rt-native/"
+cp -R std examples "$data/"
+printf '%s\n' "$rev" > "$root/revision"
+(cd "$root" && find . -type f ! -name files.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > files.sha256)
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
+(cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+check=$(mktemp -d)
+tar xzf "$out/$name.tar.gz" -C "$check"
+"$check/$name/bin/slime-smoke"
+echo "$out/$name.tar.gz"
