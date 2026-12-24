@@ -1157,11 +1157,15 @@ impl<'a> Checker<'a> {
                 let elem = self.tctx.fresh(InferKind::Int);
                 if let Some(s) = start {
                     let st = self.check_expr(s, Some(&elem));
-                    let _ = self.tctx.unify(&st, &elem);
+                    if !self.tctx.unify(&st, &elem) {
+                        self.type_mismatch(s.span, &elem, &st);
+                    }
                 }
                 if let Some(e) = end {
                     let et = self.check_expr(e, Some(&elem));
-                    let _ = self.tctx.unify(&et, &elem);
+                    if !self.tctx.unify(&et, &elem) {
+                        self.type_mismatch(e.span, &elem, &et);
+                    }
                 }
                 Ty::Range(Box::new(elem))
             }
@@ -3294,7 +3298,27 @@ impl<'a> Checker<'a> {
                 self.expr_types.insert(pat.id, pattern_ty);
                 self.record_integer(pat.id, pat.span, lit, *negated);
             }
-            HirPatternKind::Literal { .. } | HirPatternKind::Range { .. } => {}
+            HirPatternKind::Literal { lit: Literal::Float { suffix, .. }, .. } => {
+                let pattern_ty = suffix.as_deref().and_then(FloatTy::from_suffix)
+                    .map(Ty::Float).unwrap_or_else(|| self.tctx.fresh(InferKind::Float));
+                if !self.tctx.unify(&pattern_ty, &resolved) {
+                    self.type_mismatch(pat.span, &resolved, &pattern_ty);
+                }
+                self.expr_types.insert(pat.id, pattern_ty);
+            }
+            HirPatternKind::Range { start, end, .. } => {
+                for bound in start.iter().chain(end) {
+                    if matches!(bound.kind, HirPatternKind::Literal { lit: Literal::Int { .. } | Literal::Float { .. }, .. }) {
+                        self.bind_pattern(bound, &resolved);
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error("range patterns require numeric bounds")
+                                .with_code("E0301").with_primary(bound.span, "expected an integer or float"),
+                        );
+                    }
+                }
+            }
+            HirPatternKind::Literal { .. } => {}
         }
     }
 

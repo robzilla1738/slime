@@ -817,9 +817,11 @@ impl<'a> MirLowerCtx<'a> {
             Literal::Float { text, suffix } => {
                 let clean = text.replace('_', "");
                 if suffix.as_deref() == Some("f64") || matches!(ty, Ty::Float(FloatTy::F64)) {
-                    ConstValue::F64(clean.parse().unwrap_or(0.0))
+                    let value = clean.parse::<f64>().unwrap_or(0.0);
+                    ConstValue::F64(if negated { -value } else { value })
                 } else {
-                    ConstValue::F32(clean.parse().unwrap_or(0.0))
+                    let value = clean.parse::<f32>().unwrap_or(0.0);
+                    ConstValue::F32(if negated { -value } else { value })
                 }
             }
             _ => ConstValue::Unit,
@@ -1681,6 +1683,19 @@ impl<'a> MirLowerCtx<'a> {
             bc.cur_block = arm_bb;
             bc.terminated = false;
             self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
+            if let Some(guard) = &arm.guard {
+                let cond = self.lower_expr(bc, guard);
+                if bc.terminated {
+                    bc.cur_block = next_bb;
+                    bc.terminated = false;
+                    continue;
+                }
+                let body_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                    cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
+                });
+                bc.cur_block = body_bb;
+            }
             let val = self.lower_expr(bc, &arm.body);
             if !bc.terminated {
                 if let Some(ol) = out {
@@ -1720,8 +1735,29 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) -> Operand {
         match &pat.kind {
-            HirPatternKind::Wildcard | HirPatternKind::Binding { .. } | HirPatternKind::Error => {
+            HirPatternKind::Wildcard | HirPatternKind::Binding { subpattern: None, .. } | HirPatternKind::Error => {
                 Operand::Const(ConstValue::Bool(true))
+            }
+            HirPatternKind::Binding { subpattern: Some(inner), .. } => {
+                self.lower_pattern_test(bc, place, ty, inner, span)
+            }
+            HirPatternKind::Range { start, end, inclusive } => {
+                let mut matches = Operand::Const(ConstValue::Bool(true));
+                let upper = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                for (bound, op) in [(start, BinOp::Ge), (end, upper)] {
+                    let Some(bound) = bound else { continue };
+                    let HirPatternKind::Literal { lit, negated } = &bound.kind else {
+                        return Operand::Const(ConstValue::Bool(false));
+                    };
+                    let value = self.lower_literal(lit, bound.id, bound.span, *negated);
+                    let within = bc.value(Type::Bool, Rvalue::BinaryOp {
+                        op, lhs: Operand::Copy(place.clone()), rhs: Operand::Const(value),
+                    }, span);
+                    matches = bc.value(Type::Bool, Rvalue::BinaryOp {
+                        op: BinOp::And, lhs: matches, rhs: within,
+                    }, span);
+                }
+                matches
             }
             HirPatternKind::Literal { lit, negated } => {
                 let cv = self.lower_literal(lit, pat.id, pat.span, *negated);
@@ -1967,7 +2003,6 @@ impl<'a> MirLowerCtx<'a> {
         } = &iter.kind
         {
             let s_op = self.lower_expr(bc, s);
-            let e_op = self.lower_expr(bc, e);
             let idx_ty = self.operand_ty(&bc.func, &s_op);
             let idx_local = bc.new_temp(idx_ty.clone(), span);
             bc.emit(Statement::Assign {
@@ -1975,6 +2010,7 @@ impl<'a> MirLowerCtx<'a> {
                 rvalue: Rvalue::Use(s_op),
                 span,
             });
+            let e_op = self.lower_expr(bc, e);
             let end_local = bc.new_temp(idx_ty.clone(), span);
             bc.emit(Statement::Assign {
                 place: Place::local(end_local),
@@ -2025,10 +2061,23 @@ impl<'a> MirLowerCtx<'a> {
             }
             bc.loop_stack.pop();
             bc.cur_block = step_bb;
-            let one = if idx_ty == Type::U32 {
-                ConstValue::U32(1)
-            } else {
-                ConstValue::I32(1)
+            // A continue also reaches this block. Stop after the inclusive
+            // endpoint before computing its potentially unrepresentable successor.
+            if *inclusive {
+                let last = bc.value(Type::Bool, Rvalue::BinaryOp {
+                    op: BinOp::Eq, lhs: Operand::copy_local(idx_local), rhs: Operand::copy_local(end_local),
+                }, span);
+                let advance = bc.func.add_block();
+                bc.func.block_mut(step_bb).set_term(Terminator::Branch {
+                    cond: last, then_block: exit_bb, else_block: advance, span,
+                });
+                bc.cur_block = advance;
+            }
+            let one = match idx_ty {
+                Type::U32 => ConstValue::U32(1),
+                Type::I64 => ConstValue::I64(1),
+                Type::U64 => ConstValue::U64(1),
+                _ => ConstValue::I32(1),
             };
             bc.emit(Statement::Assign {
                 place: Place::local(idx_local),
@@ -2039,7 +2088,7 @@ impl<'a> MirLowerCtx<'a> {
                 },
                 span,
             });
-            bc.func.block_mut(step_bb).set_term(Terminator::Goto(head_bb));
+            bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
             bc.cur_block = exit_bb;
             bc.terminated = false;
             return Operand::Const(ConstValue::Unit);
