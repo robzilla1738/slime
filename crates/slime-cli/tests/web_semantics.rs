@@ -207,3 +207,48 @@ fn math_builtins_use_their_operands_in_freestanding_wasm() {
     "#,
     );
 }
+
+#[test]
+fn a_writable_slice_can_be_lent_to_a_reader_and_big_structs_start_at_zero() {
+    let file = std::env::temp_dir().join(format!("slime-lend-{}.slime", std::process::id()));
+    fs::write(
+        &file,
+        r#"
+@copy struct Big { v: [f32; 200], n: u32 }
+@no_alloc
+fn new_big() -> Big { Big { v: [0.0; 200], n: 3u32 } }
+@no_alloc
+fn total(s: [f32]) -> f32 {
+    let mut t = 0.0
+    for i in 0usize..s.len() { t += s[i] }
+    t
+}
+@no_alloc
+fn fill(mut s: [f32], v: f32) -> f32 {
+    for i in 0usize..s.len() { s[i] = v }
+    total(s)
+}
+@no_alloc @export("lend")
+pub fn lend(v: f32) -> f32 {
+    let mut b = new_big()
+    let before = total(b.v)
+    before * 1000.0 + fill(mut b.v, v) + b.n.to_f32()
+}
+"#,
+    )
+    .expect("write test source");
+    check_web(
+        file.to_str().expect("a UTF-8 path"),
+        true,
+        r#"
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        const wasm = fs.readdirSync('.').find(f => f.endsWith('.wasm'));
+        const module = await WebAssembly.compile(fs.readFileSync(wasm));
+        assert.deepEqual(WebAssembly.Module.imports(module), []);
+        const {exports} = await WebAssembly.instantiate(module);
+        assert.equal(exports.lend(0.5), 103);
+    "#,
+    );
+    fs::remove_file(&file).expect("clean up test source");
+}

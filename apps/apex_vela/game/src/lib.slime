@@ -481,11 +481,12 @@ fn fit(mut g: Game, mut w: [u32], inp: [f32], dt: f32) {
 @no_alloc
 fn set_cars(mut g: Game, mut d: [f32], l: [f32], seen: Sight, e: Eye) {
     let mut lod: [u32; 20] = [9u32; 20]
+    let close = if g.sw * g.sh > 620000u32 { 7.5 } else { 5.5 }
     for i in 0usize..20usize {
         if i < g.r.n {
             let c = g.r.car[i]
             let far = len3(c.p - e.p) * e.ty * 2.4
-            lod[i] = if far < 11.0 || i == g.watch.to_usize() && far < 30.0 { 0u32 } else if far < 42.0 { 1u32 } else { 2u32 }
+            lod[i] = if far < close || i == g.watch.to_usize() && far < 30.0 { 0u32 } else if far < 42.0 { 1u32 } else { 2u32 }
         }
     }
     for k in 0u32..3u32 {
@@ -552,11 +553,12 @@ fn draw_all(mut g: Game, mut d: [f32], mut w: [u32], mut l: [f32], k0: Look, e: 
     let to = len3(car.p - e.p)
     let mid = if to < 40.0 { car.p + e.ax.f * 5.0 } else { car.p }
     k.s0 = sun_view(mid, if to < 40.0 { 19.0 } else { 24.0 }, 90.0)
-    let moved = len3(g.far_at - car.p)
+    let ahead = car.p + e.ax.f * 30.0
+    let moved = len3(g.far_at - ahead)
     g.far_n += 1u32
     let redo = moved > 26.0 || g.fresh < 2u32
     if redo {
-        g.far_at = car.p + e.ax.f * 30.0
+        g.far_at = ahead
         g.far = sun_view(g.far_at, 200.0, 800.0)
     }
     k.s1 = g.far

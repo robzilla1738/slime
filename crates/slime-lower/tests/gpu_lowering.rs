@@ -129,3 +129,12 @@ fn what_cannot_lower_is_an_error() {
     let e = errors(&helper("let v = [x, x]\nlet mut s = 0.0\nfor q in v { s += q }\ns"));
     assert!(e.contains("can't be used in `@gpu` code"), "{e}");
 }
+
+#[test]
+fn an_intrinsic_whose_name_ends_in_a_digit_is_still_an_intrinsic() {
+    let w = wgsl(&format!(
+        "fn gpu_atan2(y: f32, x: f32) -> f32 {{ y }}\n{}",
+        helper("gpu_atan2(x, 0.5)")
+    ));
+    assert!(w.contains("atan2("), "{w}");
+}
