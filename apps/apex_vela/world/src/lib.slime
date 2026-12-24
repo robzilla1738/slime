@@ -628,6 +628,7 @@ pub fn walls(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
                 plate(l, mut vb, mut ib, mut p, i, g, 0.35, -0.1, 0.30, 1.10, false)
                 plate(l, mut vb, mut ib, mut p, i, g, 0.05, 1.10, 0.30, 1.10, true)
                 p.k0 = 0.0
+                if i % 20u32 < 12u32 { advert(l, mut vb, mut ib, mut p, i, g) }
             } else {
                 p.m = 8.0
                 p.k0 = 1.0
@@ -642,6 +643,21 @@ pub fn walls(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, id: u32) {
         }
     }
 }
+/// A quarter of a painted board on the face of a concrete wall.
+@no_alloc
+fn advert(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, i: u32, g: u32) {
+    let at = p.v * VERT
+    let k = (i / 4u32 * 5u32 + g * 7u32) % 16u32
+    let part = (i % 4u32).to_f32() * 0.25
+    p.m = 6.0
+    plate(l, mut vb, mut ib, mut p, i, g, -0.012, 0.10, 0.028, 1.02, true)
+    for q in 0u32..4u32 {
+        let t = part + (if q > 1u32 { 0.25 } else { 0.0 })
+        let u = if g == 0u32 { t } else { 1.0 - t }
+        vb[at + q * VERT + 6u32] = ((k % 2u32).to_f32() + 0.004 + u * 0.992) * 0.5
+        vb[at + q * VERT + 7u32] = ((k / 2u32).to_f32() + (if q == 1u32 || q == 2u32 { 0.03 } else { 0.97 })) * 0.0625
+    }
+}
 /// A sheet from (o0, y0) to (o1, y1) out from the barrier, one place long.
 @no_alloc
 fn plate(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, i: u32, g: u32, o0: f32, y0: f32, o1: f32, y1: f32, inner: bool) {
@@ -651,7 +667,7 @@ fn plate(l: [f32], mut vb: [f32], mut ib: [u32], mut p: Pen, i: u32, g: u32, o0:
     let a1 = beside(l, i, g, edge(l, i, g, 6u32) + o1) + up * y1
     let b0 = beside(l, i + 1u32, g, edge(l, i + 1u32, g, 6u32) + o0) + up * y0
     let b1 = beside(l, i + 1u32, g, edge(l, i + 1u32, g, 6u32) + o1) + up * y1
-    let swap = (g == 0u32) == inner
+    let swap = (g == 0u32) != inner
     let mut n = norm3(cross3(a1 - a0, b0 - a0))
     if swap { n = n * -1.0 }
     let s = i.to_f32() * st

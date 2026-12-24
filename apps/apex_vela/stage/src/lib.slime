@@ -3,14 +3,13 @@
 use vela_core.{NONE, SRC_DYN, c_pass, c_end, c_flat, M4, Axes, Pen, pen, VERT, fu, sat, norm3, len3, dyn_take, dyn_at, dyn_inst, quat_of, axes_yaw, axes_id, c_vtx, c_idx, c_buf, c_upload, B_VERTEX, B_INDEX, SRC_VERT, SRC_INDEX}
 use vela_world.{N, NZ, S_X, S_Y, S_Z, S_OUTL, sm, lap_shape, lap_sides, lap_line, lap_speed, land_rows, patch, PATCHES, sea, road, walls, wire, CHUNKS}
 use vela_view.{Look, uni, look_from, cube_side, cube_pass, cube_blur, T_ENV, T_SKY, PE_SKY, Eye, G_VERT, G_INDEX, G_DYN, T_SIGNS, P_GROUND, P_PROPS, P_CLOTH, P_LEAF, P_SEA, P_FENCE, P_SHADE, P_LEAFSHADE, PE_GROUND, PE_PROPS, PE_SEA, PE_LEAF, bind, mesh, mesh_put, car_step, CAR_STEPS}
-use vela_kit.{FAMILIES, M_KIT, F_HOARD, F_PITS, F_BALLOON, F_HOUSE, F_VILLA, THINGS, THING, has, model, set_out, girth, fades, lettering, first_of, count_of}
+use vela_kit.{FAMILIES, M_KIT, F_HOARD, F_STAND, F_PITS, F_BALLOON, F_HOUSE, F_VILLA, THINGS, THING, has, model, set_out, girth, fades, first_of, count_of}
 
 const M_ROAD: u32 = 16u32
 const M_WALL: u32 = 80u32
 const M_WIRE: u32 = 144u32
 const M_LAND: u32 = 208u32
 const M_SEA: u32 = 310u32
-const M_LETTERS: u32 = 470u32
 /// Middle and radius of every patch of land.
 const BOUNDS: u32 = 205000u32
 /// What was picked: for each list, family and detail, where and how many.
@@ -58,13 +57,6 @@ pub fn build(step: u32, mut vb: [f32], mut ib: [u32], mut d: [f32], mut w: [u32]
                     if has(f, part) { model(mut vb, mut ib, mut p, f, lod, part) }
                     mesh_put(mut l, M_KIT + f * 6u32 + lod * 2u32 + part, from, p.i - from)
                 }
-            }
-        }
-        if step == 44u32 {
-            for k in 0u32..16u32 {
-                let from = p.i
-                lettering(mut vb, mut ib, mut p, k)
-                mesh_put(mut l, M_LETTERS + k, from, p.i - from)
             }
         }
     } else if step < 69u32 { set_out(mut l, step - 45u32) }
@@ -149,7 +141,7 @@ pub fn pick(mut l: [f32], mut d: [f32], s: Sight, list: u32, keen: f32, least: u
                 if l[SEEN + a + i] == lod.to_f32() + 1.0 {
                     let at = THINGS + (a + i) * THING
                     let turn = l[at + 4u32]
-                    dyn_inst(mut d, vec3(l[at], l[at + 1u32], l[at + 2u32]), l[at + 3u32], quat_of(axes_yaw(turn)), vec4(l[at + 5u32], l[at + 6u32], l[at + 7u32], turn * 0.37 + l[at] * 0.013))
+                    dyn_inst(mut d, vec3(l[at], l[at + 1u32], l[at + 2u32]), l[at + 3u32], quat_of(axes_yaw(turn)), vec4(l[at + 5u32], l[at + 6u32], l[at + 7u32], if f == F_HOARD { ((i * 7u32) % 16u32).to_f32() } else if f == F_STAND { ((i / 3u32 * 5u32) % 16u32).to_f32() } else { turn * 0.37 + l[at] * 0.013 }))
                 }
             }
             let slot = PICKS + (list * FAMILIES + f) * 8u32 + lod * 2u32
@@ -195,20 +187,6 @@ pub fn draw_world(mut w: [u32], l: [f32], s: Sight, list: u32, uni_at: u32, env:
     streams(mut w)
     for i in 0u32..(CHUNKS) { if chunk_seen(l, s, i) { mesh(mut w, l, M_WALL + i, 1u32, here) } }
     things(mut w, l, list, 0u32, false)
-    if !small {
-        let slot = PICKS + (list * FAMILIES + F_HOARD) * 8u32
-        let a = first_of(l, F_HOARD)
-        let many = count_of(l, F_HOARD)
-        for lod in 0u32..3u32 {
-            let mut at = fu(l[slot + lod * 2u32])
-            for i in 0u32..many {
-                if l[SEEN + a + i] == lod.to_f32() + 1.0 {
-                    mesh(mut w, l, M_LETTERS + (fu(l[THINGS + (a + i) * THING + 5u32]) * 7u32) % 16u32, 1u32, at)
-                    at += 1u32
-                }
-            }
-        }
-    }
     bind(mut w, if small { PE_LEAF } else { P_LEAF }, uni_at, NONE, NONE)
     streams(mut w)
     things(mut w, l, list, 1u32, false)

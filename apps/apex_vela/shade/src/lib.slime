@@ -170,7 +170,7 @@ fn shade_far(p: vec3) -> f32 {
 }
 fn shadow(@uniform frame: Frame, w: vec3, n: vec3) -> f32 {
     let a = frame.s0 * vec4(w + n * 0.035, 1.0)
-    let b = frame.s1 * vec4(w + n * 0.30, 1.0)
+    let b = frame.s1 * vec4(w + n * 0.30 + frame.sun.xyz * 0.35, 1.0)
     let pa = vec3(a.x * 0.5 + 0.5, 0.5 - a.y * 0.5, a.z)
     let pb = vec3(b.x * 0.5 + 0.5, 0.5 - b.y * 0.5, b.z)
     let ea = max(abs(a.x), abs(a.y))
@@ -497,10 +497,11 @@ pub fn f01_ground(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
     let mut rough = 0.85
     let mut f0 = 0.04
     let near = 1.0 - ramp(18.0, 70.0, dist)
-    let a = wide(i.w.xz, 0.23)
+    let mut a = wide(i.w.xz, 0.23)
     let mut b = wide(i.w.xz, 0.021)
     let c = wide(i.w.xz, 0.0043)
     b = gpu_mix4(b, c, ramp(250.0, 1100.0, dist) * 0.8)
+    a = gpu_mix4(a, vec4(0.5, 0.5, 0.5, 0.5), ramp(90.0, 420.0, dist) * 0.85)
     if id == 0.0 {
         let half = i.m.z
         let t = tarmac(i.uv, half, i.m.w, dist)
@@ -613,7 +614,7 @@ fn person(uv: vec2, t: f32) -> vec4 {
     let y = 1.0 - q.y - hop
     let head = ramp(0.16, 0.13, (vec2(q.x, (y - 0.70) * 0.85)).len())
     let body = ramp(0.03, 0.0, max(abs(q.x) - 0.30 + max(y - 0.42, 0.0) * 0.7, y - 0.58))
-    let shirt = hue(g * 1.7)
+    let shirt = gpu_mix3(hue(g * 1.7), vec3(0.42, 0.36, 0.33), 0.45)
     let white = step(0.55, h)
     let cloth = gpu_mix3(shirt * shirt * 0.75, vec3(0.66, 0.64, 0.60) * (0.5 + 0.5 * g), white)
     let skin = gpu_mix3(vec3(0.42, 0.25, 0.16), vec3(0.20, 0.11, 0.07), step(0.6, gpu_fract(h * 7.0)))
@@ -711,8 +712,9 @@ pub fn f02_props(i: Vary, @uniform frame: Frame) -> @location(0) vec4 {
         n = (n + vec3(0.0, 0.6, 0.0)).normalize()
     } else if id == 6.0 {
         // Boards and banners from the sign sheet.
-        let c = gpu_tex(ATLAS, CLAMP, i.uv)
-        alb = c.xyz * c.xyz
+        let pick = if i.m.w > 1.5 { floor(i.k.w + 0.5) } else { 0.0 }
+        let c = gpu_tex(ATLAS, CLAMP, i.uv + vec2((pick % 2.0) * 0.5, floor(pick * 0.5) * 0.0625))
+        alb = c.xyz * c.xyz * 0.60
         rough = 0.35
         add = alb * i.m.z
     } else if id == 7.0 {
