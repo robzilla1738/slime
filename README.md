@@ -2,7 +2,7 @@
 
 **A zero-GC, lifetime-free, data-oriented systems language for sub-megabyte (`< 1,000,000 B`) interactive apps, hazard-checked CPU/GPU compute, real-time `@no_alloc` audio, and universal Engine Cartridges from one codebase.**
 
-> **Slime `v0.4.0` (`codex/v0.4`, pinned kit commit `8a6c0eeb4e55`; code verified at `071a07a2d805`):** `22/22` Linux x86-64 CI gates (`183 s`), `527/527` macOS workspace tests (`0` clippy warnings), `5/5` perf gate on both OSes, `35/35` `clap-validator` (macOS Mach-O & Linux ELF), `6/6` cross-OS bit-identical `.wasm` digests (LLVM `23.1.8`), `< 10 MB` offline kits (`8.13 MB` Linux / `6.83 MB` macOS), and `10/10` blind agent benchmark via [skills/slime/SKILL.md](skills/slime/SKILL.md). Start with [HANDOFF.md](HANDOFF.md), the [v0.4.0 release report](docs/v0.4-report.md), and the [remaining external/hardware gates](docs/v0.4-remaining.md).
+> **Slime `v0.4.0` (live on `main` / tag `v0.4.0` [`c5c4381`](https://github.com/robzilla1738/slime/releases/tag/v0.4.0)):** 3/3 GitHub Actions OS CI jobs green (**Linux x86-64** `22/22`, **macOS ARM64**, **Windows x86-64 MSVC** `cl.exe /W4 /WX` + `clang` + COFF `0 B` unassigned), `527/527` macOS workspace tests (`0` clippy warnings), `5/5` perf gate on Linux & macOS, `35/35` `clap-validator` (macOS Mach-O & Linux ELF), `6/6` cross-OS bit-identical `.wasm` digests (LLVM `23.1.8`), `< 10 MB` offline kits (`8.13 MB` Linux / `6.84 MB` macOS), and `10/10` blind agent benchmark via [skills/slime/SKILL.md](skills/slime/SKILL.md). Start with [HANDOFF.md](HANDOFF.md), the [v0.4.0 release report](docs/v0.4-report.md), and the [remaining external/hardware gates](docs/v0.4-remaining.md).
 
 ## Live WASM Playground & Showcase
 
@@ -18,7 +18,7 @@ bash tools/build_playground.sh /tmp/slime-site
 ## Why Slime v0.4.0
 
 - **Daily-driver ergonomics with zero GC and zero `'a` lifetimes** — First-class `print`/`println` (including zero-arg `println()` and borrowed `String`), generic trait method calls (`fn f<T: Trait>(x: T)`), non-`Copy` `Vec<T>` place indexing (field reads, writes, borrows, moves), text-keyed `Map<String, V>`/`Set<String>` with zero-alloc `str` lookups, and first-class closure variables.
-- **Universal Engine Cartridges (`slime build --lib --target <T>`)** — One locked `.slime` core exports to **Web** (`wasm32 +simd128` + `.d.ts` + `.mjs` + `.wgsl`), **Web `AudioWorklet`** (`SharedArrayBuffer` SPSC ring), **CLAP 1.2** (`clap-validator 0.4.1` `35/35` on macOS & Linux ELF), **C11/C++17** (`.a` + `.h`), **Apple Swift** (`.xcframework` + zero-alloc structs + MSL pipeline descriptors), **Safe Rust** (zero caller `unsafe`), and **Windows x86-64 MSVC** (emitter tested; CI job wired in [.github/workflows/ci.yml](.github/workflows/ci.yml)).
+- **Universal Engine Cartridges (`slime build --lib --target <T>`)** — One locked `.slime` core exports to **Web** (`wasm32 +simd128` + `.d.ts` + `.mjs` + `.wgsl`), **Web `AudioWorklet`** (`SharedArrayBuffer` SPSC ring + non-COOP/COEP MessagePort fallback), **CLAP 1.2** (`clap-validator 0.4.1` `35/35` on macOS & Linux ELF), **C11/C++17** (`.a` + `.h`), **Apple Swift** (`.xcframework` with `Headers/<ModuleC>/` namespacing + zero-alloc structs + MSL pipeline descriptors), **Safe Rust** (zero caller `unsafe`), and **Windows x86-64 MSVC** (verified green on `windows-latest` CI with `cl.exe /W4 /WX`, `clang`, and `0 B` unassigned COFF ledgers in [.github/workflows/ci.yml](.github/workflows/ci.yml)).
 - **Data-oriented memory, `columns<T>`, `[T; N]` & `@linear`** — Single ownership with the static Law of Exclusivity (`E0404`). Pair handle-free contiguous SoA **`columns<T>`** (disjoint `cols.project(...)` views + bitmask `retain_mut`) with generational **`table<T>`**, const-generic **`[T; N]`**, recursive **`Vec<Rec<T>>`**, scoped mutable local captures, and opt-in **`@linear`** must-consume handles (`E_LINEAR_UNCONSUMED`).
 - **Built-in verification (`0 B` in `--release`)** — Seeded **`forall`** property tests with automatic shrinking, **`slime keep --replay`** regression export, **`std.verify`** bounded model checking, Cranelift **`--jit-verify`** shadow/epoch memory checks, and **`slime explain codegen`** mapping source lines to MIR, traps, allocations, SIMD width, and emitted bytes.
 - **Explicit hazard-checked `@gpu(compute)`** — `@workgroup_var` shared memory, `Gpu.workgroup_barrier()` uniformity checks with exact spans (`E_GPU_DIVERGENT_BARRIER`), `gpu_columns<T>`/`gpu_buf<T>` binding exclusivity (`E_GPU_BINDING_ALIAS`), deterministic `slime-vm --gpu-oracle`, and Naga 24 lowering to WGSL / SPIR-V / MSL / HLSL.
@@ -28,13 +28,14 @@ bash tools/build_playground.sh /tmp/slime-site
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Linux x86-64 CI (`071a07a`)** | **`22/22` PASS** (`183 s`), `perf_gate.sh` **`5/5`**, ASan+LSan **`0` leaks** |
+| **GitHub Actions CI (`c5c4381`)** | **3/3 OSes GREEN** (`51819363116`): Linux x86-64 (`22/22`), macOS ARM64, Windows x86-64 MSVC (`cl.exe /W4 /WX` + COFF `0 B` unassigned) |
+| **Linux x86-64 (`071a07a`)** | **`22/22` PASS** (`183 s`), `perf_gate.sh` **`5/5`**, ASan+LSan **`0` leaks** |
 | **macOS ARM64 (`071a07a`)** | **`527/527`** workspace tests (`0` failed, `8` ignored), `SLIME_JIT_VERIFY=1` **`31/31`**, **`0`** clippy warnings, `perf_gate.sh` **`5/5`** |
 | **CLAP 1.2 validation** | `clap-validator 0.4.1`: **`35/35` passed**, `0` failed, `0` warnings (macOS Mach-O & Linux ELF) |
 | **Cross-OS `.wasm` reproducibility** | **`6/6` bit-identical SHA-256** (LLVM `23.1.8`), **`order_policy.wasm` `766 B`** raw / `459 B` gz-9 (`0 B` unassigned) |
-| **Offline `< 10 MB` kits (`8a6c0ee`)** | Linux **`8.13 MB`** (`8,129,992 B`) · macOS **`6.83 MB`** (`6,832,784 B`) |
+| **Offline `< 10 MB` kits (`v0.4.0`)** | Linux **`8.13 MB`** (`8,129,992 B`, `8a6c0ee`) · macOS **`6.84 MB`** (`6,835,459 B`, `c5c4381`) — [GitHub Release](https://github.com/robzilla1738/slime/releases/tag/v0.4.0) |
 | **Slime Studio (3-face flagship)** | **`133.4 KB`** (`133,369 B`) raw / **`42.5 KB`** (`42,548 B`) gz-9 HTML · **`0` RT allocs** Swift/Metal 3 · **`MAE=0.0000`** · **`0 ULP`** Swift==CLAP |
-| **Playground (`slime-wasm`)** | Ubuntu Pages build + smoke **`13/13` PASS** · headless Chrome **`0`** console/page/HTTP errors |
+| **Playground (`slime-wasm`)** | **Live** at [robzilla1738.github.io/slime](https://robzilla1738.github.io/slime/) (`HTTP 200`, `13/13` smoke, headless Chrome `0` errors) |
 | **Spec & docs hygiene** | `docs/spec/00..05.md` `1,023` lines / `8,387` words · `check_docs_codeblocks.sh` **`31/31`** (`ignore=0`, `legacy_spec_fragments=0`) |
 
 *(All benchmark comparisons carry `public_development`, `formal_claims: false`; see [docs/v0.4-report.md](docs/v0.4-report.md) and [docs/v0.4-remaining.md](docs/v0.4-remaining.md) for honest residuals, losses, and open hardware/custody/study gates.)*
