@@ -301,6 +301,145 @@ impl FileIndex {
         (previous, reused_functions)
     }
 
+    /// Incremental index update for [`crate::patch::try_patch_single_file`]:
+    /// removes only `excluded_old_spans`, shifts suffix spans/local/def IDs, and
+    /// re-indexes patched structs, enums, and functions without touching unchanged items.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_patched(
+        hir: &HirModule,
+        check: &CheckResult,
+        mut previous: Self,
+        old_range: std::ops::Range<u32>,
+        byte_delta: i64,
+        local_delta: i64,
+        old_def_end: u32,
+        def_delta: i64,
+        excluded_old_spans: &[Span],
+        removed_keys: &[String],
+        changed_defs: &[DefId],
+        reindex_fn_ids: &[DefId],
+    ) -> (Self, usize) {
+        let dirty = relocate::restore_patched(
+            &mut previous,
+            hir,
+            old_range,
+            byte_delta,
+            local_delta,
+            old_def_end,
+            def_delta,
+            excluded_old_spans,
+            changed_defs,
+        );
+        Self::remove_edges_for_keys(&mut previous, removed_keys);
+        let total_fns = hir.fns.len();
+        let reused_functions = total_fns.saturating_sub(reindex_fn_ids.len());
+
+        let kept_symbols = previous.symbols.len();
+        let kept_hovers = previous.hovers.len();
+        let kept_occurrences = previous.occurrences.len();
+        let kept_scopes = previous.scopes.len();
+
+        for &did in changed_defs {
+            if let Some(s) = hir.structs.get(&did) {
+                previous.struct_fields.insert(
+                    s.name.clone(),
+                    s.fields
+                        .iter()
+                        .map(|f| (f.name.clone(), format_hir_type(hir, &f.ty)))
+                        .collect(),
+                );
+                let children = s
+                    .fields
+                    .iter()
+                    .map(|f| DocumentSymbol {
+                        name: f.name.clone(),
+                        kind: SymbolKind::Field,
+                        detail: Some(format_hir_type(hir, &f.ty)),
+                        span: f.span,
+                        selection_span: f.span,
+                        children: Vec::new(),
+                    })
+                    .collect();
+                previous.symbols.push(DocumentSymbol {
+                    name: s.name.clone(),
+                    kind: SymbolKind::Struct,
+                    detail: None,
+                    span: s.span,
+                    selection_span: s.span,
+                    children,
+                });
+            } else if let Some(e) = hir.enums.get(&did) {
+                let children = e
+                    .variants
+                    .iter()
+                    .map(|v| DocumentSymbol {
+                        name: v.name.clone(),
+                        kind: SymbolKind::Variant,
+                        detail: None,
+                        span: v.span,
+                        selection_span: v.span,
+                        children: Vec::new(),
+                    })
+                    .collect();
+                previous.symbols.push(DocumentSymbol {
+                    name: e.name.clone(),
+                    kind: SymbolKind::Enum,
+                    detail: None,
+                    span: e.span,
+                    selection_span: e.span,
+                    children,
+                });
+            } else if let Some(f) = hir.fns.get(&did) {
+                if f.owner.is_none() && f.trait_id.is_none() {
+                    previous.symbols.push(DocumentSymbol {
+                        name: f.name.clone(),
+                        kind: SymbolKind::Function,
+                        detail: Some(format_fn_sig(hir, f)),
+                        span: f.span,
+                        selection_span: f.span,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let mut builder = IndexBuilder {
+            hir,
+            check,
+            idx: &mut previous,
+            cur_def_key: None,
+            restored: HashSet::new(),
+            inserted_keys: Vec::new(),
+            scope_stack: Vec::new(),
+            enum_hint: None,
+        };
+        for &did in changed_defs {
+            if let Some(s) = hir.structs.get(&did) {
+                builder.visit_struct(s);
+            } else if let Some(e) = hir.enums.get(&did) {
+                builder.visit_enum(e);
+            }
+        }
+        for &did in reindex_fn_ids {
+            if let Some(f) = hir.fns.get(&did) {
+                builder.visit_fn(f);
+            }
+        }
+        let inserted_keys = builder.inserted_keys;
+        Self::insert_rev_edges_for(&mut previous, &inserted_keys);
+
+        let _ = insert_sorted_tail(&mut previous.symbols, kept_symbols, cmp_symbol);
+        let hover_dirty = insert_sorted_tail(&mut previous.hovers, kept_hovers, cmp_hover);
+        let occ_dirty = insert_sorted_tail(&mut previous.occurrences, kept_occurrences, cmp_occ);
+        let _ = insert_sorted_tail(&mut previous.scopes, kept_scopes, cmp_scope);
+
+        let h_from = dirty.hover_from.min(hover_dirty);
+        let o_from = dirty.occ_from.min(occ_dirty);
+        rebuild_hover_max_end(&mut previous, h_from);
+        rebuild_occ_max_end(&mut previous, o_from);
+        (previous, reused_functions)
+    }
+
     fn remove_single_edges(idx: &mut Self, from: &str) {
         if let Some(tos) = idx.deps.remove(from) {
             for to in tos {
@@ -1095,76 +1234,84 @@ impl<'a> IndexBuilder<'a> {
         self.scope_stack.pop();
     }
 
-    fn visit_all(&mut self) {
-        for s in self.hir.structs.values() {
-            let key = format!("struct:{}", s.name);
-            self.set_def_key(key.clone());
-            self.idx.occurrences.push(SymbolOccurrence {
-                span: s.span,
-                key: key.clone(),
-                target_def: Some(s.def_id),
-                target_local: None,
-                target_span: s.span,
-                is_def: true,
-            });
-            let attrs = format_attr_tags(&s.attrs);
-            let field_lines: Vec<String> = s
-                .fields
-                .iter()
-                .map(|f| format!("{}: {}", f.name, format_hir_type(self.hir, &f.ty)))
-                .collect();
-            self.push_hover(
-                s.span,
-                format!("struct {}", s.name),
-                format!("struct {} {{ {} }}", s.name, field_lines.join(", ")),
-                attrs,
-                Vec::new(),
-            );
-            for f in &s.fields {
-                self.visit_type(&f.ty);
-                if let Some(r) = &f.refinement {
-                    self.visit_expr(r);
+    fn visit_struct(&mut self, s: &'a slime_hir::HirStruct) {
+        let key = format!("struct:{}", s.name);
+        self.set_def_key(key.clone());
+        self.idx.occurrences.push(SymbolOccurrence {
+            span: s.span,
+            key: key.clone(),
+            target_def: Some(s.def_id),
+            target_local: None,
+            target_span: s.span,
+            is_def: true,
+        });
+        let attrs = format_attr_tags(&s.attrs);
+        let field_lines: Vec<String> = s
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, format_hir_type(self.hir, &f.ty)))
+            .collect();
+        self.push_hover(
+            s.span,
+            format!("struct {}", s.name),
+            format!("struct {} {{ {} }}", s.name, field_lines.join(", ")),
+            attrs,
+            Vec::new(),
+        );
+        for f in &s.fields {
+            self.visit_type(&f.ty);
+            if let Some(r) = &f.refinement {
+                self.visit_expr(r);
+            }
+            if let Some(d) = &f.default {
+                self.visit_expr(d);
+            }
+        }
+    }
+
+    fn visit_enum(&mut self, e: &'a HirEnum) {
+        let key = format!("enum:{}", e.name);
+        self.set_def_key(key.clone());
+        self.idx.occurrences.push(SymbolOccurrence {
+            span: e.span,
+            key,
+            target_def: Some(e.def_id),
+            target_local: None,
+            target_span: e.span,
+            is_def: true,
+        });
+        let attrs = format_attr_tags(&e.attrs);
+        self.push_hover(
+            e.span,
+            format!("enum {}", e.name),
+            format!("enum {}", e.name),
+            attrs,
+            Vec::new(),
+        );
+        for v in &e.variants {
+            match &v.kind {
+                HirVariantKind::Unit => {}
+                HirVariantKind::Tuple(tys) => {
+                    for t in tys {
+                        self.visit_type(t);
+                    }
                 }
-                if let Some(d) = &f.default {
-                    self.visit_expr(d);
+                HirVariantKind::Struct(fields) => {
+                    for f in fields {
+                        self.visit_type(&f.ty);
+                    }
                 }
             }
         }
+    }
+
+    fn visit_all(&mut self) {
+        for s in self.hir.structs.values() {
+            self.visit_struct(s);
+        }
 
         for e in self.hir.enums.values() {
-            let key = format!("enum:{}", e.name);
-            self.set_def_key(key.clone());
-            self.idx.occurrences.push(SymbolOccurrence {
-                span: e.span,
-                key,
-                target_def: Some(e.def_id),
-                target_local: None,
-                target_span: e.span,
-                is_def: true,
-            });
-            let attrs = format_attr_tags(&e.attrs);
-            self.push_hover(
-                e.span,
-                format!("enum {}", e.name),
-                format!("enum {}", e.name),
-                attrs,
-                Vec::new(),
-            );
-            for v in &e.variants {
-                match &v.kind {
-                    HirVariantKind::Unit => {}
-                    HirVariantKind::Tuple(tys) => {
-                        for t in tys {
-                            self.visit_type(t);
-                        }
-                    }
-                    HirVariantKind::Struct(fields) => {
-                        for f in fields {
-                            self.visit_type(&f.ty);
-                        }
-                    }
-                }
-            }
+            self.visit_enum(e);
         }
 
         for f in self.hir.fns.values() {

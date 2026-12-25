@@ -1054,3 +1054,118 @@ fn stage_profile() {
     drop((index, module, check, fingerprints, hir));
     lap("release revision");
 }
+
+#[test]
+#[ignore = "single-file 100k sig/field_add/variant_add latency benchmark"]
+fn single_file_100k_targets() {
+    let lines = 100_000usize;
+    let mut rules = String::new();
+    for i in 0..(lines - 20) / 10 {
+        writeln!(
+            rules,
+            "fn rule_{i}(units: i32) -> i32 {{
+    let cost = units * {}
+    let adjusted = cost + 10
+    let discount = if adjusted > 500 {{
+        20
+    }} else {{
+        0
+    }}
+    adjusted - discount
+}}",
+            (i % 31) + 1
+        )
+        .expect("write rule");
+    }
+    let render = |two_args: bool, extra_field: bool, extra_variant: bool, clean_sig: bool, clean_field: bool| {
+        let z = if extra_field {
+            if clean_field { ", z: i32 = 0" } else { ", z: i32" }
+        } else {
+            ""
+        };
+        let c = if extra_variant { ", C" } else { "" };
+        let (param, arg, extra) = if two_args {
+            (", fee: i32", if clean_sig { ", 1" } else { "" }, " + fee")
+        } else {
+            ("", "", "")
+        };
+        format!(
+            "@copy struct Point {{ x: i32, y: i32{z} }}
+@copy enum Mode {{ A, B(i32){c} }}
+fn make_pt() -> Point {{ Point {{ x: 1, y: 2 }} }}
+fn read_x(p: Point) -> i32 {{ p.x }}
+fn use_mode(m: Mode) -> i32 {{ match m {{ Mode.A => 1, Mode.B(v) => v, _ => 0 }} }}
+pub fn quote(x: i32{param}) -> i32 {{ read_x(make_pt()) + x{extra} }}
+fn entry() -> i32 {{ quote(rule_0(3){arg}) + use_mode(Mode.A) }}
+{rules}"
+        )
+    };
+
+    let mut db = SlimeDb::new();
+    let init = render(false, false, false, true, true);
+    let id = db.set_file_for_target(SOURCE, &init, TargetKind::Native).file;
+    let iters = 20usize;
+
+    let mut sig_clean_us = Vec::with_capacity(iters);
+    let mut sig_err_us = Vec::with_capacity(iters);
+    let mut field_clean_us = Vec::with_capacity(iters);
+    let mut field_err_us = Vec::with_capacity(iters);
+    let mut variant_add_us = Vec::with_capacity(iters);
+
+    for i in 0..iters {
+        let src = render(i % 2 == 0, false, false, true, true);
+        let t = Instant::now();
+        let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+        let _ = db.diagnostics_json(rep.file);
+        sig_clean_us.push(t.elapsed().as_micros() as u64);
+    }
+    let _ = db.set_file_for_target(SOURCE, &init, TargetKind::Native);
+    for i in 0..iters {
+        let src = render(i % 2 == 0, false, false, false, true);
+        let t = Instant::now();
+        let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+        let _ = db.diagnostics_json(rep.file);
+        sig_err_us.push(t.elapsed().as_micros() as u64);
+    }
+    let _ = db.set_file_for_target(SOURCE, &init, TargetKind::Native);
+    for i in 0..iters {
+        let src = render(false, i % 2 == 0, false, true, true);
+        let t = Instant::now();
+        let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+        let _ = db.diagnostics_json(rep.file);
+        field_clean_us.push(t.elapsed().as_micros() as u64);
+    }
+    let _ = db.set_file_for_target(SOURCE, &init, TargetKind::Native);
+    for i in 0..iters {
+        let src = render(false, i % 2 == 0, false, true, false);
+        let t = Instant::now();
+        let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+        let _ = db.diagnostics_json(rep.file);
+        field_err_us.push(t.elapsed().as_micros() as u64);
+    }
+    let _ = db.set_file_for_target(SOURCE, &init, TargetKind::Native);
+    for i in 0..iters {
+        let src = render(false, false, i % 2 == 0, true, true);
+        let t = Instant::now();
+        let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+        let _ = db.diagnostics_json(rep.file);
+        variant_add_us.push(t.elapsed().as_micros() as u64);
+    }
+
+    // Cold parity check on final state.
+    let final_src = render(false, false, (iters - 1) % 2 == 0, true, true);
+    let mut cold = SlimeDb::new();
+    let cid = cold.set_file_for_target(SOURCE, &final_src, TargetKind::Native).file;
+    assert_eq!(db.diagnostics_json(id), cold.diagnostics_json(cid));
+    assert_eq!(output(&db, id), output(&cold, cid));
+
+    println!(
+        "single_file_100k lines={} iters={iters} p50,p95_us sig_clean={:?} sig_err={:?} field_clean={:?} field_err={:?} variant_add={:?}",
+        init.lines().count(),
+        percentiles(sig_clean_us),
+        percentiles(sig_err_us),
+        percentiles(field_clean_us),
+        percentiles(field_err_us),
+        percentiles(variant_add_us),
+    );
+}

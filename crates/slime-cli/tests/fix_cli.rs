@@ -1,0 +1,112 @@
+//! End-to-end tests for `slime fix` and `slime explain`.
+
+use std::fs;
+use std::process::Command;
+
+fn slime_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_slime")
+}
+
+#[test]
+fn slime_fix_plan_apply_edition_and_json_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("slime_fix_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. Broken file: E0008 + E0406.
+    let broken = dir.join("broken.slime");
+    let broken_str = broken.to_str().expect("utf8 path");
+    let orig = "enum Mode { A, B }\nfn bump(mut x: i32) { x += 1 }\nfn f() -> i32 {\n    let _m = Mode::A\n    let mut n = 0\n    bump(n)\n    n\n}\n";
+    fs::write(&broken, orig).expect("write broken");
+
+    // --plan must NOT modify file.
+    let plan = Command::new(slime_bin())
+        .args(["fix", broken_str, "--plan", "--json"])
+        .output()
+        .expect("run slime fix --plan");
+    let plan_stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        plan.status.success(),
+        "plan failed: {plan_stdout} {}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert!(plan_stdout.contains("\"plan\":true"), "{plan_stdout}");
+    assert!(
+        plan_stdout.contains("\"errors_before\":2") || plan_stdout.contains("\"errors_before\":1"),
+        "{plan_stdout}"
+    );
+    assert!(plan_stdout.contains("\"errors_after\":0"), "{plan_stdout}");
+    assert_eq!(
+        fs::read_to_string(&broken).expect("read broken"),
+        orig,
+        "--plan mutated file"
+    );
+
+    // Apply fixes and verify file compiles cleanly.
+    let apply = Command::new(slime_bin())
+        .args(["fix", broken_str, "--json"])
+        .output()
+        .expect("run slime fix");
+    let apply_stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(
+        apply.status.success(),
+        "apply failed: {apply_stdout} {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(apply_stdout.contains("\"changed\":true"), "{apply_stdout}");
+    assert!(apply_stdout.contains("\"errors_after\":0"), "{apply_stdout}");
+
+    let check = Command::new(slime_bin())
+        .args(["check", broken_str])
+        .output()
+        .expect("run slime check");
+    assert!(
+        check.status.success(),
+        "fixed file failed check: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Re-running on clean file is a no-op.
+    let fixed_text = fs::read_to_string(&broken).expect("read fixed");
+    let rerun = Command::new(slime_bin())
+        .args(["fix", broken_str, "--json"])
+        .output()
+        .expect("re-run slime fix");
+    assert!(rerun.status.success());
+    let rerun_stdout = String::from_utf8_lossy(&rerun.stdout);
+    assert!(rerun_stdout.contains("\"changed\":false"), "{rerun_stdout}");
+    assert_eq!(
+        fs::read_to_string(&broken).expect("read fixed again"),
+        fixed_text
+    );
+
+    // 2. --edition 0.5 escapes literal braces cleanly and idempotently.
+    let ed = dir.join("ed.slime");
+    let ed_str = ed.to_str().expect("utf8 path");
+    fs::write(&ed, "fn s() -> str { \"set {1, 2}\" }\n").expect("write edition file");
+    let ed_out = Command::new(slime_bin())
+        .args(["fix", ed_str, "--edition", "0.5", "--json"])
+        .output()
+        .expect("run slime fix --edition 0.5");
+    assert!(
+        ed_out.status.success(),
+        "edition failed: {}",
+        String::from_utf8_lossy(&ed_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&ed).expect("read edition file"),
+        "fn s() -> str { \"set {{1, 2}}\" }\n"
+    );
+
+    // 3. slime explain E0406 --json emits failing and fixed examples.
+    let exp = Command::new(slime_bin())
+        .args(["explain", "E0406", "--json"])
+        .output()
+        .expect("run slime explain");
+    assert!(exp.status.success());
+    let exp_stdout = String::from_utf8_lossy(&exp.stdout);
+    assert!(exp_stdout.contains("\"failing\":"), "{exp_stdout}");
+    assert!(exp_stdout.contains("\"fixed\":"), "{exp_stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

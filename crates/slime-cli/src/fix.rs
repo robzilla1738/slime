@@ -1,0 +1,616 @@
+//! Safe, verified machine-applicable autofixes (`slime fix`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use slime_db::SlimeDb;
+use slime_diagnostics::{
+    apply_non_overlapping_edits, synthesize_edition_05_brace_edits, synthesize_suggestions,
+    Diagnostic, FixContext, Severity, SourceMap, Suggestion,
+};
+use slime_lower::BuildProfile;
+
+use crate::commands::{json_escape, read_source};
+
+const MAX_FIX_ROUNDS: usize = 5;
+
+/// Parsed CLI options for `slime fix`.
+#[derive(Clone, Debug)]
+pub(crate) struct FixArgs {
+    pub path: String,
+    pub plan: bool,
+    pub edition_05: bool,
+    pub json: bool,
+}
+
+/// Summary of fixing a single source file.
+#[derive(Clone, Debug)]
+pub(crate) struct FixFileReport {
+    pub file: String,
+    pub original: String,
+    pub rewritten: String,
+    pub errors_before: usize,
+    pub errors_after: usize,
+    #[cfg(test)]
+    pub had_suggestions: bool,
+    pub applied: Vec<Suggestion>,
+    pub skipped: usize,
+    pub edition_edits: usize,
+}
+
+impl FixArgs {
+    pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
+        let mut path = None;
+        let mut plan = false;
+        let mut edition_05 = false;
+        let mut json = false;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--plan" => plan = true,
+                "--json" => json = true,
+                "--edition" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "missing value after `--edition` (expected `0.5`)".to_owned())?;
+                    if raw != "0.5" {
+                        return Err(format!("unsupported `--edition` value `{raw}` (expected `0.5`)"));
+                    }
+                    edition_05 = true;
+                }
+                flag if flag.starts_with('-') => {
+                    return Err(format!("unknown option `{flag}` for `slime fix`"));
+                }
+                pos => {
+                    if path.is_some() {
+                        return Err(format!("unexpected extra argument `{pos}` for `slime fix`"));
+                    }
+                    path = Some(pos.to_owned());
+                }
+            }
+            i += 1;
+        }
+        let path = path.ok_or_else(|| {
+            "usage: slime fix <file|pkg> [--plan] [--edition 0.5] [--json]".to_owned()
+        })?;
+        Ok(Self {
+            path,
+            plan,
+            edition_05,
+            json,
+        })
+    }
+
+    pub(crate) fn run(self) -> Result<i32, String> {
+        let files = collect_target_files(&self.path)?;
+        let mut reports = Vec::with_capacity(files.len());
+        for file in &files {
+            let label = file.display().to_string();
+            let source = read_source(&label)?;
+            let report = fix_source(&label, &source, self.edition_05);
+            if !self.plan && report.rewritten != report.original {
+                fs::write(file, &report.rewritten)
+                    .map_err(|e| format!("failed to write `{label}`: {e}"))?;
+            }
+            reports.push(report);
+        }
+
+        if self.json {
+            println!("{}", render_json(&reports, self.plan, self.edition_05));
+        } else {
+            print!("{}", render_human(&reports, self.plan));
+        }
+
+        let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
+        Ok(if remaining == 0 { 0 } else { 1 })
+    }
+}
+
+/// Checks a single source file through frontend + HIR import check + MIR verification.
+pub(crate) fn check_source_full(file_name: &str, source: &str) -> (SourceMap, Vec<Diagnostic>) {
+    let mut sources = SourceMap::new();
+    let fid = sources.add_file(file_name, source);
+    let mut db = SlimeDb::new();
+    let rep = db.set_file(file_name, source);
+    let mut diags = db.diagnostics(rep.file);
+    if let Some(hir) = db.hir(rep.file) {
+        slime_hir::check_unresolved_imports(hir, &mut diags);
+    }
+    let has_frontend_errors = diags.iter().any(|d| d.severity == Severity::Error);
+    if !has_frontend_errors {
+        if let (Some(hir), Some(check)) = (db.hir(rep.file), db.check_result(rep.file)) {
+            let mir_res =
+                slime_lower::lower_to_mir_with_profile(file_name, hir, check, BuildProfile::Dev)
+                    .and_then(|mut mir| {
+                        slime_lower::verify_mir(&mut mir)?;
+                        Ok(mir)
+                    });
+            if let Err(mut mir_diags) = mir_res {
+                // Ensure MIR diagnostics reference this file's `FileId` before fix synthesis.
+                for d in &mut mir_diags {
+                    for label in &mut d.labels {
+                        label.span.file = fid;
+                    }
+                    for s in &mut d.suggestions {
+                        s.span.file = fid;
+                    }
+                }
+                let ctx = FixContext::default();
+                synthesize_suggestions(&mut mir_diags, &sources, &ctx);
+                diags.extend(mir_diags);
+            }
+        }
+    }
+    // Synthesize any suggestions for unresolved-import diagnostics appended after `db.diagnostics`.
+    let ctx = FixContext::default();
+    synthesize_suggestions(&mut diags, &sources, &ctx);
+    (sources, diags)
+}
+
+fn error_count(diags: &[Diagnostic]) -> usize {
+    diags.iter().filter(|d| d.severity == Severity::Error).count()
+}
+
+/// Applies safe, verified autofixes (and optional `--edition 0.5` brace migration) in memory.
+pub(crate) fn fix_source(file_name: &str, source: &str, edition_05: bool) -> FixFileReport {
+    let (_sm0, initial_diags) = check_source_full(file_name, source);
+    let errors_before = error_count(&initial_diags);
+    #[cfg(test)]
+    let had_suggestions = initial_diags.iter().any(|d| !d.suggestions.is_empty());
+
+    let mut current = source.to_owned();
+    let mut current_diags = initial_diags;
+    let mut current_errors = errors_before;
+    let mut applied: Vec<Suggestion> = Vec::new();
+    let mut skipped = 0usize;
+    let mut edition_edits = 0usize;
+
+    // 1. Optional `--edition 0.5` literal brace migration (retained only if errors do not increase).
+    if edition_05 {
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file(file_name, &current);
+        let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
+        if !brace_edits.is_empty() {
+            let (candidate, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
+            if candidate != current {
+                let (_, cand_diags) = check_source_full(file_name, &candidate);
+                let cand_errors = error_count(&cand_diags);
+                if cand_errors <= current_errors {
+                    edition_edits = accepted.len();
+                    applied.extend(accepted);
+                    current = candidate;
+                    current_diags = cand_diags;
+                    current_errors = cand_errors;
+                } else {
+                    skipped += accepted.len();
+                }
+            }
+        }
+    }
+
+    // 2. Iterative verified `Safe` diagnostic fixes: retain only edits that strictly reduce errors.
+    for _ in 0..MAX_FIX_ROUNDS {
+        if current_errors == 0 {
+            break;
+        }
+        let safe_edits: Vec<Suggestion> = current_diags
+            .iter()
+            .flat_map(|d| d.suggestions.iter())
+            .filter(|s| s.is_safe())
+            .cloned()
+            .collect();
+        let unsafe_count: usize = current_diags
+            .iter()
+            .flat_map(|d| d.suggestions.iter())
+            .filter(|s| !s.is_safe())
+            .count();
+        if safe_edits.is_empty() {
+            skipped += unsafe_count;
+            break;
+        }
+
+        let (batch_src, batch_accepted) = apply_non_overlapping_edits(&current, &safe_edits);
+        if batch_src != current {
+            let (_, batch_diags) = check_source_full(file_name, &batch_src);
+            let batch_errors = error_count(&batch_diags);
+            if batch_errors < current_errors {
+                applied.extend(batch_accepted);
+                current = batch_src;
+                current_diags = batch_diags;
+                current_errors = batch_errors;
+                continue;
+            }
+        }
+
+        // Combined batch did not strictly reduce errors; probe single edits greedily.
+        let mut improved = false;
+        for edit in &safe_edits {
+            let (cand_src, cand_accepted) = apply_non_overlapping_edits(&current, std::slice::from_ref(edit));
+            if cand_src == current || cand_accepted.is_empty() {
+                continue;
+            }
+            let (_, cand_diags) = check_source_full(file_name, &cand_src);
+            let cand_errors = error_count(&cand_diags);
+            if cand_errors < current_errors {
+                applied.extend(cand_accepted);
+                current = cand_src;
+                current_diags = cand_diags;
+                current_errors = cand_errors;
+                improved = true;
+                break;
+            }
+        }
+        if !improved {
+            skipped += safe_edits.len() + unsafe_count;
+            break;
+        }
+    }
+
+    FixFileReport {
+        file: file_name.to_owned(),
+        original: source.to_owned(),
+        rewritten: current,
+        errors_before,
+        errors_after: current_errors,
+        #[cfg(test)]
+        had_suggestions,
+        applied,
+        skipped,
+        edition_edits,
+    }
+}
+
+fn collect_target_files(raw: &str) -> Result<Vec<PathBuf>, String> {
+    let p = Path::new(raw);
+    if p.is_file() {
+        if p.file_name().and_then(|n| n.to_str()) == Some("slime.toml") {
+            let dir = p.parent().unwrap_or_else(|| Path::new("."));
+            return collect_slime_dir(dir);
+        }
+        return Ok(vec![p.to_path_buf()]);
+    }
+    if p.is_dir() {
+        return collect_slime_dir(p);
+    }
+    Err(format!("path `{raw}` does not exist"))
+}
+
+fn collect_slime_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let src_dir = dir.join("src");
+    let root = if src_dir.is_dir() { &src_dir } else { dir };
+    walk_slime(root, &mut out)?;
+    out.sort();
+    if out.is_empty() {
+        return Err(format!("no `.slime` files found under `{}`", dir.display()));
+    }
+    Ok(out)
+}
+
+fn walk_slime(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("target" | ".git" | "node_modules")
+            ) {
+                continue;
+            }
+            walk_slime(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("slime") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn render_human(reports: &[FixFileReport], plan: bool) -> String {
+    let mut out = String::new();
+    for r in reports {
+        if r.applied.is_empty() {
+            if r.errors_after == 0 {
+                out.push_str(&format!("ok: {} (0 errors, 0 edits)\n", r.file));
+            } else {
+                out.push_str(&format!(
+                    "unchanged: {} ({} error(s), {} suggestion(s) skipped)\n",
+                    r.file, r.errors_after, r.skipped
+                ));
+            }
+            continue;
+        }
+        let verb = if plan { "plan" } else { "fixed" };
+        out.push_str(&format!(
+            "{verb}: {} ({} edit(s), {} -> {} error(s), {} skipped)\n",
+            r.file,
+            r.applied.len(),
+            r.errors_before,
+            r.errors_after,
+            r.skipped
+        ));
+        for edit in &r.applied {
+            out.push_str(&format!(
+                "  - [{}..{}] {} => {:?}\n",
+                edit.span.start, edit.span.end, edit.message, edit.replacement
+            ));
+        }
+    }
+    out
+}
+
+fn render_json(reports: &[FixFileReport], plan: bool, edition_05: bool) -> String {
+    let edition = if edition_05 { "\"0.5\"" } else { "null" };
+    let files_json: Vec<String> = reports
+        .iter()
+        .map(|r| {
+            let edits_json: Vec<String> = r
+                .applied
+                .iter()
+                .map(|e| {
+                    let tier = if e.is_safe() { "safe" } else { "needs-review" };
+                    format!(
+                        r#"{{"file":"{}","byte_range":[{},{}],"replacement":"{}","message":"{}","tier":"{tier}","safe":{}}}"#,
+                        json_escape(&r.file),
+                        e.span.start,
+                        e.span.end,
+                        json_escape(&e.replacement),
+                        json_escape(&e.message),
+                        e.is_safe(),
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"file":"{}","changed":{},"errors_before":{},"errors_after":{},"applied":{},"skipped":{},"edition_edits":{},"edits":[{}]}}"#,
+                json_escape(&r.file),
+                r.rewritten != r.original,
+                r.errors_before,
+                r.errors_after,
+                r.applied.len(),
+                r.skipped,
+                r.edition_edits,
+                edits_json.join(","),
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"schema_version":1,"plan":{plan},"edition":{edition},"files":[{}]}}"#,
+        files_json.join(",")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_300_broken_corpus() -> Vec<(String, String)> {
+        let mut cases = Vec::with_capacity(320);
+        // 1. E0008: `::` -> `.` (30 cases)
+        for i in 0..30 {
+            cases.push((
+                format!("e0008_{i}.slime"),
+                format!("enum Mode_{i} {{ A, B, C }}\nfn f_{i}() -> Mode_{i} {{ Mode_{i}::A }}\n"),
+            ));
+        }
+        // 2. E0406: missing call-site `mut` (30 cases)
+        for i in 0..30 {
+            cases.push((
+                format!("e0406_{i}.slime"),
+                format!(
+                    "fn bump_{i}(mut v: i32) {{ v += {i} }}\nfn f_{i}() -> i32 {{ let mut x = {i}\n bump_{i}(x)\n x }}\n"
+                ),
+            ));
+        }
+        // 3. E0405: missing `let mut` on local reassignment (25 cases)
+        for i in 0..25 {
+            cases.push((
+                format!("e0405_{i}.slime"),
+                format!("fn f_{i}() -> i32 {{ let x = {i}\n x = x + 1\n x }}\n"),
+            ));
+        }
+        // 4. E0301: numeric conversions (`.to_i32()`, `.to_i64()`, `.to_u32()`, `.to_usize()`, `.to_f32()`, `.to_f64()`) (36 cases)
+        let pairs = [
+            ("i32", "i64"),
+            ("i64", "i32"),
+            ("u32", "usize"),
+            ("usize", "u32"),
+            ("f32", "f64"),
+            ("f64", "f32"),
+        ];
+        for i in 0..36 {
+            let (dst, src) = pairs[i % pairs.len()];
+            cases.push((
+                format!("e0301_{i}.slime"),
+                format!("fn f_{i}(x: {src}) -> {dst} {{ x }}\n"),
+            ));
+        }
+        // 5. E0211: identifier typos ("did you mean") (30 cases)
+        for i in 0..30 {
+            cases.push((
+                format!("e0211_{i}.slime"),
+                format!("fn f_{i}() -> i32 {{ let count_{i} = {i}\n coutn_{i} }}\n"),
+            ));
+        }
+        // 6. E0305: enum variant typos (20 cases)
+        for i in 0..20 {
+            cases.push((
+                format!("e0305_{i}.slime"),
+                format!("enum Color_{i} {{ Alpha, Beta }}\nfn f_{i}() -> Color_{i} {{ Color_{i}.Alhpa }}\n"),
+            ));
+        }
+        // 7. E0306: struct field typos (20 cases)
+        for i in 0..20 {
+            cases.push((
+                format!("e0306_{i}.slime"),
+                format!("struct Vec_{i} {{ pos_x: i32, pos_y: i32 }}\nfn f_{i}(p: Vec_{i}) -> i32 {{ p.pso_x }}\n"),
+            ));
+        }
+        // 8. E0307: missing struct field (15 cases)
+        for i in 0..15 {
+            cases.push((
+                format!("e0307_{i}.slime"),
+                format!("struct Pt_{i} {{ x: i32, y: i32 }}\nfn f_{i}() -> Pt_{i} {{ Pt_{i} {{ x: {i} }} }}\n"),
+            ));
+        }
+        // 9. E0200: attribute with unwanted args (15 cases)
+        for i in 0..15 {
+            cases.push((
+                format!("e0200_{i}.slime"),
+                format!("@copy({i}) struct S_{i} {{ x: i32 }}\nfn f_{i}() -> i32 {{ {i} }}\n"),
+            ));
+        }
+        // 10. E0203..E0206/E0215: GPU attribute fixes (20 cases)
+        for i in 0..5 {
+            cases.push((
+                format!("e0203_{i}.slime"),
+                format!("@gpu(vertex) fn v_{i}(@location(bad) p: vec2) -> vec4 {{ vec4(p.x, p.y, 0.0, 1.0) }}\n"),
+            ));
+            cases.push((
+                format!("e0205_{i}.slime"),
+                format!("@gpu(compute) @workgroup_size(1) fn k_{i}(@storage(bad) buf: [f32]) {{}}\n"),
+            ));
+            cases.push((
+                format!("e0206_{i}.slime"),
+                format!("@gpu(compute) @workgroup_size(0) fn k_{i}() {{}}\n"),
+            ));
+            cases.push((
+                format!("e0215_{i}.slime"),
+                format!("@gpu(compute) @workgroup_size(1) fn k_{i}(@binding(9, 0) @storage(read) buf: [f32]) {{}}\n"),
+            ));
+        }
+        // 11. E0315: forbidden capability on `@step` (10 cases)
+        for i in 0..10 {
+            cases.push((
+                format!("e0315_{i}.slime"),
+                format!("@world struct W_{i} {{ t: i32 }}\n@step fn step_{i}(mut w: W_{i}) uses {{ Gpu }} {{ w.t += 1 }}\n"),
+            ));
+        }
+        // 12. E_MISSING_CAPABILITY: missing `uses { Cap }` on enclosing fn (20 cases)
+        for i in 0..20 {
+            cases.push((
+                format!("ecap_{i}.slime"),
+                format!("fn need_{i}() uses {{ Clock }} {{}}\nfn caller_{i}() {{ need_{i}() }}\n"),
+            ));
+        }
+        // 13. E0401: `@copy` on struct with owning field (15 cases)
+        for i in 0..15 {
+            cases.push((
+                format!("e0401_{i}.slime"),
+                format!("@copy struct Bad_{i} {{ label: String }}\nfn f_{i}() -> i32 {{ {i} }}\n"),
+            ));
+        }
+        // 14. E_LINEAR_COPY: `@linear @copy` (10 cases)
+        for i in 0..10 {
+            cases.push((
+                format!("elincopy_{i}.slime"),
+                format!("@linear @copy struct Tok_{i} {{ id: i32 }}\nfn f_{i}() -> i32 {{ {i} }}\n"),
+            ));
+        }
+        // 15. E0005 / trailing-dot float / E0312 / E0001 (20 cases)
+        for i in 0..5 {
+            cases.push((
+                format!("e0005_{i}.slime"),
+                format!("fn f_{i}() -> f64 {{ 1.0e }}\n"),
+            ));
+            cases.push((
+                format!("floatdot_{i}.slime"),
+                format!("fn f_{i}() -> f64 {{ 1. }}\n"),
+            ));
+            cases.push((
+                format!("e0312_{i}.slime"),
+                format!("enum E_{i} {{ A, B }}\nfn f_{i}(e: E_{i}) -> i32 {{ match e {{ E_{i}.A => 1 }} }}\n"),
+            ));
+            cases.push((
+                format!("e0001_{i}.slime"),
+                format!("fn f_{i}() -> i32 {{ $ {i} }}\n"),
+            ));
+        }
+        // 16. E0310 method typo (10 cases)
+        for i in 0..10 {
+            cases.push((
+                format!("e0310_{i}.slime"),
+                format!("struct Box_{i} {{ val: i32 }}\nimpl Box_{i} {{ fn compute(self) -> i32 {{ self.val }} }}\nfn f_{i}(b: Box_{i}) -> i32 {{ b.compuet() }}\n"),
+            ));
+        }
+        assert!(cases.len() >= 300, "corpus has {} cases", cases.len());
+        cases
+    }
+
+    #[test]
+    fn fix_corpus_300_programs_meets_suggestion_and_repair_thresholds() {
+        let corpus = build_300_broken_corpus();
+        let total = corpus.len();
+        let mut with_suggestions = 0usize;
+        let mut clean_after_fix = 0usize;
+        let mut unfixed_samples = Vec::new();
+        let mut no_sugg_samples = Vec::new();
+
+        for (name, src) in &corpus {
+            let rep = fix_source(name, src, false);
+            assert!(
+                rep.errors_before > 0,
+                "corpus program {name} compiled cleanly before fix:\n{src}"
+            );
+            if rep.had_suggestions {
+                with_suggestions += 1;
+            } else if no_sugg_samples.len() < 12 {
+                let (_, ds) = check_source_full(name, src);
+                let info: Vec<_> = ds.iter().map(|d| format!("{:?}: {}", d.code, d.message)).collect();
+                no_sugg_samples.push(format!("{name}: {info:?}"));
+            }
+            if rep.errors_after == 0 {
+                clean_after_fix += 1;
+            } else if unfixed_samples.len() < 12 {
+                unfixed_samples.push(format!("{name} ({} -> {})", rep.errors_before, rep.errors_after));
+            }
+        }
+
+        let sugg_pct = with_suggestions * 100 / total;
+        let clean_pct = clean_after_fix * 100 / total;
+        assert!(
+            with_suggestions * 10 >= total * 9,
+            "suggestions {with_suggestions}/{total} ({sugg_pct}%) < 90%; samples:\n{}",
+            no_sugg_samples.join("\n")
+        );
+        assert!(
+            clean_after_fix * 10 >= total * 8,
+            "clean after fix {clean_after_fix}/{total} ({clean_pct}%) < 80%; samples:\n{}",
+            unfixed_samples.join("\n")
+        );
+    }
+
+    #[test]
+    fn fix_never_modifies_compiling_programs_and_edition_05_is_idempotent() {
+        let compiling_fixtures = [
+            "fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            "@copy struct Pt { x: f32, y: f32 }\nfn dot(a: Pt, b: Pt) -> f32 { a.x * b.x + a.y * b.y }\n",
+            "enum Mode { Idle, Run(i32) }\nfn val(m: Mode) -> i32 { match m { Mode.Idle => 0, Mode.Run(n) => n } }\n",
+            "fn greet() -> str { \"hello {world}\" }\n",
+            "@world struct W { t: i32 }\n@step fn step(mut w: W) { w.t += 1 }\n",
+        ];
+        for (i, src) in compiling_fixtures.iter().enumerate() {
+            let rep = fix_source(&format!("ok_{i}.slime"), src, false);
+            assert_eq!(rep.errors_before, 0, "fixture {i} should compile");
+            assert_eq!(rep.errors_after, 0);
+            assert_eq!(rep.rewritten, *src, "fix modified compiling fixture {i}");
+            assert!(rep.applied.is_empty());
+        }
+
+        let ed_src = "fn msg() -> str { \"literal {brace} and {{already}} and \\u{41}\" }\n/* {comment} */\nfn ch() -> char { '{' }\n";
+        let once = fix_source("ed.slime", ed_src, true);
+        assert_eq!(once.errors_after, 0, "ed diags: {:?}", check_source_full("ed.slime", &once.rewritten).1);
+        assert!(
+            once.rewritten.contains("\"literal {{brace}} and {{already}} and \\u{41}\""),
+            "got: {}",
+            once.rewritten
+        );
+        assert!(once.rewritten.contains("/* {comment} */"));
+        assert!(once.rewritten.contains("let") || once.rewritten.contains("'{'"));
+        let twice = fix_source("ed.slime", &once.rewritten, true);
+        assert_eq!(twice.rewritten, once.rewritten, "edition 0.5 migration must be idempotent");
+        assert_eq!(twice.edition_edits, 0);
+    }
+}

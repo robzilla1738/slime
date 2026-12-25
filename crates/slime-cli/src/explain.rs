@@ -13,12 +13,27 @@ pub(crate) enum ExplainArgs {
     Codegen(crate::codegen_explain::CodegenArgs),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExampleKind {
+    Source,
+    Gpu,
+    Interop,
+    Release,
+    Package,
+    Internal,
+}
+
 #[derive(Clone, Copy)]
 struct ErrorEntry {
     code: &'static str,
     phase: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    kind: ExampleKind,
     summary: &'static str,
     fix: &'static str,
+    failing: &'static str,
+    fixed: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -159,18 +174,20 @@ fn list_json() -> String {
 
 fn error_human(e: &ErrorEntry) -> String {
     format!(
-        "{} [{}]\n{}\n\nFix: {}\n",
-        e.code, e.phase, e.summary, e.fix
+        "{} [{}]\n{}\n\nFix: {}\n\nFailing example:\n{}\n\nFixed example:\n{}\n",
+        e.code, e.phase, e.summary, e.fix, e.failing, e.fixed
     )
 }
 
 fn error_json(e: &ErrorEntry) -> String {
     format!(
-        r#"{{"schema_version":1,"kind":"error","code":{},"phase":{},"summary":{},"fix":{}}}"#,
+        r#"{{"schema_version":1,"kind":"error","code":{},"phase":{},"summary":{},"fix":{},"failing":{},"fixed":{}}}"#,
         quote(e.code),
         quote(e.phase),
         quote(e.summary),
-        quote(e.fix)
+        quote(e.fix),
+        quote(e.failing),
+        quote(e.fixed)
     )
 }
 
@@ -190,120 +207,120 @@ fn topic_json(t: &TopicEntry) -> String {
 
 const ERROR_CATALOG: &[ErrorEntry] = &[
     // Lexical (E0001..E0099)
-    ErrorEntry { code: "E0001", phase: "lexer", summary: "Invalid or unexpected character/token in source.", fix: "Remove stray punctuation or replace non-ASCII delimiters with valid Slime syntax." },
-    ErrorEntry { code: "E0002", phase: "lexer", summary: "Unterminated block comment.", fix: "Add a matching closing `*/` (block comments nest in Slime)." },
-    ErrorEntry { code: "E0003", phase: "lexer", summary: "Unterminated string literal.", fix: "Close the string with `\"` (or match `#` delimiters on raw strings `r#\"...\"#`)." },
-    ErrorEntry { code: "E0004", phase: "lexer", summary: "Empty or unterminated character literal.", fix: "Write exactly one Unicode scalar inside single quotes, e.g. `'a'` or `'\\n'`." },
-    ErrorEntry { code: "E0005", phase: "lexer", summary: "Floating-point exponent has no digits.", fix: "Provide digits after `e`/`E`, e.g. `1.0e-3`." },
-    ErrorEntry { code: "E0006", phase: "lexer", summary: "Invalid digit for integer literal radix.", fix: "Use only `0-1` for `0b`, `0-7` for `0o`, `0-9` for decimal, and `0-9a-fA-F` for `0x`." },
-    ErrorEntry { code: "E0007", phase: "lexer", summary: "Invalid escape sequence in string or char literal.", fix: "Use valid escapes: `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\'`, `\\0`, `\\xHH`, or `\\u{H+}`." },
-    ErrorEntry { code: "E0008", phase: "lexer", summary: "`::` is not used in Slime.", fix: "Use `.` for module paths, associated functions, and enum variants (e.g. `Option.None`, `World.new()`)." },
+    ErrorEntry { code: "E0001", phase: "lexer", kind: ExampleKind::Source, summary: "Invalid or unexpected character/token in source.", fix: "Remove stray punctuation or replace non-ASCII delimiters with valid Slime syntax.", failing: "fn main() -> i32 { $ 1 }", fixed: "fn main() -> i32 { 1 }" },
+    ErrorEntry { code: "E0002", phase: "lexer", kind: ExampleKind::Source, summary: "Unterminated block comment.", fix: "Add a matching closing `*/` (block comments nest in Slime).", failing: "/* unterminated\nfn main() -> i32 { 1 }", fixed: "/* terminated */\nfn main() -> i32 { 1 }" },
+    ErrorEntry { code: "E0003", phase: "lexer", kind: ExampleKind::Source, summary: "Unterminated string literal.", fix: "Close the string with `\"` (or match `#` delimiters on raw strings `r#\"...\"#`).", failing: "fn main() -> str { \"hello }", fixed: "fn main() -> str { \"hello\" }" },
+    ErrorEntry { code: "E0004", phase: "lexer", kind: ExampleKind::Source, summary: "Empty or unterminated character literal.", fix: "Write exactly one Unicode scalar inside single quotes, e.g. `'a'` or `'\\n'`.", failing: "fn main() -> i32 { let c = ''\n 1 }", fixed: "fn main() -> i32 { let c = 'a'\n 1 }" },
+    ErrorEntry { code: "E0005", phase: "lexer", kind: ExampleKind::Source, summary: "Floating-point exponent has no digits.", fix: "Provide digits after `e`/`E`, e.g. `1.0e-3`.", failing: "fn main() -> f64 { 1.0e }", fixed: "fn main() -> f64 { 1.0e0 }" },
+    ErrorEntry { code: "E0006", phase: "lexer", kind: ExampleKind::Source, summary: "Invalid digit for integer literal radix.", fix: "Use only `0-1` for `0b`, `0-7` for `0o`, `0-9` for decimal, and `0-9a-fA-F` for `0x`.", failing: "fn main() -> i32 { 0b102 }", fixed: "fn main() -> i32 { 0b101 }" },
+    ErrorEntry { code: "E0007", phase: "lexer", kind: ExampleKind::Source, summary: "Invalid escape sequence in string or char literal.", fix: "Use valid escapes: `\\n`, `\\r`, `\\t`, `\\\\`, `\\\"`, `\\'`, `\\0`, `\\xHH`, or `\\u{H+}`.", failing: "fn main() -> str { \"\\q\" }", fixed: "fn main() -> str { \"\\\\q\" }" },
+    ErrorEntry { code: "E0008", phase: "lexer", kind: ExampleKind::Source, summary: "`::` is not used in Slime.", fix: "Use `.` for module paths, associated functions, and enum variants (e.g. `Option.None`, `World.new()`).", failing: "enum M { A, B }\nfn main() -> M { M::A }", fixed: "enum M { A, B }\nfn main() -> M { M.A }" },
     // Syntax (E0100..E0199)
-    ErrorEntry { code: "E0101", phase: "parser", summary: "Syntax error or reserved keyword used as identifier.", fix: "Rename the identifier or match Slime's grammar (`slime explain --list` or `docs/spec/01-grammar-and-types.md`)." },
-    ErrorEntry { code: "E0102", phase: "parser", summary: "Unclosed block or delimiter.", fix: "Add the matching `}`, `)`, or `]`." },
-    ErrorEntry { code: "E0108", phase: "parser", summary: "Range operators (`..`, `..=`) are non-associative.", fix: "Add explicit parentheses or rewrite as a single range expression." },
-    ErrorEntry { code: "E0199", phase: "parser", summary: "Source nesting exceeded the parser recursion limit (96).", fix: "Flatten deeply nested blocks, expressions, or types into helper functions." },
+    ErrorEntry { code: "E0101", phase: "parser", kind: ExampleKind::Source, summary: "Syntax error or reserved keyword used as identifier.", fix: "Rename the identifier or match Slime's grammar (`slime explain --list` or `docs/spec/01-grammar-and-types.md`).", failing: "fn main() -> i32 { let x = + }", fixed: "fn main() -> i32 { let x = 1\n x }" },
+    ErrorEntry { code: "E0102", phase: "parser", kind: ExampleKind::Source, summary: "Unclosed block or delimiter.", fix: "Add the matching `}`, `)`, or `]`.", failing: "fn main() -> i32 { 1", fixed: "fn main() -> i32 { 1 }" },
+    ErrorEntry { code: "E0108", phase: "parser", kind: ExampleKind::Source, summary: "Range operators (`..`, `..=`) are non-associative.", fix: "Add explicit parentheses or rewrite as a single range expression.", failing: "fn main() -> bool { let r = 0..1..2\n true }", fixed: "fn main() -> bool { let r = 0..2\n true }" },
+    ErrorEntry { code: "E0199", phase: "parser", kind: ExampleKind::Internal, summary: "Source nesting exceeded the parser recursion limit (96).", fix: "Flatten deeply nested blocks, expressions, or types into helper functions.", failing: "fn f() -> i32 { (((... 100 levels ...))) }", fixed: "fn f() -> i32 { let inner = 1\n inner }" },
     // Attributes, resolution, and packages (E0200..E0299)
-    ErrorEntry { code: "E0200", phase: "hir", summary: "Attribute does not accept arguments.", fix: "Remove the `(...)` argument list from the attribute (e.g. write `@copy`, `@no_alloc`)." },
-    ErrorEntry { code: "E0201", phase: "hir/pkg", summary: "Invalid `@gpu` stage attribute or missing/unreadable `slime.toml` manifest.", fix: "Choose exactly one stage (`@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)`) or fix the manifest path." },
-    ErrorEntry { code: "E0202", phase: "hir/vfs", summary: "`@export` symbol override must be a string literal (or invalid package path).", fix: "Use `@export` or `@export(\"c_symbol_name\")`." },
-    ErrorEntry { code: "E0203", phase: "hir", summary: "`@location` expects a single non-negative integer index.", fix: "Write `@location(0)`, `@location(1)`, etc." },
-    ErrorEntry { code: "E0204", phase: "hir", summary: "`@builtin` expects a single identifier name.", fix: "Use a valid builtin name such as `@builtin(position)`, `@builtin(vertex_index)`, or `@builtin(global_invocation_id)`." },
-    ErrorEntry { code: "E0205", phase: "hir", summary: "`@storage` expects `read` or `read_write`.", fix: "Annotate storage parameters with `@storage(read)` or `@storage(read_write)`." },
-    ErrorEntry { code: "E0206", phase: "hir", summary: "`@workgroup_size` expects 1 to 3 positive integer dimensions.", fix: "Write `@workgroup_size(64)` or `@workgroup_size(8, 8, 1)`." },
-    ErrorEntry { code: "E0207", phase: "hir", summary: "`@budget` expects a valid comparison.", fix: "Write e.g. `@!budget(binary_kb <= 512)`, `@!budget(gzip_kb <= 48)`, or `@budget(frame_ms <= 8.0)`." },
-    ErrorEntry { code: "E0208", phase: "hir", summary: "`@derive` argument must be a trait name.", fix: "Pass trait identifiers such as `Eq` or `Default`." },
-    ErrorEntry { code: "E0209", phase: "hir", summary: "Warning: unrecognized attribute `@name`.", fix: "Check attribute spelling (`@copy`, `@no_alloc`, `@export`, `@gpu(...)`, `@world`, `@step`, `@render`, `@params`, `@budget`)." },
-    ErrorEntry { code: "E0210", phase: "hir", summary: "Duplicate top-level definition.", fix: "Rename or remove one of the conflicting declarations." },
-    ErrorEntry { code: "E0211", phase: "check", summary: "Name/value not found in scope.", fix: "Check spelling, imports (`use pkg.item`), or whether the binding is in scope." },
-    ErrorEntry { code: "E0212", phase: "pkg", summary: "Cyclic package dependency detected.", fix: "Break the cycle between `slime.toml` dependencies by extracting shared types into a third package." },
-    ErrorEntry { code: "E0213", phase: "pkg", summary: "Vendored dependency name/version mismatch.", fix: "Re-vendor the matching version with `slime vendor <package> --into <client>`." },
-    ErrorEntry { code: "E0214", phase: "pkg", summary: "Package does not support the requested build target.", fix: "Choose a target listed in `slime.toml` or update the package's supported targets." },
-    ErrorEntry { code: "E0215", phase: "hir", summary: "Invalid `@binding(group, slot)` GPU binding index.", fix: "Use portable group indices `0..=3` and slot indices `0..=999`." },
-    ErrorEntry { code: "E0220", phase: "pkg", summary: "`--locked` build/check requested but `slime.lock` is missing.", fix: "Generate `slime.lock` without `--locked` first, then commit it and re-run with `--locked`." },
-    ErrorEntry { code: "E0221", phase: "pkg", summary: "`slime.lock` verification failed against current dependencies.", fix: "Inspect changed dependency hashes or refresh the lockfile intentionally." },
+    ErrorEntry { code: "E0200", phase: "hir", kind: ExampleKind::Source, summary: "Attribute does not accept arguments.", fix: "Remove the `(...)` argument list from the attribute (e.g. write `@copy`, `@no_alloc`).", failing: "@copy(1) struct P { x: i32 }", fixed: "@copy struct P { x: i32 }" },
+    ErrorEntry { code: "E0201", phase: "hir/pkg", kind: ExampleKind::Source, summary: "Invalid `@gpu` stage attribute or missing/unreadable `slime.toml` manifest.", fix: "Choose exactly one stage (`@gpu(vertex)`, `@gpu(fragment)`, or `@gpu(compute)`) or fix the manifest path.", failing: "@gpu(bogus) fn k() {}", fixed: "@gpu(compute) @workgroup_size(1) fn k() {}" },
+    ErrorEntry { code: "E0202", phase: "hir/vfs", kind: ExampleKind::Source, summary: "`@export` symbol override must be a string literal (or invalid package path).", fix: "Use `@export` or `@export(\"c_symbol_name\")`.", failing: "@export(123) fn f() -> i32 { 1 }", fixed: "@export(\"f_sym\") fn f() -> i32 { 1 }" },
+    ErrorEntry { code: "E0203", phase: "hir", kind: ExampleKind::Source, summary: "`@location` expects a single non-negative integer index.", fix: "Write `@location(0)`, `@location(1)`, etc.", failing: "@gpu(vertex) fn v(@location(a) p: vec2) -> vec4 { vec4(p.x, p.y, 0.0, 1.0) }", fixed: "@gpu(vertex) fn v(@location(0) p: vec2) -> vec4 { vec4(p.x, p.y, 0.0, 1.0) }" },
+    ErrorEntry { code: "E0204", phase: "hir", kind: ExampleKind::Source, summary: "`@builtin` expects a single identifier name.", fix: "Use a valid builtin name such as `@builtin(position)`, `@builtin(vertex_index)`, or `@builtin(global_invocation_id)`.", failing: "@gpu(vertex) fn v(@builtin(0) i: u32) -> vec4 { vec4(0.0, 0.0, 0.0, 1.0) }", fixed: "@gpu(vertex) fn v(@builtin(vertex_index) i: u32) -> vec4 { vec4(0.0, 0.0, 0.0, 1.0) }" },
+    ErrorEntry { code: "E0205", phase: "hir", kind: ExampleKind::Source, summary: "`@storage` expects `read` or `read_write`.", fix: "Annotate storage parameters with `@storage(read)` or `@storage(read_write)`.", failing: "@gpu(compute) @workgroup_size(1) fn k(@storage(invalid) buf: [f32]) {}", fixed: "@gpu(compute) @workgroup_size(1) fn k(@storage(read) buf: [f32]) {}" },
+    ErrorEntry { code: "E0206", phase: "hir", kind: ExampleKind::Source, summary: "`@workgroup_size` expects 1 to 3 positive integer dimensions.", fix: "Write `@workgroup_size(64)` or `@workgroup_size(8, 8, 1)`.", failing: "@gpu(compute) @workgroup_size(0) fn k() {}", fixed: "@gpu(compute) @workgroup_size(64) fn k() {}" },
+    ErrorEntry { code: "E0207", phase: "hir", kind: ExampleKind::Source, summary: "`@budget` expects a valid comparison.", fix: "Write e.g. `@!budget(binary_kb <= 512)`, `@!budget(gzip_kb <= 48)`, or `@budget(frame_ms <= 8.0)`.", failing: "@!budget(binary_kb) fn main() -> i32 { 0 }", fixed: "@!budget(binary_kb <= 512)\nfn main() -> i32 { 0 }" },
+    ErrorEntry { code: "E0208", phase: "hir", kind: ExampleKind::Source, summary: "`@derive` argument must be a trait name.", fix: "Pass trait identifiers such as `Eq` or `Default`.", failing: "@derive(123) struct P { x: i32 }", fixed: "@copy struct P { x: i32 }" },
+    ErrorEntry { code: "E0209", phase: "hir", kind: ExampleKind::Internal, summary: "Warning: unrecognized attribute `@name`.", fix: "Check attribute spelling (`@copy`, `@no_alloc`, `@export`, `@gpu(...)`, `@world`, `@step`, `@render`, `@params`, `@budget`).", failing: "@cpy struct P { x: i32 }", fixed: "@copy struct P { x: i32 }" },
+    ErrorEntry { code: "E0210", phase: "hir", kind: ExampleKind::Source, summary: "Duplicate top-level definition.", fix: "Rename or remove one of the conflicting declarations.", failing: "fn dup() -> i32 { 1 }\nfn dup() -> i32 { 2 }", fixed: "fn dup_a() -> i32 { 1 }\nfn dup_b() -> i32 { 2 }" },
+    ErrorEntry { code: "E0211", phase: "check", kind: ExampleKind::Source, summary: "Name/value not found in scope.", fix: "Check spelling, imports (`use pkg.item`), or whether the binding is in scope.", failing: "fn main() -> i32 { let count = 1\n coutn }", fixed: "fn main() -> i32 { let count = 1\n count }" },
+    ErrorEntry { code: "E0212", phase: "pkg", kind: ExampleKind::Package, summary: "Cyclic package dependency detected.", fix: "Break the cycle between `slime.toml` dependencies by extracting shared types into a third package.", failing: "# a/slime.toml: [deps] b = \"../b\"\n# b/slime.toml: [deps] a = \"../a\"", fixed: "# shared/slime.toml: (no deps)\n# a/slime.toml: [deps] shared = \"../shared\"\n# b/slime.toml: [deps] shared = \"../shared\"" },
+    ErrorEntry { code: "E0213", phase: "pkg", kind: ExampleKind::Package, summary: "Vendored dependency name/version mismatch.", fix: "Re-vendor the matching version with `slime vendor <package> --into <client>`.", failing: "# slime.toml requires core 0.2.0, vendor/core has 0.1.0", fixed: "# run: slime vendor ../core --into ." },
+    ErrorEntry { code: "E0214", phase: "pkg", kind: ExampleKind::Package, summary: "Package does not support the requested build target.", fix: "Choose a target listed in `slime.toml` or update the package's supported targets.", failing: "# slime.toml: targets = [\"native\"]\n# slime build . --target web", fixed: "# slime.toml: targets = [\"native\", \"web\"]\n# slime build . --target web" },
+    ErrorEntry { code: "E0215", phase: "hir", kind: ExampleKind::Source, summary: "Invalid `@binding(group, slot)` GPU binding index.", fix: "Use portable group indices `0..=3` and slot indices `0..=999`.", failing: "@gpu(compute) @workgroup_size(1) fn k(@binding(9, 0) @storage(read) buf: [f32]) {}", fixed: "@gpu(compute) @workgroup_size(1) fn k(@binding(0, 0) @storage(read) buf: [f32]) {}" },
+    ErrorEntry { code: "E0220", phase: "pkg", kind: ExampleKind::Package, summary: "`--locked` build/check requested but `slime.lock` is missing.", fix: "Generate `slime.lock` without `--locked` first, then commit it and re-run with `--locked`.", failing: "slime check my_pkg --locked  # no slime.lock", fixed: "slime check my_pkg && slime check my_pkg --locked" },
+    ErrorEntry { code: "E0221", phase: "pkg", kind: ExampleKind::Package, summary: "`slime.lock` verification failed against current dependencies.", fix: "Inspect changed dependency hashes or refresh the lockfile intentionally.", failing: "slime check my_pkg --locked  # stale slime.lock hash", fixed: "slime check my_pkg && slime check my_pkg --locked" },
     // Type, trait, and effect checking (E0300..E0399)
-    ErrorEntry { code: "E0301", phase: "check", summary: "Type mismatch, invalid default parameter reference, or cyclic default.", fix: "Match expected types explicitly (no implicit numeric casts) and ensure default expressions only reference earlier parameters." },
-    ErrorEntry { code: "E0302", phase: "check", summary: "Operator applied to incompatible operand type.", fix: "Convert operands explicitly (`.to_i32()`, `.to_f32()`, etc.) or use a supported type." },
-    ErrorEntry { code: "E0304", phase: "check", summary: "Invalid `Range` element type or non-contiguous slice indexing.", fix: "Use integer ranges (`0..n`, `0usize..n`) and slice only contiguous arrays, slices, or vectors." },
-    ErrorEntry { code: "E0305", phase: "check", summary: "Unknown enum variant.", fix: "Use a variant declared on the enum." },
-    ErrorEntry { code: "E0306", phase: "check", summary: "Invalid field access, unprojected `columns<T, ...>` field, or duplicate swizzle assignment.", fix: "Access only fields included in the `columns<T, ...>` projection, and do not assign to duplicate swizzles like `p.xx`." },
-    ErrorEntry { code: "E0307", phase: "check", summary: "Missing required field in struct literal.", fix: "Initialize every field that lacks a default value." },
-    ErrorEntry { code: "E0308", phase: "check", summary: "Attempted to call a non-callable value.", fix: "Call a function, method, or closure value." },
-    ErrorEntry { code: "E0309", phase: "check", summary: "Wrong arity, wrong type argument count, or invalid named argument on a callback.", fix: "Match the declared parameter/generic argument count; pass callback arguments positionally." },
-    ErrorEntry { code: "E0310", phase: "check", summary: "Associated function or method not found on type.", fix: "Check method spelling, imports, and whether `impl` is in scope." },
-    ErrorEntry { code: "E0312", phase: "check", summary: "Non-exhaustive `match` expression.", fix: "Cover every remaining variant/case (note: `if` guards do not count toward exhaustiveness) or add a `_` arm." },
-    ErrorEntry { code: "E0313", phase: "check", summary: "Incompatible `?` error type or enclosing function does not return `Result`/`Option`.", fix: "Return a matching `Result<T, E>` or `Option<T>`, or map the error before applying `?`." },
-    ErrorEntry { code: "E0314", phase: "check", summary: "Invalid control flow (`let ... else` block does not diverge, or invalid `break`).", fix: "End `let ... else` with `return`, `break`, or `continue`; `while` cannot `break value`." },
-    ErrorEntry { code: "E0315", phase: "check", summary: "Forbidden presentation/IO capability required by `@step` function.", fix: "Remove `Gpu`/`Window`/`Fs`/`Net` from `@step`; perform presentation in `@render` and pass pure inputs via `Tape<I>`." },
-    ErrorEntry { code: "E0316", phase: "check", summary: "Conflicting trait implementation for the same type.", fix: "Keep only one `impl Trait for Type` block." },
-    ErrorEntry { code: "E0317", phase: "check", summary: "Ambiguous method on a bounded type parameter.", fix: "Disambiguate which trait provides the method or tighten the bound." },
-    ErrorEntry { code: "E0318", phase: "check", summary: "Type does not satisfy required trait bound.", fix: "Add the trait implementation (e.g. `@copy` for `Copy`) or change the argument type." },
-    ErrorEntry { code: "E0319", phase: "check", summary: "Integer literal out of range for target type.", fix: "Use a wider integer type or a literal inside the type's bounds (remember `usize`/`isize` are 32-bit on `wasm32`)." },
-    ErrorEntry { code: "E0320", phase: "check", summary: "Invalid pattern or fixed array length outside `u32` bounds.", fix: "Adjust the pattern to match the scrutinee type, and keep `[T; N]` lengths within `u32`." },
-    ErrorEntry { code: "E0321", phase: "hir", summary: "Invalid `const` initializer expression.", fix: "Use a pure compile-time constant expression." },
-    ErrorEntry { code: "E0322", phase: "check", summary: "Invalid range value (missing endpoint) or non-iterable `for` target.", fix: "Provide both `start..end` endpoints for stored range values, and iterate ranges, arrays, slices, `table<T>`, or `columns<T>`." },
-    ErrorEntry { code: "E0323", phase: "lower", summary: "Missing concrete generic arguments or non-scalar lowering error.", fix: "Specify concrete type arguments (e.g. `foo.<i32>(...)`) so field layout can be monomorphized." },
-    ErrorEntry { code: "E0324", phase: "hir", summary: "Local item attempted to capture an outer local binding.", fix: "Pass the captured value as an explicit parameter to the nested `fn`." },
-    ErrorEntry { code: "E0330", phase: "hir", summary: "GPU resource handle used outside direct shader parameter position.", fix: "Pass `texture2d<f32>`, `sampler`, etc. directly as `@binding(group, slot)` shader parameters." },
-    ErrorEntry { code: "E0331", phase: "check", summary: "Invalid GPU resource binding or sampling operation.", fix: "Verify resource types, binding slots, and fragment-only derivative sampling rules." },
-    ErrorEntry { code: "E0332", phase: "check", summary: "Unsupported parameter type in `forall` property test.", fix: "Use bool, integers, f32/f64, String, Vec<T>, [T; N], or non-linear structs/enums." },
+    ErrorEntry { code: "E0301", phase: "check", kind: ExampleKind::Source, summary: "Type mismatch, invalid default parameter reference, or cyclic default.", fix: "Match expected types explicitly (no implicit numeric casts) and ensure default expressions only reference earlier parameters.", failing: "fn add(a: i32, b: i64) -> i32 { a + b }", fixed: "fn add(a: i32, b: i64) -> i32 { a + b.to_i32() }" },
+    ErrorEntry { code: "E0302", phase: "check", kind: ExampleKind::Source, summary: "Operator applied to incompatible operand type.", fix: "Convert operands explicitly (`.to_i32()`, `.to_f32()`, etc.) or use a supported type.", failing: "fn main() -> i32 { 1 + true }", fixed: "fn main() -> i32 { 1 + 1 }" },
+    ErrorEntry { code: "E0304", phase: "check", kind: ExampleKind::Source, summary: "Invalid `Range` element type or non-contiguous slice indexing.", fix: "Use integer ranges (`0..n`, `0usize..n`) and slice only contiguous arrays, slices, or vectors.", failing: "fn main() -> i32 { let r = 0.0..1.0\n 0 }", fixed: "fn main() -> i32 { let r = 0..10\n 0 }" },
+    ErrorEntry { code: "E0305", phase: "check", kind: ExampleKind::Source, summary: "Unknown enum variant.", fix: "Use a variant declared on the enum.", failing: "enum Color { Red, Blue }\nfn main() -> Color { Color.Grean }", fixed: "enum Color { Red, Blue }\nfn main() -> Color { Color.Red }" },
+    ErrorEntry { code: "E0306", phase: "check", kind: ExampleKind::Source, summary: "Invalid field access, unprojected `columns<T, ...>` field, or duplicate swizzle assignment.", fix: "Access only fields included in the `columns<T, ...>` projection, and do not assign to duplicate swizzles like `p.xx`.", failing: "struct P { x: i32 }\nfn f(p: P) -> i32 { p.z }", fixed: "struct P { x: i32 }\nfn f(p: P) -> i32 { p.x }" },
+    ErrorEntry { code: "E0307", phase: "check", kind: ExampleKind::Source, summary: "Missing required field in struct literal.", fix: "Initialize every field that lacks a default value.", failing: "struct P { x: i32, y: i32 }\nfn f() -> P { P { x: 1 } }", fixed: "struct P { x: i32, y: i32 }\nfn f() -> P { P { x: 1, y: 0 } }" },
+    ErrorEntry { code: "E0308", phase: "check", kind: ExampleKind::Source, summary: "Attempted to call a non-callable value.", fix: "Call a function, method, or closure value.", failing: "fn f() -> i32 { let x = 5\n x(1) }", fixed: "fn f() -> i32 { let x = 5\n x }" },
+    ErrorEntry { code: "E0309", phase: "check", kind: ExampleKind::Source, summary: "Wrong arity, wrong type argument count, or invalid named argument on a callback.", fix: "Match the declared parameter/generic argument count; pass callback arguments positionally.", failing: "fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() -> i32 { add(1) }", fixed: "fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() -> i32 { add(1, 0) }" },
+    ErrorEntry { code: "E0310", phase: "check", kind: ExampleKind::Source, summary: "Associated function or method not found on type.", fix: "Check method spelling, imports, and whether `impl` is in scope.", failing: "fn f(x: i32) -> i32 { x.bogus() }", fixed: "fn f(x: i32) -> i32 { x.to_i32() }" },
+    ErrorEntry { code: "E0312", phase: "check", kind: ExampleKind::Source, summary: "Non-exhaustive `match` expression.", fix: "Cover every remaining variant/case (note: `if` guards do not count toward exhaustiveness) or add a `_` arm.", failing: "enum M { A, B }\nfn f(m: M) -> i32 { match m { M.A => 1 } }", fixed: "enum M { A, B }\nfn f(m: M) -> i32 { match m { M.A => 1, M.B => 2 } }" },
+    ErrorEntry { code: "E0313", phase: "check", kind: ExampleKind::Source, summary: "Incompatible `?` error type or enclosing function does not return `Result`/`Option`.", fix: "Return a matching `Result<T, E>` or `Option<T>`, or map the error before applying `?`.", failing: "fn f(o: Option<i32>) -> i32 { o? }", fixed: "fn f(o: Option<i32>) -> Option<i32> { Some(o?) }" },
+    ErrorEntry { code: "E0314", phase: "check", kind: ExampleKind::Source, summary: "Invalid control flow (`let ... else` block does not diverge, or invalid `break`).", fix: "End `let ... else` with `return`, `break`, or `continue`; `while` cannot `break value`.", failing: "fn f(o: Option<i32>) -> i32 { let Some(x) = o else { let y = 0 }\n x }", fixed: "fn f(o: Option<i32>) -> i32 { let Some(x) = o else { return 0 }\n x }" },
+    ErrorEntry { code: "E0315", phase: "check", kind: ExampleKind::Source, summary: "Forbidden presentation/IO capability required by `@step` function.", fix: "Remove `Gpu`/`Window`/`Fs`/`Net` from `@step`; perform presentation in `@render` and pass pure inputs via `Tape<I>`.", failing: "@world struct W { t: i32 }\n@step fn s(mut w: W) uses { Gpu } { w.t += 1 }", fixed: "@world struct W { t: i32 }\n@step fn s(mut w: W) { w.t += 1 }" },
+    ErrorEntry { code: "E0316", phase: "check", kind: ExampleKind::Source, summary: "Conflicting trait implementation for the same type.", fix: "Keep only one `impl Trait for Type` block.", failing: "trait T { fn v(self) -> i32 }\nstruct S { x: i32 }\nimpl T for S { fn v(self) -> i32 { self.x } }\nimpl T for S { fn v(self) -> i32 { 0 } }", fixed: "trait T { fn v(self) -> i32 }\nstruct S { x: i32 }\nimpl T for S { fn v(self) -> i32 { self.x } }" },
+    ErrorEntry { code: "E0317", phase: "check", kind: ExampleKind::Source, summary: "Ambiguous method on a bounded type parameter.", fix: "Disambiguate which trait provides the method or tighten the bound.", failing: "trait A { fn m(self) -> i32 }\ntrait B { fn m(self) -> i32 }\nfn f<T: A + B>(x: T) -> i32 { x.m() }", fixed: "trait A { fn m(self) -> i32 }\nfn f<T: A>(x: T) -> i32 { x.m() }" },
+    ErrorEntry { code: "E0318", phase: "check", kind: ExampleKind::Source, summary: "Type does not satisfy required trait bound.", fix: "Add the trait implementation (e.g. `@copy` for `Copy`) or change the argument type.", failing: "trait Need { fn v(self) -> i32 }\nstruct S { x: i32 }\nfn f<T: Need>(x: T) -> i32 { x.v() }\nfn main() -> i32 { f(S { x: 1 }) }", fixed: "trait Need { fn v(self) -> i32 }\nstruct S { x: i32 }\nimpl Need for S { fn v(self) -> i32 { self.x } }\nfn f<T: Need>(x: T) -> i32 { x.v() }\nfn main() -> i32 { f(S { x: 1 }) }" },
+    ErrorEntry { code: "E0319", phase: "check", kind: ExampleKind::Source, summary: "Integer literal out of range for target type.", fix: "Use a wider integer type or a literal inside the type's bounds (remember `usize`/`isize` are 32-bit on `wasm32`).", failing: "fn f() -> u8 { 300u8 }", fixed: "fn f() -> u8 { 255u8 }" },
+    ErrorEntry { code: "E0320", phase: "check", kind: ExampleKind::Source, summary: "Invalid pattern or fixed array length outside `u32` bounds.", fix: "Adjust the pattern to match the scrutinee type, and keep `[T; N]` lengths within `u32`.", failing: "fn f(x: i32) -> i32 { match x { true => 1, _ => 0 } }", fixed: "fn f(x: i32) -> i32 { match x { 1 => 1, _ => 0 } }" },
+    ErrorEntry { code: "E0321", phase: "hir", kind: ExampleKind::Source, summary: "Invalid `const` initializer expression.", fix: "Use a pure compile-time constant expression.", failing: "fn g() -> i32 { 1 }\nconst X: i32 = g()", fixed: "const X: i32 = 1" },
+    ErrorEntry { code: "E0322", phase: "check", kind: ExampleKind::Source, summary: "Invalid range value (missing endpoint) or non-iterable `for` target.", fix: "Provide both `start..end` endpoints for stored range values, and iterate ranges, arrays, slices, `table<T>`, or `columns<T>`.", failing: "fn f() -> i32 { for x in 42 { }\n 0 }", fixed: "fn f() -> i32 { for x in 0..42 { }\n 0 }" },
+    ErrorEntry { code: "E0323", phase: "lower", kind: ExampleKind::Internal, summary: "Missing concrete generic arguments or non-scalar lowering error.", fix: "Specify concrete type arguments (e.g. `foo.<i32>(...)`) so field layout can be monomorphized.", failing: "fn id<T>(x: T) -> T { x }", fixed: "fn id<T>(x: T) -> T { x }\nfn main() -> i32 { id.<i32>(1) }" },
+    ErrorEntry { code: "E0324", phase: "hir", kind: ExampleKind::Source, summary: "Local item attempted to capture an outer local binding.", fix: "Pass the captured value as an explicit parameter to the nested `fn`.", failing: "fn outer() -> i32 { let y = 1\n fn inner() -> i32 { y }\n inner() }", fixed: "fn outer() -> i32 { let y = 1\n fn inner(y: i32) -> i32 { y }\n inner(y) }" },
+    ErrorEntry { code: "E0330", phase: "hir", kind: ExampleKind::Source, summary: "GPU resource handle used outside direct shader parameter position.", fix: "Pass `texture2d<f32>`, `sampler`, etc. directly as `@binding(group, slot)` shader parameters.", failing: "struct S { tex: texture2d<f32> }", fixed: "@gpu(fragment) fn f(@binding(0, 0) tex: texture2d<f32>, @binding(0, 1) smp: sampler) -> vec4 { vec4(1.0, 0.0, 0.0, 1.0) }" },
+    ErrorEntry { code: "E0331", phase: "check", kind: ExampleKind::Source, summary: "Invalid GPU resource binding or sampling operation.", fix: "Verify resource types, binding slots, and fragment-only derivative sampling rules.", failing: "@gpu(vertex) fn v(@binding(0, 0) tex: texture2d<f32>, @binding(0, 1) smp: sampler) -> vec4 { tex.sample(smp, vec2(0.0, 0.0)) }", fixed: "@gpu(fragment) fn f(@binding(0, 0) tex: texture2d<f32>, @binding(0, 1) smp: sampler) -> vec4 { tex.sample(smp, vec2(0.0, 0.0)) }" },
+    ErrorEntry { code: "E0332", phase: "check", kind: ExampleKind::Source, summary: "Unsupported parameter type in `forall` property test.", fix: "Use bool, integers, f32/f64, String, Vec<T>, [T; N], or non-linear structs/enums.", failing: "test \"bad\" (forall f: fn(i32) -> i32) { assert true }", fixed: "test \"ok\" (forall x: i32) { assert x == x }" },
     // Ownership, exclusivity, and table safety (E0400..E0499)
-    ErrorEntry { code: "E0401", phase: "check", summary: "`@copy` struct or enum contains a non-`Copy` field.", fix: "Remove `@copy` or replace owning fields (`String`, `Vec`, `table`, `columns`) with `Copy` types or `Id<T>` handles." },
-    ErrorEntry { code: "E0402", phase: "check", summary: "`@world` struct contains a non-serializable / non-world field.", fix: "Remove raw pointers, live OS handles, closures, or borrowed views from `@world` state." },
-    ErrorEntry { code: "E0403", phase: "check", summary: "Structural mutation (`insert`, `remove`, `push`, `clear`) during mutable iteration.", fix: "Use `retain_mut` to filter in place, or collect IDs/indices and mutate after the loop ends." },
-    ErrorEntry { code: "E0404", phase: "check", summary: "Law of Exclusivity violation: overlapping mutable and shared/mutable access.", fix: "Separate conflicting borrows sequentially, project disjoint struct fields or `columns<T>.project(...)` subsets, or use `pair_mut`/`for_each_pair_mut`." },
-    ErrorEntry { code: "E0405", phase: "check", summary: "Attempted write through a shared (immutable) view or non-`mut` binding.", fix: "Mark the binding `let mut` and the parameter/view `mut`." },
-    ErrorEntry { code: "E0406", phase: "check", summary: "Missing call-site `mut` marker for a mutable parameter.", fix: "Prefix the argument with `mut` at the call site: `f(mut x)`." },
-    ErrorEntry { code: "E0407", phase: "check", summary: "Use after move (or moving an earlier parameter inside a default expression).", fix: "Pass by read view instead of `take`, clone/copy explicitly if needed, or reorder operations before the move." },
-    ErrorEntry { code: "E0408", phase: "check", summary: "Direct recursive value-type cycle without indirection.", fix: "Break the cycle with a handle (`Id<T>`) or heap-backed collection." },
-    ErrorEntry { code: "E0409", phase: "check", summary: "Mutable split view escaped its enclosing `match` arm.", fix: "Consume both split views inside the `match` arm that binds `split_at_mut`." },
+    ErrorEntry { code: "E0401", phase: "check", kind: ExampleKind::Source, summary: "`@copy` struct or enum contains a non-`Copy` field.", fix: "Remove `@copy` or replace owning fields (`String`, `Vec`, `table`, `columns`) with `Copy` types or `Id<T>` handles.", failing: "@copy struct Bad { name: String }", fixed: "struct Good { name: String }" },
+    ErrorEntry { code: "E0402", phase: "check", kind: ExampleKind::Source, summary: "`@world` struct contains a non-serializable / non-world field.", fix: "Remove raw pointers, live OS handles, closures, or borrowed views from `@world` state.", failing: "@world struct Bad { cb: fn(i32) -> i32 }", fixed: "@world struct Good { tick: i32 }" },
+    ErrorEntry { code: "E0403", phase: "check", kind: ExampleKind::Source, summary: "Structural mutation (`insert`, `remove`, `push`, `clear`) during mutable iteration.", fix: "Use `retain_mut` to filter in place, or collect IDs/indices and mutate after the loop ends.", failing: "fn f(mut xs: Vec<i32>) { for x in xs { xs.push(1) } }", fixed: "fn f(mut xs: Vec<i32>) { xs.push(1) }" },
+    ErrorEntry { code: "E0404", phase: "check", kind: ExampleKind::Source, summary: "Law of Exclusivity violation: overlapping mutable and shared/mutable access.", fix: "Separate conflicting borrows sequentially, project disjoint struct fields or `columns<T>.project(...)` subsets, or use `pair_mut`/`for_each_pair_mut`.", failing: "fn swap(mut a: i32, mut b: i32) {}\nfn f() { let mut x = 1\n swap(mut x, mut x) }", fixed: "fn swap(mut a: i32, mut b: i32) {}\nfn f() { let mut x = 1\n let mut y = 2\n swap(mut x, mut y) }" },
+    ErrorEntry { code: "E0405", phase: "check", kind: ExampleKind::Source, summary: "Attempted write through a shared (immutable) view or non-`mut` binding.", fix: "Mark the binding `let mut` and the parameter/view `mut`.", failing: "fn f() -> i32 { let x = 1\n x = 2\n x }", fixed: "fn f() -> i32 { let mut x = 1\n x = 2\n x }" },
+    ErrorEntry { code: "E0406", phase: "check", kind: ExampleKind::Source, summary: "Missing call-site `mut` marker for a mutable parameter.", fix: "Prefix the argument with `mut` at the call site: `f(mut x)`.", failing: "fn bump(mut x: i32) { x += 1 }\nfn f() -> i32 { let mut n = 0\n bump(n)\n n }", fixed: "fn bump(mut x: i32) { x += 1 }\nfn f() -> i32 { let mut n = 0\n bump(mut n)\n n }" },
+    ErrorEntry { code: "E0407", phase: "check", kind: ExampleKind::Source, summary: "Use after move (or moving an earlier parameter inside a default expression).", fix: "Pass by read view instead of `take`, clone/copy explicitly if needed, or reorder operations before the move.", failing: "fn consume(take v: Vec<i32>) {}\nfn f(take v: Vec<i32>) -> Vec<i32> { consume(take v)\n v }", fixed: "fn peek(v: Vec<i32>) {}\nfn f(take v: Vec<i32>) -> Vec<i32> { peek(v)\n v }" },
+    ErrorEntry { code: "E0408", phase: "check", kind: ExampleKind::Source, summary: "Direct recursive value-type cycle without indirection.", fix: "Break the cycle with a handle (`Id<T>`) or heap-backed collection.", failing: "struct Node { next: Node }", fixed: "struct Node { next: Option<Id<Node>> }" },
+    ErrorEntry { code: "E0409", phase: "check", kind: ExampleKind::Internal, summary: "Mutable split view escaped its enclosing `match` arm.", fix: "Consume both split views inside the `match` arm that binds `split_at_mut`.", failing: "let (a, b) = slice.split_at_mut(1) // escaped", fixed: "match slice.split_at_mut(1) { Some((mut a, mut b)) => { ... }, None => {} }" },
     // Refinements, GPU, release (E0500..E0599)
-    ErrorEntry { code: "E0501", phase: "check", summary: "`where` refinement predicate is not of type `bool`.", fix: "Write a boolean condition such as `where self >= 0.0`." },
-    ErrorEntry { code: "E0510", phase: "lower/gpu", summary: "Type is not legal inside `@gpu` shader code.", fix: "Use only `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays, legal `@copy` structs, and `@storage` slices." },
-    ErrorEntry { code: "E0529", phase: "lower/gpu", summary: "Unsupported operation in `@gpu` shader lowering.", fix: "Keep shader bodies within pure arithmetic, control flow, and legal Naga operations." },
-    ErrorEntry { code: "E0590", phase: "lower", summary: "Development-only `Replay` API reachable in a `--release` build.", fix: "Move replay/inspection code into `test \"...\"` blocks or dev-only entry points." },
+    ErrorEntry { code: "E0501", phase: "check", kind: ExampleKind::Source, summary: "`where` refinement predicate is not of type `bool`.", fix: "Write a boolean condition such as `where self >= 0.0`.", failing: "struct Health { hp: f32 where self }", fixed: "struct Health { hp: f32 where self >= 0.0 }" },
+    ErrorEntry { code: "E0510", phase: "lower/gpu", kind: ExampleKind::Gpu, summary: "Type is not legal inside `@gpu` shader code.", fix: "Use only `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays, legal `@copy` structs, and `@storage` slices.", failing: "@gpu(compute) @workgroup_size(1) fn k(s: String) {}", fixed: "@gpu(compute) @workgroup_size(1) fn k(@storage(read) x: [f32]) {}" },
+    ErrorEntry { code: "E0529", phase: "lower/gpu", kind: ExampleKind::Gpu, summary: "Unsupported operation in `@gpu` shader lowering.", fix: "Keep shader bodies within pure arithmetic, control flow, and legal Naga operations.", failing: "@gpu(compute) @workgroup_size(1) fn k() { println(\"hi\") }", fixed: "@gpu(compute) @workgroup_size(1) fn k() {}" },
+    ErrorEntry { code: "E0590", phase: "lower", kind: ExampleKind::Release, summary: "Development-only `Replay` API reachable in a `--release` build.", fix: "Move replay/inspection code into `test \"...\"` blocks or dev-only entry points.", failing: "fn main() -> i32 { Replay.tick() }", fixed: "fn main() -> i32 { 0 }" },
     // Interop and app descriptor (E0600..E0699)
-    ErrorEntry { code: "E0610", phase: "lower/interop", summary: "Invalid interop ABI module configuration.", fix: "Ensure exported symbol names are unique, valid C identifiers, and use ABI-safe signatures." },
-    ErrorEntry { code: "E0611", phase: "lower/interop", summary: "Type is not directly `@export` ABI-exportable.", fix: "Expose scalars, math vectors/matrices, `@copy` structs, slices, `Result`/`Option`, or non-generic concrete types at `@export` boundaries." },
-    ErrorEntry { code: "E0620", phase: "lower/app", summary: "Missing mandatory app export (e.g. init/step/render).", fix: "Export the required app lifecycle functions for the selected bundle mode." },
-    ErrorEntry { code: "E0621", phase: "lower/app", summary: "Ambiguous `@gpu` entry points for automatic app descriptor.", fix: "Expose a single vertex and fragment entry point per app descriptor or bind them explicitly." },
+    ErrorEntry { code: "E0610", phase: "lower/interop", kind: ExampleKind::Interop, summary: "Invalid interop ABI module configuration.", fix: "Ensure exported symbol names are unique, valid C identifiers, and use ABI-safe signatures.", failing: "@export(\"dup\") fn a() -> i32 { 1 }\n@export(\"dup\") fn b() -> i32 { 2 }", fixed: "@export(\"a\") fn a() -> i32 { 1 }\n@export(\"b\") fn b() -> i32 { 2 }" },
+    ErrorEntry { code: "E0611", phase: "lower/interop", kind: ExampleKind::Interop, summary: "Type is not directly `@export` ABI-exportable.", fix: "Expose scalars, math vectors/matrices, `@copy` structs, slices, `Result`/`Option`, or non-generic concrete types at `@export` boundaries.", failing: "@export fn bad(cb: fn(i32) -> i32) -> i32 { cb(1) }", fixed: "@export fn good(x: i32) -> i32 { x }" },
+    ErrorEntry { code: "E0620", phase: "lower/app", kind: ExampleKind::Internal, summary: "Missing mandatory app export (e.g. init/step/render).", fix: "Export the required app lifecycle functions for the selected bundle mode.", failing: "// app missing @step export", fixed: "@world struct W { t: i32 }\n@step fn step(mut w: W) { w.t += 1 }" },
+    ErrorEntry { code: "E0621", phase: "lower/app", kind: ExampleKind::Internal, summary: "Ambiguous `@gpu` entry points for automatic app descriptor.", fix: "Expose a single vertex and fragment entry point per app descriptor or bind them explicitly.", failing: "@gpu(fragment) fn a() -> vec4 { vec4(0.0,0.0,0.0,1.0) }\n@gpu(fragment) fn b() -> vec4 { vec4(1.0,1.0,1.0,1.0) }", fixed: "@gpu(fragment) fn main_frag() -> vec4 { vec4(0.0,0.0,0.0,1.0) }" },
     // MIR verifier, ownership, @no_alloc, @gpu, release (E_*)
-    ErrorEntry { code: "E_ALIAS_CONFLICT", phase: "mir/ownership", summary: "Overlapping exclusive borrow, slice window, or dynamic bound conflict in MIR.", fix: "Use disjoint fields/projections, constant disjoint slice bounds, or sequential statements; avoid mutating loop-carried bound variables." },
-    ErrorEntry { code: "E_ALLOC_IN_NO_ALLOC", phase: "mir/no_alloc", summary: "`@no_alloc` (or `@gpu`) function transitively reaches a heap allocation path.", fix: "Inspect the printed call chain (or run `slime query <file> explain-allocation --fn NAME`); use `try_push`, `try_insert`, `retain_mut`, or pre-allocated buffers." },
-    ErrorEntry { code: "E_BAD_CFG", phase: "mir/verify", summary: "Malformed MIR control-flow graph (missing terminator or invalid block target).", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_ENTRY", phase: "mir/verify", summary: "MIR module references a non-existent entry-point function ID.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_FUNC_ID", phase: "mir/verify", summary: "MIR instruction references an invalid function ID.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_GLOBAL", phase: "mir/verify", summary: "MIR instruction references an invalid global slot.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_LOCAL_ID", phase: "mir/verify", summary: "MIR instruction references an invalid local slot.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_PARAMS", phase: "mir/verify", summary: "MIR function parameter declaration mismatch.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_PLACE", phase: "mir/verify", summary: "MIR place projection is invalid for the local's type.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_SWITCH", phase: "mir/verify", summary: "MIR switch terminator has incompatible scrutinee or target type.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_TABLE_TYPE", phase: "mir/verify", summary: "`table<T>` or `columns<T>` references an unknown element type descriptor.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BAD_WORLD", phase: "mir/verify", summary: "Module `@world` type ID does not exist in MIR.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug." },
-    ErrorEntry { code: "E_BORROW_ESCAPE", phase: "mir/verify", summary: "Borrowed view or reference tried to escape its scope via return or storage.", fix: "Return an owned value, `@copy` value, or `Id<T>` handle instead of a borrowed slice/view." },
-    ErrorEntry { code: "E_BUFFER_LAYOUT", phase: "mir/verify", summary: "Invalid buffer/container element layout (e.g. non-`Copy` or zero-sized buffer element, or unsupported narrow width).", fix: "Use a non-zero `@copy` element type (8/16-bit narrowing applies only to `i32`/`u32`)." },
-    ErrorEntry { code: "E_COPY_INVALID", phase: "mir/verify", summary: "Type marked `Copy` in MIR contains a non-`Copy` field or handle.", fix: "Remove `@copy` from the owning struct/enum." },
-    ErrorEntry { code: "E_COPY_NON_COPY", phase: "mir/ownership", summary: "Attempted implicit copy of a move-only value.", fix: "Borrow with a read view, move explicitly with `take`, or mark the type `@copy` if all fields are `Copy`." },
-    ErrorEntry { code: "E_GPU_BINDING_ALIAS", phase: "gpu/exclusivity", summary: "Aliased mutable storage binding or read-only/read-write mismatch within a single GPU dispatch.", fix: "Use disjoint SoA columns or separate dispatches so no `@storage(read_write)` binding overlaps another access, and match `@storage(read|read_write)`/`@uniform` access modes." },
-    ErrorEntry { code: "E_GPU_DIVERGENT_BARRIER", phase: "gpu/uniformity", summary: "Workgroup or storage barrier executed inside divergent (non-uniform) control flow.", fix: "Move `workgroup_barrier()` outside branches/loops whose condition or early `return`/`break`/`continue` depends on invocation IDs, storage/workgroup loads, or other non-uniform values." },
-    ErrorEntry { code: "E_GPU_EFFECT", phase: "mir/gpu", summary: "`@gpu` function or helper requires a forbidden capability or `extern \"c\"` call.", fix: "Remove host effects and `extern \"c\"` calls from `@gpu` entry points and helpers." },
-    ErrorEntry { code: "E_GPU_ILLEGAL_OP", phase: "mir/gpu", summary: "Illegal host operation (such as `table<T>`/`columns<T>` allocation) inside `@gpu` code.", fix: "Bind column slices via `@storage(read|read_write)` parameters and pass row values into shaders." },
-    ErrorEntry { code: "E_GPU_ILLEGAL_TYPE", phase: "mir/gpu", summary: "`@gpu` parameter, local, or return uses a type outside the shader subset.", fix: "Use `bool`, `i32`, `u32`, `f32`, vectors, matrices, fixed arrays, or legal `@copy` structs." },
-    ErrorEntry { code: "E_GPU_RECURSION", phase: "mir/gpu", summary: "Direct or mutual recursion inside `@gpu` call graph.", fix: "Replace recursion with a bounded loop." },
-    ErrorEntry { code: "E_INDIRECT_IN_NO_ALLOC", phase: "mir/no_alloc", summary: "`@no_alloc` function reaches an indirect/closure call that cannot be proved allocation-free.", fix: "Call concrete `@no_alloc` functions directly or inline the helper." },
-    ErrorEntry { code: "E_LINEAR_COPY", phase: "check/linear", summary: "`@linear` resource type was implicitly copied or marked `@copy`.", fix: "Pass `@linear` handles by read/mut view or consume them explicitly with `take` instead of copying." },
-    ErrorEntry { code: "E_LINEAR_UNCONSUMED", phase: "check/linear", summary: "`@linear` resource handle was dropped or overwritten without being consumed on every path.", fix: "Consume the handle via a `take self` method (or destructure it) on every exit path, including early `?`/`return`/`break`." },
-    ErrorEntry { code: "E_MISSING_CAPABILITY", phase: "mir/verify", summary: "Function calls an operation requiring a capability not declared in its `uses { ... }` clause.", fix: "Add the missing capability to `uses { ... }` or satisfy it inside `with { ... } { ... }`." },
-    ErrorEntry { code: "E_MOVE_OUT_OF_BORROW", phase: "mir/ownership", summary: "Attempted to move an owned value out of a borrowed parameter or view.", fix: "Read the value by view or change the parameter mode to `take`." },
-    ErrorEntry { code: "E_MUTABILITY", phase: "mir/verify", summary: "Attempted write to an immutable MIR place or binding.", fix: "Declare the binding `let mut` and pass `mut` where exclusive access is required." },
-    ErrorEntry { code: "E_RELEASE_DEV_CAP", phase: "mir/release", summary: "Release build (`--release`) reaches a dev-only `Replay.*` or `__test_*` function.", fix: "Keep replay and tests out of release entry points." },
-    ErrorEntry { code: "E_TABLE_OP", phase: "mir/verify", summary: "Invalid `table<T>` or `columns<T>` operation in MIR.", fix: "Verify receiver is the matching `table<T>` or `columns<T>` instance and check projection field names." },
-    ErrorEntry { code: "E_TYPE_MISMATCH", phase: "mir/verify", summary: "MIR operand or destination type does not match instruction signature.", fix: "Internal compiler invariant violation (or mismatched lowered generic); report a minimal reproducer." },
-    ErrorEntry { code: "E_USE_AFTER_MOVE", phase: "mir/ownership", summary: "Value was moved earlier and used again.", fix: "Borrow the value instead of moving it, or move it only at its last use." },
-    ErrorEntry { code: "E_USE_UNINIT", phase: "mir/ownership", summary: "Local binding read before initialization on at least one control-flow path.", fix: "Initialize the binding on every branch before reading it." },
-    ErrorEntry { code: "E_WORLD_INVALID", phase: "mir/verify", summary: "`@world` struct violates closed serializable world rules.", fix: "Ensure all reachable fields are `@copy`, owned containers, `table<T>`, `columns<T>`, or `Id<T>` with no pointers/views." },
-    ErrorEntry { code: "E_WRONG_TABLE_HANDLE", phase: "mir/verify", summary: "`Id<T>` handle used with a table of a different element type.", fix: "Use an `Id<T>` belonging to the exact same `table<T>` type." },
+    ErrorEntry { code: "E_ALIAS_CONFLICT", phase: "mir/ownership", kind: ExampleKind::Internal, summary: "Overlapping exclusive borrow, slice window, or dynamic bound conflict in MIR.", fix: "Use disjoint fields/projections, constant disjoint slice bounds, or sequential statements; avoid mutating loop-carried bound variables.", failing: "swap(mut xs[i], mut xs[j]) // unproved disjoint", fixed: "let (mut a, mut b) = ... // disjoint projections" },
+    ErrorEntry { code: "E_ALLOC_IN_NO_ALLOC", phase: "mir/no_alloc", kind: ExampleKind::Source, summary: "`@no_alloc` (or `@gpu`) function transitively reaches a heap allocation path.", fix: "Inspect the printed call chain (or run `slime query <file> explain-allocation --fn NAME`); use `try_push`, `try_insert`, `retain_mut`, or pre-allocated buffers.", failing: "@no_alloc fn f() -> Vec<i32> { let mut v = Vec.new()\n v.push(1)\n v }", fixed: "@copy struct Row { v: i32 }\n@no_alloc fn f(mut c: columns<Row>) { let _ = c.try_push(Row { v: 1 }) }" },
+    ErrorEntry { code: "E_BAD_CFG", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Malformed MIR control-flow graph (missing terminator or invalid block target).", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// malformed MIR block without terminator", fixed: "// valid MIR block terminated with Goto/Return" },
+    ErrorEntry { code: "E_BAD_ENTRY", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR module references a non-existent entry-point function ID.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// MIR entry points to missing FuncId", fixed: "// MIR entry points to valid FuncId" },
+    ErrorEntry { code: "E_BAD_FUNC_ID", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR instruction references an invalid function ID.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// Call targets out-of-range FuncId", fixed: "// Call targets valid FuncId" },
+    ErrorEntry { code: "E_BAD_GLOBAL", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR instruction references an invalid global slot.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// WriteGlobal targets missing slot", fixed: "// WriteGlobal targets valid global slot" },
+    ErrorEntry { code: "E_BAD_LOCAL_ID", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR instruction references an invalid local slot.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// Place references out-of-range LocalId", fixed: "// Place references valid LocalId" },
+    ErrorEntry { code: "E_BAD_PARAMS", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR function parameter declaration mismatch.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// param_count > locals.len()", fixed: "// param_count <= locals.len()" },
+    ErrorEntry { code: "E_BAD_PLACE", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR place projection is invalid for the local's type.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// Field(0) projected on Unit", fixed: "// Field(0) projected on struct/tuple" },
+    ErrorEntry { code: "E_BAD_SWITCH", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR switch terminator has incompatible scrutinee or target type.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// SwitchInt on f32", fixed: "// SwitchInt on integer discriminant" },
+    ErrorEntry { code: "E_BAD_TABLE_TYPE", phase: "mir/verify", kind: ExampleKind::Internal, summary: "`table<T>` or `columns<T>` references an unknown element type descriptor.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// TableReserve references missing TableTypeId", fixed: "// TableReserve references registered TableTypeId" },
+    ErrorEntry { code: "E_BAD_WORLD", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Module `@world` type ID does not exist in MIR.", fix: "Internal compiler invariant violation; minimize the input and file a compiler bug.", failing: "// world_struct points to missing StructId", fixed: "// world_struct points to valid @world StructId" },
+    ErrorEntry { code: "E_BORROW_ESCAPE", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Borrowed view or reference tried to escape its scope via return or storage.", fix: "Return an owned value, `@copy` value, or `Id<T>` handle instead of a borrowed slice/view.", failing: "fn f(s: String) -> &str { s }", fixed: "fn f(s: String) -> String { s }" },
+    ErrorEntry { code: "E_BUFFER_LAYOUT", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Invalid buffer/container element layout (e.g. non-`Copy` or zero-sized buffer element, or unsupported narrow width).", fix: "Use a non-zero `@copy` element type (8/16-bit narrowing applies only to `i32`/`u32`).", failing: "struct Empty {}\nfn f() -> table<Empty> { table.<Empty>.new() }", fixed: "@copy struct Row { v: i32 }\nfn f() -> table<Row> { table.<Row>.new() }" },
+    ErrorEntry { code: "E_COPY_INVALID", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Type marked `Copy` in MIR contains a non-`Copy` field or handle.", fix: "Remove `@copy` from the owning struct/enum.", failing: "// MIR struct flagged is_copy with String field", fixed: "// MIR struct owning String has is_copy=false" },
+    ErrorEntry { code: "E_COPY_NON_COPY", phase: "mir/ownership", kind: ExampleKind::Internal, summary: "Attempted implicit copy of a move-only value.", fix: "Borrow with a read view, move explicitly with `take`, or mark the type `@copy` if all fields are `Copy`.", failing: "let a = Vec.new()\nlet b = a\nlet c = a", fixed: "let a = Vec.new()\nlet b = take a" },
+    ErrorEntry { code: "E_GPU_BINDING_ALIAS", phase: "gpu/exclusivity", kind: ExampleKind::Internal, summary: "Aliased mutable storage binding or read-only/read-write mismatch within a single GPU dispatch.", fix: "Use disjoint SoA columns or separate dispatches so no `@storage(read_write)` binding overlaps another access, and match `@storage(read|read_write)`/`@uniform` access modes.", failing: "dispatch(mut cols, cols)", fixed: "dispatch(mut cols.project(pos), cols.project(vel))" },
+    ErrorEntry { code: "E_GPU_DIVERGENT_BARRIER", phase: "gpu/uniformity", kind: ExampleKind::Internal, summary: "Workgroup or storage barrier executed inside divergent (non-uniform) control flow.", fix: "Move `workgroup_barrier()` outside branches/loops whose condition or early `return`/`break`/`continue` depends on invocation IDs, storage/workgroup loads, or other non-uniform values.", failing: "if tid == 0u32 { workgroup_barrier() }", fixed: "workgroup_barrier()" },
+    ErrorEntry { code: "E_GPU_EFFECT", phase: "mir/gpu", kind: ExampleKind::Internal, summary: "`@gpu` function or helper requires a forbidden capability or `extern \"c\"` call.", fix: "Remove host effects and `extern \"c\"` calls from `@gpu` entry points and helpers.", failing: "@gpu(compute) @workgroup_size(1) fn k() uses { Fs } {}", fixed: "@gpu(compute) @workgroup_size(1) fn k() {}" },
+    ErrorEntry { code: "E_GPU_ILLEGAL_OP", phase: "mir/gpu", kind: ExampleKind::Internal, summary: "Illegal host operation (such as `table<T>`/`columns<T>` allocation) inside `@gpu` code.", fix: "Bind column slices via `@storage(read|read_write)` parameters and pass row values into shaders.", failing: "@gpu(compute) @workgroup_size(1) fn k() { let t = table.<P>.new() }", fixed: "@gpu(compute) @workgroup_size(1) fn k(@storage(read) x: [f32]) {}" },
+    ErrorEntry { code: "E_GPU_ILLEGAL_TYPE", phase: "mir/gpu", kind: ExampleKind::Internal, summary: "`@gpu` parameter, local, or return uses a type outside the shader subset.", fix: "Use `bool`, `i32`, `u32`, `f32`, vectors, matrices, fixed arrays, or legal `@copy` structs.", failing: "@gpu(compute) @workgroup_size(1) fn k(s: String) {}", fixed: "@gpu(compute) @workgroup_size(1) fn k(@storage(read) x: [f32]) {}" },
+    ErrorEntry { code: "E_GPU_RECURSION", phase: "mir/gpu", kind: ExampleKind::Internal, summary: "Direct or mutual recursion inside `@gpu` call graph.", fix: "Replace recursion with a bounded loop.", failing: "@gpu(compute) @workgroup_size(1) fn k() { k() }", fixed: "@gpu(compute) @workgroup_size(1) fn k() { for i in 0..4 {} }" },
+    ErrorEntry { code: "E_INDIRECT_IN_NO_ALLOC", phase: "mir/no_alloc", kind: ExampleKind::Internal, summary: "`@no_alloc` function reaches an indirect/closure call that cannot be proved allocation-free.", fix: "Call concrete `@no_alloc` functions directly or inline the helper.", failing: "@no_alloc fn f(cb: fn() -> i32) -> i32 { cb() }", fixed: "@no_alloc fn h() -> i32 { 1 }\n@no_alloc fn f() -> i32 { h() }" },
+    ErrorEntry { code: "E_LINEAR_COPY", phase: "check/linear", kind: ExampleKind::Source, summary: "`@linear` resource type was implicitly copied or marked `@copy`.", fix: "Pass `@linear` handles by read/mut view or consume them explicitly with `take` instead of copying.", failing: "@linear @copy struct Token { id: i32 }", fixed: "@linear struct Token { id: i32 }" },
+    ErrorEntry { code: "E_LINEAR_UNCONSUMED", phase: "check/linear", kind: ExampleKind::Source, summary: "`@linear` resource handle was dropped or overwritten without being consumed on every path.", fix: "Consume the handle via a `take self` method (or destructure it) on every exit path, including early `?`/`return`/`break`.", failing: "@linear struct Token { id: i32 }\nfn f() { let t = Token { id: 1 } }", fixed: "@linear struct Token { id: i32 }\nfn drop_tok(take t: Token) { let Token { id } = t }\nfn f() { let t = Token { id: 1 }\n drop_tok(take t) }" },
+    ErrorEntry { code: "E_MISSING_CAPABILITY", phase: "mir/verify", kind: ExampleKind::Source, summary: "Function calls an operation requiring a capability not declared in its `uses { ... }` clause.", fix: "Add the missing capability to `uses { ... }` or satisfy it inside `with { ... } { ... }`.", failing: "fn io() uses { Clock } {}\nfn f() { io() }", fixed: "fn io() uses { Clock } {}\nfn f() uses { Clock } { io() }" },
+    ErrorEntry { code: "E_MOVE_OUT_OF_BORROW", phase: "mir/ownership", kind: ExampleKind::Internal, summary: "Attempted to move an owned value out of a borrowed parameter or view.", fix: "Read the value by view or change the parameter mode to `take`.", failing: "fn take_s(take s: String) {}\nfn f(s: String) { take_s(take s) }", fixed: "fn take_s(take s: String) {}\nfn f(take s: String) { take_s(take s) }" },
+    ErrorEntry { code: "E_MUTABILITY", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Attempted write to an immutable MIR place or binding.", fix: "Declare the binding `let mut` and pass `mut` where exclusive access is required.", failing: "fn f() { let x = 1\n x = 2 }", fixed: "fn f() { let mut x = 1\n x = 2 }" },
+    ErrorEntry { code: "E_RELEASE_DEV_CAP", phase: "mir/release", kind: ExampleKind::Internal, summary: "Release build (`--release`) reaches a dev-only `Replay.*` or `__test_*` function.", fix: "Keep replay and tests out of release entry points.", failing: "// release entry calls Replay.tick()", fixed: "// Replay calls live only in tests or dev mode" },
+    ErrorEntry { code: "E_TABLE_OP", phase: "mir/verify", kind: ExampleKind::Internal, summary: "Invalid `table<T>` or `columns<T>` operation in MIR.", fix: "Verify receiver is the matching `table<T>` or `columns<T>` instance and check projection field names.", failing: "// TableRemove on non-table local", fixed: "// TableRemove on table<T> local" },
+    ErrorEntry { code: "E_TYPE_MISMATCH", phase: "mir/verify", kind: ExampleKind::Internal, summary: "MIR operand or destination type does not match instruction signature.", fix: "Internal compiler invariant violation (or mismatched lowered generic); report a minimal reproducer.", failing: "// Assign i32 rvalue to bool local", fixed: "// Assign matching type to local" },
+    ErrorEntry { code: "E_USE_AFTER_MOVE", phase: "mir/ownership", kind: ExampleKind::Internal, summary: "Value was moved earlier and used again.", fix: "Borrow the value instead of moving it, or move it only at its last use.", failing: "fn drop_s(take s: String) {}\nfn f(take s: String) -> String { drop_s(take s)\n s }", fixed: "fn peek_s(s: String) {}\nfn f(take s: String) -> String { peek_s(s)\n s }" },
+    ErrorEntry { code: "E_USE_UNINIT", phase: "mir/ownership", kind: ExampleKind::Internal, summary: "Local binding read before initialization on at least one control-flow path.", fix: "Initialize the binding on every branch before reading it.", failing: "// branch skips assigning local before return", fixed: "// every branch assigns local before return" },
+    ErrorEntry { code: "E_WORLD_INVALID", phase: "mir/verify", kind: ExampleKind::Internal, summary: "`@world` struct violates closed serializable world rules.", fix: "Ensure all reachable fields are `@copy`, owned containers, `table<T>`, `columns<T>`, or `Id<T>` with no pointers/views.", failing: "@world struct W { raw: fn() -> i32 }", fixed: "@world struct W { tick: i32 }" },
+    ErrorEntry { code: "E_WRONG_TABLE_HANDLE", phase: "mir/verify", kind: ExampleKind::Internal, summary: "`Id<T>` handle used with a table of a different element type.", fix: "Use an `Id<T>` belonging to the exact same `table<T>` type.", failing: "ta.get(id_from_tb)", fixed: "ta.get(id_from_ta)" },
 ];
 
 const TOPICS: &[TopicEntry] = &[
@@ -495,3 +512,189 @@ const TOPICS: &[TopicEntry] = &[
                - Embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone CLI runs, include `std/verify.slime` in your package (note: concatenating the file directly also runs its embedded `test` blocks).",
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    fn collect_codes_in_dir(dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some("tests" | "target")
+                ) {
+                    continue;
+                }
+                collect_codes_in_dir(&path, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("explain.rs" | "render.rs" | "fix.rs")
+            ) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    let start = i + 1;
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i <= bytes.len() {
+                        let lit = &text[start..i];
+                        let is_num_code = lit.len() == 5
+                            && lit.starts_with('E')
+                            && lit[1..].bytes().all(|b| b.is_ascii_digit());
+                        let is_named_code = lit.len() >= 4
+                            && lit.starts_with("E_")
+                            && lit[2..].bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+                            && lit[2..].bytes().any(|b| b.is_ascii_uppercase());
+                        if (is_num_code || is_named_code)
+                            && !matches!(lit, "E_OK" | "E_ERR")
+                        {
+                            out.insert(lit.to_owned());
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn check_example_errors(entry: &ErrorEntry, src: &str) -> usize {
+        match entry.kind {
+            ExampleKind::Source => {
+                let (_, diags) = crate::fix::check_source_full("explain.slime", src);
+                diags
+                    .iter()
+                    .filter(|d| d.severity == slime_diagnostics::Severity::Error)
+                    .count()
+            }
+            ExampleKind::Gpu => {
+                let (_, mut diags) = crate::fix::check_source_full("explain.slime", src);
+                if diags
+                    .iter()
+                    .all(|d| d.severity != slime_diagnostics::Severity::Error)
+                {
+                    if let Err(err) = slime_lower::compile_to_gpu("explain", src) {
+                        diags.extend(err);
+                    }
+                }
+                diags
+                    .iter()
+                    .filter(|d| d.severity == slime_diagnostics::Severity::Error)
+                    .count()
+            }
+            ExampleKind::Interop => {
+                let (_, mut diags) = crate::fix::check_source_full("explain.slime", src);
+                if diags
+                    .iter()
+                    .all(|d| d.severity != slime_diagnostics::Severity::Error)
+                {
+                    if let Err(err) = slime_lower::compile_to_interop("explain", src) {
+                        diags.extend(err);
+                    }
+                }
+                diags
+                    .iter()
+                    .filter(|d| d.severity == slime_diagnostics::Severity::Error)
+                    .count()
+            }
+            ExampleKind::Release => {
+                let mut err_count = 0usize;
+                match slime_lower::compile_to_mir_for_target(
+                    "explain",
+                    src,
+                    slime_lower::BuildProfile::Release,
+                    slime_check::PointerWidth::W64,
+                ) {
+                    Ok(mut mir) => {
+                        if let Err(ds) = slime_lower::verify_mir(&mut mir) {
+                            err_count += ds
+                                .iter()
+                                .filter(|d| d.severity == slime_diagnostics::Severity::Error)
+                                .count();
+                        }
+                    }
+                    Err(ds) => {
+                        err_count += ds
+                            .iter()
+                            .filter(|d| d.severity == slime_diagnostics::Severity::Error)
+                            .count();
+                    }
+                }
+                err_count
+            }
+            ExampleKind::Package | ExampleKind::Internal => 0,
+        }
+    }
+
+    #[test]
+    fn catalog_covers_all_compiler_error_codes_and_examples_compile() {
+        let workspace_crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("crates dir");
+        let mut emitted = BTreeSet::new();
+        collect_codes_in_dir(workspace_crates, &mut emitted);
+        let catalog: BTreeSet<String> = ERROR_CATALOG.iter().map(|e| e.code.to_owned()).collect();
+        let missing: Vec<_> = emitted.difference(&catalog).cloned().collect();
+        assert!(
+            missing.is_empty(),
+            "error codes emitted in crates/ but missing from ERROR_CATALOG: {missing:?}"
+        );
+
+        let mut bad_examples = Vec::new();
+        for entry in ERROR_CATALOG {
+            assert!(
+                !entry.failing.trim().is_empty() && !entry.fixed.trim().is_empty(),
+                "empty example for {}",
+                entry.code
+            );
+            assert_ne!(
+                entry.failing.trim(),
+                entry.fixed.trim(),
+                "identical failing/fixed examples for {}",
+                entry.code
+            );
+            if matches!(entry.kind, ExampleKind::Package | ExampleKind::Internal) {
+                continue;
+            }
+            let fail_errs = check_example_errors(entry, entry.failing);
+            let fix_errs = check_example_errors(entry, entry.fixed);
+            if fail_errs == 0 {
+                bad_examples.push(format!("{}: failing example compiled cleanly", entry.code));
+            }
+            if fix_errs > 0 {
+                let (_, ds) = crate::fix::check_source_full("explain.slime", entry.fixed);
+                let msgs: Vec<_> = ds.iter().map(|d| format!("{:?}: {}", d.code, d.message)).collect();
+                bad_examples.push(format!(
+                    "{}: fixed example failed with {fix_errs} error(s): {msgs:?}",
+                    entry.code
+                ));
+            }
+        }
+        assert!(
+            bad_examples.is_empty(),
+            "invalid explain examples:\n{}",
+            bad_examples.join("\n")
+        );
+    }
+}

@@ -11,9 +11,11 @@
 pub mod codelens;
 pub mod costs;
 pub mod db;
+mod fix_ctx;
 pub mod hash;
 pub mod index;
 mod mir_gc;
+mod patch;
 pub mod workspace;
 
 pub use codelens::CodeLensInfo;

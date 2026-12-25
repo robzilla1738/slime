@@ -484,7 +484,7 @@ pub fn render_diagnostics_json(diagnostics: &[Diagnostic], sources: &SourceMap) 
 }
 
 fn write_diagnostic_json(out: &mut String, diag: &Diagnostic, sources: &SourceMap) {
-    out.push('{');
+    out.push_str("{\"schema_version\":1,");
     write_json_field_str(out, "severity", diag.severity.as_str(), false);
     out.push(',');
     out.push_str("\"code\":");
@@ -541,12 +541,21 @@ fn write_diagnostic_json(out: &mut String, diag: &Diagnostic, sources: &SourceMa
         }
         out.push('{');
         write_json_field_str(out, "message", &sugg.message, false);
+        out.push_str(",\"file\":");
+        match sources.get(sugg.span.file) {
+            Some(file) => write_json_str(out, file.name()),
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"byte_range\":[{},{}]", sugg.span.start, sugg.span.end);
         out.push_str(",\"span\":");
         write_span_json(out, sugg.span, sources);
         out.push(',');
         write_json_field_str(out, "replacement", &sugg.replacement, false);
         out.push(',');
         write_json_field_str(out, "applicability", sugg.applicability.as_str(), false);
+        out.push(',');
+        write_json_field_str(out, "tier", sugg.applicability.tier().as_str(), false);
+        let _ = write!(out, ",\"safe\":{}", sugg.is_safe());
         out.push('}');
     }
     out.push_str("]}");
@@ -664,11 +673,29 @@ mod tests {
         let json = render_diagnostics_json(&[diag], &sources);
         assert!(json.starts_with('['));
         assert!(json.ends_with(']'));
+        assert!(json.contains("\"schema_version\":1"));
         assert!(json.contains("\"severity\":\"error\""));
         assert!(json.contains("\"code\":\"E0001\""));
         assert!(json.contains("bad \\\"token\\\"\\n\\t\\u0001"));
         assert!(json.contains("\"file\":\"a\\\"b\\\\c.slime\""));
         assert!(json.contains("\"start_line\":1,\"start_col\":9,\"end_line\":1,\"end_col\":13"));
+    }
+
+    #[test]
+    fn renders_suggestion_machine_applicable_metadata() {
+        let mut sources = SourceMap::new();
+        let fid = sources.add_file("fix.slime", "Option::None\n");
+        let diag = Diagnostic::error("`::` is not used in Slime")
+            .with_code("E0008")
+            .with_primary(Span::new(fid, 6, 8), "unexpected `::`")
+            .with_suggestion(Suggestion::safe("replace `::` with `.`", Span::new(fid, 6, 8), "."));
+        let json = render_diagnostics_json(&[diag], &sources);
+        assert!(json.contains("\"file\":\"fix.slime\""));
+        assert!(json.contains("\"byte_range\":[6,8]"));
+        assert!(json.contains("\"replacement\":\".\""));
+        assert!(json.contains("\"applicability\":\"machine-applicable\""));
+        assert!(json.contains("\"tier\":\"safe\""));
+        assert!(json.contains("\"safe\":true"));
     }
 
     #[test]
