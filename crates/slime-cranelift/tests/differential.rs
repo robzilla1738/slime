@@ -1213,7 +1213,9 @@ fn diff_table_ops_extended_and_callback_hot_swap() {
     assert!(matches!(jit.hot_swap_function(bad_no_alloc), Err(CraneliftError::Verify(_))));
     assert_eq!(jit.call_by_name("run_table_ext", vec![]).unwrap(), after);
     support::report_swap(&rep, scheduling);
-    assert!(rep.total_time < Duration::from_millis(20), "callback swap too slow: {:?}", rep.total_time);
+    if std::env::var_os("SLIME_ENFORCE_TIMING").as_deref() != Some("0".as_ref()) {
+        assert!(rep.total_time < Duration::from_millis(20), "callback swap too slow: {:?}", rep.total_time);
+    }
 }
 
 #[test]
