@@ -151,6 +151,43 @@ fn target_switch_reuses_index_only_when_indexed_semantics_agree() {
 }
 
 #[test]
+fn ambiguous_definition_keys_rebuild_navigation_without_stale_entries() {
+    let original = "enum A { Same }\nenum B { Same }\nfn value() -> i32 { 7 }\nfn caller() -> i32 { value() }\n";
+    let edited = original.replace("{ 7 }", "{ 8 }");
+    let mut db = SlimeDb::new();
+    db.set_file("ambiguous.slime", original);
+    let updated = db.set_file("ambiguous.slime", &edited);
+    assert_eq!(updated.navigation_reused_functions, 0);
+
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("ambiguous.slime", &edited);
+    assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert_eq!(db.file_index(updated.file).unwrap().hovers, cold.file_index(reference.file).unwrap().hovers);
+    assert_eq!(db.file_index(updated.file).unwrap().occurrences, cold.file_index(reference.file).unwrap().occurrences);
+}
+
+#[test]
+fn changed_signature_and_removed_reference_rebuild_navigation() {
+    let original = "fn callee(x: i32) -> i32 { x }\nfn caller() -> i32 { callee(1) }\n";
+    for changed in [
+        original.replace("callee(x: i32)", "callee(x: i32, y: i32)"),
+        original.replace("fn callee(x: i32) -> i32 { x }\n", ""),
+    ] {
+        let mut db = SlimeDb::new();
+        db.set_file("negative.slime", original);
+        let updated = db.set_file("negative.slime", &changed);
+        assert_eq!(updated.navigation_reused_functions, 0);
+
+        let mut cold = SlimeDb::new();
+        let reference = cold.set_file("negative.slime", &changed);
+        assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+        assert_eq!(db.file_index(updated.file).unwrap().hovers, cold.file_index(reference.file).unwrap().hovers);
+        assert_eq!(db.file_index(updated.file).unwrap().occurrences, cold.file_index(reference.file).unwrap().occurrences);
+        assert_eq!(db.file_index(updated.file).unwrap().deps, cold.file_index(reference.file).unwrap().deps);
+    }
+}
+
+#[test]
 fn semantic_queries_on_golden_particle_arena_and_landing_flight() {
     let root = repo_root();
     let arena_src = fs::read_to_string(root.join("examples/02_particle_arena.slime")).unwrap();

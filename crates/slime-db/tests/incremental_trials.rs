@@ -204,6 +204,7 @@ struct Samples {
     checked: Vec<u64>,
     reused: Vec<u64>,
     mir_reused: Vec<u64>,
+    navigation_reused: Vec<u64>,
     affected: Vec<u64>,
 }
 
@@ -320,7 +321,14 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
             "constraint" => assert_eq!(report.changed_generics, ["fn:identity"]),
             "effect" => assert_eq!(report.changed_effects, ["fn:draw"]),
             "trivia" => assert!(report.check_skipped),
-            "move" | "delete/restore" | "target" => assert!(report.reused_defs.is_empty()),
+            "move" | "delete/restore" => {
+                assert!(report.reused_defs.is_empty());
+                assert!(
+                    report.navigation_reused_functions >= (lines - 10) / 10,
+                    "{kind} did not retain unchanged rule navigation"
+                );
+            }
+            "target" => assert!(report.reused_defs.is_empty()),
             _ => {}
         }
         samples.diagnostic_us.push(warm.diagnostic_us);
@@ -331,6 +339,7 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
         samples.checked.push(report.rechecked_defs.len() as u64);
         samples.reused.push(report.reused_defs.len() as u64);
         samples.mir_reused.push(report.mir_reused_functions as u64);
+        samples.navigation_reused.push(report.navigation_reused_functions as u64);
         samples.affected.push(report.affected_tests.len() as u64);
         previous = clean;
     }
@@ -355,14 +364,16 @@ fn compare(lines: usize, edits: usize, jobs: usize) {
             samples.checked.extend(batch.checked);
             samples.reused.extend(batch.reused);
             samples.mir_reused.extend(batch.mir_reused);
+            samples.navigation_reused.extend(batch.navigation_reused);
             samples.affected.extend(batch.affected);
         }
     });
     assert_eq!(samples.diagnostic_us.len(), edits);
-    println!("lines={lines} edits={edits} jobs={jobs} seed={SEED:#x} p50,p95 diagnostic_us={:?} save_us={:?} cold_us={:?} checked={:?} reused={:?} mir_reused={:?} affected={:?}",
+    println!("lines={lines} edits={edits} jobs={jobs} seed={SEED:#x} p50,p95 diagnostic_us={:?} save_us={:?} cold_us={:?} checked={:?} reused={:?} mir_reused={:?} navigation_reused={:?} affected={:?}",
         percentiles(samples.diagnostic_us), percentiles(samples.save_us),
         percentiles(samples.cold_us), percentiles(samples.checked),
-        percentiles(samples.reused), percentiles(samples.mir_reused), percentiles(samples.affected));
+        percentiles(samples.reused), percentiles(samples.mir_reused),
+        percentiles(samples.navigation_reused), percentiles(samples.affected));
 }
 
 #[test]

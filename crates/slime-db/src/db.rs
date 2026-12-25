@@ -45,6 +45,8 @@ pub struct UpdateReport {
     pub mir_reused_functions: usize,
     /// Navigation index retained because the source and indexed semantics agree.
     pub index_reused: bool,
+    /// Function navigation entries relocated from the preceding index.
+    pub navigation_reused_functions: usize,
     /// Changes to generic parameters and constraints.
     pub changed_generics: Vec<String>,
     /// Changes to function or test capability and allocation contracts.
@@ -172,6 +174,7 @@ impl SlimeDb {
                         reused_defs: entry.fingerprints.defs.keys().cloned().collect(),
                         mir_reused_functions: entry.verified.as_ref().map_or(0, |mir| mir.functions.len()),
                         index_reused: true,
+                        navigation_reused_functions: entry.hir.fns.len(),
                         changed_generics: Vec::new(),
                         changed_effects: Vec::new(),
                         target_changed: false,
@@ -309,12 +312,20 @@ impl SlimeDb {
                 && old.check.expr_types == check.expr_types
                 && old.check.call_type_args == check.call_type_args
         });
+        let mut navigation_keys = reuse.keys.clone();
+        if let Some(old) = prev.filter(|old| {
+            old.target == target
+                && parse_diags.is_empty()
+                && check.diagnostics.is_empty()
+        }) {
+            navigation_keys.extend(reuse::index_keys(old, &hir, &fingerprints));
+        }
         let previous_index = prior.as_mut().map(|old| {
             (std::mem::take(&mut old.index), &old.hir, old.text.as_str())
         });
-        let index = match previous_index {
-            Some((index, _, _)) if index_reused => index,
-            previous => FileIndex::refresh(&hir, &check, &text, previous, &reuse.keys),
+        let (index, navigation_reused_functions) = match previous_index {
+            Some((index, _, _)) if index_reused => (index, hir.fns.len()),
+            previous => FileIndex::refresh(&hir, &check, &text, previous, &navigation_keys),
         };
         affected.extend(index.affected_tests_for(&changed));
         let prev = prior.as_ref();
@@ -338,6 +349,7 @@ impl SlimeDb {
             reused_defs: reuse.keys.into_iter().collect(),
             mir_reused_functions,
             index_reused,
+            navigation_reused_functions,
             affected_tests: affected.into_iter().collect(),
             elapsed_us: 0,
         };

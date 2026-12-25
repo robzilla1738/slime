@@ -175,7 +175,7 @@ pub struct FileIndex {
 impl FileIndex {
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
-        Self::refresh(hir, check, "", None, &BTreeSet::new())
+        Self::refresh(hir, check, "", None, &BTreeSet::new()).0
     }
 
     /// Relocate cached source ranges for unchanged functions, retaining
@@ -186,17 +186,25 @@ impl FileIndex {
         text: &str,
         previous: Option<(Self, &HirModule, &str)>,
         reused: &BTreeSet<String>,
-    ) -> Self {
+    ) -> (Self, usize) {
         let mut idx = Self::default();
         let mut restored = HashSet::new();
+        let mut restored_keys = BTreeSet::new();
         if let Some((mut previous, old, old_text)) = previous.filter(|_| !reused.is_empty()) {
             restored = relocate::restore(&mut previous, old, old_text, hir, text, reused);
-            idx.hovers = previous.hovers;
-            idx.occurrences = previous.occurrences;
-            idx.scopes = previous.scopes;
-            idx.deps = previous.deps;
-            idx.deps.retain(|key, _| reused.contains(key));
+            if !restored.is_empty() {
+                idx.hovers = previous.hovers;
+                idx.occurrences = previous.occurrences;
+                idx.scopes = previous.scopes;
+                idx.deps = previous.deps;
+                restored_keys = restored.iter()
+                    .filter_map(|id| hir.fns.get(id))
+                    .map(|function| fn_key(hir, function))
+                    .collect();
+                idx.deps.retain(|key, _| restored_keys.contains(key));
+            }
         }
+        let reused_functions = restored.len();
         idx.collect_struct_and_method_tables(hir, check);
         idx.collect_document_symbols(hir);
 
@@ -206,7 +214,7 @@ impl FileIndex {
             idx: &mut idx,
             cur_def_key: None,
             restored,
-            reused,
+            reused: &restored_keys,
             scope_stack: Vec::new(),
         };
         builder.visit_all();
@@ -226,7 +234,7 @@ impl FileIndex {
         idx.occurrences
             .sort_by_key(|o| (o.span.len(), o.span.start, !o.is_def));
 
-        idx
+        (idx, reused_functions)
     }
 
     /// Returns the tightest hover entry enclosing `offset`.

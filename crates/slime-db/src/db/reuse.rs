@@ -1,9 +1,9 @@
 //! Eligibility and node relocation for definition-local type tables.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use slime_hir::{DefId, HirModule};
+use slime_hir::{DefId, HirFn, HirModule};
 
 use super::{FileEntry, FileFingerprints};
 use crate::hash::fn_key;
@@ -115,4 +115,72 @@ pub(super) fn plan(
         reuse.keys = fingerprints.defs.keys().cloned().collect();
     }
     reuse
+}
+
+/// Navigation entries are independent of checked HIR IDs when their source,
+/// resolved body and type contracts are unchanged. This is more permissive
+/// than checker reuse: moving or removing a direct function renumbers IDs but
+/// does not change navigation within the remaining unchanged functions.
+pub(super) fn index_keys(
+    old: &FileEntry,
+    hir: &HirModule,
+    fingerprints: &FileFingerprints,
+) -> BTreeSet<String> {
+    if !old.parse_diags.is_empty()
+        || !old.check.diagnostics.is_empty()
+        || !clean(&old.hir)
+        || !clean(hir)
+        || old.fingerprints.config != fingerprints.config
+    {
+        return BTreeSet::new();
+    }
+    let old_non_functions: BTreeMap<_, _> = old.fingerprints.defs.iter()
+        .filter(|(key, _)| !key.starts_with("fn:"))
+        .collect();
+    let new_non_functions: BTreeMap<_, _> = fingerprints.defs.iter()
+        .filter(|(key, _)| !key.starts_with("fn:"))
+        .collect();
+    if old_non_functions != new_non_functions {
+        return BTreeSet::new();
+    }
+    fn functions(module: &HirModule) -> Option<BTreeMap<String, &HirFn>> {
+        let mut keyed = BTreeMap::new();
+        for function in module.fns.values() {
+            if keyed.insert(fn_key(module, function), function).is_some() {
+                return None;
+            }
+        }
+        Some(keyed)
+    }
+    let (Some(before), Some(after)) = (functions(&old.hir), functions(hir)) else {
+        return BTreeSet::new();
+    };
+    let mut keys = BTreeSet::new();
+    for (key, function) in &before {
+        match after.get(key) {
+            Some(next) => {
+                let prior = old.fingerprints.defs.get(key);
+                let current = fingerprints.defs.get(key);
+                if !matches!(prior.zip(current), Some((a, b)) if a.sig_hash == b.sig_hash) {
+                    return BTreeSet::new();
+                }
+                if prior == current {
+                    keys.insert(key.clone());
+                }
+                // An impl or trait method can change dispatch for unrelated
+                // bodies; its membership must remain stable.
+                if function.owner != next.owner || function.trait_id != next.trait_id {
+                    return BTreeSet::new();
+                }
+            }
+            None if function.owner.is_none() && function.trait_id.is_none() => {}
+            None => return BTreeSet::new(),
+        }
+    }
+    if after.iter().any(|(key, function)| {
+        !before.contains_key(key) && (function.owner.is_some() || function.trait_id.is_some())
+    }) {
+        return BTreeSet::new();
+    }
+    keys
 }
