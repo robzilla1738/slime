@@ -970,7 +970,6 @@ impl SlimeDb {
                 && !hir_has_linear_types(&old.hir);
             let fast_pure = check_cache_pure
                 && had_verified
-                && old.hir.enums.is_empty()
                 && !old.verified.as_ref().is_some_and(slime_mir::Module::has_linear_types);
             let edit_old_range = edit.old_range.clone();
             let edit_new_items =

@@ -307,3 +307,36 @@ fn use_both_mut(v: mut User, u: User) -> i32 { v.score() + u.score() }
         "{PREAMBLE}\nfn ok() {{ let mut u = User {{ name: String.new(), inner: Inner {{ score: 0 }} }}\nlet v = get_mut(mut u)\nuse_mut_view(v)\nlet _ = use_view(u) }}\n"
     ));
 }
+
+#[test]
+fn unknown_enum_variant_access_emits_e0305_with_suggestion() {
+    let field_src = "\
+enum Color { Red, Alpha, Blue }
+fn bad() -> Color { Color.Alhpa }
+";
+    let errs = check_errors(field_src);
+    let e = errs
+        .iter()
+        .find(|d| d.code.as_ref().map(|c| c.0) == Some("E0305"))
+        .unwrap_or_else(|| panic!("expected E0305, got {errs:?}"));
+    assert!(
+        e.helps.iter().any(|h| h.contains("Color.Alpha")),
+        "expected suggestion for Color.Alpha, got {:?}",
+        e.helps
+    );
+
+    let call_src = "\
+enum Shape { Circle(f32), Square(f32) }
+fn bad() -> Shape { Shape.Cirlce(1.0) }
+";
+    let errs2 = check_errors(call_src);
+    let e2 = errs2
+        .iter()
+        .find(|d| d.code.as_ref().map(|c| c.0) == Some("E0305"))
+        .unwrap_or_else(|| panic!("expected E0305 on tuple variant typo, got {errs2:?}"));
+    assert!(
+        e2.helps.iter().any(|h| h.contains("Shape.Circle")),
+        "expected suggestion for Shape.Circle, got {:?}",
+        e2.helps
+    );
+}

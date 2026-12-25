@@ -2942,14 +2942,7 @@ impl<'a> Checker<'a> {
                     }
                     return Ty::Named(*enum_id, type_args.clone());
                 } else {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "enum `{}` has no variant `.{name}`",
-                            enum_def.name
-                        ))
-                        .with_code("E0305")
-                        .with_primary(span, "unknown variant"),
-                    );
+                    self.emit_unknown_variant(&enum_def, name, ".", span);
                     return Ty::Error;
                 }
             }
@@ -2960,6 +2953,29 @@ impl<'a> Checker<'a> {
             }
         }
         resolved_exp.unwrap_or(Ty::Error)
+    }
+
+    fn emit_unknown_variant(
+        &mut self,
+        enum_def: &slime_hir::HirEnum,
+        name: &str,
+        prefix: &str,
+        span: Span,
+    ) {
+        let candidates: Vec<&str> = enum_def.variants.iter().map(|v| v.name.as_str()).collect();
+        let mut diag = Diagnostic::error(format!(
+            "enum `{}` has no variant `{prefix}{name}`",
+            enum_def.name
+        ))
+        .with_code("E0305")
+        .with_primary(span, "unknown variant");
+        if let Some((best, dist)) = nearest_match(name, &candidates) {
+            let max_len = name.chars().count().max(best.chars().count());
+            if dist <= 3 || dist * 2 <= max_len {
+                diag = diag.with_help(format!("did you mean `{}.{best}`?", enum_def.name));
+            }
+        }
+        self.diagnostics.push(diag);
     }
 
     fn check_struct_lit(
@@ -3265,10 +3281,11 @@ impl<'a> Checker<'a> {
             }
             Ty::TypeRef(inner) => {
                 if let Ty::Named(enum_id, _) = *inner {
-                    if let Some(e) = self.hir.enums.get(&enum_id) {
+                    if let Some(e) = self.hir.enums.get(&enum_id).cloned() {
                         if e.variants.iter().any(|v| v.name == field) {
                             return Ty::Named(enum_id, Vec::new());
                         }
+                        self.emit_unknown_variant(&e, field, "", field_span);
                     }
                 }
                 Ty::Error
@@ -4172,6 +4189,15 @@ impl<'a> Checker<'a> {
                                 self.call_type_args.insert(call_id, g_vars.clone());
                             }
                             return subst_ty(&sig.ret, &g_vars);
+                        }
+                    }
+                    if m.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                        if let Some(edef) = self.hir.enums.get(&def_id).cloned() {
+                            self.emit_unknown_variant(&edef, m, "", method_span);
+                            for a in args {
+                                let _ = self.check_expr(&a.value, None);
+                            }
+                            return Ty::Error;
                         }
                     }
                     self.diagnostics.push(

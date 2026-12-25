@@ -459,6 +459,7 @@ pub(crate) fn check_return_view_expr(
     }
 
     let mut origins = Vec::new();
+    let mut temp_spans = Vec::new();
     collect_expr_view_origins(
         hir,
         expr,
@@ -468,7 +469,18 @@ pub(crate) fn check_return_view_expr(
         call_trait_ids,
         borrowed_views,
         &mut origins,
+        &mut temp_spans,
     );
+    for tsp in temp_spans {
+        diags.push(
+            Diagnostic::error(format!(
+                "borrowed view of temporary value cannot escape `{fn_name}`"
+            ))
+            .with_code("E0409")
+            .with_primary(tsp, "dangling view escapes temporary storage")
+            .with_help("return an owned value or borrow from a function parameter instead"),
+        );
+    }
 
     // Reject duplicate/overlapping mutable views returned inside one tuple expression
     // (resolving view bindings and helper calls back to their underlying owners).
@@ -487,6 +499,7 @@ pub(crate) fn check_return_view_expr(
                     }
                 } else {
                     let mut origins = Vec::new();
+                    let mut ignored_temps = Vec::new();
                     collect_expr_view_origins(
                         hir,
                         e,
@@ -496,6 +509,7 @@ pub(crate) fn check_return_view_expr(
                         call_trait_ids,
                         borrowed_views,
                         &mut origins,
+                        &mut ignored_temps,
                     );
                     origins.into_iter().map(|(o, sp)| (o, Vec::new(), sp)).collect()
                 };
@@ -715,6 +729,7 @@ fn collect_expr_view_origins(
     call_trait_ids: &crate::checker::HirIdMap<DefId>,
     borrowed_views: &HashMap<LocalId, Vec<LocalId>>,
     out: &mut Vec<(LocalId, Span)>,
+    temps: &mut Vec<Span>,
 ) {
     if expected_ty.is_some_and(|t| !contains_return_view(t)) {
         return;
@@ -722,6 +737,13 @@ fn collect_expr_view_origins(
     match &expr.kind {
         // String literals are static storage with no local owner.
         HirExprKind::Literal(Literal::String(_) | Literal::RawString { .. }) => {}
+        HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. } => {
+            if expected_ty.is_some_and(contains_return_view)
+                || expr_types.get(&expr.id).is_some_and(|t| matches!(t, Ty::Slice(_)))
+            {
+                temps.push(expr.span);
+            }
+        }
         HirExprKind::Path {
             res: Resolution::Local(lid),
             ..
@@ -738,11 +760,11 @@ fn collect_expr_view_origins(
         | HirExprKind::Index { base, .. }
         | HirExprKind::Try(base)
         | HirExprKind::TypeApply { expr: base, .. } => {
-            collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+            collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
         }
         HirExprKind::Block(b) => {
             if let Some(tail) = &b.tail {
-                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
         HirExprKind::If {
@@ -751,15 +773,15 @@ fn collect_expr_view_origins(
             ..
         } => {
             if let Some(tail) = &then_branch.tail {
-                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
             if let Some(e) = else_branch {
-                collect_expr_view_origins(hir, e, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                collect_expr_view_origins(hir, e, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
         HirExprKind::Match { arms, .. } => {
             for arm in arms {
-                collect_expr_view_origins(hir, &arm.body, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                collect_expr_view_origins(hir, &arm.body, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
         HirExprKind::Tuple(elems) => {
@@ -772,7 +794,7 @@ fn collect_expr_view_origins(
                 if slot_ty.is_some_and(contains_return_view)
                     || (slot_ty.is_none() && expr_types.get(&e.id).map_or(true, contains_return_view))
                 {
-                    collect_expr_view_origins(hir, e, slot_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                    collect_expr_view_origins(hir, e, slot_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
         }
@@ -793,7 +815,7 @@ fn collect_expr_view_origins(
                         || (inner_ty.is_none()
                             && expr_types.get(&arg.value.id).map_or(true, contains_return_view))
                     {
-                        collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                        collect_expr_view_origins(hir, &arg.value, inner_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                 }
                 return;
@@ -806,7 +828,7 @@ fn collect_expr_view_origins(
                 if let Some(sig) = fn_sigs.get(did) {
                     for (i, arg) in args.iter().enumerate() {
                         if sig.return_loans.borrows_param(i) {
-                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
                     }
                     return;
@@ -814,7 +836,7 @@ fn collect_expr_view_origins(
             }
             for arg in args {
                 if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
-                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
         }
@@ -827,32 +849,36 @@ fn collect_expr_view_origins(
             if let Some(mid) = resolve_method_def(hir, base, method, expr.id, expr_types, call_trait_ids) {
                 if let Some(sig) = fn_sigs.get(&mid) {
                     if sig.return_loans.borrows_param(0) {
-                        collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                        collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                     }
                     for (i, arg) in args.iter().enumerate() {
                         if sig.return_loans.borrows_param(i + 1) {
-                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                            collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                         }
                     }
                     return;
                 }
             }
-            collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+            collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             for arg in args {
                 if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
-                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                    collect_expr_view_origins(hir, &arg.value, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
                 }
             }
         }
         HirExprKind::Provide { body, .. } => {
             if let Some(tail) = &body.tail {
-                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+                collect_expr_view_origins(hir, tail, expected_ty, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             }
         }
         HirExprKind::StructLit { fields, .. } => {
-            for (_, fexpr, _) in fields {
-                if expr_types.get(&fexpr.id).map_or(true, contains_return_view) {
-                    collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out);
+            if matches!(expected_ty, Some(Ty::View(_) | Ty::MutView(_))) {
+                temps.push(expr.span);
+            } else {
+                for (_, fexpr, _) in fields {
+                    if expr_types.get(&fexpr.id).map_or(true, contains_return_view) {
+                        collect_expr_view_origins(hir, fexpr, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                    }
                 }
             }
         }

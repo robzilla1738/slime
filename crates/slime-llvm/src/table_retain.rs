@@ -1229,6 +1229,8 @@ mod tests {
             entry_block: BlockId(0),
             span: Span::synthetic(),
             gpu_io: vec![],
+            return_loan_shared_mask: 0,
+            return_loan_mut_mask: 0,
         }
     }
 

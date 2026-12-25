@@ -454,6 +454,8 @@ fn direct_mir_traps_and_multifile_spans_match_across_four_backends() {
             gpu_io: vec![],
             span,
             lexical_scopes: vec![],
+            return_loan_shared_mask: 0,
+            return_loan_mut_mask: 0,
         }
     };
 

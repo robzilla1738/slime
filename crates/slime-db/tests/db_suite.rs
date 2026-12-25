@@ -815,3 +815,107 @@ fn entry() -> bool { even_g(4, 1i32) }
         cold.verified_mir(cf).unwrap().functions
     );
 }
+
+#[test]
+fn return_loan_contract_change_invalidates_callers() {
+    let v1 = "\
+fn pick(a: str, b: str) -> str from a { a }
+fn use_pick(x: str, y: str) -> usize {
+    let r = pick(x, y)
+    r.len()
+}
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("loans.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+
+    let v2 = v1.replace("-> str from a { a }", "-> str from a, b { if x_flag() { a } else { b } }\nfn x_flag() -> bool { true }");
+    let v2_clean = "\
+fn x_flag() -> bool { true }
+fn pick(a: str, b: str) -> str from a, b { if x_flag() { a } else { b } }
+fn use_pick(x: str, y: str) -> usize {
+    let r = pick(x, y)
+    r.len()
+}
+";
+    let _ = v2;
+    let r2 = db.set_file("loans.slime", v2_clean);
+    assert!(
+        r2.changed_sigs.iter().any(|s| s.contains("pick")),
+        "expected pick sig change when `from` changes: {r2:?}"
+    );
+    assert!(
+        r2.rechecked_defs.iter().any(|s| s.contains("use_pick")),
+        "expected caller use_pick to be rechecked when `from` changes: {r2:?}"
+    );
+
+    // Changing only `from a` -> `from b` on identical body must also change sig hash.
+    let v3 = "\
+fn pick(a: str, b: str) -> str from a { \"ok\" }
+fn caller(mut a: String, b: String) -> usize {
+    let r = pick(a, b)
+    a.len() + r.len()
+}
+";
+    let mut db2 = SlimeDb::new();
+    let f2 = db2.set_file("loans2.slime", v3).file;
+    assert!(db2.diagnostics(f2).is_empty(), "{}", db2.diagnostics_human(f2));
+    let v4 = v3.replace("-> str from a", "-> str from a, b");
+    let r4 = db2.set_file("loans2.slime", &v4);
+    assert!(
+        r4.changed_sigs.iter().any(|s| s.contains("pick")),
+        "expected pick sig hash to change on `from a` -> `from a, b`: {r4:?}"
+    );
+    assert!(
+        r4.rechecked_defs.iter().any(|s| s.contains("caller")),
+        "expected caller recheck on `from a` -> `from a, b`: {r4:?}"
+    );
+    assert!(db2.diagnostics(f2).is_empty(), "{}", db2.diagnostics_human(f2));
+}
+
+#[test]
+fn incremental_mir_lowering_with_enums_matches_cold_build() {
+    let v1 = "\
+enum Color { Red, Green, Blue }
+enum Msg { Move { dx: i32, dy: i32 }, Stop }
+fn score(c: Color, m: Msg) -> i32 {
+    let base = match c {
+        Color.Red => 10,
+        Color.Green => 20,
+        Color.Blue => 30,
+    }
+    match m {
+        Msg.Move { dx, dy } => base + dx + dy,
+        Msg.Stop => base,
+    }
+}
+fn run() -> i32 {
+    score(Color.Green, Msg.Move { dx: 3, dy: 4 })
+}
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("enums.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+    let out1 = slime_vm::Vm::new(db.verified_mir(f).unwrap())
+        .call_by_name("run", vec![])
+        .unwrap();
+    assert!(matches!(out1, slime_vm::Value::I32(27)), "{out1:?}");
+
+    // Edit body of `score` inside module containing unit + struct-variant enums.
+    let v2 = v1.replace("base + dx + dy", "base + dx * 2 + dy");
+    let r2 = db.set_file("enums.slime", &v2);
+    assert!(db.diagnostics(f).is_empty(), "rev2 diags: {}", db.diagnostics_human(f));
+    assert!(db.verified_mir(f).is_some(), "rev2 mir missing");
+    assert!(r2.mir_reused_functions >= 1, "expected in-place MIR reuse: {r2:?}");
+    let out2 = slime_vm::Vm::new(db.verified_mir(f).unwrap())
+        .call_by_name("run", vec![])
+        .unwrap();
+    assert!(matches!(out2, slime_vm::Value::I32(30)), "{out2:?}");
+
+    let mut cold = SlimeDb::new();
+    let cf = cold.set_file("enums.slime", &v2).file;
+    assert_eq!(
+        db.verified_mir(f).unwrap().functions,
+        cold.verified_mir(cf).unwrap().functions
+    );
+}

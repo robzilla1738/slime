@@ -487,8 +487,21 @@ pub fn relower_module(
         all_trait_impl_methods: HashMap::new(),
         trait_impls_by_pair: HashMap::new(),
         duplicate_inherent_methods: Vec::new(),
-        enum_variant_ids: HashMap::new(),
-        enum_arity: HashMap::new(),
+        enum_variant_ids: hir
+            .enums
+            .iter()
+            .flat_map(|(&eid, e)| {
+                e.variants
+                    .iter()
+                    .enumerate()
+                    .map(move |(idx, v)| ((eid, v.name.clone()), (v.def_id, idx)))
+            })
+            .collect(),
+        enum_arity: hir
+            .enums
+            .iter()
+            .map(|(&eid, e)| (eid, e.generics.len()))
+            .collect(),
         locals: Vec::new(),
         scopes: Vec::new(),
         capture_boundary: 0,
