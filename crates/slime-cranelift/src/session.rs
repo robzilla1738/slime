@@ -26,8 +26,9 @@ use crate::layout::{
     unmarshal_value, unmarshal_value_with_cols, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF,
     NATIVE_SLICE_SIZE,
 };
-use crate::lower::{compile_function, RuntimeImports};
+use crate::lower::RuntimeImports;
 use crate::runtime::JitHostState;
+use crate::shadow::{env_verify_memory, JitVerifyError, RegionKind, RetireReason, JIT_VERIFY_TRAP_CODE};
 use crate::trampoline::{
     call_dispatch, read_trap_span, with_scoped_host, AlignedBuf, DispatchTable, OwnedJitModule, PinnedCodeGen,
 };
@@ -51,6 +52,17 @@ pub struct JitOptions {
     pub verify_mode: VerifyMode,
     /// Maximum dynamic call stack depth (matches `slime_vm::VmConfig::max_call_depth`).
     pub max_call_depth: u32,
+    /// Enable Cranelift shadow bounds, alignment, initialized-slot, epoch, and guard-canary checks.
+    /// Defaults to `SLIME_JIT_VERIFY=1` (or `true`) when unset.
+    pub verify_memory: bool,
+}
+
+impl JitOptions {
+    /// Sets [`Self::verify_memory`] fluently for `--jit-verify` callers.
+    pub fn with_verify(mut self, verify: bool) -> Self {
+        self.verify_memory = verify;
+        self
+    }
 }
 
 impl Default for JitOptions {
@@ -59,6 +71,7 @@ impl Default for JitOptions {
             opt_level: "speed",
             verify_mode: VerifyMode::Structural,
             max_call_depth: 512,
+            verify_memory: env_verify_memory(),
         }
     }
 }
@@ -88,6 +101,8 @@ pub enum CraneliftError {
         /// Source span recorded at the trapping instruction.
         span: Span,
     },
+    /// Memory-safety violation caught by the Cranelift shadow/epoch verifier (`--jit-verify`).
+    VerifyFault(Box<JitVerifyError>),
     /// Host/compiler backend error.
     Compile(String),
 }
@@ -111,6 +126,7 @@ impl std::fmt::Display for CraneliftError {
                 message,
                 span,
             } => write!(f, "trap {:?} ({}): {} at {}", code, *code as u32, message, span),
+            Self::VerifyFault(err) => write!(f, "{err}"),
             Self::Compile(msg) => write!(f, "cranelift error: {}", msg),
         }
     }
@@ -171,6 +187,7 @@ pub enum HostArg {
 struct CodeEpoch {
     session_id: u64,
     generation: u64,
+    verify_memory: bool,
     module: Arc<Module>,
     dispatch: DispatchTable,
     /// Deduplicated set of code bundles referenced by `slot_owners`.
@@ -318,7 +335,7 @@ impl PreparedCallback {
                 func.name
             )));
         }
-        if self.frame.prepare(module, args).is_none() {
+        if self.frame.prepare(module, args, &mut self.host.shadow).is_none() {
             return Err(CraneliftError::Trap {
                 code: TrapCode::Panic,
                 message: "callback arguments do not match prepared @no_alloc layout".into(),
@@ -328,7 +345,8 @@ impl PreparedCallback {
         if !Arc::ptr_eq(&self.host.module, &epoch.inner.module) {
             self.host.module = Arc::clone(&epoch.inner.module);
         }
-        LiveSession::dispatch_host_args(
+        self.frame.register_shadow(&mut self.host.shadow);
+        let dispatch_res = LiveSession::dispatch_host_args(
             &mut self.host,
             self.max_call_depth,
             epoch,
@@ -336,7 +354,14 @@ impl PreparedCallback {
             caps,
             &self.frame.raw,
             &mut self.frame.result,
-        )?;
+        );
+        let can_st = self.frame.retire_shadow(&mut self.host.shadow, module);
+        dispatch_res?;
+        if can_st != 0 {
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(CraneliftError::VerifyFault(Box::new(err)));
+            }
+        }
         self.frame.finish(module, &func.ret_ty, args).map_err(|code| CraneliftError::Trap {
             code,
             message: "failed to decode callback result".into(),
@@ -354,17 +379,19 @@ impl LiveSession {
     /// Prepares a standalone zero-allocation callback runner for `func_id`.
     pub fn prepare_callback(&self, func_id: FuncId) -> Result<PreparedCallback, CraneliftError> {
         let module = Arc::clone(&self.epoch.module);
-        let func = module
+        let mut host = JitHostState::new_with_verify(module, self.options.verify_memory)
+            .map_err(CraneliftError::Compile)?;
+        let func = host
+            .module
             .functions
             .get(func_id.index())
             .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
-        let frame = CallbackFrame::new(&module, func).ok_or_else(|| {
+        let frame = CallbackFrame::new(&host.module, func, &mut host.shadow).ok_or_else(|| {
             CraneliftError::Compile(format!(
                 "function `{}` is not eligible for a reusable @no_alloc callback frame",
                 func.name
             ))
         })?;
-        let host = JitHostState::new(module).map_err(CraneliftError::Compile)?;
         Ok(PreparedCallback {
             session_id: self.session_id,
             host,
@@ -381,7 +408,8 @@ impl LiveSession {
 
         let isa = build_host_isa(&options)?;
         let module_arc = Arc::new(module);
-        let mut host = JitHostState::new(Arc::clone(&module_arc)).map_err(CraneliftError::Compile)?;
+        let mut host = JitHostState::new_with_verify(Arc::clone(&module_arc), options.verify_memory)
+            .map_err(CraneliftError::Compile)?;
 
         let mut owner = new_jit_module(isa.clone());
         let jit = owner.building();
@@ -392,7 +420,7 @@ impl LiveSession {
         let func_count = module_arc.functions.len();
         let mut cl_fids = Vec::with_capacity(func_count);
         for func in &module_arc.functions {
-            let cl_fid = compile_function(
+            let cl_fid = crate::lower::compile_body(
                 jit,
                 &imports,
                 &mut fb_ctx,
@@ -400,6 +428,8 @@ impl LiveSession {
                 func,
                 &mut |ty| host.intern_type(ty),
                 &mut literals,
+                0,
+                options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
             cl_fids.push(cl_fid);
@@ -419,6 +449,7 @@ impl LiveSession {
         let epoch = Arc::new(CodeEpoch {
             session_id,
             generation: 0,
+            verify_memory: options.verify_memory,
             module: module_arc,
             dispatch,
             modules: vec![pinned],
@@ -439,6 +470,98 @@ impl LiveSession {
     /// Returns the currently active verified MIR module.
     pub fn module(&self) -> &Module {
         &self.epoch.module
+    }
+
+    /// Returns whether Cranelift shadow & epoch memory verification is enabled.
+    pub fn verify_memory(&self) -> bool {
+        self.options.verify_memory
+    }
+
+    /// Returns the current monotonic shadow memory verifier epoch.
+    pub fn shadow_epoch(&self) -> u64 {
+        self.host.shadow.current_epoch()
+    }
+
+    /// Runs `f` with `bytes` registered as a temporary shadow region under the
+    /// verifier, returning its address to `f` and retiring it (bumping epoch) on exit.
+    pub fn with_shadow_buf<R>(
+        &mut self,
+        bytes: &mut [u8],
+        initialized: bool,
+        writable: bool,
+        f: impl FnOnce(&mut Self, u64) -> R,
+    ) -> R {
+        let base = bytes.as_mut_ptr() as usize;
+        let len = bytes.len();
+        let (sid, _) = self.host.shadow.register_heap(
+            None,
+            base,
+            len,
+            RegionKind::HostBuffer,
+            writable,
+            initialized,
+        );
+        let out = f(self, base as u64);
+        self.host.shadow.retire_heap(sid, RetireReason::ScopeExit);
+        out
+    }
+
+    /// Invokes `func_id` with raw uniform ABI arguments strictly when [`Self::verify_memory`]
+    /// is enabled so every load/store/dereference is shadow-checked before execution.
+    pub fn call_raw_verified(
+        &mut self,
+        func_id: FuncId,
+        raw_args: &[u64],
+        ret_buf: &mut [u8],
+    ) -> Result<(), CraneliftError> {
+        if !self.options.verify_memory {
+            return Err(CraneliftError::Compile(
+                "call_raw_verified requires JitOptions::with_verify(true)".into(),
+            ));
+        }
+        let epoch = self.pin_epoch();
+        self.host.shadow.clear_error();
+        self.host.register_epoch_literals(&epoch.inner.modules);
+        let mut caps = NullCapabilities;
+        let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
+        let (status, trap_span) = caps_slot.with_caps(&mut caps, |installed| {
+            self.host.caps_slot = std::mem::take(installed);
+            let res = with_scoped_host(
+                &epoch.inner.dispatch,
+                &mut self.host,
+                self.options.max_call_depth,
+                |ctx_ptr| {
+                    let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf);
+                    (st, read_trap_span(ctx_ptr))
+                },
+            );
+            *installed = std::mem::take(&mut self.host.caps_slot);
+            res
+        });
+        self.host.caps_slot = caps_slot;
+        self.host.retire_epoch_literals();
+        let flush_res = self.host.end_invocation();
+        if status == JIT_VERIFY_TRAP_CODE {
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(CraneliftError::VerifyFault(Box::new(err)));
+            }
+        }
+        if status != 0 {
+            let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
+            return Err(CraneliftError::Trap {
+                code,
+                message: code.as_str().to_string(),
+                span: trap_span,
+            });
+        }
+        if let Err(code) = flush_res {
+            return Err(CraneliftError::Trap {
+                code,
+                message: code.as_str().to_string(),
+                span: Span::synthetic(),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the current swap generation (`0` before any hot-swap).
@@ -592,6 +715,7 @@ impl LiveSession {
                 &mut |ty| self.host.intern_type(ty),
                 &mut literals,
                 edit.words.len(),
+                self.options.verify_memory,
             )
             .map_err(CraneliftError::Compile)?;
             jit.finalize_definitions()
@@ -644,12 +768,16 @@ impl LiveSession {
         let new_epoch = Arc::new(CodeEpoch {
             session_id: self.session_id,
             generation: next_gen,
+            verify_memory: self.options.verify_memory,
             module: Arc::clone(&module_arc),
             dispatch: new_dispatch,
             modules: new_modules,
             slot_owners: new_slot_owners,
         });
         self.epoch = new_epoch;
+        if self.options.verify_memory {
+            self.host.shadow.bump_epoch();
+        }
         // Body swaps preserve every parameter and return type, and cannot
         // change aggregate layouts. A frame owns its buffers and has no code
         // pointers. Each call refreshes values, addresses and lengths. Keep
@@ -749,8 +877,11 @@ impl LiveSession {
         func_id: FuncId,
         args: Vec<Value>,
     ) -> Result<Value, CraneliftError> {
-        let mut host =
-            JitHostState::new(Arc::clone(&epoch.inner.module)).map_err(CraneliftError::Compile)?;
+        let mut host = JitHostState::new_with_verify(
+            Arc::clone(&epoch.inner.module),
+            epoch.inner.verify_memory,
+        )
+        .map_err(CraneliftError::Compile)?;
         let mut caps = NullCapabilities;
         invoke_on_host(&mut host, &epoch.inner, max_call_depth, func_id, args, &mut caps)
     }
@@ -768,6 +899,10 @@ impl LiveSession {
         // owns the session. Publishing a swap updates host.module as well.
         // Explicit older-epoch calls use call_in_epoch and restore the host.
         debug_assert!(Arc::ptr_eq(&host.module, &epoch.inner.module));
+        if host.shadow_enabled() {
+            host.shadow.clear_error();
+            host.register_epoch_literals(&epoch.inner.modules);
+        }
         let mut caps_slot = std::mem::take(&mut host.caps_slot);
         let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
             host.caps_slot = std::mem::take(installed);
@@ -784,8 +919,14 @@ impl LiveSession {
             res
         });
         host.caps_slot = caps_slot;
+        host.retire_epoch_literals();
         let flush_res = host.end_invocation();
 
+        if status == JIT_VERIFY_TRAP_CODE {
+            if let Some(err) = host.shadow.take_error() {
+                return Err(CraneliftError::VerifyFault(Box::new(err)));
+            }
+        }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
             return Err(CraneliftError::Trap {
@@ -831,14 +972,22 @@ impl LiveSession {
         if func.is_no_alloc {
             let slot = &mut self.callbacks[func_id.index()];
             if slot.is_none() {
-                *slot = CallbackFrame::new(module, func).map(Box::new);
+                *slot = CallbackFrame::new(module, func, &mut self.host.shadow).map(Box::new);
             }
             if let Some(frame) = slot {
-                if frame.prepare(module, args).is_some() {
-                    Self::dispatch_host_args(
+                if frame.prepare(module, args, &mut self.host.shadow).is_some() {
+                    frame.register_shadow(&mut self.host.shadow);
+                    let dispatch_res = Self::dispatch_host_args(
                         &mut self.host, self.options.max_call_depth, &epoch, func_id,
                         caps, &frame.raw, &mut frame.result,
-                    )?;
+                    );
+                    let can_st = frame.retire_shadow(&mut self.host.shadow, module);
+                    dispatch_res?;
+                    if can_st != 0 {
+                        if let Some(err) = self.host.shadow.take_error() {
+                            return Err(CraneliftError::VerifyFault(Box::new(err)));
+                        }
+                    }
                     return frame.finish(module, &func.ret_ty, args).map_err(|code| {
                         CraneliftError::Trap {
                             code,
@@ -924,7 +1073,7 @@ impl LiveSession {
                     self.host.release_tables(&arg_table_ids);
                     CraneliftError::Compile(e)
                 })? as usize;
-                let mut buf = AlignedBuf::new_zeroed(sz);
+                let mut buf = self.host.alloc_buf_zeroed(sz);
                 let path = vec![pi];
                 if let Err(err) = marshal_host_arg(
                     &mut self.host,
@@ -949,16 +1098,64 @@ impl LiveSession {
             self.host.release_tables(&arg_table_ids);
             CraneliftError::Compile(e)
         })? as usize;
-        let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
+        let mut ret_buf = self.host.alloc_buf_zeroed(ret_sz);
 
+        let mut scoped_shadow_ids = Vec::new();
+        if self.host.shadow_enabled() {
+            for buf in &mut header_bufs {
+                let len = buf.byte_len();
+                let (sid, _) = self.host.shadow.register_heap(
+                    buf.guard_id(),
+                    buf.as_mut_ptr() as usize,
+                    len,
+                    RegionKind::HostBuffer,
+                    false,
+                    true,
+                );
+                scoped_shadow_ids.push(sid);
+            }
+            for (_, _, backing, mutable, _) in &mut slice_backings {
+                let len = backing.byte_len();
+                let (sid, _) = self.host.shadow.register_heap(
+                    backing.guard_id(),
+                    backing.as_mut_ptr() as usize,
+                    len,
+                    RegionKind::SliceBacking,
+                    *mutable,
+                    true,
+                );
+                scoped_shadow_ids.push(sid);
+            }
+        }
         let outcome = Self::dispatch_host_args(
             &mut self.host, self.options.max_call_depth, &epoch, func_id,
             caps, &raw_args, &mut ret_buf,
         );
+        let mut can_st = 0;
+        if self.host.shadow_enabled() {
+            let ep = self.host.shadow.current_epoch();
+            for buf in &header_bufs {
+                let st = self.host.check_buf_canary(buf, ep);
+                if can_st == 0 { can_st = st; }
+            }
+            for (_, _, backing, _, _) in &slice_backings {
+                let st = self.host.check_buf_canary(backing, ep);
+                if can_st == 0 { can_st = st; }
+            }
+            let st = self.host.check_buf_canary(&ret_buf, ep);
+            if can_st == 0 { can_st = st; }
+            self.host.shadow.retire_heap_many(&scoped_shadow_ids, RetireReason::ScopeExit);
+        }
         drop(header_bufs);
         if let Err(err) = outcome {
             self.host.release_tables(&arg_table_ids);
             return Err(err);
+        }
+        if can_st != 0 {
+            self.host.release_tables(&arg_table_ids);
+            if let Some(err) = self.host.shadow.take_error() {
+                return Err(CraneliftError::VerifyFault(Box::new(err)));
+            }
         }
 
         // Write back mutated elements for any `mutable: true` slice parameters/fields.
@@ -1042,7 +1239,7 @@ fn marshal_host_arg(
             let total = (stride as usize)
                 .checked_mul(elems.len())
                 .ok_or_else(|| CraneliftError::Compile("slice backing byte size overflow".into()))?;
-            let mut backing = AlignedBuf::new_zeroed(total);
+            let mut backing = host.alloc_buf_zeroed(total);
             {
                 let bytes = backing.as_bytes_mut();
                 for (i, ev) in elems.iter().enumerate() {
@@ -1232,7 +1429,7 @@ fn invoke_on_host(
                 host.release_tables(&arg_table_ids);
                 CraneliftError::Compile(e)
             })? as usize;
-            let mut buf = AlignedBuf::new_zeroed(sz);
+            let mut buf = host.alloc_buf_zeroed(sz);
             if let Err(code) = host.marshal_value_registered(&module, ty, val, buf.as_bytes_mut(), &mut arg_table_ids) {
                 host.release_tables(&arg_table_ids);
                 return Err(CraneliftError::Trap {
@@ -1251,7 +1448,25 @@ fn invoke_on_host(
         host.release_tables(&arg_table_ids);
         CraneliftError::Compile(e)
     })? as usize;
-    let mut ret_buf = AlignedBuf::new_zeroed(ret_sz);
+    let mut ret_buf = host.alloc_buf_zeroed(ret_sz);
+
+    let mut agg_shadow_ids = Vec::new();
+    if host.shadow_enabled() {
+        host.shadow.clear_error();
+        host.register_epoch_literals(&epoch.modules);
+        for buf in &mut agg_bufs {
+            let len = buf.byte_len();
+            let (sid, _) = host.shadow.register_heap(
+                buf.guard_id(),
+                buf.as_mut_ptr() as usize,
+                len,
+                RegionKind::HostBuffer,
+                false,
+                true,
+            );
+            agg_shadow_ids.push(sid);
+        }
+    }
 
     let mut caps_slot = std::mem::take(&mut host.caps_slot);
     let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
@@ -1265,12 +1480,31 @@ fn invoke_on_host(
     });
     host.caps_slot = caps_slot;
 
+    let mut can_st = 0;
+    if host.shadow_enabled() {
+        let ep = host.shadow.current_epoch();
+        for buf in &agg_bufs {
+            let st = host.check_buf_canary(buf, ep);
+            if can_st == 0 { can_st = st; }
+        }
+        let st = host.check_buf_canary(&ret_buf, ep);
+        if can_st == 0 { can_st = st; }
+        host.shadow.retire_heap_many(&agg_shadow_ids, RetireReason::ScopeExit);
+        host.retire_epoch_literals();
+    }
+
     // Keep `agg_bufs` alive strictly past `call_dispatch`.
     drop(agg_bufs);
 
     // Flush any pending `TableGetMut` writebacks before decoding return value or exiting.
     let flush_res = host.end_invocation();
 
+    if status == JIT_VERIFY_TRAP_CODE || can_st != 0 {
+        host.release_tables(&arg_table_ids);
+        if let Some(err) = host.shadow.take_error() {
+            return Err(CraneliftError::VerifyFault(Box::new(err)));
+        }
+    }
     if status != 0 {
         host.release_tables(&arg_table_ids);
         let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
@@ -1564,6 +1798,22 @@ mod tests {
         let mut header = AlignedBuf::new_zeroed(NATIVE_SLICE_SIZE as usize);
         let p_off = NATIVE_SLICE_PTR_OFF as usize;
         let l_off = NATIVE_SLICE_LEN_OFF as usize;
+        let (back_sid, _) = session.host.shadow.register_heap(
+            None,
+            backing.as_mut_ptr() as usize,
+            std::mem::size_of_val(&backing),
+            RegionKind::SliceBacking,
+            true,
+            true,
+        );
+        let (hdr_sid, _) = session.host.shadow.register_heap(
+            None,
+            header.as_mut_ptr() as usize,
+            header.byte_len(),
+            RegionKind::HostBuffer,
+            false,
+            true,
+        );
         for (base, len, expected) in [
             (0, u64::from(u32::MAX) + 1, TrapCode::IntegerOverflow as u32),
             (0, 4, TrapCode::OutOfBounds as u32),
@@ -1593,5 +1843,51 @@ mod tests {
                 assert_eq!(i32::from_ne_bytes(ret), 42);
             }
         }
+        session.host.shadow.retire_heap_many(&[hdr_sid, back_sid], RetireReason::ScopeExit);
+    }
+
+    #[test]
+    fn guard_canary_detects_overrun_and_underflow_across_trampoline() {
+        let m = Module::new("canary_test");
+        let mut host = JitHostState::new_with_verify(Arc::new(m), true).expect("host");
+        let mut buf = host.alloc_buf_zeroed(13);
+        let (_, epoch) = host.shadow.register_heap(
+            buf.guard_id(),
+            buf.as_mut_ptr() as usize,
+            buf.byte_len(),
+            RegionKind::HostBuffer,
+            true,
+            true,
+        );
+        assert_eq!(host.check_buf_canary(&buf, epoch), 0);
+
+        // Corrupt first byte past logical length (trailing canary offset +13).
+        buf.corrupt_canary_for_test(13);
+        assert_eq!(host.check_buf_canary(&buf, epoch), JIT_VERIFY_TRAP_CODE);
+        let err = host.shadow.take_error().expect("trailing canary error");
+        assert_eq!(
+            err.kind,
+            crate::shadow::JitVerifyErrorKind::CanaryCorrupted { byte_offset: 13 }
+        );
+        assert_eq!(err.region_len, Some(13));
+        assert_eq!(err.expected_epoch, Some(epoch));
+
+        // Corrupt byte immediately before logical base (leading canary offset -1).
+        let mut buf2 = host.alloc_buf_zeroed(8);
+        let (_, epoch2) = host.shadow.register_heap(
+            buf2.guard_id(),
+            buf2.as_mut_ptr() as usize,
+            buf2.byte_len(),
+            RegionKind::HostBuffer,
+            true,
+            true,
+        );
+        buf2.corrupt_canary_for_test(-1);
+        assert_eq!(host.check_buf_canary(&buf2, epoch2), JIT_VERIFY_TRAP_CODE);
+        let err2 = host.shadow.take_error().expect("leading canary error");
+        assert_eq!(
+            err2.kind,
+            crate::shadow::JitVerifyErrorKind::CanaryCorrupted { byte_offset: -1 }
+        );
     }
 }

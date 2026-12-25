@@ -25,6 +25,7 @@ use crate::layout::{
     struct_field_offset, tuple_field_offset, type_contains_table, type_size_abi,
     type_size_align_abi, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
 };
+use crate::shadow::{AccessMode, SlotAction};
 use crate::trampoline::{
     CTX_CALL_DEPTH_OFF, CTX_DISPATCH_LEN_OFF, CTX_DISPATCH_TABLE_OFF, CTX_MAX_CALL_DEPTH_OFF,
     CTX_TRAP_CODE_OFF, CTX_TRAP_SPAN_END_OFF, CTX_TRAP_SPAN_FILE_OFF, CTX_TRAP_SPAN_START_OFF,
@@ -56,7 +57,7 @@ pub fn compile_function(
     intern_type: &mut impl FnMut(&Type) -> u32,
     literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
 ) -> Result<ClFuncId, String> {
-    compile_body(jit, imports, fb_ctx, mir_module, mir_func, intern_type, literals, 0)
+    compile_body(jit, imports, fb_ctx, mir_module, mir_func, intern_type, literals, 0, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -69,6 +70,7 @@ pub(crate) fn compile_body(
     intern_type: &mut impl FnMut(&Type) -> u32,
     literals: &mut Vec<(cranelift_module::DataId, std::sync::Arc<[u8]>)>,
     edit_words: usize,
+    verify_memory: bool,
 ) -> Result<ClFuncId, String> {
     let sig = unified_signature(jit);
     let sym_name = format!("__slime_fn_{}_{}", mir_func.id.0, sanitize_name(&mir_func.name));
@@ -244,24 +246,29 @@ pub(crate) fn compile_body(
         local_sizes.push(sz);
     }
 
-    // Copy incoming arguments from `args_ptr` into local parameter stack slots.
-    for i in 0..mir_func.param_count {
-        let ty = &mir_func.locals[i].ty;
-        let sz = local_sizes[i];
-        let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
-        let raw = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
-        if is_direct_arg_type(ty) {
-            store_direct_value(&mut builder, ty, raw, slot_addr);
-        } else if sz > 0 {
-            emit_memcpy(&mut builder, slot_addr, raw, sz);
-        }
-    }
-    // Zero-initialize non-parameter locals so drops on uninitialized/moved slots are safe.
-    for i in mir_func.param_count..locals.len() {
-        let sz = local_sizes[i];
-        if sz > 0 {
+    let shadow_prologue_blk = verify_memory.then(|| builder.create_block());
+    if let Some(sp_blk) = shadow_prologue_blk {
+        builder.ins().jump(sp_blk, &[]);
+    } else {
+        // Copy incoming arguments from `args_ptr` into local parameter stack slots.
+        for i in 0..mir_func.param_count {
+            let ty = &mir_func.locals[i].ty;
+            let sz = local_sizes[i];
             let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
-            emit_memzero(&mut builder, slot_addr, sz);
+            let raw = builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+            if is_direct_arg_type(ty) {
+                store_direct_value(&mut builder, ty, raw, slot_addr);
+            } else if sz > 0 {
+                emit_memcpy_raw(&mut builder, slot_addr, raw, sz);
+            }
+        }
+        // Zero-initialize non-parameter locals so drops on uninitialized/moved slots are safe.
+        for i in mir_func.param_count..locals.len() {
+            let sz = local_sizes[i];
+            if sz > 0 {
+                let slot_addr = builder.ins().stack_addr(ptr_ty, local_slots[i], 0);
+                emit_memzero_raw(&mut builder, slot_addr, sz);
+            }
         }
     }
 
@@ -275,7 +282,9 @@ pub(crate) fn compile_body(
         .get(mir_func.entry_block.index())
         .copied()
         .ok_or_else(|| format!("invalid entry block {:?} in `{}`", mir_func.entry_block, mir_func.name))?;
-    builder.ins().jump(entry_target, &[]);
+    if shadow_prologue_blk.is_none() {
+        builder.ins().jump(entry_target, &[]);
+    }
 
     let config = jit.target_config();
     let mut lowerer = FnLowerer {
@@ -297,11 +306,18 @@ pub(crate) fn compile_body(
         cap_type_globals,
         cap_call_idx: 0,
         alloc_type_ids,
+        verify_memory,
+        current_span: mir_func.span,
+        temp_slots: Vec::new(),
     };
 
     for (bi, bb) in mir_func.blocks.iter().enumerate() {
         let cl_bb = lowerer.mir_blocks[bi];
         lowerer.builder.switch_to_block(cl_bb);
+        if lowerer.verify_memory {
+            let bid_v = lowerer.builder.ins().iconst(types::I32, bi as i64);
+            let _ = lowerer.runtime_call(Helper::ShadowSetBlock, &[lowerer.ctx_ptr, bid_v])?;
+        }
         let mut terminated = false;
         for stmt in &bb.stmts {
             if lowerer.lower_stmt(stmt)? {
@@ -312,6 +328,10 @@ pub(crate) fn compile_body(
         if !terminated {
             lowerer.lower_terminator(&bb.terminator)?;
         }
+    }
+
+    if let Some(sp_blk) = shadow_prologue_blk {
+        lowerer.emit_shadow_prologue(sp_blk, args_ptr, edit_words, entry_target)?;
     }
 
     lowerer.builder.seal_all_blocks();
@@ -343,27 +363,230 @@ struct FnLowerer<'a, 'f> {
     cap_type_globals: Vec<cranelift_codegen::ir::GlobalValue>,
     cap_call_idx: usize,
     alloc_type_ids: HashMap<Type, u32>,
+    verify_memory: bool,
+    current_span: Span,
+    temp_slots: Vec<(StackSlot, u32)>,
 }
 
 impl<'a, 'f> FnLowerer<'a, 'f> {
+    fn type_align(&self, ty: &Type) -> u32 {
+        type_size_align_abi(self.module, ty).map_or(1, |(_, a)| a.max(1))
+    }
+
+    fn emit_shadow_check(
+        &mut self,
+        addr: ClValue,
+        size: u32,
+        align: u32,
+        mode: AccessMode,
+    ) -> Result<(), String> {
+        if !self.verify_memory || size == 0 {
+            return Ok(());
+        }
+        let sz_v = self.builder.ins().iconst(types::I32, i64::from(size));
+        let al_v = self.builder.ins().iconst(types::I32, i64::from(align.max(1)));
+        let md_v = self.builder.ins().iconst(types::I32, mode as i64);
+        let sf_v = self.builder.ins().iconst(types::I32, i64::from(self.current_span.file));
+        let ss_v = self.builder.ins().iconst(types::I32, i64::from(self.current_span.start));
+        let se_v = self.builder.ins().iconst(types::I32, i64::from(self.current_span.end));
+        let call = self.runtime_call(
+            Helper::ShadowCheckAccess,
+            &[self.ctx_ptr, addr, sz_v, al_v, md_v, sf_v, ss_v, se_v],
+        )?;
+        let status = self.builder.inst_results(call)[0];
+        self.emit_check_callee_status(status)?;
+        Ok(())
+    }
+
+    fn emit_shadow_check_off(
+        &mut self,
+        addr: ClValue,
+        off: i32,
+        size: u32,
+        align: u32,
+        mode: AccessMode,
+    ) -> Result<(), String> {
+        if !self.verify_memory || size == 0 {
+            return Ok(());
+        }
+        let target = if off == 0 {
+            addr
+        } else {
+            self.builder.ins().iadd_imm_s(addr, i64::from(off))
+        };
+        self.emit_shadow_check(target, size, align, mode)
+    }
+
+    fn emit_shadow_mark(
+        &mut self,
+        addr: ClValue,
+        size: u32,
+        action: SlotAction,
+    ) -> Result<(), String> {
+        if !self.verify_memory || size == 0 {
+            return Ok(());
+        }
+        let sz_v = self.builder.ins().iconst(types::I32, i64::from(size));
+        let act_v = self.builder.ins().iconst(types::I32, action as i64);
+        let _ = self.runtime_call(Helper::ShadowMarkSlot, &[self.ctx_ptr, addr, sz_v, act_v])?;
+        Ok(())
+    }
+
+    fn emit_memcpy(
+        &mut self,
+        dst: ClValue,
+        src: ClValue,
+        size: u32,
+        src_align: u32,
+        dst_align: u32,
+    ) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.emit_shadow_check(src, size, src_align, AccessMode::ReadInit)?;
+        self.emit_shadow_check(dst, size, dst_align, AccessMode::Write)?;
+        emit_memcpy_raw(&mut self.builder, dst, src, size);
+        Ok(())
+    }
+
+    fn emit_memzero(&mut self, dst: ClValue, size: u32, align: u32) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
+        self.emit_shadow_check(dst, size, align, AccessMode::Write)?;
+        emit_memzero_raw(&mut self.builder, dst, size);
+        Ok(())
+    }
+
+    fn emit_shadow_prologue(
+        &mut self,
+        sp_blk: Block,
+        args_ptr: ClValue,
+        edit_words: usize,
+        entry_target: Block,
+    ) -> Result<(), String> {
+        self.builder.switch_to_block(sp_blk);
+        self.current_span = self.func.span;
+        let fid_v = self.builder.ins().iconst(types::I32, i64::from(self.func.id.0));
+        let bid_v = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(self.func.entry_block.0));
+        let sf_v = self.builder.ins().iconst(types::I32, i64::from(self.func.span.file));
+        let ss_v = self.builder.ins().iconst(types::I32, i64::from(self.func.span.start));
+        let se_v = self.builder.ins().iconst(types::I32, i64::from(self.func.span.end));
+        let push_call = self.runtime_call(
+            Helper::ShadowFramePush,
+            &[self.ctx_ptr, fid_v, bid_v, sf_v, ss_v, se_v],
+        )?;
+        let push_status = self.builder.inst_results(push_call)[0];
+        let push_bad = self.builder.ins().icmp_imm_s(IntCC::NotEqual, push_status, 0);
+        let fail_blk = self.builder.create_block();
+        let reg_blk = self.builder.create_block();
+        self.builder.ins().brif(push_bad, fail_blk, &[], reg_blk, &[]);
+        self.builder.switch_to_block(fail_blk);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), self.saved_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
+        self.builder.ins().return_(&[push_status]);
+
+        self.builder.switch_to_block(reg_blk);
+        let align16 = self.builder.ins().iconst(types::I32, 16);
+        let mode_uninit = self.builder.ins().iconst(types::I32, 0);
+        let mode_ro = self.builder.ins().iconst(types::I32, 2);
+
+        let local_count = self.local_slots.len();
+        for i in 0..local_count {
+            let sz = self.local_sizes[i];
+            if sz == 0 {
+                continue;
+            }
+            let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
+            let sz_v = self.builder.ins().iconst(types::I32, i64::from(sz));
+            let _ = self.runtime_call(
+                Helper::ShadowRegisterSlot,
+                &[self.ctx_ptr, slot_addr, sz_v, align16, mode_uninit],
+            )?;
+        }
+        let temps = self.temp_slots.clone();
+        for (ss, sz) in temps {
+            let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
+            let sz_v = self.builder.ins().iconst(types::I32, i64::from(sz));
+            let _ = self.runtime_call(
+                Helper::ShadowRegisterSlot,
+                &[self.ctx_ptr, slot_addr, sz_v, align16, mode_uninit],
+            )?;
+        }
+        if let Some(base) = self.edit_base {
+            let sz_v = self.builder.ins().iconst(types::I32, (edit_words * 8) as i64);
+            let al8 = self.builder.ins().iconst(types::I32, 8);
+            let _ = self.runtime_call(
+                Helper::ShadowRegisterSlot,
+                &[self.ctx_ptr, base, sz_v, al8, mode_ro],
+            )?;
+        }
+
+        // Copy incoming parameters with full shadow verification, marking parameter slots initialized.
+        for i in 0..self.func.param_count {
+            let ty = self.func.locals[i].ty.clone();
+            let sz = self.local_sizes[i];
+            let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
+            self.emit_shadow_check_off(args_ptr, (i as i32) * 8, 8, 8, AccessMode::ReadInit)?;
+            let raw = self.builder.ins().load(types::I64, MemFlagsData::new(), args_ptr, (i as i32) * 8);
+            if is_direct_arg_type(&ty) {
+                if sz > 0 {
+                    let align = self.type_align(&ty);
+                    self.emit_shadow_check(slot_addr, sz, align, AccessMode::Write)?;
+                    store_direct_value(&mut self.builder, &ty, raw, slot_addr);
+                }
+            } else if sz > 0 {
+                let align = self.type_align(&ty);
+                self.emit_memcpy(slot_addr, raw, sz, align, align)?;
+            }
+        }
+        // Drop-safety zeroing for non-parameter locals intentionally leaves them uninitialized in shadow state.
+        for i in self.func.param_count..local_count {
+            let sz = self.local_sizes[i];
+            if sz > 0 {
+                let slot_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[i], 0);
+                emit_memzero_raw(&mut self.builder, slot_addr, sz);
+            }
+        }
+        self.builder.ins().jump(entry_target, &[]);
+        Ok(())
+    }
+
     fn temp_slot(&mut self, bytes: u32) -> (StackSlot, ClValue) {
+        let size = bytes.max(1);
         let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            bytes.max(1),
+            size,
             4,
         ));
+        if self.verify_memory {
+            self.temp_slots.push((ss, size));
+        }
         let addr = self.builder.ins().stack_addr(self.ptr_ty, ss, 0);
         (ss, addr)
     }
 
-    fn emit_return_code(&mut self, code: ClValue) {
+    fn emit_return_code(&mut self, code: ClValue) -> Result<(), String> {
         self.builder
             .ins()
             .store(MemFlagsData::new(), self.saved_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
-        self.builder.ins().return_(&[code]);
+        let ret_code = if self.verify_memory {
+            let call = self.runtime_call(Helper::ShadowFramePop, &[self.ctx_ptr])?;
+            let pop_status = self.builder.inst_results(call)[0];
+            let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 0);
+            self.builder.ins().select(is_ok, pop_status, code)
+        } else {
+            code
+        };
+        self.builder.ins().return_(&[ret_code]);
+        Ok(())
     }
 
-    fn emit_trap_now(&mut self, code: TrapCode, span: Span) {
+    fn emit_trap_now(&mut self, code: TrapCode, span: Span) -> Result<(), String> {
         let c = self.builder.ins().iconst(types::I32, code as i64);
         let f = self.builder.ins().iconst(types::I32, span.file as i64);
         let s = self.builder.ins().iconst(types::I32, span.start as i64);
@@ -372,19 +595,20 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         self.builder.ins().store(MemFlagsData::new(), s, self.ctx_ptr, CTX_TRAP_SPAN_START_OFF);
         self.builder.ins().store(MemFlagsData::new(), e, self.ctx_ptr, CTX_TRAP_SPAN_END_OFF);
         self.builder.ins().store(MemFlagsData::new(), c, self.ctx_ptr, CTX_TRAP_CODE_OFF);
-        self.emit_return_code(c);
+        self.emit_return_code(c)
     }
 
-    fn emit_trap_if(&mut self, cond: ClValue, code: TrapCode, span: Span) {
+    fn emit_trap_if(&mut self, cond: ClValue, code: TrapCode, span: Span) -> Result<(), String> {
         let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
         self.builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
         self.builder.switch_to_block(trap_blk);
-        self.emit_trap_now(code, span);
+        self.emit_trap_now(code, span)?;
         self.builder.switch_to_block(ok_blk);
+        Ok(())
     }
 
-    fn emit_check_status(&mut self, status: ClValue, span: Span) {
+    fn emit_check_status(&mut self, status: ClValue, span: Span) -> Result<(), String> {
         let is_err = self.builder.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let trap_blk = self.builder.create_block();
         let rec_blk = self.builder.create_block();
@@ -405,18 +629,20 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         self.builder.ins().store(MemFlagsData::new(), status, self.ctx_ptr, CTX_TRAP_CODE_OFF);
         self.builder.ins().jump(exit_blk, &[]);
         self.builder.switch_to_block(exit_blk);
-        self.emit_return_code(status);
+        self.emit_return_code(status)?;
         self.builder.switch_to_block(ok_blk);
+        Ok(())
     }
 
-    fn emit_check_callee_status(&mut self, status: ClValue) {
+    fn emit_check_callee_status(&mut self, status: ClValue) -> Result<(), String> {
         let is_err = self.builder.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
         self.builder.ins().brif(is_err, trap_blk, &[], ok_blk, &[]);
         self.builder.switch_to_block(trap_blk);
-        self.emit_return_code(status);
+        self.emit_return_code(status)?;
         self.builder.switch_to_block(ok_blk);
+        Ok(())
     }
 
     /// Computes address and MIR type of `place`, emitting bounds/tag/null-deref checks.
@@ -443,9 +669,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Ref { inner, .. } => *inner,
                         _ => return Err(format!("Deref on non-ref type {:?}", cur_ty)),
                     };
-                    let loaded = self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, 0);
+                    let loaded = self.load_ptr_checked(addr, 0)?;
                     let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, loaded, 0);
-                    self.emit_trap_if(is_null, TrapCode::StaleHandle, span);
+                    self.emit_trap_if(is_null, TrapCode::StaleHandle, span)?;
                     addr = loaded;
                     cur_ty = inner;
                     active_variant = None;
@@ -455,9 +681,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Enum(eid) => eid,
                         _ => return Err(format!("Downcast on non-enum {:?}", cur_ty)),
                     };
+                    self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;
                     let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                     let bad = self.builder.ins().icmp_imm_s(IntCC::NotEqual, tag, *v as i64);
-                    self.emit_trap_if(bad, TrapCode::InvalidEnumTag, span);
+                    self.emit_trap_if(bad, TrapCode::InvalidEnumTag, span)?;
                     let _ = eid;
                     active_variant = Some(*v);
                 }
@@ -495,7 +722,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
                         let len = vec_or_mat_len(&cur_ty);
                         if (*idx as usize) >= len {
-                            self.emit_trap_now(TrapCode::OutOfBounds, span);
+                            self.emit_trap_now(TrapCode::OutOfBounds, span)?;
                             let dead = self.builder.create_block();
                             self.builder.switch_to_block(dead);
                         } else if *idx > 0 {
@@ -511,7 +738,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     match cur_ty.clone() {
                         Type::Array(elem, len) => {
                             let oob = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, idx_val, len as i64);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span);
+                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
                             let stride = array_elem_stride(self.module, &elem).ok_or("array stride")?;
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
                             addr = self.builder.ins().iadd(addr, byte_off);
@@ -520,7 +747,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Slice { elem, .. } => {
                             let (base, len, stride) = self.validate_slice(addr, &elem, span)?;
                             let oob = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span);
+                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
                             // The complete byte range was checked before computing the offset.
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
                             addr = self.builder.ins().iadd(base, byte_off);
@@ -529,7 +756,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
                             let len = vec_or_mat_len(&cur_ty);
                             let oob = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, idx_val, len as i64);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span);
+                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, 4);
                             addr = self.builder.ins().iadd(addr, byte_off);
                             cur_ty = Type::F32;
@@ -543,6 +770,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         Ok((addr, cur_ty))
     }
 
+    fn load_ptr_checked(&mut self, addr: ClValue, off: i32) -> Result<ClValue, String> {
+        self.emit_shadow_check_off(addr, off, 8, 8, AccessMode::ReadInit)?;
+        Ok(self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, off))
+    }
+
     // HostArg owns the backing storage. These ABI checks establish bounds and
     // alignment, but cannot establish provenance for an arbitrary raw pointer.
     fn validate_slice(
@@ -551,11 +783,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         elem: &Type,
         span: Span,
     ) -> Result<(ClValue, ClValue, u32), String> {
+        self.emit_shadow_check_off(addr, NATIVE_SLICE_LEN_OFF as i32, 8, 8, AccessMode::ReadInit)?;
         let len = self.builder.ins().load(
             types::I64, MemFlagsData::new(), addr, NATIVE_SLICE_LEN_OFF as i32,
         );
         let oversized = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, len, u32::MAX as i64);
-        self.emit_trap_if(oversized, TrapCode::IntegerOverflow, span);
+        self.emit_trap_if(oversized, TrapCode::IntegerOverflow, span)?;
+        self.emit_shadow_check_off(addr, NATIVE_SLICE_PTR_OFF as i32, 8, 8, AccessMode::ReadInit)?;
         let base = self.builder.ins().load(
             self.ptr_ty, MemFlagsData::new(), addr, NATIVE_SLICE_PTR_OFF as i32,
         );
@@ -564,22 +798,22 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             let limit = i64::MAX / i64::from(stride);
             if limit < i64::from(u32::MAX) {
                 let too_big = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, len, limit);
-                self.emit_trap_if(too_big, TrapCode::OutOfBounds, span);
+                self.emit_trap_if(too_big, TrapCode::OutOfBounds, span)?;
             }
             let bytes = self.builder.ins().imul_imm_s(len, i64::from(stride));
             let (_, wraps) = self.builder.ins().uadd_overflow(base, bytes);
-            self.emit_trap_if(wraps, TrapCode::OutOfBounds, span);
+            self.emit_trap_if(wraps, TrapCode::OutOfBounds, span)?;
             let nonempty = self.builder.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
             let null = self.builder.ins().icmp_imm_s(IntCC::Equal, base, 0);
             let invalid = self.builder.ins().band(nonempty, null);
-            self.emit_trap_if(invalid, TrapCode::OutOfBounds, span);
+            self.emit_trap_if(invalid, TrapCode::OutOfBounds, span)?;
             let (_, align) = type_size_align_abi(self.module, elem).ok_or("slice alignment")?;
             if align > 1 {
                 let mask = self.builder.ins().iconst(self.ptr_ty, i64::from(align - 1));
                 let bits = self.builder.ins().band(base, mask);
                 let misaligned = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
                 let invalid = self.builder.ins().band(nonempty, misaligned);
-                self.emit_trap_if(invalid, TrapCode::Alignment, span);
+                self.emit_trap_if(invalid, TrapCode::Alignment, span)?;
             }
         }
         Ok((base, len, stride))
@@ -596,28 +830,39 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[idx_local.index()], 0);
         match ty {
             Type::U32 => {
+                self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;
                 let v = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 Ok(self.builder.ins().uextend(types::I64, v))
             }
-            Type::U64 => Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0)),
+            Type::U64 => {
+                self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
+                Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0))
+            }
             Type::I32 => {
+                self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;
                 let v = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_trap_if(neg, TrapCode::OutOfBounds, span);
+                self.emit_trap_if(neg, TrapCode::OutOfBounds, span)?;
                 Ok(self.builder.ins().sextend(types::I64, v))
             }
             Type::I64 => {
+                self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
                 let v = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                 let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_trap_if(neg, TrapCode::OutOfBounds, span);
+                self.emit_trap_if(neg, TrapCode::OutOfBounds, span)?;
                 Ok(v)
             }
             _ => Err(format!("invalid index local type {:?}", ty)),
         }
     }
 
-    fn load_scalar(&mut self, addr: ClValue, ty: &Type) -> ClValue {
-        match ty {
+    fn load_scalar(&mut self, addr: ClValue, ty: &Type) -> Result<ClValue, String> {
+        if !matches!(ty, Type::Unit) {
+            if let Some((sz, align)) = type_size_align_abi(self.module, ty) {
+                self.emit_shadow_check(addr, sz, align, AccessMode::ReadInit)?;
+            }
+        }
+        Ok(match ty {
             Type::Unit => self.builder.ins().iconst(types::I64, 0),
             Type::Bool => self.builder.ins().load(types::I8, MemFlagsData::new(), addr, 0),
             Type::I32 | Type::U32 => self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0),
@@ -628,10 +873,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Type::F32 => self.builder.ins().load(types::F32, MemFlagsData::new(), addr, 0),
             Type::F64 => self.builder.ins().load(types::F64, MemFlagsData::new(), addr, 0),
             _ => addr,
-        }
+        })
     }
 
-    fn store_scalar(&mut self, addr: ClValue, ty: &Type, val: ClValue) {
+    fn store_scalar(&mut self, addr: ClValue, ty: &Type, val: ClValue) -> Result<(), String> {
         match ty {
             Type::Unit => {}
             Type::Bool
@@ -645,10 +890,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             | Type::Func(_)
             | Type::Table(_)
             | Type::Columns(_) => {
+                if let Some((sz, align)) = type_size_align_abi(self.module, ty) {
+                    self.emit_shadow_check(addr, sz, align, AccessMode::Write)?;
+                }
                 self.builder.ins().store(MemFlagsData::new(), val, addr, 0);
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// Evaluates `op` and writes its ABI bytes into `dst_addr`, returning its MIR type.
@@ -656,10 +905,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         match op {
             Operand::Const(c) => {
                 let ty = c.ty();
+                if let Some((sz, align)) = type_size_align_abi(self.module, &ty) {
+                    self.emit_shadow_check(dst_addr, sz, align, AccessMode::Write)?;
+                }
                 write_const_ir(&mut self.builder, c, dst_addr);
                 Ok(ty)
             }
             Operand::FuncRef(fid) => {
+                self.emit_shadow_check(dst_addr, 8, 8, AccessMode::Write)?;
                 let v = self.builder.ins().iconst(types::I64, fid.0 as i64);
                 self.builder.ins().store(MemFlagsData::new(), v, dst_addr, 0);
                 let sig = self
@@ -676,12 +929,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Operand::Copy(p) | Operand::Move(p) => {
                 let (src_addr, ty) = self.compute_place_addr(p, span)?;
-                let sz = type_size_abi(self.module, &ty)?;
+                let (sz, align) = type_size_align_abi(self.module, &ty)
+                    .ok_or_else(|| format!("cannot compute ABI size for type {:?}", ty))?;
                 if sz > 0 {
-                    emit_memcpy(&mut self.builder, dst_addr, src_addr, sz);
+                    self.emit_memcpy(dst_addr, src_addr, sz, align, align)?;
                 }
                 if matches!(op, Operand::Move(_)) {
                     self.emit_zero_moved_at(src_addr, &ty)?;
+                    if sz > 0 {
+                        self.emit_shadow_mark(src_addr, sz, SlotAction::MarkUninit)?;
+                    }
                 }
                 Ok(ty)
             }
@@ -711,9 +968,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Operand::Copy(p) | Operand::Move(p) => {
                 let (addr, ty) = self.compute_place_addr(p, span)?;
-                let v = self.load_scalar(addr, &ty);
+                let v = self.load_scalar(addr, &ty)?;
                 if matches!(op, Operand::Move(_)) {
                     self.emit_zero_moved_at(addr, &ty)?;
+                    if let Some((sz, _)) = type_size_align_abi(self.module, &ty) {
+                        if sz > 0 {
+                            self.emit_shadow_mark(addr, sz, SlotAction::MarkUninit)?;
+                        }
+                    }
                 }
                 Ok((v, ty))
             }
@@ -736,12 +998,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         if matches!(ty, Type::Ref { mutable: true, .. }) {
             let zero = self.builder.ins().iconst(types::I64, 0);
             if let Some(span) = drop_span {
+                self.emit_shadow_check(addr, 8, 8, AccessMode::ReadDropSentinel)?;
                 let ptr_val = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                 let call = self.runtime_call(Helper::DropHeapPtr, &[self.ctx_ptr, ptr_val])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
             } else {
+                self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
             }
             return Ok(());
@@ -753,24 +1018,30 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Type::Table(_) => {
                 let zero = self.builder.ins().iconst(types::I64, 0);
                 if let Some(span) = drop_span {
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::ReadDropSentinel)?;
                     let h = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                     let call = self.runtime_call(Helper::DropTable, &[self.ctx_ptr, h])?;
                     let status = self.builder.inst_results(call)[0];
-                    self.emit_check_status(status, span);
+                    self.emit_check_status(status, span)?;
                 } else {
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                 }
             }
             Type::Columns(_) => {
                 let zero = self.builder.ins().iconst(types::I64, 0);
                 if let Some(span) = drop_span {
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::ReadDropSentinel)?;
                     let h = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                     let call = self.runtime_call(Helper::DropColumns, &[self.ctx_ptr, h])?;
                     let status = self.builder.inst_results(call)[0];
-                    self.emit_check_status(status, span);
+                    self.emit_check_status(status, span)?;
                 } else {
+                    self.emit_shadow_check(addr, 8, 8, AccessMode::Write)?;
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                 }
             }
@@ -829,6 +1100,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 ) else {
                     return Ok(());
                 };
+                self.emit_shadow_check(addr, 4, 4, AccessMode::ReadDropSentinel)?;
                 let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                 let tag64 = self.builder.ins().uextend(types::I64, tag);
                 let done_blk = self.builder.create_block();
@@ -863,36 +1135,43 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     fn lower_stmt(&mut self, stmt: &Statement) -> Result<bool, String> {
         match stmt {
             Statement::Nop { .. } => Ok(false),
-            Statement::StorageLive { local, .. } => {
+            Statement::StorageLive { local, span } => {
+                self.current_span = *span;
                 let sz = self.local_sizes[local.index()];
                 if sz > 0 {
                     let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
-                    emit_memzero(&mut self.builder, addr, sz);
+                    emit_memzero_raw(&mut self.builder, addr, sz);
+                    self.emit_shadow_mark(addr, sz, SlotAction::MarkUninit)?;
                 }
                 Ok(false)
             }
             Statement::StorageDead { local, span } => {
+                self.current_span = *span;
                 let ty = self.func.locals[local.index()].ty.clone();
                 let addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[local.index()], 0);
                 self.emit_drop_at(addr, &ty, *span)?;
                 let sz = self.local_sizes[local.index()];
                 if sz > 0 {
-                    emit_memzero(&mut self.builder, addr, sz);
+                    emit_memzero_raw(&mut self.builder, addr, sz);
+                    self.emit_shadow_mark(addr, sz, SlotAction::Dead)?;
                 }
                 Ok(false)
             }
             Statement::Drop { place, span } => {
+                self.current_span = *span;
                 let (addr, ty) = self.compute_place_addr(place, *span)?;
                 self.emit_drop_at(addr, &ty, *span)?;
                 Ok(false)
             }
             Statement::Assert { cond, code, span } => {
+                self.current_span = *span;
                 let (c, _) = self.eval_operand_scalar(cond, *span)?;
                 let is_false = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
-                self.emit_trap_if(is_false, *code, *span);
+                self.emit_trap_if(is_false, *code, *span)?;
                 Ok(false)
             }
             Statement::Assign { place, rvalue, span } => {
+                self.current_span = *span;
                 let dst_ty = place_ty(self.module, self.func, place)?;
                 // Scalar expressions consume their inputs before the single store.
                 // Projected destinations must still be checked after evaluating the RHS.
@@ -905,9 +1184,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (_, tmp_addr) = self.temp_slot(dst_sz);
                 self.eval_rvalue_into(rvalue, tmp_addr, &dst_ty, *span)?;
                 let (dst_addr, _) = self.compute_place_addr(place, *span)?;
-                let actual_sz = type_size_abi(self.module, &dst_ty)?;
+                let (actual_sz, align) = type_size_align_abi(self.module, &dst_ty)
+                    .ok_or_else(|| format!("cannot compute ABI size for type {:?}", dst_ty))?;
                 if actual_sz > 0 {
-                    emit_memcpy(&mut self.builder, dst_addr, tmp_addr, actual_sz);
+                    self.emit_memcpy(dst_addr, tmp_addr, actual_sz, align, align)?;
                 }
                 Ok(false)
             }
@@ -921,7 +1201,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, gid_val, tmp_addr, sz_val],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TableReserve { table, additional, span } => {
@@ -932,7 +1212,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, add_val],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TableSet { table, handle, value, span } => {
@@ -945,7 +1225,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, h_addr, v_addr, v_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TableSetAt { table, dense_index, value, span } => {
@@ -958,7 +1238,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, idx_val, v_addr, v_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TableRemove { table, handle, dst, span } => {
@@ -978,7 +1258,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, cb_id, extra_ptr, extra_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TablePairMut { table, handle_a, handle_b, callback, extra_args, span } => {
@@ -992,7 +1272,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, ha_addr, hb_addr, cb_id, extra_ptr, extra_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::TableForEachPairMut { table, callback, extra_args, span } => {
@@ -1004,7 +1284,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tbl_handle, cb_id, extra_ptr, extra_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsReserve { columns, additional, span } => {
@@ -1012,14 +1292,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (add_v, _) = self.eval_operand_scalar(additional, *span)?;
                 let call = self.runtime_call(Helper::ColumnsReserve, &[self.ctx_ptr, ch, add_v])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsClear { columns, span } => {
                 let ch = self.load_columns_handle(columns, *span)?;
                 let call = self.runtime_call(Helper::ColumnsClear, &[self.ctx_ptr, ch])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsPush { columns, value, span } => {
@@ -1029,7 +1309,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let vlen = self.builder.ins().iconst(types::I32, vsz as i64);
                 let call = self.runtime_call(Helper::ColumnsPush, &[self.ctx_ptr, ch, vaddr, vlen])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsSetAt { columns, index, value, span } => {
@@ -1040,7 +1320,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let vlen = self.builder.ins().iconst(types::I32, vsz as i64);
                 let call = self.runtime_call(Helper::ColumnsSetAt, &[self.ctx_ptr, ch, idx_v, vaddr, vlen])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsPop { columns, dst, span } => {
@@ -1048,7 +1328,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (out_ptr, out_len) = self.columns_removed_dst(dst.as_ref(), *span)?;
                 let call = self.runtime_call(Helper::ColumnsPop, &[self.ctx_ptr, ch, out_ptr, out_len])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsRemove { columns, index, dst, span }
@@ -1063,7 +1343,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 };
                 let call = self.runtime_call(helper, &[self.ctx_ptr, ch, idx_v, out_ptr, out_len])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::ColumnsRetainMut { columns, callback, extra_args, span } => {
@@ -1075,10 +1355,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, ch, cb_id, extra_ptr, extra_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
                 Ok(false)
             }
             Statement::CapabilityCall { cap, method, args, dst, span } => {
+                self.current_span = *span;
                 let cap_gv = self.ro_globals[cap];
                 let cap_ptr = self.builder.ins().symbol_value(self.ptr_ty, cap_gv);
                 let cap_len = self.builder.ins().iconst(types::I32, cap.len() as i64);
@@ -1093,13 +1374,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (ret_type_idx, out_ptr, out_len, dst_info) = if let Some(d) = dst {
                     let dty = place_ty(self.module, self.func, d)?;
                     let tid = *self.alloc_type_ids.get(&dty).ok_or("missing cap ret type id")?;
-                    let sz = type_size_abi(self.module, &dty)?;
+                    let (sz, align) = type_size_align_abi(self.module, &dty)
+                        .ok_or_else(|| format!("cannot compute ABI size for type {:?}", dty))?;
                     let (_, tmp) = self.temp_slot(sz.max(1));
                     (
                         self.builder.ins().iconst(types::I32, tid as i64),
                         tmp,
                         self.builder.ins().iconst(types::I32, sz as i64),
-                        Some((d.clone(), dty, tmp, sz)),
+                        Some((d.clone(), tmp, sz, align)),
                     )
                 } else {
                     (
@@ -1127,12 +1409,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     ],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, *span);
+                self.emit_check_status(status, *span)?;
 
-                if let Some((d, _, tmp, sz)) = dst_info {
+                if let Some((d, tmp, sz, align)) = dst_info {
                     let (dst_addr, _) = self.compute_place_addr(&d, *span)?;
                     if sz > 0 {
-                        emit_memcpy(&mut self.builder, dst_addr, tmp, sz);
+                        self.emit_memcpy(dst_addr, tmp, sz, align, align)?;
                     }
                 }
                 Ok(false)
@@ -1158,10 +1440,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         };
         let call = self.runtime_call(func_ref, &[self.ctx_ptr, tbl_handle, h_addr, out_bool])?;
         let status = self.builder.inst_results(call)[0];
-        self.emit_check_status(status, span);
+        self.emit_check_status(status, span)?;
         if let Some(d) = dst {
             let (dst_addr, _) = self.compute_place_addr(d, span)?;
+            self.emit_shadow_check(out_bool, 1, 1, AccessMode::ReadInit)?;
             let b = self.builder.ins().load(types::I8, MemFlagsData::new(), out_bool, 0);
+            self.emit_shadow_check(dst_addr, 1, 1, AccessMode::Write)?;
             self.builder.ins().store(MemFlagsData::new(), b, dst_addr, 0);
         }
         Ok(())
@@ -1172,6 +1456,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         if !matches!(ty, Type::Table(_)) {
             return Err(format!("expected Table place, got {:?}", ty));
         }
+        self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
         Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0))
     }
 
@@ -1180,6 +1465,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
         if !matches!(ty, Type::Columns(_)) {
             return Err(format!("expected Columns place, got {:?}", ty));
         }
+        self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
         Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0))
     }
 
@@ -1212,6 +1498,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (tmp_addr, _) = self.eval_operand_temp(arg, span)?;
                 tmp_addr
             };
+            self.emit_shadow_check_off(buf_addr, (i as i32) * 8, 8, 8, AccessMode::Write)?;
             self.builder
                 .ins()
                 .store(MemFlagsData::new(), slot_val, buf_addr, (i as i32) * 8);
@@ -1256,13 +1543,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 Ok(())
             }
             Terminator::Call { callee, args, dst, next, span } => {
+                self.current_span = *span;
                 let (fid_val, _) = self.eval_operand_scalar(callee, *span)?;
                 let (args_ptr, _) = self.pack_args_buf(args, *span)?;
                 let (ret_addr, dst_info) = if let Some(d) = dst {
                     let dty = place_ty(self.module, self.func, d)?;
-                    let sz = type_size_abi(self.module, &dty)?;
+                    let (sz, align) = type_size_align_abi(self.module, &dty)
+                        .ok_or_else(|| format!("cannot compute ABI size for type {:?}", dty))?;
                     let (_, tmp) = self.temp_slot(sz.max(1));
-                    (tmp, Some((d.clone(), sz)))
+                    (tmp, Some((d.clone(), sz, align)))
                 } else {
                     (self.builder.ins().iconst(self.ptr_ty, 0), None)
                 };
@@ -1276,7 +1565,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     .builder
                     .ins()
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, fid_val, disp_len);
-                self.emit_trap_if(oob, TrapCode::Panic, *span);
+                self.emit_trap_if(oob, TrapCode::Panic, *span)?;
 
                 let disp_ptr = self
                     .builder
@@ -1289,7 +1578,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     .ins()
                     .load(self.ptr_ty, MemFlagsData::new(), slot_ptr, 0);
                 let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, code_ptr, 0);
-                self.emit_trap_if(is_null, TrapCode::Panic, *span);
+                self.emit_trap_if(is_null, TrapCode::Panic, *span)?;
 
                 let call = self.builder.ins().call_indirect(
                     self.indirect_sig_ref,
@@ -1297,19 +1586,21 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, args_ptr, ret_addr],
                 );
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_callee_status(status);
+                self.emit_check_callee_status(status)?;
 
-                if let Some((d, sz)) = dst_info {
+                if let Some((d, sz, align)) = dst_info {
                     let (dst_addr, _) = self.compute_place_addr(&d, *span)?;
                     if sz > 0 {
-                        emit_memcpy(&mut self.builder, dst_addr, ret_addr, sz);
+                        self.emit_memcpy(dst_addr, ret_addr, sz, align, align)?;
                     }
                 }
                 self.builder.ins().jump(self.mir_blocks[next.index()], &[]);
                 Ok(())
             }
             Terminator::Return { value, span } => {
-                let sz = type_size_abi(self.module, &self.func.ret_ty)?;
+                self.current_span = *span;
+                let (sz, align) = type_size_align_abi(self.module, &self.func.ret_ty)
+                    .ok_or_else(|| format!("cannot compute ABI size for type {:?}", self.func.ret_ty))?;
                 let (tmp_addr, _) = self.eval_operand_temp(value, *span)?;
                 if sz > 0 {
                     let non_null = self.builder.ins().icmp_imm_s(IntCC::NotEqual, self.ret_ptr, 0);
@@ -1317,20 +1608,22 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     let done_blk = self.builder.create_block();
                     self.builder.ins().brif(non_null, copy_blk, &[], done_blk, &[]);
                     self.builder.switch_to_block(copy_blk);
-                    emit_memcpy(&mut self.builder, self.ret_ptr, tmp_addr, sz);
+                    self.emit_memcpy(self.ret_ptr, tmp_addr, sz, align, 1)?;
                     self.builder.ins().jump(done_blk, &[]);
                     self.builder.switch_to_block(done_blk);
                 }
                 let ok_code = self.builder.ins().iconst(types::I32, 0);
-                self.emit_return_code(ok_code);
+                self.emit_return_code(ok_code)?;
                 Ok(())
             }
             Terminator::Trap { code, span } => {
-                self.emit_trap_now(*code, *span);
+                self.current_span = *span;
+                self.emit_trap_now(*code, *span)?;
                 Ok(())
             }
             Terminator::Unreachable { span } => {
-                self.emit_trap_now(TrapCode::Unreachable, *span);
+                self.current_span = *span;
+                self.emit_trap_now(TrapCode::Unreachable, *span)?;
                 Ok(())
             }
         }
@@ -1353,6 +1646,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 if matches!(dst_ty, Type::Slice { .. }) {
                     match src_ty {
                         Type::Array(_, n) => {
+                            self.emit_shadow_check(dst_addr, NATIVE_SLICE_SIZE, 8, AccessMode::Write)?;
                             self.builder.ins().store(
                                 MemFlagsData::new(),
                                 addr,
@@ -1368,9 +1662,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             );
                         }
                         Type::Slice { .. } => {
-                            emit_memcpy(&mut self.builder, dst_addr, addr, NATIVE_SLICE_SIZE);
+                            self.emit_memcpy(dst_addr, addr, NATIVE_SLICE_SIZE, 8, 8)?;
                         }
                         _ => {
+                            self.emit_shadow_check(dst_addr, NATIVE_SLICE_SIZE, 8, AccessMode::Write)?;
                             self.builder.ins().store(
                                 MemFlagsData::new(),
                                 addr,
@@ -1387,6 +1682,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         }
                     }
                 } else {
+                    self.emit_shadow_check(dst_addr, 8, 8, AccessMode::Write)?;
                     self.builder.ins().store(MemFlagsData::new(), addr, dst_addr, 0);
                 }
                 Ok(())
@@ -1395,7 +1691,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Rvalue::UnaryOp { op, operand } => self.eval_unop_into(*op, operand, dst_addr, span),
             Rvalue::Cast { kind, operand } => {
                 let v = self.eval_cast(*kind, operand, span)?;
-                self.store_scalar(dst_addr, dst_ty, v);
+                self.store_scalar(dst_addr, dst_ty, v)?;
                 Ok(())
             }
             Rvalue::Aggregate { kind, operands } => {
@@ -1403,13 +1699,16 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             Rvalue::EnumTag(place) => {
                 let (addr, _) = self.compute_place_addr(place, span)?;
+                self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;
                 let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+                self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), tag, dst_addr, 0);
                 Ok(())
             }
             Rvalue::StaticBytes(bytes) => {
                 let ptr = self.builder.ins().symbol_value(self.ptr_ty, self.literal_globals[bytes]);
                 let len = self.builder.ins().iconst(types::I64, bytes.len() as i64);
+                self.emit_shadow_check(dst_addr, NATIVE_SLICE_SIZE, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
                 self.builder.ins().store(MemFlagsData::new(), len, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
                 Ok(())
@@ -1430,10 +1729,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let reversed = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, lo, hi);
                 let past_end = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, hi, len);
                 let invalid = self.builder.ins().bor(reversed, past_end);
-                self.emit_trap_if(invalid, TrapCode::OutOfBounds, span);
+                self.emit_trap_if(invalid, TrapCode::OutOfBounds, span)?;
                 let offset = self.builder.ins().imul_imm_s(lo, i64::from(stride));
                 let ptr = self.builder.ins().iadd(base, offset);
                 let count = self.builder.ins().isub(hi, lo);
+                self.emit_shadow_check(dst_addr, NATIVE_SLICE_SIZE, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
                 self.builder.ins().store(MemFlagsData::new(), count, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
                 Ok(())
@@ -1443,28 +1743,35 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 match ty {
                     Type::Array(_, n) => {
                         let v = self.builder.ins().iconst(types::I32, n as i64);
+                        self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                         self.builder.ins().store(MemFlagsData::new(), v, dst_addr, 0);
                     }
                     Type::Slice { elem, .. } => {
                         let (_, len64, _) = self.validate_slice(addr, &elem, span)?;
                         let len32 = self.builder.ins().ireduce(types::I32, len64);
+                        self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                         self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
                     }
                     Type::Table(_) => {
+                        self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
                         let th = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                         let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
                         let status = self.builder.inst_results(call)[0];
-                        self.emit_check_status(status, span);
+                        self.emit_check_status(status, span)?;
                     }
                     Type::Columns(_) => {
+                        self.emit_shadow_check(addr, 8, 8, AccessMode::ReadInit)?;
                         let ch = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                         let call = self.runtime_call(Helper::ColumnsLen, &[self.ctx_ptr, ch, dst_addr])?;
                         let status = self.builder.inst_results(call)[0];
-                        self.emit_check_status(status, span);
+                        self.emit_check_status(status, span)?;
                     }
                     Type::ColumnsView { fields, .. } => {
-                        let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, (fields.len() * 8) as i32);
+                        let off = (fields.len() * 8) as i32;
+                        self.emit_shadow_check_off(addr, off, 8, 8, AccessMode::ReadInit)?;
+                        let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, off);
                         let len32 = self.builder.ins().ireduce(types::I32, len64);
+                        self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                         self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
                     }
                     _ => return Err(format!("Len on unsupported type {:?}", ty)),
@@ -1480,11 +1787,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, gid_val, dst_addr, sz_val],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableNew { table_id, capacity } => {
-                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                self.emit_memzero(dst_addr, type_size_abi(self.module, dst_ty)?, 8)?;
                 let (cap_val, _) = self.eval_operand_scalar(capacity, span)?;
                 let tid_val = self.builder.ins().iconst(types::I32, table_id.0 as i64);
                 let call = self.runtime_call(
@@ -1492,21 +1799,21 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tid_val, cap_val, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::BufferView { table, .. } => {
                 let th = self.load_table_handle(table, span)?;
                 let call = self.runtime_call(Helper::BufferView, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableLen { table } => {
                 let th = self.load_table_handle(table, span)?;
                 let call = self.runtime_call(Helper::TableLen, &[self.ctx_ptr, th, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableContains { table, handle } => {
@@ -1514,7 +1821,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (h_addr, _) = self.eval_operand_temp(handle, span)?;
                 let call = self.runtime_call(Helper::TableContains, &[self.ctx_ptr, th, h_addr, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableInsert { table, value } => {
@@ -1526,7 +1833,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, v_addr, v_len, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableTryInsert { table, value, result_enum } => {
@@ -1540,7 +1847,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, v_addr, v_len, eid, dst_addr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableGet { table, handle } => {
@@ -1552,7 +1859,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, h_addr, dst_addr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableGetMut { table, handle } => {
@@ -1563,7 +1870,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, h_addr, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableGetAt { table, dense_index } => {
@@ -1575,7 +1882,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, idx_val, dst_addr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::TableHandleAt { table, dense_index } => {
@@ -1586,11 +1893,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, th, idx_val, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsNew { elem_type, capacity } => {
-                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                self.emit_memzero(dst_addr, type_size_abi(self.module, dst_ty)?, 8)?;
                 let (cap_val, _) = self.eval_operand_scalar(capacity, span)?;
                 let etid_val = self.builder.ins().iconst(types::I32, elem_type.0 as i64);
                 let call = self.runtime_call(
@@ -1598,21 +1905,21 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, etid_val, cap_val, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsLen { columns } => {
                 let ch = self.load_columns_handle(columns, span)?;
                 let call = self.runtime_call(Helper::ColumnsLen, &[self.ctx_ptr, ch, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsCap { columns } => {
                 let ch = self.load_columns_handle(columns, span)?;
                 let call = self.runtime_call(Helper::ColumnsCap, &[self.ctx_ptr, ch, dst_addr])?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsTryPush { columns, value, result_enum } => {
@@ -1628,7 +1935,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, ch, vaddr, vlen, eid, dst_addr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsGetAt { columns, index } => {
@@ -1641,12 +1948,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, ch, idx_val, dst_addr, out_len],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsProject { columns, fields, mutable } => {
                 let ch = self.load_columns_handle(columns, span)?;
                 let (_, fbuf) = self.temp_slot((fields.len() as u32).max(1) * 4);
+                if !fields.is_empty() {
+                    self.emit_shadow_check(fbuf, (fields.len() * 4) as u32, 4, AccessMode::Write)?;
+                }
                 for (i, &fi) in fields.iter().enumerate() {
                     let v = self.builder.ins().iconst(types::I32, fi as i64);
                     self.builder.ins().store(MemFlagsData::new(), v, fbuf, (i * 4) as i32);
@@ -1658,7 +1968,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, ch, fbuf, flen, mut_v, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsViewLen { view } => {
@@ -1666,8 +1976,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let Type::ColumnsView { fields, .. } = vty else {
                     return Err(format!("ColumnsViewLen expects ColumnsView, got {:?}", vty));
                 };
-                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (fields.len() * 8) as i32);
+                let off = (fields.len() * 8) as i32;
+                self.emit_shadow_check_off(vaddr, off, 8, 8, AccessMode::ReadInit)?;
+                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, off);
                 let len32 = self.builder.ins().ireduce(types::I32, len64);
+                self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
                 Ok(())
             }
@@ -1676,31 +1989,40 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let Type::ColumnsView { fields, .. } = vty else {
                     return Err(format!("ColumnsViewField expects ColumnsView, got {:?}", vty));
                 };
-                let col_ptr = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (*field_pos as usize * 8) as i32);
-                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (fields.len() * 8) as i32);
+                let col_off = (*field_pos as usize * 8) as i32;
+                let len_off = (fields.len() * 8) as i32;
+                self.emit_shadow_check_off(vaddr, col_off, 8, 8, AccessMode::ReadInit)?;
+                let col_ptr = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, col_off);
+                self.emit_shadow_check_off(vaddr, len_off, 8, 8, AccessMode::ReadInit)?;
+                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, len_off);
+                self.emit_shadow_check(dst_addr, NATIVE_SLICE_SIZE, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), col_ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
                 self.builder.ins().store(MemFlagsData::new(), len64, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
                 Ok(())
             }
             Rvalue::TableIntoColumns { table } => {
-                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                self.emit_memzero(dst_addr, type_size_abi(self.module, dst_ty)?, 8)?;
                 let (taddr, _) = self.compute_place_addr(table, span)?;
+                self.emit_shadow_check(taddr, 8, 8, AccessMode::ReadInit)?;
                 let th = self.builder.ins().load(types::I64, MemFlagsData::new(), taddr, 0);
                 let zero = self.builder.ins().iconst(types::I64, 0);
+                self.emit_shadow_check(taddr, 8, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), zero, taddr, 0);
                 let call = self.runtime_call(
                     Helper::TableIntoColumns,
                     &[self.ctx_ptr, th, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::ColumnsIntoTable { columns, table_id } => {
-                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                self.emit_memzero(dst_addr, type_size_abi(self.module, dst_ty)?, 8)?;
                 let (caddr, _) = self.compute_place_addr(columns, span)?;
+                self.emit_shadow_check(caddr, 8, 8, AccessMode::ReadInit)?;
                 let ch = self.builder.ins().load(types::I64, MemFlagsData::new(), caddr, 0);
                 let zero = self.builder.ins().iconst(types::I64, 0);
+                self.emit_shadow_check(caddr, 8, 8, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), zero, caddr, 0);
                 let tid = self.builder.ins().iconst(types::I32, table_id.0 as i64);
                 let call = self.runtime_call(
@@ -1708,7 +2030,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, ch, tid, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
             Rvalue::Alloc { ty, count } => {
@@ -1720,7 +2042,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     &[self.ctx_ptr, tid_val, cnt_val, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
-                self.emit_check_status(status, span);
+                self.emit_check_status(status, span)?;
                 Ok(())
             }
         }
@@ -1735,9 +2057,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     ) -> Result<(), String> {
         match kind {
             AggregateKind::Struct(sid) => {
-                let sz = type_size_abi(self.module, &Type::Struct(*sid))?;
+                let (sz, align) = type_size_align_abi(self.module, &Type::Struct(*sid))
+                    .ok_or("invalid struct layout")?;
                 if sz > 0 {
-                    emit_memzero(&mut self.builder, dst_addr, sz);
+                    self.emit_memzero(dst_addr, sz, align)?;
                 }
                 for (i, op) in operands.iter().enumerate() {
                     let (off, fty) = struct_field_offset(self.module, *sid, i as u32)
@@ -1756,7 +2079,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             AggregateKind::Enum { enum_id, variant } => {
                 let elay = compute_enum_layout(self.module, *enum_id).ok_or("enum layout")?;
-                emit_memzero(&mut self.builder, dst_addr, elay.size);
+                self.emit_memzero(dst_addr, elay.size, elay.align)?;
                 let tag = self.builder.ins().iconst(types::I32, *variant as i64);
                 self.builder.ins().store(MemFlagsData::new(), tag, dst_addr, 0);
                 let vlay = elay.variants.get(*variant as usize).ok_or("enum variant layout")?;
@@ -1784,9 +2107,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 for op in operands {
                     elem_tys.push(operand_type(self.module, self.func, op)?);
                 }
-                let sz = type_size_abi(self.module, &Type::Tuple(elem_tys.clone()))?;
+                let (sz, align) = type_size_align_abi(self.module, &Type::Tuple(elem_tys.clone()))
+                    .ok_or("invalid tuple layout")?;
                 if sz > 0 {
-                    emit_memzero(&mut self.builder, dst_addr, sz);
+                    self.emit_memzero(dst_addr, sz, align)?;
                 }
                 for (i, op) in operands.iter().enumerate() {
                     let (off, ety) = tuple_field_offset(self.module, &elem_tys, i as u32)
@@ -1805,10 +2129,11 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             AggregateKind::Array(elem_ty) => {
                 let stride = array_elem_stride(self.module, elem_ty).ok_or("array stride")?;
-                let esz = type_size_abi(self.module, elem_ty)?;
+                let (esz, ealign) = type_size_align_abi(self.module, elem_ty)
+                    .ok_or("invalid array elem layout")?;
                 let total = stride * (operands.len() as u32);
                 if total > 0 {
-                    emit_memzero(&mut self.builder, dst_addr, total);
+                    self.emit_memzero(dst_addr, total, ealign)?;
                 }
                 if esz > 0 {
                     for (i, op) in operands.iter().enumerate() {
@@ -1826,6 +2151,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             | AggregateKind::Vec3
             | AggregateKind::Vec4
             | AggregateKind::Mat4 => {
+                let total = (operands.len() as u32) * 4;
+                self.emit_shadow_check(dst_addr, total, 4, AccessMode::Write)?;
                 for (i, op) in operands.iter().enumerate() {
                     let (v, _) = self.eval_operand_scalar(op, span)?;
                     self.builder
@@ -1852,6 +2179,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (la, _) = self.eval_operand_temp(lhs, span)?;
                 let (ra, _) = self.eval_operand_temp(rhs, span)?;
                 let len = vec_or_mat_len(&lty);
+                let total = (len as u32) * 4;
+                self.emit_shadow_check(la, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(ra, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, total, 4, AccessMode::Write)?;
                 for i in 0..len {
                     let off = (i as i32) * 4;
                     let a = self.builder.ins().load(types::F32, MemFlagsData::new(), la, off);
@@ -1871,6 +2202,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (la, _) = self.eval_operand_temp(lhs, span)?;
                 let (s, _) = self.eval_operand_scalar(rhs, span)?;
                 let len = vec_or_mat_len(&lty);
+                let total = (len as u32) * 4;
+                self.emit_shadow_check(la, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, total, 4, AccessMode::Write)?;
                 for i in 0..len {
                     let off = (i as i32) * 4;
                     let a = self.builder.ins().load(types::F32, MemFlagsData::new(), la, off);
@@ -1883,6 +2217,10 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (la, _) = self.eval_operand_temp(lhs, span)?;
                 let (ra, _) = self.eval_operand_temp(rhs, span)?;
                 let len = vec_or_mat_len(&lty);
+                let total = (len as u32) * 4;
+                self.emit_shadow_check(la, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(ra, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                 let mut acc = None;
                 for i in 0..len {
                     let off = (i as i32) * 4;
@@ -1901,6 +2239,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             BinOp::VecCross => {
                 let (la, _) = self.eval_operand_temp(lhs, span)?;
                 let (ra, _) = self.eval_operand_temp(rhs, span)?;
+                self.emit_shadow_check(la, 12, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(ra, 12, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 12, 4, AccessMode::Write)?;
                 let ax = self.builder.ins().load(types::F32, MemFlagsData::new(), la, 0);
                 let ay = self.builder.ins().load(types::F32, MemFlagsData::new(), la, 4);
                 let az = self.builder.ins().load(types::F32, MemFlagsData::new(), la, 8);
@@ -1924,6 +2265,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             BinOp::MatVecMul => {
                 let (ma, _) = self.eval_operand_temp(lhs, span)?;
                 let (va, _) = self.eval_operand_temp(rhs, span)?;
+                self.emit_shadow_check(ma, 64, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(va, 16, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 16, 4, AccessMode::Write)?;
                 let v = [
                     self.builder.ins().load(types::F32, MemFlagsData::new(), va, 0),
                     self.builder.ins().load(types::F32, MemFlagsData::new(), va, 4),
@@ -1949,6 +2293,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             BinOp::MatMul => {
                 let (aa, _) = self.eval_operand_temp(lhs, span)?;
                 let (ba, _) = self.eval_operand_temp(rhs, span)?;
+                self.emit_shadow_check(aa, 64, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(ba, 64, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 64, 4, AccessMode::Write)?;
                 for col in 0..4usize {
                     let b0 = self.builder.ins().load(types::F32, MemFlagsData::new(), ba, ((col * 4) * 4) as i32);
                     let b1 = self.builder.ins().load(types::F32, MemFlagsData::new(), ba, ((col * 4 + 1) * 4) as i32);
@@ -1975,6 +2322,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             }
             BinOp::Eq | BinOp::Ne if lty.is_vec() || matches!(lty, Type::Handle(_) | Type::Unit) => {
                 let res = self.eval_aggregate_eq(op == BinOp::Ne, &lty, lhs, rhs, span)?;
+                self.emit_shadow_check(dst_addr, 1, 1, AccessMode::Write)?;
                 self.builder.ins().store(MemFlagsData::new(), res, dst_addr, 0);
                 Ok(())
             }
@@ -1982,7 +2330,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (lv, _) = self.eval_operand_scalar(lhs, span)?;
                 let (rv, _) = self.eval_operand_scalar(rhs, span)?;
                 let (out, out_ty) = self.eval_scalar_binop(op, &lty, lv, rv, span)?;
-                self.store_scalar(dst_addr, &out_ty, out);
+                self.store_scalar(dst_addr, &out_ty, out)?;
                 Ok(())
             }
         }
@@ -2004,6 +2352,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             match ty {
                 Type::Vec2 | Type::Vec3 | Type::Vec4 => {
                     let len = vec_or_mat_len(ty);
+                    let total = (len as u32) * 4;
+                    self.emit_shadow_check(la, total, 4, AccessMode::ReadInit)?;
+                    self.emit_shadow_check(ra, total, 4, AccessMode::ReadInit)?;
                     let mut acc = self.builder.ins().iconst(types::I8, 1);
                     for i in 0..len {
                         let off = (i as i32) * 4;
@@ -2015,6 +2366,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     acc
                 }
                 Type::Handle(_) => {
+                    self.emit_shadow_check(la, 12, 4, AccessMode::ReadInit)?;
+                    self.emit_shadow_check(ra, 12, 4, AccessMode::ReadInit)?;
                     let mut acc = self.builder.ins().iconst(types::I8, 1);
                     for i in 0..3 {
                         let off = i * 4;
@@ -2053,7 +2406,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().uadd_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedSub => {
@@ -2062,7 +2415,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().usub_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedMul => {
@@ -2071,12 +2424,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().umul_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, r, 0);
-                self.emit_trap_if(is_zero, TrapCode::DivideByZero, span);
+                self.emit_trap_if(is_zero, TrapCode::DivideByZero, span)?;
                 if is_signed {
                     let min_val = if *ty == Type::I32 {
                         i32::MIN as i64
@@ -2086,7 +2439,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, l, min_val);
                     let is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, r, -1);
                     let ovf = self.builder.ins().band(is_min, is_neg1);
-                    self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span);
+                    self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
                 }
                 let res = match (op, is_signed) {
                     (BinOp::CheckedDiv, true) => self.builder.ins().sdiv(l, r),
@@ -2149,7 +2502,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     .builder
                     .ins()
                     .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, r, width as i64);
-                self.emit_trap_if(oob, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(oob, TrapCode::IntegerOverflow, span)?;
                 let res = match (op, is_signed) {
                     (BinOp::Shl, _) => self.builder.ins().ishl(l, r),
                     (BinOp::Shr, true) => self.builder.ins().sshr(l, r),
@@ -2260,6 +2613,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             UnOp::VecNeg => {
                 let (addr, _) = self.eval_operand_temp(operand, span)?;
                 let len = vec_or_mat_len(&ty);
+                let total = (len as u32) * 4;
+                self.emit_shadow_check(addr, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, total, 4, AccessMode::Write)?;
                 for i in 0..len {
                     let off = (i as i32) * 4;
                     let a = self.builder.ins().load(types::F32, MemFlagsData::new(), addr, off);
@@ -2271,6 +2627,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             UnOp::VecLen => {
                 let (addr, _) = self.eval_operand_temp(operand, span)?;
                 let len = vec_or_mat_len(&ty);
+                self.emit_shadow_check(addr, (len as u32) * 4, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, 4, 4, AccessMode::Write)?;
                 let sum = self.emit_vec_sq_len(addr, len);
                 let r = self.builder.ins().sqrt(sum);
                 self.builder.ins().store(MemFlagsData::new(), r, dst_addr, 0);
@@ -2279,6 +2637,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             UnOp::VecNormalize => {
                 let (addr, _) = self.eval_operand_temp(operand, span)?;
                 let len = vec_or_mat_len(&ty);
+                let total = (len as u32) * 4;
+                self.emit_shadow_check(addr, total, 4, AccessMode::ReadInit)?;
+                self.emit_shadow_check(dst_addr, total, 4, AccessMode::Write)?;
                 let sum = self.emit_vec_sq_len(addr, len);
                 let mag = self.builder.ins().sqrt(sum);
                 let zero = self.builder.ins().f32const(0.0);
@@ -2302,7 +2663,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             i64::MIN
                         };
                         let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, v, min_val);
-                        self.emit_trap_if(is_min, TrapCode::IntegerOverflow, span);
+                        self.emit_trap_if(is_min, TrapCode::IntegerOverflow, span)?;
                         self.builder.ins().ineg(v)
                     }
                     UnOp::WrapNeg => self.builder.ins().ineg(v),
@@ -2339,7 +2700,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     UnOp::BitNot => self.builder.ins().bnot(v),
                     _ => unreachable!(),
                 };
-                self.store_scalar(dst_addr, &ty, r);
+                self.store_scalar(dst_addr, &ty, r)?;
                 Ok(())
             }
         }
@@ -2366,24 +2727,24 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let too_lo = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, i32::MIN as i64);
                 let too_hi = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, v, i32::MAX as i64);
                 let bad = self.builder.ins().bor(too_lo, too_hi);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
                 self.builder.ins().ireduce(types::I32, v)
             }
             CastKind::I64ToI32Trunc => self.builder.ins().ireduce(types::I32, v),
             CastKind::U32ToU64 | CastKind::U32ToI64 => self.builder.ins().uextend(types::I64, v),
             CastKind::U64ToU32Checked => {
                 let too_hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, u32::MAX as i64);
-                self.emit_trap_if(too_hi, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(too_hi, TrapCode::IntegerOverflow, span)?;
                 self.builder.ins().ireduce(types::I32, v)
             }
             CastKind::I32ToU32Checked | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
                 let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_trap_if(neg, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(neg, TrapCode::IntegerOverflow, span)?;
                 v
             }
             CastKind::U32ToI32Checked => {
                 let hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, i32::MAX as i64);
-                self.emit_trap_if(hi, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(hi, TrapCode::IntegerOverflow, span)?;
                 v
             }
             CastKind::I32ToU32Wrap | CastKind::U32ToI32Wrap => v,
@@ -2404,7 +2765,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let fits = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(nonnegative, fits);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
                 self.builder.ins().fcvt_to_uint(types::I32, v)
             }
             CastKind::F32ToI32Checked => {
@@ -2414,7 +2775,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let lt_hi = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(ge_lo, lt_hi);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
                 self.builder.ins().fcvt_to_sint(types::I32, v)
             }
             CastKind::F64ToI64Checked => {
@@ -2424,7 +2785,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let lt_hi = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(ge_lo, lt_hi);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span);
+                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
                 self.builder.ins().fcvt_to_sint(types::I64, v)
             }
             CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v,
@@ -2568,7 +2929,7 @@ fn write_f32_slice_ir(builder: &mut FunctionBuilder<'_>, arr: &[f32], dst: ClVal
     }
 }
 
-fn emit_memcpy(builder: &mut FunctionBuilder<'_>, dst: ClValue, src: ClValue, size: u32) {
+fn emit_memcpy_raw(builder: &mut FunctionBuilder<'_>, dst: ClValue, src: ClValue, size: u32) {
     let mut off = 0u32;
     while off + 8 <= size {
         let v = builder.ins().load(types::I64, MemFlagsData::new(), src, off as i32);
@@ -2587,7 +2948,7 @@ fn emit_memcpy(builder: &mut FunctionBuilder<'_>, dst: ClValue, src: ClValue, si
     }
 }
 
-fn emit_memzero(builder: &mut FunctionBuilder<'_>, dst: ClValue, size: u32) {
+fn emit_memzero_raw(builder: &mut FunctionBuilder<'_>, dst: ClValue, size: u32) {
     let zero64 = builder.ins().iconst(types::I64, 0);
     let zero32 = builder.ins().iconst(types::I32, 0);
     let zero8 = builder.ins().iconst(types::I8, 0);

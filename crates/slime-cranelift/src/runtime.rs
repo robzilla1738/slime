@@ -12,12 +12,15 @@ use columns::HostColumns;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use slime_mir::{Module, TrapCode, Type};
+use slime_mir::{BlockId, FuncId, Module, Span, TrapCode, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
     array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi, unmarshal_value,
     unmarshal_value_with_cols, write_default_bytes,
+};
+use crate::shadow::{
+    AccessMode, RegionKind, RetireReason, ShadowVerifier, SlotAction, JIT_VERIFY_TRAP_CODE,
 };
 use crate::trampoline::{
     call_dispatch, read_arg_bytes, read_raw_handle, with_bytes, with_bytes_mut, with_host_mut,
@@ -31,6 +34,8 @@ struct PendingRowBorrow {
     slot: u32,
     elem_ty: Type,
     buf: AlignedBuf,
+    shadow_id: u64,
+    shadow_epoch: u64,
 }
 
 /// Persistent table entry owned by [`JitHostState`].
@@ -60,13 +65,15 @@ pub struct JitHostState {
     columns: HashMap<u64, HostColumns>,
     next_columns_handle: u64,
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
-    heap_cells: HashMap<u64, AlignedBuf>,
+    heap_cells: HashMap<u64, (AlignedBuf, u64, u64)>,
     heap_by_ptr: HashMap<usize, u64>,
     next_heap_id: u64,
     /// Active materialized row borrows produced by `Rvalue::TableGetMut`.
     pending_row_borrows: Vec<PendingRowBorrow>,
     /// Scoped active capability provider installed during host calls.
     pub caps_slot: ScopedCapsSlot,
+    /// Optional shadow memory and active-epoch verifier (`--jit-verify`).
+    pub(crate) shadow: ShadowVerifier,
     /// Total heap/table allocation events observed (parity with `slime_vm::Vm`).
     pub alloc_count: u64,
     /// Total table/heap free events observed.
@@ -76,8 +83,13 @@ pub struct JitHostState {
 }
 
 impl JitHostState {
-    /// Initializes host state and encoded global slots from `module`.
+    /// Initializes host state and encoded global slots from `module` with shadow verification off.
     pub fn new(module: Arc<Module>) -> Result<Self, String> {
+        Self::new_with_verify(module, false)
+    }
+
+    /// Initializes host state with explicit shadow memory verification control.
+    pub fn new_with_verify(module: Arc<Module>, verify_memory: bool) -> Result<Self, String> {
         let mut globals = Vec::with_capacity(module.globals.len());
         for g in &module.globals {
             let sz = type_size_abi(&module, &g.ty)? as usize;
@@ -100,10 +112,134 @@ impl JitHostState {
             next_heap_id: 1,
             pending_row_borrows: Vec::new(),
             caps_slot: ScopedCapsSlot::default(),
+            shadow: ShadowVerifier::new(verify_memory),
             alloc_count: 0,
             free_count: 0,
             drop_count: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn shadow_enabled(&self) -> bool {
+        self.shadow.enabled()
+    }
+
+    pub(crate) fn alloc_buf_zeroed(&mut self, byte_len: usize) -> AlignedBuf {
+        AlignedBuf::new_zeroed_for(byte_len, self.shadow.next_guard_id())
+    }
+
+    pub(crate) fn shadow_check_read(&mut self, ptr: *const u8, len: usize) -> Result<(), u32> {
+        if !self.shadow.enabled() || len == 0 {
+            return Ok(());
+        }
+        let st = self
+            .shadow
+            .check_access(&self.module, ptr as usize, len, 1, AccessMode::ReadInit, 0, None);
+        if st == 0 { Ok(()) } else { Err(st) }
+    }
+
+    pub(crate) fn shadow_check_write(&mut self, ptr: *mut u8, len: usize) -> Result<(), u32> {
+        if !self.shadow.enabled() || len == 0 {
+            return Ok(());
+        }
+        let st = self
+            .shadow
+            .check_access(&self.module, ptr as usize, len, 1, AccessMode::Write, 0, None);
+        if st == 0 { Ok(()) } else { Err(st) }
+    }
+
+    pub(crate) fn check_buf_canary(&mut self, buf: &AlignedBuf, epoch: u64) -> u32 {
+        if !self.shadow.enabled() {
+            return 0;
+        }
+        if let Err(off) = buf.verify_canary() {
+            return self.shadow.record_canary_error(
+                &self.module,
+                buf.as_bytes().as_ptr() as usize,
+                buf.byte_len(),
+                epoch,
+                off,
+            );
+        }
+        0
+    }
+
+    pub(crate) fn verify_all_canaries(&mut self) -> u32 {
+        if !self.shadow.enabled() {
+            return 0;
+        }
+        for (buf, _, epoch) in self.heap_cells.values() {
+            if let Err(off) = buf.verify_canary() {
+                return self.shadow.record_canary_error(
+                    &self.module,
+                    buf.as_bytes().as_ptr() as usize,
+                    buf.byte_len(),
+                    *epoch,
+                    off,
+                );
+            }
+        }
+        for buffer in self.buffers.values() {
+            let st = buffer.verify_canary(&mut self.shadow, &self.module);
+            if st != 0 {
+                return st;
+            }
+        }
+        for cols in self.columns.values() {
+            let st = cols.verify_canaries(&mut self.shadow, &self.module);
+            if st != 0 {
+                return st;
+            }
+        }
+        for borrow in &self.pending_row_borrows {
+            if let Err(off) = borrow.buf.verify_canary() {
+                return self.shadow.record_canary_error(
+                    &self.module,
+                    borrow.buf.as_bytes().as_ptr() as usize,
+                    borrow.buf.byte_len(),
+                    borrow.shadow_epoch,
+                    off,
+                );
+            }
+        }
+        0
+    }
+
+    pub(crate) fn register_epoch_literals(
+        &mut self,
+        modules: &[Arc<crate::trampoline::PinnedCodeGen>],
+    ) {
+        if !self.shadow.enabled() {
+            return;
+        }
+        self.shadow.scratch_ids.clear();
+        for bundle in modules {
+            for (base, bytes) in &bundle.literals {
+                let byte_len = bytes.len() * 4;
+                if byte_len == 0 {
+                    continue;
+                }
+                let (sid, _) = self.shadow.register_heap(
+                    None,
+                    *base,
+                    byte_len,
+                    RegionKind::StaticLiteral,
+                    false,
+                    true,
+                );
+                self.shadow.scratch_ids.push(sid);
+            }
+        }
+    }
+
+    pub(crate) fn retire_epoch_literals(&mut self) {
+        if !self.shadow.enabled() || self.shadow.scratch_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.shadow.scratch_ids);
+        self.shadow.retire_heap_many(&ids, RetireReason::ScopeExit);
+        self.shadow.scratch_ids = ids;
+        self.shadow.scratch_ids.clear();
     }
 
     /// Interns `ty` in the persistent host type pool and returns its ID.
@@ -124,7 +260,8 @@ impl JitHostState {
         let id = self.next_table_handle;
         self.next_table_handle += 1;
         if is_buffer(&self.module, tbl.table_id) {
-            self.buffers.insert(id, Buffer::from_host(&self.module, tbl, elem_ty)?);
+            self.buffers
+                .insert(id, Buffer::from_host(&self.module, tbl, elem_ty, &mut self.shadow)?);
             return Ok(id);
         }
         self.tables.insert(
@@ -152,7 +289,7 @@ impl JitHostState {
         let mut built_tables = Vec::new();
         for (nid, nt, nt_ty) in new_tables {
             if is_buffer(&self.module, nt.table_id) {
-                built_buffers.push((nid, Buffer::from_host(&self.module, &nt, nt_ty)?));
+                built_buffers.push((nid, Buffer::from_host(&self.module, &nt, nt_ty, &mut self.shadow)?));
             } else {
                 built_tables.push((nid, HostTable { instance: nt, elem_ty: nt_ty }));
             }
@@ -175,7 +312,10 @@ impl JitHostState {
     pub fn release_tables(&mut self, ids: &[u64]) {
         for &id in ids {
             self.tables.remove(&id);
-            self.buffers.remove(&id);
+            if let Some(buf) = self.buffers.remove(&id) {
+                let _ = buf.verify_canary(&mut self.shadow, &self.module);
+                self.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
+            }
             self.drop_pending_for(id, None);
         }
     }
@@ -204,7 +344,9 @@ impl JitHostState {
     /// Releases temporary host-registered columns created solely for one invocation.
     pub fn release_columns(&mut self, ids: &[u64]) {
         for &id in ids {
-            self.columns.remove(&id);
+            if let Some(mut cols) = self.columns.remove(&id) {
+                let _ = cols.invalidate_bufs(&mut self.shadow, &self.module, RetireReason::Freed);
+            }
         }
     }
 
@@ -249,7 +391,7 @@ impl JitHostState {
         for (id, tbl, elem_ty) in new_tables {
             if is_buffer(module, tbl.table_id) {
                 self.buffers
-                    .insert(id, Buffer::from_host(module, &tbl, elem_ty)?);
+                    .insert(id, Buffer::from_host(module, &tbl, elem_ty, &mut self.shadow)?);
             } else {
                 self.tables.insert(
                     id,
@@ -312,7 +454,11 @@ impl JitHostState {
     /// Releases per-invocation temporary `TableGetMut` buffers after flushing them.
     pub fn end_invocation(&mut self) -> Result<(), TrapCode> {
         let res = self.flush_table_borrows(None);
-        self.pending_row_borrows.clear();
+        let pending = std::mem::take(&mut self.pending_row_borrows);
+        for borrow in pending {
+            let _ = self.check_buf_canary(&borrow.buf, borrow.shadow_epoch);
+            self.shadow.retire_heap(borrow.shadow_id, RetireReason::ScopeExit);
+        }
         let keys: Vec<u64> = self.columns.keys().copied().collect();
         for k in keys {
             if let Some(mut c) = self.columns.remove(&k) {
@@ -326,15 +472,18 @@ impl JitHostState {
 
     /// Removes pending row borrows belonging to a dropped table or removed slot.
     fn drop_pending_for(&mut self, tbl_handle: u64, slot: Option<u32>) {
-        self.pending_row_borrows.retain(|b| {
-            if b.tbl_handle != tbl_handle {
-                return true;
+        let mut i = 0;
+        while i < self.pending_row_borrows.len() {
+            let remove = self.pending_row_borrows[i].tbl_handle == tbl_handle
+                && slot.is_none_or(|s| self.pending_row_borrows[i].slot == s);
+            if remove {
+                let borrow = self.pending_row_borrows.swap_remove(i);
+                let _ = self.check_buf_canary(&borrow.buf, borrow.shadow_epoch);
+                self.shadow.retire_heap(borrow.shadow_id, RetireReason::Freed);
+            } else {
+                i += 1;
             }
-            match slot {
-                Some(s) => b.slot != s,
-                None => false,
-            }
-        });
+        }
     }
 
     /// Reads a global variable decoded as a `Value`.
@@ -475,6 +624,12 @@ impl JitHostState {
             ("slime_rt_table_into_columns", columns::rt_table_into_columns as *const u8),
             ("slime_rt_columns_into_table", columns::rt_columns_into_table as *const u8),
             ("slime_rt_capability_call", rt_capability_call as *const u8),
+            ("slime_rt_shadow_frame_push", rt_shadow_frame_push as *const u8),
+            ("slime_rt_shadow_frame_pop", rt_shadow_frame_pop as *const u8),
+            ("slime_rt_shadow_register_slot", rt_shadow_register_slot as *const u8),
+            ("slime_rt_shadow_set_block", rt_shadow_set_block as *const u8),
+            ("slime_rt_shadow_check_access", rt_shadow_check_access as *const u8),
+            ("slime_rt_shadow_mark_slot", rt_shadow_mark_slot as *const u8),
         ]
     }
 }
@@ -508,6 +663,9 @@ fn err_code(code: TrapCode) -> u32 {
 
 extern "C" fn rt_read_global(ctx: *mut JitContext, gid: u32, out_ptr: *mut u8, out_len: u32) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
+            return st;
+        }
         let Some(bytes) = host.globals.get(gid as usize) else {
             return err_code(TrapCode::Panic);
         };
@@ -525,6 +683,9 @@ extern "C" fn rt_read_global(ctx: *mut JitContext, gid: u32, out_ptr: *mut u8, o
 
 extern "C" fn rt_write_global(ctx: *mut JitContext, gid: u32, in_ptr: *const u8, in_len: u32) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_read(in_ptr, in_len as usize) {
+            return st;
+        }
         let Some(slot) = host.globals.get_mut(gid as usize) else {
             return err_code(TrapCode::Panic);
         };
@@ -651,7 +812,8 @@ extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr:
             };
             (bytes as usize).max(1)
         };
-        let mut buf = AlignedBuf::new_zeroed(total);
+        let guard_id = host.shadow.next_guard_id();
+        let mut buf = AlignedBuf::new_zeroed_for(total, guard_id);
         {
             let bytes = buf.as_bytes_mut();
             if count <= 1 {
@@ -675,12 +837,23 @@ extern "C" fn rt_alloc(ctx: *mut JitContext, type_idx: u32, count: u32, out_ptr:
             }
         }
         let ptr_addr = buf.as_mut_ptr() as usize;
+        if let Err(st) = host.shadow_check_write(out_ptr, 8) {
+            return st;
+        }
         if !write_raw_u64(out_ptr, ptr_addr as u64) {
             return err_code(TrapCode::Panic);
         }
+        let (sid, epoch) = host.shadow.register_heap(
+            guard_id,
+            ptr_addr,
+            total,
+            RegionKind::HeapCell,
+            true,
+            true,
+        );
         let id = host.next_heap_id;
         host.next_heap_id += 1;
-        host.heap_cells.insert(id, buf);
+        host.heap_cells.insert(id, (buf, sid, epoch));
         host.heap_by_ptr.insert(ptr_addr, id);
         host.alloc_count += 1;
         ok()
@@ -693,12 +866,21 @@ extern "C" fn rt_drop_table(ctx: *mut JitContext, tbl_handle: u64) -> u32 {
         return ok();
     }
     with_host_mut(ctx, |host| {
-        if host.tables.remove(&tbl_handle).is_some() || host.buffers.remove(&tbl_handle).is_some() {
+        let mut can_st = 0;
+        let removed_tbl = host.tables.remove(&tbl_handle).is_some();
+        let removed_buf = if let Some(buf) = host.buffers.remove(&tbl_handle) {
+            can_st = buf.verify_canary(&mut host.shadow, &host.module);
+            host.shadow.retire_heap(buf.shadow_id, RetireReason::Freed);
+            true
+        } else {
+            false
+        };
+        if removed_tbl || removed_buf {
             host.drop_pending_for(tbl_handle, None);
             host.drop_count += 1;
             host.free_count += 1;
         }
-        ok()
+        if can_st != 0 { can_st } else { ok() }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
 }
@@ -709,9 +891,14 @@ extern "C" fn rt_drop_heap_ptr(ctx: *mut JitContext, ptr: u64) -> u32 {
     }
     with_host_mut(ctx, |host| {
         if let Some(id) = host.heap_by_ptr.remove(&(ptr as usize)) {
-            if host.heap_cells.remove(&id).is_some() {
+            if let Some((buf, sid, epoch)) = host.heap_cells.remove(&id) {
+                let can_st = host.check_buf_canary(&buf, epoch);
+                host.shadow.retire_heap(sid, RetireReason::Freed);
                 host.drop_count += 1;
                 host.free_count += 1;
+                if can_st != 0 {
+                    return can_st;
+                }
             }
         }
         ok()
@@ -733,9 +920,12 @@ extern "C" fn rt_table_new(
         if out_handle.is_null() {
             return err_code(TrapCode::Panic);
         }
+        if let Err(st) = host.shadow_check_write(out_handle, 8) {
+            return st;
+        }
         let id = host.next_table_handle;
         if is_buffer(&host.module, table_id) {
-            let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity) {
+            let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity, &mut host.shadow) {
                 Ok(buf) => buf,
                 Err(code) => return err_code(code),
             };
@@ -759,6 +949,9 @@ extern "C" fn rt_table_new(
 
 extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out_len, 4) {
+            return st;
+        }
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
             return if write_raw_u32(out_len, buf.len) { ok() } else { err_code(TrapCode::Panic) };
         }
@@ -778,11 +971,15 @@ extern "C" fn rt_table_len(ctx: *mut JitContext, tbl_handle: u64, out_len: *mut 
 
 extern "C" fn rt_table_reserve(ctx: *mut JitContext, tbl_handle: u64, additional: u32) -> u32 {
     with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.reserve(additional).map_or_else(err_code, |grew| {
-                host.alloc_count += u64::from(grew);
-                ok()
-            });
+            return match buf.reserve(additional, &mut host.shadow, &module) {
+                Ok(grew) => {
+                    host.alloc_count += u64::from(grew);
+                    ok()
+                }
+                Err(code) => code,
+            };
         }
         let Some(tbl) = host.tables.get_mut(&tbl_handle) else {
             return err_code(TrapCode::StaleHandle);
@@ -801,6 +998,14 @@ extern "C" fn rt_table_contains(
     h_ptr: *const u8,
     out_bool: *mut u8,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        host.shadow_check_write(out_bool, 1)
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
@@ -825,11 +1030,23 @@ extern "C" fn rt_table_insert(
     out_h_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if val_len > 0 {
+            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
+                return st;
+            }
+        }
+        if let Err(st) = host.shadow_check_write(out_h_ptr, 12) {
+            return st;
+        }
+        let module = Arc::clone(&host.module);
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.push(val_ptr, val_len, out_h_ptr).map_or_else(err_code, |grew| {
-                host.alloc_count += u64::from(grew);
-                ok()
-            });
+            return match buf.push(val_ptr, val_len, out_h_ptr, &mut host.shadow, &module) {
+                Ok(grew) => {
+                    host.alloc_count += u64::from(grew);
+                    ok()
+                }
+                Err(code) => code,
+            };
         }
         let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
             return err_code(TrapCode::StaleHandle);
@@ -876,6 +1093,14 @@ extern "C" fn rt_table_try_insert(
     out_enum_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if val_len > 0 {
+            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
+                return st;
+            }
+        }
+        if let Err(st) = host.shadow_check_write(out_enum_ptr, out_enum_len as usize) {
+            return st;
+        }
         let Some(elem_ty) = host.tables.get(&tbl_handle).map(|t| t.elem_ty.clone()) else {
             return err_code(TrapCode::StaleHandle);
         };
@@ -954,6 +1179,14 @@ extern "C" fn rt_table_get(
     out_val_ptr: *mut u8,
     out_val_len: u32,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        host.shadow_check_write(out_val_ptr, out_val_len as usize)
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
@@ -1012,6 +1245,14 @@ extern "C" fn rt_table_get_mut(
     h_ptr: *const u8,
     out_ref_ptr: *mut u8,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        host.shadow_check_write(out_ref_ptr, 8)
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
@@ -1031,7 +1272,8 @@ extern "C" fn rt_table_get_mut(
             return err_code(TrapCode::Panic);
         };
         let val = tbl.instance.read_row(dense);
-        let mut buf = AlignedBuf::new_zeroed(elem_size as usize);
+        let guard_id = host.shadow.next_guard_id();
+        let mut buf = AlignedBuf::new_zeroed_for(elem_size as usize, guard_id);
         let module = Arc::clone(&host.module);
         let mut new_nested = Vec::new();
         let mut next_id = host.next_table_handle;
@@ -1067,11 +1309,21 @@ extern "C" fn rt_table_get_mut(
             return err_code(code);
         }
         let ptr_addr = buf.as_mut_ptr() as u64;
+        let (shadow_id, shadow_epoch) = host.shadow.register_heap(
+            guard_id,
+            ptr_addr as usize,
+            elem_size as usize,
+            RegionKind::TableRowBorrow,
+            true,
+            true,
+        );
         host.pending_row_borrows.push(PendingRowBorrow {
             tbl_handle,
             slot: h.slot,
             elem_ty,
             buf,
+            shadow_id,
+            shadow_epoch,
         });
         if !write_raw_u64(out_ref_ptr, ptr_addr) {
             return err_code(TrapCode::Panic);
@@ -1089,6 +1341,9 @@ extern "C" fn rt_table_get_at(
     out_val_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out_val_ptr, out_val_len as usize) {
+            return st;
+        }
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
             return buf.read(dense_idx, out_val_ptr, out_val_len).map_or_else(err_code, |()| ok());
         }
@@ -1147,6 +1402,9 @@ extern "C" fn rt_table_handle_at(
     out_h_ptr: *mut u8,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out_h_ptr, 12) {
+            return st;
+        }
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
             return buf.handle(dense_idx, out_h_ptr).map_or_else(err_code, |()| ok());
         }
@@ -1173,6 +1431,14 @@ extern "C" fn rt_table_set(
     val_ptr: *const u8,
     val_len: u32,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        host.shadow_check_read(val_ptr, val_len as usize)
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
@@ -1218,6 +1484,11 @@ extern "C" fn rt_table_set_at(
     val_len: u32,
 ) -> u32 {
     with_host_mut(ctx, |host| {
+        if val_len > 0 {
+            if let Err(st) = host.shadow_check_read(val_ptr, val_len as usize) {
+                return st;
+            }
+        }
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
             return buf.write(dense_idx, val_ptr, val_len).map_or_else(err_code, |()| ok());
         }
@@ -1263,6 +1534,17 @@ extern "C" fn rt_table_remove(
     h_ptr: *const u8,
     out_bool: *mut u8,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        if !out_bool.is_null() {
+            host.shadow_check_write(out_bool, 1)?;
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
@@ -1295,12 +1577,23 @@ extern "C" fn rt_table_swap_remove(
     h_ptr: *const u8,
     out_bool: *mut u8,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(h_ptr, 12)?;
+        if !out_bool.is_null() {
+            host.shadow_check_write(out_bool, 1)?;
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let Some(h) = read_raw_handle(h_ptr) else {
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.pop(h, out_bool).map_or_else(err_code, |()| ok());
+            return buf.pop(h, out_bool, &mut host.shadow).map_or_else(err_code, |()| ok());
         }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
@@ -1331,6 +1624,17 @@ extern "C" fn rt_table_retain_mut(
     extra_ptr: *const u64,
     extra_len: u32,
 ) -> u32 {
+    if extra_len > 0 {
+        let st = with_host_mut(ctx, |host| {
+            host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
+                .err()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        if st != 0 {
+            return st;
+        }
+    }
     let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
         return err_code(TrapCode::Panic);
     };
@@ -1352,7 +1656,8 @@ extern "C" fn rt_table_retain_mut(
             Some(Err(code)) => return err_code(code),
             None => return err_code(TrapCode::Panic),
         };
-        let mut row_buf = AlignedBuf::new_zeroed(elem_size);
+        let mut row_buf = with_host_mut(ctx, |host| host.alloc_buf_zeroed(elem_size))
+            .unwrap_or_else(|| AlignedBuf::new_zeroed(elem_size));
         for dense_idx in 0..orig_len {
             let rd = with_host_mut(ctx, |host| {
                 let buf = host.buffers.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
@@ -1363,11 +1668,31 @@ extern "C" fn rt_table_retain_mut(
                 Some(Err(code)) => return err_code(code),
                 None => return err_code(TrapCode::Panic),
             }
+            let (row_sid, row_epoch) = with_host_mut(ctx, |host| {
+                host.shadow.register_heap(
+                    row_buf.guard_id(),
+                    row_buf.as_mut_ptr() as usize,
+                    elem_size,
+                    RegionKind::TableRowBorrow,
+                    true,
+                    true,
+                )
+            })
+            .unwrap_or((0, 0));
             cb_args.clear();
             cb_args.push(row_buf.as_mut_ptr() as u64);
             cb_args.extend_from_slice(&extras);
             let mut ret_byte = [0u8; 1];
             let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
+            let can_st = with_host_mut(ctx, |host| {
+                let st = host.check_buf_canary(&row_buf, row_epoch);
+                host.shadow.retire_heap(row_sid, RetireReason::ScopeExit);
+                st
+            })
+            .unwrap_or(0);
+            if can_st != 0 {
+                return can_st;
+            }
             if status != 0 {
                 return status;
             }
@@ -1399,6 +1724,7 @@ extern "C" fn rt_table_retain_mut(
                 }
             }
             buf.len = write;
+            buf.sync_shadow_len(&mut host.shadow);
             ok()
         })
         .unwrap_or_else(|| err_code(TrapCode::Panic));
@@ -1417,7 +1743,8 @@ extern "C" fn rt_table_retain_mut(
     };
 
     let mut keep = Vec::with_capacity(orig_len as usize);
-    let mut row_buf = AlignedBuf::new_zeroed(elem_size);
+    let mut row_buf = with_host_mut(ctx, |host| host.alloc_buf_zeroed(elem_size))
+        .unwrap_or_else(|| AlignedBuf::new_zeroed(elem_size));
     let mut cb_args = Vec::with_capacity(1 + extras.len());
 
     for dense_idx in 0..orig_len {
@@ -1452,7 +1779,8 @@ extern "C" fn rt_table_retain_mut(
                 host.next_table_handle = next_id;
                 for (nid, nt, nt_ty) in new_nested {
                     if is_buffer(&module, nt.table_id) {
-                        host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                        host.buffers
+                            .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
                     } else {
                         host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
                     }
@@ -1470,11 +1798,31 @@ extern "C" fn rt_table_retain_mut(
             None => return err_code(TrapCode::Panic),
         }
 
+        let (row_sid, row_epoch) = with_host_mut(ctx, |host| {
+            host.shadow.register_heap(
+                row_buf.guard_id(),
+                row_buf.as_mut_ptr() as usize,
+                elem_size,
+                RegionKind::TableRowBorrow,
+                true,
+                true,
+            )
+        })
+        .unwrap_or((0, 0));
         cb_args.clear();
         cb_args.push(row_buf.as_mut_ptr() as u64);
         cb_args.extend_from_slice(&extras);
         let mut ret_byte = [0u8; 1];
         let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
+        let can_st = with_host_mut(ctx, |host| {
+            let st = host.check_buf_canary(&row_buf, row_epoch);
+            host.shadow.retire_heap(row_sid, RetireReason::ScopeExit);
+            st
+        })
+        .unwrap_or(0);
+        if can_st != 0 {
+            return can_st;
+        }
         if status != 0 {
             return status;
         }
@@ -1524,6 +1872,15 @@ extern "C" fn rt_table_pair_mut(
     extra_ptr: *const u64,
     extra_len: u32,
 ) -> u32 {
+    if let Err(st) = with_host_mut(ctx, |host| {
+        host.shadow_check_read(ha_ptr, 12)?;
+        host.shadow_check_read(hb_ptr, 12)?;
+        host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
+    })
+    .unwrap_or(Ok(()))
+    {
+        return st;
+    }
     let (Some(ha), Some(hb)) = (read_raw_handle(ha_ptr), read_raw_handle(hb_ptr)) else {
         return err_code(TrapCode::Panic);
     };
@@ -1534,15 +1891,22 @@ extern "C" fn rt_table_pair_mut(
     let prep = with_host_mut(ctx, |host| {
         host.flush_table_borrows(Some(tbl_handle))?;
         host.drop_pending_for(tbl_handle, None);
-        let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-        let (da, db) = tbl.instance.resolve_pair_mut(ha, hb)?;
-        let elem_ty = tbl.elem_ty.clone();
-        let elem_size = type_size_abi(&host.module, &elem_ty).map_err(|_| TrapCode::Panic)? as usize;
-        let mut buf_a = AlignedBuf::new_zeroed(elem_size);
-        let mut buf_b = AlignedBuf::new_zeroed(elem_size);
-        if elem_size > 0 {
-            let ra = tbl.instance.read_row(da);
-            let rb = tbl.instance.read_row(db);
+        let (da, db, elem_ty, elem_size, ra, rb) = {
+            let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+            let (da, db) = tbl.instance.resolve_pair_mut(ha, hb)?;
+            let elem_ty = tbl.elem_ty.clone();
+            let elem_size =
+                type_size_abi(&host.module, &elem_ty).map_err(|_| TrapCode::Panic)? as usize;
+            let (ra, rb) = if elem_size > 0 {
+                (Some(tbl.instance.read_row(da)), Some(tbl.instance.read_row(db)))
+            } else {
+                (None, None)
+            };
+            (da, db, elem_ty, elem_size, ra, rb)
+        };
+        let mut buf_a = host.alloc_buf_zeroed(elem_size);
+        let mut buf_b = host.alloc_buf_zeroed(elem_size);
+        if let (Some(ra), Some(rb)) = (ra, rb) {
             let module = Arc::clone(&host.module);
             let mut new_nested = Vec::new();
             let mut next_id = host.next_table_handle;
@@ -1566,7 +1930,8 @@ extern "C" fn rt_table_pair_mut(
             host.next_table_handle = next_id;
             for (nid, nt, nt_ty) in new_nested {
                 if is_buffer(&module, nt.table_id) {
-                    host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                    host.buffers
+                        .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
                 } else {
                     host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
                 }
@@ -1576,9 +1941,25 @@ extern "C" fn rt_table_pair_mut(
                 host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
             }
         }
-        Ok((da, db, elem_ty, elem_size, buf_a, buf_b))
+        let (sid_a, ep_a) = host.shadow.register_heap(
+            buf_a.guard_id(),
+            buf_a.as_mut_ptr() as usize,
+            elem_size,
+            RegionKind::TableRowBorrow,
+            true,
+            true,
+        );
+        let (sid_b, ep_b) = host.shadow.register_heap(
+            buf_b.guard_id(),
+            buf_b.as_mut_ptr() as usize,
+            elem_size,
+            RegionKind::TableRowBorrow,
+            true,
+            true,
+        );
+        Ok((da, db, elem_ty, elem_size, buf_a, buf_b, sid_a, ep_a, sid_b, ep_b))
     });
-    let (da, db, elem_ty, elem_size, mut buf_a, mut buf_b) = match prep {
+    let (da, db, elem_ty, elem_size, mut buf_a, mut buf_b, sid_a, ep_a, sid_b, ep_b) = match prep {
         Some(Ok(v)) => v,
         Some(Err(code)) => return err_code(code),
         None => return err_code(TrapCode::Panic),
@@ -1590,6 +1971,16 @@ extern "C" fn rt_table_pair_mut(
     cb_args.extend_from_slice(&extras);
     let mut ret_dummy = [0u8; 0];
     let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
+    let can_st = with_host_mut(ctx, |host| {
+        let sa = host.check_buf_canary(&buf_a, ep_a);
+        let sb = host.check_buf_canary(&buf_b, ep_b);
+        host.shadow.retire_heap_many(&[sid_a, sid_b], RetireReason::ScopeExit);
+        if sa != 0 { sa } else { sb }
+    })
+    .unwrap_or(0);
+    if can_st != 0 {
+        return can_st;
+    }
     if status != 0 {
         return status;
     }
@@ -1644,6 +2035,17 @@ extern "C" fn rt_table_for_each_pair_mut(
     extra_ptr: *const u64,
     extra_len: u32,
 ) -> u32 {
+    if extra_len > 0 {
+        let st = with_host_mut(ctx, |host| {
+            host.shadow_check_read(extra_ptr.cast::<u8>(), extra_len as usize * 8)
+                .err()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        if st != 0 {
+            return st;
+        }
+    }
     let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
         return err_code(TrapCode::Panic);
     };
@@ -1660,8 +2062,10 @@ extern "C" fn rt_table_for_each_pair_mut(
         None => return err_code(TrapCode::Panic),
     };
 
-    let mut buf_a = AlignedBuf::new_zeroed(elem_size);
-    let mut buf_b = AlignedBuf::new_zeroed(elem_size);
+    let (mut buf_a, mut buf_b) = with_host_mut(ctx, |host| {
+        (host.alloc_buf_zeroed(elem_size), host.alloc_buf_zeroed(elem_size))
+    })
+    .unwrap_or_else(|| (AlignedBuf::new_zeroed(elem_size), AlignedBuf::new_zeroed(elem_size)));
     let mut cb_args = Vec::with_capacity(2 + extras.len());
 
     for i in 0..len {
@@ -1694,7 +2098,8 @@ extern "C" fn rt_table_for_each_pair_mut(
                     host.next_table_handle = next_id;
                     for (nid, nt, nt_ty) in new_nested {
                         if is_buffer(&module, nt.table_id) {
-                            host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                            host.buffers
+                                .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
                         } else {
                             host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
                         }
@@ -1712,12 +2117,42 @@ extern "C" fn rt_table_for_each_pair_mut(
                 None => return err_code(TrapCode::Panic),
             }
 
+            let (sid_a, ep_a, sid_b, ep_b) = with_host_mut(ctx, |host| {
+                let (sa, ea) = host.shadow.register_heap(
+                    buf_a.guard_id(),
+                    buf_a.as_mut_ptr() as usize,
+                    elem_size,
+                    RegionKind::TableRowBorrow,
+                    true,
+                    true,
+                );
+                let (sb, eb) = host.shadow.register_heap(
+                    buf_b.guard_id(),
+                    buf_b.as_mut_ptr() as usize,
+                    elem_size,
+                    RegionKind::TableRowBorrow,
+                    true,
+                    true,
+                );
+                (sa, ea, sb, eb)
+            })
+            .unwrap_or((0, 0, 0, 0));
             cb_args.clear();
             cb_args.push(buf_a.as_mut_ptr() as u64);
             cb_args.push(buf_b.as_mut_ptr() as u64);
             cb_args.extend_from_slice(&extras);
             let mut ret_dummy = [0u8; 0];
             let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_dummy);
+            let can_st = with_host_mut(ctx, |host| {
+                let sa = host.check_buf_canary(&buf_a, ep_a);
+                let sb = host.check_buf_canary(&buf_b, ep_b);
+                host.shadow.retire_heap_many(&[sid_a, sid_b], RetireReason::ScopeExit);
+                if sa != 0 { sa } else { sb }
+            })
+            .unwrap_or(0);
+            if can_st != 0 {
+                return can_st;
+            }
             if status != 0 {
                 return status;
             }
@@ -1776,6 +2211,17 @@ extern "C" fn rt_capability_call(
     out_ptr: *mut u8,
     out_len: u32,
 ) -> u32 {
+    if arg_count > 0 {
+        let st = with_host_mut(ctx, |host| {
+            host.shadow_check_read(arg_vals_ptr.cast::<u8>(), arg_count as usize * 8)
+                .err()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        if st != 0 {
+            return st;
+        }
+    }
     let Some(cap) = with_str(cap_ptr, cap_len as usize, str::to_string) else {
         return err_code(TrapCode::Panic);
     };
@@ -1815,6 +2261,9 @@ extern "C" fn rt_capability_call(
                     let Ok(sz) = type_size_abi(&host.module, &ty) else {
                         return err_code(TrapCode::Panic);
                     };
+                    if let Err(st) = host.shadow_check_read(raw as *const u8, sz as usize) {
+                        return st;
+                    }
                     let decoded = read_arg_bytes(raw as *const u8, sz as usize, |b| {
                         unmarshal_value_with_cols(
                             &host.module,
@@ -1844,6 +2293,9 @@ extern "C" fn rt_capability_call(
         };
 
         if ret_type_idx != u32::MAX {
+            if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
+                return st;
+            }
             let Some(ret_ty) = host.type_pool.get(ret_type_idx as usize).cloned() else {
                 return err_code(TrapCode::Panic);
             };
@@ -1885,4 +2337,99 @@ extern "C" fn rt_capability_call(
         ok()
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+extern "C" fn rt_shadow_frame_push(
+    ctx: *mut JitContext,
+    func_id: u32,
+    block_id: u32,
+    span_file: u32,
+    span_start: u32,
+    span_end: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.shadow.push_frame(
+            FuncId(func_id),
+            BlockId(block_id),
+            Span::new(span_file, span_start, span_end),
+        )
+    })
+    .unwrap_or(JIT_VERIFY_TRAP_CODE)
+}
+
+extern "C" fn rt_shadow_frame_pop(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| host.shadow.pop_frame()).unwrap_or(0)
+}
+
+extern "C" fn rt_shadow_register_slot(
+    ctx: *mut JitContext,
+    addr: *mut u8,
+    size: u32,
+    _align: u32,
+    init_mode: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let (writable, initialized, kind) = match init_mode {
+            0 => (true, false, RegionKind::StackSlot),
+            1 => (true, true, RegionKind::StackSlot),
+            2 => (false, true, RegionKind::EditWords),
+            _ => return JIT_VERIFY_TRAP_CODE,
+        };
+        host.shadow
+            .register_stack_slot(addr as usize, size as usize, writable, initialized, kind);
+        0
+    })
+    .unwrap_or(JIT_VERIFY_TRAP_CODE)
+}
+
+extern "C" fn rt_shadow_set_block(ctx: *mut JitContext, block_id: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.shadow.set_block(BlockId(block_id));
+        0
+    })
+    .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rt_shadow_check_access(
+    ctx: *mut JitContext,
+    addr: *const u8,
+    size: u32,
+    align: u32,
+    mode: u32,
+    span_file: u32,
+    span_start: u32,
+    span_end: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(access_mode) = AccessMode::from_u32(mode) else {
+            return JIT_VERIFY_TRAP_CODE;
+        };
+        host.shadow.check_access(
+            &host.module,
+            addr as usize,
+            size as usize,
+            align as usize,
+            access_mode,
+            0,
+            Some(Span::new(span_file, span_start, span_end)),
+        )
+    })
+    .unwrap_or(JIT_VERIFY_TRAP_CODE)
+}
+
+extern "C" fn rt_shadow_mark_slot(
+    ctx: *mut JitContext,
+    addr: *mut u8,
+    size: u32,
+    action: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(slot_action) = SlotAction::from_u32(action) else {
+            return JIT_VERIFY_TRAP_CODE;
+        };
+        host.shadow.mark_slot(addr as usize, size as usize, slot_action);
+        0
+    })
+    .unwrap_or(JIT_VERIFY_TRAP_CODE)
 }

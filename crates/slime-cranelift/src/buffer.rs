@@ -7,10 +7,12 @@ use slime_vm::HandleValue;
 pub(super) struct Buffer {
     table_id: u32,
     pub(super) elem: Type,
-    data: AlignedBuf,
+    pub(super) data: AlignedBuf,
     stride: usize,
     capacity: u32,
     pub(super) len: u32,
+    pub(super) shadow_id: u64,
+    pub(super) shadow_epoch: u64,
 }
 
 impl Buffer {
@@ -19,6 +21,7 @@ impl Buffer {
         table_id: u32,
         elem: Type,
         capacity: u32,
+        shadow: &mut ShadowVerifier,
     ) -> Result<Self, TrapCode> {
         let stride = array_elem_stride(module, &elem)
             .ok_or(TrapCode::Panic)?
@@ -30,30 +33,75 @@ impl Buffer {
             stride,
             capacity: 0,
             len: 0,
+            shadow_id: 0,
+            shadow_epoch: 0,
         };
-        buffer.reserve(capacity)?;
+        if let Err(code) = buffer.reserve(capacity, shadow, module) {
+            return Err(TrapCode::from_u32(code).unwrap_or(TrapCode::Panic));
+        }
         Ok(buffer)
     }
 
-    pub(super) fn reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+    pub(super) fn verify_canary(&self, shadow: &mut ShadowVerifier, module: &Module) -> u32 {
+        if let Err(off) = self.data.verify_canary() {
+            return shadow.record_canary_error(
+                module,
+                self.data.as_bytes().as_ptr() as usize,
+                self.data.byte_len(),
+                self.shadow_epoch,
+                off,
+            );
+        }
+        0
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        additional: u32,
+        shadow: &mut ShadowVerifier,
+        module: &Module,
+    ) -> Result<bool, u32> {
         let needed = self
             .len
             .checked_add(additional)
-            .ok_or(TrapCode::IntegerOverflow)?;
+            .ok_or_else(|| err_code(TrapCode::IntegerOverflow))?;
         if needed <= self.capacity {
             return Ok(false);
+        }
+        let can = self.verify_canary(shadow, module);
+        if can != 0 {
+            return Err(can);
         }
         let capacity = self.capacity.saturating_mul(2).max(needed);
         let size = self
             .stride
             .checked_mul(capacity as usize)
-            .ok_or(TrapCode::OutOfMemory)?;
-        let mut grown = AlignedBuf::try_new_zeroed(size).ok_or(TrapCode::OutOfMemory)?;
+            .ok_or_else(|| err_code(TrapCode::OutOfMemory))?;
+        let guard_id = shadow.next_guard_id();
+        let mut grown = AlignedBuf::try_new_zeroed_for(size, guard_id)
+            .ok_or_else(|| err_code(TrapCode::OutOfMemory))?;
         let used = self.len as usize * self.stride;
         grown.as_bytes_mut()[..used].copy_from_slice(&self.data.as_bytes()[..used]);
+        if self.shadow_id != 0 {
+            shadow.retire_heap(self.shadow_id, RetireReason::Realloc);
+        }
+        let (sid, epoch) = shadow.register_heap(
+            guard_id,
+            grown.as_bytes().as_ptr() as usize,
+            used,
+            RegionKind::BufferData,
+            true,
+            true,
+        );
         self.capacity = capacity;
         self.data = grown;
+        self.shadow_id = sid;
+        self.shadow_epoch = epoch;
         Ok(true)
+    }
+
+    pub(super) fn sync_shadow_len(&self, shadow: &mut ShadowVerifier) {
+        shadow.resize_heap(self.shadow_id, self.len as usize * self.stride, true);
     }
 
     fn range(&self, i: u32, len: u32) -> Result<std::ops::Range<usize>, TrapCode> {
@@ -99,18 +147,26 @@ impl Buffer {
         src: *const u8,
         len: u32,
         out: *mut u8,
-    ) -> Result<bool, TrapCode> {
-        let grew = self.reserve(1)?;
+        shadow: &mut ShadowVerifier,
+        module: &Module,
+    ) -> Result<bool, u32> {
+        let grew = self.reserve(1, shadow, module)?;
         let i = self.len;
         self.len += 1;
         if let Err(code) = self.write(i, src, len).and_then(|()| self.handle(i, out)) {
             self.len = i;
-            return Err(code);
+            return Err(err_code(code));
         }
+        self.sync_shadow_len(shadow);
         Ok(grew)
     }
 
-    pub(super) fn pop(&mut self, h: HandleValue, out: *mut u8) -> Result<(), TrapCode> {
+    pub(super) fn pop(
+        &mut self,
+        h: HandleValue,
+        out: *mut u8,
+        shadow: &mut ShadowVerifier,
+    ) -> Result<(), TrapCode> {
         if h.table_id != self.table_id {
             return Err(TrapCode::WrongTable);
         }
@@ -118,6 +174,7 @@ impl Buffer {
             return Err(TrapCode::StaleHandle);
         }
         self.len -= 1;
+        self.sync_shadow_len(shadow);
         if !out.is_null() && !write_raw_u8(out, 1) {
             return Err(TrapCode::Panic);
         }
@@ -128,8 +185,9 @@ impl Buffer {
         module: &Module,
         t: &TableInstance,
         elem: Type,
+        shadow: &mut ShadowVerifier,
     ) -> Result<Self, TrapCode> {
-        let mut buffer = Self::new(module, t.table_id, elem, t.len())?;
+        let mut buffer = Self::new(module, t.table_id, elem, t.len(), shadow)?;
         buffer.len = t.len();
         for i in 0..t.len() {
             let range = buffer.range(i, buffer.stride as u32)?;
@@ -141,6 +199,7 @@ impl Buffer {
                 &mut |_| Err(TrapCode::Panic),
             )?;
         }
+        buffer.sync_shadow_len(shadow);
         Ok(buffer)
     }
 
@@ -170,6 +229,9 @@ pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {
 
 pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, out: *mut u8) -> u32 {
     with_host_mut(ctx, |host| {
+        if let Err(st) = host.shadow_check_write(out, 16) {
+            return st;
+        }
         let Some(buffer) = host.buffers.get_mut(&handle) else {
             return err_code(TrapCode::StaleHandle);
         };
@@ -208,23 +270,24 @@ mod tests {
     #[test]
     fn buffer_pop_distinguishes_wrong_table_from_stale_handle() {
         let m = buffer_module();
-        let mut buf = Buffer::new(&m, 0, Type::U32, 2).expect("buffer");
+        let mut shadow = ShadowVerifier::new(false);
+        let mut buf = Buffer::new(&m, 0, Type::U32, 2, &mut shadow).expect("buffer");
         let val = 7u32.to_ne_bytes();
         let mut raw_h = [0u8; 12];
-        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr()), Ok(false));
-        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr()), Ok(false));
+        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr(), &mut shadow, &m), Ok(false));
+        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr(), &mut shadow, &m), Ok(false));
 
         let wrong_table = HandleValue { table_id: 99, slot: 1, gen: 1 };
-        assert_eq!(buf.pop(wrong_table, std::ptr::null_mut()), Err(TrapCode::WrongTable));
+        assert_eq!(buf.pop(wrong_table, std::ptr::null_mut(), &mut shadow), Err(TrapCode::WrongTable));
         let non_tail = HandleValue { table_id: 0, slot: 0, gen: 1 };
-        assert_eq!(buf.pop(non_tail, std::ptr::null_mut()), Err(TrapCode::StaleHandle));
+        assert_eq!(buf.pop(non_tail, std::ptr::null_mut(), &mut shadow), Err(TrapCode::StaleHandle));
         let bad_gen = HandleValue { table_id: 0, slot: 1, gen: 2 };
-        assert_eq!(buf.pop(bad_gen, std::ptr::null_mut()), Err(TrapCode::StaleHandle));
+        assert_eq!(buf.pop(bad_gen, std::ptr::null_mut(), &mut shadow), Err(TrapCode::StaleHandle));
         assert_eq!(buf.len, 2);
 
         let mut popped = 0u8;
         let tail = HandleValue { table_id: 0, slot: 1, gen: 1 };
-        assert_eq!(buf.pop(tail, &mut popped), Ok(()));
+        assert_eq!(buf.pop(tail, &mut popped, &mut shadow), Ok(()));
         assert_eq!(popped, 1);
         assert_eq!(buf.len, 1);
     }

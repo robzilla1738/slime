@@ -12,6 +12,7 @@ pub mod layout;
 pub mod lower;
 pub mod runtime;
 pub mod session;
+pub mod shadow;
 pub mod trampoline;
 
 pub use layout::{
@@ -21,3 +22,4 @@ pub use session::{
     CraneliftError, HostArg, JitOptions, LiveSession, PinnedEpoch, PreparedCallback, SwapReport,
     VerifyMode,
 };
+pub use shadow::{JitVerifyError, JitVerifyErrorKind, JIT_VERIFY_TRAP_CODE};

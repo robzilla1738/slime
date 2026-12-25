@@ -91,6 +91,12 @@ runtime_api! {
     TableIntoColumns => table_into_columns(ptr, I64, ptr) -> I32,
     ColumnsIntoTable => columns_into_table(ptr, I64, I32, ptr) -> I32,
     CapabilityCall => capability_call(ptr, ptr, I32, ptr, I32, ptr, ptr, I32, I32, ptr, I32) -> I32,
+    ShadowFramePush => shadow_frame_push(ptr, I32, I32, I32, I32, I32) -> I32,
+    ShadowFramePop => shadow_frame_pop(ptr) -> I32,
+    ShadowRegisterSlot => shadow_register_slot(ptr, ptr, I32, I32, I32) -> I32,
+    ShadowSetBlock => shadow_set_block(ptr, I32) -> I32,
+    ShadowCheckAccess => shadow_check_access(ptr, ptr, I32, I32, I32, I32, I32, I32) -> I32,
+    ShadowMarkSlot => shadow_mark_slot(ptr, ptr, I32, I32) -> I32,
 }
 
 /// Imported runtime helper function IDs owned by a single JIT module.

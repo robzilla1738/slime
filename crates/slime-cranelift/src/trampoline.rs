@@ -13,11 +13,12 @@
 //! | 4 | `call_dispatch` | `DispatchTable` slot load + `transmute::<usize, JitFn>` + call | `ctx_ptr` comes from `with_scoped_host`; `func_id < dispatch_len`; slot holds a finalized `JitFn` pointer owned by the active `CodeEpoch`. No `&mut JitHostState` held across call. | `runtime.rs` / `session.rs` | Callee unwinds via `u32` trap code (no foreign panic across ABI). | `dispatch_and_slice_guards_reject_invalid_inputs`, all differential tests |
 //! | 5 | `read_trap_span` / `with_host_mut` | Raw pointer field read / scoped `&mut JitHostState` | `ctx_ptr` valid within `with_scoped_host`; `with_host_mut` never re-enters JIT code while `&mut` is live. | `runtime.rs` | Borrow ends at closure exit. | `diff_callback_trap_preserves_inner_span_and_depth_span` |
 //! | 6 | `with_bytes` / `with_bytes_mut` / `with_u64_slice` / `with_u32_slice` | `slice::from_raw_parts{,_mut}` | Non-null, aligned (for `u32`/`u64`), `bytes <= isize::MAX`; scoped closure prevents `'static` escape. | `runtime.rs` | Borrow ends at closure exit. | `dispatch_and_slice_guards_reject_invalid_inputs`, `diff_globals_alloc_caps_and_assert` |
-//! | 7 | `AlignedBuf::{as_bytes, as_bytes_mut}` | `Box<[u64]>` reinterpreted as `[u8]` | `words` holds `byte_len.max(1).div_ceil(8) * 8 >= byte_len` zero-initialized bytes with 8-byte alignment; exclusive `&mut self` for mutable view. | `runtime.rs` / `session.rs` | `Box<[u64]>` dropped when owning entry clears. | `diff_host_table_arg_nested_struct_and_aligned_alloc`, `ticket02_native_64bit_slice_abi_c11_and_vm_parity` |
+//! | 7 | `AlignedBuf::{as_bytes, as_bytes_mut, verify_canary}` | `Box<[u64]>` reinterpreted as `[u8]` with optional 16 B leading/trailing guard canaries | `words` holds `(data_off + byte_len + trailing).max(1).div_ceil(8) * 8` bytes with 8-byte alignment (`data_off` is `0` or `16`); exclusive `&mut self` for mutable view. | `runtime.rs` / `session.rs` | `Box<[u64]>` dropped when owning entry clears. | `diff_host_table_arg_nested_struct_and_aligned_alloc`, `ticket02_native_64bit_slice_abi_c11_and_vm_parity`, `jit_verify` |
 //! | 8 | `tests::dispatch_and_slice_guards_reject_invalid_inputs` | `ptr::add(1)` within local `[u8; 16]` | Stays strictly inside 16-byte stack array to test unaligned rejection. | `trampoline::tests` | Stack frame exit. | `dispatch_and_slice_guards_reject_invalid_inputs` |
 //! | 9 | `OwnedJitModule::drop` | Release Cranelift code and data | Unpublished builds have no external callers. Every published dispatch entry retains its owner for the duration of the call. | Session build or pinned bundle | Failed builds and last strong reference | `retired_code`, `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
 //! | 10 | `allocation_probe` (unit tests only) | Forward the global allocator to `System` | Identical layouts and pointers, nonallocating thread-local counter | Unit test binary | Deallocation forwarded to `System` | `warmed_callback_keeps_host_storage_across_edits` |
 //! | 11 | `JitContext.edit_words` / `DispatchTable::{bind, edit_words}` | Raw pointer to immutable per-slot scalar literal words | `DispatchTable::edits` owns `Arc<Edit>` pinning `edit.words: Box<[u64]>` for the entire `CodeEpoch` lifetime; entries are never rebound after publication, and JIT code loads `edit_words[func_id]` only for functions compiled with `edit_words > 0`. | `CodeEpoch` (`Arc`) | Dropped with `DispatchTable` after last `Arc<CodeEpoch>` drains. | `live_inputs` |
+//! | 12 | `call_dispatch` shadow call-boundary registration | Passes `args.as_ptr()` and `ret_buf.as_mut_ptr()` as `usize` into `ShadowVerifier` | Registered only for the duration of `func(ctx_ptr, args_ptr, ret_ptr)` and popped before returning; no `&mut JitHostState` held across JIT entry. | `trampoline.rs` | Popped unconditionally on return from `func`. | `jit_verify` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -337,15 +338,61 @@ pub(crate) fn call_dispatch(
     } else {
         ret_buf.as_mut_ptr()
     };
+    let shadow_active = with_host_mut(ctx_ptr, |host| {
+        if !host.shadow_enabled() {
+            return false;
+        }
+        host.shadow.push_frame(
+            FuncId(func_id),
+            slime_mir::BlockId(0),
+            Span::synthetic(),
+        );
+        if !args.is_empty() {
+            host.shadow.register_stack_slot(
+                args_ptr as usize,
+                std::mem::size_of_val(args),
+                false,
+                true,
+                crate::shadow::RegionKind::HostBuffer,
+            );
+        }
+        if !ret_buf.is_empty() {
+            host.shadow.register_stack_slot(
+                ret_ptr as usize,
+                ret_buf.len(),
+                true,
+                false,
+                crate::shadow::RegionKind::HostBuffer,
+            );
+        }
+        true
+    })
+    .unwrap_or(false);
     // SAFETY: `code_addr` was loaded from a `DispatchTable` populated strictly with
     // finalized `JITModule` function pointers matching `JitFn`. The owning `PinnedCodeGen`
     // outlives this call because callers pin an immutable `Arc<CodeEpoch>` across
     // dispatch, keeping all referenced code bundles alive even under concurrent or
     // re-entrant hot-swaps until the final epoch handle drops.
-    unsafe {
+    let status = unsafe {
         let func: JitFn = std::mem::transmute::<usize, JitFn>(code_addr);
         func(ctx_ptr, args_ptr, ret_ptr)
+    };
+    if shadow_active {
+        let verify_st = with_host_mut(ctx_ptr, |host| {
+            let pop_st = host.shadow.pop_frame();
+            let can_st = host.verify_all_canaries();
+            if can_st != 0 {
+                can_st
+            } else {
+                pop_st
+            }
+        })
+        .unwrap_or(0);
+        if status == 0 && verify_st != 0 {
+            return verify_st;
+        }
     }
+    status
 }
 
 /// Reads the last recorded trap span from `ctx_ptr`.
@@ -442,51 +489,154 @@ pub(crate) fn with_u32_slice<R>(ptr: *const u32, len: usize, f: impl FnOnce(&[u3
 }
 
 /// Heap buffer guaranteed to have at least 8-byte alignment for all Slime ABI types.
+///
+/// When `guard_id` is `Some`, allocates 16-byte leading and trailing guard canaries
+/// around the logical prefix so trampoline overruns/underflows are caught deterministically.
 pub struct AlignedBuf {
     words: Box<[u64]>,
+    data_off: usize,
     byte_len: usize,
+    guard_id: Option<u64>,
 }
 
 impl AlignedBuf {
-    /// Fallible allocation for capacities supplied by a running program.
-    pub(crate) fn try_new_zeroed(byte_len: usize) -> Option<Self> {
-        let n = byte_len.max(1).div_ceil(std::mem::size_of::<u64>());
+    /// Fallible allocation with optional 16-byte leading/trailing guard canaries.
+    pub(crate) fn try_new_zeroed_for(byte_len: usize, guard_id: Option<u64>) -> Option<Self> {
+        let (data_off, trailing) = if guard_id.is_some() {
+            (crate::shadow::GUARD_BYTES, crate::shadow::GUARD_BYTES)
+        } else {
+            (0, 0)
+        };
+        let total = data_off.checked_add(byte_len)?.checked_add(trailing)?;
+        let n = total.max(1).div_ceil(std::mem::size_of::<u64>());
         let mut words = Vec::new();
         words.try_reserve_exact(n).ok()?;
         words.resize(n, 0);
-        Some(Self { words: words.into_boxed_slice(), byte_len })
+        let mut buf = Self {
+            words: words.into_boxed_slice(),
+            data_off,
+            byte_len,
+            guard_id,
+        };
+        buf.init_canaries();
+        Some(buf)
     }
 
     /// Allocates a zero-initialized 8-byte aligned buffer holding at least `byte_len` bytes.
     pub(crate) fn new_zeroed(byte_len: usize) -> Self {
-        let len = byte_len.max(1);
-        let word_count = len.div_ceil(std::mem::size_of::<u64>());
-        Self {
+        Self::new_zeroed_for(byte_len, None)
+    }
+
+    /// Allocates a zero-initialized 8-byte aligned buffer with optional guard canaries.
+    pub(crate) fn new_zeroed_for(byte_len: usize, guard_id: Option<u64>) -> Self {
+        let (data_off, trailing) = if guard_id.is_some() {
+            (crate::shadow::GUARD_BYTES, crate::shadow::GUARD_BYTES)
+        } else {
+            (0, 0)
+        };
+        let total = data_off + byte_len + trailing;
+        let word_count = total.max(1).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = Self {
             words: vec![0u64; word_count].into_boxed_slice(),
+            data_off,
             byte_len,
+            guard_id,
+        };
+        buf.init_canaries();
+        buf
+    }
+
+    fn init_canaries(&mut self) {
+        let Some(id) = self.guard_id else { return };
+        let lead = crate::shadow::canary_bytes(id, false);
+        let trail = crate::shadow::canary_bytes(id, true);
+        let trail_start = self.data_off + self.byte_len;
+        let raw = self.raw_bytes_mut();
+        raw[..crate::shadow::GUARD_BYTES].copy_from_slice(&lead);
+        raw[trail_start..trail_start + crate::shadow::GUARD_BYTES].copy_from_slice(&trail);
+    }
+
+    fn raw_bytes(&self) -> &[u8] {
+        let ptr = self.words.as_ptr().cast::<u8>();
+        let len = self.words.len() * std::mem::size_of::<u64>();
+        // SAFETY: `self.words` is an initialized `Box<[u64]>` of exact byte length `len`.
+        unsafe { slice::from_raw_parts(ptr, len) }
+    }
+
+    fn raw_bytes_mut(&mut self) -> &mut [u8] {
+        let ptr = self.words.as_mut_ptr().cast::<u8>();
+        let len = self.words.len() * std::mem::size_of::<u64>();
+        // SAFETY: `self.words` is an initialized `Box<[u64]>` exclusively borrowed by `&mut self`.
+        unsafe { slice::from_raw_parts_mut(ptr, len) }
+    }
+
+    /// Returns the shadow guard ID attached to this buffer, if guarded.
+    pub(crate) fn guard_id(&self) -> Option<u64> {
+        self.guard_id
+    }
+
+    /// Logical byte capacity of the user-visible prefix.
+    pub(crate) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Verifies leading and trailing guard canaries; returns the signed offset of the
+    /// first corrupted byte relative to the logical buffer base on mismatch.
+    pub(crate) fn verify_canary(&self) -> Result<(), isize> {
+        let Some(id) = self.guard_id else {
+            return Ok(());
+        };
+        let lead = crate::shadow::canary_bytes(id, false);
+        let trail = crate::shadow::canary_bytes(id, true);
+        let raw = self.raw_bytes();
+        let g = crate::shadow::GUARD_BYTES;
+        for (i, &expected) in lead.iter().enumerate() {
+            if raw[i] != expected {
+                return Err(i as isize - g as isize);
+            }
         }
+        let trail_start = self.data_off + self.byte_len;
+        for (i, &expected) in trail.iter().enumerate() {
+            if raw[trail_start + i] != expected {
+                return Err(self.byte_len as isize + i as isize);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_canary_for_test(&mut self, byte_offset: isize) {
+        let g = crate::shadow::GUARD_BYTES;
+        assert!(self.guard_id.is_some(), "buffer is not guarded");
+        let raw_idx = (g as isize + byte_offset) as usize;
+        let raw = self.raw_bytes_mut();
+        raw[raw_idx] ^= 0xFF;
     }
 
     /// Returns a mutable byte view over the initialized logical prefix.
     pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = self.words.as_mut_ptr().cast::<u8>();
-        let len = self.byte_len;
-        // SAFETY: `self.words` holds `byte_len.max(1).div_ceil(8) * 8 >= byte_len`
-        // initialized zero bytes, exclusively borrowed by `&mut self`.
-        unsafe { slice::from_raw_parts_mut(ptr, len) }
+        // SAFETY: `self.words` holds `data_off + byte_len <= words.len() * 8`
+        // initialized bytes, exclusively borrowed by `&mut self`.
+        unsafe {
+            let ptr = self.words.as_mut_ptr().cast::<u8>().add(self.data_off);
+            slice::from_raw_parts_mut(ptr, self.byte_len)
+        }
     }
 
     /// Returns an immutable byte view over the initialized logical prefix.
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        let ptr = self.words.as_ptr().cast::<u8>();
-        let len = self.byte_len;
-        // SAFETY: `self.words` holds at least `byte_len` initialized bytes.
-        unsafe { slice::from_raw_parts(ptr, len) }
+        // SAFETY: `self.words` holds `data_off + byte_len <= words.len() * 8`
+        // initialized bytes.
+        unsafe {
+            let ptr = self.words.as_ptr().cast::<u8>().add(self.data_off);
+            slice::from_raw_parts(ptr, self.byte_len)
+        }
     }
 
-    /// Returns the stable, 8-byte aligned raw pointer to this buffer's heap storage.
+    /// Returns the stable, 8-byte aligned raw pointer to this buffer's logical storage.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.words.as_mut_ptr().cast::<u8>()
+        // SAFETY: `self.data_off` is `0` or `16` (<= backing allocation byte length).
+        unsafe { self.words.as_mut_ptr().cast::<u8>().add(self.data_off) }
     }
 }
 
