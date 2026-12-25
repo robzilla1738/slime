@@ -1,0 +1,27 @@
+/// Minimal reproducer (Rule 7 / upstream Blood v0.0.22):
+/// Passing two disjoint fields of a `@derive(std.SoA)` `View` as separate `mut`
+/// arguments triggers `aliased_call_arguments`, even though `std.SoA` documents
+/// `view_of_mut` as enabling disjoint column writes.
+namespace repro.soa_alias
+
+@derive(Copy, std.SoA)
+pub struct Pair {
+    pub x: f32
+    pub y: f32
+}
+
+priv fn step_two(mut xs: [f32], mut ys: [f32]) {
+    for i in 0..xs.len() {
+        xs[i] = xs[i] + 1.0f32
+        ys[i] = ys[i] + 2.0f32
+    }
+}
+
+pub fn main() -> u8 {
+    let p: Pair.SoA = Pair.SoA.with_capacity(4)
+    p.push(Pair { x: 1.0f32, y: 2.0f32 })
+    let v: Pair.SoA.View = p.view_of_mut()
+    // Rejected by Blood v0.0.22: aliased_call_arguments on `v.x` and `v.y`.
+    step_two(mut v.x, mut v.y)
+    0
+}

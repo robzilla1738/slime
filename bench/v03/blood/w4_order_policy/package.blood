@@ -1,0 +1,8 @@
+Package {
+    name: "bench-w4-blood"
+    src: "."
+    entry: "bench.w4.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["blood_w4_*"] }
+}

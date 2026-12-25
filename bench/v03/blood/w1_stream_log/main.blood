@@ -1,0 +1,360 @@
+/// W1 · Streaming JSONL log filter & fixed-bucket histogram (Blood v0.0.22 comparator).
+/// Streams from stdin or a file path in bounded 64 KiB chunks (`<= 64 MiB` RSS),
+/// emits filtered records before EOF, validates strict UTF-8 and RFC 8259 JSON via
+/// `std.json.Cursor`, handles CRLF/LF and split multibyte UTF-8 seams, tracks exact
+/// 1-based line and 0-based byte error offsets, and exits 0 cleanly on `BrokenPipe`.
+namespace bench.w1
+
+priv const MAX_LINE_BYTES: u64 = 65536
+priv const CHUNK_BYTES: u64 = 65536
+
+@derive(Copy)
+priv struct ErrRec {
+    line: u64
+    byte_offset: u64
+    is_schema: bool
+}
+
+priv struct State {
+    min_level: i64
+    bucket_ms: u64
+    matched_count: u64
+    error_count: u64
+    bins: Map<u64, u64>
+    errors: Vec<ErrRec>
+    stream_rows: bool
+    out_buf: std.bytes.Bytes
+    broken_pipe: bool
+}
+
+priv fn level_code(raw: [u8]) -> Option<i64> {
+    if raw.len() == 5 && raw[0] == 'D' && raw[1] == 'E' && raw[2] == 'B' && raw[3] == 'U' && raw[4] == 'G' {
+        return .Some(0)
+    }
+    if raw.len() == 4 && raw[0] == 'I' && raw[1] == 'N' && raw[2] == 'F' && raw[3] == 'O' {
+        return .Some(1)
+    }
+    if raw.len() == 4 && raw[0] == 'W' && raw[1] == 'A' && raw[2] == 'R' && raw[3] == 'N' {
+        return .Some(2)
+    }
+    if raw.len() == 5 && raw[0] == 'E' && raw[1] == 'R' && raw[2] == 'R' && raw[3] == 'O' && raw[4] == 'R' {
+        return .Some(3)
+    }
+    .None
+}
+
+priv fn record_error(mut st: State, line_no: u64, byte_offset: u64, is_schema: bool) {
+    st.error_count += 1
+    if st.errors.len() < 10000 {
+        st.errors.push(ErrRec { line: line_no, byte_offset, is_schema })
+    }
+}
+
+priv fn write_bytes(mut st: State, data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if st.broken_pipe || data.len() == 0 { return }
+    match (try std.sys.Stdio.write_out(data)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind is .BrokenPipe {
+                st.broken_pipe = true
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+priv fn level_name(code: i64) -> str {
+    if code == 0 { "DEBUG" }
+    else if code == 1 { "INFO" }
+    else if code == 2 { "WARN" }
+    else { "ERROR" }
+}
+
+priv fn process_line(
+    mut st: State
+    line: [u8]
+    line_no: u64
+    line_start: u64
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if line.len() == 0 { return }
+    if line.len() > MAX_LINE_BYTES || !line.is_valid_utf8() {
+        record_error(mut st, line_no, line_start, false)
+        return
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(line)
+    let kind: std.json.Kind = cur.kind() catch {
+        _ => {
+            record_error(mut st, line_no, line_start, false)
+            return
+        }
+    }
+    if !(kind is .Object) {
+        record_error(mut st, line_no, line_start, true)
+        return
+    }
+    // Validate syntax strictly across the whole object and capture required fields.
+    let ts_ms: i64 = 0
+    let has_ts: bool = false
+    let lvl_ok: bool = false
+    let lvl: i64 = -1
+    let has_comp: bool = false
+    let has_msg: bool = false
+    let bad_schema: bool = false
+    let iter: std.json.Cursor = cur
+    let done: bool = false
+    let failed_json: bool = false
+    while !done && !failed_json {
+        let f: std.json.Field = match (iter.next_field() catch {
+            _ => { failed_json = true; break }
+        }) {
+            .Some(field) => field
+            .None => { done = true; break }
+        }
+        if f.key_eq("ts_ms") {
+            let k: std.json.Kind = f.value.kind() catch { _ => { failed_json = true; break } }
+            if !(k is .Number) {
+                bad_schema = true
+            } else {
+                let raw_n: [u8] = f.value.raw() catch { _ => { failed_json = true; break } }
+                let is_int: bool = true
+                for nb in raw_n {
+                    if nb == '.' || nb == 'e' || nb == 'E' { is_int = false }
+                }
+                if !is_int {
+                    bad_schema = true
+                } else {
+                    match (try f.value.as_i64()) {
+                        .Ok(v) => {
+                            if v < 0 { bad_schema = true } else { ts_ms = v; has_ts = true }
+                        }
+                        .Err(_) => bad_schema = true
+                    }
+                }
+            }
+        } else if f.key_eq("level") {
+            match (try f.value.as_str_raw()) {
+                .Ok(sr) => {
+                    match level_code(sr) {
+                        .Some(c) => { lvl = c; lvl_ok = true }
+                        .None => bad_schema = true
+                    }
+                }
+                .Err(_) => bad_schema = true
+            }
+        } else if f.key_eq("component") {
+            let k: std.json.Kind = f.value.kind() catch { _ => { failed_json = true; break } }
+            if k is .Str { has_comp = true } else { bad_schema = true }
+        } else if f.key_eq("msg") {
+            let k: std.json.Kind = f.value.kind() catch { _ => { failed_json = true; break } }
+            if k is .Str { has_msg = true } else { bad_schema = true }
+        }
+    }
+    if failed_json {
+        record_error(mut st, line_no, line_start, false)
+        return
+    }
+    let tail: u64 = iter.offset()
+    while tail < line.len() {
+        let tb: u8 = line[tail]
+        if tb == ' ' || tb == '\t' || tb == '\r' || tb == '\n' {
+            tail += 1
+        } else {
+            record_error(mut st, line_no, line_start, false)
+            return
+        }
+    }
+    if bad_schema || !has_ts || !lvl_ok || !has_comp || !has_msg {
+        record_error(mut st, line_no, line_start, true)
+        return
+    }
+    if lvl >= st.min_level {
+        st.matched_count += 1
+        let bucket: u64 = ts_ms.to_u64() / st.bucket_ms
+        let prev: u64 = st.bins.lookup(bucket) ?? 0
+        st.bins.insert(bucket, prev + 1)
+        if st.stream_rows && !st.broken_pipe {
+            st.out_buf.clear()
+            st.out_buf.push_str("{\"line\":")
+            st.out_buf.push_u64(line_no)
+            st.out_buf.push_str(",\"byte_offset\":")
+            st.out_buf.push_u64(line_start)
+            st.out_buf.push_str(",\"byte_len\":")
+            st.out_buf.push_u64(line.len())
+            st.out_buf.push_str(",\"ts_ms\":")
+            st.out_buf.push_i64(ts_ms)
+            st.out_buf.push_str(",\"level\":\"")
+            st.out_buf.push_str(level_name(lvl))
+            st.out_buf.push_str("\"}\n")
+            write_bytes(mut st, st.out_buf.view_of())?
+        }
+    }
+}
+
+priv fn emit_summary(mut st: State) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if st.broken_pipe { return }
+    let keys: Vec<u64> = []
+    for k in st.bins.keys_view() { keys.push(k) }
+    keys.sort()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"matched_count\":")
+    b.push_u64(st.matched_count)
+    b.push_str(",\"error_count\":")
+    b.push_u64(st.error_count)
+    b.push_str(",\"bins\":[")
+    for i in 0..keys.len() {
+        if i > 0 { b.push_byte(',') }
+        let k: u64 = keys[i]
+        let cnt: u64 = st.bins.lookup(k) ?? 0
+        b.push_byte('[')
+        b.push_u64(k)
+        b.push_byte(',')
+        b.push_u64(cnt)
+        b.push_byte(']')
+    }
+    b.push_str("],\"errors\":[")
+    for i in 0..st.errors.len() {
+        if i > 0 { b.push_byte(',') }
+        let er: ErrRec = st.errors[i]
+        b.push_str("{\"line\":")
+        b.push_u64(er.line)
+        b.push_str(",\"byte_offset\":")
+        b.push_u64(er.byte_offset)
+        b.push_str(",\"kind\":\"")
+        b.push_str(if er.is_schema { "invalid_schema" } else { "malformed_json" })
+        b.push_str("\"}")
+    }
+    b.push_str("]}\n")
+    write_bytes(mut st, b.view_of())?
+}
+
+priv fn feed_chunk(
+    mut st: State
+    chunk: [u8]
+    mut pending: std.bytes.Bytes
+    mut overflow_line: bool
+    mut line_no: u64
+    mut line_start: u64
+    mut file_offset: u64
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let pos: u64 = 0
+    let clen: u64 = chunk.len()
+    while pos < clen && !st.broken_pipe {
+        let nl: u64 = pos
+        while nl < clen && chunk[nl] != '\n' { nl += 1 }
+        if nl < clen {
+            let seg_len: u64 = nl - pos
+            if overflow_line || pending.len() + seg_len > MAX_LINE_BYTES + 2 {
+                line_no += 1
+                record_error(mut st, line_no, line_start, false)
+            } else {
+                if seg_len > 0 { pending.push_bytes(chunk[pos..nl]) }
+                line_no += 1
+                let pv: [u8] = pending.view_of()
+                let end: u64 = pv.len()
+                if end > 0 && pv[end - 1] == '\r' { end -= 1 }
+                process_line(mut st, pv[0..end], line_no, line_start)?
+            }
+            pending.clear()
+            overflow_line = false
+            file_offset += seg_len + 1
+            line_start = file_offset
+            pos = nl + 1
+        } else {
+            let seg_len: u64 = clen - pos
+            if !overflow_line && pending.len() + seg_len <= MAX_LINE_BYTES + 2 {
+                pending.push_bytes(chunk[pos..clen])
+            } else {
+                overflow_line = true
+            }
+            file_offset += seg_len
+            pos = clen
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let summary_only: bool = false
+    let path_arg: str = ""
+    let min_level: i64 = 2
+    let bucket_ms: u64 = 1000
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--summary-only" {
+            summary_only = true
+        } else if a == "--min-level" && i + 1 < args.len() {
+            i += 1
+            min_level = std.num.parse_i64(args[i]) ?? 2
+        } else if a == "--bucket-ms" && i + 1 < args.len() {
+            i += 1
+            bucket_ms = std.num.parse_u64(args[i]) ?? 1000
+        } else if path_arg.is_empty() {
+            path_arg = a
+        }
+        i += 1
+    }
+    let st: State = State {
+        min_level,
+        bucket_ms: if bucket_ms == 0 { 1000 } else { bucket_ms },
+        matched_count: 0,
+        error_count: 0,
+        bins: Map.new(),
+        errors: [],
+        stream_rows: !summary_only,
+        out_buf: std.bytes.Bytes.with_capacity(256),
+        broken_pipe: false,
+    }
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_LINE_BYTES + 4)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let overflow_line: bool = false
+    let line_no: u64 = 0
+    let line_start: u64 = 0
+    let file_offset: u64 = 0
+
+    let run_res = try {
+        if path_arg.is_empty() {
+            while !st.broken_pipe {
+                chunk.clear()
+                let got: u64 = std.sys.Stdio.read_in(mut chunk)?
+                if got == 0 { break }
+                feed_chunk(mut st, chunk.view_of(), mut pending, mut overflow_line, mut line_no, mut line_start, mut file_offset)?
+            }
+        } else {
+            let fd: std.os.Fd = std.sys.Fs.open(path_arg, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            while !st.broken_pipe {
+                chunk.clear()
+                let got: u64 = std.sys.Fs.read_some(fd, mut chunk)?
+                if got == 0 { break }
+                feed_chunk(mut st, chunk.view_of(), mut pending, mut overflow_line, mut line_no, mut line_start, mut file_offset)?
+            }
+        }
+        if !st.broken_pipe && (pending.len() > 0 || overflow_line) {
+            line_no += 1
+            if overflow_line || pending.len() > MAX_LINE_BYTES + 2 {
+                record_error(mut st, line_no, line_start, false)
+            } else {
+                let pv: [u8] = pending.view_of()
+                let end: u64 = pv.len()
+                if end > 0 && pv[end - 1] == '\r' { end -= 1 }
+                process_line(mut st, pv[0..end], line_no, line_start)?
+            }
+        }
+        if summary_only {
+            emit_summary(mut st)?
+        }
+    }
+    match run_res {
+        .Ok(_) => 0
+        .Err(e) => {
+            if e.kind is .BrokenPipe {
+                0
+            } else {
+                std.sys.Stdio.eprintln("w1 error: $e")
+                1
+            }
+        }
+    }
+}

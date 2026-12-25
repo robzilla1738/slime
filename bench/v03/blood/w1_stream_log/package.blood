@@ -1,0 +1,7 @@
+Package {
+    name: "bench-w1-blood"
+    src: "."
+    entry: "bench.w1.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+}

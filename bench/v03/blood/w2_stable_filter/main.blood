@@ -1,0 +1,493 @@
+/// W2 · Stable Table Filtering (Blood v0.0.22 comparator for v0.3-contract-3 / v0.4 3-way suite).
+/// Arms: `blood_aos`, `blood_scalar_soa` (`@derive(std.SoA)`), `blood_handle_soa`.
+///
+/// Blood's `std.Vec.retain` borrows items immutably (`|T| -> bool`), so updating
+/// rows inside the filter pass uses an idiomatic two-cursor in-place compaction loop
+/// that evaluates update + predicate strictly once per row in insertion order.
+namespace bench.w2
+
+@repr(C) @derive(Copy, std.SoA)
+pub struct Particle {
+    pub px: f32
+    pub py: f32
+    pub vx: f32
+    pub vy: f32
+    pub life: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct SlotEntry {
+    pub dense_idx: u32
+    pub gen_id: u32
+    pub alive: u8
+}
+
+@repr(C) @derive(Copy)
+pub struct Probe {
+    pub slot: u32
+    pub gen_id: u32
+    pub expected_alive: u8
+}
+
+@inline @overflow(wrap)
+priv fn xorshift32(state: u32) -> u32 {
+    let s: u32 = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 17)
+    s = s ^ (s << 5)
+    s
+}
+
+@inline
+priv fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0f32 / 65536.0f32)
+}
+
+@inline
+priv fn should_survive(i: u32, survival_pct: u32, pattern: u32, draw: u32) -> bool {
+    if survival_pct == 0 { return false }
+    if survival_pct >= 100 { return true }
+    if pattern == 0 {
+        let cur: u32 = (i + 1) * survival_pct / 100
+        let prev: u32 = i * survival_pct / 100
+        return cur > prev
+    }
+    if pattern == 1 { return (i % 100) < survival_pct }
+    (draw % 100) < survival_pct
+}
+
+@inline @overflow(wrap)
+priv fn fold_particle_checksum(chk: i32, px: f32, py: f32, vx: f32, vy: f32, life: f32) -> i32 {
+    let qpx: i32 = (px * 16.0f32).to_i32()
+    let qpy: i32 = (py * 16.0f32).to_i32()
+    let qvx: i32 = (vx * 16.0f32).to_i32()
+    let qvy: i32 = (vy * 16.0f32).to_i32()
+    let qlf: i32 = (life * 256.0f32).to_i32()
+    let c: i32 = chk
+    c = c * 31 + qpx
+    c = c * 31 + qpy
+    c = c * 31 + qvx
+    c = c * 31 + qvy
+    c = c * 31 + qlf
+    c
+}
+
+priv fn filter_soa_view(mut cols: Particle.SoA.View) -> u64 {
+    let dt: f32 = 0.25f32
+    let n: u64 = cols.px.len()
+    let write: u64 = 0
+    for read in 0..n {
+        let npx: f32 = cols.px[read] + cols.vx[read] * dt
+        let npy: f32 = cols.py[read] + cols.vy[read] * dt
+        let nlife: f32 = cols.life[read] - dt
+        if nlife > 0.0f32 {
+            if write != read {
+                cols.vx[write] = cols.vx[read]
+                cols.vy[write] = cols.vy[read]
+            }
+            cols.px[write] = npx
+            cols.py[write] = npy
+            cols.life[write] = nlife
+            write += 1
+        }
+    }
+    write
+}
+
+priv fn filter_scalar_soa_slice(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+) -> u64 {
+    let dt: f32 = 0.25f32
+    let n: u64 = px_s.len()
+    let write: u64 = 0
+    for read in 0..n {
+        let npx: f32 = px_s[read] + vx_s[read] * dt
+        let npy: f32 = py_s[read] + vy_s[read] * dt
+        let nlife: f32 = life_s[read] - dt
+        if nlife > 0.0f32 {
+            if write != read {
+                vx_s[write] = vx_s[read]
+                vy_s[write] = vy_s[read]
+            }
+            px_s[write] = npx
+            py_s[write] = npy
+            life_s[write] = nlife
+            write += 1
+        }
+    }
+    write
+}
+
+priv fn filter_aos_slice(mut rows: [Particle]) -> u64 {
+    let dt: f32 = 0.25f32
+    let n: u64 = rows.len()
+    let write: u64 = 0
+    for read in 0..n {
+        let p: Particle = rows[read]
+        let npx: f32 = p.px + p.vx * dt
+        let npy: f32 = p.py + p.vy * dt
+        let nlife: f32 = p.life - dt
+        if nlife > 0.0f32 {
+            rows[write] = Particle { px: npx, py: npy, vx: p.vx, vy: p.vy, life: nlife }
+            write += 1
+        }
+    }
+    write
+}
+
+priv fn filter_handle_soa_slice(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    mut slots: [SlotEntry]
+    mut dense_to_slot: [u32]
+    mut free_list: [u32]
+) -> (u64, u64) {
+    let dt: f32 = 0.25f32
+    let n: u64 = px_s.len()
+    let write: u64 = 0
+    let freed: u64 = 0
+    for read in 0..n {
+        let npx: f32 = px_s[read] + vx_s[read] * dt
+        let npy: f32 = py_s[read] + vy_s[read] * dt
+        let nlife: f32 = life_s[read] - dt
+        let slot_idx: u32 = dense_to_slot[read]
+        let si: u64 = slot_idx.to_u64()
+        if nlife > 0.0f32 {
+            if write != read {
+                vx_s[write] = vx_s[read]
+                vy_s[write] = vy_s[read]
+                dense_to_slot[write] = slot_idx
+                slots[si].dense_idx = write.to_u32()
+            }
+            px_s[write] = npx
+            py_s[write] = npy
+            life_s[write] = nlife
+            write += 1
+        } else {
+            slots[si].alive = 0
+            slots[si].gen_id = slots[si].gen_id.wrapping_add(1)
+            free_list[freed] = slot_idx
+            freed += 1
+        }
+    }
+    (write, freed)
+}
+
+priv fn w2_aos_combined_impl(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    let rows: Vec<Particle> = Vec.with_capacity<Particle>(n.to_u64())
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..n {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i, pct, pat, rng)
+        rows.push(Particle { px, py, vx, vy, life: if alive { 2.0f32 } else { 0.05f32 } })
+    }
+    let write: u64 = filter_aos_slice(mut rows.view_of_mut())
+    rows.truncate(write)
+    let chk: i32 = write.to_i32()
+    for p in rows {
+        chk = fold_particle_checksum(chk, p.px, p.py, p.vx, p.vy, p.life)
+    }
+    chk
+}
+
+priv fn w2_scalar_soa_combined_impl(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    let world: Particle.SoA = Particle.SoA.with_capacity(n.to_u64())
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..n {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i, pct, pat, rng)
+        world.push(Particle { px, py, vx, vy, life: if alive { 2.0f32 } else { 0.05f32 } })
+    }
+    let cols: Particle.SoA.View = world.view_of_mut()
+    let write: u64 = filter_soa_view(mut cols)
+    world.truncate(write)
+    let rcols: Particle.SoA.View = world.view_of()
+    let chk: i32 = write.to_i32()
+    for i in 0..write {
+        chk = fold_particle_checksum(chk, rcols.px[i], rcols.py[i], rcols.vx[i], rcols.vy[i], rcols.life[i])
+    }
+    chk
+}
+
+priv fn w2_handle_soa_combined_impl(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    let n_u: u64 = n.to_u64()
+    let px_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let py_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let vx_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let vy_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let life_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let slots: Vec<SlotEntry> = Vec.with_capacity<SlotEntry>(n_u)
+    let dense_to_slot: Vec<u32> = Vec.with_capacity<u32>(n_u)
+    let free_list: Vec<u32> = Vec.with_capacity<u32>(n_u)
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..n {
+        rng = xorshift32(rng)
+        px_col.push(unit_f32(rng) * 100.0f32)
+        rng = xorshift32(rng)
+        py_col.push(unit_f32(rng) * 100.0f32)
+        rng = xorshift32(rng)
+        vx_col.push((unit_f32(rng) - 0.5f32) * 40.0f32)
+        rng = xorshift32(rng)
+        vy_col.push((unit_f32(rng) - 0.5f32) * 40.0f32)
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i, pct, pat, rng)
+        life_col.push(if alive { 2.0f32 } else { 0.05f32 })
+        slots.push(SlotEntry { dense_idx: i, gen_id: 1, alive: 1 })
+        dense_to_slot.push(i)
+        free_list.push(0)
+    }
+    let (write, _freed) = filter_handle_soa_slice(
+        mut px_col.view_of_mut(),
+        mut py_col.view_of_mut(),
+        mut vx_col.view_of_mut(),
+        mut vy_col.view_of_mut(),
+        mut life_col.view_of_mut(),
+        mut slots.view_of_mut(),
+        mut dense_to_slot.view_of_mut(),
+        mut free_list.view_of_mut(),
+    )
+    let chk: i32 = write.to_i32()
+    for i in 0..write {
+        chk = fold_particle_checksum(chk, px_col[i], py_col[i], vx_col[i], vy_col[i], life_col[i])
+    }
+    chk
+}
+
+@export("blood_w2_aos_combined")
+pub fn w2_aos_combined(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    w2_aos_combined_impl(n, pct, pat, seed)
+}
+
+@export("blood_w2_scalar_soa_combined")
+pub fn w2_scalar_soa_combined(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    w2_scalar_soa_combined_impl(n, pct, pat, seed)
+}
+
+@export("blood_w2_handle_soa_combined")
+pub fn w2_handle_soa_combined(n: u32, pct: u32, pat: u32, seed: u32) -> i32 {
+    w2_handle_soa_combined_impl(n, pct, pat, seed)
+}
+
+// --- Phase-separated slice arms ---
+
+@export("blood_w2_aos_init")
+pub fn w2_aos_init(mut rows: [Particle], pct: u32, pat: u32, seed: u32) {
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..rows.len() {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i.to_u32(), pct, pat, rng)
+        rows[i] = Particle { px, py, vx, vy, life: if alive { 2.0f32 } else { 0.05f32 } }
+    }
+}
+
+@export("blood_w2_aos_filter")
+pub fn w2_aos_filter(mut rows: [Particle]) -> u32 {
+    filter_aos_slice(mut rows).to_u32()
+}
+
+@export("blood_w2_aos_checksum")
+pub fn w2_aos_checksum(rows: [Particle], alive_len: u32) -> i32 {
+    let chk: i32 = alive_len.to_i32()
+    for i in 0..alive_len.to_u64() {
+        let p: Particle = rows[i]
+        chk = fold_particle_checksum(chk, p.px, p.py, p.vx, p.vy, p.life)
+    }
+    chk
+}
+
+@export("blood_w2_scalar_soa_init")
+pub fn w2_scalar_soa_init(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    pct: u32
+    pat: u32
+    seed: u32
+) {
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..px_s.len() {
+        rng = xorshift32(rng)
+        px_s[i] = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        py_s[i] = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        vx_s[i] = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        vy_s[i] = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i.to_u32(), pct, pat, rng)
+        life_s[i] = if alive { 2.0f32 } else { 0.05f32 }
+    }
+}
+
+@export("blood_w2_scalar_soa_filter")
+pub fn w2_scalar_soa_filter(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+) -> u32 {
+    filter_scalar_soa_slice(mut px_s, mut py_s, mut vx_s, mut vy_s, mut life_s).to_u32()
+}
+
+@export("blood_w2_scalar_soa_checksum")
+pub fn w2_scalar_soa_checksum(
+    px_s: [f32]
+    py_s: [f32]
+    vx_s: [f32]
+    vy_s: [f32]
+    life_s: [f32]
+    alive_len: u32
+) -> i32 {
+    let chk: i32 = alive_len.to_i32()
+    for i in 0..alive_len.to_u64() {
+        chk = fold_particle_checksum(chk, px_s[i], py_s[i], vx_s[i], vy_s[i], life_s[i])
+    }
+    chk
+}
+
+@export("blood_w2_handle_soa_init")
+pub fn w2_handle_soa_init(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    mut slots: [SlotEntry]
+    mut dense_to_slot: [u32]
+    mut probes: [Probe]
+    pct: u32
+    pat: u32
+    seed: u32
+    record_probes: u32
+) {
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..px_s.len() {
+        rng = xorshift32(rng)
+        px_s[i] = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        py_s[i] = unit_f32(rng) * 100.0f32
+        rng = xorshift32(rng)
+        vx_s[i] = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        vy_s[i] = (unit_f32(rng) - 0.5f32) * 40.0f32
+        rng = xorshift32(rng)
+        let alive: bool = should_survive(i.to_u32(), pct, pat, rng)
+        life_s[i] = if alive { 2.0f32 } else { 0.05f32 }
+        slots[i] = SlotEntry { dense_idx: i.to_u32(), gen_id: 1, alive: 1 }
+        dense_to_slot[i] = i.to_u32()
+        if record_probes != 0 {
+            probes[i] = Probe { slot: i.to_u32(), gen_id: 1, expected_alive: if alive { 1 } else { 0 } }
+        }
+    }
+}
+
+@export("blood_w2_handle_soa_filter")
+pub fn w2_handle_soa_filter(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    mut slots: [SlotEntry]
+    mut dense_to_slot: [u32]
+    mut free_list: [u32]
+) -> u32 {
+    let (write, _freed) = filter_handle_soa_slice(
+        mut px_s, mut py_s, mut vx_s, mut vy_s, mut life_s,
+        mut slots, mut dense_to_slot, mut free_list,
+    )
+    write.to_u32()
+}
+
+@inline @overflow(wrap)
+priv fn fold_handle_delta(chk: i32, qx: i32) -> i32 {
+    chk * 31 + qx
+}
+
+@inline @overflow(wrap)
+priv fn fold_handle_err(chk: i32, tag: i32) -> i32 {
+    chk + tag
+}
+
+@inline @overflow(wrap)
+priv fn finish_handle_checksum(chk: i32, live_ok: i32, stale_ok: i32) -> i32 {
+    (chk * 31 + live_ok) * 31 + stale_ok
+}
+
+@export("blood_w2_handle_soa_checksum_handles")
+pub fn w2_handle_soa_checksum_handles(
+    px_s: [f32]
+    py_s: [f32]
+    vx_s: [f32]
+    vy_s: [f32]
+    life_s: [f32]
+    slots: [SlotEntry]
+    probes: [Probe]
+    alive_len: u32
+) -> i32 {
+    let chk: i32 = alive_len.to_i32()
+    for i in 0..alive_len.to_u64() {
+        chk = fold_particle_checksum(chk, px_s[i], py_s[i], vx_s[i], vy_s[i], life_s[i])
+    }
+    let live_ok: i32 = 0
+    let stale_ok: i32 = 0
+    for pr in probes {
+        let si: u64 = pr.slot.to_u64()
+        let present: bool = si < slots.len() && slots[si].alive != 0 && slots[si].gen_id == pr.gen_id
+        if pr.expected_alive != 0 {
+            if present {
+                let d: u64 = slots[si].dense_idx.to_u64()
+                let qx: i32 = (px_s[d] * 16.0f32).to_i32()
+                live_ok = live_ok.wrapping_add(1)
+                chk = fold_handle_delta(chk, qx)
+            } else {
+                chk = fold_handle_err(chk, 1000003)
+            }
+        } else if !present {
+            stale_ok = stale_ok.wrapping_add(1)
+        } else {
+            chk = fold_handle_err(chk, 2000003)
+        }
+    }
+    finish_handle_checksum(chk, live_ok, stale_ok)
+}
+
+pub fn root() -> u8 {
+    let _ = w2_scalar_soa_combined_impl(4, 50, 0, 1)
+    0
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bench-w10-blood"
+    src: "."
+    entry: "bench.w10.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["blood_w10_*"] }
+}

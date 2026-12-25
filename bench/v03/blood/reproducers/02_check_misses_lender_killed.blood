@@ -1,0 +1,20 @@
+/// Minimal reproducer (Rule 7 / upstream Blood v0.0.22):
+/// `blood check` accepts assigning a borrowed element `args[i]` into a loop-carried
+/// `str` variable, while `blood build` rejects the same program during BIR lowering
+/// with `LenderKilled`.
+namespace repro.check_vs_build
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let chosen: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if chosen.is_empty() {
+            chosen = a
+        }
+        i += 1
+    }
+    let _ = chosen
+    0
+}

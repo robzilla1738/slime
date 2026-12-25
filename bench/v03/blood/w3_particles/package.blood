@@ -1,0 +1,8 @@
+Package {
+    name: "bench-w3-blood"
+    src: "."
+    entry: "bench.w3.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["blood_w3_*"] }
+}

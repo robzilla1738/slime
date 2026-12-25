@@ -1,0 +1,396 @@
+/// W3 · Dense Particles (Blood v0.0.22 comparator for v0.3-contract-3 / v0.4 3-way suite).
+/// Arms:
+/// - `blood_aos`: `Vec<ParticleAos>`
+/// - `blood_soa`: idiomatic `@derive(std.SoA)` (`Particle.SoA`)
+/// - `blood_scalar_soa`: five flat `f32` columns
+/// - `blood_id_soa`: generational slot-table SoA (`SlotEntry` + `dense_to_slot`)
+///
+/// Default checked integer arithmetic stays active everywhere except `xorshift32`
+/// and `fold_particle_checksum`, matching Slime `.wrapping_*` and Rust `wrapping_*`.
+namespace bench.w3
+
+@repr(C) @derive(Copy, std.SoA)
+pub struct Particle {
+    pub px: f32
+    pub py: f32
+    pub vx: f32
+    pub vy: f32
+    pub life: f32
+}
+
+@derive(Copy)
+priv struct SlotEntry {
+    dense_idx: u32
+    gen_id: u32
+    alive: bool
+}
+
+@inline @overflow(wrap)
+priv fn xorshift32(state: u32) -> u32 {
+    let s: u32 = state
+    s = s ^ (s << 13)
+    s = s ^ (s >> 17)
+    s = s ^ (s << 5)
+    s
+}
+
+@inline
+priv fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0f32 / 65536.0f32)
+}
+
+@inline @overflow(wrap)
+priv fn fold_particle_checksum(chk: i32, px: f32, py: f32, vx: f32, vy: f32, life: f32) -> i32 {
+    let qpx: i32 = (px * 16.0f32).to_i32()
+    let qpy: i32 = (py * 16.0f32).to_i32()
+    let qvx: i32 = (vx * 16.0f32).to_i32()
+    let qvy: i32 = (vy * 16.0f32).to_i32()
+    let qlf: i32 = (life * 256.0f32).to_i32()
+    let c: i32 = chk
+    c = c * 31 + qpx
+    c = c * 31 + qpy
+    c = c * 31 + qvx
+    c = c * 31 + qvy
+    c = c * 31 + qlf
+    c
+}
+
+priv fn step_soa_view(mut cols: Particle.SoA.View, ticks: u32) {
+    let dt: f32 = 0.016f32
+    let gravity: f32 = -9.81f32
+    let n: u64 = cols.px.len()
+    for _t in 0..ticks {
+        for i in 0..n {
+            let vx: f32 = cols.vx[i]
+            let vy: f32 = cols.vy[i] + gravity * dt
+            let px: f32 = cols.px[i] + vx * dt
+            let py: f32 = cols.py[i] + vy * dt
+            if px < 0.0f32 { px = -px; vx = -vx }
+            if px > 1000.0f32 { px = 2000.0f32 - px; vx = -vx }
+            if py < 0.0f32 { py = -py; vy = -vy }
+            if py > 1000.0f32 { py = 2000.0f32 - py; vy = -vy }
+            cols.px[i] = px
+            cols.py[i] = py
+            cols.vx[i] = vx
+            cols.vy[i] = vy
+            cols.life[i] = cols.life[i] - dt
+        }
+    }
+}
+
+priv fn step_scalar_soa(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    ticks: u32
+) {
+    let dt: f32 = 0.016f32
+    let gravity: f32 = -9.81f32
+    let n: u64 = px_s.len()
+    for _t in 0..ticks {
+        for i in 0..n {
+            let vx: f32 = vx_s[i]
+            let vy: f32 = vy_s[i] + gravity * dt
+            let px: f32 = px_s[i] + vx * dt
+            let py: f32 = py_s[i] + vy * dt
+            if px < 0.0f32 { px = -px; vx = -vx }
+            if px > 1000.0f32 { px = 2000.0f32 - px; vx = -vx }
+            if py < 0.0f32 { py = -py; vy = -vy }
+            if py > 1000.0f32 { py = 2000.0f32 - py; vy = -vy }
+            px_s[i] = px
+            py_s[i] = py
+            vx_s[i] = vx
+            vy_s[i] = vy
+            life_s[i] = life_s[i] - dt
+        }
+    }
+}
+
+priv fn checksum_scalar_soa(
+    px_s: [f32]
+    py_s: [f32]
+    vx_s: [f32]
+    vy_s: [f32]
+    life_s: [f32]
+) -> i32 {
+    let c: i32 = 0
+    for i in 0..px_s.len() {
+        c = fold_particle_checksum(c, px_s[i], py_s[i], vx_s[i], vy_s[i], life_s[i])
+    }
+    c
+}
+
+priv fn init_scalar_soa(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    seed: u32
+) {
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..px_s.len() {
+        rng = xorshift32(rng)
+        px_s[i] = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        py_s[i] = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        vx_s[i] = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rng = xorshift32(rng)
+        vy_s[i] = (unit_f32(rng) - 0.5f32) * 120.0f32
+        life_s[i] = 10.0f32
+    }
+}
+
+// --- Combined arms (alloc + init + ticks + checksum + drop inside Blood) ---
+
+priv fn w3_aos_combined_impl(n: u32, ticks: u32, seed: u32) -> i32 {
+    let n_u: u64 = n.to_u64()
+    let rows: Vec<Particle> = Vec.with_capacity<Particle>(n_u)
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for _i in 0..n {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rows.push(Particle { px, py, vx, vy, life: 10.0f32 })
+    }
+    let dt: f32 = 0.016f32
+    let gravity: f32 = -9.81f32
+    for _t in 0..ticks {
+        for p in mut rows {
+            let vx: f32 = p.vx
+            let vy: f32 = p.vy + gravity * dt
+            let px: f32 = p.px + vx * dt
+            let py: f32 = p.py + vy * dt
+            if px < 0.0f32 { px = -px; vx = -vx }
+            if px > 1000.0f32 { px = 2000.0f32 - px; vx = -vx }
+            if py < 0.0f32 { py = -py; vy = -vy }
+            if py > 1000.0f32 { py = 2000.0f32 - py; vy = -vy }
+            p.px = px
+            p.py = py
+            p.vx = vx
+            p.vy = vy
+            p.life = p.life - dt
+        }
+    }
+    let chk: i32 = 0
+    for p in rows {
+        chk = fold_particle_checksum(chk, p.px, p.py, p.vx, p.vy, p.life)
+    }
+    chk
+}
+
+priv fn w3_soa_combined_impl(n: u32, ticks: u32, seed: u32) -> i32 {
+    let n_u: u64 = n.to_u64()
+    let world: Particle.SoA = Particle.SoA.with_capacity(n_u)
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for _i in 0..n {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        world.push(Particle { px, py, vx, vy, life: 10.0f32 })
+    }
+    let cols: Particle.SoA.View = world.view_of_mut()
+    step_soa_view(mut cols, ticks)
+    let rcols: Particle.SoA.View = world.view_of()
+    checksum_scalar_soa(rcols.px, rcols.py, rcols.vx, rcols.vy, rcols.life)
+}
+
+priv fn w3_id_soa_combined_impl(n: u32, ticks: u32, seed: u32) -> i32 {
+    let n_u: u64 = n.to_u64()
+    let px_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let py_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let vx_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let vy_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let life_col: Vec<f32> = Vec.with_capacity<f32>(n_u)
+    let slots: Vec<SlotEntry> = Vec.with_capacity<SlotEntry>(n_u)
+    let dense_to_slot: Vec<u32> = Vec.with_capacity<u32>(n_u)
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..n {
+        rng = xorshift32(rng)
+        px_col.push(unit_f32(rng) * 1000.0f32)
+        rng = xorshift32(rng)
+        py_col.push(unit_f32(rng) * 1000.0f32)
+        rng = xorshift32(rng)
+        vx_col.push((unit_f32(rng) - 0.5f32) * 120.0f32)
+        rng = xorshift32(rng)
+        vy_col.push((unit_f32(rng) - 0.5f32) * 120.0f32)
+        life_col.push(10.0f32)
+        slots.push(SlotEntry { dense_idx: i, gen_id: 1, alive: true })
+        dense_to_slot.push(i)
+    }
+    let dt: f32 = 0.016f32
+    let gravity: f32 = -9.81f32
+    for _t in 0..ticks {
+        for i in 0..n_u {
+            let _slot: u32 = dense_to_slot[i]
+            let vx: f32 = vx_col[i]
+            let vy: f32 = vy_col[i] + gravity * dt
+            let px: f32 = px_col[i] + vx * dt
+            let py: f32 = py_col[i] + vy * dt
+            if px < 0.0f32 { px = -px; vx = -vx }
+            if px > 1000.0f32 { px = 2000.0f32 - px; vx = -vx }
+            if py < 0.0f32 { py = -py; vy = -vy }
+            if py > 1000.0f32 { py = 2000.0f32 - py; vy = -vy }
+            px_col[i] = px
+            py_col[i] = py
+            vx_col[i] = vx
+            vy_col[i] = vy
+            life_col[i] = life_col[i] - dt
+        }
+    }
+    let chk: i32 = 0
+    for i in 0..n_u {
+        let _alive: bool = slots[dense_to_slot[i].to_u64()].alive
+        chk = fold_particle_checksum(chk, px_col[i], py_col[i], vx_col[i], vy_col[i], life_col[i])
+    }
+    chk
+}
+
+@export("blood_w3_aos_combined")
+pub fn w3_aos_combined(n: u32, ticks: u32, seed: u32) -> i32 {
+    w3_aos_combined_impl(n, ticks, seed)
+}
+
+@export("blood_w3_soa_combined")
+pub fn w3_soa_combined(n: u32, ticks: u32, seed: u32) -> i32 {
+    w3_soa_combined_impl(n, ticks, seed)
+}
+
+@export("blood_w3_id_soa_combined")
+pub fn w3_id_soa_combined(n: u32, ticks: u32, seed: u32) -> i32 {
+    w3_id_soa_combined_impl(n, ticks, seed)
+}
+
+// --- Phase-separated slice arms (zero global handle table overhead) ---
+
+@export("blood_w3_scalar_soa_init")
+pub fn w3_scalar_soa_init(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    seed: u32
+) {
+    init_scalar_soa(mut px_s, mut py_s, mut vx_s, mut vy_s, mut life_s, seed)
+}
+
+@export("blood_w3_scalar_soa_update")
+pub fn w3_scalar_soa_update(
+    mut px_s: [f32]
+    mut py_s: [f32]
+    mut vx_s: [f32]
+    mut vy_s: [f32]
+    mut life_s: [f32]
+    ticks: u32
+) {
+    step_scalar_soa(mut px_s, mut py_s, mut vx_s, mut vy_s, mut life_s, ticks)
+}
+
+@export("blood_w3_scalar_soa_checksum")
+pub fn w3_scalar_soa_checksum(
+    px_s: [f32]
+    py_s: [f32]
+    vx_s: [f32]
+    vy_s: [f32]
+    life_s: [f32]
+) -> i32 {
+    checksum_scalar_soa(px_s, py_s, vx_s, vy_s, life_s)
+}
+
+@export("blood_w3_aos_init")
+pub fn w3_aos_init(mut rows: [Particle], seed: u32) {
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for i in 0..rows.len() {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rows[i] = Particle { px, py, vx, vy, life: 10.0f32 }
+    }
+}
+
+@export("blood_w3_aos_update")
+pub fn w3_aos_update(mut rows: [Particle], ticks: u32) {
+    let dt: f32 = 0.016f32
+    let gravity: f32 = -9.81f32
+    for _t in 0..ticks {
+        for p in mut rows {
+            let vx: f32 = p.vx
+            let vy: f32 = p.vy + gravity * dt
+            let px: f32 = p.px + vx * dt
+            let py: f32 = p.py + vy * dt
+            if px < 0.0f32 { px = -px; vx = -vx }
+            if px > 1000.0f32 { px = 2000.0f32 - px; vx = -vx }
+            if py < 0.0f32 { py = -py; vy = -vy }
+            if py > 1000.0f32 { py = 2000.0f32 - py; vy = -vy }
+            p.px = px
+            p.py = py
+            p.vx = vx
+            p.vy = vy
+            p.life = p.life - dt
+        }
+    }
+}
+
+@export("blood_w3_aos_checksum")
+pub fn w3_aos_checksum(rows: [Particle]) -> i32 {
+    let chk: i32 = 0
+    for p in rows {
+        chk = fold_particle_checksum(chk, p.px, p.py, p.vx, p.vy, p.life)
+    }
+    chk
+}
+
+@export("blood_w3_soa_field_bits")
+pub fn w3_soa_field_bits(n: u32, ticks: u32, seed: u32, mut out: [u32]) -> u32 {
+    let n_u: u64 = n.to_u64()
+    let world: Particle.SoA = Particle.SoA.with_capacity(n_u)
+    let rng: u32 = if seed == 0 { 2463534242u32 } else { seed }
+    for _i in 0..n {
+        rng = xorshift32(rng)
+        let px: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let py: f32 = unit_f32(rng) * 1000.0f32
+        rng = xorshift32(rng)
+        let vx: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        rng = xorshift32(rng)
+        let vy: f32 = (unit_f32(rng) - 0.5f32) * 120.0f32
+        world.push(Particle { px, py, vx, vy, life: 10.0f32 })
+    }
+    let cols: Particle.SoA.View = world.view_of_mut()
+    step_soa_view(mut cols, ticks)
+    let rcols: Particle.SoA.View = world.view_of()
+    let w: u64 = 0
+    for i in 0..n_u {
+        out[w] = rcols.px[i].to_bits()
+        out[w + 1] = rcols.py[i].to_bits()
+        out[w + 2] = rcols.vx[i].to_bits()
+        out[w + 3] = rcols.vy[i].to_bits()
+        out[w + 4] = rcols.life[i].to_bits()
+        w += 5
+    }
+    w.to_u32()
+}
+
+pub fn root() -> u8 {
+    let _ = w3_soa_combined_impl(1, 1, 1)
+    0
+}

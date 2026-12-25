@@ -1,0 +1,117 @@
+/// W10 · 48 kHz 4-voice polyphonic DSP synth block (Blood v0.0.22 comparator).
+/// Mirrors `bench/slime/dsp.slime` and `bench/rust/benches.rs` verbatim with
+/// `@budget(max_heap_allocs: 0)` enforcement on the block callback.
+namespace bench.w10
+
+@derive(Copy)
+priv struct Voice {
+    phase: f32
+    inc: f32
+    env: f32
+    stage: u32
+    lp1: f32
+    lp2: f32
+    amp: f32
+}
+
+@inline
+priv fn soft_clip(x: f32) -> f32 {
+    let c: f32 = x
+    if c < -1.0f32 { c = -1.0f32 }
+    if c > 1.0f32 { c = 1.0f32 }
+    c - (c * c * c) / 3.0f32
+}
+
+@inline
+priv fn step_voice(v: Voice, cutoff: f32) -> (Voice, f32) {
+    let ph: f32 = v.phase + v.inc
+    if ph >= 1.0f32 { ph = ph - 1.0f32 }
+    let env: f32 = v.env
+    let stg: u32 = v.stage
+    if stg == 0 {
+        env = env + 0.002f32
+        if env >= 1.0f32 {
+            env = 1.0f32
+            stg = 1
+        }
+    } else if stg == 1 {
+        env = env - 0.0005f32
+        if env <= 0.65f32 {
+            env = 0.65f32
+            stg = 2
+        }
+    } else if stg == 3 {
+        env = env - 0.001f32
+        if env <= 0.0f32 { env = 0.0f32 }
+    }
+    let saw: f32 = ph * 2.0f32 - 1.0f32
+    let raw: f32 = saw * env * v.amp
+    let lp1: f32 = v.lp1 + (raw - v.lp1) * cutoff
+    let lp2: f32 = v.lp2 + (lp1 - v.lp2) * cutoff
+    (Voice { phase: ph, inc: v.inc, env, stage: stg, lp1, lp2, amp: v.amp }, lp2)
+}
+
+@overflow(wrap)
+priv fn fold_q(chk: i32, q: i32) -> i32 {
+    chk * 31 + q
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dsp_impl(frames: u32, blocks: u32, base_hz: f32) -> i32 {
+    let sr: f32 = 48000.0f32
+    let cutoff: f32 = 0.18f32
+    let v0: Voice = Voice { phase: 0.0f32, inc: base_hz / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v1: Voice = Voice { phase: 0.0f32, inc: (base_hz * 1.2599f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v2: Voice = Voice { phase: 0.0f32, inc: (base_hz * 1.4983f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v3: Voice = Voice { phase: 0.0f32, inc: (base_hz * 2.0f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let chk: i32 = 0
+    for _b in 0..blocks {
+        for _f in 0..frames {
+            let (nv0, s0) = step_voice(v0, cutoff)
+            let (nv1, s1) = step_voice(v1, cutoff)
+            let (nv2, s2) = step_voice(v2, cutoff)
+            let (nv3, s3) = step_voice(v3, cutoff)
+            v0 = nv0
+            v1 = nv1
+            v2 = nv2
+            v3 = nv3
+            let out: f32 = soft_clip(s0 + s1 + s2 + s3)
+            let q: i32 = (out * 10000.0f32).to_i32()
+            chk = fold_q(chk, q)
+        }
+    }
+    chk
+}
+
+@export("blood_w10_dsp")
+pub fn w10_dsp(frames: u32, blocks: u32, base_hz: f32) -> i32 {
+    dsp_impl(frames, blocks, base_hz)
+}
+
+@export("blood_w10_dsp_render")
+pub fn w10_dsp_render(mut out: [f32], base_hz: f32) -> u64 {
+    let before: u64 = std.perf.heap_allocs()
+    let sr: f32 = 48000.0f32
+    let cutoff: f32 = 0.18f32
+    let v0: Voice = Voice { phase: 0.0f32, inc: base_hz / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v1: Voice = Voice { phase: 0.0f32, inc: (base_hz * 1.2599f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v2: Voice = Voice { phase: 0.0f32, inc: (base_hz * 1.4983f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    let v3: Voice = Voice { phase: 0.0f32, inc: (base_hz * 2.0f32) / sr, env: 0.25f32, stage: 0, lp1: 0.0f32, lp2: 0.0f32, amp: 0.25f32 }
+    for i in 0..out.len() {
+        let (nv0, s0) = step_voice(v0, cutoff)
+        let (nv1, s1) = step_voice(v1, cutoff)
+        let (nv2, s2) = step_voice(v2, cutoff)
+        let (nv3, s3) = step_voice(v3, cutoff)
+        v0 = nv0
+        v1 = nv1
+        v2 = nv2
+        v3 = nv3
+        out[i] = soft_clip(s0 + s1 + s2 + s3)
+    }
+    std.perf.heap_allocs() - before
+}
+
+pub fn root() -> u8 {
+    let _ = dsp_impl(64, 1, 220.0f32)
+    0
+}

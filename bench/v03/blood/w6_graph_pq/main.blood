@@ -1,0 +1,168 @@
+/// W6 · Priority Queue & Weighted Graph Dijkstra (Blood v0.0.22 comparator).
+/// Exact parity with `bench/v03/oracles/oracles.mjs#oracleW6Dijkstra`:
+/// - Binary min-heap ordered by `(dist, node_id)`
+/// - Checked `i64` distance addition (`overflow_detected` set without wrapping negative)
+/// - Distinct unreachable count and sentinel hash
+namespace bench.w6
+
+@repr(C) @derive(Copy)
+pub struct W6Result {
+    pub reachable: u64
+    pub unreachable: u64
+    pub overflow_detected: u32
+    pub _pad: u32
+    pub checksum: i64
+}
+
+@derive(Copy)
+priv struct HeapItem {
+    dist: i64
+    node: u32
+}
+
+@inline
+priv fn item_less(a: HeapItem, b: HeapItem) -> bool {
+    a.dist < b.dist || (a.dist == b.dist && a.node < b.node)
+}
+
+priv fn heap_push(mut heap: Vec<HeapItem>, item: HeapItem) {
+    heap.push(item)
+    let i: u64 = heap.len() - 1
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2
+        if item_less(heap[i], heap[parent]) {
+            let tmp: HeapItem = heap[i]
+            heap[i] = heap[parent]
+            heap[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapItem>) -> Option<HeapItem> {
+    let n: u64 = heap.len()
+    if n == 0 { return .None }
+    let top: HeapItem = heap[0]
+    let last: HeapItem = heap[n - 1]
+    heap.truncate(n - 1)
+    let new_n: u64 = n - 1
+    if new_n > 0 {
+        heap[0] = last
+        let i: u64 = 0
+        while true {
+            let left: u64 = i * 2 + 1
+            let right: u64 = left + 1
+            let smallest: u64 = i
+            if left < new_n && item_less(heap[left], heap[smallest]) { smallest = left }
+            if right < new_n && item_less(heap[right], heap[smallest]) { smallest = right }
+            if smallest != i {
+                let tmp: HeapItem = heap[i]
+                heap[i] = heap[smallest]
+                heap[smallest] = tmp
+                i = smallest
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
+@overflow(wrap)
+priv fn fold_graph_hash(hash: i64, term: i64) -> i64 {
+    hash * 31 + term
+}
+
+priv fn solve_impl(v_count: u32, source: u32, edge_u: [u32], edge_v: [u32], edge_w: [i64]) -> W6Result {
+    let vn: u64 = v_count.to_u64()
+    let en: u64 = edge_u.len()
+    // Build CSR adjacency list in O(V + E).
+    let counts: Vec<u64> = Vec.with_capacity<u64>(vn + 1)
+    for _i in 0..=vn { counts.push(0) }
+    for i in 0..en {
+        counts[edge_u[i].to_u64() + 1] += 1
+    }
+    for i in 0..vn {
+        counts[i + 1] += counts[i]
+    }
+    let cursor: Vec<u64> = counts.clone()
+    let adj_to: Vec<u32> = Vec.with_capacity<u32>(en)
+    let adj_w: Vec<i64> = Vec.with_capacity<i64>(en)
+    for _i in 0..en {
+        adj_to.push(0)
+        adj_w.push(0)
+    }
+    for i in 0..en {
+        let u: u64 = edge_u[i].to_u64()
+        let pos: u64 = cursor[u]
+        cursor[u] = pos + 1
+        adj_to[pos] = edge_v[i]
+        adj_w[pos] = edge_w[i]
+    }
+
+    let dist: Vec<i64> = Vec.with_capacity<i64>(vn)
+    let seen: Vec<u8> = Vec.with_capacity<u8>(vn)
+    for _i in 0..vn {
+        dist.push(0)
+        seen.push(0)
+    }
+    let heap: Vec<HeapItem> = Vec.with_capacity<HeapItem>(en + 1)
+    if vn > 0 {
+        let src: u64 = source.to_u64()
+        dist[src] = 0
+        seen[src] = 1
+        heap_push(mut heap, HeapItem { dist: 0, node: source })
+    }
+    let settled: Vec<u8> = Vec.with_capacity<u8>(vn)
+    for _i in 0..vn { settled.push(0) }
+    let overflow_detected: u32 = 0
+
+    while heap_pop(mut heap) is .Some(top) {
+        let u: u64 = top.node.to_u64()
+        if settled[u] != 0 { continue }
+        settled[u] = 1
+        let start: u64 = counts[u]
+        let end: u64 = counts[u + 1]
+        for e in start..end {
+            let w: i64 = adj_w[e]
+            match (try top.dist.checked_add(w)) {
+                .Err(_) => overflow_detected = 1
+                .Ok(cand) => {
+                    let v: u64 = adj_to[e].to_u64()
+                    if seen[v] == 0 || cand < dist[v] {
+                        seen[v] = 1
+                        dist[v] = cand
+                        heap_push(mut heap, HeapItem { dist: cand, node: adj_to[e] })
+                    }
+                }
+            }
+        }
+    }
+
+    let reachable: u64 = 0
+    let unreachable: u64 = 0
+    let hash: i64 = 0
+    for u in 0..vn {
+        if seen[u] == 0 {
+            unreachable += 1
+            let term: i64 = (u + 1).to_i64() * 1000003
+            hash = fold_graph_hash(hash, term)
+        } else {
+            reachable += 1
+            hash = fold_graph_hash(hash, dist[u])
+        }
+    }
+    W6Result { reachable, unreachable, overflow_detected, _pad: 0, checksum: hash }
+}
+
+@export("blood_w6_solve")
+pub fn w6_solve(v_count: u32, source: u32, edge_u: [u32], edge_v: [u32], edge_w: [i64]) -> W6Result {
+    solve_impl(v_count, source, edge_u, edge_v, edge_w)
+}
+
+pub fn root() -> u8 {
+    let _ = solve_impl(0, 0, [], [], [])
+    0
+}
