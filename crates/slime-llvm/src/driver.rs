@@ -176,8 +176,10 @@ pub fn compile_wasm_with_symbols(
         .arg("-mcpu=generic")
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
-        .arg("-Wl,--gc-sections")
-        .arg("-Wl,--strip-debug");
+        .arg("-Wl,--gc-sections");
+    if options.strip_wasm {
+        cmd.arg("-Wl,--strip-debug");
+    }
 
     if simd128 {
         cmd.arg("-msimd128");

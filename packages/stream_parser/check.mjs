@@ -19,7 +19,7 @@ try {
   for (const profile of ["debug", "release"]) {
     const out = join(root, profile);
     const report = JSON.parse(execFileSync(slime, [
-      "build", client, "--offline", "--lib", "--target", "web", "--" + profile, "--json", "--out", out,
+      "build", client, "--locked", "--offline", "--lib", "--target", "web", "--" + profile, "--json", "--out", out,
     ], { encoding: "utf8" }));
     const wasmBytes = readFileSync(join(out, "scan.wasm"));
     if (profile === "release") releaseWasmBytes = wasmBytes;

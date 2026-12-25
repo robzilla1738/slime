@@ -14,7 +14,7 @@ Source files are UTF-8 `.slime` modules.
 ### 1.2 Identifiers & Keywords
 Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` excluding reserved keywords. `_` is a wildcard pattern, not a readable binding.
 
-Slime has **34 reserved keywords** (unchanged since v0.2):
+Unchanged since v0.2, Slime has **34 reserved keywords**:
 
 ```text
 assert      break       capability  const       continue    else

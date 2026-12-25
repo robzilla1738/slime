@@ -1075,3 +1075,87 @@ test "vec retain_mut reads owned String/Vec/table/columns fields" {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn wasm_debug_preserves_source_map_and_release_strips_deterministically() {
+    let tmp = unique_tmp("wasm_dbg_vs_rel");
+    let dir_a = tmp.join("alpha");
+    let dir_b = tmp.join("beta/nested");
+    let tmp_a = tmp.join("tmp_a");
+    let tmp_b = tmp.join("tmp_b");
+    for d in [&dir_a, &dir_b, &tmp_a, &tmp_b] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    let src = r#"
+@export
+pub fn add_twice(x: i32, y: i32) -> i32 {
+    let sum = x.wrapping_add(y)
+    sum.wrapping_add(y)
+}
+"#;
+    fs::write(dir_a.join("calc.slime"), src).expect("write calc a");
+    fs::write(dir_b.join("calc.slime"), src).expect("write calc b");
+
+    let dbg = run_slime(
+        &["build", "calc.slime", "--lib", "--target", "web", "--debug", "--out", "dbg"],
+        Some(&dir_a),
+    );
+    assert!(dbg.status.success(), "debug web build failed:\n{}", String::from_utf8_lossy(&dbg.stderr));
+    let dbg_map = fs::read_to_string(dir_a.join("dbg/calc.wasm.map")).expect("read dbg wasm.map");
+    assert!(dbg_map.contains("calc.slime"), "source map missing calc.slime:\n{dbg_map}");
+    assert!(dbg_map.contains(r#""sourcesContent":["#) && dbg_map.contains("add_twice"), "{dbg_map}");
+    assert!(!dbg_map.contains(r#""mappings":"""#), "empty source mappings:\n{dbg_map}");
+
+    // Parse debug WASM custom sections: sourceMappingURL must be present, .debug_* must be stripped.
+    let node_chk = Command::new("node")
+        .env("DBG_WASM", dir_a.join("dbg/calc.wasm"))
+        .env("DBG_MAP", dir_a.join("dbg/calc.wasm.map"))
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+const wasm = readFileSync(process.env.DBG_WASM);
+const mod = new WebAssembly.Module(wasm);
+assert.equal(WebAssembly.Module.customSections(mod, 'sourceMappingURL').length, 1);
+assert.equal(WebAssembly.Module.customSections(mod, '.debug_line').length, 0);
+assert.equal(WebAssembly.Module.customSections(mod, 'name').length, 0);
+const map = JSON.parse(readFileSync(process.env.DBG_MAP, 'utf8'));
+assert.equal(map.version, 3);
+assert.ok(map.sources.length >= 1 && map.mappings.length > 0);
+assert.equal(map.x_slime_sha256, createHash('sha256').update(wasm).digest('hex'));
+"#,
+        ])
+        .output()
+        .expect("run node wasm debug check");
+    assert!(node_chk.status.success(), "{}", String::from_utf8_lossy(&node_chk.stderr));
+
+    // Release builds must strip all custom sections (including debug/name) deterministically.
+    let rel_a = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir_a)
+        .env("TMPDIR", &tmp_a)
+        .args(["build", "calc.slime", "--lib", "--target", "web", "--release", "--out", "rel"])
+        .output()
+        .expect("release build a");
+    let rel_b = Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir_b)
+        .env("TMPDIR", &tmp_b)
+        .args(["build", "calc.slime", "--lib", "--target", "web", "--release", "--out", "rel"])
+        .output()
+        .expect("release build b");
+    assert!(rel_a.status.success(), "{}", String::from_utf8_lossy(&rel_a.stderr));
+    assert!(rel_b.status.success(), "{}", String::from_utf8_lossy(&rel_b.stderr));
+    assert!(!dir_a.join("rel/calc.wasm.map").exists());
+    let wa = fs::read(dir_a.join("rel/calc.wasm")).expect("read rel wasm a");
+    let wb = fs::read(dir_b.join("rel/calc.wasm")).expect("read rel wasm b");
+    assert_eq!(wa, wb, "release WASM differed across paths");
+    let parsed = slime_interop::parse_wasm_size(&wa).expect("parse release wasm");
+    assert!(
+        parsed.sections.iter().all(|s| s.id != 0),
+        "release WASM must not contain custom sections: {:?}",
+        parsed.sections.iter().map(|s| s.id).collect::<Vec<_>>()
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
