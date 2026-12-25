@@ -549,17 +549,26 @@ struct Bad { x: Bad }
     .expect_err("generic const struct export");
     assert!(errs.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0611")));
 
-    // 5. Copying non-Copy element via Vec.get or Map.get rejected (E0401).
+    // 5. Under T06, Vec.get and Map.get on non-Copy values return Option<view T> (no E0401),
+    // and mutating while the returned view is live is rejected with E0404.
     let codes = check_error_codes(
         r#"
 struct Node { s: String, kids: Vec<Node> }
-fn bad_vec(v: Vec<Node>) { let _ = v.get(0usize) }
-fn bad_map(m: Map<i32, Node>) { let _ = m.get(1) }
+fn bad_vec(mut v: Vec<Node>) {
+    let r = v.get(0usize)
+    v.push(Node { s: String.from("x"), kids: Vec.new() })
+    let _ = r
+}
+fn bad_map(mut m: Map<i32, Node>) {
+    let r = m.get(1)
+    m.insert(2, Node { s: String.from("y"), kids: Vec.new() })
+    let _ = r
+}
 "#,
     );
     assert!(
-        codes.iter().filter(|c| *c == "E0401").count() >= 2,
-        "expected >=2 E0401, got {codes:?}"
+        codes.iter().filter(|c| *c == "E0404").count() >= 2,
+        "expected >=2 E0404, got {codes:?}"
     );
 
     // 6. Conflicting mutable closure capture vs outer scalar read (E0404).
@@ -608,22 +617,26 @@ fn esc(mut x: i32) -> fn() -> i32 {
     );
     assert!(codes.iter().any(|c| c == "E0409"), "expected E0409, got {codes:?}");
 
-    // 10. `sort_by` on non-Copy elements rejected (E0401).
+    // 10. `sort_by` on non-Copy array elements still rejected (E0401), while Vec<String>.sort_by is now supported in T06.
     let codes = check_error_codes(
         r#"
 fn bad_arr() {
     let mut xs = [String.from("b"), String.from("a")]
     xs.sort_by(|a, b| a.len() < b.len())
 }
-fn bad_vec() {
+fn ok_vec() {
     let mut v: Vec<String> = Vec.new()
     v.sort_by(|a, b| a.len() < b.len())
 }
 "#,
     );
     assert!(
-        codes.iter().filter(|c| *c == "E0401").count() >= 2,
-        "expected >=2 E0401 for non-Copy sort_by, got {codes:?}"
+        codes.iter().any(|c| *c == "E0401"),
+        "expected E0401 for non-Copy array sort_by, got {codes:?}"
+    );
+    assert!(
+        !codes.iter().any(|c| c != "E0401"),
+        "expected Vec<String>.sort_by to succeed under T06, got {codes:?}"
     );
 
     // 11. Escaping closures through branches, match, wrappers, and locals rejected (E0409).

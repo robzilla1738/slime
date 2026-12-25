@@ -1523,15 +1523,7 @@ impl<'a> MirLowerCtx<'a> {
                 Type::Enum(self.ensure_result_enum(ot, et))
             }
             Ty::String => Type::Table(self.buffer_type(ty).0),
-            Ty::VecList(elem) => {
-                let inner = self.lower_checked_ty(elem);
-                if self.module.is_type_copy(&inner) {
-                    Type::Table(self.buffer_type(ty).0)
-                } else {
-                    let (etid, _) = self.ensure_table_type(inner);
-                    Type::Columns(etid)
-                }
-            }
+            Ty::VecList(_) => Type::Table(self.buffer_type(ty).0),
             Ty::Map(k, v) => {
                 let text_key = collections::is_text_ty(k);
                 let key_ty = if text_key {
@@ -1540,36 +1532,47 @@ impl<'a> MirLowerCtx<'a> {
                     self.lower_checked_ty(k)
                 };
                 let val_ty = self.lower_checked_ty(v);
+                let slots_ty = Type::Table(self.buffer_for_elem(Type::U32).0);
                 if text_key || !self.module.is_type_copy(&val_ty) {
-                    let keys_storage = if text_key {
-                        Type::Columns(self.ensure_table_type(key_ty).0)
-                    } else {
-                        Type::Table(self.ensure_table_type(key_ty).0)
-                    };
                     Type::Tuple(vec![
-                        Type::Columns(self.ensure_table_type(val_ty).0),
-                        Type::Table(self.ensure_table_type(Type::U32).0),
-                        keys_storage,
+                        Type::Table(self.buffer_for_elem(val_ty).0),
+                        slots_ty,
+                        Type::Table(self.buffer_for_elem(key_ty).0),
                     ])
                 } else {
                     let row = Type::Tuple(vec![key_ty, val_ty]);
                     Type::Tuple(vec![
-                        Type::Table(self.ensure_table_type(row).0),
-                        Type::Table(self.ensure_table_type(Type::U32).0),
+                        Type::Table(self.buffer_for_elem(row).0),
+                        slots_ty,
                     ])
                 }
             }
-            Ty::Set(k) => {
-                let row = self.index_row(ty);
-                let storage = if collections::is_text_ty(k) {
-                    let key_ty = Type::Table(self.buffer_type(&Ty::String).0);
-                    Type::Columns(self.ensure_table_type(key_ty).0)
+            Ty::MapEntry(k, v) => {
+                let map_ty = self.lower_checked_ty(&Ty::Map(k.clone(), v.clone()));
+                let key_ty = if collections::is_text_ty(k) {
+                    Type::Table(self.buffer_type(&Ty::String).0)
                 } else {
-                    Type::Table(self.ensure_table_type(row).0)
+                    self.lower_checked_ty(k)
                 };
                 Type::Tuple(vec![
-                    storage,
-                    Type::Table(self.ensure_table_type(Type::U32).0),
+                    Type::Ref {
+                        mutable: true,
+                        inner: Box::new(map_ty),
+                    },
+                    Type::U32,
+                    Type::U32,
+                    key_ty,
+                ])
+            }
+            Ty::Set(_) => {
+                let row = self.index_row(ty);
+                let Type::Tuple(mut fields) = row else {
+                    unreachable!("set row")
+                };
+                let key_ty = fields.remove(0);
+                Type::Tuple(vec![
+                    Type::Table(self.buffer_for_elem(key_ty).0),
+                    Type::Table(self.buffer_for_elem(Type::U32).0),
                 ])
             }
             Ty::Table(t) => {
@@ -2724,7 +2727,13 @@ impl<'a> MirLowerCtx<'a> {
                         return;
                     }
                 }
-                if let Some(place) = self.place_for_access(bc, target, true) {
+                if let Some(mut place) = self.place_for_access(bc, target, true) {
+                    if let Type::Ref { mutable: true, inner } = self.place_ty(&bc.func, &place) {
+                        let rhs_ty = self.operand_ty(&bc.func, &rhs);
+                        if !matches!(rhs_ty, Type::Ref { .. }) && rhs_ty == *inner {
+                            place = place.deref();
+                        }
+                    }
                     let final_op = match op {
                         AssignOp::Assign => rhs,
                         other => {
@@ -2767,7 +2776,7 @@ impl<'a> MirLowerCtx<'a> {
         // a constant array) takes the expression path, which evaluates its own indices.
         enum Step<'a> {
             Field(u32),
-            Index(&'a HirExpr),
+            Index(&'a HirExpr, &'a HirExpr),
         }
         let mut steps = Vec::new();
         let mut cur = expr;
@@ -2786,7 +2795,7 @@ impl<'a> MirLowerCtx<'a> {
                     if matches!(index.kind, HirExprKind::Range { .. }) {
                         return None;
                     }
-                    steps.push((Step::Index(index), cur));
+                    steps.push((Step::Index(base, index), cur));
                     cur = base;
                 }
                 _ => return None,
@@ -2820,9 +2829,19 @@ impl<'a> MirLowerCtx<'a> {
                         place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
                     }
                 }
-                Step::Index(index) => {
-                    let op = self.lower_expr(bc, index);
+                Step::Index(base_expr, index) => {
                     let span = Self::mir_span(index.span);
+                    if let Some(map_ty) = self.check.expr_types.get(&base_expr.id).cloned() {
+                        let inner_map = match &map_ty {
+                            Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        if matches!(inner_map, Ty::Map(..)) {
+                            place = self.lower_map_index_place(bc, place, &map_ty, index, mutable, span);
+                            continue;
+                        }
+                    }
+                    let op = self.lower_expr(bc, index);
                     let idx = bc.new_temp(self.operand_ty(&bc.func, &op), span);
                     bc.emit(Statement::Assign {
                         place: Place::local(idx),
@@ -4701,7 +4720,16 @@ impl<'a> MirLowerCtx<'a> {
                 bc.emit(Statement::Assign { place: Place::local(tmp), rvalue: Rvalue::Use(value), span });
                 Place::local(tmp)
             });
-            let source = self.check.expr_types.get(&iter.id).cloned().unwrap_or(Ty::Unit);
+            let source = match self.check.expr_types.get(&iter.id).cloned().unwrap_or(Ty::Unit) {
+                Ty::View(inner) | Ty::MutView(inner) => *inner,
+                other => other,
+            };
+            let place = if matches!(self.place_ty(&bc.func, &place), Type::Ref { .. }) {
+                place.deref()
+            } else {
+                place
+            };
+            let full_place = place.clone();
             let place = if matches!(source, Ty::Map(..) | Ty::Set(_)) { place.field(0) } else { place };
             let pty = self.place_ty(&bc.func, &place);
             match pty {
@@ -4890,7 +4918,7 @@ impl<'a> MirLowerCtx<'a> {
                     bc.cur_block = body_bb;
                     bc.terminated = false;
                     let tbl_wb = if matches!(source, Ty::Map(..) | Ty::Set(_) | Ty::String | Ty::VecList(_)) {
-                        self.bind_collection_row(bc, place, idx_local, binders, &source, span)
+                        self.bind_collection_row(bc, full_place, idx_local, binders, &source, span)
                     } else {
                         if let Some((_, id_pat)) = binders.first() {
                             if let HirPatternKind::Binding { local, name, .. } = &id_pat.kind {
@@ -9031,16 +9059,28 @@ impl MirLowerCtx<'_> {
         args: &[HirCallArg],
         span: MirSpan,
     ) {
+        let is_copy = self.module.is_type_copy(&elem);
+        let (cb_params, by_refs) = if is_copy {
+            (vec![elem.clone(), elem.clone()], vec![false, false])
+        } else {
+            let ref_ty = Type::Ref {
+                mutable: false,
+                inner: Box::new(elem.clone()),
+            };
+            (vec![ref_ty.clone(), ref_ty], vec![true, true])
+        };
         let resolved = match args.first().map(|a| &a.value.kind) {
             Some(HirExprKind::Closure { params, body, .. }) => {
-                Some(self.synthesize_value_callback(
+                Some(self.synthesize_closure_callback(
                     bc,
                     "sort_cmp_cb",
-                    vec![elem.clone(), elem.clone()],
+                    cb_params,
                     params,
                     Type::Bool,
                     body,
                     span,
+                    &by_refs,
+                    false,
                 ))
             }
             Some(HirExprKind::Path { res: Resolution::Local(id), .. }) => {
@@ -9086,11 +9126,14 @@ impl MirLowerCtx<'_> {
         });
 
         bc.cur_block = outer_body;
-        let key = bc.new_temp(elem.clone(), span);
-        bc.emit(Statement::Assign {
-            place: Place::local(key),
-            rvalue: Rvalue::Use(Operand::Copy(place.clone().index(i))),
-            span,
+        let key = is_copy.then(|| {
+            let k = bc.new_temp(elem.clone(), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(k),
+                rvalue: Rvalue::Use(Operand::Copy(place.clone().index(i))),
+                span,
+            });
+            k
         });
         let j = bc.new_temp(Type::U32, span);
         bc.emit(Statement::Assign {
@@ -9130,8 +9173,33 @@ impl MirLowerCtx<'_> {
         });
         let prev_val = Operand::Copy(place.clone().index(prev));
         let mut call_args = Vec::with_capacity(2 + extra_args.len());
-        call_args.push(Operand::Copy(Place::local(key)));
-        call_args.push(prev_val.clone());
+        if let Some(k) = key {
+            call_args.push(Operand::Copy(Place::local(k)));
+            call_args.push(prev_val.clone());
+        } else {
+            let ref_ty = Type::Ref {
+                mutable: false,
+                inner: Box::new(elem),
+            };
+            let lhs_ref = bc.value(
+                ref_ty.clone(),
+                Rvalue::Borrow {
+                    mutable: false,
+                    place: place.clone().index(j),
+                },
+                span,
+            );
+            let rhs_ref = bc.value(
+                ref_ty,
+                Rvalue::Borrow {
+                    mutable: false,
+                    place: place.clone().index(prev),
+                },
+                span,
+            );
+            call_args.push(lhs_ref);
+            call_args.push(rhs_ref);
+        }
         for ea in &extra_args {
             let ea_ty = self.operand_ty(&bc.func, ea);
             if matches!(ea_ty, Type::Ref { mutable: true, .. }) {
@@ -9160,11 +9228,19 @@ impl MirLowerCtx<'_> {
         });
 
         bc.cur_block = inner_shift;
-        bc.emit(Statement::Assign {
-            place: place.clone().index(j),
-            rvalue: Rvalue::Use(prev_val),
-            span,
-        });
+        if key.is_some() {
+            bc.emit(Statement::Assign {
+                place: place.clone().index(j),
+                rvalue: Rvalue::Use(prev_val),
+                span,
+            });
+        } else {
+            bc.emit(Statement::Swap {
+                a: place.clone().index(j),
+                b: place.clone().index(prev),
+                span,
+            });
+        }
         bc.emit(Statement::Assign {
             place: Place::local(j),
             rvalue: Rvalue::Use(Operand::copy_local(prev)),
@@ -9173,11 +9249,13 @@ impl MirLowerCtx<'_> {
         bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(inner_hdr));
 
         bc.cur_block = outer_store;
-        bc.emit(Statement::Assign {
-            place: place.index(j),
-            rvalue: Rvalue::Use(Operand::Copy(Place::local(key))),
-            span,
-        });
+        if let Some(k) = key {
+            bc.emit(Statement::Assign {
+                place: place.index(j),
+                rvalue: Rvalue::Use(Operand::Copy(Place::local(k))),
+                span,
+            });
+        }
         bc.emit(Statement::Assign {
             place: Place::local(i),
             rvalue: Rvalue::BinaryOp {

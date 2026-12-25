@@ -163,6 +163,10 @@ fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
             Box::new(subst_trait_self_ty(k, trait_id, replacement)),
             Box::new(subst_trait_self_ty(v, trait_id, replacement)),
         ),
+        Ty::MapEntry(k, v) => Ty::MapEntry(
+            Box::new(subst_trait_self_ty(k, trait_id, replacement)),
+            Box::new(subst_trait_self_ty(v, trait_id, replacement)),
+        ),
         Ty::Set(inner) => Ty::Set(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
         Ty::Fn { params, ret, needs } => Ty::Fn {
             params: params
@@ -780,6 +784,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         },
         Ty::Id(inner) => Ty::Id(map(inner)?),
         Ty::Map(key, value) => Ty::Map(map(key)?, map(value)?),
+        Ty::MapEntry(key, value) => Ty::MapEntry(map(key)?, map(value)?),
         Ty::Set(inner) => Ty::Set(map(inner)?),
         Ty::Tape(inner) => Ty::Tape(map(inner)?),
         Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
@@ -1411,7 +1416,7 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::Set(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::MapEntry(_, _) | Ty::Set(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
@@ -1488,7 +1493,7 @@ impl<'a> Checker<'a> {
             Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
-            Ty::Map(k, v) | Ty::Result(k, v) => self
+            Ty::Map(k, v) | Ty::MapEntry(k, v) | Ty::Result(k, v) => self
                 .find_non_world_path(k, path, visiting)
                 .or_else(|| self.find_non_world_path(v, path, visiting)),
             Ty::Tuple(elems) => {
@@ -2126,7 +2131,7 @@ impl<'a> Checker<'a> {
                                 .with_code("E0405").with_primary(target.span, "read-only view")
                                 .with_help("use split_at_mut to obtain disjoint mutable views"));
                         } else if !info.is_mut
-                            && !(is_through_view && matches!(root_ty, Some(Ty::MutView(_))))
+                            && !matches!(root_ty, Some(Ty::MutView(_)))
                         {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
@@ -2147,7 +2152,11 @@ impl<'a> Checker<'a> {
                 }
                 self.borrowed_place_exprs.insert(target.id);
                 self.mut_access_exprs.insert(target.id);
-                let t_ty = self.check_expr(target, None);
+                let raw_t_ty = self.check_expr(target, None);
+                let t_ty = match self.tctx.resolve(&raw_t_ty) {
+                    Ty::MutView(inner) => *inner,
+                    other => other,
+                };
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let count = Ty::Int(IntTy::U32);
                 let v_ty = self.check_expr(value, Some(if is_shift { &count } else { &t_ty }));
@@ -2210,6 +2219,7 @@ impl<'a> Checker<'a> {
         let ty = self.check_expr_inner(expr, expected);
         if self.non_copy_index_ids.contains(&expr.id)
             && !self.borrowed_place_exprs.contains(&expr.id)
+            && !matches!(expected, Some(Ty::View(_) | Ty::MutView(_)))
         {
             let resolved = self.tctx.zonk(&ty, true);
             if !matches!(resolved, Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error)
@@ -2513,6 +2523,10 @@ impl<'a> Checker<'a> {
             HirExprKind::Index { base, index } => {
                 self.borrowed_place_exprs.insert(base.id);
                 let bty = self.check_expr(base, None);
+                let bty_unwrapped = match self.tctx.resolve(&bty) {
+                    Ty::View(inner) | Ty::MutView(inner) => *inner,
+                    other => other,
+                };
                 if let HirExprKind::Range { start, end, inclusive } = &index.kind {
                     let width = Ty::Int(IntTy::Usize);
                     for bound in start.iter().chain(end.iter()) {
@@ -2526,12 +2540,36 @@ impl<'a> Checker<'a> {
                         self.diagnostics.push(Diagnostic::error("an inclusive slice needs an end index")
                             .with_code("E0304").with_primary(index.span, "provide an upper bound or use .."));
                     }
-                    if let Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) = self.tctx.resolve(&bty) {
+                    if let Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) = bty_unwrapped {
                         return Ty::Slice(elem);
                     }
-                    self.diagnostics.push(Diagnostic::error("range indexing requires an array or slice")
+                    if matches!(bty_unwrapped, Ty::String | Ty::Str) {
+                        return Ty::Str;
+                    }
+                    self.diagnostics.push(Diagnostic::error("range indexing requires an array, slice, String, or str")
                         .with_code("E0304").with_primary(base.span, "not contiguous storage"));
                     return Ty::Error;
+                }
+                if let Ty::Map(k, v) = bty_unwrapped {
+                    let allow_str = self.tctx.resolve(&k) == Ty::String;
+                    let ity = self.check_expr(index, if allow_str { None } else { Some(&k) });
+                    let ok = if allow_str {
+                        let rg = self.tctx.resolve(&ity);
+                        matches!(rg, Ty::String | Ty::Str | Ty::Error | Ty::Never)
+                            || self.tctx.unify_coerce(&ity, &k)
+                    } else {
+                        self.tctx.unify_coerce(&ity, &k)
+                    };
+                    if !ok {
+                        self.type_mismatch(index.span, &k, &ity);
+                    }
+                    let val_ty = self.tctx.zonk(&v, true);
+                    if !matches!(val_ty, Ty::Infer(_) | Ty::TypeParam(..))
+                        && !val_ty.is_copy(self.hir)
+                    {
+                        self.non_copy_index_ids.insert(expr.id);
+                    }
+                    return *v;
                 }
                 let ity = self.check_expr(index, None);
                 let ir = self.tctx.resolve(&ity);
@@ -4871,6 +4909,11 @@ impl<'a> Checker<'a> {
                         self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], col_fields: None, invalidated_at: None });
                     }
                 }
+            } else if contains_view(&self.tctx.zonk(&sc_resolved, false)) {
+                let owners = self.view_owners(scrutinee);
+                if !owners.is_empty() {
+                    self.record_borrowed_view_pattern(&arm.pattern, &owners, None);
+                }
             }
             if let Some(ref g) = arm.guard {
                 let gty = self.check_expr(g, Some(&Ty::Bool));
@@ -4917,7 +4960,10 @@ impl<'a> Checker<'a> {
         for_span: Span,
     ) -> Ty {
         let iter_ty = self.check_expr(iter, None);
-        let iter_res = self.tctx.resolve(&iter_ty);
+        let iter_res = match self.tctx.resolve(&iter_ty) {
+            Ty::View(inner) | Ty::MutView(inner) => *inner,
+            other => other,
+        };
         let mut pushed_mut_iter = false;
 
         if matches!(iter_res, Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String) {
@@ -7641,7 +7687,7 @@ fn col_name_sets_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
 
 fn contains_view(ty: &Ty) -> bool {
     match ty {
-        Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } => true,
+        Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
         Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => contains_view(t),
         Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),
@@ -7661,7 +7707,7 @@ fn ty_may_contain_fn(ty: &Ty) -> bool {
         | Ty::Columns(t)
         | Ty::Set(t)
         | Ty::TypeRef(t) => ty_may_contain_fn(t),
-        Ty::Result(a, b) | Ty::Map(a, b) => ty_may_contain_fn(a) || ty_may_contain_fn(b),
+        Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) => ty_may_contain_fn(a) || ty_may_contain_fn(b),
         _ => false,
     }
 }

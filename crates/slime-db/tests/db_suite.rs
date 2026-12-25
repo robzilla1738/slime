@@ -829,7 +829,6 @@ fn use_pick(x: str, y: str) -> usize {
     let f = db.set_file("loans.slime", v1).file;
     assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
 
-    let v2 = v1.replace("-> str from a { a }", "-> str from a, b { if x_flag() { a } else { b } }\nfn x_flag() -> bool { true }");
     let v2_clean = "\
 fn x_flag() -> bool { true }
 fn pick(a: str, b: str) -> str from a, b { if x_flag() { a } else { b } }
@@ -838,7 +837,6 @@ fn use_pick(x: str, y: str) -> usize {
     r.len()
 }
 ";
-    let _ = v2;
     let r2 = db.set_file("loans.slime", v2_clean);
     assert!(
         r2.changed_sigs.iter().any(|s| s.contains("pick")),

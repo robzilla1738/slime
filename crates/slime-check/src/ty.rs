@@ -221,6 +221,8 @@ pub enum Ty {
     Id(Box<Ty>),
     /// Insertion-ordered `Map<K, V>`
     Map(Box<Ty>, Box<Ty>),
+    /// Scoped mutable entry view `MapEntry<K, V>` returned by `Map.entry(k)`.
+    MapEntry(Box<Ty>, Box<Ty>),
     /// Insertion-ordered `Set<T>`
     Set(Box<Ty>),
     /// `Tape<I>`
@@ -376,6 +378,7 @@ impl Ty {
             }
             Self::Id(t) => format!("Id<{}>", t.display(hir)),
             Self::Map(k, v) => format!("Map<{}, {}>", k.display(hir), v.display(hir)),
+            Self::MapEntry(k, v) => format!("MapEntry<{}, {}>", k.display(hir), v.display(hir)),
             Self::Set(t) => format!("Set<{}>", t.display(hir)),
             Self::Tape(i) => format!("Tape<{}>", i.display(hir)),
             Self::Run(w, i) => format!("Run<{}, {}>", w.display(hir), i.display(hir)),
@@ -476,6 +479,7 @@ impl Ty {
             | Self::Columns(_)
             | Self::ColumnsView { .. }
             | Self::Map(_, _)
+            | Self::MapEntry(_, _)
             | Self::Set(_)
             | Self::Tape(_)
             | Self::Run(_, _)
@@ -621,6 +625,10 @@ impl TypeCtx {
                 Box::new(self.zonk(&k, default_literals)),
                 Box::new(self.zonk(&v, default_literals)),
             ),
+            Ty::MapEntry(k, v) => Ty::MapEntry(
+                Box::new(self.zonk(&k, default_literals)),
+                Box::new(self.zonk(&v, default_literals)),
+            ),
             Ty::Set(t) => Ty::Set(Box::new(self.zonk(&t, default_literals))),
             Ty::Tape(i) => Ty::Tape(Box::new(self.zonk(&i, default_literals))),
             Ty::Run(w, i) => Ty::Run(
@@ -749,6 +757,9 @@ impl TypeCtx {
             ) if fa == fb => self.unify(&ea, &eb),
             (Ty::Id(a), Ty::Id(b)) => self.unify(&a, &b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(&k1, &k2) && self.unify(&v1, &v2),
+            (Ty::MapEntry(k1, v1), Ty::MapEntry(k2, v2)) => {
+                self.unify(&k1, &k2) && self.unify(&v1, &v2)
+            }
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
             (Ty::Tape(a), Ty::Tape(b)) => self.unify(&a, &b),
             (Ty::Run(w1, i1), Ty::Run(w2, i2)) => self.unify(&w1, &w2) && self.unify(&i1, &i2),
@@ -868,7 +879,7 @@ impl TypeCtx {
             Ty::Array(t, len) => {
                 matches!(len, Some(ConstLen::Infer(v)) if v.id == var_id) || self.occurs(var_id, &t)
             }
-            Ty::Result(a, b) | Ty::Map(a, b) | Ty::Run(a, b) => {
+            Ty::Result(a, b) | Ty::Map(a, b) | Ty::MapEntry(a, b) | Ty::Run(a, b) => {
                 self.occurs(var_id, &a) || self.occurs(var_id, &b)
             }
             Ty::Branch(a, b, c) => {
@@ -898,6 +909,7 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         },
         Ty::Id(t) => Ty::Id(Box::new(subst_ty(t, args))),
         Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
+        Ty::MapEntry(k, v) => Ty::MapEntry(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),
         Ty::Tape(i) => Ty::Tape(Box::new(subst_ty(i, args))),
         Ty::Run(w, i) => Ty::Run(Box::new(subst_ty(w, args)), Box::new(subst_ty(i, args))),

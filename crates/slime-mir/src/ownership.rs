@@ -1317,13 +1317,26 @@ fn check_stmt(
                             col_fields: None,
                             span: *span,
                         });
-                        if matches!(rvalue, Rvalue::Borrow { .. }) && target.is_plain_local() {
-                            for loan in state.borrows_for(target.local) {
-                                if loan.borrower_path.is_empty() {
-                                    new_borrows.push(ActiveBorrow {
-                                        borrower: place.local,
-                                        ..loan.clone()
-                                    });
+                        if matches!(rvalue, Rvalue::Borrow { .. }) {
+                            if target.is_plain_local() {
+                                for loan in state.borrows_for(target.local) {
+                                    if loan.borrower_path.is_empty() {
+                                        new_borrows.push(ActiveBorrow {
+                                            borrower: place.local,
+                                            ..loan.clone()
+                                        });
+                                    }
+                                }
+                            } else if func.locals[target.local.index()].ty.is_slice() {
+                                for loan in state.borrows_for(target.local) {
+                                    if loan.borrower_path.is_empty() && loan.is_view {
+                                        new_borrows.push(ActiveBorrow {
+                                            borrower: place.local,
+                                            mutable: *mutable,
+                                            is_view: false,
+                                            ..loan.clone()
+                                        });
+                                    }
                                 }
                             }
                         }

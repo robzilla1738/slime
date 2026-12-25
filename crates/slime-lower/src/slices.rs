@@ -10,6 +10,7 @@ pub(super) struct Window {
     end: Option<Operand>,
     inclusive: bool,
     mutable: bool,
+    is_utf8: bool,
     span: MirSpan,
 }
 
@@ -21,18 +22,20 @@ impl Window {
             end,
             inclusive,
             mutable,
+            is_utf8,
             span,
             ..
         } = self;
-        let mut end = end.unwrap_or_else(|| slice_len(bc, &place, span));
+        let len = (inclusive || is_utf8).then(|| slice_len(bc, &place, span));
+        let mut end = end.unwrap_or_else(|| len.clone().unwrap_or_else(|| slice_len(bc, &place, span)));
         if inclusive {
-            let len = slice_len(bc, &place, span);
+            let len = len.as_ref().expect("len computed for inclusive");
             let valid = bc.value(
                 Type::Bool,
                 Rvalue::BinaryOp {
                     op: BinOp::Lt,
                     lhs: end.clone(),
-                    rhs: len,
+                    rhs: len.clone(),
                 },
                 span,
             );
@@ -50,6 +53,89 @@ impl Window {
                 },
                 span,
             );
+        }
+        if is_utf8 {
+            let len = len.expect("len computed for utf8");
+            let ordered = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Le,
+                    lhs: start.clone(),
+                    rhs: end.clone(),
+                },
+                span,
+            );
+            bc.emit(Statement::Assert {
+                cond: ordered,
+                code: TrapCode::OutOfBounds,
+                span,
+            });
+            let bounded = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Le,
+                    lhs: end.clone(),
+                    rhs: len.clone(),
+                },
+                span,
+            );
+            bc.emit(Statement::Assert {
+                cond: bounded,
+                code: TrapCode::OutOfBounds,
+                span,
+            });
+            for bound in [&start, &end] {
+                let at_end = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Eq,
+                        lhs: bound.clone(),
+                        rhs: len.clone(),
+                    },
+                    span,
+                );
+                let check_bb = bc.func.add_block();
+                let ok_bb = bc.func.add_block();
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                    cond: at_end,
+                    then_block: ok_bb,
+                    else_block: check_bb,
+                    span,
+                });
+                bc.cur_block = check_bb;
+                let idx_tmp = bc.new_temp(Type::U64, span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(idx_tmp),
+                    rvalue: Rvalue::Use(bound.clone()),
+                    span,
+                });
+                let byte = Operand::Copy(place.clone().index(idx_tmp));
+                let masked = bc.value(
+                    Type::U32,
+                    Rvalue::BinaryOp {
+                        op: BinOp::BitAnd,
+                        lhs: byte,
+                        rhs: Operand::Const(ConstValue::U32(0xC0)),
+                    },
+                    span,
+                );
+                let not_cont = bc.value(
+                    Type::Bool,
+                    Rvalue::BinaryOp {
+                        op: BinOp::Ne,
+                        lhs: masked,
+                        rhs: Operand::Const(ConstValue::U32(0x80)),
+                    },
+                    span,
+                );
+                bc.emit(Statement::Assert {
+                    cond: not_cont,
+                    code: TrapCode::OutOfBounds,
+                    span,
+                });
+                bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(ok_bb));
+                bc.cur_block = ok_bb;
+            }
         }
         bc.emit(Statement::Assign {
             place: destination,
@@ -261,7 +347,17 @@ impl MirLowerCtx<'_> {
                 self.wide_index(bc, x, span)
             });
         let end = end.as_ref().map(|x| self.wide_index(bc, x, span));
-        let destination = Place::local(bc.new_temp(Type::Slice { elem, mutable }, span));
+        let is_utf8 = matches!(
+            self.check.expr_types.get(&base.id),
+            Some(Ty::String | Ty::Str)
+        );
+        let dst_local = bc.new_temp(Type::Slice { elem, mutable }, span);
+        if is_utf8 {
+            bc.func.narrow_views.insert(dst_local, 8);
+        } else if let Some(&bits) = bc.func.narrow_views.get(&source.local) {
+            bc.func.narrow_views.insert(dst_local, bits);
+        }
+        let destination = Place::local(dst_local);
         Window {
             source,
             destination,
@@ -269,6 +365,7 @@ impl MirLowerCtx<'_> {
             end,
             inclusive: *inclusive,
             mutable,
+            is_utf8,
             span,
         }
     }
