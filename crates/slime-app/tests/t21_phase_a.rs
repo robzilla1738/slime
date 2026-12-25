@@ -360,6 +360,18 @@ fn render_2d_sdf_text_and_3d_pass_builder() {
     assert_eq!(frame.main_pass.culled_count, 1);
     assert_eq!(frame.main_pass.point_light_count, 1);
     assert_eq!(frame.tone_map_pass.mode, ToneMapMode::Aces);
+
+    // Vertical sun direction must not degenerate shadow light_view_proj.
+    let mut vertical_scene = scene;
+    vertical_scene.sun = Some(DirectionalLight {
+        direction: Vec3::new(0.0, -1.0, 0.0),
+        color: [1.0, 1.0, 1.0],
+        intensity: 1.0,
+    });
+    let vf = vertical_scene.build_frame(&cam, 512, ToneMapMode::Reinhard, 1.0);
+    let cols = vf.shadow_pass.light_view_proj.cols;
+    assert!(cols.iter().flatten().all(|v| v.is_finite()));
+    assert!(cols.iter().flatten().any(|&v| v.abs() > 1e-4));
 }
 
 #[test]
@@ -372,8 +384,10 @@ fn assets_embed_stream_wav_tga_bmp_png_obj() {
     let dir = std::env::temp_dir().join(format!("slime_t21_assets_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     std::fs::write(dir.join("ok.bin"), b"abcd").expect("write");
+    std::fs::write(dir.join("too_big.bin"), vec![0u8; 2048]).expect("write big");
     let loader = StreamingAssetLoader::new(&dir, 1024);
     assert_eq!(loader.read_all("ok.bin").expect("read ok"), b"abcd");
+    assert!(loader.read_all("too_big.bin").is_err());
     assert!(loader.read_all("../etc/passwd").is_err());
     assert!(loader.read_all("/etc/passwd").is_err());
     let _ = std::fs::remove_dir_all(&dir);
@@ -457,6 +471,106 @@ fn assets_embed_stream_wav_tga_bmp_png_obj() {
     png_chunk(&mut png_huff, b"IDAT", &make_fixed_huffman_zlib(&raw));
     png_chunk(&mut png_huff, b"IEND", &[]);
     assert_eq!(decode_png(&png_huff).expect("png fixed huffman").rgba, px);
+
+    // PNG-RGBA dynamic Huffman (BTYPE=2) + Up(2)/Average(3)/Paeth(4) + Gray(0)/RGB(2).
+    let make_dyn_zlib = |data: &[u8]| -> Vec<u8> {
+        // Code alphabet over {0, 128, 255, 256}: each gets length 2 (00, 01, 10, 11).
+        // Code-length alphabet over {0, 2, 18}: lengths [2, 2, 1] -> codes: 18->0, 0->10, 2->11.
+        let mut bits = 0u64;
+        let mut nbits = 0u32;
+        let mut out = vec![0x78, 0x9c];
+        let mut put = |val: u32, count: u32, dst: &mut Vec<u8>| {
+            bits |= u64::from(val) << nbits;
+            nbits += count;
+            while nbits >= 8 {
+                dst.push((bits & 0xff) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        put(1, 1, &mut out); // BFINAL
+        put(2, 2, &mut out); // BTYPE = dynamic Huffman
+        put(0, 5, &mut out); // HLIT = 257
+        put(0, 5, &mut out); // HDIST = 1
+        put(12, 4, &mut out); // HCLEN = 16 (covers ORDER[0..16], incl. 18, 0, 2)
+        // ORDER = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,...]
+        for slot in 0..16 {
+            let cl = match slot {
+                2 => 1u32,  // sym 18
+                3 => 2u32,  // sym 0
+                15 => 2u32, // sym 2
+                _ => 0u32,
+            };
+            put(cl, 3, &mut out);
+        }
+        // Code-length stream (LSB-first reversed canonical codes: 18->"0"=0, 0->"10"=0b01, 2->"11"=0b11):
+        put(0b11, 2, &mut out); // sym 0 -> len 2
+        put(0, 1, &mut out);
+        put(116, 7, &mut out); // 127 zeros (1..=127)
+        put(0b11, 2, &mut out); // sym 128 -> len 2
+        put(0, 1, &mut out);
+        put(115, 7, &mut out); // 126 zeros (129..=254)
+        put(0b11, 2, &mut out); // sym 255 -> len 2
+        put(0b11, 2, &mut out); // sym 256 (EOB) -> len 2
+        put(0b01, 2, &mut out); // dist 0 -> len 0
+        // Literal stream (canonical 2-bit codes for 0, 128, 255, 256 -> 00, 01, 10, 11, reversed LSB-first):
+        for &b in data {
+            let rev2 = match b {
+                0 => 0b00,
+                128 => 0b10,
+                255 => 0b01,
+                _ => panic!("unexpected dyn sym {b}"),
+            };
+            put(rev2, 2, &mut out);
+        }
+        put(0b11, 2, &mut out); // EOB 256
+        if nbits > 0 {
+            out.push((bits & 0xff) as u8);
+        }
+        out.extend_from_slice(&adler32(data).to_be_bytes());
+        out
+    };
+    let make_png_raw = |w: u32, h: u32, color_type: u8, z: Vec<u8>| -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"IDAT", &z);
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    };
+    // 2x2 Gray (color_type=0) with dynamic Huffman (BTYPE=2).
+    let gray_dyn_raw = [0u8, 0, 255, 0, 128, 255];
+    let gray_dyn_png = make_png_raw(2, 2, 0, make_dyn_zlib(&gray_dyn_raw));
+    assert_eq!(
+        decode_png(&gray_dyn_png).expect("png dynamic huffman gray").rgba,
+        vec![0, 0, 0, 255, 255, 255, 255, 255, 128, 128, 128, 255, 255, 255, 255, 255]
+    );
+    // 2x2 RGB (color_type=2) exercising Up(2), Average(3), and Paeth(4) filters.
+    let rgb_expected = vec![
+        10, 20, 30, 255, 40, 50, 60, 255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    let rgb_up_avg = [
+        0u8, 10, 20, 30, 40, 50, 60,
+        3, 65, 70, 75, 45, 45, 45,
+    ];
+    let rgb_png = make_png_raw(2, 2, 2, make_fixed_huffman_zlib(&rgb_up_avg));
+    assert_eq!(decode_png(&rgb_png).expect("png rgb avg").rgba, rgb_expected);
+    let gray_up = [0u8, 10, 20, 2, 5, 15];
+    let gray_up_png = make_png_raw(2, 2, 0, make_fixed_huffman_zlib(&gray_up));
+    assert_eq!(
+        decode_png(&gray_up_png).expect("png gray up").rgba,
+        vec![10, 10, 10, 255, 20, 20, 20, 255, 15, 15, 15, 255, 35, 35, 35, 255]
+    );
+    let gray_paeth = [0u8, 10, 50, 4, 20, 30];
+    let gray_paeth_png = make_png_raw(2, 2, 0, make_fixed_huffman_zlib(&gray_paeth));
+    assert_eq!(
+        decode_png(&gray_paeth_png).expect("png gray paeth").rgba,
+        vec![10, 10, 10, 255, 50, 50, 50, 255, 30, 30, 30, 255, 80, 80, 80, 255]
+    );
 
     // 6. OBJ quad + negative indices + error check.
     let obj = "\
@@ -558,8 +672,17 @@ fn shell_audio_spsc_mobile_templates_and_session_replay() {
     assert_eq!(android.len(), 3);
     assert!(android[1].1.contains("Java_com_slime_apexvela_MainActivity_nativeStep"));
 
-    let mut bad_cfg = cfg;
+    let mut bad_cfg = cfg.clone();
     bad_cfg.bundle_id = "../evil".to_owned();
     assert!(generate_ios_template(&bad_cfg).is_err());
     assert!(generate_android_template(&bad_cfg).is_err());
+    let mut hyphen_cfg = cfg.clone();
+    hyphen_cfg.app_name = "apex-vela".to_owned();
+    assert!(generate_ios_template(&hyphen_cfg).is_err());
+    let mut digit_cfg = cfg.clone();
+    digit_cfg.app_name = "1App".to_owned();
+    assert!(generate_ios_template(&digit_cfg).is_err());
+    let mut ios_ver_cfg = cfg;
+    ios_ver_cfg.min_ios = "17.0\")".to_owned();
+    assert!(generate_ios_template(&ios_ver_cfg).is_err());
 }

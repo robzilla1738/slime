@@ -664,8 +664,13 @@ impl Scene3DBuilder {
             .map(|l| l.direction.normalize())
             .unwrap_or(Vec3::new(-0.4, -1.0, -0.3).normalize());
         let light_eye = Vec3::new(-sun_dir.x * 20.0, -sun_dir.y * 20.0, -sun_dir.z * 20.0);
+        let light_up = if sun_dir.dot(Vec3::new(0.0, 1.0, 0.0)).abs() > 0.99 {
+            Vec3::new(0.0, 0.0, 1.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
         let light_vp = Mat4::orthographic_rh_zo(-15.0, 15.0, -15.0, 15.0, 0.1, 60.0)
-            * Mat4::look_at_rh(light_eye, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+            * Mat4::look_at_rh(light_eye, Vec3::new(0.0, 0.0, 0.0), light_up);
 
         Scene3DFrame {
             shadow_pass: ShadowPassDesc {

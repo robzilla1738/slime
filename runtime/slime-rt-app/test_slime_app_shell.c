@@ -54,6 +54,8 @@ int main(void) {
     assert(slime_app_platform_name()[0] != '\0');
     slime_app_shell_tick(&shell, 16666667ULL);
     slime_app_shell_resize(&shell, 1920, 1080, 2.0f);
+    slime_app_shell_resize(&shell, 1920, 1080, INFINITY);
+    assert(shell.dpi_scale == 2.0f);
     slime_app_shell_set_clipboard(&shell, "hello slime");
     assert(strcmp(slime_app_shell_get_clipboard(&shell), "hello slime") == 0);
     slime_app_shell_queue_open_path(&shell, "/tmp/scene.slime");
@@ -61,7 +63,7 @@ int main(void) {
     assert(slime_app_shell_open_dialog(&shell, path, sizeof(path)));
     assert(strcmp(path, "/tmp/scene.slime") == 0);
     assert(!slime_app_shell_open_dialog(&shell, path, sizeof(path)));
-    assert(shell.event_count == 5u);
+    assert(shell.event_count == 6u);
 
     audio_ctx_t ctx = { &shell.audio, 0 };
     pthread_t prod, cons;

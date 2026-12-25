@@ -3,6 +3,7 @@
  */
 #include "slime_app_shell.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,7 +122,7 @@ int slime_app_shell_init(
     }
     s->width = w > 0 ? w : 1u;
     s->height = h > 0 ? h : 1u;
-    s->dpi_scale = dpi > 0.0f ? dpi : 1.0f;
+    s->dpi_scale = (isfinite(dpi) && dpi > 0.0f) ? dpi : 1.0f;
     s->is_open = 1;
     copy_cstr(s->title, sizeof(s->title), title ? title : "Slime App");
     return 1;
@@ -146,7 +147,7 @@ void slime_app_shell_resize(slime_app_shell_t *s, uint32_t w, uint32_t h, float 
     if (!s) return;
     s->width = w > 0 ? w : 1u;
     s->height = h > 0 ? h : 1u;
-    if (dpi > 0.0f) s->dpi_scale = dpi;
+    if (isfinite(dpi) && dpi > 0.0f) s->dpi_scale = dpi;
     record_event(s, SLIME_APP_EV_RESIZE, ((uint64_t)s->width << 32) | s->height, 0);
 }
 

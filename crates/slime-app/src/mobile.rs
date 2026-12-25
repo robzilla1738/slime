@@ -13,16 +13,31 @@ pub struct MobileCartridgeConfig {
     pub min_android_sdk: u32,
 }
 
+fn is_valid_version(v: &str) -> bool {
+    !v.is_empty()
+        && !v.starts_with('.')
+        && !v.ends_with('.')
+        && !v.contains("..")
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 fn validate_config(cfg: &MobileCartridgeConfig) -> Result<(), AppError> {
     if cfg.app_name.is_empty()
+        || cfg.app_name.as_bytes()[0].is_ascii_digit()
         || !cfg
             .app_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         return Err(AppError::new(
             "mobile",
-            format!("invalid app_name '{}'", cfg.app_name),
+            format!("invalid app_name '{}': must be a valid Swift/C identifier", cfg.app_name),
+        ));
+    }
+    if !is_valid_version(&cfg.min_ios) || !is_valid_version(&cfg.version) {
+        return Err(AppError::new(
+            "mobile",
+            format!("invalid version '{}' / min_ios '{}'", cfg.version, cfg.min_ios),
         ));
     }
     if cfg.bundle_id.is_empty()

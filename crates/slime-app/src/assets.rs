@@ -2,6 +2,7 @@
 //! pure safe-Rust WAV PCM, TGA (uncompressed/RLE), BMP, PNG-RGBA (full RFC 1951
 //! inflate + scanline filters + CRC32/Adler-32), and OBJ mesh decoders (`T21`).
 
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::render::{Aabb, Vec3};
@@ -85,7 +86,16 @@ impl StreamingAssetLoader {
         if !full_canon.starts_with(&root_canon) {
             return Err(AppError::new("assets", format!("asset path escapes root '{rel_path}'")));
         }
-        let bytes = std::fs::read(&full_canon)
+        let meta = std::fs::metadata(&full_canon)
+            .map_err(|e| AppError::new("assets", format!("stat '{rel_path}': {e}")))?;
+        if meta.len() > self.max_bytes as u64 {
+            return Err(AppError::new("assets", format!("asset '{rel_path}' exceeds size cap")));
+        }
+        let file = std::fs::File::open(&full_canon)
+            .map_err(|e| AppError::new("assets", format!("read '{rel_path}': {e}")))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(self.max_bytes));
+        file.take(self.max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| AppError::new("assets", format!("read '{rel_path}': {e}")))?;
         if bytes.len() > self.max_bytes {
             return Err(AppError::new("assets", format!("asset '{rel_path}' exceeds size cap")));
