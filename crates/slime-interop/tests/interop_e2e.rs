@@ -136,6 +136,13 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
     ));
     module.functions[0].export_symbol = "slime_double".into();
     assert!(emit_c_header(&module, &CEmitOptions::default()).is_ok());
+    for name in ["a__b", "_hidden", "NULL"] {
+        module.functions[0].export_symbol = name.into();
+        assert!(matches!(
+            emit_c_header(&module, &CEmitOptions::default()),
+            Err(AbiError::InvalidIdent { .. })
+        ), "accepted C/C++ reserved symbol {name}");
+    }
     module.functions[0].export_symbol = original;
     let field = module.structs[0].fields[0].name.clone();
     module.structs[0].fields[0].name = "class".into();
@@ -145,6 +152,13 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
     ));
     module.structs[0].fields[0].name = field;
     assert!(emit_c_header(&module, &CEmitOptions::default()).is_ok());
+    let mut enums = ExportModule::new("enums");
+    enums.add_enum(AbiEnum {
+        name: "State".into(),
+        variants: vec![AbiEnumVariant { name: "class".into(), payload: None, tag: 0 }],
+        doc: None,
+    });
+    assert!(emit_c_header(&enums, &CEmitOptions::default()).is_ok());
 }
 
 #[test]

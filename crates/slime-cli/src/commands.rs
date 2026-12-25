@@ -18,7 +18,7 @@ use slime_diagnostics::{
 use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_interop::{
     build_byte_ledger, diff_size_reports, emit_slime_c_header, emit_slime_mjs_wrapper, emit_ts_declarations,
-    format_size_diff_human, SizeChecks,
+    format_size_diff_human, validate_c_names, SizeChecks,
     BudgetDecl, ByteBudget, CEmitOptions, TsEmitOptions,
 };
 use slime_interop::size_report::{
@@ -945,12 +945,28 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             (stem, None, pkg.gpu, m, interop, Some(pkg.interfaces))
         } else {
             let src = read_source(req.file)?;
-            if req.debug { sources.add_file(req.file, src.clone()); }
+            sources.add_file(req.file, src.clone());
             let stem = module_stem(req.file);
             let m = compile_verified_mir_with_profile(req.file, &src, profile, target_kind)?;
             let interop = try_compile_interop(req.file, &src)?;
             (stem, Some(src), None, m, interop, None)
         };
+
+    // Validate public native identifiers before writing interfaces or shader files.
+    if req.target == BuildTarget::C || (req.target == BuildTarget::Native && req.lib) {
+        if let Some(ref interop) = interop_opt {
+            validate_c_names(interop).map_err(|error| {
+                if let slime_interop::AbiError::InvalidIdent { kind, name } = &error {
+                    if let Some(span) = interop.c_name_spans.get(&(*kind, name.clone())) {
+                        if let Some((file, start, _)) = sources.locate(*span) {
+                            return format!("{}:{start}: {error}", file.name());
+                        }
+                    }
+                }
+                format!("{}: {error}", req.file)
+            })?;
+        }
+    }
 
     if req.emit_iface {
         if let Some(ref ifaces) = pkg_ifaces {

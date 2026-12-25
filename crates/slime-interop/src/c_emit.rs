@@ -324,9 +324,10 @@ fn emit_header(
     Ok(out)
 }
 
-fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
-    let check = |kind, name: &str| {
-        if c_reserved(name) {
+/// Reject names that would be invalid or macro-expanded in a C11/C++17 header.
+pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
+    let check = |kind, name: &str, global: bool| {
+        if c_reserved(name) || (global && name.starts_with('_')) {
             Err(AbiError::InvalidIdent {
                 kind,
                 name: name.to_owned(),
@@ -336,25 +337,29 @@ fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
         }
     };
     for record in &module.structs {
-        check("C/C++ reserved type", &record.name)?;
+        check("C/C++ reserved type", &record.name, true)?;
         for field in &record.fields {
-            check("C/C++ reserved field", &field.name)?;
+            check("C/C++ reserved field", &field.name, false)?;
         }
     }
     for enumeration in &module.enums {
-        check("C/C++ reserved enum", &enumeration.name)?;
+        check("C/C++ reserved enum", &enumeration.name, true)?;
         for variant in &enumeration.variants {
-            check("C/C++ reserved variant", &variant.name)?;
+            if enumeration.is_unit_only() {
+                check("C/C++ reserved variant", &format!("{}_{}", enumeration.name, variant.name), true)?;
+            } else {
+                check("C/C++ reserved variant", &variant.name, false)?;
+            }
         }
     }
     for handle in &module.handles {
-        check("C/C++ reserved handle", &handle.name)?;
-        check("C/C++ reserved destructor", &handle.destroy_symbol)?;
+        check("C/C++ reserved handle", &handle.name, true)?;
+        check("C/C++ reserved destructor", &handle.destroy_symbol, true)?;
     }
     for function in &module.functions {
-        check("C/C++ reserved export symbol", &function.export_symbol)?;
+        check("C/C++ reserved export symbol", &function.export_symbol, true)?;
         for parameter in &function.params {
-            check("C/C++ reserved parameter", &parameter.name)?;
+            check("C/C++ reserved parameter", &parameter.name, false)?;
         }
     }
     Ok(())
@@ -381,7 +386,8 @@ fn c_reserved(name: &str) -> bool {
         "while", "xor", "xor_eq",
     ];
     WORDS.contains(&name)
-        || name.starts_with("__")
+        || matches!(name, "NULL" | "offsetof" | "size_t" | "ptrdiff_t" | "max_align_t" | "wchar_t")
+        || name.contains("__")
         || name.as_bytes().get(0) == Some(&b'_')
             && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase)
 }

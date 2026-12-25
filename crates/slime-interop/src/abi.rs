@@ -346,6 +346,8 @@ pub struct ExportModule {
     pub functions: Vec<AbiFunc>,
     /// Declared size budgets.
     pub budget: BudgetDecl,
+    /// Source spans for exported C names, keyed by the diagnostic kind and emitted name.
+    pub c_name_spans: std::collections::BTreeMap<(&'static str, String), slime_diagnostics::Span>,
 }
 
 impl ExportModule {

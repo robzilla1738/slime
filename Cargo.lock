@@ -607,6 +607,7 @@ name = "slime-interop"
 version = "0.3.0-dev.2"
 dependencies = [
  "flate2",
+ "slime-diagnostics",
  "slime-mir",
 ]
 

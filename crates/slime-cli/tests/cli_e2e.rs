@@ -36,6 +36,23 @@ fn run_slime(args: &[&str], cwd: Option<&Path>) -> std::process::Output {
     cmd.output().expect("spawn slime binary")
 }
 
+#[test]
+fn c_header_name_error_is_located_before_artifacts() {
+    let tmp = unique_tmp("c_reserved_name");
+    let source = tmp.join("bad.slime");
+    fs::write(&source, "pub fn double() -> u32 { 3u32 }\n").unwrap();
+    let out = tmp.join("out");
+    let result = run_slime(&[
+        "build", source.to_str().unwrap(), "--lib", "--target", "c",
+        "--emit-iface", "--out", out.to_str().unwrap(),
+    ], None);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("bad.slime:1:1:"), "{stderr}");
+    assert!(stderr.contains("reserved export symbol"), "{stderr}");
+    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+}
+
 fn valid_json(raw: &str) -> bool {
     let Ok(mut child) = Command::new("python3")
         .args(["-c", "import json,sys; json.loads(sys.stdin.read())"])

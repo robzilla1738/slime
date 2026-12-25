@@ -91,6 +91,7 @@ fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportM
             Some(Some(sym)) => sym.clone(),
             _ => f.name.clone(),
         };
+        lower.module.c_name_spans.insert(("C/C++ reserved export symbol", export_symbol.clone()), f.span);
 
         let mut params = Vec::new();
         for p in &f.params {
@@ -103,6 +104,7 @@ fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportM
                 name: p.name.clone(),
                 ty,
             });
+            lower.module.c_name_spans.insert(("C/C++ reserved parameter", p.name.clone()), p.span);
         }
         let ret = f
             .ret
@@ -288,6 +290,9 @@ impl<'a> InteropLowerer<'a> {
                 name,
                 doc: None,
             });
+            let handle = &self.module.handles[hid.0];
+            self.module.c_name_spans.insert(("C/C++ reserved handle", handle.name.clone()), sdef.span);
+            self.module.c_name_spans.insert(("C/C++ reserved destructor", handle.destroy_symbol.clone()), sdef.span);
             return AbiType::Handle(hid);
         }
         // Reserve a slot to handle mutual lookup cleanly (cycles rejected by check/validate).
@@ -297,9 +302,11 @@ impl<'a> InteropLowerer<'a> {
             doc: None,
         });
         self.struct_map.insert(def_id, placeholder);
+        self.module.c_name_spans.insert(("C/C++ reserved type", sdef.name.clone()), sdef.span);
         self.visiting.insert(def_id);
         let mut fields = Vec::new();
         for f in &sdef.fields {
+            self.module.c_name_spans.insert(("C/C++ reserved field", f.name.clone()), f.span);
             let ty = self.lower_type(&f.ty, false, f.span);
             fields.push(AbiField {
                 name: f.name.clone(),
@@ -323,8 +330,15 @@ impl<'a> InteropLowerer<'a> {
             doc: None,
         });
         self.enum_map.insert(def_id, placeholder);
+        self.module.c_name_spans.insert(("C/C++ reserved enum", edef.name.clone()), edef.span);
         let mut variants = Vec::new();
         for (idx, v) in edef.variants.iter().enumerate() {
+            let c_name = if edef.variants.iter().all(|variant| matches!(&variant.kind, HirVariantKind::Unit)) {
+                format!("{}_{}", edef.name, v.name)
+            } else {
+                v.name.clone()
+            };
+            self.module.c_name_spans.insert(("C/C++ reserved variant", c_name), v.span);
             let payload = match &v.kind {
                 HirVariantKind::Unit => None,
                 HirVariantKind::Tuple(ts) if ts.len() == 1 => {
