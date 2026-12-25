@@ -1000,6 +1000,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
         }
         if req.lib || req.target == BuildTarget::C {
+            if req.target != BuildTarget::Web {
+                let errors = crate::native_values::slice_diagnostics(em, &mir);
+                if !errors.is_empty() {
+                    let rendered = match &source {
+                        Some(src) => render_diags(req.file, src, &errors, req.json),
+                        None => render_mapped_diags(&sources, &errors, req.json),
+                    };
+                    if req.json {
+                        println!("{rendered}");
+                    } else {
+                        eprint!("{rendered}");
+                    }
+                    return Ok(1);
+                }
+            }
             c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, req.target != BuildTarget::Web)?;
         }
     } else if req.target == BuildTarget::Web {

@@ -435,6 +435,7 @@ fn c_fixed_arrays_preserve_width_and_value_semantics() {
 @copy pub struct Row { pub flags: [bool; 2], pub values: [i16; 3] }
 @export pub fn keep_row(x: Row) -> Row { x }
 @export pub fn keep_matrix(x: [[u8; 2]; 2]) -> [[u8; 2]; 2] { x }
+@export pub fn last_word(x: [[u32; 3]]) -> u32 { x[1][2] }
 "#,
     )
     .expect("write array exports");
@@ -455,6 +456,9 @@ int main(void) {
     SlimeArray_3_U32 reversed_words = reverse_words(words);
     assert(reversed_words.data[0] == 30 && reversed_words.data[1] == 20);
     assert(reversed_words.data[2] == 10 && words.data[0] == 10);
+    SlimeArray_3_U32 batch[] = {words, reversed_words};
+    SlimeSlice_Array_3_U32 view = {batch, 2};
+    assert(last_word(view) == 10);
 
     struct { uint16_t before; SlimeArray_3_I16 values; uint16_t after; } s =
         {777, {{-32768, 0, 32767}}, 999};
@@ -554,5 +558,76 @@ fn c_tagged_values_translate_payloads_and_validate_tags() {
             .status()
             .expect("invalid tag");
         assert_eq!(invalid.code(), Some(13));
+    }
+}
+
+#[test]
+fn native_slice_layout_mismatches_are_located_before_emission() {
+    let dir =
+        std::env::temp_dir().join(format!("slime-incompatible-slices-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create slice layout fixture");
+    fs::write(
+        dir.join("mismatch.slime"),
+        r#"@copy pub enum State { Idle, Busy(bool) }
+@copy pub struct Row { pub id: u32, pub state: State }
+@export pub fn first(x: [State]) -> bool {
+    match x[0] { .Busy(b) => b, .Idle => false }
+}
+@export pub fn put(mut x: [State]) { x[1] = .Busy(true) }
+@export pub fn option_at(opts: [Option<bool>]) -> bool {
+    match opts[0] { .Some(b) => b, .None => false }
+}
+@export pub fn results(mut outcome: [Result<u32,u64>]) { outcome[1] = .Ok(8u32) }
+@export pub fn rows(items: [Row]) -> u32 { items[0].id }
+@export pub fn narrow(bytes: [[u8;3]]) -> u8 { bytes[0][0] }
+@export pub fn pairs(values: [(u16,u32)]) -> u32 { values[0].1 }
+"#,
+    )
+    .expect("write incompatible exports");
+
+    for target in ["native", "c"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_slime"))
+            .current_dir(&dir)
+            .args([
+                "build",
+                "mismatch.slime",
+                "--target",
+                target,
+                "--lib",
+                "--json",
+                "--out",
+                ".",
+            ])
+            .output()
+            .expect("build slice layout fixture");
+        let report = String::from_utf8(result.stdout).expect("UTF-8 diagnostics");
+        assert_eq!(result.status.code(), Some(1), "{report}");
+        assert!(
+            report.starts_with('['),
+            "{} {report}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(report.matches(r#""code":"E0611""#).count(), 7, "{report}");
+        for (name, line) in [
+            ("first", 3),
+            ("put", 6),
+            ("option_at", 7),
+            ("results", 10),
+            ("rows", 11),
+            ("narrow", 12),
+            ("pairs", 13),
+        ] {
+            let entry = report
+                .split_once(&format!("native C export `{name}`"))
+                .expect("named export")
+                .1;
+            let span = entry.split_once("labels").expect("primary span").0;
+            assert!(span.contains("mismatch.slime"), "{entry}");
+            assert!(
+                span.contains(&format!(r#""start_line":{line},"#)),
+                "{entry}"
+            );
+        }
+        assert!(!dir.join("libmismatch.a").exists() && !dir.join("mismatch.h").exists());
     }
 }

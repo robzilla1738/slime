@@ -179,6 +179,17 @@ fn emit_header(
 
     // 2c. Typed slice structs (`SlimeSlice_<Elem>` / `SlimeMutSlice_<Elem>`).
     let slices = collect_slice_types(module);
+    // Composite helpers are defined after the records they may contain.
+    // Descriptors only need their element type to be forward-declared.
+    let mut forward = BTreeSet::new();
+    for (elem, _) in &slices {
+        if matches!(elem, AbiType::Array(..) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. }) {
+            let name = c_type_name(module, elem);
+            if forward.insert(name.clone()) {
+                let _ = writeln!(out, "typedef struct {name} {name};");
+            }
+        }
+    }
     if options.emit_static_asserts && (!slices.is_empty() || uses_str(module)) {
         let _ = writeln!(
             out,

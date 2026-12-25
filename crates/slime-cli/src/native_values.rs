@@ -5,6 +5,86 @@ use slime_llvm::{emit::llvm_type_size_align, Target};
 use slime_mir::{align_up, Module, Type};
 use std::fmt::Write as _;
 
+// A borrowed slice cannot use the by-value conversion below. Its descriptor
+// has no storage-class field, so every projection must agree on the stride,
+// field offsets and discriminants, including after a reborrow.
+pub fn slice_diagnostics(api: &ExportModule, mir: &Module) -> Vec<slime_diagnostics::Diagnostic> {
+    use slime_diagnostics::{Diagnostic, FileId, Span};
+    let mut errors = Vec::new();
+    for export in &api.functions {
+        let Some(func) = mir.func_by_name(&export.name) else {
+            continue;
+        };
+        for (param, local) in export.params.iter().zip(func.param_locals()) {
+            let Abi::Slice { elem, .. } = &param.ty else {
+                continue;
+            };
+            let descriptor = match &local.ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                ty => ty,
+            };
+            let Type::Slice { elem: storage, .. } = descriptor else {
+                continue;
+            };
+            let width = func.narrow_views.get(&local.id).copied();
+            if let Some(reason) = incompatible_element(api, mir, elem, storage, width) {
+                let span = local.span;
+                errors.push(
+                    Diagnostic::error(format!(
+                        "native C export `{}` cannot borrow slice `{}` of `{}`",
+                        export.export_symbol,
+                        param.name,
+                        slime_interop::c_emit::c_type_name(api, elem)
+                    ))
+                    .with_code("E0611")
+                    .with_primary(Span::new(FileId(span.file), span.start, span.end), reason),
+                );
+            }
+        }
+    }
+    errors
+}
+
+fn incompatible_element(
+    api: &ExportModule,
+    mir: &Module,
+    abi: &Abi,
+    ty: &Type,
+    width: Option<u32>,
+) -> Option<&'static str> {
+    match (abi, ty) {
+        (Abi::Option(_) | Abi::Result { .. }, _) => {
+            Some("C and Slime use different tags for this slice element")
+        }
+        (Abi::Enum(id), _) if !api.enums[id.0].is_unit_only() => {
+            Some("tagged enum payloads require conversion before borrowing")
+        }
+        (Abi::Struct(id), Type::Struct(sid)) => api.structs[id.0]
+            .fields
+            .iter()
+            .zip(&mir.structs[sid.index()].fields)
+            .enumerate()
+            .find_map(|(i, (field, storage))| {
+                let bits = mir.narrow_fields.get(&(*sid, i)).copied();
+                incompatible_element(api, mir, &field.ty, &storage.ty, bits)
+            }),
+        (Abi::Tuple(parts), Type::Tuple(fields)) => parts
+            .iter()
+            .zip(fields)
+            .find_map(|(part, field)| incompatible_element(api, mir, part, field, None)),
+        (Abi::Array(inner, _), Type::Array(storage, _)) => {
+            incompatible_element(api, mir, inner, storage, width)
+        }
+        (Abi::I8 | Abi::U8, _) if width != Some(8) => {
+            Some("the C element stores a byte where Slime uses a 32-bit integer")
+        }
+        (Abi::I16 | Abi::U16, _) if width != Some(16) => {
+            Some("the C element stores a 16-bit integer where Slime uses a 32-bit integer")
+        }
+        _ => None,
+    }
+}
+
 pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
     match ty {
         Abi::Option(_) | Abi::Result { .. } | Abi::Enum(_) | Abi::Tuple(_) => true,
