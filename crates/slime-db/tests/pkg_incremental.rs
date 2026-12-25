@@ -494,4 +494,179 @@ pub fn unused_fn(n: i32) -> i32 { n * 2 }
     assert!(r_var.invalidated_dependents.contains(&"builder".to_owned()), "{r_var:?}");
     assert!(!r_var.invalidated_dependents.contains(&"reader".to_owned()), "{r_var:?}");
     assert!(!r_var.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_var:?}");
+
+    // 5. Transitive field projection through `mid`: changing `Point.x` invalidates
+    //    `leaf_x` (reads `forward(p).x`) and leaves `leaf_y` (reads `forward(p).y`) reused!
+    let r_tx = db.update_overlay(
+        &base_p,
+        base_orig.replace("pub x: i32", "pub x: f32"),
+    );
+    assert!(r_tx.changed_projections.contains(&"field:Point.x".to_owned()));
+    assert!(r_tx.invalidated_dependents.contains(&"leaf_x".to_owned()), "{r_tx:?}");
+    assert!(!r_tx.invalidated_dependents.contains(&"leaf_y".to_owned()), "{r_tx:?}");
+    assert!(r_tx.reused_dependents.contains(&"leaf_y".to_owned()), "{r_tx:?}");
+}
+
+#[test]
+fn cross_pkg_ast_projection_edge_cases_never_under_invalidate() {
+    let tmp = TempDir::new("fine_proj_edges");
+    let root = tmp.path();
+    let members = [
+        "packages/core",
+        "packages/glob_unit",
+        "packages/glob_open",
+        "packages/imported_unit",
+        "packages/call_match",
+        "packages/field_chain",
+        "packages/method_chain",
+        "packages/shorthand_open",
+        "packages/shorthand_closed",
+        "packages/shadow_block",
+        "packages/shadow_untyped",
+        "packages/unrelated",
+    ];
+    let members_toml = members
+        .iter()
+        .map(|m| format!("\"{m}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    write_file(&root.join("slime.toml"), &format!("[workspace]\nmembers = [{members_toml}]\n"));
+
+    let core_p = root.join("packages/core/src/lib.slime");
+    write_file(
+        &root.join("packages/core/slime.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    let core_orig = "\
+@copy pub struct Point { pub x: i32, pub y: i32 }
+@copy pub struct Other { pub x: i32, pub y: i32 }
+@copy pub struct Wrap { pub mode: Mode }
+@copy pub enum Mode { A, B }
+impl Point { pub fn norm(self) -> i32 { self.x + self.y } }
+pub fn get_mode() -> Mode { Mode.A }
+pub fn make_point() -> Point { Point { x: 1, y: 2 } }
+pub fn make_other() -> Other { Other { x: 3, y: 4 } }
+";
+    write_file(&core_p, core_orig);
+
+    let add_pkg = |name: &str, src: &str| {
+        write_file(
+            &root.join(format!("packages/{name}/slime.toml")),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = {{ path = \"../core\" }}\n\n[lib]\npath = \"src/lib.slime\"\n"),
+        );
+        write_file(&root.join(format!("packages/{name}/src/lib.slime")), src);
+    };
+
+    // 1. Bare unit enum variants under glob import (`use core.*`) vs open match (`_`).
+    add_pkg(
+        "glob_unit",
+        "use core.*\npub fn f(m: Mode) -> i32 { match m { A => 1, B => 2 } }\n",
+    );
+    add_pkg(
+        "glob_open",
+        "use core.*\npub fn f(m: Mode) -> i32 { match m { A => 1, _ => 0 } }\n",
+    );
+    // 1b. Bare imported unit enum variants (`use core.Mode.{A, B}` via overlay so
+    //     we exercise the explicit `alias_to_dep` branch of `pat_is_catch_all`).
+    let imported_unit_p = root.join("packages/imported_unit/src/lib.slime");
+    add_pkg(
+        "imported_unit",
+        "use core.{Mode}\npub fn f(m: Mode) -> i32 { match m { Mode.A => 1, _ => 0 } }\n",
+    );
+    // 2. Non-local match scrutinee (`match get_mode() { Mode.A => ..., Mode.B => ... }`).
+    add_pkg(
+        "call_match",
+        "use core.{get_mode, Mode}\npub fn f() -> i32 { match get_mode() { Mode.A => 1, Mode.B => 2 } }\n",
+    );
+    // 3. Non-local field base (`make_point().x`).
+    add_pkg("field_chain", "use core.{make_point}\npub fn f() -> i32 { make_point().x }\n");
+    // 4. Non-local method receiver (`make_point().norm()`).
+    add_pkg("method_chain", "use core.{make_point}\npub fn f() -> i32 { make_point().norm() }\n");
+    // 5. Open vs closed EnumShorthand on non-local scrutinees.
+    add_pkg(
+        "shorthand_open",
+        "use core.{get_mode}\npub fn f() -> i32 { if let .A = get_mode() { 1 } else { 0 } }\n",
+    );
+    add_pkg(
+        "shorthand_closed",
+        "use core.{Wrap}\npub fn f(w: Wrap) -> i32 { match w.mode { .A => 1, .B => 2 } }\n",
+    );
+    // 6. Block-scoped shadowing: inner `let p: Other` must not overwrite outer `p: Point`.
+    add_pkg(
+        "shadow_block",
+        "use core.{Point, Other, make_other}\npub fn f(p: Point) -> i32 { let _q = { let p: Other = make_other()\np.y }\np.x }\n",
+    );
+    // 7. Untyped shadowing: inner `let p = make_other()` must drop outer `p: Point` in inner scope.
+    add_pkg(
+        "shadow_untyped",
+        "use core.{Point, make_other}\npub fn f(p: Point) -> i32 { let _q = { let p = make_other()\np.x }\np.y }\n",
+    );
+    // Control package touching only `Other.y`.
+    add_pkg("unrelated", "use core.{Other}\npub fn f(o: Other) -> i32 { o.y }\n");
+
+    let mut db = SlimeDb::new();
+    db.load_workspace(root, TargetKind::Native).unwrap();
+    db.update_overlay(
+        &imported_unit_p,
+        "use core.Mode.{A, B}\npub fn f(m: Mode) -> i32 { match m { A => 1, B => 2 } }\n",
+    );
+    let imported_projs = &db.workspace().unwrap().packages["imported_unit"].used_dep_projections["core"];
+    assert!(
+        imported_projs.contains("enum_variants:Mode") || imported_projs.contains("enum_variants:*"),
+        "missing enum_variants for imported_unit: {imported_projs:?}"
+    );
+
+    // A. Adding variant `C` to `Mode` must invalidate glob_unit, imported_unit, call_match, and
+    //    shorthand_closed — and leave glob_open, shorthand_open, field_chain, method_chain, and unrelated reused!
+    let r_var = db.update_overlay(&core_p, core_orig.replace("A, B }", "A, B, C }"));
+    assert!(r_var.changed_projections.contains(&"enum_variants:Mode".to_owned()), "{r_var:?}");
+    for must_inv in ["glob_unit", "imported_unit", "call_match", "shorthand_closed"] {
+        assert!(r_var.invalidated_dependents.contains(&must_inv.to_owned()), "missing {must_inv}: {r_var:?}");
+    }
+    for must_reuse in ["glob_open", "shorthand_open", "field_chain", "method_chain", "shadow_block", "unrelated"] {
+        assert!(!r_var.invalidated_dependents.contains(&must_reuse.to_owned()), "unexpected {must_reuse}: {r_var:?}");
+    }
+
+    // B. Changing `Mode.A` payload (`A` -> `A(i32)`) must invalidate glob_open and shorthand_open too!
+    db.update_overlay(&core_p, core_orig);
+    let r_var_a = db.update_overlay(&core_p, core_orig.replace("Mode { A, B }", "Mode { A(i32), B }"));
+    assert!(r_var_a.changed_projections.contains(&"variant:Mode.A".to_owned()), "{r_var_a:?}");
+    assert!(r_var_a.invalidated_dependents.contains(&"glob_open".to_owned()), "{r_var_a:?}");
+    assert!(r_var_a.invalidated_dependents.contains(&"shorthand_open".to_owned()), "{r_var_a:?}");
+    assert!(!r_var_a.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_var_a:?}");
+
+    // C. Changing `Point.x` type must invalidate field_chain and shadow_block
+    //    (outer `p: Point` preserved past inner `let p: Other`), NOT unrelated!
+    db.update_overlay(&core_p, core_orig);
+    let r_px = db.update_overlay(
+        &core_p,
+        core_orig.replace("struct Point { pub x: i32", "struct Point { pub x: f32"),
+    );
+    assert!(r_px.changed_projections.contains(&"field:Point.x".to_owned()), "{r_px:?}");
+    assert!(r_px.invalidated_dependents.contains(&"field_chain".to_owned()), "{r_px:?}");
+    assert!(r_px.invalidated_dependents.contains(&"shadow_block".to_owned()), "{r_px:?}");
+    assert!(!r_px.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_px:?}");
+
+    // D. Changing `Other.x` type must invalidate shadow_untyped (because inner `p.x`
+    //    did not falsely stick to outer `Point`), NOT shadow_block (which only read `Other.y`)!
+    db.update_overlay(&core_p, core_orig);
+    let r_ox = db.update_overlay(
+        &core_p,
+        core_orig.replace("struct Other { pub x: i32", "struct Other { pub x: f32"),
+    );
+    assert!(r_ox.changed_projections.contains(&"field:Other.x".to_owned()), "{r_ox:?}");
+    assert!(r_ox.invalidated_dependents.contains(&"shadow_untyped".to_owned()), "{r_ox:?}");
+    assert!(!r_ox.invalidated_dependents.contains(&"shadow_block".to_owned()), "{r_ox:?}");
+    assert!(!r_ox.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_ox:?}");
+
+    // E. Changing `Point.norm` signature must invalidate method_chain, NOT field_chain or unrelated!
+    db.update_overlay(&core_p, core_orig);
+    let r_norm = db.update_overlay(
+        &core_p,
+        core_orig.replace("pub fn norm(self) -> i32", "pub fn norm(self, scale: i32) -> i32"),
+    );
+    assert!(r_norm.changed_projections.contains(&"fn:Point.norm".to_owned()), "{r_norm:?}");
+    assert!(r_norm.invalidated_dependents.contains(&"method_chain".to_owned()), "{r_norm:?}");
+    assert!(!r_norm.invalidated_dependents.contains(&"field_chain".to_owned()), "{r_norm:?}");
+    assert!(!r_norm.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_norm:?}");
 }

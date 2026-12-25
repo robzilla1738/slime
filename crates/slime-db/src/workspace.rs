@@ -667,11 +667,18 @@ impl SlimeDb {
         // references from the file's source AST/index so cross-package edits
         // know exact field/variant projections consumed by this package.
         if !alias_to_dep.is_empty() || !globs.is_empty() {
+            let all_deps: BTreeSet<String> = deps.values().cloned().collect();
             if let Some(module) = self.syntax_ast(file) {
-                collect_ast_dep_projections(module, &alias_to_dep, &globs, &mut used);
+                collect_ast_dep_projections(module, &alias_to_dep, &globs, &all_deps, &mut used);
             } else if let Some(src) = self.source(file) {
                 let parsed = slime_syntax::parse(file, src);
-                collect_ast_dep_projections(&parsed.module, &alias_to_dep, &globs, &mut used);
+                collect_ast_dep_projections(
+                    &parsed.module,
+                    &alias_to_dep,
+                    &globs,
+                    &all_deps,
+                    &mut used,
+                );
             }
         }
         (used, globs)
@@ -738,6 +745,34 @@ fn projection_owner_type(pk: &str) -> Option<&str> {
     Some(rest.split('.').next().unwrap_or(rest))
 }
 
+fn projection_key_matches(used: &str, changed: &str) -> bool {
+    if used == changed {
+        return true;
+    }
+    if let Some(member) = used.strip_prefix("field:*.") {
+        return changed
+            .strip_prefix("field:")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(_, f)| f == member);
+    }
+    if let Some(member) = used.strip_prefix("variant:*.") {
+        return changed
+            .strip_prefix("variant:")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(_, v)| v == member);
+    }
+    if let Some(member) = used.strip_prefix("fn:*.") {
+        return changed
+            .strip_prefix("fn:")
+            .and_then(|rest| rest.split_once('.'))
+            .is_some_and(|(_, m)| m == member);
+    }
+    if used == "enum_variants:*" {
+        return changed.starts_with("enum_variants:");
+    }
+    false
+}
+
 fn affected_dependents_for_projections(
     ws: &WorkspaceState,
     origin: &str,
@@ -766,7 +801,11 @@ fn affected_dependents_for_projections(
             }
             if !hit {
                 if let Some(used) = parent.used_dep_projections.get(&dep_pkg) {
-                    if used.iter().any(|k| dep_changes.contains(k)) {
+                    if used.iter().any(|u| {
+                        dep_changes.contains(u)
+                            || (u.contains('*')
+                                && dep_changes.iter().any(|c| projection_key_matches(u, c)))
+                    }) {
                         hit = true;
                     }
                 }
@@ -809,23 +848,106 @@ fn collect_ast_dep_projections(
     module: &slime_syntax::ast::Module,
     alias_to_dep: &BTreeMap<String, String>,
     globs: &BTreeSet<String>,
+    all_deps: &BTreeSet<String>,
     used: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
-    use slime_syntax::ast::{Block, EnumPatPayload, Expr, ExprKind, ItemKind, Pattern, PatternKind, StmtKind, TypeKind};
+    use slime_syntax::ast::{
+        Block, ElseBranch, EnumPatPayload, Expr, ExprKind, ItemKind, Pattern, PatternKind,
+        StmtKind, TypeKind,
+    };
 
-    fn record_for_type(
-        type_name: &str,
-        key: String,
-        alias_to_dep: &BTreeMap<String, String>,
-        globs: &BTreeSet<String>,
-        used: &mut BTreeMap<String, BTreeSet<String>>,
-    ) {
-        if let Some(dep) = alias_to_dep.get(type_name) {
-            used.entry(dep.clone()).or_default().insert(key);
-        } else {
-            for g in globs {
-                used.entry(g.clone()).or_default().insert(key.clone());
+    struct Ctx<'a> {
+        alias_to_dep: &'a BTreeMap<String, String>,
+        globs: &'a BTreeSet<String>,
+        all_deps: &'a BTreeSet<String>,
+        local_types: BTreeSet<String>,
+    }
+
+    impl Ctx<'_> {
+        fn record_for_type(
+            &self,
+            type_name: &str,
+            key: String,
+            used: &mut BTreeMap<String, BTreeSet<String>>,
+        ) {
+            if let Some(dep) = self.alias_to_dep.get(type_name) {
+                used.entry(dep.clone()).or_default().insert(key);
+            } else if !self.globs.is_empty() {
+                for g in self.globs {
+                    used.entry(g.clone()).or_default().insert(key.clone());
+                }
+            } else if !self.local_types.contains(type_name) {
+                // Type may be transitively exposed through a direct dep's function
+                // signature without being imported directly (e.g. `use mid.{forward}`).
+                for d in self.all_deps {
+                    used.entry(d.clone()).or_default().insert(key.clone());
+                }
             }
+        }
+
+        fn record_wildcard(&self, key: String, used: &mut BTreeMap<String, BTreeSet<String>>) {
+            for d in self.all_deps {
+                used.entry(d.clone()).or_default().insert(key.clone());
+            }
+        }
+
+        fn pat_is_catch_all(&self, pat: &Pattern) -> bool {
+            match &pat.kind {
+                PatternKind::Wildcard => true,
+                // On a pre-HIR AST, a bare identifier can refer to an imported
+                // unit enum variant (`use core.Mode.{A, B}` or `use core.Mode.*`).
+                PatternKind::Ident { name, subpattern: None, .. } => {
+                    self.globs.is_empty() && !self.alias_to_dep.contains_key(&name.name)
+                }
+                PatternKind::Ident { subpattern: Some(sp), .. } => self.pat_is_catch_all(sp),
+                PatternKind::Or(ps) => ps.iter().any(|p| self.pat_is_catch_all(p)),
+                _ => false,
+            }
+        }
+    }
+
+    struct ScopedLocals {
+        map: BTreeMap<String, String>,
+        undo: Vec<(String, Option<String>)>,
+    }
+
+    impl ScopedLocals {
+        fn new() -> Self {
+            Self { map: BTreeMap::new(), undo: Vec::new() }
+        }
+
+        fn mark(&self) -> usize {
+            self.undo.len()
+        }
+
+        fn restore(&mut self, mark: usize) {
+            while self.undo.len() > mark {
+                if let Some((k, prev)) = self.undo.pop() {
+                    match prev {
+                        Some(v) => {
+                            self.map.insert(k, v);
+                        }
+                        None => {
+                            self.map.remove(&k);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn insert(&mut self, k: String, v: String) {
+            let prev = self.map.insert(k.clone(), v);
+            self.undo.push((k, prev));
+        }
+
+        fn remove(&mut self, k: &str) {
+            if let Some(prev) = self.map.remove(k) {
+                self.undo.push((k.to_owned(), Some(prev)));
+            }
+        }
+
+        fn get(&self, k: &str) -> Option<&str> {
+            self.map.get(k).map(String::as_str)
         }
     }
 
@@ -836,57 +958,122 @@ fn collect_ast_dep_projections(
         }
     }
 
-    fn ast_pat_catch_all(pat: &Pattern) -> bool {
+    fn resolve_expr_type(expr: &Expr, locals: &ScopedLocals) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Path(p) if p.segments.len() == 1 => {
+                locals.get(&p.segments[0].ident.name).map(ToOwned::to_owned)
+            }
+            ExprKind::StructLit { path, .. } => {
+                path.segments.last().map(|s| s.ident.name.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_arm_enum_info(
+        pat: &Pattern,
+        ctx: &Ctx<'_>,
+        explicit_enums: &mut BTreeSet<String>,
+        needs_wildcard_variants: &mut bool,
+    ) {
         match &pat.kind {
-            PatternKind::Wildcard => true,
-            PatternKind::Ident { subpattern: None, .. } => true,
-            PatternKind::Ident { subpattern: Some(sp), .. } => ast_pat_catch_all(sp),
-            PatternKind::Or(ps) => ps.iter().any(ast_pat_catch_all),
-            _ => false,
+            PatternKind::Path(p) | PatternKind::TupleStruct { path: p, .. }
+                if p.segments.len() >= 2 =>
+            {
+                explicit_enums.insert(p.segments[p.segments.len() - 2].ident.name.clone());
+            }
+            PatternKind::EnumShorthand { .. } => {
+                *needs_wildcard_variants = true;
+            }
+            PatternKind::Ident { name, subpattern: None, .. } => {
+                if !ctx.globs.is_empty() || ctx.alias_to_dep.contains_key(&name.name) {
+                    *needs_wildcard_variants = true;
+                }
+            }
+            PatternKind::Ident { subpattern: Some(sp), .. } => {
+                collect_arm_enum_info(sp, ctx, explicit_enums, needs_wildcard_variants);
+            }
+            PatternKind::Or(ps) => {
+                for p in ps {
+                    collect_arm_enum_info(p, ctx, explicit_enums, needs_wildcard_variants);
+                }
+            }
+            _ => {}
         }
     }
 
     fn walk_pat(
         pat: &Pattern,
         scrutinee_ty: Option<&str>,
-        alias_to_dep: &BTreeMap<String, String>,
-        globs: &BTreeSet<String>,
+        refutable: bool,
+        ctx: &Ctx<'_>,
         used: &mut BTreeMap<String, BTreeSet<String>>,
-        locals: &mut BTreeMap<String, String>,
+        locals: &mut ScopedLocals,
     ) {
         match &pat.kind {
             PatternKind::Ident { name, subpattern, .. } => {
-                if let Some(ty) = scrutinee_ty {
-                    locals.insert(name.name.clone(), ty.to_owned());
+                if refutable && subpattern.is_none() {
+                    if let Some(dep) = ctx.alias_to_dep.get(&name.name) {
+                        let key = match scrutinee_ty {
+                            Some(en) => format!("variant:{en}.{}", name.name),
+                            None => format!("variant:*.{}", name.name),
+                        };
+                        used.entry(dep.clone()).or_default().insert(key);
+                    } else if !ctx.globs.is_empty() {
+                        let key = match scrutinee_ty {
+                            Some(en) => format!("variant:{en}.{}", name.name),
+                            None => format!("variant:*.{}", name.name),
+                        };
+                        for g in ctx.globs {
+                            used.entry(g.clone()).or_default().insert(key.clone());
+                        }
+                    }
+                }
+                match scrutinee_ty {
+                    Some(ty) => {
+                        locals.insert(name.name.clone(), ty.to_owned());
+                    }
+                    None => {
+                        // Shadowing an outer typed local with an untyped binding
+                        // must not keep attributing member reads to the outer type.
+                        locals.remove(&name.name);
+                    }
                 }
                 if let Some(sp) = subpattern {
-                    walk_pat(sp, scrutinee_ty, alias_to_dep, globs, used, locals);
+                    walk_pat(sp, scrutinee_ty, refutable, ctx, used, locals);
                 }
             }
             PatternKind::Path(path) => {
                 if path.segments.len() >= 2 {
                     let en = &path.segments[path.segments.len() - 2].ident.name;
                     let vn = &path.segments[path.segments.len() - 1].ident.name;
-                    record_for_type(en, format!("enum_meta:{en}"), alias_to_dep, globs, used);
-                    record_for_type(en, format!("variant:{en}.{vn}"), alias_to_dep, globs, used);
+                    ctx.record_for_type(en, format!("enum_meta:{en}"), used);
+                    ctx.record_for_type(en, format!("variant:{en}.{vn}"), used);
                 }
             }
             PatternKind::EnumShorthand { name, payload } => {
-                if let Some(en) = scrutinee_ty {
-                    record_for_type(en, format!("enum_meta:{en}"), alias_to_dep, globs, used);
-                    record_for_type(en, format!("variant:{en}.{}", name.name), alias_to_dep, globs, used);
+                match scrutinee_ty {
+                    Some(en) => {
+                        ctx.record_for_type(en, format!("enum_meta:{en}"), used);
+                        ctx.record_for_type(en, format!("variant:{en}.{}", name.name), used);
+                    }
+                    None => {
+                        ctx.record_wildcard(format!("variant:*.{}", name.name), used);
+                    }
                 }
                 match payload {
                     EnumPatPayload::Unit => {}
                     EnumPatPayload::Tuple(ps) => {
                         for p in ps {
-                            walk_pat(p, None, alias_to_dep, globs, used, locals);
+                            walk_pat(p, None, refutable, ctx, used, locals);
                         }
                     }
                     EnumPatPayload::Struct { fields, .. } => {
                         for f in fields {
                             if let Some(p) = &f.pattern {
-                                walk_pat(p, None, alias_to_dep, globs, used, locals);
+                                walk_pat(p, None, refutable, ctx, used, locals);
+                            } else {
+                                locals.remove(&f.name.name);
                             }
                         }
                     }
@@ -896,36 +1083,37 @@ fn collect_ast_dep_projections(
                 if path.segments.len() >= 2 {
                     let en = &path.segments[path.segments.len() - 2].ident.name;
                     let vn = &path.segments[path.segments.len() - 1].ident.name;
-                    record_for_type(en, format!("enum_meta:{en}"), alias_to_dep, globs, used);
-                    record_for_type(en, format!("variant:{en}.{vn}"), alias_to_dep, globs, used);
+                    ctx.record_for_type(en, format!("enum_meta:{en}"), used);
+                    ctx.record_for_type(en, format!("variant:{en}.{vn}"), used);
                 }
                 for p in fields {
-                    walk_pat(p, None, alias_to_dep, globs, used, locals);
+                    walk_pat(p, None, refutable, ctx, used, locals);
                 }
             }
             PatternKind::Struct { path, fields, has_rest } => {
                 if let Some(sn) = path.segments.last().map(|s| s.ident.name.as_str()) {
-                    record_for_type(sn, format!("struct_meta:{sn}"), alias_to_dep, globs, used);
+                    ctx.record_for_type(sn, format!("struct_meta:{sn}"), used);
                     if !has_rest {
-                        record_for_type(sn, format!("struct_shape:{sn}"), alias_to_dep, globs, used);
+                        ctx.record_for_type(sn, format!("struct_shape:{sn}"), used);
                     }
                     for f in fields {
-                        record_for_type(
-                            sn,
-                            format!("field:{sn}.{}", f.name.name),
-                            alias_to_dep,
-                            globs,
-                            used,
-                        );
+                        ctx.record_for_type(sn, format!("field:{sn}.{}", f.name.name), used);
                         if let Some(p) = &f.pattern {
-                            walk_pat(p, None, alias_to_dep, globs, used, locals);
+                            walk_pat(p, None, refutable, ctx, used, locals);
+                        } else {
+                            locals.remove(&f.name.name);
                         }
                     }
                 }
             }
-            PatternKind::Tuple(ps) | PatternKind::Slice(ps) | PatternKind::Or(ps) => {
+            PatternKind::Tuple(ps) | PatternKind::Slice(ps) => {
                 for p in ps {
-                    walk_pat(p, scrutinee_ty, alias_to_dep, globs, used, locals);
+                    walk_pat(p, None, refutable, ctx, used, locals);
+                }
+            }
+            PatternKind::Or(ps) => {
+                for p in ps {
+                    walk_pat(p, scrutinee_ty, refutable, ctx, used, locals);
                 }
             }
             _ => {}
@@ -934,183 +1122,182 @@ fn collect_ast_dep_projections(
 
     fn walk_expr(
         expr: &Expr,
-        alias_to_dep: &BTreeMap<String, String>,
-        globs: &BTreeSet<String>,
+        ctx: &Ctx<'_>,
         used: &mut BTreeMap<String, BTreeSet<String>>,
-        locals: &mut BTreeMap<String, String>,
+        locals: &mut ScopedLocals,
     ) {
         match &expr.kind {
             ExprKind::Path(path) if path.segments.len() >= 2 => {
                 let en = &path.segments[path.segments.len() - 2].ident.name;
                 let vn = &path.segments[path.segments.len() - 1].ident.name;
-                record_for_type(en, format!("enum_meta:{en}"), alias_to_dep, globs, used);
-                record_for_type(en, format!("variant:{en}.{vn}"), alias_to_dep, globs, used);
+                ctx.record_for_type(en, format!("enum_meta:{en}"), used);
+                ctx.record_for_type(en, format!("variant:{en}.{vn}"), used);
             }
             ExprKind::StructLit { path, fields, rest } => {
                 if let Some(sn) = path.segments.last().map(|s| s.ident.name.as_str()) {
-                    record_for_type(sn, format!("struct_meta:{sn}"), alias_to_dep, globs, used);
+                    ctx.record_for_type(sn, format!("struct_meta:{sn}"), used);
                     if rest.is_none() {
-                        record_for_type(sn, format!("struct_shape:{sn}"), alias_to_dep, globs, used);
+                        ctx.record_for_type(sn, format!("struct_shape:{sn}"), used);
                     }
                     for f in fields {
-                        record_for_type(
-                            sn,
-                            format!("field:{sn}.{}", f.name.name),
-                            alias_to_dep,
-                            globs,
-                            used,
-                        );
+                        ctx.record_for_type(sn, format!("field:{sn}.{}", f.name.name), used);
                         if let Some(val) = &f.value {
-                            walk_expr(val, alias_to_dep, globs, used, locals);
+                            walk_expr(val, ctx, used, locals);
                         }
                     }
                 }
                 if let Some(r) = rest {
-                    walk_expr(r, alias_to_dep, globs, used, locals);
+                    walk_expr(r, ctx, used, locals);
                 }
             }
             ExprKind::Field { base, field } => {
-                if let ExprKind::Path(p) = &base.kind {
-                    if p.segments.len() == 1 {
-                        if let Some(ty) = locals.get(&p.segments[0].ident.name).cloned() {
-                            record_for_type(&ty, format!("struct_meta:{ty}"), alias_to_dep, globs, used);
-                            record_for_type(
-                                &ty,
-                                format!("field:{ty}.{}", field.name),
-                                alias_to_dep,
-                                globs,
-                                used,
-                            );
-                        }
+                match resolve_expr_type(base, locals) {
+                    Some(ty) => {
+                        ctx.record_for_type(&ty, format!("struct_meta:{ty}"), used);
+                        ctx.record_for_type(&ty, format!("field:{ty}.{}", field.name), used);
+                    }
+                    None => {
+                        ctx.record_wildcard(format!("field:*.{}", field.name), used);
                     }
                 }
-                walk_expr(base, alias_to_dep, globs, used, locals);
+                walk_expr(base, ctx, used, locals);
             }
             ExprKind::Match { scrutinee, arms } => {
-                walk_expr(scrutinee, alias_to_dep, globs, used, locals);
-                let scr_ty = match &scrutinee.kind {
-                    ExprKind::Path(p) if p.segments.len() == 1 => {
-                        locals.get(&p.segments[0].ident.name).cloned()
-                    }
-                    _ => None,
-                };
+                walk_expr(scrutinee, ctx, used, locals);
+                let scr_ty = resolve_expr_type(scrutinee, locals);
                 let has_catch_all = arms
                     .iter()
-                    .any(|arm| arm.guard.is_none() && ast_pat_catch_all(&arm.pattern));
+                    .any(|arm| arm.guard.is_none() && ctx.pat_is_catch_all(&arm.pattern));
                 if let Some(ty) = scr_ty.as_deref() {
-                    record_for_type(ty, format!("enum_meta:{ty}"), alias_to_dep, globs, used);
+                    ctx.record_for_type(ty, format!("enum_meta:{ty}"), used);
                     if !has_catch_all {
-                        record_for_type(ty, format!("enum_variants:{ty}"), alias_to_dep, globs, used);
+                        ctx.record_for_type(ty, format!("enum_variants:{ty}"), used);
+                    }
+                } else if !has_catch_all {
+                    let mut explicit_enums = BTreeSet::new();
+                    let mut needs_wildcard_variants = false;
+                    for arm in arms {
+                        collect_arm_enum_info(
+                            &arm.pattern,
+                            ctx,
+                            &mut explicit_enums,
+                            &mut needs_wildcard_variants,
+                        );
+                    }
+                    for en in explicit_enums {
+                        ctx.record_for_type(&en, format!("enum_meta:{en}"), used);
+                        ctx.record_for_type(&en, format!("enum_variants:{en}"), used);
+                    }
+                    if needs_wildcard_variants {
+                        ctx.record_wildcard("enum_variants:*".to_owned(), used);
                     }
                 }
                 for arm in arms {
-                    walk_pat(&arm.pattern, scr_ty.as_deref(), alias_to_dep, globs, used, locals);
+                    let mark = locals.mark();
+                    walk_pat(&arm.pattern, scr_ty.as_deref(), true, ctx, used, locals);
                     if let Some(g) = &arm.guard {
-                        walk_expr(g, alias_to_dep, globs, used, locals);
+                        walk_expr(g, ctx, used, locals);
                     }
-                    walk_expr(&arm.body, alias_to_dep, globs, used, locals);
+                    walk_expr(&arm.body, ctx, used, locals);
+                    locals.restore(mark);
                 }
             }
             ExprKind::Call { callee, args, .. } => {
-                walk_expr(callee, alias_to_dep, globs, used, locals);
+                walk_expr(callee, ctx, used, locals);
                 for a in args {
-                    walk_expr(&a.value, alias_to_dep, globs, used, locals);
+                    walk_expr(&a.value, ctx, used, locals);
                 }
             }
             ExprKind::MethodCall { base, method, args, .. } => {
-                if let ExprKind::Path(p) = &base.kind {
-                    if p.segments.len() == 1 {
-                        if let Some(ty) = locals.get(&p.segments[0].ident.name).cloned() {
-                            record_for_type(
-                                &ty,
-                                format!("fn:{ty}.{}", method.name),
-                                alias_to_dep,
-                                globs,
-                                used,
-                            );
-                        }
+                match resolve_expr_type(base, locals) {
+                    Some(ty) => {
+                        ctx.record_for_type(&ty, format!("fn:{ty}.{}", method.name), used);
+                    }
+                    None => {
+                        ctx.record_wildcard(format!("fn:*.{}", method.name), used);
                     }
                 }
-                walk_expr(base, alias_to_dep, globs, used, locals);
+                walk_expr(base, ctx, used, locals);
                 for a in args {
-                    walk_expr(&a.value, alias_to_dep, globs, used, locals);
+                    walk_expr(&a.value, ctx, used, locals);
                 }
             }
             ExprKind::Block(b) | ExprKind::Loop { body: b } => {
-                walk_block(b, alias_to_dep, globs, used, locals);
+                walk_block(b, ctx, used, locals);
             }
             ExprKind::If { pattern, cond, then_branch, else_branch } => {
-                walk_expr(cond, alias_to_dep, globs, used, locals);
+                walk_expr(cond, ctx, used, locals);
+                let mark = locals.mark();
                 if let Some(pat) = pattern {
-                    let scr_ty = match &cond.kind {
-                        ExprKind::Path(p) if p.segments.len() == 1 => {
-                            locals.get(&p.segments[0].ident.name).cloned()
-                        }
-                        _ => None,
-                    };
-                    walk_pat(pat, scr_ty.as_deref(), alias_to_dep, globs, used, locals);
+                    let scr_ty = resolve_expr_type(cond, locals);
+                    walk_pat(pat, scr_ty.as_deref(), true, ctx, used, locals);
                 }
-                walk_block(then_branch, alias_to_dep, globs, used, locals);
+                walk_block(then_branch, ctx, used, locals);
+                locals.restore(mark);
                 match else_branch {
-                    Some(slime_syntax::ast::ElseBranch::Block(b)) => {
-                        walk_block(b, alias_to_dep, globs, used, locals);
-                    }
-                    Some(slime_syntax::ast::ElseBranch::If(e)) => {
-                        walk_expr(e, alias_to_dep, globs, used, locals);
-                    }
+                    Some(ElseBranch::Block(b)) => walk_block(b, ctx, used, locals),
+                    Some(ElseBranch::If(e)) => walk_expr(e, ctx, used, locals),
                     None => {}
                 }
             }
             ExprKind::While { pattern, cond, body } => {
-                walk_expr(cond, alias_to_dep, globs, used, locals);
+                walk_expr(cond, ctx, used, locals);
+                let mark = locals.mark();
                 if let Some(pat) = pattern {
-                    let scr_ty = match &cond.kind {
-                        ExprKind::Path(p) if p.segments.len() == 1 => {
-                            locals.get(&p.segments[0].ident.name).cloned()
-                        }
-                        _ => None,
-                    };
-                    walk_pat(pat, scr_ty.as_deref(), alias_to_dep, globs, used, locals);
+                    let scr_ty = resolve_expr_type(cond, locals);
+                    walk_pat(pat, scr_ty.as_deref(), true, ctx, used, locals);
                 }
-                walk_block(body, alias_to_dep, globs, used, locals);
+                walk_block(body, ctx, used, locals);
+                locals.restore(mark);
             }
-            ExprKind::For { iter, body, .. } => {
-                walk_expr(iter, alias_to_dep, globs, used, locals);
-                walk_block(body, alias_to_dep, globs, used, locals);
+            ExprKind::For { binders, iter, body } => {
+                walk_expr(iter, ctx, used, locals);
+                let mark = locals.mark();
+                for b in binders {
+                    walk_pat(&b.pattern, None, false, ctx, used, locals);
+                }
+                walk_block(body, ctx, used, locals);
+                locals.restore(mark);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
-                walk_expr(lhs, alias_to_dep, globs, used, locals);
-                walk_expr(rhs, alias_to_dep, globs, used, locals);
+                walk_expr(lhs, ctx, used, locals);
+                walk_expr(rhs, ctx, used, locals);
             }
             ExprKind::Unary { expr: inner, .. } | ExprKind::Try { expr: inner } => {
-                walk_expr(inner, alias_to_dep, globs, used, locals);
+                walk_expr(inner, ctx, used, locals);
             }
             ExprKind::Tuple(es) | ExprKind::Array(es) => {
                 for e in es {
-                    walk_expr(e, alias_to_dep, globs, used, locals);
+                    walk_expr(e, ctx, used, locals);
                 }
             }
             ExprKind::Return { value: Some(e) } | ExprKind::Break { value: Some(e) } => {
-                walk_expr(e, alias_to_dep, globs, used, locals);
+                walk_expr(e, ctx, used, locals);
             }
-            ExprKind::Closure { body, .. } => {
-                walk_expr(body, alias_to_dep, globs, used, locals);
+            ExprKind::Closure { params, body, .. } => {
+                let mark = locals.mark();
+                for p in params {
+                    let p_ty = p.ty.as_ref().and_then(base_type_name);
+                    walk_pat(&p.pattern, p_ty, false, ctx, used, locals);
+                }
+                walk_expr(body, ctx, used, locals);
+                locals.restore(mark);
             }
             ExprKind::Assert { cond, message } => {
-                walk_expr(cond, alias_to_dep, globs, used, locals);
+                walk_expr(cond, ctx, used, locals);
                 if let Some(m) = message {
-                    walk_expr(m, alias_to_dep, globs, used, locals);
+                    walk_expr(m, ctx, used, locals);
                 }
             }
             ExprKind::Index { base, index } => {
-                walk_expr(base, alias_to_dep, globs, used, locals);
-                walk_expr(index, alias_to_dep, globs, used, locals);
+                walk_expr(base, ctx, used, locals);
+                walk_expr(index, ctx, used, locals);
             }
             ExprKind::Provide { providers, body } => {
                 for p in providers {
-                    walk_expr(p, alias_to_dep, globs, used, locals);
+                    walk_expr(p, ctx, used, locals);
                 }
-                walk_block(body, alias_to_dep, globs, used, locals);
+                walk_block(body, ctx, used, locals);
             }
             _ => {}
         }
@@ -1118,17 +1305,19 @@ fn collect_ast_dep_projections(
 
     fn walk_block(
         block: &Block,
-        alias_to_dep: &BTreeMap<String, String>,
-        globs: &BTreeSet<String>,
+        ctx: &Ctx<'_>,
         used: &mut BTreeMap<String, BTreeSet<String>>,
-        locals: &mut BTreeMap<String, String>,
+        locals: &mut ScopedLocals,
     ) {
+        let mark = locals.mark();
         for s in &block.stmts {
             match &s.kind {
                 StmtKind::Let { pattern, ty, init, else_branch, .. } => {
-                    walk_expr(init, alias_to_dep, globs, used, locals);
+                    walk_expr(init, ctx, used, locals);
                     let ty_name = ty.as_ref().and_then(base_type_name).or_else(|| match &init.kind {
-                        ExprKind::StructLit { path, .. } => path.segments.last().map(|s| s.ident.name.as_str()),
+                        ExprKind::StructLit { path, .. } => {
+                            path.segments.last().map(|s| s.ident.name.as_str())
+                        }
                         ExprKind::Path(p) if p.segments.len() >= 2 => {
                             Some(p.segments[p.segments.len() - 2].ident.name.as_str())
                         }
@@ -1140,62 +1329,77 @@ fn collect_ast_dep_projections(
                         },
                         _ => None,
                     });
-                    walk_pat(pattern, ty_name, alias_to_dep, globs, used, locals);
+                    walk_pat(pattern, ty_name, else_branch.is_some(), ctx, used, locals);
                     if let Some(el) = else_branch {
-                        walk_block(el, alias_to_dep, globs, used, locals);
+                        walk_block(el, ctx, used, locals);
                     }
                 }
                 StmtKind::Assign { target, value, .. } => {
-                    walk_expr(target, alias_to_dep, globs, used, locals);
-                    walk_expr(value, alias_to_dep, globs, used, locals);
+                    walk_expr(target, ctx, used, locals);
+                    walk_expr(value, ctx, used, locals);
                 }
                 StmtKind::Expr { expr, .. } => {
-                    walk_expr(expr, alias_to_dep, globs, used, locals);
+                    walk_expr(expr, ctx, used, locals);
                 }
                 StmtKind::Item(_) | StmtKind::Empty => {}
             }
         }
         if let Some(tail) = &block.tail {
-            walk_expr(tail, alias_to_dep, globs, used, locals);
+            walk_expr(tail, ctx, used, locals);
+        }
+        locals.restore(mark);
+    }
+
+    let mut local_types = BTreeSet::new();
+    for item in &module.items {
+        match &item.kind {
+            ItemKind::Struct(s) => {
+                local_types.insert(s.name.name.clone());
+            }
+            ItemKind::Enum(e) => {
+                local_types.insert(e.name.name.clone());
+            }
+            _ => {}
         }
     }
+    let ctx = Ctx { alias_to_dep, globs, all_deps, local_types };
 
     for item in &module.items {
         match &item.kind {
             ItemKind::Fn(f) => {
-                let mut locals = BTreeMap::new();
+                let mut locals = ScopedLocals::new();
                 for p in &f.params {
                     if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
                         locals.insert(p.name.name.clone(), ty.to_owned());
                     }
                 }
                 if let Some(body) = &f.body {
-                    walk_block(body, alias_to_dep, globs, used, &mut locals);
+                    walk_block(body, &ctx, used, &mut locals);
                 }
             }
             ItemKind::Test(t) => {
-                let mut locals = BTreeMap::new();
-                walk_block(&t.body, alias_to_dep, globs, used, &mut locals);
+                let mut locals = ScopedLocals::new();
+                walk_block(&t.body, &ctx, used, &mut locals);
             }
             ItemKind::Impl(imp) => {
                 for assoc in &imp.items {
                     if let ItemKind::Fn(m) = &assoc.kind {
-                        let mut locals = BTreeMap::new();
+                        let mut locals = ScopedLocals::new();
                         for p in &m.params {
                             if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
                                 locals.insert(p.name.name.clone(), ty.to_owned());
                             }
                         }
                         if let Some(body) = &m.body {
-                            walk_block(body, alias_to_dep, globs, used, &mut locals);
+                            walk_block(body, &ctx, used, &mut locals);
                         }
                     }
                 }
             }
             ItemKind::Const(c) => {
-                let mut locals = BTreeMap::new();
+                let mut locals = ScopedLocals::new();
                 if let Some(v) = &c.value {
-                    walk_expr(v, alias_to_dep, globs, used, &mut locals);
+                    walk_expr(v, &ctx, used, &mut locals);
                 }
             }
             _ => {}

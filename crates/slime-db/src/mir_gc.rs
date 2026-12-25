@@ -34,8 +34,6 @@ pub(crate) struct SpecializationGc {
     rev_spec_callers: BTreeMap<FuncId, BTreeSet<FuncId>>,
     /// Incoming edge count from non-specialization callers (including roots).
     external_refcounts: BTreeMap<FuncId, usize>,
-    /// Total incoming edge count (external + specialization callers).
-    total_refcounts: BTreeMap<FuncId, usize>,
     /// `entry_points` referencing a specialization directly.
     entry_specs: BTreeSet<FuncId>,
 }
@@ -54,7 +52,6 @@ impl SpecializationGc {
                 gc.spec_ids.insert(func.id);
                 gc.spec_names.insert(func.id, func.name.clone());
                 gc.external_refcounts.insert(func.id, 0);
-                gc.total_refcounts.insert(func.id, 0);
             }
         }
         if gc.spec_ids.is_empty() {
@@ -63,7 +60,6 @@ impl SpecializationGc {
         for &ep in &module.entry_points {
             if gc.spec_ids.contains(&ep) && gc.entry_specs.insert(ep) {
                 *gc.external_refcounts.entry(ep).or_default() += 1;
-                *gc.total_refcounts.entry(ep).or_default() += 1;
             }
         }
         for func in &module.functions {
@@ -102,9 +98,6 @@ impl SpecializationGc {
                         self.rev_spec_callers.remove(old_spec);
                     }
                 }
-                if let Some(rc) = self.total_refcounts.get_mut(old_spec) {
-                    *rc = rc.saturating_sub(1);
-                }
                 if !caller_is_spec {
                     if let Some(erc) = self.external_refcounts.get_mut(old_spec) {
                         *erc = erc.saturating_sub(1);
@@ -117,7 +110,6 @@ impl SpecializationGc {
                     .entry(*new_spec)
                     .or_default()
                     .insert(caller);
-                *self.total_refcounts.entry(*new_spec).or_default() += 1;
                 if !caller_is_spec {
                     *self.external_refcounts.entry(*new_spec).or_default() += 1;
                 }
@@ -226,7 +218,6 @@ impl SpecializationGc {
                 .entry(spec)
                 .or_default()
                 .insert(caller);
-            *self.total_refcounts.entry(spec).or_default() += 1;
             if !caller_is_spec {
                 *self.external_refcounts.entry(spec).or_default() += 1;
             }
