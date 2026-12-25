@@ -87,6 +87,8 @@ for name, old, new in [
     assert old in text, f"expected {old!r} in {p}"
     p.write_text(text.replace(old, new, 1))
 PY
+rm -f "$data/packages/stream_parser/slime.lock"
+"$compiler" build "$data/packages/stream_parser" --offline --lib --target web --out "$work/stream-parser-lock" >/dev/null
 cp bench/v03/contracts/w6_graph_pq.json "$data/bench/v03/contracts/"
 cp bench/v03/fixtures/w6_{dev_graphs.json,development.mjs} "$data/bench/v03/fixtures/"
 cp bench/v03/oracles/oracles.mjs "$data/bench/v03/oracles/"
