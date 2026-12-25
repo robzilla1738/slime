@@ -120,6 +120,8 @@ static bool slime_format_value(double v, bool stepped, char *out, uint32_t cap) 
         tmp[n++] = '-';
         v = -v;
     }
+    /* Guard against float->int64/uint64 UB (2^53 is the exact-integer double bound). */
+    if (v >= 9007199254740992.0) return false;
     if (stepped) {
         int64_t iv = (int64_t)(v + 0.5);
         char digits[24];

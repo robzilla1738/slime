@@ -119,7 +119,7 @@ const noisePow = Math.max(totalPow - fundPow, 1e-18);
 const thdnDb = 10 * Math.log10(noisePow / fundPow);
 console.log(`PCM parity 64/128/256: BIT-EXACT (${total} samples)`);
 console.log(`Pure sine 440 Hz @ 48 kHz THD+N: ${thdnDb.toFixed(2)} dB (fund=${fundAmp.toFixed(5)})`);
-assert.ok(fundAmp > 0.05 && thdnDb < -60.0, `THD+N out of bounds: ${thdnDb} dB`);
+assert.ok(fundAmp > 0.05 && thdnDb < -70.0, `THD+N out of bounds: ${thdnDb} dB`);
 EOF
 
 if [[ "$MODE" == "full" ]]; then

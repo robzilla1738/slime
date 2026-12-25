@@ -201,10 +201,32 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "    const wasmSource = po.wasmModule || po.wasmBytes;");
     let _ = writeln!(out, "    if (!wasmSource) throw new Error(\"Slime{mod_pascal}Processor requires processorOptions.wasmModule or wasmBytes\");");
     let _ = writeln!(out, "    const module = wasmSource instanceof WebAssembly.Module ? wasmSource : new WebAssembly.Module(wasmSource);");
-    let _ = writeln!(out, "    this._ctrl = po.ringBuffer ? new Int32Array(po.ringBuffer, 0, 16) : null;");
-    let _ = writeln!(out, "    this._ringU32 = po.ringBuffer ? new Uint32Array(po.ringBuffer) : null;");
-    let _ = writeln!(out, "    this._ringCap = this._ctrl ? Atomics.load(this._ctrl, CTRL_CAPACITY) : 0;");
-    let _ = writeln!(out, "    this._ringMask = this._ringCap > 0 ? this._ringCap - 1 : 0;");
+    let _ = writeln!(out, "    this._ctrl = null;");
+    let _ = writeln!(out, "    this._ringU32 = null;");
+    let _ = writeln!(out, "    this._ringCap = 0;");
+    let _ = writeln!(out, "    this._ringMask = 0;");
+    let _ = writeln!(out, "    this._ringStrideWords = CMD_WORDS;");
+    let _ = writeln!(out, "    if (po.ringBuffer !== undefined && po.ringBuffer !== null) {{");
+    let _ = writeln!(out, "      if (!(po.ringBuffer instanceof SharedArrayBuffer) || po.ringBuffer.byteLength < SPSC_HEADER_BYTES) {{");
+    let _ = writeln!(out, "        throw new RangeError(\"ringBuffer must be a SharedArrayBuffer of at least \" + SPSC_HEADER_BYTES + \" bytes\");");
+    let _ = writeln!(out, "      }}");
+    let _ = writeln!(out, "      const ctrl = new Int32Array(po.ringBuffer, 0, 16);");
+    let _ = writeln!(out, "      const magic = Atomics.load(ctrl, CTRL_MAGIC);");
+    let _ = writeln!(out, "      const version = Atomics.load(ctrl, CTRL_VERSION);");
+    let _ = writeln!(out, "      const cap = Atomics.load(ctrl, CTRL_CAPACITY);");
+    let _ = writeln!(out, "      const stride = Atomics.load(ctrl, CTRL_STRIDE);");
+    let _ = writeln!(out, "      if (magic !== SPSC_MAGIC) throw new Error(\"Invalid SPSC ring magic: \" + magic);");
+    let _ = writeln!(out, "      if (version !== SPSC_VERSION) throw new Error(\"Unsupported SPSC ring version: \" + version);");
+    let _ = writeln!(out, "      if (cap <= 0 || (cap & (cap - 1)) !== 0) throw new RangeError(\"SPSC ring capacity must be a positive power of two, got \" + cap);");
+    let _ = writeln!(out, "      if (stride < CMD_STRIDE || (stride & 3) !== 0) throw new RangeError(\"SPSC ring strideBytes must be >= \" + CMD_STRIDE + \" and 4-byte aligned, got \" + stride);");
+    let _ = writeln!(out, "      const requiredBytes = SPSC_HEADER_BYTES + cap * stride;");
+    let _ = writeln!(out, "      if (po.ringBuffer.byteLength < requiredBytes) throw new RangeError(\"SPSC ring buffer too small: need \" + requiredBytes + \" bytes\");");
+    let _ = writeln!(out, "      this._ctrl = ctrl;");
+    let _ = writeln!(out, "      this._ringU32 = new Uint32Array(po.ringBuffer);");
+    let _ = writeln!(out, "      this._ringCap = cap;");
+    let _ = writeln!(out, "      this._ringMask = cap - 1;");
+    let _ = writeln!(out, "      this._ringStrideWords = stride >>> 2;");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    this._ringDataWords = SPSC_HEADER_BYTES >>> 2;");
     let _ = writeln!(out, "    this._maxFrames = po.maxBlockFrames > 0 ? (po.maxBlockFrames | 0) : DEFAULT_MAX_FRAMES;");
     let _ = writeln!(out, "    this._sr = po.sampleRate > 0 ? po.sampleRate : (typeof globalThis.sampleRate === \"number\" ? globalThis.sampleRate : 48000);");
@@ -301,7 +323,7 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "      const tail = Atomics.load(ctrl, CTRL_TAIL) >>> 0;");
     let _ = writeln!(out, "      let consumed = 0;");
     let _ = writeln!(out, "      while (head !== tail) {{");
-    let _ = writeln!(out, "        const slotWord = this._ringDataWords + (head & this._ringMask) * CMD_WORDS;");
+    let _ = writeln!(out, "        const slotWord = this._ringDataWords + (head & this._ringMask) * this._ringStrideWords;");
     let _ = writeln!(out, "        for (let w = 0; w < CMD_WORDS; w++) {{");
     let _ = writeln!(out, "          this._u32[this._cmdWordIdx + w] = this._ringU32[slotWord + w];");
     let _ = writeln!(out, "        }}");
@@ -312,7 +334,13 @@ fn emit_processor_mjs(
         let _ = writeln!(out, "        }}");
     }
     if !event_call.is_empty() {
-        let _ = writeln!(out, "        {event_call}");
+        let _ = writeln!(out, "        if (this._trapCell >= 0) this._u32[this._trapCell >>> 2] = 0;");
+        let _ = writeln!(out, "        try {{ {event_call} }} catch (_err) {{");
+        let _ = writeln!(out, "          const tc = this._trapCell >= 0 ? (this._u32[this._trapCell >>> 2] >>> 0) : 0;");
+        let _ = writeln!(out, "          this._faultCode = tc !== 0 ? tc : (this._faultCode !== 0 ? this._faultCode : 5);");
+        let _ = writeln!(out, "          Atomics.store(ctrl, CTRL_FAULT, this._faultCode);");
+        let _ = writeln!(out, "          return false;");
+        let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(out, "        head = (head + 1) >>> 0;");
     let _ = writeln!(out, "        consumed += 1;");
@@ -329,7 +357,14 @@ fn emit_processor_mjs(
     let _ = writeln!(out, "      this._lastFrames = frames;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    if (this._trapCell >= 0) this._u32[this._trapCell >>> 2] = 0;");
-    let _ = writeln!(out, "    this._fnProcess(this._statePtr, {process_params_args}, this._sr, {left_arg}, {right_arg});");
+    let _ = writeln!(out, "    try {{");
+    let _ = writeln!(out, "      this._fnProcess(this._statePtr, {process_params_args}, this._sr, {left_arg}, {right_arg});");
+    let _ = writeln!(out, "    }} catch (_err) {{");
+    let _ = writeln!(out, "      const tc = this._trapCell >= 0 ? (this._u32[this._trapCell >>> 2] >>> 0) : 0;");
+    let _ = writeln!(out, "      this._faultCode = tc !== 0 ? tc : (this._faultCode !== 0 ? this._faultCode : 5);");
+    let _ = writeln!(out, "      if (ctrl) Atomics.store(ctrl, CTRL_FAULT, this._faultCode);");
+    let _ = writeln!(out, "      return false;");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    const lBase = this._leftBaseIdx;");
     let _ = writeln!(out, "    const rBase = this._rightBaseIdx;");
     let _ = writeln!(out, "    if (outR) {{");

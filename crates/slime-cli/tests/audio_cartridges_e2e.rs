@@ -262,11 +262,44 @@ assert.equal(DSP_CMD_LAYOUT.offsets.channel, 4);
 assert.equal(DSP_CMD_LAYOUT.offsets.key, 8);
 assert.equal(DSP_CMD_LAYOUT.offsets.velocity, 12);
 
-// 1. Overflow accounting test.
+// 1. Overflow accounting + header validation + larger aligned strideBytes support.
 const smallRing = new SlimeSpscRing({{ capacity: 4, strideBytes: 16 }});
 for (let i = 0; i < 4; i++) assert.equal(smallRing.noteOn(0, 60 + i, 0.5), true);
 assert.equal(smallRing.noteOn(0, 64, 0.5), false);
 assert.equal(smallRing.dropped, 1);
+
+const makeBadSab = (cap, stride, magic = 0x534c5247, version = 1, bytes = 64 + Math.max(cap, 0) * Math.max(stride, 0)) => {{
+  const sab = new SharedArrayBuffer(bytes);
+  if (bytes >= 64) {{
+    const c = new Int32Array(sab, 0, 16);
+    Atomics.store(c, 0, magic);
+    Atomics.store(c, 1, version);
+    Atomics.store(c, 2, cap);
+    Atomics.store(c, 3, stride);
+  }}
+  return sab;
+}};
+for (const bad of [
+  new ArrayBuffer(128),
+  makeBadSab(4, 16, 0xdeadbeef, 1),
+  makeBadSab(4, 16, 0x534c5247, 2),
+  makeBadSab(3, 16),
+  makeBadSab(4, 8),
+  makeBadSab(4, 18),
+  makeBadSab(4, 16, 0x534c5247, 1, 80),
+]) {{
+  assert.throws(() => new SlimeDspCartridgeProcessor({{ processorOptions: {{ wasmBytes, ringBuffer: bad, sampleRate: 48000 }} }}));
+}}
+const wideRing = new SlimeSpscRing({{ capacity: 8, strideBytes: 24 }});
+const wideProc = new SlimeDspCartridgeProcessor({{
+  processorOptions: {{ wasmBytes, ringBuffer: wideRing.buffer, maxBlockFrames: 256, sampleRate: 48000 }},
+}});
+assert.ok(wideRing.setParam(0, 0.5));
+assert.ok(wideRing.noteOn(0, 69, 1.0));
+const wl = new Float32Array(64), wr = new Float32Array(64);
+assert.equal(wideProc.process([], [[wl, wr]], {{}}), true);
+assert.equal(wideRing.commandsConsumed, 2);
+assert.ok(Math.abs(wl[10]) > 0.01);
 
 // 2. Real cross-thread SPSC concurrency test (2000 ordered commands across wrapping 16-slot ring).
 const concRing = new SlimeSpscRing({{ capacity: 16, strideBytes: 16 }});
@@ -788,6 +821,8 @@ int main(int argc, char **argv) {
         assert(pm->get_value(plug, pinfo.id, &v) && fabs(v - pinfo.default_value) < 1e-9);
         assert(pm->value_to_text(plug, pinfo.id, v, txt, sizeof(txt)));
         assert(pm->text_to_value(plug, pinfo.id, txt, &rt) && fabs(rt - v) < 1e-3);
+        assert(!pm->value_to_text(plug, pinfo.id, 1.0e20, txt, sizeof(txt)));
+        assert(!pm->value_to_text(plug, pinfo.id, -1.0e20, txt, sizeof(txt)));
     }
 
     assert(plug->activate(plug, 48000.0, 1, 256));

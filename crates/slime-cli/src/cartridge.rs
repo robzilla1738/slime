@@ -965,14 +965,17 @@ pub(crate) fn build_clap_cartridge(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
                  <plist version=\"1.0\"><dict>\n\
-                 <key>CFBundleExecutable</key><string>{stem}</string>\n\
-                 <key>CFBundleIdentifier</key><string>{plugin_id}</string>\n\
-                 <key>CFBundleName</key><string>{plugin_name}</string>\n\
+                 <key>CFBundleExecutable</key><string>{}</string>\n\
+                 <key>CFBundleIdentifier</key><string>{}</string>\n\
+                 <key>CFBundleName</key><string>{}</string>\n\
                  <key>CFBundlePackageType</key><string>BNDL</string>\n\
                  <key>CFBundleSignature</key><string>????</string>\n\
                  <key>CFBundleShortVersionString</key><string>0.4.0</string>\n\
                  <key>CFBundleVersion</key><string>0.4.0</string>\n\
-                 </dict></plist>\n"
+                 </dict></plist>\n",
+                xml_escape(stem),
+                xml_escape(&plugin_id),
+                xml_escape(&plugin_name),
             );
             fs::write(clap_bundle.join("Contents/Info.plist"), plist)
                 .map_err(|e| format!("failed to write Info.plist: {e}"))?;
@@ -1062,4 +1065,19 @@ pub(crate) fn build_clap_cartridge(
     artifacts.push(manifest_path.display().to_string());
 
     Ok(primary_bin)
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
