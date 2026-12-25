@@ -21,6 +21,8 @@ pub enum GpuErrorKind {
     DivergentBarrier,
     /// Aliased mutable storage binding within a single dispatch (`E_GPU_BINDING_ALIAS`).
     BindingAlias,
+    /// Derivative or implicit-LOD sample executed in non-uniform control flow (`E_GPU_DIVERGENT_DERIVATIVE`).
+    DivergentDerivative,
 }
 
 impl GpuErrorKind {
@@ -29,6 +31,7 @@ impl GpuErrorKind {
         match self {
             Self::DivergentBarrier => Some("E_GPU_DIVERGENT_BARRIER"),
             Self::BindingAlias => Some("E_GPU_BINDING_ALIAS"),
+            Self::DivergentDerivative => Some("E_GPU_DIVERGENT_DERIVATIVE"),
             Self::Layout
             | Self::Validation
             | Self::Lowering

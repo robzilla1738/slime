@@ -2,6 +2,7 @@
 //! zero-copy SoA binding manifest generator, and Naga multi-backend emitter
 //! targeting **WGSL**, **SPIR-V**, **MSL**, and **HLSL**.
 
+pub mod cost;
 pub mod error;
 pub mod exclusivity;
 pub mod ir;
@@ -10,6 +11,9 @@ pub mod naga_emit;
 pub mod uniformity;
 pub mod validate;
 
+pub use cost::{
+    analyze_gpu_cost, GpuBottleneckKind, GpuCostConfig, GpuCostReport, GpuPassCost,
+};
 pub use error::{GpuError, GpuErrorKind};
 pub use exclusivity::{
     validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,
@@ -28,7 +32,7 @@ pub use layout::{
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
-pub use uniformity::validate_barrier_uniformity;
+pub use uniformity::{validate_barrier_uniformity, validate_derivative_uniformity};
 pub use validate::{validate_gpu_module, validate_stage_link, BackendLimits};
 
 /// End-to-end compilation result combining shader outputs and zero-copy binding metadata.

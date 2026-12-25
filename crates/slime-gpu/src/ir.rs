@@ -299,6 +299,8 @@ pub enum GpuBuiltin {
 pub enum GpuIoBinding {
     /// Inter-stage or vertex/fragment `@location(n)`.
     Location(u32),
+    /// Inter-stage `@location(n) @interpolate(flat)` (disables perspective interpolation).
+    FlatLocation(u32),
     /// Built-in stage semantic `@builtin(...)`.
     Builtin(GpuBuiltin),
 }
@@ -540,10 +542,16 @@ pub enum GpuMathFn {
     Pow,
     /// `exp(x)`
     Exp,
+    /// `exp2(x)`
+    Exp2,
     /// `log(x)`
     Log,
     /// `log2(x)`
     Log2,
+    /// `asin(x)`
+    Asin,
+    /// `acos(x)`
+    Acos,
     /// `sqrt(x)`
     Sqrt,
     /// `abs(x)`
@@ -560,6 +568,8 @@ pub enum GpuMathFn {
     Sign,
     /// `reflect(incident, normal)`
     Reflect,
+    /// `refract(incident, normal, eta)`
+    Refract,
     /// `inverseSqrt(x)`
     InverseSqrt,
     /// `dpdx(x)` (fragment stage only)
@@ -899,6 +909,11 @@ pub struct GpuModule {
     pub global_spans: std::collections::BTreeMap<u32, GpuSpan>,
     /// Optional source spans keyed by `GpuFuncId.0`.
     pub func_spans: std::collections::BTreeMap<u32, GpuSpan>,
+    /// Optional `@storage(read|read_write)` address space for helper parameters,
+    /// keyed by `(func_id.0, param_idx)`.
+    pub storage_params: std::collections::BTreeMap<(u32, u32), GpuAddressSpace>,
+    /// Optional `@binding(group, slot)` override flag for diagnostics and manifests.
+    pub binding_overrides: std::collections::BTreeMap<u32, (u32, u32)>,
 }
 
 impl GpuModule {
@@ -987,5 +1002,24 @@ impl GpuModule {
     /// Look up the source span recorded for a function or entry point, if any.
     pub fn func_span(&self, id: GpuFuncId) -> Option<GpuSpan> {
         self.func_spans.get(&id.0).copied()
+    }
+
+    /// Mark helper parameter `(func, param_idx)` as a `@storage(read|read_write)` buffer pass-through.
+    pub fn set_storage_param(&mut self, func: GpuFuncId, param_idx: u32, space: GpuAddressSpace) {
+        self.storage_params.insert((func.0, param_idx), space);
+    }
+
+    /// Look up the `@storage` address space of helper parameter `(func, param_idx)`, if any.
+    pub fn storage_param_space(&self, func: GpuFuncId, param_idx: u32) -> Option<GpuAddressSpace> {
+        self.storage_params.get(&(func.0, param_idx)).copied()
+    }
+
+    /// Explicitly override `@group(group) @binding(slot)` on a global resource binding.
+    pub fn set_global_binding(&mut self, id: GpuGlobalId, group: u32, binding: u32) {
+        if let Some(g) = self.globals.get_mut(id.0 as usize) {
+            g.group = group;
+            g.binding = binding;
+        }
+        self.binding_overrides.insert(id.0, (group, binding));
     }
 }

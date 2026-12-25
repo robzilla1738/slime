@@ -566,3 +566,185 @@ fn oracle_rejects_unsupported_vec_binop_and_scalar_workgroup_race() {
     .expect_err("early return inside IfElse must error");
     assert!(matches!(err, OracleError::Unsupported(_)), "got {err:?}");
 }
+
+#[test]
+fn t22_intrinsics_and_storage_helper_forwarding_parity() {
+    use slime_gpu::{GpuBinaryOp, GpuMathFn, GpuPlace, GpuPlaceProj, GpuVecSize};
+    let mut m = GpuModule::new("t22_oracle");
+    let src = m.add_global(GpuGlobalVar {
+        name: "src".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageRead,
+        ty: GpuType::runtime_array(GpuType::f32()),
+        source_table: None,
+        source_column: None,
+    });
+    let dst = m.add_global(GpuGlobalVar {
+        name: "dst".into(),
+        group: 0,
+        binding: 1,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::f32()),
+        source_table: None,
+        source_column: None,
+    });
+    let apply_math = m.add_function(GpuFunction {
+        name: "apply_math".into(),
+        params: vec![
+            GpuParam {
+                name: "r".into(),
+                ty: GpuType::runtime_array(GpuType::f32()),
+                mutable: false,
+                binding: None,
+            },
+            GpuParam {
+                name: "w".into(),
+                ty: GpuType::runtime_array(GpuType::f32()),
+                mutable: false,
+                binding: None,
+            },
+            GpuParam {
+                name: "i".into(),
+                ty: GpuType::u32(),
+                mutable: false,
+                binding: None,
+            },
+        ],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: None,
+        workgroup_size: None,
+        body: vec![
+            GpuStmt::Let {
+                id: 0,
+                name: "x".into(),
+                ty: GpuType::f32(),
+                mutable: false,
+                init: GpuExpr::Index {
+                    base: Box::new(GpuExpr::Param(0)),
+                    index: Box::new(GpuExpr::Param(2)),
+                },
+            },
+            GpuStmt::Let {
+                id: 1,
+                name: "v".into(),
+                ty: GpuType::f32(),
+                mutable: false,
+                init: GpuExpr::Binary {
+                    op: GpuBinaryOp::Add,
+                    lhs: Box::new(GpuExpr::Math {
+                        func: GpuMathFn::Exp2,
+                        args: vec![GpuExpr::Local(0)],
+                    }),
+                    rhs: Box::new(GpuExpr::Binary {
+                        op: GpuBinaryOp::Add,
+                        lhs: Box::new(GpuExpr::Math {
+                            func: GpuMathFn::Asin,
+                            args: vec![GpuExpr::Literal(GpuLiteral::F32(0.5))],
+                        }),
+                        rhs: Box::new(GpuExpr::Math {
+                            func: GpuMathFn::Acos,
+                            args: vec![GpuExpr::Literal(GpuLiteral::F32(0.5))],
+                        }),
+                    }),
+                },
+            },
+            GpuStmt::Let {
+                id: 2,
+                name: "rr".into(),
+                ty: GpuType::vec2(),
+                mutable: false,
+                init: GpuExpr::Math {
+                    func: GpuMathFn::Refract,
+                    args: vec![
+                        GpuExpr::VectorCompose {
+                            size: GpuVecSize::Bi,
+                            scalar: GpuScalar::F32,
+                            args: vec![
+                                GpuExpr::Literal(GpuLiteral::F32(0.0)),
+                                GpuExpr::Literal(GpuLiteral::F32(-1.0)),
+                            ],
+                        },
+                        GpuExpr::VectorCompose {
+                            size: GpuVecSize::Bi,
+                            scalar: GpuScalar::F32,
+                            args: vec![
+                                GpuExpr::Literal(GpuLiteral::F32(0.0)),
+                                GpuExpr::Literal(GpuLiteral::F32(1.0)),
+                            ],
+                        },
+                        GpuExpr::Literal(GpuLiteral::F32(0.75)),
+                    ],
+                },
+            },
+            GpuStmt::Assign {
+                target: GpuPlace {
+                    root: GpuPlaceRoot::Param(1),
+                    projections: vec![GpuPlaceProj::Index(GpuExpr::Param(2))],
+                },
+                value: GpuExpr::Binary {
+                    op: GpuBinaryOp::Add,
+                    lhs: Box::new(GpuExpr::Local(1)),
+                    rhs: Box::new(GpuExpr::Swizzle {
+                        base: Box::new(GpuExpr::Local(2)),
+                        components: vec![1],
+                    }),
+                },
+            },
+        ],
+    });
+    m.set_storage_param(apply_math, 0, GpuAddressSpace::StorageRead);
+    m.set_storage_param(apply_math, 1, GpuAddressSpace::StorageReadWrite);
+    m.add_function(GpuFunction {
+        name: "cs_main".into(),
+        params: vec![GpuParam {
+            name: "gid".into(),
+            ty: GpuType::vec3u(),
+            mutable: false,
+            binding: Some(GpuIoBinding::Builtin(GpuBuiltin::GlobalInvocationId)),
+        }],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([4, 1, 1]),
+        body: vec![GpuStmt::Expr(GpuExpr::Call {
+            func: apply_math,
+            args: vec![
+                GpuExpr::Global(src),
+                GpuExpr::Global(dst),
+                swizzle_x(GpuExpr::Param(0)),
+            ],
+        })],
+    });
+
+    let mut globals = BTreeMap::from([
+        (
+            src.0,
+            OracleValue::Array(
+                [0.0f32, 1.0, 2.0, 3.0]
+                    .into_iter()
+                    .map(OracleValue::F32)
+                    .collect(),
+            ),
+        ),
+        (
+            dst.0,
+            OracleValue::Array(vec![OracleValue::F32(0.0); 4]),
+        ),
+    ]);
+    run_compute(&m, "cs_main", [1, 1, 1], &mut globals).expect("t22 oracle compute");
+    let OracleValue::Array(out) = &globals[&dst.0] else {
+        panic!("expected array");
+    };
+    let expected_extra = 0.5f32.asin() + 0.5f32.acos() - 1.0;
+    for (i, x) in [0.0f32, 1.0, 2.0, 3.0].into_iter().enumerate() {
+        let got = out[i].as_f32().expect("f32");
+        let want = x.exp2() + expected_extra;
+        assert!((got - want).abs() < 1e-4, "lane {i}: got {got}, want {want}");
+    }
+}

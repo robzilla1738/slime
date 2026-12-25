@@ -502,6 +502,7 @@ pub fn run_compute_with_limit(
                             epoch: &mut epoch,
                             steps: &mut stats.steps,
                             step_limit,
+                            storage_bindings: HashMap::new(),
                         };
                         match ctx.run_fiber(fiber)? {
                             FiberYield::Done => any_done = true,
@@ -597,6 +598,7 @@ pub fn run_fragment(
         epoch: &mut epoch,
         steps: &mut steps,
         step_limit: 500_000,
+        storage_bindings: HashMap::new(),
     };
     let mut fiber = Fiber::new(GpuFuncId(entry_idx as u32), &module.functions[entry_idx], params, 0);
     let _ = ctx.run_fiber(&mut fiber)?;
@@ -632,6 +634,7 @@ fn run_single_stage(
         epoch: &mut epoch,
         steps: &mut steps,
         step_limit: 500_000,
+        storage_bindings: HashMap::new(),
     };
     let mut fiber = Fiber::new(GpuFuncId(entry_idx as u32), &module.functions[entry_idx], params, 0);
     let _ = ctx.run_fiber(&mut fiber)?;
@@ -762,6 +765,7 @@ struct ExecCtx<'a, 'm> {
     epoch: &'a mut AccessEpoch,
     steps: &'a mut u64,
     step_limit: u64,
+    storage_bindings: HashMap<u32, GpuGlobalId>,
 }
 
 impl<'a, 'm> ExecCtx<'a, 'm> {
@@ -984,14 +988,18 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
         &mut self,
         fid: GpuFuncId,
         args: Vec<OracleValue>,
+        callee_storage: HashMap<u32, GpuGlobalId>,
     ) -> Result<(OracleValue, Vec<OracleValue>), OracleError> {
         let func = self
             .module
             .functions
             .get(fid.0 as usize)
             .ok_or_else(|| OracleError::Execution(format!("invalid helper func id {fid:?}")))?;
+        let saved_bindings = std::mem::replace(&mut self.storage_bindings, callee_storage);
         let mut hf = Fiber::new(fid, func, args, self.inv_id);
-        match self.run_fiber(&mut hf)? {
+        let result = self.run_fiber(&mut hf);
+        self.storage_bindings = saved_bindings;
+        match result? {
             FiberYield::Done => Ok((hf.ret_val, hf.params)),
             FiberYield::Barrier(_) => Err(OracleError::Unsupported(
                 "barriers inside called helper functions are not supported by oracle".into(),
@@ -1016,10 +1024,15 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     .ok_or_else(|| OracleError::Execution(format!("invalid const id {cid:?}")))?;
                 Ok(literal_to_value(c.value))
             }
-            GpuExpr::Param(idx) => params
-                .get(*idx as usize)
-                .cloned()
-                .ok_or_else(|| OracleError::Execution(format!("invalid param index {idx}"))),
+            GpuExpr::Param(idx) => {
+                if let Some(&gid) = self.storage_bindings.get(idx) {
+                    return self.read_global(gid, &[], params, locals);
+                }
+                params
+                    .get(*idx as usize)
+                    .cloned()
+                    .ok_or_else(|| OracleError::Execution(format!("invalid param index {idx}")))
+            }
             GpuExpr::Local(id) => locals
                 .get(id)
                 .cloned()
@@ -1251,10 +1264,29 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
             }
             GpuExpr::Call { func, args } => {
                 let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval(a, params, locals)?);
+                let mut callee_storage = HashMap::new();
+                for (i, a) in args.iter().enumerate() {
+                    if self.module.storage_param_space(*func, i as u32).is_some() {
+                        let gid = match a {
+                            GpuExpr::Global(gid) => *gid,
+                            GpuExpr::Param(pidx) => *self.storage_bindings.get(pidx).ok_or_else(|| {
+                                OracleError::Execution(format!(
+                                    "storage parameter {pidx} has no bound global"
+                                ))
+                            })?,
+                            _ => {
+                                return Err(OracleError::Execution(
+                                    "storage parameter expects a global or forwarded storage param".into(),
+                                ));
+                            }
+                        };
+                        callee_storage.insert(i as u32, gid);
+                        vals.push(OracleValue::Unit);
+                    } else {
+                        vals.push(self.eval(a, params, locals)?);
+                    }
                 }
-                let (ret, _) = self.call_helper(*func, vals)?;
+                let (ret, _) = self.call_helper(*func, vals, callee_storage)?;
                 Ok(ret)
             }
             GpuExpr::Sample { .. } | GpuExpr::Load { .. } => {
@@ -1274,6 +1306,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
     ) -> Result<Option<(GpuGlobalId, Vec<u32>)>, OracleError> {
         match expr {
             GpuExpr::Global(gid) => Ok(Some((*gid, Vec::new()))),
+            GpuExpr::Param(pidx) => Ok(self.storage_bindings.get(pidx).map(|&gid| (gid, Vec::new()))),
             GpuExpr::Index { base, index } => {
                 let Some((gid, mut path)) = self.extract_global_path(base, params, locals)? else {
                     return Ok(None);
@@ -1371,6 +1404,22 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                 }
             }
             GpuPlaceRoot::Param(pidx) => {
+                if let Some(&gid) = self.storage_bindings.get(&pidx) {
+                    let g = self
+                        .module
+                        .globals
+                        .get(gid.0 as usize)
+                        .ok_or_else(|| OracleError::Execution(format!("invalid global {gid:?}")))?;
+                    let gname = g.name.clone();
+                    self.epoch.record_write(gid.0, path.clone(), self.inv_id);
+                    let root = if g.space == GpuAddressSpace::WorkGroup {
+                        self.wg_storage.get_mut(&gid.0)
+                    } else {
+                        self.globals.get_mut(&gid.0)
+                    }
+                    .ok_or_else(|| OracleError::Execution(format!("unbound global `{gname}`")))?;
+                    return navigate_write(root, &path, value, self.entry_name, &gname);
+                }
                 let slot = params
                     .get_mut(pidx as usize)
                     .ok_or_else(|| OracleError::Execution(format!("invalid param {pidx}")))?;
@@ -1781,8 +1830,11 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
         Cos => map1(f32::cos),
         Tan => map1(f32::tan),
         Exp => map1(f32::exp),
+        Exp2 => map1(f32::exp2),
         Log => map1(f32::ln),
         Log2 => map1(f32::log2),
+        Asin => map1(f32::asin),
+        Acos => map1(f32::acos),
         Sqrt => map1(f32::sqrt),
         InverseSqrt => map1(|x| 1.0 / x.sqrt()),
         Abs => match &args[0] {
@@ -1885,6 +1937,32 @@ fn eval_math(func: GpuMathFn, args: &[OracleValue]) -> Result<OracleValue, Oracl
                 ))
             }
             _ => Err(OracleError::Execution("reflect expects vectors".into())),
+        },
+        Refract => match (&args[0], &args[1], &args[2]) {
+            (OracleValue::Vec { lanes: i, .. }, OracleValue::Vec { lanes: n, .. }, eta) => {
+                let eta = eta.as_f32()?;
+                let d: f32 = n.iter().zip(i).map(|(x, y)| x * y).sum();
+                let k = 1.0 - eta * eta * (1.0 - d * d);
+                if k < 0.0 {
+                    Ok(OracleValue::vec_f32(&vec![0.0; i.len()]))
+                } else {
+                    let s = eta * d + k.sqrt();
+                    Ok(OracleValue::vec_f32(
+                        &i.iter().zip(n).map(|(iv, nv)| eta * iv - s * nv).collect::<Vec<_>>(),
+                    ))
+                }
+            }
+            (OracleValue::F32(i), OracleValue::F32(n), eta) => {
+                let eta = eta.as_f32()?;
+                let d = n * i;
+                let k = 1.0 - eta * eta * (1.0 - d * d);
+                Ok(OracleValue::F32(if k < 0.0 {
+                    0.0
+                } else {
+                    eta * i - (eta * d + k.sqrt()) * n
+                }))
+            }
+            _ => Err(OracleError::Execution("refract expects (vec/f32, vec/f32, f32)".into())),
         },
         Dpdx | Dpdy | Fwidth => Err(OracleError::Unsupported(format!(
             "fragment derivative {func:?} requires a 2x2 pixel quad"
