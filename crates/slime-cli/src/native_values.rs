@@ -11,8 +11,8 @@ pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
         Abi::Struct(id) => api.structs[id.0]
             .fields
             .iter()
-            .any(|f| needs_conversion(api, &f.ty)),
-        Abi::Array(inner, _) => needs_conversion(api, inner),
+            .any(|f| matches!(f.ty, Abi::Bool) || needs_conversion(api, &f.ty)),
+        Abi::Array(inner, _) => matches!(inner.as_ref(), Abi::Bool) || needs_conversion(api, inner),
         _ => false,
     }
 }
@@ -47,6 +47,12 @@ impl Conversion<'_> {
         let layout = |t| llvm_type_size_align(self.mir, t, Target::Native);
         match (abi, ty) {
             (Abi::Void, Type::Unit) => {}
+            (Abi::Bool, Type::Bool) => {
+                if self.encode {
+                    let _ = writeln!(out, "if ({value} > 1) __slime_trap(13);");
+                }
+                self.copy(out, value, bytes, 1);
+            }
             (_, Type::Enum(id)) => {
                 let def = &self.mir.enums[id.index()];
                 let (tag, reverse) = match abi {

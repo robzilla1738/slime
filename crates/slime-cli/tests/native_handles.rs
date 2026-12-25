@@ -302,6 +302,79 @@ int main(void) {
 }
 
 #[test]
+fn c_nested_booleans_reject_invalid_values() {
+    let dir = std::env::temp_dir().join(format!("slime-bool-records-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create bool record fixture");
+    fs::write(
+        dir.join("records.slime"),
+        r#"
+@copy pub struct Flags { pub bit: bool, pub code: u16 }
+@export pub fn check_flags(x: Flags, y: bool) -> bool { x.bit && y }
+@export pub fn check_option(x: Option<bool>, y: bool) -> bool {
+    match x { .Some(v) => v && y, .None => false }
+}
+"#,
+    )
+    .expect("write bool record exports");
+    fs::write(
+        dir.join("client.c"),
+        r#"
+#include "records.h"
+#include <assert.h>
+int main(int argc, char **argv) {
+    (void)argv;
+    Flags flag = {1,5};
+    SlimeOption_Bool opt = {1,1};
+    if (argc == 2) flag.bit = 2;
+    if (argc == 3) opt.value = 2;
+    assert(check_flags(flag,1) == 1);
+    assert(check_option(opt,1) == 1);
+    return 0;
+}
+"#,
+    )
+    .expect("write bool record caller");
+    run(Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir)
+        .args([
+            "build",
+            "records.slime",
+            "--target",
+            "native",
+            "--lib",
+            "--release",
+            "--out",
+            ".",
+        ]));
+    for (compiler, standard, file) in [
+        ("cc", "-std=c11", "client.c"),
+        ("c++", "-std=c++17", "client.cpp"),
+    ] {
+        if file.ends_with(".cpp") {
+            fs::copy(dir.join("client.c"), dir.join(file)).expect("C++ caller");
+        }
+        run(Command::new(compiler).current_dir(&dir).args([
+            standard,
+            "-Wall",
+            "-Werror",
+            "-pedantic-errors",
+            file,
+            "librecords.a",
+            "-o",
+            "client",
+        ]));
+        run(&mut Command::new(dir.join("client")));
+        for arguments in [vec!["bad-flag"], vec!["bad", "option"]] {
+            let invalid = Command::new(dir.join("client"))
+                .args(arguments)
+                .status()
+                .expect("run invalid bool record caller");
+            assert_eq!(invalid.code(), Some(13));
+        }
+    }
+}
+
+#[test]
 fn c_tagged_values_translate_payloads_and_validate_tags() {
     let dir = std::env::temp_dir().join(format!("slime-tags-{}", std::process::id()));
     fs::create_dir(&dir).expect("create tagged value fixture");
