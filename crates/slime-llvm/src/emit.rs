@@ -1118,6 +1118,8 @@ fn emit_table_runtime_common(out: &mut String) {
 
 #[path = "buffer.rs"]
 mod buffer;
+#[path = "table_retain.rs"]
+mod table_retain;
 
 fn emit_table_helpers_for_type(
     out: &mut String,
@@ -3315,123 +3317,7 @@ impl<'a> FnEmitter<'a> {
                 extra_args,
                 ..
             } => {
-                let (tptr, Type::Table(etid)) = self.emit_place_ptr(table)? else {
-                    return Err(CodegenError::new("TableRetainMut expects Table"));
-                };
-                let cb = &self.m.functions[callback.index()];
-                let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
-                let row_lty = llvm_type(self.m, &elem_ty);
-                let mut extra_vals = Vec::with_capacity(extra_args.len());
-                for ea in extra_args {
-                    let (v, t) = self.eval_operand(ea)?;
-                    extra_vals.push(format!("{} {}", llvm_type(self.m, &t), v));
-                }
-
-                let len_p = self.next_tmp();
-                let orig_len = self.next_tmp();
-                let read_p = self.next_tmp();
-                let write_p = self.next_tmp();
-                let row_buf = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1", len_p, tptr);
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", orig_len, len_p);
-                let _ = writeln!(self.scratch, "  {} = alloca i32", read_p);
-                let _ = writeln!(self.scratch, "  {} = alloca i32", write_p);
-                let _ = writeln!(self.scratch, "  {} = alloca {}", row_buf, row_lty);
-                let _ = writeln!(self.out, "  store i32 0, ptr {}", read_p);
-                let _ = writeln!(self.out, "  store i32 0, ptr {}", write_p);
-
-                let l_hdr = self.next_lbl("ret_hdr");
-                let l_body = self.next_lbl("ret_body");
-                let l_keep = self.next_lbl("ret_keep");
-                let l_drop = self.next_lbl("ret_drop");
-                let l_next = self.next_lbl("ret_next");
-                let l_done = self.next_lbl("ret_done");
-
-                let _ = writeln!(self.out, "  br label %{}", l_hdr);
-                let _ = writeln!(self.out, "{}:", l_hdr);
-                let ridx = self.next_tmp();
-                let cond = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", ridx, read_p);
-                let _ = writeln!(self.out, "  {} = icmp ult i32 {}, {}", cond, ridx, orig_len);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", cond, l_body, l_done);
-
-                let _ = writeln!(self.out, "{}:", l_body);
-                let rv = self.next_tmp();
-                let _ = writeln!(
-                    self.out,
-                    "  {} = call {} @__slime_tbl{}_read_at(ptr {}, i32 {})",
-                    rv, row_lty, etid.0, tptr, ridx
-                );
-                let _ = writeln!(self.out, "  store {} {}, ptr {}", row_lty, rv, row_buf);
-                let keep = self.next_tmp();
-                let mut call_args = vec![format!("ptr {}", row_buf)];
-                call_args.extend(extra_vals);
-                let _ = writeln!(
-                    self.out,
-                    "  {} = call i1 @{}({})",
-                    keep,
-                    cb.name,
-                    call_args.join(", ")
-                );
-                let updated = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load {}, ptr {}", updated, row_lty, row_buf);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", keep, l_keep, l_drop);
-
-                let _ = writeln!(self.out, "{}:", l_keep);
-                let widx = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", widx, write_p);
-                let _ = writeln!(
-                    self.out,
-                    "  call void @__slime_tbl{}_write_at(ptr {}, i32 {}, {} {})",
-                    etid.0, tptr, widx, row_lty, updated
-                );
-                let d2s_p = self.next_tmp();
-                let d2s = self.next_tmp();
-                let rs_p = self.next_tmp();
-                let slot = self.next_tmp();
-                let ws_p = self.next_tmp();
-                let slots_p = self.next_tmp();
-                let slots = self.next_tmp();
-                let sep = self.next_tmp();
-                let sd_p = self.next_tmp();
-                let nw = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 7", d2s_p, tptr);
-                let _ = writeln!(self.out, "  {} = load ptr, ptr {}", d2s, d2s_p);
-                let _ = writeln!(self.out, "  {} = getelementptr i32, ptr {}, i32 {}", rs_p, d2s, ridx);
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", slot, rs_p);
-                let _ = writeln!(self.out, "  {} = getelementptr i32, ptr {}, i32 {}", ws_p, d2s, widx);
-                let _ = writeln!(self.out, "  store i32 {}, ptr {}", slot, ws_p);
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 6", slots_p, tptr);
-                let _ = writeln!(self.out, "  {} = load ptr, ptr {}", slots, slots_p);
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Slot, ptr {}, i32 {}", sep, slots, slot);
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Slot, ptr {}, i32 0, i32 1", sd_p, sep);
-                let _ = writeln!(self.out, "  store i32 {}, ptr {}", widx, sd_p);
-                let _ = writeln!(self.out, "  {} = add i32 {}, 1", nw, widx);
-                let _ = writeln!(self.out, "  store i32 {}, ptr {}", nw, write_p);
-                let _ = writeln!(self.out, "  br label %{}", l_next);
-
-                let _ = writeln!(self.out, "{}:", l_drop);
-                let d2s_p2 = self.next_tmp();
-                let d2s2 = self.next_tmp();
-                let rs_p2 = self.next_tmp();
-                let slot2 = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 7", d2s_p2, tptr);
-                let _ = writeln!(self.out, "  {} = load ptr, ptr {}", d2s2, d2s_p2);
-                let _ = writeln!(self.out, "  {} = getelementptr i32, ptr {}, i32 {}", rs_p2, d2s2, ridx);
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", slot2, rs_p2);
-                let _ = writeln!(self.out, "  call void @__slime_tbl_retire(ptr {}, i32 {})", tptr, slot2);
-                let _ = writeln!(self.out, "  br label %{}", l_next);
-
-                let _ = writeln!(self.out, "{}:", l_next);
-                let nr = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = add i32 {}, 1", nr, ridx);
-                let _ = writeln!(self.out, "  store i32 {}, ptr {}", nr, read_p);
-                let _ = writeln!(self.out, "  br label %{}", l_hdr);
-
-                let _ = writeln!(self.out, "{}:", l_done);
-                let final_w = self.next_tmp();
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", final_w, write_p);
-                let _ = writeln!(self.out, "  store i32 {}, ptr {}", final_w, len_p);
+                table_retain::emit_table_retain_mut(self, table, callback, extra_args)?;
             }
             Statement::TablePairMut {
                 table,
