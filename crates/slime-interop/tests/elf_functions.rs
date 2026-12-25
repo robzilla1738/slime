@@ -93,6 +93,34 @@ fn functions_keep_their_sections_and_count_weak_aliases_once() {
     }
 }
 
+fn run_ld_lld(dir: &std::path::Path, stripped: bool) {
+    const CANDIDATES: &[&str] = &[
+        "ld.lld",
+        "ld.lld-18",
+        "ld.lld-19",
+        "ld.lld-20",
+        "ld.lld-21",
+        "ld.lld-22",
+        "ld.lld-23",
+    ];
+    for candidate in CANDIDATES {
+        match Command::new(candidate)
+            .current_dir(dir)
+            .args(["-shared", "fixture.o", "-o", "fixture.so"])
+            .args(stripped.then_some("--strip-all"))
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success(), "{candidate} failed with {status}");
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("{candidate} failed to launch: {e}"),
+        }
+    }
+    panic!("no ld.lld found (checked: {CANDIDATES:?})");
+}
+
 #[test]
 fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
     let dir = std::env::temp_dir().join(format!("slime-elf-functions-{}", std::process::id()));
@@ -101,13 +129,7 @@ fn linked_dynamic_symbols_survive_stripping_without_duplicate_charges() {
     fs::write(dir.join("fixture.o"), &obj).expect("write fixture object");
     let original = report(&obj);
     for stripped in [false, true] {
-        let status = Command::new("ld.lld")
-            .current_dir(&dir)
-            .args(["-shared", "fixture.o", "-o", "fixture.so"])
-            .args(stripped.then_some("--strip-all"))
-            .status()
-            .expect("ld.lld");
-        assert!(status.success());
+        run_ld_lld(&dir, stripped);
         let linked = report(&fs::read(dir.join("fixture.so")).expect("read shared library"));
         assert_eq!(linked.functions.len(), if stripped { 2 } else { 3 });
         assert!(linked.sections.iter().any(|s| s.name == ".dynsym"));

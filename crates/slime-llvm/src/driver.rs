@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,12 +173,10 @@ pub fn compile_wasm_with_symbols(
     if simd128 {
         cmd.arg("-msimd128");
     }
-    if symbols.is_some() {
-        cmd.arg("-Wl,--print-map");
-    }
-    if options.strip_wasm {
-        cmd.arg("-Wl,--strip-all");
-    }
+    // Keep the linker's `name` section through linking so exact function extents
+    // are read from the finalized CODE + name sections (avoiding pre-finalized
+    // `--print-map` offsets on LLD 18). Stripping happens in Rust afterward so
+    // `compile_wasm` and `compile_wasm_with_symbols` emit byte-identical output.
     let mut explicit_exports: Vec<&str> = Vec::new();
     for exp in &options.wasm_exports {
         if !explicit_exports.contains(&exp.as_str()) {
@@ -259,8 +258,8 @@ pub fn compile_wasm_with_symbols(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    if let Some(symbols) = symbols {
-        read_wasm_map(&String::from_utf8_lossy(&output.stdout), symbols);
+    if options.strip_wasm || symbols.is_some() {
+        finalize_wasm_symbols(out_path, options.strip_wasm, symbols)?;
     }
     if math {
         crate::wasm_math::add_notice(out_path, llvm_ir)
@@ -288,37 +287,241 @@ fn wasm_stack_size(usage: &str) -> Result<u32, CodegenError> {
         .map_err(|_| CodegenError::new("wasm stack exceeds the wasm32 address space"))
 }
 
-/// wasm-ld prints section offsets at the section header, but nested CODE
-/// offsets exclude that header. Subtracting gives the offset in the payload.
-fn read_wasm_map(map: &str, symbols: &mut Vec<WasmLinkSymbol>) {
-    let mut code_base = None;
-    let mut columns = None;
-    for line in map.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(addr), Some(off), Some(size), Some(name)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else { continue };
-        if addr == "Addr" && name == "Out" {
-            columns = line.find("Out").zip(line.find("Symbol"));
-            continue;
+/// Read finalized `(code_offset, total_bytes, name)` extents directly from the
+/// linked WebAssembly binary (`import`, `export`, `code`, and `name` sections)
+/// and, when `strip` is true, remove all custom sections (`id == 0`) afterward.
+fn finalize_wasm_symbols(
+    path: &Path,
+    strip: bool,
+    symbols: Option<&mut Vec<WasmLinkSymbol>>,
+) -> Result<(), CodegenError> {
+    let bytes = fs::read(path)
+        .map_err(|e| CodegenError::new(format!("failed to read {}: {e}", path.display())))?;
+    let stripped = parse_and_maybe_strip_wasm(&bytes, strip, symbols)?;
+    if let Some(out) = stripped {
+        fs::write(path, out)
+            .map_err(|e| CodegenError::new(format!("failed to write {}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn parse_and_maybe_strip_wasm(
+    bytes: &[u8],
+    strip: bool,
+    symbols: Option<&mut Vec<WasmLinkSymbol>>,
+) -> Result<Option<Vec<u8>>, CodegenError> {
+    if bytes.len() < 8 || &bytes[0..4] != b"\0asm" || bytes[4..8] != [1, 0, 0, 0] {
+        return Err(CodegenError::new("invalid WebAssembly header or version"));
+    }
+    let mut pos = 8usize;
+    let mut imported_funcs = 0u32;
+    let mut func_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut raw_bodies: Vec<(usize, usize)> = Vec::new();
+    let mut out = strip.then(|| {
+        let mut buf = Vec::with_capacity(bytes.len());
+        buf.extend_from_slice(&bytes[0..8]);
+        buf
+    });
+    while pos < bytes.len() {
+        let sec_start = pos;
+        let id = bytes[pos];
+        pos += 1;
+        let (sec_len_u32, next) = read_leb_u32(bytes, pos)?;
+        pos = next;
+        let sec_len = sec_len_u32 as usize;
+        let sec_end = pos
+            .checked_add(sec_len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| CodegenError::new(format!("truncated WebAssembly section {id}")))?;
+        let payload = &bytes[pos..sec_end];
+        pos = sec_end;
+
+        if symbols.is_some() {
+            match id {
+                0 => {
+                    let (cname, after_name) = read_wasm_name(payload, 0)?;
+                    if cname == "name" {
+                        parse_name_section_funcs(&payload[after_name..], &mut func_names)?;
+                    }
+                }
+                2 => imported_funcs = count_imported_funcs(payload)?,
+                7 => parse_export_func_names(payload, &mut func_names)?,
+                10 => raw_bodies = parse_code_bodies(payload)?,
+                _ => {}
+            }
         }
-        let Some((section_col, symbol_col)) = columns else { continue };
-        let Ok(offset) = u64::from_str_radix(off, 16) else { continue };
-        let starts_at = |col: usize| line.get(col..).is_some_and(|tail| tail.starts_with(name));
-        if starts_at(section_col) {
-            code_base = (name == "CODE").then_some(offset);
-            continue;
-        }
-        if !starts_at(symbol_col) || addr != "-" || fields.next().is_some() {
-            continue;
-        }
-        if let (Some(offset), Ok(bytes)) = (
-            code_base.and_then(|base| offset.checked_sub(base)),
-            u64::from_str_radix(size, 16),
-        ) {
-            symbols.push(WasmLinkSymbol { offset, bytes, name: name.to_owned() });
+        if let Some(buf) = out.as_mut() {
+            if id != 0 {
+                buf.extend_from_slice(&bytes[sec_start..sec_end]);
+            }
         }
     }
+    if let Some(entries) = symbols {
+        for (i, (code_offset, total_bytes)) in raw_bodies.into_iter().enumerate() {
+            let func_index = imported_funcs.saturating_add(i as u32);
+            if let Some(name) = func_names.get(&func_index) {
+                if !name.is_empty() && !name.chars().any(char::is_control) {
+                    entries.push(WasmLinkSymbol {
+                        offset: code_offset as u64,
+                        bytes: total_bytes as u64,
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_leb_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usize), CodegenError> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for _ in 0..5 {
+        let &byte = bytes
+            .get(pos)
+            .ok_or_else(|| CodegenError::new("unexpected EOF reading LEB128"))?;
+        pos += 1;
+        let low = u32::from(byte & 0x7f);
+        if shift == 28 && low > 0x0f {
+            return Err(CodegenError::new("overflowing LEB128 u32"));
+        }
+        result |= low << shift;
+        if (byte & 0x80) == 0 {
+            return Ok((result, pos));
+        }
+        shift += 7;
+    }
+    Err(CodegenError::new("invalid LEB128 u32"))
+}
+
+fn read_wasm_name(bytes: &[u8], pos: usize) -> Result<(String, usize), CodegenError> {
+    let (len, start) = read_leb_u32(bytes, pos)?;
+    let end = start
+        .checked_add(len as usize)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| CodegenError::new("unexpected EOF reading WebAssembly name"))?;
+    let name = std::str::from_utf8(&bytes[start..end])
+        .map_err(|_| CodegenError::new("invalid UTF-8 in WebAssembly name"))?;
+    Ok((name.to_owned(), end))
+}
+
+fn skip_limits(bytes: &[u8], mut pos: usize) -> Result<usize, CodegenError> {
+    let &flags = bytes
+        .get(pos)
+        .ok_or_else(|| CodegenError::new("unexpected EOF reading WebAssembly limits"))?;
+    pos += 1;
+    let (_, next) = read_leb_u32(bytes, pos)?;
+    pos = next;
+    if (flags & 0x01) != 0 {
+        let (_, max_next) = read_leb_u32(bytes, pos)?;
+        pos = max_next;
+    }
+    Ok(pos)
+}
+
+fn count_imported_funcs(payload: &[u8]) -> Result<u32, CodegenError> {
+    let (count, mut pos) = read_leb_u32(payload, 0)?;
+    let mut funcs = 0u32;
+    for _ in 0..count {
+        let (_, p1) = read_wasm_name(payload, pos)?;
+        let (_, p2) = read_wasm_name(payload, p1)?;
+        let &kind = payload
+            .get(p2)
+            .ok_or_else(|| CodegenError::new("unexpected EOF reading WebAssembly import"))?;
+        pos = p2 + 1;
+        match kind {
+            0 => {
+                let (_, p3) = read_leb_u32(payload, pos)?;
+                pos = p3;
+                funcs = funcs.saturating_add(1);
+            }
+            1 => {
+                pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| CodegenError::new("overflow reading table import"))?;
+                pos = skip_limits(payload, pos)?;
+            }
+            2 => pos = skip_limits(payload, pos)?,
+            3 => {
+                pos = pos
+                    .checked_add(2)
+                    .filter(|&e| e <= payload.len())
+                    .ok_or_else(|| CodegenError::new("unexpected EOF reading global import"))?;
+            }
+            4 => {
+                pos = pos
+                    .checked_add(1)
+                    .ok_or_else(|| CodegenError::new("overflow reading tag import"))?;
+                let (_, p3) = read_leb_u32(payload, pos)?;
+                pos = p3;
+            }
+            _ => return Err(CodegenError::new(format!("unknown WebAssembly import kind {kind}"))),
+        }
+    }
+    Ok(funcs)
+}
+
+fn parse_export_func_names(
+    payload: &[u8],
+    names: &mut BTreeMap<u32, String>,
+) -> Result<(), CodegenError> {
+    let (count, mut pos) = read_leb_u32(payload, 0)?;
+    for _ in 0..count {
+        let (ename, p1) = read_wasm_name(payload, pos)?;
+        let &kind = payload
+            .get(p1)
+            .ok_or_else(|| CodegenError::new("unexpected EOF reading WebAssembly export"))?;
+        let (idx, p2) = read_leb_u32(payload, p1 + 1)?;
+        pos = p2;
+        if kind == 0 {
+            names.entry(idx).or_insert(ename);
+        }
+    }
+    Ok(())
+}
+
+fn parse_name_section_funcs(
+    payload: &[u8],
+    names: &mut BTreeMap<u32, String>,
+) -> Result<(), CodegenError> {
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let sub_id = payload[pos];
+        pos += 1;
+        let (sub_len, sub_start) = read_leb_u32(payload, pos)?;
+        let sub_end = sub_start
+            .checked_add(sub_len as usize)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| CodegenError::new("truncated WebAssembly name subsection"))?;
+        let sub = &payload[sub_start..sub_end];
+        pos = sub_end;
+        if sub_id == 1 {
+            let (count, mut sp) = read_leb_u32(sub, 0)?;
+            for _ in 0..count {
+                let (idx, p1) = read_leb_u32(sub, sp)?;
+                let (fname, p2) = read_wasm_name(sub, p1)?;
+                sp = p2;
+                names.insert(idx, fname);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_code_bodies(payload: &[u8]) -> Result<Vec<(usize, usize)>, CodegenError> {
+    let (count, mut pos) = read_leb_u32(payload, 0)?;
+    let mut bodies = Vec::with_capacity((count as usize).min(payload.len()));
+    for _ in 0..count {
+        let start = pos;
+        let (body_len, body_start) = read_leb_u32(payload, pos)?;
+        let end = body_start
+            .checked_add(body_len as usize)
+            .filter(|&e| e <= payload.len())
+            .ok_or_else(|| CodegenError::new("truncated WebAssembly function body"))?;
+        bodies.push((start, end - start));
+        pos = end;
+    }
+    Ok(bodies)
 }
 
 /// Compile C entry points and link their checked declarations with the
@@ -351,10 +554,87 @@ pub fn link_c_entries(ir: &str, source: &str) -> Result<String, CodegenError> {
 
 #[cfg(test)]
 mod tests {
-    use super::unique_temp_dir;
+    use super::{parse_and_maybe_strip_wasm, unique_temp_dir, WasmLinkSymbol};
     use std::collections::HashSet;
     use std::fs;
     use std::thread;
+
+    fn push_leb(out: &mut Vec<u8>, mut n: usize) {
+        while n >= 0x80 {
+            out.push((n as u8) | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+    }
+
+    fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_leb(out, payload.len());
+        out.extend_from_slice(payload);
+    }
+
+    fn push_name(out: &mut Vec<u8>, name: &str) {
+        push_leb(out, name.len());
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    #[test]
+    fn finalized_wasm_symbols_match_code_offsets_and_strip_custom_sections() {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        // Import section (id 2): 1 imported function ("env"."imp") -> defined funcs start at index 1.
+        let mut imp = vec![1];
+        push_name(&mut imp, "env");
+        push_name(&mut imp, "imp");
+        imp.push(0);
+        imp.push(0);
+        push_section(&mut wasm, 2, &imp);
+        // Export section (id 7): export func 2 as "entry_alias" (overridden by `name` section) and func 1 as "helper_exp".
+        let mut exp = vec![2];
+        push_name(&mut exp, "helper_exp");
+        exp.extend_from_slice(&[0, 1]);
+        push_name(&mut exp, "entry_alias");
+        exp.extend_from_slice(&[0, 2]);
+        push_section(&mut wasm, 7, &exp);
+        // Code section (id 10): 2 defined bodies (4 B total at offset 1, 5 B total at offset 5).
+        let code = [2, 3, 0, 0x41, 0x0b, 4, 0, 0x41, 0x07, 0x0b];
+        push_section(&mut wasm, 10, &code);
+        let core_len = wasm.len();
+        // Custom `name` section (id 0): subsection 1 names func 2 as "entry" (leaving func 1 to export fallback).
+        let mut sub = vec![1, 2];
+        push_name(&mut sub, "entry");
+        let mut name_sec = Vec::new();
+        push_name(&mut name_sec, "name");
+        name_sec.push(1);
+        push_leb(&mut name_sec, sub.len());
+        name_sec.extend_from_slice(&sub);
+        push_section(&mut wasm, 0, &name_sec);
+        // Extra custom section that must also be stripped.
+        let mut prod = Vec::new();
+        push_name(&mut prod, "producers");
+        prod.push(0);
+        push_section(&mut wasm, 0, &prod);
+
+        let mut syms = Vec::new();
+        let stripped = parse_and_maybe_strip_wasm(&wasm, true, Some(&mut syms))
+            .expect("valid finalized wasm")
+            .expect("stripped bytes");
+        assert_eq!(stripped, &wasm[..core_len]);
+        assert_eq!(
+            syms,
+            vec![
+                WasmLinkSymbol { offset: 1, bytes: 4, name: "helper_exp".to_owned() },
+                WasmLinkSymbol { offset: 5, bytes: 5, name: "entry".to_owned() },
+            ]
+        );
+        // Unstripped debug path leaves module untouched.
+        let mut dbg_syms = Vec::new();
+        assert!(parse_and_maybe_strip_wasm(&wasm, false, Some(&mut dbg_syms))
+            .expect("debug parse")
+            .is_none());
+        assert_eq!(dbg_syms, syms);
+        // Truncated section fails explicitly.
+        assert!(parse_and_maybe_strip_wasm(&wasm[..wasm.len() - 1], true, Some(&mut Vec::new())).is_err());
+    }
 
     #[test]
     fn unique_temp_dir_never_collides_across_threads() {
