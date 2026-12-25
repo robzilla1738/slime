@@ -2,6 +2,7 @@
 #![allow(missing_docs)]
 
 pub mod caps;
+pub mod ffi;
 pub mod gpu_oracle;
 pub mod snapshot;
 pub mod trace;

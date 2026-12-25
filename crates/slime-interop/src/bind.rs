@@ -1491,18 +1491,31 @@ fn emit_slime_source(bound: &BoundHeader) -> String {
                 h.constructors.join(", "),
                 h.destructor
             );
+            let raw_ty = format!("MutPtr<{}>", sanitize_ident(&h.handle_type));
             let _ = writeln!(out, "@linear");
             let _ = writeln!(out, "pub struct {} {{", h.wrapper_name);
-            let _ = writeln!(out, "    raw: MutPtr<{}>", sanitize_ident(&h.handle_type));
+            let _ = writeln!(out, "    raw: {raw_ty}");
             out.push_str("}\n");
             let _ = writeln!(out, "impl {} {{", h.wrapper_name);
+            let _ = writeln!(out, "    pub fn from_raw(raw: {raw_ty}) -> {} {{", h.wrapper_name);
+            let _ = writeln!(out, "        {} {{ raw }}", h.wrapper_name);
+            out.push_str("    }\n");
+            let _ = writeln!(out, "    pub fn as_ptr(self) -> {raw_ty} {{");
+            out.push_str("        self.raw\n");
+            out.push_str("    }\n");
+            let _ = writeln!(out, "    pub fn replace_raw(mut self, next: {raw_ty}) -> {raw_ty} {{");
+            out.push_str("        let prev = self.raw\n");
+            out.push_str("        self.raw = next\n");
+            out.push_str("        prev\n");
+            out.push_str("    }\n");
             let dtor_fn = bound.functions.iter().find(|f| f.name == h.destructor);
             let ret = dtor_fn
                 .filter(|f| !matches!(f.ret, CType::Void))
                 .map(|f| format!(" -> {}", f.ret.to_slime()))
                 .unwrap_or_default();
             let _ = writeln!(out, "    pub fn close(take self){ret} {{");
-            let _ = writeln!(out, "        {}(self.raw)", sanitize_ident(&h.destructor));
+            let _ = writeln!(out, "        let {} {{ raw }} = self", h.wrapper_name);
+            let _ = writeln!(out, "        {}(raw)", sanitize_ident(&h.destructor));
             out.push_str("    }\n");
             out.push_str("}\n\n");
         }

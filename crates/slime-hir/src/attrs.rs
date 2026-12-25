@@ -57,6 +57,10 @@ pub struct ValidatedAttrs {
     pub is_uniform: bool,
     /// `@gpu(vertex | fragment | compute)` stage.
     pub gpu_stage: Option<GpuStage>,
+    /// `@cpu_gpu` dual CPU + `@gpu(compute)` pure kernel marker.
+    pub is_cpu_gpu: bool,
+    /// `@interpolate(flat)` flat shader varying interpolation qualifier.
+    pub is_flat_interpolate: bool,
     /// `@export` or `@export("symbol_name")`.
     pub export: Option<Option<String>>,
     /// `@location(index)` shader varying location.
@@ -128,6 +132,21 @@ fn validate_for_site(
             "no_alloc" => {
                 require_no_args(attr, diagnostics);
                 out.is_no_alloc = true;
+            }
+            "cpu_gpu" => {
+                require_no_args(attr, diagnostics);
+                out.is_cpu_gpu = true;
+            }
+            "interpolate" => {
+                if attr.args.len() != 1 || arg_as_ident(&attr.args[0].value) != Some("flat") {
+                    diagnostics.push(
+                        Diagnostic::error("`@interpolate` currently supports only `flat`")
+                            .with_code("E0203")
+                            .with_primary(attr.span, "expected `@interpolate(flat)`"),
+                    );
+                } else {
+                    out.is_flat_interpolate = true;
+                }
             }
             "binding" => {
                 let address = match attr.args.as_slice() {
