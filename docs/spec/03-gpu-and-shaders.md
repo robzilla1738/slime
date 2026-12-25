@@ -1,4 +1,9 @@
-# Slime v0.2 Specification — 03: Unified CPU + GPU & Shaders
+# Slime specification — 03 · CPU and GPU shaders
+
+For v0.3, use [typed resources and explicit bindings](../v0.3-gpu-resources.md)
+for textures, samplers and depth comparison. The [Apex Vela port](../v0.3-apex-comparison.md)
+demonstrates the API. Target generation, validation and physical execution
+have [separate evidence](../v0.3-shader-validation.md).
 
 Slime compiles pure, `@no_alloc` functions directly into GPU shaders via **Naga IR**, outputting **WGSL** (WebGPU), **SPIR-V** (Vulkan), **MSL** (Metal), and **HLSL** (Direct3D 12). Host CPU code and GPU shader code live in the same `.slime` module, share exact struct definitions and pure helper functions, and bind `table<T>` SoA columns directly with compile-time verified layouts.
 

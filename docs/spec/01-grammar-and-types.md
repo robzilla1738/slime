@@ -1,6 +1,6 @@
-# Slime v0.2 Specification — 01: Grammar & Type System
+# Slime specification — 01 · Grammar and type system
 
-This document defines the exact lexical rules, unambiguous EBNF grammar, operator precedence, core type system, pattern matching, generics, checked arithmetic, and error handling for Slime v0.2.
+This chapter includes v0.3 development changes to patterns, control flow and calls. See [generic layout limits](../v0.3-generics.md) and the [standard library](../v0.3-stdlib.md) for current implementation constraints.
 
 ---
 
@@ -219,7 +219,7 @@ Stmt          = LetStmt
               | ExprStmt
               | Item ;
 
-LetStmt       = 'let' 'mut'? Pattern (':' Type)? '=' Expr Term ;
+LetStmt       = 'let' 'mut'? Pattern (':' Type)? '=' Expr ('else' Block)? Term ;
 AssertStmt    = 'assert' Expr (',' Expr)? Term ;
 AssignStmt    = Expr AssignOp Expr Term ;
 AssignOp      = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=' ;
@@ -278,12 +278,12 @@ CallArg       = IDENT ':' ('mut' | 'take')? Expr // named argument
               | ('mut' | 'take') Expr // call-site mode marker
               | Expr ;
 
-IfExpr        = 'if' NoStructExpr Block ('else' (IfExpr | Block))? ;
+IfExpr        = 'if' ('let' Pattern '=')? NoStructExpr Block ('else' (IfExpr | Block))? ;
 MatchExpr     = 'match' NoStructExpr '{' (MatchArm (',' | NEWLINE))* MatchArm? '}' ;
 MatchArm      = Pattern ('if' Expr)? '=>' (Block | Expr) ;
 
 LoopExpr      = 'loop' Block ;
-WhileExpr     = 'while' NoStructExpr Block ;
+WhileExpr     = 'while' ('let' Pattern '=')? NoStructExpr Block ;
 ForExpr       = 'for' Pattern (',' Pattern)* 'in' NoStructExpr Block ;
 
 ProvideExpr   = 'provide' '{' (Expr (',' Expr)* ','?)? '}' Block ;
@@ -303,23 +303,45 @@ Disambiguation rules:
 Explicit call arguments evaluate exactly once in source order, regardless of
 their labels. Omitted defaults evaluate afterward in parameter declaration
 order. Evaluated values are then passed in parameter order. Supplying one
-parameter twice is an error.
+parameter twice is an error. A default can read an earlier parameter.
+
+**Implementation warning** — The dev.2 compiler at `b5417a6` violates this
+contract for some static methods, defaults, callbacks and borrowed ranges.
+See the [five reproductions](../v0.3-open-call-order.md).
+
+A `loop` expression takes its result type from compatible `break value`
+exits. A loop with no reachable exit can diverge. A `while` loop cannot
+return a value through `break`. Both `assert condition, "message"` and
+`assert(condition, "message")` accept a string message.
 
 ### 2.5 Patterns
 ```ebnf
 Pattern       = OrPattern ;
 OrPattern     = SinglePattern ('|' SinglePattern)* ;
 SinglePattern = '_'
-              | 'mut'? IDENT
-              | Literal ('..=' Literal | '..' Literal)?
-              | '-' (INT_LIT | FLOAT_LIT) (('..=' | '..') '-'? (INT_LIT | FLOAT_LIT))?
+              | 'mut'? IDENT ('@' SinglePattern)?
+              | PatternBound ('..=' PatternBound | '..' PatternBound?)?
+              | ('..' | '..=') PatternBound
               | '(' (Pattern (',' Pattern)* ','?)? ')'
-              | '.' IDENT ('(' (Pattern (',' Pattern)* ','?)? ')')?
-              | Path '(' (Pattern (',' Pattern)* ','?)? ')'
-              | Path '{' (FieldPat (',' FieldPat)* ','?)? '}' ;
+              | '[' (Pattern (',' Pattern)* ','?)? ']'
+              | '.' IDENT PatternPayload?
+              | Path PatternPayload ;
+PatternBound  = Literal | '-' (INT_LIT | FLOAT_LIT) | Path ;
+PatternPayload = '(' (Pattern (',' Pattern)* ','?)? ')'
+              | '{' (FieldPat (',' FieldPat)* ','?)? '}' ;
 FieldPat      = '..'
               | 'mut'? IDENT (':' Pattern)? ;
 ```
+
+A plain `let` requires an irrefutable pattern. For a pattern that can fail,
+`let … else` requires the failure block to diverge. In `if let` and
+`while let` the bindings are in scope on success. A name resolved as a
+constant in a pattern compares against that constant. Range bounds must be
+valid for the matched type. An inclusive range requires an upper bound.
+
+`whole @ pattern` binds the complete matched value after the inner test
+succeeds. An inner binding cannot also move a non-Copy field out of that
+value. See the [control-flow examples and rejection cases](../../crates/slime-lower/tests/control_patterns.rs).
 
 ---
 

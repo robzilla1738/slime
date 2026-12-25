@@ -6,7 +6,7 @@
 
 *(Full v0.2 engineering report, matched optimized Rust benchmarks including losses, and safety catalogue in [docs/v0.2-report.md](docs/v0.2-report.md).)*
 
-**Release status.** The latest stable release is v0.2.0. Development on `main` is at the first [v0.3 checkpoint](docs/v0.3-dev1-verification.md). Independent benchmark review and timing checks remain open. The [current handoff](HANDOFF.md) identifies the next work. The [roadmap](docs/v0.3-roadmap.md#11-delivery-sequence) lists the later milestones.
+**v0.3 is in development.** The `0.3.0-dev.2` work is on [`codex/v0.3` in draft PR #1](https://github.com/robzilla1738/slime/pull/1). Start with the [handoff](HANDOFF.md) and [remaining work by ticket](docs/v0.3-remaining.md). [Five known call and borrowing defects](docs/v0.3-open-call-order.md) block release. The v0.2.0 comparison reference is `70c5170`.
 
 ## Four Ways to Use Slime Today
 
@@ -89,7 +89,7 @@ fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
   - Ties: 48 kHz 4-voice DSP (`1.014×` at 128f, `1.002×` at 256f).
   - Honest losses: `particles` vs hand-written Rust SoA (**`1.190×`**), `retain_filter_50k` (**`1.455×` AoS / `1.359×` SoA**), `order_policy_100k` (**`1.348×`**).
 - **Real-time DSP & live editing (`slime-cranelift --release`):** `0` underruns / `0` allocs at 64/128/256f (`p99` `0.031`/`0.060`/`0.216 ms`); epoch-pinned live body edit **`p50 = 0.487 ms` (`p95 = 0.564 ms`)**; atomic swap `0.009 ms`.
-- **CI & verification:** **`./tools/ci.sh` 10/10 gates**, **17 Rust crates** (`16` `#![forbid(unsafe_code)]`; all `unsafe` isolated in `crates/slime-cranelift/src/trampoline.rs`), **1,000/1,000** VM == native `-O3` differential fuzz, **200/200** negative fuzz, **10,000-input** parser fuzz, and **25-step** warm == cold multi-package test.
+- **Historical v0.2 CI and verification** — **`./tools/ci.sh` 10/10 gates**, **17 Rust crates** (`16` `#![forbid(unsafe_code)]`; all `unsafe` isolated in `crates/slime-cranelift/src/trampoline.rs`), **1,000/1,000** VM == native `-O3` differential fuzz, **200/200** negative fuzz, **10,000-input** parser fuzz, and **25-step** warm == cold multi-package test.
 
 ## All 15 `slime` CLI Commands
 
@@ -119,15 +119,17 @@ Libraries, CLIs, DSP kernels, and `--release` builds link **zero** recorder or s
 
 | Path | Contents |
 | :--- | :--- |
+| [HANDOFF.md](HANDOFF.md) | v0.3 checkout, ticket evidence and regression commands |
+| [Remaining work](docs/v0.3-remaining.md) | Open defects, independent reviews and candidate checks |
 | [docs/v0.2-report.md](docs/v0.2-report.md) | Ticket 12 v0.2 report: closure table, byte ledger, Rust benchmarks, safety catalogue & v0.3 gaps |
 | [docs/spec/](docs/spec/00-overview.md) | Language specification (`00-overview` through `05-interop-and-budgets`) |
-| [docs/architecture.md](docs/architecture.md) | 17-crate workspace map, target ABI, release invariant & 10-gate CI |
+| [docs/architecture.md](docs/architecture.md) | 17-crate workspace, target ABI and current CI coverage |
 | [docs/benchmarks.md](docs/benchmarks.md) | Reproduced sizes, latencies, fuzzing evidence & limitations |
 | `crates/` | 17 Rust crates: `slime-diagnostics`, `slime-syntax`, `slime-hir`, `slime-check`, `slime-lower`, `slime-pkg`, `slime-mir`, `slime-vm`, `slime-cranelift`, `slime-llvm`, `slime-gpu`, `slime-replay`, `slime-interop`, `slime-db`, `slime-lsp`, `slime-stdlib`, `slime-cli` |
-| `std/` | 8 stdlib modules: `math`, `color`, `ui`, `audio`, `physics2d`, `io`, `utf8`, `collections` |
-| `packages/` | `order_policy` (shared Section 6 policy, CSV parser, C/WASM ABI) |
-| `apps/` | `slime_asteroids` (dual-target X11 + Web), `slime_synth`, `slime_physics_widget`, `slime_importer` |
-| `bench/` | Matched optimized Rust vs. Slime CPU benchmark suite + `results.json` |
+| `std/` | [Standard library](docs/v0.3-stdlib.md) including collections, UTF-8, CSV and JSON |
+| `packages/` | `order_policy`, `lens_core`, `owned_index`, `priority_queue`, `stream_parser` |
+| `apps/` | `slime_asteroids` (dual-target X11 + Web), `slime_synth`, `slime_physics_widget`, `slime_importer`, `lens`, `order_service`, `apex_vela` |
+| `bench/` | Historical results, [v0.3 comparison method](docs/v0.3-method.md), workload contracts, harness and evidence |
 | `examples/` | 5 golden `.slime` specs (`01_hello_math` through `05_web_physics_lib`) |
 | `runtime/` | `slime-rt-web` (`slime_host.mjs`, `slime_app_release.mjs`, `slime_app.mjs`), `slime-rt-c`, `slime-rt-native` (headless + live X11) |
 | `editors/vscode-slime/` | Zero-dependency VS Code extension (TextMate grammar + LSP 3.17 client) |

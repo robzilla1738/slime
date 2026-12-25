@@ -1,7 +1,6 @@
-# Slime v0.2 Specification — 00: Overview & Design Constitution
+# Slime specification — 00 · Overview and design
 
-> **Status:** v0.2 Implemented (17 workspace crates, 10-gate CI passing)  
-> **Scope:** Authoritative core specification for the Slime language, compiler, runtime, and toolchain.
+The v0.2 specification is the compatibility baseline. Chapters in this branch also document v0.3 development changes. See [grammar and control flow](01-grammar-and-types.md), [borrow rules](02-memory-and-tables.md), [GPU resources](../v0.3-gpu-resources.md) and [interop](05-interop-and-budgets.md). The [remaining work](../v0.3-remaining.md) distinguishes intended behavior from verified implementation, including [known call and loan defects](../v0.3-open-call-order.md).
 
 Slime is a **fast, memory-safe, zero-GC, data-oriented systems language for building sub-megabyte (`< 1,000,000 B`) native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM or C libraries from one codebase.**
 
@@ -80,7 +79,7 @@ To keep the language small, auditable (~10–15 pages of spec), and shippable:
 | [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `needs` / `provide`, opt-in `@world`/`@step`/`@render`/`@params`, `Tape<I>`, `Run<W, I>`, 0-based ticks, determinism profiles, sub-tick & audio rates |
 | [05-interop-and-budgets.md](05-interop-and-budgets.md) | `<1 MB` targets, TS/WASM & C-ABI exports, `@budget`, `slime size`, `slime dev` live swap & replay, CLI surface |
 | [../v0.2-report.md](../v0.2-report.md) | Ticket 12 v0.2 engineering report: closure table, byte ledger, Rust benchmarks, trusted boundary catalogue & v0.3 gaps |
-| [../architecture.md](../architecture.md) | 17-crate workspace, target slice ABI, release invariant, app contract & 10-gate CI |
+| [../architecture.md](../architecture.md) | 17-crate workspace, target ABI, app contract and 19 standard CI gates |
 | [../benchmarks.md](../benchmarks.md) | Reproduced v0.2 binary sizes, latencies, fuzzing evidence, Rust comparisons & known limitations |
 
 ---
@@ -88,5 +87,5 @@ To keep the language small, auditable (~10–15 pages of spec), and shippable:
 ## 5. Conventions
 
 - **0-based tick indexing everywhere:** Tick `0` holds the initial world state. Input `inputs[t]` (for `0 <= t < N`) transitions state `t` to state `t + 1`.
-- **Single source of truth for syntax:** Every example in `examples/`, every flagship app in `apps/`, every stdlib module in `std/`, and every snippet across `docs/spec/` conforms strictly to [01-grammar-and-types.md](01-grammar-and-types.md).
+- [Grammar and types](01-grammar-and-types.md) defines the syntax. Check examples, applications and library snippets with the shipped tools during [candidate verification](../v0.3-remaining.md#candidate-and-publication).
 - **Normative keywords:** "must", "must not", and "cannot" denote compile-time errors or hard runtime invariants.

@@ -1,5 +1,7 @@
 # What building Apex Vela found in Slime, for the v0.3 work
 
+> **Historical branch findings.** The sections below describe the original game branch. For the current compiler, see the [v0.3 comparison and repro results](../../../docs/v0.3-apex-comparison.md), [typed resource API](../../../docs/v0.3-gpu-resources.md) and [remaining work](../../../docs/v0.3-remaining.md).
+
 Apex Vela is a racing game of 9,093 lines of Slime in 14 packages (`apps/apex_vela`, branch `claude/slime-formula-racer-xxwf1a`). It is the second game after Slimefall, whose findings are in `apps/slimefall/notes/v03/FINDINGS.md` on the branch `claude/slime-showcase-game-0y99lf`. This file lists what is new here, or what this branch changes.
 
 The branch starts at `main` as it was on 24 December 2026. Unlike the Slimefall branch, **it changes the compiler**, in commits of their own.

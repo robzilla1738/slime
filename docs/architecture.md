@@ -1,5 +1,7 @@
 # Slime Compiler & Runtime Architecture
 
+The compiler diagram and timings below describe the v0.2 baseline. For v0.3, follow the [trust inventory](v0.3-trust-inventory.md), [editor cache](v0.3-incremental.md), [native slice ABI](v0.3-native-slice-abi.md), [WebAssembly memory](v0.3-wasm-memory.md) and [typed GPU resources](v0.3-gpu-resources.md). The [handoff](../HANDOFF.md) tracks changes since the last complete CI run.
+
 The Slime v0.2 reference compiler is written in **Rust** across **17 clean workspace crates** (16 enforce `unsafe_code = "forbid"`; `slime-cranelift` enforces `unsafe_code = "deny"` and isolates its minimal JIT pointer-cast boundary strictly inside `src/trampoline.rs`). Heavy backend optimization and shader translation delegate to proven infrastructure: **LLVM 18** (native `-O3` + freestanding `wasm32`), **Cranelift 0.139** (`~0.5 ms` release / `~3–4 ms` debug live hot-swap with epoch-pinned safe-point lifetimes), and **Naga 24** (multi-platform GPU shaders).
 
 ---
@@ -56,7 +58,7 @@ slime/
 │   ├── v0.2-report.md             # Honest Ticket 12 v0.2 engineering & measurement report
 │   ├── architecture.md            # This document
 │   ├── benchmarks.md              # Reproduced sizes, latencies, Rust comparison & limits
-│   └── spec/                      # Frozen v0.1/v0.2 specification (00..05)
+│   └── spec/                      # Language specifications and v0.3 changes (00..05)
 ├── crates/
 │   ├── slime-diagnostics/         # Spans, O(log N) line/col lookup, human & JSON errors
 │   ├── slime-syntax/              # Lexer, recursive-descent + Pratt parser, AST, formatter
@@ -96,7 +98,7 @@ slime/
     ├── bundle_web.mjs             # --release / --dev directory & single-file .html bundler
     ├── measure_native_ladder.sh   # 4-step live X11 native executable size ladder
     ├── validate_editor.mjs        # TextMate regex, 34-keyword parity & extension.js check
-    └── ci.sh                      # Unified 10-gate CI & ratchet runner
+    └── ci.sh                      # Unified CI runner (19 standard gates)
 ```
 
 ---
@@ -127,7 +129,11 @@ slime/
 
 ---
 
-## 5. Verification Strategy (10-Gate `./tools/ci.sh`)
+## 5. Verification strategy
+
+The [v0.3 CI runner](../tools/ci.sh) defines 19 standard gates. It exercises the toolchain, Rust workspace tests and strict Clippy, standard library, Lens clients, native workers, persistent service, Slimefall, owned index, streaming JSON, benchmark harness, two web gates, C, native runtime, X11, compiled importer matrix, editor and graph oracle. Standalone crates can add checks. [Candidate verification](v0.3-remaining.md#candidate-and-publication) also requires independent and device evidence.
+
+### Historical v0.2 coverage
 
 1. **Host Toolchain Probe** (`tools/check_env.sh --verify`)
 2. **Unified 17-Crate Workspace Tests** (`cargo test --workspace`)

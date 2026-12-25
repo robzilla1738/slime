@@ -1,4 +1,8 @@
-# Slime v0.2 Specification — 04: Capabilities, Worlds & Programmable History
+# Slime specification — 04 · Capabilities, worlds and programmable history
+
+An edit can change an implicit `Replay` requirement without changing the
+source signature. The [incremental checker and MIR reuse rules](../v0.3-incremental.md)
+explain when callers must be checked against the new contract.
 
 Slime keeps side effects explicit through statically specialized capabilities (`needs` / `provide`) and provides **opt-in programmable history** (`@world`, `@step`, `@render`, `@params`, `Tape<I>`, `Run<W, I>`) with **zero release-build overhead** for programs that do not use it.
 

@@ -1,16 +1,28 @@
 # Slime v0.3 handoff
 
-**Development PR** [codex/v0.3 → main](https://github.com/robzilla1738/slime/pull/1) (draft)
+**Resume on [`codex/v0.3`](https://github.com/robzilla1738/slime/tree/codex/v0.3) · [draft PR #1](https://github.com/robzilla1738/slime/pull/1) · `0.3.0-dev.2`**
 
-**Local development kit** `0.3.0-dev.2` at `ef12b32`
+**First patch** — Fix the [five independently reproduced compiler defects](docs/v0.3-open-call-order.md). Start with the two conflicting loans. All five pass source checking at `b5417a6`, the last implementation change at this handoff. The branch includes the subsequent documentation and evidence. Release qualification is open.
 
-**Stable release** `v0.2.0` at `70c5170`
+- [Completion checklist](docs/v0.3-remaining.md) covers every ticket, review, comparison and release decision.
+- [Ticket status](#ticket-status) links to implementation evidence. [Development verification](docs/v0.3-dev2-verification.md) separates earlier full runs from focused results.
+- [Roadmap](docs/v0.3-roadmap.md#12-release-and-publication) defines acceptance. The version string alone does not establish milestone closure.
+- [Apex comparison](docs/v0.3-apex-comparison.md) records integrated fixes and the typed port. Keep the original game findings as historical repros.
 
-**Release status** Local development only. No v0.3 release tag or release candidate.
+## Start from GitHub
 
-Start with the [current evidence](docs/v0.3-dev2-verification.md),
-[roadmap](docs/v0.3-roadmap.md) and [installation](docs/v0.3-install.md).
-Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
+Use a fresh directory. The PR base `origin/main` lacks this work. An existing checkout may have a local branch named `main` pointing at the development commits. Compare commit IDs before continuing.
+
+```fish
+git clone --branch codex/v0.3 https://github.com/robzilla1738/slime.git slime-v03
+cd slime-v03
+git rev-parse HEAD origin/codex/v0.3
+git status --short
+tools/check_env.sh --verify
+cargo build --locked -p slime-cli
+```
+
+Both hashes should match and status should be empty before edits. Use the [Linux preflight](docs/v0.3-linux-preflight.md) for toolchain pitfalls. The [Linux kit](docs/v0.3-install.md) is built separately. The archived smoke results at `ef12b32` and `bc17a87` describe earlier builds. Use commit `70c5170` for the v0.2.0 benchmark reference. Keep the PR draft and push further approved changes to `HEAD:refs/heads/codex/v0.3`.
 
 ## Ticket status
 
@@ -35,39 +47,48 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 
 The [roadmap delivery sequence](docs/v0.3-roadmap.md#11-delivery-sequence) defines the dev.2, alpha, beta and release-candidate gates. Maintain supported native claims for Linux x86-64 until another platform has the required evidence.
 
-## Receiving-agent checkpoint, 25 December 2026
-
-Work continues on the draft [v0.3 PR](https://github.com/robzilla1738/slime/pull/1). `99fb67b` adds mutable range loans and `b5417a6` changes named-call evaluation order. Focused macOS and Linux VM/WebAssembly checks passed for their intended cases. **Independent review then found accepted calls with wrong results and unsafe aliasing.** Start with the exact repros in [open call and range findings](docs/v0.3-open-call-order.md). Keep the PR draft and do not treat these changes as release-ready. The broad Slimefall corpus, Metal suite, full CI and long benchmarks have not been rerun on this revision.
-
-The next implementation priorities are the call/loan correctness defects, the editor's 50 ms diagnostic p95 target, and the service's unattributed later RSS rise. The strict DSP zero-miss gate still fails. The [editor](docs/v0.3-incremental.md), [service](docs/v0.3-order-service.md) and [DSP](docs/v0.3-dsp-review.md) evidence retain failed trials and focused controls. The [editor failure and A/B samples](docs/v0.3-editor-evidence/) are committed; additional ignored raw files under `target/v03-editor-evidence/` remain local development evidence.
-
-Benchmark method approval, independently held W7/W8/W9 exercises, matched Rust/Blood baselines, two independent SDK installs, physical 48 kHz sustained output, final platform/safety reviews and the release-candidate gate suite remain open. Robert confirmed no physical Apple phone or tablet is available; mark mobile presentation unavailable. Do not tag v0.3 until the [roadmap release gates](docs/v0.3-roadmap.md) are verified.
-
 ## Immediate receiving-agent actions
 
-1. Inspect local commits with `git log --oneline origin/main..HEAD`. Run `tools/check_env.sh --verify` for the new environment.
-2. Read [the verification log](docs/v0.3-dev2-verification.md) before interpreting benchmark or CI numbers. Reproduce the joint Ticket 01 and 03 audit using the pinned manifests and archived raw runs. Seek review by someone other than the implementing agent. Keep failed controls and unsupported workloads visible.
-3. Keep Ticket 04's valid, invalid and historical regression corpus green. Run the Linux host sanitizer check on touched JIT boundaries. Fix or honestly report the strict DSP deadline gate. Sustained output on an actual 48 kHz device remains necessary for Ticket 21.
-4. Proceed through the roadmap's milestone order. Start Tickets 05–07 only after the benchmark freeze. Keep the compiled order-policy fixture, checked arithmetic, ownership, exact survivor order and declared output contracts intact.
-5. Before announcing v0.3.0, complete matched Rust benchmarks, platform and safety reports, full CI, independent review, installable artifacts and a clean push. Publish exclusions and failed evidence with any remaining gaps.
+1. Turn the [five programs](docs/v0.3-open-call-order.md) into failing regressions. Check loans at each argument's source position, including closures that capture an existing view. Unify argument evaluation and binding across ordinary calls, static methods, callbacks and defaults. Retain existing ownership and disjoint-range controls.
+2. In parallel, secure independent approval of the [benchmark method](docs/v0.3-method.md), private registration and a separate [safety review](docs/v0.3-trust-inventory.md). Hold Tickets 05–07 until approval. Keep negative evidence, retired seeds and exclusions visible.
+3. Follow the [remaining work](docs/v0.3-remaining.md) through the service, editor, DSP and distribution gates. Physical Apple mobile hardware is unavailable. Record that limitation and withhold unsupported presentation claims.
+4. Use focused tests while implementing. Reserve full CI (includes Slimefall), the full Metal suite and long trials for one clean pinned candidate. Repeat a suite only for a relevant change or a failure. Record the exact revision, host, command, backend, raw output and exclusions.
 
 ## Reproduction commands
 
-```sh
+These existing controls cover the working cases around the defects. They do not reproduce all five failures by themselves.
+
+```fish
+cargo test --locked -p slime-lower --test e2e --test slice_views mutable_range_loans
+cargo test --locked -p slime-lower --test e2e call_arguments_evaluate_once_in_source_order_before_formal_reordering
+cargo test --locked -p slime-check --test negative_tests rejects_duplicate_named_and_positional_call_slots
+```
+
+Choose the relevant boundary checks for each change.
+
+```fish
 node bench/test_harness.mjs
 node bench/v03/test_evaluator.mjs
 cargo test --locked -p slime-llvm --test differential
 cargo test --locked -p slime-mir --test semantics_matrix
-SLIME_FUZZ_CASES=10000 cargo test --locked -p slime-lower --test ticket04_differential_fuzz --test word_fuzz
+env SLIME_FUZZ_CASES=10000 cargo test --locked -p slime-lower --test ticket04_differential_fuzz --test word_fuzz
 cargo test --locked -p slime-check --test invalid_source_corpus
-RUST_TEST_THREADS=1 SLIME_FUZZ_CASES=100000 ./tools/ci.sh
-# Optional Linux host sanitizer, with an ASan-capable Rust toolchain
-RUSTC_BOOTSTRAP=1 bash tools/check_jit_asan.sh
+# Linux JIT boundary with an ASan-capable Rust toolchain
+env RUSTC_BOOTSTRAP=1 bash tools/check_jit_asan.sh
 ```
 
-The long CI command retains strict timing gates and can fail on this shared runner. Record the actual command, revision, passing counts and failures. The [verification log](docs/v0.3-dev1-verification.md) gives benchmark replay commands and test-specific limitations.
+Full candidate checks on their respective prepared hosts include the following. These commands cover only part of the [release checklist](docs/v0.3-remaining.md#candidate-and-publication).
 
-## Full CI at b67e7e8
+```fish
+# Linux x86-64
+env RUST_TEST_THREADS=1 SLIME_FUZZ_CASES=100000 bash tools/ci.sh
+# Metal host
+node tools/slimefall/test_metal.mjs
+```
+
+## Historical full CI at b67e7e8
+
+The later Linux run at `c47b281` passed 19/19 gates. Neither run qualifies the current implementation. See [dev.2 evidence](docs/v0.3-dev2-verification.md) and [dev.1 benchmark replay](docs/v0.3-dev1-verification.md).
 
 The 2026-12-24 extended run used `source /tmp/env` to include the installed LLVM and Xvfb tools, followed by `RUST_TEST_THREADS=1 SLIME_FUZZ_CASES=100000 bash ./tools/ci.sh` at clean code revision `b67e7e8`. It passed **10 of 11 CI gates**. The Rust workspace recorded **193 passed, 1 failed, 0 ignored**. Strict workspace Clippy, benchmark checks, web, C and native runtime sanitizers, X11, the compiled 32-case importer and editor validation passed. The sole failed test was `ticket11_dsp_48khz_deadlines_and_live_edit_latency_audit`.
 

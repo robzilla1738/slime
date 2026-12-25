@@ -1,4 +1,12 @@
-# Slime v0.2 Specification — 02: Memory Model, Exclusivity & SoA Tables
+# Slime specification — 02 · Memory, exclusivity and SoA tables
+
+**v0.3 range loans** — A shared window such as `v[..]` borrows its backing
+storage. A call can lend an exclusive window such as `mut a[1usize..3usize]`
+from writable storage. Sibling loans must be provably disjoint when either
+is exclusive. Evaluate the bounds at the argument and preserve the backing
+loan through the call. A closure capturing an existing view has the same
+alias restrictions as a direct argument. **Two violations remain open** in
+dev.2 for vector growth and closure captures. See [examples 4 and 5](../v0.3-open-call-order.md).
 
 Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values and contiguous Structure-of-Arrays (SoA) `table<T>` collections addressed by generational handles (`Id<T>`).
 

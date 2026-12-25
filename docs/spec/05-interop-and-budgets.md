@@ -1,4 +1,6 @@
-# Slime v0.2 Specification — 05: Interop, Budgets & Live Development
+# Slime specification — 05 · Interop, budgets and live development
+
+For v0.3, see [native C views](../v0.3-native-slice-abi.md), [generic ABI restrictions](../v0.3-generics.md), [WebAssembly allocation](../v0.3-wasm-memory.md) and the [release size ledger](../v0.3-release-size.md).
 
 Slime is built to ship real, tiny binaries directly to end users **and** drop cleanly into existing TypeScript/Web, Rust, C/C++, or game-engine codebases with zero friction.
 
