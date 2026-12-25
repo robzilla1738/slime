@@ -82,6 +82,13 @@ pub struct Man {
     pub cloth: vec3,
     pub hair: vec3,
     pub skin: vec3,
+    /// Which way the palms face, how the fingers point (0: on from the arm),
+    /// how full the cuffs are, and whether the right hand grips a staff.
+    pub pl: vec3,
+    pub pr: vec3,
+    pub point: vec3,
+    pub cuff: f32,
+    pub grip: bool,
 }
 
 @no_alloc pub fn who(id: u32) -> Man {
@@ -91,6 +98,7 @@ pub struct Man {
         cover: 0u32, beard: 0.0, drape: 0u32, carry: 0u32,
         robe: vec3(0.55, 0.42, 0.28), mantle: vec3(0.30, 0.18, 0.10), trim: vec3(0.6, 0.42, 0.16), cloth: vec3(0.7, 0.6, 0.45),
         hair: vec3(0.045, 0.026, 0.016), skin: vec3(0.52, 0.30, 0.185),
+        pl: vec3(0.0, -1.0, 0.0), pr: vec3(0.0, -1.0, 0.0), point: vec3(0.0, 0.0, 0.0), cuff: 1.0, grip: false,
     }
     let lapis = vec3(0.030, 0.066, 0.205)
     if id == MARY_KNEELS {
@@ -298,6 +306,34 @@ pub struct Man {
         m.er = vec3(-0.17, 0.60, 0.07)
         m.hr = vec3(-0.045, 0.52, 0.20)
     }
+    // What the hands are doing.
+    if id == MARY_KNEELS || id == SHEPHERD_KNEELS {
+        // Pressed together in prayer.
+        let mary = id == MARY_KNEELS
+        let y = if mary { 0.655 } else { 0.640 }
+        m.hl = vec3(0.0100, y, 0.178)
+        m.hr = vec3(-0.0100, y, 0.178)
+        m.pl = vec3(-1.0, 0.0, 0.0)
+        m.pr = vec3(1.0, 0.0, 0.0)
+        m.point = vec3(0.0, 0.80, 0.60)
+        m.cuff = 0.70
+    }
+    if m.carry >= 4u32 && m.carry <= 6u32 || m.carry == 3u32 {
+        // Held between the palms.
+        let w = if m.carry == 4u32 { 0.064 } else if m.carry == 3u32 { 0.070 } else { 0.050 }
+        m.hl = vec3(w, m.hl.y, 0.190)
+        m.hr = vec3(0.0 - w, m.hr.y, 0.190)
+        m.pl = vec3(-0.90, 0.42, 0.0)
+        m.pr = vec3(0.90, 0.42, 0.0)
+        m.point = vec3(0.0, 0.18, 0.98)
+        m.cuff = 0.86
+    }
+    if m.carry == 1u32 || m.carry == 2u32 { m.grip = true }
+    if id == JOSEPH_STANDS { m.pl = vec3(0.10, 0.90, 0.30) }
+    if id == ANGEL || id == HOST {
+        m.pl = vec3(-0.30, 0.10, 0.95)
+        m.pr = vec3(0.30, if id == ANGEL { 0.90 } else { 0.10 }, 0.95)
+    }
     m
 }
 
@@ -377,16 +413,16 @@ pub struct Man {
     let sh = vec3(side * 0.098 * m.wide, 0.765, 0.0)
     let wr = h - (h - e) * 0.20
     let up = limb(u, sh, e, 0.054, 0.050)
-    let lo = limb(u, e, wr, 0.047, 0.056)
+    let lo = limb(u, e, wr, 0.047, 0.056 * m.cuff)
     let n = cloud(u * 22.0) * 0.012
     let mut d = smin(up, lo, 0.030) - n + 0.005
     // The cuff is open: a hollow the hand comes out of.
     let dir = (h - e) * (1.0 / lenv(h - e))
     let along = dot(u - wr, dir)
     d = smax(d, along - 0.012, 0.012)
-    let hole = limb(u, wr, h + dir * 0.10, 0.040, 0.050)
+    let hole = limb(u, wr - dir * 0.004, h + dir * 0.10, 0.030 * m.cuff, 0.046 * m.cuff)
     // Wide sleeves hang from the forearm.
-    let droop = limb(u, mix(e, wr, 0.35) - vec3(0.0, 0.020, 0.0), wr - vec3(0.0, 0.052, 0.0), 0.030, 0.034)
+    let droop = limb(u, mix(e, wr, 0.35) - vec3(0.0, 0.020, 0.0), wr - vec3(0.0, 0.052 * m.cuff, 0.0), 0.030, 0.034 * m.cuff)
     d = smin(d, max(droop, along - 0.006), 0.045)
     smax(d, 0.0 - hole, 0.008)
 }
@@ -461,22 +497,65 @@ pub struct Man {
     // Ears.
     smin(d, egg(vec3(s - 0.0575, h.y + 0.004, h.z + 0.004), vec3(0.0060, 0.0170, 0.0110)), 0.004)
 }
-@no_alloc fn hand(u: vec3, e: vec3, h: vec3) -> f32 {
+/// A hand: wrist, palm, four fingers side by side and a thumb.
+@no_alloc fn hand(u: vec3, e: vec3, h: vec3, palm_to: vec3, point: vec3) -> f32 {
     let dir = (h - e) * (1.0 / lenv(h - e))
-    let wrist = limb(u, h - dir * 0.055, h, 0.0185, 0.0165)
-    let palm = limb(u, h, h + dir * 0.026, 0.0195, 0.0170)
+    let wrist = limb(u, h - dir * 0.058, h, 0.0190, 0.0150)
+    let far = ball(u - h, 0.095)
+    if far > 0.02 { return min(wrist, far) }
+    let f = if dot(point, point) > 0.1 { point } else { dir }
+    let n0 = palm_to - f * dot(palm_to, f)
+    let n = n0 * (1.0 / max(lenv(n0), 0.001))
+    let s = vec3(f.y * n.z - f.z * n.y, f.z * n.x - f.x * n.z, f.x * n.y - f.y * n.x)
+    let w = u - h
+    let q = vec3(dot(w, s), dot(w, n), dot(w, f))
+    let palm = box3(q - vec3(0.0, 0.0, 0.020), vec3(0.0185, 0.0085, 0.0230), 0.0080)
     let side = if h.x > 0.0 { 1.0 } else { -1.0 }
-    let thumb = limb(u, h + vec3(0.0 - side * 0.010, 0.012, 0.0), h + dir * 0.024 + vec3(0.0 - side * 0.016, 0.020, 0.0), 0.0082, 0.0066)
-    let tips = limb(u, h + dir * 0.030, h + dir * 0.058, 0.0140, 0.0085)
-    smin(smin(wrist, palm, 0.012), smin(thumb, tips, 0.004), 0.008)
+    let mut d = smin(wrist, palm, 0.012)
+    for i in 0u32..4u32 {
+        let k = i.to_f32() - 1.5
+        let long = 0.034 - 0.0042 * abs(k - 0.3) * abs(k - 0.3)
+        let a = vec3(k * 0.0098, 0.0, 0.039)
+        let b = vec3(k * 0.0106, 0.0020, 0.039 + long * 0.55)
+        let c = vec3(k * 0.0100, 0.0085, 0.039 + long)
+        d = smin(d, min(limb(q, a, b, 0.0058, 0.0054), limb(q, b, c, 0.0054, 0.0044)), 0.0030)
+    }
+    // The thumb lies on the inner side of each hand.
+    let t = if dot(s, vec3(0.0, 0.6, 0.0) - vec3(side, 0.0, 0.0)) > 0.0 { 1.0 } else { -1.0 }
+    smin(d, limb(q, vec3(t * 0.014, 0.003, 0.006), vec3(t * 0.027, 0.010, 0.034), 0.0078, 0.0056), 0.006)
+}
+/// The middle of the staff at height `y`.
+@no_alloc fn staff_at(m: Man, y: f32) -> vec3 {
+    let top = if m.carry == 1u32 { 1.06 } else { 1.10 }
+    let t = y / top
+    let x = m.hr.x + 0.004
+    let z = m.hr.z + 0.022
+    vec3(x - 0.012 * (1.0 - t) - sin(y * 9.0) * 0.004, y, z + 0.030 - 0.048 * t - cos(y * 7.0) * 0.004)
+}
+/// Fingers closed round the staff.
+@no_alloc fn fist(m: Man, p: vec3) -> f32 {
+    let c = staff_at(m, m.hr.y)
+    let q = p - c
+    let far = lenv(q) - 0.055
+    if far > 0.02 { return far }
+    let e = m.er - m.hr
+    let back = e * (1.0 / lenv(e))
+    let r = len2(q.xz)
+    let mut d = egg(q - vec3(back.x * 0.016, 0.0, back.z * 0.016), vec3(0.017, 0.022, 0.017))
+    for i in 0u32..4u32 {
+        let y = q.y - (i.to_f32() - 1.5) * 0.0112
+        d = smin(d, len2(vec2(r - 0.0165, y)) - 0.0062, 0.0025)
+    }
+    d = smin(d, limb(q, vec3(back.x * 0.018, 0.026, back.z * 0.018), vec3(0.0 - back.x * 0.012 + 0.012, 0.030, 0.016), 0.0072, 0.0058), 0.004)
+    smin(d, limb(q, vec3(back.x * 0.020, 0.0, back.z * 0.020), back * 0.072, 0.0165, 0.0180), 0.010)
 }
 @no_alloc fn skin(m: Man, p: vec3) -> f32 {
     let u = upright(m, p)
     let h = headed(m, p)
     let mut d = face(h * (1.0 / 1.16)) * 1.16
     d = smin(d, limb(u, vec3(0.0, 0.80, -0.004), vec3(0.0, 0.900, 0.000), 0.038, 0.031), 0.018)
-    d = min(d, hand(u, m.el, m.hl))
-    d = min(d, hand(u, m.er, m.hr))
+    d = min(d, hand(u, m.el, m.hl, m.pl, m.point))
+    if m.grip { d = min(d, fist(m, p)) } else { d = min(d, hand(u, m.er, m.hr, m.pr, m.point)) }
     if m.pose == 0u32 && m.id != ANGEL && m.id != HOST {
         let s = vec3(abs(p.x) - 0.062, p.y - 0.014, p.z - 0.135)
         d = min(d, egg(s, vec3(0.026, 0.020, 0.052)))

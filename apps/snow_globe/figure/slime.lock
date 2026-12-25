@@ -14,7 +14,7 @@ dependencies = []
 name = "globe_figure"
 version = "1.0.0"
 source = "path:globe_figure"
-sha256 = "89d29aedc309e6241b241df79a5ef1025a950b92acfc4a1e951afa9065305dea"
+sha256 = "02cf5eb81c31efb31d3494d7ae27168065b791516e70c964a7c1e90abad05c64"
 dependencies = ["globe_core", "globe_form"]
 
 [[package]]

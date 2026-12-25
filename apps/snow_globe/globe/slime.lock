@@ -14,7 +14,7 @@ dependencies = []
 name = "globe_figure"
 version = "1.0.0"
 source = "path:figure"
-sha256 = "541db69fe070598b884b42734d158c97831e867ddbeb14e6b99acb0240f2944b"
+sha256 = "02cf5eb81c31efb31d3494d7ae27168065b791516e70c964a7c1e90abad05c64"
 dependencies = ["globe_core", "globe_form"]
 
 [[package]]
@@ -49,7 +49,7 @@ dependencies = ["globe_form"]
 name = "globe_shade"
 version = "1.0.0"
 source = "path:shade"
-sha256 = "98bd6a185a2c9d9337c96f87c6a551e2173b5f52bdea08c56b3564ea0f142fac"
+sha256 = "da7112c3da049b258fad576ddac3bac538865042c1c39a5e4486b1b37c4715b9"
 dependencies = ["globe_form", "globe_scene"]
 
 [[package]]
@@ -63,5 +63,5 @@ dependencies = ["globe_core", "globe_figure", "globe_form", "globe_glyph", "glob
 name = "snow_globe"
 version = "1.0.0"
 source = "path:snow_globe"
-sha256 = "92bd4dfaa81e43d3dad4c8cad6366df276ff66fd1ba7e80905c8b12aea2a6a3a"
+sha256 = "6d472f82b67862a4e3b5a96b3181199a8633cbfb10fb6d560a0fc4ab3ab7f3f2"
 dependencies = ["globe_core", "globe_figure", "globe_form", "globe_glyph", "globe_mesh", "globe_scene", "globe_shade", "globe_stage"]

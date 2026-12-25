@@ -57,6 +57,7 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
         setup(mut c, mut d, mut g.s, "BETHLEHEM")
         return
     }
+    if g.p[15] > 0.0 && g.s.made < P_FIGURES { g.s.made = P_FIGURES }
     if g.p[9] == 0.0 || g.s.made < fu(g.p[12]) { let _left = make(mut c, mut g.s, mut vb, mut ib, mut grid, mut cell, if g.p[9] > 0.0 { 4000000 } else { 6000 }) }
     if inp[9] > 0.0 || g.p[9] > 0.0 && g.s.made < fu(g.p[12]) { return }
     if w != g.s.cw || h != g.s.ch { resize(mut c, mut d, mut g.s, w, h, 1.0) }
