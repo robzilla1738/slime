@@ -2056,6 +2056,18 @@ impl<'a> LowerCtx<'a> {
         }
 
         let ret = f.ret.as_ref().map(|t| self.lower_type(t));
+        let return_from = f.from_clause.as_ref().map(|fc| {
+            fc.sources
+                .iter()
+                .map(|src| {
+                    let lid = params
+                        .iter()
+                        .find(|p| p.name == src.name)
+                        .map(|p| p.local);
+                    (src.name.clone(), lid, src.span)
+                })
+                .collect()
+        });
         let needs = f
             .needs
             .as_ref()
@@ -2083,6 +2095,7 @@ impl<'a> LowerCtx<'a> {
             impl_generics_count: impl_generics.len(),
             params,
             ret,
+            return_from,
             needs,
             owner,
             trait_id,
@@ -2234,7 +2247,24 @@ impl<'a> LowerCtx<'a> {
             TypeKind::Path(path) => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segments, path.span);
+                let res = if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && segments[0] == "mut"
+                {
+                    Resolution::Builtin(BuiltinSym::MutView)
+                } else if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && segments[0] == "view"
+                {
+                    let user_res = self.resolve_type_path(&segments, path.span);
+                    if user_res == Resolution::Error {
+                        Resolution::Builtin(BuiltinSym::View)
+                    } else {
+                        user_res
+                    }
+                } else {
+                    self.resolve_type_path(&segments, path.span)
+                };
                 let args: Vec<HirType> = path
                     .segments
                     .last()
@@ -2670,7 +2700,24 @@ impl<'a> LowerCtx<'a> {
             ExprKind::StructLit { path, fields, rest } => {
                 let segments: Vec<String> =
                     path.segments.iter().map(|s| s.ident.name.clone()).collect();
-                let res = self.resolve_type_path(&segments, path.span);
+                let res = if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && segments[0] == "mut"
+                {
+                    Resolution::Builtin(BuiltinSym::MutView)
+                } else if segments.len() == 1
+                    && path.segments[0].generics.len() == 1
+                    && segments[0] == "view"
+                {
+                    let user_res = self.resolve_type_path(&segments, path.span);
+                    if user_res == Resolution::Error {
+                        Resolution::Builtin(BuiltinSym::View)
+                    } else {
+                        user_res
+                    }
+                } else {
+                    self.resolve_type_path(&segments, path.span)
+                };
                 let lowered_fields = fields
                     .iter()
                     .map(|f| {

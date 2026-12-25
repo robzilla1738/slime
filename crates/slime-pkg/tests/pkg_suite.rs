@@ -794,3 +794,67 @@ fn manifest_parses_editions_and_defaults_to_v04() {
         .expect_err("reject non-string edition");
     assert!(non_str.contains("must be a string"), "got {non_str}");
 }
+
+#[test]
+fn package_interface_records_return_loan_bitmasks_and_from_sources() {
+    use std::collections::BTreeSet;
+    use slime_hir::{lower_module, ModuleId};
+    use slime_pkg::PackageInterface;
+    use slime_syntax::parse;
+
+    let src = r#"
+pub struct User { pub score: i32 }
+pub fn longer(a: str, b: str) -> str from a, b { a }
+pub fn edit(mut u: User) -> mut User { u }
+pub fn mixed(mut a: User, b: User) -> (mut User, view User) from a, b { (a, b) }
+pub fn static_msg() -> str { "hi" }
+"#;
+    let parsed = parse(slime_diagnostics::FileId(0), src);
+    assert!(!parsed.diagnostics.has_errors(), "{:?}", parsed.diagnostics);
+    let hir = lower_module(ModuleId(0), &parsed.module);
+    let mut public = BTreeSet::new();
+    for name in ["User", "longer", "edit", "mixed", "static_msg"] {
+        public.insert(name.to_owned());
+    }
+    let iface = PackageInterface::from_hir("views_demo", "0.1.0", &[TargetKind::Native], &hir, &public);
+    let find = |n: &str| iface.functions.iter().find(|f| f.name == n).unwrap_or_else(|| panic!("missing {n}"));
+
+    let longer = find("longer");
+    assert_eq!((longer.return_loan_mask, longer.return_loan_mut_mask), (0b11, 0));
+    assert_eq!(longer.return_from, vec!["a", "b"]);
+
+    let edit = find("edit");
+    assert_eq!((edit.return_loan_mask, edit.return_loan_mut_mask), (0, 0b1));
+    assert_eq!(edit.ret, "mut User");
+    assert_eq!(edit.return_from, vec!["u"]);
+
+    let mixed = find("mixed");
+    assert_eq!((mixed.return_loan_mask, mixed.return_loan_mut_mask), (0b10, 0b01));
+    assert_eq!(mixed.ret, "(mut User, view User)");
+    assert_eq!(mixed.return_from, vec!["a", "b"]);
+
+    let static_msg = find("static_msg");
+    assert_eq!((static_msg.return_loan_mask, static_msg.return_loan_mut_mask), (0, 0));
+    assert!(static_msg.return_from.is_empty());
+
+    let json = iface.to_json();
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import json, sys; d = json.loads(sys.stdin.read()); \
+             fs = {f['name']: f for f in d['functions']}; \
+             assert fs['longer']['return_loan_mask'] == 3 and fs['longer']['return_loan_mut_mask'] == 0 and fs['longer']['return_from'] == ['a', 'b']; \
+             assert fs['edit']['return_loan_mask'] == 0 and fs['edit']['return_loan_mut_mask'] == 1 and fs['edit']['ret'] == 'mut User'; \
+             assert fs['mixed']['return_loan_mask'] == 2 and fs['mixed']['return_loan_mut_mask'] == 1 and fs['mixed']['ret'] == '(mut User, view User)'; \
+             assert fs['static_msg']['return_loan_mask'] == 0 and fs['static_msg']['return_from'] == []",
+        )
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.as_mut().expect("stdin").write_all(json.as_bytes())?;
+            child.wait()
+        })
+        .expect("validate iface json via python3");
+    assert!(status.success(), "iface json check failed: {json}");
+}

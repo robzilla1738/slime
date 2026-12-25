@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use crate::ast::{
     ArgMode, AttrArg, Attribute, Block, CallArg, CapabilityItem, ClosureParam,
     ConstItem, ElseBranch, EnumItem, EnumPatPayload, EnumVariant, EnumVariantKind, Expr, ExprKind,
-    ExternItem, FnItem, ForBinder, GenericArg, GenericParam, ImplItem, Item, ItemKind, Literal,
+    ExternItem, FnItem, ForBinder, FromClause, GenericArg, GenericParam, ImplItem, Item, ItemKind, Literal,
     MatchArm, ModItem, Module, NeedsClause, Param, ParamMode, Path, Pattern, PatternKind, Stmt,
     StmtKind, StructBody, StructField, StructItem, StructPatField, TestItem, TraitItem, TupleField,
     TypeAliasItem, TypeExpr, TypeKind, UnaryOp, UseItem, UseSuffix, UseTree, Visibility,
@@ -222,6 +222,10 @@ impl Formatter {
             self.out.push_str(" -> ");
             self.fmt_type(ret);
         }
+        if let Some(from) = &f.from_clause {
+            self.out.push(' ');
+            self.fmt_from_clause(from);
+        }
         if let Some(needs) = &f.needs {
             self.out.push(' ');
             self.fmt_needs(needs);
@@ -311,6 +315,16 @@ impl Formatter {
         if let Some(def) = &p.default {
             self.out.push_str(" = ");
             self.fmt_expr(def, ExprCtx::Normal);
+        }
+    }
+
+    fn fmt_from_clause(&mut self, from: &FromClause) {
+        self.out.push_str("from ");
+        for (i, src) in from.sources.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(&src.name);
         }
     }
 
@@ -649,6 +663,19 @@ impl Formatter {
 
     fn fmt_type(&mut self, ty: &TypeExpr) {
         match &ty.kind {
+            TypeKind::Path(p)
+                if p.segments.len() == 1
+                    && matches!(p.segments[0].ident.name.as_str(), "view" | "mut")
+                    && p.segments[0].generics.len() == 1 =>
+            {
+                if let GenericArg::Type(inner) = &p.segments[0].generics[0] {
+                    self.out.push_str(&p.segments[0].ident.name);
+                    self.out.push(' ');
+                    self.fmt_type(inner);
+                } else {
+                    self.fmt_path(p);
+                }
+            }
             TypeKind::Path(p) => self.fmt_path(p),
             TypeKind::Tuple(elems) => {
                 self.out.push('(');

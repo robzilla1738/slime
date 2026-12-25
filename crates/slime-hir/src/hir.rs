@@ -84,6 +84,10 @@ pub enum BuiltinSym {
     Char,
     /// `str`
     Str,
+    /// Contextual read-only borrowed view `view T`.
+    View,
+    /// Contextual exclusive mutable borrowed view `mut T`.
+    MutView,
     /// `String`
     String,
 
@@ -753,6 +757,8 @@ pub struct HirFn {
     pub params: Vec<HirParam>,
     /// Explicit return type (defaults to unit `()` when omitted).
     pub ret: Option<HirType>,
+    /// Explicit contextual `from a, b` return-loan parameter bindings (`None` if omitted).
+    pub return_from: Option<Vec<(String, Option<LocalId>, Span)>>,
     /// Required capability names (`needs { Gpu, Clock }`).
     pub needs: Vec<String>,
     /// Owning struct/enum `DefId` if defined inside an `impl` block.

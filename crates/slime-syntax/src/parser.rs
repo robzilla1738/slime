@@ -5,8 +5,8 @@ use slime_diagnostics::{Diagnostic, DiagnosticBag, FileId, Span};
 use crate::ast::{
     ArgMode, AssignOp, AttrArg, AttrArgOp, Attribute, BinaryOp, Block, CallArg, CapabilityItem,
     ClosureParam, ConstItem, ElseBranch, EnumItem, EnumPatPayload, EnumVariant, EnumVariantKind,
-    Expr, ExprKind, ExternItem, FnItem, FnTypeParam, ForBinder, GenericArg, GenericParam, Ident,
-    ImplItem, Item,
+    Expr, ExprKind, ExternItem, FnItem, FnTypeParam, ForBinder, FromClause, GenericArg,
+    GenericParam, Ident, ImplItem, Item,
     ItemKind, Literal, MapEntry, MatchArm, ModItem, NeedsClause, Param, ParamMode, Path,
     PathSegment, Pattern, PatternKind, Stmt, StmtKind, StructBody, StructField, StructItem,
     StructLitField, StructPatField, TestItem, TestParam, TraitItem, TupleField, TypeAliasItem, TypeExpr,
@@ -61,6 +61,7 @@ struct FnSig {
     generics: Vec<GenericParam>,
     params: Vec<Param>,
     ret: Option<TypeExpr>,
+    from_clause: Option<FromClause>,
     needs: Option<NeedsClause>,
     where_clause: Option<WhereClause>,
 }
@@ -694,6 +695,7 @@ impl<'a> Parser<'a> {
             generics: sig.generics,
             params: sig.params,
             ret: sig.ret,
+            from_clause: sig.from_clause,
             needs: sig.needs,
             where_clause: sig.where_clause,
             body,
@@ -727,6 +729,14 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let from_clause = if ret.is_some()
+            && matches!(self.cur_kind(), TokenKind::Ident(s) if s == "from")
+        {
+            Some(self.parse_from_clause())
+        } else {
+            None
+        };
+
         let needs = if self.check(&TokenKind::Uses) {
             Some(self.parse_needs_clause())
         } else {
@@ -744,8 +754,46 @@ impl<'a> Parser<'a> {
             generics,
             params,
             ret,
+            from_clause,
             needs,
             where_clause,
+        }
+    }
+
+    fn parse_from_clause(&mut self) -> FromClause {
+        let start = self.bump().span; // contextual `from`
+        let mut sources = Vec::new();
+        loop {
+            match self.cur_kind().clone() {
+                TokenKind::SelfLower => {
+                    let tok = self.bump();
+                    sources.push(Ident::new("self", tok.span));
+                }
+                TokenKind::Ident(name) => {
+                    let tok = self.bump();
+                    sources.push(Ident::new(name, tok.span));
+                }
+                _ => {
+                    if sources.is_empty() {
+                        self.error_expected("parameter name after `from`");
+                    }
+                    break;
+                }
+            }
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if matches!(
+                self.cur_kind(),
+                TokenKind::LBrace | TokenKind::Uses | TokenKind::Where | TokenKind::Semi | TokenKind::Eof
+            ) {
+                break;
+            }
+        }
+        let end = sources.last().map_or(start, |id| id.span);
+        FromClause {
+            sources,
+            span: start.merge(end),
         }
     }
 
@@ -1572,6 +1620,39 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn starts_view_target(&self) -> bool {
+        let Some(next) = self.peek_at(1) else {
+            return false;
+        };
+        if next.has_newline_before {
+            return false;
+        }
+        matches!(
+            &next.kind,
+            TokenKind::Ident(name) if name != "from"
+        ) || matches!(
+            next.kind,
+            TokenKind::SelfUpper | TokenKind::LParen | TokenKind::LBracket | TokenKind::Fn | TokenKind::Mut
+        )
+    }
+
+    fn parse_view_type(&mut self, qualifier: &'static str) -> TypeExpr {
+        let qual_span = self.bump().span;
+        let inner = self.parse_type();
+        let span = qual_span.merge(inner.span);
+        TypeExpr {
+            kind: TypeKind::Path(Path {
+                segments: vec![PathSegment {
+                    ident: Ident::new(qualifier, qual_span),
+                    generics: vec![GenericArg::Type(inner)],
+                    span,
+                }],
+                span,
+            }),
+            span,
+        }
+    }
+
     fn parse_type(&mut self) -> TypeExpr {
         if !self.enter_recursion() {
             return TypeExpr {
@@ -1581,6 +1662,10 @@ impl<'a> Parser<'a> {
         }
         let start = self.cur_span();
         let ty = match self.cur_kind() {
+            TokenKind::Mut if self.starts_view_target() => self.parse_view_type("mut"),
+            TokenKind::Ident(s) if s == "view" && self.starts_view_target() => {
+                self.parse_view_type("view")
+            }
             TokenKind::LParen => {
                 let _ = self.bump();
                 self.delim_depth += 1;

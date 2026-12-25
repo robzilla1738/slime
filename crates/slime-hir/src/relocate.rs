@@ -81,6 +81,7 @@ impl Relocator<'_> {
             impl_generics_count: _,
             params,
             ret,
+            return_from,
             needs: _,
             owner,
             trait_id,
@@ -147,6 +148,14 @@ impl Relocator<'_> {
         if let Some(t) = ret {
             if !self.relocate_type(t) {
                 return false;
+            }
+        }
+        if let Some(sources) = return_from {
+            for (_, lid, sp) in sources {
+                if let Some(id) = lid {
+                    self.shift_local_id(id);
+                }
+                self.shift_span(sp);
             }
         }
         if let Some(b) = body {

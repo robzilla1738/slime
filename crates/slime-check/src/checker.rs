@@ -19,11 +19,14 @@ mod gpu_resources;
 mod layout_cycles;
 #[path = "linear.rs"]
 mod linear;
+#[path = "views.rs"]
+mod views;
 
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, ConstLen, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
 pub use slime_hir::{Edition, PointerWidth};
+pub use views::{infer_fn_return_loans, ReturnLoanInfo};
 
 /// Resolves declared types, including alias arguments, before concrete substitution.
 pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
@@ -784,6 +787,8 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::DiffWitness(inner) => Ty::DiffWitness(map(inner)?),
         Ty::Array(inner, len) => Ty::Array(map(inner)?, len.clone()),
         Ty::Slice(inner) => Ty::Slice(map(inner)?),
+        Ty::View(inner) => Ty::View(map(inner)?),
+        Ty::MutView(inner) => Ty::MutView(map(inner)?),
         Ty::Tuple(items) => Ty::Tuple(many(items)?),
         Ty::Range(inner) => Ty::Range(map(inner)?),
         Ty::Fn { params, ret, needs } => Ty::Fn {
@@ -919,6 +924,7 @@ struct BorrowedViewInfo {
 struct FnSigInfo {
     params: Vec<(String, ParamMode, Ty, bool /* has_default */, Option<HirExpr>)>,
     ret: Ty,
+    return_loans: views::ReturnLoanInfo,
     needs: Vec<String>,
     num_generics: usize,
     impl_generics_count: usize,
@@ -1180,11 +1186,17 @@ impl<'a> Checker<'a> {
             .map(|t| self.lower_hir_type(t))
             .unwrap_or(Ty::Unit);
         let generic_bounds = self.resolve_generic_bounds(f);
+        let mut loan_diags = Vec::new();
+        let return_loans = views::resolve_return_loans(self.hir, f, &ret, &mut loan_diags, true);
+        for d in loan_diags {
+            self.diagnostics.push(d);
+        }
         self.fn_sigs.insert(
             def_id,
             FnSigInfo {
                 params,
                 ret,
+                return_loans,
                 needs: f.needs.clone(),
                 num_generics: f.generics.len(),
                 impl_generics_count: f.impl_generics_count,
@@ -1747,6 +1759,22 @@ impl<'a> Checker<'a> {
         if !self.closure_captures.is_empty() {
             self.check_closure_var_exclusivity(&t.body);
         }
+        {
+            let mut loan_diags = Vec::new();
+            views::check_caller_loans(
+                self.hir,
+                &self.local_types,
+                &self.expr_types,
+                &self.fn_sigs,
+                &self.call_trait_ids,
+                &self.mut_access_exprs,
+                &t.body,
+                &mut loan_diags,
+            );
+            for d in loan_diags {
+                self.diagnostics.push(d);
+            }
+        }
         if self.module_has_linear {
             linear::check_test(
                 self.hir,
@@ -1916,6 +1944,22 @@ impl<'a> Checker<'a> {
         if !self.closure_captures.is_empty() {
             self.check_closure_var_exclusivity(body);
         }
+        {
+            let mut loan_diags = Vec::new();
+            views::check_caller_loans(
+                self.hir,
+                &self.local_types,
+                &self.expr_types,
+                &self.fn_sigs,
+                &self.call_trait_ids,
+                &self.mut_access_exprs,
+                body,
+                &mut loan_diags,
+            );
+            for d in loan_diags {
+                self.diagnostics.push(d);
+            }
+        }
         if self.module_has_linear {
             linear::check_fn(
                 self.hir,
@@ -2060,12 +2104,29 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if let Some(root) = self.place_root_local(target) {
+                    let root_ty = self
+                        .local_types
+                        .get(&root)
+                        .map(|t| self.tctx.resolve(t));
+                    let is_through_view = !self.is_bare_local(target);
                     if let Some(info) = self.hir.local(root) {
-                        if self.is_shared_view(target) {
+                        if is_through_view && matches!(root_ty, Some(Ty::View(_))) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot write through read-only view `{}`",
+                                    info.name
+                                ))
+                                .with_code("E0405")
+                                .with_primary(target.span, "read-only `view` cannot be mutated")
+                                .with_help(format!("use `mut {}` instead of `view`", info.name)),
+                            );
+                        } else if self.is_shared_view(target) {
                             self.diagnostics.push(Diagnostic::error("cannot write through a shared slice")
                                 .with_code("E0405").with_primary(target.span, "read-only view")
                                 .with_help("use split_at_mut to obtain disjoint mutable views"));
-                        } else if !info.is_mut {
+                        } else if !info.is_mut
+                            && !(is_through_view && matches!(root_ty, Some(Ty::MutView(_))))
+                        {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot mutate immutable binding `{}`",
@@ -3101,15 +3162,36 @@ impl<'a> Checker<'a> {
     fn check_field_access(&mut self, base: &HirExpr, field: &str, field_span: Span) -> Ty {
         let base_ty = self.check_expr(base, None);
         let resolved = self.tctx.resolve(&base_ty);
+        let (resolved, view_mutability) = match resolved {
+            Ty::View(inner) => (self.tctx.resolve(&inner), Some(false)),
+            Ty::MutView(inner) => (self.tctx.resolve(&inner), Some(true)),
+            other => (other, None),
+        };
         match resolved {
             Ty::Named(def_id, type_args) => {
                 if let Some(s) = self.hir.structs.get(&def_id) {
                     if let Some(f) = s.fields.iter().find(|f| f.name == field) {
                         let raw = self.lower_hir_type(&f.ty);
-                        return if type_args.is_empty() {
+                        let field_ty = if type_args.is_empty() {
                             raw
                         } else {
                             subst_ty(&raw, &type_args)
+                        };
+                        return match view_mutability {
+                            Some(is_mut)
+                                if !self.tctx.zonk(&field_ty, true).is_copy(self.hir)
+                                    && !matches!(
+                                        field_ty,
+                                        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_)
+                                    ) =>
+                            {
+                                if is_mut {
+                                    Ty::MutView(Box::new(field_ty))
+                                } else {
+                                    Ty::View(Box::new(field_ty))
+                                }
+                            }
+                            _ => field_ty,
                         };
                     }
                     self.diagnostics.push(
@@ -3482,15 +3564,23 @@ impl<'a> Checker<'a> {
                     _ => &arg.value,
                 };
                 if let Some(root) = self.place_root_local(borrowed) {
+                    let root_ty = self
+                        .local_types
+                        .get(&root)
+                        .map(|t| self.tctx.resolve(t));
                     if let Some(linfo) = self.hir.local(root) {
-                        if !linfo.is_mut || self.is_shared_view(borrowed) {
+                        let is_read_view = matches!(root_ty, Some(Ty::View(_)));
+                        let is_mut_view = matches!(root_ty, Some(Ty::MutView(_)));
+                        if is_read_view || self.is_shared_view(borrowed) || (!linfo.is_mut && !is_mut_view) {
+                            let msg = if is_read_view {
+                                format!("cannot pass read-only view `{}` as `mut`", linfo.name)
+                            } else {
+                                format!("cannot pass immutable binding `{}` as `mut`", linfo.name)
+                            };
                             self.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot pass immutable binding `{}` as `mut`",
-                                    linfo.name
-                                ))
-                                .with_code("E0405")
-                                .with_primary(arg.span, "binding is not mutable"),
+                                Diagnostic::error(msg)
+                                    .with_code("E0405")
+                                    .with_primary(arg.span, "binding is not mutable"),
                             );
                         }
                     }
@@ -4142,8 +4232,20 @@ impl<'a> Checker<'a> {
             return Ty::Error;
         }
 
-        // User-defined inherent and trait methods on structs/enums (including generic containers!).
-        if let Ty::Named(def_id, ref recv_args) = resolved {
+        // User-defined inherent and trait methods on structs/enums (including views & generic containers!).
+        let (recv_named, recv_view_mut) = match &resolved {
+            Ty::Named(def_id, recv_args) => (Some((*def_id, recv_args.clone())), None),
+            Ty::View(inner) => match self.tctx.resolve(inner) {
+                Ty::Named(def_id, recv_args) => (Some((def_id, recv_args)), Some(false)),
+                _ => (None, None),
+            },
+            Ty::MutView(inner) => match self.tctx.resolve(inner) {
+                Ty::Named(def_id, recv_args) => (Some((def_id, recv_args)), Some(true)),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        if let Some((def_id, recv_args)) = recv_named {
             let resolved_mid = if let Some(&mid) =
                 self.hir.inherent_methods.get(&(def_id, method.to_owned()))
             {
@@ -4166,11 +4268,32 @@ impl<'a> Checker<'a> {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                     self.record_call_edge(mid);
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
+                        if recv_view_mut == Some(false) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot call `mut self` method `{method}` on a read-only `view`"
+                                ))
+                                .with_code("E0405")
+                                .with_primary(call_span, "receiver is a read-only `view`")
+                                .with_help("use `mut` instead of `view` for the receiver"),
+                            );
+                        }
+                        self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
                         if let Some(root) = self.place_root_local(base) {
                             self.invalidate_borrowed_views(root, call_span);
                         }
                     } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+                        if recv_view_mut.is_some() {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot call `take self` method `{method}` on a borrowed view"
+                                ))
+                                .with_code("E0405")
+                                .with_primary(call_span, "cannot move out of a borrowed view")
+                                .with_help("pass an owned value or use a read/`mut` method"),
+                            );
+                        }
                         self.mark_moved_if_non_copy(base, &resolved);
                     }
                     self.require_capabilities(&sig.needs, call_span);
@@ -6288,6 +6411,45 @@ impl<'a> Checker<'a> {
                     .with_primary(expr.span, "view derived from temporary row borrow"),
             );
             return;
+        }
+        let fn_ret_ty = self
+            .cur_ret_ty
+            .clone()
+            .map(|t| self.tctx.zonk(&t, true))
+            .unwrap_or_else(|| self.tctx.zonk(ret_ty, true));
+        if (views::uses_t05_view_rules(&fn_ret_ty)
+            || matches!(fn_ret_ty, Ty::Str | Ty::Slice(_)))
+            && !matches!(fn_ret_ty, Ty::ColumnsView { .. })
+        {
+            if let Some(fid) = self.current_fn_id {
+                if let (Some(f), Some(sig)) = (self.hir.fns.get(&fid), self.fn_sigs.get(&fid)) {
+                    let bviews: HashMap<LocalId, Vec<LocalId>> = self
+                        .borrowed_views
+                        .iter()
+                        .map(|(&k, v)| (k, v.owners.clone()))
+                        .collect();
+                    let mut view_diags = Vec::new();
+                    views::check_return_view_expr(
+                        self.hir,
+                        &f.name,
+                        &f.params,
+                        sig.return_loans,
+                        f.return_from.is_some(),
+                        expr,
+                        &fn_ret_ty,
+                        &self.expr_types,
+                        &self.local_types,
+                        &self.fn_sigs,
+                        &self.call_trait_ids,
+                        &bviews,
+                        &mut view_diags,
+                    );
+                    for d in view_diags {
+                        self.diagnostics.push(d);
+                    }
+                    return;
+                }
+            }
         }
         if matches!(resolved, Ty::Slice(_)) {
             if matches!(self.expr_types.get(&expr.id), Some(Ty::Array(..) | Ty::VecList(_))) {
