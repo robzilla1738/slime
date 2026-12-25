@@ -229,12 +229,7 @@ fn c_record_entry(
             ));
             private.push("void *".into());
             args.push("output".into());
-            let value = if matches!(f.ret, AbiType::Array(..)) {
-                "result.data"
-            } else {
-                "result"
-            };
-            finish = decode.transfer(&f.ret, &func.ret_ty, value, "output")?;
+            finish = decode.transfer(&f.ret, &func.ret_ty, "result", "output")?;
         } else {
             private.push(format!("{ret} *"));
             args.push("&result".to_owned());
@@ -247,7 +242,8 @@ fn c_record_entry(
     }
     for (i, p) in f.params.iter().enumerate() {
         let ty = spelling(&p.ty);
-        let mode = &func.param_locals()[i].ty;
+        let param = &func.param_locals()[i];
+        let mode = &param.ty;
         let pointer = match mode {
             Type::Ref { mutable: false, .. } if !p.ty.is_fat_ptr() => format!("const {ty} *"),
             Type::Ref { .. } if !p.ty.is_fat_ptr() => format!("{ty} *"),
@@ -255,15 +251,15 @@ fn c_record_entry(
             _ => ty.clone(),
         };
         params.push(format!("{pointer} a{i}"));
-        if needs_conversion(api, &p.ty) {
+        // A borrowed narrow array already has the packed element stride
+        // recorded by lowering. Only a by-value array uses widened carriers.
+        let packed_borrow = matches!(mode, Type::Ref { .. })
+            && matches!(p.ty, AbiType::Array(..))
+            && func.narrow_views.contains_key(&param.id);
+        if !packed_borrow && needs_conversion(api, &p.ty) {
             let (value, repr, mutable) = match mode {
                 Type::Ref { inner, mutable } => (format!("(*a{i})"), inner.as_ref(), *mutable),
                 _ => (format!("a{i}"), mode, false),
-            };
-            let value = if matches!(p.ty, AbiType::Array(..)) {
-                format!("{value}.data")
-            } else {
-                value
             };
             let bytes = format!("buf{i}");
             body.push_str(&format!(

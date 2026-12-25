@@ -382,10 +382,10 @@ int main(int argc, char **argv) {
             vec!["bad", "slice", "field", "bool"],
         ] {
             let invalid = Command::new(dir.join("client"))
-                .args(arguments)
+                .args(&arguments)
                 .status()
                 .expect("run invalid bool record caller");
-            assert_eq!(invalid.code(), Some(13));
+            assert_eq!(invalid.code(), Some(13), "{arguments:?}");
         }
     }
 }
@@ -409,6 +409,22 @@ fn c_fixed_arrays_preserve_width_and_value_semantics() {
 @export pub fn reverse_words(a: [u32; 3]) -> [u32; 3] {
     [a[2usize], a[1usize], a[0usize]]
 }
+@export pub fn mutate(mut x: [i16; 3], y: [u8; 4]) -> i16 {
+    x[1] = x[0]
+    if y[2] == 253u8 { x[2] } else { 0i16 }
+}
+@export pub fn swap_ends(mut x: [u8; 3]) {
+    let t = x[0]
+    x[0] = x[2]
+    x[2] = t
+}
+@export pub fn middle(x: Option<[u8; 3]>) -> u8 {
+    match x { .Some(a) => a[1], .None => 0u8 }
+}
+@export pub fn keep(x: Option<[u8; 3]>) -> Option<[u8; 3]> { x }
+@copy pub struct Row { pub flags: [bool; 2], pub values: [i16; 3] }
+@export pub fn keep_row(x: Row) -> Row { x }
+@export pub fn keep_matrix(x: [[u8; 2]; 2]) -> [[u8; 2]; 2] { x }
 "#,
     )
     .expect("write array exports");
@@ -429,6 +445,32 @@ int main(void) {
     SlimeArray_3_U32 reversed_words = reverse_words(words);
     assert(reversed_words.data[0] == 30 && reversed_words.data[1] == 20);
     assert(reversed_words.data[2] == 10 && words.data[0] == 10);
+
+    struct { uint16_t before; SlimeArray_3_I16 values; uint16_t after; } s =
+        {777, {{-32768, 0, 32767}}, 999};
+    SlimeArray_4_U8 arg = {{1, 2, 253, 255}};
+    assert(mutate(&s.values, arg) == 32767);
+    assert(s.values.data[0] == -32768 && s.values.data[1] == -32768 && s.values.data[2] == 32767);
+    assert(s.before == 777 && s.after == 999);
+
+    SlimeOption_Array_3_U8 opt = {1, {{1, 253, 255}}};
+    swap_ends(&opt.value);
+    assert(opt.value.data[0] == 255 && opt.value.data[1] == 253 && opt.value.data[2] == 1);
+    assert(middle(opt) == 253);
+    SlimeOption_Array_3_U8 back = keep(opt);
+    assert(back.is_some == 1 && back.value.data[0] == 255 && back.value.data[2] == 1);
+    opt.is_some = 0;
+    assert(middle(opt) == 0 && keep(opt).is_some == 0);
+
+    Row row = {{0, 1}, {-1, -32768, 32767}};
+    Row same = keep_row(row);
+    assert(same.flags[0] == 0 && same.flags[1] == 1);
+    assert(same.values[0] == -1 && same.values[1] == -32768 && same.values[2] == 32767);
+
+    SlimeArray_2_Array_2_U8 matrix = {{{{1, 2}}, {{3, 255}}}};
+    SlimeArray_2_Array_2_U8 result = keep_matrix(matrix);
+    assert(result.data[0].data[0] == 1 && result.data[0].data[1] == 2);
+    assert(result.data[1].data[0] == 3 && result.data[1].data[1] == 255);
     return 0;
 }
 "#,

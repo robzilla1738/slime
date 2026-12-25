@@ -22,6 +22,14 @@ pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
     }
 }
 
+// c_emit declares arrays in user structs as C arrays at every dimension.
+// Function values, tagged payloads and tuple slots use SlimeArray wrappers.
+#[derive(Clone, Copy)]
+enum ArrayLayout {
+    Inline,
+    Wrapper,
+}
+
 pub struct Conversion<'a> {
     pub api: &'a ExportModule,
     pub mir: &'a Module,
@@ -37,7 +45,7 @@ impl Conversion<'_> {
         bytes: &str,
     ) -> Result<String, String> {
         let mut out = String::new();
-        self.write(&mut out, abi, ty, value, bytes)?;
+        self.write(&mut out, abi, ty, value, bytes, ArrayLayout::Wrapper)?;
         Ok(out)
     }
 
@@ -48,6 +56,7 @@ impl Conversion<'_> {
         ty: &Type,
         value: &str,
         bytes: &str,
+        arrays: ArrayLayout,
     ) -> Result<(), String> {
         let layout = |t| llvm_type_size_align(self.mir, t, Target::Native);
         match (abi, ty) {
@@ -99,6 +108,7 @@ impl Conversion<'_> {
                                     ty,
                                     &format!("{value}.payload.{}", v.name),
                                     &format!("{bytes} + 8"),
+                                    ArrayLayout::Wrapper,
                                 )?;
                             }
                             None
@@ -114,6 +124,7 @@ impl Conversion<'_> {
                                 inner,
                                 &format!("{value}.{path}"),
                                 &format!("{bytes} + 8"),
+                                ArrayLayout::Wrapper,
                             )?;
                         }
                     }
@@ -134,7 +145,7 @@ impl Conversion<'_> {
                     if bits.is_some() {
                         self.copy(out, &src, &dst, size);
                     } else {
-                        self.write(out, &f.ty, &field.ty, &src, &dst)?;
+                        self.write(out, &f.ty, &field.ty, &src, &dst, ArrayLayout::Inline)?;
                     }
                     offset += size;
                 }
@@ -150,11 +161,16 @@ impl Conversion<'_> {
                         t,
                         &format!("{value}._{i}"),
                         &format!("{bytes} + {offset}"),
+                        ArrayLayout::Wrapper,
                     )?;
                     offset += size;
                 }
             }
             (Abi::Array(inner, n), Type::Array(t, _)) => {
+                let data = match arrays {
+                    ArrayLayout::Inline => "",
+                    ArrayLayout::Wrapper => ".data",
+                };
                 let stride = layout(t).0;
                 let index = format!("i{}", value.len());
                 let _ = writeln!(out, "for (size_t {index}=0; {index}<{n}; ++{index}) {{");
@@ -162,8 +178,9 @@ impl Conversion<'_> {
                     out,
                     inner,
                     t,
-                    &format!("{value}[{index}]"),
+                    &format!("{value}{data}[{index}]"),
                     &format!("{bytes} + {index} * {stride}"),
+                    arrays,
                 )?;
                 out.push_str("}\n");
             }
