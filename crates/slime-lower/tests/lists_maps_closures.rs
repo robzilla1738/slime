@@ -429,9 +429,9 @@ pub fn run() -> i32 {
             "E0401",
         ),
         (
-            "vec get non-copy",
-            "struct P { name: String, age: i32 }\nfn f(v: Vec<P>) { let _ = v.get(0usize) }",
-            "E0401",
+            "vec get non-copy escapes mutation",
+            "struct P { name: String, age: i32 }\nfn f(mut v: Vec<P>) { let r = v.get(0usize); v.push(P { name: String.from(\"x\"), age: 1 }); let _ = r }",
+            "E0404",
         ),
         (
             "escaping as_str view",
@@ -549,10 +549,14 @@ pub fn run() -> i32 {
     let codes = check_error_codes(
         r#"
 struct P { name: String, age: i32 }
-fn bad(m: Map<String, P>) { let _ = m.get("a") }
+fn bad(mut m: Map<String, P>) {
+    let r = m.get("a")
+    m.insert("b", P { name: String.from("b"), age: 2 })
+    let _ = r
+}
 "#,
     );
-    assert!(codes.iter().any(|c| c == "E0401"), "expected E0401 for Map<String, P>.get, got {codes:?}");
+    assert!(codes.iter().any(|c| c == "E0404"), "expected E0404 for mutating Map while Option<view P> is live, got {codes:?}");
 }
 
 #[test]

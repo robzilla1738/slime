@@ -161,6 +161,7 @@ impl Buffer {
         Ok(grew)
     }
 
+    #[cfg(test)]
     pub(super) fn pop(
         &mut self,
         h: HandleValue,
@@ -181,29 +182,69 @@ impl Buffer {
         Ok(())
     }
 
-    pub(super) fn from_host(
+    pub(super) fn remove(
+        &mut self,
+        h: HandleValue,
+        out: *mut u8,
+        shadow: &mut ShadowVerifier,
+        swap: bool,
+    ) -> Result<(), TrapCode> {
+        if h.table_id != self.table_id {
+            return Err(TrapCode::WrongTable);
+        }
+        if h.gen != 1 || h.slot >= self.len {
+            return Err(TrapCode::StaleHandle);
+        }
+        let idx = h.slot as usize;
+        let last = (self.len - 1) as usize;
+        if idx != last {
+            let stride = self.stride;
+            let bytes = self.data.as_bytes_mut();
+            if swap {
+                bytes.copy_within(last * stride..(last + 1) * stride, idx * stride);
+            } else {
+                bytes.copy_within((idx + 1) * stride..self.len as usize * stride, idx * stride);
+            }
+        }
+        self.len -= 1;
+        self.sync_shadow_len(shadow);
+        if !out.is_null() && !write_raw_u8(out, 1) {
+            return Err(TrapCode::Panic);
+        }
+        Ok(())
+    }
+
+    pub(super) fn from_host_with_cols(
         module: &Module,
         t: &TableInstance,
         elem: Type,
         shadow: &mut ShadowVerifier,
+        reg_table: &mut dyn FnMut(&TableInstance) -> Result<u64, TrapCode>,
+        reg_cols: &mut dyn FnMut(&Type, &slime_vm::ColumnsInstance) -> Result<u64, TrapCode>,
     ) -> Result<Self, TrapCode> {
         let mut buffer = Self::new(module, t.table_id, elem, t.len(), shadow)?;
         buffer.len = t.len();
         for i in 0..t.len() {
             let range = buffer.range(i, buffer.stride as u32)?;
-            marshal_value(
+            marshal_value_with_cols(
                 module,
                 &buffer.elem,
                 &t.get_at(i)?,
                 &mut buffer.data.as_bytes_mut()[range],
-                &mut |_| Err(TrapCode::Panic),
+                &mut |nt| reg_table(nt),
+                &mut |et, nc| reg_cols(et, nc),
             )?;
         }
         buffer.sync_shadow_len(shadow);
         Ok(buffer)
     }
 
-    pub(super) fn to_host(&self, module: &Module) -> Result<TableInstance, TrapCode> {
+    pub(super) fn to_host_with_cols(
+        &self,
+        module: &Module,
+        get_table: &dyn Fn(u64) -> Option<TableInstance>,
+        get_cols: &dyn Fn(u64) -> Option<slime_vm::ColumnsInstance>,
+    ) -> Result<TableInstance, TrapCode> {
         let mut t = TableInstance::new(
             self.table_id,
             None,
@@ -212,11 +253,91 @@ impl Buffer {
         );
         for i in 0..self.len {
             let range = self.range(i, self.stride as u32)?;
-            let v = unmarshal_value(module, &self.elem, &self.data.as_bytes()[range], &|_| None)?;
+            let v = unmarshal_value_with_cols(
+                module,
+                &self.elem,
+                &self.data.as_bytes()[range],
+                &|id| get_table(id),
+                &|id| get_cols(id),
+            )?;
             t.insert(v)?;
         }
         Ok(t)
     }
+}
+
+pub(super) fn fetch_table_with_cols(
+    module: &Module,
+    id: u64,
+    buffers: &HashMap<u64, Buffer>,
+    tables: &HashMap<u64, HostTable>,
+    columns: &HashMap<u64, HostColumns>,
+) -> Option<TableInstance> {
+    if let Some(buf) = buffers.get(&id) {
+        return buf
+            .to_host_with_cols(
+                module,
+                &|nid| fetch_table_with_cols(module, nid, buffers, tables, columns),
+                &|cid| columns.get(&cid).map(|c| c.instance.clone()),
+            )
+            .ok();
+    }
+    tables.get(&id).map(|t| t.instance.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_buffer_tree(
+    module: &Module,
+    id: u64,
+    tbl: TableInstance,
+    elem_ty: Type,
+    next_table_handle: &mut u64,
+    next_columns_handle: &mut u64,
+    buffers: &mut HashMap<u64, Buffer>,
+    tables: &mut HashMap<u64, HostTable>,
+    columns: &mut HashMap<u64, HostColumns>,
+    shadow: &mut ShadowVerifier,
+) -> Result<(), TrapCode> {
+    let mut pending = vec![(id, tbl, elem_ty)];
+    while let Some((cur_id, cur_tbl, cur_ty)) = pending.pop() {
+        if is_buffer(module, cur_tbl.table_id) {
+            let mut new_nested = Vec::new();
+            let mut new_cols = Vec::new();
+            let buf = Buffer::from_host_with_cols(
+                module,
+                &cur_tbl,
+                cur_ty,
+                shadow,
+                &mut |nt| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(module, nt.table_id)?;
+                    let nid = *next_table_handle;
+                    *next_table_handle += 1;
+                    new_nested.push((nid, nt.clone(), nt_ty));
+                    Ok(nid)
+                },
+                &mut |et, c| {
+                    let cid = *next_columns_handle;
+                    *next_columns_handle += 1;
+                    new_cols.push((cid, c.clone(), et.clone()));
+                    Ok(cid)
+                },
+            )?;
+            buffers.insert(cur_id, buf);
+            for (cid, nc, n_et) in new_cols {
+                columns.insert(cid, HostColumns::new(module, nc, n_et));
+            }
+            pending.extend(new_nested);
+        } else {
+            tables.insert(
+                cur_id,
+                HostTable {
+                    instance: cur_tbl,
+                    elem_ty: cur_ty,
+                },
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn is_buffer(module: &Module, table_id: u32) -> bool {

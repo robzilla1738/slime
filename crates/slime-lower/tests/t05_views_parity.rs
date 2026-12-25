@@ -474,4 +474,24 @@ fn mir_verifier_rejects_local_borrow_and_undeclared_loan_return() {
     });
     let e3 = verify_module(&m3).expect_err("expected E_BORROW_ESCAPE for user enum ref payload");
     assert!(e3.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "{e3:?}");
+
+    // Case 4: mutable param ref returned when parameter is only in `return_loan_shared_mask`.
+    let mut_ref_i32 = Type::Ref {
+        mutable: true,
+        inner: Box::new(Type::I32),
+    };
+    let mut m4 = Module::new("shared_mask_mut_return");
+    let mut f4 = Function::new("bad_mut_mask", mut_ref_i32.clone(), span);
+    f4.return_loan_shared_mask = 1;
+    f4.return_loan_mut_mask = 0;
+    let p4 = f4.add_param("p", mut_ref_i32, false, span);
+    let bb4 = f4.add_block();
+    f4.block_mut(bb4).set_term(Terminator::Return {
+        value: Operand::Copy(Place::local(p4)),
+        span,
+    });
+    f4.entry_block = BlockId(0);
+    m4.add_function(f4);
+    let e4 = verify_module(&m4).expect_err("expected E_BORROW_ESCAPE for mut return on shared mask");
+    assert!(e4.iter().any(|d| d.code == "E_BORROW_ESCAPE"), "{e4:?}");
 }

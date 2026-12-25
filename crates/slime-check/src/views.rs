@@ -73,7 +73,7 @@ pub fn infer_fn_return_loans(hir: &slime_hir::HirModule, f: &HirFn) -> ReturnLoa
 /// True when `ty` is or contains any borrowed view (`str`, `[T]`, `view T`, `mut T`, `columns` view).
 pub(crate) fn contains_return_view(ty: &Ty) -> bool {
     match ty {
-        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } => true,
+        Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::MutView(_) | Ty::ColumnsView { .. } | Ty::MapEntry(..) => true,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_return_view),
         Ty::Array(t, _)
         | Ty::Option(t)
@@ -89,7 +89,7 @@ pub(crate) fn contains_return_view(ty: &Ty) -> bool {
 /// True when `ty` is or contains an exclusive mutable view (`mut T`).
 pub(crate) fn contains_mut_view(ty: &Ty) -> bool {
     match ty {
-        Ty::MutView(_) => true,
+        Ty::MutView(_) | Ty::MapEntry(..) => true,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_mut_view),
         Ty::Array(t, _)
         | Ty::Option(t)
@@ -106,7 +106,7 @@ pub(crate) fn contains_mut_view(ty: &Ty) -> bool {
 
 fn all_views_are_mut(ty: &Ty) -> bool {
     match ty {
-        Ty::MutView(_) => true,
+        Ty::MutView(_) | Ty::MapEntry(..) => true,
         Ty::Str | Ty::Slice(_) | Ty::View(_) | Ty::ColumnsView { .. } => false,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields
             .iter()
@@ -684,7 +684,7 @@ fn check_mut_return_slots(
                 } else {
                     match &root_ty {
                         Ty::View(_) => false,
-                        Ty::MutView(_) => true,
+                        Ty::MutView(_) | Ty::MapEntry(..) => true,
                         _ => hir.local(root).is_some_and(|l| l.is_mut),
                     }
                 };
@@ -859,6 +859,10 @@ fn collect_expr_view_origins(
                     return;
                 }
             }
+            if collection_return_loan(expr_types, base, method, expr_types.get(&expr.id)).is_some() {
+                collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
+                return;
+            }
             collect_expr_view_origins(hir, base, None, expr_types, fn_sigs, call_trait_ids, borrowed_views, out, temps);
             for arg in args {
                 if expr_types.get(&arg.value.id).map_or(true, contains_return_view) {
@@ -886,6 +890,31 @@ fn collect_expr_view_origins(
     }
 }
 
+pub(super) fn collection_return_loan(
+    expr_types: &crate::checker::HirIdMap<Ty>,
+    base: &HirExpr,
+    method: &str,
+    ret_ty: Option<&Ty>,
+) -> Option<bool> {
+    let base_ty = match expr_types.get(&base.id)? {
+        Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+        other => other,
+    };
+    let ret_has_view = ret_ty.is_some_and(contains_return_view);
+    match (base_ty, method) {
+        (Ty::VecList(_), "get_mut" | "first_mut" | "last_mut")
+        | (Ty::Map(..), "get_mut" | "entry")
+        | (Ty::MapEntry(..), "or_insert" | "or_insert_with") => Some(true),
+        (Ty::VecList(_), "get" | "first" | "last" | "find")
+        | (Ty::Map(..), "get")
+            if ret_has_view =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn resolve_method_def(
     hir: &slime_hir::HirModule,
     base: &HirExpr,
@@ -894,7 +923,10 @@ pub(super) fn resolve_method_def(
     expr_types: &crate::checker::HirIdMap<Ty>,
     call_trait_ids: &crate::checker::HirIdMap<DefId>,
 ) -> Option<DefId> {
-    let base_ty = expr_types.get(&base.id)?;
+    let base_ty = match expr_types.get(&base.id)? {
+        Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+        other => other,
+    };
     let owner = match base_ty {
         Ty::Named(did, _) => Some(*did),
         Ty::View(inner) | Ty::MutView(inner) => match inner.as_ref() {
@@ -1064,8 +1096,16 @@ impl<'a> LoanAnalyzer<'a> {
                     }
                 }
             }
+            HirExprKind::Index { base, index } => {
+                if matches!(index.kind, HirExprKind::Range { .. })
+                    && matches!(self.expr_types.get(&base.id), Some(Ty::String))
+                {
+                    self.add_place_loan(base, false, expr.span, out);
+                } else {
+                    self.collect_expr_loans(base, out);
+                }
+            }
             HirExprKind::Field { base, .. }
-            | HirExprKind::Index { base, .. }
             | HirExprKind::Try(base)
             | HirExprKind::TypeApply { expr: base, .. } => {
                 self.collect_expr_loans(base, out);
@@ -1164,6 +1204,17 @@ impl<'a> LoanAnalyzer<'a> {
                                 }
                             }
                         }
+                    }
+                } else if let Some(is_mut) = collection_return_loan(
+                    self.expr_types,
+                    base,
+                    method,
+                    self.expr_types.get(&expr.id),
+                ) {
+                    if matches!(self.expr_types.get(&base.id), Some(Ty::MapEntry(..))) {
+                        self.collect_expr_loans(base, out);
+                    } else {
+                        self.add_place_loan(base, is_mut, expr.span, out);
                     }
                 }
             }

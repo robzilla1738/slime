@@ -5,7 +5,7 @@
 
 #[path = "buffer.rs"]
 mod buffer;
-use buffer::{Buffer, is_buffer, rt_buffer_view};
+use buffer::{Buffer, fetch_table_with_cols, insert_buffer_tree, is_buffer, rt_buffer_view};
 #[path = "columns.rs"]
 mod columns;
 use columns::HostColumns;
@@ -16,7 +16,7 @@ use slime_mir::{pack_pair_u32, BlockId, FuncId, Module, Span, TrapCode, TrapOper
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
-    array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi, unmarshal_value,
+    array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi,
     unmarshal_value_with_cols, write_default_bytes,
 };
 use crate::shadow::{
@@ -284,8 +284,22 @@ impl JitHostState {
         let id = self.next_table_handle;
         self.next_table_handle += 1;
         if is_buffer(&self.module, tbl.table_id) {
-            self.buffers
-                .insert(id, Buffer::from_host(&self.module, tbl, elem_ty, &mut self.shadow)?);
+            let mut next_tbl = self.next_table_handle;
+            let mut next_col = self.next_columns_handle;
+            insert_buffer_tree(
+                &self.module,
+                id,
+                tbl.clone(),
+                elem_ty,
+                &mut next_tbl,
+                &mut next_col,
+                &mut self.buffers,
+                &mut self.tables,
+                &mut self.columns,
+                &mut self.shadow,
+            )?;
+            self.next_table_handle = next_tbl;
+            self.next_columns_handle = next_col;
             return Ok(id);
         }
         self.tables.insert(
@@ -309,23 +323,30 @@ impl JitHostState {
         next_columns_handle: u64,
         new_cols: Vec<(u64, slime_vm::ColumnsInstance, Type)>,
     ) -> Result<(), TrapCode> {
-        let mut built_buffers = Vec::new();
-        let mut built_tables = Vec::new();
+        let mut next_tbl = next_table_handle;
+        let mut next_col = next_columns_handle;
+        let mut built_buffers = HashMap::new();
+        let mut built_tables = HashMap::new();
+        let mut built_cols = HashMap::new();
         for (nid, nt, nt_ty) in new_tables {
-            if is_buffer(&self.module, nt.table_id) {
-                built_buffers.push((nid, Buffer::from_host(&self.module, &nt, nt_ty, &mut self.shadow)?));
-            } else {
-                built_tables.push((nid, HostTable { instance: nt, elem_ty: nt_ty }));
-            }
+            insert_buffer_tree(
+                &self.module,
+                nid,
+                nt,
+                nt_ty,
+                &mut next_tbl,
+                &mut next_col,
+                &mut built_buffers,
+                &mut built_tables,
+                &mut built_cols,
+                &mut self.shadow,
+            )?;
         }
-        self.next_table_handle = next_table_handle;
-        for (nid, buf) in built_buffers {
-            self.buffers.insert(nid, buf);
-        }
-        for (nid, tbl) in built_tables {
-            self.tables.insert(nid, tbl);
-        }
-        self.next_columns_handle = next_columns_handle;
+        self.next_table_handle = next_tbl;
+        self.buffers.extend(built_buffers);
+        self.tables.extend(built_tables);
+        self.next_columns_handle = next_col;
+        self.columns.extend(built_cols);
         for (cid, nc, n_et) in new_cols {
             self.columns.insert(cid, HostColumns::new(&self.module, nc, n_et));
         }
@@ -346,10 +367,7 @@ impl JitHostState {
 
     /// Clones a `TableInstance` out by opaque handle (for marshalling return values).
     pub fn fetch_table(&self, id: u64) -> Option<TableInstance> {
-        if let Some(buf) = self.buffers.get(&id) {
-            return buf.to_host(&self.module).ok();
-        }
-        self.tables.get(&id).map(|t| t.instance.clone())
+        fetch_table_with_cols(&self.module, id, &self.buffers, &self.tables, &self.columns)
     }
 
     /// Registers an external `ColumnsInstance` under a fresh opaque handle.
@@ -412,22 +430,22 @@ impl JitHostState {
             },
         )?;
         self.next_table_handle = next_tbl;
+        self.next_columns_handle = next_col;
         for (id, tbl, elem_ty) in new_tables {
-            if is_buffer(module, tbl.table_id) {
-                self.buffers
-                    .insert(id, Buffer::from_host(module, &tbl, elem_ty, &mut self.shadow)?);
-            } else {
-                self.tables.insert(
-                    id,
-                    HostTable {
-                        instance: tbl,
-                        elem_ty,
-                    },
-                );
-            }
+            insert_buffer_tree(
+                module,
+                id,
+                tbl,
+                elem_ty,
+                &mut self.next_table_handle,
+                &mut self.next_columns_handle,
+                &mut self.buffers,
+                &mut self.tables,
+                &mut self.columns,
+                &mut self.shadow,
+            )?;
             arg_table_ids.push(id);
         }
-        self.next_columns_handle = next_col;
         for (id, cols, elem_ty) in new_cols {
             self.columns
                 .insert(id, HostColumns::new(module, cols, elem_ty));
@@ -1657,6 +1675,9 @@ extern "C" fn rt_table_remove(
         return err_code(TrapCode::Panic);
     };
     with_host_mut(ctx, |host| {
+        if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
+            return buf.remove(h, out_bool, &mut host.shadow, false).map_or_else(err_code, |()| ok());
+        }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
         }
@@ -1707,7 +1728,7 @@ extern "C" fn rt_table_swap_remove(
     };
     with_host_mut(ctx, |host| {
         if let Some(buf) = host.buffers.get_mut(&tbl_handle) {
-            return buf.pop(h, out_bool, &mut host.shadow).map_or_else(err_code, |()| ok());
+            return buf.remove(h, out_bool, &mut host.shadow, true).map_or_else(err_code, |()| ok());
         }
         if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
             return err_code(code);
@@ -1897,15 +1918,21 @@ extern "C" fn rt_table_retain_mut(
                     },
                 )?;
                 host.next_table_handle = next_id;
-                for (nid, nt, nt_ty) in new_nested {
-                    if is_buffer(&module, nt.table_id) {
-                        host.buffers
-                            .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
-                    } else {
-                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                    }
-                }
                 host.next_columns_handle = next_col_id;
+                for (nid, nt, nt_ty) in new_nested {
+                    insert_buffer_tree(
+                        &module,
+                        nid,
+                        nt,
+                        nt_ty,
+                        &mut host.next_table_handle,
+                        &mut host.next_columns_handle,
+                        &mut host.buffers,
+                        &mut host.tables,
+                        &mut host.columns,
+                        &mut host.shadow,
+                    )?;
+                }
                 for (cid, nc, n_et) in new_nested_cols {
                     host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
                 }
@@ -2057,15 +2084,21 @@ extern "C" fn rt_table_pair_mut(
             marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
             marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
             host.next_table_handle = next_id;
-            for (nid, nt, nt_ty) in new_nested {
-                if is_buffer(&module, nt.table_id) {
-                    host.buffers
-                        .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
-                } else {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                }
-            }
             host.next_columns_handle = next_col_id;
+            for (nid, nt, nt_ty) in new_nested {
+                insert_buffer_tree(
+                    &module,
+                    nid,
+                    nt,
+                    nt_ty,
+                    &mut host.next_table_handle,
+                    &mut host.next_columns_handle,
+                    &mut host.buffers,
+                    &mut host.tables,
+                    &mut host.columns,
+                    &mut host.shadow,
+                )?;
+            }
             for (cid, nc, n_et) in new_nested_cols {
                 host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
             }
@@ -2225,15 +2258,21 @@ extern "C" fn rt_table_for_each_pair_mut(
                     marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
                     marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
                     host.next_table_handle = next_id;
-                    for (nid, nt, nt_ty) in new_nested {
-                        if is_buffer(&module, nt.table_id) {
-                            host.buffers
-                                .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
-                        } else {
-                            host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                        }
-                    }
                     host.next_columns_handle = next_col_id;
+                    for (nid, nt, nt_ty) in new_nested {
+                        insert_buffer_tree(
+                            &module,
+                            nid,
+                            nt,
+                            nt_ty,
+                            &mut host.next_table_handle,
+                            &mut host.next_columns_handle,
+                            &mut host.buffers,
+                            &mut host.tables,
+                            &mut host.columns,
+                            &mut host.shadow,
+                        )?;
+                    }
                     for (cid, nc, n_et) in new_nested_cols {
                         host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
                     }

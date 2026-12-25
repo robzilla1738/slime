@@ -1,5 +1,7 @@
-//! Owned sequence storage and insertion-ordered maps and sets. All capacities, growth,
-//! allocation effects and drops go through MIR's typed table operations.
+//! Owned contiguous AoS sequence storage and insertion-ordered maps and sets.
+//! All capacities, growth, allocation effects and drops go through MIR's typed
+//! Buffer operations (`Table` with `buffer: Some`). Bucket tables use power-of-two
+//! capacities with deterministic 32-bit FNV-1a + Murmur3 hashing across all targets.
 use super::*;
 
 pub(super) type BufferTypes = HashMap<(Type, Option<u32>), (ElemTypeId, slime_mir::TableId)>;
@@ -9,202 +11,129 @@ fn word(x: u32) -> Operand {
 }
 
 #[derive(Clone)]
-enum RowStorage {
-    Table(slime_mir::TableId),
-    Columns,
-}
-
-#[derive(Clone)]
 struct Rows {
     at: Place,
     elem: Type,
-    storage: RowStorage,
+    table_id: slime_mir::TableId,
 }
 
 impl Rows {
-    fn new_table(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
-        let (_, id) = ctx.ensure_table_type(elem.clone());
-        Self {
-            at,
-            elem,
-            storage: RowStorage::Table(id),
-        }
-    }
-    fn new_columns(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
-        let _ = ctx.ensure_table_type(elem.clone());
-        Self {
-            at,
-            elem,
-            storage: RowStorage::Columns,
-        }
+    fn new_buffer(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
+        let (_, table_id) = ctx.buffer_for_elem(elem.clone());
+        Self { at, elem, table_id }
     }
     fn len(&self, b: &mut BodyCtx, s: MirSpan) -> Operand {
-        let rv = match self.storage {
-            RowStorage::Table(_) => Rvalue::TableLen {
-                table: self.at.clone(),
-            },
-            RowStorage::Columns => Rvalue::ColumnsLen {
-                columns: self.at.clone(),
-            },
-        };
-        b.value(Type::U32, rv, s)
+        b.value(Type::U32, Rvalue::TableLen { table: self.at.clone() }, s)
     }
-    fn get(&self, b: &mut BodyCtx, i: Operand, s: MirSpan) -> Operand {
-        let rv = match self.storage {
-            RowStorage::Table(_) => Rvalue::TableGetAt {
+    fn get(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, i: Operand, s: MirSpan) -> Operand {
+        let tmp = b.new_temp(self.elem.clone(), s);
+        b.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::TableGetAt {
                 table: self.at.clone(),
                 dense_index: i,
             },
-            RowStorage::Columns => Rvalue::ColumnsGetAt {
-                columns: self.at.clone(),
-                index: i,
-            },
-        };
-        b.value(self.elem.clone(), rv, s)
+            span: s,
+        });
+        ctx.read_place_op(&b.func, Place::local(tmp))
     }
     fn set(&self, b: &mut BodyCtx, i: Operand, value: Operand, s: MirSpan) {
-        match self.storage {
-            RowStorage::Table(_) => b.emit(Statement::TableSetAt {
-                table: self.at.clone(),
-                dense_index: i,
-                value,
-                span: s,
-            }),
-            RowStorage::Columns => b.emit(Statement::ColumnsSetAt {
-                columns: self.at.clone(),
-                index: i,
-                value,
-                span: s,
-            }),
-        }
+        b.emit(Statement::TableSetAt {
+            table: self.at.clone(),
+            dense_index: i,
+            value,
+            span: s,
+        });
     }
     fn reserve(&self, b: &mut BodyCtx, additional: Operand, s: MirSpan) {
-        match self.storage {
-            RowStorage::Table(_) => b.emit(Statement::TableReserve {
-                table: self.at.clone(),
-                additional,
-                span: s,
-            }),
-            RowStorage::Columns => b.emit(Statement::ColumnsReserve {
-                columns: self.at.clone(),
-                additional,
-                span: s,
-            }),
-        }
+        b.emit(Statement::TableReserve {
+            table: self.at.clone(),
+            additional,
+            span: s,
+        });
     }
     fn push(&self, b: &mut BodyCtx, value: Operand, s: MirSpan) {
-        match self.storage {
-            RowStorage::Table(id) => {
-                b.value(
-                    Type::Handle(id),
-                    Rvalue::TableInsert {
-                        table: self.at.clone(),
-                        value,
-                    },
-                    s,
-                );
-            }
-            RowStorage::Columns => b.emit(Statement::ColumnsPush {
-                columns: self.at.clone(),
+        b.value(
+            Type::Handle(self.table_id),
+            Rvalue::TableInsert {
+                table: self.at.clone(),
                 value,
+            },
+            s,
+        );
+    }
+    fn remove_raw(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) {
+        let handle = b.value(
+            Type::Handle(self.table_id),
+            Rvalue::TableHandleAt {
+                table: self.at.clone(),
+                dense_index: index,
+            },
+            s,
+        );
+        let table = self.at.clone();
+        b.emit(if swap {
+            Statement::TableSwapRemove {
+                table,
+                handle,
+                dst: None,
                 span: s,
-            }),
+            }
+        } else {
+            Statement::TableRemove {
+                table,
+                handle,
+                dst: None,
+                span: s,
+            }
+        });
+    }
+    fn remove_and_drop(
+        &self,
+        ctx: &MirLowerCtx<'_>,
+        b: &mut BodyCtx,
+        index: Operand,
+        swap: bool,
+        s: MirSpan,
+    ) {
+        if ctx.module.type_needs_drop(&self.elem) {
+            let dead = b.new_temp(self.elem.clone(), s);
+            b.emit(Statement::Assign {
+                place: Place::local(dead),
+                rvalue: Rvalue::TableGetAt {
+                    table: self.at.clone(),
+                    dense_index: index.clone(),
+                },
+                span: s,
+            });
+            self.remove_raw(b, index, swap, s);
+            b.emit(Statement::Drop {
+                place: Place::local(dead),
+                span: s,
+            });
+        } else {
+            self.remove_raw(b, index, swap, s);
         }
     }
-    fn remove(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) {
-        match self.storage {
-            RowStorage::Table(id) => {
-                let handle = b.value(
-                    Type::Handle(id),
-                    Rvalue::TableHandleAt {
-                        table: self.at.clone(),
-                        dense_index: index,
-                    },
-                    s,
-                );
-                let table = self.at.clone();
-                b.emit(if swap {
-                    Statement::TableSwapRemove {
-                        table,
-                        handle,
-                        dst: None,
-                        span: s,
-                    }
-                } else {
-                    Statement::TableRemove {
-                        table,
-                        handle,
-                        dst: None,
-                        span: s,
-                    }
-                });
-            }
-            RowStorage::Columns => {
-                let columns = self.at.clone();
-                b.emit(if swap {
-                    Statement::ColumnsSwapRemove {
-                        columns,
-                        index,
-                        dst: None,
-                        span: s,
-                    }
-                } else {
-                    Statement::ColumnsRemove {
-                        columns,
-                        index,
-                        dst: None,
-                        span: s,
-                    }
-                });
-            }
-        }
+    fn take_remove(
+        &self,
+        ctx: &MirLowerCtx<'_>,
+        b: &mut BodyCtx,
+        index: Operand,
+        swap: bool,
+        s: MirSpan,
+    ) -> Operand {
+        let val = self.get(ctx, b, index.clone(), s);
+        self.remove_raw(b, index, swap, s);
+        val
     }
-    fn take_remove(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) -> Operand {
-        match self.storage {
-            RowStorage::Table(_) => {
-                let val = self.get(b, index.clone(), s);
-                self.remove(b, index, swap, s);
-                val
-            }
-            RowStorage::Columns => {
-                let tmp = b.new_temp(self.elem.clone(), s);
-                let columns = self.at.clone();
-                b.emit(if swap {
-                    Statement::ColumnsSwapRemove {
-                        columns,
-                        index,
-                        dst: Some(Place::local(tmp)),
-                        span: s,
-                    }
-                } else {
-                    Statement::ColumnsRemove {
-                        columns,
-                        index,
-                        dst: Some(Place::local(tmp)),
-                        span: s,
-                    }
-                });
-                Operand::move_local(tmp)
-            }
-        }
-    }
-    fn clear(&self, b: &mut BodyCtx, s: MirSpan) {
-        match self.storage {
-            RowStorage::Table(_) => {
-                let n = self.len(b, s);
-                b.dense_loop(n, s, |b, _| {
-                    let len = self.len(b, s);
-                    let last = b.word_op(BinOp::CheckedSub, len, word(1), s);
-                    self.remove(b, last, true, s);
-                });
-            }
-            RowStorage::Columns => {
-                b.emit(Statement::ColumnsClear {
-                    columns: self.at.clone(),
-                    span: s,
-                });
-            }
-        }
+    fn clear(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, s: MirSpan) {
+        let n = self.len(b, s);
+        b.dense_loop(n, s, |b, _| {
+            let len = self.len(b, s);
+            let last = b.word_op(BinOp::CheckedSub, len, word(1), s);
+            self.remove_and_drop(ctx, b, last, true, s);
+        });
     }
 }
 
@@ -265,12 +194,45 @@ impl BodyCtx {
     }
 }
 
-// The bucket table holds one-based dense row indices. Zero denotes an empty
-// slot. Values stay in insertion order when the index grows or a key is updated.
-// For non-Copy Map payloads, keys live in a dedicated buffer (`.2`) and values
-// live in `Columns` (`.0`) so probing never duplicates owned payloads. Text keys
-// (`String` or `str`) always store owned UTF-8 buffers in `Columns<String>` and
-// hash/compare by UTF-8 bytes.
+fn pow2_cap(b: &mut BodyCtx, min_slots: Operand, s: MirSpan) -> Operand {
+    let cap = b.new_temp(Type::U32, s);
+    b.emit(Statement::Assign {
+        place: Place::local(cap),
+        rvalue: Rvalue::Use(word(8)),
+        span: s,
+    });
+    let head = b.func.add_block();
+    let grow = b.func.add_block();
+    let done = b.func.add_block();
+    b.jumps(head);
+    b.cur_block = head;
+    let small = b.value(
+        Type::Bool,
+        Rvalue::BinaryOp {
+            op: BinOp::Lt,
+            lhs: Operand::copy_local(cap),
+            rhs: min_slots,
+        },
+        s,
+    );
+    b.fork(small, grow, done, s);
+    b.cur_block = grow;
+    let doubled = b.word_op(BinOp::CheckedMul, Operand::copy_local(cap), word(2), s);
+    b.emit(Statement::Assign {
+        place: Place::local(cap),
+        rvalue: Rvalue::Use(doubled),
+        span: s,
+    });
+    b.jumps(head);
+    b.cur_block = done;
+    Operand::copy_local(cap)
+}
+
+// The bucket table holds one-based dense row indices; zero denotes an empty slot.
+// Slot capacity is always a power of two so linear probing masks with `cap - 1`.
+// Values stay in insertion order across growth and updates.
+// For text keys or non-Copy payloads, keys live in a dedicated Buffer (`.2`) and
+// values live in a contiguous AoS Buffer (`.0`).
 struct OrderedIndex {
     rows: Rows,
     slots: Rows,
@@ -291,36 +253,39 @@ impl OrderedIndex {
         let key_ty = fields[0].clone();
         if let Some(val_ty) = fields.get(1) {
             if is_text_key || !ctx.module.is_type_copy(val_ty) {
-                let keys = if is_text_key {
-                    Rows::new_columns(ctx, key_ty.clone(), at.clone().field(2))
-                } else {
-                    Rows::new_table(ctx, key_ty.clone(), at.clone().field(2))
-                };
                 return Self {
-                    rows: Rows::new_columns(ctx, val_ty.clone(), at.clone().field(0)),
-                    slots: Rows::new_table(ctx, Type::U32, at.clone().field(1)),
-                    keys: Some(keys),
+                    rows: Rows::new_buffer(ctx, val_ty.clone(), at.clone().field(0)),
+                    slots: Rows::new_buffer(ctx, Type::U32, at.clone().field(1)),
+                    keys: Some(Rows::new_buffer(ctx, key_ty.clone(), at.field(2))),
                     key_ty,
                     is_text_key,
                 };
             }
         }
-        let rows = if is_text_key {
-            Rows::new_columns(ctx, key_ty.clone(), at.clone().field(0))
-        } else {
-            Rows::new_table(ctx, elem, at.clone().field(0))
-        };
+        let rows_elem = if is_text_key || fields.len() == 1 { key_ty.clone() } else { elem };
         Self {
-            rows,
-            slots: Rows::new_table(ctx, Type::U32, at.field(1)),
+            rows: Rows::new_buffer(ctx, rows_elem, at.clone().field(0)),
+            slots: Rows::new_buffer(ctx, Type::U32, at.field(1)),
             keys: None,
             key_ty,
             is_text_key,
         }
     }
 
-    fn key_columns(&self) -> &Rows {
+    fn key_rows(&self) -> &Rows {
         self.keys.as_ref().unwrap_or(&self.rows)
+    }
+
+    fn value_place(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, idx: Operand, mutable: bool, s: MirSpan) -> Place {
+        let rows_view = ctx.buffer_view(b, self.rows.at.clone(), mutable, s);
+        let idx_local = b.new_temp(Type::U32, s);
+        b.emit(Statement::Assign {
+            place: Place::local(idx_local),
+            rvalue: Rvalue::Use(idx),
+            span: s,
+        });
+        let p = Place::local(rows_view).index(idx_local);
+        if self.keys.is_some() { p } else { p.field(1) }
     }
 
     fn finalize_hash(b: &mut BodyCtx, mut x: Operand, s: MirSpan) -> Operand {
@@ -398,100 +363,6 @@ impl OrderedIndex {
         Self::finalize_hash(b, x, s)
     }
 
-    fn str_probe_eq(
-        &self,
-        ctx: &mut MirLowerCtx<'_>,
-        b: &mut BodyCtx,
-        idx: Operand,
-        target_view: &Place,
-        s: MirSpan,
-    ) -> Operand {
-        let key_cols = self.key_columns();
-        let key_elem = key_cols.elem.clone();
-        let view_ty = text_type();
-        let name = format!("__str_key_eq_{}", ctx.synth_counter);
-        ctx.synth_counter += 1;
-        let mut func = Function::new(name, Type::Bool, s);
-        func.is_no_alloc = b.func.is_no_alloc;
-        let entry = func.add_block();
-        func.entry_block = entry;
-        let mut cb = BodyCtx::empty(func, entry);
-        let row_ref_ty = Type::Ref {
-            mutable: false,
-            inner: Box::new(key_elem),
-        };
-        let row_p = cb.func.add_param("key", row_ref_ty, false, s);
-        let tgt_p = cb.func.add_param("target", view_ty.clone(), false, s);
-        cb.func.narrow_views.insert(tgt_p, 8);
-        let kv = ctx.buffer_view(&mut cb, Place::local(row_p).deref(), false, s);
-        let eq = ctx.aggregate_eq(&mut cb, Operand::copy_local(kv), Operand::copy_local(tgt_p), &view_ty, true, s);
-        if !cb.terminated {
-            cb.func.block_mut(cb.cur_block).set_term(Terminator::Return { value: eq, span: s });
-        }
-        let sig = slime_mir::FuncSig {
-            params: cb.func.locals[..cb.func.param_count].iter().map(|l| l.ty.clone()).collect(),
-            ret: Type::Bool,
-        };
-        let _ = ctx.module.intern_sig(sig);
-        let cb_id = ctx.module.add_function(cb.func);
-        let dst = b.new_temp(Type::Bool, s);
-        b.emit(Statement::ColumnsWithAt {
-            columns: key_cols.at.clone(),
-            index: idx,
-            mutable: false,
-            callback: cb_id,
-            extra_args: vec![Operand::Copy(target_view.clone())],
-            dst: Some(Place::local(dst)),
-            span: s,
-        });
-        Operand::copy_local(dst)
-    }
-
-    fn str_key_hash(
-        &self,
-        ctx: &mut MirLowerCtx<'_>,
-        b: &mut BodyCtx,
-        idx: Operand,
-        s: MirSpan,
-    ) -> Operand {
-        let key_cols = self.key_columns();
-        let key_elem = key_cols.elem.clone();
-        let name = format!("__str_key_hash_{}", ctx.synth_counter);
-        ctx.synth_counter += 1;
-        let mut func = Function::new(name, Type::U32, s);
-        func.is_no_alloc = b.func.is_no_alloc;
-        let entry = func.add_block();
-        func.entry_block = entry;
-        let mut cb = BodyCtx::empty(func, entry);
-        let row_ref_ty = Type::Ref {
-            mutable: false,
-            inner: Box::new(key_elem),
-        };
-        let row_p = cb.func.add_param("key", row_ref_ty, false, s);
-        let kv = ctx.buffer_view(&mut cb, Place::local(row_p).deref(), false, s);
-        let h = Self::hash_str(&mut cb, Place::local(kv), s);
-        if !cb.terminated {
-            cb.func.block_mut(cb.cur_block).set_term(Terminator::Return { value: h, span: s });
-        }
-        let sig = slime_mir::FuncSig {
-            params: cb.func.locals[..cb.func.param_count].iter().map(|l| l.ty.clone()).collect(),
-            ret: Type::U32,
-        };
-        let _ = ctx.module.intern_sig(sig);
-        let cb_id = ctx.module.add_function(cb.func);
-        let dst = b.new_temp(Type::U32, s);
-        b.emit(Statement::ColumnsWithAt {
-            columns: key_cols.at.clone(),
-            index: idx,
-            mutable: false,
-            callback: cb_id,
-            extra_args: Vec::new(),
-            dst: Some(Place::local(dst)),
-            span: s,
-        });
-        Operand::copy_local(dst)
-    }
-
     fn probe_str(
         &self,
         ctx: &mut MirLowerCtx<'_>,
@@ -499,67 +370,77 @@ impl OrderedIndex {
         view: &Place,
         s: MirSpan,
     ) -> (Operand, Operand) {
+        let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
+        let keys_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         let cap = self.slots.len(b, s);
+        let mask = b.word_op(BinOp::CheckedSub, cap, word(1), s);
         let hash = Self::hash_str(b, view.clone(), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
+        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: hash,
-                rhs: cap.clone(),
-            },
+            rvalue: Rvalue::Use(init),
             span: s,
         });
         let head = b.func.add_block();
         let compare = b.func.add_block();
         let advance = b.func.add_block();
         let done = b.func.add_block();
+        let entry_local = b.new_temp(Type::U32, s);
         b.jumps(head);
         b.cur_block = head;
-        let entry = self.slots.get(b, slot.clone(), s);
+        let entry_val = Operand::Copy(Place::local(slots_view).index(pos));
+        b.emit(Statement::Assign {
+            place: Place::local(entry_local),
+            rvalue: Rvalue::Use(entry_val),
+            span: s,
+        });
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
                 op: BinOp::Eq,
-                lhs: entry.clone(),
+                lhs: Operand::copy_local(entry_local),
                 rhs: word(0),
             },
             s,
         );
         b.fork(vacant, done, compare, s);
         b.cur_block = compare;
-        let i = b.word_op(BinOp::CheckedSub, entry.clone(), word(1), s);
-        let equal = self.str_probe_eq(ctx, b, i, view, s);
+        let idx = b.new_temp(Type::U32, s);
+        let i_val = b.word_op(BinOp::CheckedSub, Operand::copy_local(entry_local), word(1), s);
+        b.emit(Statement::Assign {
+            place: Place::local(idx),
+            rvalue: Rvalue::Use(i_val),
+            span: s,
+        });
+        let kv = ctx.buffer_view(b, Place::local(keys_view).index(idx), false, s);
+        let view_ty = text_type();
+        let equal = ctx.aggregate_eq(b, Operand::copy_local(kv), Operand::Copy(view.clone()), &view_ty, true, s);
         b.fork(equal, done, advance, s);
         b.cur_block = advance;
-        let next = b.word_op(BinOp::CheckedAdd, slot.clone(), word(1), s);
+        let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
+        let wrapped = b.word_op(BinOp::BitAnd, next, mask, s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: next,
-                rhs: cap,
-            },
+            rvalue: Rvalue::Use(wrapped),
             span: s,
         });
         b.jumps(head);
         b.cur_block = done;
-        (slot, entry)
+        (slot, Operand::copy_local(entry_local))
     }
 
-    fn probe_empty_slot(&self, b: &mut BodyCtx, hash: Operand, s: MirSpan) -> Operand {
+    fn probe_empty_slot(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, hash: Operand, s: MirSpan) -> Operand {
+        let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
         let cap = self.slots.len(b, s);
+        let mask = b.word_op(BinOp::CheckedSub, cap, word(1), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
+        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: hash,
-                rhs: cap.clone(),
-            },
+            rvalue: Rvalue::Use(init),
             span: s,
         });
         let head = b.func.add_block();
@@ -567,7 +448,7 @@ impl OrderedIndex {
         let done = b.func.add_block();
         b.jumps(head);
         b.cur_block = head;
-        let entry = self.slots.get(b, slot.clone(), s);
+        let entry = Operand::Copy(Place::local(slots_view).index(pos));
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -579,14 +460,11 @@ impl OrderedIndex {
         );
         b.fork(vacant, done, advance, s);
         b.cur_block = advance;
-        let next = b.word_op(BinOp::CheckedAdd, slot.clone(), word(1), s);
+        let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
+        let wrapped = b.word_op(BinOp::BitAnd, next, mask, s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: next,
-                rhs: cap,
-            },
+            rvalue: Rvalue::Use(wrapped),
             span: s,
         });
         b.jumps(head);
@@ -594,65 +472,79 @@ impl OrderedIndex {
         slot
     }
 
-    fn reindex_str(&self, ctx: &mut MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
+    fn reindex_str(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
         b.dense_loop(n, s, |b, i| {
             self.slots.set(b, Operand::copy_local(i), word(0), s)
         });
-        let len = self.key_columns().len(b, s);
+        let keys_at = self.key_rows().at.clone();
+        let len = self.key_rows().len(b, s);
         b.dense_loop(len, s, |b, i| {
-            let h = self.str_key_hash(ctx, b, Operand::copy_local(i), s);
-            let slot = self.probe_empty_slot(b, h, s);
+            let keys_view = ctx.buffer_view(b, keys_at.clone(), false, s);
+            let kv = ctx.buffer_view(b, Place::local(keys_view).index(i), false, s);
+            let h = Self::hash_str(b, Place::local(kv), s);
+            let slot = self.probe_empty_slot(ctx, b, h, s);
             let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
             self.slots.set(b, slot, entry, s);
         });
     }
 
-    fn reindex_any(&self, ctx: &mut MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
+    fn reindex_any(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
         if self.is_text_key {
             self.reindex_str(ctx, b, n, s);
         } else {
-            self.reindex(b, n, s);
+            self.reindex(ctx, b, n, s);
         }
     }
 
-    fn probe(&self, b: &mut BodyCtx, key: Operand, s: MirSpan) -> (Operand, Operand) {
+    fn probe(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, key: Operand, s: MirSpan) -> (Operand, Operand) {
+        let slots_view = ctx.buffer_view(b, self.slots.at.clone(), false, s);
+        let key_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         let cap = self.slots.len(b, s);
+        let mask = b.word_op(BinOp::CheckedSub, cap, word(1), s);
         let hash = self.hash(b, key.clone(), s);
         let pos = b.new_temp(Type::U32, s);
         let slot = Operand::copy_local(pos);
+        let init = b.word_op(BinOp::BitAnd, hash, mask.clone(), s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: hash,
-                rhs: cap.clone(),
-            },
+            rvalue: Rvalue::Use(init),
             span: s,
         });
         let head = b.func.add_block();
         let compare = b.func.add_block();
         let advance = b.func.add_block();
         let done = b.func.add_block();
+        let entry_local = b.new_temp(Type::U32, s);
         b.jumps(head);
         b.cur_block = head;
-        let entry = self.slots.get(b, slot.clone(), s);
+        let entry_val = Operand::Copy(Place::local(slots_view).index(pos));
+        b.emit(Statement::Assign {
+            place: Place::local(entry_local),
+            rvalue: Rvalue::Use(entry_val),
+            span: s,
+        });
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
                 op: BinOp::Eq,
-                lhs: entry.clone(),
+                lhs: Operand::copy_local(entry_local),
                 rhs: word(0),
             },
             s,
         );
         b.fork(vacant, done, compare, s);
         b.cur_block = compare;
-        let i = b.word_op(BinOp::CheckedSub, entry.clone(), word(1), s);
-        let row_key = if let Some(ref keys) = self.keys {
-            keys.get(b, i, s)
+        let idx = b.new_temp(Type::U32, s);
+        let i_val = b.word_op(BinOp::CheckedSub, Operand::copy_local(entry_local), word(1), s);
+        b.emit(Statement::Assign {
+            place: Place::local(idx),
+            rvalue: Rvalue::Use(i_val),
+            span: s,
+        });
+        let row_key = if self.keys.is_some() || !matches!(self.rows.elem, Type::Tuple(_)) {
+            Operand::Copy(Place::local(key_view).index(idx))
         } else {
-            let row = self.rows.get(b, i, s);
-            field(row, 0)
+            Operand::Copy(Place::local(key_view).index(idx).field(0))
         };
         let equal = b.value(
             Type::Bool,
@@ -665,84 +557,40 @@ impl OrderedIndex {
         );
         b.fork(equal, done, advance, s);
         b.cur_block = advance;
-        let next = b.word_op(BinOp::CheckedAdd, slot.clone(), word(1), s);
+        let next = b.word_op(BinOp::WrapAdd, slot.clone(), word(1), s);
+        let wrapped = b.word_op(BinOp::BitAnd, next, mask, s);
         b.emit(Statement::Assign {
             place: Place::local(pos),
-            rvalue: Rvalue::BinaryOp {
-                op: BinOp::CheckedRem,
-                lhs: next,
-                rhs: cap,
-            },
+            rvalue: Rvalue::Use(wrapped),
             span: s,
         });
         b.jumps(head);
         b.cur_block = done;
-        (slot, entry)
+        (slot, Operand::copy_local(entry_local))
     }
 
-    fn reindex(&self, b: &mut BodyCtx, n: Operand, s: MirSpan) {
+    fn reindex(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
         b.dense_loop(n, s, |b, i| {
             self.slots.set(b, Operand::copy_local(i), word(0), s)
         });
-        let len = self.rows.len(b, s);
+        let len = self.key_rows().len(b, s);
+        let key_view = ctx.buffer_view(b, self.key_rows().at.clone(), false, s);
         b.dense_loop(len, s, |b, i| {
-            let row_key = if let Some(ref keys) = self.keys {
-                keys.get(b, Operand::copy_local(i), s)
+            let row_key = if self.keys.is_some() || !matches!(self.rows.elem, Type::Tuple(_)) {
+                Operand::Copy(Place::local(key_view).index(i))
             } else {
-                let row = self.rows.get(b, Operand::copy_local(i), s);
-                field(row, 0)
+                Operand::Copy(Place::local(key_view).index(i).field(0))
             };
-            let (slot, _) = self.probe(b, row_key, s);
+            let h = self.hash(b, row_key, s);
+            let slot = self.probe_empty_slot(ctx, b, h, s);
             let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
             self.slots.set(b, slot, entry, s);
         });
     }
 
-    fn insert(&self, b: &mut BodyCtx, key: Operand, value: Option<Operand>, s: MirSpan) -> Operand {
-        let (slot, entry) = self.probe(b, key.clone(), s);
-        let vacant = b.value(
-            Type::Bool,
-            Rvalue::BinaryOp {
-                op: BinOp::Eq,
-                lhs: entry.clone(),
-                rhs: word(0),
-            },
-            s,
-        );
-        let add = b.func.add_block();
-        let update = b.func.add_block();
+    fn maybe_grow_and_reindex(&self, ctx: &MirLowerCtx<'_>, b: &mut BodyCtx, n: Operand, s: MirSpan) {
         let grow = b.func.add_block();
         let done = b.func.add_block();
-        if let Some(ref keys) = self.keys {
-            let val = value.expect("owned map value");
-            b.fork(vacant.clone(), add, update, s);
-            b.cur_block = update;
-            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-            keys.set(b, i.clone(), key.clone(), s);
-            self.rows.set(b, i, val.clone(), s);
-            b.jumps(done);
-            b.cur_block = add;
-            keys.push(b, key, s);
-            self.rows.push(b, val, s);
-        } else {
-            let row = b.value(
-                self.rows.elem.clone(),
-                Rvalue::Aggregate {
-                    kind: AggregateKind::Tuple,
-                    operands: std::iter::once(key).chain(value).collect(),
-                },
-                s,
-            );
-            b.fork(vacant.clone(), add, update, s);
-            b.cur_block = update;
-            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-            self.rows.set(b, i, row.clone(), s);
-            b.jumps(done);
-            b.cur_block = add;
-            self.rows.push(b, row, s);
-        }
-        let n = self.rows.len(b, s);
-        self.slots.set(b, slot, n.clone(), s);
         let cap = self.slots.len(b, s);
         let limit = b.word_op(BinOp::CheckedDiv, cap.clone(), word(2), s);
         let full = b.value(
@@ -758,7 +606,67 @@ impl OrderedIndex {
         b.cur_block = grow;
         let next = b.word_op(BinOp::CheckedMul, cap.clone(), word(2), s);
         b.dense_loop(cap, s, |b, _| self.slots.push(b, word(0), s));
-        self.reindex(b, next, s);
+        self.reindex_any(ctx, b, next, s);
+        b.jumps(done);
+        b.cur_block = done;
+    }
+
+    fn insert(
+        &self,
+        ctx: &MirLowerCtx<'_>,
+        b: &mut BodyCtx,
+        key: Operand,
+        value: Option<Operand>,
+        s: MirSpan,
+    ) -> Operand {
+        let (slot, entry) = self.probe(ctx, b, key.clone(), s);
+        let vacant = b.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: entry.clone(),
+                rhs: word(0),
+            },
+            s,
+        );
+        let add = b.func.add_block();
+        let update = b.func.add_block();
+        let done = b.func.add_block();
+        if let Some(ref keys) = self.keys {
+            let val = value.expect("owned map value");
+            b.fork(vacant.clone(), add, update, s);
+            b.cur_block = update;
+            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            keys.set(b, i.clone(), key.clone(), s);
+            self.rows.set(b, i, val.clone(), s);
+            b.jumps(done);
+            b.cur_block = add;
+            keys.push(b, key, s);
+            self.rows.push(b, val, s);
+        } else {
+            let row = if let Some(val) = value {
+                b.value(
+                    self.rows.elem.clone(),
+                    Rvalue::Aggregate {
+                        kind: AggregateKind::Tuple,
+                        operands: vec![key, val],
+                    },
+                    s,
+                )
+            } else {
+                key
+            };
+            b.fork(vacant.clone(), add, update, s);
+            b.cur_block = update;
+            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            self.rows.set(b, i, row.clone(), s);
+            b.jumps(done);
+            b.cur_block = add;
+            self.rows.push(b, row, s);
+        }
+        let n = self.rows.len(b, s);
+        self.slots.set(b, slot, n.clone(), s);
+        self.maybe_grow_and_reindex(ctx, b, n, s);
         b.jumps(done);
         b.cur_block = done;
         vacant
@@ -772,7 +680,29 @@ fn field(row: Operand, index: u32) -> Operand {
     Operand::Copy(p.field(index))
 }
 
+struct EntryKey {
+    slot: Operand,
+    entry: Operand,
+    owned_key: Option<LocalId>,
+    str_view: Option<Place>,
+    scalar_key: Option<Operand>,
+}
+
 impl MirLowerCtx<'_> {
+    pub(super) fn buffer_for_elem(&mut self, elem: Type) -> (ElemTypeId, slime_mir::TableId) {
+        let key = (elem.clone(), None);
+        if let Some(&ids) = self.buffer_types.get(&key) {
+            return ids;
+        }
+        let name = format!("Buf<{}>", short_ty_name(&elem));
+        let etid = self.module.add_table_type(name.clone(), elem);
+        self.module.table_types[etid.index()].buffer =
+            Some(slime_mir::BufferLayout { narrow_bits: None });
+        let tid = self.module.add_table(name, etid);
+        self.buffer_types.insert(key, (etid, tid));
+        (etid, tid)
+    }
+
     pub(super) fn buffer_type(&mut self, ty: &Ty) -> (ElemTypeId, slime_mir::TableId) {
         let (elem, narrow_bits) = match ty {
             Ty::VecList(t) => (self.lower_checked_ty(t), narrow_width(Some(t))),
@@ -849,16 +779,6 @@ impl MirLowerCtx<'_> {
         Operand::move_local(tmp)
     }
 
-    fn dense_columns(b: &mut BodyCtx, etid: ElemTypeId, capacity: Operand, s: MirSpan) -> Operand {
-        let tmp = b.new_temp(Type::Columns(etid), s);
-        b.emit(Statement::Assign {
-            place: Place::local(tmp),
-            rvalue: Rvalue::ColumnsNew { elem_type: etid, capacity },
-            span: s,
-        });
-        Operand::move_local(tmp)
-    }
-
     // A set stores only the key column. A map adds a payload column.
     pub(super) fn index_row(&mut self, ty: &Ty) -> Type {
         match ty {
@@ -920,35 +840,20 @@ impl MirLowerCtx<'_> {
                     "expected an integer, char, bool, String or str key and a non-unit payload",
                 );
             }
-            let count = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
-            let cap = b.word_op(BinOp::CheckedAdd, count, word(1), s);
-            let slots = Self::dense_storage(b, self.ensure_table_type(Type::U32), cap.clone(), s);
+            let min_slots = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
+            let cap = pow2_cap(b, min_slots, s);
+            let slots = Self::dense_storage(b, self.buffer_for_elem(Type::U32), cap.clone(), s);
             let operands = if let Some(val_ty) = fields.get(1) {
                 if text_key || !self.module.is_type_copy(val_ty) {
-                    let (val_etid, _) = self.ensure_table_type(val_ty.clone());
-                    let values = Self::dense_columns(b, val_etid, capacity.clone(), s);
-                    let keys = if text_key {
-                        let (key_etid, _) = self.ensure_table_type(fields[0].clone());
-                        Self::dense_columns(b, key_etid, capacity, s)
-                    } else {
-                        Self::dense_storage(
-                            b,
-                            self.ensure_table_type(fields[0].clone()),
-                            capacity,
-                            s,
-                        )
-                    };
+                    let values = Self::dense_storage(b, self.buffer_for_elem(val_ty.clone()), capacity.clone(), s);
+                    let keys = Self::dense_storage(b, self.buffer_for_elem(fields[0].clone()), capacity, s);
                     vec![values, slots, keys]
                 } else {
-                    let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
+                    let rows = Self::dense_storage(b, self.buffer_for_elem(row.clone()), capacity, s);
                     vec![rows, slots]
                 }
-            } else if text_key {
-                let (key_etid, _) = self.ensure_table_type(fields[0].clone());
-                let keys = Self::dense_columns(b, key_etid, capacity, s);
-                vec![keys, slots]
             } else {
-                let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
+                let rows = Self::dense_storage(b, self.buffer_for_elem(fields[0].clone()), capacity, s);
                 vec![rows, slots]
             };
             let tmp = b.new_temp(self.lower_checked_ty(ty), s);
@@ -972,10 +877,6 @@ impl MirLowerCtx<'_> {
         if elem == Type::Unit {
             return self.unsupported_value(s, "Vec needs a non-unit element type");
         }
-        if matches!(ty, Ty::VecList(_)) && !self.module.is_type_copy(&elem) {
-            let (etid, _) = self.ensure_table_type(elem);
-            return Self::dense_columns(b, etid, capacity, s);
-        }
         let ids = self.buffer_type(ty);
         let storage = Self::dense_storage(b, ids, capacity, s);
         if method == "from" {
@@ -985,7 +886,7 @@ impl MirLowerCtx<'_> {
             let rows = Rows {
                 elem,
                 at: at.clone(),
-                storage: RowStorage::Table(ids.1),
+                table_id: ids.1,
             };
             self.append_text(b, &rows, &args[0].value, s);
         }
@@ -1001,6 +902,27 @@ impl MirLowerCtx<'_> {
             span: s,
         });
         b.dense_loop(n, s, |b, i| rows.push(b, Operand::Copy(text.index(i)), s));
+    }
+
+    fn copy_str_to_string(&mut self, b: &mut BodyCtx, view: &Place, s: MirSpan) -> Operand {
+        let ids = self.buffer_type(&Ty::String);
+        let storage = Self::dense_storage(b, ids, word(4), s);
+        let Operand::Move(at) = &storage else {
+            unreachable!("owned key string")
+        };
+        let key_rows = Rows {
+            elem: Type::U32,
+            at: at.clone(),
+            table_id: ids.1,
+        };
+        let n = b.value(Type::U32, Rvalue::Len(view.clone()), s);
+        b.emit(Statement::TableReserve {
+            table: key_rows.at.clone(),
+            additional: n.clone(),
+            span: s,
+        });
+        b.dense_loop(n, s, |b, idx| key_rows.push(b, Operand::Copy(view.clone().index(idx)), s));
+        storage
     }
 
     fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
@@ -1021,11 +943,11 @@ impl MirLowerCtx<'_> {
         elem: Type,
         test: Operand,
         s: MirSpan,
-        read: impl FnOnce(&mut BodyCtx) -> Operand,
+        read: impl FnOnce(&Self, &mut BodyCtx) -> Operand,
     ) -> Operand {
         let enum_id = self.ensure_option_enum(elem);
         let ty = Type::Enum(enum_id);
-        let dst = b.new_temp(ty.clone(), s);
+        let dst = b.new_temp(ty, s);
         let then_block = b.func.add_block();
         let else_block = b.func.add_block();
         let join = b.func.add_block();
@@ -1036,7 +958,7 @@ impl MirLowerCtx<'_> {
             span: s,
         });
         b.cur_block = then_block;
-        let value = read(b);
+        let value = read(self, b);
         b.emit(Statement::Assign {
             place: Place::local(dst),
             rvalue: Rvalue::Aggregate {
@@ -1066,6 +988,205 @@ impl MirLowerCtx<'_> {
         self.read_place_op(&b.func, Place::local(dst))
     }
 
+    fn lower_map_index_probe(
+        &mut self,
+        b: &mut BodyCtx,
+        map: &OrderedIndex,
+        index: &HirExpr,
+        s: MirSpan,
+    ) -> Operand {
+        let entry = if map.is_text_key {
+            let view = self.as_view(b, index, false, s);
+            map.probe_str(self, b, &view, s).1
+        } else {
+            let key = self.collection_arg(b, index, s);
+            map.probe(self, b, key, s).1
+        };
+        let found = b.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Ne,
+                lhs: entry.clone(),
+                rhs: word(0),
+            },
+            s,
+        );
+        b.emit(Statement::Assert {
+            cond: found,
+            code: TrapCode::OutOfBounds,
+            span: s,
+        });
+        b.word_op(BinOp::CheckedSub, entry, word(1), s)
+    }
+
+    pub(super) fn lower_map_index_place(
+        &mut self,
+        b: &mut BodyCtx,
+        mut map_place: Place,
+        map_ty: &Ty,
+        index: &HirExpr,
+        mutable: bool,
+        s: MirSpan,
+    ) -> Place {
+        let map_ty = match map_ty {
+            Ty::View(inner) | Ty::MutView(inner) => inner.as_ref(),
+            other => other,
+        };
+        if matches!(self.place_ty(&b.func, &map_place), Type::Ref { .. }) {
+            map_place = map_place.deref();
+        }
+        let text_key = matches!(map_ty, Ty::Map(k, _) if is_text_ty(k));
+        let row = self.index_row(map_ty);
+        let map = OrderedIndex::new(self, map_place, row, text_key);
+        let idx = self.lower_map_index_probe(b, &map, index, s);
+        map.value_place(self, b, idx, mutable, s)
+    }
+
+    fn eval_entry_value(
+        &mut self,
+        b: &mut BodyCtx,
+        method: &str,
+        arg: &HirExpr,
+        val_ty: Type,
+        s: MirSpan,
+    ) -> Operand {
+        if method == "or_insert" {
+            return self.collection_arg(b, arg, s);
+        }
+        match &arg.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                let (fid, extra_args) = self.synthesize_closure_callback(
+                    b,
+                    "entry_init_cb",
+                    Vec::new(),
+                    params,
+                    val_ty,
+                    body,
+                    s,
+                    &[],
+                    false,
+                );
+                self.emit_direct_call(b, fid, extra_args, s)
+            }
+            _ => {
+                let callee = self.lower_expr(b, arg);
+                let cty = self.operand_ty(&b.func, &callee);
+                let ret_ty = match cty {
+                    Type::Func(sig_id) => self.module.func_sigs[sig_id.index()].ret.clone(),
+                    _ => Type::Unit,
+                };
+                let dst = b.new_temp(ret_ty, s);
+                let next = b.func.add_block();
+                b.func.block_mut(b.cur_block).set_term(Terminator::Call {
+                    callee,
+                    args: Vec::new(),
+                    dst: Some(Place::local(dst)),
+                    next,
+                    span: s,
+                });
+                b.cur_block = next;
+                self.read_place_op(&b.func, Place::local(dst))
+            }
+        }
+    }
+
+    fn finish_map_entry(
+        &mut self,
+        b: &mut BodyCtx,
+        map: &OrderedIndex,
+        key: EntryKey,
+        method: &str,
+        val_arg: &HirExpr,
+        s: MirSpan,
+    ) -> Operand {
+        let EntryKey { slot, entry, owned_key, str_view, scalar_key } = key;
+        let vacant = b.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Eq,
+                lhs: entry.clone(),
+                rhs: word(0),
+            },
+            s,
+        );
+        let idx_dst = b.new_temp(Type::U32, s);
+        let add = b.func.add_block();
+        let present = b.func.add_block();
+        let join = b.func.add_block();
+        b.fork(vacant, add, present, s);
+
+        b.cur_block = present;
+        if let Some(tmp) = owned_key {
+            b.emit(Statement::Drop {
+                place: Place::local(tmp),
+                span: s,
+            });
+        }
+        let existing_idx = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+        b.emit(Statement::Assign {
+            place: Place::local(idx_dst),
+            rvalue: Rvalue::Use(existing_idx),
+            span: s,
+        });
+        b.jumps(join);
+
+        b.cur_block = add;
+        let val_ty = if map.keys.is_some() {
+            map.rows.elem.clone()
+        } else if let Type::Tuple(fs) = &map.rows.elem {
+            fs[1].clone()
+        } else {
+            map.rows.elem.clone()
+        };
+        let val = self.eval_entry_value(b, method, val_arg, val_ty, s);
+        if let Some(ref keys) = map.keys {
+            let new_key = if let Some(tmp) = owned_key {
+                Operand::move_local(tmp)
+            } else if let Some(ref view) = str_view {
+                self.copy_str_to_string(b, view, s)
+            } else {
+                scalar_key.expect("scalar key")
+            };
+            keys.push(b, new_key, s);
+            map.rows.push(b, val, s);
+        } else {
+            let key = scalar_key.expect("scalar key");
+            let row = b.value(
+                map.rows.elem.clone(),
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    operands: vec![key, val],
+                },
+                s,
+            );
+            map.rows.push(b, row, s);
+        }
+        let n = map.rows.len(b, s);
+        map.slots.set(b, slot, n.clone(), s);
+        let inserted_idx = b.word_op(BinOp::CheckedSub, n.clone(), word(1), s);
+        b.emit(Statement::Assign {
+            place: Place::local(idx_dst),
+            rvalue: Rvalue::Use(inserted_idx),
+            span: s,
+        });
+        map.maybe_grow_and_reindex(self, b, n, s);
+        b.jumps(join);
+
+        b.cur_block = join;
+        let p = map.value_place(self, b, Operand::copy_local(idx_dst), true, s);
+        let ref_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(self.place_ty(&b.func, &p)),
+        };
+        let rtmp = b.new_temp(ref_ty, s);
+        b.emit(Statement::Assign {
+            place: Place::local(rtmp),
+            rvalue: Rvalue::Borrow { mutable: true, place: p },
+            span: s,
+        });
+        Operand::move_local(rtmp)
+    }
+
     pub(super) fn collection_method(
         &mut self,
         b: &mut BodyCtx,
@@ -1075,7 +1196,10 @@ impl MirLowerCtx<'_> {
         id: HirId,
         s: MirSpan,
     ) -> Option<Operand> {
-        let source = self.check.expr_types.get(&base.id)?.clone();
+        let source = match self.check.expr_types.get(&base.id)?.clone() {
+            Ty::View(inner) | Ty::MutView(inner) => *inner,
+            other => other,
+        };
         if let Ty::TypeRef(ty) = &source {
             if !matches!(
                 ty.as_ref(),
@@ -1086,13 +1210,135 @@ impl MirLowerCtx<'_> {
             let ty = self.check.expr_types.get(&id)?.clone();
             return Some(self.collection_new(b, &ty, method, args, s));
         }
+        // Fast path: inline `map.entry(k).or_insert(v)` / `or_insert_with(f)` with zero MapEntry tuple.
+        if matches!(source, Ty::MapEntry(..)) && matches!(method, "or_insert" | "or_insert_with") {
+            if let HirExprKind::MethodCall {
+                base: map_expr,
+                method: inner_m,
+                args: entry_args,
+                ..
+            } = &base.kind
+            {
+                if inner_m == "entry" && entry_args.len() == 1 {
+                    let map_ty = match self.check.expr_types.get(&map_expr.id)?.clone() {
+                        Ty::View(inner) | Ty::MutView(inner) => *inner,
+                        other => other,
+                    };
+                    let text_key = matches!(&map_ty, Ty::Map(k, _) if is_text_ty(k));
+                    let mut map_place = self.materialize_place(b, map_expr, true, s);
+                    if matches!(self.place_ty(&b.func, &map_place), Type::Ref { .. }) {
+                        map_place = map_place.deref();
+                    }
+                    let row = self.index_row(&map_ty);
+                    let map = OrderedIndex::new(self, map_place, row, text_key);
+                    if text_key {
+                        let key_arg_is_string = matches!(
+                            self.check.expr_types.get(&entry_args[0].value.id),
+                            Some(Ty::String)
+                        );
+                        let (owned_key, view) = if key_arg_is_string {
+                            let k = self.collection_arg(b, &entry_args[0].value, s);
+                            let tmp = b.new_temp(self.operand_ty(&b.func, &k), s);
+                            b.emit(Statement::Assign {
+                                place: Place::local(tmp),
+                                rvalue: Rvalue::Use(k),
+                                span: s,
+                            });
+                            let v = self.buffer_view(b, Place::local(tmp), false, s);
+                            (Some(tmp), Place::local(v))
+                        } else {
+                            (None, self.as_view(b, &entry_args[0].value, false, s))
+                        };
+                        let (slot, entry) = map.probe_str(self, b, &view, s);
+                        return Some(self.finish_map_entry(
+                            b,
+                            &map,
+                            EntryKey { slot, entry, owned_key, str_view: Some(view), scalar_key: None },
+                            method,
+                            &args[0].value,
+                            s,
+                        ));
+                    }
+                    let key = self.collection_arg(b, &entry_args[0].value, s);
+                    let (slot, entry) = map.probe(self, b, key.clone(), s);
+                    return Some(self.finish_map_entry(
+                        b,
+                        &map,
+                        EntryKey { slot, entry, owned_key: None, str_view: None, scalar_key: Some(key) },
+                        method,
+                        &args[0].value,
+                        s,
+                    ));
+                }
+            }
+            // Fallback when `let e = map.entry(k)` was bound to a local.
+            let Ty::MapEntry(k_ty, v_ty) = &source else { unreachable!() };
+            let map_ty = Ty::Map(k_ty.clone(), v_ty.clone());
+            let text_key = is_text_ty(k_ty);
+            let e_place = self.slice_source(b, base, s);
+            let ref_field = e_place.clone().field(0);
+            let ref_tmp = b.new_temp(self.place_ty(&b.func, &ref_field), s);
+            b.emit(Statement::Assign {
+                place: Place::local(ref_tmp),
+                rvalue: Rvalue::Use(Operand::Move(ref_field)),
+                span: s,
+            });
+            let map_place = Place::local(ref_tmp).deref();
+            let row = self.index_row(&map_ty);
+            let map = OrderedIndex::new(self, map_place, row, text_key);
+            let slot = Operand::Copy(e_place.clone().field(1));
+            let entry = Operand::Copy(e_place.clone().field(2));
+            let key_place = e_place.field(3);
+            let (owned_key, scalar_key) = if text_key {
+                let tmp = b.new_temp(self.place_ty(&b.func, &key_place), s);
+                b.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(Operand::Move(key_place)),
+                    span: s,
+                });
+                (Some(tmp), None)
+            } else {
+                (None, Some(Operand::Copy(key_place)))
+            };
+            return Some(self.finish_map_entry(
+                b,
+                &map,
+                EntryKey { slot, entry, owned_key, str_view: None, scalar_key },
+                method,
+                &args[0].value,
+                s,
+            ));
+        }
         if !matches!(
             source,
             Ty::VecList(_) | Ty::Map(..) | Ty::Set(_) | Ty::String
         ) {
             return None;
         }
-        let at = self.slice_source(b, base, s);
+        let is_write = matches!(
+            method,
+            "clear"
+                | "reserve"
+                | "retain_mut"
+                | "sort_by"
+                | "swap"
+                | "split_at_mut"
+                | "push_str"
+                | "push"
+                | "pop"
+                | "get_mut"
+                | "first_mut"
+                | "last_mut"
+                | "insert"
+                | "entry"
+                | "remove"
+                | "swap_remove"
+                | "as_mut_slice"
+        );
+        let mut at = self.materialize_place(b, base, is_write, s);
+        if matches!(self.place_ty(&b.func, &at), Type::Ref { .. }) {
+            at = at.deref();
+        }
         let map = if matches!(source, Ty::Map(..) | Ty::Set(_)) {
             let text_key = match &source {
                 Ty::Map(k, _) | Ty::Set(k) => is_text_ty(k),
@@ -1111,15 +1357,11 @@ impl MirLowerCtx<'_> {
             } else {
                 Type::U32
             };
-            if matches!(source, Ty::VecList(_)) && !self.module.is_type_copy(&elem) {
-                Rows::new_columns(self, elem, at)
-            } else {
-                let tid = self.buffer_type(&source).1;
-                Rows {
-                    elem,
-                    at,
-                    storage: RowStorage::Table(tid),
-                }
+            let tid = self.buffer_type(&source).1;
+            Rows {
+                elem,
+                at: at.clone(),
+                table_id: tid,
             }
         };
         let unit = Operand::Const(ConstValue::Unit);
@@ -1152,10 +1394,10 @@ impl MirLowerCtx<'_> {
                 }
             }
             "clear" => {
-                rows.clear(b, s);
+                rows.clear(self, b, s);
                 if let Some(m) = map {
                     if let Some(ref keys) = m.keys {
-                        keys.clear(b, s);
+                        keys.clear(self, b, s);
                     }
                     let n = m.slots.len(b, s);
                     b.dense_loop(n, s, |b, i| {
@@ -1197,31 +1439,45 @@ impl MirLowerCtx<'_> {
                 };
                 if let Some((cb_id, extra_args)) = resolved {
                     let extra_args = self.reborrow_callback_extras(b, extra_args, s);
-                    match rows.storage {
-                        RowStorage::Columns => b.emit(Statement::ColumnsRetainMut {
-                            columns: rows.at,
-                            callback: cb_id,
-                            extra_args,
-                            span: s,
-                        }),
-                        RowStorage::Table(_) => b.emit(Statement::TableRetainMut {
-                            table: rows.at,
-                            callback: cb_id,
-                            extra_args,
-                            span: s,
-                        }),
-                    }
+                    b.emit(Statement::TableRetainMut {
+                        table: rows.at,
+                        callback: cb_id,
+                        extra_args,
+                        span: s,
+                    });
                 }
                 unit
             }
             "sort_by" => {
-                if let RowStorage::Table(_) = rows.storage {
-                    let view = self.buffer_view(b, rows.at, true, s);
-                    self.lower_slice_sort_by(b, Place::local(view), rows.elem, args, s);
-                } else {
-                    return Some(self.unsupported_value(s, "sort_by requires Copy elements"));
-                }
+                let view = self.buffer_view(b, rows.at, true, s);
+                self.lower_slice_sort_by(b, Place::local(view), rows.elem, args, s);
                 unit
+            }
+            "swap" => {
+                let view = self.buffer_view(b, rows.at, true, s);
+                let mut idx_local = |arg: &HirCallArg| {
+                    let raw = self.collection_arg(b, &arg.value, s);
+                    let idx = if self.operand_ty(&b.func, &raw) == Type::U64 {
+                        emit_cast(b, CastKind::U64ToU32Checked, raw, Type::U32, s)
+                    } else {
+                        raw
+                    };
+                    let tmp = b.new_temp(Type::U32, s);
+                    b.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Use(idx),
+                        span: s,
+                    });
+                    Place::local(view).index(tmp)
+                };
+                let left = idx_local(&args[0]);
+                let right = idx_local(&args[1]);
+                b.emit(Statement::Swap { a: left, b: right, span: s });
+                unit
+            }
+            "split_at" | "split_at_mut" => {
+                let view = self.buffer_view(b, rows.at, method == "split_at_mut", s);
+                self.lower_checked_slice_access(b, Place::local(view), rows.elem, method, &args[0].value, s)
             }
             "push_str" => {
                 self.append_text(b, &rows, &args[0].value, s);
@@ -1243,54 +1499,263 @@ impl MirLowerCtx<'_> {
                     },
                     s,
                 );
-                self.maybe_row(b, rows.elem.clone(), present, s, |b| {
+                self.maybe_row(b, rows.elem.clone(), present, s, |this, b| {
                     let i = b.word_op(BinOp::CheckedSub, n, word(1), s);
-                    rows.take_remove(b, i, true, s)
+                    rows.take_remove(this, b, i, true, s)
                 })
             }
-            "get" if map.is_none() => {
-                let i = self.collection_arg(b, &args[0].value, s);
-                let wide = self.operand_ty(&b.func, &i) == Type::U64;
-                let len = rows.len(b, s);
-                let n = if wide {
-                    emit_cast(b, CastKind::U32ToU64, len, Type::U64, s)
+            "get" | "get_mut" | "first" | "first_mut" | "last" | "last_mut" if map.is_none() => {
+                let is_mut = matches!(method, "get_mut" | "first_mut" | "last_mut");
+                let by_ref = is_mut || !self.module.is_type_copy(&rows.elem);
+                let payload = if by_ref {
+                    Type::Ref {
+                        mutable: is_mut,
+                        inner: Box::new(rows.elem.clone()),
+                    }
                 } else {
-                    len
+                    rows.elem.clone()
                 };
-                let present = b.value(
+                let len = rows.len(b, s);
+                let (present, target_idx) = match method {
+                    "first" | "first_mut" => (
+                        b.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Ne,
+                                lhs: len,
+                                rhs: word(0),
+                            },
+                            s,
+                        ),
+                        word(0),
+                    ),
+                    "last" | "last_mut" => {
+                        let non_empty = b.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Ne,
+                                lhs: len.clone(),
+                                rhs: word(0),
+                            },
+                            s,
+                        );
+                        (non_empty, b.word_op(BinOp::CheckedSub, len, word(1), s))
+                    }
+                    _ => {
+                        let i = self.collection_arg(b, &args[0].value, s);
+                        let wide = self.operand_ty(&b.func, &i) == Type::U64;
+                        let n = if wide {
+                            emit_cast(b, CastKind::U32ToU64, len, Type::U64, s)
+                        } else {
+                            len
+                        };
+                        let ok = b.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp {
+                                op: BinOp::Lt,
+                                lhs: i.clone(),
+                                rhs: n,
+                            },
+                            s,
+                        );
+                        let idx = if wide {
+                            emit_cast(b, CastKind::U64ToU32Checked, i, Type::U32, s)
+                        } else {
+                            i
+                        };
+                        (ok, idx)
+                    }
+                };
+                self.maybe_row(b, payload.clone(), present, s, |this, b| {
+                    if by_ref {
+                        let view = this.buffer_view(b, rows.at.clone(), is_mut, s);
+                        let idx_tmp = b.new_temp(Type::U32, s);
+                        b.emit(Statement::Assign {
+                            place: Place::local(idx_tmp),
+                            rvalue: Rvalue::Use(target_idx),
+                            span: s,
+                        });
+                        let rtmp = b.new_temp(payload, s);
+                        b.emit(Statement::Assign {
+                            place: Place::local(rtmp),
+                            rvalue: Rvalue::Borrow {
+                                mutable: is_mut,
+                                place: Place::local(view).index(idx_tmp),
+                            },
+                            span: s,
+                        });
+                        this.read_place_op(&b.func, Place::local(rtmp))
+                    } else {
+                        rows.get(this, b, target_idx, s)
+                    }
+                })
+            }
+            "find" if map.is_none() => {
+                let is_copy = self.module.is_type_copy(&rows.elem);
+                let payload = if is_copy {
+                    rows.elem.clone()
+                } else {
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(rows.elem.clone()),
+                    }
+                };
+                let (cb_params, by_refs) = if is_copy {
+                    (vec![rows.elem.clone()], vec![false])
+                } else {
+                    (vec![payload.clone()], vec![true])
+                };
+                let resolved = match args.first().map(|a| &a.value.kind) {
+                    Some(HirExprKind::Closure { params, body, .. }) => {
+                        Some(self.synthesize_closure_callback(
+                            b,
+                            "vec_find_cb",
+                            cb_params,
+                            params,
+                            Type::Bool,
+                            body,
+                            s,
+                            &by_refs,
+                            false,
+                        ))
+                    }
+                    Some(HirExprKind::Path { res: Resolution::Local(id), .. }) => {
+                        b.callbacks.get(id).cloned()
+                    }
+                    _ => None,
+                };
+                let Some((cb_id, extra_args)) = resolved else {
+                    return Some(self.unsupported_value(s, "find expects a predicate closure"));
+                };
+                let extra_args = self.reborrow_callback_extras(b, extra_args, s);
+                let view = self.buffer_view(b, rows.at.clone(), false, s);
+                let len = rows.len(b, s);
+                let enum_id = self.ensure_option_enum(payload.clone());
+                let dst = b.new_temp(Type::Enum(enum_id), s);
+                let idx = b.new_temp(Type::U32, s);
+                b.emit(Statement::Assign {
+                    place: Place::local(idx),
+                    rvalue: Rvalue::Use(word(0)),
+                    span: s,
+                });
+                let head = b.func.add_block();
+                let check = b.func.add_block();
+                let found = b.func.add_block();
+                let next = b.func.add_block();
+                let miss = b.func.add_block();
+                let join = b.func.add_block();
+                b.jumps(head);
+                b.cur_block = head;
+                let more = b.value(
                     Type::Bool,
                     Rvalue::BinaryOp {
                         op: BinOp::Lt,
-                        lhs: i.clone(),
-                        rhs: n,
+                        lhs: Operand::copy_local(idx),
+                        rhs: len,
                     },
                     s,
                 );
-                self.maybe_row(b, rows.elem.clone(), present, s, |b| {
-                    let index = if wide {
-                        emit_cast(b, CastKind::U64ToU32Checked, i, Type::U32, s)
-                    } else {
-                        i
-                    };
-                    rows.get(b, index, s)
-                })
+                b.fork(more, check, miss, s);
+                b.cur_block = check;
+                let elem_place = Place::local(view).index(idx);
+                let item = if is_copy {
+                    Operand::Copy(elem_place)
+                } else {
+                    b.value(
+                        payload.clone(),
+                        Rvalue::Borrow {
+                            mutable: false,
+                            place: elem_place,
+                        },
+                        s,
+                    )
+                };
+                let mut call_args = Vec::with_capacity(1 + extra_args.len());
+                call_args.push(item.clone());
+                call_args.extend(extra_args);
+                let matched = self.emit_direct_call(b, cb_id, call_args, s);
+                b.fork(matched, found, next, s);
+                b.cur_block = found;
+                b.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum {
+                            enum_id,
+                            variant: 1,
+                        },
+                        operands: vec![item],
+                    },
+                    span: s,
+                });
+                b.jumps(join);
+                b.cur_block = next;
+                let inc = b.word_op(BinOp::CheckedAdd, Operand::copy_local(idx), word(1), s);
+                b.emit(Statement::Assign {
+                    place: Place::local(idx),
+                    rvalue: Rvalue::Use(inc),
+                    span: s,
+                });
+                b.jumps(head);
+                b.cur_block = miss;
+                b.emit(Statement::Assign {
+                    place: Place::local(dst),
+                    rvalue: Rvalue::Aggregate {
+                        kind: AggregateKind::Enum {
+                            enum_id,
+                            variant: 0,
+                        },
+                        operands: Vec::new(),
+                    },
+                    span: s,
+                });
+                b.jumps(join);
+                b.cur_block = join;
+                self.read_place_op(&b.func, Place::local(dst))
             }
-            "insert" | "get" | "contains_key" | "contains" | "remove" | "swap_remove" => {
+            "insert" | "get" | "get_mut" | "entry" | "contains_key" | "contains" | "remove" | "swap_remove" => {
                 let map = map.expect("map method");
                 if map.is_text_key {
-                    return Some(self.text_index_method(b, &map, &source, method, args, s));
+                    return Some(self.text_index_method(b, &map, at, &source, method, args, s));
                 }
                 let key = self.collection_arg(b, &args[0].value, s);
                 if method == "insert" {
                     let value = args.get(1).map(|arg| self.collection_arg(b, &arg.value, s));
-                    let inserted = map.insert(b, key, value, s);
+                    let inserted = map.insert(self, b, key, value, s);
                     return Some(if matches!(source, Ty::Set(_)) {
                         inserted
                     } else {
                         unit
                     });
                 }
-                let (_, entry) = map.probe(b, key, s);
+                let (slot, entry) = map.probe(self, b, key.clone(), s);
+                if method == "entry" {
+                    let Ty::Map(_, _) = source else { unreachable!() };
+                    let map_ty = self.place_ty(&b.func, &at);
+                    let ref_ty = Type::Ref {
+                        mutable: true,
+                        inner: Box::new(map_ty),
+                    };
+                    let rtmp = b.new_temp(ref_ty, s);
+                    b.emit(Statement::Assign {
+                        place: Place::local(rtmp),
+                        rvalue: Rvalue::Borrow {
+                            mutable: true,
+                            place: at,
+                        },
+                        span: s,
+                    });
+                    let entry_ty = self.lower_checked_ty(self.check.expr_types.get(&id)?);
+                    let etmp = b.new_temp(entry_ty, s);
+                    b.emit(Statement::Assign {
+                        place: Place::local(etmp),
+                        rvalue: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            operands: vec![Operand::move_local(rtmp), slot, entry, key],
+                        },
+                        span: s,
+                    });
+                    return Some(Operand::move_local(etmp));
+                }
                 let present = b.value(
                     Type::Bool,
                     Rvalue::BinaryOp {
@@ -1309,31 +1774,47 @@ impl MirLowerCtx<'_> {
                     b.fork(present.clone(), remove, done, s);
                     b.cur_block = remove;
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-                    rows.remove(b, i, method == "swap_remove", s);
+                    rows.remove_and_drop(self, b, i, method == "swap_remove", s);
                     let cap = map.slots.len(b, s);
-                    map.reindex(b, cap, s);
+                    map.reindex(self, b, cap, s);
                     b.jumps(done);
                     b.cur_block = done;
                     return Some(present);
                 };
                 let value_ty = self.lower_checked_ty(&value);
-                if map.keys.is_some() && method == "get" {
-                    return Some(self.unsupported_value(s, "cannot copy non-Copy Map value"));
-                }
-                self.maybe_row(b, value_ty, present, s, |b| {
+                let is_mut = method == "get_mut";
+                let by_ref = is_mut || (method == "get" && !self.module.is_type_copy(&value_ty));
+                let payload = if by_ref {
+                    Type::Ref {
+                        mutable: is_mut,
+                        inner: Box::new(value_ty.clone()),
+                    }
+                } else {
+                    value_ty
+                };
+                self.maybe_row(b, payload.clone(), present, s, |this, b| {
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-                    if let Some(ref keys) = map.keys {
-                        keys.remove(b, i.clone(), method == "swap_remove", s);
-                        let val = rows.take_remove(b, i, method == "swap_remove", s);
+                    if by_ref {
+                        let p = map.value_place(this, b, i, is_mut, s);
+                        let rtmp = b.new_temp(payload, s);
+                        b.emit(Statement::Assign {
+                            place: Place::local(rtmp),
+                            rvalue: Rvalue::Borrow { mutable: is_mut, place: p },
+                            span: s,
+                        });
+                        this.read_place_op(&b.func, Place::local(rtmp))
+                    } else if let Some(ref keys) = map.keys {
+                        keys.remove_and_drop(this, b, i.clone(), method == "swap_remove", s);
+                        let val = rows.take_remove(this, b, i, method == "swap_remove", s);
                         let cap = map.slots.len(b, s);
-                        map.reindex(b, cap, s);
+                        map.reindex(this, b, cap, s);
                         val
                     } else {
-                        let row = rows.get(b, i.clone(), s);
+                        let row = rows.get(this, b, i.clone(), s);
                         if method != "get" {
-                            rows.remove(b, i, method == "swap_remove", s);
+                            rows.remove_raw(b, i, method == "swap_remove", s);
                             let cap = map.slots.len(b, s);
-                            map.reindex(b, cap, s);
+                            map.reindex(this, b, cap, s);
                         }
                         field(row, 1)
                     }
@@ -1343,10 +1824,12 @@ impl MirLowerCtx<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn text_index_method(
         &mut self,
         b: &mut BodyCtx,
         map: &OrderedIndex,
+        map_place: Place,
         source: &Ty,
         method: &str,
         args: &[HirCallArg],
@@ -1384,14 +1867,13 @@ impl MirLowerCtx<'_> {
             );
             let add = b.func.add_block();
             let update = b.func.add_block();
-            let grow = b.func.add_block();
             let done = b.func.add_block();
-            let key_cols = map.key_columns();
+            let key_rows = map.key_rows();
             b.fork(vacant.clone(), add, update, s);
             b.cur_block = update;
             let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
             if let Some(tmp) = owned_key_tmp {
-                key_cols.set(b, i.clone(), Operand::move_local(tmp), s);
+                key_rows.set(b, i.clone(), Operand::move_local(tmp), s);
             }
             if let (Some(_), Some(val)) = (&map.keys, value.as_ref()) {
                 map.rows.set(b, i, val.clone(), s);
@@ -1401,47 +1883,15 @@ impl MirLowerCtx<'_> {
             let new_key = if let Some(tmp) = owned_key_tmp {
                 Operand::move_local(tmp)
             } else {
-                let ids = self.buffer_type(&Ty::String);
-                let storage = Self::dense_storage(b, ids, word(4), s);
-                let Operand::Move(at) = &storage else {
-                    unreachable!("owned key string")
-                };
-                let key_rows = Rows {
-                    elem: Type::U32,
-                    at: at.clone(),
-                    storage: RowStorage::Table(ids.1),
-                };
-                let n = b.value(Type::U32, Rvalue::Len(view.clone()), s);
-                b.emit(Statement::TableReserve {
-                    table: key_rows.at.clone(),
-                    additional: n.clone(),
-                    span: s,
-                });
-                b.dense_loop(n, s, |b, idx| key_rows.push(b, Operand::Copy(view.index(idx)), s));
-                storage
+                self.copy_str_to_string(b, &view, s)
             };
-            key_cols.push(b, new_key, s);
+            key_rows.push(b, new_key, s);
             if let (Some(_), Some(val)) = (&map.keys, value) {
                 map.rows.push(b, val, s);
             }
-            let n = key_cols.len(b, s);
+            let n = key_rows.len(b, s);
             map.slots.set(b, slot, n.clone(), s);
-            let cap = map.slots.len(b, s);
-            let limit = b.word_op(BinOp::CheckedDiv, cap.clone(), word(2), s);
-            let full = b.value(
-                Type::Bool,
-                Rvalue::BinaryOp {
-                    op: BinOp::Ge,
-                    lhs: n,
-                    rhs: limit,
-                },
-                s,
-            );
-            b.fork(full, grow, done, s);
-            b.cur_block = grow;
-            let next = b.word_op(BinOp::CheckedMul, cap.clone(), word(2), s);
-            b.dense_loop(cap, s, |b, _| map.slots.push(b, word(0), s));
-            map.reindex_any(self, b, next, s);
+            map.maybe_grow_and_reindex(self, b, n, s);
             b.jumps(done);
             b.cur_block = done;
             return if matches!(source, Ty::Set(_)) {
@@ -1449,6 +1899,54 @@ impl MirLowerCtx<'_> {
             } else {
                 unit
             };
+        }
+
+        if method == "entry" {
+            let (owned_key, view) = if key_arg_is_string {
+                let k = self.collection_arg(b, &args[0].value, s);
+                let tmp = b.new_temp(self.operand_ty(&b.func, &k), s);
+                b.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::Use(k),
+                    span: s,
+                });
+                let v = self.buffer_view(b, Place::local(tmp), false, s);
+                (Operand::move_local(tmp), Place::local(v))
+            } else {
+                let v = self.as_view(b, &args[0].value, false, s);
+                (self.copy_str_to_string(b, &v, s), v)
+            };
+            let (slot, entry) = map.probe_str(self, b, &view, s);
+            let map_ty = self.place_ty(&b.func, &map_place);
+            let ref_ty = Type::Ref {
+                mutable: true,
+                inner: Box::new(map_ty.clone()),
+            };
+            let rtmp = b.new_temp(ref_ty.clone(), s);
+            b.emit(Statement::Assign {
+                place: Place::local(rtmp),
+                rvalue: Rvalue::Borrow {
+                    mutable: true,
+                    place: map_place,
+                },
+                span: s,
+            });
+            let entry_ty = Type::Tuple(vec![
+                ref_ty,
+                Type::U32,
+                Type::U32,
+                Type::Table(self.buffer_type(&Ty::String).0),
+            ]);
+            let etmp = b.new_temp(entry_ty, s);
+            b.emit(Statement::Assign {
+                place: Place::local(etmp),
+                rvalue: Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    operands: vec![Operand::move_local(rtmp), slot, entry, owned_key],
+                },
+                span: s,
+            });
+            return Operand::move_local(etmp);
         }
 
         let view = self.as_view(b, &args[0].value, false, s);
@@ -1471,7 +1969,7 @@ impl MirLowerCtx<'_> {
             b.fork(present.clone(), remove, done, s);
             b.cur_block = remove;
             let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-            map.rows.remove(b, i, method == "swap_remove", s);
+            map.rows.remove_and_drop(self, b, i, method == "swap_remove", s);
             let cap = map.slots.len(b, s);
             map.reindex_any(self, b, cap, s);
             b.jumps(done);
@@ -1479,265 +1977,193 @@ impl MirLowerCtx<'_> {
             return present;
         };
         let value_ty = self.lower_checked_ty(value_ty_hir);
-        if !self.module.is_type_copy(&value_ty) && method == "get" {
-            return self.unsupported_value(s, "cannot copy non-Copy Map value");
-        }
-        let enum_id = self.ensure_option_enum(value_ty);
-        let ty = Type::Enum(enum_id);
-        let dst = b.new_temp(ty, s);
-        let then_block = b.func.add_block();
-        let else_block = b.func.add_block();
-        let join = b.func.add_block();
-        b.fork(present, then_block, else_block, s);
-        b.cur_block = then_block;
-        let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-        let value = if method == "get" {
-            map.rows.get(b, i, s)
+        let is_mut = method == "get_mut";
+        let by_ref = is_mut || (method == "get" && !self.module.is_type_copy(&value_ty));
+        let payload = if by_ref {
+            Type::Ref {
+                mutable: is_mut,
+                inner: Box::new(value_ty.clone()),
+            }
         } else {
-            map.key_columns().remove(b, i.clone(), method == "swap_remove", s);
-            let val = map.rows.take_remove(b, i, method == "swap_remove", s);
-            let cap = map.slots.len(b, s);
-            map.reindex_any(self, b, cap, s);
-            val
+            value_ty
         };
-        b.emit(Statement::Assign {
-            place: Place::local(dst),
-            rvalue: Rvalue::Aggregate {
-                kind: AggregateKind::Enum { enum_id, variant: 1 },
-                operands: vec![value],
-            },
-            span: s,
-        });
-        b.jumps(join);
-        b.cur_block = else_block;
-        b.emit(Statement::Assign {
-            place: Place::local(dst),
-            rvalue: Rvalue::Aggregate {
-                kind: AggregateKind::Enum { enum_id, variant: 0 },
-                operands: Vec::new(),
-            },
-            span: s,
-        });
-        b.jumps(join);
-        b.cur_block = join;
-        self.read_place_op(&b.func, Place::local(dst))
-    }
-
-    pub(super) fn find_non_copy_vec_index<'a>(&self, bc: &BodyCtx, expr: &'a HirExpr) -> Option<&'a HirExpr> {
-        let mut cur = expr;
-        let mut deepest = None;
-        loop {
-            if bc.row_overrides.contains_key(&cur.id) {
-                return deepest;
-            }
-            match &cur.kind {
-                HirExprKind::Index { base, index }
-                    if !matches!(index.kind, HirExprKind::Range { .. }) =>
-                {
-                    if let Some(Ty::VecList(elem)) = self.check.expr_types.get(&base.id) {
-                        if !self.ty_is_copy_for_lower(elem) {
-                            deepest = Some(cur);
-                        }
-                    }
-                    cur = base;
-                }
-                HirExprKind::Field { base, .. } => cur = base,
-                HirExprKind::MethodCall { base, method, .. }
-                    if matches!(method.as_str(), "as_str" | "as_bytes" | "as_slice" | "as_mut_slice") =>
-                {
-                    cur = base;
-                }
-                _ => return deepest,
-            }
-        }
-    }
-
-    fn ty_is_copy_for_lower(&self, ty: &Ty) -> bool {
-        slime_check::ty::subst_ty(ty, &self.type_args).is_copy(self.hir)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn with_non_copy_row(
-        &mut self,
-        bc: &mut BodyCtx,
-        row_expr: &HirExpr,
-        mutable: bool,
-        ret_ty: Type,
-        extra_exprs: &[(HirId, Operand, bool /*by_mut_ref*/)],
-        span: MirSpan,
-        body_fn: impl FnOnce(&mut Self, &mut BodyCtx) -> Operand,
-    ) -> Operand {
-        let HirExprKind::Index { base, index } = &row_expr.kind else {
-            unreachable!("non-copy vec index")
-        };
-        let Some(cols_place) = self.place_for_access(bc, base, mutable) else {
-            return self.unsupported_value(span, "non-Copy Vec indexing requires a place");
-        };
-        let raw_idx = self.lower_expr(bc, index);
-        let idx = self.coerce_u32_index(bc, raw_idx, span);
-        let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
-
-        let name = format!("__row_at_cb_{}", self.synth_counter);
-        self.synth_counter += 1;
-        let mut func = Function::new(name, ret_ty.clone(), span);
-        func.is_no_alloc = bc.func.is_no_alloc;
-        let entry = func.add_block();
-        func.entry_block = entry;
-        let mut inner = BodyCtx::empty(func, entry);
-        let row_ref_ty = Type::Ref {
-            mutable,
-            inner: Box::new(elem_ty),
-        };
-        let row_ml = inner.func.add_param("row", row_ref_ty, false, span);
-        inner.is_ref_param.insert(row_ml, true);
-        inner.row_overrides.insert(row_expr.id, row_ml);
-
-        let mut extra_args = Vec::with_capacity(extra_exprs.len());
-        for (ei, (eid, op, by_mut_ref)) in extra_exprs.iter().enumerate() {
-            let op_ty = self.operand_ty(&bc.func, op);
-            let p_ty = if *by_mut_ref {
-                match op {
-                    Operand::Copy(p) | Operand::Move(p) => {
-                        let inner_ty = op_ty.clone();
-                        let ref_ty = Type::Ref {
-                            mutable: true,
-                            inner: Box::new(inner_ty),
-                        };
-                        let rtmp = bc.new_temp(ref_ty.clone(), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(rtmp),
-                            rvalue: Rvalue::Borrow {
-                                mutable: true,
-                                place: p.clone(),
-                            },
-                            span,
-                        });
-                        extra_args.push(Operand::Move(Place::local(rtmp)));
-                        ref_ty
-                    }
-                    _ => unreachable!("by_mut_ref expects place"),
-                }
+        self.maybe_row(b, payload.clone(), present, s, |this, b| {
+            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            if by_ref {
+                let p = map.value_place(this, b, i, is_mut, s);
+                let rtmp = b.new_temp(payload, s);
+                b.emit(Statement::Assign {
+                    place: Place::local(rtmp),
+                    rvalue: Rvalue::Borrow { mutable: is_mut, place: p },
+                    span: s,
+                });
+                this.read_place_op(&b.func, Place::local(rtmp))
+            } else if method == "get" {
+                map.rows.get(this, b, i, s)
             } else {
-                extra_args.push(op.clone());
-                op_ty.clone()
-            };
-            let ml = inner.func.add_param(format!("_x{ei}"), p_ty, false, span);
-            if *by_mut_ref {
-                inner.is_ref_param.insert(ml, true);
+                map.key_rows().remove_and_drop(this, b, i.clone(), method == "swap_remove", s);
+                let val = map.rows.take_remove(this, b, i, method == "swap_remove", s);
+                let cap = map.slots.len(b, s);
+                map.reindex_any(this, b, cap, s);
+                val
             }
-            if let Operand::Copy(p) | Operand::Move(p) = op {
-                if let Some(&bits) = bc.func.narrow_views.get(&p.local) {
-                    inner.func.narrow_views.insert(ml, bits);
-                }
-            }
-            inner.row_overrides.insert(*eid, ml);
-        }
+        })
+    }
 
-        let res = body_fn(self, &mut inner);
-        if !inner.terminated {
-            inner.func.block_mut(inner.cur_block).set_term(Terminator::Return {
-                value: if ret_ty == Type::Unit {
-                    Operand::Const(ConstValue::Unit)
-                } else {
-                    res
+    fn bind_buffer_elem(
+        &mut self,
+        b: &mut BodyCtx,
+        table: &Place,
+        elem_ty: &Type,
+        idx: LocalId,
+        binder: &(bool, HirPattern),
+        span: MirSpan,
+    ) -> bool {
+        let (mutable, pat) = (binder.0, &binder.1);
+        if matches!(pat.kind, HirPatternKind::Wildcard) {
+            return false;
+        }
+        if !self.module.is_type_copy(elem_ty) {
+            let view = self.buffer_view(b, table.clone(), mutable, span);
+            let ref_ty = Type::Ref {
+                mutable,
+                inner: Box::new(elem_ty.clone()),
+            };
+            let rtmp = b.new_temp(ref_ty.clone(), span);
+            b.emit(Statement::Assign {
+                place: Place::local(rtmp),
+                rvalue: Rvalue::Borrow {
+                    mutable,
+                    place: Place::local(view).index(idx),
                 },
                 span,
             });
+            self.bind_pattern_mir(b, Place::local(rtmp), &ref_ty, pat, span);
+            return false;
         }
-        let sig = slime_mir::FuncSig {
-            params: inner.func.locals[..inner.func.param_count]
-                .iter()
-                .map(|l| l.ty.clone())
-                .collect(),
-            ret: ret_ty.clone(),
-        };
-        let _ = self.module.intern_sig(sig);
-        let cb_id = self.module.add_function(inner.func);
-        let dst = (ret_ty != Type::Unit).then(|| bc.new_temp(ret_ty, span));
-        bc.emit(Statement::ColumnsWithAt {
-            columns: cols_place,
-            index: idx,
-            mutable,
-            callback: cb_id,
-            extra_args,
-            dst: dst.map(Place::local),
-            span,
-        });
-        dst.map(|d| self.read_place_op(&bc.func, Place::local(d)))
-            .unwrap_or(Operand::Const(ConstValue::Unit))
-    }
-
-    pub(super) fn bind_collection_row(
-        &mut self,
-        b: &mut BodyCtx,
-        table: Place,
-        idx: LocalId,
-        binders: &[(bool, HirPattern)],
-        source: &Ty,
-        span: MirSpan,
-    ) -> Option<LoopWriteback> {
-        let Type::Table(id) = self.place_ty(&b.func, &table) else {
-            unreachable!("collection storage")
-        };
-        let ty = self.module.table_types[id.index()].elem_ty.clone();
-        let row = b.new_temp(ty.clone(), span);
+        let tmp = b.new_temp(elem_ty.clone(), span);
         b.emit(Statement::Assign {
-            place: Place::local(row),
+            place: Place::local(tmp),
             rvalue: Rvalue::TableGetAt {
                 table: table.clone(),
                 dense_index: Operand::copy_local(idx),
             },
             span,
         });
+        self.bind_pattern_mir(b, Place::local(tmp), elem_ty, pat, span);
+        true
+    }
+
+    pub(super) fn bind_collection_row(
+        &mut self,
+        b: &mut BodyCtx,
+        container: Place,
+        idx: LocalId,
+        binders: &[(bool, HirPattern)],
+        source: &Ty,
+        span: MirSpan,
+    ) -> Option<LoopWriteback> {
         if matches!(source, Ty::Map(..) | Ty::Set(_)) {
-            let Type::Tuple(fields) = ty else {
-                unreachable!("map entry")
+            let text_key = match source {
+                Ty::Map(k, _) | Ty::Set(k) => is_text_ty(k),
+                _ => false,
             };
-            for (n, ((_, pat), field_ty)) in binders.iter().zip(&fields).enumerate() {
-                self.bind_pattern_mir(b, Place::local(row).field(n as u32), field_ty, pat, span);
-            }
-            if let Some((
-                true,
-                HirPattern {
-                    kind: HirPatternKind::Binding { local, .. },
-                    ..
-                },
-            )) = binders.get(1)
-            {
-                return Some(LoopWriteback::Map {
-                    table,
-                    idx,
-                    row,
-                    value: b.locals[local],
-                });
-            }
-        } else {
-            if binders.len() == 2 {
-                let index = if self.check.pointer_width == PointerWidth::W64 {
-                    let wide = b.new_temp(Type::U64, span);
-                    b.emit(Statement::Assign {
-                        place: Place::local(wide),
-                        rvalue: Rvalue::Cast {
-                            kind: CastKind::U32ToU64,
-                            operand: Operand::copy_local(idx),
-                        },
-                        span,
-                    });
-                    wide
-                } else {
-                    idx
+            let row_ty = self.index_row(source);
+            let map = OrderedIndex::new(self, container, row_ty.clone(), text_key);
+            if let Some(ref keys) = map.keys {
+                let Type::Tuple(fields) = row_ty else {
+                    unreachable!("map entry")
                 };
-                self.bind_pattern_mir(
-                    b,
-                    Place::local(index),
-                    &b.func.locals[index.index()].ty.clone(),
-                    &binders[0].1,
-                    span,
-                );
+                if let Some(kb) = binders.first() {
+                    self.bind_buffer_elem(b, &keys.at, &fields[0], idx, kb, span);
+                }
+                if let Some(vb) = binders.get(1) {
+                    let copied = self.bind_buffer_elem(b, &map.rows.at, &fields[1], idx, vb, span);
+                    if copied {
+                        if let (true, HirPatternKind::Binding { local, .. }) = (vb.0, &vb.1.kind) {
+                            return Some(LoopWriteback::Table {
+                                table: map.rows.at,
+                                idx,
+                                row: b.locals[local],
+                            });
+                        }
+                    }
+                }
+                return None;
             }
-            if let Some((mutable, pat)) = binders.last() {
-                self.bind_pattern_mir(b, Place::local(row), &ty, pat, span);
-                if let (true, HirPatternKind::Binding { local, .. }) = (*mutable, &pat.kind) {
+            let table = map.rows.at;
+            let Type::Table(id) = self.place_ty(&b.func, &table) else {
+                unreachable!("collection storage")
+            };
+            let ty = self.module.table_types[id.index()].elem_ty.clone();
+            if matches!(source, Ty::Map(..)) {
+                let row = b.new_temp(ty.clone(), span);
+                b.emit(Statement::Assign {
+                    place: Place::local(row),
+                    rvalue: Rvalue::TableGetAt {
+                        table: table.clone(),
+                        dense_index: Operand::copy_local(idx),
+                    },
+                    span,
+                });
+                let Type::Tuple(fields) = ty else {
+                    unreachable!("map entry")
+                };
+                for (n, ((_, pat), field_ty)) in binders.iter().zip(&fields).enumerate() {
+                    self.bind_pattern_mir(b, Place::local(row).field(n as u32), field_ty, pat, span);
+                }
+                if let Some((
+                    true,
+                    HirPattern {
+                        kind: HirPatternKind::Binding { local, .. },
+                        ..
+                    },
+                )) = binders.get(1)
+                {
+                    return Some(LoopWriteback::Map {
+                        table,
+                        idx,
+                        row,
+                        value: b.locals[local],
+                    });
+                }
+            } else if let Some(sb) = binders.first() {
+                self.bind_buffer_elem(b, &table, &ty, idx, sb, span);
+            }
+            return None;
+        }
+        let table = container;
+        let Type::Table(id) = self.place_ty(&b.func, &table) else {
+            unreachable!("collection storage")
+        };
+        let ty = self.module.table_types[id.index()].elem_ty.clone();
+        if binders.len() == 2 {
+            let index = if self.check.pointer_width == PointerWidth::W64 {
+                let wide = b.new_temp(Type::U64, span);
+                b.emit(Statement::Assign {
+                    place: Place::local(wide),
+                    rvalue: Rvalue::Cast {
+                        kind: CastKind::U32ToU64,
+                        operand: Operand::copy_local(idx),
+                    },
+                    span,
+                });
+                wide
+            } else {
+                idx
+            };
+            self.bind_pattern_mir(
+                b,
+                Place::local(index),
+                &b.func.locals[index.index()].ty.clone(),
+                &binders[0].1,
+                span,
+            );
+        }
+        if let Some(lb) = binders.last() {
+            let copied = self.bind_buffer_elem(b, &table, &ty, idx, lb, span);
+            if copied {
+                if let (true, HirPatternKind::Binding { local, .. }) = (lb.0, &lb.1.kind) {
                     return Some(LoopWriteback::Table {
                         table,
                         idx,

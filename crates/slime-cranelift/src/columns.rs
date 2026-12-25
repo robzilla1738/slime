@@ -77,12 +77,7 @@ impl HostColumns {
                     module,
                     cty,
                     slice,
-                    &|id| {
-                        if let Some(buf) = buffers.get(&id) {
-                            return buf.to_host(module).ok();
-                        }
-                        tables.get(&id).map(|t| t.instance.clone())
-                    },
+                    &|id| fetch_table_with_cols(module, id, buffers, tables, columns),
                     &|id| columns.get(&id).map(|c| c.instance.clone()),
                 )?;
                 self.instance.columns[ci].set(row, val)?;
@@ -201,14 +196,21 @@ impl HostColumns {
                 },
             )?;
             *next_table_handle = nid;
-            for (id, nt, nt_ty) in new_tables {
-                if is_buffer(module, nt.table_id) {
-                    buffers.insert(id, Buffer::from_host(module, &nt, nt_ty, shadow)?);
-                } else {
-                    tables.insert(id, HostTable { instance: nt, elem_ty: nt_ty });
-                }
-            }
             *next_columns_handle = cid;
+            for (id, nt, nt_ty) in new_tables {
+                insert_buffer_tree(
+                    module,
+                    id,
+                    nt,
+                    nt_ty,
+                    next_table_handle,
+                    next_columns_handle,
+                    buffers,
+                    tables,
+                    columns,
+                    shadow,
+                )?;
+            }
             for (id, nc, n_et) in new_cols {
                 columns.insert(id, HostColumns::new(module, nc, n_et));
             }
@@ -811,15 +813,21 @@ pub(super) extern "C" fn rt_columns_retain_mut(
                     },
                 )?;
                 host.next_table_handle = next_id;
-                for (nid, nt, nt_ty) in new_nested {
-                    if is_buffer(&module, nt.table_id) {
-                        host.buffers
-                            .insert(nid, Buffer::from_host(&module, &nt, nt_ty, &mut host.shadow)?);
-                    } else {
-                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                    }
-                }
                 host.next_columns_handle = next_col_id;
+                for (nid, nt, nt_ty) in new_nested {
+                    insert_buffer_tree(
+                        &module,
+                        nid,
+                        nt,
+                        nt_ty,
+                        &mut host.next_table_handle,
+                        &mut host.next_columns_handle,
+                        &mut host.buffers,
+                        &mut host.tables,
+                        &mut host.columns,
+                        &mut host.shadow,
+                    )?;
+                }
                 for (cid, nc, n_et) in new_nested_cols {
                     host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
                 }

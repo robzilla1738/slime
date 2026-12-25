@@ -615,7 +615,23 @@ fn first_child(node: Node) -> Option<Node> {
     node.children.get(0usize)
 }
 "#;
-    assert_rejected_with(get_src, "E0401", "cannot copy non-Copy element out of collection");
+    assert_rejected_with(get_src, "E0301", "Option<Node>");
+
+    let get_view_ok = r#"
+struct Node {
+    label: String,
+    children: Vec<Node>,
+}
+
+fn first_child(node: Node) -> Option<view Node> from node {
+    node.children.get(0usize)
+}
+"#;
+    let view_ok_errors = check_src(get_view_ok);
+    assert!(
+        view_ok_errors.is_empty(),
+        "non-Copy Vec.get returning Option<view Node> must succeed: {view_ok_errors:?}"
+    );
 
     let copy_ok = r#"
 fn sum_vec(xs: Vec<i32>) -> i32 {

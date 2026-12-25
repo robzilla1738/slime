@@ -102,18 +102,56 @@ define internal %slime.Handle @__slime_tbl{id}_insert(ptr %t, {row} %val) nounwi
   ret %slime.Handle %h
 }}
 
+define internal i1 @__slime_tbl{id}_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
+  %idx = extractvalue %slime.Handle %h, 1
+  %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
+  %len = load i32, ptr %lp
+  %valid = icmp ult i32 %idx, %len
+  br i1 %valid, label %shift, label %fail
+fail:
+  call void @__slime_trap(i32 {stale})
+  unreachable
+shift:
+  %last = sub i32 %len, 1
+  %tail = sub i32 %last, %idx
+  %need = icmp ne i32 %tail, 0
+  br i1 %need, label %move, label %done
+move:
+  %data = load ptr, ptr %t
+  %i64 = zext i32 %idx to i64
+  %next64 = add i64 %i64, 1
+  %dst = getelementptr {stored}, ptr %data, i64 %i64
+  %src = getelementptr {stored}, ptr %data, i64 %next64
+  %t64 = zext i32 %tail to i64
+  %bytes = mul i64 %t64, {size}
+  call void @__slime_memmove(ptr %dst, ptr %src, i64 %bytes)
+  br label %done
+done:
+  store i32 %last, ptr %lp
+  ret i1 true
+}}
+
 define internal i1 @__slime_tbl{id}_swap_remove(ptr %t, %slime.Handle %h) nounwind #0 {{
   %idx = extractvalue %slime.Handle %h, 1
   %lp = getelementptr %slime.Table, ptr %t, i32 0, i32 1
   %len = load i32, ptr %lp
-  %inbounds = icmp ult i32 %idx, %len
-  %last = sub i32 %len, 1
-  %tail = icmp eq i32 %idx, %last
-  %valid = and i1 %inbounds, %tail
-  br i1 %valid, label %pop, label %fail
+  %valid = icmp ult i32 %idx, %len
+  br i1 %valid, label %check_tail, label %fail
 fail:
   call void @__slime_trap(i32 {stale})
   unreachable
+check_tail:
+  %last = sub i32 %len, 1
+  %not_tail = icmp ne i32 %idx, %last
+  br i1 %not_tail, label %swap_in, label %pop
+swap_in:
+  %data = load ptr, ptr %t
+  %i64 = zext i32 %idx to i64
+  %l64 = zext i32 %last to i64
+  %dst = getelementptr {stored}, ptr %data, i64 %i64
+  %src = getelementptr {stored}, ptr %data, i64 %l64
+  call void @__slime_memcpy(ptr %dst, ptr %src, i64 {size})
+  br label %pop
 pop:
   store i32 %last, ptr %lp
   ret i1 true

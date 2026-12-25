@@ -250,7 +250,7 @@ pub const CROSS_BACKEND_SEMANTICS_MATRIX: &[SemanticsMatrixEntry] = &[
     SemanticsMatrixEntry {
         category: "table",
         feature: "Buffer / Vec<T> contiguous storage & Rvalue::BufferView",
-        contract: "Single-column growable contiguous buffer with RAII drop, Copy element enforcement, and checked BufferView borrow locking length/address against push/pop/reserve/clear while active.",
+        contract: "Single-column growable contiguous AoS buffer with RAII drop, Copy and non-Copy element support, and checked BufferView borrow locking length/address against push/pop/reserve/clear/remove while active.",
         vm: SupportLevel::Full,
         cranelift: SupportLevel::Full,
         llvm_native: SupportLevel::Full,

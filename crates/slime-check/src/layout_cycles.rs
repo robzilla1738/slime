@@ -34,7 +34,7 @@ fn walk(ty: &Ty, storage: Storage, uses: &Uses, visit: &mut dyn FnMut(&Ty, Stora
             child(b, storage);
         }
         Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Id(t) | Ty::Slice(t) | Ty::Set(t) => child(t, Indirect),
-        Ty::Map(a, b) => {
+        Ty::Map(a, b) | Ty::MapEntry(a, b) => {
             child(a, Indirect);
             child(b, Indirect);
         }
