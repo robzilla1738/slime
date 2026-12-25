@@ -497,6 +497,8 @@ pub fn relower_module(
         const_generic_args: HashMap::new(),
         self_type_stack: Vec::new(),
         next_hir_id: old_hir_start,
+        pending_std_uses: Vec::new(),
+        has_local_std_mod: false,
         diagnostics: DiagnosticBag::new(),
     };
     // Shift local IDs produced by `alloc_local` so they start at `old_local_start`.
@@ -925,6 +927,7 @@ pub fn lower_scoped_module(
 ) -> crate::hir::HirModule {
     let mut ctx = LowerCtx::new(id, module, width, names);
     ctx.register_top_level(module);
+    ctx.resolve_pending_std_uses(width);
     ctx.lower_all(module);
     ctx.finish()
 }
@@ -963,6 +966,8 @@ struct LowerCtx<'a> {
     const_generic_args: HashMap<HirId, HirConstArg>,
     self_type_stack: Vec<Option<DefId>>,
     next_hir_id: u32,
+    pending_std_uses: Vec<(crate::std_imports::StdUseTarget, Span)>,
+    has_local_std_mod: bool,
     diagnostics: DiagnosticBag,
 }
 
@@ -970,6 +975,10 @@ impl<'a> LowerCtx<'a> {
     fn new(module_id: ModuleId, module: &'a Module, width: PointerWidth, names: &'a crate::ModuleScopes) -> Self {
         let mut diagnostics = DiagnosticBag::new();
         let mod_attrs = validate_attrs(&module.attrs, true, &mut diagnostics);
+        let has_local_std_mod = module
+            .items
+            .iter()
+            .any(|it| matches!(&it.kind, ItemKind::Mod(m) if m.name.name == "std"));
         Self {
             module_id,
             names,
@@ -1007,6 +1016,8 @@ impl<'a> LowerCtx<'a> {
             const_generic_args: HashMap::new(),
             self_type_stack: Vec::new(),
             next_hir_id: 0,
+            pending_std_uses: Vec::new(),
+            has_local_std_mod,
             diagnostics,
         }
     }
@@ -1135,6 +1146,12 @@ impl<'a> LowerCtx<'a> {
                     self.register_symbol(&m.name.name, id, m.name.span);
                 }
                 ItemKind::Use(u) => {
+                    if !self.has_local_std_mod && !self.names.has_file(item.span.file) {
+                        if let Some(target) = crate::std_imports::parse_std_use(u) {
+                            self.pending_std_uses.push((target, item.span));
+                            continue;
+                        }
+                    }
                     let path = u.path.segments.iter().map(|s| s.ident.name.clone()).collect();
                     let (is_glob, items) = match &u.suffix {
                         Some(UseSuffix::Glob(_)) => (true, Vec::new()),
@@ -1266,6 +1283,158 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Impl(_) | ItemKind::Test(_) | ItemKind::Error(_) => {}
+            }
+        }
+    }
+
+    fn register_std_binding(&mut self, name: &str, def_id: DefId, span: Span) {
+        match self.symbols.get(name).copied() {
+            Some(prev) if prev == def_id => {}
+            Some(prev) => {
+                let prev_span = self.defs.get(prev.0 as usize).map(|d| d.span);
+                let mut diag = Diagnostic::error(format!(
+                    "import `{name}` conflicts with existing definition `{name}`"
+                ))
+                .with_code("E0211")
+                .with_primary(span, "conflicting import");
+                if let Some(ps) = prev_span {
+                    diag = diag.with_secondary(ps, "first defined here");
+                }
+                self.diagnostics.push(diag);
+            }
+            None => {
+                self.symbols.insert(name.to_owned(), def_id);
+            }
+        }
+    }
+
+    fn resolve_pending_std_uses(&mut self, width: PointerWidth) {
+        let pending = std::mem::take(&mut self.pending_std_uses);
+        if pending.is_empty() {
+            return;
+        }
+        let empty_scopes = crate::ModuleScopes::default();
+        let mut loaded: HashMap<String, Option<HashMap<String, DefId>>> = HashMap::new();
+        for (target, span) in pending {
+            let mod_name = match &target {
+                crate::std_imports::StdUseTarget::Glob { module }
+                | crate::std_imports::StdUseTarget::Items { module, .. } => module.clone(),
+            };
+            let exports = loaded.entry(mod_name.clone()).or_insert_with(|| {
+                let Some(parsed) = crate::std_imports::resolve_std_module(&mod_name, span.file)
+                else {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot find standard library module `std.{mod_name}`"
+                        ))
+                        .with_code("E0211")
+                        .with_primary(span, "unknown stdlib module"),
+                    );
+                    return None;
+                };
+                if parsed.diagnostics.has_errors() {
+                    self.diagnostics.extend(parsed.diagnostics.into_vec());
+                    return None;
+                }
+                let def_start = self.defs.len();
+                let mut std_ctx = LowerCtx::new(self.module_id, &parsed.module, width, &empty_scopes);
+                std_ctx.defs = std::mem::take(&mut self.defs);
+                std_ctx.items = std::mem::take(&mut self.items);
+                std_ctx.structs = std::mem::take(&mut self.structs);
+                std_ctx.enums = std::mem::take(&mut self.enums);
+                std_ctx.fns = std::mem::take(&mut self.fns);
+                std_ctx.traits = std::mem::take(&mut self.traits);
+                std_ctx.impls = std::mem::take(&mut self.impls);
+                std_ctx.capabilities = std::mem::take(&mut self.capabilities);
+                std_ctx.type_aliases = std::mem::take(&mut self.type_aliases);
+                std_ctx.consts = std::mem::take(&mut self.consts);
+                std_ctx.inherent_methods = std::mem::take(&mut self.inherent_methods);
+                std_ctx.trait_impl_methods = std::mem::take(&mut self.trait_impl_methods);
+                std_ctx.all_trait_impl_methods = std::mem::take(&mut self.all_trait_impl_methods);
+                std_ctx.trait_impls_by_pair = std::mem::take(&mut self.trait_impls_by_pair);
+                std_ctx.duplicate_inherent_methods = std::mem::take(&mut self.duplicate_inherent_methods);
+                std_ctx.enum_variant_ids = std::mem::take(&mut self.enum_variant_ids);
+                std_ctx.enum_arity = std::mem::take(&mut self.enum_arity);
+                std_ctx.locals = std::mem::take(&mut self.locals);
+                std_ctx.array_const_params = std::mem::take(&mut self.array_const_params);
+                std_ctx.const_generic_args = std::mem::take(&mut self.const_generic_args);
+                std_ctx.next_hir_id = self.next_hir_id;
+                std_ctx.has_local_std_mod = true;
+
+                std_ctx.register_top_level(&parsed.module);
+                let mut exports = HashMap::new();
+                for info in &std_ctx.defs[def_start..] {
+                    if info.vis.is_pub() && std_ctx.symbols.get(&info.name) == Some(&info.id) {
+                        exports.insert(info.name.clone(), info.id);
+                    }
+                }
+                std_ctx.lower_all(&parsed.module);
+                // Prefix free stdlib function names to prevent VM/LLVM collisions with user helpers.
+                for (&did, hfn) in &mut std_ctx.fns {
+                    if did.0 as usize >= def_start
+                        && hfn.owner.is_none()
+                        && hfn.trait_id.is_none()
+                    {
+                        let mangled = format!("std__{mod_name}__{}", hfn.name);
+                        hfn.name.clone_from(&mangled);
+                        if let Some(info) = std_ctx.defs.get_mut(did.0 as usize) {
+                            info.name = mangled;
+                        }
+                    }
+                }
+
+                self.defs = std_ctx.defs;
+                self.items = std_ctx.items;
+                self.structs = std_ctx.structs;
+                self.enums = std_ctx.enums;
+                self.fns = std_ctx.fns;
+                self.traits = std_ctx.traits;
+                self.impls = std_ctx.impls;
+                self.capabilities = std_ctx.capabilities;
+                self.type_aliases = std_ctx.type_aliases;
+                self.consts = std_ctx.consts;
+                self.inherent_methods = std_ctx.inherent_methods;
+                self.trait_impl_methods = std_ctx.trait_impl_methods;
+                self.all_trait_impl_methods = std_ctx.all_trait_impl_methods;
+                self.trait_impls_by_pair = std_ctx.trait_impls_by_pair;
+                self.duplicate_inherent_methods = std_ctx.duplicate_inherent_methods;
+                self.enum_variant_ids = std_ctx.enum_variant_ids;
+                self.enum_arity = std_ctx.enum_arity;
+                self.locals = std_ctx.locals;
+                self.array_const_params = std_ctx.array_const_params;
+                self.const_generic_args = std_ctx.const_generic_args;
+                self.next_hir_id = std_ctx.next_hir_id;
+                self.has_shader_operations |= std_ctx.has_shader_operations;
+                self.diagnostics.extend(std_ctx.diagnostics.into_vec());
+                Some(exports)
+            });
+            let Some(exports) = exports.as_ref() else {
+                continue;
+            };
+            match target {
+                crate::std_imports::StdUseTarget::Glob { .. } => {
+                    let mut names: Vec<_> = exports.iter().collect();
+                    names.sort_by_key(|(name, _)| *name);
+                    for (name, &def_id) in names {
+                        self.register_std_binding(name, def_id, span);
+                    }
+                }
+                crate::std_imports::StdUseTarget::Items { entries, .. } => {
+                    for (item, alias) in entries {
+                        match exports.get(&item).copied() {
+                            Some(def_id) => self.register_std_binding(&alias, def_id, span),
+                            None => {
+                                self.diagnostics.push(
+                                    Diagnostic::error(format!(
+                                        "module `std.{mod_name}` does not export public item `{item}`"
+                                    ))
+                                    .with_code("E0211")
+                                    .with_primary(span, "item not found or private"),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -766,7 +766,11 @@ fn collect_globals_stmts(stmts: &[GpuStmt], out: &mut HashSet<GpuGlobalId>) {
                 collect_globals_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_globals_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }
@@ -876,7 +880,11 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => collect_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }

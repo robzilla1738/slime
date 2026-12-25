@@ -2352,6 +2352,8 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::U64ToI64Wrap, Value::U64(x)) => Value::I64(x as i64),
         (CastKind::F32ToBits, Value::F32(x)) => Value::U32(x.to_bits()),
         (CastKind::F64ToBits, Value::F64(x)) => Value::U64(x.to_bits()),
+        (CastKind::BitsToF32, Value::U32(x)) => Value::F32(f32::from_bits(x)),
+        (CastKind::BitsToF64, Value::U64(x)) => Value::F64(f64::from_bits(x)),
         (CastKind::BoolToU32, Value::Bool(b)) => Value::U32(b as u32),
         (CastKind::U32ToBool, Value::U32(x)) => Value::Bool(x != 0),
         _ => return Err(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span))),

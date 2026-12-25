@@ -114,17 +114,46 @@ fn self_type_for_def(hir: &HirModule, def_id: DefId) -> Ty {
     Ty::Named(def_id, args)
 }
 
+/// Fast deterministic hasher for dense integer [`HirId`] keys.
+#[derive(Default)]
+pub struct HirIdHasher(u64);
+
+impl std::hash::Hasher for HirIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        let x = u64::from(i).wrapping_mul(0x517cc1b727220a95);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
+/// Hash map keyed by dense [`HirId`] values using [`HirIdHasher`].
+pub type HirIdMap<V> = HashMap<HirId, V, std::hash::BuildHasherDefault<HirIdHasher>>;
+
 /// Output of checking an [`HirModule`].
 #[derive(Clone, Debug)]
 pub struct CheckResult {
     /// Width used for pointer-sized literals and subsequent lowering.
     pub pointer_width: PointerWidth,
     /// Resolved, zonked type assigned to each HIR node ID.
-    pub expr_types: HashMap<HirId, Ty>,
+    pub expr_types: HirIdMap<Ty>,
     /// Functions depending transitively on a shader handle, derivative or discard.
     pub shader_only: HashSet<DefId>,
     /// Resolved semantic arguments for direct generic calls, keyed by call expression.
-    pub call_type_args: HashMap<HirId, Vec<Ty>>,
+    pub call_type_args: HirIdMap<Vec<Ty>>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
     pub diagnostics: DiagnosticBag,
     /// Computed GPU dispatch barrier plans and dirty-column masks.
@@ -288,9 +317,12 @@ pub fn check_module_same_bindings_owned(
         checker.check_default_cycles();
     }
     let fn_sigs = std::mem::take(&mut checker.fn_sigs);
-    let mut result = checker.finish();
-    let ranges = merge_reusable_ranges(reusable);
+    let run_gpu = checker.saw_gpu_dispatch
+        || !previous.gpu_dispatches.is_empty()
+        || !previous.diagnostics.is_empty();
+    let mut result = checker.finish_with_gpu_check(run_gpu);
     if result.diagnostics.has_errors() {
+        let ranges = merge_reusable_ranges(reusable);
         if !changed_sigs {
             sig_cache.fn_sigs = fn_sigs;
         }
@@ -340,6 +372,7 @@ pub fn check_module_same_bindings_owned(
         return OwnedCheckOutcome::Clean(result);
     }
 
+    let ranges = merge_reusable_ranges(reusable);
     let all_identity = reusable.iter().all(|(_, old, new)| old == new);
     if all_identity {
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
@@ -380,7 +413,10 @@ pub fn try_check_module_incremental_owned(
     checker.validate_type_contracts();
     checker.check_all_items(&reused_set);
     checker.check_default_cycles();
-    let mut result = checker.finish();
+    let run_gpu = checker.saw_gpu_dispatch
+        || !previous.gpu_dispatches.is_empty()
+        || !previous.diagnostics.is_empty();
+    let mut result = checker.finish_with_gpu_check(run_gpu);
 
     let all_identity = def_remap.is_none()
         && reusable.iter().all(|(_, old, new)| old == new);
@@ -491,7 +527,9 @@ fn merge_reusable_ranges(
             (old.start, old.end, i64::from(new.start) - i64::from(old.start))
         })
         .collect();
-    ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    if !ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    }
     let mut merged: Vec<(u32, u32, i64)> = Vec::with_capacity(ranges.len().min(4));
     for (start, end, delta) in ranges {
         if let Some(last) = merged.last_mut() {
@@ -539,7 +577,10 @@ fn check_module_incremental_inner(
     checker.validate_type_contracts();
     checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
     checker.check_default_cycles();
-    let mut result = checker.finish();
+    let run_gpu = checker.saw_gpu_dispatch
+        || !previous.gpu_dispatches.is_empty()
+        || !previous.diagnostics.is_empty();
+    let mut result = checker.finish_with_gpu_check(run_gpu);
     // HIR IDs are dense. Map only the reused ranges, then visit each
     // populated type entry once. Most nodes have no generic call arguments.
     let mut ranges: Vec<(u32, u32, i64)> = reusable
@@ -550,7 +591,9 @@ fn check_module_incremental_inner(
             (old.start, old.end, i64::from(new.start) - i64::from(old.start))
         })
         .collect();
-    ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    if !ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+        ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    }
     let destination = |id: HirId| -> Option<HirId> {
         let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
         let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
@@ -776,8 +819,8 @@ struct Checker<'a> {
     tctx: TypeCtx,
     diagnostics: DiagnosticBag,
     shader_only: HashSet<DefId>,
-    expr_types: HashMap<HirId, Ty>,
-    call_type_args: HashMap<HirId, Vec<Ty>>,
+    expr_types: HirIdMap<Ty>,
+    call_type_args: HirIdMap<Vec<Ty>>,
     local_types: HashMap<LocalId, Ty>,
     fn_sigs: HashMap<DefId, FnSigInfo>,
     const_types: HashMap<DefId, Ty>,
@@ -812,6 +855,8 @@ struct Checker<'a> {
     loops: Vec<Option<(Ty, bool)>>,
     /// Cached flag: true iff any struct or enum in this module carries `@linear`.
     module_has_linear: bool,
+    /// True if any checked expression contains a `.dispatch(...)` method call.
+    saw_gpu_dispatch: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -824,8 +869,8 @@ impl<'a> Checker<'a> {
             tctx: TypeCtx::new(),
             diagnostics: DiagnosticBag::new(),
             shader_only: HashSet::new(),
-            expr_types: HashMap::new(),
-            call_type_args: HashMap::new(),
+            expr_types: HirIdMap::default(),
+            call_type_args: HirIdMap::default(),
             integers: Vec::new(),
             local_types: HashMap::new(),
             fn_sigs: HashMap::new(),
@@ -847,10 +892,16 @@ impl<'a> Checker<'a> {
             shared_slices: HashSet::new(),
             loops: Vec::new(),
             module_has_linear,
+            saw_gpu_dispatch: false,
         }
     }
 
-    fn finish(mut self) -> CheckResult {
+    fn finish(self) -> CheckResult {
+        let run_gpu = self.saw_gpu_dispatch;
+        self.finish_with_gpu_check(run_gpu)
+    }
+
+    fn finish_with_gpu_check(mut self, run_gpu: bool) -> CheckResult {
         let pointer_width = self.pointer_width;
         for ty in self.expr_types.values_mut() {
             *ty = self.tctx.zonk(ty, true);
@@ -868,12 +919,16 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        let gpu_dispatches = crate::gpu_exclusivity::check_gpu_dispatches(
-            self.hir,
-            &self.local_types,
-            &self.tctx,
-            &mut self.diagnostics,
-        );
+        let gpu_dispatches = if run_gpu {
+            crate::gpu_exclusivity::check_gpu_dispatches(
+                self.hir,
+                &self.local_types,
+                &self.tctx,
+                &mut self.diagnostics,
+            )
+        } else {
+            Vec::new()
+        };
         CheckResult {
             pointer_width,
             expr_types: self.expr_types,
@@ -2074,6 +2129,9 @@ impl<'a> Checker<'a> {
                 type_args,
                 args,
             } => {
+                if method == "dispatch" {
+                    self.saw_gpu_dispatch = true;
+                }
                 if method == "split_at_mut" && self.split_scrutinee != Some(expr.id) {
                     self.diagnostics.push(Diagnostic::error("mutable split views must stay inside a match arm")
                         .with_code("E0409").with_primary(expr.span, "match the split result here")
@@ -3504,6 +3562,35 @@ impl<'a> Checker<'a> {
                         }
                     }
                     return Ty::Option(Box::new(Ty::Int(ity)));
+                }
+                (Ty::Float(fty), "from_bits") => {
+                    let expected = match fty {
+                        FloatTy::F32 => Ty::Int(IntTy::U32),
+                        FloatTy::F64 => Ty::Int(IntTy::U64),
+                    };
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::error("from_bits expects one unsigned integer argument")
+                                .with_code("E0309")
+                                .with_primary(call_span, "incorrect argument count"),
+                        );
+                    }
+                    for a in args {
+                        let got = self.check_expr(&a.value, Some(&expected));
+                        let resolved = self.tctx.zonk(&got, true);
+                        if resolved != expected && !matches!(resolved, Ty::Error) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "expected `{}`, found `{}`",
+                                    expected.display(self.hir),
+                                    resolved.display(self.hir)
+                                ))
+                                .with_code("E0304")
+                                .with_primary(a.span, "mismatched argument type"),
+                            );
+                        }
+                    }
+                    return Ty::Float(fty);
                 }
                 (Ty::Named(def_id, _), m) => {
                     if m == "check" {

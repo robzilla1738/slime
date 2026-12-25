@@ -148,3 +148,63 @@ fn rendered_regression_test_round_trips_token_and_passes_in_vm() {
     // Ensure schema enum/struct types remain linked cleanly.
     let _ = PropType::Bool;
 }
+
+#[test]
+fn use_std_verify_skips_self_tests_shakes_to_zero_and_rejects_unknown_imports() {
+    let selective = r#"
+use std.verify.{explore, ExploreConfig}
+
+fn mix_u64() -> u64 { 42u64 }
+fn step_ok(s: u64, action: u32) -> Option<u64> {
+    if action == 0u32 && s < 3u64 { Some(s + 1u64) } else { None }
+}
+fn pred_ok(s: u64) -> bool { s <= 3u64 }
+
+pub fn run_verify() -> u32 {
+    let cfg = ExploreConfig { action_count: 1u32, max_depth: 5u32, max_states: 16u32 }
+    let r = explore(0u64, cfg, step_ok, pred_ok)
+    if r.visited_states == 4u32 && mix_u64() == 42u64 { 1u32 } else { 0u32 }
+}
+"#;
+    let mut mir = compile_to_mir_for_target("use_verify_sel", selective, BuildProfile::Dev, PointerWidth::W64)
+        .expect("selective use std.verify compiles");
+    verify_all(&mut mir).expect("MIR valid");
+    assert!(
+        mir.functions.iter().all(|f| !f.name.starts_with("__test_")),
+        "importing std.verify must never emit its 6 internal self-tests"
+    );
+    let mut vm = Vm::new(&mir);
+    assert_eq!(vm.call_by_name("run_verify", Vec::new()), Ok(slime_vm::Value::U32(1)));
+
+    // Unused `use std.verify.*` tree-shakes to zero functions in release builds.
+    let base_src = "// pad......... \n@export(\"id\")\npub fn id(x: u32) -> u32 { x }\n";
+    let glob_unused = "use std.verify.*\n@export(\"id\")\npub fn id(x: u32) -> u32 { x }\n";
+    let mut m_base = compile_to_mir_for_target("base", base_src, BuildProfile::Release, PointerWidth::W32).expect("base");
+    let mut m_glob = compile_to_mir_for_target("glob", glob_unused, BuildProfile::Release, PointerWidth::W32).expect("glob");
+    verify_all(&mut m_base).expect("base MIR");
+    verify_all(&mut m_glob).expect("glob MIR");
+    let base_root = m_base.functions.iter().find(|f| f.name == "id").expect("root").id;
+    let glob_root = m_glob.functions.iter().find(|f| f.name == "id").expect("root").id;
+    let (shaken_base, _) = slime_mir::shake::tree_shake(&m_base, &[base_root]);
+    let (shaken_glob, _) = slime_mir::shake::tree_shake(&m_glob, &[glob_root]);
+    assert_eq!(shaken_base.functions.len(), shaken_glob.functions.len());
+    assert_eq!(shaken_glob.functions.len(), 1);
+    assert_eq!(format!("{:?}", shaken_base.functions), format!("{:?}", shaken_glob.functions));
+
+    // Unresolvable imports emit E0211 directly on the `use` line.
+    for (src, needle) in [
+        ("use nonexistent.foo.*\npub fn ok() -> u32 { 0u32 }\n", "use nonexistent.foo.*"),
+        ("use std.nonexistent.*\npub fn ok() -> u32 { 0u32 }\n", "use std.nonexistent.*"),
+        ("use std.verify.{does_not_exist}\npub fn ok() -> u32 { 0u32 }\n", "use std.verify.{does_not_exist}"),
+    ] {
+        let diags = compile_to_mir_for_target("bad_use", src, BuildProfile::Dev, PointerWidth::W64)
+            .expect_err(&format!("expected E0211 for {needle}"));
+        let d = diags
+            .iter()
+            .find(|d| d.code.map(|c| c.as_str()) == Some("E0211"))
+            .unwrap_or_else(|| panic!("expected E0211 for {needle}, got {diags:?}"));
+        let sp = d.labels.first().expect("primary label").span;
+        let expected_end = needle.len() as u32;
+        assert_eq!((sp.start, sp.end), (0, expected_end), "{needle}: {d:?}");
+    }
+}

@@ -649,6 +649,13 @@ impl Function {
 
     /// Returns `true` if any operand or callback inside this function references a `FuncId` in `targets`.
     pub fn references_any_func(&mut self, targets: &std::collections::BTreeSet<FuncId>) -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        if targets.len() == 1 {
+            let only = *targets.iter().next().expect("checked len == 1");
+            return self.visit_func_ids_mut(|id| (*id != only).then_some(*id)).is_none();
+        }
         self.visit_func_ids_mut(|id| (!targets.contains(id)).then_some(*id))
             .is_none()
     }
@@ -1089,6 +1096,8 @@ pub enum CastKind {
     U64ToI64Wrap,
     F32ToBits,
     F64ToBits,
+    BitsToF32,
+    BitsToF64,
     BoolToU32,
     U32ToBool,
 }

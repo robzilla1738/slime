@@ -627,7 +627,7 @@ fn validate_stmts(
                 }
                 validate_stmts(module, func, body, stage_mask)?;
             }
-            GpuStmt::Expr(GpuExpr::Barrier(_)) => {
+            GpuStmt::Barrier { .. } | GpuStmt::Expr(GpuExpr::Barrier(_)) => {
                 if (stage_mask & (STAGE_VERTEX | STAGE_FRAGMENT)) != 0 {
                     let stage = if (stage_mask & STAGE_VERTEX) != 0 { "vertex" } else { "fragment" };
                     return Err(GpuError::with_context(
@@ -938,7 +938,11 @@ fn direct_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 direct_callees_stmts(body, out);
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => direct_callees_expr(expr, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }

@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::HirIdMap;
+
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_hir::{
     DefId, HirBlock, HirEnumPatPayload, HirExpr, HirExprKind, HirFn, HirId,
@@ -109,9 +111,9 @@ enum UseMode {
 struct LinearChecker<'a> {
     hir: &'a HirModule,
     local_types: &'a HashMap<LocalId, Ty>,
-    expr_types: &'a HashMap<HirId, Ty>,
+    expr_types: &'a HirIdMap<Ty>,
     fn_sigs: &'a HashMap<DefId, FnSigInfo>,
-    call_type_args: &'a HashMap<HirId, Vec<Ty>>,
+    call_type_args: &'a HirIdMap<Vec<Ty>>,
     tctx: &'a TypeCtx,
     diagnostics: &'a mut DiagnosticBag,
     loops: Vec<LoopFrame>,
@@ -124,9 +126,9 @@ struct LinearChecker<'a> {
 pub(crate) fn check_fn(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
-    expr_types: &HashMap<HirId, Ty>,
+    expr_types: &HirIdMap<Ty>,
     fn_sigs: &HashMap<DefId, FnSigInfo>,
-    call_type_args: &HashMap<HirId, Vec<Ty>>,
+    call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     f: &HirFn,
     diagnostics: &mut DiagnosticBag,
@@ -168,9 +170,9 @@ pub(crate) fn check_fn(
 pub(crate) fn check_test(
     hir: &HirModule,
     local_types: &HashMap<LocalId, Ty>,
-    expr_types: &HashMap<HirId, Ty>,
+    expr_types: &HirIdMap<Ty>,
     fn_sigs: &HashMap<DefId, FnSigInfo>,
-    call_type_args: &HashMap<HirId, Vec<Ty>>,
+    call_type_args: &HirIdMap<Vec<Ty>>,
     tctx: &TypeCtx,
     t: &HirTest,
     diagnostics: &mut DiagnosticBag,

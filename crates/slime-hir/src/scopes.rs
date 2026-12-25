@@ -21,6 +21,10 @@ impl ModuleScopes {
             .push((span, bindings));
     }
 
+    pub(crate) fn has_file(&self, file: FileId) -> bool {
+        self.files.contains_key(&file)
+    }
+
     pub(crate) fn symbol<'a>(&'a self, span: Span, name: &'a str) -> Option<&'a str> {
         let Some(scopes) = self.files.get(&span.file) else {
             return Some(name);

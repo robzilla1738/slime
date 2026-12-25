@@ -18,6 +18,7 @@ pub use interop_lower::{inspect_type, lower_to_interop};
 pub use mir_lower::{
     build_mir_fn_index, has_unique_fn_keys, lower_to_mir, lower_to_mir_in_place_same_bindings,
     lower_to_mir_reusing, lower_to_mir_reusing_owned, lower_to_mir_reusing_same_bindings,
+    lower_to_mir_reusing_same_bindings_indexed,
     lower_to_mir_with_profile, snapshot_fn_meta, InPlaceMirOutcome, MirFnIndex, MirReuse,
     MirReuseOwned, MirSameBindings, PrevFnMeta,
 };
@@ -62,8 +63,10 @@ pub fn compile_source_for_target(
         return Err(parsed.diagnostics.into_vec());
     }
     let hir = lower_module_for_target(ModuleId(0), &parsed.module, pointer_width);
-    if hir.diagnostics.has_errors() {
-        return Err(hir.diagnostics.into_vec());
+    let mut hir_diags = hir.diagnostics.as_slice().to_vec();
+    slime_hir::check_unresolved_imports(&hir, &mut hir_diags);
+    if hir_diags.iter().any(|d| d.severity == slime_diagnostics::Severity::Error) {
+        return Err(hir_diags);
     }
     let check = check_module_for_target(&hir, pointer_width);
     if check.diagnostics.has_errors() {

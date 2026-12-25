@@ -6204,6 +6204,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {out} = bitcast {from} {v} to {to}");
                 out
             }
+            CastKind::BitsToF32 | CastKind::BitsToF64 => {
+                let (from, to) = if kind == CastKind::BitsToF32 { ("i32", "float") } else { ("i64", "double") };
+                let _ = writeln!(self.out, "  {out} = bitcast {from} {v} to {to}");
+                out
+            }
             CastKind::BoolToU32 => {
                 let _ = writeln!(self.out, "  {} = zext i1 {} to i32", out, v);
                 out

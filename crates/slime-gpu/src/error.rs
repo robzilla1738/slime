@@ -48,6 +48,8 @@ pub struct GpuError {
     pub context: Option<String>,
     /// Human-readable error message.
     pub message: String,
+    /// Optional source span pinpointing the offending node (e.g. divergent barrier call).
+    pub span: Option<crate::ir::GpuSpan>,
 }
 
 impl GpuError {
@@ -57,6 +59,7 @@ impl GpuError {
             kind,
             context: None,
             message: message.into(),
+            span: None,
         }
     }
 
@@ -70,7 +73,14 @@ impl GpuError {
             kind,
             context: Some(context.into()),
             message: message.into(),
+            span: None,
         }
+    }
+
+    /// Attach an optional source span to this error.
+    pub fn with_span(mut self, span: Option<crate::ir::GpuSpan>) -> Self {
+        self.span = span;
+        self
     }
 
     /// Stable diagnostic code, if this error kind defines one.

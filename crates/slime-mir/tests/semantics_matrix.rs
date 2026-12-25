@@ -37,8 +37,9 @@ fn matrix_covers_semantic_domains() {
         );
     }
     for required in [
-        "32 CastKinds",
+        "34 CastKinds",
         "F32ToBits",
+        "BitsToF32",
         "log2",
         "StaticBytes",
         "Subslice",

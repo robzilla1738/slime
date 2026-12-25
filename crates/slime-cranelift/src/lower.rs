@@ -2791,6 +2791,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v,
             CastKind::F32ToBits => self.builder.ins().bitcast(types::I32, MemFlagsData::new(), v),
             CastKind::F64ToBits => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+            CastKind::BitsToF32 => self.builder.ins().bitcast(types::F32, MemFlagsData::new(), v),
+            CastKind::BitsToF64 => self.builder.ins().bitcast(types::F64, MemFlagsData::new(), v),
             CastKind::BoolToU32 => self.builder.ins().uextend(types::I32, v),
             CastKind::U32ToBool => self.builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0),
         })

@@ -14,7 +14,7 @@ use slime_diagnostics::{Diagnostic, Span};
 use slime_gpu::{
     GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId,
     GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuPlaceProj,
-    GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn, GpuStage, GpuStmt, GpuStructDef,
+    GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn, GpuSpan, GpuStage, GpuStmt, GpuStructDef,
     GpuStructField, GpuStructId, GpuTextureKind, GpuSampleMode, GpuType, GpuUnaryOp, GpuVecSize,
 };
 use slime_hir::{
@@ -114,11 +114,15 @@ pub fn lower_to_gpu(
     }
     if let Err(err) = slime_gpu::validate_barrier_uniformity(&lower.module) {
         let code = err.code().unwrap_or("E_GPU_DIVERGENT_BARRIER");
-        let span = hir
-            .fns
-            .values()
-            .find(|f| err.context.as_deref() == Some(f.name.as_str()))
-            .map(|f| f.span)
+        let span = err
+            .span
+            .map(|s| Span::new(slime_diagnostics::FileId(s.file), s.start, s.end))
+            .or_else(|| {
+                hir.fns
+                    .values()
+                    .find(|f| err.context.as_deref() == Some(f.name.as_str()))
+                    .map(|f| f.span)
+            })
             .unwrap_or(Span::DUMMY);
         lower.diagnostics.push(
             Diagnostic::error(err.message)
@@ -629,13 +633,18 @@ impl<'a> GpuLowerer<'a> {
             if args.is_empty()
                 && matches!(&base.kind, HirExprKind::Path { segments, .. } if segments.len() == 1 && segments[0] == "Gpu")
             {
+                let span = GpuSpan {
+                    file: expr.span.file.0,
+                    start: expr.span.start,
+                    end: expr.span.end,
+                };
                 match method.as_str() {
                     "workgroup_barrier" => {
-                        out.push(GpuStmt::barrier(GpuBarrier::WorkGroup));
+                        out.push(GpuStmt::barrier_at(GpuBarrier::WorkGroup, span));
                         return;
                     }
                     "storage_barrier" => {
-                        out.push(GpuStmt::barrier(GpuBarrier::Storage));
+                        out.push(GpuStmt::barrier_at(GpuBarrier::Storage, span));
                         return;
                     }
                     _ => {}
@@ -1312,7 +1321,11 @@ fn remap_param_to_local(stmts: &mut [GpuStmt], param_idx: u32, local_id: u32) {
                 remap_param_to_local(body, param_idx, local_id);
             }
             GpuStmt::Return(Some(e)) => remap_expr_param_to_local(e, param_idx, local_id),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }
@@ -1435,7 +1448,11 @@ fn remap_params_stmt(stmt: &mut GpuStmt, map: &HashMap<u32, u32>) {
             }
         }
         GpuStmt::Return(Some(e)) => remap_params_expr(e, map),
-        GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+        GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
     }
 }
 

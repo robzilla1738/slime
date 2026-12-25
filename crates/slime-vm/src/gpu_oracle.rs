@@ -901,7 +901,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                             fiber.done = true;
                             return Ok(FiberYield::Done);
                         }
-                        GpuStmt::Expr(GpuExpr::Barrier(b)) => {
+                        GpuStmt::Barrier { barrier: b, .. } | GpuStmt::Expr(GpuExpr::Barrier(b)) => {
                             return Ok(FiberYield::Barrier(*b));
                         }
                         GpuStmt::Expr(e) => {

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuBarrier, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuIoBinding,
-    GpuModule, GpuPlaceRoot, GpuStage, GpuStmt, GpuType,
+    GpuModule, GpuPlaceRoot, GpuSpan, GpuStage, GpuStmt, GpuType,
 };
 
 /// Parameter dependency set: `non_uniform` or membership in `params` tracks what drives
@@ -67,6 +67,8 @@ struct FnSummary {
     contains_barrier: bool,
     /// Condition under which a barrier inside this callee executes.
     barrier_cond: Dep,
+    /// Source span of the first barrier inside this callee, if recorded.
+    barrier_span: Option<GpuSpan>,
     /// Dependency of the return value (if non-unit).
     ret_dep: Dep,
     /// Per-mutable-parameter dependency written into `*param`.
@@ -154,6 +156,7 @@ pub fn validate_barrier_uniformity(module: &GpuModule) -> Result<(), GpuError> {
             param_deps,
             is_entry: true,
             barrier_cond: Dep::uniform(),
+            barrier_span: None,
             mut_param_writes: HashMap::new(),
             ret_dep: Dep::uniform(),
         };
@@ -216,6 +219,7 @@ fn analyze_helper(
         param_deps,
         is_entry: false,
         barrier_cond: Dep::uniform(),
+        barrier_span: None,
         mut_param_writes: HashMap::new(),
         ret_dep: Dep::uniform(),
     };
@@ -225,18 +229,20 @@ fn analyze_helper(
         return Err(divergent_barrier_error(
             &func.name,
             "barrier inside helper depends on non-uniform control flow or data",
+            analyzer.barrier_span,
         ));
     }
     Ok(FnSummary {
         contains_barrier,
         barrier_cond: analyzer.barrier_cond,
+        barrier_span: analyzer.barrier_span,
         ret_dep: analyzer.ret_dep,
         mut_param_writes: analyzer.mut_param_writes,
     })
 }
 
-fn divergent_barrier_error(func_name: &str, detail: &str) -> GpuError {
-    GpuError::with_context(GpuErrorKind::DivergentBarrier, func_name, detail)
+fn divergent_barrier_error(func_name: &str, detail: &str, span: Option<GpuSpan>) -> GpuError {
+    GpuError::with_context(GpuErrorKind::DivergentBarrier, func_name, detail).with_span(span)
 }
 
 fn barrier_label(b: GpuBarrier) -> &'static str {
@@ -254,23 +260,34 @@ struct Analyzer<'a> {
     param_deps: Vec<Dep>,
     is_entry: bool,
     barrier_cond: Dep,
+    barrier_span: Option<GpuSpan>,
     mut_param_writes: HashMap<u32, Dep>,
     ret_dep: Dep,
 }
 
 impl<'a> Analyzer<'a> {
-    fn check_barrier(&mut self, state: &FlowState, label: &str) -> Result<(), GpuError> {
+    fn check_barrier(
+        &mut self,
+        state: &FlowState,
+        label: &str,
+        span: Option<GpuSpan>,
+    ) -> Result<(), GpuError> {
         if self.is_entry && !state.cf.is_uniform() {
             return Err(divergent_barrier_error(
                 &self.func.name,
                 &format!("{label} must execute in uniform control flow"),
+                span,
             ));
         }
         if !self.is_entry && state.cf.non_uniform {
             return Err(divergent_barrier_error(
                 &self.func.name,
                 &format!("{label} inside helper executes in non-uniform control flow"),
+                span,
             ));
+        }
+        if self.barrier_span.is_none() {
+            self.barrier_span = span;
         }
         self.barrier_cond.merge_from(&state.cf);
         Ok(())
@@ -384,8 +401,12 @@ impl<'a> Analyzer<'a> {
                     state.ret_cf.merge_from(&state.cf);
                     state.terminated = true;
                 }
+                GpuStmt::Barrier { barrier, span } => {
+                    self.check_barrier(state, barrier_label(*barrier), *span)?;
+                    saw_barrier = true;
+                }
                 GpuStmt::Expr(GpuExpr::Barrier(b)) => {
-                    self.check_barrier(state, barrier_label(*b))?;
+                    self.check_barrier(state, barrier_label(*b), None)?;
                     saw_barrier = true;
                 }
                 GpuStmt::Expr(expr) => {
@@ -607,7 +628,11 @@ impl<'a> Analyzer<'a> {
                     }
                     let temp_state = FlowState::new(cond);
                     let callee_name = &self.module.functions[callee.0 as usize].name;
-                    self.check_barrier(&temp_state, &format!("call to `{callee_name}` (contains barrier)"))?;
+                    self.check_barrier(
+                        &temp_state,
+                        &format!("call to `{callee_name}` (contains barrier)"),
+                        summary.barrier_span,
+                    )?;
                     saw_barrier = true;
                 }
                 for (&mut_pidx, write_dep) in &summary.mut_param_writes {
@@ -641,7 +666,7 @@ impl<'a> Analyzer<'a> {
                 Ok((ret, saw_barrier))
             }
             GpuExpr::Barrier(b) => {
-                self.check_barrier(state, barrier_label(*b))?;
+                self.check_barrier(state, barrier_label(*b), None)?;
                 Ok((Dep::uniform(), true))
             }
         }
@@ -786,7 +811,11 @@ fn collect_callees_stmts(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 }
                 collect_callees_stmts(body, out);
             }
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }

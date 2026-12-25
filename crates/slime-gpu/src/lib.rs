@@ -19,8 +19,8 @@ pub use ir::{
     GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuConst, GpuConstId, GpuExpr, GpuFuncId,
     GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule,
     GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn,
-    GpuSampleMode, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId, GpuTextureKind,
-    GpuType, GpuUnaryOp, GpuVecSize,
+    GpuSampleMode, GpuSpan, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId,
+    GpuTextureKind, GpuType, GpuUnaryOp, GpuVecSize,
 };
 pub use layout::{
     align_up, build_binding_manifest, compute_struct_layout, compute_type_layout, BindingManifest,

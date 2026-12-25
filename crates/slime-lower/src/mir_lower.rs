@@ -196,6 +196,8 @@ pub fn has_unique_fn_keys(hir: &HirModule) -> bool {
 pub struct MirFnIndex {
     def_to_func: HashMap<DefId, FuncId>,
     unique_names: bool,
+    specializations: HashMap<callbacks::Specialization, FuncId>,
+    synth_counter: u32,
 }
 
 /// Build a [`MirFnIndex`] matching `register_functions` order for a clean module.
@@ -226,6 +228,8 @@ pub fn build_mir_fn_index(
     Some(MirFnIndex {
         def_to_func,
         unique_names,
+        specializations: HashMap::new(),
+        synth_counter: 0,
     })
 }
 
@@ -297,6 +301,22 @@ pub fn lower_to_mir_in_place_same_bindings(
     let mut ctx = MirLowerCtx::new(name, hir, check);
     ctx.module = previous;
     ctx.external_func_map = Some(&fn_index.def_to_func);
+    // Reuse cached generic specializations when neither the template nor its callbacks changed.
+    if !fn_index.specializations.is_empty() {
+        let changed_def_set: std::collections::HashSet<DefId> =
+            changed_fn_ids.iter().copied().collect();
+        let changed_fid_set: std::collections::HashSet<FuncId> =
+            fids.iter().map(|&(_, fid)| fid).collect();
+        let specs_safe = fn_index.specializations.iter().all(|(spec, &sfid)| {
+            !changed_def_set.contains(&spec.definition)
+                && sfid.index() < ctx.module.functions.len()
+                && spec.callbacks.iter().all(|cb| !changed_fid_set.contains(&cb.function))
+        });
+        if specs_safe {
+            ctx.specializations = fn_index.specializations.clone();
+            ctx.synth_counter = fn_index.synth_counter;
+        }
+    }
     // Populate struct/enum name maps when relaxing past pure fn-only modules.
     if orig_structs > 0 || orig_enums > 0 {
         let mut sids: Vec<DefId> = hir.structs.keys().copied().collect();
@@ -455,7 +475,20 @@ pub fn lower_to_mir_reusing_same_bindings(
     hir: &HirModule,
     check: &CheckResult,
     profile: BuildProfile,
+    same: MirSameBindings<'_>,
+) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
+    lower_to_mir_reusing_same_bindings_indexed(name, hir, check, profile, same, None)
+}
+
+/// Variant of [`lower_to_mir_reusing_same_bindings`] that records the resulting
+/// generic specialization cache in `fn_index` for subsequent in-place updates.
+pub fn lower_to_mir_reusing_same_bindings_indexed(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
     mut same: MirSameBindings<'_>,
+    fn_index: Option<&mut MirFnIndex>,
 ) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
     let mut ctx = MirLowerCtx::new(name, hir, check);
     if profile == BuildProfile::Release {
@@ -496,6 +529,10 @@ pub fn lower_to_mir_reusing_same_bindings(
     }
     if !ctx.diagnostics.is_empty() {
         return Err(ctx.diagnostics);
+    }
+    if let Some(idx) = fn_index {
+        idx.specializations = std::mem::take(&mut ctx.specializations);
+        idx.synth_counter = ctx.synth_counter;
     }
     Ok((ctx.module, reused))
 }
@@ -901,9 +938,7 @@ fn registered_function_ids<'a>(
 }
 
 fn registered_function_matches(previous: &Function, registered: &Function) -> bool {
-    previous.id == registered.id
-        && registered_function_contract_matches(previous, registered)
-        && previous.param_locals() == registered.param_locals()
+    previous.id == registered.id && registered_function_contract_matches(previous, registered)
 }
 
 fn registered_function_contract_matches(previous: &Function, registered: &Function) -> bool {
@@ -5025,6 +5060,22 @@ impl<'a> MirLowerCtx<'a> {
                 if matches!(*dst, Ty::Int(_)) && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_))) {
                     return self.try_integer(bc, &args[0].value, &dst, span);
                 }
+            }
+        }
+        if method == "from_bits"
+            && args.len() == 1
+            && matches!(self.check.expr_types.get(&base.id), Some(Ty::TypeRef(_)))
+        {
+            match self.check.expr_types.get(&call_hir_id) {
+                Some(Ty::Float(FloatTy::F32)) => {
+                    let val = self.lower_expr(bc, &args[0].value);
+                    return emit_cast(bc, CastKind::BitsToF32, val, Type::F32, span);
+                }
+                Some(Ty::Float(FloatTy::F64)) => {
+                    let val = self.lower_expr(bc, &args[0].value);
+                    return emit_cast(bc, CastKind::BitsToF64, val, Type::F64, span);
+                }
+                _ => {}
             }
         }
         // Static `table.<T>.new()` / `table.<T>.with_capacity(n)`.

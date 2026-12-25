@@ -347,6 +347,17 @@ pub struct GpuConst {
     pub value: GpuLiteral,
 }
 
+/// Source byte span recorded on GPU IR nodes for precise diagnostic locations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuSpan {
+    /// Source file index matching `slime_diagnostics::FileId::0`.
+    pub file: u32,
+    /// Inclusive UTF-8 start byte offset.
+    pub start: u32,
+    /// Exclusive UTF-8 end byte offset.
+    pub end: u32,
+}
+
 /// Compute-stage execution and memory synchronization barrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuBarrier {
@@ -824,6 +835,13 @@ pub enum GpuStmt {
     Discard,
     /// Return from the current function.
     Return(Option<GpuExpr>),
+    /// Compute synchronization barrier with optional source call-site span.
+    Barrier {
+        /// Barrier synchronization scope.
+        barrier: GpuBarrier,
+        /// Optional source span of the `Gpu.*_barrier()` call.
+        span: Option<GpuSpan>,
+    },
     /// Side-effect/discarded expression (e.g. void helper call).
     Expr(GpuExpr),
 }
@@ -831,7 +849,15 @@ pub enum GpuStmt {
 impl GpuStmt {
     /// Emit a compute synchronization barrier statement.
     pub fn barrier(barrier: GpuBarrier) -> Self {
-        Self::Expr(GpuExpr::Barrier(barrier))
+        Self::Barrier { barrier, span: None }
+    }
+
+    /// Emit a compute synchronization barrier statement carrying its source span.
+    pub fn barrier_at(barrier: GpuBarrier, span: GpuSpan) -> Self {
+        Self::Barrier {
+            barrier,
+            span: Some(span),
+        }
     }
 }
 

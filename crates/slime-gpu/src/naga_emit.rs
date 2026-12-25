@@ -972,7 +972,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     };
                     block.push(Statement::Return { value }, Span::UNDEFINED);
                 }
-                GpuStmt::Expr(GpuExpr::Barrier(b)) => {
+                GpuStmt::Barrier { barrier: b, .. } | GpuStmt::Expr(GpuExpr::Barrier(b)) => {
                     let flags = match b {
                         GpuBarrier::WorkGroup => Barrier::WORK_GROUP,
                         GpuBarrier::Storage => Barrier::STORAGE,
@@ -1675,7 +1675,11 @@ fn collect_callees(stmts: &[GpuStmt], out: &mut Vec<GpuFuncId>) {
                 collect_callees(body, out);
             }
             GpuStmt::Return(Some(e)) | GpuStmt::Expr(e) => collect_callees_expr(e, out),
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
         }
     }
 }

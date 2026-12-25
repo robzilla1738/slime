@@ -1802,6 +1802,8 @@ fn check_cast(kind: CastKind, t: &Type) -> Result<Type, String> {
         CastKind::U64ToI64Wrap => (Type::U64, Type::I64),
         CastKind::F32ToBits => (Type::F32, Type::U32),
         CastKind::F64ToBits => (Type::F64, Type::U64),
+        CastKind::BitsToF32 => (Type::U32, Type::F32),
+        CastKind::BitsToF64 => (Type::U64, Type::F64),
         CastKind::BoolToU32 => (Type::Bool, Type::U32),
         CastKind::U32ToBool => (Type::U32, Type::Bool),
     };

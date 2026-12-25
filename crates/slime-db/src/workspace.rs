@@ -87,6 +87,8 @@ pub struct LoadedPackage {
     pub private_items: BTreeSet<String>,
     /// Live parsed `use` imports.
     pub imports: Vec<ImportDecl>,
+    /// True if this package's entry AST contains no local `mod` declarations.
+    single_file_pkg: bool,
     /// Latest cross-package diagnostics (missing imports, private access, arity mismatches).
     pub cross_diagnostics: Vec<Diagnostic>,
 }
@@ -178,6 +180,9 @@ impl SlimeDb {
                 for dep in rp.deps.values() {
                     ws.rev_deps.entry(dep.clone()).or_default().insert(rp.name.clone());
                 }
+                let single_file_pkg = self
+                    .syntax_ast(report.file)
+                    .is_some_and(|ast| !ast.items.iter().any(|i| matches!(i.kind, slime_syntax::ast::ItemKind::Mod(_))));
                 ws.packages.insert(
                     rp.name.clone(),
                     LoadedPackage {
@@ -198,6 +203,7 @@ impl SlimeDb {
                         public_items: rp.public_items.clone(),
                         private_items: rp.private_items.clone(),
                         imports: rp.imports.clone(),
+                        single_file_pkg,
                         cross_diagnostics: Vec::new(),
                     },
                 );
@@ -448,6 +454,9 @@ impl SlimeDb {
         let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports) =
             self.collect_dep_projections(fid, &pkg_deps, &imports);
 
+        let single_file_pkg = self
+            .syntax_ast(fid)
+            .is_some_and(|ast| !ast.items.iter().any(|i| matches!(i.kind, slime_syntax::ast::ItemKind::Mod(_))));
         let (pub_iface_changed, changed_projections, private_body_changed, invalidated_dependents, reused_dependents) = {
             let Some(ws) = self.workspace.as_mut() else {
                 return PackageUpdateReport {
@@ -504,6 +513,7 @@ impl SlimeDb {
             pkg.public_items = public_items;
             pkg.private_items = private_items;
             pkg.imports = imports;
+            pkg.single_file_pkg = single_file_pkg;
             pkg.cross_diagnostics = diagnostics;
             let all_deps = transitive_dependents(&ws.rev_deps, &pkg_name);
             let (invalidated, reused) = if pub_changed {
@@ -883,6 +893,15 @@ impl SlimeDb {
             let Some(pkg) = ws.packages.get(name) else { continue };
             let Some(file) = self.file_id(&canonical_path_string(&pkg.entry_file)) else { continue };
             let Some(text) = self.source(file) else { continue };
+            if cached_imports_clean(ws, pkg) {
+                if let Some(ws) = &mut self.workspace {
+                    ws.cross_checks_run += 1;
+                    if let Some(pkg) = ws.packages.get_mut(name) {
+                        pkg.cross_diagnostics.clear();
+                    }
+                }
+                continue;
+            }
             let bindings = self.resolve_bindings(name, file, text);
             if let Some(ws) = &mut self.workspace {
                 ws.cross_checks_run += 1;
@@ -892,6 +911,61 @@ impl SlimeDb {
             }
         }
     }
+}
+
+/// Fast soundness-preserving check for single-file dependent packages: confirms
+/// every cached import still resolves cleanly to a live public dependency export
+/// with zero shadowing or ambiguity, avoiding a full 25k-line re-parse.
+fn cached_imports_clean(ws: &WorkspaceState, pkg: &LoadedPackage) -> bool {
+    if !pkg.single_file_pkg || !pkg.cross_diagnostics.is_empty() {
+        return false;
+    }
+    let mut seen: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for imp in &pkg.imports {
+        let Some((first, rest)) = imp.path.split_first() else {
+            return false;
+        };
+        if !rest.is_empty() {
+            return false;
+        }
+        let Some(dep_canon) = pkg.deps.get(first) else {
+            return false;
+        };
+        let Some(dep) = ws.packages.get(dep_canon) else {
+            return false;
+        };
+        if imp.item == "*" {
+            for pub_name in &dep.public_items {
+                if pub_name.contains('.') {
+                    continue;
+                }
+                if pkg.public_items.contains(pub_name) || pkg.private_items.contains(pub_name) {
+                    return false;
+                }
+                if seen
+                    .insert(pub_name.as_str(), (dep_canon.as_str(), pub_name.as_str()))
+                    .is_some_and(|prev| prev != (dep_canon.as_str(), pub_name.as_str()))
+                {
+                    return false;
+                }
+            }
+        } else {
+            if !dep.public_items.contains(&imp.item) {
+                return false;
+            }
+            let alias = imp.alias.as_str();
+            if pkg.public_items.contains(alias) || pkg.private_items.contains(alias) {
+                return false;
+            }
+            if seen
+                .insert(alias, (dep_canon.as_str(), imp.item.as_str()))
+                .is_some_and(|prev| prev != (dep_canon.as_str(), imp.item.as_str()))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn diff_projection_maps(

@@ -11,6 +11,7 @@ mod constants;
 mod lower;
 mod relocate;
 mod scopes;
+mod std_imports;
 
 pub use attrs::{validate_attrs, BudgetAttr, GpuStage, StorageAccess, ValidatedAttrs};
 pub use hir::{
@@ -28,3 +29,4 @@ pub use lower::{
 };
 
 pub use scopes::ModuleScopes;
+pub use std_imports::{check_unresolved_imports, resolve_std_module};
