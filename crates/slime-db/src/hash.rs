@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use slime_hir::{
-    BuiltinSym, DefHash, DefId, Hasher, HirBlock, HirCallArg, HirConst, HirEnumPatPayload,
-    HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirMatchArm, HirModule, HirParam,
-    HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStructPatField, HirTest,
-    HirType, HirTypeAlias, HirTypeKind, HirVariantKind, Resolution, ValidatedAttrs,
+    BuiltinSym, DefHash, DefId, Hasher, HirBlock, HirCallArg, HirConst, HirEnum,
+    HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirMatchArm,
+    HirModule, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct,
+    HirStructPatField, HirTest, HirType, HirTypeAlias, HirTypeKind, HirVariant, HirVariantKind,
+    Resolution, ValidatedAttrs,
 };
+use slime_pkg::TargetKind;
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp, Visibility};
 
 /// Separate signature and body content hashes for a single top-level item.
@@ -28,20 +30,90 @@ pub struct FileFingerprints {
     pub generics: BTreeMap<String, DefHash>,
     /// Capability and allocation contracts of functions and tests.
     pub effects: BTreeMap<String, DefHash>,
+    /// Fine-grained struct/enum projection hashes (`struct_meta:`, `struct_shape:`,
+    /// `field:S.f`, `enum_meta:`, `enum_variants:`, `variant:E.V`).
+    pub projections: BTreeMap<String, DefHash>,
     /// Module attributes, imports and implementation context.
     pub config: DefHash,
     /// Combined semantic hash across every definition and module attribute.
     pub combined_hash: DefHash,
+    /// Order-independent accumulators enabling O(1) `combined_hash` updates.
+    def_acc_sum: u64,
+    def_acc_xor: u64,
+}
+
+impl FileFingerprints {
+    /// Empty placeholder used during in-place moves.
+    pub(crate) fn empty() -> Self {
+        Self {
+            defs: BTreeMap::new(),
+            generics: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            projections: BTreeMap::new(),
+            config: DefHash(0),
+            combined_hash: DefHash(0),
+            def_acc_sum: 0,
+            def_acc_xor: 0,
+        }
+    }
+
+    /// Returns projection keys that were added, removed, or changed between `self` and `next`.
+    pub fn diff_projections(&self, next: &Self) -> BTreeSet<String> {
+        let mut changed = BTreeSet::new();
+        let mut old = self.projections.iter().peekable();
+        for (k, v) in &next.projections {
+            while let Some((rk, _)) = old.next_if(|(ok, _)| *ok < k) {
+                changed.insert(rk.clone());
+            }
+            match old.next_if(|(ok, _)| *ok == k) {
+                Some((_, ov)) if ov == v => {}
+                _ => {
+                    changed.insert(k.clone());
+                }
+            }
+        }
+        for (rk, _) in old {
+            changed.insert(rk.clone());
+        }
+        changed
+    }
+}
+
+fn def_entry_mix(key: &str, dfp: DefFingerprint) -> (u64, u64) {
+    let mut h1 = Hasher::new();
+    h1.write_str(key);
+    h1.write_u64(dfp.sig_hash.0);
+    h1.write_u64(dfp.body_hash.0);
+    let a = h1.finish().0;
+    let b = a
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_left(27)
+        ^ dfp.sig_hash.0.rotate_left(13)
+        ^ dfp.body_hash.0.rotate_right(7);
+    (a, b)
+}
+
+fn combine_hash(config: DefHash, count: usize, sum: u64, xor: u64) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_u64(config.0);
+    h.write_u64(count as u64);
+    h.write_u64(sum);
+    h.write_u64(xor);
+    h.finish()
 }
 
 /// Changed keys and undo records produced by an in-place fingerprint update.
 pub(crate) struct FingerprintDiff {
     pub changed_sigs: BTreeSet<String>,
     pub changed_bodies: BTreeSet<String>,
+    pub changed_projections: BTreeSet<String>,
     pub changed_generics: Vec<String>,
     pub changed_effects: Vec<String>,
     prev_combined: DefHash,
+    prev_acc_sum: u64,
+    prev_acc_xor: u64,
     prev_defs: Vec<(String, Option<DefFingerprint>)>,
+    prev_projections: Vec<(String, Option<DefHash>)>,
     prev_generics: Vec<(String, Option<DefHash>)>,
     prev_effects: Vec<(String, Option<DefHash>)>,
 }
@@ -51,6 +123,8 @@ impl FingerprintDiff {
     pub(crate) fn restore_previous(&self, current: &FileFingerprints) -> FileFingerprints {
         let mut prev = current.clone();
         prev.combined_hash = self.prev_combined;
+        prev.def_acc_sum = self.prev_acc_sum;
+        prev.def_acc_xor = self.prev_acc_xor;
         for (k, v) in &self.prev_defs {
             match v {
                 Some(dfp) => {
@@ -58,6 +132,16 @@ impl FingerprintDiff {
                 }
                 None => {
                     prev.defs.remove(k);
+                }
+            }
+        }
+        for (k, v) in &self.prev_projections {
+            match v {
+                Some(h) => {
+                    prev.projections.insert(k.clone(), *h);
+                }
+                None => {
+                    prev.projections.remove(k);
                 }
             }
         }
@@ -167,19 +251,27 @@ fn hash_fn_entry(hir: &HirModule, f: &HirFn) -> (DefFingerprint, DefHash, Option
 
 /// Updates `fp` in place using the exact `changed_defs` reported by
 /// `slime_hir::relower_module` when `same_bindings` holds.
+/// When `config_unchanged` is true (only `fn`/`test` items replaced with same
+/// bindings), skips the O(N) `compute_config_hash` scan and updates
+/// `combined_hash` in O(|changed_defs|).
 pub(crate) fn update_def_fingerprints_for_changed(
     fp: &mut FileFingerprints,
     hir: &HirModule,
     changed_defs: &[DefId],
+    config_unchanged: bool,
 ) -> Option<FingerprintDiff> {
     if fp.effects.len() != hir.fns.len() + hir.tests.len() {
         return None;
     }
-    let (mut ch, config) = compute_config_hash(hir);
-    if fp.config != config {
-        return None;
+    if !config_unchanged {
+        let (_, config) = compute_config_hash(hir);
+        if fp.config != config {
+            return None;
+        }
     }
     let prev_combined = fp.combined_hash;
+    let prev_acc_sum = fp.def_acc_sum;
+    let prev_acc_xor = fp.def_acc_xor;
     let mut changed_sigs = BTreeSet::new();
     let mut changed_bodies = BTreeSet::new();
     let mut changed_generics = Vec::new();
@@ -217,8 +309,13 @@ pub(crate) fn update_def_fingerprints_for_changed(
             match fp.defs.get_mut(&key) {
                 Some(slot) if *slot == next => {}
                 Some(slot) => {
-                    prev_defs.push((key.clone(), Some(*slot)));
-                    if slot.sig_hash == next.sig_hash {
+                    let old_dfp = *slot;
+                    let (oa, ob) = def_entry_mix(&key, old_dfp);
+                    let (na, nb) = def_entry_mix(&key, next);
+                    fp.def_acc_sum = fp.def_acc_sum.wrapping_sub(oa).wrapping_add(na);
+                    fp.def_acc_xor ^= ob ^ nb;
+                    prev_defs.push((key.clone(), Some(old_dfp)));
+                    if old_dfp.sig_hash == next.sig_hash {
                         changed_bodies.insert(key);
                     } else {
                         changed_sigs.insert(key);
@@ -226,6 +323,9 @@ pub(crate) fn update_def_fingerprints_for_changed(
                     *slot = next;
                 }
                 None => {
+                    let (na, nb) = def_entry_mix(&key, next);
+                    fp.def_acc_sum = fp.def_acc_sum.wrapping_add(na);
+                    fp.def_acc_xor ^= nb;
                     prev_defs.push((key.clone(), None));
                     fp.defs.insert(key.clone(), next);
                     changed_sigs.insert(key);
@@ -248,8 +348,13 @@ pub(crate) fn update_def_fingerprints_for_changed(
             match fp.defs.get_mut(&key) {
                 Some(slot) if *slot == next => {}
                 Some(slot) => {
-                    prev_defs.push((key.clone(), Some(*slot)));
-                    if slot.sig_hash == next.sig_hash {
+                    let old_dfp = *slot;
+                    let (oa, ob) = def_entry_mix(&key, old_dfp);
+                    let (na, nb) = def_entry_mix(&key, next);
+                    fp.def_acc_sum = fp.def_acc_sum.wrapping_sub(oa).wrapping_add(na);
+                    fp.def_acc_xor ^= ob ^ nb;
+                    prev_defs.push((key.clone(), Some(old_dfp)));
+                    if old_dfp.sig_hash == next.sig_hash {
                         changed_bodies.insert(key);
                     } else {
                         changed_sigs.insert(key);
@@ -257,6 +362,9 @@ pub(crate) fn update_def_fingerprints_for_changed(
                     *slot = next;
                 }
                 None => {
+                    let (na, nb) = def_entry_mix(&key, next);
+                    fp.def_acc_sum = fp.def_acc_sum.wrapping_add(na);
+                    fp.def_acc_xor ^= nb;
                     prev_defs.push((key.clone(), None));
                     fp.defs.insert(key.clone(), next);
                     changed_sigs.insert(key);
@@ -266,20 +374,18 @@ pub(crate) fn update_def_fingerprints_for_changed(
     }
     changed_generics.sort();
     changed_effects.sort();
-    ch.write_u64(fp.defs.len() as u64);
-    for (k, dfp) in &fp.defs {
-        ch.write_str(k);
-        ch.write_u64(dfp.sig_hash.0);
-        ch.write_u64(dfp.body_hash.0);
-    }
-    fp.combined_hash = ch.finish();
+    fp.combined_hash = combine_hash(fp.config, fp.defs.len(), fp.def_acc_sum, fp.def_acc_xor);
     Some(FingerprintDiff {
         changed_sigs,
         changed_bodies,
+        changed_projections: BTreeSet::new(),
         changed_generics,
         changed_effects,
         prev_combined,
+        prev_acc_sum,
+        prev_acc_xor,
         prev_defs,
+        prev_projections: Vec::new(),
         prev_generics,
         prev_effects,
     })
@@ -301,16 +407,20 @@ pub(crate) fn update_def_fingerprints_in_place(
     {
         return None;
     }
-    let (mut ch, config) = compute_config_hash(hir);
+    let (_, config) = compute_config_hash(hir);
     if fp.config != config {
         return None;
     }
     let prev_combined = fp.combined_hash;
+    let prev_acc_sum = fp.def_acc_sum;
+    let prev_acc_xor = fp.def_acc_xor;
     let mut changed_sigs = BTreeSet::new();
     let mut changed_bodies = BTreeSet::new();
+    let mut changed_projections = BTreeSet::new();
     let mut changed_generics = Vec::new();
     let mut changed_effects = Vec::new();
     let mut prev_defs = Vec::new();
+    let mut prev_projections = Vec::new();
     let mut prev_generics = Vec::new();
     let mut prev_effects = Vec::new();
 
@@ -318,8 +428,13 @@ pub(crate) fn update_def_fingerprints_in_place(
         match fp.defs.get_mut(&key) {
             Some(slot) if *slot == next => {}
             Some(slot) => {
-                prev_defs.push((key.clone(), Some(*slot)));
-                if slot.sig_hash == next.sig_hash {
+                let old_dfp = *slot;
+                let (oa, ob) = def_entry_mix(&key, old_dfp);
+                let (na, nb) = def_entry_mix(&key, next);
+                fp.def_acc_sum = fp.def_acc_sum.wrapping_sub(oa).wrapping_add(na);
+                fp.def_acc_xor ^= ob ^ nb;
+                prev_defs.push((key.clone(), Some(old_dfp)));
+                if old_dfp.sig_hash == next.sig_hash {
                     changed_bodies.insert(key);
                 } else {
                     changed_sigs.insert(key);
@@ -327,6 +442,9 @@ pub(crate) fn update_def_fingerprints_in_place(
                 *slot = next;
             }
             None => {
+                let (na, nb) = def_entry_mix(&key, next);
+                fp.def_acc_sum = fp.def_acc_sum.wrapping_add(na);
+                fp.def_acc_xor ^= nb;
                 prev_defs.push((key.clone(), None));
                 fp.defs.insert(key.clone(), next);
                 changed_sigs.insert(key);
@@ -355,6 +473,11 @@ pub(crate) fn update_def_fingerprints_in_place(
             }
         };
 
+    let prev_proj_snapshot = if !hir.structs.is_empty() || !hir.enums.is_empty() {
+        Some(fp.projections.clone())
+    } else {
+        None
+    };
     for s in hir.structs.values() {
         let mut h = Hasher::new();
         h.write_str("struct");
@@ -373,6 +496,7 @@ pub(crate) fn update_def_fingerprints_in_place(
         hash_generics(&mut h, &s.generics);
         hash_fields(&mut h, hir, &s.fields);
         let sig_hash = h.finish();
+        record_struct_projections(&mut fp.projections, hir, s);
         record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
     }
     for e in hir.enums.values() {
@@ -410,6 +534,7 @@ pub(crate) fn update_def_fingerprints_in_place(
             }
         }
         let sig_hash = h.finish();
+        record_enum_projections(&mut fp.projections, hir, e);
         record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
     }
     for (&id, f) in &hir.fns {
@@ -469,22 +594,44 @@ pub(crate) fn update_def_fingerprints_in_place(
         let (sig_hash, body_hash) = hash_test(hir, t);
         record_def(fp, key, DefFingerprint { sig_hash, body_hash });
     }
+    if let Some(old_projs) = prev_proj_snapshot {
+        let mut oit = old_projs.iter().peekable();
+        for (k, v) in &fp.projections {
+            while let Some((rk, rv)) = oit.next_if(|(ok, _)| *ok < k) {
+                changed_projections.insert(rk.clone());
+                prev_projections.push((rk.clone(), Some(*rv)));
+            }
+            match oit.next_if(|(ok, _)| *ok == k) {
+                Some((_, ov)) if ov == v => {}
+                Some((_, ov)) => {
+                    changed_projections.insert(k.clone());
+                    prev_projections.push((k.clone(), Some(*ov)));
+                }
+                None => {
+                    changed_projections.insert(k.clone());
+                    prev_projections.push((k.clone(), None));
+                }
+            }
+        }
+        for (rk, rv) in oit {
+            changed_projections.insert(rk.clone());
+            prev_projections.push((rk.clone(), Some(*rv)));
+        }
+    }
     changed_generics.sort();
     changed_effects.sort();
-    ch.write_u64(fp.defs.len() as u64);
-    for (k, dfp) in &fp.defs {
-        ch.write_str(k);
-        ch.write_u64(dfp.sig_hash.0);
-        ch.write_u64(dfp.body_hash.0);
-    }
-    fp.combined_hash = ch.finish();
+    fp.combined_hash = combine_hash(fp.config, fp.defs.len(), fp.def_acc_sum, fp.def_acc_xor);
     Some(FingerprintDiff {
         changed_sigs,
         changed_bodies,
+        changed_projections,
         changed_generics,
         changed_effects,
         prev_combined,
+        prev_acc_sum,
+        prev_acc_xor,
         prev_defs,
+        prev_projections,
         prev_generics,
         prev_effects,
     })
@@ -500,6 +647,7 @@ pub(crate) fn compute_def_fingerprints_reusing(
     let mut defs = BTreeMap::new();
     let mut generics = BTreeMap::new();
     let mut effects = BTreeMap::new();
+    let mut projections = BTreeMap::new();
     let record_generics =
         |generics: &mut BTreeMap<String, DefHash>, key: String, params: &[HirGenericParam]| {
             if !params.is_empty() {
@@ -521,6 +669,7 @@ pub(crate) fn compute_def_fingerprints_reusing(
         hash_generics(&mut h, &s.generics);
         hash_fields(&mut h, hir, &s.fields);
         let sig_hash = h.finish();
+        record_struct_projections(&mut projections, hir, s);
         defs.insert(
             format!("struct:{}", s.name),
             DefFingerprint {
@@ -559,6 +708,7 @@ pub(crate) fn compute_def_fingerprints_reusing(
             }
         }
         let sig_hash = h.finish();
+        record_enum_projections(&mut projections, hir, e);
         defs.insert(
             format!("enum:{}", e.name),
             DefFingerprint {
@@ -568,7 +718,7 @@ pub(crate) fn compute_def_fingerprints_reusing(
         );
     }
 
-    let (mut ch, config) = compute_config_hash(hir);
+    let (_, config) = compute_config_hash(hir);
     let can_reuse_fns = old
         .filter(|(_, _, prev_fp, same)| *same && prev_fp.config == config && !text.is_empty());
 
@@ -650,19 +800,24 @@ pub(crate) fn compute_def_fingerprints_reusing(
         );
     }
 
-    ch.write_u64(defs.len() as u64);
+    let mut def_acc_sum = 0u64;
+    let mut def_acc_xor = 0u64;
     for (k, fp) in &defs {
-        ch.write_str(k);
-        ch.write_u64(fp.sig_hash.0);
-        ch.write_u64(fp.body_hash.0);
+        let (a, b) = def_entry_mix(k, *fp);
+        def_acc_sum = def_acc_sum.wrapping_add(a);
+        def_acc_xor ^= b;
     }
+    let combined_hash = combine_hash(config, defs.len(), def_acc_sum, def_acc_xor);
 
     FileFingerprints {
         defs,
         generics,
         effects,
+        projections,
         config,
-        combined_hash: ch.finish(),
+        combined_hash,
+        def_acc_sum,
+        def_acc_xor,
     }
 }
 
@@ -845,6 +1000,351 @@ fn hash_fields(h: &mut Hasher, hir: &HirModule, fields: &[HirField]) {
                 hash_expr(h, hir, expr);
             }
         }
+    }
+}
+
+fn hash_variant(h: &mut Hasher, hir: &HirModule, v: &HirVariant) {
+    h.write_str(&v.name);
+    match &v.kind {
+        HirVariantKind::Unit => h.write_u64(0),
+        HirVariantKind::Tuple(tys) => {
+            h.write_u64(1);
+            h.write_u64(tys.len() as u64);
+            for t in tys {
+                hash_type(h, hir, t);
+            }
+        }
+        HirVariantKind::Struct(fields) => {
+            h.write_u64(2);
+            hash_fields(h, hir, fields);
+        }
+    }
+}
+
+fn hash_struct_meta(hir: &HirModule, s: &HirStruct) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("struct_meta");
+    h.write_str(&s.name);
+    if let Some(info) = hir.def(s.def_id) {
+        hash_vis(&mut h, info.vis);
+    }
+    hash_attrs(&mut h, &s.attrs);
+    hash_generics(&mut h, &s.generics);
+    h.finish()
+}
+
+fn hash_struct_shape(hir: &HirModule, s: &HirStruct) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("struct_shape");
+    h.write_str(&s.name);
+    if let Some(info) = hir.def(s.def_id) {
+        hash_vis(&mut h, info.vis);
+    }
+    hash_attrs(&mut h, &s.attrs);
+    hash_generics(&mut h, &s.generics);
+    h.write_u64(s.fields.len() as u64);
+    for f in &s.fields {
+        h.write_str(&f.name);
+        hash_vis(&mut h, f.vis);
+        h.write_bool(f.default.is_some());
+    }
+    h.finish()
+}
+
+fn hash_field_projection(hir: &HirModule, s_name: &str, f: &HirField) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("field");
+    h.write_str(s_name);
+    h.write_str(&f.name);
+    hash_vis(&mut h, f.vis);
+    hash_attrs(&mut h, &f.attrs);
+    hash_type(&mut h, hir, &f.ty);
+    for expr in [&f.refinement, &f.default] {
+        h.write_bool(expr.is_some());
+        if let Some(expr) = expr {
+            hash_expr(&mut h, hir, expr);
+        }
+    }
+    h.finish()
+}
+
+fn record_struct_projections(
+    projections: &mut BTreeMap<String, DefHash>,
+    hir: &HirModule,
+    s: &HirStruct,
+) {
+    projections.insert(format!("struct_meta:{}", s.name), hash_struct_meta(hir, s));
+    projections.insert(format!("struct_shape:{}", s.name), hash_struct_shape(hir, s));
+    for f in &s.fields {
+        projections.insert(
+            format!("field:{}.{}", s.name, f.name),
+            hash_field_projection(hir, &s.name, f),
+        );
+    }
+}
+
+fn hash_enum_meta(hir: &HirModule, e: &HirEnum) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("enum_meta");
+    h.write_str(&e.name);
+    if let Some(info) = hir.def(e.def_id) {
+        hash_vis(&mut h, info.vis);
+    }
+    hash_attrs(&mut h, &e.attrs);
+    hash_generics(&mut h, &e.generics);
+    h.finish()
+}
+
+fn hash_enum_variant_set(hir: &HirModule, e: &HirEnum) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("enum_variants");
+    h.write_str(&e.name);
+    if let Some(info) = hir.def(e.def_id) {
+        hash_vis(&mut h, info.vis);
+    }
+    hash_attrs(&mut h, &e.attrs);
+    hash_generics(&mut h, &e.generics);
+    h.write_u64(e.variants.len() as u64);
+    for v in &e.variants {
+        h.write_str(&v.name);
+    }
+    h.finish()
+}
+
+fn hash_variant_projection(hir: &HirModule, e_name: &str, v: &HirVariant) -> DefHash {
+    let mut h = Hasher::new();
+    h.write_str("variant");
+    h.write_str(e_name);
+    hash_variant(&mut h, hir, v);
+    h.finish()
+}
+
+fn record_enum_projections(
+    projections: &mut BTreeMap<String, DefHash>,
+    hir: &HirModule,
+    e: &HirEnum,
+) {
+    projections.insert(format!("enum_meta:{}", e.name), hash_enum_meta(hir, e));
+    projections.insert(
+        format!("enum_variants:{}", e.name),
+        hash_enum_variant_set(hir, e),
+    );
+    for v in &e.variants {
+        projections.insert(
+            format!("variant:{}.{}", e.name, v.name),
+            hash_variant_projection(hir, &e.name, v),
+        );
+    }
+}
+
+/// Fine-grained public package interface projections computed directly from HIR
+/// (no JSON serialization) so cross-package edits invalidate only dependents
+/// referencing changed symbols, struct fields, or enum variants.
+pub(crate) struct PackageProjections {
+    /// Projection key (`fn:...`, `struct_meta:...`, `struct_shape:...`, `field:S.f`,
+    /// `enum_meta:...`, `enum_variants:...`, `variant:E.V`, `const:...`, `type:...`,
+    /// `trait:...`, `vis:<item>`, `exports:glob`) -> semantic hash.
+    pub projections: BTreeMap<String, DefHash>,
+    /// Public item key -> named types exposed in its public signature (for sound
+    /// transitive invalidation when a re-exported dependency struct/enum changes).
+    pub exposed_types: BTreeMap<String, BTreeSet<String>>,
+    /// Combined interface hash derived from `projections`.
+    pub iface_hash: DefHash,
+}
+
+fn collect_named_types(ty: &HirType, out: &mut BTreeSet<String>) {
+    match &ty.kind {
+        HirTypeKind::Named { name, args, .. } => {
+            out.insert(name.clone());
+            for a in args {
+                collect_named_types(a, out);
+            }
+        }
+        HirTypeKind::Tuple(elems) => {
+            for e in elems {
+                collect_named_types(e, out);
+            }
+        }
+        HirTypeKind::Array { elem, .. } | HirTypeKind::Slice(elem) => {
+            collect_named_types(elem, out);
+        }
+        HirTypeKind::Fn { params, ret, .. } => {
+            for (_, p) in params {
+                collect_named_types(p, out);
+            }
+            collect_named_types(ret, out);
+        }
+        HirTypeKind::Infer | HirTypeKind::Error => {}
+    }
+}
+
+pub(crate) fn compute_package_projections(
+    hir: &HirModule,
+    public_items: &BTreeSet<String>,
+    target: TargetKind,
+) -> PackageProjections {
+    let mut projections = BTreeMap::new();
+    let mut exposed_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    let mut glob_h = Hasher::new();
+    glob_h.write_str("exports:glob");
+    glob_h.write_str(target.as_str());
+    glob_h.write_u64(public_items.len() as u64);
+    for item in public_items {
+        glob_h.write_str(item);
+        let mut vh = Hasher::new();
+        vh.write_str("vis");
+        vh.write_str(target.as_str());
+        vh.write_str(item);
+        vh.write_bool(true);
+        projections.insert(format!("vis:{item}"), vh.finish());
+    }
+    projections.insert("exports:glob".to_owned(), glob_h.finish());
+
+    for f in hir.fns.values() {
+        let owner = f.owner.or(f.trait_id).and_then(|id| hir.def(id));
+        let item = owner.map_or(f.name.as_str(), |def| def.name.as_str());
+        if !public_items.contains(item) || (!f.vis.is_pub() && f.trait_id.is_none()) {
+            continue;
+        }
+        let key = fn_key(hir, f);
+        let mut sh = Hasher::new();
+        sh.write_str(target.as_str());
+        sh.write_u64(hash_fn_sig(hir, f).0);
+        projections.insert(key.clone(), sh.finish());
+        let tys = exposed_types.entry(key).or_default();
+        for p in &f.params {
+            if let Some(t) = &p.ty {
+                collect_named_types(t, tys);
+            }
+        }
+        if let Some(rt) = &f.ret {
+            collect_named_types(rt, tys);
+        }
+    }
+
+    for s in hir.structs.values() {
+        if !public_items.contains(&s.name) {
+            continue;
+        }
+        let mut mh = Hasher::new();
+        mh.write_str(target.as_str());
+        mh.write_u64(hash_struct_meta(hir, s).0);
+        projections.insert(format!("struct_meta:{}", s.name), mh.finish());
+        let mut sh = Hasher::new();
+        sh.write_str(target.as_str());
+        sh.write_u64(hash_struct_shape(hir, s).0);
+        projections.insert(format!("struct_shape:{}", s.name), sh.finish());
+        let tys = exposed_types
+            .entry(format!("struct_meta:{}", s.name))
+            .or_default();
+        for f in &s.fields {
+            if f.vis.is_pub() {
+                let mut fh = Hasher::new();
+                fh.write_str(target.as_str());
+                fh.write_u64(hash_field_projection(hir, &s.name, f).0);
+                projections.insert(format!("field:{}.{}", s.name, f.name), fh.finish());
+                collect_named_types(&f.ty, tys);
+            }
+        }
+    }
+
+    for e in hir.enums.values() {
+        if !public_items.contains(&e.name) {
+            continue;
+        }
+        let mut mh = Hasher::new();
+        mh.write_str(target.as_str());
+        mh.write_u64(hash_enum_meta(hir, e).0);
+        projections.insert(format!("enum_meta:{}", e.name), mh.finish());
+        let mut vh = Hasher::new();
+        vh.write_str(target.as_str());
+        vh.write_u64(hash_enum_variant_set(hir, e).0);
+        projections.insert(format!("enum_variants:{}", e.name), vh.finish());
+        let tys = exposed_types
+            .entry(format!("enum_meta:{}", e.name))
+            .or_default();
+        for v in &e.variants {
+            let mut ph = Hasher::new();
+            ph.write_str(target.as_str());
+            ph.write_u64(hash_variant_projection(hir, &e.name, v).0);
+            projections.insert(format!("variant:{}.{}", e.name, v.name), ph.finish());
+            match &v.kind {
+                HirVariantKind::Unit => {}
+                HirVariantKind::Tuple(ts) => {
+                    for t in ts {
+                        collect_named_types(t, tys);
+                    }
+                }
+                HirVariantKind::Struct(fs) => {
+                    for f in fs {
+                        collect_named_types(&f.ty, tys);
+                    }
+                }
+            }
+        }
+    }
+
+    for t in hir.traits.values() {
+        if !public_items.contains(&t.name) {
+            continue;
+        }
+        let mut h = Hasher::new();
+        h.write_str("trait");
+        h.write_str(target.as_str());
+        h.write_str(&t.name);
+        if let Some(info) = hir.def(t.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
+        hash_generics(&mut h, &t.generics);
+        h.write_u64(t.methods.len() as u64);
+        for mid in &t.methods {
+            if let Some(m) = hir.fns.get(mid) {
+                h.write_u64(hash_fn_sig(hir, m).0);
+            }
+        }
+        projections.insert(format!("trait:{}", t.name), h.finish());
+    }
+
+    for ta in hir.type_aliases.values() {
+        if !public_items.contains(&ta.name) {
+            continue;
+        }
+        let mut h = Hasher::new();
+        h.write_str(target.as_str());
+        h.write_u64(hash_type_alias(hir, ta).0);
+        let key = format!("type:{}", ta.name);
+        projections.insert(key.clone(), h.finish());
+        if let Some(t) = &ta.target {
+            collect_named_types(t, exposed_types.entry(key).or_default());
+        }
+    }
+
+    for c in hir.consts.values() {
+        if !public_items.contains(&c.name) {
+            continue;
+        }
+        let (sh, bh) = hash_const(hir, c);
+        let mut h = Hasher::new();
+        h.write_str(target.as_str());
+        h.write_u64(sh.0);
+        h.write_u64(bh.0);
+        let key = format!("const:{}", c.name);
+        projections.insert(key.clone(), h.finish());
+        collect_named_types(&c.ty, exposed_types.entry(key).or_default());
+    }
+
+    let mut ih = Hasher::new();
+    ih.write_u64(projections.len() as u64);
+    for (k, v) in &projections {
+        ih.write_str(k);
+        ih.write_u64(v.0);
+    }
+    let iface_hash = ih.finish();
+    PackageProjections {
+        projections,
+        exposed_types,
+        iface_hash,
     }
 }
 

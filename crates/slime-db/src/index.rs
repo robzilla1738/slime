@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use slime_check::{CheckResult, Ty};
 use slime_diagnostics::{FileId, Span};
 use slime_hir::{
-    DefId, HirBlock, HirCallArg, HirEnumPatPayload, HirExpr, HirExprKind,
+    DefId, HirBlock, HirCallArg, HirEnum, HirEnumPatPayload, HirExpr, HirExprKind,
     HirFn, HirId, HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirType,
     HirTypeKind, HirVariantKind, LocalId, Resolution, ValidatedAttrs,
 };
@@ -164,6 +164,16 @@ pub struct FileIndex {
     pub deps: BTreeMap<String, BTreeSet<String>>,
     /// Reverse dependency graph: `target_key -> dependent_keys`.
     pub rev_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Fine-grained projection dependency graph: `consumer_key -> projection_keys`
+    /// (`struct_meta:`, `struct_shape:`, `field:S.f`, `enum_meta:`, `enum_variants:`,
+    /// `variant:E.V`, `fn:...`, `const:...`, `type:...`, `trait:...`).
+    pub proj_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Reverse fine-grained projection graph: `projection_key -> consumer_keys`.
+    pub rev_proj_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Prefix max of `h.span.end` (ignoring empty spans) for O(log N) `hover_at`.
+    hover_max_end: Vec<u32>,
+    /// Prefix max of `o.span.end` (ignoring empty spans) for O(log N) `definition_at`.
+    occ_max_end: Vec<u32>,
     /// Test keys mapped to display names.
     pub tests: BTreeMap<String, String>,
     /// Struct field names and types keyed by struct name.
@@ -182,6 +192,9 @@ impl FileIndex {
 
     /// Fast path for `same_bindings` edits on pure fn/test modules (no structs,
     /// enums, traits, impls, type aliases, or consts).
+    /// Only removes `excluded_old_spans`, shifts suffix entries past `old_range.end`,
+    /// and re-indexes `reindex_ids` and `reindex_tests` (never scanning unchanged
+    /// functions or tests).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_same_bindings(
         hir: &HirModule,
@@ -193,12 +206,14 @@ impl FileIndex {
         excluded_old_spans: &[Span],
         removed_fn_keys: &[String],
         changed_defs: &[DefId],
-        restored: HashSet<DefId>,
+        reindex_ids: &[DefId],
+        reindex_test_indices: &[usize],
+        has_restored: bool,
     ) -> (Self, usize) {
-        if restored.is_empty() {
-            return Self::finish_refresh(Self::default(), hir, check, restored, false);
+        if !has_restored {
+            return Self::finish_refresh(Self::default(), hir, check, &HashSet::new(), false);
         }
-        relocate::restore_same_bindings(
+        let dirty = relocate::restore_same_bindings(
             &mut previous,
             hir,
             old_range,
@@ -207,27 +222,133 @@ impl FileIndex {
             excluded_old_spans,
             changed_defs,
         );
-        let mut rev = previous.rev_deps;
-        let mut remove_edges = |from: &str| {
-            if let Some(tos) = previous.deps.remove(from) {
-                for to in tos {
-                    if let Some(set) = rev.get_mut(&to) {
-                        set.remove(from);
-                        if set.is_empty() {
-                            rev.remove(&to);
-                        }
+        Self::remove_edges_for_keys(&mut previous, removed_fn_keys);
+        for &tidx in reindex_test_indices {
+            if let Some(t) = hir.tests.get(tidx) {
+                let key = format!("test:{}", t.name);
+                Self::remove_single_edges(&mut previous, &key);
+            }
+        }
+        let total_fns = hir.fns.len();
+        let reindexed_fns = reindex_ids.iter().filter(|id| hir.fns.contains_key(id)).count();
+        let reused_functions = total_fns.saturating_sub(reindexed_fns);
+
+        let kept_symbols = previous.symbols.len();
+        let kept_hovers = previous.hovers.len();
+        let kept_occurrences = previous.occurrences.len();
+        let kept_scopes = previous.scopes.len();
+
+        for &tidx in reindex_test_indices {
+            if let Some(t) = hir.tests.get(tidx) {
+                previous.tests.insert(format!("test:{}", t.name), t.name.clone());
+                previous.symbols.push(DocumentSymbol {
+                    name: t.name.clone(),
+                    kind: SymbolKind::Test,
+                    detail: None,
+                    span: t.span,
+                    selection_span: t.span,
+                    children: Vec::new(),
+                });
+            }
+        }
+        for &did in reindex_ids {
+            if let Some(f) = hir.fns.get(&did) {
+                if f.owner.is_none() && f.trait_id.is_none() {
+                    previous.symbols.push(DocumentSymbol {
+                        name: f.name.clone(),
+                        kind: SymbolKind::Function,
+                        detail: Some(format_fn_sig(hir, f)),
+                        span: f.span,
+                        selection_span: f.span,
+                        children: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let mut builder = IndexBuilder {
+            hir,
+            check,
+            idx: &mut previous,
+            cur_def_key: None,
+            restored: HashSet::new(),
+            inserted_keys: Vec::new(),
+            scope_stack: Vec::new(),
+            enum_hint: None,
+        };
+        for &did in reindex_ids {
+            if let Some(f) = hir.fns.get(&did) {
+                builder.visit_fn(f);
+            }
+        }
+        for &tidx in reindex_test_indices {
+            if let Some(t) = hir.tests.get(tidx) {
+                builder.visit_test(t);
+            }
+        }
+        let inserted_keys = builder.inserted_keys;
+        Self::insert_rev_edges_for(&mut previous, &inserted_keys);
+
+        let _ = insert_sorted_tail(&mut previous.symbols, kept_symbols, cmp_symbol);
+        let hover_dirty = insert_sorted_tail(&mut previous.hovers, kept_hovers, cmp_hover);
+        let occ_dirty = insert_sorted_tail(&mut previous.occurrences, kept_occurrences, cmp_occ);
+        let _ = insert_sorted_tail(&mut previous.scopes, kept_scopes, cmp_scope);
+
+        let h_from = dirty.hover_from.min(hover_dirty);
+        let o_from = dirty.occ_from.min(occ_dirty);
+        rebuild_hover_max_end(&mut previous, h_from);
+        rebuild_occ_max_end(&mut previous, o_from);
+        (previous, reused_functions)
+    }
+
+    fn remove_single_edges(idx: &mut Self, from: &str) {
+        if let Some(tos) = idx.deps.remove(from) {
+            for to in tos {
+                if let Some(set) = idx.rev_deps.get_mut(&to) {
+                    set.remove(from);
+                    if set.is_empty() {
+                        idx.rev_deps.remove(&to);
                     }
                 }
             }
-        };
-        for key in removed_fn_keys {
-            remove_edges(key);
         }
-        for t in &hir.tests {
-            remove_edges(&format!("test:{}", t.name));
+        if let Some(tos) = idx.proj_deps.remove(from) {
+            for to in tos {
+                if let Some(set) = idx.rev_proj_deps.get_mut(&to) {
+                    set.remove(from);
+                    if set.is_empty() {
+                        idx.rev_proj_deps.remove(&to);
+                    }
+                }
+            }
         }
-        previous.rev_deps = rev;
-        Self::finish_refresh(previous, hir, check, restored, true)
+    }
+
+    fn remove_edges_for_keys(idx: &mut Self, keys: &[String]) {
+        for key in keys {
+            Self::remove_single_edges(idx, key);
+        }
+    }
+
+    fn insert_rev_edges_for(idx: &mut Self, inserted_keys: &[String]) {
+        for from in inserted_keys {
+            if let Some(tos) = idx.deps.get(from) {
+                for to in tos {
+                    idx.rev_deps
+                        .entry(to.clone())
+                        .or_default()
+                        .insert(from.clone());
+                }
+            }
+            if let Some(tos) = idx.proj_deps.get(from) {
+                for to in tos {
+                    idx.rev_proj_deps
+                        .entry(to.clone())
+                        .or_default()
+                        .insert(from.clone());
+                }
+            }
+        }
     }
 
     /// Relocate cached navigation using a lightweight prior snapshot captured
@@ -261,30 +382,15 @@ impl FileIndex {
                 idx.hovers = previous.hovers;
                 idx.occurrences = previous.occurrences;
                 idx.scopes = previous.scopes;
-                let mut rev = previous.rev_deps;
-                let mut remove_edges = |from: &str| {
-                    if let Some(tos) = previous.deps.remove(from) {
-                        for to in tos {
-                            if let Some(set) = rev.get_mut(&to) {
-                                set.remove(from);
-                                if set.is_empty() {
-                                    rev.remove(&to);
-                                }
-                            }
-                        }
-                    }
-                };
-                for key in &outcome.removed_fn_keys {
-                    remove_edges(key);
-                }
-                for key in &snap.non_fn_keys {
-                    remove_edges(key);
-                }
                 idx.deps = previous.deps;
-                idx.rev_deps = rev;
+                idx.rev_deps = previous.rev_deps;
+                idx.proj_deps = previous.proj_deps;
+                idx.rev_proj_deps = previous.rev_proj_deps;
+                Self::remove_edges_for_keys(&mut idx, &outcome.removed_fn_keys);
+                Self::remove_edges_for_keys(&mut idx, &snap.non_fn_keys);
             }
         }
-        Self::finish_refresh(idx, hir, check, restored, order_preserved)
+        Self::finish_refresh(idx, hir, check, &restored, order_preserved)
     }
 
     /// Relocate cached source ranges for unchanged functions, retaining
@@ -322,60 +428,48 @@ impl FileIndex {
                 idx.hovers = previous.hovers;
                 idx.occurrences = previous.occurrences;
                 idx.scopes = previous.scopes;
-                let mut rev = previous.rev_deps;
-                let mut remove_edges = |from: &str| {
-                    if let Some(tos) = previous.deps.remove(from) {
-                        for to in tos {
-                            if let Some(set) = rev.get_mut(&to) {
-                                set.remove(from);
-                                if set.is_empty() {
-                                    rev.remove(&to);
-                                }
-                            }
-                        }
-                    }
-                };
-                for key in &outcome.removed_fn_keys {
-                    remove_edges(key);
-                }
+                idx.deps = previous.deps;
+                idx.rev_deps = previous.rev_deps;
+                idx.proj_deps = previous.proj_deps;
+                idx.rev_proj_deps = previous.rev_proj_deps;
+                Self::remove_edges_for_keys(&mut idx, &outcome.removed_fn_keys);
                 for s in old.structs.values() {
-                    remove_edges(&format!("struct:{}", s.name));
+                    Self::remove_single_edges(&mut idx, &format!("struct:{}", s.name));
                 }
                 for e in old.enums.values() {
-                    remove_edges(&format!("enum:{}", e.name));
+                    Self::remove_single_edges(&mut idx, &format!("enum:{}", e.name));
                 }
                 for t in old.traits.values() {
-                    remove_edges(&format!("trait:{}", t.name));
+                    Self::remove_single_edges(&mut idx, &format!("trait:{}", t.name));
                 }
                 for ta in old.type_aliases.values() {
-                    remove_edges(&format!("type:{}", ta.name));
+                    Self::remove_single_edges(&mut idx, &format!("type:{}", ta.name));
                 }
                 for c in old.consts.values() {
-                    remove_edges(&format!("const:{}", c.name));
+                    Self::remove_single_edges(&mut idx, &format!("const:{}", c.name));
                 }
                 for t in &old.tests {
-                    remove_edges(&format!("test:{}", t.name));
+                    Self::remove_single_edges(&mut idx, &format!("test:{}", t.name));
                 }
-                idx.deps = previous.deps;
-                idx.rev_deps = rev;
             }
         }
-        Self::finish_refresh(idx, hir, check, restored, order_preserved)
+        Self::finish_refresh(idx, hir, check, &restored, order_preserved)
     }
 
     fn finish_refresh(
         mut idx: Self,
         hir: &HirModule,
         check: &CheckResult,
-        restored: HashSet<DefId>,
+        restored: &HashSet<DefId>,
         order_preserved: bool,
     ) -> (Self, usize) {
         let reused_functions = restored.len();
         let kept_hovers = idx.hovers.len();
         let kept_occurrences = idx.occurrences.len();
         let kept_symbols = idx.symbols.len();
+        let kept_scopes = idx.scopes.len();
         idx.collect_struct_and_method_tables(hir, check);
-        idx.collect_document_symbols(hir, &restored);
+        idx.collect_document_symbols(hir, restored);
 
         let incremental_deps = !restored.is_empty();
         let mut builder = IndexBuilder {
@@ -383,25 +477,16 @@ impl FileIndex {
             check,
             idx: &mut idx,
             cur_def_key: None,
-            restored,
+            restored: restored.clone(),
             inserted_keys: Vec::new(),
             scope_stack: Vec::new(),
+            enum_hint: None,
         };
         builder.visit_all();
         let inserted_keys = builder.inserted_keys;
 
-        // Update reverse dependency edges only for newly indexed definitions.
         if incremental_deps {
-            for from in &inserted_keys {
-                if let Some(tos) = idx.deps.get(from) {
-                    for to in tos {
-                        idx.rev_deps
-                            .entry(to.clone())
-                            .or_default()
-                            .insert(from.clone());
-                    }
-                }
-            }
+            Self::insert_rev_edges_for(&mut idx, &inserted_keys);
         } else {
             for (from, tos) in &idx.deps {
                 for to in tos {
@@ -411,86 +496,91 @@ impl FileIndex {
                         .insert(from.clone());
                 }
             }
+            for (from, tos) in &idx.proj_deps {
+                for to in tos {
+                    idx.rev_proj_deps
+                        .entry(to.clone())
+                        .or_default()
+                        .insert(from.clone());
+                }
+            }
         }
 
         if order_preserved && kept_symbols > 0 {
-            merge_tail_by(
-                &mut idx.symbols,
-                kept_symbols,
-                |a, b| {
-                    (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
-                },
-                || DocumentSymbol {
-                    name: String::new(),
-                    kind: SymbolKind::Function,
-                    detail: None,
-                    span: Span::DUMMY,
-                    selection_span: Span::DUMMY,
-                    children: Vec::new(),
-                },
-            );
+            let _ = insert_sorted_tail(&mut idx.symbols, kept_symbols, cmp_symbol);
         } else {
-            idx.symbols.sort_by(|a, b| {
-                (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
-            });
+            idx.symbols.sort_by(cmp_symbol);
         }
-        // Sort hovers smallest-span-first for tightest-node selection.
         if order_preserved && kept_hovers > 0 {
-            merge_tail_by(
-                &mut idx.hovers,
-                kept_hovers,
-                |a, b| (a.span.len(), a.span.start).cmp(&(b.span.len(), b.span.start)),
-                || HoverInfo {
-                    span: Span::DUMMY,
-                    label: String::new(),
-                    type_str: String::new(),
-                    attrs: Vec::new(),
-                    needs: Vec::new(),
-                    markdown: String::new(),
-                },
-            );
+            let _ = insert_sorted_tail(&mut idx.hovers, kept_hovers, cmp_hover);
         } else {
-            idx.hovers.sort_by_key(|h| (h.span.len(), h.span.start));
+            idx.hovers.sort_by(cmp_hover);
         }
-        // Sort occurrences smallest-span-first for tightest-node selection.
         if order_preserved && kept_occurrences > 0 {
-            merge_tail_by(
-                &mut idx.occurrences,
-                kept_occurrences,
-                |a, b| {
-                    (a.span.len(), a.span.start, !a.is_def)
-                        .cmp(&(b.span.len(), b.span.start, !b.is_def))
-                },
-                || SymbolOccurrence {
-                    span: Span::DUMMY,
-                    key: String::new(),
-                    target_def: None,
-                    target_local: None,
-                    target_span: Span::DUMMY,
-                    is_def: false,
-                },
-            );
+            let _ = insert_sorted_tail(&mut idx.occurrences, kept_occurrences, cmp_occ);
         } else {
-            idx.occurrences
-                .sort_by_key(|o| (o.span.len(), o.span.start, !o.is_def));
+            idx.occurrences.sort_by(cmp_occ);
         }
+        if order_preserved && kept_scopes > 0 {
+            let _ = insert_sorted_tail(&mut idx.scopes, kept_scopes, cmp_scope);
+        } else {
+            idx.scopes.sort_by(cmp_scope);
+        }
+        rebuild_hover_max_end(&mut idx, 0);
+        rebuild_occ_max_end(&mut idx, 0);
 
         (idx, reused_functions)
     }
 
-    /// Returns the tightest hover entry enclosing `offset`.
+    /// Returns the tightest hover entry enclosing `offset` in O(log N + depth).
     pub fn hover_at(&self, offset: u32) -> Option<&HoverInfo> {
-        self.hovers
-            .iter()
-            .find(|h| span_contains(h.span, offset))
+        let upper = self.hovers.partition_point(|h| h.span.start <= offset);
+        let mut best: Option<&HoverInfo> = None;
+        for i in (0..upper).rev() {
+            if self.hover_max_end.get(i).copied().unwrap_or(0) <= offset {
+                break;
+            }
+            let h = &self.hovers[i];
+            if span_contains(h.span, offset) {
+                let better = match best {
+                    None => true,
+                    Some(cur) => (h.span.len(), h.span.start) < (cur.span.len(), cur.span.start),
+                };
+                if better {
+                    best = Some(h);
+                }
+            }
+        }
+        best
+    }
+
+    fn occurrence_at(&self, offset: u32) -> Option<&SymbolOccurrence> {
+        let upper = self.occurrences.partition_point(|o| o.span.start <= offset);
+        let mut best: Option<&SymbolOccurrence> = None;
+        for i in (0..upper).rev() {
+            if self.occ_max_end.get(i).copied().unwrap_or(0) <= offset {
+                break;
+            }
+            let o = &self.occurrences[i];
+            if span_contains(o.span, offset) {
+                let better = match best {
+                    None => true,
+                    Some(cur) => {
+                        (o.span.len(), o.span.start, !o.is_def)
+                            < (cur.span.len(), cur.span.start, !cur.is_def)
+                    }
+                };
+                if better {
+                    best = Some(o);
+                }
+            }
+        }
+        best
     }
 
     /// Returns the declaration [`Location`] of the symbol under `offset`.
     pub fn definition_at(&self, offset: u32) -> Option<Location> {
-        let occ = self
-            .occurrences
-            .iter()
-            .find(|o| span_contains(o.span, offset))?;
+        let occ = self.occurrence_at(offset)?;
         Some(Location {
             file: occ.target_span.file,
             span: occ.target_span,
@@ -499,11 +589,7 @@ impl FileIndex {
 
     /// Returns all reference and definition locations for the symbol under `offset`.
     pub fn references_at(&self, offset: u32) -> Vec<Location> {
-        let Some(occ) = self
-            .occurrences
-            .iter()
-            .find(|o| span_contains(o.span, offset))
-        else {
+        let Some(occ) = self.occurrence_at(offset) else {
             return Vec::new();
         };
         self.occurrences
@@ -925,12 +1011,83 @@ struct IndexBuilder<'a> {
     restored: HashSet<DefId>,
     inserted_keys: Vec<String>,
     scope_stack: Vec<Vec<(String, String)>>,
+    enum_hint: Option<&'a HirEnum>,
 }
 
 impl<'a> IndexBuilder<'a> {
     fn set_def_key(&mut self, key: String) {
         self.inserted_keys.push(key.clone());
         self.cur_def_key = Some(key);
+    }
+
+    fn record_proj_dep(&mut self, proj_key: String) {
+        if let Some(cur) = self.cur_def_key.as_ref() {
+            if cur != &proj_key {
+                self.idx
+                    .proj_deps
+                    .entry(cur.clone())
+                    .or_default()
+                    .insert(proj_key);
+            }
+        }
+    }
+
+    fn visit_fn(&mut self, f: &'a HirFn) {
+        let key = fn_key(self.hir, f);
+        self.set_def_key(key.clone());
+        self.idx.occurrences.push(SymbolOccurrence {
+            span: f.span,
+            key,
+            target_def: Some(f.def_id),
+            target_local: None,
+            target_span: f.span,
+            is_def: true,
+        });
+        let sig = format_fn_sig(self.hir, f);
+        let attrs = format_attr_tags(&f.attrs);
+        self.push_hover(f.span, f.name.clone(), sig, attrs, f.needs.clone());
+
+        self.scope_stack.push(Vec::new());
+        for p in &f.params {
+            if let Some(t) = &p.ty {
+                self.visit_type(t);
+            }
+            let pty = p
+                .ty
+                .as_ref()
+                .map(|t| format_hir_type(self.hir, t))
+                .unwrap_or_else(|| "Self".to_string());
+            self.push_local(p.local, &p.name, pty.clone(), p.span);
+            self.push_hover(
+                p.span,
+                p.name.clone(),
+                pty,
+                format_attr_tags(&p.attrs),
+                Vec::new(),
+            );
+            if let Some(r) = &p.refinement {
+                self.visit_expr(r);
+            }
+            if let Some(d) = &p.default {
+                self.visit_expr(d);
+            }
+        }
+        if let Some(rt) = &f.ret {
+            self.visit_type(rt);
+        }
+        if let Some(body) = &f.body {
+            self.visit_block(body);
+            self.snapshot_scope(body.span);
+        }
+        self.scope_stack.pop();
+    }
+
+    fn visit_test(&mut self, t: &'a slime_hir::HirTest) {
+        self.set_def_key(format!("test:{}", t.name));
+        self.scope_stack.push(Vec::new());
+        self.visit_block(&t.body);
+        self.snapshot_scope(t.body.span);
+        self.scope_stack.pop();
     }
 
     fn visit_all(&mut self) {
@@ -1009,53 +1166,7 @@ impl<'a> IndexBuilder<'a> {
             if self.restored.contains(&f.def_id) {
                 continue;
             }
-            let key = fn_key(self.hir, f);
-            self.set_def_key(key.clone());
-            self.idx.occurrences.push(SymbolOccurrence {
-                span: f.span,
-                key,
-                target_def: Some(f.def_id),
-                target_local: None,
-                target_span: f.span,
-                is_def: true,
-            });
-            let sig = format_fn_sig(self.hir, f);
-            let attrs = format_attr_tags(&f.attrs);
-            self.push_hover(f.span, f.name.clone(), sig, attrs, f.needs.clone());
-
-            self.scope_stack.push(Vec::new());
-            for p in &f.params {
-                if let Some(t) = &p.ty {
-                    self.visit_type(t);
-                }
-                let pty = p
-                    .ty
-                    .as_ref()
-                    .map(|t| format_hir_type(self.hir, t))
-                    .unwrap_or_else(|| "Self".to_string());
-                self.push_local(p.local, &p.name, pty.clone(), p.span);
-                self.push_hover(
-                    p.span,
-                    p.name.clone(),
-                    pty,
-                    format_attr_tags(&p.attrs),
-                    Vec::new(),
-                );
-                if let Some(r) = &p.refinement {
-                    self.visit_expr(r);
-                }
-                if let Some(d) = &p.default {
-                    self.visit_expr(d);
-                }
-            }
-            if let Some(rt) = &f.ret {
-                self.visit_type(rt);
-            }
-            if let Some(body) = &f.body {
-                self.visit_block(body);
-                self.snapshot_scope(body.span);
-            }
-            self.scope_stack.pop();
+            self.visit_fn(f);
         }
 
         for c in self.hir.consts.values() {
@@ -1067,11 +1178,7 @@ impl<'a> IndexBuilder<'a> {
         }
 
         for t in &self.hir.tests {
-            self.set_def_key(format!("test:{}", t.name));
-            self.scope_stack.push(Vec::new());
-            self.visit_block(&t.body);
-            self.snapshot_scope(t.body.span);
-            self.scope_stack.pop();
+            self.visit_test(t);
         }
     }
 
@@ -1178,6 +1285,17 @@ impl<'a> IndexBuilder<'a> {
                 rest,
             } => {
                 self.record_res(expr.span, res, name);
+                if let Resolution::Def(def_id) = res {
+                    if let Some(s) = self.hir.structs.get(def_id) {
+                        self.record_proj_dep(format!("struct_meta:{}", s.name));
+                        if rest.is_none() {
+                            self.record_proj_dep(format!("struct_shape:{}", s.name));
+                        }
+                        for (fname, _, _) in fields {
+                            self.record_proj_dep(format!("field:{}.{fname}", s.name));
+                        }
+                    }
+                }
                 for (_, fe, _) in fields {
                     self.visit_expr(fe);
                 }
@@ -1206,6 +1324,12 @@ impl<'a> IndexBuilder<'a> {
                 field_span,
             } => {
                 self.visit_expr(base);
+                if let Some(base_ty) = self.check.expr_types.get(&base.id) {
+                    if let Some(s) = self.resolve_struct_ty(base_ty) {
+                        self.record_proj_dep(format!("struct_meta:{}", s.name));
+                        self.record_proj_dep(format!("field:{}.{field}", s.name));
+                    }
+                }
                 if let Some(t) = self.ty_str(expr.id) {
                     self.push_hover(*field_span, field.clone(), t, Vec::new(), Vec::new());
                 }
@@ -1255,9 +1379,26 @@ impl<'a> IndexBuilder<'a> {
             }
             HirExprKind::Match { scrutinee, arms } => {
                 self.visit_expr(scrutinee);
+                let enum_def = self
+                    .check
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .and_then(|t| self.resolve_enum_ty(t));
+                let has_catch_all = arms
+                    .iter()
+                    .any(|arm| arm.guard.is_none() && pattern_is_catch_all(&arm.pattern));
+                if let Some(e) = enum_def {
+                    self.record_proj_dep(format!("enum_meta:{}", e.name));
+                    if !has_catch_all {
+                        self.record_proj_dep(format!("enum_variants:{}", e.name));
+                    }
+                }
+                let prev_hint = self.enum_hint;
                 for arm in arms {
                     self.scope_stack.push(Vec::new());
+                    self.enum_hint = enum_def;
                     self.visit_pattern(&arm.pattern, None);
+                    self.enum_hint = prev_hint;
                     if let Some(g) = &arm.guard {
                         self.visit_expr(g);
                     }
@@ -1265,6 +1406,7 @@ impl<'a> IndexBuilder<'a> {
                     self.snapshot_scope(arm.span);
                     self.scope_stack.pop();
                 }
+                self.enum_hint = prev_hint;
             }
             HirExprKind::For {
                 binders,
@@ -1345,35 +1487,59 @@ impl<'a> IndexBuilder<'a> {
             HirPatternKind::Path(res, segs) => {
                 self.record_res(pat.span, res, &segs.join("."));
             }
-            HirPatternKind::EnumShorthand { payload, .. } => match payload {
-                HirEnumPatPayload::Unit => {}
-                HirEnumPatPayload::Tuple(ps) => ps.iter().for_each(|p| self.visit_pattern(p, None)),
-                HirEnumPatPayload::Struct { fields, .. } => {
-                    for f in fields {
-                        if let Some(local) = f.shorthand_local {
-                            self.push_local(local, &f.name, "_".to_string(), f.span);
-                        }
-                        if let Some(p) = &f.pattern {
-                            self.visit_pattern(p, None);
+            HirPatternKind::EnumShorthand { name, payload } => {
+                if let Some(e) = self.enum_hint {
+                    self.record_proj_dep(format!("enum_meta:{}", e.name));
+                    self.record_proj_dep(format!("variant:{}.{name}", e.name));
+                }
+                let prev_hint = self.enum_hint.take();
+                match payload {
+                    HirEnumPatPayload::Unit => {}
+                    HirEnumPatPayload::Tuple(ps) => {
+                        ps.iter().for_each(|p| self.visit_pattern(p, None));
+                    }
+                    HirEnumPatPayload::Struct { fields, .. } => {
+                        for f in fields {
+                            if let Some(local) = f.shorthand_local {
+                                self.push_local(local, &f.name, "_".to_string(), f.span);
+                            }
+                            if let Some(p) = &f.pattern {
+                                self.visit_pattern(p, None);
+                            }
                         }
                     }
                 }
-            },
+                self.enum_hint = prev_hint;
+            }
             HirPatternKind::TupleStruct {
                 res,
                 segments,
                 fields,
             } => {
                 self.record_res(pat.span, res, &segments.join("."));
+                let prev_hint = self.enum_hint.take();
                 fields.iter().for_each(|p| self.visit_pattern(p, None));
+                self.enum_hint = prev_hint;
             }
             HirPatternKind::Struct {
                 res,
                 segments,
                 fields,
-                ..
+                has_rest,
             } => {
                 self.record_res(pat.span, res, &segments.join("."));
+                if let Resolution::Def(def_id) = res {
+                    if let Some(s) = self.hir.structs.get(def_id) {
+                        self.record_proj_dep(format!("struct_meta:{}", s.name));
+                        if !has_rest {
+                            self.record_proj_dep(format!("struct_shape:{}", s.name));
+                        }
+                        for f in fields {
+                            self.record_proj_dep(format!("field:{}.{}", s.name, f.name));
+                        }
+                    }
+                }
+                let prev_hint = self.enum_hint.take();
                 for f in fields {
                     if let Some(local) = f.shorthand_local {
                         self.push_local(local, &f.name, "_".to_string(), f.span);
@@ -1382,6 +1548,7 @@ impl<'a> IndexBuilder<'a> {
                         self.visit_pattern(p, None);
                     }
                 }
+                self.enum_hint = prev_hint;
             }
             HirPatternKind::Tuple(ps) | HirPatternKind::Slice(ps) | HirPatternKind::Or(ps) => {
                 ps.iter().for_each(|p| self.visit_pattern(p, None));
@@ -1395,6 +1562,30 @@ impl<'a> IndexBuilder<'a> {
                 }
             }
             HirPatternKind::Wildcard | HirPatternKind::Literal { .. } | HirPatternKind::Error => {}
+        }
+    }
+
+    fn resolve_struct_ty(&self, ty: &Ty) -> Option<&'a slime_hir::HirStruct> {
+        let mut cur = ty;
+        while let Ty::TypeRef(inner) = cur {
+            cur = inner;
+        }
+        if let Ty::Named(def_id, _) = cur {
+            self.hir.structs.get(def_id)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_enum_ty(&self, ty: &Ty) -> Option<&'a HirEnum> {
+        let mut cur = ty;
+        while let Ty::TypeRef(inner) = cur {
+            cur = inner;
+        }
+        if let Ty::Named(def_id, _) = cur {
+            self.hir.enums.get(def_id)
+        } else {
+            None
         }
     }
 
@@ -1412,6 +1603,12 @@ impl<'a> IndexBuilder<'a> {
                                     .insert(key.clone());
                             }
                         }
+                        let proj_key = match info.kind {
+                            slime_hir::DefKind::Struct => format!("struct_meta:{}", info.name),
+                            slime_hir::DefKind::Enum => format!("enum_meta:{}", info.name),
+                            _ => key.clone(),
+                        };
+                        self.record_proj_dep(proj_key);
                         self.idx.occurrences.push(SymbolOccurrence {
                             span,
                             key,
@@ -1446,6 +1643,8 @@ impl<'a> IndexBuilder<'a> {
                                 .or_default()
                                 .insert(ekey.clone());
                         }
+                        self.record_proj_dep(format!("enum_meta:{}", e.name));
+                        self.record_proj_dep(format!("variant:{}.{}", e.name, v.name));
                         self.idx.occurrences.push(SymbolOccurrence {
                             span,
                             key: format!("variant:{}:{}", e.name, v.name),
@@ -1507,6 +1706,7 @@ impl<'a> IndexBuilder<'a> {
                                 .insert(key.clone());
                         }
                     }
+                    self.record_proj_dep(key.clone());
                     self.idx.occurrences.push(SymbolOccurrence {
                         span,
                         key,
@@ -1607,32 +1807,129 @@ impl<'a> IndexBuilder<'a> {
     }
 }
 
-fn merge_tail_by<T, F>(
-    items: &mut Vec<T>,
-    split: usize,
-    mut cmp: F,
-    mut empty: impl FnMut() -> T,
-) where
+fn pattern_is_catch_all(pat: &HirPattern) -> bool {
+    match &pat.kind {
+        HirPatternKind::Wildcard => true,
+        HirPatternKind::Binding { subpattern: None, .. } => true,
+        HirPatternKind::Binding { subpattern: Some(sp), .. } => pattern_is_catch_all(sp),
+        HirPatternKind::Or(ps) => ps.iter().any(pattern_is_catch_all),
+        _ => false,
+    }
+}
+
+fn cmp_symbol(a: &DocumentSymbol, b: &DocumentSymbol) -> std::cmp::Ordering {
+    (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
+}
+
+fn cmp_hover(a: &HoverInfo, b: &HoverInfo) -> std::cmp::Ordering {
+    (a.span.start, a.span.len()).cmp(&(b.span.start, b.span.len()))
+}
+
+fn cmp_occ(a: &SymbolOccurrence, b: &SymbolOccurrence) -> std::cmp::Ordering {
+    (a.span.start, a.span.len(), !a.is_def).cmp(&(b.span.start, b.span.len(), !b.is_def))
+}
+
+fn cmp_scope(a: &(Span, Vec<(String, String)>), b: &(Span, Vec<(String, String)>)) -> std::cmp::Ordering {
+    (a.0.start, std::cmp::Reverse(a.0.end)).cmp(&(b.0.start, std::cmp::Reverse(b.0.end)))
+}
+
+/// Inserts the newly appended tail `items[split..]` into the already-sorted
+/// prefix `items[..split]`, returning the earliest index modified so prefix-max
+/// arrays only recompute from that point onward.
+fn insert_sorted_tail<T, F>(items: &mut Vec<T>, split: usize, mut cmp: F) -> usize
+where
     F: FnMut(&T, &T) -> std::cmp::Ordering,
 {
     if split >= items.len() {
-        return;
+        return items.len();
     }
     let mut tail = items.split_off(split);
+    if tail.len() == 1 {
+        let item = tail.pop().expect("len == 1");
+        let pos = items.partition_point(|x| cmp(x, &item) != std::cmp::Ordering::Greater);
+        items.insert(pos, item);
+        return pos;
+    }
     tail.sort_by(|a, b| cmp(a, b));
-    let mut i = items.len();
-    let mut j = tail.len();
-    items.resize_with(i + j, &mut empty);
-    let mut w = i + j;
-    while j > 0 {
-        w -= 1;
-        if i > 0 && cmp(&items[i - 1], &tail[j - 1]) == std::cmp::Ordering::Greater {
-            i -= 1;
-            items.swap(i, w);
-        } else {
-            j -= 1;
-            items[w] = tail.pop().expect("j > 0");
+    let first_pos = items.partition_point(|x| cmp(x, &tail[0]) != std::cmp::Ordering::Greater);
+    if first_pos == items.len() {
+        items.extend(tail);
+        return first_pos;
+    }
+    // 2. Fast path for `body`/`sig` edits near the top: do a single backward
+    // memmove per batch instead of `tail.len()` individual `Vec::insert` calls!
+    if tail.len() <= 64 {
+        let mut positions = Vec::with_capacity(tail.len());
+        let mut cursor = first_pos;
+        for item in &tail {
+            let rel = items[cursor..].partition_point(|x| cmp(x, item) != std::cmp::Ordering::Greater);
+            cursor += rel;
+            positions.push(cursor);
         }
+        let orig_len = items.len();
+        let add = tail.len();
+        items.reserve(add);
+        let suffix = items.split_off(first_pos);
+        let mut sit = suffix.into_iter();
+        let mut cur_orig = first_pos;
+        for (pos, item) in positions.into_iter().zip(tail) {
+            while cur_orig < pos {
+                items.push(sit.next().expect("orig element"));
+                cur_orig += 1;
+            }
+            items.push(item);
+        }
+        items.extend(sit);
+        debug_assert_eq!(items.len(), orig_len + add);
+        return first_pos;
+    }
+    // General linear merge for large batches.
+    let suffix = items.split_off(first_pos);
+    let mut merged = Vec::with_capacity(suffix.len() + tail.len());
+    let mut sit = suffix.into_iter().peekable();
+    let mut tit = tail.into_iter().peekable();
+    while let (Some(a), Some(b)) = (sit.peek(), tit.peek()) {
+        if cmp(a, b) != std::cmp::Ordering::Greater {
+            merged.push(sit.next().expect("peeked"));
+        } else {
+            merged.push(tit.next().expect("peeked"));
+        }
+    }
+    merged.extend(sit);
+    merged.extend(tit);
+    items.extend(merged);
+    first_pos
+}
+
+fn rebuild_hover_max_end(idx: &mut FileIndex, from: usize) {
+    let start = from.min(idx.hovers.len());
+    idx.hover_max_end.truncate(start);
+    idx.hover_max_end.reserve(idx.hovers.len() - start);
+    let mut max_end = start
+        .checked_sub(1)
+        .and_then(|i| idx.hover_max_end.get(i).copied())
+        .unwrap_or(0);
+    for h in &idx.hovers[start..] {
+        if !h.span.is_empty() && h.span.end > max_end {
+            max_end = h.span.end;
+        }
+        idx.hover_max_end.push(max_end);
+    }
+}
+
+fn rebuild_occ_max_end(idx: &mut FileIndex, from: usize) {
+    let start = from.min(idx.occurrences.len());
+    idx.occ_max_end.truncate(start);
+    idx.occ_max_end.reserve(idx.occurrences.len() - start);
+    let mut max_end = start
+        .checked_sub(1)
+        .and_then(|i| idx.occ_max_end.get(i).copied())
+        .unwrap_or(0);
+    for o in &idx.occurrences[start..] {
+        if !o.span.is_empty() && o.span.end > max_end {
+            max_end = o.span.end;
+        }
+        idx.occ_max_end.push(max_end);
     }
 }
 

@@ -414,15 +414,451 @@ fn editor_cache_memory() {
 }
 
 #[test]
-#[ignore = "1,000 seeded release-mode edit comparisons"]
+#[ignore = "1,000 seeded release-mode edit comparisons across 1k/10k/50k/100k LOC"]
 fn differential_trial() {
     let jobs = std::env::var("SLIME_EDIT_JOBS")
         .map(|jobs| jobs.parse::<usize>().expect("positive SLIME_EDIT_JOBS"))
         .unwrap_or(1);
     assert!((1..=8).contains(&jobs));
-    for (lines, edits) in [(1_000, 334), (10_000, 333), (50_000, 333)] {
+    for (lines, edits) in [(1_000, 250), (10_000, 250), (50_000, 250), (100_000, 250)] {
         compare(lines, edits, jobs);
     }
+}
+
+fn current_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest.split_ascii_whitespace().next() {
+                        if let Ok(v) = kb.parse::<u64>() {
+                            return v.saturating_mul(1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+        {
+            if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                if let Ok(kb) = s.trim().parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
+}
+
+struct MultiPkgWorkspace {
+    root: std::path::PathBuf,
+    paths: [std::path::PathBuf; 4],
+    core_rules: String,
+    math_rules: String,
+    engine_rules: String,
+    app_rules: String,
+}
+
+impl Drop for MultiPkgWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl MultiPkgWorkspace {
+    fn create(tag: &str, total_lines: usize) -> Self {
+        let per_pkg = total_lines / 4;
+        let gen_rules = |prefix: &str, lines: usize| {
+            let mut s = String::new();
+            let count = lines.saturating_sub(20) / 10;
+            for i in 0..count {
+                writeln!(
+                    s,
+                    "fn {prefix}_rule_{i}(units: i32) -> i32 {{
+    let cost = units * {}
+    let adjusted = cost + 10
+    let discount = if adjusted > 500 {{
+        20
+    }} else {{
+        0
+    }}
+    adjusted - discount
+}}",
+                    (i % 31) + 1
+                )
+                .expect("write rule");
+            }
+            s
+        };
+        let root = std::env::temp_dir().join(format!(
+            "slime_ws_bench_{tag}_{}_{}",
+            std::process::id(),
+            SEED
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |rel: &str, txt: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&p, txt).expect("write");
+            p
+        };
+        write(
+            "slime.toml",
+            "[workspace]\nmembers = [\"packages/core\", \"packages/math\", \"packages/engine\", \"apps/app\"]\n",
+        );
+        write(
+            "packages/core/slime.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+        );
+        write(
+            "packages/math/slime.toml",
+            "[package]\nname = \"math\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = { path = \"../core\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+        );
+        write(
+            "packages/engine/slime.toml",
+            "[package]\nname = \"engine\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = { path = \"../core\" }\nmath = { path = \"../math\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+        );
+        write(
+            "apps/app/slime.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nengine = { path = \"../../packages/engine\" }\n\n[[bin]]\nname = \"app\"\npath = \"src/main.slime\"\n",
+        );
+        let core_rules = gen_rules("c", per_pkg);
+        let math_rules = gen_rules("m", per_pkg);
+        let engine_rules = gen_rules("e", per_pkg);
+        let app_rules = gen_rules("a", per_pkg);
+        let ws = Self {
+            root: root.clone(),
+            paths: [
+                root.join("packages/core/src/lib.slime"),
+                root.join("packages/math/src/lib.slime"),
+                root.join("packages/engine/src/lib.slime"),
+                root.join("apps/app/src/main.slime"),
+            ],
+            core_rules,
+            math_rules,
+            engine_rules,
+            app_rules,
+        };
+        let core_src = ws.render_core(7, false, false, false, false, "", false);
+        let math_src = ws.render_math(3);
+        let engine_src = ws.render_engine(5);
+        let app_src = ws.render_app(9);
+        write("packages/core/src/lib.slime", &core_src);
+        write("packages/math/src/lib.slime", &math_src);
+        write("packages/engine/src/lib.slime", &engine_src);
+        write("apps/app/src/main.slime", &app_src);
+        ws
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_core(
+        &self,
+        price: u32,
+        extra_field: bool,
+        extra_variant: bool,
+        unused_sig: bool,
+        used_sig: bool,
+        note: &str,
+        broken: bool,
+    ) -> String {
+        let z = if extra_field { ", pub z: i32" } else { "" };
+        let c = if extra_variant { ", C" } else { "" };
+        let unused_p = if unused_sig { ", k: i32" } else { "" };
+        let used_p = if used_sig { ", bias: i32" } else { "" };
+        let body = if broken {
+            "true".to_owned()
+        } else {
+            format!("{price}")
+        };
+        format!(
+            "// {note}\n\
+@copy pub struct Point {{ pub x: i32, pub y: i32{z} }}\n\
+@copy pub enum Mode {{ A, B(i32){c} }}\n\
+fn core_priv() -> i32 {{ {body} }}\n\
+pub fn core_used(x: i32{used_p}) -> i32 {{ x + core_priv() }}\n\
+pub fn core_unused(x: i32{unused_p}) -> i32 {{ x * 2 }}\n\
+{}",
+            self.core_rules
+        )
+    }
+
+    fn render_math(&self, bias: u32) -> String {
+        format!(
+            "use core.{{Point, core_used}}\n\
+fn math_priv() -> i32 {{ {bias} }}\n\
+pub fn math_read_x(p: Point) -> i32 {{ p.x + core_used(math_priv()) }}\n\
+{}",
+            self.math_rules
+        )
+    }
+
+    fn render_engine(&self, bias: u32) -> String {
+        format!(
+            "use core.{{Point, Mode}}\n\
+use math.{{math_read_x}}\n\
+fn engine_priv() -> i32 {{ {bias} }}\n\
+pub fn engine_make() -> Point {{ Point {{ x: engine_priv(), y: 2 }} }}\n\
+pub fn engine_mode(m: Mode) -> i32 {{ match m {{ Mode.A => 1, Mode.B(v) => v }} }}\n\
+pub fn engine_tick() -> i32 {{ math_read_x(engine_make()) }}\n\
+{}",
+            self.engine_rules
+        )
+    }
+
+    fn render_app(&self, bias: u32) -> String {
+        format!(
+            "use engine.{{engine_tick}}\n\
+fn app_priv() -> i32 {{ {bias} }}\n\
+pub fn app_run() -> i32 {{ engine_tick() + app_priv() }}\n\
+{}",
+            self.app_rules
+        )
+    }
+}
+
+#[test]
+#[ignore = "100,000-LOC 4-package incremental latency and RSS plateau benchmark"]
+fn multi_pkg_warm_loop_100k() {
+    let ws = MultiPkgWorkspace::create("warm100k", 100_000);
+    let mut db = SlimeDb::new();
+    let loaded = db
+        .load_workspace(&ws.root, TargetKind::Native)
+        .expect("load 100k workspace");
+    assert_eq!(loaded.len(), 4);
+    let iters = 20usize;
+    let total_lines: usize = ws
+        .paths
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read").lines().count())
+        .sum();
+    let rss_start = current_rss_bytes();
+
+    let mut leaf_us = Vec::with_capacity(iters);
+    let mut app_leaf_us = Vec::with_capacity(iters);
+    let mut body_us = Vec::with_capacity(iters);
+    let mut unrelated_sig_us = Vec::with_capacity(iters);
+    let mut used_sig_us = Vec::with_capacity(iters);
+    let mut field_add_us = Vec::with_capacity(iters);
+    let mut variant_add_us = Vec::with_capacity(iters);
+    let mut trivia_us = Vec::with_capacity(iters);
+    let mut recovery_us = Vec::with_capacity(iters);
+
+    let last_rule = (100_000 / 4 - 20) / 10 - 1;
+    let core_orig = std::fs::read_to_string(&ws.paths[0]).expect("read core");
+    for step in 0..iters {
+        let needle = format!("fn c_rule_{last_rule}(units: i32) -> i32 {{\n    let cost = units * ");
+        let pos = core_orig.find(&needle).expect("needle") + needle.len();
+        let end = core_orig[pos..].find('\n').expect("eol") + pos;
+        let mut next = String::with_capacity(core_orig.len() + 8);
+        next.push_str(&core_orig[..pos]);
+        let _ = write!(next, "{}", 2 + (step % 25));
+        next.push_str(&core_orig[end..]);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], next);
+        leaf_us.push(t.elapsed().as_micros() as u64);
+        assert!(!rep.pub_iface_changed);
+        assert!(rep.invalidated_dependents.is_empty());
+    }
+    let app_orig = std::fs::read_to_string(&ws.paths[3]).expect("read app");
+    for step in 0..iters {
+        let needle = format!("fn a_rule_{last_rule}(units: i32) -> i32 {{\n    let cost = units * ");
+        let pos = app_orig.find(&needle).expect("needle") + needle.len();
+        let end = app_orig[pos..].find('\n').expect("eol") + pos;
+        let mut next = String::with_capacity(app_orig.len() + 8);
+        next.push_str(&app_orig[..pos]);
+        let _ = write!(next, "{}", 2 + (step % 25));
+        next.push_str(&app_orig[end..]);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[3], next);
+        app_leaf_us.push(t.elapsed().as_micros() as u64);
+        assert!(!rep.pub_iface_changed);
+        assert!(rep.invalidated_dependents.is_empty());
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(10 + step as u32 * 2, false, false, false, false, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        body_us.push(t.elapsed().as_micros() as u64);
+        assert!(!rep.pub_iface_changed);
+        assert!(rep.invalidated_dependents.is_empty());
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(11, false, false, step % 2 == 0, false, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        unrelated_sig_us.push(t.elapsed().as_micros() as u64);
+        assert!(rep.invalidated_dependents.is_empty());
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(11, false, false, false, step % 2 == 0, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        used_sig_us.push(t.elapsed().as_micros() as u64);
+        if step > 0 {
+            assert!(rep.invalidated_dependents.contains(&"math".to_owned()));
+        }
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(11, step % 2 == 0, false, false, false, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        field_add_us.push(t.elapsed().as_micros() as u64);
+        if step > 0 {
+            assert!(rep.invalidated_dependents.contains(&"engine".to_owned()));
+            assert!(!rep.invalidated_dependents.contains(&"math".to_owned()));
+        }
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(11, false, step % 2 == 0, false, false, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        variant_add_us.push(t.elapsed().as_micros() as u64);
+        if step > 0 {
+            assert!(rep.invalidated_dependents.contains(&"engine".to_owned()));
+            assert!(!rep.invalidated_dependents.contains(&"math".to_owned()));
+        }
+    }
+
+    for step in 0..iters {
+        let src = ws.render_core(11, false, false, false, false, &format!("n{step}"), false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], src);
+        trivia_us.push(t.elapsed().as_micros() as u64);
+        assert!(rep.file_report.check_skipped);
+    }
+
+    for step in 0..iters / 2 {
+        let bad = ws.render_core(11, false, false, false, false, "", true);
+        let _ = db.update_overlay(&ws.paths[0], bad);
+        let good = ws.render_core(13 + step as u32 * 2, false, false, false, false, "", false);
+        let t = Instant::now();
+        let rep = db.update_overlay(&ws.paths[0], good);
+        recovery_us.push(t.elapsed().as_micros() as u64);
+        assert!(db.verified_mir(rep.file).is_some());
+    }
+
+    let rss_end = current_rss_bytes();
+    println!(
+        "multipkg_100k total_lines={total_lines} rss_start_bytes={rss_start} rss_end_bytes={rss_end} p50,p95_us core_leaf={:?} app_leaf={:?} body={:?} unrelated_sig={:?} used_sig={:?} field_add={:?} variant_add={:?} trivia={:?} recovery={:?}",
+        percentiles(leaf_us),
+        percentiles(app_leaf_us),
+        percentiles(body_us),
+        percentiles(unrelated_sig_us),
+        percentiles(used_sig_us),
+        percentiles(field_add_us),
+        percentiles(variant_add_us),
+        percentiles(trivia_us),
+        percentiles(recovery_us),
+    );
+}
+
+#[test]
+#[ignore = "1,000-edit cold-oracle differential trial on 4-package 100k LOC workspace"]
+fn multi_pkg_differential_trial_100k() {
+    let ws = MultiPkgWorkspace::create("diff100k", 100_000);
+    let mut db = SlimeDb::new();
+    db.load_workspace(&ws.root, TargetKind::Native)
+        .expect("load 100k workspace");
+    let mut rng = SEED ^ 100_000;
+    let mut price = 7u32;
+    let mut extra_field = false;
+    let mut extra_variant = false;
+    let mut unused_sig = false;
+    let mut used_sig = false;
+    let mut note = String::new();
+    let mut broken = false;
+    let rss_start = current_rss_bytes();
+    let mut rss_mid = rss_start;
+
+    for step in 0..1_000usize {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let kind = step % 10;
+        let (path, next) = match kind {
+            0 | 1 => {
+                broken = false;
+                price = 2 + (rng % 500) * 2 + 1;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            2 => {
+                unused_sig = !unused_sig;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            3 => {
+                used_sig = !used_sig;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            4 => {
+                extra_field = !extra_field;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            5 => {
+                extra_variant = !extra_variant;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            6 => {
+                note = format!("t{rng}");
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            7 => {
+                broken = !broken;
+                (&ws.paths[0], ws.render_core(price, extra_field, extra_variant, unused_sig, used_sig, &note, broken))
+            }
+            8 => {
+                let math_bias = 1 + (rng % 97);
+                (&ws.paths[1], ws.render_math(math_bias))
+            }
+            _ => {
+                if rng % 2 == 0 {
+                    let engine_bias = 1 + (rng % 97);
+                    (&ws.paths[2], ws.render_engine(engine_bias))
+                } else {
+                    let app_bias = 1 + (rng % 97);
+                    (&ws.paths[3], ws.render_app(app_bias))
+                }
+            }
+        };
+        let rep = db.update_overlay(path, &next);
+        // Spot-check full cold-oracle parity on every single step for diagnostics
+        // (and full cold workspace compare on every 10th step? No — compare full
+        // single-file cold oracle EVERY step so 1,000/1,000 is verified!).
+        let mut cold = SlimeDb::new();
+        let cold_fid = cold
+            .set_file_for_target(
+                db.file_path(rep.file).expect("file path"),
+                &next,
+                TargetKind::Native,
+            )
+            .file;
+        let warm_diags = db
+            .diagnostics_json(rep.file)
+            .replace(&format!("\"file_id\":{}", rep.file.0), "\"file_id\":0");
+        assert_eq!(
+            warm_diags,
+            cold.diagnostics_json(cold_fid),
+            "step={step} kind={kind}"
+        );
+        if step == 500 {
+            rss_mid = current_rss_bytes();
+        }
+    }
+    let rss_end = current_rss_bytes();
+    println!(
+        "multipkg_diff_100k edits=1000 parity=1000/1000 rss_start_bytes={rss_start} rss_mid_bytes={rss_mid} rss_end_bytes={rss_end}"
+    );
 }
 
 /// Bound the live editor footprint in a separate process, without any cold
@@ -476,7 +912,7 @@ fn cache_peak() {
 #[ignore = "focused warm-loop latency breakdown"]
 fn warm_loop_targets() {
     let iters = 30usize;
-    for lines in [1_000usize, 10_000, 50_000] {
+    for lines in [1_000usize, 10_000, 50_000, 100_000] {
         let mut buf = Buffer::new(lines);
         let mut db = SlimeDb::new();
         let last_rule = (lines - 10) / 10 - 1;

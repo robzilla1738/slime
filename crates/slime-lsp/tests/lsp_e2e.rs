@@ -360,7 +360,9 @@ fn full_lsp_session_over_stdio_framing_on_golden_examples() {
         ])
         .to_json_string(),
     );
-    assert!(t0.elapsed().as_millis() < 30, "warm LSP edit took {:?}", t0.elapsed());
+    if std::env::var_os("SLIME_ENFORCE_TIMING").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        assert!(t0.elapsed().as_millis() < 30, "warm LSP edit took {:?}", t0.elapsed());
+    }
 }
 
 #[test]

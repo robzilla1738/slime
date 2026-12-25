@@ -12,6 +12,7 @@ pub mod costs;
 pub mod db;
 pub mod hash;
 pub mod index;
+mod mir_gc;
 pub mod workspace;
 
 pub use db::{QueryError, SlimeDb, UpdateReport};

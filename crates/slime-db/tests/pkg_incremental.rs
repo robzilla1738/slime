@@ -367,3 +367,131 @@ fn reload_preserves_unsaved_sources_and_switches_pointer_layout() {
     db.revert_overlay(&client).unwrap();
     assert_eq!(db.source(file), Some(disk.as_str()));
 }
+
+#[test]
+fn fine_grained_cross_pkg_symbol_field_and_variant_invalidation() {
+    let tmp = TempDir::new("fine_proj");
+    let root = tmp.path();
+    write_file(
+        &root.join("slime.toml"),
+        "[workspace]\nmembers = [\"packages/base\", \"packages/reader\", \"packages/builder\", \"packages/unrelated\", \"packages/mid\", \"apps/leaf_x\", \"apps/leaf_y\"]\n",
+    );
+    let base_p = root.join("packages/base/src/lib.slime");
+    write_file(
+        &root.join("packages/base/slime.toml"),
+        "[package]\nname = \"base\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    let base_orig = "\
+@copy pub struct Point { pub x: i32, pub y: i32 }
+@copy pub enum Mode { A, B(i32) }
+pub fn used_fn(n: i32) -> i32 { n + 1 }
+pub fn unused_fn(n: i32) -> i32 { n * 2 }
+";
+    write_file(&base_p, base_orig);
+
+    write_file(
+        &root.join("packages/reader/slime.toml"),
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &root.join("packages/reader/src/lib.slime"),
+        "use base.{Point, Mode, used_fn}\npub fn read_x(p: Point) -> i32 { p.x + used_fn(0) }\npub fn open_mode(m: Mode) -> i32 { match m { Mode.A => 1, _ => 0 } }\n",
+    );
+
+    write_file(
+        &root.join("packages/builder/slime.toml"),
+        "[package]\nname = \"builder\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &root.join("packages/builder/src/lib.slime"),
+        "use base.{Point, Mode}\npub fn make() -> Point { Point { x: 1, y: 2 } }\npub fn all_mode(m: Mode) -> i32 { match m { Mode.A => 1, Mode.B(v) => v } }\n",
+    );
+
+    write_file(
+        &root.join("packages/unrelated/slime.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &root.join("packages/unrelated/src/lib.slime"),
+        "use base.{used_fn}\npub fn call_used() -> i32 { used_fn(5) }\n",
+    );
+
+    write_file(
+        &root.join("packages/mid/slime.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = { path = \"../base\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    );
+    write_file(
+        &root.join("packages/mid/src/lib.slime"),
+        "use base.{Point}\npub fn forward(p: Point) -> Point { p }\n",
+    );
+
+    write_file(
+        &root.join("apps/leaf_x/slime.toml"),
+        "[package]\nname = \"leaf_x\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid = { path = \"../../packages/mid\" }\n\n[[bin]]\nname = \"leaf_x\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &root.join("apps/leaf_x/src/main.slime"),
+        "use mid.{forward}\npub fn get_x(p: Point) -> i32 { let q = forward(p)\nq.x }\n",
+    );
+
+    write_file(
+        &root.join("apps/leaf_y/slime.toml"),
+        "[package]\nname = \"leaf_y\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid = { path = \"../../packages/mid\" }\n\n[[bin]]\nname = \"leaf_y\"\npath = \"src/main.slime\"\n",
+    );
+    write_file(
+        &root.join("apps/leaf_y/src/main.slime"),
+        "use mid.{forward}\npub fn get_y(p: Point) -> i32 { let q = forward(p)\nq.y }\n",
+    );
+
+    let mut db = SlimeDb::new();
+    db.load_workspace(root, TargetKind::Native).unwrap();
+
+    // 1. Changing unrelated `pub fn unused_fn` invalidates ZERO dependents!
+    let r_unused = db.update_overlay(
+        &base_p,
+        base_orig.replace("unused_fn(n: i32) -> i32", "unused_fn(n: i32, k: i32) -> i32"),
+    );
+    assert!(r_unused.pub_iface_changed);
+    assert!(r_unused.changed_projections.contains(&"fn:unused_fn".to_owned()));
+    assert!(r_unused.invalidated_dependents.is_empty(), "{r_unused:?}");
+    assert!(r_unused.reused_dependents.contains(&"reader".to_owned()));
+    assert!(r_unused.reused_dependents.contains(&"builder".to_owned()));
+    assert!(r_unused.reused_dependents.contains(&"unrelated".to_owned()));
+
+    // 2. Adding field `z: i32` to `Point` invalidates `builder` (struct literal)
+    //    and leaves `reader` (only reads `p.x`) and `unrelated` reused!
+    let r_field = db.update_overlay(
+        &base_p,
+        base_orig.replace("pub y: i32 }", "pub y: i32, pub z: i32 }"),
+    );
+    assert!(r_field.changed_projections.contains(&"struct_shape:Point".to_owned()));
+    assert!(r_field.changed_projections.contains(&"field:Point.z".to_owned()));
+    assert!(r_field.invalidated_dependents.contains(&"builder".to_owned()), "{r_field:?}");
+    assert!(!r_field.invalidated_dependents.contains(&"reader".to_owned()), "{r_field:?}");
+    assert!(!r_field.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_field:?}");
+    assert!(r_field.reused_dependents.contains(&"reader".to_owned()));
+    assert!(r_field.reused_dependents.contains(&"unrelated".to_owned()));
+
+    // 3. Changing `Point.y` type invalidates `builder` (uses `y`), NOT `reader` (only `x`),
+    //    and NOT `unrelated`!
+    let r_y = db.update_overlay(
+        &base_p,
+        base_orig.replace("pub y: i32 }", "pub y: f32 }"),
+    );
+    assert!(r_y.changed_projections.contains(&"field:Point.y".to_owned()));
+    assert!(r_y.invalidated_dependents.contains(&"builder".to_owned()), "{r_y:?}");
+    assert!(!r_y.invalidated_dependents.contains(&"reader".to_owned()), "{r_y:?}");
+    assert!(!r_y.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_y:?}");
+
+    // 4. Adding variant `C` to `Mode` invalidates `builder` (exhaustive match)
+    //    and leaves `reader` (open `_ => 0` match) and `unrelated` reused!
+    let r_var = db.update_overlay(
+        &base_p,
+        base_orig.replace("B(i32) }", "B(i32), C }"),
+    );
+    assert!(r_var.changed_projections.contains(&"enum_variants:Mode".to_owned()));
+    assert!(r_var.changed_projections.contains(&"variant:Mode.C".to_owned()));
+    assert!(r_var.invalidated_dependents.contains(&"builder".to_owned()), "{r_var:?}");
+    assert!(!r_var.invalidated_dependents.contains(&"reader".to_owned()), "{r_var:?}");
+    assert!(!r_var.invalidated_dependents.contains(&"unrelated".to_owned()), "{r_var:?}");
+}

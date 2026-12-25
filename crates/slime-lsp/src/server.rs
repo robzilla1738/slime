@@ -12,13 +12,18 @@ use slime_pkg::TargetKind;
 use crate::json::{obj, parse_json, JsonValue};
 use crate::transport::{read_message, write_message, TransportError};
 
+type CachedUriEntry = (Option<FileId>, Option<PathBuf>);
+
 /// Stateful LSP 3.17 language server powered directly by [`SlimeDb`].
 pub struct LspServer {
     db: SlimeDb,
     open_versions: BTreeMap<String, Option<i32>>,
     // Per-file line offset tables for O(log N) LSP UTF-16 position conversion.
-    // Rebuilt lazily only when a document is updated.
+    // Rebuilt lazily only when a document is updated and line conversion is needed.
     line_indexes: std::cell::RefCell<BTreeMap<FileId, SourceFile>>,
+    // Cached URI -> (FileId, canonical workspace path) avoiding `fs::canonicalize`
+    // syscalls on every keystroke, hover, definition, and diagnostic notification.
+    uri_cache: std::cell::RefCell<BTreeMap<String, CachedUriEntry>>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -36,6 +41,7 @@ impl LspServer {
             db: SlimeDb::new(),
             open_versions: BTreeMap::new(),
             line_indexes: std::cell::RefCell::new(BTreeMap::new()),
+            uri_cache: std::cell::RefCell::new(BTreeMap::new()),
             initialized: false,
             shutdown_requested: false,
         }
@@ -115,6 +121,7 @@ impl LspServer {
                 if let Some(root_path) = extract_workspace_root(params) {
                     if root_path.join("slime.toml").is_file() {
                         let _ = self.db.load_workspace(&root_path, TargetKind::Native);
+                        self.uri_cache.borrow_mut().clear();
                     }
                 }
                 let result = obj([
@@ -178,6 +185,7 @@ impl LspServer {
                     if let Some(fid) = self.file_id_for_uri(uri) {
                         self.line_indexes.borrow_mut().remove(&fid);
                     }
+                    self.uri_cache.borrow_mut().remove(uri);
                     let _ = self.db.remove_file(uri);
                     return (
                         vec![obj([
@@ -278,25 +286,40 @@ impl LspServer {
         }
     }
 
-    pub(crate) fn file_id_for_uri(&self, uri: &str) -> Option<slime_diagnostics::FileId> {
-        if let Some(fid) = self.db.file_id(uri) {
-            return Some(fid);
+    fn resolve_uri_cached(&self, uri: &str) -> CachedUriEntry {
+        if let Some(cached) = self.uri_cache.borrow().get(uri).cloned() {
+            if cached.0.is_some() {
+                return cached;
+            }
         }
-        let path = file_uri_to_path(uri)?;
-        let canon = fs::canonicalize(&path).unwrap_or(path);
-        self.db.file_id(&canon.to_string_lossy())
+        let fid = if let Some(fid) = self.db.file_id(uri) {
+            Some(fid)
+        } else {
+            file_uri_to_path(uri).and_then(|path| {
+                let canon = fs::canonicalize(&path).unwrap_or(path);
+                self.db.file_id(&canon.to_string_lossy())
+            })
+        };
+        let ws_path = self.db.workspace().and_then(|ws| {
+            let path = file_uri_to_path(uri)?;
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            ws.path_to_pkg
+                .contains_key(canon.to_string_lossy().as_ref())
+                .then_some(canon)
+        });
+        let entry = (fid, ws_path);
+        if fid.is_some() || entry.1.is_some() {
+            self.uri_cache.borrow_mut().insert(uri.to_owned(), entry.clone());
+        }
+        entry
+    }
+
+    pub(crate) fn file_id_for_uri(&self, uri: &str) -> Option<slime_diagnostics::FileId> {
+        self.resolve_uri_cached(uri).0
     }
 
     fn workspace_path_for_uri(&self, uri: &str) -> Option<PathBuf> {
-        let ws = self.db.workspace()?;
-        let path = file_uri_to_path(uri)?;
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let key = canon.to_string_lossy();
-        if ws.path_to_pkg.contains_key(key.as_ref()) {
-            Some(canon)
-        } else {
-            None
-        }
+        self.resolve_uri_cached(uri).1
     }
 
     fn uri_for_package(&self, pkg_name: &str) -> Option<String> {
@@ -407,13 +430,23 @@ impl LspServer {
                 .unwrap_or_default()
                 .to_owned()
         };
-        for change in changes {
+        let cached_fid = self.file_id_for_uri(uri);
+        for (idx, change) in changes.iter().enumerate() {
             let Some(new_part) = change.get("text").and_then(JsonValue::as_str) else {
                 return Vec::new();
             };
             if let Some(range) = change.get("range") {
-                let offset = |key| extract_pos(range.get(key))
-                    .and_then(|(line, col)| lsp_pos_to_offset(&text, line, col));
+                // Use cached O(log L) line table for the first incremental edit
+                // instead of scanning the entire 100k-line buffer from byte 0.
+                let offset = |key| {
+                    let (line, col) = extract_pos(range.get(key))?;
+                    if idx == 0 {
+                        if let Some(fid) = cached_fid {
+                            return self.lsp_offset(fid, &text, line, col);
+                        }
+                    }
+                    lsp_pos_to_offset(&text, line, col)
+                };
                 let (Some(start), Some(end)) = (offset("start"), offset("end")) else {
                     return Vec::new();
                 };

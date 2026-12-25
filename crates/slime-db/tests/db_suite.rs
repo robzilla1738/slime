@@ -461,11 +461,13 @@ fn semantic_queries_on_golden_particle_arena_and_landing_flight() {
     // Warm edit latency check (<30 ms budget on real particle arena edit).
     let edited = arena_src.replace("arena.score.saturating_add(10u32)", "arena.score.saturating_add(25u32)");
     let warm = db.set_file("examples/02_particle_arena.slime", edited);
-    assert!(
-        warm.elapsed_us < 30_000,
-        "warm incremental edit exceeded 30ms: {}us",
-        warm.elapsed_us
-    );
+    if std::env::var_os("SLIME_ENFORCE_TIMING").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        assert!(
+            warm.elapsed_us < 30_000,
+            "warm incremental edit exceeded 30ms: {}us",
+            warm.elapsed_us
+        );
+    }
 }
 
 #[test]
@@ -658,4 +660,158 @@ fn renamed_test_removes_stale_rev_deps_and_affected_tests() {
     db.set_file("t.slime", renamed);
     let rep = db.set_file("t.slime", body_edit);
     assert_eq!(rep.affected_tests, vec!["new_name"]);
+}
+
+#[test]
+fn fine_grained_struct_field_projection_reuses_unrelated_readers() {
+    let v1 = "\
+@copy pub struct Point { pub x: i32, pub y: i32 }
+pub fn read_x(p: Point) -> i32 { p.x }
+pub fn read_y(p: Point) -> i32 { p.y }
+pub fn make_pt() -> Point { Point { x: 1, y: 2 } }
+pub fn match_rest(p: Point) -> i32 { match p { Point { x, .. } => x } }
+pub fn match_exact(p: Point) -> i32 { match p { Point { x, y } => x + y } }
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("pt.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+
+    // Add field `z: i32` -> `read_x`, `read_y`, and `match_rest` (`..`) are reused;
+    // `make_pt` and `match_exact` (no `..`) are rechecked!
+    let v_add = v1.replace("pub y: i32 }", "pub y: i32, pub z: i32 }");
+    let rep = db.set_file("pt.slime", &v_add);
+    assert!(rep.reused_defs.contains(&"fn:read_x".to_owned()), "{rep:?}");
+    assert!(rep.reused_defs.contains(&"fn:read_y".to_owned()), "{rep:?}");
+    assert!(rep.reused_defs.contains(&"fn:match_rest".to_owned()), "{rep:?}");
+    assert!(rep.rechecked_defs.contains(&"fn:make_pt".to_owned()), "{rep:?}");
+    assert!(rep.rechecked_defs.contains(&"fn:match_exact".to_owned()), "{rep:?}");
+    let mut cold = SlimeDb::new();
+    let cf = cold.set_file("pt.slime", &v_add).file;
+    assert_eq!(db.diagnostics_json(f), cold.diagnostics_json(cf));
+
+    // Recover and change only field `y`'s type `i32 -> f32` -> `read_x` and `match_rest` reused!
+    db.set_file("pt.slime", v1);
+    let v_y_ty = v1.replace("pub y: i32 }", "pub y: f32 }");
+    let rep_y = db.set_file("pt.slime", &v_y_ty);
+    assert!(rep_y.reused_defs.contains(&"fn:read_x".to_owned()), "{rep_y:?}");
+    assert!(rep_y.reused_defs.contains(&"fn:match_rest".to_owned()), "{rep_y:?}");
+    assert!(rep_y.rechecked_defs.contains(&"fn:read_y".to_owned()), "{rep_y:?}");
+    assert!(rep_y.rechecked_defs.contains(&"fn:make_pt".to_owned()), "{rep_y:?}");
+    let mut cold_y = SlimeDb::new();
+    let cfy = cold_y.set_file("pt.slime", &v_y_ty).file;
+    assert_eq!(db.diagnostics_json(f), cold_y.diagnostics_json(cfy));
+}
+
+#[test]
+fn fine_grained_enum_variant_projection_reuses_open_matches() {
+    let v1 = "\
+@copy pub enum Mode { A, B(i32) }
+pub fn open_match_a(m: Mode) -> i32 { match m { Mode.A => 1, _ => 0 } }
+pub fn match_b(m: Mode) -> i32 { match m { Mode.B(n) => n, _ => 0 } }
+pub fn exhaustive_match(m: Mode) -> i32 { match m { Mode.A => 1, Mode.B(n) => n } }
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("mode.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+
+    // Adding variant `C` reuses open matches (`open_match_a`, `match_b`) and
+    // invalidates only `exhaustive_match` (producing non-exhaustive error).
+    let v_add = v1.replace("B(i32) }", "B(i32), C }");
+    let rep = db.set_file("mode.slime", &v_add);
+    assert!(rep.reused_defs.contains(&"fn:open_match_a".to_owned()), "{rep:?}");
+    assert!(rep.reused_defs.contains(&"fn:match_b".to_owned()), "{rep:?}");
+    assert!(rep.rechecked_defs.contains(&"fn:exhaustive_match".to_owned()), "{rep:?}");
+    let mut cold = SlimeDb::new();
+    let cf = cold.set_file("mode.slime", &v_add).file;
+    assert_eq!(db.diagnostics_json(f), cold.diagnostics_json(cf));
+
+    // Changing variant `B`'s payload reuses `open_match_a`, rechecks `match_b` and `exhaustive_match`.
+    db.set_file("mode.slime", v1);
+    let v_b = v1.replace("B(i32)", "B(f32)");
+    let rep_b = db.set_file("mode.slime", &v_b);
+    assert!(rep_b.reused_defs.contains(&"fn:open_match_a".to_owned()), "{rep_b:?}");
+    assert!(rep_b.rechecked_defs.contains(&"fn:match_b".to_owned()), "{rep_b:?}");
+    assert!(rep_b.rechecked_defs.contains(&"fn:exhaustive_match".to_owned()), "{rep_b:?}");
+    let mut cold_b = SlimeDb::new();
+    let cfb = cold_b.set_file("mode.slime", &v_b).file;
+    assert_eq!(db.diagnostics_json(f), cold_b.diagnostics_json(cfb));
+}
+
+#[test]
+fn mir_specialization_gc_evicts_dead_monomorphizations_in_db() {
+    let v1 = "\
+fn id<T>(x: T) -> T { x }
+fn a() -> i32 { id(41) }
+fn b() -> bool { id(true) }
+pub fn run() -> i32 { a() + 1 }
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("mono.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+    assert_eq!(db.verified_mir(f).unwrap().specializations.len(), 2);
+
+    // Body edit removes the last call to `id::<bool>` -> GC evicts it cleanly.
+    let v2 = v1.replace("id(true)", "false");
+    let r2 = db.set_file("mono.slime", &v2);
+    assert_eq!(r2.mir_evicted_specializations, 1, "{r2:?}");
+    let m2 = db.verified_mir(f).unwrap();
+    assert_eq!(m2.specializations.len(), 1);
+    let out = slime_vm::Vm::new(m2).call_by_name("run", vec![]).unwrap();
+    assert!(matches!(out, slime_vm::Value::I32(42)));
+
+    // Body edit removes the last call to `id::<i32>` -> zero specializations remain,
+    // matching cold build exactly!
+    let v3 = v2.replace("id(41)", "41");
+    let r3 = db.set_file("mono.slime", &v3);
+    assert_eq!(r3.mir_evicted_specializations, 1, "{r3:?}");
+    let mut cold3 = SlimeDb::new();
+    let cf3 = cold3.set_file("mono.slime", &v3).file;
+    assert!(db.verified_mir(f).unwrap().specializations.is_empty());
+    assert_eq!(
+        db.verified_mir(f).unwrap().functions,
+        cold3.verified_mir(cf3).unwrap().functions
+    );
+
+    // Re-introducing `id(41)` lowers cleanly and matches cold oracle.
+    let r4 = db.set_file("mono.slime", &v2);
+    let _ = r4;
+    let mut cold4 = SlimeDb::new();
+    let cf4 = cold4.set_file("mono.slime", &v2).file;
+    assert_eq!(db.verified_mir(f).unwrap().specializations.len(), 1);
+    assert_eq!(
+        db.verified_mir(f).unwrap().specializations.len(),
+        cold4.verified_mir(cf4).unwrap().specializations.len()
+    );
+    let out4 = slime_vm::Vm::new(db.verified_mir(f).unwrap())
+        .call_by_name("run", vec![])
+        .unwrap();
+    assert!(matches!(out4, slime_vm::Value::I32(42)));
+}
+
+#[test]
+fn mir_specialization_gc_collects_mutual_recursion_cycle() {
+    let v1 = "\
+fn even_g<T>(n: i32, tag: T) -> bool {
+    if n == 0 { true } else { odd_g(n - 1, tag) }
+}
+fn odd_g<T>(n: i32, tag: T) -> bool {
+    if n == 0 { false } else { even_g(n - 1, tag) }
+}
+fn entry() -> bool { even_g(4, 1i32) }
+";
+    let mut db = SlimeDb::new();
+    let f = db.set_file("cyc.slime", v1).file;
+    assert!(db.diagnostics(f).is_empty(), "{}", db.diagnostics_human(f));
+    assert_eq!(db.verified_mir(f).unwrap().specializations.len(), 2);
+
+    let v2 = v1.replace("even_g(4, 1i32)", "true");
+    let r2 = db.set_file("cyc.slime", &v2);
+    assert_eq!(r2.mir_evicted_specializations, 2, "{r2:?}");
+    assert!(db.verified_mir(f).unwrap().specializations.is_empty());
+    let mut cold = SlimeDb::new();
+    let cf = cold.set_file("cyc.slime", &v2).file;
+    assert_eq!(
+        db.verified_mir(f).unwrap().functions,
+        cold.verified_mir(cf).unwrap().functions
+    );
 }

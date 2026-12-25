@@ -252,10 +252,60 @@ fn apply_shifts(
     }
 }
 
-/// Fast path for `same_bindings` edits on pure fn/test modules: skips building
-/// `PrevIndexSnapshot`, `Shift` vectors, and `HashMap` lookups across all
-/// unchanged functions, only dropping `excluded_old_spans` and uniformly shifting
-/// suffix entries past `old_range.end`.
+/// Earliest modified indices for prefix-max arrays in [`FileIndex`].
+pub(super) struct DirtyFrom {
+    pub hover_from: usize,
+    pub occ_from: usize,
+}
+
+fn remove_sorted_spans<T>(
+    items: &mut Vec<T>,
+    sorted_spans: &[Span],
+    mut get_span: impl FnMut(&T) -> Span,
+) -> usize {
+    let mut earliest = items.len();
+    for ex in sorted_spans.iter().rev() {
+        if ex.is_empty() {
+            continue;
+        }
+        let lo = items.partition_point(|x| get_span(x).start < ex.start);
+        let len_hi = items[lo..].partition_point(|x| get_span(x).start < ex.end);
+        let hi = lo + len_hi;
+        if lo == hi {
+            continue;
+        }
+        // Check fast path: every item in lo..hi sits inside [ex.start, ex.end].
+        let mut all_inside = true;
+        for x in &items[lo..hi] {
+            if get_span(x).end > ex.end {
+                all_inside = false;
+                break;
+            }
+        }
+        if all_inside {
+            items.drain(lo..hi);
+            earliest = earliest.min(lo);
+        } else {
+            let mut idx = lo;
+            let mut end = hi;
+            while idx < end {
+                if get_span(&items[idx]).end <= ex.end {
+                    items.remove(idx);
+                    end -= 1;
+                    earliest = earliest.min(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    earliest
+}
+
+/// Fast path for `same_bindings` edits on pure fn/test modules: uses binary
+/// search to remove only `excluded_old_spans` (O(log N + |edited|)) instead of
+/// scanning every unchanged hover/occurrence/symbol/scope in the file, and
+/// shifts only suffix entries past `old_range.end`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn restore_same_bindings(
     index: &mut FileIndex,
@@ -265,81 +315,136 @@ pub(super) fn restore_same_bindings(
     local_delta: i64,
     excluded_old_spans: &[Span],
     changed_defs: &[DefId],
-) {
-    let is_excluded = |span: Span| {
-        excluded_old_spans
-            .iter()
-            .any(|ex| span.start >= ex.start && span.end <= ex.end)
-    };
-    let shift_span = |span: &mut Span| {
-        if byte_delta != 0 && span.start >= old_range.end {
-            span.start = (i64::from(span.start) + byte_delta) as u32;
-            span.end = (i64::from(span.end) + byte_delta) as u32;
+) -> DirtyFrom {
+    let mut sorted_spans: Vec<Span> = excluded_old_spans.to_vec();
+    if sorted_spans.len() > 1 {
+        sorted_spans.sort_unstable_by_key(|s| (s.start, s.end));
+        // Coalesce overlapping or nested excluded spans.
+        let mut merged: Vec<Span> = Vec::with_capacity(sorted_spans.len());
+        for sp in sorted_spans {
+            if let Some(last) = merged.last_mut() {
+                if sp.start <= last.end {
+                    last.end = last.end.max(sp.end);
+                    continue;
+                }
+            }
+            merged.push(sp);
         }
+        sorted_spans = merged;
+    }
+    let shift_span = |span: &mut Span| {
+        span.start = (i64::from(span.start) + byte_delta) as u32;
+        span.end = (i64::from(span.end) + byte_delta) as u32;
     };
     let need_def_refresh = byte_delta != 0 || !changed_defs.is_empty();
-    let touch_spans = byte_delta != 0 || local_delta != 0 || !excluded_old_spans.is_empty();
+    let touch_spans = byte_delta != 0 || local_delta != 0 || !sorted_spans.is_empty();
     if !touch_spans && !need_def_refresh {
-        return;
+        return DirtyFrom {
+            hover_from: index.hovers.len(),
+            occ_from: index.occurrences.len(),
+        };
     }
-    index.symbols.retain_mut(|sym| {
-        if sym.kind != super::SymbolKind::Function || is_excluded(sym.span) {
-            return false;
+
+    // 1. Remove excluded spans in O(log N + |edited|).
+    let _ = remove_sorted_spans(&mut index.symbols, &sorted_spans, |s| s.span);
+    let hover_from = remove_sorted_spans(&mut index.hovers, &sorted_spans, |h| h.span);
+    let _ = remove_sorted_spans(&mut index.scopes, &sorted_spans, |sc| sc.0);
+    let mut occ_from = remove_sorted_spans(&mut index.occurrences, &sorted_spans, |o| o.span);
+
+    // 2. Shift suffix spans strictly past `old_range.end` (skip prefix completely!).
+    if byte_delta != 0 {
+        let sym_split = index.symbols.partition_point(|s| s.span.start < old_range.end);
+        for sym in &mut index.symbols[sym_split..] {
+            shift_span(&mut sym.span);
+            shift_span(&mut sym.selection_span);
         }
-        shift_span(&mut sym.span);
-        shift_span(&mut sym.selection_span);
-        true
-    });
-    index.hovers.retain_mut(|hover| {
-        if is_excluded(hover.span) {
-            return false;
+        let h_split = index.hovers.partition_point(|h| h.span.start < old_range.end);
+        for hover in &mut index.hovers[h_split..] {
+            shift_span(&mut hover.span);
         }
-        shift_span(&mut hover.span);
-        true
-    });
-    index.scopes.retain_mut(|(span, _)| {
-        if is_excluded(*span) {
-            return false;
+        let sc_split = index.scopes.partition_point(|sc| sc.0.start < old_range.end);
+        for (span, _) in &mut index.scopes[sc_split..] {
+            shift_span(span);
         }
-        shift_span(span);
-        true
-    });
-    index.occurrences.retain_mut(|occ| {
-        if is_excluded(occ.span) {
-            return false;
-        }
-        let in_suffix = occ.span.start >= old_range.end;
-        if in_suffix && byte_delta != 0 {
-            occ.span.start = (i64::from(occ.span.start) + byte_delta) as u32;
-            occ.span.end = (i64::from(occ.span.end) + byte_delta) as u32;
-        }
-        if let Some(local) = occ.target_local {
-            let id = if in_suffix && local_delta != 0 {
-                LocalId((i64::from(local.0) + local_delta) as u32)
-            } else {
-                local
-            };
-            if id != local {
-                occ.target_local = Some(id);
+    }
+
+    // 3. Occurrences: if neither spans nor target defs shifted, skip completely!
+    if byte_delta != 0 || local_delta != 0 {
+        let occ_split = index.occurrences.partition_point(|o| o.span.start < old_range.end);
+        let changed_def_set: HashSet<DefId> = changed_defs.iter().copied().collect();
+        // Refresh prefix occurrences only when they reference a changed def
+        // or a suffix def whose declaration shifted by `byte_delta`.
+        if need_def_refresh {
+            for occ in &mut index.occurrences[..occ_split] {
+                if let Some(id) = occ.target_def {
+                    if !occ.is_def {
+                        if occ.target_span.start >= old_range.end {
+                            shift_span(&mut occ.target_span);
+                        } else if changed_def_set.contains(&id) {
+                            occ.target_span = new.defs[id.0 as usize].span;
+                        }
+                    }
+                }
             }
-            if in_suffix && (byte_delta != 0 || local_delta != 0) {
+        }
+        occ_from = occ_from.min(occ_split);
+        for occ in &mut index.occurrences[occ_split..] {
+            if byte_delta != 0 {
+                shift_span(&mut occ.span);
+            }
+            if let Some(local) = occ.target_local {
+                let id = if local_delta != 0 {
+                    LocalId((i64::from(local.0) + local_delta) as u32)
+                } else {
+                    local
+                };
+                if id != local {
+                    occ.target_local = Some(id);
+                }
                 occ.target_span = if occ.is_def {
                     occ.span
                 } else {
                     new.locals[id.0 as usize].span
                 };
-            }
-        } else if let Some(id) = occ.target_def {
-            if need_def_refresh {
+            } else if let Some(id) = occ.target_def {
                 occ.target_span = if occ.is_def {
                     occ.span
+                } else if occ.target_span.start >= old_range.end && !changed_def_set.contains(&id) {
+                    let mut sp = occ.target_span;
+                    shift_span(&mut sp);
+                    sp
                 } else {
                     new.defs[id.0 as usize].span
                 };
             }
         }
-        true
-    });
+    } else if !changed_defs.is_empty() && !old_range.is_empty() {
+        // `byte_delta == 0 && local_delta == 0`: only scan `occurrences` if
+        // at least one changed definition actually shifted its span (e.g., two
+        // adjacent items trading bytes with net delta 0). Single-item
+        // same-length edits keep identical spans and skip the full scan.
+        let mut moved_defs: Vec<DefId> = Vec::new();
+        for &id in changed_defs {
+            let sp = new.defs[id.0 as usize].span;
+            if !excluded_old_spans.contains(&sp) {
+                moved_defs.push(id);
+            }
+        }
+        if !moved_defs.is_empty() {
+            let moved_set: HashSet<DefId> = moved_defs.into_iter().collect();
+            for occ in &mut index.occurrences {
+                if let Some(id) = occ.target_def {
+                    if !occ.is_def && moved_set.contains(&id) {
+                        occ.target_span = new.defs[id.0 as usize].span;
+                    }
+                }
+            }
+        }
+    }
+    DirtyFrom {
+        hover_from,
+        occ_from,
+    }
 }
 
 /// Returns the functions whose complete navigation entries have been restored.
