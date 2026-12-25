@@ -2267,6 +2267,9 @@ impl<'a> FnEmitter<'a> {
                             );
                             ptr = np;
                             ty = (**elem).clone();
+                            if self.needs_foreign_validation(&ty) {
+                                self.validate_foreign_value(&ptr, &ty);
+                            }
                         }
                         other => {
                             return Err(CodegenError::new(format!(
@@ -2331,20 +2334,138 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    // A foreign slice can contain arbitrary bytes. Check Boolean bytes at
-    // the point of use, including fields reached through a slice element.
-    // This leaves untouched elements unread and avoids scanning the view.
-    fn indexes_slice(&self, place: &Place) -> bool {
-        let mut prefix = Place::local(place.local);
-        for projection in &place.projections {
-            if matches!(projection, Projection::Index(_))
-                && matches!(place_type(self.m, self.f, &prefix), Ok((Type::Slice { .. }, _)))
-            {
-                return true;
-            }
-            prefix.projections.push(projection.clone());
+    // A foreign view may contain malformed Boolean bytes. Validate only the
+    // element actually projected, before a copy or borrow can carry invalid
+    // bits into an LLVM i1. Nested records are checked at the same boundary.
+    fn needs_foreign_validation(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Bool => true,
+            Type::Struct(id) => self.m.structs[id.index()]
+                .fields.iter().any(|f| self.needs_foreign_validation(&f.ty)),
+            Type::Tuple(fields) => fields.iter().any(|f| self.needs_foreign_validation(f)),
+            Type::Array(elem, _) => self.needs_foreign_validation(elem),
+            Type::Enum(_) => true,
+            _ => false,
         }
-        false
+    }
+
+    fn validate_foreign_value(&mut self, ptr: &str, ty: &Type) {
+        match ty {
+            Type::Bool => {
+                let raw = self.next_tmp();
+                let invalid = self.next_tmp();
+                let bad = self.next_lbl("bool_slice_invalid");
+                let good = self.next_lbl("bool_slice_valid");
+                let _ = writeln!(self.out, "  {raw} = load i8, ptr {ptr}");
+                let _ = writeln!(self.out, "  {invalid} = icmp ugt i8 {raw}, 1");
+                let _ = writeln!(self.out, "  br i1 {invalid}, label %{bad}, label %{good}");
+                let _ = writeln!(self.out, "{bad}:");
+                self.emit_trap(TrapCode::InvalidEnumTag);
+                let _ = writeln!(self.out, "{good}:");
+            }
+            Type::Struct(id) => {
+                let fields: Vec<Type> = self.m.structs[id.index()]
+                    .fields.iter().map(|f| f.ty.clone()).collect();
+                for (i, field) in fields.iter().enumerate() {
+                    if !self.needs_foreign_validation(field) {
+                        continue;
+                    }
+                    let field_ptr = self.next_tmp();
+                    let _ = writeln!(self.out,
+                        "  {field_ptr} = getelementptr %struct.S{}, ptr {ptr}, i32 0, i32 {i}", id.0);
+                    self.validate_foreign_value(&field_ptr, field);
+                }
+            }
+            Type::Tuple(fields) => {
+                for (i, field) in fields.iter().enumerate() {
+                    if !self.needs_foreign_validation(field) {
+                        continue;
+                    }
+                    let field_ptr = self.next_tmp();
+                    let _ = writeln!(self.out,
+                        "  {field_ptr} = getelementptr {}, ptr {ptr}, i32 0, i32 {i}",
+                        llvm_type(self.m, ty));
+                    self.validate_foreign_value(&field_ptr, field);
+                }
+            }
+            Type::Array(elem, len) => {
+                let array_ty = llvm_type(self.m, ty);
+                if *len <= 8 {
+                    for i in 0..*len {
+                        let field_ptr = self.next_tmp();
+                        let _ = writeln!(self.out,
+                            "  {field_ptr} = getelementptr {array_ty}, ptr {ptr}, i32 0, i32 {i}");
+                        self.validate_foreign_value(&field_ptr, elem);
+                    }
+                } else {
+                    let counter = self.next_tmp();
+                    let loop_label = self.next_lbl("foreign_array_check");
+                    let body_label = self.next_lbl("foreign_array_item");
+                    let done_label = self.next_lbl("foreign_array_done");
+                    let _ = writeln!(self.scratch, "  {counter} = alloca i64");
+                    let _ = writeln!(self.out, "  store i64 0, ptr {counter}");
+                    let _ = writeln!(self.out, "  br label %{loop_label}");
+                    let _ = writeln!(self.out, "{loop_label}:");
+                    let index = self.next_tmp();
+                    let done = self.next_tmp();
+                    let _ = writeln!(self.out, "  {index} = load i64, ptr {counter}");
+                    let _ = writeln!(self.out, "  {done} = icmp uge i64 {index}, {len}");
+                    let _ = writeln!(self.out,
+                        "  br i1 {done}, label %{done_label}, label %{body_label}");
+                    let _ = writeln!(self.out, "{body_label}:");
+                    let field_ptr = self.next_tmp();
+                    let _ = writeln!(self.out,
+                        "  {field_ptr} = getelementptr {array_ty}, ptr {ptr}, i64 0, i64 {index}");
+                    self.validate_foreign_value(&field_ptr, elem);
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.out, "  {next} = add i64 {index}, 1");
+                    let _ = writeln!(self.out, "  store i64 {next}, ptr {counter}");
+                    let _ = writeln!(self.out, "  br label %{loop_label}");
+                    let _ = writeln!(self.out, "{done_label}:");
+                }
+            }
+            Type::Enum(id) => {
+                let variants: Vec<Vec<Type>> = self.m.enums[id.index()]
+                    .variants.iter().map(|v| v.payload.clone()).collect();
+                let tag_ptr = self.next_tmp();
+                let tag = self.next_tmp();
+                let done = self.next_lbl("foreign_enum_valid");
+                let _ = writeln!(self.out,
+                    "  {tag_ptr} = getelementptr %enum.E{}, ptr {ptr}, i32 0, i32 0", id.0);
+                let _ = writeln!(self.out, "  {tag} = load i32, ptr {tag_ptr}");
+                for (variant, payload) in variants.iter().enumerate() {
+                    let same = self.next_tmp();
+                    let hit = self.next_lbl("foreign_enum_case");
+                    let miss = self.next_lbl("foreign_enum_next");
+                    let _ = writeln!(self.out, "  {same} = icmp eq i32 {tag}, {variant}");
+                    let _ = writeln!(self.out,
+                        "  br i1 {same}, label %{hit}, label %{miss}");
+                    let _ = writeln!(self.out, "{hit}:");
+                    if !payload.is_empty() {
+                        let base = self.next_tmp();
+                        let _ = writeln!(self.out,
+                            "  {base} = getelementptr %enum.E{}, ptr {ptr}, i32 0, i32 1", id.0);
+                        let mut offset = 0u32;
+                        for field in payload {
+                            let (size, align) = llvm_type_size_align(self.m, field, self.opts.target);
+                            offset = align_up(offset, align);
+                            if self.needs_foreign_validation(field) {
+                                let field_ptr = self.next_tmp();
+                                let _ = writeln!(self.out,
+                                    "  {field_ptr} = getelementptr i8, ptr {base}, i32 {offset}");
+                                self.validate_foreign_value(&field_ptr, field);
+                            }
+                            offset += size;
+                        }
+                    }
+                    let _ = writeln!(self.out, "  br label %{done}");
+                    let _ = writeln!(self.out, "{miss}:");
+                }
+                self.emit_trap(TrapCode::InvalidEnumTag);
+                let _ = writeln!(self.out, "{done}:");
+            }
+            _ => {}
+        }
     }
 
     // MIR arithmetic and by-value calls use i32 carriers. Convert at the
@@ -2402,21 +2523,6 @@ impl<'a> FnEmitter<'a> {
                 let (ptr, ty) = self.emit_place_ptr(p)?;
                 if is_zst(self.m, &ty, self.opts.target) {
                     return Ok(("zeroinitializer".into(), ty));
-                }
-                if ty == Type::Bool && self.indexes_slice(p) {
-                    let raw = self.next_tmp();
-                    let invalid = self.next_tmp();
-                    let value = self.next_tmp();
-                    let bad = self.next_lbl("bool_slice_invalid");
-                    let good = self.next_lbl("bool_slice_valid");
-                    let _ = writeln!(self.out, "  {raw} = load i8, ptr {ptr}");
-                    let _ = writeln!(self.out, "  {invalid} = icmp ugt i8 {raw}, 1");
-                    let _ = writeln!(self.out, "  br i1 {invalid}, label %{bad}, label %{good}");
-                    let _ = writeln!(self.out, "{bad}:");
-                    self.emit_trap(TrapCode::InvalidEnumTag);
-                    let _ = writeln!(self.out, "{good}:");
-                    let _ = writeln!(self.out, "  {value} = trunc i8 {raw} to i1");
-                    return Ok((value, ty));
                 }
                 let width = self.place_width(p).filter(|_| ty.is_int() || matches!(ty, Type::Array(..)));
                 let lty = storage_type(self.m, &ty, width);

@@ -1,1 +1,5 @@
 @export pub fn bool_at(x: [bool]) -> bool { x[0usize] }
+@export pub fn option_at(x: [Option<bool>]) -> bool {
+    match x[0usize] { .Some(v) => v, .None => false }
+}
+@export pub fn array_at(x: [[bool; 9]]) -> bool { x[0usize][8usize] }
