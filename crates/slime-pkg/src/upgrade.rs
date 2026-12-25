@@ -178,6 +178,17 @@ pub fn compare_upgrade_with_repin(
                     "trait method" => key.0.split_once('.').is_some_and(|(owner, _)| {
                         previous.contains_key(&(owner.to_owned(), "trait"))
                     }),
+                    "capabilities" => {
+                        fn split_caps(opt: Option<&String>) -> BTreeSet<&str> {
+                            opt.into_iter()
+                                .flat_map(|s| s.split(", ").filter(|c| !c.is_empty()))
+                                .collect()
+                        }
+                        let old_caps = split_caps(before);
+                        let new_caps = split_caps(after);
+                        new_caps.iter().any(|c| !old_caps.contains(c))
+                    }
+                    "trusted" => before.is_none() && after.is_some_and(|v| v == "true"),
                     _ => before.is_some(),
                 };
                 report.changes.push(ContractChange {
@@ -257,6 +268,17 @@ fn contracts(pkg: &CompiledPackage) -> Result<Contracts, String> {
     let root = &pkg.graph.packages[&pkg.graph.root_name];
     let iface = &pkg.interfaces[&root.name];
     let mut out = Contracts::new();
+    let caps: Vec<String> = pkg
+        .graph
+        .transitive_capabilities(&root.name)
+        .into_iter()
+        .collect();
+    if !caps.is_empty() {
+        out.insert((root.name.clone(), "capabilities"), caps.join(", "));
+    }
+    if !pkg.graph.trusted_closure(&root.name).is_empty() {
+        out.insert((root.name.clone(), "trusted"), "true".to_owned());
+    }
     for f in &iface.functions {
         let args = f
             .params

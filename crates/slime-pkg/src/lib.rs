@@ -2,7 +2,9 @@
 //! module/dependency graph resolver, machine-readable `.slime.iface.json` emitter,
 //! §8 versioned Type Projections, and multi-package Slime compiler driver (Ticket 06).
 
+mod add;
 mod compile;
+mod ed25519;
 mod graph;
 mod hash;
 mod iface;
@@ -10,10 +12,19 @@ mod linked_source;
 mod lockfile;
 mod manifest;
 mod toml;
+mod trust;
 mod upgrade;
 mod vendor;
 
+pub use add::{add_package, AddRequest, AddResult};
+pub use ed25519::{
+    decode_hex_exact, ed25519_verify, encode_hex, package_signature_message, sha512,
+    verify_package_signature, Ed25519Keypair,
+};
 pub use linked_source::OverlayBindings;
+pub use trust::{
+    compute_trust_card, compute_trust_card_from_dir, verify_package_permissions, TrustCard,
+};
 pub use vendor::vendor_package;
 
 pub use compile::{compile_package_with_sources, compile_package, compile_workspace, mangle_sym, CompilePkgOptions, CompiledPackage};

@@ -158,6 +158,7 @@ fn declaration(item: &mut Item) -> Option<&mut Ident> {
 
 impl Unit<'_> {
     fn resolve(&mut self, items: Vec<Item>, span: Span, directory: &Path, prefix: &str) -> Names {
+        crate::trust::record_items_stats(self.pkg, &items);
         let mut names = Names::new();
         let mut exports = Names::new();
         let mut modules = BTreeSet::new();

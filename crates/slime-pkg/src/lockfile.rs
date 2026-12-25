@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use crate::ed25519::verify_package_signature;
 use crate::manifest::TargetKind;
 use crate::toml::{parse_toml, TomlValue};
 
@@ -27,6 +28,16 @@ pub struct LockedPackage {
     pub sha256: String,
     /// Sorted direct dependency names for this target.
     pub dependencies: Vec<String>,
+    /// Optional pinned Git commit hash (for `git` dependencies).
+    pub git_rev: Option<String>,
+    /// Optional lowercase hex Ed25519 public key certifying this release digest.
+    pub ed25519_pubkey: Option<String>,
+    /// Optional lowercase hex Ed25519 signature over `slime-pkg-sig-v1\n<name>\n<version>\n<sha256>`.
+    pub ed25519_sig: Option<String>,
+    /// Sorted direct + transitive `uses` capabilities required by this package.
+    pub capabilities: Vec<String>,
+    /// Whether this package or a transitive dependency declares `trusted = true`.
+    pub trusted: bool,
 }
 
 /// Complete deterministic `slime.lock` record.
@@ -78,6 +89,28 @@ impl Lockfile {
                 .map(|d| format!("\"{}\"", escape_toml(d)))
                 .collect();
             let _ = writeln!(out, "dependencies = [{}]", dep_list.join(", "));
+            if let Some(rev) = &pkg.git_rev {
+                let _ = writeln!(out, "git_rev = \"{}\"", escape_toml(rev));
+            }
+            if let Some(pk) = &pkg.ed25519_pubkey {
+                let _ = writeln!(out, "ed25519_pubkey = \"{}\"", escape_toml(pk));
+            }
+            if let Some(sig) = &pkg.ed25519_sig {
+                let _ = writeln!(out, "ed25519_sig = \"{}\"", escape_toml(sig));
+            }
+            if !pkg.capabilities.is_empty() {
+                let mut caps = pkg.capabilities;
+                caps.sort();
+                caps.dedup();
+                let cap_list: Vec<String> = caps
+                    .iter()
+                    .map(|c| format!("\"{}\"", escape_toml(c)))
+                    .collect();
+                let _ = writeln!(out, "capabilities = [{}]", cap_list.join(", "));
+            }
+            if pkg.trusted {
+                let _ = writeln!(out, "trusted = true");
+            }
         }
         out
     }
@@ -141,23 +174,35 @@ impl Lockfile {
                 let version = req_str(tbl, "version")?;
                 let source = req_str(tbl, "source")?;
                 let sha256 = req_str(tbl, "sha256")?;
-                let dependencies = match tbl.get("dependencies").and_then(TomlValue::as_array) {
-                    Some(darr) => darr
-                        .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_owned)
-                                .ok_or_else(|| format!("slime.lock package `{name}` has non-string dep"))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                    None => Vec::new(),
+                let dependencies = parse_str_array(tbl, "dependencies", &name)?;
+                let git_rev = opt_str(tbl, "git_rev", &name)?;
+                let ed25519_pubkey = opt_str(tbl, "ed25519_pubkey", &name)?;
+                let ed25519_sig = opt_str(tbl, "ed25519_sig", &name)?;
+                let mut capabilities = parse_str_array(tbl, "capabilities", &name)?;
+                capabilities.sort();
+                capabilities.dedup();
+                let trusted = match tbl.get("trusted") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        format!("slime.lock package `{name}` `trusted` must be a boolean")
+                    })?,
                 };
+                if ed25519_pubkey.is_some() != ed25519_sig.is_some() {
+                    return Err(format!(
+                        "slime.lock package `{name}` must specify both `ed25519_pubkey` and `ed25519_sig` or neither"
+                    ));
+                }
                 packages.push(LockedPackage {
                     name,
                     version,
                     source,
                     sha256,
                     dependencies,
+                    git_rev,
+                    ed25519_pubkey,
+                    ed25519_sig,
+                    capabilities,
+                    trusted,
                 });
             }
         }
@@ -295,6 +340,43 @@ fn verify_lockfile_inner(
                 exp.dependencies, act.dependencies
             ));
         }
+        if act.git_rev != exp.git_rev {
+            errors.push(format!(
+                "package `{name}` git_rev mismatch: lock expects {:?}, resolved {:?}",
+                exp.git_rev, act.git_rev
+            ));
+        }
+        if act.capabilities != exp.capabilities {
+            errors.push(format!(
+                "package `{name}` capability set changed: lock expects {:?}, resolved {:?}",
+                exp.capabilities, act.capabilities
+            ));
+        }
+        if act.trusted != exp.trusted {
+            errors.push(format!(
+                "package `{name}` trusted flag changed: lock expects {}, resolved {}",
+                exp.trusted, act.trusted
+            ));
+        }
+        match (&exp.ed25519_pubkey, &exp.ed25519_sig) {
+            (Some(pk), Some(sig)) => {
+                if let Err(err) =
+                    verify_package_signature(pk, &act.name, &act.version, &act.sha256, sig)
+                {
+                    errors.push(err);
+                }
+                if act.ed25519_pubkey.is_some() && act.ed25519_pubkey != exp.ed25519_pubkey {
+                    errors.push(format!("package `{name}` Ed25519 public key mismatch"));
+                }
+                if act.ed25519_sig.is_some() && act.ed25519_sig != exp.ed25519_sig {
+                    errors.push(format!("package `{name}` Ed25519 signature mismatch"));
+                }
+            }
+            (None, None) => {}
+            _ => errors.push(format!(
+                "package `{name}` has incomplete Ed25519 signature metadata in slime.lock"
+            )),
+        }
     }
 
     for name in act_map.keys() {
@@ -317,6 +399,40 @@ fn req_str(tbl: &BTreeMap<String, TomlValue>, key: &str) -> Result<String, Strin
         .and_then(TomlValue::as_str)
         .map(str::to_owned)
         .ok_or_else(|| format!("slime.lock [[package]] missing `{key}`"))
+}
+
+fn opt_str(
+    tbl: &BTreeMap<String, TomlValue>,
+    key: &str,
+    pkg_name: &str,
+) -> Result<Option<String>, String> {
+    match tbl.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| format!("slime.lock package `{pkg_name}` `{key}` must be a string")),
+    }
+}
+
+fn parse_str_array(
+    tbl: &BTreeMap<String, TomlValue>,
+    key: &str,
+    pkg_name: &str,
+) -> Result<Vec<String>, String> {
+    match tbl.get(key) {
+        None => Ok(Vec::new()),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| format!("slime.lock package `{pkg_name}` `{key}` must be an array"))?
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    format!("slime.lock package `{pkg_name}` has non-string entry in `{key}`")
+                })
+            })
+            .collect(),
+    }
 }
 
 fn parse_target_kind(s: &str) -> Result<TargetKind, String> {
