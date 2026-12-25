@@ -933,9 +933,7 @@ pub enum RefTarget {
         steps: Vec<RefStep>,
     },
     TableRow {
-        frame: usize,
-        local: u32,
-        table_steps: Vec<RefStep>,
+        owner: Box<RefTarget>,
         slot: u32,
         row_steps: Vec<RefStep>,
     },

@@ -1165,8 +1165,9 @@ Commands:
   fmt <file> [--check]                           Format source (or verify formatting)
   run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function
-  test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--locked] [--offline] [--json]
-                                                 Run all `test \"name\" { ... }` blocks in VM or verified JIT
+  test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]
+                  [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+                                                 Run tests in VM/JIT, GPU oracle, and `forall` properties
   build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
                    [--release|--dev] [--debug] [--opt size|speed]
                    [--target-cpu generic|x86-64-v3|apple-m1|native]
@@ -1193,5 +1194,7 @@ Commands:
                                                  Diff baseline vs edited outcome over a `.tape`
   keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
                                                  Emit a runnable `.slime` regression test
+  keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
+                                                 Emit a `test \"...\"` snippet from a `forall` replay token
   lsp                                            Run Slime LSP 3.17 server over stdio
 ");

@@ -65,9 +65,14 @@ pub(crate) fn cmd_why(
             }
         }
         let report = load_size_report_any(path)?;
+        let profile = if report.sections.iter().any(|s| s.name.starts_with(".debug")) {
+            "debug"
+        } else {
+            "unknown"
+        };
         let r = build_size_why_report(
             &report,
-            "unknown",
+            profile,
             None,
             Vec::new(),
             Vec::new(),

@@ -545,3 +545,59 @@ fn generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations()
         assert!(errors.is_empty(), "{source}: {errors:?}");
     }
 }
+
+#[test]
+fn rejects_indexing_non_copy_vec_with_e0401_without_mir_leak() {
+    let index_src = r#"
+struct Node {
+    label: String,
+    children: Vec<Node>,
+}
+
+fn tree_depth(node: Node) -> usize {
+    let mut best = 0usize
+    for i in 0usize..node.children.len() {
+        let d = tree_depth(node.children[i])
+        if d > best { best = d }
+    }
+    best.wrapping_add(1usize)
+}
+"#;
+    let index_errors = check_src(index_src);
+    assert!(
+        index_errors
+            .iter()
+            .any(|(c, m)| *c == Some("E0401") && m.contains("non-Copy")),
+        "expected E0401 for Vec<Node>[i], got {index_errors:?}"
+    );
+    assert!(
+        index_errors.iter().all(|(c, m)| {
+            *c != Some("E_TYPE_MISMATCH") && !m.contains("Columns(") && !m.contains("ElemTypeId")
+        }),
+        "internal MIR type leaked into front-end diagnostics: {index_errors:?}"
+    );
+
+    let get_src = r#"
+struct Node {
+    label: String,
+    children: Vec<Node>,
+}
+
+fn first_child(node: Node) -> Option<Node> {
+    node.children.get(0usize)
+}
+"#;
+    assert_rejected_with(get_src, "E0401", "cannot copy non-Copy element out of collection");
+
+    let copy_ok = r#"
+fn sum_vec(xs: Vec<i32>) -> i32 {
+    let mut acc = 0
+    for i in 0usize..xs.len() {
+        acc = acc.wrapping_add(xs[i])
+    }
+    acc
+}
+"#;
+    let ok_errors = check_src(copy_ok);
+    assert!(ok_errors.is_empty(), "Copy Vec<i32>[i] must stay valid: {ok_errors:?}");
+}

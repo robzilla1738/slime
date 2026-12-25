@@ -2148,7 +2148,24 @@ impl<'a> Checker<'a> {
                 match self.tctx.resolve(&bty) {
                     Ty::Vec(elem, _) => elem.scalar_ty(),
                     Ty::Str => Ty::Int(IntTy::U8),
-                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) | Ty::Columns(elem) => *elem,
+                    Ty::VecList(elem) => {
+                        let elem_ty = self.tctx.zonk(&elem, true);
+                        if !matches!(elem_ty, Ty::Infer(_) | Ty::TypeParam(..))
+                            && !elem_ty.is_copy(self.hir)
+                        {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot copy non-Copy element out of collection")
+                                    .with_code("E0401")
+                                    .with_primary(
+                                        expr.span,
+                                        "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead",
+                                    ),
+                            );
+                            return Ty::Error;
+                        }
+                        *elem
+                    }
+                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::Columns(elem) => *elem,
                     Ty::Error | Ty::Never => Ty::Error,
                     other => {
                         self.diagnostics.push(

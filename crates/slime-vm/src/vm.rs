@@ -995,36 +995,16 @@ impl<'m> Vm<'m> {
                 })
             }
             Rvalue::TableIntoColumns { table } => {
-                let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
-                let val = if steps.is_empty() {
-                    self.frames[rf].locals[rl as usize]
-                        .take()
-                        .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?
-                } else {
-                    let root = self.frames[rf].locals[rl as usize]
-                        .as_mut()
-                        .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
-                    let slot = step_mut(root, &steps, span)?;
-                    std::mem::replace(slot, Value::Unit)
-                };
+                let rt = self.make_ref_target(frame_idx, table, span)?;
+                let val = self.take_target_value(&rt, span, "table local uninitialized")?;
                 let Value::Table(tbl) = val else {
                     return Err(VmError::Runtime("expected Table value".into()));
                 };
                 Ok(Value::Columns(tbl.into_columns()))
             }
             Rvalue::ColumnsIntoTable { columns, table_id } => {
-                let (rf, rl, steps) = self.resolve_table_root(frame_idx, columns, span)?;
-                let val = if steps.is_empty() {
-                    self.frames[rf].locals[rl as usize]
-                        .take()
-                        .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?
-                } else {
-                    let root = self.frames[rf].locals[rl as usize]
-                        .as_mut()
-                        .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?;
-                    let slot = step_mut(root, &steps, span)?;
-                    std::mem::replace(slot, Value::Unit)
-                };
+                let rt = self.make_ref_target(frame_idx, columns, span)?;
+                let val = self.take_target_value(&rt, span, "columns local uninitialized")?;
                 let Value::Columns(cols) = val else {
                     return Err(VmError::Runtime("expected Columns value".into()));
                 };
@@ -1101,11 +1081,9 @@ impl<'m> Vm<'m> {
                     let _ = t.resolve_handle(h)?;
                     Ok(h.slot)
                 })?;
-                let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
+                let owner = self.make_ref_target(frame_idx, table, span)?;
                 Ok(Value::Ref(RefTarget::TableRow {
-                    frame: rf,
-                    local: rl,
-                    table_steps: steps,
+                    owner: Box::new(owner),
                     slot,
                     row_steps: Vec::new(),
                 }))
@@ -1255,15 +1233,22 @@ impl<'m> Vm<'m> {
                         return Err(trap(TrapCode::OutOfBounds, "slice index out of bounds", span));
                     }
                     *index += start;
-                    if let RefTarget::Local { frame, local, steps } = &storage {
+                    if !matches!(
+                        storage,
+                        RefTarget::StaticBytes { .. } | RefTarget::ColumnSlice { .. }
+                    ) {
                         let slot = self.inspect_target(&storage, span, |root, path| {
-                            let Value::Table(t) = step_ref(root, path, span)? else { return Ok(None) };
-                            t.handle_at(*index as u32).map(|h| Some(h.slot))
+                            let Value::Table(t) = step_ref(root, path, span)? else {
+                                return Ok(None);
+                            };
+                            t.handle_at(*index as u32)
+                                .map(|h| Some(h.slot))
                                 .map_err(|code| trap(code, "invalid buffer index", span))
                         })?;
                         if let Some(slot) = slot {
                             return Ok(RefTarget::TableRow {
-                                frame: *frame, local: *local, table_steps: steps.clone(), slot,
+                                owner: Box::new(storage),
+                                slot,
                                 row_steps: tail[1..].to_vec(),
                             });
                         }
@@ -1281,23 +1266,6 @@ impl<'m> Vm<'m> {
             | RefTarget::ColumnSlice { steps, .. } => steps.extend(tail),
         }
         Ok(target)
-    }
-
-    fn resolve_table_root(
-        &self,
-        frame_idx: usize,
-        table: &Place,
-        span: Span,
-    ) -> Result<(usize, u32, Vec<RefStep>), VmError> {
-        let rt = self.make_ref_target(frame_idx, table, span)?;
-        match rt {
-            RefTarget::Local {
-                frame,
-                local,
-                steps,
-            } => Ok((frame, local, steps)),
-            _ => Err(VmError::Runtime("unsupported table root target".into())),
-        }
     }
 
     fn read_place(&self, frame_idx: usize, place: &Place, span: Span) -> Result<Value, VmError> {
@@ -1378,37 +1346,19 @@ impl<'m> Vm<'m> {
                 inspect(root, steps)
             }
             RefTarget::TableRow {
-                frame,
-                local,
-                table_steps,
+                owner,
                 slot,
                 row_steps,
             } => {
-                let root = self.frames[*frame].locals[*local as usize]
-                    .as_ref()
-                    .ok_or_else(|| VmError::Trap {
-                        code: TrapCode::StaleHandle,
-                        message: "table missing".into(),
-                        span,
-                    })?;
-                let tbl_val = step_ref(root, table_steps, span)?;
-                let Value::Table(tbl) = tbl_val else {
-                    return Err(VmError::Runtime("expected table".into()));
-                };
-                let entry = tbl.slots.get(*slot as usize).ok_or_else(|| VmError::Trap {
-                    code: TrapCode::StaleHandle,
-                    message: "slot out of bounds".into(),
-                    span,
-                })?;
-                if !entry.alive {
-                    return Err(VmError::Trap {
-                        code: TrapCode::StaleHandle,
-                        message: "row no longer alive".into(),
-                        span,
-                    });
-                }
-                let row = tbl.read_row(entry.dense_idx as usize);
-                inspect(&row, row_steps)
+                let slot = *slot;
+                self.inspect_target_dyn(owner, span, &mut |root, path| {
+                    let Value::Table(tbl) = step_ref(root, path, span)? else {
+                        return Err(VmError::Runtime("expected table".into()));
+                    };
+                    let dense = live_slot_dense_idx(tbl, slot, span)?;
+                    let row = tbl.read_row(dense);
+                    inspect(&row, row_steps)
+                })
             }
             RefTarget::ColumnSlice { owner, col_idx, steps } => {
                 let Some((RefStep::Index(row_idx), rest)) = steps.split_first() else {
@@ -1430,6 +1380,109 @@ impl<'m> Vm<'m> {
         }
     }
 
+    fn mutate_target<T>(
+        &mut self,
+        rt: &RefTarget,
+        span: Span,
+        mutate: impl FnOnce(&mut Value, &[RefStep]) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        let mut once = Some(mutate);
+        self.mutate_target_dyn(rt, span, &mut |v, steps| match once.take() {
+            Some(f) => f(v, steps),
+            None => Err(VmError::Runtime("mutate_target called twice".into())),
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn mutate_target_dyn<T>(
+        &mut self,
+        rt: &RefTarget,
+        span: Span,
+        mutate: &mut dyn FnMut(&mut Value, &[RefStep]) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        match rt {
+            RefTarget::StaticBytes { .. } => {
+                Err(trap(TrapCode::AliasedPairMut, "immutable string", span))
+            }
+            RefTarget::Local { frame, local, steps } => {
+                let root = self.frames[*frame].locals[*local as usize]
+                    .as_mut()
+                    .ok_or_else(|| VmError::Runtime("write through uninit local".into()))?;
+                mutate(root, steps)
+            }
+            RefTarget::Temp { id, steps } => {
+                let root = self.temp_cells.get_mut(id).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "temp cell expired".into(),
+                    span,
+                })?;
+                mutate(root, steps)
+            }
+            RefTarget::Heap { alloc_id, steps } => {
+                let root = self.heap_cells.get_mut(alloc_id).ok_or_else(|| VmError::Trap {
+                    code: TrapCode::StaleHandle,
+                    message: "heap allocation already dropped".into(),
+                    span,
+                })?;
+                mutate(root, steps)
+            }
+            RefTarget::TableRow { owner, slot, row_steps } => {
+                let slot = *slot;
+                self.mutate_target_dyn(owner, span, &mut |root, path| {
+                    let Value::Table(ref mut tbl) = step_mut(root, path, span)? else {
+                        return Err(VmError::Runtime("expected table".into()));
+                    };
+                    let dense = live_slot_dense_idx(tbl, slot, span)?;
+                    let mut row = tbl.read_row(dense);
+                    let out = mutate(&mut row, row_steps)?;
+                    tbl.write_row(dense, row)
+                        .map_err(|code| trap(code, code.as_str(), span))?;
+                    Ok(out)
+                })
+            }
+            RefTarget::ColumnSlice { owner, col_idx, steps } => {
+                let Some((RefStep::Index(row_idx), rest)) = steps.split_first() else {
+                    return Err(VmError::Runtime("expected index into column slice".into()));
+                };
+                let row_idx = *row_idx;
+                let col_idx = *col_idx as usize;
+                self.mutate_target_dyn(owner, span, &mut |root, path| {
+                    let Value::Columns(ref mut cols) = step_mut(root, path, span)? else {
+                        return Err(VmError::Runtime("expected Columns".into()));
+                    };
+                    if row_idx >= cols.len as usize {
+                        return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
+                    }
+                    let mut elem = cols.columns[col_idx].get(row_idx);
+                    let out = mutate(&mut elem, rest)?;
+                    cols.columns[col_idx]
+                        .set(row_idx, elem)
+                        .map_err(|code| trap(code, code.as_str(), span))?;
+                    Ok(out)
+                })
+            }
+        }
+    }
+
+    fn take_target_value(
+        &mut self,
+        rt: &RefTarget,
+        span: Span,
+        uninit_msg: &str,
+    ) -> Result<Value, VmError> {
+        if let RefTarget::Local { frame, local, steps } = rt {
+            if steps.is_empty() {
+                return self.frames[*frame].locals[*local as usize]
+                    .take()
+                    .ok_or_else(|| VmError::Runtime(uninit_msg.into()));
+            }
+        }
+        self.mutate_target(rt, span, |root, steps| {
+            let slot = step_mut(root, steps, span)?;
+            Ok(std::mem::replace(slot, Value::Unit))
+        })
+    }
+
     fn write_place(
         &mut self,
         frame_idx: usize,
@@ -1449,118 +1502,19 @@ impl<'m> Vm<'m> {
             None
         };
         match &rt {
-            RefTarget::StaticBytes { .. } => return Err(trap(TrapCode::AliasedPairMut, "immutable string", span)),
-            RefTarget::Local {
-                frame,
-                local,
-                steps,
-            } => {
-                if steps.is_empty() {
-                    self.frames[*frame].locals[*local as usize] = Some(val.clone());
-                } else {
-                    let root = self.frames[*frame].locals[*local as usize]
-                        .as_mut()
-                        .ok_or_else(|| VmError::Runtime("write through uninit local".into()))?;
-                    step_write(root, steps, val.clone(), span)?;
-                }
+            RefTarget::Local { frame, local, steps } if steps.is_empty() => {
+                self.frames[*frame].locals[*local as usize] = Some(val.clone());
             }
-            RefTarget::Temp { id, steps } => {
-                let root = self.temp_cells.get_mut(id).ok_or_else(|| VmError::Trap {
-                    code: TrapCode::StaleHandle,
-                    message: "temp cell expired".into(),
-                    span,
+            _ => {
+                let write_val = val.clone();
+                self.mutate_target(&rt, span, |root, steps| {
+                    if steps.is_empty() {
+                        *root = write_val;
+                        Ok(())
+                    } else {
+                        step_write(root, steps, write_val, span)
+                    }
                 })?;
-                if steps.is_empty() {
-                    *root = val.clone();
-                } else {
-                    step_write(root, steps, val.clone(), span)?;
-                }
-            }
-            RefTarget::Heap { alloc_id, steps } => {
-                let root = self.heap_cells.get_mut(alloc_id).ok_or_else(|| VmError::Trap {
-                    code: TrapCode::StaleHandle,
-                    message: "heap allocation already dropped".into(),
-                    span,
-                })?;
-                if steps.is_empty() {
-                    *root = val.clone();
-                } else {
-                    step_write(root, steps, val.clone(), span)?;
-                }
-            }
-            RefTarget::TableRow {
-                frame,
-                local,
-                table_steps,
-                slot,
-                row_steps,
-            } => {
-                let root = self.frames[*frame].locals[*local as usize]
-                    .as_mut()
-                    .ok_or_else(|| VmError::Trap {
-                        code: TrapCode::StaleHandle,
-                        message: "table missing".into(),
-                        span,
-                    })?;
-                let tbl_val = step_mut(root, table_steps, span)?;
-                let Value::Table(ref mut tbl) = tbl_val else {
-                    return Err(VmError::Runtime("expected table".into()));
-                };
-                let entry = tbl.slots.get(*slot as usize).ok_or_else(|| VmError::Trap {
-                    code: TrapCode::StaleHandle,
-                    message: "slot out of bounds".into(),
-                    span,
-                })?;
-                if !entry.alive {
-                    return Err(VmError::Trap {
-                        code: TrapCode::StaleHandle,
-                        message: "row no longer alive".into(),
-                        span,
-                    });
-                }
-                let dense = entry.dense_idx as usize;
-                if row_steps.is_empty() {
-                    tbl.write_row(dense, val.clone()).map_err(|code| VmError::Trap {
-                        code,
-                        message: code.as_str().into(),
-                        span,
-                    })?;
-                } else {
-                    let mut row = tbl.read_row(dense);
-                    step_write(&mut row, row_steps, val.clone(), span)?;
-                    tbl.write_row(dense, row).map_err(|code| VmError::Trap {
-                        code,
-                        message: code.as_str().into(),
-                        span,
-                    })?;
-                }
-            }
-            RefTarget::ColumnSlice { owner, col_idx, steps } => {
-                let Some((RefStep::Index(row_idx), rest)) = steps.split_first() else {
-                    return Err(VmError::Runtime("expected index into column slice".into()));
-                };
-                let row_idx = *row_idx;
-                let col_idx = *col_idx as usize;
-                let (rf, rl, owner_steps) = match owner.as_ref() {
-                    RefTarget::Local { frame, local, steps } => (*frame, *local, steps.as_slice()),
-                    _ => return Err(VmError::Runtime("unsupported column slice owner".into())),
-                };
-                let root = self.frames[rf].locals[rl as usize]
-                    .as_mut()
-                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?;
-                let Value::Columns(ref mut cols) = step_mut(root, owner_steps, span)? else {
-                    return Err(VmError::Runtime("expected Columns".into()));
-                };
-                if row_idx >= cols.len as usize {
-                    return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
-                }
-                if rest.is_empty() {
-                    cols.columns[col_idx].set(row_idx, val.clone()).map_err(|code| trap(code, code.as_str(), span))?;
-                } else {
-                    let mut elem = cols.columns[col_idx].get(row_idx);
-                    step_write(&mut elem, rest, val.clone(), span)?;
-                    cols.columns[col_idx].set(row_idx, elem).map_err(|code| trap(code, code.as_str(), span))?;
-                }
             }
         }
         if let Some(hook) = tracer.as_deref_mut() {
@@ -1594,18 +1548,12 @@ impl<'m> Vm<'m> {
         span: Span,
         f: impl FnOnce(&TableInstance) -> Result<R, TrapCode>,
     ) -> Result<R, VmError> {
-        let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
-        let root = self.frames[rf].locals[rl as usize]
-            .as_ref()
-            .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
-        let val = step_ref(root, &steps, span)?;
-        let Value::Table(ref tbl) = val else {
-            return Err(VmError::Runtime("expected Table value".into()));
-        };
-        f(tbl).map_err(|code| VmError::Trap {
-            code,
-            message: code.as_str().into(),
-            span,
+        let rt = self.make_ref_target(frame_idx, table, span)?;
+        self.inspect_target(&rt, span, |root, steps| {
+            let Value::Table(ref tbl) = step_ref(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Table value".into()));
+            };
+            f(tbl).map_err(|code| trap(code, code.as_str(), span))
         })
     }
 
@@ -1616,18 +1564,12 @@ impl<'m> Vm<'m> {
         span: Span,
         f: impl FnOnce(&mut TableInstance) -> Result<R, TrapCode>,
     ) -> Result<R, VmError> {
-        let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
-        let root = self.frames[rf].locals[rl as usize]
-            .as_mut()
-            .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
-        let val = step_mut(root, &steps, span)?;
-        let Value::Table(ref mut tbl) = val else {
-            return Err(VmError::Runtime("expected Table value".into()));
-        };
-        f(tbl).map_err(|code| VmError::Trap {
-            code,
-            message: code.as_str().into(),
-            span,
+        let rt = self.make_ref_target(frame_idx, table, span)?;
+        self.mutate_target(&rt, span, |root, steps| {
+            let Value::Table(ref mut tbl) = step_mut(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Table value".into()));
+            };
+            f(tbl).map_err(|code| trap(code, code.as_str(), span))
         })
     }
 
@@ -1639,29 +1581,11 @@ impl<'m> Vm<'m> {
         f: impl FnOnce(&ColumnsInstance) -> Result<R, TrapCode>,
     ) -> Result<R, VmError> {
         let rt = self.make_ref_target(frame_idx, columns, span)?;
-        let (root, steps) = match rt {
-            RefTarget::Local { frame, local, steps } => (
-                self.frames[frame].locals[local as usize]
-                    .as_ref()
-                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?,
-                steps,
-            ),
-            RefTarget::Temp { id, steps } => (
-                self.temp_cells
-                    .get(&id)
-                    .ok_or_else(|| VmError::Runtime("columns temp missing".into()))?,
-                steps,
-            ),
-            _ => return Err(VmError::Runtime("unsupported columns root target".into())),
-        };
-        let val = step_ref(root, &steps, span)?;
-        let Value::Columns(ref cols) = val else {
-            return Err(VmError::Runtime("expected Columns value".into()));
-        };
-        f(cols).map_err(|code| VmError::Trap {
-            code,
-            message: code.as_str().into(),
-            span,
+        self.inspect_target(&rt, span, |root, steps| {
+            let Value::Columns(ref cols) = step_ref(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Columns value".into()));
+            };
+            f(cols).map_err(|code| trap(code, code.as_str(), span))
         })
     }
 
@@ -1673,31 +1597,29 @@ impl<'m> Vm<'m> {
         f: impl FnOnce(&mut ColumnsInstance) -> Result<R, TrapCode>,
     ) -> Result<R, VmError> {
         let rt = self.make_ref_target(frame_idx, columns, span)?;
-        let (root, steps) = match rt {
-            RefTarget::Local { frame, local, steps } => (
-                self.frames[frame].locals[local as usize]
-                    .as_mut()
-                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?,
-                steps,
-            ),
-            RefTarget::Temp { id, steps } => (
-                self.temp_cells
-                    .get_mut(&id)
-                    .ok_or_else(|| VmError::Runtime("columns temp missing".into()))?,
-                steps,
-            ),
-            _ => return Err(VmError::Runtime("unsupported columns root target".into())),
-        };
-        let val = step_mut(root, &steps, span)?;
-        let Value::Columns(ref mut cols) = val else {
-            return Err(VmError::Runtime("expected Columns value".into()));
-        };
-        f(cols).map_err(|code| VmError::Trap {
-            code,
-            message: code.as_str().into(),
-            span,
+        self.mutate_target(&rt, span, |root, steps| {
+            let Value::Columns(ref mut cols) = step_mut(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Columns value".into()));
+            };
+            f(cols).map_err(|code| trap(code, code.as_str(), span))
         })
     }
+}
+
+fn live_slot_dense_idx(tbl: &TableInstance, slot: u32, span: Span) -> Result<usize, VmError> {
+    let entry = tbl.slots.get(slot as usize).ok_or_else(|| VmError::Trap {
+        code: TrapCode::StaleHandle,
+        message: "slot out of bounds".into(),
+        span,
+    })?;
+    if !entry.alive {
+        return Err(VmError::Trap {
+            code: TrapCode::StaleHandle,
+            message: "row no longer alive".into(),
+            span,
+        });
+    }
+    Ok(entry.dense_idx as usize)
 }
 
 fn step_ref<'a>(mut cur: &'a Value, steps: &[RefStep], span: Span) -> Result<&'a Value, VmError> {

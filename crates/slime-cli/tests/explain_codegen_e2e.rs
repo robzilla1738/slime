@@ -160,7 +160,7 @@ assert d3["llvm"]["post_opt_trap_count"] == 0
 assert d3["llvm"]["elided_trap_count"] > 0
 assert d3["llvm"]["asm_trap_count"] == 0
 assert d3["llvm"]["symbol_name"] == "const_checked"
-assert d3["export_symbol"] is None
+assert d3["export_symbol"] == "const_checked"
 "#,
         &[
             &String::from_utf8(o0.stdout).expect("utf8"),
@@ -484,7 +484,7 @@ fn slime_test_and_run_jit_verify_on_real_packages_and_faults() {
     for (rel, expected_passed) in [
         ("examples/cartridge_demo", 2),
         ("packages/dsp_ring", 0),
-        ("apps/slime_studio/core", 5),
+        ("apps/slime_studio/core", 6),
     ] {
         let pkg = root.join(rel);
         let out = run_slime(&["test", pkg.to_str().expect("utf8"), "--backend", "jit", "--jit-verify", "--json"]);

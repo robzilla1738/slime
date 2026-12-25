@@ -389,13 +389,13 @@ fn resolve_function<'a>(
     gpu_mod: Option<&GpuModule>,
 ) -> Result<(&'a Function, Option<String>), String> {
     if let Some(f) = mir.func_by_name(requested) {
-        let alias = interop.and_then(|em| {
+        let export_symbol = interop.and_then(|em| {
             em.functions
                 .iter()
-                .find(|ef| ef.name == f.name && ef.export_symbol != f.name)
+                .find(|ef| ef.name == f.name)
                 .map(|ef| ef.export_symbol.clone())
         });
-        return Ok((f, alias));
+        return Ok((f, export_symbol));
     }
     if let Some(em) = interop {
         if let Some(ef) = em.functions.iter().find(|ef| ef.export_symbol == requested) {

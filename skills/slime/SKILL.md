@@ -172,6 +172,7 @@ test "table handles and pair_mut" {
 
 - **Const integer generics:** parameterize structs/functions by `const N: usize` for fixed inline `[T; N]` buffers (literals or forwarded `const N`; no type-level arithmetic).
 - **Recursive heap containers:** cycles passing through heap indirection (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`) have finite stride and emit full multi-level RAII drop glue. Direct recursive value cycles fail with `E0408`.
+- **Traversing non-`Copy` `Vec<T>` elements:** indexing (`v[i]`) and `.get(i)` reject non-`Copy` elements with `E0401`. Use `v.retain_mut(|mut item| ...)` to inspect or mutate in place, or drain with `v.pop()`, `v.remove(i)`, or `v.swap_remove(i)`.
 - **Scoped mutable local captures:** non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity. `sort_by` requires `Copy` elements (`E0401` otherwise).
 
 ```slime,run
@@ -290,8 +291,9 @@ pub fn bad(abort: bool) -> i64 {
 
 - **Seeded `forall` property tests** run inside `slime-vm` with MIR branch-edge coverage scheduling and automatic counterexample shrinking (< 500 ms), adding **zero bytes** to `--release`. Supported types (`E0332` otherwise): `bool`, integers, `f32`/`f64`, `String`, `Vec<T>`, `[T; N]`, and non-linear structs/enums.
 - Run with `slime test <file|pkg> [--fuzz-cases N] [--seed S] [--json]` (default `64` cases).
-- On failure, materialize the shrunk regression fixture: `slime keep --replay <slime-replay-v1:...> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]`.
+- On failure, materialize the shrunk regression snippet: `slime keep --replay <slime-replay-v1:...> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]`. It emits a bare `test "..." { ... }` block ready to append/paste into the target `.slime` module (not a standalone file).
 - **`std.verify`** provides bounded finite-state model checking purely in `slime-vm`: `explore`, `explore_dfs`, `invariant`, `invariant_transition`, and `linearizable` (Wing-Gong up to 64 ops; check `LinearizeResult.truncated`).
+  - `step: fn(u64, u32) -> Option<u64>` returns `Some(next_state)` if the action is enabled or `None` if disabled; `check`/`pred: fn(u64) -> bool`; `transition_ok: fn(u64, u32, u64) -> bool`; `ref_step: fn(u64, u32, i32) -> RefStep`.
 
 ```slime,run
 test "wrapping addition commutes" (forall a: i32, b: i32) {
@@ -303,7 +305,7 @@ test "xor is self-inverse" (forall x: u32, mask: u32) {
 }
 ```
 
-`std.verify` API (embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone `slime` CLI runs, include `std/verify.slime` in your package or concatenate it):
+`std.verify` API (embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone `slime` CLI runs, include `std/verify.slime` in your package — concatenating the file directly also runs its embedded `test` blocks):
 
 ```text
 use std.verify.{
@@ -312,7 +314,12 @@ use std.verify.{
     explore, explore_dfs, invariant, invariant_transition, linearizable,
 }
 
-let cfg = ExploreConfig { action_count: 2u32, max_depth: 8u32, max_states: 64u32 }
+fn step_counter(s: u64, action: u32) -> Option<u64> {
+    if action == 0u32 { Some(s + 1u64) } else { None }
+}
+fn within_limit(s: u64) -> bool { s <= 8u64 }
+
+let cfg = ExploreConfig { action_count: 1u32, max_depth: 8u32, max_states: 64u32 }
 let ok = invariant(0u64, cfg, step_counter, within_limit)       // status == SearchStatus.Exhausted
 let bad = explore(0u64, cfg, step_counter, below_two)           // status == SearchStatus.Violation
 let lin = linearizable(0u64, ops, 1024u32, ref_step)            // check lin.truncated before trusting false
@@ -496,5 +503,5 @@ Native CPU tuning & byte budgets (strict decimal bytes; `1 MB = 1,000,000 B`):
 - `slime build <pkg> --target native --release --target-cpu <generic|x86-64-v3|apple-m1|native>`
 - `slime build <pkg> --target web --release --locked --offline --opt size --simd128 --budget-bytes 35000 --json`
 - `slime size <bin> --ledger [--budget-bytes N] [--gzip-budget-bytes N]`
-- `slime size <bin> --why --source <file> --target native|web [--json]` (target: `0 B` unassigned)
+- `slime size <bin> --why --source <file> --target native|web [--json]` (target: `0 B` unassigned; standalone `.wasm`/`.o`/`.a` artifacts carry no build-profile tag, so `profile` is `"unknown"` without debug sections)
 - `slime size <new> --diff <old>`

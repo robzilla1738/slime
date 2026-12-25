@@ -239,7 +239,7 @@ expected = {{{expected_codes}}}
 missing = sorted(expected - listed)
 assert not missing, f"missing codes in slime explain: {{missing}}"
 topics = {{t["topic"] for t in data["topics"]}}
-for required in ["columns", "table", "ownership", "exclusivity", "no_alloc", "gpu", "cartridges", "std.math", "std.io", "std.collections"]:
+for required in ["columns", "table", "ownership", "exclusivity", "no_alloc", "gpu", "cartridges", "std.math", "std.io", "std.collections", "std.verify"]:
     assert required in topics, f"missing topic {{required}}"
 "#
         ),
@@ -278,6 +278,47 @@ assert d["body"].strip()
 "#
             ),
         );
+    }
+
+    // `std.verify` exposes exact callback signatures matching `std/verify.slime`.
+    let verify_out = run_slime(&["explain", "std.verify", "--json"]);
+    assert!(verify_out.status.success(), "{verify_out:?}");
+    py_assert(
+        &String::from_utf8(verify_out.stdout).expect("utf8"),
+        r#"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["kind"] == "topic" and d["topic"] == "std.verify"
+body = d["body"]
+for needle in [
+    "explore(",
+    "explore_dfs(",
+    "invariant(",
+    "invariant_transition(",
+    "linearizable(",
+    "step: fn(u64, u32) -> Option<u64>",
+]:
+    assert needle in body, f"missing {needle!r} in std.verify topic: {body}"
+"#,
+    );
+
+    // `slime --help` documents all current v0.4 subcommands and flags.
+    let help = run_slime(&["--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let help_text = String::from_utf8(help.stdout).expect("utf8");
+    for needle in [
+        "--gpu-oracle",
+        "--fuzz-cases",
+        "--seed",
+        "keep --replay",
+        "map ",
+        "explain codegen",
+        "upgrade-diff",
+        "--target-cpu",
+        "--simd128",
+        "--jit-verify",
+    ] {
+        assert!(help_text.contains(needle), "missing `{needle}` in --help:\n{help_text}");
     }
 
     // Error handling.

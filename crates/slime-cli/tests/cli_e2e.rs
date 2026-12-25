@@ -908,3 +908,170 @@ pub fn tri_mix(x: f32) -> f32 {
     let text = String::from_utf8_lossy(&bytes_a);
     assert!(!text.contains("target_cpu_repro") && !text.contains("tmp_a") && !text.contains("alpha/pkg"));
 }
+
+#[test]
+fn vec_retain_mut_owned_fields_matches_across_all_5_backends() {
+    let tmp = unique_tmp("retain_mut_5backend");
+    let src = r#"
+@copy
+struct Item {
+    val: i32,
+}
+
+struct Node {
+    label: String,
+    items: table<Item>,
+    samples: columns<Item>,
+    children: Vec<Node>,
+}
+
+fn make_node(name: str, item_val: i32, sample_val: i32, take kids: Vec<Node>) -> Node {
+    let mut items = table.<Item>.new()
+    let _ = items.insert(Item { val: item_val })
+    let mut samples = columns.<Item>.new()
+    samples.push(Item { val: sample_val })
+    Node {
+        label: String.from(name),
+        items,
+        samples,
+        children: kids,
+    }
+}
+
+fn summarize_mut(mut node: Node) -> i32 {
+    let mut total = node.label.len().to_i32()
+        .wrapping_add(node.items.len().to_i32())
+        .wrapping_add(node.samples.len().to_i32())
+    node.items.retain_mut(|mut it| {
+        total = total.wrapping_add(it.val)
+        true
+    })
+    node.samples.retain_mut(|mut it| {
+        total = total.wrapping_add(it.val)
+        true
+    })
+    node.children.retain_mut(|mut ch| {
+        let mut s = ch.label.len().to_i32()
+            .wrapping_add(ch.items.len().to_i32())
+            .wrapping_add(ch.samples.len().to_i32())
+        ch.items.retain_mut(|mut it| {
+            s = s.wrapping_add(it.val)
+            true
+        })
+        ch.samples.retain_mut(|mut it| {
+            s = s.wrapping_add(it.val)
+            true
+        })
+        let mut sub = 0
+        ch.children.retain_mut(|mut grand| {
+            sub = sub.wrapping_add(summarize_mut(mut grand))
+            true
+        })
+        total = total.wrapping_add(s).wrapping_add(sub)
+        true
+    })
+    total
+}
+
+@export("run_tree")
+pub fn run_tree() -> i32 {
+    let leaf_a = make_node("alpha", 2, 3, Vec.new())
+    let leaf_b = make_node("beta", 4, 5, Vec.new())
+    let mut mid_kids: Vec<Node> = Vec.new()
+    mid_kids.push(leaf_a)
+    let mid = make_node("mid", 10, 20, mid_kids)
+    let mut root_kids: Vec<Node> = Vec.new()
+    root_kids.push(mid)
+    root_kids.push(leaf_b)
+    let mut root = make_node("root", 0, 0, root_kids)
+    summarize_mut(mut root)
+}
+
+test "vec retain_mut reads owned String/Vec/table/columns fields" {
+    assert run_tree() == 68
+}
+"#;
+    let file = tmp.join("tree_retain.slime");
+    fs::write(&file, src).expect("write tree_retain.slime");
+
+    // 1. VM, 2. Cranelift JIT, 3. Cranelift JIT with shadow/epoch verifier.
+    for args in [
+        vec!["test", "tree_retain.slime", "--backend", "vm"],
+        vec!["test", "tree_retain.slime", "--backend", "jit"],
+        vec!["test", "tree_retain.slime", "--backend", "jit", "--jit-verify"],
+    ] {
+        let out = run_slime(&args, Some(&tmp));
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // 4. LLVM native (both `slime run --backend native` exact value and `--release` executable).
+    let run_nat_val = run_slime(
+        &["run", "tree_retain.slime", "--fn", "run_tree", "--backend", "native", "--json"],
+        Some(&tmp),
+    );
+    assert!(
+        run_nat_val.status.success(),
+        "native run --json failed:\n{}",
+        String::from_utf8_lossy(&run_nat_val.stderr),
+    );
+    let nat_json = String::from_utf8_lossy(&run_nat_val.stdout);
+    assert!(nat_json.contains("\"result\":68"), "unexpected native result: {nat_json}");
+
+    let nat_file = tmp.join("tree_retain_main.slime");
+    fs::write(
+        &nat_file,
+        format!("{src}\npub fn main() -> i32 {{ if run_tree() == 68 {{ 0 }} else {{ 1 }} }}\n"),
+    )
+    .expect("write tree_retain_main.slime");
+    let nat_out = run_slime(
+        &["build", "tree_retain_main.slime", "--target", "native", "--release", "--out", "nat"],
+        Some(&tmp),
+    );
+    assert!(
+        nat_out.status.success(),
+        "native build failed:\n{}",
+        String::from_utf8_lossy(&nat_out.stderr),
+    );
+    let nat_bin = tmp.join("nat/tree_retain_main");
+    let nat_run = Command::new(&nat_bin).output().expect("run native binary");
+    assert!(
+        nat_run.status.success(),
+        "native run failed: status={:?} stdout={} stderr={}",
+        nat_run.status.code(),
+        String::from_utf8_lossy(&nat_run.stdout),
+        String::from_utf8_lossy(&nat_run.stderr),
+    );
+
+    // 5. WASM32 executed via Node.js.
+    let web_out = run_slime(
+        &["build", "tree_retain.slime", "--target", "web", "--release", "--out", "web"],
+        Some(&tmp),
+    );
+    assert!(
+        web_out.status.success(),
+        "web build failed:\n{}",
+        String::from_utf8_lossy(&web_out.stderr),
+    );
+    let node_out = Command::new("node")
+        .current_dir(tmp.join("web"))
+        .args([
+            "--input-type=module",
+            "-e",
+            "import fs from 'node:fs'; import assert from 'node:assert/strict'; const {instance} = await WebAssembly.instantiate(fs.readFileSync('tree_retain.wasm')); assert.equal(instance.exports.run_tree(), 68);",
+        ])
+        .output()
+        .expect("run node wasm");
+    assert!(
+        node_out.status.success(),
+        "wasm run failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr),
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
