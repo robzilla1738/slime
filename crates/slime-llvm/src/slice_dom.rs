@@ -220,12 +220,29 @@ fn for_each_header_escape(stmt: &Statement, pred: &impl Fn(LocalId) -> bool, mut
         | Statement::TableSetAt { value: op, .. } => check_op(op, &mut on_escape),
         Statement::TableRetainMut { extra_args, .. }
         | Statement::ColumnsRetainMut { extra_args, .. }
-        | Statement::ColumnsWithAt { extra_args, .. }
         | Statement::TablePairMut { extra_args, .. }
         | Statement::TableForEachPairMut { extra_args, .. }
         | Statement::CapabilityCall { args: extra_args, .. } => {
             for op in extra_args {
                 check_op(op, &mut on_escape);
+            }
+        }
+        Statement::ColumnsWithAt { extra_args, dst, .. } => {
+            if let Some(d) = dst {
+                if is_header_place(d) && pred(d.local) {
+                    on_escape(d.local);
+                }
+            }
+            for op in extra_args {
+                check_op(op, &mut on_escape);
+            }
+        }
+        Statement::Swap { a, b, .. } => {
+            if is_header_place(a) && pred(a.local) {
+                on_escape(a.local);
+            }
+            if is_header_place(b) && pred(b.local) {
+                on_escape(b.local);
             }
         }
         Statement::Print { value: Some(op), .. } => check_op(op, &mut on_escape),
@@ -297,6 +314,22 @@ fn compute_invariant_slice_locals(m: &Module, f: &Function) -> Vec<bool> {
                         inv[src.local.index()] = false;
                     }
                 }
+            } else {
+                for_each_stmt_written_local(s, |wl| {
+                    let is_hdr = match s {
+                        Statement::Swap { a, b, .. } => {
+                            (a.local == wl && is_header_place(a))
+                                || (b.local == wl && is_header_place(b))
+                        }
+                        Statement::ColumnsWithAt { dst: Some(d), .. } => {
+                            d.local == wl && is_header_place(d)
+                        }
+                        _ => true,
+                    };
+                    if is_hdr {
+                        inv[wl.index()] = false;
+                    }
+                });
             }
             for_each_header_escape(s, &is_mut_slice_ref, |lid| inv[lid.index()] = false);
         }
@@ -362,18 +395,22 @@ fn place_writes_local(p: &Place, target: LocalId) -> bool {
     p.local == target && p.projections.is_empty()
 }
 
-fn stmt_written_local(stmt: &Statement) -> Option<LocalId> {
+fn for_each_stmt_written_local(stmt: &Statement, mut f: impl FnMut(LocalId)) {
     match stmt {
-        Statement::Assign { place, .. } | Statement::Drop { place, .. } => Some(place.local),
+        Statement::Assign { place, .. } | Statement::Drop { place, .. } => f(place.local),
         Statement::TableRemove { dst: Some(place), .. }
         | Statement::TableSwapRemove { dst: Some(place), .. }
         | Statement::ColumnsPop { dst: Some(place), .. }
         | Statement::ColumnsRemove { dst: Some(place), .. }
         | Statement::ColumnsSwapRemove { dst: Some(place), .. }
-        | Statement::CapabilityCall { dst: Some(place), .. } => Some(place.local),
-        Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => Some(*local),
-        Statement::Print { .. } => None,
-        _ => None,
+        | Statement::ColumnsWithAt { dst: Some(place), .. }
+        | Statement::CapabilityCall { dst: Some(place), .. } => f(place.local),
+        Statement::Swap { a, b, .. } => {
+            f(a.local);
+            f(b.local);
+        }
+        Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => f(*local),
+        _ => {}
     }
 }
 
@@ -575,6 +612,13 @@ fn compute_loop_bound_plans(
                             break;
                         }
                     }
+                } else {
+                    for_each_stmt_written_local(s, |wl| {
+                        if wl == limit_local || wl == idx_local {
+                            valid_loop = false;
+                        }
+                        *write_counts.entry(wl).or_insert(0) += 1;
+                    });
                 }
             }
             if let Terminator::Call { dst: Some(d), .. } = &b.terminator {
@@ -813,6 +857,12 @@ fn compute_loop_bound_plans(
                             if place_writes_local(place, idx_local) {
                                 idx_mutated = true;
                             }
+                        } else {
+                            for_each_stmt_written_local(s, |wl| {
+                                if wl == lid {
+                                    acc_ok = false;
+                                }
+                            });
                         }
                     }
                     if matches!(&b.terminator, Terminator::Call { dst: Some(d), .. } if d.local == lid) {
@@ -943,9 +993,9 @@ fn entry_le_limit(
                     poisoned.insert(bl);
                     vals.remove(&bl);
                 }
-                if let Some(wl) = stmt_written_local(s) {
+                for_each_stmt_written_local(s, |wl| {
                     vals.remove(&wl);
-                }
+                });
             }
         }
         if !poisoned.contains(&x) {
@@ -995,13 +1045,17 @@ fn entry_le_limit(
                     cond_live = None;
                 }
             }
-            let written = stmt_written_local(s);
-            if let (Some(cl), Some(wl)) = (cond_live, written) {
-                if wl == cl {
+            let mut wrote_x_or_lim = false;
+            let mut early_ret: Option<bool> = None;
+            for_each_stmt_written_local(s, |wl| {
+                if early_ret.is_some() {
+                    return;
+                }
+                if cond_live == Some(wl) {
                     let mut next_cond = None;
                     if let Statement::Assign { place, rvalue, .. } = s {
                         if place.is_plain_local()
-                            && !fn_mut_borrowed.contains(&cl)
+                            && !fn_mut_borrowed.contains(&wl)
                             && place.local != cur_x
                             && place.local != cur_lim
                         {
@@ -1039,7 +1093,8 @@ fn entry_le_limit(
                                         _ => false,
                                     };
                                     if matched {
-                                        return true;
+                                        early_ret = Some(true);
+                                        return;
                                     }
                                 }
                                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
@@ -1054,9 +1109,6 @@ fn entry_le_limit(
                     }
                     cond_live = next_cond;
                 }
-            }
-            if let Some(wl) = written {
-                let mut wrote_x_or_lim = false;
                 if wl == cur_x {
                     wrote_x_or_lim = true;
                     match s {
@@ -1064,7 +1116,10 @@ fn entry_le_limit(
                             place,
                             rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0) | ConstValue::U64(0))),
                             ..
-                        } if place.is_plain_local() => return true,
+                        } if place.is_plain_local() => {
+                            early_ret = Some(true);
+                            return;
+                        }
                         Statement::Assign {
                             place,
                             rvalue: Rvalue::Use(Operand::Copy(src) | Operand::Move(src)),
@@ -1076,10 +1131,14 @@ fn entry_le_limit(
                         {
                             cur_x = src.local;
                             if lim_valid && cur_x == cur_lim {
-                                return true;
+                                early_ret = Some(true);
+                                return;
                             }
                         }
-                        _ => return false,
+                        _ => {
+                            early_ret = Some(false);
+                            return;
+                        }
                     }
                 }
                 if wl == cur_lim && lim_valid {
@@ -1096,32 +1155,35 @@ fn entry_le_limit(
                         {
                             cur_lim = src.local;
                             if cur_x == cur_lim {
-                                return true;
+                                early_ret = Some(true);
                             }
                         }
                         _ => lim_valid = false,
                     }
                 }
-                // Checked unsigned `cur_lim - cur_x` succeeding guarantees `cur_x <= cur_lim`
-                // only when the subtraction itself does not overwrite `cur_x` or `cur_lim`.
-                if !wrote_x_or_lim && lim_valid {
-                    if let Statement::Assign {
-                        rvalue:
-                            Rvalue::BinaryOp {
-                                op: BinOp::CheckedSub,
-                                lhs: Operand::Copy(lp) | Operand::Move(lp),
-                                rhs: Operand::Copy(rp) | Operand::Move(rp),
-                            },
-                        ..
-                    } = s
+            });
+            if let Some(r) = early_ret {
+                return r;
+            }
+            // Checked unsigned `cur_lim - cur_x` succeeding guarantees `cur_x <= cur_lim`
+            // only when the subtraction itself does not overwrite `cur_x` or `cur_lim`.
+            if !wrote_x_or_lim && lim_valid {
+                if let Statement::Assign {
+                    rvalue:
+                        Rvalue::BinaryOp {
+                            op: BinOp::CheckedSub,
+                            lhs: Operand::Copy(lp) | Operand::Move(lp),
+                            rhs: Operand::Copy(rp) | Operand::Move(rp),
+                        },
+                    ..
+                } = s
+                {
+                    if lp.is_plain_local()
+                        && rp.is_plain_local()
+                        && lp.local == cur_lim
+                        && rp.local == cur_x
                     {
-                        if lp.is_plain_local()
-                            && rp.is_plain_local()
-                            && lp.local == cur_lim
-                            && rp.local == cur_x
-                        {
-                            return true;
-                        }
+                        return true;
                     }
                 }
             }
@@ -1345,6 +1407,13 @@ fn compute_inv_len_exits(
                         }
                         idx_mut_blocks.insert(bi);
                     }
+                } else {
+                    for_each_stmt_written_local(s, |wl| {
+                        if wl == idx_local {
+                            valid = false;
+                        }
+                        *write_counts.entry(wl).or_insert(0) += 1;
+                    });
                 }
             }
             if matches!(&f.blocks[bi].terminator, Terminator::Call { dst: Some(d), .. } if d.local == idx_local) {
@@ -1498,11 +1567,13 @@ fn compute_len_nz_edges(
                         len_tmps.remove(&place.local);
                     }
                 }
-            } else if let Some(wl) = stmt_written_local(s) {
-                len_tmps.remove(&wl);
-                if wl == cp.local {
-                    pending_hit = None;
-                }
+            } else {
+                for_each_stmt_written_local(s, |wl| {
+                    len_tmps.remove(&wl);
+                    if wl == cp.local {
+                        pending_hit = None;
+                    }
+                });
             }
         }
         if let Some((dst, slid)) = pending_hit {
@@ -1534,7 +1605,13 @@ fn entry_le_inv_slice_len(
             if stmt_borrows_mut(s, cur_x) {
                 return false;
             }
-            if stmt_written_local(s) == Some(cur_x) {
+            let mut wrote_cur_x = false;
+            for_each_stmt_written_local(s, |wl| {
+                if wl == cur_x {
+                    wrote_cur_x = true;
+                }
+            });
+            if wrote_cur_x {
                 match s {
                     Statement::Assign {
                         place,
@@ -1648,11 +1725,13 @@ fn entry_le_inv_slice_len(
                                     }
                                 }
                             }
-                        } else if let Some(wl) = stmt_written_local(s) {
-                            len_tmps.remove(&wl);
-                            if wl == cur_x || wl == cp.local {
-                                matched = false;
-                            }
+                        } else {
+                            for_each_stmt_written_local(s, |wl| {
+                                len_tmps.remove(&wl);
+                                if wl == cur_x || wl == cp.local {
+                                    matched = false;
+                                }
+                            });
                         }
                     }
                     if matched {
@@ -1964,5 +2043,82 @@ mod tests {
             assign(c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy(idx), rhs: copy(l) }),
         ];
         assert!(entry_le_inv_slice_len(&f, 1, &preds, &compute_fn_mut_borrowed(&f), idx, s));
+    }
+
+    #[test]
+    fn swap_and_columns_with_at_invalidate_slice_dom_facts() {
+        let mut f = Function::new("t", Type::Unit, span());
+        let s = f.add_local("s", Type::Slice { elem: Box::new(Type::U32), mutable: false }, false, span());
+        let s2 = f.add_local("s2", Type::Slice { elem: Box::new(Type::U32), mutable: false }, false, span());
+        let idx = f.add_local("idx", Type::U64, true, span());
+        let lim = f.add_local("lim", Type::U64, true, span());
+        let l = f.add_local("l", Type::U64, true, span());
+        let c = f.add_local("c", Type::Bool, true, span());
+        let other = f.add_local("other", Type::Bool, true, span());
+        let cols = f.add_local("cols", Type::Columns(slime_mir::ElemTypeId(0)), false, span());
+        f.param_count = 2;
+        let b0 = f.add_block();
+        let b1 = f.add_block();
+        let b2 = f.add_block();
+        let br = Terminator::Branch { cond: copy(c), then_block: b1, else_block: b2, span: span() };
+        f.block_mut(b0).set_term(br);
+        f.block_mut(b1).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: span() });
+        f.block_mut(b2).set_term(Terminator::Return { value: Operand::Const(ConstValue::Unit), span: span() });
+        let preds = vec![vec![], vec![0], vec![0]];
+        let inv = vec![true, true, false, false, false, false, false, false];
+        let swap = |a: LocalId, b: LocalId| Statement::Swap {
+            a: Place::local(a),
+            b: Place::local(b),
+            span: span(),
+        };
+        let with_at = |dst: LocalId| Statement::ColumnsWithAt {
+            columns: Place::local(cols),
+            index: u64_const(0),
+            mutable: false,
+            callback: FuncId(0),
+            extra_args: vec![],
+            dst: Some(Place::local(dst)),
+            span: span(),
+        };
+
+        // `compute_invariant_slice_locals`: Swap/ColumnsWithAt writing slice header invalidates it.
+        let m = Module::new("t");
+        f.block_mut(b0).stmts = vec![swap(s2, s)];
+        let inv_swap = compute_invariant_slice_locals(&m, &f);
+        assert!(!inv_swap[s.index()] && !inv_swap[s2.index()]);
+        f.block_mut(b0).stmts = vec![with_at(s)];
+        let inv_cb = compute_invariant_slice_locals(&m, &f);
+        assert!(!inv_cb[s.index()] && inv_cb[s2.index()]);
+
+        // `len_nz_edges`: Swap/ColumnsWithAt overwriting cond invalidates pending_hit.
+        let base_len_nz = vec![
+            assign(l, Rvalue::Len(Place::local(s))),
+            assign(c, Rvalue::BinaryOp { op: BinOp::Lt, lhs: copy(idx), rhs: copy(l) }),
+        ];
+        f.block_mut(b0).stmts = base_len_nz.clone();
+        assert_eq!(
+            compute_len_nz_edges(&f, &inv, &compute_fn_mut_borrowed(&f)).get(&(b0.0, b1.0)),
+            Some(&vec![s])
+        );
+        for killer in [swap(other, c), with_at(c)] {
+            let mut stmts = base_len_nz.clone();
+            stmts.push(killer);
+            f.block_mut(b0).stmts = stmts;
+            assert!(compute_len_nz_edges(&f, &inv, &compute_fn_mut_borrowed(&f)).is_empty());
+        }
+
+        // `entry_le_limit`: forward VN and backward walk reject Swap/ColumnsWithAt overwriting `idx` or `lim`.
+        for killer in [swap(lim, idx), with_at(idx)] {
+            f.block_mut(b0).stmts = vec![assign(idx, Rvalue::Use(u64_const(0))), killer];
+            assert!(!entry_le_limit(&f, 0, &preds, &compute_fn_mut_borrowed(&f), idx, lim));
+        }
+
+        // `entry_le_inv_slice_len`: forward check in pred rejects Swap/ColumnsWithAt overwriting `idx` or `c`.
+        for killer in [swap(lim, idx), swap(other, c), with_at(idx), with_at(c)] {
+            let mut stmts = base_len_nz.clone();
+            stmts.push(killer);
+            f.block_mut(b0).stmts = stmts;
+            assert!(!entry_le_inv_slice_len(&f, 1, &preds, &compute_fn_mut_borrowed(&f), idx, s));
+        }
     }
 }
