@@ -9,6 +9,7 @@ mod hpack_tables;
 pub mod http1;
 pub mod http2;
 pub mod rpc;
+pub mod tls;
 pub mod ws;
 
 pub use crypto::{base64_encode, sha1, sha256, sha256_hex};
@@ -24,6 +25,13 @@ pub use http2::{
 pub use rpc::{
     IfaceDigest, RpcClient, RpcEnvelope, RpcError, RpcResponse, RpcServer, RpcTransport,
     RPC_MAGIC,
+};
+pub use tls::{
+    decode_https_records, decode_https_request, decode_https_response, decode_tls_record,
+    encode_https_request, encode_https_response, encode_tls_record, negotiate_alpn, AlpnState,
+    TlsConfig, TlsContentType, TlsError, TlsRecord, TlsSession, TLS_LEGACY_VERSION_1_0,
+    TLS_LEGACY_VERSION_1_2, TLS_MAX_RECORD_LEN, TLS_RECORD_HEADER_LEN, TLS_REC_ALERT,
+    TLS_REC_APPDATA, TLS_REC_HANDSHAKE, TLS_VERSION_1_2, TLS_VERSION_1_3,
 };
 pub use ws::{
     ws_accept_key, WsCloseCode, WsConfig, WsError, WsFrame, WsMessage, WsOpcode, WsReassembler,

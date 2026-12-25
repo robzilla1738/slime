@@ -220,6 +220,22 @@ pub enum BackendMsg {
     CommandComplete(String),
     /// Transaction readiness (`Z`: `b'I'` idle, `b'T'` tx, `b'E'` error).
     ReadyForQuery(u8),
+    /// Backend `ParameterStatus` (`S`) runtime setting (e.g. `server_version`).
+    ParameterStatus {
+        /// Parameter name.
+        name: String,
+        /// Parameter value.
+        value: String,
+    },
+    /// Backend cancellation key data (`K`).
+    BackendKeyData {
+        /// Backend process ID.
+        process_id: i32,
+        /// Secret cancel key.
+        secret_key: i32,
+    },
+    /// Non-fatal backend `NoticeResponse` (`N`).
+    NoticeResponse(String),
     /// Server error message (`E`).
     ErrorResponse(String),
 }
@@ -289,6 +305,27 @@ impl BackendMsg {
                 push_tagged(&mut out, b'C', &b);
             }
             Self::ReadyForQuery(status) => push_tagged(&mut out, b'Z', &[*status]),
+            Self::ParameterStatus { name, value } => {
+                let mut b = Vec::new();
+                push_cstr(&mut b, name);
+                push_cstr(&mut b, value);
+                push_tagged(&mut out, b'S', &b);
+            }
+            Self::BackendKeyData {
+                process_id,
+                secret_key,
+            } => {
+                let mut b = Vec::with_capacity(8);
+                b.extend_from_slice(&process_id.to_be_bytes());
+                b.extend_from_slice(&secret_key.to_be_bytes());
+                push_tagged(&mut out, b'K', &b);
+            }
+            Self::NoticeResponse(msg) => {
+                let mut b = vec![b'M'];
+                push_cstr(&mut b, msg);
+                b.push(0);
+                push_tagged(&mut out, b'N', &b);
+            }
             Self::ErrorResponse(msg) => {
                 let mut b = vec![b'M'];
                 push_cstr(&mut b, msg);
@@ -394,21 +431,22 @@ impl BackendMsg {
                     .first()
                     .ok_or_else(|| PgError::Protocol("empty ReadyForQuery".into()))?,
             )),
-            b'E' => {
-                let mut cur = &body[..];
-                let mut msg = String::new();
-                while let Some(&ftype) = cur.first() {
-                    if ftype == 0 {
-                        break;
-                    }
-                    let (val, rest) = read_cstr(&cur[1..])?;
-                    if ftype == b'M' {
-                        msg = val;
-                    }
-                    cur = rest;
-                }
-                Ok(Self::ErrorResponse(msg))
+            b'S' => {
+                let (name, rest) = read_cstr(&body)?;
+                let (value, _) = read_cstr(rest)?;
+                Ok(Self::ParameterStatus { name, value })
             }
+            b'K' => {
+                if body.len() != 8 {
+                    return Err(PgError::Protocol("invalid BackendKeyData length".into()));
+                }
+                Ok(Self::BackendKeyData {
+                    process_id: i32::from_be_bytes(body[0..4].try_into().expect("4B")),
+                    secret_key: i32::from_be_bytes(body[4..8].try_into().expect("4B")),
+                })
+            }
+            b'N' => Ok(Self::NoticeResponse(read_error_or_notice_msg(&body)?)),
+            b'E' => Ok(Self::ErrorResponse(read_error_or_notice_msg(&body)?)),
             other => Err(PgError::Protocol(format!("unexpected backend tag `{}`", other as char))),
         }
     }
@@ -538,6 +576,9 @@ impl PgClient {
                 BackendMsg::AuthOk if state == ScramState::ServerVerified => {
                     state = ScramState::Authed;
                 }
+                BackendMsg::ParameterStatus { .. }
+                | BackendMsg::BackendKeyData { .. }
+                | BackendMsg::NoticeResponse(_) => {}
                 BackendMsg::ReadyForQuery(_) if state == ScramState::Authed => {
                     return Ok(Self { stream });
                 }
@@ -599,6 +640,7 @@ impl PgClient {
                 BackendMsg::ParseComplete | BackendMsg::BindComplete | BackendMsg::NoData => {}
                 BackendMsg::RowDescription(f) => fields = f,
                 BackendMsg::DataRow(r) => rows.push(r),
+                BackendMsg::ParameterStatus { .. } | BackendMsg::NoticeResponse(_) => {}
                 BackendMsg::CommandComplete(tag) => command_tag = tag,
                 BackendMsg::ErrorResponse(msg) => err = Some(msg),
                 BackendMsg::ReadyForQuery(_) => break,
@@ -693,7 +735,7 @@ impl ScramClient {
             .strip_prefix("v=")
             .ok_or_else(|| PgError::Auth(format!("SCRAM server error: {server_final}")))?;
         let got = b64_decode(v_b64).map_err(PgError::Auth)?;
-        if got.as_slice() != self.server_sig {
+        if !ct_eq(got.as_slice(), &self.server_sig) {
             return Err(PgError::Auth("SCRAM server signature mismatch".into()));
         }
         Ok(())
@@ -769,7 +811,7 @@ impl ScramServer {
         for i in 0..32 {
             recovered_ck[i] = proof[i] ^ client_sig[i];
         }
-        if sha256(&recovered_ck) != self.stored_key {
+        if !ct_eq(&sha256(&recovered_ck), &self.stored_key) {
             return Err(PgError::Auth("SCRAM invalid client password proof".into()));
         }
         let server_sig = hmac_sha256(&self.server_key, auth_msg.as_bytes());
@@ -800,6 +842,33 @@ fn read_u16(buf: &[u8], off: usize) -> Result<u16, PgError> {
         .get(off..off + 2)
         .ok_or_else(|| PgError::Protocol("short PG u16".into()))?;
     Ok(u16::from_be_bytes(slice.try_into().expect("2B")))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_error_or_notice_msg(body: &[u8]) -> Result<String, PgError> {
+    let mut cur = body;
+    let mut msg = String::new();
+    while let Some(&ftype) = cur.first() {
+        if ftype == 0 {
+            break;
+        }
+        let (val, rest) = read_cstr(&cur[1..])?;
+        if ftype == b'M' {
+            msg = val;
+        }
+        cur = rest;
+    }
+    Ok(msg)
 }
 
 fn read_cstr(buf: &[u8]) -> Result<(String, &[u8]), PgError> {
@@ -840,7 +909,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+    for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 64];
         for (i, slot) in w.iter_mut().take(16).enumerate() {
             let b = i * 4;
@@ -956,10 +1025,10 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     };
     let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.len() % 4 != 0 {
         return Err("base64 length must be a multiple of 4".into());
     }
-    let chunks = bytes.as_chunks::<4>().0;
+    let chunks: Vec<&[u8]> = bytes.chunks_exact(4).collect();
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == chunks.len();

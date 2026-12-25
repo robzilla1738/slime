@@ -6,6 +6,7 @@ mod codegen_explain;
 mod commands;
 mod context;
 mod debugging;
+mod dev_host;
 mod explain;
 mod fix;
 mod guide;

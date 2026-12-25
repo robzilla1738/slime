@@ -1,0 +1,213 @@
+//! Typed RPC request/response envelopes, correlation ID matching, and status codes.
+
+pub const RPC_HEADER_LEN: usize = 28usize
+
+@copy
+pub enum RpcCode {
+    Ok,
+    InvalidRequest,
+    MethodNotFound,
+    InterfaceMismatch,
+    Unauthorized,
+    Conflict,
+    Timeout,
+    Internal,
+}
+
+impl RpcCode {
+    @no_alloc
+    pub fn to_u16(self) -> u16 {
+        match self {
+            .Ok => 0u16,
+            .InvalidRequest => 1u16,
+            .MethodNotFound => 2u16,
+            .InterfaceMismatch => 3u16,
+            .Unauthorized => 4u16,
+            .Conflict => 5u16,
+            .Timeout => 6u16,
+            .Internal => 7u16,
+        }
+    }
+
+    @no_alloc
+    pub fn from_u16(code: u16) -> Option<RpcCode> {
+        match code {
+            0u16 => Some(.Ok),
+            1u16 => Some(.InvalidRequest),
+            2u16 => Some(.MethodNotFound),
+            3u16 => Some(.InterfaceMismatch),
+            4u16 => Some(.Unauthorized),
+            5u16 => Some(.Conflict),
+            6u16 => Some(.Timeout),
+            7u16 => Some(.Internal),
+            _ => .None,
+        }
+    }
+
+    @no_alloc
+    pub fn is_ok(self) -> bool {
+        match self {
+            .Ok => true,
+            _ => false,
+        }
+    }
+}
+
+@copy
+pub enum RpcError {
+    BadMagic,
+    Truncated,
+    BufferTooSmall,
+    IdMismatch,
+    InterfaceMismatch,
+    PayloadTooLarge,
+}
+
+@copy
+pub struct RpcRequestHeader {
+    pub request_id: u64,
+    pub iface_tag: u64,
+    pub method_id: u32,
+    pub payload_len: u32,
+}
+
+@copy
+pub struct RpcResponseHeader {
+    pub request_id: u64,
+    pub code: RpcCode,
+    pub payload_len: u32,
+}
+
+@no_alloc
+pub fn make_request(
+    request_id: u64,
+    iface_tag: u64,
+    method_id: u32,
+    payload_len: u32,
+    max_payload: u32,
+) -> Result<RpcRequestHeader, RpcError> {
+    if payload_len > max_payload {
+        return Err(.PayloadTooLarge)
+    }
+    Ok(RpcRequestHeader { request_id, iface_tag, method_id, payload_len })
+}
+
+@no_alloc
+pub fn validate_request_iface(req: RpcRequestHeader, expected_iface_tag: u64) -> Result<(), RpcError> {
+    if req.iface_tag != expected_iface_tag {
+        return Err(.InterfaceMismatch)
+    }
+    Ok(())
+}
+
+@no_alloc
+pub fn match_response(
+    req: RpcRequestHeader,
+    resp: RpcResponseHeader,
+) -> Result<RpcResponseHeader, RpcError> {
+    if req.request_id != resp.request_id {
+        return Err(.IdMismatch)
+    }
+    Ok(resp)
+}
+
+@no_alloc
+fn write_u32_be(mut dst: [u8], pos: usize, v: u32) {
+    dst[pos] = ((v >> 24u32) & 0xffu32).to_u8()
+    dst[pos + 1usize] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[pos + 2usize] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[pos + 3usize] = (v & 0xffu32).to_u8()
+}
+
+@no_alloc
+fn read_u32_be(src: [u8], pos: usize) -> u32 {
+    (src[pos].to_u32() << 24u32) |
+        (src[pos + 1usize].to_u32() << 16u32) |
+        (src[pos + 2usize].to_u32() << 8u32) |
+        src[pos + 3usize].to_u32()
+}
+
+@no_alloc
+fn write_u64_be(mut dst: [u8], pos: usize, v: u64) {
+    write_u32_be(mut dst, pos, (v >> 32u32).to_u32())
+    write_u32_be(mut dst, pos + 4usize, (v & 0xffffffffu64).to_u32())
+}
+
+@no_alloc
+fn read_u64_be(src: [u8], pos: usize) -> u64 {
+    (read_u32_be(src, pos).to_u64() << 32u32) | read_u32_be(src, pos + 4usize).to_u64()
+}
+
+/// Encodes a 28-byte `SRPC` big-endian request header (`magic + id + iface + method + len`).
+@no_alloc
+pub fn encode_request_header(req: RpcRequestHeader, mut dst: [u8]) -> Result<usize, RpcError> {
+    if dst.len() < RPC_HEADER_LEN {
+        return Err(.BufferTooSmall)
+    }
+    dst[0] = 83u8
+    dst[1] = 82u8
+    dst[2] = 80u8
+    dst[3] = 67u8
+    write_u64_be(mut dst, 4usize, req.request_id)
+    write_u64_be(mut dst, 12usize, req.iface_tag)
+    write_u32_be(mut dst, 20usize, req.method_id)
+    write_u32_be(mut dst, 24usize, req.payload_len)
+    Ok(28usize)
+}
+
+@no_alloc
+pub fn decode_request_header(src: [u8]) -> Result<RpcRequestHeader, RpcError> {
+    if src.len() < 28usize {
+        return Err(.Truncated)
+    }
+    if src[0] != 83u8 || src[1] != 82u8 || src[2] != 80u8 || src[3] != 67u8 {
+        return Err(.BadMagic)
+    }
+    Ok(RpcRequestHeader {
+        request_id: read_u64_be(src, 4usize),
+        iface_tag: read_u64_be(src, 12usize),
+        method_id: read_u32_be(src, 20usize),
+        payload_len: read_u32_be(src, 24usize),
+    })
+}
+
+test "rpc envelope encodes decodes and correlates response" {
+    let req = make_request(77u64, 0x123456789abcdef0u64, 5u32, 64u32, 1024u32)?
+    let mut buf = [0u8; 32]
+    let n = encode_request_header(req, mut buf)?
+    assert n == 28usize
+    let decoded = decode_request_header(buf[0usize..n])?
+    assert decoded.request_id == 77u64
+    assert decoded.iface_tag == 0x123456789abcdef0u64
+    assert decoded.method_id == 5u32
+    assert decoded.payload_len == 64u32
+
+    validate_request_iface(decoded, 0x123456789abcdef0u64)?
+    match validate_request_iface(decoded, 9u64) {
+        Err(.InterfaceMismatch) => { assert true },
+        _ => { assert false },
+    }
+    let ok_resp = RpcResponseHeader { request_id: 77u64, code: .Ok, payload_len: 8u32 }
+    let matched = match_response(decoded, ok_resp)?
+    assert matched.code.is_ok()
+
+    let bad_resp = RpcResponseHeader { request_id: 78u64, code: .Ok, payload_len: 8u32 }
+    match match_response(decoded, bad_resp) {
+        Err(.IdMismatch) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "rpc code round-trip and bad magic rejection" {
+    let Some(c) = RpcCode.from_u16(5u16) else { assert false; return }
+    assert c.to_u16() == 5u16 && !c.is_ok()
+    match RpcCode.from_u16(99u16) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+    let mut buf = [0u8; 28]
+    match decode_request_header(buf) {
+        Err(.BadMagic) => { assert true },
+        _ => { assert false },
+    }
+}

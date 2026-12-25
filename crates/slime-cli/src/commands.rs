@@ -2433,6 +2433,7 @@ pub fn cmd_dev(
     let mut source = read_source(file)?;
     let mut db = SlimeDb::new();
     let _ = db.set_file(file, &source);
+    let mut dev_host = crate::dev_host::DevHost::new(file, &source)?;
 
     let init_t = Instant::now();
     let mir = compile_verified_mir(file, &source)?;
@@ -2548,6 +2549,17 @@ pub fn cmd_dev(
             }
         }
         let reload_gpu = matches!(try_compile_shaders(file, &source), Ok(Some(_)));
+        let reload_outcome = dev_host.apply_source_reload(&source, u32::from(reload_gpu));
+        let (reload_gen, state_bytes, rolled_back) = match &reload_outcome {
+            slime_app::ReloadOutcome::Committed {
+                to_gen,
+                state_bytes,
+                ..
+            } => (*to_gen, *state_bytes, false),
+            slime_app::ReloadOutcome::RolledBack {
+                kept_gen, ..
+            } => (*kept_gen, dev_host.coordinator.state.total_bytes(), true),
+        };
         let reload_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let val = func_opt.and_then(|n| session.call_by_name(n, Vec::new()).ok());
         reloads += 1;
@@ -2558,12 +2570,13 @@ pub fn cmd_dev(
                 .map(value_to_json)
                 .unwrap_or_else(|| "null".to_owned());
             println!(
-                "{{\"event\":\"reload\",\"reload\":{reloads},\"swapped\":{swapped},\"fallback_reset\":{fallback_reset},\"reload_ms\":{reload_ms:.3},\"gpu_shaders\":{reload_gpu},\"result\":{v_json}}}"
+                "{{\"event\":\"reload\",\"reload\":{reloads},\"swapped\":{swapped},\"fallback_reset\":{fallback_reset},\"reload_ms\":{reload_ms:.3},\"gpu_shaders\":{reload_gpu},\"gen\":{reload_gen},\"state_bytes\":{state_bytes},\"schema_rolled_back\":{rolled_back},\"result\":{v_json}}}"
             );
         } else {
             let reset_note = if fallback_reset { ", fallback_reset=true" } else { "" };
+            let rb_note = if rolled_back { ", schema_rolled_back=true" } else { "" };
             println!(
-                "reloaded #{reloads}: {swapped} fn(s) hot-swapped in {reload_ms:.2} ms (gpu_shaders={reload_gpu}{reset_note}{})",
+                "reloaded #{reloads}: {swapped} fn(s) hot-swapped in {reload_ms:.2} ms (gen={reload_gen}, state_bytes={state_bytes}, gpu_shaders={reload_gpu}{reset_note}{rb_note}{})",
                 val.as_ref()
                     .map(|v| format!(", result={}", format_value(v)))
                     .unwrap_or_default()

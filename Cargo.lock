@@ -524,6 +524,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "slime-app"
+version = "0.4.0"
+
+[[package]]
 name = "slime-check"
 version = "0.4.0"
 dependencies = [
@@ -539,6 +543,7 @@ version = "0.4.0"
 dependencies = [
  "gimli",
  "semver",
+ "slime-app",
  "slime-check",
  "slime-cranelift",
  "slime-db",
@@ -622,6 +627,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-io"
+version = "0.4.0"
+
+[[package]]
 name = "slime-llvm"
 version = "0.4.0"
 dependencies = [
@@ -666,6 +675,10 @@ name = "slime-mir"
 version = "0.4.0"
 
 [[package]]
+name = "slime-net"
+version = "0.4.0"
+
+[[package]]
 name = "slime-pkg"
 version = "0.4.0"
 dependencies = [
@@ -705,11 +718,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-store"
+version = "0.4.0"
+
+[[package]]
 name = "slime-syntax"
 version = "0.4.0"
 dependencies = [
  "slime-diagnostics",
 ]
+
+[[package]]
+name = "slime-tasks"
+version = "0.4.0"
 
 [[package]]
 name = "slime-vm"

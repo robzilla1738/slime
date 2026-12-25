@@ -1,13 +1,12 @@
-[workspace]
-
 [package]
 name = "slime-store"
-version = "0.5.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Crash-safe CRC32C WAL/CoW store, schema migration, comptime SQL typechecker, and PostgreSQL wire v3 client for Slime"
 
 [dependencies]
 
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
+[lints]
+workspace = true

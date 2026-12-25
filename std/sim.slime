@@ -1,0 +1,271 @@
+//! Deterministic simulation clock, PRNG, tick event queue, fault schedule, and replay hash.
+
+@copy
+pub struct SimClock {
+    pub now_us: u64,
+    pub step_us: u64 where self > 0u64,
+    pub tick: u64,
+}
+
+impl SimClock {
+    @no_alloc
+    pub fn new(step_us: u64) -> SimClock {
+        let safe_step = if step_us == 0u64 { 1000u64 } else { step_us }
+        SimClock { now_us: 0u64, step_us: safe_step, tick: 0u64 }
+    }
+
+    @no_alloc
+    pub fn advance(mut self) -> u64 {
+        self.now_us = self.now_us.saturating_add(self.step_us)
+        self.tick = self.tick.saturating_add(1u64)
+        self.now_us
+    }
+
+    @no_alloc
+    pub fn deadline_after(self, delay_us: u64) -> u64 {
+        self.now_us.saturating_add(delay_us)
+    }
+}
+
+/// Deterministic xorshift64 PRNG (zero overflow traps, identical on W32 and W64).
+@copy
+pub struct SimSeed {
+    pub state: u64,
+}
+
+impl SimSeed {
+    @no_alloc
+    pub fn from_u64(seed: u64) -> SimSeed {
+        SimSeed { state: if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed } }
+    }
+
+    @no_alloc
+    pub fn next_u64(mut self) -> u64 {
+        let mut x = self.state
+        x = x ^ (x << 13u32)
+        x = x ^ (x >> 7u32)
+        x = x ^ (x << 17u32)
+        self.state = x
+        x
+    }
+
+    @no_alloc
+    pub fn next_u32(mut self) -> u32 {
+        (self.next_u64() >> 32u32).to_u32()
+    }
+
+    @no_alloc
+    pub fn chance_permille(mut self, permille: u32) -> bool {
+        let p = if permille > 1000u32 { 1000u32 } else { permille }
+        (self.next_u32() % 1000u32) < p
+    }
+}
+
+@copy
+pub struct TickEvent {
+    pub due_us: u64,
+    pub seq: u32,
+    pub task_id: u32,
+    pub tag: u32,
+}
+
+@no_alloc
+fn tick_less(a: TickEvent, b: TickEvent) -> bool {
+    if a.due_us != b.due_us {
+        a.due_us < b.due_us
+    } else {
+        a.seq < b.seq
+    }
+}
+
+/// Fixed-capacity deterministic tick queue ordered by `(due_us, seq)`.
+@copy
+pub struct TickQueue16 {
+    pub events: [TickEvent; 16],
+    pub len: u32,
+    pub next_seq: u32,
+}
+
+impl TickQueue16 {
+    @no_alloc
+    pub fn new() -> TickQueue16 {
+        let empty = TickEvent { due_us: 0u64, seq: 0u32, task_id: 0u32, tag: 0u32 }
+        TickQueue16 { events: [empty; 16], len: 0u32, next_seq: 0u32 }
+    }
+
+    @no_alloc
+    pub fn is_empty(self) -> bool {
+        self.len == 0u32
+    }
+
+    @no_alloc
+    pub fn try_push(mut self, due_us: u64, task_id: u32, tag: u32) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        let item = TickEvent { due_us, seq: self.next_seq, task_id, tag }
+        self.next_seq = self.next_seq.wrapping_add(1u32)
+        let mut i = self.len
+        self.events[i] = item
+        self.len = self.len + 1u32
+        while i > 0u32 && tick_less(self.events[i], self.events[i - 1u32]) {
+            let tmp = self.events[i - 1u32]
+            self.events[i - 1u32] = self.events[i]
+            self.events[i] = tmp
+            i = i - 1u32
+        }
+        true
+    }
+
+    @no_alloc
+    pub fn next_due_us(self) -> Option<u64> {
+        if self.len == 0u32 {
+            return .None
+        }
+        Some(self.events[0].due_us)
+    }
+
+    @no_alloc
+    pub fn pop_ready(mut self, now_us: u64) -> Option<TickEvent> {
+        if self.len == 0u32 || self.events[0].due_us > now_us {
+            return .None
+        }
+        let out = self.events[0]
+        let mut i = 1u32
+        while i < self.len {
+            self.events[i - 1u32] = self.events[i]
+            i = i + 1u32
+        }
+        self.len = self.len - 1u32
+        Some(out)
+    }
+}
+
+@copy
+pub enum FaultKind {
+    None,
+    DropPacket,
+    DelayUs(u32),
+    CrashStop,
+    CorruptByte,
+}
+
+@copy
+pub struct FaultRule {
+    pub at_tick: u64,
+    pub target_id: u32,
+    pub kind: FaultKind,
+}
+
+@copy
+pub struct FaultSchedule16 {
+    pub rules: [FaultRule; 16],
+    pub len: u32,
+}
+
+impl FaultSchedule16 {
+    @no_alloc
+    pub fn new() -> FaultSchedule16 {
+        let empty = FaultRule { at_tick: 0u64, target_id: 0u32, kind: .None }
+        FaultSchedule16 { rules: [empty; 16], len: 0u32 }
+    }
+
+    @no_alloc
+    pub fn try_add(mut self, at_tick: u64, target_id: u32, kind: FaultKind) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        self.rules[self.len] = FaultRule { at_tick, target_id, kind }
+        self.len = self.len + 1u32
+        true
+    }
+
+    @no_alloc
+    pub fn fault_at(self, tick: u64, target_id: u32) -> FaultKind {
+        let mut i = 0u32
+        while i < self.len {
+            let r = self.rules[i]
+            if r.at_tick == tick && r.target_id == target_id {
+                return r.kind
+            }
+            i = i + 1u32
+        }
+        .None
+    }
+}
+
+/// FNV-1a 64-bit transcript digest for deterministic simulation replay checks.
+@copy
+pub struct ReplayDigest {
+    pub hash: u64,
+    pub count: u64,
+}
+
+impl ReplayDigest {
+    @no_alloc
+    pub fn new() -> ReplayDigest {
+        ReplayDigest { hash: 0xcbf29ce484222325u64, count: 0u64 }
+    }
+
+    @no_alloc
+    pub fn record_u64(mut self, tag: u32, value: u64) {
+        let mixed = value ^ (tag.to_u64() << 32u32)
+        self.hash = (self.hash ^ mixed).wrapping_mul(0x00000100000001b3u64)
+        self.count = self.count.saturating_add(1u64)
+    }
+}
+
+test "sim clock and seed are deterministic" {
+    let mut clk = SimClock.new(1000u64)
+    assert clk.advance() == 1000u64
+    assert clk.advance() == 2000u64
+    assert clk.tick == 2u64
+    assert clk.deadline_after(500u64) == 2500u64
+
+    let mut a = SimSeed.from_u64(0u64)
+    let mut b = SimSeed.from_u64(0u64)
+    for _ in 0..8 {
+        assert a.next_u64() == b.next_u64()
+    }
+    assert a.chance_permille(1000u32)
+    assert !a.chance_permille(0u32)
+}
+
+test "tick queue orders by due time then insertion seq" {
+    let mut q = TickQueue16.new()
+    assert q.try_push(200u64, 2u32, 10u32)
+    assert q.try_push(100u64, 1u32, 20u32)
+    assert q.try_push(100u64, 3u32, 30u32)
+
+    match q.pop_ready(50u64) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+    let Some(e1) = q.pop_ready(100u64) else { assert false; return }
+    let Some(e2) = q.pop_ready(100u64) else { assert false; return }
+    let Some(e3) = q.pop_ready(200u64) else { assert false; return }
+    assert e1.task_id == 1u32 && e2.task_id == 3u32 && e3.task_id == 2u32
+    assert q.is_empty()
+}
+
+test "fault schedule and replay digest match across identical runs" {
+    let mut faults = FaultSchedule16.new()
+    assert faults.try_add(3u64, 7u32, .DropPacket)
+    assert faults.try_add(5u64, 2u32, .CrashStop)
+    match faults.fault_at(3u64, 7u32) {
+        .DropPacket => { assert true },
+        _ => { assert false },
+    }
+    match faults.fault_at(3u64, 8u32) {
+        .None => { assert true },
+        _ => { assert false },
+    }
+
+    let mut d1 = ReplayDigest.new()
+    let mut d2 = ReplayDigest.new()
+    d1.record_u64(1u32, 42u64)
+    d2.record_u64(1u32, 42u64)
+    d1.record_u64(2u32, 99u64)
+    d2.record_u64(2u32, 99u64)
+    assert d1.hash == d2.hash && d1.count == 2u64
+}

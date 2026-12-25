@@ -1,0 +1,579 @@
+//! Pure-Slime `order_service` domain package (`apps/order_service`).
+//! Ports the order-import decision policy, strict CSV/request-ID validation,
+//! deterministic SHA-256 idempotency comparison, deadline checks, and `@linear`
+//! `Reply` / `Tx` consumption semantics with zero JS or Node.js wrappers.
+
+@copy
+pub struct Order {
+    pub id: u64,
+    pub cents: i64,
+}
+
+@copy
+pub enum Decision {
+    Insert(Order),
+    Unchanged,
+    RejectNegative,
+    ReviewConflict,
+}
+
+@copy
+pub enum ParseField {
+    Record,
+    Id,
+    Cents,
+}
+
+@copy
+pub enum ParseErrorKind {
+    EmptyRecord,
+    MissingComma,
+    ExtraField,
+    InvalidDigit,
+    Overflow,
+}
+
+@copy
+pub struct ParseError {
+    pub record_num: u64,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub field: ParseField,
+    pub kind: ParseErrorKind,
+}
+
+@copy
+pub struct ParsedLineOut {
+    pub id: u64,
+    pub cents: i64,
+    pub err_start: u64,
+    pub err_end: u64,
+    pub err_field: u32,
+    pub err_kind: u32,
+    pub ok: u32,
+    pub _pad: u32,
+}
+
+@copy
+pub struct CheckedAddOut {
+    pub total_cents: i64,
+    pub ok: u32,
+    pub _pad: u32,
+}
+
+@copy
+pub struct ApplySummary {
+    pub inserted: u64,
+    pub unchanged: u64,
+    pub rejected_negative: u64,
+    pub review_conflicts: u64,
+    pub total_cents: i64,
+    pub total_overflowed: u32,
+    pub _pad: u32,
+}
+
+@copy
+pub enum IdempotencyOutcome {
+    Fresh,
+    Replay,
+    Conflict,
+}
+
+@linear
+pub struct Reply {
+    pub req_id: u64,
+    pub status: u32,
+}
+
+impl Reply {
+    @no_alloc
+    pub fn begin(req_id: u64, status: u32) -> Reply {
+        Reply { req_id, status }
+    }
+
+    @no_alloc
+    pub fn respond(take self) -> u32 {
+        let Reply { req_id: _, status } = self
+        status
+    }
+
+    @no_alloc
+    pub fn reject(take self, status: u32) -> u32 {
+        let Reply { req_id: _, status: _ } = self
+        status
+    }
+
+    @no_alloc
+    pub fn cancel(take self) -> u32 {
+        let Reply { req_id: _, status: _ } = self
+        504u32
+    }
+}
+
+@linear
+pub struct Tx {
+    pub seq: u64,
+    pub pending_ops: u32,
+    pub pending_cents: i64,
+    pub overflowed: bool,
+}
+
+impl Tx {
+    @no_alloc
+    pub fn begin(seq: u64) -> Tx {
+        Tx { seq, pending_ops: 0u32, pending_cents: 0i64, overflowed: false }
+    }
+
+    @no_alloc
+    pub fn stage_insert(mut self, cents: i64) -> bool {
+        self.pending_ops = self.pending_ops.saturating_add(1u32)
+        match checked_add_total(self.pending_cents, cents) {
+            .Some(next) => {
+                self.pending_cents = next
+                true
+            },
+            .None => {
+                self.overflowed = true
+                false
+            },
+        }
+    }
+
+    @no_alloc
+    pub fn commit(take self, now_ms: u64, deadline_ms: u64, mut ledger_total: i64) -> Result<u64, u32> {
+        let Tx { seq, pending_ops: _, pending_cents, overflowed } = self
+        if !within_deadline(now_ms, deadline_ms) {
+            return .Err(504u32)
+        }
+        if overflowed {
+            return .Err(422u32)
+        }
+        match checked_add_total(ledger_total, pending_cents) {
+            .Some(next) => {
+                ledger_total = next
+                .Ok(seq)
+            },
+            .None => .Err(422u32),
+        }
+    }
+
+    @no_alloc
+    pub fn rollback(take self) -> u32 {
+        let Tx { seq: _, pending_ops: _, pending_cents: _, overflowed: _ } = self
+        0u32
+    }
+}
+
+@no_alloc
+pub fn decide(row: Order, existing: Option<Order>) -> Decision {
+    if row.cents < 0i64 {
+        return .RejectNegative
+    }
+    match existing {
+        .None => .Insert(row),
+        .Some(old) => {
+            if old.cents == row.cents {
+                .Unchanged
+            } else {
+                .ReviewConflict
+            }
+        },
+    }
+}
+
+@no_alloc
+pub fn decision_code(d: Decision) -> u32 {
+    match d {
+        .Insert(_) => 1u32,
+        .Unchanged => 2u32,
+        .RejectNegative => 3u32,
+        .ReviewConflict => 4u32,
+    }
+}
+
+@no_alloc
+pub fn checked_add_total(total: i64, delta: i64) -> Option<i64> {
+    if delta > 0i64 && total > 9223372036854775807i64 - delta {
+        return .None
+    }
+    if delta < 0i64 && total < -9223372036854775807i64 - 1i64 - delta {
+        return .None
+    }
+    .Some(total + delta)
+}
+
+@no_alloc
+pub fn within_deadline(now_ms: u64, deadline_ms: u64) -> bool {
+    now_ms < deadline_ms
+}
+
+@no_alloc
+pub fn is_valid_req_id(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0usize || n > 64usize {
+        return false
+    }
+    for i in 0usize..n {
+        let b = bytes[i]
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_punct = b == 95u8 || b == 45u8
+        if !(is_digit || is_upper || is_lower || is_punct) {
+            return false
+        }
+    }
+    true
+}
+
+@no_alloc
+pub fn check_idempotency(has_existing: bool, existing_digest: [u8], incoming_digest: [u8]) -> IdempotencyOutcome {
+    if !has_existing {
+        return .Fresh
+    }
+    if existing_digest.len() != 32usize || incoming_digest.len() != 32usize {
+        return .Conflict
+    }
+    let mut diff: u8 = 0u8
+    for i in 0usize..32usize {
+        diff = diff | (existing_digest[i] ^ incoming_digest[i])
+    }
+    if diff == 0u8 {
+        .Replay
+    } else {
+        .Conflict
+    }
+}
+
+@no_alloc
+fn parse_u64_ascii(bytes: [u8], start: usize, end: usize, record_num: u64, base_off: usize, field: ParseField) -> Result<u64, ParseError> {
+    if start >= end {
+        return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field, kind: .EmptyRecord })
+    }
+    let max_u64 = 18446744073709551615u64
+    let mut acc = 0u64
+    for i in start..end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + i + 1usize, field, kind: .InvalidDigit })
+        }
+        let digit = (b - 48u8).to_u64()
+        if acc > (max_u64 - digit) / 10u64 {
+            return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field, kind: .Overflow })
+        }
+        acc = acc * 10u64 + digit
+    }
+    .Ok(acc)
+}
+
+@no_alloc
+fn parse_i64_ascii(bytes: [u8], start: usize, end: usize, record_num: u64, base_off: usize) -> Result<i64, ParseError> {
+    if start >= end {
+        return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .EmptyRecord })
+    }
+    let mut pos = start
+    let mut neg = false
+    if bytes[pos] == 45u8 {
+        neg = true
+        pos += 1usize
+    }
+    if pos >= end {
+        return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .InvalidDigit })
+    }
+    let max_i64 = 9223372036854775807i64
+    let mut acc = 0i64
+    for i in pos..end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + i + 1usize, field: .Cents, kind: .InvalidDigit })
+        }
+        let digit = (b - 48u8).to_i64()
+        if neg {
+            if acc < (-max_i64 - 1i64 + digit) / 10i64 {
+                return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .Overflow })
+            }
+            acc = acc * 10i64 - digit
+        } else {
+            if acc > (max_i64 - digit) / 10i64 {
+                return .Err(ParseError { record_num, byte_start: base_off + start, byte_end: base_off + end, field: .Cents, kind: .Overflow })
+            }
+            acc = acc * 10i64 + digit
+        }
+    }
+    .Ok(acc)
+}
+
+@no_alloc
+pub fn parse_order_line(bytes: [u8], record_num: u64, base_off: usize) -> Result<Order, ParseError> {
+    let mut end = bytes.len()
+    if end > 0usize && bytes[end - 1usize] == 13u8 {
+        end -= 1usize
+    }
+    if end == 0usize {
+        return .Err(ParseError { record_num, byte_start: base_off, byte_end: base_off, field: .Record, kind: .EmptyRecord })
+    }
+    let mut comma = end
+    let mut seen_comma = false
+    for i in 0usize..end {
+        if bytes[i] == 44u8 {
+            if seen_comma {
+                return .Err(ParseError { record_num, byte_start: base_off + i, byte_end: base_off + end, field: .Record, kind: .ExtraField })
+            }
+            comma = i
+            seen_comma = true
+        }
+    }
+    if !seen_comma {
+        return .Err(ParseError { record_num, byte_start: base_off, byte_end: base_off + end, field: .Record, kind: .MissingComma })
+    }
+    let id = parse_u64_ascii(bytes, 0usize, comma, record_num, base_off, .Id)?
+    let cents = parse_i64_ascii(bytes, comma + 1usize, end, record_num, base_off)?
+    .Ok(Order { id, cents })
+}
+
+@no_alloc
+fn parse_field_code(f: ParseField) -> u32 {
+    match f {
+        .Record => 0u32,
+        .Id => 1u32,
+        .Cents => 2u32,
+    }
+}
+
+@no_alloc
+fn parse_error_kind_code(k: ParseErrorKind) -> u32 {
+    match k {
+        .EmptyRecord => 1u32,
+        .MissingComma => 2u32,
+        .ExtraField => 3u32,
+        .InvalidDigit => 4u32,
+        .Overflow => 5u32,
+    }
+}
+
+@no_alloc
+@export("order_service_decide_code")
+pub fn decide_code_ffi(id: u64, cents: i64, has_existing: bool, existing_cents: i64) -> u32 {
+    let row = Order { id, cents }
+    let existing: Option<Order> = if has_existing {
+        .Some(Order { id, cents: existing_cents })
+    } else {
+        .None
+    }
+    decision_code(decide(row, existing))
+}
+
+@no_alloc
+@export("order_service_checked_add")
+pub fn checked_add_ffi(total: i64, delta: i64) -> CheckedAddOut {
+    match checked_add_total(total, delta) {
+        .Some(v) => CheckedAddOut { total_cents: v, ok: 1u32, _pad: 0u32 },
+        .None => CheckedAddOut { total_cents: total, ok: 0u32, _pad: 0u32 },
+    }
+}
+
+@no_alloc
+@export("order_service_within_deadline")
+pub fn within_deadline_ffi(now_ms: u64, deadline_ms: u64) -> u32 {
+    if within_deadline(now_ms, deadline_ms) { 1u32 } else { 0u32 }
+}
+
+@no_alloc
+@export("order_service_valid_req_id")
+pub fn valid_req_id_ffi(bytes: [u8]) -> u32 {
+    if is_valid_req_id(bytes) { 1u32 } else { 0u32 }
+}
+
+@no_alloc
+@export("order_service_check_idempotency")
+pub fn check_idempotency_ffi(has_existing: u32, existing_digest: [u8], incoming_digest: [u8]) -> u32 {
+    match check_idempotency(has_existing != 0u32, existing_digest, incoming_digest) {
+        .Fresh => 0u32,
+        .Replay => 1u32,
+        .Conflict => 2u32,
+    }
+}
+
+@no_alloc
+@export("order_service_apply_row")
+pub fn apply_row_ffi(mut summary: ApplySummary, id: u64, cents: i64, has_existing: u32, existing_cents: i64) -> u32 {
+    let incoming = Order { id, cents }
+    let existing: Option<Order> = if has_existing != 0u32 {
+        .Some(Order { id, cents: existing_cents })
+    } else {
+        .None
+    }
+    let d = decide(incoming, existing)
+    let code = decision_code(d)
+    match d {
+        .Insert(ord) => {
+            summary.inserted = summary.inserted.saturating_add(1u64)
+            if summary.total_overflowed == 0u32 {
+                match checked_add_total(summary.total_cents, ord.cents) {
+                    .Some(v) => {
+                        summary.total_cents = v
+                    },
+                    .None => {
+                        summary.total_overflowed = 1u32
+                    },
+                }
+            }
+        },
+        .Unchanged => {
+            summary.unchanged = summary.unchanged.saturating_add(1u64)
+        },
+        .RejectNegative => {
+            summary.rejected_negative = summary.rejected_negative.saturating_add(1u64)
+        },
+        .ReviewConflict => {
+            summary.review_conflicts = summary.review_conflicts.saturating_add(1u64)
+        },
+    }
+    code
+}
+
+@no_alloc
+@export("order_service_parse_line")
+pub fn parse_line_ffi(bytes: [u8], record_num: u64, line_byte_offset: u64, mut out: ParsedLineOut) -> u32 {
+    match parse_order_line(bytes, record_num, 0usize) {
+        .Ok(ord) => {
+            out.id = ord.id
+            out.cents = ord.cents
+            out.err_start = 0u64
+            out.err_end = 0u64
+            out.err_field = 0u32
+            out.err_kind = 0u32
+            out.ok = 1u32
+            out._pad = 0u32
+            1u32
+        },
+        .Err(err) => {
+            out.id = 0u64
+            out.cents = 0i64
+            out.err_start = line_byte_offset.saturating_add(err.byte_start.to_u64())
+            out.err_end = line_byte_offset.saturating_add(err.byte_end.to_u64())
+            out.err_field = parse_field_code(err.field)
+            out.err_kind = parse_error_kind_code(err.kind)
+            out.ok = 0u32
+            out._pad = 0u32
+            0u32
+        },
+    }
+}
+
+@no_alloc
+@export("order_service_tx_commit_status")
+pub fn tx_commit_status_ffi(seq: u64, pending_cents: i64, now_ms: u64, deadline_ms: u64, ledger_total: i64) -> u32 {
+    let mut tx = Tx.begin(seq)
+    let _ = tx.stage_insert(pending_cents)
+    let mut total = ledger_total
+    match tx.commit(now_ms, deadline_ms, mut total) {
+        .Ok(_) => 200u32,
+        .Err(code) => code,
+    }
+}
+
+test "order policy handles insert, duplicate, conflict, and negative rows" {
+    assert decide(Order { id: 70u64, cents: 500i64 }, .None) == .Insert(Order { id: 70u64, cents: 500i64 })
+    assert decision_code(decide(Order { id: 70u64, cents: 500i64 }, .Some(Order { id: 70u64, cents: 500i64 }))) == 2u32
+    assert decide(Order { id: 70u64, cents: 501i64 }, .Some(Order { id: 70u64, cents: 500i64 })) == .ReviewConflict
+    assert decide(Order { id: 73u64, cents: -50i64 }, .None) == .RejectNegative
+    assert decide(Order { id: 73u64, cents: -1i64 }, .Some(Order { id: 73u64, cents: 10i64 })) == .RejectNegative
+}
+
+test "checked_add_total catches positive and negative i64 overflow" {
+    assert checked_add_total(100i64, 50i64) == .Some(150i64)
+    assert checked_add_total(9223372036854775807i64, 1i64) == .None
+    assert checked_add_total(-9223372036854775807i64 - 1i64, -1i64) == .None
+    assert checked_add_total(9223372036854775807i64, 0i64) == .Some(9223372036854775807i64)
+}
+
+test "csv line parser handles max u64, min i64, CRLF, and rejects overflow" {
+    // "18446744073709551615,9223372036854775807\r"
+    let max_ok = parse_order_line([
+        49u8, 56u8, 52u8, 52u8, 54u8, 55u8, 52u8, 52u8, 48u8, 55u8,
+        51u8, 55u8, 48u8, 57u8, 53u8, 53u8, 49u8, 54u8, 49u8, 53u8,
+        44u8,
+        57u8, 50u8, 50u8, 51u8, 51u8, 55u8, 50u8, 48u8, 51u8, 54u8,
+        56u8, 53u8, 52u8, 55u8, 55u8, 53u8, 56u8, 48u8, 55u8, 13u8,
+    ], 1u64, 0usize)?
+    assert max_ok.id == 18446744073709551615u64
+    assert max_ok.cents == 9223372036854775807i64
+
+    // "1,-9223372036854775808"
+    let min_ok = parse_order_line([
+        49u8, 44u8, 45u8,
+        57u8, 50u8, 50u8, 51u8, 51u8, 55u8, 50u8, 48u8, 51u8, 54u8,
+        56u8, 53u8, 52u8, 55u8, 55u8, 53u8, 56u8, 48u8, 56u8,
+    ], 2u64, 0usize)?
+    assert min_ok.id == 1u64 && min_ok.cents == -9223372036854775807i64 - 1i64
+
+    // "1,-9223372036854775809" -> Overflow
+    match parse_order_line([
+        49u8, 44u8, 45u8,
+        57u8, 50u8, 50u8, 51u8, 51u8, 55u8, 50u8, 48u8, 51u8, 54u8,
+        56u8, 53u8, 52u8, 55u8, 55u8, 53u8, 56u8, 48u8, 57u8,
+    ], 3u64, 0usize) {
+        .Err(err) => { assert err.kind == .Overflow && err.field == .Cents },
+        .Ok(_) => { assert false, "expected i64 underflow error" },
+    }
+
+    // "7,4,1" -> ExtraField
+    match parse_order_line([55u8, 44u8, 52u8, 44u8, 49u8], 4u64, 0usize) {
+        .Err(err) => { assert err.kind == .ExtraField },
+        .Ok(_) => { assert false, "expected extra field error" },
+    }
+}
+
+test "request id and idempotency digest validation" {
+    assert is_valid_req_id([65u8, 95u8, 45u8, 48u8, 122u8])
+    assert !is_valid_req_id([])
+    assert !is_valid_req_id([65u8, 47u8, 66u8])
+
+    let d1 = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+    ]
+    let d2 = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+        25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 99u8,
+    ]
+    assert check_idempotency(false, d1, d2) == .Fresh
+    assert check_idempotency(true, d1, d1) == .Replay
+    assert check_idempotency(true, d1, d2) == .Conflict
+    assert check_idempotency(true, [1u8], [1u8]) == .Conflict
+}
+
+test "linear Reply and Tx enforce commit, rollback, cancel, and deadline semantics" {
+    let r_ok = Reply.begin(1u64, 200u32)
+    assert r_ok.respond() == 200u32
+    let r_err = Reply.begin(2u64, 200u32)
+    assert r_err.reject(409u32) == 409u32
+    let r_cancel = Reply.begin(3u64, 200u32)
+    assert r_cancel.cancel() == 504u32
+
+    let mut total = 100i64
+    let mut tx_ok = Tx.begin(1u64)
+    assert tx_ok.stage_insert(50i64)
+    assert tx_ok.commit(10u64, 100u64, mut total) == .Ok(1u64)
+    assert total == 150i64
+
+    let mut tx_rb = Tx.begin(2u64)
+    assert tx_rb.stage_insert(999i64)
+    assert tx_rb.rollback() == 0u32
+    assert total == 150i64
+
+    let mut tx_late = Tx.begin(3u64)
+    assert tx_late.stage_insert(10i64)
+    assert tx_late.commit(100u64, 100u64, mut total) == .Err(504u32)
+    assert total == 150i64
+
+    let mut tx_ovf = Tx.begin(4u64)
+    assert tx_ovf.stage_insert(9223372036854775807i64)
+    assert tx_ovf.commit(10u64, 100u64, mut total) == .Err(422u32)
+    assert total == 150i64
+}

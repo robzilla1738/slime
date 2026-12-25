@@ -1,0 +1,224 @@
+//! RFC 6455 WebSocket opcode, close-code, frame-header validation, and masking helpers.
+
+pub const CLOSE_NORMAL: u16 = 1000u16
+pub const CLOSE_GOING_AWAY: u16 = 1001u16
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const CLOSE_UNSUPPORTED: u16 = 1003u16
+pub const CLOSE_INVALID_DATA: u16 = 1007u16
+pub const CLOSE_POLICY: u16 = 1008u16
+pub const CLOSE_TOO_BIG: u16 = 1009u16
+pub const CLOSE_INTERNAL: u16 = 1011u16
+
+@copy
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+impl Opcode {
+    @no_alloc
+    pub fn from_wire(v: u8) -> Option<Opcode> {
+        match v {
+            0u8 => Some(.Continuation),
+            1u8 => Some(.Text),
+            2u8 => Some(.Binary),
+            8u8 => Some(.Close),
+            9u8 => Some(.Ping),
+            10u8 => Some(.Pong),
+            _ => .None,
+        }
+    }
+
+    @no_alloc
+    pub fn to_wire(self) -> u8 {
+        match self {
+            .Continuation => 0u8,
+            .Text => 1u8,
+            .Binary => 2u8,
+            .Close => 8u8,
+            .Ping => 9u8,
+            .Pong => 10u8,
+        }
+    }
+
+    @no_alloc
+    pub fn is_control(self) -> bool {
+        match self {
+            .Close => true,
+            .Ping => true,
+            .Pong => true,
+            _ => false,
+        }
+    }
+}
+
+@no_alloc
+pub fn is_valid_close_code(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16) ||
+        (code >= 1007u16 && code <= 1011u16) ||
+        (code >= 3000u16 && code <= 4999u16)
+}
+
+@copy
+pub enum WsFrameError {
+    Truncated,
+    ReservedBits,
+    ReservedOpcode,
+    ControlFragmented,
+    ControlTooLarge,
+    MaskRequired,
+    MaskForbidden,
+    NonCanonicalLength,
+    PayloadTooLarge,
+}
+
+@copy
+pub struct FrameHeader {
+    pub fin: bool,
+    pub opcode: Opcode,
+    pub masked: bool,
+    pub mask_key: [u8; 4],
+    pub payload_len: u64,
+    pub header_len: usize,
+}
+
+@no_alloc
+pub fn parse_frame_header(
+    bytes: [u8],
+    require_masked: bool,
+    forbid_masked: bool,
+    max_payload: u64,
+) -> Result<FrameHeader, WsFrameError> {
+    if bytes.len() < 2usize {
+        return Err(.Truncated)
+    }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    if (b0 & 0x70u8) != 0u8 {
+        return Err(.ReservedBits)
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let Some(opcode) = Opcode.from_wire(b0 & 0x0fu8) else {
+        return Err(.ReservedOpcode)
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if require_masked && !masked {
+        return Err(.MaskRequired)
+    }
+    if forbid_masked && masked {
+        return Err(.MaskForbidden)
+    }
+    let len7 = b1 & 0x7fu8
+    let mut pos = 2usize
+    let payload_len = if len7 <= 125u8 {
+        len7.to_u64()
+    } else if len7 == 126u8 {
+        if bytes.len() < 4usize {
+            return Err(.Truncated)
+        }
+        let n = (bytes[2].to_u64() << 8u32) | bytes[3].to_u64()
+        if n < 126u64 {
+            return Err(.NonCanonicalLength)
+        }
+        pos = 4usize
+        n
+    } else {
+        if bytes.len() < 10usize {
+            return Err(.Truncated)
+        }
+        if (bytes[2] & 0x80u8) != 0u8 {
+            return Err(.NonCanonicalLength)
+        }
+        let n = (bytes[2].to_u64() << 56u32) |
+            (bytes[3].to_u64() << 48u32) |
+            (bytes[4].to_u64() << 40u32) |
+            (bytes[5].to_u64() << 32u32) |
+            (bytes[6].to_u64() << 24u32) |
+            (bytes[7].to_u64() << 16u32) |
+            (bytes[8].to_u64() << 8u32) |
+            bytes[9].to_u64()
+        if n <= 65535u64 {
+            return Err(.NonCanonicalLength)
+        }
+        pos = 10usize
+        n
+    }
+    if opcode.is_control() {
+        if !fin {
+            return Err(.ControlFragmented)
+        }
+        if payload_len > 125u64 {
+            return Err(.ControlTooLarge)
+        }
+    }
+    if payload_len > max_payload {
+        return Err(.PayloadTooLarge)
+    }
+    let mut mask_key = [0u8; 4]
+    if masked {
+        if bytes.len() < pos + 4usize {
+            return Err(.Truncated)
+        }
+        mask_key[0] = bytes[pos]
+        mask_key[1] = bytes[pos + 1usize]
+        mask_key[2] = bytes[pos + 2usize]
+        mask_key[3] = bytes[pos + 3usize]
+        pos = pos + 4usize
+    }
+    Ok(FrameHeader { fin, opcode, masked, mask_key, payload_len, header_len: pos })
+}
+
+/// Applies RFC 6455 XOR masking/unmasking in place starting at stream `offset`.
+@no_alloc
+pub fn apply_mask(mut data: [u8], mask_key: [u8; 4], offset: usize) {
+    for i in 0usize..data.len() {
+        data[i] = data[i] ^ mask_key[(offset + i) & 3usize]
+    }
+}
+
+test "ws opcode and close code validation" {
+    let Some(op) = Opcode.from_wire(9u8) else { assert false; return }
+    assert op.to_wire() == 9u8 && op.is_control()
+    match Opcode.from_wire(3u8) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+    assert is_valid_close_code(CLOSE_NORMAL)
+    assert is_valid_close_code(4000u16)
+    assert !is_valid_close_code(1005u16)
+    assert !is_valid_close_code(1006u16)
+}
+
+test "ws header parsing rejects protocol violations and masks round-trip" {
+    // FIN + Text, masked, len=3, mask=[1,2,3,4]
+    let hdr = [0x81u8, 0x83u8, 1u8, 2u8, 3u8, 4u8]
+    let parsed = parse_frame_header(hdr, true, false, 1024u64)?
+    assert parsed.fin && parsed.masked && parsed.payload_len == 3u64 && parsed.header_len == 6usize
+
+    // Fragmented ping rejected.
+    match parse_frame_header([0x09u8, 0x00u8], false, false, 1024u64) {
+        Err(.ControlFragmented) => { assert true },
+        _ => { assert false },
+    }
+    // Non-canonical 16-bit length (100 encoded as 126) rejected.
+    match parse_frame_header([0x82u8, 126u8, 0u8, 100u8], false, false, 1024u64) {
+        Err(.NonCanonicalLength) => { assert true },
+        _ => { assert false },
+    }
+    // Mask required check.
+    match parse_frame_header([0x81u8, 0x02u8], true, false, 1024u64) {
+        Err(.MaskRequired) => { assert true },
+        _ => { assert false },
+    }
+
+    let mut payload = [104u8, 105u8, 33u8]
+    let key = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    apply_mask(mut payload, key, 0usize)
+    assert payload[0] != 104u8
+    apply_mask(mut payload, key, 0usize)
+    assert payload[0] == 104u8 && payload[1] == 105u8 && payload[2] == 33u8
+}

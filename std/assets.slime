@@ -1,0 +1,214 @@
+//! Asset magic-byte sniffer (PNG, WAV, GLB/GLTF, TTF) and bounds-checked validators.
+
+pub const MAX_TEXTURE_DIM: u32 = 8192u32
+pub const MAX_ASSET_BYTES: u64 = 67108864u64
+
+@copy
+pub enum AssetKind {
+    Unknown,
+    Png,
+    Wav,
+    Gltf,
+    Ttf,
+}
+
+@copy
+pub enum AssetError {
+    Empty,
+    TooLarge,
+    InvalidMagic,
+    InvalidDimensions,
+    TruncatedHeader,
+    SizeOverflow,
+}
+
+@no_alloc
+fn read_u32_be(src: [u8], pos: usize) -> u32 {
+    (src[pos].to_u32() << 24u32) |
+        (src[pos + 1usize].to_u32() << 16u32) |
+        (src[pos + 2usize].to_u32() << 8u32) |
+        src[pos + 3usize].to_u32()
+}
+
+@no_alloc
+fn read_u32_le(src: [u8], pos: usize) -> u32 {
+    src[pos].to_u32() |
+        (src[pos + 1usize].to_u32() << 8u32) |
+        (src[pos + 2usize].to_u32() << 16u32) |
+        (src[pos + 3usize].to_u32() << 24u32)
+}
+
+@no_alloc
+pub fn sniff_magic(bytes: [u8]) -> AssetKind {
+    let n = bytes.len()
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if n >= 8usize &&
+        bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8 &&
+        bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8
+    {
+        return .Png
+    }
+    // WAV: "RIFF" <len> "WAVE"
+    if n >= 12usize &&
+        bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 &&
+        bytes[8] == 87u8 && bytes[9] == 65u8 && bytes[10] == 86u8 && bytes[11] == 69u8
+    {
+        return .Wav
+    }
+    // GLB (binary glTF): "glTF"
+    if n >= 4usize &&
+        bytes[0] == 103u8 && bytes[1] == 108u8 && bytes[2] == 84u8 && bytes[3] == 70u8
+    {
+        return .Gltf
+    }
+    // TrueType font: 0x00010000 or "true"
+    if n >= 4usize {
+        let is_sfnt = bytes[0] == 0u8 && bytes[1] == 1u8 && bytes[2] == 0u8 && bytes[3] == 0u8
+        let is_true = bytes[0] == 116u8 && bytes[1] == 114u8 && bytes[2] == 117u8 && bytes[3] == 101u8
+        if is_sfnt || is_true {
+            return .Ttf
+        }
+    }
+    .Unknown
+}
+
+@no_alloc
+pub fn validate_asset_size(byte_len: u64, max_bytes: u64) -> Result<(), AssetError> {
+    if byte_len == 0u64 {
+        return Err(.Empty)
+    }
+    if byte_len > max_bytes {
+        return Err(.TooLarge)
+    }
+    Ok(())
+}
+
+/// Validates non-zero image dimensions and overflow-safe decoded byte footprint.
+@no_alloc
+pub fn validate_image_dims(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    bytes_per_pixel: u32,
+    max_decoded_bytes: u64,
+) -> Result<u64, AssetError> {
+    if width == 0u32 || height == 0u32 || bytes_per_pixel == 0u32 {
+        return Err(.InvalidDimensions)
+    }
+    if width > max_dim || height > max_dim {
+        return Err(.InvalidDimensions)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let bpp = bytes_per_pixel.to_u64()
+    if w > max_decoded_bytes / h {
+        return Err(.SizeOverflow)
+    }
+    let pixels = w * h
+    if pixels > max_decoded_bytes / bpp {
+        return Err(.SizeOverflow)
+    }
+    Ok(pixels * bpp)
+}
+
+@no_alloc
+pub fn parse_png_dims(bytes: [u8]) -> Result<(u32, u32), AssetError> {
+    match sniff_magic(bytes) {
+        .Png => {},
+        _ => return Err(.InvalidMagic),
+    }
+    if bytes.len() < 24usize {
+        return Err(.TruncatedHeader)
+    }
+    // IHDR chunk length must be 13 and tag must be "IHDR" at bytes 12..16.
+    if read_u32_be(bytes, 8usize) != 13u32 ||
+        bytes[12] != 73u8 || bytes[13] != 72u8 || bytes[14] != 68u8 || bytes[15] != 82u8
+    {
+        return Err(.InvalidMagic)
+    }
+    let w = read_u32_be(bytes, 16usize)
+    let h = read_u32_be(bytes, 20usize)
+    let _ = validate_image_dims(w, h, MAX_TEXTURE_DIM, 4u32, MAX_ASSET_BYTES)?
+    Ok((w, h))
+}
+
+@no_alloc
+pub fn validate_glb_header(bytes: [u8]) -> Result<u32, AssetError> {
+    match sniff_magic(bytes) {
+        .Gltf => {},
+        _ => return Err(.InvalidMagic),
+    }
+    if bytes.len() < 12usize {
+        return Err(.TruncatedHeader)
+    }
+    let version = read_u32_le(bytes, 4usize)
+    if version != 2u32 {
+        return Err(.InvalidMagic)
+    }
+    let declared_len = read_u32_le(bytes, 8usize)
+    if declared_len < 12u32 || declared_len.to_usize() > bytes.len() {
+        return Err(.TruncatedHeader)
+    }
+    Ok(declared_len)
+}
+
+/// Rejects absolute paths, backslashes, NUL bytes, and parent (`..`) traversal segments.
+@no_alloc
+pub fn is_safe_asset_path(path: [u8]) -> bool {
+    if path.len() == 0usize || path[0] == 47u8 {
+        return false
+    }
+    let mut seg_start = 0usize
+    for i in 0usize..path.len() {
+        let b = path[i]
+        if b == 0u8 || b == 92u8 {
+            return false
+        }
+        if b == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 2usize && path[seg_start] == 46u8 && path[seg_start + 1usize] == 46u8 {
+                return false
+            }
+            seg_start = i + 1usize
+        }
+    }
+    let tail_len = path.len() - seg_start
+    !(tail_len == 2usize && path[seg_start] == 46u8 && path[seg_start + 1usize] == 46u8)
+}
+
+test "asset sniffer recognizes png wav gltf and ttf" {
+    let png = [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 32u8,
+    ]
+    match sniff_magic(png) { .Png => { assert true }, _ => { assert false } }
+    let (w, h) = parse_png_dims(png)?
+    assert w == 16u32 && h == 32u32
+
+    let wav = [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8]
+    match sniff_magic(wav) { .Wav => { assert true }, _ => { assert false } }
+
+    let glb = [103u8, 108u8, 84u8, 70u8, 2u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8]
+    match sniff_magic(glb) { .Gltf => { assert true }, _ => { assert false } }
+    assert validate_glb_header(glb)? == 12u32
+
+    let ttf = [0u8, 1u8, 0u8, 0u8]
+    match sniff_magic(ttf) { .Ttf => { assert true }, _ => { assert false } }
+}
+
+test "asset validators reject oversize dims and traversal paths" {
+    match validate_asset_size(0u64, 1024u64) { Err(.Empty) => { assert true }, _ => { assert false } }
+    match validate_asset_size(2048u64, 1024u64) { Err(.TooLarge) => { assert true }, _ => { assert false } }
+    match validate_image_dims(0u32, 16u32, 8192u32, 4u32, 65536u64) {
+        Err(.InvalidDimensions) => { assert true },
+        _ => { assert false },
+    }
+    match validate_image_dims(4096u32, 4096u32, 8192u32, 4u32, 1024u64) {
+        Err(.SizeOverflow) => { assert true },
+        _ => { assert false },
+    }
+    assert is_safe_asset_path([116u8, 101u8, 120u8, 47u8, 97u8, 46u8, 112u8, 110u8, 103u8])
+    assert !is_safe_asset_path([46u8, 46u8, 47u8, 97u8])
+    assert !is_safe_asset_path([47u8, 101u8, 116u8, 99u8])
+}

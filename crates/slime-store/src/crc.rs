@@ -42,8 +42,8 @@ pub fn crc32c(data: &[u8]) -> u32 {
 /// Incrementally updates a CRC32C checksum with `data`.
 pub fn crc32c_update(seed: u32, data: &[u8]) -> u32 {
     let mut crc = !seed;
-    let (chunks, rem) = data.as_chunks::<8>();
-    for chunk in chunks {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
         let d0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
         let d1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
         crc = TABLES[7][(d0 & 0xff) as usize]
@@ -55,7 +55,7 @@ pub fn crc32c_update(seed: u32, data: &[u8]) -> u32 {
             ^ TABLES[1][((d1 >> 16) & 0xff) as usize]
             ^ TABLES[0][(d1 >> 24) as usize];
     }
-    for &b in rem {
+    for &b in chunks.remainder() {
         crc = TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
