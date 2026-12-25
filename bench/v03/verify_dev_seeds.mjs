@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseTrialsJsonl } from "../summarize_run.mjs";
 import { verifyContractManifest } from "./evaluate.mjs";
+import { verifyProtocolManifest } from "./protocol.mjs";
 
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -49,17 +50,22 @@ export function developmentSeedPolicy() {
 export function auditRun(dir, policy) {
   const manifest = read(path.join(dir, "manifest.json"));
   assert.ok(["dev_scratch", "clean_verified"].includes(manifest.run_class));
-  assert.equal(manifest.contract_revision, policy.revision);
-  assert.ok([3, 4].includes(manifest.schema_version), "unsupported trial schema");
+  assert.ok([3, 4, 5].includes(manifest.schema_version), "unsupported trial schema");
+  if (manifest.schema_version === 5) {
+    verifyProtocolManifest(manifest);
+    assert.equal(manifest.base_contract_revision, policy.revision);
+  } else {
+    assert.equal(manifest.contract_revision, policy.revision);
+  }
   const raw = fs.readFileSync(path.join(dir, "trials.jsonl"));
-  if (manifest.schema_version === 4) {
+  if (manifest.schema_version >= 4) {
     assert.equal(createHash("sha256").update(raw).digest("hex"), manifest.trials_sha256);
   }
   const trials = parseTrialsJsonl(raw.toString("utf8"));
   assert.ok(trials.length > 0, "empty trials");
   for (const row of trials) {
     assert.equal(row.run_id, manifest.run_id);
-    assert.equal(row.contract_revision, policy.revision);
+    assert.equal(row.contract_revision, manifest.contract_revision);
     policy.check(row);
   }
   const probes = manifest.invocations.filter(i => i.kind === "verify_handles");

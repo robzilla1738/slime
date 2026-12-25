@@ -21,13 +21,17 @@ function sha256File(p) {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-// Pre-freeze W7 strata amendment. Prior candidate manifest SHA-256 was
-// df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a.
-// Fresh baselines are required. The fixture generator must never rewrite this pin.
+// Pre-freeze W7 strata amendment. Keep the prior v0.3-contract-2 manifest digest
+// strictly for read-only replay of archived schema 4 runs.
+// Fresh baselines are required. The fixture generator must never rewrite these pins.
+export const historicalManifestSha256 =
+  "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a";
+export const historicalW7ContractSha256 =
+  "ac0de5b1e55c14890f307647d515dc82352c861a8a526305ebd05e2b82f892b9";
 export const registeredManifestSha256 =
   "dc68c860b443050519250cce6cc35c7279a1f534407a466b99c7821b8b9c1c0e";
 
-export function parseRegisteredManifest(bytes) {
+export function parseRegisteredManifest(bytes, { allowedManifestSha256 = [registeredManifestSha256] } = {}) {
   const manifest = JSON.parse(bytes);
   for (const id of ["W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8", "W9", "W10"]) {
     if (!manifest.contracts?.[id]) {
@@ -42,7 +46,7 @@ export function parseRegisteredManifest(bytes) {
   // Reject changes to the protocol, fixture identities or re-generated file
   // digests before trusting any manifest-supplied paths.
   const actual = crypto.createHash("sha256").update(bytes).digest("hex");
-  if (actual !== registeredManifestSha256) {
+  if (!allowedManifestSha256.includes(actual)) {
     throw new EvaluationError("CONTRACT_TAMPERED",
       `manifest differs from the registered v0.3-contract-2 bytes (got ${actual})`);
   }

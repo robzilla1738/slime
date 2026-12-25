@@ -421,10 +421,16 @@ export function collectHostEnvironment(repoRoot) {
       ),
     ),
     cpu_governor: governor,
-    allocator: {
-      slime_native: "glibc malloc/free via LLVM extern @malloc/@free",
-      rust_native: "Rust std::alloc::System (glibc malloc/free)",
-    },
+    allocator:
+      os.platform() === "darwin"
+        ? {
+            slime_native: "libSystem malloc/free via LLVM extern @malloc/@free",
+            rust_native: "Rust std::alloc::System (libSystem malloc/free)",
+          }
+        : {
+            slime_native: "glibc malloc/free via LLVM extern @malloc/@free",
+            rust_native: "Rust std::alloc::System (glibc malloc/free)",
+          },
     toolchains: {
       rustc: tryExec("rustc", ["--version"], repoRoot),
       cargo: tryExec("cargo", ["--version"], repoRoot),
@@ -437,10 +443,19 @@ export function collectHostEnvironment(repoRoot) {
       cargo_lock_sha256: cargoLockSha,
     },
     unavailable_on_host: {
-      blood: "not installed on host",
-      physical_gpu: "headless KVM (no /dev/dri)",
-      display_120hz: "headless KVM (no physical display)",
-      audio_dac: "headless KVM (no /dev/snd)",
+      blood: tryExec("blood", ["--version"], repoRoot) ? null : "not installed on host",
+      physical_gpu:
+        os.platform() === "linux"
+          ? (fs.existsSync("/dev/dri") ? null : "headless Linux (no /dev/dri)")
+          : "verify separately on non-Linux host",
+      display_120hz:
+        os.platform() === "linux"
+          ? (process.env.DISPLAY ? "verify physical refresh rate separately" : "headless Linux (no physical display)")
+          : "verify separately on non-Linux host",
+      audio_dac:
+        os.platform() === "linux"
+          ? (fs.existsSync("/dev/snd") ? null : "headless Linux (no /dev/snd)")
+          : "verify separately on non-Linux host",
       human_study: "no human developer study conducted",
     },
   };

@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRegisteredManifest } from "./v03/evaluate.mjs";
+import { historicalManifestSha256, parseRegisteredManifest, registeredManifestSha256 } from "./v03/evaluate.mjs";
 import { parseTrialsJsonl, summarizeRunData } from "./summarize_run.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
@@ -58,7 +58,9 @@ function checkRun(dir) {
   assert.deepEqual(m.toolchains, m.host.toolchains);
   const contracts = git("show", harness.git_rev + ":bench/v03/contracts/manifest.json");
   assert.equal(m.contract_manifest_sha256, sha(contracts));
-  const registered = parseRegisteredManifest(contracts);
+  const registered = parseRegisteredManifest(contracts, {
+    allowedManifestSha256: [registeredManifestSha256, historicalManifestSha256],
+  });
   assert.equal(m.contract_revision, registered.contract_revision);
   assert.deepEqual(m.contracts, registered.contracts);
   for (const contract of [...Object.values(registered.contracts), ...Object.values(registered.public_dev_fixtures)]) {

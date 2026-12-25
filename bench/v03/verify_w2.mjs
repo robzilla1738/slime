@@ -9,7 +9,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseTrialsJsonl, summarizeRunData } from "../summarize_run.mjs";
 import { dspLog, parseDspAudit } from "../lib/dsp_audit.mjs";
 import { sha256File } from "../lib/provenance.mjs";
-import { registeredManifestSha256, verifyContractManifest } from "./evaluate.mjs";
+import {
+  historicalManifestSha256,
+  historicalW7ContractSha256,
+  registeredManifestSha256,
+  verifyContractManifest,
+} from "./evaluate.mjs";
 import { oracleW2StableFilter } from "./oracles/oracles.mjs";
 
 export function verifyFilterCoverage(w2, manifest, summary) {
@@ -78,13 +83,25 @@ export function readVerifiedRun(dir) {
     for (const name of ["harness_v03_w2", "harness_v03_w3", "harness_v03_w4"]) {
       assert.equal(sha256File(path.join(directory, name)), manifest.kernel_executables[name], name);
     }
+    assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
+    assert.deepEqual(manifest.contracts, registration.contracts);
   } else {
     assert.equal(manifest.schema_version, 4);
     assert.equal(manifest.contract_revision, registration.contract_revision);
     assert.equal(manifest.protocol_id, undefined);
+    // Archived schema 4 runs may match either the active manifest pin or the
+    // exact pre-W7-amendment v0.3-contract-2 pin. Never accept other digests.
+    if (manifest.contract_manifest_sha256 === historicalManifestSha256) {
+      const expectedContracts = {
+        ...registration.contracts,
+        W7: { ...registration.contracts.W7, sha256: historicalW7ContractSha256 },
+      };
+      assert.deepEqual(manifest.contracts, expectedContracts, "historical schema 4 contracts mismatch");
+    } else {
+      assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
+      assert.deepEqual(manifest.contracts, registration.contracts);
+    }
   }
-  assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
-  assert.deepEqual(manifest.contracts, registration.contracts);
   assert.ok(["v03", "all"].includes(manifest.suite));
   assert.ok(Number.isSafeInteger(manifest.config.blocks_requested) && manifest.config.blocks_requested >= 2);
   assert.ok(Number.isSafeInteger(manifest.config.warm_process_reps) && manifest.config.warm_process_reps >= 0);

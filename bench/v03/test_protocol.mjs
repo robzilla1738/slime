@@ -1,10 +1,16 @@
 // Exercise registration and correction on synthetic times. No performance trial.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { parseDspAudit } from "../lib/dsp_audit.mjs";
 import { balancedBlockOrder, blockCycleLength, bootstrapPairedRatioCI } from "../lib/stats.mjs";
 import { summarizeRunData } from "../summarize_run.mjs";
-import { correctPrimaryFamily, protocol, protocolSha256 } from "./protocol.mjs";
+import { historicalManifestSha256, historicalW7ContractSha256, verifyContractManifest } from "./evaluate.mjs";
+import { correctPrimaryFamily, kernelHypotheses, protocol, protocolSha256 } from "./protocol.mjs";
+import { auditRun, developmentSeedPolicy } from "./verify_dev_seeds.mjs";
+import { readVerifiedRun } from "./verify_w2.mjs";
 
 const manifest = {
   schema_version: 5, contract_revision: protocol.id, base_contract_revision: "v0.3-contract-2",
@@ -83,3 +89,100 @@ assert.equal(parseDspAudit(complete)["64f"].p999_ns, 43000);
 assert.throws(() => parseDspAudit(complete.replace("50000", "1333334")), /invalid DSP tail/);
 assert.throws(() => parseDspAudit(complete.replace("host_allocations=0", "host_allocations=1")), /allocating/);
 assert.throws(() => parseDspAudit(complete.replace("underruns=0", "underruns=1")), /invalid DSP gate/);
+
+// Schema 5 verify_dev_seeds audit and schema 4/5 manifest pin enforcement.
+const tmpAudit = mkdtempSync(path.join(os.tmpdir(), "slime-audit-s5-"));
+try {
+  const repoRoot = path.resolve(new URL("../../", import.meta.url).pathname);
+  const registration = verifyContractManifest(repoRoot);
+  const sampleRow = {
+    contract_revision: protocol.id, run_id: "s5-dev-1", host_id: "test",
+    workload_id: "W3_particles", phase: "update_only", stratum: "n=100000_ticks=40",
+    seed: 1234567, block_idx: 0, permutation_idx: 0, perm_idx: 0,
+    order_perm: ["slime_soa", "rust_aos", "rust_vec_soa", "rust_scalar_soa"],
+    pos_in_block: 0, variant: "slime_soa", process_mode: "cold_process",
+    checksum: "1", elapsed_ns: 100, exit_code: 0, status: "ok",
+    peak_rss_kb: 2, peak_rss_bytes: 2048,
+  };
+  const trialsText = JSON.stringify(sampleRow) + "\n";
+  const trialsPath = path.join(tmpAudit, "trials.jsonl");
+  writeFileSync(trialsPath, trialsText);
+  const s5Manifest = {
+    schema_version: 5,
+    protocol_id: protocol.id,
+    protocol_sha256: protocolSha256,
+    contract_revision: protocol.id,
+    base_contract_revision: "v0.3-contract-2",
+    contract_manifest_sha256: protocol.inputs_sha256,
+    contracts: registration.contracts,
+    trials_sha256: createHash("sha256").update(trialsText).digest("hex"),
+    run_id: "s5-dev-1",
+    run_class: "dev_scratch",
+    input_class: "public_development",
+    suite: "v03",
+    publishable: false,
+    config: { blocks_requested: 2, warm_process_reps: 0, bootstrap_resamples: 97 },
+    host: { host_id: "test" },
+    invocations: [],
+  };
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify(s5Manifest));
+  const policy = developmentSeedPolicy();
+  assert.deepEqual(auditRun(tmpAudit, policy), { run_id: "s5-dev-1", schema: 5, trials: 1, probes: 0 });
+  // Tampered protocol digest must fail schema 5 dev seed audit.
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify({ ...s5Manifest, protocol_sha256: "0".repeat(64) }));
+  assert.throws(() => auditRun(tmpAudit, policy), /protocol changed|ERR_ASSERTION/);
+  // Tampered trials digest must fail schema 5 dev seed audit.
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify({ ...s5Manifest, trials_sha256: "0".repeat(64) }));
+  assert.throws(() => auditRun(tmpAudit, policy), /ERR_ASSERTION/);
+  // Retired seed must fail schema 5 dev seed audit.
+  const badRow = JSON.stringify({ ...sampleRow, seed: registration.evaluation.retired_public_seeds[0] }) + "\n";
+  writeFileSync(trialsPath, badRow);
+  writeFileSync(path.join(tmpAudit, "manifest.json"),
+    JSON.stringify({ ...s5Manifest, trials_sha256: createHash("sha256").update(badRow).digest("hex") }));
+  assert.throws(() => auditRun(tmpAudit, policy), /evaluation seed in development run/);
+
+  // Schema 4 historical manifest pin accepts only the exact historical W7 digest.
+  const s4Bad = {
+    schema_version: 4, contract_revision: "v0.3-contract-2",
+    contract_manifest_sha256: "f".repeat(64), contracts: registration.contracts,
+    suite: "v03", config: { blocks_requested: 2, warm_process_reps: 0 },
+  };
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify(s4Bad));
+  assert.throws(() => readVerifiedRun(tmpAudit), /ERR_ASSERTION/);
+  const s4BadW7 = {
+    ...s4Bad, contract_manifest_sha256: historicalManifestSha256,
+    contracts: { ...registration.contracts, W7: { ...registration.contracts.W7, sha256: "0".repeat(64) } },
+  };
+  assert.notEqual(historicalW7ContractSha256, "0".repeat(64));
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify(s4BadW7));
+  assert.throws(() => readVerifiedRun(tmpAudit), /historical schema 4 contracts mismatch/);
+} finally {
+  rmSync(tmpAudit, { recursive: true, force: true });
+}
+
+// Verify 23-slot Holm behavior when a measured slot has p = 1 and W7 uses margin 0.30.
+const syntheticSlots = [
+  ...Array.from({ length: 11 }, (_, i) => ({
+    id: `m${i}`, margin: 0.1, status: "measured",
+    stats: { p_value_raw: 1 / 10001, exceedances: 0, p_denominator: 10001 },
+  })),
+  {
+    id: "m_tie_one", margin: 0.1, status: "measured",
+    stats: { p_value_raw: 1, exceedances: 10000, p_denominator: 10001 },
+  },
+  ...Array.from({ length: 11 }, (_, i) => ({
+    id: `u${i}`, margin: i === 6 || i === 7 ? 0.3 : 0.1, status: "unavailable",
+  })),
+];
+const corrected23 = correctPrimaryFamily(syntheticSlots);
+assert.equal(corrected23.length, 23);
+assert.equal(corrected23[0].p_value_holm, 23 / 10001);
+assert.equal(corrected23[0].rejected, true);
+assert.equal(corrected23[11].rejected, false);
+assert.equal(corrected23[11].p_value_holm, 1);
+assert.equal(corrected23[12].rejected, null);
+assert.equal(corrected23[12].p_value_raw, null);
+assert.equal(corrected23[18].margin, 0.3);
+// Ensure W7 external slots generated by kernelHypotheses carry margin 0.30.
+assert.equal(protocol.external_margin_overrides.W7, 0.3);
+console.log("schema 5 audit, historical pin enforcement, and 23-slot Holm edge controls passed");

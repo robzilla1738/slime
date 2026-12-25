@@ -7,6 +7,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   bootstrapPairedRatioCI,
   balancedBlockOrder,
@@ -336,7 +337,7 @@ export function summarizeRunDir(runDir, { outPath = null, resamples = null } = {
 }
 
 // CLI entry point
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
   let runDir = null;
   let outPath = null;
