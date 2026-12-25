@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::emit::{CodegenError, CodegenOptions, Target, TrapMode};
@@ -13,12 +14,15 @@ pub struct CompileArtifact {
     pub debug_harness: Option<PathBuf>,
 }
 
+static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), nanos));
+    let seq = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{}_{}_{}_{}", prefix, std::process::id(), nanos, seq));
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -343,4 +347,27 @@ pub fn link_c_entries(ir: &str, source: &str) -> Result<String, CodegenError> {
     })();
     let _ = fs::remove_dir_all(tmp);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_temp_dir;
+    use std::collections::HashSet;
+    use std::fs;
+    use std::thread;
+
+    #[test]
+    fn unique_temp_dir_never_collides_across_threads() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| thread::spawn(|| (0..32).map(|_| unique_temp_dir("slime_drv_test")).collect::<Vec<_>>()))
+            .collect();
+        let mut seen = HashSet::new();
+        for h in handles {
+            for dir in h.join().expect("thread finished") {
+                assert!(seen.insert(dir.clone()), "collision on {}", dir.display());
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        assert_eq!(seen.len(), 256);
+    }
 }
