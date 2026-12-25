@@ -32,7 +32,17 @@ try {
 
     const symText = readFileSync(join(out, "scan.wasm.sym"), "utf8");
     const specNames = (report.specializations ?? []).map(s => `${s.template ?? ""} ${s.symbol ?? ""}`).join("\n");
-    const forbidden = /\b(collections|csv|slime_stream|filesystem|scheduler|webgpu|sqlite|http|audio|physics2d|color|ui)\b|__pkg_(?!json__)/i;
+    const forbidden = /(?:^|[^a-z0-9])(collections|csv|slime_streams?|filesystem|scheduler|webgpu|sqlite|http|audio|physics2d|color|ui)(?:[^a-z0-9]|$)|__pkg_(?!json__)/i;
+    if (profile === "debug") {
+      for (const sample of [
+        "slime_filesystem_open", "slime_streams_read", "slime_stream_open", "rt_http_get",
+        "slime_scheduler_spawn", "rt_sqlite_open", "std_collections_push", "slime_webgpu_draw",
+        "slime_ui_draw", "__pkg_csv__parse", "____pkg_csv__parse_mono_0",
+      ]) assert.match(sample, forbidden, `forbidden pattern missed ${sample}`);
+      for (const allowed of ["build", "uint", "count_events", "__pkg_json__feed_json_chunk", "____pkg_json__feed_json_chunk_mono_1"]) {
+        assert.doesNotMatch(allowed, forbidden, `forbidden pattern false-matched ${allowed}`);
+      }
+    }
     assert.doesNotMatch(symText, forbidden, `unexpected symbol in ${profile} scan.wasm.sym`);
     assert.doesNotMatch(specNames, forbidden, `unexpected specialization in ${profile}`);
 
