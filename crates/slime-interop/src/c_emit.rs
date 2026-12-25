@@ -452,6 +452,7 @@ fn c_reserved(name: &str) -> bool {
             "NULL" | "offsetof" | "size_t" | "ptrdiff_t" | "max_align_t" | "wchar_t"
             | "SIZE_MAX" | "PTRDIFF_MIN" | "PTRDIFF_MAX" | "INTPTR_MIN" | "INTPTR_MAX"
             | "UINTPTR_MAX" | "INTMAX_MIN" | "INTMAX_MAX" | "UINTMAX_MAX"
+            | "INTMAX_C" | "UINTMAX_C"
             | "WCHAR_MIN" | "WCHAR_MAX" | "WINT_MIN" | "WINT_MAX"
             | "SIG_ATOMIC_MIN" | "SIG_ATOMIC_MAX")
         || name.contains("__")
