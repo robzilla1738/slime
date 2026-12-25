@@ -1,0 +1,10 @@
+{
+  "schema": "w9-run-receipt-1",
+  "platform": "offline_web",
+  "cases": 6,
+  "selections": 14,
+  "app_sha256": "61f7a6afb63824988d086718f849178f405056025a14a20973bdb16f42487ad6",
+  "observations_sha256": "9a3a88c1e5d407c4568121e045019afaa1f4e2584ba602078479cd9b1cb18bdd",
+  "hidden_manifest_sha256": "a708105735cbe2e511927907703b9d1668912dc7cb510e69932797921a9ed68f",
+  "public_pin_sha256": "442fb1cd9df267eb3f0172a35253abaa72b088f44f74ffb047b01c0498e1f90a"
+}

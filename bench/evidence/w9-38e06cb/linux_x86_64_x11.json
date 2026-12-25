@@ -1,0 +1,10 @@
+{
+  "schema": "w9-run-receipt-1",
+  "platform": "linux_x86_64_x11",
+  "cases": 6,
+  "selections": 14,
+  "app_sha256": "86f52ccd4ca2010ba7eaaf7566d2ebee49a7b04ab76468b1b2514490993b729e",
+  "observations_sha256": "703f402ecdf0da55cb0102ede7f7fd7e5232b003374930dc95e8aeb1fba73bf2",
+  "hidden_manifest_sha256": "a708105735cbe2e511927907703b9d1668912dc7cb510e69932797921a9ed68f",
+  "public_pin_sha256": "442fb1cd9df267eb3f0172a35253abaa72b088f44f74ffb047b01c0498e1f90a"
+}
