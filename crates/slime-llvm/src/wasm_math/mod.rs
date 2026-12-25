@@ -2,35 +2,31 @@
 use std::{
     fs,
     io::{self, Write},
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
 };
 
-pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
+pub fn prepare(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
     let needs = |name: &str| ir.contains(&format!("call float @__slime_{name}f("));
     let wide = |name: &str| ir.contains(&format!("call double @__slime_{name}("));
     let names = ["pow", "exp", "log", "log2", "atan2", "tan", "sin", "cos", "round"];
     if !names.iter().any(|name| needs(name) || wide(name)) {
-        return Ok(false);
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut sources = Vec::new();
+    let mut flags = vec![
+        "-ffreestanding".to_owned(),
+        "-ffp-contract=off".to_owned(),
+        "-fvisibility=hidden".to_owned(),
+    ];
+    for name in names.into_iter().chain(["atan", "scalbn"]) {
+        flags.push(format!("-D{name}=__slime_{name}"));
+        flags.push(format!("-D{name}f=__slime_{name}f"));
     }
     macro_rules! stage {
         ($($name:literal),+) => {
             $(fs::write(dir.join($name), include_bytes!($name))?;
-              if $name.ends_with(".c") { cmd.arg(dir.join($name)); })+
+              if $name.ends_with(".c") { sources.push(dir.join($name)); })+
         }
-    }
-    cmd.args([
-        "-x",
-        "c",
-        "-ffreestanding",
-        "-ffp-contract=off",
-        "-fvisibility=hidden",
-        "-I",
-    ])
-    .arg(dir);
-    for name in names.into_iter().chain(["atan", "scalbn"]) {
-        cmd.arg(format!("-D{name}=__slime_{name}"));
-        cmd.arg(format!("-D{name}f=__slime_{name}f"));
     }
     stage!("math.h", "features.h", "libm.h");
     if needs("pow") || needs("exp") {
@@ -110,7 +106,7 @@ pub fn prepare(cmd: &mut Command, dir: &Path, ir: &str) -> io::Result<bool> {
     if wide("cos") {
         stage!("cos.c");
     }
-    Ok(true)
+    Ok((sources, flags))
 }
 
 // Retain the applicable MIT notice even in stripped standalone builds.

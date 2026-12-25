@@ -163,9 +163,12 @@ pub fn compile_wasm_with_symbols(
     fs::write(&ll_path, llvm_ir)
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
+    // Omit `-O*` from the link command: Clang 18 auto-invokes `wasm-opt` when
+    // `binaryen` is on PATH and `-O1..Oz` is passed at link time, stripping the
+    // `name` section and breaking deterministic outputs. Every `.o` is compiled
+    // with `options.opt_level.as_flag()` before linking.
     let mut cmd = Command::new("clang");
     cmd.arg("--target=wasm32-unknown-unknown")
-        .arg(options.opt_level.as_flag())
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
         .arg("-Wl,--gc-sections");
@@ -232,6 +235,27 @@ pub fn compile_wasm_with_symbols(
     let stack = wasm_stack_size(&usage)?;
     cmd.arg(format!("-Wl,--stack-first,-z,stack-size={stack}"))
         .arg(&obj).arg("-o").arg(out_path);
+    let compile_c = |src: &Path, extra: &[String]| -> Result<PathBuf, CodegenError> {
+        let obj = src.with_extension("o");
+        let mut cc = Command::new("clang");
+        cc.arg("--target=wasm32-unknown-unknown")
+            .arg(options.opt_level.as_flag());
+        if simd128 {
+            cc.arg("-msimd128");
+        }
+        cc.args(["-c", "-ffreestanding", "-I"]).arg(&tmp).args(extra).arg(src).arg("-o").arg(&obj);
+        let out = cc
+            .output()
+            .map_err(|e| CodegenError::new(format!("failed to invoke clang wasm32: {e}")))?;
+        if !out.status.success() {
+            return Err(CodegenError::new(format!(
+                "clang wasm32 helper compilation failed for {}:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(obj)
+    };
     // LLVM can also recognize a checked multiply from a plain mul and
     // division guard, introducing __multi3 during optimization. The linker
     // garbage-collects the helper when the final code does not need it.
@@ -243,10 +267,14 @@ pub fn compile_wasm_with_symbols(
         let helper = tmp.join("wasm_multi3.c");
         fs::write(&helper, include_bytes!("wasm_multi3.c"))
             .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
-        cmd.args(["-x", "c", "-ffreestanding"]).arg(helper);
+        cmd.arg(compile_c(&helper, &[])?);
     }
-    let math = crate::wasm_math::prepare(&mut cmd, &tmp, llvm_ir)
+    let (math_sources, math_flags) = crate::wasm_math::prepare(&tmp, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
+    let math = !math_sources.is_empty();
+    for src in math_sources {
+        cmd.arg(compile_c(&src, &math_flags)?);
+    }
 
     let output = cmd
         .output()
