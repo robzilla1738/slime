@@ -17,6 +17,7 @@
 //! | 8 | `tests::dispatch_and_slice_guards_reject_invalid_inputs` | `ptr::add(1)` within local `[u8; 16]` | Stays strictly inside 16-byte stack array to test unaligned rejection. | `trampoline::tests` | Stack frame exit. | `dispatch_and_slice_guards_reject_invalid_inputs` |
 //! | 9 | `OwnedJitModule::drop` | Release Cranelift code and data | Unpublished builds have no external callers. Every published dispatch entry retains its owner for the duration of the call. | Session build or pinned bundle | Failed builds and last strong reference | `retired_code`, `sec7_epoch_pinning_concurrent_hot_swap_and_failed_swap` |
 //! | 10 | `allocation_probe` (unit tests only) | Forward the global allocator to `System` | Identical layouts and pointers, nonallocating thread-local counter | Unit test binary | Deallocation forwarded to `System` | `warmed_callback_keeps_host_storage_across_edits` |
+//! | 11 | `JitContext.edit_words` / `DispatchTable::{bind, edit_words}` | Raw pointer to immutable per-slot scalar literal words | `DispatchTable::edits` owns `Arc<Edit>` pinning `edit.words: Box<[u64]>` for the entire `CodeEpoch` lifetime; entries are never rebound after publication, and JIT code loads `edit_words[func_id]` only for functions compiled with `edit_words > 0`. | `CodeEpoch` (`Arc`) | Dropped with `DispatchTable` after last `Arc<CodeEpoch>` drains. | `live_inputs` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -337,9 +338,10 @@ pub(crate) fn call_dispatch(
         ret_buf.as_mut_ptr()
     };
     // SAFETY: `code_addr` was loaded from a `DispatchTable` populated strictly with
-    // finalized `JITModule` function pointers matching `JitFn`. The owning `JITModule`
-    // outlives this call because `LiveSession` only swaps under `&mut self` when no
-    // call is active and retains modules referenced by any dispatch slot.
+    // finalized `JITModule` function pointers matching `JitFn`. The owning `PinnedCodeGen`
+    // outlives this call because callers pin an immutable `Arc<CodeEpoch>` across
+    // dispatch, keeping all referenced code bundles alive even under concurrent or
+    // re-entrant hot-swaps until the final epoch handle drops.
     unsafe {
         let func: JitFn = std::mem::transmute::<usize, JitFn>(code_addr);
         func(ctx_ptr, args_ptr, ret_ptr)

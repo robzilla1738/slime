@@ -551,11 +551,10 @@ extern "C" fn rt_table_new(
             Ok(v) => v,
             Err(code) => return err_code(code),
         };
-        if capacity > 0 {
-            host.alloc_count += 1;
+        if out_handle.is_null() {
+            return err_code(TrapCode::Panic);
         }
         let id = host.next_table_handle;
-        host.next_table_handle += 1;
         if is_buffer(&host.module, table_id) {
             let buf = match Buffer::new(&host.module, table_id, elem_ty, capacity) {
                 Ok(buf) => buf,
@@ -566,6 +565,10 @@ extern "C" fn rt_table_new(
             host.tables.insert(id, HostTable {
                 instance: TableInstance::new(table_id, sid, cols, capacity), elem_ty,
             });
+        }
+        host.next_table_handle += 1;
+        if capacity > 0 {
+            host.alloc_count += 1;
         }
         if !write_raw_u64(out_handle, id) {
             return err_code(TrapCode::Panic);

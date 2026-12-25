@@ -111,7 +111,10 @@ impl Buffer {
     }
 
     pub(super) fn pop(&mut self, h: HandleValue, out: *mut u8) -> Result<(), TrapCode> {
-        if h.table_id != self.table_id || h.gen != 1 || self.len.checked_sub(1) != Some(h.slot) {
+        if h.table_id != self.table_id {
+            return Err(TrapCode::WrongTable);
+        }
+        if h.gen != 1 || self.len.checked_sub(1) != Some(h.slot) {
             return Err(TrapCode::StaleHandle);
         }
         self.len -= 1;
@@ -178,4 +181,103 @@ pub(super) extern "C" fn rt_buffer_view(ctx: *mut JitContext, handle: u64, out: 
         .unwrap_or_else(|| err_code(TrapCode::Panic))
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slime_mir::{BufferLayout, ElemTypeId, TableDef, TableId, TableTypeDef};
+
+    fn buffer_module() -> Module {
+        let mut m = Module::new("buf_test");
+        let tt = ElemTypeId(m.table_types.len() as u32);
+        m.table_types.push(TableTypeDef {
+            buffer: Some(BufferLayout { narrow_bits: None }),
+            id: tt,
+            name: "u32_buf".into(),
+            elem_ty: Type::U32,
+        });
+        m.tables.push(TableDef {
+            id: TableId(0),
+            name: "buf".into(),
+            elem_type: tt,
+        });
+        m
+    }
+
+    #[test]
+    fn buffer_pop_distinguishes_wrong_table_from_stale_handle() {
+        let m = buffer_module();
+        let mut buf = Buffer::new(&m, 0, Type::U32, 2).expect("buffer");
+        let val = 7u32.to_ne_bytes();
+        let mut raw_h = [0u8; 12];
+        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr()), Ok(false));
+        assert_eq!(buf.push(val.as_ptr(), 4, raw_h.as_mut_ptr()), Ok(false));
+
+        let wrong_table = HandleValue { table_id: 99, slot: 1, gen: 1 };
+        assert_eq!(buf.pop(wrong_table, std::ptr::null_mut()), Err(TrapCode::WrongTable));
+        let non_tail = HandleValue { table_id: 0, slot: 0, gen: 1 };
+        assert_eq!(buf.pop(non_tail, std::ptr::null_mut()), Err(TrapCode::StaleHandle));
+        let bad_gen = HandleValue { table_id: 0, slot: 1, gen: 2 };
+        assert_eq!(buf.pop(bad_gen, std::ptr::null_mut()), Err(TrapCode::StaleHandle));
+        assert_eq!(buf.len, 2);
+
+        let mut popped = 0u8;
+        let tail = HandleValue { table_id: 0, slot: 1, gen: 1 };
+        assert_eq!(buf.pop(tail, &mut popped), Ok(()));
+        assert_eq!(popped, 1);
+        assert_eq!(buf.len, 1);
+    }
+
+    #[test]
+    fn failed_buffer_table_new_does_not_drift_alloc_count_or_handles() {
+        let mut m = Module::new("buf_oom_test");
+        let big_tt = ElemTypeId(0);
+        // 2 GiB stride * u32::MAX capacity exceeds isize::MAX so reservation
+        // fails immediately without touching gigabytes of host RAM.
+        m.table_types.push(TableTypeDef {
+            buffer: Some(BufferLayout { narrow_bits: None }),
+            id: big_tt,
+            name: "huge_buf".into(),
+            elem_ty: Type::Array(Box::new(Type::U64), 1 << 28),
+        });
+        m.tables.push(TableDef {
+            id: TableId(0),
+            name: "huge".into(),
+            elem_type: big_tt,
+        });
+        let small_tt = ElemTypeId(1);
+        m.table_types.push(TableTypeDef {
+            buffer: Some(BufferLayout { narrow_bits: None }),
+            id: small_tt,
+            name: "u32_buf".into(),
+            elem_ty: Type::U32,
+        });
+        m.tables.push(TableDef {
+            id: TableId(1),
+            name: "small".into(),
+            elem_type: small_tt,
+        });
+        let mut host = JitHostState::new(Arc::new(m)).expect("host");
+        let dispatch = crate::trampoline::DispatchTable::new(0);
+        let mut out = 0u64.to_ne_bytes();
+        let status = crate::trampoline::with_scoped_host(&dispatch, &mut host, 8, |ctx| {
+            let null_st = rt_table_new(ctx, 1, 4, std::ptr::null_mut());
+            assert_eq!(null_st, err_code(TrapCode::Panic));
+            rt_table_new(ctx, 0, u32::MAX, out.as_mut_ptr())
+        });
+        assert_eq!(status, err_code(TrapCode::OutOfMemory));
+        assert_eq!(host.alloc_count, 0);
+        assert_eq!(host.next_table_handle, 1);
+        assert!(host.buffers.is_empty());
+        assert!(host.tables.is_empty());
+
+        let status = crate::trampoline::with_scoped_host(&dispatch, &mut host, 8, |ctx| {
+            rt_table_new(ctx, 1, 4, out.as_mut_ptr())
+        });
+        assert_eq!(status, ok());
+        assert_eq!(host.alloc_count, 1);
+        assert_eq!(host.next_table_handle, 2);
+        assert_eq!(u64::from_ne_bytes(out), 1);
+    }
 }

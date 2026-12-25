@@ -252,7 +252,106 @@ pub struct LiveSession {
     callbacks: Box<[Option<Box<CallbackFrame>>]>,
 }
 
+/// Preallocated host state and reusable frame for zero-allocation, lock-free
+/// execution of a single `@no_alloc` callback against a pinned [`PinnedEpoch`].
+///
+/// Ownership stays exclusively on the callback thread while a control thread
+/// independently runs [`LiveSession::hot_swap_function`] and publishes newer
+/// epochs. Warm with the maximum expected block size before entering a
+/// real-time deadline context.
+pub struct PreparedCallback {
+    host: JitHostState,
+    max_call_depth: u32,
+    func_id: FuncId,
+    frame: CallbackFrame,
+}
+
+impl PreparedCallback {
+    /// Invokes the prepared callback against `epoch` without taking `&mut LiveSession`.
+    ///
+    /// Performs zero Rust heap allocations once warmed at `args`'s maximum slice length
+    /// (assuming the caller retains retired epochs off the real-time thread so dropping
+    /// a superseded `host.module` reference never runs final deallocation here).
+    pub fn call_in_epoch(
+        &mut self,
+        epoch: &PinnedEpoch,
+        args: &mut [HostArg],
+        caps: &mut dyn CapabilityProvider,
+    ) -> Result<Value, CraneliftError> {
+        let module = epoch.inner.module.as_ref();
+        let func = module
+            .functions
+            .get(self.func_id.index())
+            .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", self.func_id)))?;
+        if args.len() != func.param_count {
+            return Err(CraneliftError::Compile(format!(
+                "function `{}` expects {} args, got {}",
+                func.name,
+                func.param_count,
+                args.len()
+            )));
+        }
+        if !func.is_no_alloc {
+            return Err(CraneliftError::Compile(format!(
+                "callback `{}` is no longer @no_alloc",
+                func.name
+            )));
+        }
+        if self.frame.prepare(module, args).is_none() {
+            return Err(CraneliftError::Trap {
+                code: TrapCode::Panic,
+                message: "callback arguments do not match prepared @no_alloc layout".into(),
+                span: Span::synthetic(),
+            });
+        }
+        if !Arc::ptr_eq(&self.host.module, &epoch.inner.module) {
+            self.host.module = Arc::clone(&epoch.inner.module);
+        }
+        LiveSession::dispatch_host_args(
+            &mut self.host,
+            self.max_call_depth,
+            epoch,
+            self.func_id,
+            caps,
+            &self.frame.raw,
+            &mut self.frame.result,
+        )?;
+        self.frame.finish(module, &func.ret_ty, args).map_err(|code| CraneliftError::Trap {
+            code,
+            message: "failed to decode callback result".into(),
+            span: Span::synthetic(),
+        })
+    }
+
+    /// Returns total Slime heap/table allocation events recorded on this callback host.
+    pub fn alloc_count(&self) -> u64 {
+        self.host.alloc_count
+    }
+}
+
 impl LiveSession {
+    /// Prepares a standalone zero-allocation callback runner for `func_id`.
+    pub fn prepare_callback(&self, func_id: FuncId) -> Result<PreparedCallback, CraneliftError> {
+        let module = Arc::clone(&self.epoch.module);
+        let func = module
+            .functions
+            .get(func_id.index())
+            .ok_or_else(|| CraneliftError::FunctionNotFound(format!("{:?}", func_id)))?;
+        let frame = CallbackFrame::new(&module, func).ok_or_else(|| {
+            CraneliftError::Compile(format!(
+                "function `{}` is not eligible for a reusable @no_alloc callback frame",
+                func.name
+            ))
+        })?;
+        let host = JitHostState::new(module).map_err(CraneliftError::Compile)?;
+        Ok(PreparedCallback {
+            host,
+            max_call_depth: self.options.max_call_depth,
+            func_id,
+            frame,
+        })
+    }
+
     /// Verifies and JIT-compiles every function in `module`, installing finalized
     /// machine code pointers into epoch `0`.
     pub fn new(mut module: Module, options: JitOptions) -> Result<Self, CraneliftError> {
@@ -1170,6 +1269,77 @@ fn new_jit_module(isa: OwnedTargetIsa) -> OwnedJitModule {
 mod tests {
     use super::*;
     use slime_mir::{ConstValue, Operand, Place, Rvalue, Statement, Terminator};
+
+    #[test]
+    fn prepared_callback_runs_concurrent_epochs_with_zero_allocs() {
+        use crate::trampoline::allocation_probe::calls;
+
+        let span = Span::synthetic();
+        let make = |val: f32| {
+            let mut f = Function::new("gain", Type::F32, span);
+            f.is_no_alloc = true;
+            let buf = f.add_param(
+                "buf",
+                Type::Slice {
+                    mutable: true,
+                    elem: Box::new(Type::F32),
+                },
+                true,
+                span,
+            );
+            let idx = f.add_local("idx", Type::U32, false, span);
+            let bb = f.add_block();
+            f.block_mut(bb).push(Statement::Assign {
+                place: Place::local(idx),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                span,
+            });
+            f.block_mut(bb).push(Statement::Assign {
+                place: Place::local(buf).index(idx),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(val))),
+                span,
+            });
+            f.block_mut(bb).set_term(Terminator::Return {
+                value: Operand::Const(ConstValue::F32(val)),
+                span,
+            });
+            f
+        };
+        let mut m = Module::new("rt_cb");
+        let id = m.add_function(make(0.25));
+        let mut session = LiveSession::new(
+            m,
+            JitOptions {
+                verify_mode: VerifyMode::Full,
+                ..Default::default()
+            },
+        )
+        .expect("session");
+        let ep1 = session.pin_epoch();
+        let mut cb = session.prepare_callback(id).expect("prepared");
+        let mut args = [HostArg::Slice {
+            elem_ty: Type::F32,
+            elems: vec![Value::F32(0.0); 64],
+        }];
+        let mut caps = NullCapabilities;
+        assert!(cb.call_in_epoch(&ep1, &mut args, &mut caps).is_ok());
+
+        let mut next = make(0.75);
+        next.id = id;
+        session.hot_swap_function(next).expect("swap");
+        let ep2 = session.pin_epoch();
+
+        let before = calls();
+        let r1 = cb.call_in_epoch(&ep1, &mut args, &mut caps).expect("ep1");
+        let r2 = cb.call_in_epoch(&ep2, &mut args, &mut caps).expect("ep2");
+        let allocs = calls().wrapping_sub(before);
+        assert_eq!(allocs, 0, "prepared callback allocated on hot epoch swap");
+        assert!(r1.bit_eq(&Value::F32(0.25)));
+        assert!(r2.bit_eq(&Value::F32(0.75)));
+        assert_eq!(cb.alloc_count(), 0);
+        drop(ep1);
+        drop(ep2);
+    }
 
     #[test]
     fn warmed_callback_keeps_host_storage_across_edits() {
