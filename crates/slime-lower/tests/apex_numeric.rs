@@ -72,7 +72,7 @@ fn preserve_float_bits() {
     for bits in [0, 0x80000000, 1, 0x7fc0beef, 0xff800000] {
         let args = vec![Value::F32(f32::from_bits(bits))];
         assert_eq!(vm.call_by_name("go", args.clone()), Ok(Value::U32(bits)));
-        assert_eq!(jit.call_by_name("go", args).unwrap(), Value::U32(bits));
+        assert_eq!(jit.call_by_name("go", args).expect("go"), Value::U32(bits));
     }
 }
 
@@ -163,10 +163,10 @@ int main(int argc, char **argv) {
 }
 "#;
     let bin = compile_native(&native.llvm_ir, &path, &opts, Some(harness)).expect("link native");
-    assert!(Command::new(&bin.path).status().unwrap().success());
+    assert!(Command::new(&bin.path).status().expect("run native").success());
     for arg in ["nan", "-inf", "inf", "-0.1", "4294967296"] {
         assert_eq!(
-            Command::new(&bin.path).arg(arg).status().unwrap().code(),
+            Command::new(&bin.path).arg(arg).status().expect("run native").code(),
             Some(101),
             "{arg}"
         );

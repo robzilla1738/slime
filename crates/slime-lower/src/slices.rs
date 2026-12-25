@@ -136,12 +136,60 @@ impl MirLowerCtx<'_> {
         })
     }
 
+    pub(super) fn collect_window_mutability(
+        &self,
+        bc: &BodyCtx,
+        args: &[HirCallArg],
+        param_mut: impl Fn(usize, &HirCallArg) -> bool,
+        views: &mut HashMap<Place, (bool, Option<LocalId>)>,
+    ) {
+        for (idx, a) in args.iter().enumerate() {
+            let HirExprKind::Index { base, index } = &a.value.kind else {
+                continue;
+            };
+            if !matches!(index.kind, HirExprKind::Range { .. }) {
+                continue;
+            }
+            let Some(source) = self.pure_place(bc, base) else {
+                continue;
+            };
+            if matches!(self.place_ty(&bc.func, &source), Type::Table(_)) {
+                let entry = views.entry(source).or_insert((false, None));
+                entry.0 |= param_mut(idx, a);
+            }
+        }
+    }
+
+    fn pure_place(&self, bc: &BodyCtx, expr: &HirExpr) -> Option<Place> {
+        let mut fields = Vec::new();
+        let mut cur = expr;
+        let local = loop {
+            match &cur.kind {
+                HirExprKind::Path { res: Resolution::Local(hl), .. } => break *bc.locals.get(hl)?,
+                HirExprKind::Field { base, field, .. } => {
+                    let ty = self.check.expr_types.get(&base.id)?;
+                    fields.push(self.field_idx_for_ty(ty, field)? as u32);
+                    cur = base;
+                }
+                _ => return None,
+            }
+        };
+        let mut place = Place::local(local);
+        if bc.is_ref_param.get(&local).copied().unwrap_or(false) {
+            place = place.deref();
+        }
+        for i in fields.into_iter().rev() {
+            place = place.field(i);
+        }
+        Some(place)
+    }
+
     pub(super) fn range_argument(
         &mut self,
         bc: &mut BodyCtx,
         expr: &HirExpr,
         mutable: bool,
-        pending: &mut Vec<Window>,
+        views: &mut HashMap<Place, (bool, Option<LocalId>)>,
     ) -> Option<Place> {
         let HirExprKind::Index { base, index } = &expr.kind else {
             return None;
@@ -152,30 +200,19 @@ impl MirLowerCtx<'_> {
         let span = Self::mir_span(expr.span);
         let window = self.prepare_window(bc, base, index, mutable, span);
         let destination = window.destination.clone();
-        if matches!(self.place_ty(&bc.func, &window.source), Type::Table(_)) {
-            pending.push(window);
-        } else {
-            let place = window.source.clone();
-            window.emit(bc, place);
-        }
-        Some(destination)
-    }
-
-    pub(super) fn activate_windows(&self, bc: &mut BodyCtx, windows: Vec<Window>) {
-        // Each distinct allocation is borrowed once, even when the call
-        // takes both shared and exclusive windows of the same vector.
-        let mut views = HashMap::new();
-        for window in &windows {
-            let view = views.entry(window.source.clone()).or_insert((false, None));
-            view.0 |= window.mutable;
-        }
-        for window in windows {
-            let (mutable, id) = views.get_mut(&window.source).expect("registered window");
-            let local = id.get_or_insert_with(|| {
-                self.buffer_view(bc, window.source.clone(), *mutable, window.span)
+        // Establish the backing loan and evaluate bounds right at the argument's
+        // source position so later arguments cannot mutate or grow the storage underneath.
+        let place = if matches!(self.place_ty(&bc.func, &window.source), Type::Table(_)) {
+            let (view_mut, slot) = views.entry(window.source.clone()).or_insert((mutable, None));
+            let local = slot.get_or_insert_with(|| {
+                self.buffer_view(bc, window.source.clone(), *view_mut, window.span)
             });
-            window.emit(bc, Place::local(*local));
-        }
+            Place::local(*local)
+        } else {
+            window.source.clone()
+        };
+        window.emit(bc, place);
+        Some(destination)
     }
 
     pub(super) fn lower_range_view(

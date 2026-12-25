@@ -95,7 +95,7 @@ fn cannot_substitute_an_alias_after_checking() {
         .functions
         .iter_mut()
         .find(|f| f.name == "indices")
-        .unwrap();
+        .expect("indices function");
     let statements = &mut body.blocks[0].stmts;
     let index = statements
         .iter()
@@ -121,7 +121,7 @@ fn cannot_substitute_an_alias_after_checking() {
                 }
             )
         })
-        .unwrap();
+        .expect("first borrow");
     statements.insert(
         pos,
         Statement::Assign {
@@ -176,6 +176,25 @@ fn run(mode: u32) -> Result<u32, WorkError> {
     if mode == 3u32 { return Err(WorkError.Cancelled) }
     Ok(work.token)
 }
+fn consume_work(first: Vec<u32>, token: u32, second: Vec<u32>) -> u32 {
+    first.len().to_u32() + second.len().to_u32() + token
+}
+fn run_call(mode: u32) -> Result<u32, WorkError> {
+    if mode == 1u32 { return Err(WorkError.Refused) }
+    let value = consume_work(allocate(), acquire(mode == 2u32)?, allocate())
+    if mode == 3u32 { return Err(WorkError.Cancelled) }
+    Ok(value)
+}
+pub fn execute_call(mode: u32) -> u32 {
+    match run_call(mode) {
+        Ok(x) => x,
+        Err(e) => match e {
+            WorkError.Refused => 1u32,
+            WorkError.Unavailable => 7u32,
+            WorkError.Cancelled => 3u32,
+        }
+    }
+}
 pub fn execute(mode: u32) -> u32 {
     match run(mode) {
         Ok(x) => x,
@@ -212,7 +231,7 @@ fn cleanup_on_early_return_partial_initialization_propagation_and_cancellation()
             Ok(Value::U32(expected))
         );
         assert_eq!(
-            jit.call_by_name("execute", args).unwrap(),
+            jit.call_by_name("execute", args).expect("execute"),
             Value::U32(expected)
         );
         assert_eq!(
@@ -224,6 +243,33 @@ fn cleanup_on_early_return_partial_initialization_propagation_and_cancellation()
             ),
             (owned, owned, owned, owned),
             "mode {mode}"
+        );
+    }
+    for (mode, expected, owned) in [(0, 8, 2), (1, 1, 0), (2, 7, 1), (3, 3, 2)] {
+        let before = (
+            vm.alloc_count,
+            vm.drop_count,
+            jit.alloc_count(),
+            jit.drop_count(),
+        );
+        let args = vec![Value::U32(mode)];
+        assert_eq!(
+            vm.call_by_name("execute_call", args.clone()),
+            Ok(Value::U32(expected))
+        );
+        assert_eq!(
+            jit.call_by_name("execute_call", args).expect("execute_call"),
+            Value::U32(expected)
+        );
+        assert_eq!(
+            (
+                vm.alloc_count - before.0,
+                vm.drop_count - before.1,
+                jit.alloc_count() - before.2,
+                jit.drop_count() - before.3
+            ),
+            (owned, owned, owned, owned),
+            "call mode {mode}"
         );
     }
 }

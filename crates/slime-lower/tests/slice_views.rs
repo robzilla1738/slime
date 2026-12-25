@@ -275,3 +275,74 @@ fn bad() -> u32 {
     let errors = verify_all(&mut mir).expect_err("later growth conflicts with earlier shared view");
     assert!(errors.iter().any(|error| error.code == "E_ALIAS_CONFLICT"), "{errors:?}");
 }
+
+#[test]
+fn range_window_rejects_intervening_mutation_of_backing_storage() {
+    let header = r#"
+fn count(a: [u32], n: u32) -> u32 { a.len().to_u32() + n }
+fn count_mut(mut a: [u32], n: u32) -> u32 { a.len().to_u32() + n }
+fn copy(b: [u32], n: u32, mut a: [u32]) -> u32 { a[0usize] = b[0usize] + n; a[0usize] }
+fn pair_scalar(mut a: u32, n: u32) -> u32 { a + n }
+fn grow(mut v: Vec<u32>) -> u32 { v.push(8u32); 0u32 }
+fn overwrite(mut m: [u32]) -> u32 { m[0usize] = 9u32; 0u32 }
+fn bump(mut x: u32) -> u32 { x = 9u32; 1u32 }
+fn call_cb(f: fn([u32], u32) -> u32, mut v: Vec<u32>) -> u32 { f(v[..], grow(mut v)) }
+"#;
+    for body in [
+        "count(v[..], grow(mut v))",
+        "count(v[0usize..2usize], grow(mut v))",
+        "count_mut(mut v[..], grow(mut v))",
+        "count_mut(mut v[0usize..2usize], grow(mut v))",
+        "count(v[..], { v.push(8u32); 0u32 })",
+        "copy(v[2usize..4usize], grow(mut v), mut v[..2usize])",
+        "count(m[..], overwrite(mut m))",
+        "pair_scalar(mut x, bump(mut x))",
+        "call_cb(|a, n| a.len().to_u32() + n, mut v)",
+    ] {
+        let source = format!(
+            "{header}\nfn bad() -> u32 {{ let mut v: Vec<u32> = Vec.new(); v.push(7u32); let mut m = [1u32, 2u32]; let mut x = 2u32; {body} }}"
+        );
+        let rejected = match compile_to_mir_for_target("window_loan", &source, BuildProfile::Dev, PointerWidth::W64) {
+            Err(diags) => diags.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0404")),
+            Ok(mut mir) => verify_all(&mut mir)
+                .err()
+                .is_some_and(|errs| errs.iter().any(|e| e.code == "E_ALIAS_CONFLICT")),
+        };
+        assert!(rejected, "expected conflicting-loan rejection for: {body}");
+    }
+}
+
+#[test]
+fn grow_before_vec_window_and_disjoint_vec_windows_remain_valid() {
+    let source = r#"
+fn count(a: [u32], n: u32) -> u32 { a.len().to_u32() + n }
+fn pair(mut a: [u32], mut b: [u32]) { a[0usize] = 5u32; b[0usize] = 6u32 }
+fn copy(b: [u32], mut a: [u32]) { a.copy_from(b) }
+fn copy_with_len(b: [u32], n: u32, mut a: [u32]) -> u32 { a.copy_from(b); n }
+fn grow(mut v: Vec<u32>) -> u32 { v.push(8u32); 0u32 }
+pub fn grow_first() -> u32 {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(7u32)
+    count(n: grow(mut v), a: v[..])
+}
+pub fn disjoint_vec() -> u32 {
+    let mut v: Vec<u32> = Vec.new()
+    v.push(1u32); v.push(2u32); v.push(3u32); v.push(4u32)
+    pair(mut v[0usize..2usize], mut v[2usize..4usize])
+    let n = copy_with_len(v[2usize..4usize], v.len().to_u32(), mut v[..2usize])
+    copy(v[2usize..4usize], mut v[..2usize])
+    n * 10000u32 + v[0usize] * 1000u32 + v[1usize] * 100u32 + v[2usize] * 10u32 + v[3usize]
+}
+"#;
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("window_ok", source, BuildProfile::Release, width)
+            .expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        let mut jit = LiveSession::new(mir.clone(), JitOptions::default()).expect("jit");
+        for (name, expected) in [("grow_first", 2), ("disjoint_vec", 46464)] {
+            assert_eq!(vm.call_by_name(name, vec![]), Ok(Value::U32(expected)), "{name} {width:?}");
+            assert_eq!(jit.call_by_name(name, vec![]).expect(name), Value::U32(expected), "{name} {width:?}");
+        }
+    }
+}

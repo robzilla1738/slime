@@ -984,3 +984,177 @@ pub fn default_order() -> u32 { defaulted(second: 9u32) }
         }
     }
 }
+
+#[test]
+fn open_call_order_defects_and_controls() {
+    let src = r#"
+struct P { x: u32 }
+impl P {
+    fn digits(first: u32, second: u32 = 2u32) -> u32 { first * 10u32 + second }
+    fn pick<T: Copy>(first: T, second: T) -> T { second }
+    fn scaled(self, k: u32 = self.x, offset: u32 = k) -> u32 { self.x * 100u32 + k * 10u32 + offset }
+    fn shift(mut self, delta: u32 = self.x) -> u32 { self.x += delta; self.x }
+}
+fn d(a: u32, b: u32 = a) -> u32 { b }
+fn chain(a: u32, b: u32 = a + 1u32, c: u32 = b * 2u32) -> u32 { a * 100u32 + b * 10u32 + c }
+fn bump(mut n: u32) -> u32 { n += 1u32; n }
+fn once(a: u32, b: u32 = a) -> u32 { a * 10u32 + b }
+fn generic_def<T: Copy>(a: T, b: T = a) -> T { b }
+fn from_mut(mut a: u32, b: u32 = a) -> u32 { a = 7u32; b }
+fn from_slice(a: [u32], b: u32 = a[0usize]) -> u32 { a.len().to_u32() * 10u32 + b }
+fn from_vec(a: Vec<u32>, b: u32 = a.len().to_u32()) -> u32 { a.len().to_u32() * 10u32 + b }
+fn from_cb(f: fn(u32) -> u32, b: u32 = f(3u32)) -> u32 { b }
+fn zero(mut x: u32) -> u32 { x = 0u32; 5u32 }
+fn apply(f: fn(u32, u32) -> u32) -> u32 {
+    let mut x = 3u32
+    f(x, zero(mut x))
+}
+fn apply_two(f1: fn(u32) -> u32, f2: fn(u32) -> u32) -> u32 {
+    f1(1u32) * 10u32 + f2(2u32)
+}
+fn take_mut_slice(mut s: [u32], f: fn(u32) -> u32) -> u32 {
+    s[0usize] = 9u32
+    f(1u32)
+}
+fn apply_inner(g: fn(u32) -> u32) -> u32 { g(4u32) }
+fn capture_order(f: fn(u32) -> u32, n: u32) -> u32 { f(0u32) * 10u32 + n }
+fn take_partial(a: Vec<u32>, b: Result<u32, u32>, c: Vec<u32>) -> u32 {
+    match b {
+        Ok(x) => a.len().to_u32() + c.len().to_u32() + x,
+        Err(e) => e,
+    }
+}
+
+@export("static_named")
+pub fn static_named() -> u32 { P.digits(second: 2u32, first: 1u32) }
+@export("static_default")
+pub fn static_default() -> u32 { P.digits(1u32) }
+@export("static_order")
+pub fn static_order() -> u32 {
+    let mut x = 1u32
+    P.digits(second: zero(mut x), first: x)
+}
+@export("static_pos_order")
+pub fn static_pos_order() -> u32 {
+    let mut x = 1u32
+    P.digits(x, zero(mut x))
+}
+@export("static_generic")
+pub fn static_generic() -> u32 { P.pick(second: 12u32, first: 34u32) }
+@export("instance_defaults")
+pub fn instance_defaults() -> u32 {
+    let p = P { x: 4u32 }
+    let mut q = P { x: 3u32 }
+    p.scaled() + q.shift()
+}
+@export("default_prev")
+pub fn default_prev() -> u32 {
+    let a = 99u32
+    let mut n = 0u32
+    let mut m = 2u32
+    let mut v: Vec<u32> = Vec.new()
+    v.push(6u32)
+    let arr = [5u32, 6u32]
+    let d1 = d(5u32)
+    let d2 = chain(2u32)
+    let d3 = once(bump(mut n))
+    let d4 = generic_def(7u32)
+    let d5 = from_mut(mut m)
+    let d6 = from_slice(arr)
+    let d7 = from_vec(v)
+    let d8 = from_cb(|k| k + 4u32)
+    d1 + d2 + d3 + n + d4 + d5 + m + d6 + d7 + d8
+}
+@export("callback_freeze")
+pub fn callback_freeze() -> u32 { apply(|a, b| a * 10u32 + b) }
+@export("callback_reordered")
+pub fn callback_reordered() -> u32 {
+    let c1 = 2u32
+    let c2 = 5u32
+    apply_two(f2: |x| x + c2, f1: |x| x + c1)
+}
+@export("callback_capture_order")
+pub fn callback_capture_order() -> u32 {
+    let mut x = 3u32
+    capture_order(f: |a| a + x, n: zero(mut x))
+}
+@export("callback_nested")
+pub fn callback_nested() -> u32 {
+    let base = 2u32
+    apply(|a, b| apply_inner(|y| a + b + y + base))
+}
+@export("independent_view_capture")
+pub fn independent_view_capture() -> u32 {
+    let mut m = [1u32, 2u32]
+    let other = [4u32, 5u32]
+    let w = other[..]
+    take_mut_slice(f: |x| x + w[0usize], s: mut m[..])
+}
+@export("partial_trap_order")
+pub fn partial_trap_order() -> u32 {
+    let mut a: Vec<u32> = Vec.new()
+    a.push(1u32)
+    let mut c: Vec<u32> = Vec.new()
+    c.push(2u32)
+    take_partial(a, Err(7u32), c)
+}
+"#;
+    let cases = [
+        ("static_named", 12),
+        ("static_default", 12),
+        ("static_order", 5),
+        ("static_pos_order", 15),
+        ("static_generic", 12),
+        ("instance_defaults", 450),
+        // d1=5, d2=236, d3=11, n=1, d4=7, d5=2, m=7, d6=25, d7=11, d8=7 => 312
+        ("default_prev", 312),
+        ("callback_freeze", 35),
+        ("callback_reordered", 37),
+        ("callback_capture_order", 35),
+        ("callback_nested", 14),
+        ("independent_view_capture", 5),
+        ("partial_trap_order", 7),
+    ];
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("open_calls", src, BuildProfile::Release, width)
+            .expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        let mut jit = slime_cranelift::LiveSession::new(mir.clone(), slime_cranelift::JitOptions::default())
+            .expect("jit");
+        for &(name, expected) in &cases {
+            assert_eq!(vm.call_by_name(name, vec![]), Ok(Value::U32(expected)), "vm {width:?} {name}");
+            assert_eq!(jit.call_by_name(name, vec![]).expect(name), Value::U32(expected), "jit {width:?} {name}");
+        }
+        let target = if width == PointerWidth::W32 { Target::Wasm32 } else { Target::Native };
+        let exports: Vec<String> = cases.iter().map(|(n, _)| (*n).to_owned()).collect();
+        let opts = CodegenOptions {
+            target,
+            opt_level: OptLevel::O3,
+            wasm_exports: exports,
+            ..Default::default()
+        };
+        let emitted = emit_module(&mir, &opts).expect("emit LLVM");
+        if width == PointerWidth::W32 {
+            let wasm = compile_wasm(&emitted.llvm_ir, &temp_dir("open_calls").join("open_calls.wasm"), &opts)
+                .expect("compile web");
+            for &(name, expected) in &cases {
+                assert_eq!(run_node_wasm(&wasm.path, name, &[]), (0, expected as i32), "wasm {name}");
+            }
+        } else {
+            let mut harness = String::new();
+            for &(name, _) in &cases {
+                harness.push_str(&format!("extern unsigned {name}(void);\n"));
+            }
+            harness.push_str("int main(void) {\n");
+            for &(name, expected) in &cases {
+                harness.push_str(&format!("  if ({name}() != {expected}u) return 1;\n"));
+            }
+            harness.push_str("  return 0;\n}\n");
+            let bin = compile_native(&emitted.llvm_ir, &temp_dir("open_calls_nat").join("open_calls"), &opts, Some(&harness))
+                .expect("compile native");
+            let status = std::process::Command::new(bin.path).status().expect("run native");
+            assert!(status.success(), "native open_calls failed: {status:?}");
+        }
+    }
+}
