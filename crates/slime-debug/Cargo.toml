@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "slime-debug"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
