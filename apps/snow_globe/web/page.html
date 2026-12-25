@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bethlehem, a snow globe</title>
+<meta name="description" content="A snow globe with the Christmas story playing out inside it, from the road to Bethlehem to the wise men's gifts. Turn it, shake it, and watch the snow settle.">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #0b0706; }
+body { position: fixed; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#edge { position: absolute; visibility: hidden; padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+#wait:not([hidden]) { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px 12vw; margin: 0; text-align: center; font: 400 19px/1.5 Georgia, "Times New Roman", serif; color: #e8c48a; }
+#note:not([hidden]) { position: absolute; left: 12px; bottom: 6px; right: 12px; margin: 0; font: 10px/1.3 ui-monospace, monospace; color: #ff9d80; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="view" role="img" aria-label="A snow globe with the Nativity story playing out inside it"></canvas>
+<div id="edge"></div>
+<p id="wait">Lighting the candles</p>
+<p id="note" hidden></p>
+<script id="shaders" type="text/plain">/*WGSL*/</script>
+<script>
+/*HOST*/
+run(Uint8Array.from(atob("/*WASM*/"), c => c.charCodeAt(0)), document.getElementById("shaders").textContent, /*MANIFEST*/).catch(halt);
+</script>
+</body>
+</html>

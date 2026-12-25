@@ -1,0 +1,958 @@
+//! Everything the graphics chip does for the globe: bending light through the
+//! glass, baking soft light into the little world, the cloth, skin, snow and
+//! gold, the room around it, and the last grade of the picture.
+use globe_form.{sat, ramp, len2, lenv, turned, hash3, hash1, cloud, cloud3}
+use globe_scene.{FLOOR, HOUSES, House, Pane, house, pane, world, land, polar, STABLE_R}
+
+/// What every pass knows. `r`, `u` are as long as half the view is wide and
+/// high at one step forward.
+@copy
+pub struct Frame {
+    vp: mat4,
+    /// Place of the eye, and the time in seconds.
+    eye: vec4,
+    /// Right; w is how much light the picture lets in.
+    r: vec4,
+    /// Up; w is how thick the snowstorm is.
+    u: vec4,
+    /// Forward; w is how strongly the glass bends light.
+    f: vec4,
+    res: vec4,
+    /// Cosine and sine of how far the globe is turned in the room, then how
+    /// bright the room is and how far the opening has got.
+    room: vec4,
+    /// Colour of the eight lights: sky, moon, windows, manger, fire, angel,
+    /// star, lamp.
+    lit: [vec4; 8],
+    /// Where they are, and how big.
+    spot: [vec4; 8],
+    /// Round shapes that stand in for the figures' shadows.
+    occ: [vec4; 24],
+    /// Colour of the night inside the glass; w is how bright its stars are.
+    mood: vec4,
+    /// x how many shadow shapes, y which light throws the shadows.
+    many: vec4,
+}
+
+@copy
+struct Vary {
+    @builtin(position) clip: vec4,
+    @location(0) w: vec3,
+    @location(1) n: vec4,
+    @location(2) c: vec4,
+    @location(3) x: vec4,
+    @location(4) a: vec4,
+    @location(5) b: vec4,
+    @location(6) o: vec4,
+}
+@copy struct Flat { @builtin(position) clip: vec4, @location(0) uv: vec2 }
+
+// ---------------------------------------------------------------- small tools
+
+fn s01(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+fn sq(x: f32) -> f32 { x * x }
+fn lum(c: vec3) -> f32 { dot(c, vec3(0.2126, 0.7152, 0.0722)) }
+fn unit(v: vec3) -> vec3 { v / max(lenv(v), 0.000001) }
+fn turn(q: vec4, v: vec3) -> vec3 { v + 2.0 * cross(q.xyz, cross(q.xyz, v) + v * q.w) }
+/// Colours stay squeezed below 1 while edges are smoothed.
+fn squeeze(c: vec3) -> vec3 { c / (1.0 + max(c.x, max(c.y, c.z)) * 0.25) }
+fn unsqueeze(c: vec3) -> vec3 { c / max(1.0 - max(c.x, max(c.y, c.z)) * 0.25, 0.004) }
+fn dither(p: vec2) -> f32 { fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))) }
+
+// ---------------------------------------------------------------- the glass
+
+/// Where light from the eye must enter the ball so that, bent by the water,
+/// it reaches `p`: the angle round from the point facing the eye.
+fn entry(d: f32, px: f32, py: f32, index: f32) -> f32 {
+    let mut lo = 0.0
+    let mut hi = acosf(1.0 / d)
+    for _i in 0u32..11u32 {
+        let a = (lo + hi) * 0.5
+        let s = vec2(cos(a), sin(a))
+        let v = vec2(s.x - d, s.y)
+        let i = v / len2(v)
+        let c = 0.0 - dot(i, s)
+        let e = 1.0 / index
+        let k = 1.0 - e * e * (1.0 - c * c)
+        let t = i * e + s * (e * c - sqrt(max(k, 0.0)))
+        if t.x * (py - s.y) - t.y * (px - s.x) < 0.0 { lo = a } else { hi = a }
+    }
+    (lo + hi) * 0.5
+}
+fn acosf(x: f32) -> f32 { atan2(sqrt(max(1.0 - x * x, 0.0)), x) }
+/// Where something inside the ball seems to be, seen through the glass.
+fn seen(frame: Frame, p: vec3) -> vec3 {
+    let e = frame.eye.xyz
+    let d = lenv(e)
+    let ax = e / d
+    let px = dot(p, ax)
+    let off = p - ax * px
+    let py = lenv(off)
+    let side = off / max(py, 0.00001)
+    let a = entry(d, px, py, frame.f.w)
+    let s = ax * cos(a) + side * sin(a)
+    let v = s - e
+    let l = lenv(v)
+    e + v * ((l + lenv(p - s)) / l)
+}
+/// Bend a ray going in (or out) through a surface. `e` is the ratio of the
+/// two sides; zero comes back when it can't get through.
+fn bend(i: vec3, n: vec3, e: f32) -> vec3 {
+    let c = 0.0 - dot(i, n)
+    let k = 1.0 - e * e * (1.0 - c * c)
+    if k < 0.0 { return vec3(0.0, 0.0, 0.0) }
+    i * e + n * (e * c - sqrt(k))
+}
+/// Into the room's own directions: the globe turns, the room stays.
+fn outside(frame: Frame, d: vec3) -> vec3 { vec3(d.x * frame.room.x + d.z * frame.room.y, d.y, d.z * frame.room.x - d.x * frame.room.y) }
+
+// ---------------------------------------------------------------- the room
+
+/// Points of candle light far out of focus. `n` sets how many, `size` how big.
+fn bokeh(d: vec3, n: f32, size: f32, seed: f32, time: f32, ringed: f32) -> vec3 {
+    let az = atan2(d.x, d.z)
+    let el = d.y / max(len2(d.xz), 0.05)
+    // A whole number of cells goes round the room, so no seam shows.
+    let turn = floor(n * 6.2831853 + 0.5)
+    let g = vec2(az * turn / 6.2831853, el * n)
+    let mut col = vec3(0.0, 0.0, 0.0)
+    for j in 0u32..3u32 {
+        for i in 0u32..3u32 {
+            let c = floor(g) + vec2(i.to_f32() - 1.0, j.to_f32() - 1.0)
+            let cx = c.x - floor(c.x / turn + 0.5) * turn
+            let h = hash3(vec3(cx + seed, c.y * 1.7, seed * 3.3))
+            let k = hash3(vec3(c.y * 2.3, cx + 5.1, seed))
+            let m = hash3(vec3(cx * 0.7, seed + c.y, 9.7))
+            // Lights hang in loose swags, thinner higher up.
+            let ele = c.y / n
+            let want = ramp(-0.10, 0.02, ele) * ramp(1.25, 0.25, ele) * 0.55
+            if h > want { continue }
+            let at = c + vec2(0.25 + 0.5 * k, 0.25 + 0.5 * m)
+            let r = len2((g - at) * vec2(1.0, 1.0)) / (size * (0.65 + 0.6 * k))
+            if r > 1.0 { continue }
+            let edge = ramp(1.0, 0.86, r)
+            let rim = 1.0 + ringed * ramp(0.55, 0.95, r)
+            let flick = 0.80 + 0.20 * sin(time * (1.1 + 2.0 * k) + h * 40.0)
+            let mut tone = mix(vec3(1.0, 0.50, 0.17), vec3(1.0, 0.72, 0.36), k)
+            if m > 0.80 { tone = vec3(1.0, 0.26, 0.10) }
+            if m < 0.10 { tone = vec3(0.42, 0.60, 1.0) * 0.7 }
+            col += tone * (edge * rim * flick * (0.25 + 0.75 * k))
+        }
+    }
+    col
+}
+/// The room in direction `d`: dark warm walls, a cool window, a fire.
+fn room_soft(d: vec3) -> vec3 {
+    let up = d.y
+    let mut c = mix(vec3(0.020, 0.0125, 0.0100), vec3(0.0070, 0.0065, 0.0105), ramp(-0.1, 0.9, up))
+    let hearth = max(dot(d, vec3(-0.80, -0.06, 0.597)), 0.0)
+    c += vec3(1.0, 0.36, 0.10) * (pow(hearth, 10.0) * 0.22 + pow(hearth, 60.0) * 0.55)
+    let lamp = max(dot(d, vec3(0.63, 0.28, -0.725)), 0.0)
+    c += vec3(1.0, 0.55, 0.24) * (pow(lamp, 5.0) * 0.045)
+    c
+}
+fn room_window(d: vec3, blur: f32) -> vec3 {
+    // Four panes of evening blue, high on one side.
+    let c = unit(vec3(0.62, 0.50, 0.605))
+    let x = unit(cross(vec3(0.0, 1.0, 0.0), c))
+    let y = cross(c, x)
+    let k = dot(d, c)
+    if k < 0.1 { return vec3(0.0, 0.0, 0.0) }
+    let q = vec2(dot(d, x), dot(d, y)) / k
+    let a = abs(q) - vec2(0.26, 0.36)
+    let box = ramp(blur, 0.0 - blur, max(a.x, a.y))
+    let bar = ramp(0.012 - blur * 0.2, 0.012 + blur, min(abs(q.x), min(abs(q.y - 0.10), 9.0)))
+    vec3(0.36, 0.55, 1.0) * (box * bar * (0.85 + 0.5 * q.y))
+}
+fn mirror(frame: Frame, dir: vec3, rough: f32) -> vec3 {
+    let d = outside(frame, dir)
+    let mut c = room_soft(d)
+    let b = 0.010 + rough * 0.30
+    c += room_window(d, b) * (0.95 * frame.room.z)
+    if rough < 0.45 { c += bokeh(d, 7.0, 0.10 + rough * 0.6, 3.0, frame.eye.w, 0.0) * (0.55 / (1.0 + rough * 14.0)) }
+    c * frame.room.z
+}
+
+// ---------------------------------------------------------------- night inside the glass
+
+/// Light caught by the water between two points, from the lamps inside.
+fn caught(frame: Frame, a: vec3, d: vec3, far: f32) -> vec3 {
+    let mut c = vec3(0.0, 0.0, 0.0)
+    for i in 3u32..8u32 {
+        let s = frame.spot[i]
+        let l = frame.lit[i]
+        if l.w <= 0.0 { continue }
+        let q = a - s.xyz
+        let b = dot(d, q)
+        let h = sqrt(max(dot(q, q) - b * b, 0.0) + s.w * s.w)
+        c += l.xyz * (l.w * (0.055 + 0.30 * frame.u.w) * (atan2(far + b, h) - atan2(b, h)) / h)
+    }
+    c
+}
+fn stars(d: vec3, time: f32) -> f32 {
+    let g = d * 46.0
+    let c = floor(g)
+    let h = hash3(c)
+    let at = vec3(hash3(c + 11.0), hash3(c + 23.0), hash3(c + 37.0)) * 0.6 + 0.2
+    let r = lenv(g - c - at)
+    let on = ramp(0.80, 1.0, h)
+    on * exp(0.0 - r * r * 90.0) * (0.7 + 0.3 * sin(time * (1.0 + h * 2.0) + h * 90.0))
+}
+/// What lies behind everything, along a ray that starts at `a` on the glass
+/// and runs `far` through the water.
+fn night(frame: Frame, a: vec3, d: vec3, far: f32) -> vec3 {
+    let end = a + d * far
+    let y = end.y
+    let m = frame.mood.xyz
+    let mut c = m * (0.16 + 0.84 * ramp(0.95, -0.35, y)) + vec3(0.30, 0.20, 0.16) * (lum(m) * ramp(0.10, -0.42, y))
+    c += vec3(0.75, 0.86, 1.0) * (stars(end, frame.eye.w) * frame.mood.w * ramp(-0.10, 0.25, y))
+    // A little of the room shows through from behind.
+    let out = bend(d, vec3(0.0, 0.0, 0.0) - end, frame.f.w)
+    if dot(out, out) > 0.1 {
+        let o = outside(frame, out)
+        c += (room_soft(o) + bokeh(o, 5.0, 0.30, 1.0, frame.eye.w, 0.4) * 0.10) * (0.35 * frame.room.z)
+    }
+    c + caught(frame, a, d, far)
+}
+
+// ---------------------------------------------------------------- shapes as a stack of pictures
+
+pub const DEEP: f32 = 96.0
+const ACROSS: f32 = 12.0
+const DOWN: f32 = 8.0
+pub const REACH: f32 = 1.03
+
+/// Read the world's distances at `p`. Slices of a cube lie side by side in one
+/// image; two of them are mixed.
+fn field(p: vec3, solid_map: texture2d<f32>, soft: sampler) -> vec2 {
+    let q = clamp(p / REACH * 0.5 + 0.5, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)) * DEEP
+    let z = clamp(q.z - 0.5, 0.0, DEEP - 1.001)
+    let k = floor(z)
+    let xy = clamp(q.xy, vec2(0.5, 0.5), vec2(DEEP - 0.5, DEEP - 0.5))
+    let a = vec2(k - ACROSS * floor(k / ACROSS), floor(k / ACROSS)) * DEEP + xy
+    let k1 = k + 1.0
+    let b = vec2(k1 - ACROSS * floor(k1 / ACROSS), floor(k1 / ACROSS)) * DEEP + xy
+    let size = vec2(DEEP * ACROSS, DEEP * DOWN)
+    mix(solid_map.sample_level(soft, a / size, 0.0).xy, solid_map.sample_level(soft, b / size, 0.0).xy, z - k)
+}
+/// Walk along a ray. x is how clear the way is, y the lit windows it met.
+fn walk(p: vec3, d: vec3, far: f32, solid_map: texture2d<f32>, soft: sampler) -> vec2 {
+    let mut t = 0.014
+    for _i in 0u32..26u32 {
+        let q = p + d * t
+        if t > far || dot(q, q) > 1.02 { return vec2(1.0, 0.0) }
+        let f = field(q, solid_map, soft)
+        if f.x < 0.0035 { return vec2(0.0, f.y) }
+        t += max(f.x * 0.92, 0.009)
+    }
+    vec2(1.0, 0.0)
+}
+
+pub const LDEEP: f32 = 32.0
+const LACROSS: f32 = 8.0
+const LDOWN: f32 = 4.0
+/// Light that hangs in the air at `p`: open sky, moon, windows, star.
+fn air(p: vec3, light_map: texture2d<f32>, soft: sampler) -> vec4 {
+    let q = clamp(p / REACH * 0.5 + 0.5, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)) * LDEEP
+    let z = clamp(q.z - 0.5, 0.0, LDEEP - 1.001)
+    let k = floor(z)
+    let xy = clamp(q.xy, vec2(0.5, 0.5), vec2(LDEEP - 0.5, LDEEP - 0.5))
+    let a = vec2(k - LACROSS * floor(k / LACROSS), floor(k / LACROSS)) * LDEEP + xy
+    let k1 = k + 1.0
+    let b = vec2(k1 - LACROSS * floor(k1 / LACROSS), floor(k1 / LACROSS)) * LDEEP + xy
+    let size = vec2(LDEEP * LACROSS, LDEEP * LDOWN)
+    mix(light_map.sample_level(soft, a / size, 0.0), light_map.sample_level(soft, b / size, 0.0), z - k)
+}
+
+/// Full screen, one triangle.
+@gpu(vertex)
+pub fn v04_screen(@builtin(vertex_index) i: u32) -> Flat {
+    let x = if i == 1u32 { 3.0 } else { -1.0 }
+    let y = if i == 2u32 { -3.0 } else { 1.0 }
+    Flat { clip: vec4(x, y, 0.0, 1.0), uv: vec2(x * 0.5 + 0.5, 0.5 - y * 0.5) }
+}
+
+/// Measure the world into the stack of slices, windows and all.
+@gpu(fragment)
+pub fn f01_solid(i: Flat) -> @location(0) vec4 {
+    let px = floor(i.clip.xy)
+    let cell = floor(px / DEEP)
+    let k = cell.y * ACROSS + cell.x
+    let p = (vec3(px.x - cell.x * DEEP, px.y - cell.y * DEEP, k) + 0.5) / DEEP * 2.0 - 1.0
+    let q = p * REACH
+    let d = world(q)
+    let mut lit = 0.0
+    if d < 0.03 && len2(q.xz) < 0.45 && q.y > -0.42 {
+        for h in 0u32..HOUSES {
+            let o = house(h)
+            if lenv(q - o.at) > 0.16 { continue }
+            for w in 0u32..6u32 {
+                let a = pane(o, w)
+                if a.lit <= 0.0 { continue }
+                let at = o.at + vec3(a.at.x * o.c + a.at.z * o.s, a.at.y, a.at.z * o.c - a.at.x * o.s)
+                lit += a.lit * ramp(0.030, 0.008, lenv(q - at))
+            }
+        }
+    }
+    vec4(d, lit, 0.0, 0.0)
+}
+fn fib(i: f32, n: f32) -> vec3 {
+    let y = 1.0 - (i + 0.5) / n * 2.0
+    let r = sqrt(max(1.0 - y * y, 0.0))
+    let a = i * 2.3999632
+    vec3(cos(a) * r, y, sin(a) * r)
+}
+/// Light hanging in the air, for what moves.
+@gpu(fragment)
+pub fn f02_air(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 0) solid_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> @location(0) vec4 {
+    let px = floor(i.clip.xy)
+    let cell = floor(px / LDEEP)
+    let k = cell.y * LACROSS + cell.x
+    let p = ((vec3(px.x - cell.x * LDEEP, px.y - cell.y * LDEEP, k) + 0.5) / LDEEP * 2.0 - 1.0) * REACH
+    let here = field(p, solid_map, soft).x
+    let q = p + vec3(0.0, max(0.02 - here, 0.0) * 1.2, 0.0)
+    let mut sky = 0.0
+    let mut win = 0.0
+    let n = 40.0
+    for j in 0u32..40u32 {
+        let d = fib(j.to_f32(), n)
+        let w = walk(q, d, 0.9, solid_map, soft)
+        sky += w.x * (0.35 + 0.65 * s01(d.y + 0.3)) + (1.0 - w.x) * 0.16
+        win += w.y
+    }
+    let moon = walk(q, frame.spot[1].xyz, 2.0, solid_map, soft).x
+    let st = frame.spot[6].xyz - q
+    let sl = lenv(st)
+    vec4(sky / n, moon, win / n, walk(q, st / sl, sl - 0.05, solid_map, soft).x)
+}
+
+@copy pub struct Bake { plan: vec4, spot: [vec4; 8] }
+/// Soak light into every corner of the still world: each round throws a few
+/// more rays from every vertex and keeps the average.
+@gpu(compute) @workgroup_size(64)
+pub fn c01_soak(@builtin(global_invocation_id) id: vec3u, @binding(0, 2) @uniform job: Bake,
+    @binding(1, 0) solid_map: texture2d<f32>, @binding(1, 1) soft: sampler,
+    @binding(2, 0) @storage(read) verts: [f32], @binding(2, 1) @storage(read_write) glow: [vec4]) {
+    if id.x >= job.plan.y.to_u32() { return }
+    let v = job.plan.x.to_u32() + id.x
+    let rays = job.plan.w.to_u32()
+    let round = job.plan.z
+    let at = v * 16u32
+    let p = vec3(verts[at], verts[at + 1u32], verts[at + 2u32])
+    let n = vec3(verts[at + 4u32], verts[at + 5u32], verts[at + 6u32])
+    let mut sum = vec4(0.0, 0.0, 0.0, 0.0)
+    let mut far = vec4(0.0, 0.0, 0.0, 0.0)
+    let start = p + n * 0.020
+    let f = v.to_f32()
+    for k in 0u32..rays {
+        let g = round * job.plan.w + k.to_f32()
+        let r0 = fract(g * 0.7548777 + hash1(f * 0.371 + 0.13))
+        let r1 = fract(g * 0.5698403 + hash1(f * 0.713 + 7.7))
+        // One ray in a cosine lobe for the sky and what it bounces off.
+        let a = r1 * 6.2831853
+        let y = r0 * 2.0 - 1.0
+        let s = sqrt(max(1.0 - y * y, 0.0))
+        let d = unit(n * 1.002 + vec3(cos(a) * s, y, sin(a) * s))
+        let w = walk(start, d, 0.85, solid_map, soft)
+        sum.x += w.x * (0.35 + 0.65 * s01(d.y + 0.3)) + (1.0 - w.x) * 0.14
+        sum.z += w.y
+        // One to each lamp, aimed anywhere on it.
+        let j = vec3(cos(a) * s, y, sin(a) * s)
+        for l in 1u32..8u32 {
+            if l == 2u32 { continue }
+            let e = job.spot[l]
+            let mut o = e.xyz - start + j * e.w
+            if l == 1u32 { o = e.xyz * 2.0 + j * 0.10 }
+            let dist = lenv(o)
+            let o1 = o / dist
+            let c = if dot(o1, n) < -0.05 || (l > 2u32 && dist > 1.25) { 0.0 } else { walk(start, o1, dist - e.w * 1.2 - 0.018, solid_map, soft).x }
+            if l == 1u32 { sum.y += c }
+            if l == 3u32 { sum.w += c }
+            if l == 4u32 { far.x += c }
+            if l == 5u32 { far.y += c }
+            if l == 6u32 { far.z += c }
+            if l == 7u32 { far.w += c }
+        }
+    }
+    let m = job.plan.w
+    let keep = round / (round + 1.0)
+    glow[v * 2u32] = mix(sum / m, glow[v * 2u32], keep)
+    glow[v * 2u32 + 1u32] = mix(far / m, glow[v * 2u32 + 1u32], keep)
+}
+
+// ---------------------------------------------------------------- vertices
+
+/// The still world, with the light soaked into it.
+@gpu(vertex)
+pub fn v01_still(@location(0) p: vec4, @location(1) n: vec4, @location(2) c: vec4, @location(3) x: vec4,
+    @location(4) a: vec4, @location(5) b: vec4, @binding(0, 0) @uniform frame: Frame) -> Vary {
+    let mut w = p.xyz
+    if c.w > 3.5 && c.w < 5.5 {
+        // Leaves and straw stir in the water.
+        let t = frame.eye.w * 1.3 + x.y * 6.0 + p.x * 9.0 + p.z * 7.0
+        w += vec3(sin(t), 0.3 * sin(t * 1.7), cos(t * 0.83)) * (x.x * (0.0022 + 0.010 * frame.u.w))
+    }
+    let mut shade = 1.0
+    if c.w < 0.5 {
+        // The figures' own soft shadows on the ground they stand on.
+        let key = frame.many.y.to_u32()
+        let to = frame.spot[key].xyz - w
+        let tl = lenv(to)
+        let td = to / tl
+        let mut near = 1.0
+        let mut cast = 1.0
+        for i in 0u32..24u32 {
+            if i.to_f32() >= frame.many.x { break }
+            let o = frame.occ[i]
+            let q = o.xyz - w
+            let l2 = dot(q, q)
+            let l = sqrt(l2)
+            near *= 1.0 - s01(dot(n.xyz, q) / l * 0.6 + 0.4) * min(o.w * o.w / l2, 1.0) * 0.85
+            let along = dot(q, td)
+            if along > 0.0 && along < tl {
+                let miss = sqrt(max(l2 - along * along, 0.0))
+                cast *= 1.0 - 0.80 * ramp(o.w * 1.25 + along * 0.10, o.w * 0.35, miss) * ramp(0.55, 0.05, along)
+            }
+        }
+        shade = near
+        return Vary { clip: frame.vp * vec4(seen(frame, w), 1.0), w: w, n: vec4(n.xyz, n.w), c: c, x: x, a: a * vec4(shade, near, shade, 1.0), b: b, o: vec4(w * 5.0, cast) }
+    }
+    Vary { clip: frame.vp * vec4(seen(frame, w), 1.0), w: w, n: n, c: c, x: x, a: a * shade, b: b, o: vec4(w * 5.0, 1.0) }
+}
+
+/// People and animals. `k`: how fast they walk, where in the step, how much
+/// of a tint, and which way they wave.
+@gpu(vertex)
+pub fn v02_moving(@location(0) p: vec4, @location(1) n: vec4, @location(2) c: vec4, @location(3) x: vec4,
+    @location(6) at: vec4, @location(7) q: vec4, @location(8) k: vec4, @binding(0, 0) @uniform frame: Frame,
+    @binding(1, 2) light_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> Vary {
+    let mut o = p.xyz
+    let t = frame.eye.w
+    if c.w > 11.5 && c.w < 12.5 {
+        // Wings beat from the shoulder.
+        let beat = sin(t * k.x + k.y * 6.2831 - x.x * 1.2)
+        let far = x.x
+        o += vec3(0.0, 0.05 * beat, 0.16 * beat - 0.05) * (far * far)
+        o.x *= 1.0 - 0.05 * beat * far
+    } else if k.x > 0.0 && x.x > 0.0 {
+        let step = sin(t * k.x + k.y * 6.2831 + x.y * 3.14159)
+        let lift = max(cos(t * k.x + k.y * 6.2831 + x.y * 3.14159), 0.0)
+        if c.w == 7.0 || x.y == 0.5 { o += vec3(0.012 * sin(t * k.x * 0.5 + p.y * 9.0), 0.0, 0.030 * sin(t * k.x + p.x * 14.0)) * x.x }
+        else { o += vec3(0.0, 0.050 * lift, 0.120 * step) * x.x }
+    }
+    if k.w > 0.0 && c.w > 6.5 && c.w < 7.5 {
+        // Robes of those who fly.
+        let low = ramp(0.55, 0.0, p.y)
+        o += vec3(sin(t * 1.9 + p.y * 9.0 + k.y * 6.0) * 0.050, 0.0, -0.22 * low + sin(t * 2.3 + p.x * 12.0 + p.y * 7.0) * 0.045) * (low * k.w)
+    }
+    let w = at.xyz + turn(q, o * at.w)
+    let nn = turn(q, n.xyz)
+    let l = air(w + nn * 0.03, light_map, soft)
+    let shut = p.w
+    Vary { clip: frame.vp * vec4(seen(frame, w), 1.0), w: w, n: vec4(nn, n.w), c: c, x: x,
+        a: vec4(l.x * shut, l.y * (0.35 + 0.65 * shut), l.z * shut, 0.25 + 0.75 * shut),
+        b: vec4(0.25 + 0.75 * shut, 0.25 + 0.75 * shut, l.w * (0.3 + 0.7 * shut), 0.25 + 0.75 * shut), o: vec4(p.xyz, 0.0 - k.z) }
+}
+
+/// The turned stand: outside the glass, seen straight.
+@gpu(vertex)
+pub fn v03_stand(@location(0) p: vec4, @location(1) n: vec4, @location(2) c: vec4, @location(3) x: vec4, @binding(0, 0) @uniform frame: Frame) -> Vary {
+    let z = vec4(0.0, 0.0, 0.0, 0.0)
+    Vary { clip: frame.vp * vec4(p.xyz, 1.0), w: p.xyz, n: n, c: c, x: x, a: z, b: z, o: vec4(p.xyz, 0.0) }
+}
+
+// ---------------------------------------------------------------- surfaces
+
+fn grain3(p: vec3) -> vec3 { vec3(cloud(p), cloud(p + vec3(19.1, 7.7, 3.3)), cloud(p + vec3(5.3, 31.7, 13.9))) - 0.5 }
+
+/// A soft highlight.
+fn shine(n: vec3, v: vec3, l: vec3, rough: f32) -> f32 {
+    let h = unit(v + l)
+    let a = max(rough * rough, 0.006)
+    let nh = max(dot(n, h), 0.0)
+    let d = a * a / (3.14159 * sq(nh * nh * (a * a - 1.0) + 1.0))
+    let nv = max(dot(n, v), 0.05)
+    let nl = max(dot(n, l), 0.0)
+    let g = 0.25 / mix(nv * nl * 2.0 + 0.02, nv + nl, a)
+    let f = 0.04 + 0.96 * pow(1.0 - max(dot(v, h), 0.0), 5.0)
+    d * g * f * nl
+}
+
+@gpu(fragment)
+pub fn f03_world(i: Vary, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
+    let kind = floor(i.c.w + 0.5)
+    let mut base = i.c.xyz
+    let mut n = unit(i.n.xyz)
+    let v = unit(frame.eye.xyz - i.w)
+    let mut rough = i.n.w
+    let time = frame.eye.w
+    let q = i.o.xyz
+    let far = lenv(fwidth(q)) * 640.0
+    let mut wrap = 0.12
+    let mut fuzz = 0.0
+    let mut metal = 0.0
+    let mut own = vec3(0.0, 0.0, 0.0)
+    let mut flake = 0.0
+    let mut through = vec3(0.0, 0.0, 0.0)
+    if (kind == 5.0 || kind == 4.0 || kind == 12.0) && dot(n, v) < 0.0 { n = vec3(0.0, 0.0, 0.0) - n }
+
+    if i.o.w < -0.001 {
+        // Coming or going: the figure breaks up into drifting snow.
+        let g = cloud(q * 38.0) * 0.8 + cloud(q * 110.0) * 0.2 + i.o.w * 1.15 + 0.10
+        if g < 0.0 { discard() }
+        own = vec3(0.65, 0.78, 1.0) * (ramp(0.10, 0.0, g) * 0.9)
+    }
+    if kind == 0.0 {
+        let k = i.x.x
+        let ng = grain3(q * 22.0) * 0.16 + grain3(q * 70.0) * 0.12
+        let snow = ramp(0.38, 0.62, k + (cloud(q * 26.0) - 0.5) * 0.5)
+        base = mix(base, vec3(0.80, 0.86, 0.95), snow)
+        n = unit(n + ng * mix(1.0, 0.55, snow))
+        rough = mix(0.95, 0.62, snow)
+        wrap = mix(0.10, 0.30, snow)
+        flake = snow
+        through = vec3(0.10, 0.17, 0.30) * snow
+    } else if kind == 1.0 || kind == 2.0 {
+        n = unit(n + grain3(q * 30.0) * 0.34 + grain3(q * 95.0) * 0.20)
+        base = base * (0.78 + 0.44 * cloud(q * 46.0))
+        let snow = ramp(0.62, 0.86, n.y + (cloud(q * 20.0) - 0.5) * 0.35)
+        base = mix(base, vec3(0.80, 0.86, 0.95), snow)
+        flake = snow
+    } else if kind == 3.0 || kind == 6.0 {
+        let g = cloud(vec3(q.x * 90.0, q.y * 14.0, q.z * 90.0))
+        n = unit(n + grain3(q * vec3(85.0, 16.0, 85.0)) * 0.55)
+        base = base * (0.60 + 0.80 * g)
+        if i.o.w > 0.0 && kind == 3.0 {
+            let snow = ramp(0.70, 0.92, n.y + (cloud(q * 24.0) - 0.5) * 0.3) * i.a.x * 1.4
+            base = mix(base, vec3(0.80, 0.86, 0.95), s01(snow))
+        }
+    } else if kind == 5.0 {
+        wrap = 0.35
+        through = base * vec3(0.9, 1.1, 0.4) * 0.5
+        let snow = ramp(0.55, 0.95, n.y) * 0.75
+        base = mix(base, vec3(0.80, 0.86, 0.95), snow)
+    } else if kind == 4.0 {
+        wrap = 0.30
+        through = base * 0.4
+    } else if kind == 7.0 {
+        // Woven cloth: a fine thread pattern and a soft edge against the light.
+        let th = sin(q.y * 640.0) * sin((q.x + q.z) * 640.0)
+        base = base * (1.0 + 0.10 * th * ramp(3.0, 0.8, far)) * (0.86 + 0.28 * cloud(q * 24.0))
+        n = unit(n + grain3(q * 34.0) * 0.12)
+        wrap = 0.22
+        fuzz = 0.55
+        through = base * 0.12
+    } else if kind == 8.0 {
+        wrap = 0.38
+        through = vec3(0.45, 0.10, 0.05) * lum(base) * 0.8
+        fuzz = 0.12
+    } else if kind == 9.0 {
+        n = unit(n + grain3(q * vec3(70.0, 22.0, 70.0)) * 0.42)
+        base = base * (0.72 + 0.56 * cloud(q * vec3(110.0, 26.0, 110.0)))
+        fuzz = 0.30
+    } else if kind == 13.0 {
+        n = unit(n + grain3(q * 75.0) * 0.55)
+        base = base * (0.70 + 0.55 * cloud(q * 60.0))
+        wrap = 0.42
+        fuzz = 0.75
+        through = base * 0.25
+    } else if kind == 10.0 {
+        n = unit(n + grain3(q * 60.0) * 0.10)
+        metal = 1.0
+        wrap = 0.05
+    } else if kind == 12.0 {
+        let barb = sin((i.x.w + abs(i.x.y) * 0.35) * 60.0)
+        base = base * (0.95 + 0.05 * barb)
+        wrap = 0.55
+        through = vec3(0.60, 0.50, 0.36)
+        fuzz = 0.25
+    }
+
+    // ------------------------------------------------ light
+    let sky = frame.lit[0].xyz * (i.a.x * (0.62 + 0.38 * n.y))
+    let mut dif = sky + frame.lit[2].xyz * (i.a.z * frame.lit[2].w)
+    let mut spec = vec3(0.0, 0.0, 0.0)
+    let up = unit(n + vec3(0.0, 0.001, 0.0))
+    let rim = pow(1.0 - s01(dot(n, v)), 3.0)
+    let ml = frame.spot[1].xyz
+    let mn = s01((dot(n, ml) + wrap) / (1.0 + wrap))
+    let moon = frame.lit[1].xyz * (i.a.y * frame.lit[1].w)
+    dif += moon * mn
+    spec += moon * shine(n, v, ml, rough)
+    let mut back = moon * s01(0.0 - dot(n, ml) * 0.7 + 0.3)
+    for l in 3u32..8u32 {
+        let s = frame.spot[l]
+        let c = frame.lit[l]
+        if c.w <= 0.0 { continue }
+        let to = s.xyz - i.w
+        let d2 = dot(to, to)
+        let dl = to / sqrt(d2)
+        let mut clear = if l == 3u32 { i.a.w } else if l == 4u32 { i.b.x } else if l == 5u32 { i.b.y } else if l == 6u32 { i.b.z } else { i.b.w }
+        if kind == 0.0 && l.to_f32() == frame.many.y { clear *= i.o.w }
+        // Bright near the lamp, dying away with distance.
+        let power = clear * c.w / (d2 + s.w * s.w + 0.004)
+        let nl = s01((dot(n, dl) + wrap) / (1.0 + wrap))
+        let light = c.xyz * power
+        dif += light * nl
+        back += light * s01(0.35 - dot(n, dl))
+        spec += light * shine(n, v, dl, rough)
+    }
+    let mut col = base * dif + through * back
+    if metal > 0.5 {
+        let r = reflect(vec3(0.0, 0.0, 0.0) - v, n)
+        let e = sky * 1.4 + frame.lit[2].xyz * 0.05
+        let sheen = pow(s01(r.y * 0.5 + 0.5), 2.0)
+        let band = 0.35 + 0.65 * ramp(-0.2, 0.5, sin(r.y * 5.0 + r.x * 3.0))
+        col = base * (dif * 0.35 + (e * sheen + dif * band) * 0.9) + base * spec * 14.0
+    } else {
+        col += spec * (if kind == 8.0 { 1.6 } else { 1.0 })
+        col += (dif * 0.7 + sky * 0.6) * base * (rim * fuzz * 2.2)
+    }
+    if flake > 0.0 {
+        // Snow glitters: tiny mirrors, each catching one direction.
+        let g = floor(i.w * 620.0)
+        let h = vec3(hash3(g), hash3(g + 17.0), hash3(g + 41.0)) * 2.0 - 1.0
+        let s = pow(max(dot(unit(h), unit(v + ml)), 0.0), 60.0)
+        col += (moon * 5.0 + dif * 1.6) * (s * flake * 2.2)
+    }
+    if kind == 9.0 || kind == 6.0 { own += vec3(1.0, 0.24, 0.04) * i.x.z * (0.6 + 0.4 * sin(time * 5.0 + i.w.x * 300.0)) }
+    col += own
+    // The water between here and the glass.
+    let e = frame.eye.xyz
+    let dir = unit(i.w - e)
+    let b = dot(dir, e)
+    let h = max(b * b - dot(e, e) + 1.0, 0.0)
+    let a = e + dir * (0.0 - b - sqrt(h))
+    let far = lenv(i.w - a)
+    let murk = 1.0 - exp(0.0 - far * (0.10 + 0.55 * frame.u.w))
+    col = mix(col, frame.mood.xyz * 0.9 + vec3(0.30, 0.34, 0.42) * (frame.u.w * lum(frame.lit[0].xyz) * 1.6), murk) + caught(frame, a, dir, far)
+    vec4(squeeze(col * frame.r.w), 1.0)
+}
+
+/// Windows and doors of the town.
+@copy struct Lit { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) k: vec4, @location(2) w: vec3 }
+@gpu(vertex)
+pub fn v05_pane(@location(0) p: vec4, @location(1) n: vec4, @location(2) c: vec4, @location(3) x: vec4, @binding(0, 0) @uniform frame: Frame) -> Lit {
+    Lit { clip: frame.vp * vec4(seen(frame, p.xyz + n.xyz * 0.0008), 1.0), uv: vec2(x.y, x.w), k: vec4(x.z, x.x, p.x * 91.0 + p.z * 53.0, 0.0), w: p.xyz }
+}
+@gpu(fragment)
+pub fn f05_pane(i: Lit, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
+    let door = i.k.y
+    let q = vec2(i.uv.x, i.uv.y * (if door > 0.5 { 1.75 } else { 1.48 }))
+    let top = if door > 0.5 { 0.75 } else { 0.48 }
+    let e = if q.y > top { len2(vec2(q.x, q.y - top)) - 0.86 } else { abs(q.x) - 0.86 }
+    let px = fwidth(e) + 0.02
+    let hole = ramp(px, 0.0 - px, e)
+    if hole < 0.02 { discard() }
+    let flick = 0.86 + 0.14 * sin(frame.eye.w * 2.1 + i.k.z) * sin(frame.eye.w * 3.7 + i.k.z * 2.0)
+    // Warm at the bottom where the lamp stands, darker to the edges.
+    let depth = ramp(0.0, -0.75, e) * ramp(1.7, -1.2, q.y)
+    let mut c = mix(vec3(0.40, 0.10, 0.018), vec3(1.0, 0.50, 0.15), depth) * (i.k.x * flick * frame.lit[2].w * 1.55)
+    let bars = if door > 0.5 { ramp(0.03, 0.09, abs(fract(q.x * 1.6 + 0.5) - 0.5)) } else { ramp(0.05, 0.14, min(abs(q.x), abs(q.y - 0.1))) }
+    c = c * mix(0.25, 1.0, bars)
+    if door > 0.5 { c = c * 0.35 + vec3(0.020, 0.011, 0.006) * bars }
+    vec4(squeeze(c * frame.r.w), hole)
+}
+
+// ---------------------------------------------------------------- the stand
+
+/// Letters are kept as distances in an image: the plaque is cut from them.
+@gpu(fragment)
+pub fn f04_stand(i: Vary, @binding(0, 0) @uniform frame: Frame, @binding(1, 4) ink_map: texture2d<f32>, @binding(1, 1) soft: sampler, @binding(1, 3) glow_map: texture2d<f32>) -> @location(0) vec4 {
+    let mut n = unit(i.n.xyz)
+    let v = unit(frame.eye.xyz - i.w)
+    // What lies behind the ball is seen bent through it, not straight.
+    let hb = dot(v, i.w)
+    let hh = hb * hb - dot(i.w, i.w) + 1.0
+    if hh > 0.0 && sqrt(hh) - hb > 0.004 { discard() }
+    let brass0 = i.c.w
+    let p = i.w
+    let o = outside(frame, p)
+    // The little world turns on its stand; the stand itself stays put.
+    let a = atan2(o.x, o.z)
+    let mut metal = ramp(0.45, 0.55, brass0)
+    let mut base = i.c.xyz
+    let mut rough = i.n.w
+    // The plaque on the front.
+    let az = atan2(p.x, p.z)
+    let pq = vec2(a * 0.865, p.y + 0.6375)
+    let b = vec2(abs(pq.x) - 0.300, abs(pq.y) - 0.052)
+    let plate = len2(max(b, vec2(0.0, 0.0))) + min(max(b.x, b.y), 0.0) - 0.016
+    let mut wear = 1.0
+    if plate < 0.012 && metal < 0.5 {
+        let on = ramp(0.002, -0.002, plate)
+        let bevel = ramp(-0.013, 0.0, plate) * on
+        let dir = vec3(cos(az) * pq.x / 0.31, pq.y / 0.06, 0.0 - sin(az) * pq.x / 0.31)
+        n = unit(n + dir * (bevel * 0.55))
+        metal = max(metal, on)
+        base = mix(base, vec3(0.83, 0.58, 0.26), on)
+        rough = mix(rough, 0.30, on)
+        let uv = vec2(pq.x / 0.62 + 0.5, 0.5 - pq.y / 0.124)
+        let s = ink_map.sample_level(soft, vec2(uv.x, uv.y * 0.125 + 0.875), 0.0).x
+        let e = 0.0035
+        let sx = ink_map.sample_level(soft, vec2(uv.x + e, uv.y * 0.125 + 0.875), 0.0).x - ink_map.sample_level(soft, vec2(uv.x - e, uv.y * 0.125 + 0.875), 0.0).x
+        let sy = ink_map.sample_level(soft, vec2(uv.x, (uv.y + e * 4.0) * 0.125 + 0.875), 0.0).x - ink_map.sample_level(soft, vec2(uv.x, (uv.y - e * 4.0) * 0.125 + 0.875), 0.0).x
+        let ink = ramp(0.44, 0.56, s) * on * ramp(0.30, 0.285, abs(pq.x)) * ramp(0.052, 0.046, abs(pq.y))
+        n = unit(n + (vec3(cos(az), 0.0, 0.0 - sin(az)) * sx - vec3(0.0, 1.0, 0.0) * sy) * (1.1 * on * ramp(0.0, 0.2, s) * ramp(1.0, 0.7, s)))
+        wear = 1.0 - 0.80 * ink
+        // A line engraved round the edge.
+        wear *= 1.0 - 0.6 * ramp(0.0022, 0.0008, abs(plate + 0.0115)) * on
+    }
+    if metal < 0.5 {
+        // Walnut: long dark figure running round the turning.
+        let g = vec3(o.x * 2.2, p.y * 9.0, o.z * 2.2)
+        let w = cloud3(g * 1.7)
+        let line = 0.5 + 0.5 * sin((p.y * 46.0 + w * 9.0 + cloud(vec3(a * 5.0, p.y * 14.0, 2.0)) * 5.0) * 1.6)
+        let pore = cloud(vec3(a * 30.0, p.y * 260.0, 4.0))
+        base = base * (0.45 + 0.85 * line * (0.4 + 0.6 * w)) * (0.80 + 0.34 * pore)
+        base += vec3(0.055, 0.018, 0.004) * w * line
+        n = unit(n + vec3(0.0, pore - 0.5, 0.0) * 0.05)
+    } else {
+        // Brushed brass, darker in the hollows.
+        let br = cloud(vec3(a * 6.0, p.y * 420.0, 1.0)) - 0.5
+        n = unit(n + vec3(0.0, br * 0.10, 0.0))
+        base = base * (0.82 + 0.25 * cloud3(p * 9.0))
+    }
+    let r = reflect(vec3(0.0, 0.0, 0.0) - v, n)
+    let f = pow(1.0 - s01(dot(n, v)), 5.0)
+    // How much of the room the table hides, and the globe's own light.
+    let low = ramp(-0.98, -0.80, p.y)
+    let env = mirror(frame, r, rough) * (0.35 + 0.65 * low)
+    let no = outside(frame, n)
+    let hearth = s01(dot(no, unit(vec3(-0.80, 0.25, 0.60))) * 0.8 + 0.2)
+    let win = s01(dot(no, unit(vec3(0.62, 0.50, 0.605))))
+    let mut dif = vec3(0.90, 0.36, 0.12) * (0.30 * hearth) + vec3(0.25, 0.38, 0.75) * (0.42 * win) + vec3(0.030, 0.022, 0.020)
+    dif = dif * (0.35 + 0.65 * low) * frame.room.z
+    // Light spilling out of the ball onto the collar.
+    let spill = frame.lit[0].xyz * 0.25 + frame.lit[3].xyz * (frame.lit[3].w * 1.2) + frame.lit[5].xyz * (frame.lit[5].w * 0.8) + frame.lit[6].xyz * (frame.lit[6].w * 0.25)
+    let topside = s01(n.y * 0.8 + 0.25) * ramp(-0.62, -0.44, p.y)
+    dif += spill * topside
+    let mut col = base * dif * wear
+    if metal > 0.5 { col = base * (env * 2.1 + dif * 0.42 + spill * (topside * 0.7)) * wear }
+    else { col += env * (0.045 + 0.70 * f) + spill * topside * 0.05 }
+    col += base * pow(s01(dot(r, unit(vec3(0.0, 0.2, 0.0) - p))), 3.0) * ramp(-0.60, -0.45, p.y) * spill * 0.6
+    let gl = glow_map.sample_level(soft, vec2(0.5, 0.5), 5.0).xyz
+    col += base * gl * (0.05 * topside)
+    vec4(squeeze(col * frame.r.w), 1.0)
+}
+
+// ---------------------------------------------------------------- behind it all
+
+@gpu(fragment)
+pub fn f06_back(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 3) glow_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> @location(0) vec4 {
+    let d = unit(frame.f.xyz + frame.r.xyz * (i.uv.x * 2.0 - 1.0) + frame.u.xyz * (1.0 - i.uv.y * 2.0))
+    let e = frame.eye.xyz
+    let b = dot(d, e)
+    let h = b * b - dot(e, e) + 1.0
+    let mut col = vec3(0.0, 0.0, 0.0)
+    if h > 0.0 {
+        // Through the ball.
+        let p = e + d * (0.0 - b - sqrt(h))
+        let t = bend(d, p, 1.0 / frame.f.w)
+        let far = 0.0 - 2.0 * dot(t, p)
+        return vec4(squeeze(night(frame, p, t, far) * frame.r.w), 0.0)
+    }
+    let o = outside(frame, d)
+    let table_y = -0.972
+    if d.y < -0.0005 {
+        // The table: dark polished boards holding a soft picture of the globe.
+        let t = (table_y - e.y) / d.y
+        let p = e + d * t
+        let q = outside(frame, p)
+        let r2 = len2(p.xz)
+        let far = ramp(10.0, 2.2, t)
+        let plank = q.x * 0.9 + 0.35
+        let id = floor(plank)
+        let edge = abs(fract(plank) - 0.5)
+        let g = vec3(q.x * 5.0 + id * 7.0, 0.0, q.z * 0.62 + id * 3.0)
+        let w = cloud3(g)
+        let line = 0.5 + 0.5 * sin((q.x * 16.0 + w * 13.0) * 1.5)
+        let pore = cloud(vec3(q.x * 95.0, 0.0, q.z * 5.0))
+        let mut wood = mix(vec3(0.050, 0.021, 0.0105), vec3(0.135, 0.058, 0.024), line * (0.3 + 0.7 * w)) * (0.72 + 0.5 * pore)
+        wood = wood * (0.45 + 0.55 * ramp(0.500, 0.488, edge))
+        // Shut in under the stand.
+        let ao = 1.0 - 0.93 * exp(0.0 - max(r2 - 0.93, 0.0) * 6.5)
+        let o3 = outside(frame, p)
+        let hearth = 0.55 * exp(0.0 - lenv(o3 - vec3(-2.4, -0.97, 1.8)) * 0.55)
+        let cool = 0.20 * exp(0.0 - lenv(o3 - vec3(1.8, -0.97, 1.7)) * 0.75)
+        let spill = frame.lit[0].xyz * 0.22 + frame.lit[3].xyz * (frame.lit[3].w * 0.9) + frame.lit[5].xyz * (frame.lit[5].w * 1.0) + frame.lit[6].xyz * (frame.lit[6].w * 0.3) + frame.lit[4].xyz * (frame.lit[4].w * 0.5)
+        let mut dif = (vec3(1.0, 0.42, 0.14) * hearth + vec3(0.30, 0.45, 0.95) * cool + 0.012) * frame.room.z
+        dif += spill * (0.9 / (0.4 + sq(max(r2 - 0.6, 0.0)) * 2.2)) * ramp(0.95, 1.7, r2)
+        col = wood * dif * ao * 1.6
+        // Polish.
+        let nn = vec3((pore - 0.5) * 0.010, 1.0, (w - 0.5) * 0.012)
+        let r = unit(reflect(d, unit(nn)))
+        let fres = 0.045 + 0.55 * pow(1.0 - s01(0.0 - d.y), 5.0)
+        // The globe mirrored: where the reflected ray crosses the upright
+        // plane through its middle, read last frame's picture, softened.
+        let ax = unit(vec3(e.x, 0.0, e.z))
+        let k = 0.0 - dot(p, ax) / min(dot(r, ax), -0.0001)
+        let m = p + r * max(k, 0.0)
+        let c = frame.vp * vec4(m, 1.0)
+        let uv = vec2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5)
+        let hit = if dot(p, ax) > 0.0 { ramp(1.35, 0.95, len2(vec2(lenv(m - ax * dot(m, ax) - vec3(0.0, m.y, 0.0)), m.y * 0.98))) } else { 0.0 }
+        let inside = ramp(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)))
+        let lod = 1.6 + 1.6 * s01((m.y + 0.97) * 0.8)
+        let im = unsqueeze(glow_map.sample_level(soft, uv, lod).xyz * 0.42) / frame.r.w
+        let ro = outside(frame, r)
+        let env = (room_soft(ro) + room_window(ro, 0.10) * 0.5 + bokeh(ro, 5.0, 0.42, 1.0, frame.eye.w, 0.0) * 0.16 * ramp(0.0, 0.2, r.y)) * frame.room.z
+        col += mix(env, im * 1.3, hit * inside) * (fres * (0.30 + 0.70 * ao) * 1.7)
+        let back = room_soft(vec3(o.x, 0.02, o.z)) * frame.room.z
+        col = mix(back * 0.8, col, far)
+    } else {
+        col = room_soft(o) + (bokeh(o, 5.0, 0.36, 1.0, frame.eye.w, 0.55) * 0.34 + bokeh(o, 8.0, 0.30, 4.0, frame.eye.w, 0.30) * 0.13) * ramp(0.02, 0.14, d.y)
+        col = col * frame.room.z
+    }
+    vec4(squeeze(col * frame.r.w), 0.0)
+}
+
+// ---------------------------------------------------------------- the glass itself
+
+@copy struct Shell { @builtin(position) clip: vec4, @location(0) p: vec3 }
+@gpu(vertex)
+pub fn v07_glass(@builtin(vertex_index) i: u32, @binding(0, 0) @uniform frame: Frame) -> Shell {
+    // A ball of 72 by 48 patches, worked out from the vertex number.
+    let k = i / 6u32
+    let c = i - k * 6u32
+    let x = k - k / 72u32 * 72u32 + (if c == 1u32 || c == 2u32 || c == 4u32 { 1u32 } else { 0u32 })
+    let y = k / 72u32 + (if c == 2u32 || c == 4u32 || c == 5u32 { 1u32 } else { 0u32 })
+    let u = x.to_f32() / 72.0 * 6.2831853
+    let v = y.to_f32() / 48.0 * 3.14159265
+    let p = vec3(sin(v) * sin(u), cos(v), sin(v) * cos(u)) * 1.0012
+    Shell { clip: frame.vp * vec4(p, 1.0), p: p }
+}
+@gpu(fragment)
+pub fn f07_glass(i: Shell, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
+    let n = unit(i.p)
+    let v = unit(frame.eye.xyz - i.p)
+    let c = dot(n, v)
+    if c <= 0.0 { discard() }
+    let r = reflect(vec3(0.0, 0.0, 0.0) - v, n)
+    let f = 0.030 + 0.97 * pow(1.0 - c, 5.0)
+    let mut e = mirror(frame, r, 0.0)
+    let o = outside(frame, r)
+    // The table is reflected in the lower half.
+    if r.y < 0.0 {
+        let k = ramp(0.0, -0.10, r.y)
+        e = mix(e, vec3(0.030, 0.013, 0.007) * frame.room.z + vec3(0.10, 0.040, 0.014) * (frame.room.z * pow(max(dot(o, vec3(-0.80, -0.06, 0.597)), 0.0), 3.0)), k)
+    }
+    // The far wall of the ball mirrors faintly too, upside down.
+    let r2 = vec3(0.0 - r.x, 0.0 - r.y, 0.0 - r.z) + n * 0.25
+    let inner = mirror(frame, unit(r2), 0.10) * 0.022
+    let rim = pow(1.0 - c, 3.2)
+    let thick = ramp(0.0, 0.16, c)
+    let mut col = e * f + inner + frame.mood.xyz * (rim * 0.55)
+    col += (frame.lit[3].xyz * frame.lit[3].w + frame.lit[5].xyz * frame.lit[5].w + frame.lit[6].xyz * frame.lit[6].w * 0.5) * (rim * 0.22 * ramp(0.4, -0.5, n.y))
+    // Glass darkens where the eye looks along it.
+    let a = s01(f + (1.0 - thick) * 0.72 + rim * 0.30)
+    vec4(squeeze(col * frame.r.w), a)
+}
+
+// ---------------------------------------------------------------- glows: star, halos, flames, sparks
+
+@copy struct Puff { @builtin(position) clip: vec4, @location(0) uv: vec2, @location(1) c: vec4, @location(2) k: vec4 }
+/// `a` place and size, `b` colour and strength, `k` kind, phase, and stretch.
+@gpu(vertex)
+pub fn v08_puff(@builtin(vertex_index) i: u32, @location(0) a: vec4, @location(1) b: vec4, @location(2) k: vec4, @binding(0, 0) @uniform frame: Frame) -> Puff {
+    let x = if i == 1u32 || i == 2u32 || i == 4u32 { 1.0 } else { -1.0 }
+    let y = if i == 2u32 || i == 4u32 || i == 5u32 { 1.0 } else { -1.0 }
+    let v = seen(frame, a.xyz)
+    let r = unit(frame.r.xyz)
+    let u = unit(frame.u.xyz)
+    let near = unit(frame.eye.xyz - v)
+    let w = v + (r * (x * k.z) + u * (y * k.w)) * a.w + near * (a.w * 0.35)
+    Puff { clip: frame.vp * vec4(w, 1.0), uv: vec2(x, y), c: b, k: k }
+}
+@gpu(fragment)
+pub fn f08_puff(i: Puff, @binding(0, 0) @uniform frame: Frame) -> @location(0) vec4 {
+    let q = i.uv
+    let r = len2(q)
+    let t = frame.eye.w + i.k.y * 17.0
+    let mut g = 0.0
+    let mut tone = i.c.xyz
+    let fade = ramp(1.0, 0.55, r)
+    if i.k.x == 0.0 {
+        // A plain soft glow.
+        g = (exp(0.0 - r * r * 7.0) * 0.6 + 0.10 / (0.05 + r * r * 9.0) * 0.35) * fade
+    } else if i.k.x == 1.0 {
+        // The star: a hard bright heart, long rays, the lowest longest.
+        let a = abs(q)
+        let ray = exp(0.0 - a.x * 95.0) * ramp(1.0, 0.0, a.y * (if q.y < 0.0 { 1.0 } else { 1.65 })) + exp(0.0 - a.y * 95.0) * ramp(0.62, 0.0, a.x)
+        let d = turned(q, 0.7853982)
+        let b = abs(d)
+        let small = (exp(0.0 - b.x * 120.0) * ramp(0.36, 0.0, b.y) + exp(0.0 - b.y * 120.0) * ramp(0.36, 0.0, b.x)) * 0.6
+        let tw = 0.90 + 0.10 * sin(t * 3.1) * sin(t * 1.7)
+        g = (exp(0.0 - r * r * 900.0) * 9.0 + 0.0035 / (r * r + 0.0016) + (ray + small) * 1.5 * tw) * fade
+        tone = mix(tone, vec3(1.0, 0.97, 0.90), ramp(0.10, 0.0, r))
+    } else if i.k.x == 2.0 {
+        // A flame: licks upward, white at the root, red at the tip.
+        let y = q.y * 0.5 + 0.5
+        let sway = (cloud(vec3(t * 1.9, y * 2.2 - t * 2.6, i.k.y * 9.0)) - 0.5) * y * 0.9
+        let w = (0.36 - 0.34 * y) * (0.75 + 0.5 * cloud(vec3(q.x * 2.0, y * 3.0 - t * 3.4, i.k.y * 5.0)))
+        let d = abs(q.x + sway) / max(w, 0.02)
+        g = ramp(1.0, 0.15, d) * ramp(0.0, 0.06, y) * ramp(1.0, 0.50, y) * 2.2
+        tone = mix(vec3(1.0, 0.72, 0.30), vec3(1.0, 0.16, 0.02), ramp(0.05, 0.85, y + d * 0.35))
+    } else if i.k.x == 3.0 {
+        // A halo: a thin ring of light, soft within.
+        g = exp(0.0 - sq((r - 0.62) * 26.0)) * 1.0 + ramp(0.66, 0.30, r) * 0.13 + exp(0.0 - r * r * 5.0) * 0.12
+    } else if i.k.x == 4.0 {
+        // Rays standing out behind an angel.
+        let a = atan2(q.x, q.y)
+        let rays = 0.55 + 0.45 * sin(a * 9.0 + t * 0.25) * sin(a * 23.0 - t * 0.4)
+        g = (exp(0.0 - r * r * 4.5) * 0.55 + rays * exp(0.0 - r * 2.6) * 0.45) * fade
+    } else {
+        // Sparks and motes.
+        g = (exp(0.0 - r * r * 40.0) * 2.0 + exp(0.0 - r * r * 6.0) * 0.12) * fade
+    }
+    vec4(tone * (g * i.c.w * frame.r.w), 0.0)
+}
+
+// ---------------------------------------------------------------- the last touches
+
+@copy pub struct Step { at: vec4 }
+
+/// Halve the picture; the first step also lets only light, not noise, through.
+@gpu(fragment)
+pub fn f20_down(i: Flat, @binding(0, 1) @uniform step: Step, @binding(1, 5) source_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> @location(0) vec4 {
+    let e = step.at.xy
+    let a = source_map.sample_level(soft, i.uv + e * vec2(-1.0, -1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(1.0, -1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(-1.0, 1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(1.0, 1.0), 0.0).xyz
+    let c = source_map.sample_level(soft, i.uv, 0.0).xyz
+    let b = source_map.sample_level(soft, i.uv + e * vec2(-2.0, 0.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(2.0, 0.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(0.0, -2.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(0.0, 2.0), 0.0).xyz
+    let mut o = a * 0.155 + c * 0.14 + b * 0.06
+    if step.at.z > 0.5 { o = min(unsqueeze(min(o, vec3(3.9, 3.9, 3.9))), vec3(24.0, 24.0, 24.0)) }
+    vec4(o, 1.0)
+}
+@gpu(fragment)
+pub fn f21_up(i: Flat, @binding(0, 1) @uniform step: Step, @binding(1, 5) source_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> @location(0) vec4 {
+    let e = step.at.xy
+    let mut o = source_map.sample_level(soft, i.uv, 0.0).xyz * 4.0
+    o += (source_map.sample_level(soft, i.uv + e * vec2(-1.0, 0.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(1.0, 0.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(0.0, -1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(0.0, 1.0), 0.0).xyz) * 2.0
+    o += source_map.sample_level(soft, i.uv + e * vec2(-1.0, -1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(1.0, -1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(-1.0, 1.0), 0.0).xyz + source_map.sample_level(soft, i.uv + e * vec2(1.0, 1.0), 0.0).xyz
+    vec4(o / 16.0, step.at.z)
+}
+fn film(x: vec3) -> vec3 {
+    // A gentle shoulder that keeps bright gold gold.
+    let a = x * (x * 2.51 + 0.03)
+    let b = x * (x * 2.43 + 0.59) + 0.14
+    clamp(a / b, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+}
+@gpu(fragment)
+pub fn f22_last(i: Flat, @binding(0, 0) @uniform frame: Frame, @binding(1, 5) source_map: texture2d<f32>, @binding(1, 3) glow_map: texture2d<f32>, @binding(1, 1) soft: sampler) -> @location(0) vec4 {
+    let mut c = unsqueeze(min(source_map.sample_level(soft, i.uv, 0.0).xyz, vec3(3.9, 3.9, 3.9)))
+    let g = glow_map.sample_level(soft, i.uv, 0.0).xyz
+    c = mix(c, g, 0.085)
+    let q = (i.uv - 0.5) * vec2(min(frame.res.x / frame.res.y, 1.0), min(frame.res.y / frame.res.x, 1.0))
+    c = c * (1.0 - 0.75 * ramp(0.30, 0.80, len2(q)))
+    // Keep some of the colour that a plain curve would bleach.
+    let l = lum(c)
+    let m = film(c * 0.72)
+    let s = c / max(l, 0.0001) * film(vec3(l, l, l) * 0.72).x
+    let mut o = mix(m, clamp(s, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), 0.30)
+    // Shadows lean blue, lights lean gold.
+    let k = lum(o)
+    o = o * mix(vec3(0.94, 0.98, 1.09), vec3(1.035, 1.0, 0.955), ramp(0.05, 0.6, k))
+    o = pow(max(o, vec3(0.0, 0.0, 0.0)), vec3(0.4545, 0.4545, 0.4545))
+    let n = dither(i.clip.xy + fract(frame.eye.w * 7.31) * 61.0) - 0.5
+    o += n * (0.012 + 0.006 * (1.0 - k))
+    vec4(o * ramp(0.0, 1.0, frame.room.w), 1.0)
+}

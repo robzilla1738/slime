@@ -1,0 +1,432 @@
+//! Numbers, vectors, turns and the drawing list the page plays on WebGPU.
+//! Grown out of the core of Apex Vela, with compute added.
+
+pub const PI: f32 = 3.14159265
+pub const TAU: f32 = 6.2831853
+
+// ---------------------------------------------------------------- scalars
+
+@copy
+pub struct Rng { pub s: u32 }
+
+impl Rng {
+    @no_alloc
+    pub fn next(mut self) -> f32 {
+        let mut x = self.s
+        x = x ^ x.wrapping_mul(8192u32)
+        x = x ^ (x >> 17u32)
+        x = x ^ x.wrapping_mul(32u32)
+        self.s = x
+        (x >> 8u32).to_f32() / 16777216.0
+    }
+    @no_alloc
+    pub fn range(mut self, a: f32, b: f32) -> f32 { a + (b - a) * self.next() }
+    @no_alloc
+    pub fn sign(mut self) -> f32 { self.next() * 2.0 - 1.0 }
+}
+
+@no_alloc
+pub fn rng(seed: u32) -> Rng { Rng { s: seed.wrapping_mul(2654435761u32) | 1u32 } }
+
+@no_alloc
+pub fn hash2(x: i32, y: i32, s: i32) -> f32 {
+    let mut n = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263)).wrapping_add(s.wrapping_mul(1442695041))
+    n = (n ^ (n >> 13)).wrapping_mul(1274126177)
+    n = n ^ (n >> 16)
+    (n & 0xFFFFFF).to_f32() / 16777215.0
+}
+
+@no_alloc
+pub fn sat(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+@no_alloc
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@no_alloc
+pub fn sstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = sat((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+@no_alloc
+pub fn fsin(x: f32) -> f32 { x.sin() }
+@no_alloc
+pub fn fcos(x: f32) -> f32 { x.cos() }
+@no_alloc
+pub fn fl_i(x: f32) -> i32 { x.floor().trunc_i32() }
+/// Whole part of a number that is not negative.
+@no_alloc
+pub fn fu(x: f32) -> u32 { if x <= 0.0 { 0u32 } else { x.trunc_i32().to_u32() } }
+@no_alloc
+pub fn wrap_angle(a: f32) -> f32 {
+    let t = a / 6.2831853
+    (t - (t + 0.5).floor()) * 6.2831853
+}
+/// Move `a` towards `b` by at most `d`.
+@no_alloc
+pub fn toward(a: f32, b: f32, d: f32) -> f32 { if a < b { min(a + d, b) } else { max(a - d, b) } }
+/// Frame-rate independent smoothing.
+@no_alloc
+pub fn damp(a: f32, b: f32, rate: f32, dt: f32) -> f32 { a + (b - a) * (1.0 - (0.0 - rate * dt).exp()) }
+@no_alloc
+pub fn signf(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+/// `|x|^p` with the sign of `x`.
+@no_alloc
+pub fn spow(x: f32, p: f32) -> f32 {
+    let a = x.abs()
+    if a < 0.000001 { 0.0 } else { signf(x) * a.pow(p) }
+}
+/// Catmull-Rom between `b` and `c`.
+@no_alloc
+pub fn crom(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+// ---------------------------------------------------------------- vectors
+
+@no_alloc
+pub fn mix3(a: vec3, b: vec3, t: f32) -> vec3 { a + (b - a) * t }
+@no_alloc
+pub fn norm3(v: vec3) -> vec3 {
+    let l = v.dot(v)
+    if l < 0.0000000001 { vec3(0.0, 1.0, 0.0) } else { v * (1.0 / l.sqrt()) }
+}
+@no_alloc
+pub fn cross3(a: vec3, b: vec3) -> vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+@no_alloc
+pub fn len3(v: vec3) -> f32 { v.dot(v).sqrt() }
+@no_alloc
+pub fn crom3(a: vec3, b: vec3, c: vec3, d: vec3, t: f32) -> vec3 {
+    vec3(crom(a.x, b.x, c.x, d.x, t), crom(a.y, b.y, c.y, d.y, t), crom(a.z, b.z, c.z, d.z, t))
+}
+
+/// A turn, as three axes: right, up, forward.
+@copy
+pub struct Axes { pub r: vec3, pub u: vec3, pub f: vec3 }
+
+/// Axes looking along `f`, as upright as `up` allows. Right is `up` x `f`.
+@no_alloc
+pub fn axes_look(f: vec3, up: vec3) -> Axes {
+    let ff = norm3(f)
+    let r = norm3(cross3(up, ff))
+    Axes { r: r, u: cross3(ff, r), f: ff }
+}
+@no_alloc
+pub fn axes_yaw(a: f32) -> Axes {
+    Axes { r: vec3(fcos(a), 0.0, 0.0 - fsin(a)), u: vec3(0.0, 1.0, 0.0), f: vec3(fsin(a), 0.0, fcos(a)) }
+}
+@no_alloc
+pub fn axes_id() -> Axes { Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, 1.0, 0.0), f: vec3(0.0, 0.0, 1.0) } }
+/// Turn a vector from the space of `a` into the world.
+@no_alloc
+pub fn out_of(a: Axes, v: vec3) -> vec3 { a.r * v.x + a.u * v.y + a.f * v.z }
+@no_alloc
+pub fn into(a: Axes, v: vec3) -> vec3 { vec3(a.r.dot(v), a.u.dot(v), a.f.dot(v)) }
+/// First `b`, then `a`.
+@no_alloc
+pub fn axes_mul(a: Axes, b: Axes) -> Axes { Axes { r: out_of(a, b.r), u: out_of(a, b.u), f: out_of(a, b.f) } }
+/// Turn about x (pitch), y (yaw), z (roll), applied roll first.
+@no_alloc
+pub fn axes_euler(pitch: f32, yaw: f32, roll: f32) -> Axes {
+    let cr = fcos(roll)
+    let sr = fsin(roll)
+    let cp = fcos(pitch)
+    let sp = fsin(pitch)
+    let zr = Axes { r: vec3(cr, sr, 0.0), u: vec3(0.0 - sr, cr, 0.0), f: vec3(0.0, 0.0, 1.0) }
+    let xr = Axes { r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, cp, sp), f: vec3(0.0, 0.0 - sp, cp) }
+    axes_mul(axes_yaw(yaw), axes_mul(xr, zr))
+}
+/// The same turn as a quaternion (x, y, z, w), the way instances carry it.
+@no_alloc
+pub fn quat_of(a: Axes) -> vec4 {
+    let m00 = a.r.x
+    let m11 = a.u.y
+    let m22 = a.f.z
+    let t = m00 + m11 + m22
+    if t > 0.0 {
+        let s = (t + 1.0).sqrt() * 2.0
+        return vec4((a.u.z - a.f.y) / s, (a.f.x - a.r.z) / s, (a.r.y - a.u.x) / s, 0.25 * s)
+    }
+    if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        return vec4(0.25 * s, (a.u.x + a.r.y) / s, (a.f.x + a.r.z) / s, (a.u.z - a.f.y) / s)
+    }
+    if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        return vec4((a.u.x + a.r.y) / s, 0.25 * s, (a.f.y + a.u.z) / s, (a.f.x - a.r.z) / s)
+    }
+    let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+    vec4((a.f.x + a.r.z) / s, (a.f.y + a.u.z) / s, 0.25 * s, (a.r.y - a.u.x) / s)
+}
+
+// ---------------------------------------------------------------- matrices
+
+/// Four columns.
+@copy
+pub struct M4 { pub a: vec4, pub b: vec4, pub c: vec4, pub d: vec4 }
+
+@no_alloc
+pub fn m4v(m: M4, v: vec4) -> vec4 { m.a * v.x + m.b * v.y + m.c * v.z + m.d * v.w }
+@no_alloc
+pub fn m4mul(m: M4, n: M4) -> M4 { M4 { a: m4v(m, n.a), b: m4v(m, n.b), c: m4v(m, n.c), d: m4v(m, n.d) } }
+/// World to eye: x right, y up, z forward.
+@no_alloc
+pub fn m4view(p: vec3, e: Axes) -> M4 {
+    M4 {
+        a: vec4(e.r.x, e.u.x, e.f.x, 0.0),
+        b: vec4(e.r.y, e.u.y, e.f.y, 0.0),
+        c: vec4(e.r.z, e.u.z, e.f.z, 0.0),
+        d: vec4(0.0 - p.dot(e.r), 0.0 - p.dot(e.u), 0.0 - p.dot(e.f), 1.0),
+    }
+}
+/// Eye to clip, with depth 1 at `near` and 0 at infinity. `ty` is the tangent
+/// of half the height of the view.
+@no_alloc
+pub fn m4persp(ty: f32, aspect: f32, near: f32) -> M4 {
+    M4 {
+        a: vec4(1.0 / (ty * aspect), 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / ty, 0.0, 0.0),
+        c: vec4(0.0, 0.0, 0.0, 1.0),
+        d: vec4(0.0, 0.0, near, 0.0),
+    }
+}
+/// Eye to clip for a box `hx` by `hy` around the axis; depth 1 at `z0`, 0 at `z1`.
+@no_alloc
+pub fn m4ortho(hx: f32, hy: f32, z0: f32, z1: f32) -> M4 {
+    let k = 1.0 / (z0 - z1)
+    M4 {
+        a: vec4(1.0 / hx, 0.0, 0.0, 0.0),
+        b: vec4(0.0, 1.0 / hy, 0.0, 0.0),
+        c: vec4(0.0, 0.0, k, 0.0),
+        d: vec4(0.0, 0.0, 0.0 - z1 * k, 1.0),
+    }
+}
+
+// ---------------------------------------------------------------- noise
+
+@no_alloc
+pub fn vnoise(x: f32, y: f32, seed: i32) -> f32 {
+    let xi = fl_i(x)
+    let yi = fl_i(y)
+    let fx = x - xi.to_f32()
+    let fy = y - yi.to_f32()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    lerpf(lerpf(hash2(xi, yi, seed), hash2(xi + 1, yi, seed), ux), lerpf(hash2(xi, yi + 1, seed), hash2(xi + 1, yi + 1, seed), ux), uy)
+}
+@no_alloc
+pub fn fbm(x: f32, y: f32, oct: u32, seed: i32) -> f32 {
+    let mut a = 0.5
+    let mut s = 0.0
+    let mut n = 0.0
+    let mut k = 1.0
+    for i in 0u32..oct {
+        s += a * vnoise(x * k, y * k, seed + i.to_i32() * 17)
+        n += a
+        a *= 0.5
+        k *= 2.03
+    }
+    s / n
+}
+
+// ---------------------------------------------------------------- command list
+// Word 0 counts the words that follow. The page plays them in order and knows
+// nothing about what they mean: every buffer, image, shader pass and draw in
+// the globe is asked for from Slime.
+
+pub const O_BUF: u32 = 1u32
+pub const O_TEX: u32 = 2u32
+pub const O_SAMP: u32 = 3u32
+pub const O_LAYOUT: u32 = 4u32
+pub const O_PIPE: u32 = 5u32
+pub const O_WBUF: u32 = 6u32
+pub const O_PASS: u32 = 7u32
+pub const O_SETP: u32 = 8u32
+pub const O_BIND: u32 = 9u32
+pub const O_VTX: u32 = 10u32
+pub const O_IDX: u32 = 11u32
+pub const O_DRAW: u32 = 12u32
+pub const O_FLAT: u32 = 13u32
+pub const O_END: u32 = 14u32
+pub const O_SIZE: u32 = 15u32
+pub const O_CPIPE: u32 = 16u32
+pub const O_CPASS: u32 = 17u32
+pub const O_GO: u32 = 18u32
+
+/// Buffer uses, as WebGPU numbers them (all can also be copied into).
+pub const B_INDEX: u32 = 24u32
+pub const B_VERTEX: u32 = 40u32
+pub const B_UNIFORM: u32 = 72u32
+pub const B_STORE: u32 = 136u32
+/// Written by compute, then read as vertices.
+pub const B_BOTH: u32 = 168u32
+
+pub const F_NONE: u32 = 0u32
+pub const F_RGBA8: u32 = 1u32
+pub const F_HDR: u32 = 2u32
+pub const F_DEPTH: u32 = 3u32
+pub const F_CANVAS: u32 = 4u32
+pub const F_R8: u32 = 5u32
+pub const F_HDR_LIGHT: u32 = 6u32
+
+/// Which lent buffer an upload reads.
+pub const SRC_VERT: u32 = 0u32
+pub const SRC_INDEX: u32 = 1u32
+pub const SRC_DYN: u32 = 2u32
+
+@no_alloc
+pub fn put(mut w: [u32], v: u32) {
+    let n = w[0] + 1u32
+    w[n] = v
+    w[0] = n
+}
+@no_alloc
+pub fn put3(mut w: [u32], a: u32, b: u32, c: u32) {
+    put(mut w, a)
+    put(mut w, b)
+    put(mut w, c)
+}
+@no_alloc
+pub fn put4(mut w: [u32], a: u32, b: u32, c: u32, d: u32) {
+    put3(mut w, a, b, c)
+    put(mut w, d)
+}
+@no_alloc
+pub fn c_buf(mut w: [u32], id: u32, bytes: u32, kind: u32) { put4(mut w, O_BUF, id, bytes, kind) }
+@no_alloc
+pub fn c_tex(mut w: [u32], id: u32, tw: u32, th: u32, mips: u32, fmt: u32, samples: u32) {
+    put4(mut w, O_TEX, id, tw, th)
+    put3(mut w, mips, fmt, samples)
+}
+/// `kind` 1 smooth, 0 nearest; add 2 to repeat.
+@no_alloc
+pub fn c_samp(mut w: [u32], id: u32, kind: u32) { put3(mut w, O_SAMP, id, kind) }
+@no_alloc
+pub fn c_upload(mut w: [u32], buf: u32, at_byte: u32, src: u32, first_word: u32, words: u32) {
+    if words == 0u32 { return }
+    put3(mut w, O_WBUF, buf, at_byte)
+    put3(mut w, src, first_word, words)
+}
+/// A drawing pipeline. Entries are found by their numbers: vertex `v01_...`
+/// and fragment `f01_...`. `depth`: 0 none, 1 write and test, 2 test only,
+/// 3 attached but ignored. `blend`: 0 replace, 1 over, 2 add, 3 premultiplied.
+@copy
+pub struct Pipe {
+    pub id: u32,
+    pub vs: u32,
+    pub fs: u32,
+    pub lay: u32,
+    pub fmt: u32,
+    pub depth: u32,
+    pub samples: u32,
+    pub blend: u32,
+    pub cull: u32,
+}
+@no_alloc
+pub fn c_pipe(mut w: [u32], p: Pipe) {
+    put(mut w, O_PIPE)
+    put4(mut w, p.id, p.vs, p.fs, p.lay)
+    put4(mut w, p.fmt, p.depth, p.samples, p.blend)
+    put(mut w, p.cull)
+}
+@no_alloc
+pub fn c_comp(mut w: [u32], id: u32, cs: u32) { put3(mut w, O_CPIPE, id, cs) }
+
+/// What a pass draws on. `load` 0 clears, 1 keeps. `keep_depth` stores depth.
+@copy
+pub struct Target {
+    pub color: u32,
+    pub mip: u32,
+    pub resolve: u32,
+    pub depth: u32,
+    pub load: u32,
+    pub load_depth: u32,
+    pub keep_depth: u32,
+    pub vx: u32,
+    pub vy: u32,
+    pub vw: u32,
+    pub vh: u32,
+}
+/// No target.
+pub const NONE: u32 = 9999u32
+@no_alloc
+pub fn target(color: u32) -> Target {
+    Target { color: color, mip: 0u32, resolve: NONE, depth: NONE, load: 0u32, load_depth: 0u32, keep_depth: 0u32, vx: 0u32, vy: 0u32, vw: 0u32, vh: 0u32 }
+}
+@no_alloc
+pub fn c_pass(mut w: [u32], t: Target) {
+    put4(mut w, O_PASS, t.color, t.mip, t.resolve)
+    put4(mut w, t.depth, t.load, t.load_depth, t.keep_depth)
+    put4(mut w, t.vx, t.vy, t.vw, t.vh)
+}
+@no_alloc
+pub fn c_cpass(mut w: [u32]) { put(mut w, O_CPASS) }
+@no_alloc
+pub fn c_end(mut w: [u32]) { put(mut w, O_END) }
+@no_alloc
+pub fn c_use(mut w: [u32], id: u32) {
+    put(mut w, O_SETP)
+    put(mut w, id)
+}
+/// Open a bind group with `n` things in it; each follows with one of the
+/// three calls below.
+@no_alloc
+pub fn c_bind(mut w: [u32], group: u32, n: u32) { put3(mut w, O_BIND, group, n) }
+@no_alloc
+pub fn b_buf(mut w: [u32], slot: u32, id: u32, at: u32, size: u32) {
+    put4(mut w, slot, 0u32, id, at)
+    put(mut w, size)
+}
+/// `mip` 99 binds every level.
+@no_alloc
+pub fn b_tex(mut w: [u32], slot: u32, id: u32, mip: u32) {
+    put4(mut w, slot, 1u32, id, mip)
+    put(mut w, 0u32)
+}
+@no_alloc
+pub fn b_samp(mut w: [u32], slot: u32, id: u32) {
+    put4(mut w, slot, 2u32, id, 0u32)
+    put(mut w, 0u32)
+}
+@no_alloc
+pub fn c_vtx(mut w: [u32], slot: u32, buf: u32, at_byte: u32) { put4(mut w, O_VTX, slot, buf, at_byte) }
+@no_alloc
+pub fn c_idx(mut w: [u32], buf: u32) {
+    put(mut w, O_IDX)
+    put(mut w, buf)
+}
+/// Indexed triangles. `base` is added to every index.
+@no_alloc
+pub fn c_draw(mut w: [u32], count: u32, inst: u32, first: u32, base: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
+    put(mut w, O_DRAW)
+    put4(mut w, count, inst, first, base)
+    put(mut w, first_inst)
+}
+@no_alloc
+pub fn c_flat(mut w: [u32], count: u32, inst: u32, first: u32, first_inst: u32) {
+    if count == 0u32 || inst == 0u32 { return }
+    put(mut w, O_FLAT)
+    put4(mut w, count, inst, first, first_inst)
+}
+@no_alloc
+pub fn c_go(mut w: [u32], a: u32, b: u32, c: u32) {
+    if a == 0u32 { return }
+    put4(mut w, O_GO, a, b, c)
+}
+
+// ---------------------------------------------------------------- numbers for the shaders
+
+@no_alloc
+pub fn dyn4(mut d: [f32], at: u32, v: vec4) {
+    d[at] = v.x
+    d[at + 1u32] = v.y
+    d[at + 2u32] = v.z
+    d[at + 3u32] = v.w
+}
+@no_alloc
+pub fn dyn_m4(mut d: [f32], at: u32, m: M4) {
+    dyn4(mut d, at, m.a)
+    dyn4(mut d, at + 4u32, m.b)
+    dyn4(mut d, at + 8u32, m.c)
+    dyn4(mut d, at + 12u32, m.d)
+}

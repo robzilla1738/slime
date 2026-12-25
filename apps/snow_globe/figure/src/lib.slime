@@ -1,0 +1,1092 @@
+//! The people and animals of the story, sculpted as distances. A person
+//! stands about 1 tall with the feet at 0, facing +z. Clothes, skin, hair and
+//! what they carry are separate layers, so every edge stays crisp.
+use globe_form.{sat, ramp, len2, lenv, spin, turned, smin, smax, ball, box3, box2, egg, limb, post, ring, seam, hash1, cloud, cloud3}
+
+pub const L_ROBE: u32 = 0u32
+pub const L_MANTLE: u32 = 1u32
+pub const L_SKIN: u32 = 2u32
+pub const L_HAIR: u32 = 3u32
+pub const L_COVER: u32 = 4u32
+pub const L_CARRY: u32 = 5u32
+pub const LAYERS: u32 = 6u32
+
+/// What the light meets.
+pub const K_SNOW: f32 = 0.0
+pub const K_WALL: f32 = 1.0
+pub const K_ROCK: f32 = 2.0
+pub const K_WOOD: f32 = 3.0
+pub const K_STRAW: f32 = 4.0
+pub const K_LEAF: f32 = 5.0
+pub const K_BARK: f32 = 6.0
+pub const K_CLOTH: f32 = 7.0
+pub const K_SKIN: f32 = 8.0
+pub const K_HAIR: f32 = 9.0
+pub const K_GOLD: f32 = 10.0
+pub const K_GLOW: f32 = 11.0
+pub const K_FEATHER: f32 = 12.0
+pub const K_WOOL: f32 = 13.0
+
+pub const MARY_KNEELS: u32 = 0u32
+pub const JOSEPH_STANDS: u32 = 1u32
+pub const MARY_RIDES: u32 = 2u32
+pub const JOSEPH_WALKS: u32 = 3u32
+pub const SHEPHERD_CROOK: u32 = 4u32
+pub const SHEPHERD_KNEELS: u32 = 5u32
+pub const SHEPHERD_LAMB: u32 = 6u32
+pub const ANGEL: u32 = 7u32
+pub const GOLD_KNEELS: u32 = 8u32
+pub const INCENSE_STANDS: u32 = 9u32
+pub const MYRRH_STANDS: u32 = 10u32
+pub const GOLD_RIDES: u32 = 11u32
+pub const INCENSE_RIDES: u32 = 12u32
+pub const MYRRH_RIDES: u32 = 13u32
+pub const MARY_SITS: u32 = 14u32
+pub const HOST: u32 = 15u32
+pub const PEOPLE: u32 = 16u32
+pub const DONKEY: u32 = 16u32
+pub const OX: u32 = 17u32
+pub const SHEEP: u32 = 18u32
+pub const SHEEP_LIES: u32 = 19u32
+pub const CAMEL: u32 = 20u32
+pub const MANGER: u32 = 21u32
+pub const CHILD: u32 = 22u32
+pub const FIGURES: u32 = 23u32
+
+/// Someone's bearing and clothes.
+@copy
+pub struct Man {
+    pub id: u32,
+    /// 0 stands, 1 kneels, 2 sits.
+    pub pose: u32,
+    /// How far the shoulders are above where they are when standing.
+    pub drop: f32,
+    pub lean: f32,
+    pub nod: f32,
+    pub look: f32,
+    pub wide: f32,
+    pub el: vec3,
+    pub hl: vec3,
+    pub er: vec3,
+    pub hr: vec3,
+    /// 0 bare head, 1 veil, 2 headcloth and cord, 3 turban, 4 crown over a
+    /// cloth, 5 long hair.
+    pub cover: u32,
+    pub beard: f32,
+    pub drape: u32,
+    /// 0 nothing, 1 staff, 2 crook, 3 lamb, 4 casket, 5 censer, 6 jar, 7 child.
+    pub carry: u32,
+    pub robe: vec3,
+    pub mantle: vec3,
+    pub trim: vec3,
+    pub cloth: vec3,
+    pub hair: vec3,
+    pub skin: vec3,
+}
+
+@no_alloc pub fn who(id: u32) -> Man {
+    let mut m = Man {
+        id: id, pose: 0u32, drop: 0.0, lean: 0.0, nod: 0.0, look: 0.0, wide: 1.0,
+        el: vec3(0.165, 0.60, 0.02), hl: vec3(0.10, 0.56, 0.15), er: vec3(-0.165, 0.60, 0.02), hr: vec3(-0.10, 0.56, 0.15),
+        cover: 0u32, beard: 0.0, drape: 0u32, carry: 0u32,
+        robe: vec3(0.55, 0.42, 0.28), mantle: vec3(0.30, 0.18, 0.10), trim: vec3(0.6, 0.42, 0.16), cloth: vec3(0.7, 0.6, 0.45),
+        hair: vec3(0.045, 0.026, 0.016), skin: vec3(0.52, 0.30, 0.185),
+    }
+    let lapis = vec3(0.030, 0.085, 0.34)
+    if id == MARY_KNEELS {
+        m.pose = 1u32
+        m.drop = 0.285
+        m.lean = 0.10
+        m.nod = 0.42
+        m.wide = 0.90
+        m.el = vec3(0.135, 0.62, 0.08)
+        m.hl = vec3(0.012, 0.66, 0.185)
+        m.er = vec3(-0.135, 0.62, 0.08)
+        m.hr = vec3(-0.012, 0.66, 0.185)
+        m.cover = 1u32
+        m.robe = vec3(0.62, 0.40, 0.36)
+        m.mantle = lapis
+        m.cloth = lapis
+        m.trim = vec3(0.78, 0.55, 0.20)
+        m.skin = vec3(0.60, 0.36, 0.235)
+    }
+    if id == MARY_RIDES {
+        m.pose = 2u32
+        m.drop = 0.42
+        m.nod = 0.22
+        m.wide = 0.92
+        m.el = vec3(0.14, 0.60, 0.07)
+        m.hl = vec3(0.03, 0.53, 0.155)
+        m.er = vec3(-0.14, 0.60, 0.07)
+        m.hr = vec3(-0.03, 0.52, 0.150)
+        m.cover = 1u32
+        m.robe = vec3(0.62, 0.40, 0.36)
+        m.mantle = lapis
+        m.cloth = lapis
+        m.trim = vec3(0.78, 0.55, 0.20)
+        m.skin = vec3(0.60, 0.36, 0.235)
+    }
+    if id == MARY_SITS {
+        m.pose = 2u32
+        m.drop = 0.20
+        m.nod = 0.30
+        m.look = -0.25
+        m.wide = 0.92
+        m.el = vec3(0.150, 0.60, 0.06)
+        m.hl = vec3(0.035, 0.52, 0.175)
+        m.er = vec3(-0.145, 0.60, 0.05)
+        m.hr = vec3(-0.085, 0.60, 0.170)
+        m.cover = 1u32
+        m.carry = 7u32
+        m.robe = vec3(0.62, 0.40, 0.36)
+        m.mantle = lapis
+        m.cloth = lapis
+        m.trim = vec3(0.78, 0.55, 0.20)
+        m.skin = vec3(0.60, 0.36, 0.235)
+    }
+    if id == JOSEPH_STANDS || id == JOSEPH_WALKS {
+        m.robe = vec3(0.36, 0.235, 0.125)
+        m.mantle = vec3(0.40, 0.155, 0.055)
+        m.cloth = vec3(0.60, 0.47, 0.30)
+        m.trim = vec3(0.16, 0.085, 0.045)
+        m.cover = 2u32
+        m.beard = 0.8
+        m.carry = 1u32
+        m.drape = 1u32
+        m.nod = 0.34
+        m.look = 0.30
+        m.lean = 0.03
+        m.er = vec3(-0.175, 0.62, 0.04)
+        m.hr = vec3(-0.185, 0.66, 0.155)
+        m.el = vec3(0.150, 0.60, 0.05)
+        m.hl = vec3(0.015, 0.62, 0.150)
+        if id == JOSEPH_WALKS {
+            m.nod = 0.06
+            m.look = 0.0
+            m.lean = 0.07
+            m.hr = vec3(-0.19, 0.63, 0.20)
+            m.hl = vec3(0.19, 0.50, -0.02)
+            m.el = vec3(0.185, 0.61, -0.04)
+        }
+    }
+    if id == SHEPHERD_CROOK {
+        m.robe = vec3(0.42, 0.33, 0.22)
+        m.mantle = vec3(0.50, 0.42, 0.31)
+        m.cloth = vec3(0.62, 0.58, 0.50)
+        m.trim = vec3(0.11, 0.06, 0.04)
+        m.cover = 2u32
+        m.beard = 0.55
+        m.carry = 2u32
+        m.nod = -0.32
+        m.er = vec3(-0.180, 0.63, 0.04)
+        m.hr = vec3(-0.190, 0.70, 0.150)
+        m.el = vec3(0.195, 0.66, 0.05)
+        m.hl = vec3(0.205, 0.80, 0.165)
+    }
+    if id == SHEPHERD_KNEELS {
+        m.pose = 1u32
+        m.drop = 0.285
+        m.lean = 0.06
+        m.nod = 0.12
+        m.robe = vec3(0.30, 0.31, 0.26)
+        m.mantle = vec3(0.23, 0.15, 0.09)
+        m.cloth = vec3(0.55, 0.36, 0.20)
+        m.trim = vec3(0.10, 0.055, 0.035)
+        m.cover = 2u32
+        m.beard = 1.0
+        m.hair = vec3(0.30, 0.27, 0.24)
+        m.el = vec3(0.155, 0.62, 0.06)
+        m.hl = vec3(0.020, 0.63, 0.180)
+        m.er = vec3(-0.155, 0.62, 0.06)
+        m.hr = vec3(-0.020, 0.63, 0.180)
+    }
+    if id == SHEPHERD_LAMB {
+        m.wide = 0.88
+        m.robe = vec3(0.50, 0.30, 0.16)
+        m.mantle = vec3(0.36, 0.33, 0.27)
+        m.cloth = vec3(0.45, 0.16, 0.08)
+        m.trim = vec3(0.12, 0.07, 0.04)
+        m.cover = 0u32
+        m.carry = 3u32
+        m.nod = 0.10
+        m.el = vec3(0.160, 0.61, 0.05)
+        m.hl = vec3(0.060, 0.585, 0.165)
+        m.er = vec3(-0.160, 0.61, 0.05)
+        m.hr = vec3(-0.060, 0.60, 0.170)
+    }
+    if id == ANGEL || id == HOST {
+        m.robe = vec3(0.90, 0.84, 0.72)
+        m.mantle = vec3(0.86, 0.66, 0.34)
+        m.trim = vec3(0.95, 0.66, 0.22)
+        m.cover = 5u32
+        m.drape = 1u32
+        m.hair = vec3(0.34, 0.185, 0.070)
+        m.skin = vec3(0.66, 0.42, 0.29)
+        m.wide = 0.92
+        m.nod = 0.22
+        m.el = vec3(0.225, 0.74, 0.04)
+        m.hl = vec3(0.330, 0.90, 0.13)
+        m.er = vec3(-0.215, 0.69, 0.06)
+        m.hr = vec3(-0.300, 0.72, 0.185)
+        if id == HOST {
+            m.nod = -0.12
+            m.er = vec3(-0.205, 0.73, 0.05)
+            m.hr = vec3(-0.260, 0.93, 0.12)
+            m.el = vec3(0.205, 0.73, 0.05)
+            m.hl = vec3(0.260, 0.93, 0.12)
+        }
+    }
+    if id == GOLD_KNEELS || id == GOLD_RIDES {
+        m.robe = vec3(0.42, 0.30, 0.13)
+        m.mantle = vec3(0.40, 0.022, 0.030)
+        m.cloth = vec3(0.80, 0.70, 0.52)
+        m.trim = vec3(0.95, 0.62, 0.20)
+        m.cover = 4u32
+        m.beard = 1.35
+        m.hair = vec3(0.62, 0.59, 0.55)
+        m.carry = 4u32
+        m.wide = 1.06
+        m.nod = 0.30
+        m.el = vec3(0.165, 0.61, 0.07)
+        m.hl = vec3(0.045, 0.60, 0.205)
+        m.er = vec3(-0.165, 0.61, 0.07)
+        m.hr = vec3(-0.045, 0.60, 0.205)
+        if id == GOLD_KNEELS {
+            m.pose = 1u32
+            m.drop = 0.285
+            m.lean = 0.06
+        }
+    }
+    if id == INCENSE_STANDS || id == INCENSE_RIDES {
+        m.robe = vec3(0.13, 0.20, 0.125)
+        m.mantle = vec3(0.018, 0.20, 0.155)
+        m.cloth = vec3(0.70, 0.36, 0.09)
+        m.trim = vec3(0.95, 0.64, 0.22)
+        m.cover = 3u32
+        m.beard = 0.75
+        m.carry = 5u32
+        m.wide = 1.02
+        m.skin = vec3(0.24, 0.125, 0.075)
+        m.nod = 0.20
+        m.el = vec3(0.165, 0.62, 0.06)
+        m.hl = vec3(0.040, 0.63, 0.200)
+        m.er = vec3(-0.165, 0.62, 0.06)
+        m.hr = vec3(-0.040, 0.63, 0.200)
+    }
+    if id == MYRRH_STANDS || id == MYRRH_RIDES {
+        m.robe = vec3(0.52, 0.32, 0.13)
+        m.mantle = vec3(0.135, 0.030, 0.23)
+        m.cloth = vec3(0.60, 0.075, 0.055)
+        m.trim = vec3(0.95, 0.66, 0.25)
+        m.cover = 4u32
+        m.beard = 0.5
+        m.carry = 6u32
+        m.skin = vec3(0.40, 0.215, 0.125)
+        m.nod = 0.16
+        m.el = vec3(0.165, 0.62, 0.06)
+        m.hl = vec3(0.040, 0.61, 0.200)
+        m.er = vec3(-0.165, 0.62, 0.06)
+        m.hr = vec3(-0.040, 0.61, 0.200)
+    }
+    if id == GOLD_RIDES || id == INCENSE_RIDES || id == MYRRH_RIDES {
+        m.pose = 2u32
+        m.drop = 0.42
+        m.carry = 0u32
+        m.nod = -0.14
+        m.el = vec3(0.17, 0.60, 0.07)
+        m.hl = vec3(0.045, 0.50, 0.20)
+        m.er = vec3(-0.17, 0.60, 0.07)
+        m.hr = vec3(-0.045, 0.52, 0.20)
+    }
+    m
+}
+
+// ---------------------------------------------------------------- the body
+
+/// Into the space where the shoulders are where they would be standing up.
+@no_alloc fn upright(m: Man, p: vec3) -> vec3 {
+    let y = p.y + m.drop
+    let up = max(y - 0.42, 0.0)
+    vec3(p.x, y, p.z - m.lean * up)
+}
+/// Into the head's own space: the middle of the skull at 0, face to +z.
+@no_alloc fn headed(m: Man, p: vec3) -> vec3 {
+    let u = upright(m, p)
+    let n = u - vec3(0.0, 0.862, 0.0)
+    let a = turned(n.xz, 0.0 - m.look)
+    let b = turned(vec2(n.y, a.y), 0.0 - m.nod)
+    vec3(a.x, b.x - 0.076, b.y - 0.010)
+}
+
+@no_alloc fn girth(y: f32) -> f32 {
+    // Hem, waist, chest and shoulders, joined smoothly.
+    let low = mix(0.170, 0.108, ramp(0.0, 0.56, y))
+    let mid = mix(low, 0.124, ramp(0.56, 0.72, y))
+    mix(mid, 0.040, ramp(0.765, 0.868, y))
+}
+/// Hanging cloth: rounded ridges with sharp valleys, deeper towards the hem.
+@no_alloc fn folds(a: f32, y: f32, k: f32, seed: f32) -> f32 {
+    let bend = sin(y * 6.0 + seed) * 0.5 + sin(a * 2.0 + seed * 1.7) * 0.8
+    let f = abs(sin(a * k * 0.5 + bend + seed))
+    let g = abs(sin(a * (k * 0.5 + 2.5) - bend * 0.7 + seed * 2.3))
+    f * 0.62 + g * 0.38 - 0.62
+}
+/// Cloth over the body. `seed` changes how it falls and `hang` how deep.
+@no_alloc fn draped(m: Man, p: vec3, seed: f32, hang: f32) -> f32 {
+    let u = upright(m, p)
+    let w = m.wide
+    let q = vec2(u.x / (1.10 * w), u.z / 0.84)
+    let a = atan2(q.x, q.y)
+    let r = len2(q)
+    let y = u.y
+    let mut d = 0.0
+    if m.pose == 0u32 {
+        let am = (0.024 * (1.0 - ramp(0.10, 0.66, y)) + 0.0045) * hang
+        let sweep = 1.0 + 0.10 * ramp(0.12, 0.0, y)
+        d = (r - girth(max(y, 0.0)) * sweep - am * folds(a, y, 10.0, seed)) * 0.72
+        d = smax(d, 0.0 - p.y, 0.020)
+    } else if m.pose == 1u32 {
+        // Kneeling: an upright trunk over a spread of cloth that runs back
+        // over the calves.
+        let am = 0.006 * hang + 0.012 * hang * (1.0 - ramp(0.36, 0.70, y))
+        let trunk = max((r - girth(max(y, 0.30)) - am * folds(a, y, 9.0, seed)) * 0.75, 0.36 - y)
+        let s = p - vec3(0.0, 0.055, -0.075)
+        let b = atan2(s.x, s.z + 0.05)
+        let f = folds(b, p.y * 2.0, 12.0, seed + 0.8) * hang
+        let skirt = egg(s, vec3(0.178 * w, 0.235, 0.262)) - f * 0.020 * (1.0 - ramp(0.05, 0.25, p.y))
+        d = smin(trunk, skirt * 0.8, 0.075)
+        d = smax(d, 0.0 - p.y, 0.018)
+    } else {
+        // Sitting: the lap runs forward and the hem hangs over the shins.
+        let am = 0.007 * hang
+        let trunk = max((r - girth(max(y, 0.42)) - am * folds(a, y, 9.0, seed)) * 0.75, 0.44 - y)
+        let lap = 0.46 - m.drop
+        let f = sin(p.x * 62.0 + seed + sin(p.y * 14.0) * 0.8)
+        let e = vec3(p.x / w, p.y, p.z)
+        let thigh = limb(e, vec3(0.0, lap + 0.030, 0.0), vec3(0.0, lap + 0.020, 0.165), 0.128, 0.112)
+        let shin = limb(e, vec3(0.0, lap + 0.010, 0.170), vec3(0.0, lap - 0.330, 0.205), 0.108, 0.128)
+        let cloth = smin(thigh, shin, 0.05) - (abs(f) - 0.6) * 0.011 * hang * ramp(lap + 0.10, lap - 0.08, p.y)
+        d = smin(trunk, cloth * 0.85, 0.07)
+        d = smax(d, lap - 0.345 - p.y, 0.014)
+    }
+    d
+}
+@no_alloc fn arm(m: Man, u: vec3, side: f32) -> f32 {
+    let e = if side > 0.0 { m.el } else { m.er }
+    let h = if side > 0.0 { m.hl } else { m.hr }
+    let sh = vec3(side * 0.098 * m.wide, 0.765, 0.0)
+    let wr = h - (h - e) * 0.20
+    let up = limb(u, sh, e, 0.054, 0.050)
+    let lo = limb(u, e, wr, 0.047, 0.056)
+    let n = cloud(u * 22.0) * 0.012
+    let mut d = smin(up, lo, 0.030) - n + 0.005
+    // The cuff is open: a hollow the hand comes out of.
+    let dir = (h - e) * (1.0 / lenv(h - e))
+    let along = dot(u - wr, dir)
+    d = smax(d, along - 0.012, 0.012)
+    let hole = limb(u, wr, h + dir * 0.10, 0.040, 0.050)
+    // Wide sleeves hang from the forearm.
+    let droop = limb(u, mix(e, wr, 0.35) - vec3(0.0, 0.020, 0.0), wr - vec3(0.0, 0.052, 0.0), 0.030, 0.034)
+    d = smin(d, max(droop, along - 0.006), 0.045)
+    smax(d, 0.0 - hole, 0.008)
+}
+@no_alloc fn dressed(m: Man, p: vec3, seed: f32, hang: f32) -> f32 {
+    let u = upright(m, p)
+    let mut d = draped(m, p, seed, hang)
+    if u.y > 0.36 {
+        d = smin(d, arm(m, u, 1.0), 0.040)
+        d = smin(d, arm(m, u, -1.0), 0.040)
+    }
+    d
+}
+
+@no_alloc fn robe(m: Man, p: vec3) -> f32 {
+    let u = upright(m, p)
+    let mut d = dressed(m, p, 0.6, 1.0)
+    if m.pose == 0u32 {
+        // A cloth belt.
+        let b = abs(u.y - 0.575 - 0.010 * sin(u.x * 20.0))
+        if b < 0.04 { d = min(d, max(d - 0.010, b - 0.013)) }
+    }
+    d
+}
+/// The outer garment: the same body a little larger, cut open.
+@no_alloc fn mantle(m: Man, p: vec3) -> f32 {
+    let u = upright(m, p)
+    let out = dressed(m, p, 2.4, 1.25) - 0.0195
+    let a = abs(atan2(u.x, u.z + 0.01))
+    let r = max(len2(u.xz), 0.05)
+    let mut cut = 0.0
+    if m.drape == 0u32 {
+        // Open down the front, wider towards the hem.
+        let gap = mix(0.95, 0.34, ramp(0.0, 0.80, u.y)) + 0.10 * sin(u.y * 11.0)
+        cut = (gap - a) * r
+        if m.pose == 1u32 { cut = (mix(1.25, 0.42, ramp(0.28, 0.80, u.y)) - a) * r }
+        if m.pose == 2u32 { cut = max((mix(1.0, 0.36, ramp(0.45, 0.80, u.y)) - a) * r, (p.z - 0.10) * 0.8) }
+    } else {
+        // Over the left shoulder, under the right arm, across the front.
+        let line = u.y - (0.60 + u.x * 1.75 + 0.030 * sin(u.x * 24.0 + u.z * 9.0))
+        cut = line * 0.48
+        cut = min(cut, max(u.z + 0.012, 0.735 - u.y) * 0.9)
+        if m.pose == 0u32 { cut = max(cut, 0.125 + 0.07 * sin(u.x * 7.0 + 0.8) - u.y) }
+    }
+    // Bare hands and cuffs come out of it.
+    let hands = min(ball(u - m.hl, 0.078), ball(u - m.hr, 0.078))
+    let neck = 0.868 - 0.018 - u.y
+    let edge = seam(out + 0.007, cut, 0.0078)
+    let mut d = smin(smax(out, cut, 0.006), edge, 0.005)
+    d = smax(d, 0.0 - hands, 0.010)
+    max(d, 0.0 - neck)
+}
+
+// ---------------------------------------------------------------- head and hands
+
+@no_alloc fn face(h: vec3) -> f32 {
+    let mut d = egg(h - vec3(0.0, 0.012, -0.006), vec3(0.056, 0.064, 0.066))
+    let jaw = egg(h - vec3(0.0, -0.028, 0.014), vec3(0.040, 0.046, 0.044))
+    d = smin(d, jaw, 0.030)
+    let s = abs(h.x)
+    // Brow, sockets, cheekbones, nose, lips and chin.
+    d = smin(d, limb(vec3(s, h.y, h.z), vec3(0.004, 0.012, 0.0585), vec3(0.030, 0.014, 0.046), 0.0052, 0.0050), 0.010)
+    d = smax(d, 0.0 - egg(vec3(s - 0.0215, h.y + 0.0005, h.z - 0.0640), vec3(0.0150, 0.0085, 0.0130)), 0.008)
+    d = smin(d, egg(vec3(s - 0.0208, h.y + 0.0010, h.z - 0.0470), vec3(0.0092, 0.0072, 0.0080)), 0.002)
+    d = smin(d, egg(vec3(s - 0.030, h.y + 0.020, h.z - 0.044), vec3(0.014, 0.012, 0.012)), 0.012)
+    let nose = limb(h, vec3(0.0, 0.008, 0.0590), vec3(0.0, -0.0190, 0.0735), 0.0048, 0.0072)
+    d = smin(d, nose, 0.007)
+    d = smin(d, egg(vec3(s - 0.0070, h.y + 0.0205, h.z - 0.0665), vec3(0.0050, 0.0045, 0.0060)), 0.004)
+    d = smin(d, egg(h - vec3(0.0, -0.0350, 0.0580), vec3(0.0145, 0.0042, 0.0070)), 0.004)
+    d = smin(d, egg(h - vec3(0.0, -0.0425, 0.0565), vec3(0.0125, 0.0044, 0.0070)), 0.003)
+    d = smax(d, 0.0 - egg(h - vec3(0.0, -0.0388, 0.0660), vec3(0.0160, 0.0011, 0.0060)), 0.002)
+    d = smin(d, egg(h - vec3(0.0, -0.0610, 0.0480), vec3(0.0130, 0.0110, 0.0110)), 0.010)
+    // Ears.
+    smin(d, egg(vec3(s - 0.0575, h.y + 0.004, h.z + 0.004), vec3(0.0060, 0.0170, 0.0110)), 0.004)
+}
+@no_alloc fn hand(u: vec3, e: vec3, h: vec3) -> f32 {
+    let dir = (h - e) * (1.0 / lenv(h - e))
+    let wrist = limb(u, h - dir * 0.055, h, 0.0185, 0.0165)
+    let palm = limb(u, h, h + dir * 0.026, 0.0195, 0.0170)
+    let side = if h.x > 0.0 { 1.0 } else { -1.0 }
+    let thumb = limb(u, h + vec3(0.0 - side * 0.010, 0.012, 0.0), h + dir * 0.024 + vec3(0.0 - side * 0.016, 0.020, 0.0), 0.0082, 0.0066)
+    let tips = limb(u, h + dir * 0.030, h + dir * 0.058, 0.0140, 0.0085)
+    smin(smin(wrist, palm, 0.012), smin(thumb, tips, 0.004), 0.008)
+}
+@no_alloc fn skin(m: Man, p: vec3) -> f32 {
+    let u = upright(m, p)
+    let h = headed(m, p)
+    let mut d = face(h * (1.0 / 1.16)) * 1.16
+    d = smin(d, limb(u, vec3(0.0, 0.80, -0.004), vec3(0.0, 0.900, 0.000), 0.038, 0.031), 0.018)
+    d = min(d, hand(u, m.el, m.hl))
+    d = min(d, hand(u, m.er, m.hr))
+    if m.pose == 0u32 && m.id != ANGEL && m.id != HOST {
+        let s = vec3(abs(p.x) - 0.062, p.y - 0.014, p.z - 0.135)
+        d = min(d, egg(s, vec3(0.026, 0.020, 0.052)))
+    }
+    d
+}
+@no_alloc fn strands(p: vec3, k: f32) -> f32 {
+    sin(p.x * k + sin(p.y * 38.0) * 1.2) * 0.5 + sin(p.x * k * 1.9 + p.y * 31.0 + 1.0) * 0.3
+}
+@no_alloc fn hair(m: Man, p: vec3) -> f32 {
+    let h = headed(m, p) * (1.0 / 1.16)
+    let mut d = 9.0
+    // A cap of hair that stops at the hairline.
+    let cap = egg(h - vec3(0.0, 0.018, -0.012), vec3(0.0635, 0.0675, 0.070)) - strands(vec3(h.x, h.z, h.y), 150.0) * 0.0016
+    let line = h.z - 0.030 + max(h.y - 0.020, 0.0) * -0.62 + max(0.010 - h.y, 0.0) * 0.55
+    d = smax(cap, line, 0.006)
+    if m.cover == 5u32 {
+        // Long hair down over the shoulders and back.
+        let w = strands(vec3(h.x + h.z * 0.4, h.y, 0.0), 95.0) * 0.0045
+        let back = limb(vec3(h.x * 0.80, h.y, h.z), vec3(0.0, 0.0, -0.030), vec3(0.0, -0.165, -0.052), 0.058, 0.050)
+        d = smin(d, smax(back - w, h.z - 0.028, 0.010), 0.014)
+    }
+    if m.beard > 0.0 {
+        let k = m.beard
+        let w = strands(h, 170.0) * 0.0022
+        let s = abs(h.x)
+        let mut b = egg(h - vec3(0.0, -0.052 - 0.020 * k, 0.034), vec3(0.036 + 0.004 * k, 0.034 + 0.028 * k, 0.026 + 0.004 * k))
+        b = smin(b, limb(vec3(s, h.y, h.z), vec3(0.049, 0.002, 0.012), vec3(0.030, -0.050, 0.036), 0.0100, 0.0150), 0.014)
+        b = smin(b, limb(vec3(s, h.y, h.z), vec3(0.003, -0.0290, 0.0655), vec3(0.022, -0.0390, 0.0530), 0.0052, 0.0050), 0.005)
+        // The mouth stays clear.
+        b = smax(b, 0.0 - egg(h - vec3(0.0, -0.0400, 0.0660), vec3(0.0135, 0.0050, 0.0140)), 0.003)
+        d = min(d, b - w)
+    }
+    d * 1.16
+}
+
+// ---------------------------------------------------------------- what is worn on the head
+
+@no_alloc fn cover(m: Man, p: vec3) -> f32 {
+    let u = upright(m, p)
+    let h = headed(m, p) * (1.0 / 1.16)
+    let s = abs(h.x)
+    if m.cover == 1u32 {
+        // A veil: over the head and down onto the shoulders, open at the face.
+        let crown = egg(h - vec3(0.0, 0.016, -0.014), vec3(0.074, 0.076, 0.080)) * 1.16
+        let a = atan2(u.x, u.z)
+        let f = folds(a, u.y, 13.0, 1.1) * 0.012 * ramp(0.90, 0.76, u.y)
+        let fall = limb(vec3(u.x * 0.92, u.y, u.z * 1.12), vec3(0.0, 0.885, -0.018), vec3(0.0, 0.735, -0.020), 0.066, 0.142) - f
+        let mut d = smin(crown, fall, 0.060)
+        d = max(d, 0.690 + 0.05 * cos(a) - u.y)
+        let mouth = min(egg(h - vec3(0.0, -0.014, 0.075), vec3(0.049, 0.068, 0.070)) * 1.16,
+            limb(u, vec3(0.0, 0.850, 0.120), vec3(0.0, 0.690, 0.175), 0.036, 0.075))
+        let edge = seam(d + 0.004, mouth, 0.0068)
+        d = min(smax(d, 0.0 - mouth, 0.008), edge)
+        return d
+    }
+    if m.cover == 2u32 {
+        // Headcloth held by a cord.
+        let crown = egg(h - vec3(0.0, 0.020, -0.012), vec3(0.071, 0.071, 0.077)) * 1.16
+        let a = atan2(u.x, u.z)
+        let f = folds(a, u.y, 14.0, 0.3) * 0.013 * ramp(0.92, 0.80, u.y)
+        let fall = limb(vec3(u.x * 0.86, u.y, u.z * 1.05), vec3(0.0, 0.90, -0.030), vec3(0.0, 0.765, -0.052), 0.068, 0.104) - f
+        let mut d = smin(crown, fall, 0.040)
+        d = max(d, 0.725 - u.y)
+        let gap = max(0.0 - (h.z + 0.004 + max(h.y - 0.026, 0.0) * -2.3), 0.0 - 1.0)
+        let open = smax(gap, s - 0.056 - max(0.0 - h.y, 0.0) * 0.12, 0.010) * 1.16
+        d = smax(d, 0.0 - open, 0.010)
+        d = min(d, seam(d + 0.004, open, 0.0055))
+        return d
+    }
+    if m.cover == 3u32 {
+        // A turban: wound rolls, and a small plume.
+        let q = h - vec3(0.0, 0.046, -0.008)
+        let t = turned(vec2(q.y, q.z), 0.22)
+        let v = vec3(q.x, t.x, t.y)
+        let a = atan2(v.x, v.z)
+        let wind = sin(v.y * 165.0 + a * 2.0 + sin(a * 3.0) * 0.8) * 0.0040
+        let mut d = egg(v, vec3(0.082, 0.052, 0.086)) - wind
+        d = smin(d, egg(v - vec3(0.0, 0.040, 0.0), vec3(0.040, 0.030, 0.042)), 0.012)
+        d = smax(d, 0.018 - h.y - 0.10 * (h.z - 0.02), 0.008)
+        return d * 1.10
+    }
+    if m.cover == 4u32 {
+        // A cloth under the crown, falling behind.
+        let crown = egg(h - vec3(0.0, 0.020, -0.012), vec3(0.070, 0.070, 0.076)) * 1.16
+        let a = atan2(u.x, u.z)
+        let f = folds(a, u.y, 12.0, 2.0) * 0.012 * ramp(0.92, 0.80, u.y)
+        let fall = limb(vec3(u.x * 0.88, u.y, u.z), vec3(0.0, 0.90, -0.040), vec3(0.0, 0.760, -0.066), 0.064, 0.096) - f
+        let mut d = smin(crown, fall, 0.040)
+        d = max(d, 0.725 - u.y)
+        let open = smax(0.0 - (h.z + 0.010 + max(h.y - 0.030, 0.0) * -2.6), s - 0.058, 0.010) * 1.16
+        return smax(d, 0.0 - open, 0.008)
+    }
+    9.0
+}
+
+// ---------------------------------------------------------------- what is carried
+
+@no_alloc fn swaddled(q: vec3) -> f32 {
+    // Lies along x, head to +x.
+    let body = limb(vec3(q.x, q.y, q.z), vec3(-0.105, 0.0, 0.0), vec3(0.035, 0.004, 0.0), 0.030, 0.046)
+    let wrap = sin(q.x * 125.0 + q.y * 60.0 + q.z * 38.0) * 0.0032
+    let hood = egg(q - vec3(0.092, 0.012, 0.0), vec3(0.043, 0.043, 0.042))
+    let open = egg(q - vec3(0.106, 0.046, 0.0), vec3(0.036, 0.034, 0.030))
+    smin(body - wrap, smax(hood, 0.0 - open, 0.006), 0.016)
+}
+@no_alloc fn babe(q: vec3) -> f32 {
+    let h = q - vec3(0.098, 0.018, 0.0)
+    let mut d = egg(h, vec3(0.034, 0.031, 0.031))
+    d = smin(d, egg(h - vec3(-0.004, 0.031, 0.0), vec3(0.0055, 0.0048, 0.0050)), 0.006)
+    d = smin(d, egg(vec3(h.x + 0.010, h.y - 0.021, abs(h.z) - 0.013), vec3(0.012, 0.010, 0.010)), 0.010)
+    smax(d, 0.0 - egg(vec3(h.x - 0.006, h.y - 0.030, abs(h.z) - 0.0115), vec3(0.0050, 0.0030, 0.0055)), 0.003)
+}
+@no_alloc fn lap_child(p: vec3) -> vec3 {
+    // Held across the lap, a little upright.
+    let q = p - vec3(-0.020, 0.385, 0.165)
+    let a = turned(q.xy, 0.55)
+    vec3(0.0 - a.x, a.y, 0.0 - q.z) * 0.92
+}
+@no_alloc fn lamb(p: vec3) -> f32 {
+    let q = p - vec3(0.0, 0.600, 0.150)
+    let n = cloud(p * 62.0) * 0.018
+    let mut d = egg(q, vec3(0.088, 0.050, 0.052)) - n + 0.004
+    d = smin(d, limb(q, vec3(0.070, 0.018, 0.010), vec3(0.100, 0.052, 0.022), 0.030, 0.026), 0.020)
+    let hd = limb(q, vec3(0.104, 0.062, 0.026), vec3(0.122, 0.046, 0.060), 0.024, 0.014)
+    d = min(d, hd)
+    d = min(d, limb(vec3(q.x, q.y, abs(q.z - 0.030)), vec3(0.094, 0.066, 0.022), vec3(0.072, 0.054, 0.046), 0.009, 0.006))
+    d = min(d, limb(vec3(abs(q.x + 0.010) - 0.045, q.y, q.z), vec3(0.0, -0.030, 0.030), vec3(0.008, -0.085, 0.040), 0.013, 0.009))
+    d
+}
+@no_alloc fn crown(m: Man, p: vec3) -> f32 {
+    let h = headed(m, p) * (1.0 / 1.16) - vec3(0.0, 0.052, -0.008)
+    let a = atan2(h.x, h.z)
+    let tall = 0.012 + 0.020 * abs(cos(a * 4.0)) * abs(cos(a * 4.0))
+    let r = len2(h.xz) - 0.0725 - h.y * 0.16
+    let mut d = max(abs(r) - 0.0030, max(h.y - tall, -0.012 - h.y))
+    d = min(d, len2(vec2(r, h.y + 0.010)) - 0.0048)
+    // Pearls on the points and jewels round the band.
+    let k = 0.7853982
+    let b = a - k * floor(a / k + 0.5)
+    let q = vec3(sin(b) * (r + 0.0725), h.y, cos(b) * (r + 0.0725) - 0.0725)
+    d = min(d, ball(q - vec3(0.0, 0.0345, 0.0055), 0.0052))
+    min(d, egg(q - vec3(0.0, 0.0010, 0.0028), vec3(0.0060, 0.0050, 0.0040))) * 1.1
+}
+@no_alloc fn carry(m: Man, p: vec3) -> f32 {
+    let u = upright(m, p)
+    let mut d = 9.0
+    if m.carry == 1u32 || m.carry == 2u32 {
+        let h = m.hr
+        let top = if m.carry == 1u32 { 1.06 } else { 1.10 }
+        let x = h.x + 0.004
+        let z = h.z + 0.022
+        let w = vec3(sin(p.y * 9.0) * 0.004, 0.0, cos(p.y * 7.0) * 0.004)
+        d = limb(p + w, vec3(x - 0.012, 0.0, z + 0.030), vec3(x, top, z - 0.018), 0.0105, 0.0125) - cloud(p * 40.0) * 0.003
+        if m.carry == 2u32 {
+            let q = p - vec3(x + 0.036, top + 0.008, z - 0.018)
+            let hook = len2(vec2(len2(q.xy) - 0.036, q.z)) - 0.0105
+            let part = max(hook, min(0.0 - q.y, 0.030 - q.x))
+            d = min(d, max(hook, 0.0 - q.y - 0.002))
+            d = min(d, max(part, 0.0 - q.y - 0.034))
+        }
+    }
+    if m.carry == 3u32 { d = lamb(p) }
+    if m.carry == 4u32 {
+        let q = u - vec3(0.0, 0.632, 0.225)
+        d = box3(q, vec3(0.052, 0.024, 0.034), 0.004)
+        let lid = max(len2(vec2(q.y - 0.024, q.z)) - 0.034, max(abs(q.x) - 0.053, 0.024 - q.y))
+        d = min(d, lid)
+        d = min(d, box3(vec3(abs(q.x) - 0.030, q.y, q.z), vec3(0.0045, 0.0265, 0.0365), 0.002))
+        d = min(d, ball(q - vec3(0.0, 0.012, 0.036), 0.008))
+    }
+    if m.carry == 5u32 {
+        let q = u - vec3(0.0, 0.640, 0.222)
+        let r = len2(q.xz)
+        d = egg(q, vec3(0.040, 0.030, 0.040))
+        d = smin(d, post(q - vec3(0.0, -0.045, 0.0), 0.012, 0.03), 0.010)
+        d = smin(d, post(q - vec3(0.0, -0.052, 0.0), 0.026, 0.006), 0.006)
+        d = smin(d, max(egg(q - vec3(0.0, 0.022, 0.0), vec3(0.034, 0.034, 0.034)), 0.012 - q.y), 0.005)
+        d = min(d, seam(r - 0.0395, q.y - 0.010, 0.0045))
+        d = min(d, limb(q, vec3(0.0, 0.054, 0.0), vec3(0.0, 0.074, 0.0), 0.007, 0.002))
+    }
+    if m.carry == 6u32 {
+        let q = u - vec3(0.0, 0.632, 0.222)
+        d = egg(q, vec3(0.034, 0.038, 0.034))
+        d = smin(d, limb(q, vec3(0.0, 0.030, 0.0), vec3(0.0, 0.062, 0.0), 0.013, 0.012), 0.014)
+        d = min(d, ring(q - vec3(0.0, 0.066, 0.0), 0.013, 0.005))
+        d = min(d, ball(q - vec3(0.0, 0.078, 0.0), 0.009))
+        d = smin(d, post(q - vec3(0.0, -0.043, 0.0), 0.021, 0.006), 0.006)
+    }
+    if m.carry == 7u32 { d = swaddled(lap_child(p)) }
+    if m.cover == 4u32 { d = min(d, crown(m, p)) }
+    if m.cover == 2u32 {
+        let h = headed(m, p) * (1.0 / 1.16)
+        let y = h.y - 0.040 - h.z * 0.20
+        let r = len2(vec2(h.x, (h.z + 0.012) * 0.92)) - 0.0705
+        d = min(d, min(len2(vec2(r, y - 0.0046)), len2(vec2(r, y + 0.0046))) - 0.0056)
+    }
+    if m.cover == 3u32 {
+        let h = headed(m, p) * (1.0 / 1.16)
+        d = min(d, egg(h - vec3(0.0, 0.058, 0.074), vec3(0.0105, 0.0125, 0.0060)))
+        d = min(d, limb(h, vec3(0.0, 0.066, 0.072), vec3(0.0, 0.128, 0.052), 0.0075, 0.0020))
+    }
+    if m.cover == 5u32 {
+        let h = headed(m, p) * (1.0 / 1.16)
+        let r = len2(vec2(h.x, (h.z + 0.010) * 0.94)) - 0.0660
+        d = min(d, len2(vec2(r, h.y - 0.040 - h.z * 0.12)) - 0.0036)
+    }
+    d
+}
+
+// ---------------------------------------------------------------- animals
+
+@no_alloc fn leg(p: vec3, hip: vec3, knee: vec3, foot: vec3, r: f32) -> f32 {
+    let a = limb(p, hip, knee, r * 1.75, r * 0.88)
+    let b = limb(p, knee, foot, r * 0.86, r * 0.68)
+    let c = limb(p, foot, foot + vec3(0.0, -0.022, 0.010), r * 0.80, r * 1.02)
+    smin(smin(a, b, r), c, r * 0.5)
+}
+@no_alloc fn donkey(p: vec3) -> f32 {
+    let s = vec3(abs(p.x), p.y, p.z)
+    let mut d = egg(p - vec3(0.0, 0.50, -0.02), vec3(0.120, 0.128, 0.250))
+    d = smin(d, egg(p - vec3(0.0, 0.525, -0.18), vec3(0.108, 0.112, 0.120)), 0.05)
+    d = smin(d, egg(p - vec3(0.0, 0.505, 0.150), vec3(0.092, 0.120, 0.100)), 0.05)
+    d = smin(d, limb(p, vec3(0.0, 0.55, 0.200), vec3(0.0, 0.745, 0.335), 0.078, 0.050), 0.05)
+    d = smin(d, limb(p, vec3(0.0, 0.775, 0.350), vec3(0.0, 0.640, 0.480), 0.054, 0.036), 0.03)
+    d = smin(d, egg(p - vec3(0.0, 0.630, 0.488), vec3(0.036, 0.036, 0.040)), 0.012)
+    d = smin(d, leg(s, vec3(0.055, 0.44, 0.150), vec3(0.058, 0.235, 0.160), vec3(0.058, 0.025, 0.152), 0.0255), 0.03)
+    d = smin(d, leg(s, vec3(0.060, 0.46, -0.205), vec3(0.060, 0.245, -0.250), vec3(0.060, 0.025, -0.225), 0.0270), 0.03)
+    d = smin(d, limb(p, vec3(0.0, 0.56, -0.290), vec3(0.0, 0.32, -0.330), 0.016, 0.012), 0.015)
+    let ear = egg(turn_ear(s - vec3(0.034, 0.812, 0.325), 0.35, -0.25), vec3(0.020, 0.084, 0.012))
+    let cup = egg(turn_ear(s - vec3(0.036, 0.812, 0.337), 0.35, -0.25), vec3(0.012, 0.066, 0.011))
+    d = smin(d, smax(ear, 0.0 - cup, 0.004), 0.010)
+    let mane = box3(turn_ear(p - vec3(0.0, 0.690, 0.225), 0.0, 0.62), vec3(0.012, 0.135, 0.032), 0.010)
+    smin(d, mane, 0.018)
+}
+@no_alloc fn turn_ear(q: vec3, out: f32, back: f32) -> vec3 {
+    let a = turned(q.xy, out)
+    let b = turned(vec2(a.y, q.z), 0.0 - back)
+    vec3(a.x, b.x, b.y)
+}
+@no_alloc fn ox(p: vec3) -> f32 {
+    // Lying down, forelegs folded, head raised.
+    let s = vec3(abs(p.x), p.y, p.z)
+    let mut d = egg(p - vec3(0.0, 0.190, -0.06), vec3(0.178, 0.186, 0.330))
+    d = smin(d, egg(p - vec3(0.0, 0.300, 0.140), vec3(0.120, 0.130, 0.150)), 0.08)
+    d = smin(d, egg(s - vec3(0.120, 0.150, -0.240), vec3(0.080, 0.140, 0.140)), 0.05)
+    d = smin(d, limb(p, vec3(0.0, 0.29, 0.200), vec3(0.0, 0.430, 0.330), 0.112, 0.080), 0.06)
+    d = smin(d, egg(p - vec3(0.0, 0.230, 0.300), vec3(0.036, 0.120, 0.070)), 0.05)
+    d = smin(d, limb(p, vec3(0.0, 0.475, 0.355), vec3(0.0, 0.385, 0.480), 0.066, 0.046), 0.035)
+    d = smin(d, egg(p - vec3(0.0, 0.372, 0.492), vec3(0.046, 0.038, 0.036)), 0.014)
+    d = smin(d, egg(s - vec3(0.080, 0.500, 0.325), vec3(0.046, 0.017, 0.022)), 0.012)
+    d = smin(d, limb(s, vec3(0.095, 0.045, 0.200), vec3(0.105, 0.040, 0.360), 0.044, 0.030), 0.03)
+    d = smin(d, limb(s, vec3(0.105, 0.040, 0.360), vec3(0.075, 0.030, 0.260), 0.030, 0.024), 0.02)
+    d = smin(d, limb(s, vec3(0.190, 0.035, -0.300), vec3(0.200, 0.030, -0.130), 0.034, 0.026), 0.03)
+    smax(d, 0.0 - p.y, 0.012)
+}
+@no_alloc fn horns(p: vec3) -> f32 {
+    let s = vec3(abs(p.x), p.y, p.z)
+    let a = limb(s, vec3(0.040, 0.530, 0.330), vec3(0.108, 0.558, 0.342), 0.0185, 0.0140)
+    let b = limb(s, vec3(0.108, 0.558, 0.342), vec3(0.128, 0.628, 0.366), 0.0140, 0.0040)
+    smin(a, b, 0.012)
+}
+@no_alloc fn fleece(p: vec3, c: vec3, r: vec3) -> f32 {
+    // Tight curls: small round lumps all over.
+    let k = 34.0
+    let q = p * k
+    let n = abs(sin(q.x + 0.6 * sin(q.z))) + abs(sin(q.y * 1.1 + 0.5 * sin(q.x))) + abs(sin(q.z + 0.7 * sin(q.y)))
+    egg(p - c, r) - (n - 1.5) * 0.0105 - (cloud(p * 11.0) - 0.5) * 0.024
+}
+@no_alloc fn sheep_wool(p: vec3, lies: bool) -> f32 {
+    if lies {
+        let d = fleece(p, vec3(0.0, 0.115, -0.01), vec3(0.108, 0.112, 0.172))
+        let nk = limb(p, vec3(0.0, 0.17, 0.110), vec3(0.0, 0.238, 0.170), 0.066, 0.046) - (cloud(p * 60.0) - 0.4) * 0.012
+        return smax(smin(d, nk, 0.04), 0.0 - p.y, 0.012)
+    }
+    let d = fleece(p, vec3(0.0, 0.255, -0.01), vec3(0.100, 0.104, 0.170))
+    let nk = limb(p, vec3(0.0, 0.29, 0.110), vec3(0.0, 0.345, 0.175), 0.064, 0.044) - (cloud(p * 60.0) - 0.4) * 0.012
+    smin(d, nk, 0.04)
+}
+@no_alloc fn sheep_skin(p: vec3, lies: bool) -> f32 {
+    let up = if lies { 0.250 } else { 0.360 }
+    let s = vec3(abs(p.x), p.y, p.z)
+    let mut d = limb(p, vec3(0.0, up + 0.010, 0.185), vec3(0.0, up - 0.048, 0.262), 0.0370, 0.0225)
+    d = smin(d, egg(s - vec3(0.052, up + 0.010, 0.178), vec3(0.036, 0.0115, 0.0165)), 0.010)
+    if lies {
+        d = min(d, limb(s, vec3(0.050, 0.030, 0.110), vec3(0.040, 0.018, 0.200), 0.022, 0.014))
+        return d
+    }
+    d = min(d, leg(s, vec3(0.046, 0.20, 0.090), vec3(0.046, 0.115, 0.096), vec3(0.046, 0.022, 0.090), 0.0160))
+    min(d, leg(s, vec3(0.048, 0.20, -0.110), vec3(0.048, 0.115, -0.126), vec3(0.048, 0.022, -0.114), 0.0170))
+}
+@no_alloc fn camel(p: vec3) -> f32 {
+    let s = vec3(abs(p.x), p.y, p.z)
+    let mut d = egg(p - vec3(0.0, 0.880, -0.02), vec3(0.155, 0.165, 0.330))
+    d = smin(d, egg(p - vec3(0.0, 1.050, -0.050), vec3(0.090, 0.150, 0.150)), 0.09)
+    d = smin(d, egg(p - vec3(0.0, 0.840, 0.200), vec3(0.115, 0.150, 0.130)), 0.07)
+    // The long neck dips and rises.
+    d = smin(d, limb(p, vec3(0.0, 0.830, 0.290), vec3(0.0, 0.820, 0.460), 0.092, 0.066), 0.07)
+    d = smin(d, limb(p, vec3(0.0, 0.820, 0.460), vec3(0.0, 1.010, 0.590), 0.066, 0.052), 0.06)
+    d = smin(d, limb(p, vec3(0.0, 1.010, 0.590), vec3(0.0, 1.260, 0.600), 0.052, 0.044), 0.05)
+    d = smin(d, limb(p, vec3(0.0, 1.300, 0.600), vec3(0.0, 1.235, 0.760), 0.054, 0.034), 0.035)
+    d = smin(d, egg(p - vec3(0.0, 1.222, 0.770), vec3(0.036, 0.034, 0.036)), 0.014)
+    d = smin(d, egg(s - vec3(0.040, 1.345, 0.572), vec3(0.012, 0.026, 0.014)), 0.010)
+    d = smin(d, leg(s, vec3(0.075, 0.780, 0.215), vec3(0.074, 0.420, 0.230), vec3(0.074, 0.035, 0.215), 0.0350), 0.045)
+    d = smin(d, leg(s, vec3(0.080, 0.800, -0.245), vec3(0.078, 0.435, -0.275), vec3(0.078, 0.035, -0.235), 0.0370), 0.045)
+    let feet = min(egg(s - vec3(0.074, 0.022, 0.232), vec3(0.046, 0.024, 0.056)), egg(s - vec3(0.078, 0.022, -0.218), vec3(0.046, 0.024, 0.056)))
+    d = smin(d, max(feet, 0.0 - p.y), 0.012)
+    smin(d, limb(p, vec3(0.0, 0.93, -0.335), vec3(0.0, 0.62, -0.365), 0.018, 0.014), 0.02)
+}
+/// Saddle cloth, girth and bridle.
+@no_alloc fn tack(p: vec3) -> f32 {
+    let s = vec3(abs(p.x), p.y, p.z)
+    let b = camel(p) - 0.014
+    let hem = 0.775 + 0.012 * abs(sin(p.z * 60.0))
+    let rug = max(b, max(abs(p.z + 0.045) - 0.175, hem - p.y))
+    let strap = max(camel(p) - 0.008, min(abs(p.z - 0.165) - 0.012, abs(p.z + 0.250) - 0.012))
+    let low = max(strap, 0.68 - p.y)
+    let br = max(camel(p) - 0.0065, max(1.15 - p.y, abs(dot(p - vec3(0.0, 1.262, 0.700), vec3(0.0, -0.38, 0.925))) - 0.008))
+    let seat = max(b - 0.030, max(abs(p.z + 0.045) - 0.115, 1.045 - p.y))
+    let _s = s.x
+    min(min(smin(rug, seat, 0.02), low), br)
+}
+/// The donkey's blanket and bridle.
+@no_alloc fn blanket(p: vec3) -> f32 {
+    let b = donkey(p)
+    let rug = max(b - 0.014, max(abs(p.z + 0.03) - 0.135, 0.455 + 0.008 * abs(sin(p.z * 80.0)) - p.y))
+    let br = max(b - 0.0065, max(0.60 - p.y, min(abs(dot(p - vec3(0.0, 0.690, 0.435), vec3(0.0, -0.72, 0.69))) - 0.008, abs(dot(p - vec3(0.0, 0.76, 0.368), vec3(0.0, -0.72, 0.69))) - 0.006)))
+    min(rug, max(br, 0.36 - p.z))
+}
+
+// ---------------------------------------------------------------- the manger
+
+@no_alloc fn manger(p: vec3) -> f32 {
+    // A rough trough along x on crossed legs.
+    let s = vec3(abs(p.x), p.y, abs(p.z))
+    let n = cloud(vec3(p.x * 6.0, p.y * 60.0, p.z * 60.0)) * 0.006
+    let q = p - vec3(0.0, 0.185, 0.0)
+    let tilt = turned(vec2(abs(q.z), q.y), -0.62)
+    let plank = box3(vec3(q.x, tilt.y - 0.010, tilt.x - 0.092), vec3(0.185, 0.066, 0.0085), 0.003)
+    let gap = 0.0022 - abs(tilt.y - 0.010)
+    let mut d = smax(plank, gap, 0.002)
+    let end = max(abs(s.x - 0.160) - 0.0085, max(abs(q.z) * 0.80 + 0.0 - 0.052 - (q.y + 0.040) * 0.62, abs(q.y - 0.005) - 0.058))
+    d = min(d, end)
+    d = min(d, box3(q - vec3(0.0, -0.052, 0.0), vec3(0.180, 0.009, 0.050), 0.003))
+    let a = limb(vec3(s.x, p.y, p.z), vec3(0.135, 0.0, -0.110), vec3(0.135, 0.265, 0.128), 0.0120, 0.0110)
+    let b = limb(vec3(s.x, p.y, p.z), vec3(0.120, 0.0, 0.110), vec3(0.120, 0.265, -0.128), 0.0120, 0.0110)
+    min(d, min(a, b)) - n + 0.003
+}
+
+// ---------------------------------------------------------------- parts by number
+
+/// Distance to one layer of a figure; 9 where the figure has no such layer.
+@no_alloc pub fn part(m: Man, layer: u32, p: vec3) -> f32 {
+    if m.id < PEOPLE {
+        if layer == L_ROBE { return robe(m, p) }
+        if layer == L_MANTLE { return mantle(m, p) }
+        if layer == L_SKIN { return skin(m, p) }
+        if layer == L_HAIR { return hair(m, p) }
+        if layer == L_COVER { return cover(m, p) }
+        return carry(m, p)
+    }
+    if m.id == DONKEY { return if layer == 0u32 { donkey(p) } else if layer == 1u32 { blanket(p) } else { 9.0 } }
+    if m.id == OX { return if layer == 0u32 { ox(p) } else if layer == 1u32 { horns(p) } else { 9.0 } }
+    if m.id == SHEEP { return if layer == 0u32 { sheep_wool(p, false) } else if layer == 1u32 { sheep_skin(p, false) } else { 9.0 } }
+    if m.id == SHEEP_LIES { return if layer == 0u32 { sheep_wool(p, true) } else if layer == 1u32 { sheep_skin(p, true) } else { 9.0 } }
+    if m.id == CAMEL { return if layer == 0u32 { camel(p) } else if layer == 1u32 { tack(p) } else { 9.0 } }
+    if m.id == MANGER { return if layer == 0u32 { manger(p) } else { 9.0 } }
+    if m.id == CHILD { return if layer == 0u32 { swaddled(p) } else if layer == 1u32 { babe(p) } else { 9.0 } }
+    9.0
+}
+/// Whether a figure has a layer at all.
+@no_alloc pub fn has(m: Man, layer: u32) -> bool {
+    if m.id < PEOPLE {
+        if layer == L_COVER { return m.cover > 0u32 && m.cover < 5u32 }
+        if layer == L_CARRY { return m.carry > 0u32 || m.cover > 1u32 }
+        if layer == L_HAIR { return m.cover != 1u32 }
+        return true
+    }
+    if m.id == MANGER { return layer == 0u32 }
+    layer < 2u32
+}
+
+/// The box a layer fits in, and how fine to cut it.
+@copy pub struct Span { pub lo: vec3, pub hi: vec3, pub cell: f32 }
+@no_alloc pub fn span(m: Man, layer: u32) -> Span {
+    let id = m.id
+    if id < PEOPLE {
+        let top = 0.90 - m.drop
+        let seat = if m.pose == 2u32 { 0.09 - m.drop } else { -0.01 }
+        if layer < 2u32 {
+            let back = if m.pose == 1u32 { -0.37 } else { -0.24 }
+            let front = if m.pose == 2u32 { 0.36 } else { 0.28 }
+            let out = if id == ANGEL || id == HOST { 0.42 } else { 0.27 }
+            return Span { lo: vec3(0.0 - out, seat - 0.02, back), hi: vec3(out, top + 0.02, front), cell: if id == HOST { 0.021 } else { 0.0100 } }
+        }
+        let h = vec3(0.0, 0.94 - m.drop, m.lean * 0.45 + 0.02)
+        if layer == L_COVER { return Span { lo: h - vec3(0.19, 0.27, 0.19), hi: h + vec3(0.19, 0.16, 0.17), cell: 0.0068 } }
+        if layer == L_HAIR { return Span { lo: h - vec3(0.11, 0.26, 0.15), hi: h + vec3(0.11, 0.13, 0.16), cell: if id == HOST { 0.014 } else { 0.0052 } } }
+        if layer == L_SKIN {
+            let far = max(max(abs(m.hl.x), abs(m.hr.x)) + 0.09, 0.10)
+            let low = if m.pose == 0u32 && id != ANGEL && id != HOST { -0.01 } else { min(m.hl.y, m.hr.y) - m.drop - 0.08 }
+            return Span { lo: vec3(0.0 - far, low, -0.12), hi: vec3(far, 1.08 - m.drop + 0.02, 0.32), cell: if id == HOST { 0.013 } else { 0.0050 } }
+        }
+        let mut lo = h - vec3(0.13, 0.05, 0.14)
+        let mut hi = h + vec3(0.13, 0.19, 0.14)
+        let mut cell = 0.0050
+        if m.carry == 1u32 || m.carry == 2u32 {
+            lo = vec3(-0.24, -0.02, -0.12)
+            hi = vec3(0.13, 1.18, 0.26)
+        } else if m.carry == 3u32 {
+            lo = vec3(-0.14, 0.45, 0.04)
+            hi = vec3(0.18, 0.74, 0.26)
+        } else if m.carry == 7u32 {
+            lo = vec3(-0.17, 0.26, 0.05)
+            hi = vec3(0.17, 0.52, 0.28)
+        } else if m.carry > 3u32 {
+            lo = vec3(lo.x, 0.56 - m.drop, lo.z)
+            hi = vec3(hi.x, hi.y, 0.32)
+        }
+        if id == HOST { cell = 0.012 }
+        return Span { lo: lo, hi: hi, cell: cell }
+    }
+    if id == DONKEY { return if layer == 0u32 { Span { lo: vec3(-0.18, -0.01, -0.38), hi: vec3(0.18, 0.93, 0.56), cell: 0.0115 } } else { Span { lo: vec3(-0.16, 0.43, -0.20), hi: vec3(0.16, 0.90, 0.56), cell: 0.0090 } } }
+    if id == OX { return if layer == 0u32 { Span { lo: vec3(-0.25, -0.01, -0.42), hi: vec3(0.25, 0.60, 0.56), cell: 0.0125 } } else { Span { lo: vec3(-0.16, 0.49, 0.28), hi: vec3(0.16, 0.65, 0.40), cell: 0.0065 } } }
+    if id == SHEEP { return if layer == 0u32 { Span { lo: vec3(-0.14, 0.12, -0.21), hi: vec3(0.14, 0.41, 0.24), cell: 0.0070 } } else { Span { lo: vec3(-0.10, -0.01, -0.16), hi: vec3(0.10, 0.42, 0.30), cell: 0.0070 } } }
+    if id == SHEEP_LIES { return if layer == 0u32 { Span { lo: vec3(-0.15, -0.01, -0.21), hi: vec3(0.15, 0.31, 0.24), cell: 0.0070 } } else { Span { lo: vec3(-0.10, -0.01, 0.06), hi: vec3(0.10, 0.31, 0.30), cell: 0.0062 } } }
+    if id == CAMEL { return if layer == 0u32 { Span { lo: vec3(-0.21, -0.01, -0.42), hi: vec3(0.21, 1.41, 0.84), cell: 0.0165 } } else { Span { lo: vec3(-0.22, 0.65, -0.29), hi: vec3(0.22, 1.40, 0.84), cell: 0.0125 } } }
+    if id == MANGER { return Span { lo: vec3(-0.21, -0.02, -0.16), hi: vec3(0.21, 0.31, 0.16), cell: 0.0062 } }
+    if layer == 0u32 { return Span { lo: vec3(-0.15, -0.06, -0.06), hi: vec3(0.15, 0.07, 0.06), cell: 0.0042 } }
+    Span { lo: vec3(0.05, -0.03, -0.045), hi: vec3(0.15, 0.065, 0.045), cell: 0.0030 }
+}
+
+// ---------------------------------------------------------------- colours
+
+@copy pub struct Look { pub rgb: vec3, pub rough: f32, pub kind: f32, pub swing: f32, pub phase: f32, pub glow: f32 }
+@no_alloc pub fn plain(rgb: vec3, rough: f32, kind: f32) -> Look { Look { rgb: rgb, rough: rough, kind: kind, swing: 0.0, phase: 0.0, glow: 0.0 } }
+
+@no_alloc fn gold_of() -> vec3 { vec3(0.90, 0.58, 0.19) }
+
+@no_alloc pub fn look(m: Man, layer: u32, p: vec3, n: vec3) -> Look {
+    let id = m.id
+    if id < PEOPLE {
+        let u = upright(m, p)
+        let h = headed(m, p) * (1.0 / 1.16)
+        let rich = id >= GOLD_KNEELS && id <= MYRRH_RIDES
+        if layer == L_ROBE {
+            let mut c = m.robe
+            let belt = m.pose == 0u32 && abs(u.y - 0.575 - 0.010 * sin(u.x * 20.0)) < 0.015
+            if belt { c = m.trim * 0.8 }
+            let mut o = plain(c, 0.86, K_CLOTH)
+            // A woven border at the hem.
+            let hem = if m.pose == 0u32 { ramp(0.060, 0.048, p.y) * ramp(0.020, 0.028, p.y) } else { 0.0 }
+            if rich || id == ANGEL || id == HOST { o.rgb = mix(o.rgb, m.trim, hem * 0.9) } else { o.rgb = mix(o.rgb, c * 0.55, hem) }
+            o.swing = ramp(0.5, 0.0, p.y) * 0.5
+            o.phase = 0.5
+            return o
+        }
+        if layer == L_MANTLE {
+            let a = abs(atan2(u.x, u.z + 0.01))
+            let r = max(len2(u.xz), 0.05)
+            let mut c = m.mantle
+            let mut edge = 0.0
+            if m.drape == 0u32 {
+                let mut gap = mix(0.95, 0.34, ramp(0.0, 0.80, u.y)) + 0.10 * sin(u.y * 11.0)
+                if m.pose == 1u32 { gap = mix(1.25, 0.42, ramp(0.28, 0.80, u.y)) }
+                if m.pose == 2u32 { gap = mix(1.0, 0.36, ramp(0.45, 0.80, u.y)) }
+                edge = ramp(0.030, 0.018, (a - gap) * r)
+            } else {
+                let line = u.y - (0.60 + u.x * 1.75 + 0.030 * sin(u.x * 24.0 + u.z * 9.0))
+                edge = ramp(0.032, 0.018, abs(line) * 0.48) * ramp(-0.02, 0.02, u.z)
+            }
+            if m.pose == 0u32 { edge = max(edge, ramp(0.050, 0.038, p.y)) }
+            let fancy = if rich { 0.95 } else if id == ANGEL || id == HOST { 0.85 } else if m.cover == 1u32 { 0.55 } else { 0.35 }
+            c = mix(c, m.trim, edge * fancy)
+            if rich {
+                // Brocade: small gold flowers in rows.
+                let v = vec2(atan2(u.x, u.z) * 5.6, u.y * 21.0)
+                let g = fract(v + vec2(floor(v.y) * 0.5, 0.0)) - 0.5
+                c = mix(c, m.trim * 0.8, ramp(0.19, 0.12, len2(g)) * 0.55)
+            }
+            if id == SHEPHERD_CROOK {
+                // Broad woven stripes.
+                c = c * (0.62 + 0.38 * ramp(-0.2, 0.2, sin(u.x * 48.0 + sin(u.y * 9.0) * 0.6)))
+            }
+            let mut o = plain(c, if rich { 0.55 } else { 0.84 }, K_CLOTH)
+            o.swing = ramp(0.5, 0.0, p.y) * 0.5
+            o.phase = 0.5
+            return o
+        }
+        if layer == L_SKIN {
+            let mut c = m.skin
+            // Lips, eyes, warmth in the cheeks and nose.
+            let s = abs(h.x)
+            let eye = lenv((vec3(s, h.y, h.z) - vec3(0.0208, -0.0008, 0.0535)) * vec3(1.0, 1.75, 0.9))
+            let lip = lenv((h - vec3(0.0, -0.0388, 0.0625)) * vec3(0.62, 1.6, 1.0))
+            c = mix(c, c * vec3(1.18, 0.82, 0.78), ramp(0.022, 0.006, lenv(vec3(s - 0.030, h.y + 0.022, h.z - 0.050))) * 0.6)
+            c = mix(c, vec3(0.38, 0.135, 0.100), ramp(0.0105, 0.0075, lip) * 0.75)
+            if h.y > -0.10 && h.z > 0.03 {
+                c = mix(c, vec3(0.030, 0.016, 0.012), ramp(0.0092, 0.0068, eye))
+                let brow = lenv((vec3(s, h.y, h.z) - vec3(0.0210, 0.0165, 0.0530)) * vec3(0.55, 1.9, 0.6))
+                c = mix(c, m.hair, ramp(0.0095, 0.0060, brow) * 0.85)
+            }
+            return plain(c, 0.52, K_SKIN)
+        }
+        if layer == L_HAIR { return plain(m.hair, 0.62, K_HAIR) }
+        if layer == L_COVER {
+            let mut c = m.cloth
+            if m.cover == 1u32 {
+                let mouth = min(egg(h - vec3(0.0, -0.014, 0.075), vec3(0.049, 0.068, 0.070)) * 1.16,
+                    limb(u, vec3(0.0, 0.850, 0.120), vec3(0.0, 0.690, 0.175), 0.036, 0.075))
+                c = mix(c, m.trim, ramp(0.013, 0.007, mouth) * 0.75)
+            }
+            if m.cover == 2u32 { c = c * (0.70 + 0.30 * ramp(-0.3, 0.3, sin(atan2(u.x, u.z) * 22.0))) }
+            if m.cover == 3u32 { c = mix(c, c * 0.55, ramp(0.2, 0.9, sin(h.y * 165.0 + atan2(h.x, h.z) * 2.0))) }
+            return plain(c, if m.cover == 3u32 { 0.6 } else { 0.84 }, K_CLOTH)
+        }
+        // Carried things and what is worn over the headcloth.
+        if h.y > 0.015 && lenv(h) < 0.16 && m.cover != 5u32 && m.cover != 2u32 {
+            let ha = atan2(h.x, h.z) / 0.7853982
+            let jewel = abs(ha - floor(ha + 0.5)) < 0.10 && h.y < 0.060
+            if jewel && m.cover == 4u32 { return plain(vec3(0.45, 0.02, 0.03), 0.15, K_GOLD) }
+            if m.cover == 3u32 && h.y > 0.074 { return plain(vec3(0.75, 0.72, 0.66), 0.8, K_FEATHER) }
+            return plain(gold_of(), 0.26, K_GOLD)
+        }
+        if h.y > 0.0 && lenv(h) < 0.13 && m.cover == 5u32 { return plain(gold_of(), 0.22, K_GOLD) }
+        if h.y > 0.0 && lenv(h) < 0.13 && m.cover == 2u32 { return plain(m.trim, 0.8, K_CLOTH) }
+        if m.carry == 1u32 || m.carry == 2u32 { return plain(vec3(0.20, 0.105, 0.050), 0.62, K_WOOD) }
+        if m.carry == 3u32 {
+            let q = p - vec3(0.0, 0.600, 0.150)
+            if q.x > 0.092 && q.y > 0.030 { return plain(vec3(0.50, 0.40, 0.31), 0.8, K_HAIR) }
+            return plain(vec3(0.74, 0.68, 0.57), 0.95, K_WOOL)
+        }
+        if m.carry == 7u32 { return plain(vec3(0.82, 0.77, 0.66), 0.85, K_CLOTH) }
+        if m.carry == 6u32 {
+            let q = u.y - 0.632
+            if q < 0.045 && q > -0.036 { return plain(vec3(0.62, 0.60, 0.54), 0.16, K_SKIN) }
+        }
+        return plain(gold_of(), 0.24, K_GOLD)
+    }
+    if id == DONKEY {
+        if layer == 1u32 {
+            if p.z > 0.2 { return plain(vec3(0.26, 0.06, 0.035), 0.7, K_CLOTH) }
+            let st = sin(p.z * 95.0)
+            let c = mix(vec3(0.50, 0.080, 0.040), vec3(0.62, 0.43, 0.17), ramp(0.55, 0.75, st))
+            return plain(c, 0.88, K_CLOTH)
+        }
+        let mut c = vec3(0.235, 0.195, 0.160)
+        // Pale muzzle and belly, dark mane, the cross on the shoulders.
+        c = mix(c, vec3(0.60, 0.53, 0.44), max(ramp(0.045, 0.02, lenv(p - vec3(0.0, 0.630, 0.500)) - 0.02), ramp(0.42, 0.37, p.y) * ramp(0.28, 0.32, p.y)))
+        c = mix(c, vec3(0.060, 0.042, 0.032), max(ramp(0.018, 0.010, abs(p.x)) * ramp(0.60, 0.64, p.y) * ramp(0.36, 0.30, p.z), ramp(0.05, 0.02, p.y)))
+        c = mix(c, vec3(0.020, 0.013, 0.010), ramp(0.016, 0.011, lenv(vec3(abs(p.x) - 0.044, p.y - 0.768, p.z - 0.385))))
+        return walked(plain(c, 0.86, K_HAIR), p, 0.42, 0.40)
+    }
+    if id == OX {
+        if layer == 1u32 { return plain(mix(vec3(0.55, 0.47, 0.35), vec3(0.09, 0.06, 0.04), ramp(0.56, 0.62, p.y)), 0.4, K_SKIN) }
+        let mut c = vec3(0.260, 0.105, 0.045)
+        c = mix(c, vec3(0.62, 0.52, 0.41), max(ramp(0.055, 0.025, lenv(p - vec3(0.0, 0.385, 0.520)) - 0.008), ramp(0.10, 0.04, p.y) * 0.5))
+        c = mix(c, vec3(0.62, 0.52, 0.41), ramp(0.026, 0.014, lenv((p - vec3(0.0, 0.500, 0.410)) * vec3(1.0, 0.7, 0.7))))
+        c = mix(c, vec3(0.018, 0.012, 0.010), ramp(0.017, 0.012, lenv(vec3(abs(p.x) - 0.053, p.y - 0.472, p.z - 0.402))))
+        return plain(c, 0.80, K_HAIR)
+    }
+    if id == SHEEP || id == SHEEP_LIES {
+        if layer == 0u32 { return plain(vec3(0.72, 0.66, 0.55), 0.96, K_WOOL) }
+        let up = if id == SHEEP_LIES { 0.250 } else { 0.360 }
+        let mut c = vec3(0.33, 0.245, 0.175)
+        c = mix(c, vec3(0.015, 0.010, 0.008), ramp(0.011, 0.007, lenv(vec3(abs(p.x) - 0.029, p.y - up - 0.004, p.z - 0.212))))
+        c = mix(c, vec3(0.05, 0.035, 0.028), max(ramp(0.022, 0.012, p.y), ramp(0.012, 0.006, lenv(p - vec3(0.0, up - 0.048, 0.284)))))
+        let o = plain(c, 0.85, K_HAIR)
+        return if id == SHEEP { walked(o, p, 0.18, 0.17) } else { o }
+    }
+    if id == CAMEL {
+        if layer == 1u32 {
+            if p.z > 0.4 { return plain(vec3(0.52, 0.055, 0.035), 0.75, K_CLOTH) }
+            if p.y > 1.035 { return plain(vec3(0.10, 0.045, 0.16), 0.8, K_CLOTH) }
+            let st = sin(p.y * 100.0)
+            let mut c = mix(vec3(0.46, 0.045, 0.035), vec3(0.86, 0.56, 0.18), ramp(0.55, 0.8, st))
+            c = mix(c, vec3(0.90, 0.60, 0.20), ramp(0.815, 0.805, p.y))
+            return plain(c, 0.8, K_CLOTH)
+        }
+        let mut c = vec3(0.46, 0.300, 0.150)
+        c = mix(c, vec3(0.27, 0.160, 0.075), ramp(0.10, 0.2, cloud(p * 9.0) - 0.45) * 0.7 + ramp(1.08, 1.18, p.y) * ramp(0.15, 0.0, p.z) * 0.6)
+        c = mix(c, vec3(0.015, 0.010, 0.008), ramp(0.017, 0.012, lenv(vec3(abs(p.x) - 0.044, p.y - 1.312, p.z - 0.650))))
+        return walked(plain(c, 0.88, K_HAIR), p, 0.76, 0.72)
+    }
+    if id == MANGER { return plain(vec3(0.235, 0.125, 0.060) * (0.75 + 0.5 * cloud(vec3(p.x * 7.0, p.y * 44.0, p.z * 44.0))), 0.75, K_WOOD) }
+    if layer == 0u32 { return plain(vec3(0.86, 0.81, 0.71), 0.88, K_CLOTH) }
+    let q = p - vec3(0.098, 0.018, 0.0)
+    let shut = lenv((vec3(q.x - 0.005, q.y - 0.029, abs(q.z) - 0.0115)) * vec3(2.4, 1.0, 0.9))
+    plain(mix(vec3(0.66, 0.40, 0.27), vec3(0.20, 0.09, 0.055), ramp(0.0062, 0.0038, shut)), 0.55, K_SKIN)
+}
+/// Legs swing from the hip, opposite corners together.
+@no_alloc fn walked(o: Look, p: vec3, hip: f32, reach: f32) -> Look {
+    let mut a = o
+    a.swing = ramp(hip, hip - reach, p.y) * (1.0 - ramp(0.0, 0.0001, 0.0 - hip))
+    let corner = (p.x > 0.0) == (p.z > 0.0)
+    a.phase = if corner { 0.0 } else { 1.0 }
+    // The tail hangs behind the legs and keeps still.
+    a
+}
+
+/// How shut in a place is: 1 open, 0 closed. Looks along the normal through
+/// the whole figure.
+@no_alloc pub fn whole(m: Man, p: vec3) -> f32 {
+    let mut d = 9.0
+    for l in 0u32..LAYERS { if has(m, l) { d = min(d, part(m, l, p)) } }
+    d
+}
+@no_alloc pub fn openness(m: Man, p: vec3, n: vec3) -> f32 {
+    let a = whole(m, p + n * 0.030)
+    let c = whole(m, p + n * 0.100)
+    let s = max(0.030 - a, 0.0) * 15.0 + max(0.100 - c, 0.0) * 4.6
+    exp(0.0 - s * 1.35)
+}

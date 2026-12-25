@@ -1,0 +1,11 @@
+[package]
+name = "globe_mesh"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+globe_core = { path = "../core" }
+globe_form = { path = "../form" }
+globe_scene = { path = "../scene" }
+globe_figure = { path = "../figure" }

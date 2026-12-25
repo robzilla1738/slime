@@ -1,0 +1,8 @@
+[package]
+name = "globe_story"
+version = "1.0.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"
+[dependencies]
+globe_core = { path = "../core" }

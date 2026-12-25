@@ -1,0 +1,1008 @@
+//! Turns shapes into triangles. Solid things are cut out of their distance
+//! functions; leaves, straw, feathers and stones are laid down one by one.
+use globe_core.{Rng, rng, norm3, cross3, len3, mix3, fu, TAU, PI, sstep, lerpf, Axes, axes_look, out_of, crom}
+use globe_form.{ramp, len2, lenv, spin, turned, smin, smax, ball, box3, egg, limb, hash1, cloud, cloud3}
+use globe_scene.{FLOOR, STABLE_R, FIELD_A, FIELD_R, HOUSE_A, HOUSE_R, ROAD_A, PATH_R, HOUSES, TREES, House, Pane, polar, path, land, house, indoors, house_d, pane, in_stable, cave, roof, on_roof, frame, in_house, big_house, tree, EAVE_X, EAVE_Y, RIDGE_Y, ROOF_Z0, ROOF_Z1}
+use globe_figure.{Man, who, part, has, span, look, openness, Look, plain, Span, LAYERS, ANGEL, HOST, K_SNOW, K_WALL, K_ROCK, K_WOOD, K_STRAW, K_LEAF, K_BARK, K_CLOTH, K_GOLD, K_GLOW, K_FEATHER}
+
+/// Floats in a vertex: place and openness, normal and roughness, colour and
+/// kind, then swing, phase, glow and a spare.
+pub const VERT: u32 = 16u32
+
+/// How much of the lent buffers is used.
+/// `b` is how many corners lie before these in the big buffer.
+@copy pub struct Pen { pub v: u32, pub i: u32, pub b: u32 }
+
+@no_alloc pub fn vert(mut vb: [f32], mut n: Pen, p: vec3, d: vec3, open: f32, l: Look, spare: f32) -> u32 {
+    let at = n.v * VERT
+    vb[at] = p.x
+    vb[at + 1u32] = p.y
+    vb[at + 2u32] = p.z
+    vb[at + 3u32] = open
+    vb[at + 4u32] = d.x
+    vb[at + 5u32] = d.y
+    vb[at + 6u32] = d.z
+    vb[at + 7u32] = l.rough
+    vb[at + 8u32] = l.rgb.x
+    vb[at + 9u32] = l.rgb.y
+    vb[at + 10u32] = l.rgb.z
+    vb[at + 11u32] = l.kind
+    vb[at + 12u32] = l.swing
+    vb[at + 13u32] = l.phase
+    vb[at + 14u32] = l.glow
+    vb[at + 15u32] = spare
+    n.v += 1u32
+    n.b + n.v - 1u32
+}
+@no_alloc pub fn tri(mut ib: [u32], mut n: Pen, a: u32, b: u32, c: u32) {
+    ib[n.i] = a
+    ib[n.i + 1u32] = b
+    ib[n.i + 2u32] = c
+    n.i += 3u32
+}
+
+// ---------------------------------------------------------------- what is cut
+
+pub const S_FIGURE: u32 = 0u32
+pub const S_HOUSE: u32 = 1u32
+pub const S_CAVE: u32 = 2u32
+pub const S_THATCH: u32 = 3u32
+pub const S_FRAME: u32 = 4u32
+pub const S_BIG: u32 = 5u32
+pub const S_ROOFSNOW: u32 = 6u32
+pub const S_CAP: u32 = 7u32
+pub const S_TRUNK: u32 = 8u32
+pub const S_LOGS: u32 = 9u32
+pub const S_LANTERN: u32 = 10u32
+pub const S_BIGSNOW: u32 = 11u32
+pub const S_PALM: u32 = 12u32
+pub const S_WELL: u32 = 13u32
+
+@copy pub struct Src { pub kind: u32, pub man: Man, pub layer: u32, pub home: House, pub n: u32 }
+
+/// Where the shepherds' fire burns, and the well by the road.
+@no_alloc pub fn fire_at() -> vec3 { let q = polar(FIELD_A - 0.02, 0.665); vec3(q.x, land(q), q.y) }
+@no_alloc pub fn well_at() -> vec3 { let q = polar(ROAD_A - 0.36, 0.60); vec3(q.x, land(q), q.y) }
+@no_alloc pub fn palm_at(i: u32) -> vec3 {
+    let mut q = polar(HOUSE_A - 0.44, 0.545)
+    if i == 1u32 { q = polar(HOUSE_A + 0.47, 0.525) }
+    if i == 2u32 { q = polar(HOUSE_A + 0.60, 0.60) }
+    if i == 3u32 { q = polar(ROAD_A - 0.42, 0.52) }
+    vec3(q.x, land(q), q.y)
+}
+@no_alloc pub fn palm_top(i: u32) -> vec3 {
+    let f = i.to_f32()
+    let h = 0.30 - 0.055 * f + if i == 3u32 { 0.09 } else { 0.0 }
+    palm_at(i) + vec3(0.030 * sin(f * 2.4 + 1.0), h, 0.030 * cos(f * 2.4 + 1.0))
+}
+
+@no_alloc fn cap(q: vec3, h: House) -> f32 {
+    // Snow lying on a roof inside the parapet, and over the dome.
+    let top = h.half.y * 2.0
+    let n = (cloud(q * 70.0) - 0.5) * 0.004
+    let mut d = box3(q - vec3(0.0, top - 0.003, 0.0), vec3(h.half.x - 0.0055, 0.0062, h.half.z - 0.0055), 0.005) - n
+    if h.kind == 1.0 {
+        let r = min(h.half.x, h.half.z) * 0.80
+        let dome = max(egg(q - vec3(0.0, top - 0.002, 0.0), vec3(r * 0.97, r * 1.07 + 0.0035, r * 0.97)), top + r * 0.42 + 0.010 * (cloud(q * 60.0) - 0.5) - q.y)
+        d = min(d, dome - 0.001)
+    }
+    d
+}
+@no_alloc fn trunk(p: vec3, i: u32) -> f32 {
+    let t = tree(i)
+    let g = land(t.xy)
+    let q = p - vec3(t.x, g, t.y)
+    let f = i.to_f32()
+    let k = t.w / 0.1
+    let a = atan2(q.x, q.z)
+    let n = 0.0035 * sin(a * 5.0 + q.y * 90.0) + 0.0022 * sin(a * 9.0 - q.y * 60.0)
+    let m = vec3(0.012 * sin(f + 1.0), 0.052 * k + 0.012, 0.010 * cos(f * 2.0))
+    let mut d = limb(q, vec3(0.0, -0.015, 0.0), m, 0.0215 * k, 0.0140 * k)
+    d = smin(d, limb(q, m, vec3(0.050 * k, t.z - 0.004, 0.012), 0.0110 * k, 0.0050), 0.010)
+    d = smin(d, limb(q, m, vec3(-0.044 * k, t.z + 0.004, 0.024 * k), 0.0105 * k, 0.0050), 0.010)
+    d = smin(d, limb(q, m, vec3(0.004, t.z + 0.012, -0.046 * k), 0.0100 * k, 0.0045), 0.010)
+    for r in 0u32..5u32 {
+        let b = r.to_f32() * 1.2566 + f
+        d = smin(d, limb(q, vec3(0.0, 0.012, 0.0), vec3(sin(b) * 0.040 * k, -0.010, cos(b) * 0.040 * k), 0.0100 * k, 0.0040), 0.012)
+    }
+    d - n * ramp(0.10, 0.03, q.y)
+}
+@no_alloc fn logs(p: vec3) -> f32 {
+    let q = p - fire_at()
+    let mut d = 9.0
+    for i in 0u32..5u32 {
+        let a = i.to_f32() * 1.2566 + 0.4
+        let v = vec3(sin(a), 0.0, cos(a))
+        d = min(d, limb(q, v * 0.034 + vec3(0.0, 0.001, 0.0), vec3(0.0 - v.x * 0.004, 0.030, 0.0 - v.z * 0.004), 0.0056, 0.0042))
+    }
+    for i in 0u32..9u32 {
+        let a = i.to_f32() * 0.698 + 0.2
+        let s = 0.0080 + 0.0030 * hash1(i.to_f32() + 0.5)
+        d = min(d, egg(q - vec3(sin(a) * 0.046, 0.002, cos(a) * 0.046), vec3(s * 1.2, s, s)))
+    }
+    d - (cloud(p * 160.0) - 0.5) * 0.0016
+}
+@no_alloc fn lantern(p: vec3) -> f32 {
+    // Hangs from the ridge at the front of the stable.
+    let q = in_stable(p) - vec3(0.0, 0.222, 0.115)
+    let r = len2(q.xz)
+    let mut d = max(abs(q.y - 0.0135) - 0.0022, r - 0.0100)
+    d = min(d, max(abs(q.y + 0.0130) - 0.0022, r - 0.0110))
+    d = min(d, max(egg(q - vec3(0.0, 0.0150, 0.0), vec3(0.0090, 0.0090, 0.0090)), 0.0140 - q.y))
+    let k = 1.5707963
+    let a = atan2(q.x, q.z)
+    let b = a - k * floor(a / k + 0.5)
+    d = min(d, max(len2(vec2(sin(b) * r, cos(b) * r - 0.0092)) - 0.0012, abs(q.y) - 0.014))
+    min(d, max(r - 0.0008, max(0.020 - q.y, q.y - 0.075)))
+}
+@no_alloc fn palm(p: vec3, i: u32) -> f32 {
+    let a = palm_at(i)
+    let b = palm_top(i)
+    let t = clamp((p.y - a.y) / (b.y - a.y), 0.0, 1.0)
+    let c = mix(a, b, t * t * 0.4 + t * 0.6)
+    let notch = abs(fract(p.y * 62.0) - 0.5) * 0.0045
+    max(len2(p.xz - c.xz) - mix(0.0125, 0.0080, t) - notch + 0.001, max(p.y - b.y, a.y - 0.02 - p.y))
+}
+@no_alloc fn well(p: vec3) -> f32 {
+    let q = p - well_at()
+    let r = len2(q.xz)
+    let a = atan2(q.x, q.z)
+    let row = floor(q.y / 0.0125)
+    let brick = abs(fract(a * 2.55 + row * 0.5) - 0.5) * 0.060
+    let joint = min(brick, min(fract(q.y / 0.0125), 1.0 - fract(q.y / 0.0125)) * 0.0125)
+    let mut d = max(max(abs(r - 0.036) - 0.008, abs(q.y - 0.010) - 0.030), 0.0 - 1.0) + 0.0025 * ramp(0.0022, 0.0006, joint)
+    d = min(d, limb(vec3(abs(q.x), q.y, q.z), vec3(0.040, 0.02, 0.0), vec3(0.038, 0.098, 0.0), 0.0045, 0.0040))
+    d = min(d, limb(q, vec3(-0.046, 0.094, 0.0), vec3(0.046, 0.094, 0.0), 0.0042, 0.0042))
+    d = min(d, limb(q, vec3(0.006, 0.094, 0.0), vec3(0.006, 0.062, 0.0), 0.0014, 0.0014))
+    let u = q - vec3(0.006, 0.050, 0.0)
+    min(d, max(len2(u.xz) - 0.0085 - u.y * 0.14, abs(u.y) - 0.0095)) - (cloud(p * 120.0) - 0.5) * 0.0016
+}
+
+@no_alloc fn dist(s: Src, p: vec3) -> f32 {
+    if s.kind == S_FIGURE { return part(s.man, s.layer, p) }
+    if s.kind == S_HOUSE {
+        let q = indoors(s.home, p)
+        return house_d(q, s.home) - (cloud(p * 55.0) - 0.5) * 0.0022
+    }
+    if s.kind == S_CAVE { return cave(in_stable(p)) }
+    if s.kind == S_THATCH {
+        let q = in_stable(p)
+        let r = on_roof(q)
+        let wave = sin(q.z * 210.0 + sin(r.x * 40.0) * 1.5) * 0.0013 + (cloud(vec3(r.x * 26.0, 3.0, q.z * 150.0)) - 0.5) * 0.0050
+        let course = 0.0045 * fract(r.x * 15.0)
+        return min(roof(q, 0.004, 0.0085) - wave - course, roof(q, -0.008, 0.0035))
+    }
+    if s.kind == S_ROOFSNOW {
+        let q = in_stable(p)
+        let r = on_roof(q)
+        let n = cloud(vec3(r.x * 16.0, q.x * 4.0, q.z * 16.0))
+        let d = roof(q, 0.0165, 0.0130 * (0.35 + 0.9 * n)) - 0.0015
+        let lip = r.x - 0.262 - 0.030 * sin(q.z * 41.0) * n - 0.014 * sin(q.z * 97.0)
+        return smax(d, max(lip, abs(q.z - 0.0325) - 0.111 - 0.006 * sin(r.x * 47.0)), 0.012)
+    }
+    if s.kind == S_FRAME {
+        let q = in_stable(p)
+        let mut d = frame(q)
+        // Rafters, ridge, king post and braces.
+        let v = vec3(abs(q.x), q.y, abs(q.z - 0.036) - 0.086)
+        d = min(d, limb(v, vec3(0.0, 0.284, 0.0), vec3(0.246, 0.164, 0.0), 0.0070, 0.0066))
+        d = min(d, limb(v, vec3(0.0, 0.196, 0.0), vec3(0.0, 0.284, 0.0), 0.0068, 0.0064))
+        d = min(d, limb(v, vec3(0.212, 0.128, 0.0), vec3(0.150, 0.193, 0.0), 0.0058, 0.0056))
+        d = min(d, limb(q, vec3(0.0, 0.290, -0.088), vec3(0.0, 0.290, 0.156), 0.0076, 0.0074))
+        let w = vec3(abs(q.x), q.y, q.z)
+        d = min(d, limb(w, vec3(0.212, 0.198, -0.070), vec3(0.212, 0.198, 0.142), 0.0066, 0.0064))
+        // A low rail at each side.
+        d = min(d, limb(w, vec3(0.212, 0.066, -0.055), vec3(0.212, 0.070, 0.122), 0.0050, 0.0052))
+        return d - (cloud(vec3(q.x * 90.0, q.y * 26.0, q.z * 90.0)) - 0.5) * 0.0030
+    }
+    if s.kind == S_BIG {
+        let q = in_house(p)
+        let mut d = big_house(q)
+        // Beam ends under the roof.
+        let k = q.x - 0.036 * floor(q.x / 0.036 + 0.5)
+        if q.x > -0.080 && q.x < 0.18 { d = min(d, limb(vec3(k, q.y, q.z), vec3(0.0, 0.212, 0.04), vec3(0.0, 0.212, 0.081), 0.0038, 0.0038)) }
+        return d
+    }
+    if s.kind == S_BIGSNOW {
+        let q = in_house(p)
+        let n = (cloud(q * 40.0) - 0.5) * 0.007
+        let mut d = box3(q - vec3(0.047, 0.234, -0.035), vec3(0.126, 0.0075, 0.093), 0.006) - n
+        d = min(d, box3(q - vec3(-0.150, 0.176, -0.030), vec3(0.030, 0.0060, 0.090), 0.005) - n)
+        let dome = max(egg(q - vec3(0.022, 0.234, -0.035), vec3(0.081, 0.0825, 0.081)), 0.268 + n * 2.0 - q.y)
+        return min(d, dome)
+    }
+    if s.kind == S_CAP { return cap(indoors(s.home, p), s.home) }
+    if s.kind == S_TRUNK { return trunk(p, s.n) }
+    if s.kind == S_LOGS { return logs(p) }
+    if s.kind == S_LANTERN { return lantern(p) }
+    if s.kind == S_PALM { return palm(p, s.n) }
+    well(p)
+}
+
+@no_alloc fn tint(s: Src, p: vec3, n: vec3) -> Look {
+    if s.kind == S_FIGURE { return look(s.man, s.layer, p, n) }
+    if s.kind == S_HOUSE || s.kind == S_BIG {
+        let h = if s.kind == S_BIG { 0.4 } else { hash1(s.home.seed * 3.7 + 0.2) }
+        let a = mix(vec3(0.46, 0.335, 0.215), vec3(0.56, 0.455, 0.330), h)
+        return plain(a * (0.80 + 0.40 * cloud(p * 30.0)), 0.93, K_WALL)
+    }
+    if s.kind == S_CAVE { return plain(vec3(0.335, 0.250, 0.175) * (0.65 + 0.7 * cloud3(vec3(p.x * 14.0, p.y * 50.0, p.z * 14.0))), 0.95, K_ROCK) }
+    if s.kind == S_THATCH { return plain(vec3(0.44, 0.300, 0.125) * (0.6 + 0.7 * cloud(vec3(p.x * 30.0, 1.0, p.z * 170.0))), 0.9, K_STRAW) }
+    if s.kind == S_ROOFSNOW || s.kind == S_CAP || s.kind == S_BIGSNOW {
+        let mut o = plain(vec3(0.86, 0.90, 0.96), 0.7, K_SNOW)
+        o.swing = 1.0
+        return o
+    }
+    if s.kind == S_FRAME { return plain(vec3(0.235, 0.130, 0.066) * (0.7 + 0.6 * cloud(vec3(p.x * 120.0, p.y * 24.0, p.z * 120.0))), 0.8, K_WOOD) }
+    if s.kind == S_TRUNK { return plain(vec3(0.205, 0.155, 0.110) * (0.6 + 0.8 * cloud(vec3(p.x * 130.0, p.y * 40.0, p.z * 130.0))), 0.92, K_BARK) }
+    if s.kind == S_LOGS {
+        let q = p - fire_at()
+        if len2(q.xz) > 0.037 { return plain(vec3(0.26, 0.225, 0.19), 0.95, K_ROCK) }
+        let mut o = plain(vec3(0.050, 0.028, 0.018), 0.9, K_BARK)
+        o.glow = ramp(0.030, 0.004, len2(q.xz)) * ramp(0.35, 0.8, cloud(p * 210.0)) * 3.0
+        return o
+    }
+    if s.kind == S_LANTERN { return plain(vec3(0.40, 0.22, 0.075), 0.35, K_GOLD) }
+    if s.kind == S_PALM { return plain(vec3(0.30, 0.205, 0.125) * (0.55 + 0.9 * fract(p.y * 62.0)), 0.95, K_BARK) }
+    if p.y - well_at().y > 0.041 { return plain(vec3(0.22, 0.12, 0.06), 0.85, K_WOOD) }
+    plain(vec3(0.43, 0.345, 0.255) * (0.7 + 0.6 * cloud(p * 70.0)), 0.95, K_ROCK)
+}
+
+/// The pull of the surface at a point: which way is out, and how far.
+@no_alloc fn slope(s: Src, p: vec3, e: f32) -> vec4 {
+    let a = dist(s, p + vec3(e, 0.0 - e, 0.0 - e))
+    let b = dist(s, p + vec3(0.0 - e, 0.0 - e, e))
+    let c = dist(s, p + vec3(0.0 - e, e, 0.0 - e))
+    let d = dist(s, p + vec3(e, e, e))
+    vec4(a - b - c + d, c + d - a - b, b + d - a - c, (a + b + c + d) * 0.25)
+}
+
+/// Working space for the cutter: distances at the corners of a grid, and
+/// which vertex each cell got.
+pub const GRID: u32 = 1400000u32
+
+/// A shape being cut, a few slices at a time so that no frame waits for it.
+@copy pub struct Cutter { pub on: bool, pub s: Src, pub b: Span, pub nx: u32, pub ny: u32, pub nz: u32, pub step: u32, pub z: u32 }
+@no_alloc pub fn cutter(s: Src, b: Span) -> Cutter {
+    let size = b.hi - b.lo
+    let nx = fu(size.x / b.cell) + 2u32
+    let ny = fu(size.y / b.cell) + 2u32
+    let nz = fu(size.z / b.cell) + 2u32
+    Cutter { on: nx * ny * nz <= GRID, s: s, b: b, nx: nx, ny: ny, nz: nz, step: 0u32, z: 0u32 }
+}
+
+/// Cut a shape out of its box. Every cell the surface passes through gets one
+/// vertex, pulled exactly onto the surface, and neighbours are joined. Spends
+/// about `quota` looks at the shape, and returns how much of that is left.
+@no_alloc
+pub fn cut(mut vb: [f32], mut ib: [u32], mut grid: [f32], mut cell: [u32], mut pen: Pen, mut c: Cutter, quota: i32) -> i32 {
+    let mut left = quota
+    let s = c.s
+    let b = c.b
+    let h = b.cell
+    let nx = c.nx
+    let ny = c.ny
+    let nz = c.nz
+    let sx = nx
+    let sy = nx * ny
+    // Whole blocks far from the surface are settled by one look.
+    let k = 5u32
+    let half = k.to_f32() * 0.5
+    let safe = h * half * 1.7320508 * 1.45 + h
+    while c.step == 0u32 {
+        if left <= 0 { return left }
+        let bz = c.z
+        let mut by = 0u32
+        while by < ny {
+            let mut bx = 0u32
+            while bx < nx {
+                let o = b.lo + vec3(bx.to_f32() + half, by.to_f32() + half, bz.to_f32() + half) * h
+                let d0 = dist(s, o)
+                let far = abs(d0) > safe
+                left -= if far { 1 } else { 126 }
+                for z in bz..min(bz + k, nz) {
+                    for y in by..min(by + k, ny) {
+                        for x in bx..min(bx + k, nx) {
+                            let at = z * sy + y * sx + x
+                            grid[at] = if far { d0 } else { dist(s, b.lo + vec3(x.to_f32(), y.to_f32(), z.to_f32()) * h) }
+                        }
+                    }
+                }
+                bx += k
+            }
+            by += k
+        }
+        c.z += k
+        if c.z >= nz {
+            c.step = 1u32
+            c.z = 0u32
+        }
+    }
+    while c.step == 1u32 {
+        if left <= 0 { return left }
+        let z = c.z
+        for y in 0u32..ny - 1u32 {
+            for x in 0u32..nx - 1u32 {
+                let at = z * sy + y * sx + x
+                let mut inside = 0u32
+                let mut sum = vec3(0.0, 0.0, 0.0)
+                let mut n = 0.0
+                for e in 0u32..8u32 { if grid[at + (e & 1u32) + ((e >> 1u32) & 1u32) * sx + (e >> 2u32) * sy] < 0.0 { inside += 1u32 } }
+                if inside == 0u32 || inside == 8u32 {
+                    cell[at] = 0xFFFFFFFFu32
+                    continue
+                }
+                // Average of where the surface crosses the twelve edges.
+                for e in 0u32..8u32 {
+                    let cx = e & 1u32
+                    let cy = (e >> 1u32) & 1u32
+                    let cz = e >> 2u32
+                    let i0 = at + cx + cy * sx + cz * sy
+                    let v0 = grid[i0]
+                    let q = vec3(cx.to_f32(), cy.to_f32(), cz.to_f32())
+                    if cx == 0u32 {
+                        let v1 = grid[i0 + 1u32]
+                        if (v0 < 0.0) != (v1 < 0.0) { sum = sum + q + vec3(v0 / (v0 - v1), 0.0, 0.0)
+                            n += 1.0 }
+                    }
+                    if cy == 0u32 {
+                        let v1 = grid[i0 + sx]
+                        if (v0 < 0.0) != (v1 < 0.0) { sum = sum + q + vec3(0.0, v0 / (v0 - v1), 0.0)
+                            n += 1.0 }
+                    }
+                    if cz == 0u32 {
+                        let v1 = grid[i0 + sy]
+                        if (v0 < 0.0) != (v1 < 0.0) { sum = sum + q + vec3(0.0, 0.0, v0 / (v0 - v1))
+                            n += 1.0 }
+                    }
+                }
+                let mut p = b.lo + (vec3(x.to_f32(), y.to_f32(), z.to_f32()) + sum * (1.0 / n)) * h
+                let g = slope(s, p, h * 0.55)
+                let gv = g.xyz
+                let gl = max(len3(gv), 0.000001)
+                let step = clamp(g.w * 4.0 * h * 0.55 / gl, 0.0 - h * 0.6, h * 0.6)
+                let nn = gv * (1.0 / gl)
+                p = p - nn * step
+                let l = tint(s, p, nn)
+                let open = if s.kind == S_FIGURE { openness(s.man, p, nn) } else { 1.0 }
+                left -= if s.kind == S_FIGURE { 14 } else { 4 }
+                cell[at] = vert(mut vb, mut pen, p, nn, open, l, 0.0)
+            }
+        }
+        c.z += 1u32
+        if c.z >= nz - 1u32 {
+            c.step = 2u32
+            c.z = 0u32
+        }
+    }
+    while c.step == 2u32 {
+        if left <= 0 { return left }
+        left -= (sy / 60u32).to_i32()
+        let z = c.z
+        for y in 0u32..ny - 1u32 {
+            for x in 0u32..nx - 1u32 {
+                let at = z * sy + y * sx + x
+                let v0 = grid[at] < 0.0
+                if y > 0u32 && z > 0u32 && v0 != (grid[at + 1u32] < 0.0) { join(mut ib, mut pen, cell[at], cell[at - sx], cell[at - sx - sy], cell[at - sy], v0) }
+                if x > 0u32 && z > 0u32 && v0 != (grid[at + sx] < 0.0) { join(mut ib, mut pen, cell[at], cell[at - sy], cell[at - sy - 1u32], cell[at - 1u32], v0) }
+                if x > 0u32 && y > 0u32 && v0 != (grid[at + sy] < 0.0) { join(mut ib, mut pen, cell[at], cell[at - 1u32], cell[at - 1u32 - sx], cell[at - sx], v0) }
+            }
+        }
+        c.z += 1u32
+        if c.z >= nz - 1u32 {
+            c.step = 3u32
+            c.z = 0u32
+        }
+    }
+    c.on = false
+    left
+}
+@no_alloc fn join(mut ib: [u32], mut pen: Pen, a: u32, b: u32, c: u32, d: u32, out: bool) {
+    let none = 0xFFFFFFFFu32
+    if a == none || b == none || c == none || d == none { return }
+    if out {
+        tri(mut ib, mut pen, a, b, c)
+        tri(mut ib, mut pen, a, c, d)
+    } else {
+        tri(mut ib, mut pen, a, c, b)
+        tri(mut ib, mut pen, a, d, c)
+    }
+}
+
+// ---------------------------------------------------------------- the ground
+
+pub const LAWN: u32 = 230u32
+@no_alloc fn round_off(a: f32, b: f32) -> vec2 {
+    // A square sheet pressed into a disc without bunching.
+    if a == 0.0 && b == 0.0 { return vec2(0.0, 0.0) }
+    if abs(a) > abs(b) { let f = b / a * 0.7853982
+        return vec2(cos(f), sin(f)) * a }
+    let f = a / b * 0.7853982
+    vec2(sin(f), cos(f)) * b
+}
+@no_alloc
+pub fn ground(mut vb: [f32], mut ib: [u32], mut pen: Pen, row0: u32, rows: u32) {
+    let edge = 0.905
+    let n = LAWN
+    let first = pen.b + pen.v
+    for j in row0..row0 + rows + 1u32 {
+        for i in 0u32..n + 1u32 {
+            let a = i.to_f32() / n.to_f32() * 2.0 - 1.0
+            let b = j.to_f32() / n.to_f32() * 2.0 - 1.0
+            let q = round_off(a, b) * edge
+            let e = 0.004
+            let y = land(q)
+            let dx = land(q + vec2(e, 0.0)) - land(q - vec2(e, 0.0))
+            let dz = land(q + vec2(0.0, e)) - land(q - vec2(0.0, e))
+            let nn = norm3(vec3(0.0 - dx, 2.0 * e, 0.0 - dz))
+            let s = in_stable(vec3(q.x, y, q.y))
+            let in_barn = ramp(0.27, 0.19, len2(vec2(s.x, (s.z + 0.01) * 1.25)))
+            let hb = in_house(vec3(q.x, y, q.y))
+            let in_porch = ramp(0.17, 0.10, len2(vec2(hb.x - 0.02, (hb.z - 0.03) * 0.95)))
+            let pd = path(q) + (cloud(vec3(q.x * 42.0, 2.0, q.y * 42.0)) - 0.5) * 0.030
+            let f = fire_at()
+            let hot = ramp(0.115, 0.050, len2(q - f.xz) + (cloud(vec3(q.x * 60.0, 1.0, q.y * 60.0)) - 0.5) * 0.04)
+            let bare = max(max(in_barn, in_porch), max(hot, ramp(0.040, 0.012, pd) * 0.80))
+            let steep = ramp(0.86, 0.66, nn.y) * 0.75
+            let town_d = ramp(0.34, 0.20, len2(q)) * 0.45
+            let gone = clamp(max(bare, max(steep, town_d)) , 0.0, 1.0)
+            let dirt = mix(vec3(0.30, 0.210, 0.130), vec3(0.42, 0.300, 0.165), in_barn) * (0.7 + 0.6 * cloud3(vec3(q.x * 50.0, 3.0, q.y * 50.0)))
+            let mut l = plain(dirt, 0.92, K_SNOW)
+            l.swing = 1.0 - gone
+            let _v = vert(mut vb, mut pen, vec3(q.x, y, q.y), nn, 1.0, l, 0.0)
+        }
+    }
+    for j in 0u32..rows {
+        for i in 0u32..n {
+            let a = first + j * (n + 1u32) + i
+            tri(mut ib, mut pen, a, a + n + 1u32, a + 1u32)
+            tri(mut ib, mut pen, a + 1u32, a + n + 1u32, a + n + 2u32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- small things, one by one
+
+/// A flat blade or leaf from `p` along `dir`, `w` wide, facing `n`. It bends
+/// by `sag` at the tip.
+@no_alloc
+pub fn blade(mut vb: [f32], mut ib: [u32], mut pen: Pen, p: vec3, dir: vec3, side: vec3, len: f32, w: f32, sag: vec3, n: vec3, l: Look) {
+    let mid = p + dir * (len * 0.45) + sag * 0.25
+    let tip = p + dir * len + sag
+    let mut lt = l
+    lt.swing = l.swing
+    let mut l0 = l
+    l0.swing = 0.0
+    let a = vert(mut vb, mut pen, p, n, 1.0, l0, 0.0)
+    let mut lm = l
+    lm.swing = l.swing * 0.5
+    let b = vert(mut vb, mut pen, mid + side * (w * 0.5), n, 1.0, lm, 0.0)
+    let c = vert(mut vb, mut pen, mid - side * (w * 0.5), n, 1.0, lm, 0.0)
+    let d = vert(mut vb, mut pen, tip, n, 1.0, lt, 0.0)
+    tri(mut ib, mut pen, a, b, c)
+    tri(mut ib, mut pen, c, b, d)
+}
+@no_alloc fn any(mut r: Rng) -> vec3 {
+    let z = r.sign()
+    let a = r.next() * TAU
+    let k = sqrt(max(1.0 - z * z, 0.0))
+    vec3(cos(a) * k, z, sin(a) * k)
+}
+
+/// Leaves of tree `i`. Olives are silvery and loose, cypresses dark spires.
+@no_alloc
+pub fn leaves(mut vb: [f32], mut ib: [u32], mut pen: Pen, i: u32, fine: f32) {
+    let t = tree(i)
+    let g = land(t.xy)
+    let mut r = rng(77u32 + i * 13u32)
+    if i < 3u32 {
+        let n = fu(2300.0 * fine * t.w / 0.1)
+        for _k in 0u32..n {
+            // Seven clumps rather than one ball.
+            let c = fu(r.next() * 6.99).to_f32()
+            let ca = c * 2.4 + i.to_f32()
+            let cc = if c == 0.0 { vec3(0.0, t.w * 0.30, 0.0) } else { vec3(sin(ca) * t.w * 0.56, t.w * 0.20 * sin(c * 1.9), cos(ca) * t.w * 0.56) }
+            let v = any(mut r)
+            let k = pow(r.next(), 0.36)
+            let rad = t.w * (if c == 0.0 { 0.62 } else { 0.50 })
+            let o = cc + vec3(v.x, v.y * 0.72, v.z) * (rad * k)
+            let p = vec3(t.x, g + t.z, t.y) + o
+            let n0 = norm3(v * 0.8 + norm3(o) * 0.6 + vec3(0.0, 0.35, 0.0))
+            let d = norm3(any(mut r) + v * 0.7)
+            let s = norm3(cross3(d, n0))
+            let shade = 0.35 + 0.65 * k
+            let c1 = mix3(vec3(0.085, 0.120, 0.052), vec3(0.27, 0.31, 0.205), r.next() * r.next())
+            let mut l = plain(c1 * shade, 0.62, K_LEAF)
+            l.swing = 0.5
+            l.phase = c * 0.13
+            blade(mut vb, mut ib, mut pen, p, d, s, 0.0150 + 0.006 * r.next(), 0.0062, vec3(0.0, -0.002, 0.0), n0, l)
+        }
+    } else {
+        let n = fu(1100.0 * fine)
+        for _k in 0u32..n {
+            let y = r.next()
+            let a = r.next() * TAU
+            // A flame-shaped spire.
+            let w = t.w * pow(max(1.0 - y, 0.0), 0.62) * (0.55 + 0.45 * ramp(0.0, 0.16, y)) * (0.80 + 0.35 * hash1(floor(a * 2.0) + floor(y * 9.0) * 7.0))
+            let v = vec3(sin(a), 0.0, cos(a))
+            let k = 0.72 + 0.30 * r.next()
+            let p = vec3(t.x, g + 0.008 + y * t.z * 2.05, t.y) + v * (w * k)
+            let n0 = norm3(v + vec3(0.0, 0.25, 0.0))
+            let d = norm3(vec3(0.0, 1.0, 0.0) + v * (0.35 + 0.25 * r.next()) + any(mut r) * 0.18)
+            let mut l = plain(mix3(vec3(0.026, 0.048, 0.026), vec3(0.070, 0.105, 0.045), r.next()) * (0.35 + 0.75 * (k - 0.4)), 0.7, K_LEAF)
+            l.swing = 0.2 * y
+            blade(mut vb, mut ib, mut pen, p, d, norm3(cross3(d, n0)), 0.0190, 0.0066, v * 0.0015, n0, l)
+        }
+    }
+}
+
+/// The crown of palm `i`: a dozen fronds of narrow leaflets.
+@no_alloc
+pub fn fronds(mut vb: [f32], mut ib: [u32], mut pen: Pen, i: u32) {
+    let top = palm_top(i)
+    let mut r = rng(911u32 + i)
+    let many = 15u32
+    for f in 0u32..many {
+        let a = f.to_f32() / many.to_f32() * TAU * 2.0 + r.next() * 0.3
+        let lift = 0.95 - 1.15 * (f.to_f32() / many.to_f32()) + r.sign() * 0.12
+        let out = vec3(sin(a), 0.0, cos(a))
+        let long = 0.118 + 0.022 * r.next()
+        let mut p = top
+        let mut d = norm3(out + vec3(0.0, lift, 0.0))
+        let n = 15u32
+        for k in 0u32..n {
+            let t = k.to_f32() / n.to_f32()
+            let q = p + d * (long / n.to_f32())
+            d = norm3(d - vec3(0.0, 0.150, 0.0))
+            let side = norm3(cross3(d, vec3(0.0, 1.0, 0.0)))
+            let up = cross3(side, d)
+            let w = 0.046 * sin(0.35 + t * 2.6)
+            let mut l = plain(mix3(vec3(0.060, 0.105, 0.035), vec3(0.155, 0.190, 0.065), r.next()), 0.5, K_LEAF)
+            l.swing = 0.6 * t
+            l.phase = f.to_f32() * 0.1
+            for s in 0u32..2u32 {
+                let sg = if s == 0u32 { 1.0 } else { -1.0 }
+                blade(mut vb, mut ib, mut pen, p, norm3(side * sg + d * 0.75 - up * 0.10), d, w, 0.0055, vec3(0.0, -0.007, 0.0), norm3(up + vec3(0.0, 0.3, 0.0)), l)
+            }
+            p = q
+        }
+    }
+}
+
+/// Straw: on the stable floor, in the manger, and hanging from the thatch.
+@no_alloc
+pub fn straw(mut vb: [f32], mut ib: [u32], mut pen: Pen, manger: vec3, turn: f32) {
+    let mut r = rng(5u32)
+    for _k in 0u32..1100u32 {
+        let a = r.next() * TAU
+        let k = pow(r.next(), 0.6)
+        let x = sin(a) * k * 0.225
+        let z = STABLE_R - 0.03 + cos(a) * k * 0.150
+        let y = land(vec2(x, z))
+        let b = r.next() * TAU
+        let d = norm3(vec3(sin(b), 0.10 + 0.30 * r.next() * r.next(), cos(b)))
+        let l = plain(mix3(vec3(0.42, 0.280, 0.105), vec3(0.74, 0.560, 0.270), r.next()), 0.6, K_STRAW)
+        blade(mut vb, mut ib, mut pen, vec3(x, y + 0.001, z), d, norm3(cross3(d, vec3(0.0, 1.0, 0.0))), 0.016 + 0.014 * r.next(), 0.0016, vec3(0.0, -0.002, 0.0), norm3(vec3(r.sign() * 0.4, 1.0, r.sign() * 0.4)), l)
+    }
+    // A thick bed in the manger, spilling over the sides.
+    for _k in 0u32..420u32 {
+        let u = r.sign() * 0.0275
+        let v = r.sign() * 0.0125
+        let c = cos(turn)
+        let s = sin(turn)
+        let p = manger + vec3(u * c + v * s, 0.036 + 0.004 * r.next() - 0.28 * abs(v), 0.0 - u * s + v * c)
+        let b = r.next() * TAU
+        let d = norm3(vec3(sin(b), 0.32 * r.next(), cos(b)))
+        let l = plain(mix3(vec3(0.52, 0.35, 0.13), vec3(0.86, 0.66, 0.32), r.next()), 0.55, K_STRAW)
+        blade(mut vb, mut ib, mut pen, p, d, norm3(cross3(d, vec3(0.0, 1.0, 0.0))), 0.010 + 0.013 * r.next(), 0.0014, vec3(0.0, -0.005, 0.0), norm3(vec3(r.sign() * 0.5, 1.0, r.sign() * 0.5)), l)
+    }
+    for k in 0u32..900u32 {
+        // Ends of thatch along the eaves and gables.
+        let l = plain(mix3(vec3(0.30, 0.195, 0.075), vec3(0.62, 0.43, 0.185), r.next()), 0.75, K_STRAW)
+        let sd = if (k & 1u32) == 0u32 { 1.0 } else { -1.0 }
+        let base = vec3(0.0, FLOOR, STABLE_R - 0.05)
+        if k < 500u32 {
+            let p = base + vec3(sd * (EAVE_X + 0.008), EAVE_Y + 0.004 + 0.010 * r.sign(), lerpf(ROOF_Z0, ROOF_Z1, r.next()))
+            let d = norm3(vec3(sd * 0.75, -0.62 + 0.2 * r.sign(), r.sign() * 0.35))
+            blade(mut vb, mut ib, mut pen, p, d, vec3(0.0, 0.0, 1.0), 0.012 + 0.014 * r.next(), 0.0018, vec3(0.0, -0.004, 0.0), norm3(vec3(sd * 0.5, 0.8, 0.0)), l)
+        } else {
+            let t = r.next()
+            let p = base + vec3(sd * EAVE_X * t, lerpf(RIDGE_Y, EAVE_Y, t) + 0.002 + 0.010 * r.sign(), if k < 760u32 { ROOF_Z1 - 0.002 } else { ROOF_Z0 })
+            let d = norm3(vec3(sd * (0.35 + 0.4 * r.next()), -0.55, 0.75 + 0.3 * r.sign()))
+            blade(mut vb, mut ib, mut pen, p, d, norm3(vec3(1.0, 0.3, 0.0)), 0.009 + 0.012 * r.next(), 0.0018, vec3(0.0, -0.004, 0.0), vec3(0.0, 0.5, 0.86), l)
+        }
+    }
+}
+
+/// Dry grass coming up through the snow, in tufts.
+@no_alloc
+pub fn grass(mut vb: [f32], mut ib: [u32], mut pen: Pen) {
+    let mut r = rng(19u32)
+    for _t in 0u32..420u32 {
+        let a = r.next() * TAU
+        let q = polar(a, 0.44 + 0.42 * r.next())
+        if path(q) < 0.035 { continue }
+        let s = in_stable(vec3(q.x, FLOOR, q.y))
+        if abs(s.x) < 0.24 && abs(s.z) < 0.20 { continue }
+        let hb = in_house(vec3(q.x, FLOOR, q.y))
+        if abs(hb.x) < 0.20 && abs(hb.z) < 0.15 { continue }
+        let y = land(q)
+        let n = 4u32 + fu(r.next() * 5.0)
+        for _k in 0u32..n {
+            let d = norm3(vec3(r.sign() * 0.6, 1.0, r.sign() * 0.6))
+            let mut l = plain(mix3(vec3(0.24, 0.185, 0.085), vec3(0.50, 0.400, 0.210), r.next()), 0.8, K_STRAW)
+            l.swing = 0.6
+            blade(mut vb, mut ib, mut pen, vec3(q.x + r.sign() * 0.006, y - 0.003, q.y + r.sign() * 0.006), d, norm3(cross3(d, vec3(sin(a * 7.0), 0.0, cos(a * 7.0)))), 0.014 + 0.018 * r.next(), 0.0017, vec3(d.x, -0.2, d.z) * 0.006, norm3(vec3(r.sign() * 0.5, 0.9, r.sign() * 0.5)), l)
+        }
+    }
+}
+
+/// One rough stone.
+@no_alloc
+pub fn stone(mut vb: [f32], mut ib: [u32], mut pen: Pen, p: vec3, size: vec3, yaw: f32, seed: f32, rgb: vec3) {
+    let first = pen.b + pen.v
+    let rows = 5u32
+    let cols = 7u32
+    for j in 0u32..rows + 1u32 {
+        let v = j.to_f32() / rows.to_f32() * PI
+        for i in 0u32..cols + 1u32 {
+            let u = i.to_f32() / cols.to_f32() * TAU
+            let d = vec3(sin(v) * sin(u), cos(v), sin(v) * cos(u))
+            // Squared off a little, then dented.
+            let m = max(abs(d.x), max(abs(d.y), abs(d.z)))
+            let k = mix(1.0, 1.0 / m, 0.38) * (0.80 + 0.34 * cloud(d * 1.7 + seed * 3.1))
+            let e = d * k * size
+            let w = turned(e.xz, yaw)
+            let nd = norm3(d / size)
+            let nw = turned(nd.xz, yaw)
+            let _v = vert(mut vb, mut pen, p + vec3(w.x, e.y, w.y), norm3(vec3(nw.x, nd.y, nw.y)), 1.0, plain(rgb, 0.95, K_ROCK), 0.0)
+        }
+    }
+    for j in 0u32..rows {
+        for i in 0u32..cols {
+            let a = first + j * (cols + 1u32) + i
+            tri(mut ib, mut pen, a, a + cols + 1u32, a + 1u32)
+            tri(mut ib, mut pen, a + 1u32, a + cols + 1u32, a + cols + 2u32)
+        }
+    }
+}
+/// Dry stone walls round the fold and along the road, and loose rocks.
+@no_alloc
+pub fn stones(mut vb: [f32], mut ib: [u32], mut pen: Pen, which: u32) {
+    let mut r = rng(400u32 + which)
+    if which < 3u32 {
+        let mut a0 = FIELD_A - 0.62
+        let mut a1 = FIELD_A - 0.10
+        let mut r0 = 0.455
+        let mut r1 = 0.430
+        if which == 1u32 { a0 = FIELD_A + 0.30
+            a1 = FIELD_A + 0.66
+            r0 = 0.44
+            r1 = 0.62 }
+        if which == 2u32 { a0 = ROAD_A - 0.16
+            a1 = ROAD_A + 0.32
+            r0 = 0.600
+            r1 = 0.560 }
+        let q0 = polar(a0, r0)
+        let q1 = polar(a1, r1)
+        let long = len2(q1 - q0) * 1.04
+        let n = fu(long / 0.0150)
+        for row in 0u32..3u32 {
+            for i in 0u32..n {
+                if row == 2u32 && r.next() < 0.28 { continue }
+                let t = (i.to_f32() + 0.5 * (row & 1u32).to_f32() + r.sign() * 0.15) / n.to_f32()
+                let q = polar(lerpf(a0, a1, t), lerpf(r0, r1, t) + r.sign() * 0.0015)
+                let y = land(q) + 0.0045 + row.to_f32() * 0.0098
+                let c = mix3(vec3(0.30, 0.250, 0.200), vec3(0.47, 0.400, 0.315), r.next())
+                stone(mut vb, mut ib, mut pen, vec3(q.x, y, q.y), vec3(0.0092 + 0.002 * r.next(), 0.0062, 0.0080), 0.0 - lerpf(a0, a1, t) + r.sign() * 0.2, r.next() * 9.0, c)
+            }
+        }
+        return
+    }
+    for _i in 0u32..95u32 {
+        let a = r.next() * TAU
+        let q = polar(a, 0.42 + 0.46 * pow(r.next(), 0.7))
+        let s = in_stable(vec3(q.x, FLOOR, q.y))
+        if abs(s.x) < 0.26 && abs(s.z) < 0.22 { continue }
+        let hb = in_house(vec3(q.x, FLOOR, q.y))
+        if abs(hb.x) < 0.21 && abs(hb.z) < 0.17 { continue }
+        if path(q) < 0.045 { continue }
+        let k = 0.005 + 0.016 * pow(r.next(), 3.0)
+        let c = mix3(vec3(0.25, 0.200, 0.155), vec3(0.42, 0.345, 0.260), r.next())
+        stone(mut vb, mut ib, mut pen, vec3(q.x, land(q) + k * 0.15, q.y), vec3(k * 1.3, k * 0.8, k), a * 5.0, r.next() * 9.0, c)
+    }
+}
+
+/// Windows and doors, one flat pane each. `phase` and `spare` carry the place
+/// within the pane, `glow` how brightly it is lit.
+@no_alloc
+pub fn panes(mut vb: [f32], mut ib: [u32], mut pen: Pen) {
+    for i in 0u32..HOUSES {
+        let h = house(i)
+        for k in 0u32..6u32 {
+            let w = pane(h, k)
+            if w.lit == 0.0 && w.door == 0.0 { continue }
+            let n = vec3(w.nx * h.c + w.nz * h.s, 0.0, w.nz * h.c - w.nx * h.s)
+            let side = vec3(n.z, 0.0, 0.0 - n.x)
+            let at = vec3(w.at.x * h.c + w.at.z * h.s, w.at.y, w.at.z * h.c - w.at.x * h.s) + h.at + n * 0.0012
+            if at.y < land(at.xz) + w.h * 0.4 { continue }
+            let mut l = plain(if w.door > 0.0 { vec3(0.115, 0.062, 0.033) } else { vec3(0.05, 0.03, 0.02) }, 0.8, K_GLOW)
+            l.glow = w.lit
+            l.swing = w.door
+            let first = pen.b + pen.v
+            for c in 0u32..4u32 {
+                let u = if (c & 1u32) == 0u32 { -1.0 } else { 1.0 }
+                let v = if c < 2u32 { -1.0 } else { 1.0 }
+                l.phase = u
+                let _v = vert(mut vb, mut pen, at + side * (u * w.w) + vec3(0.0, v * w.h, 0.0), n, 1.0, l, v)
+            }
+            tri(mut ib, mut pen, first, first + 1u32, first + 2u32)
+            tri(mut ib, mut pen, first + 2u32, first + 1u32, first + 3u32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- wings
+
+@no_alloc fn bone(t: f32) -> vec3 {
+    // Shoulder, elbow, wrist, tip.
+    let a = vec3(0.022, 0.745, -0.095)
+    let b = vec3(0.150, 0.930, -0.150)
+    let c = vec3(0.345, 1.075, -0.175)
+    let d = vec3(0.560, 1.060, -0.170)
+    if t < 0.33 { return mix3(a, b, t / 0.33) }
+    if t < 0.70 { return mix3(b, c, (t - 0.33) / 0.37) }
+    mix3(c, d, (t - 0.70) / 0.30)
+}
+@no_alloc
+fn feather(mut vb: [f32], mut ib: [u32], mut pen: Pen, p: vec3, dir: vec3, side: vec3, face: vec3, long: f32, wide: f32, rows: u32, c0: vec3, c1: vec3, far: f32) {
+    let first = pen.b + pen.v
+    for j in 0u32..rows + 1u32 {
+        let t = j.to_f32() / rows.to_f32()
+        let w = wide * (0.40 + 0.60 * ramp(0.0, 0.35, t)) * sqrt(max(1.0 - pow(t, 5.0), 0.0))
+        let c = p + dir * (long * t) - face * (0.10 * long * t * t) + side * (0.05 * long * t * t)
+        for i in 0u32..3u32 {
+            let u = i.to_f32() - 1.0
+            let n = norm3(face + side * (u * 0.55) + dir * 0.05)
+            let mut l = plain(mix3(c0, c1, t) * (if i == 1u32 { 1.04 } else { 0.92 }), 0.55, K_FEATHER)
+            l.swing = far * (0.55 + 0.45 * t)
+            l.phase = u
+            let _v = vert(mut vb, mut pen, c + side * (u * w * 0.5) - face * (abs(u) * wide * 0.14), n, 0.70 + 0.30 * t, l, t)
+        }
+    }
+    for j in 0u32..rows {
+        for i in 0u32..2u32 {
+            let a = first + j * 3u32 + i
+            tri(mut ib, mut pen, a, a + 3u32, a + 1u32)
+            tri(mut ib, mut pen, a + 1u32, a + 3u32, a + 4u32)
+        }
+    }
+}
+/// Both wings of an angel. `fine` 0 makes the plain ones of the far host.
+@no_alloc
+pub fn wings(mut vb: [f32], mut ib: [u32], mut pen: Pen, fine: u32) {
+    for sd in 0u32..2u32 {
+        let k = if sd == 0u32 { 1.0 } else { -1.0 }
+        for row in 0u32..4u32 {
+            let f = row.to_f32()
+            let mut n = 23u32 - row * 2u32
+            if fine == 0u32 {
+                if row > 1u32 { continue }
+                n = 9u32
+            }
+            for i in 0u32..n {
+                let t = (i.to_f32() + 0.35 * (row & 1u32).to_f32()) / (n.to_f32() - 0.6)
+                let b = bone(min(t, 1.0))
+                // Feathers fan from straight down near the body to outwards at the tip.
+                let a = lerpf(-0.10, 1.22, pow(min(t, 1.0), 1.25)) + 0.05 * f
+                let d = norm3(vec3(sin(a), 0.0 - cos(a), -0.10))
+                let long = (lerpf(0.42, 0.60, ramp(0.1, 0.75, t)) * (1.0 - 0.16 * ramp(0.86, 1.0, t))) * (if row == 0u32 { 1.0 } else if row == 1u32 { 0.68 } else if row == 2u32 { 0.42 } else { 0.24 })
+                let wide = (if fine == 0u32 { 0.085 } else { 0.050 }) * (1.0 - 0.10 * f)
+                let p = vec3(b.x * k, b.y, b.z + 0.0085 * f)
+                let dd = vec3(d.x * k, d.y, d.z)
+                let face = norm3(vec3(-0.18 * k, 0.05, 1.0))
+                let side = norm3(cross3(dd, face)) * k
+                let white = vec3(0.93, 0.89, 0.81)
+                let gold = vec3(0.90, 0.66, 0.34)
+                feather(mut vb, mut ib, mut pen, p, dd, side, face, long, wide, if fine == 0u32 { 3u32 } else { 6u32 }, mix3(white, gold, 0.10 + 0.16 * f), white, len3(b - vec3(0.02, 0.75, -0.1)) * 1.6)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the stand
+
+/// Radius and height down the turned wooden stand, and what it is made of.
+pub const TURNS: u32 = 22u32
+@no_alloc pub fn turning(i: u32) -> vec3 {
+    // x radius, y height, z 1 where it is brass
+    match i {
+        0u32 => vec3(0.800, -0.452, 1.0),
+        1u32 => vec3(0.878, -0.445, 1.0),
+        2u32 => vec3(0.902, -0.456, 1.0),
+        3u32 => vec3(0.908, -0.474, 1.0),
+        4u32 => vec3(0.898, -0.492, 1.0),
+        5u32 => vec3(0.880, -0.500, 0.0),
+        6u32 => vec3(0.884, -0.512, 0.0),
+        7u32 => vec3(0.872, -0.560, 0.0),
+        8u32 => vec3(0.862, -0.640, 0.0),
+        9u32 => vec3(0.872, -0.715, 0.0),
+        10u32 => vec3(0.905, -0.765, 0.0),
+        11u32 => vec3(0.945, -0.782, 1.0),
+        12u32 => vec3(0.957, -0.794, 1.0),
+        13u32 => vec3(0.945, -0.806, 1.0),
+        14u32 => vec3(0.940, -0.815, 0.0),
+        15u32 => vec3(0.975, -0.835, 0.0),
+        16u32 => vec3(1.010, -0.870, 0.0),
+        17u32 => vec3(1.022, -0.910, 0.0),
+        18u32 => vec3(1.012, -0.945, 0.0),
+        19u32 => vec3(0.990, -0.962, 0.0),
+        20u32 => vec3(0.970, -0.968, 0.0),
+        _ => vec3(0.930, -0.972, 0.0),
+    }
+}
+/// Where the table is.
+pub const TABLE: f32 = -0.972
+@no_alloc
+pub fn stand_mesh(mut vb: [f32], mut ib: [u32], mut pen: Pen, around: u32) {
+    let sub = 4u32
+    let base = pen.b + pen.v
+    let rows = (TURNS - 1u32) * sub + 1u32
+    for j in 0u32..rows {
+        let i = min(j / sub, TURNS - 2u32)
+        let t = (j - i * sub).to_f32() / sub.to_f32()
+        let a = turning(if i == 0u32 { 0u32 } else { i - 1u32 })
+        let b = turning(i)
+        let c = turning(i + 1u32)
+        let d = turning(min(i + 2u32, TURNS - 1u32))
+        let x = crom(a.x, b.x, c.x, d.x, t)
+        let y = crom(a.y, b.y, c.y, d.y, t)
+        let e = 0.02
+        let dx = crom(a.x, b.x, c.x, d.x, t + e) - crom(a.x, b.x, c.x, d.x, t - e)
+        let dy = crom(a.y, b.y, c.y, d.y, t + e) - crom(a.y, b.y, c.y, d.y, t - e)
+        let brass = if t < 0.5 { b.z } else { c.z }
+        for k in 0u32..around + 1u32 {
+            let u = k.to_f32() / around.to_f32() * TAU
+            let n = norm3(vec3(sin(u) * (0.0 - dy), dx, cos(u) * (0.0 - dy)))
+            let mut l = plain(if brass > 0.5 { vec3(0.83, 0.56, 0.23) } else { vec3(0.155, 0.066, 0.030) }, if brass > 0.5 { 0.28 } else { 0.34 }, brass)
+            l.phase = u
+            let _v = vert(mut vb, mut pen, vec3(sin(u) * x, y, cos(u) * x), n, 1.0, l, 0.0)
+        }
+    }
+    for j in 0u32..rows - 1u32 {
+        for k in 0u32..around {
+            let a = base + j * (around + 1u32) + k
+            tri(mut ib, mut pen, a, a + around + 1u32, a + 1u32)
+            tri(mut ib, mut pen, a + 1u32, a + around + 1u32, a + around + 2u32)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- all of it, piece by piece
+
+/// The still world comes first, then the windows, the stand, the figures.
+pub const P_PANES: u32 = 64u32
+pub const P_STAND: u32 = 65u32
+pub const P_FIGURES: u32 = 66u32
+pub const PIECES: u32 = 66u32 + 23u32
+
+@no_alloc fn around(p: vec3, lo: vec3, hi: vec3, cell: f32) -> Span { Span { lo: p + lo, hi: p + hi, cell: cell } }
+@no_alloc fn of(kind: u32, n: u32) -> Src { Src { kind: kind, man: who(0u32), layer: 0u32, home: house(if kind == S_HOUSE || kind == S_CAP { n } else { 0u32 }), n: n } }
+
+/// What part `j` of piece `k` is: something to cut, something laid down at
+/// once by `lay`, or nothing more.
+@copy pub struct Plan { pub what: u32, pub c: Cutter }
+pub const DONE: u32 = 0u32
+pub const SKIP: u32 = 1u32
+pub const CUTS: u32 = 2u32
+pub const LAYS: u32 = 3u32
+
+@no_alloc
+pub fn plan(k: u32, j: u32, coarse: f32) -> Plan {
+    let barn = vec3(0.0, FLOOR, STABLE_R - 0.05)
+    let m = polar(HOUSE_A, HOUSE_R - 0.02)
+    let inn = vec3(m.x, FLOOR, m.y)
+    let mut kind = S_HOUSE
+    let mut n = 0u32
+    let mut b = around(barn, vec3(0.0, 0.0, 0.0), vec3(0.1, 0.1, 0.1), 0.05)
+    let none = Plan { what: DONE, c: cutter(of(S_HOUSE, 0u32), b) }
+    let lays = Plan { what: LAYS, c: none.c }
+    if k >= P_FIGURES {
+        let man = who(k - P_FIGURES)
+        if j < LAYERS {
+            if !has(man, j) { return Plan { what: SKIP, c: none.c } }
+            let mut f = span(man, j)
+            f.cell *= coarse * 1.55
+            return Plan { what: CUTS, c: cutter(Src { kind: S_FIGURE, man: man, layer: j, home: house(0u32), n: 0u32 }, f) }
+        }
+        return if j == LAYERS && (man.id == ANGEL || man.id == HOST) { lays } else { none }
+    }
+    let house_at = k >= 5u32 && k < 29u32
+    if j > 0u32 && !(house_at && j == 1u32) { return none }
+    if k < 5u32 || k > 44u32 { return lays }
+    if house_at {
+        n = k - 5u32
+        let h = house(n)
+        let r = len2(vec2(h.half.x + 0.022, h.half.z + 0.012)) + 0.006
+        let top = h.half.y * (if h.kind == 2.0 { 3.4 } else { 2.0 }) + (if h.kind == 1.0 { 0.062 } else { 0.012 })
+        if j == 0u32 { b = around(h.at, vec3(0.0 - r, -0.036, 0.0 - r), vec3(r, top, r), 0.0046) }
+        else {
+            kind = S_CAP
+            b = around(h.at, vec3(0.0 - r, h.half.y * 2.0 - 0.012, 0.0 - r), vec3(r, top + 0.006, r), 0.0050)
+        }
+    }
+    else if k == 29u32 { kind = S_CAVE
+        b = around(barn, vec3(-0.36, -0.03, -0.33), vec3(0.36, 0.35, 0.09), 0.0080) }
+    else if k == 30u32 { kind = S_THATCH
+        b = around(barn, vec3(-0.30, 0.13, -0.105), vec3(0.30, 0.335, 0.165), 0.0050) }
+    else if k == 31u32 { kind = S_FRAME
+        b = around(barn, vec3(-0.265, -0.02, -0.105), vec3(0.265, 0.305, 0.165), 0.0038) }
+    else if k == 32u32 { kind = S_BIG
+        b = around(inn, vec3(-0.225, -0.02, -0.225), vec3(0.225, 0.335, 0.225), 0.0058) }
+    else if k == 33u32 { kind = S_ROOFSNOW
+        b = around(barn, vec3(-0.30, 0.12, -0.10), vec3(0.30, 0.355, 0.165), 0.0060) }
+    else if k == 34u32 { kind = S_BIGSNOW
+        b = around(inn, vec3(-0.225, 0.160, -0.225), vec3(0.225, 0.335, 0.225), 0.0060) }
+    else if k < 38u32 {
+        kind = S_TRUNK
+        n = k - 35u32
+        let t = tree(n)
+        b = around(vec3(t.x, land(t.xy), t.y), vec3(-0.075, -0.02, -0.075), vec3(0.075, t.z + 0.025, 0.075), 0.0036)
+    }
+    else if k == 38u32 { kind = S_LOGS
+        b = around(fire_at(), vec3(-0.062, -0.012, -0.062), vec3(0.062, 0.042, 0.062), 0.0024) }
+    else if k == 39u32 { kind = S_LANTERN
+        b = around(barn + vec3(0.0, 0.222, 0.115), vec3(-0.015, -0.020, -0.015), vec3(0.015, 0.080, 0.015), 0.0012) }
+    else if k < 44u32 {
+        kind = S_PALM
+        n = k - 40u32
+        let p = palm_at(n)
+        let q = palm_top(n)
+        b = Span { lo: vec3(min(p.x, q.x) - 0.018, p.y - 0.012, min(p.z, q.z) - 0.018), hi: vec3(max(p.x, q.x) + 0.018, q.y + 0.006, max(p.z, q.z) + 0.018), cell: 0.0030 }
+    }
+    else { kind = S_WELL
+        b = around(well_at(), vec3(-0.055, -0.022, -0.050), vec3(0.055, 0.106, 0.050), 0.0026) }
+    b.cell *= coarse
+    Plan { what: CUTS, c: cutter(of(kind, n), b) }
+}
+/// Lay down the things that are not cut.
+@no_alloc
+pub fn lay(mut vb: [f32], mut ib: [u32], mut pen: Pen, k: u32, coarse: f32) {
+    if k < 5u32 { ground(mut vb, mut ib, mut pen, k * 46u32, 46u32) }
+    else if k < 45u32 { return }
+    else if k < 54u32 { leaves(mut vb, mut ib, mut pen, k - 45u32, 1.0 / coarse) }
+    else if k < 58u32 { fronds(mut vb, mut ib, mut pen, k - 54u32) }
+    else if k == 58u32 { straw(mut vb, mut ib, mut pen, vec3(0.0, FLOOR, STABLE_R + 0.045), 0.0) }
+    else if k == 59u32 { grass(mut vb, mut ib, mut pen) }
+    else if k < 64u32 { stones(mut vb, mut ib, mut pen, k - 60u32) }
+    else if k == P_PANES { panes(mut vb, mut ib, mut pen) }
+    else if k == P_STAND { stand_mesh(mut vb, mut ib, mut pen, 144u32) }
+    else if k == P_FIGURES + ANGEL { wings(mut vb, mut ib, mut pen, 1u32) }
+    else if k == P_FIGURES + HOST { wings(mut vb, mut ib, mut pen, 0u32) }
+}
+/// Work on piece `k` from part `j`; true when the piece is whole.
+@copy pub struct Work { pub j: u32, pub busy: bool, pub c: Cutter }
+@no_alloc pub fn work() -> Work { Work { j: 0u32, busy: false, c: plan(0u32, 9u32, 1.0).c } }
+@no_alloc
+pub fn piece(mut vb: [f32], mut ib: [u32], mut grid: [f32], mut cell: [u32], mut pen: Pen, mut w: Work, k: u32, coarse: f32, quota: i32) -> bool {
+    let mut left = quota
+    loop {
+        if w.busy {
+            left = cut(mut vb, mut ib, mut grid, mut cell, mut pen, mut w.c, left)
+            if w.c.on { return false }
+            w.busy = false
+            w.j += 1u32
+        }
+        let p = plan(k, w.j, coarse)
+        if p.what == DONE { w.j = 0u32
+            return true }
+        if p.what == CUTS && p.c.on {
+            w.c = p.c
+            w.busy = true
+            continue
+        }
+        if p.what == LAYS { lay(mut vb, mut ib, mut pen, k, coarse) }
+        w.j += 1u32
+    }
+    true
+}

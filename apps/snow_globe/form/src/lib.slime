@@ -1,0 +1,122 @@
+//! Solid shapes as distances: how far a point is from a surface, negative
+//! inside. The same functions run on the processor, which cuts the meshes, and
+//! in shaders, which light the world and keep the snow out of the houses.
+
+
+@no_alloc pub fn sat(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+
+@no_alloc pub fn ramp(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@no_alloc pub fn len2(p: vec2) -> f32 { sqrt(dot(p, p)) }
+
+@no_alloc pub fn lenv(p: vec3) -> f32 { sqrt(dot(p, p)) }
+/// Turn a pair of coordinates by an angle whose cosine and sine are given.
+
+@no_alloc pub fn spin(p: vec2, c: f32, s: f32) -> vec2 { vec2(p.x * c - p.y * s, p.x * s + p.y * c) }
+
+@no_alloc pub fn turned(p: vec2, a: f32) -> vec2 { spin(p, cos(a), sin(a)) }
+
+// ---------------------------------------------------------------- joining
+
+
+@no_alloc pub fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / k
+    min(a, b) - h * h * k * 0.25
+}
+
+@no_alloc pub fn smax(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / k
+    max(a, b) + h * h * k * 0.25
+}
+
+// ---------------------------------------------------------------- shapes
+
+
+@no_alloc pub fn ball(p: vec3, r: f32) -> f32 { lenv(p) - r }
+
+@no_alloc pub fn box3(p: vec3, b: vec3, r: f32) -> f32 {
+    let x = abs(p.x) - b.x + r
+    let y = abs(p.y) - b.y + r
+    let z = abs(p.z) - b.z + r
+    let ox = max(x, 0.0)
+    let oy = max(y, 0.0)
+    let oz = max(z, 0.0)
+    sqrt(ox * ox + oy * oy + oz * oz) + min(max(x, max(y, z)), 0.0) - r
+}
+
+@no_alloc pub fn box2(p: vec2, b: vec2) -> f32 {
+    let x = abs(p.x) - b.x
+    let y = abs(p.y) - b.y
+    let ox = max(x, 0.0)
+    let oy = max(y, 0.0)
+    sqrt(ox * ox + oy * oy) + min(max(x, y), 0.0)
+}
+/// A squashed ball. Not an exact distance, but close near the surface.
+
+@no_alloc pub fn egg(p: vec3, r: vec3) -> f32 {
+    let a = p / r
+    let b = a / r
+    let k = sqrt(dot(a, a))
+    let m = sqrt(dot(b, b))
+    if m < 0.0001 { return 0.0 - min(r.x, min(r.y, r.z)) }
+    k * (k - 1.0) / m
+}
+/// A limb from `a` to `b`, thick `ra` at one end and `rb` at the other.
+
+@no_alloc pub fn limb(p: vec3, a: vec3, b: vec3, ra: f32, rb: f32) -> f32 {
+    let ba = b - a
+    let pa = p - a
+    let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)
+    lenv(pa - ba * h) - mix(ra, rb, h)
+}
+/// Standing on y from 0 to `h`.
+
+@no_alloc pub fn post(p: vec3, r: f32, h: f32) -> f32 {
+    let x = len2(p.xz) - r
+    let y = abs(p.y - h * 0.5) - h * 0.5
+    let ox = max(x, 0.0)
+    let oy = max(y, 0.0)
+    sqrt(ox * ox + oy * oy) + min(max(x, y), 0.0)
+}
+/// A ring lying flat.
+
+@no_alloc pub fn ring(p: vec3, r: f32, t: f32) -> f32 { len2(vec2(len2(p.xz) - r, p.y)) - t }
+/// The rounded edge where two surfaces cross.
+
+@no_alloc pub fn seam(a: f32, b: f32, r: f32) -> f32 { len2(vec2(a, b)) - r }
+
+// ---------------------------------------------------------------- noise
+
+
+@no_alloc pub fn hash3(p: vec3) -> f32 {
+    let mut q = fract(p * 0.1031)
+    q = q + dot(q, q.zyx + 31.32)
+    fract((q.x + q.y) * q.z)
+}
+
+@no_alloc pub fn hash1(x: f32) -> f32 {
+    let mut p = fract(x * 0.1031)
+    p = p * (p + 33.33)
+    p = p * (p + p)
+    fract(p)
+}
+/// Smooth noise in space, 0 to 1.
+
+@no_alloc pub fn cloud(p: vec3) -> f32 {
+    let i = floor(p)
+    let f = p - i
+    let u = f * f * (3.0 - f * 2.0)
+    let a = mix(hash3(i), hash3(i + vec3(1.0, 0.0, 0.0)), u.x)
+    let b = mix(hash3(i + vec3(0.0, 1.0, 0.0)), hash3(i + vec3(1.0, 1.0, 0.0)), u.x)
+    let c = mix(hash3(i + vec3(0.0, 0.0, 1.0)), hash3(i + vec3(1.0, 0.0, 1.0)), u.x)
+    let d = mix(hash3(i + vec3(0.0, 1.0, 1.0)), hash3(i + vec3(1.0, 1.0, 1.0)), u.x)
+    mix(mix(a, b, u.y), mix(c, d, u.y), u.z)
+}
+/// Three layers of it.
+
+@no_alloc pub fn cloud3(p: vec3) -> f32 {
+    cloud(p) * 0.55 + cloud(p * 2.13 + 7.3) * 0.29 + cloud(p * 4.41 + 3.1) * 0.16
+}

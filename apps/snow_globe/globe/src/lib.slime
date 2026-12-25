@@ -1,0 +1,123 @@
+//! Bethlehem in a snow globe. This file joins the parts: it answers touches,
+//! moves the camera, tells the story and writes each frame's drawing list.
+use globe_shade.{v01_still}
+use globe_core.{Axes, axes_look, axes_yaw, axes_euler, norm3, cross3, len3, mix3, damp, fu, sat, lerpf, sstep, put}
+use globe_scene.{FLOOR, STABLE_R, FIELD_A, FIELD_R, HOUSE_A, HOUSE_R, ROAD_A, PATH_R, polar, land}
+use globe_mesh.{GRID, VERT, PIECES, P_FIGURES}
+use globe_stage.{Stage, new_stage, Scene, new_scene, setup, resize, make, draw, place, shade_by, puff, ROOM_V, ROOM_I}
+
+struct Globe { begun: bool, time: f32, s: Stage, sc: Scene, p: [f32; 32] }
+
+@no_alloc @export("need")
+pub fn need(k: u32) -> u32 {
+    if k == 0u32 { return ROOM_V * VERT }
+    if k == 1u32 { return ROOM_I }
+    if k == 2u32 { return 65536u32 }
+    if k == 3u32 { return 16384u32 }
+    if k < 6u32 { return GRID }
+    262144u32
+}
+@no_alloc @export("start")
+pub fn start(mut g: Globe, seed: u32) {
+    g.begun = false
+    g.time = 0.0
+    g.s = new_stage()
+    g.sc = new_scene()
+    for i in 0u32..32u32 { g.p[i] = 0.0 }
+    g.p[1] = 4.6
+}
+@no_alloc @export("wants")
+pub fn wants(g: Globe) -> u32 { 0u32 }
+@no_alloc @export("poke")
+pub fn poke(mut g: Globe, k: u32, v: f32) { g.p[k] = v }
+@no_alloc @export("probe")
+pub fn probe(g: Globe, k: u32) -> f32 {
+    if k == 0u32 { return g.s.made.to_f32() }
+    if k == 1u32 { return g.s.world_v.to_f32() }
+    if k == 2u32 { return g.s.world_i.to_f32() }
+    if k == 3u32 { return g.s.stand.first.to_f32() }
+    if k == 4u32 { return g.s.stand.many.to_f32() }
+    if k == 5u32 { return g.s.round.to_f32() }
+    g.time
+}
+@no_alloc @export("sound")
+pub fn sound(mut g: Globe, mut echo: [f32], mut wave: [f32], n: u32, rate: f32) {
+    for i in 0u32..n * 2u32 { wave[i] = 0.0 }
+}
+
+@no_alloc @export("frame")
+pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32], mut c: [u32], mut grid: [f32], mut cell: [u32]) {
+    let dt = inp[0]
+    g.time += dt
+    let dpr = min(inp[15], 2.0)
+    let w = max(fu(inp[1] * dpr), 16u32)
+    let h = max(fu(inp[2] * dpr), 16u32)
+    if !g.begun {
+        g.begun = true
+        setup(mut c, mut g.s)
+        return
+    }
+    if g.p[9] == 0.0 || g.s.made < fu(g.p[12]) { let _left = make(mut c, mut g.s, mut vb, mut ib, mut grid, mut cell, if g.p[9] > 0.0 { 4000000 } else { 6000 }) }
+    if inp[9] > 0.0 || g.p[9] > 0.0 && g.s.made < fu(g.p[12]) { return }
+    if w != g.s.cw || h != g.s.ch { resize(mut c, mut d, mut g.s, w, h, 1.0) }
+    g.s.inst = 0u32
+    g.s.puffs = 0u32
+    g.sc.occs = 0u32
+    show(mut g, mut d)
+    draw(mut c, mut d, mut g.s, g.sc, fu(max(g.p[10], 20000.0)))
+}
+
+@no_alloc
+fn show(mut g: Globe, mut d: [f32]) {
+    let a = g.p[0]
+    let far = g.p[1]
+    let up = g.p[2]
+    let aim = vec3(g.p[3], g.p[4], g.p[5])
+    let asp = g.s.sw.to_f32() / g.s.sh.to_f32()
+    let eye = aim + vec3(sin(a) * cos(up), sin(up), cos(a) * cos(up)) * far
+    g.sc.eye = eye
+    g.sc.e = axes_look(norm3(aim - eye), vec3(0.0, 1.0, 0.0))
+    g.sc.ty = 0.27 / min(asp, 1.0)
+    if g.p[6] > 0.0 { g.sc.ty = g.p[6] }
+    g.sc.time = g.time
+    g.sc.gain = 1.0
+    g.sc.index = 1.2
+    g.sc.room = vec4(cos(a), 0.0 - sin(a), 1.0, 1.0)
+    let sky = vec3(0.16, 0.23, 0.42)
+    g.sc.lit[0] = vec4(sky.x, sky.y, sky.z, 1.0)
+    g.sc.lit[1] = vec4(0.55, 0.70, 1.0, 0.9)
+    let m = norm3(vec3(-0.5, 0.62, 0.55))
+    g.sc.spot[1] = vec4(m.x, m.y, m.z, 0.0)
+    g.sc.lit[2] = vec4(1.0, 0.52, 0.18, 1.2)
+    g.sc.lit[3] = vec4(1.0, 0.62, 0.27, 0.030)
+    g.sc.spot[3] = vec4(0.0, FLOOR + 0.075, STABLE_R + 0.045, 0.03)
+    g.sc.lit[6] = vec4(0.85, 0.92, 1.0, 0.05)
+    g.sc.spot[6] = vec4(0.0, 0.62, 0.05, 0.03)
+    g.sc.mood = vec4(0.012, 0.024, 0.060, 1.0)
+    g.sc.key = 3.0
+    let only = g.p[7]
+    if only > 0.0 {
+        // One figure alone, for looking at.
+        g.s.only = fu(only) - 1u32
+        g.sc.index = 1.0001
+        g.sc.lit[0] = vec4(0.45, 0.50, 0.60, 1.0)
+        g.sc.lit[1] = vec4(1.0, 0.86, 0.70, 2.6)
+        g.sc.lit[3].w = 0.0
+        g.sc.lit[6].w = 0.0
+        g.sc.mood = vec4(0.05, 0.06, 0.08, 0.0)
+        let yaw = axes_yaw(g.p[11])
+        for k in 0u32..fu(max(g.p[8], 1.0)) {
+            let id = fu(only) - 1u32 + k
+            place(mut d, mut g.s, mut g.sc, id, vec3(k.to_f32() * 0.42, 0.0, 0.0), 0.4, yaw, vec4(0.0, 0.0, 0.0, 0.0))
+        }
+        return
+    }
+    g.s.only = 99u32
+    puff(mut d, mut g.s, vec4(0.0, 0.62, 0.05, 0.30), vec4(0.85, 0.92, 1.0, 1.0), vec4(1.0, 0.0, 1.0, 1.0))
+    let b = vec3(0.0, FLOOR, STABLE_R)
+    let still = vec4(0.0, 0.0, 0.0, 0.0)
+    place(mut d, mut g.s, mut g.sc, 21u32, b + vec3(0.0, 0.0, 0.045), 0.17, axes_yaw(0.0), still)
+    place(mut d, mut g.s, mut g.sc, 22u32, b + vec3(0.0, 0.040, 0.045), 0.17, axes_yaw(0.0), still)
+    place(mut d, mut g.s, mut g.sc, 0u32, b + vec3(-0.075, 0.0, 0.030), 0.17, axes_yaw(1.2), still)
+    place(mut d, mut g.s, mut g.sc, 1u32, b + vec3(0.075, 0.0, 0.010), 0.175, axes_yaw(-1.0), still)
+}
