@@ -40,6 +40,63 @@ fn rejects_duplicate_named_and_positional_call_slots() {
         let source = format!("fn f(a: u32, b: u32) -> u32 {{ a + b }}\nfn g() -> u32 {{ {call} }}");
         assert_rejected_with(&source, "E0309", "supplied more than once");
     }
+    for call in ["P.digits(first: 1u32, first: 2u32)", "P.digits(first: 1u32, 2u32)"] {
+        let source = format!(
+            "struct P {{ x: u32 }}\nimpl P {{ fn digits(first: u32, second: u32 = 2u32) -> u32 {{ first * 10u32 + second }} }}\nfn g() -> u32 {{ {call} }}"
+        );
+        assert_rejected_with(&source, "E0309", "supplied more than once");
+    }
+}
+
+#[test]
+fn rejects_closure_capturing_alias_of_exclusive_range() {
+    let header = r#"
+fn a(mut s: [u32], f: fn(u32) -> u32) -> u32 {
+    s[0usize] = 9u32
+    f(1u32)
+}
+fn apply_inner(g: fn(u32) -> u32) -> u32 { g(2u32) }
+struct Buf { data: Vec<u32> }
+impl Buf {
+    fn edit(mut self, f: fn(u32) -> u32) -> u32 { self.data.push(1u32); f(1u32) }
+    fn edit_slice(mut self, s: [u32]) -> u32 { self.data.push(1u32); s[0usize] }
+}
+"#;
+    for (body, substr) in [
+        ("let v = m[..]; a(f: |x| x + v[0usize], s: mut m[..])", "Law of Exclusivity"),
+        ("let v = m[..]; a(s: mut m[..], f: |x| x + v[0usize])", "Law of Exclusivity"),
+        ("let v = m[..]; let w = v[0usize..1usize]; a(f: |x| x + w[0usize], s: mut m[..])", "Law of Exclusivity"),
+        ("let v = m[..]; a(f: |x| apply_inner(|y| x + y + v[0usize]), s: mut m[..])", "Law of Exclusivity"),
+        ("let v = if cond { m[..] } else { other[..] }; a(f: |x| x + v[0usize], s: mut m[..])", "Law of Exclusivity"),
+        ("let p = (m[..], 1u32); a(f: |x| x + p.0[0usize], s: mut m[..])", "Law of Exclusivity"),
+        ("let mut vec: Vec<u32> = Vec.new(); vec.push(1u32); let v = vec[..]; let mut s = vec.as_mut_slice(); a(f: |x| x + v[0usize], s: mut s[..])", "Law of Exclusivity"),
+        ("let mut vec: Vec<u32> = Vec.new(); vec.push(1u32); let v = vec[..]; let mut s = vec.as_mut_slice(); a(f: |x| x + vec[0usize], s: mut s[..])", "Law of Exclusivity"),
+        ("let mut b = Buf { data: Vec.new() }; b.data.push(1u32); let v = b.data[..]; b.edit(|x| x + v[0usize])", "Law of Exclusivity"),
+        ("let mut b = Buf { data: Vec.new() }; b.data.push(1u32); let v = b.data[..]; b.edit_slice(v)", "Law of Exclusivity"),
+        ("let v = m[..]; a(f: |x| { let mut acc = 0u32; for i in 0u32..v[0usize] { acc += i }; acc + x }, s: mut m[..])", "Law of Exclusivity"),
+        ("match m.split_at(1usize) { Some((left, _)) => a(f: |x| x + left[0usize], s: mut m[..]), None => 0u32 }", "Law of Exclusivity"),
+    ] {
+        let source = format!(
+            "{header}\nfn bad(cond: bool) -> u32 {{ let mut m = [1u32, 2u32]; let other = [3u32, 4u32]; {body} }}"
+        );
+        assert_rejected_with(&source, "E0404", substr);
+    }
+    assert_rejected_with(
+        "struct Buf { data: Vec<u32> }\nfn f() -> u32 { let mut vec: Vec<u32> = Vec.new(); vec.push(1u32); let v = vec[..]; let b = Buf { data: vec }; v[0usize] }",
+        "E0409",
+        "invalidated",
+    );
+}
+
+#[test]
+fn rejects_invalid_default_parameter_references() {
+    assert_rejected_with("fn f(a: u32 = a) -> u32 { a }", "E0301", "default");
+    assert_rejected_with("fn f(a: u32 = b, b: u32 = 1u32) -> u32 { a + b }", "E0211", "cannot find value `b`");
+    assert_rejected_with(
+        "fn f(take a: Vec<u32>, b: Vec<u32> = a) -> usize { a.len() + b.len() }",
+        "E0407",
+        "move",
+    );
 }
 
 #[test]

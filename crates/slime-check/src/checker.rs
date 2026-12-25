@@ -977,15 +977,69 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
 
-        for p in &f.params {
+        let saved_moved = self.moved_locals.clone();
+        let saved_views = self.borrowed_views.clone();
+        for (idx, p) in f.params.iter().enumerate() {
             if let Some(default) = &p.default {
+                let mut free = Vec::new();
+                collect_expr_free_locals(default, &HashSet::new(), &mut free);
+                for (lid, def_span) in free {
+                    if f.params[idx..].iter().any(|later| later.local == lid) {
+                        let name = self.hir.local(lid).map(|l| l.name.as_str()).unwrap_or("?");
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "default argument for `{}` cannot reference `{name}` before it is evaluated",
+                                p.name
+                            ))
+                            .with_code("E0301")
+                            .with_primary(def_span, "parameter is not yet available in this default"),
+                        );
+                    }
+                }
                 let ty = self.local_types.get(&p.local).cloned().unwrap_or(Ty::Error);
                 let actual = self.check_expr(default, Some(&ty));
+                if let HirExprKind::Path {
+                    segments,
+                    res: Resolution::Local(lid),
+                } = &default.kind
+                {
+                    if segments.len() == 1
+                        && f.params[..idx].iter().any(|prev| prev.local == *lid)
+                        && !matches!(self.tctx.resolve(&ty), Ty::Slice(_) | Ty::Str)
+                        && !self.copy_proven(&self.tctx.zonk(&actual, true))
+                    {
+                        let name = self.hir.local(*lid).map(|l| l.name.as_str()).unwrap_or("?");
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "default argument for `{}` cannot move earlier parameter `{name}`",
+                                p.name
+                            ))
+                            .with_code("E0407")
+                            .with_primary(default.span, "cannot move earlier non-Copy parameter in default"),
+                        );
+                    }
+                }
+                for prev in &f.params[..idx] {
+                    if !saved_moved.contains_key(&prev.local) {
+                        if let Some(&moved_at) = self.moved_locals.get(&prev.local) {
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "default argument for `{}` cannot move earlier parameter `{}`",
+                                    p.name, prev.name
+                                ))
+                                .with_code("E0407")
+                                .with_primary(moved_at, "parameter moved inside default expression"),
+                            );
+                        }
+                    }
+                }
                 if !self.tctx.unify_coerce(&actual, &ty) {
                     self.type_mismatch(default.span, &ty, &actual);
                 }
             }
         }
+        self.moved_locals = saved_moved;
+        self.borrowed_views = saved_views;
         let body_ty = self.check_block(body, Some(&ret_ty));
         if ret_ty != Ty::Unit && !self.tctx.unify_coerce(&body_ty, &ret_ty) {
             let tail_span = body.tail.as_ref().map(|t| t.span).unwrap_or(body.span);
@@ -1389,7 +1443,7 @@ impl<'a> Checker<'a> {
                         .with_code("E0409").with_primary(expr.span, "match the split result here")
                         .with_help("use match buffer.split_at_mut(mid) { Some((mut left, mut right)) => { ... }, None => { ... } }"));
                 }
-                self.check_method_call(base, method, *method_span, type_args, args, expr.span)
+                self.check_method_call(expr.id, base, method, *method_span, type_args, args, expr.span)
             }
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
@@ -1926,6 +1980,9 @@ impl<'a> Checker<'a> {
                 let got_ty = self.check_expr(fexpr, Some(&exp_ty));
                 if !self.tctx.unify_coerce(&got_ty, &exp_ty) {
                     self.type_mismatch(fexpr.span, &exp_ty, &got_ty);
+                }
+                if !matches!(self.tctx.resolve(&exp_ty), Ty::Slice(_) | Ty::Str) {
+                    self.mark_moved_if_non_copy(fexpr, &got_ty);
                 }
                 if let Some(ref pred) = fdef.refinement {
                     self.check_literal_refinement(pred, fexpr, &format!("{owner_name}.{fname}"));
@@ -2569,8 +2626,10 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_method_call(
         &mut self,
+        call_id: HirId,
         base: &HirExpr,
         method: &str,
         method_span: Span,
@@ -2767,6 +2826,9 @@ impl<'a> Checker<'a> {
                                 .collect();
                             self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
                             self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
+                            if !g_vars.is_empty() {
+                                self.call_type_args.insert(call_id, g_vars.clone());
+                            }
                             return subst_ty(&sig.ret, &g_vars);
                         }
                     }
@@ -2891,6 +2953,9 @@ impl<'a> Checker<'a> {
                     }
                     self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
                     self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+                    if !g_vars.is_empty() {
+                        self.call_type_args.insert(call_id, g_vars.clone());
+                    }
                     return subst_ty(&sig.ret, &g_vars);
                 }
             }
@@ -3721,15 +3786,7 @@ impl<'a> Checker<'a> {
                 }
                 // Scalar and vector arguments are evaluated into values before
                 // the exclusive call loan begins. They retain no alias.
-                let aliased_views = p_i.root != p_j.root && {
-                    let owners = |root: &LocalId| self.borrowed_views.get(root).map(|v| v.owners.as_slice());
-                    match (owners(&p_i.root), owners(&p_j.root)) {
-                        (Some(a), Some(b)) => a.iter().any(|id| b.contains(id)),
-                        (Some(a), None) => a.contains(&p_j.root),
-                        (None, Some(b)) => b.contains(&p_i.root),
-                        _ => false,
-                    }
-                };
+                let aliased_views = p_i.root != p_j.root && self.views_alias(p_i.root, p_j.root);
                 if p_i.overlaps(p_j) || aliased_views {
                     let value = &args[*idx_j].value;
                     if args[*idx_j].mode != ArgMode::Mut
@@ -3767,7 +3824,9 @@ impl<'a> Checker<'a> {
                 if idx_i == *idx_c {
                     continue;
                 }
-                if let Some(&(cap_lid, cap_span)) = caps.iter().find(|(lid, _)| *lid == p_i.root) {
+                if let Some(&(cap_lid, cap_span)) =
+                    caps.iter().find(|(lid, _)| self.views_alias(p_i.root, *lid))
+                {
                     let pi_s = p_i.display(self.hir);
                     let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
                     self.diagnostics.push(
@@ -3796,7 +3855,7 @@ impl<'a> Checker<'a> {
         };
         for a in args {
             if let Some(arg_place) = self.extract_place_path(&a.value) {
-                if base_place.overlaps(&arg_place) {
+                if base_place.overlaps(&arg_place) || self.views_alias(base_place.root, arg_place.root) {
                     let bs = base_place.display(self.hir);
                     let as_s = arg_place.display(self.hir);
                     self.diagnostics.push(
@@ -3818,7 +3877,9 @@ impl<'a> Checker<'a> {
                 }
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
-                if let Some(&(_, cap_span)) = caps.iter().find(|(lid, _)| *lid == base_place.root) {
+                if let Some(&(_, cap_span)) =
+                    caps.iter().find(|(lid, _)| self.views_alias(base_place.root, *lid))
+                {
                     let bs = base_place.display(self.hir);
                     self.diagnostics.push(
                         Diagnostic::error(format!(
@@ -3949,9 +4010,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn views_alias(&self, a: LocalId, b: LocalId) -> bool {
+        if a == b {
+            return true;
+        }
+        let owners = |root: LocalId| self.borrowed_views.get(&root).map(|v| v.owners.as_slice());
+        match (owners(a), owners(b)) {
+            (Some(oa), Some(ob)) => oa.iter().any(|id| ob.contains(id)),
+            (Some(oa), None) => oa.contains(&b),
+            (None, Some(ob)) => ob.contains(&a),
+            (None, None) => false,
+        }
+    }
+
     fn record_borrowed_view_pattern(&mut self, pat: &HirPattern, owners: &[LocalId]) {
         match &pat.kind {
-            HirPatternKind::Binding { local, .. } => {
+            HirPatternKind::Binding { local, subpattern, .. } => {
                 self.borrowed_views.insert(
                     *local,
                     BorrowedViewInfo {
@@ -3959,12 +4033,58 @@ impl<'a> Checker<'a> {
                         invalidated_at: None,
                     },
                 );
+                if let Some(inner) = subpattern {
+                    self.record_borrowed_view_pattern(inner, owners);
+                }
             }
-            HirPatternKind::Tuple(elems) => {
+            HirPatternKind::Tuple(elems)
+            | HirPatternKind::Slice(elems)
+            | HirPatternKind::Or(elems)
+            | HirPatternKind::TupleStruct { fields: elems, .. } => {
                 for e in elems {
                     self.record_borrowed_view_pattern(e, owners);
                 }
             }
+            HirPatternKind::Struct { fields, .. } => {
+                for f in fields {
+                    if let Some(lid) = f.shorthand_local {
+                        self.borrowed_views.insert(
+                            lid,
+                            BorrowedViewInfo {
+                                owners: owners.to_vec(),
+                                invalidated_at: None,
+                            },
+                        );
+                    }
+                    if let Some(ref inner) = f.pattern {
+                        self.record_borrowed_view_pattern(inner, owners);
+                    }
+                }
+            }
+            HirPatternKind::EnumShorthand { payload, .. } => match payload {
+                HirEnumPatPayload::Unit => {}
+                HirEnumPatPayload::Tuple(elems) => {
+                    for e in elems {
+                        self.record_borrowed_view_pattern(e, owners);
+                    }
+                }
+                HirEnumPatPayload::Struct { fields, .. } => {
+                    for f in fields {
+                        if let Some(lid) = f.shorthand_local {
+                            self.borrowed_views.insert(
+                                lid,
+                                BorrowedViewInfo {
+                                    owners: owners.to_vec(),
+                                    invalidated_at: None,
+                                },
+                            );
+                        }
+                        if let Some(ref inner) = f.pattern {
+                            self.record_borrowed_view_pattern(inner, owners);
+                        }
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -3991,6 +4111,29 @@ impl<'a> Checker<'a> {
             | HirExprKind::MethodCall { base, .. }
             | HirExprKind::Try(base) => self.view_owners(base),
             HirExprKind::Block(block) => block.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e)),
+            HirExprKind::Tuple(elems) | HirExprKind::Array(elems) => {
+                let mut owners = Vec::new();
+                for e in elems {
+                    for id in self.view_owners(e) {
+                        if !owners.contains(&id) { owners.push(id); }
+                    }
+                }
+                owners
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                let mut owners = Vec::new();
+                for (_, e, _) in fields {
+                    for id in self.view_owners(e) {
+                        if !owners.contains(&id) { owners.push(id); }
+                    }
+                }
+                if let Some(r) = rest {
+                    for id in self.view_owners(r) {
+                        if !owners.contains(&id) { owners.push(id); }
+                    }
+                }
+                owners
+            }
             HirExprKind::If { then_branch, else_branch, .. } => {
                 let mut owners = then_branch.tail.as_ref().map_or_else(Vec::new, |e| self.view_owners(e));
                 if let Some(other) = else_branch {
@@ -4122,7 +4265,8 @@ impl<'a> Checker<'a> {
             res: Resolution::Local(lid),
         } = &expr.kind
         {
-            if segments.len() == 1 && !self.tctx.zonk(ty, true).is_copy(self.hir) {
+            if segments.len() == 1 && !self.copy_proven(&self.tctx.zonk(ty, true)) {
+                self.invalidate_borrowed_views(*lid, expr.span);
                 self.moved_locals.insert(*lid, expr.span);
             }
         }
@@ -4475,7 +4619,32 @@ fn collect_expr_free_locals(
         }
         HirExprKind::Unary { expr: e, .. }
         | HirExprKind::Try(e)
-        | HirExprKind::Field { base: e, .. } => collect_expr_free_locals(e, bound, out),
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. } => collect_expr_free_locals(e, bound, out),
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_expr_free_locals(s, bound, out);
+            }
+            if let Some(e) = end {
+                collect_expr_free_locals(e, bound, out);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            collect_expr_free_locals(value, bound, out);
+            collect_expr_free_locals(count, bound, out);
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_free_locals(k, bound, out);
+                collect_expr_free_locals(v, bound, out);
+            }
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_expr_free_locals(p, bound, out);
+            }
+            collect_block_free_locals(body, bound, out);
+        }
         HirExprKind::Binary { lhs, rhs, .. }
         | HirExprKind::Index {
             base: lhs,
