@@ -9,7 +9,7 @@ using namespace lens;
 using std::to_string;
 
 constexpr auto style = R"CSS(
-#lens { background: #15191d; color: #eef3f5; font: 14px Sans; }
+#lens { background: #15191d; color: #eef3f5; font: 14px Sans, "Noto Color Emoji", "Apple Color Emoji"; }
 #lens label { color: #edf3f4; }
 #lens .title { font-size: 24px; font-weight: bold; }
 #lens .muted, #lens .muted label { color: #a9b9bf; }

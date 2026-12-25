@@ -135,6 +135,7 @@ async function run(bytes, shaders, manifest) {
       }
       else if (op === 8) { p = pipe[next()]; pass.setPipeline(p.p); }
       else if (op === 9) {
+        if (!p) throw Error("missing pipeline before resource bind");
         const from = i, ub = next(), offset = next(), size = next();
         const fields = list.subarray(i, i + bindings.words);
         i += bindings.words;
@@ -150,7 +151,7 @@ async function run(bytes, shaders, manifest) {
       else if (op === 11) pass.setIndexBuffer(buf[next()].b, "uint32");
       else if (op === 12) { const n = next(), m = next(), f = next(); pass.drawIndexed(n, m, f, 0, next()); }
       else if (op === 13) { const n = next(), m = next(), f = next(); pass.draw(n, m, f, next()); }
-      else if (op === 14) { pass.end(); pass = null; }
+      else if (op === 14) { if (!pass) throw Error("end pass without active render pass"); pass.end(); pass = null; }
       else if (op === 15) { canvas.width = next(); canvas.height = next(); }
       else throw new Error("unknown drawing step " + op + " at " + i);
     }

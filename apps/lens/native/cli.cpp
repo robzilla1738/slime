@@ -170,8 +170,9 @@ int main(int argc, char **argv) {
     } catch (const std::invalid_argument &error) {
         std::cerr << "lens: " << error.what() << ". Try --help.\n";
         return 2;
+    } catch (const PipeClosed &) {
+        return 0;
     } catch (const std::exception &error) {
-        if (errno == EPIPE) return 0;
         std::cerr << "lens: " << error.what() << '\n';
         return 4;
     }

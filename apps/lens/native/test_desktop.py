@@ -7,11 +7,27 @@ import sys
 import tempfile
 import time
 
+require_emoji = "--require-emoji-fonts" in sys.argv[2:]
 binary = Path(sys.argv[1])
 fixtures = Path("packages/lens_core/fixtures")
 lines = (fixtures / "sample.jsonl").read_bytes().splitlines()
 snapshots = Path(os.environ.get("LENS_SCREENSHOTS", binary.parent))
 snapshots.mkdir(exist_ok=True, parents=True)
+
+
+def check_emoji_fonts():
+    missing = []
+    for cp, name in [("1f680", "U+1F680"), ("1f525", "U+1F525")]:
+        out = subprocess.check_output(["fc-list", f":charset={cp}"], text=True, timeout=10).strip()
+        if not out:
+            missing.append(name)
+    if missing:
+        msg = f"Host fontconfig lacks glyphs for {', '.join(missing)} (install fonts-noto-color-emoji on Linux)"
+        print("FONT_COVERAGE MISSING:", msg)
+        if require_emoji:
+            raise AssertionError(msg)
+    else:
+        print("FONT_COVERAGE OK: U+1F680, U+1F525")
 
 
 def x(*args):
@@ -118,6 +134,7 @@ def edge(window):
     screenshot(window, "diagnostics")
 
 
+check_emoji_fonts()
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     run(fixtures / "sample.jsonl", sample)

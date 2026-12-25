@@ -37,7 +37,14 @@ constexpr const char *statuses[] = {"ok",
                                     "trailing_data",
                                     "buffer_too_short"};
 
-[[noreturn]] inline void io_failure() { throw std::runtime_error(std::strerror(errno)); }
+struct PipeClosed : std::runtime_error {
+    PipeClosed() : std::runtime_error("broken pipe") {}
+};
+[[noreturn]] inline void io_failure() {
+    int err = errno;
+    if (err == EPIPE) throw PipeClosed();
+    throw std::runtime_error(std::strerror(err));
+}
 
 struct Close {
     void operator()(FILE *fp) const { std::fclose(fp); }
