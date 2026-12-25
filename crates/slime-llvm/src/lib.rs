@@ -5,6 +5,7 @@ pub mod app_adapter;
 mod debug;
 pub mod driver;
 pub mod emit;
+mod slice_dom;
 mod tbaa;
 mod wasm_math;
 

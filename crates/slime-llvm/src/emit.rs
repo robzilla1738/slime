@@ -390,13 +390,14 @@ pub fn emit_module_with_sources(
     // Emit functions.
     let mut exported = Vec::new();
     let mut specializations = std::collections::BTreeMap::new();
+    let mut slice_checks = std::collections::BTreeSet::new();
     for func in &m.functions {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
         let start = module.specializations.contains_key(&func.name).then(std::time::Instant::now);
         let offset = out.len();
-        emit_function(&mut out, m, func, options, &tbaa, debug.as_mut())?;
+        emit_function(&mut out, m, func, options, &tbaa, &mut slice_checks, debug.as_mut())?;
         if let Some(start) = start {
             specializations.insert(func.name.clone(), EmissionCost {
                 elapsed: start.elapsed(),
@@ -461,6 +462,8 @@ pub fn emit_module_with_sources(
             }
         }
     }
+
+    emit_slice_check_helpers(&mut out, &slice_checks, options.target, &tbaa);
 
     // Only declare helpers referenced by this translation unit. Native links
     // libm, while wasm32 uses the embedded freestanding implementation.
@@ -1948,11 +1951,112 @@ fn view_widths(f: &Function, target: Target) -> Vec<Option<u32>> {
     }
 }
 
+fn emit_slice_check_helpers(
+    out: &mut String,
+    checks: &std::collections::BTreeSet<(u32, u32)>,
+    target: Target,
+    tbaa: &crate::tbaa::Tbaa,
+) {
+    let cold_true = tbaa.cold_trap_true();
+    for &(elem_sz, elem_align) in checks {
+        let stride = align_up(elem_sz, elem_align);
+        let len_ty = if target == Target::Native { "i64" } else { "i32" };
+        let _ = writeln!(
+            out,
+            "define internal void @__slime_chk_slice_{elem_sz}_{elem_align}(ptr %data_p, {len_ty} %len) cold noinline noreturn nounwind {{"
+        );
+        let _ = writeln!(out, "entry:");
+        let bytes = match target {
+            Target::Native => {
+                let _ = writeln!(out, "  %ovf = icmp ugt i64 %len, 4294967295");
+                let _ = writeln!(out, "  br i1 %ovf, label %len_bad, label %len_ok{cold_true}");
+                let _ = writeln!(out, "len_bad:");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::IntegerOverflow as u32);
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "len_ok:");
+                if stride > 1 {
+                    let _ = writeln!(out, "  %pair = call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 %len, i64 {stride})");
+                    let _ = writeln!(out, "  %bytes = extractvalue {{ i64, i1 }} %pair, 0");
+                    let _ = writeln!(out, "  %mul_ovf = extractvalue {{ i64, i1 }} %pair, 1");
+                    let _ = writeln!(out, "  %too_big = icmp ugt i64 %bytes, 9223372036854775807");
+                    let _ = writeln!(out, "  %sbad = or i1 %mul_ovf, %too_big");
+                    let _ = writeln!(out, "  br i1 %sbad, label %span_bad, label %span_ok{cold_true}");
+                    let _ = writeln!(out, "span_bad:");
+                    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                    let _ = writeln!(out, "  unreachable");
+                    let _ = writeln!(out, "span_ok:");
+                    "%bytes"
+                } else {
+                    "%len"
+                }
+            }
+            Target::Wasm32 => {
+                if stride > 0 {
+                    let _ = writeln!(out, "  %pair = call {{ i32, i1 }} @llvm.umul.with.overflow.i32(i32 %len, i32 {stride})");
+                    let _ = writeln!(out, "  %bytes = extractvalue {{ i32, i1 }} %pair, 0");
+                    let _ = writeln!(out, "  %mul_ovf = extractvalue {{ i32, i1 }} %pair, 1");
+                    let _ = writeln!(out, "  %too_big = icmp ugt i32 %bytes, 2147483647");
+                    let _ = writeln!(out, "  %sbad = or i1 %mul_ovf, %too_big");
+                    let _ = writeln!(out, "  br i1 %sbad, label %span_bad, label %span_ok{cold_true}");
+                    let _ = writeln!(out, "span_bad:");
+                    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                    let _ = writeln!(out, "  unreachable");
+                    let _ = writeln!(out, "span_ok:");
+                    "%bytes"
+                } else {
+                    "0"
+                }
+            }
+        };
+        if elem_sz > 0 {
+            let _ = writeln!(out, "  %is_null = icmp eq ptr %data_p, null");
+            let _ = writeln!(out, "  br i1 %is_null, label %null_bad, label %null_ok{cold_true}");
+            let _ = writeln!(out, "null_bad:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "null_ok:");
+            let _ = writeln!(out, "  %pi = ptrtoint ptr %data_p to {len_ty}");
+            let _ = writeln!(out, "  %end = add {len_ty} %pi, {bytes}");
+            let _ = writeln!(out, "  %wraps = icmp ult {len_ty} %end, %pi");
+            let _ = writeln!(out, "  br i1 %wraps, label %wrap_bad, label %range_ok{cold_true}");
+            let _ = writeln!(out, "wrap_bad:");
+            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "range_ok:");
+            if target == Target::Wasm32 {
+                let _ = writeln!(out, "  %pages = call i32 @llvm.wasm.memory.size.i32(i32 0)");
+                let _ = writeln!(out, "  %pages64 = zext i32 %pages to i64");
+                let _ = writeln!(out, "  %cap = shl i64 %pages64, 16");
+                let _ = writeln!(out, "  %end64 = zext i32 %end to i64");
+                let _ = writeln!(out, "  %outside = icmp ugt i64 %end64, %cap");
+                let _ = writeln!(out, "  br i1 %outside, label %mem_bad, label %mem_ok{cold_true}");
+                let _ = writeln!(out, "mem_bad:");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "mem_ok:");
+            }
+            if elem_align > 1 {
+                let _ = writeln!(out, "  %rem = and {len_ty} %pi, {}", elem_align - 1);
+                let _ = writeln!(out, "  %mis = icmp ne {len_ty} %rem, 0");
+                let _ = writeln!(out, "  br i1 %mis, label %align_bad, label %unreach{cold_true}");
+                let _ = writeln!(out, "align_bad:");
+                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::Alignment as u32);
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "unreach:");
+            }
+        }
+        let _ = writeln!(out, "  unreachable");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out);
+    }
+}
+
 struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
     opts: &'a CodegenOptions,
     tbaa: &'a crate::tbaa::Tbaa,
+    slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
@@ -1966,6 +2070,8 @@ struct FnEmitter<'a> {
     borrow_writes: Vec<view::Writeback>,
     borrow_widths: std::collections::HashMap<LocalId, Option<u32>>,
     literals: std::collections::BTreeMap<Vec<u8>, usize>,
+    slice_dom: crate::slice_dom::SliceDom,
+    cur_block: Option<u32>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1974,12 +2080,14 @@ impl<'a> FnEmitter<'a> {
         f: &'a Function,
         opts: &'a CodegenOptions,
         tbaa: &'a crate::tbaa::Tbaa,
+        slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
     ) -> Self {
         Self {
             m,
             f,
             opts,
             tbaa,
+            slice_checks,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,
@@ -1990,6 +2098,8 @@ impl<'a> FnEmitter<'a> {
             borrow_writes: Vec::new(),
             borrow_widths: Default::default(),
             literals: Default::default(),
+            slice_dom: crate::slice_dom::SliceDom::new(m, f),
+            cur_block: None,
         }
     }
 
@@ -2048,8 +2158,128 @@ impl<'a> FnEmitter<'a> {
         slice_ptr: &str,
         elem_ty: &Type,
         width: Option<u32>,
+        cache_key: Option<LocalId>,
     ) -> (String, String, String) {
         let adapted = self.m.adapted_slice_elements.contains(elem_ty);
+        let key = cache_key.filter(|_| !adapted);
+        if let (Some(local), Some(cur_bb)) = (key, self.cur_block) {
+            if let Some(cached) = self.slice_dom.lookup(local, cur_bb) {
+                return cached;
+            }
+        }
+        if !adapted {
+            let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
+            let stride = align_up(elem_sz, elem_align);
+            let fits_fast = match self.opts.target {
+                Target::Native => stride <= 2_147_483_647,
+                Target::Wasm32 => stride > 0 || elem_sz == 0,
+            };
+            if fits_fast {
+                self.slice_checks.insert((elem_sz, elem_align));
+                let len_p = self.next_tmp();
+                let data_pp = self.next_tmp();
+                let data_p = self.next_tmp();
+                let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Slice, ptr {slice_ptr}, i32 0, i32 1");
+                let (len_i64, len_i32, len_ty, check_len, len_bad) = match self.opts.target {
+                    Target::Native => {
+                        let l64 = self.next_tmp();
+                        let l32 = self.next_tmp();
+                        let lb = self.next_tmp();
+                        let _ = writeln!(self.out, "  {l64} = load i64, ptr {len_p}");
+                        let _ = writeln!(self.out, "  {l32} = trunc i64 {l64} to i32");
+                        // `u32::MAX * stride <= i64::MAX` when `stride <= i32::MAX`.
+                        let _ = writeln!(self.out, "  {lb} = icmp ugt i64 {l64}, 4294967295");
+                        (l64.clone(), l32, "i64", l64, lb)
+                    }
+                    Target::Wasm32 => {
+                        let l32 = self.next_tmp();
+                        let l64 = self.next_tmp();
+                        let _ = writeln!(self.out, "  {l32} = load i32, ptr {len_p}");
+                        let _ = writeln!(self.out, "  {l64} = zext i32 {l32} to i64");
+                        let lb = if let Some(max_len) = (i32::MAX as u32).checked_div(stride) {
+                            let lb = self.next_tmp();
+                            let _ = writeln!(self.out, "  {lb} = icmp ugt i32 {l32}, {max_len}");
+                            lb
+                        } else {
+                            "false".to_owned()
+                        };
+                        (l64, l32.clone(), "i32", l32, lb)
+                    }
+                };
+                let _ = writeln!(self.out, "  {data_pp} = getelementptr %slime.Slice, ptr {slice_ptr}, i32 0, i32 0");
+                let _ = writeln!(self.out, "  {data_p} = load ptr, ptr {data_pp}");
+                let any_bad = if elem_sz > 0 {
+                    let nz = self.next_tmp();
+                    let is_null = self.next_tmp();
+                    let pi = self.next_tmp();
+                    let bytes = if stride > 1 {
+                        let b = self.next_tmp();
+                        let _ = writeln!(self.out, "  {b} = mul {len_ty} {check_len}, {stride}");
+                        b
+                    } else {
+                        check_len.clone()
+                    };
+                    let end = self.next_tmp();
+                    let wraps = self.next_tmp();
+                    let mut pbad = self.next_tmp();
+                    let _ = writeln!(self.out, "  {nz} = icmp ne {len_ty} {check_len}, 0");
+                    let _ = writeln!(self.out, "  {is_null} = icmp eq ptr {data_p}, null");
+                    let _ = writeln!(self.out, "  {pi} = ptrtoint ptr {data_p} to {len_ty}");
+                    let _ = writeln!(self.out, "  {end} = add {len_ty} {pi}, {bytes}");
+                    let _ = writeln!(self.out, "  {wraps} = icmp ult {len_ty} {end}, {pi}");
+                    let _ = writeln!(self.out, "  {pbad} = or i1 {is_null}, {wraps}");
+                    if self.opts.target == Target::Wasm32 {
+                        let pages = self.next_tmp();
+                        let pages64 = self.next_tmp();
+                        let cap = self.next_tmp();
+                        let end64 = self.next_tmp();
+                        let out_mem = self.next_tmp();
+                        let nb = self.next_tmp();
+                        let _ = writeln!(self.out, "  {pages} = call i32 @llvm.wasm.memory.size.i32(i32 0)");
+                        let _ = writeln!(self.out, "  {pages64} = zext i32 {pages} to i64");
+                        let _ = writeln!(self.out, "  {cap} = shl i64 {pages64}, 16");
+                        let _ = writeln!(self.out, "  {end64} = zext i32 {end} to i64");
+                        let _ = writeln!(self.out, "  {out_mem} = icmp ugt i64 {end64}, {cap}");
+                        let _ = writeln!(self.out, "  {nb} = or i1 {pbad}, {out_mem}");
+                        pbad = nb;
+                    }
+                    if elem_align > 1 {
+                        let rem = self.next_tmp();
+                        let mis = self.next_tmp();
+                        let nb = self.next_tmp();
+                        let _ = writeln!(self.out, "  {rem} = and {len_ty} {pi}, {}", elem_align - 1);
+                        let _ = writeln!(self.out, "  {mis} = icmp ne {len_ty} {rem}, 0");
+                        let _ = writeln!(self.out, "  {nb} = or i1 {pbad}, {mis}");
+                        pbad = nb;
+                    }
+                    let pbad_nz = self.next_tmp();
+                    let ab = self.next_tmp();
+                    let _ = writeln!(self.out, "  {pbad_nz} = and i1 {nz}, {pbad}");
+                    let _ = writeln!(self.out, "  {ab} = or i1 {len_bad}, {pbad_nz}");
+                    ab
+                } else {
+                    len_bad
+                };
+                let slow = self.next_lbl("slice_bad");
+                let ok = self.next_lbl("slice_ok");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {any_bad}, label %{slow}, label %{ok}{}",
+                    self.tbaa.cold_trap_true()
+                );
+                let _ = writeln!(self.out, "{slow}:");
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__slime_chk_slice_{elem_sz}_{elem_align}(ptr {data_p}, {len_ty} {check_len})"
+                );
+                let _ = writeln!(self.out, "  unreachable");
+                let _ = writeln!(self.out, "{ok}:");
+                if let (Some(local), Some(cur_bb)) = (key, self.cur_block) {
+                    self.slice_dom.record(local, cur_bb, (data_p.clone(), len_i64.clone(), len_i32.clone()));
+                }
+                return (data_p, len_i64, len_i32);
+            }
+        }
         let header = if adapted { "%slime.View" } else { "%slime.Slice" };
         let len_p = self.next_tmp();
         let _ = writeln!(
@@ -2271,6 +2501,9 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "{}:", ptr_done);
         }
 
+        if let (Some(local), Some(cur_bb)) = (key, self.cur_block) {
+            self.slice_dom.record(local, cur_bb, (data_p.clone(), len_i64.clone(), len_i32.clone()));
+        }
         (data_p, len_i64, len_i32)
     }
 
@@ -2458,7 +2691,10 @@ impl<'a> FnEmitter<'a> {
                             ty = Type::F32;
                         }
                         Type::Slice { ref elem, .. } => {
-                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()]);
+                            let cache_key = (step == 0
+                                || (step == 1 && matches!(place.projections[0], Projection::Deref)))
+                            .then_some(place.local);
+                            let (data_p, len_i64, _) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()], cache_key);
                             let oob = self.next_tmp();
                             let _ = writeln!(
                                 self.out,
@@ -3599,7 +3835,10 @@ impl<'a> FnEmitter<'a> {
                         (self.view_field(&header, 0, "ptr"), n.to_string(), elem, Some(header))
                     } else { (ptr, n.to_string(), elem, None) },
                     Type::Slice { elem, .. } => {
-                        let (data, len, _) = self.emit_validate_slice(&ptr, &elem, self.view_widths[place.local.index()]);
+                        let cache_key = (place.projections.is_empty()
+                            || matches!(place.projections.as_slice(), [Projection::Deref]))
+                        .then_some(place.local);
+                        let (data, len, _) = self.emit_validate_slice(&ptr, &elem, self.view_widths[place.local.index()], cache_key);
                         (data, len, elem, Some(ptr))
                     }
                     _ => return Err(CodegenError::new("subslice requires contiguous storage")),
@@ -3647,7 +3886,10 @@ impl<'a> FnEmitter<'a> {
                         Ok(lv)
                     }
                     Type::Slice { ref elem, .. } => {
-                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()]);
+                        let cache_key = (place.projections.is_empty()
+                            || matches!(place.projections.as_slice(), [Projection::Deref]))
+                        .then_some(place.local);
+                        let (_, _, len_i32) = self.emit_validate_slice(&ptr, elem, self.view_widths[place.local.index()], cache_key);
                         Ok(len_i32)
                     }
                     _ => Err(CodegenError::new("Len on unsupported type")),
@@ -4864,6 +5106,7 @@ fn emit_function(
     f: &Function,
     options: &CodegenOptions,
     tbaa: &crate::tbaa::Tbaa,
+    slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
     mut debug: Option<&mut DebugInfo<'_>>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
@@ -4892,7 +5135,7 @@ fn emit_function(
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f, options, tbaa);
+    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks);
     for l in &f.locals {
         let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
         if lty != "{}" {
@@ -4933,6 +5176,7 @@ fn emit_function(
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 
     for block in &f.blocks {
+        em.cur_block = Some(block.id.0);
         let _ = writeln!(em.out, "bb{}:", block.id.0);
         for stmt in &block.stmts {
             let start = em.out.len();

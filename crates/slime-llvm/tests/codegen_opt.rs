@@ -293,3 +293,313 @@ int main(void) {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+fn slice_i32(mutable: bool) -> Type {
+    Type::Slice { elem: Box::new(Type::I32), mutable }
+}
+
+fn idx_slice(f: &mut Function, b: slime_mir::BlockId, local: slime_mir::LocalId, deref: bool, i: u64) -> Place {
+    let idx = f.add_local(format!("idx_{i}"), Type::U64, false, sp());
+    f.block_mut(b).push(Statement::Assign {
+        place: Place::local(idx),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(i))),
+        span: sp(),
+    });
+    let mut projections = Vec::new();
+    if deref {
+        projections.push(slime_mir::Projection::Deref);
+    }
+    projections.push(slime_mir::Projection::Index(idx));
+    Place { local, projections }
+}
+
+#[test]
+fn slice_dom_deduplicates_only_dominated_uses_and_invalidates_mut_headers() {
+    let mut m = Module::new("slice_dom");
+
+    // 1. Dominated reuse: entry validates s[0], then/else reuse header validation
+    // while keeping per-access `slice_oob` checks.
+    {
+        let mut f = Function::new("dom_read", Type::I32, sp());
+        f.is_pub = true;
+        let flag = f.add_param("flag", Type::Bool, false, sp());
+        let s = f.add_param("s", slice_i32(false), false, sp());
+        let a = f.add_local("a", Type::I32, false, sp());
+        let b = f.add_local("b", Type::I32, false, sp());
+        let b0 = f.add_block();
+        let b_then = f.add_block();
+        let b_else = f.add_block();
+        let p0 = idx_slice(&mut f, b0, s, false, 0);
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(a),
+            rvalue: Rvalue::Use(Operand::Copy(p0)),
+            span: sp(),
+        });
+        f.block_mut(b0).set_term(Terminator::Branch {
+            cond: Operand::copy_local(flag),
+            then_block: b_then,
+            else_block: b_else,
+            span: sp(),
+        });
+        let p1 = idx_slice(&mut f, b_then, s, false, 1);
+        f.block_mut(b_then).push(Statement::Assign {
+            place: Place::local(b),
+            rvalue: Rvalue::Use(Operand::Copy(p1)),
+            span: sp(),
+        });
+        f.block_mut(b_then).set_term(Terminator::Return { value: Operand::copy_local(b), span: sp() });
+        let p2 = idx_slice(&mut f, b_else, s, false, 2);
+        f.block_mut(b_else).push(Statement::Assign {
+            place: Place::local(b),
+            rvalue: Rvalue::Use(Operand::Copy(p2)),
+            span: sp(),
+        });
+        f.block_mut(b_else).set_term(Terminator::Return { value: Operand::copy_local(b), span: sp() });
+        m.add_function(f);
+    }
+
+    // 2. Sibling branches: neither dominates the other -> must emit 2 validations.
+    {
+        let mut f = Function::new("sibling_read", Type::I32, sp());
+        f.is_pub = true;
+        let flag = f.add_param("flag", Type::Bool, false, sp());
+        let s = f.add_param("s", slice_i32(false), false, sp());
+        let out = f.add_local("out", Type::I32, false, sp());
+        let b0 = f.add_block();
+        let b_then = f.add_block();
+        let b_else = f.add_block();
+        f.block_mut(b0).set_term(Terminator::Branch {
+            cond: Operand::copy_local(flag),
+            then_block: b_then,
+            else_block: b_else,
+            span: sp(),
+        });
+        let p0 = idx_slice(&mut f, b_then, s, false, 0);
+        f.block_mut(b_then).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p0)),
+            span: sp(),
+        });
+        f.block_mut(b_then).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        let p1 = idx_slice(&mut f, b_else, s, false, 1);
+        f.block_mut(b_else).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p1)),
+            span: sp(),
+        });
+        f.block_mut(b_else).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        m.add_function(f);
+    }
+
+    // 3. Header mutation via `*s = other` invalidates dedup -> must emit 2 validations.
+    {
+        let mut f = Function::new("mut_hdr_read", Type::I32, sp());
+        f.is_pub = true;
+        let s = f.add_param(
+            "s",
+            Type::Ref { mutable: true, inner: Box::new(slice_i32(false)) },
+            false,
+            sp(),
+        );
+        let other = f.add_param("other", slice_i32(false), false, sp());
+        let out = f.add_local("out", Type::I32, false, sp());
+        let b0 = f.add_block();
+        let p0 = idx_slice(&mut f, b0, s, true, 0);
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p0)),
+            span: sp(),
+        });
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place { local: s, projections: vec![slime_mir::Projection::Deref] },
+            rvalue: Rvalue::Use(Operand::copy_local(other)),
+            span: sp(),
+        });
+        let p1 = idx_slice(&mut f, b0, s, true, 0);
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p1)),
+            span: sp(),
+        });
+        f.block_mut(b0).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        m.add_function(f);
+    }
+
+    // 4. Escaping `&mut [i32]` into an Aggregate invalidates dedup.
+    {
+        let mut f = Function::new("esc_hdr_read", Type::I32, sp());
+        f.is_pub = true;
+        let s = f.add_param(
+            "s",
+            Type::Ref { mutable: true, inner: Box::new(slice_i32(false)) },
+            false,
+            sp(),
+        );
+        let box_ty = Type::Tuple(vec![Type::Ref {
+            mutable: true,
+            inner: Box::new(slice_i32(false)),
+        }]);
+        let holder = f.add_local("holder", box_ty, false, sp());
+        let out = f.add_local("out", Type::I32, false, sp());
+        let b0 = f.add_block();
+        let p0 = idx_slice(&mut f, b0, s, true, 0);
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p0)),
+            span: sp(),
+        });
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(holder),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Tuple,
+                operands: vec![Operand::copy_local(s)],
+            },
+            span: sp(),
+        });
+        let p1 = idx_slice(&mut f, b0, s, true, 0);
+        f.block_mut(b0).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: Rvalue::Use(Operand::Copy(p1)),
+            span: sp(),
+        });
+        f.block_mut(b0).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        m.add_function(f);
+    }
+
+    for target in [Target::Native, Target::Wasm32] {
+        let opts = CodegenOptions { target, opt_level: OptLevel::O3, ..Default::default() };
+        let emitted = emit_module(&m, &opts).expect("emit slice_dom");
+        let ir = &emitted.llvm_ir;
+        let body = |name: &str| {
+            let start = ir.find(&format!("@{name}(")).unwrap_or_else(|| panic!("missing {name}"));
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let dom = body("dom_read");
+        assert_eq!(dom.matches("\nslice_bad_").count(), 1, "{target:?} dom_read:\n{dom}");
+        assert_eq!(dom.matches("\nslice_oob_").count(), 3, "{target:?} dom_read:\n{dom}");
+
+        let sib = body("sibling_read");
+        assert_eq!(sib.matches("\nslice_bad_").count(), 2, "{target:?} sibling_read:\n{sib}");
+        assert_eq!(sib.matches("\nslice_oob_").count(), 2, "{target:?} sibling_read:\n{sib}");
+
+        let mh = body("mut_hdr_read");
+        assert_eq!(mh.matches("\nslice_bad_").count(), 2, "{target:?} mut_hdr_read:\n{mh}");
+
+        let esc = body("esc_hdr_read");
+        assert_eq!(esc.matches("\nslice_bad_").count(), 2, "{target:?} esc_hdr_read:\n{esc}");
+
+        let out = temp_out(if target == Target::Native { "slice_dom_nat" } else { "slice_dom_wasm" });
+        let res = match target {
+            Target::Native => compile_native(ir, &out, &opts, Some("int main(void){return 0;}")),
+            Target::Wasm32 => compile_wasm(ir, &out, &opts),
+        };
+        let _ = std::fs::remove_file(&out);
+        assert!(res.is_ok(), "compile failed for {target:?}: {res:?}");
+    }
+}
+
+#[test]
+fn slice_validation_untaken_branch_and_trap_priority_contract() {
+    let mut m = Module::new("slice_branch");
+
+    let mut add_cond = |name: &str, use_len: bool| {
+        let ret_ty = if use_len { Type::U32 } else { Type::I32 };
+        let mut f = Function::new(name, ret_ty, sp());
+        f.is_pub = true;
+        let flag = f.add_param("flag", Type::Bool, false, sp());
+        let s = f.add_param("s", slice_i32(false), false, sp());
+        let out = f.add_local("out", if use_len { Type::U32 } else { Type::I32 }, false, sp());
+        let b0 = f.add_block();
+        let b_then = f.add_block();
+        let b_else = f.add_block();
+        f.block_mut(b0).set_term(Terminator::Branch {
+            cond: Operand::copy_local(flag),
+            then_block: b_then,
+            else_block: b_else,
+            span: sp(),
+        });
+        let rv = if use_len {
+            Rvalue::Len(Place::local(s))
+        } else {
+            let p = idx_slice(&mut f, b_then, s, false, 0);
+            Rvalue::Use(Operand::Copy(p))
+        };
+        f.block_mut(b_then).push(Statement::Assign {
+            place: Place::local(out),
+            rvalue: rv,
+            span: sp(),
+        });
+        f.block_mut(b_then).set_term(Terminator::Return { value: Operand::copy_local(out), span: sp() });
+        f.block_mut(b_else).set_term(Terminator::Return {
+            value: Operand::Const(if use_len { ConstValue::U32(42) } else { ConstValue::I32(42) }),
+            span: sp(),
+        });
+        m.add_function(f);
+    };
+    add_cond("cond_read", false);
+    add_cond("cond_len", true);
+
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let emitted = emit_module(&m, &opts).expect("emit slice_branch");
+    let out = temp_out("slice_branch_nat");
+    let main_c = r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+extern int32_t cond_read(uint8_t flag, Slice s);
+extern uint32_t cond_len(uint8_t flag, Slice s);
+static int run_child(void (*fn)(void)) {
+    pid_t pid = fork();
+    if (pid == 0) { fn(); _Exit(0); }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static int32_t g_data[4] = { 17, 23, 31, 41 };
+static void t_null_oob(void) { Slice s = { 0, 5 }; (void)cond_read(1, s); }
+static void t_misalign(void) { Slice s = { (const int32_t *)((uintptr_t)g_data + 2), 1 }; (void)cond_read(1, s); }
+static void t_len_ovf(void) { Slice s = { g_data, (uint64_t)UINT32_MAX + 1 }; (void)cond_read(1, s); }
+static void t_ovf_over_align(void) { Slice s = { (const int32_t *)((uintptr_t)g_data + 2), (uint64_t)UINT32_MAX + 1 }; (void)cond_read(1, s); }
+static void t_ovf_over_null(void) { Slice s = { 0, (uint64_t)UINT32_MAX + 1 }; (void)cond_read(1, s); }
+static void t_wrap_over_align(void) { Slice s = { (const int32_t *)(UINTPTR_MAX - 1), 1 }; (void)cond_read(1, s); }
+static void t_empty_oob(void) { Slice s = { 0, 0 }; (void)cond_read(1, s); }
+int main(void) {
+    Slice bad_null = { 0, 5 };
+    Slice bad_mis = { (const int32_t *)((uintptr_t)g_data + 2), 1 };
+    Slice bad_ovf = { 0, (uint64_t)UINT32_MAX + 1 };
+    Slice empty_null = { 0, 0 };
+    Slice empty_mis = { (const int32_t *)((uintptr_t)g_data + 2), 0 };
+    Slice good = { g_data, 4 };
+    if (cond_read(0, bad_null) != 42) return 1;
+    if (cond_read(0, bad_mis) != 42) return 2;
+    if (cond_read(0, bad_ovf) != 42) return 3;
+    if (cond_len(0, bad_null) != 42) return 4;
+    if (cond_len(1, empty_null) != 0) return 5;
+    if (cond_len(1, empty_mis) != 0) return 6;
+    if (cond_read(1, good) != 17) return 7;
+    if (cond_len(1, good) != 4) return 8;
+    if (run_child(t_null_oob) != 103) return 11;
+    if (run_child(t_misalign) != 110) return 12;
+    if (run_child(t_len_ovf) != 101) return 13;
+    if (run_child(t_ovf_over_align) != 101) return 14;
+    if (run_child(t_ovf_over_null) != 101) return 15;
+    if (run_child(t_wrap_over_align) != 103) return 16;
+    if (run_child(t_empty_oob) != 103) return 17;
+    return 0;
+}
+"#;
+    compile_native(&emitted.llvm_ir, &out, &opts, Some(main_c)).expect("compile slice_branch");
+    let run = Command::new(&out).output().expect("run slice_branch");
+    let _ = std::fs::remove_file(&out);
+    assert!(
+        run.status.success(),
+        "slice_branch failed (exit {:?}): {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
