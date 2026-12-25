@@ -324,16 +324,16 @@ impl Function {
             .then_some(function)
     }
 
-    /// Relocate every source location in place after a byte-identical move.
-    /// Returns `false` if any embedded location falls outside `old`.
-    pub fn relocate_source_spans_in_place(&mut self, old: Span, new: Span) -> bool {
+    /// Return whether every embedded source location can be relocated from `old` to `new`
+    /// without mutating this function.
+    pub fn can_relocate_source_spans(&self, old: Span, new: Span) -> bool {
         if old.is_synthetic() || new.is_synthetic() || old.file != new.file {
             return false;
         }
-        let Some(old_len) = old.end.checked_sub(old.start) else {
-            return false;
-        };
-        let Some(new_len) = new.end.checked_sub(new.start) else {
+        let (Some(old_len), Some(new_len)) = (
+            old.end.checked_sub(old.start),
+            new.end.checked_sub(new.start),
+        ) else {
             return false;
         };
         if old_len != new_len {
@@ -342,52 +342,67 @@ impl Function {
         if old == new {
             return true;
         }
-        let shift = |span: &mut Span| -> bool {
+        let ok = |span: Span| -> bool {
             if span.is_synthetic() {
                 return true;
             }
             if span.file != old.file || span.start < old.start || span.end > old.end {
                 return false;
             }
-            let Some(start) = new.start.checked_add(span.start - old.start) else {
-                return false;
-            };
-            let Some(end) = new.start.checked_add(span.end - old.start) else {
-                return false;
-            };
-            *span = Span::new(new.file, start, end);
-            true
+            new.start.checked_add(span.start - old.start).is_some()
+                && new.start.checked_add(span.end - old.start).is_some()
         };
-        if !shift(&mut self.span) {
+        if !ok(self.span)
+            || !self.lexical_scopes.iter().all(|&s| ok(s))
+            || !self.locals.iter().all(|l| ok(l.span))
+        {
             return false;
         }
-        for span in &mut self.lexical_scopes {
-            if !shift(span) {
+        for block in &self.blocks {
+            if !block.stmts.iter().all(|s| ok(s.span())) {
                 return false;
             }
-        }
-        for local in &mut self.locals {
-            if !shift(&mut local.span) {
+            if !ok(block.terminator.span()) {
                 return false;
-            }
-        }
-        for block in &mut self.blocks {
-            for statement in &mut block.stmts {
-                if !shift(statement.span_mut()) {
-                    return false;
-                }
-            }
-            if let Some(span) = block.terminator.span_mut() {
-                if !shift(span) {
-                    return false;
-                }
             }
         }
         true
     }
 
-    /// Rekey every executable function reference after declaration-order IDs
-    /// change. The caller discards this copied body if any target is absent.
+    /// Relocate every source location in place after a byte-identical move.
+    /// Preflights all spans first so returning `false` leaves the function unmodified.
+    pub fn relocate_source_spans_in_place(&mut self, old: Span, new: Span) -> bool {
+        if !self.can_relocate_source_spans(old, new) {
+            return false;
+        }
+        if old == new {
+            return true;
+        }
+        let shift = |span: &mut Span| {
+            if !span.is_synthetic() {
+                let start = new.start + (span.start - old.start);
+                let end = new.start + (span.end - old.start);
+                *span = Span::new(new.file, start, end);
+            }
+        };
+        shift(&mut self.span);
+        for span in &mut self.lexical_scopes {
+            shift(span);
+        }
+        for local in &mut self.locals {
+            shift(&mut local.span);
+        }
+        for block in &mut self.blocks {
+            for statement in &mut block.stmts {
+                shift(statement.span_mut());
+            }
+            if let Some(span) = block.terminator.span_mut() {
+                shift(span);
+            }
+        }
+        true
+    }
+
     /// Verify every referenced [`FuncId`] satisfies `allowed`, without allocating a map.
     pub fn has_allowed_func_ids(&mut self, allowed: &[bool]) -> bool {
         self.visit_func_ids_mut(|id| {
@@ -400,6 +415,8 @@ impl Function {
         .is_some()
     }
 
+    /// Rekey every executable function reference after declaration-order IDs
+    /// change. The caller discards this copied body if any target is absent.
     pub fn remap_function_ids(
         &mut self,
         id: FuncId,
@@ -1145,5 +1162,36 @@ mod relocation_tests {
 
         function.locals[0].span = Span::new(3, 99, 100);
         assert!(function.relocated_source_spans(old, new).is_none());
+    }
+
+    #[test]
+    fn failed_relocation_leaves_function_spans_unmodified() {
+        let old = Span::new(3, 100, 150);
+        let new = Span::new(3, 200, 250);
+        let mut function = Function::new("f", Type::Unit, old);
+        function.lexical_scopes.push(Span::new(3, 110, 140));
+        function.add_local("x", Type::U32, false, Span::new(3, 112, 113));
+        let block = function.add_block();
+        function.block_mut(block).push(Statement::StorageLive {
+            local: LocalId(0),
+            span: Span::new(3, 113, 114),
+        });
+        function.block_mut(block).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::Unit),
+            span: Span::new(3, 90, 95),
+        });
+        let before = function.clone();
+        assert!(!function.relocate_source_spans_in_place(old, new));
+        assert_eq!(function.span, before.span);
+        assert_eq!(function.lexical_scopes, before.lexical_scopes);
+        assert_eq!(function.locals[0].span, before.locals[0].span);
+        assert_eq!(
+            function.blocks[0].stmts[0].span(),
+            before.blocks[0].stmts[0].span()
+        );
+        assert_eq!(
+            function.blocks[0].terminator.span(),
+            before.blocks[0].terminator.span()
+        );
     }
 }

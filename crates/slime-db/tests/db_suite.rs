@@ -647,3 +647,15 @@ fn consecutive_invalid_edits_cannot_relocate_hovers_from_an_unproven_revision() 
     assert_eq!(warm.file_index(updated.file).unwrap().hovers,
         cold.file_index(reference.file).unwrap().hovers);
 }
+
+#[test]
+fn renamed_test_removes_stale_rev_deps_and_affected_tests() {
+    let before = "fn helper() -> i32 { 1 }\ntest \"old_name\" { assert helper() == 1 }\n";
+    let renamed = "fn helper() -> i32 { 1 }\ntest \"new_name\" { assert helper() == 1 }\n";
+    let body_edit = "fn helper() -> i32 { 2 }\ntest \"new_name\" { assert helper() == 1 }\n";
+    let mut db = SlimeDb::new();
+    db.set_file("t.slime", before);
+    db.set_file("t.slime", renamed);
+    let rep = db.set_file("t.slime", body_edit);
+    assert_eq!(rep.affected_tests, vec!["new_name"]);
+}

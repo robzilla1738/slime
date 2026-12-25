@@ -304,7 +304,7 @@ pub fn lower_to_mir_in_place_same_bindings(
         let hfn = &hir.fns[&did];
         let header = ctx.build_fn_header(hir, hfn, fid);
         if !registered_function_contract_matches(&ctx.module.functions[fid.index()], &header) {
-            for (rfid, prev_fn) in saved_slots {
+            for (rfid, prev_fn) in saved_slots.into_iter().rev() {
                 ctx.module.functions[rfid.index()] = prev_fn;
             }
             ctx.module.functions.truncate(orig_len);
@@ -329,7 +329,7 @@ pub fn lower_to_mir_in_place_same_bindings(
                 &saved_slots.last().expect("pushed").1,
             );
         if broken {
-            for (rfid, prev_fn) in saved_slots {
+            for (rfid, prev_fn) in saved_slots.into_iter().rev() {
                 ctx.module.functions[rfid.index()] = prev_fn;
             }
             ctx.module.functions.truncate(orig_len);
@@ -337,24 +337,34 @@ pub fn lower_to_mir_in_place_same_bindings(
         }
     }
     if byte_delta != 0 {
-        for (idx, func) in ctx.module.functions.iter_mut().enumerate() {
+        let mut to_shift = Vec::new();
+        for (idx, func) in ctx.module.functions.iter().enumerate() {
             if fids.iter().any(|&(_, fid)| fid.index() == idx) {
                 continue;
             }
             if func.span.start >= edit_old_range.end {
                 let s = i64::from(func.span.start) + byte_delta;
                 let e = i64::from(func.span.end) + byte_delta;
-                if s >= 0 && e >= s && e <= i64::from(u32::MAX) {
-                    let old_sp = func.span;
-                    let new_sp = MirSpan::new(old_sp.file, s as u32, e as u32);
-                    if !func.relocate_source_spans_in_place(old_sp, new_sp) {
-                        for (rfid, prev_fn) in saved_slots {
-                            ctx.module.functions[rfid.index()] = prev_fn;
-                        }
-                        return InPlaceMirOutcome::Fallback(ctx.module);
+                let old_sp = func.span;
+                let ok = s >= 0
+                    && e >= s
+                    && e <= i64::from(u32::MAX)
+                    && func.can_relocate_source_spans(
+                        old_sp,
+                        MirSpan::new(old_sp.file, s as u32, e as u32),
+                    );
+                if !ok {
+                    for (rfid, prev_fn) in saved_slots.into_iter().rev() {
+                        ctx.module.functions[rfid.index()] = prev_fn;
                     }
+                    return InPlaceMirOutcome::Fallback(ctx.module);
                 }
+                to_shift.push((idx, old_sp, MirSpan::new(old_sp.file, s as u32, e as u32)));
             }
+        }
+        for (idx, old_sp, new_sp) in to_shift {
+            let shifted = ctx.module.functions[idx].relocate_source_spans_in_place(old_sp, new_sp);
+            debug_assert!(shifted, "preflighted span relocation");
         }
     }
     let reused: Vec<FuncId> = (0..fn_index.def_to_func.len())
@@ -6456,5 +6466,69 @@ fn expr_uses_host_replay(expr: &HirExpr) -> bool {
                 || else_branch.as_deref().is_some_and(expr_uses_host_replay)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod same_bindings_tests {
+    use super::*;
+    use slime_check::{check_module_for_target, PointerWidth};
+    use slime_diagnostics::FileId;
+    use slime_hir::{lower_module, ModuleId};
+    use slime_syntax::parse;
+
+    #[test]
+    fn in_place_fallback_does_not_shift_earlier_suffix_functions() {
+        let src = "fn first() -> i32 { 1 }\nfn mid() -> i32 { 2 }\nfn last() -> i32 { 3 }\n";
+        let edited = "fn first() -> i32 { 100 }\nfn mid() -> i32 { 2 }\nfn last() -> i32 { 3 }\n";
+        let p0 = parse(FileId(0), src);
+        let h0 = lower_module(ModuleId(0), &p0.module);
+        let c0 = check_module_for_target(&h0, PointerWidth::W64);
+        let (mut m0, _) = lower_to_mir_reusing_owned("m", &h0, &c0, BuildProfile::Dev, None)
+            .expect("initial lower");
+        let fn_idx =
+            build_mir_fn_index(&h0, &c0.shader_only, has_unique_fn_keys(&h0)).expect("fn index");
+        // Corrupt a location inside the second suffix function (`last`).
+        let last_idx = m0
+            .functions
+            .iter()
+            .position(|f| f.name == "last")
+            .expect("last");
+        let mid_idx = m0
+            .functions
+            .iter()
+            .position(|f| f.name == "mid")
+            .expect("mid");
+        let first_old_span = h0
+            .fns
+            .values()
+            .find(|f| f.name == "first")
+            .expect("first")
+            .span;
+        let first_id = h0
+            .fns
+            .values()
+            .find(|f| f.name == "first")
+            .expect("first")
+            .def_id;
+        let mid_before = m0.functions[mid_idx].span;
+        m0.functions[last_idx].add_local("bad", Type::I32, false, MirSpan::new(0, 0, 1));
+
+        let p1 = parse(FileId(0), edited);
+        let h1 = lower_module(ModuleId(0), &p1.module);
+        let c1 = check_module_for_target(&h1, PointerWidth::W64);
+        let same = MirSameBindings {
+            previous: m0,
+            definitions: &BTreeSet::new(),
+            edit_old_range: first_old_span.start..first_old_span.end,
+            byte_delta: 2,
+            unique_names: true,
+        };
+        let InPlaceMirOutcome::Fallback(returned) =
+            lower_to_mir_in_place_same_bindings("m", &h1, &c1, same, &fn_idx, &[first_id])
+        else {
+            panic!("expected fallback when later suffix function fails relocation preflight");
+        };
+        assert_eq!(returned.functions[mid_idx].span, mid_before);
     }
 }

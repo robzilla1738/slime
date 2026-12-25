@@ -330,12 +330,12 @@ impl SlimeDb {
                     match *item {
                         slime_hir::HirItem::Fn(id) => {
                             if let Some(f) = old.hir.fns.get(&id) {
-                                items.push((id, f.span, Some(fn_key(&old.hir, f))));
+                                items.push((id, f.span, fn_key(&old.hir, f), true));
                             }
                         }
                         slime_hir::HirItem::Test(idx) => {
                             if let Some(t) = old.hir.tests.get(idx) {
-                                items.push((t.def_id, t.span, None));
+                                items.push((t.def_id, t.span, format!("test:{}", t.name), false));
                             }
                         }
                         _ => {}
@@ -402,7 +402,7 @@ impl SlimeDb {
                             fp_diff.is_some(),
                             edit_old_items
                                 .as_deref()
-                                .is_some_and(|items| items.iter().all(|(_, _, k)| k.is_some())),
+                                .is_some_and(|items| items.iter().all(|(_, _, _, is_fn)| *is_fn)),
                             old_check_sigs.as_mut(),
                         ) {
                             let rechecked_ids: Vec<DefId> = hir
@@ -498,7 +498,7 @@ impl SlimeDb {
                             };
                             let only_fns = edit_old_items
                                 .as_deref()
-                                .is_some_and(|items| items.iter().all(|(_, _, k)| k.is_some()));
+                                .is_some_and(|items| items.iter().all(|(_, _, _, is_fn)| *is_fn));
                             if only_fns {
                                 if let Some(fn_idx) = old_mir_fn_index.as_deref() {
                                     match slime_lower::lower_to_mir_in_place_same_bindings(
@@ -631,12 +631,10 @@ impl SlimeDb {
                         let mut excluded_old_spans =
                             Vec::with_capacity(old_items.len() + hir.tests.len() + 2);
                         let mut removed_fn_keys = Vec::with_capacity(old_items.len() + 2);
-                        for (did, sp, maybe_key) in old_items {
+                        for (did, sp, key, _) in old_items {
                             edited_ids.insert(*did);
                             excluded_old_spans.push(*sp);
-                            if let Some(k) = maybe_key {
-                                removed_fn_keys.push(k.clone());
-                            }
+                            removed_fn_keys.push(key.clone());
                         }
                         for t in &hir.tests {
                             if !edited_ids.contains(&t.def_id) {

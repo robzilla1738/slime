@@ -269,7 +269,7 @@ pub fn check_module_same_bindings_owned(
         .iter()
         .map(|&(s, e)| e.saturating_sub(s))
         .sum();
-    if hir_delta == 0 && direct_count <= 512 {
+    if !old_rechecked_ranges.is_empty() && hir_delta == 0 && direct_count <= 512 {
         for &(s, e) in old_rechecked_ranges {
             for id in s..e {
                 let hid = HirId(id);
@@ -5321,5 +5321,59 @@ fn collect_expr_free_locals(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod same_bindings_tests {
+    use super::*;
+    use slime_diagnostics::FileId;
+    use slime_hir::{lower_module, ModuleId};
+    use slime_syntax::parse;
+
+    #[test]
+    fn empty_rechecked_ranges_still_clears_stale_entries_at_zero_hir_delta() {
+        let before = "fn id<T>(x: T) -> T { x }\nfn caller(x: i32) -> i32 { id(x) }\n";
+        let after = "fn id<T>(x: T) -> T { x }\nfn caller(x: i32) -> i32 { x + 0 }\n";
+        let p0 = parse(FileId(0), before);
+        let h0 = lower_module(ModuleId(0), &p0.module);
+        let c0 = check_module_for_target(&h0, PointerWidth::W64);
+        assert!(!c0.call_type_args.is_empty());
+        let mut sigs = build_sig_cache(&h0, PointerWidth::W64);
+
+        let p1 = parse(FileId(0), after);
+        let h1 = lower_module(ModuleId(0), &p1.module);
+        let cold = check_module_for_target(&h1, PointerWidth::W64);
+        assert!(cold.call_type_args.is_empty());
+
+        let id_fn = h1.fns.values().find(|f| f.name == "id").expect("id fn");
+        let caller_fn = h1
+            .fns
+            .values()
+            .find(|f| f.name == "caller")
+            .expect("caller fn");
+        let id_old = h0
+            .fns
+            .values()
+            .find(|f| f.name == "id")
+            .expect("old id")
+            .node_ids
+            .clone();
+        let reusable = vec![(id_fn.def_id, id_old, id_fn.node_ids.clone())];
+        let OwnedCheckOutcome::Clean(warm) = check_module_same_bindings_owned(
+            &h1,
+            c0,
+            &mut sigs,
+            &[caller_fn.def_id],
+            &[caller_fn.def_id],
+            false,
+            &reusable,
+            &[],
+            0,
+        ) else {
+            panic!("expected clean incremental check");
+        };
+        assert_eq!(warm.call_type_args, cold.call_type_args);
+        assert_eq!(warm.expr_types, cold.expr_types);
     }
 }
