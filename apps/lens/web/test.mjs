@@ -78,6 +78,18 @@ if(process.argv.includes("--browser")){
       await p.setInputFiles("#file",fixtures+"edge_cases.jsonl");
       await p.click("#issue");
       assert.match(await p.innerText("#issues"),/Line 6 · byte 306 · Invalid UTF-8/);
+      await p.setInputFiles("#file",{name:"empty.jsonl",mimeType:"application/x-ndjson",buffer:Buffer.alloc(0)});
+      await p.getByText("0 of 0 events").waitFor();
+      await p.waitForSelector("#empty");
+      assert.equal(await p.locator("#bars button").count(),1);
+      assert.match(await p.locator("#bars button").getAttribute("aria-label"),/0 events$/);
+      assert.equal(await p.innerText("#hint"),"No valid timestamps");
+      assert(!/1970/.test(await p.innerText("#range")));
+      await p.focus("#open");
+      await p.keyboard.press("Tab");
+      assert.equal(await p.locator(":focus").getAttribute("id"),"save");
+      const [empty]=await Promise.all([p.waitForEvent("download"),p.keyboard.press("Enter")]);
+      assert.equal(readFileSync(await empty.path()).length,0);
       assert.deepEqual(errors,[]);
       await p.close();
     }

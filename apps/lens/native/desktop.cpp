@@ -193,12 +193,13 @@ class Desktop {
         gtk_adjustment_configure(scroll_, first_, 0, std::max<U64>(total, page_size), 1, page_size,
                                  page_size);
         gtk_widget_set_sensitive(copy_, total > 0);
-        gtk_widget_set_sensitive(export_, total > 0);
+        gtk_widget_set_sensitive(export_, ready());
         gtk_widget_set_sensitive(issue_, ready() && store_->invalid);
         gtk_widget_set_visible(issue_, ready() && store_->invalid);
-        if (!ready())
+        if (!ready()) {
             text(summary_, idle_ ? "Reading records…" : "Open or drop a JSON Lines file to start");
-        else {
+            atk_object_set_description(gtk_widget_get_accessible(chart_), "");
+        } else {
             text(summary_, to_string(total) + " matching  /  " + to_string(store_->valid) + " valid");
             text(status_, total ? "Rows " + to_string(first_ + 1) + "–" +
                                       to_string(first_ + views_.size()) + " of " + to_string(total)
@@ -218,13 +219,19 @@ class Desktop {
         store_->query(f, spike_);
         first_ = cursor_ = 0;
         const auto &chart = store_->chart;
-        std::string caption = to_string(chart.width) + " ms bins";
+        std::string caption = store_->valid ? to_string(chart.width) + " ms bins" : "No valid timestamps";
         if (spike_) {
             auto start = lens_bin_window_start(chart.origin, chart.width, *spike_);
             auto end = lens_bin_window_end(chart.origin, chart.width, *spike_);
             caption = to_string(start) + " – " + to_string(end) + " ms";
         }
         text(range_, caption);
+        std::string counts = "Records per bin, earliest first. ";
+        for (U32 i = 0; i < chart.count; ++i) {
+            if (i) counts += ", ";
+            counts += to_string(chart.bins[i]);
+        }
+        atk_object_set_description(gtk_widget_get_accessible(chart_), counts.c_str());
         render();
     }
 
@@ -310,7 +317,7 @@ class Desktop {
     }
 
     void choose(bool write) {
-        if (write && (!ready() || !store_->matched)) return;
+        if (write && !ready()) return;
         auto *dialog = gtk_file_chooser_dialog_new(
             write ? "Export records" : "Open JSON Lines", GTK_WINDOW(window_),
             write ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN, "Cancel",
@@ -405,7 +412,7 @@ class Desktop {
             return true;
         }
         if (entry || !ready()) return false;
-        if ((k == GDK_KEY_Left || k == GDK_KEY_Right) && store_->chart.count) {
+        if ((k == GDK_KEY_Left || k == GDK_KEY_Right) && store_->valid) {
             auto n = store_->chart.count;
             if (k == GDK_KEY_Right)
                 spike_ = spike_ ? (*spike_ + 1) % n : 0;
@@ -464,7 +471,7 @@ class Desktop {
                          this);
         g_signal_connect(chart_, "button-press-event",
                          G_CALLBACK(+[](GtkWidget *w, GdkEventButton *e, Desktop *s) -> gboolean {
-                             if (!s->ready()) return FALSE;
+                             if (!s->ready() || !s->store_->valid) return FALSE;
                              auto i =
                                  U32(e->x * s->store_->chart.count / gtk_widget_get_allocated_width(w));
                              if (i >= s->store_->chart.count) return FALSE;
@@ -480,7 +487,7 @@ class Desktop {
         g_signal_connect(chart_, "query-tooltip",
                          G_CALLBACK(+[](GtkWidget *w, int x, int, gboolean keyboard, GtkTooltip *tip,
                                         Desktop *s) -> gboolean {
-                             if (!s->ready()) return FALSE;
+                             if (!s->ready() || !s->store_->valid) return FALSE;
                              auto &chart = s->store_->chart;
                              U32 i = keyboard ? s->spike_.value_or(0)
                                               : U32(x * chart.count / gtk_widget_get_allocated_width(w));

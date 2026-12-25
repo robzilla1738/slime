@@ -88,22 +88,24 @@ async function query() {
   selected = null;
   active = 0;
   const peak = Math.max(1,...bins);
-  const hint = spike < 0 ? "Select a bar to filter" : time(starts[spike])+" – "+time(ends[spike])+" · Click again to clear";
+  const hint = !total ? "No valid timestamps" : spike < 0 ? "Select a bar to filter" : time(starts[spike])+" – "+time(ends[spike])+" · Click again to clear";
   $("hint").textContent = hint;
   $("bars").replaceChildren(...bins.map((n,i)=>{
     const bar = document.createElement("button");
     bar.style.setProperty("--bar",100*n/peak+"%");
     bar.setAttribute("aria-pressed",String(spike===i));
-    bar.title = time(starts[i],true)+" · "+n+" events";
+    bar.disabled = !total;
+    bar.title = total ? time(starts[i],true)+" · "+n+" events" : "0 events";
     bar.setAttribute("aria-label",bar.title);
     bar.onmouseenter = bar.onfocus = () => $("hint").textContent = bar.title;
     bar.onmouseleave = bar.onblur = () => $("hint").textContent = hint;
     bar.onclick = () => { spike = spike===i ? -1 : i; query().catch(fail); };
     return bar;
   }));
-  $("range").replaceChildren(text("span",time(starts[0],true)),text("span",time(ends.at(-1),true)));
+  $("range").replaceChildren(text("span",total ? time(starts[0],true) : "0 events"),
+    text("span",total ? time(ends.at(-1),true) : ""));
   $("matches").textContent = matches.toLocaleString()+" of "+total.toLocaleString()+" events";
-  $("save").disabled = !matches;
+  $("save").disabled = false;
   $("empty").hidden = !!matches;
   viewport.scrollTop = 0;
   $("spacer").style.height = Math.min(16000000,height*matches)+"px";
@@ -196,7 +198,7 @@ $("save").onclick = async () => {
     link.click();
     setTimeout(()=>URL.revokeObjectURL(link.href),30000);
   } catch(e) { fail(e); }
-  finally {if (current===version) $("save").disabled = !matches;}
+  finally {if (current===version) $("save").disabled = false;}
 };
 
 mountHistogram($("bars"),assets.wgsl).catch(error=>console.warn("Histogram uses CSS",error.message));

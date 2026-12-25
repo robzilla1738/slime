@@ -35,7 +35,8 @@ struct Chart {
     std::array<U64, 48> bins{};
 
     void prepare() {
-        if (origin > last) return;
+        // An empty input has one empty time bin starting at zero on both platforms.
+        if (origin > last) origin = 0;
         width = std::max<U64>(1000, (last - origin) / 48 + 1);
         count = (last - origin) / width + 1;
     }

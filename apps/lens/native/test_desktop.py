@@ -72,29 +72,37 @@ def run(path, check):
             child.wait(timeout=10)
 
 
+def export(window, name):
+    key("ctrl+e")
+    focus("Export records")
+    time.sleep(.4)
+    key("ctrl+l", "ctrl+a")
+    dest = root / name
+    x("type", str(dest))
+    key("Return")
+    wait_for(dest.exists)
+    x("windowfocus", "--sync", window)
+    return dest.read_bytes()
+
+
 def sample(window):
     screenshot(window, "sample")
     assert copy() == lines[0]
     key(*(["Right"] * 6))
     assert copy() == lines[6]
     screenshot(window, "spike")
-    key("ctrl+e")
-    focus("Export records")
-    time.sleep(.4)
-    key("ctrl+l", "ctrl+a")
-    dest = root / "export.jsonl"
-    x("type", str(dest))
-    key("Return")
-    wait_for(dest.exists)
     expected = [line for line in lines if 1700000005000 <= json.loads(line)["ts_ms"] < 1700000006000]
-    assert dest.read_bytes() == b"".join(line + b"\n" for line in expected)
-    x("windowfocus", "--sync", window)
+    assert export(window, "export.jsonl") == b"".join(line + b"\n" for line in expected)
     key("Escape", "ctrl+f")
     x("type", "storage")
     time.sleep(.3)
     x("mousemove", "--window", window, 205, 92, "click", 1)
     assert copy() == lines[6]  # WARN disabled
     screenshot(window, "filtered")
+    key("ctrl+f", "ctrl+a")
+    x("type", "nonexistent-component")
+    time.sleep(.3)
+    assert export(window, "no-matches.jsonl") == b""
 
 
 def large(window):
