@@ -334,39 +334,39 @@ fn size_why_excludes_unused_dependency_and_names_used_first_path() {
     let used_dir = dir.join("used_dep");
     let unused_dir = dir.join("unused_dep");
     let app_dir = dir.join("app");
-    fs::create_dir_all(used_dir.join("src")).unwrap();
-    fs::create_dir_all(unused_dir.join("src")).unwrap();
-    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(used_dir.join("src")).expect("create used_dep/src");
+    fs::create_dir_all(unused_dir.join("src")).expect("create unused_dep/src");
+    fs::create_dir_all(app_dir.join("src")).expect("create app/src");
     fs::write(
         used_dir.join("slime.toml"),
         "[package]\nname = \"used_dep\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
     )
-    .unwrap();
+    .expect("write used_dep manifest");
     fs::write(
         used_dir.join("src/lib.slime"),
         "pub fn used_helper(n: u32) -> u32 {\n    if n < 2u32 { n } else { used_helper(n - 1u32).wrapping_add(used_helper(n - 2u32)) }\n}\n",
     )
-    .unwrap();
+    .expect("write used_dep source");
     fs::write(
         unused_dir.join("slime.toml"),
         "[package]\nname = \"unused_dep\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
     )
-    .unwrap();
+    .expect("write unused_dep manifest");
     fs::write(
         unused_dir.join("src/lib.slime"),
         "pub fn heavy_unused(n: u32) -> u32 {\n    let mut acc = n\n    let mut i = 0u32\n    while i < 16u32 {\n        acc = acc.wrapping_mul(1103515245u32).wrapping_add(12345u32)\n        i = i + 1u32\n    }\n    acc\n}\n",
     )
-    .unwrap();
+    .expect("write unused_dep source");
     fs::write(
         app_dir.join("slime.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nused_dep = { path = \"../used_dep\" }\nunused_dep = { path = \"../unused_dep\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
     )
-    .unwrap();
+    .expect("write app manifest");
     fs::write(
         app_dir.join("src/lib.slime"),
         "use used_dep.{used_helper}\n@export\npub fn compute(n: u32) -> u32 { used_helper(n) }\n",
     )
-    .unwrap();
+    .expect("write app source");
 
     let out = dir.join("out");
     let app_str = app_dir.to_str().expect("UTF-8 app path");

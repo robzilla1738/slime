@@ -294,6 +294,12 @@ impl FileIndex {
                 for e in old.enums.values() {
                     remove_edges(&format!("enum:{}", e.name));
                 }
+                for t in old.traits.values() {
+                    remove_edges(&format!("trait:{}", t.name));
+                }
+                for ta in old.type_aliases.values() {
+                    remove_edges(&format!("type:{}", ta.name));
+                }
                 for c in old.consts.values() {
                     remove_edges(&format!("const:{}", c.name));
                 }

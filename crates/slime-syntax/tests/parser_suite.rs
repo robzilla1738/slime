@@ -343,7 +343,7 @@ fn token_soup_fuzz_2500_inputs_terminates_without_panicking() {
 fn reserved_words_are_located_at_the_binding() {
     let repro = include_str!("../../../apps/apex_vela/notes/repros/reserved_needs.slime");
     for (source, word, offset) in [
-        (repro, "needs", repro.find("let needs").unwrap() + 4),
+        (repro, "needs", repro.find("let needs").expect("repro binding") + 4),
         ("fn f(mut where: i32) {}", "where", "fn f(mut ".len()),
     ] {
         let parsed = parse(FileId(0), source);

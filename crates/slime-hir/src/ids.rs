@@ -101,22 +101,6 @@ impl Hasher {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Hasher;
-
-    #[test]
-    fn integer_fingerprints_match_the_little_endian_byte_stream() {
-        let mut integers = Hasher::new();
-        let mut bytes = Hasher::new();
-        for value in (0u64..=256).chain([u32::MAX as u64, 1 << 63, u64::MAX]) {
-            integers.write_u64(value);
-            bytes.write_bytes(&value.to_le_bytes());
-            assert_eq!(integers.clone().finish(), bytes.clone().finish());
-        }
-    }
-}
-
 // Derived enum hashes include both discriminants and payloads. Normalize
 // pointer-sized discriminants to the fixed-width definition hash encoding.
 impl std::hash::Hasher for Hasher {
@@ -138,5 +122,21 @@ impl std::hash::Hasher for Hasher {
 
     fn write_u64(&mut self, value: u64) {
         Hasher::write_u64(self, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Hasher;
+
+    #[test]
+    fn integer_fingerprints_match_the_little_endian_byte_stream() {
+        let mut integers = Hasher::new();
+        let mut bytes = Hasher::new();
+        for value in (0u64..=256).chain([u32::MAX as u64, 1 << 63, u64::MAX]) {
+            integers.write_u64(value);
+            bytes.write_bytes(&value.to_le_bytes());
+            assert_eq!(integers.clone().finish(), bytes.clone().finish());
+        }
     }
 }

@@ -158,7 +158,7 @@ pub fn bind(
             });
         }
         for (i, name, ty, mutable, place, span) in borrowed_args {
-            let borrowed = wrapper.add_local(&format!("{name}_view"), ty, true, span);
+            let borrowed = wrapper.add_local(format!("{name}_view"), ty, true, span);
             borrows.push(Statement::Assign {
                 place: Place::local(borrowed),
                 rvalue: slime_mir::Rvalue::Borrow { mutable, place },

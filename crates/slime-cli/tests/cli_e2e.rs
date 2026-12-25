@@ -40,38 +40,38 @@ fn run_slime(args: &[&str], cwd: Option<&Path>) -> std::process::Output {
 fn c_header_name_error_is_located_before_artifacts() {
     let tmp = unique_tmp("c_reserved_name");
     let source = tmp.join("bad.slime");
-    fs::write(&source, "pub fn double() -> u32 { 3u32 }\n").unwrap();
+    fs::write(&source, "pub fn double() -> u32 { 3u32 }\n").expect("write bad.slime");
     let out = tmp.join("out");
     let result = run_slime(&[
-        "build", source.to_str().unwrap(), "--lib", "--target", "c",
-        "--emit-iface", "--out", out.to_str().unwrap(),
+        "build", source.to_str().expect("utf8 source"), "--lib", "--target", "c",
+        "--emit-iface", "--out", out.to_str().expect("utf8 out"),
     ], None);
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("bad.slime:1:1:"), "{stderr}");
     assert!(stderr.contains("reserved export symbol"), "{stderr}");
-    assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(out).expect("read out dir").count(), 0);
 
     let package = tmp.join("package");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(package.join("slime.toml"), "[package]\nname = \"badpkg\"\nversion = \"0.1.0\"\n").unwrap();
-    fs::write(package.join("lib.slime"), "pub fn double() -> u32 { 3u32 }\n").unwrap();
+    fs::create_dir_all(&package).expect("create package dir");
+    fs::write(package.join("slime.toml"), "[package]\nname = \"badpkg\"\nversion = \"0.1.0\"\n").expect("write slime.toml");
+    fs::write(package.join("lib.slime"), "pub fn double() -> u32 { 3u32 }\n").expect("write lib.slime");
     let pkg_out = tmp.join("pkg_out");
     let result = run_slime(&[
-        "build", package.to_str().unwrap(), "--lib", "--target", "c",
-        "--emit-iface", "--out", pkg_out.to_str().unwrap(),
+        "build", package.to_str().expect("utf8 package"), "--lib", "--target", "c",
+        "--emit-iface", "--out", pkg_out.to_str().expect("utf8 pkg_out"),
     ], None);
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("lib.slime:1:1:"), "{stderr}");
-    assert_eq!(fs::read_dir(pkg_out).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(pkg_out).expect("read pkg_out dir").count(), 0);
 
     let collision = tmp.join("collision.slime");
-    fs::write(&collision, "@copy pub enum State { Idle, Busy(u32) }\n@copy pub struct StateTag { pub value: u32 }\n@export pub fn read(e: State, t: StateTag) -> u32 { t.value }\n").unwrap();
+    fs::write(&collision, "@copy pub enum State { Idle, Busy(u32) }\n@copy pub struct StateTag { pub value: u32 }\n@export pub fn read(e: State, t: StateTag) -> u32 { t.value }\n").expect("write collision.slime");
     let collision_out = tmp.join("collision_out");
     let result = run_slime(&[
-        "build", collision.to_str().unwrap(), "--lib", "--target", "c",
-        "--out", collision_out.to_str().unwrap(),
+        "build", collision.to_str().expect("utf8 collision"), "--lib", "--target", "c",
+        "--out", collision_out.to_str().expect("utf8 collision_out"),
     ], None);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let stderr = String::from_utf8_lossy(&result.stderr);

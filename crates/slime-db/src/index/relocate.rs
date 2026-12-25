@@ -70,13 +70,24 @@ impl PrevIndexSnapshot {
         let mut const_starts: Vec<u32> = old.consts.values().map(|c| c.span.start).collect();
         const_starts.sort_unstable();
         let mut non_fn_keys = Vec::with_capacity(
-            old.structs.len() + old.enums.len() + old.consts.len() + old.tests.len(),
+            old.structs.len()
+                + old.enums.len()
+                + old.traits.len()
+                + old.type_aliases.len()
+                + old.consts.len()
+                + old.tests.len(),
         );
         for s in old.structs.values() {
             non_fn_keys.push(format!("struct:{}", s.name));
         }
         for e in old.enums.values() {
             non_fn_keys.push(format!("enum:{}", e.name));
+        }
+        for t in old.traits.values() {
+            non_fn_keys.push(format!("trait:{}", t.name));
+        }
+        for ta in old.type_aliases.values() {
+            non_fn_keys.push(format!("type:{}", ta.name));
         }
         for c in old.consts.values() {
             non_fn_keys.push(format!("const:{}", c.name));
