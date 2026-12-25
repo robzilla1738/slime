@@ -369,3 +369,126 @@ fn linear_negative_corpus_400_mutations() {
         assert_err_code(&name, &src, expected_code);
     }
 }
+
+#[test]
+fn verifier_regression_cases() {
+    let assert_err_msg = |name: &str, src: &str, needle: &str| {
+        let diags = check_src(src);
+        assert!(
+            diags.iter().any(|d| d.code.map(|c| c.as_str()) == Some("E_LINEAR_UNCONSUMED")
+                && d.message.contains(needle)),
+            "case `{name}` expected E_LINEAR_UNCONSUMED containing `{needle}`, got:\n{diags:#?}\nsource:\n{src}"
+        );
+    };
+
+    // 1. Non-`take` linear closure parameter cannot be consumed.
+    assert_err_msg(
+        "closure_borrowed_linear_param",
+        &format!(
+            "{TX_PRELUDE}\nfn f() -> i64 {{ let c = |tx: Tx| tx.commit_or_zero(); let t = make_tx(1); let r = c(t); let _ = t.rollback(); r }}\n"
+        ),
+        "borrowed `@linear` parameter",
+    );
+
+    // 2. Nested closure cannot capture an outer `@linear` local.
+    assert_err_msg(
+        "nested_closure_captures_outer_local",
+        &format!(
+            "{TX_PRELUDE}\nfn f() -> i64 {{ let tx = make_tx(1); let g = |a: i64| {{ let h = |b: i64| tx.commit_or_zero() + a + b; h(1) }}; g(2) }}\n"
+        ),
+        "closure cannot capture",
+    );
+
+    // 3. Closure cannot capture an enclosing borrowed `@linear` parameter.
+    assert_err_msg(
+        "closure_captures_outer_borrowed_param",
+        &format!(
+            "{TX_PRELUDE}\nfn f(tx: Tx) -> i64 {{ let g = |a: i64| tx.peek_id() + a; g(1) }}\n"
+        ),
+        "closure cannot capture",
+    );
+
+    // 4. Loop fixed-point converges across 4 chained outer `@linear` locals without duplicate errors.
+    let chained_loop = format!(
+        "{TX_PRELUDE}\n\
+        fn f(n: i64) -> i64 {{\n\
+            let mut a = make_tx(1);\n\
+            let mut b = make_tx(2);\n\
+            let mut c = make_tx(3);\n\
+            let mut d = make_tx(4);\n\
+            let mut i = 0;\n\
+            loop {{\n\
+                if i == 0 {{ let _ = a.commit_or_zero(); }}\n\
+                if i == 1 {{ let _ = b.commit_or_zero(); }}\n\
+                if i == 2 {{ let _ = c.commit_or_zero(); }}\n\
+                if i == 3 {{ let _ = d.commit_or_zero(); }}\n\
+                if i >= n {{ break }}\n\
+                i = i + 1;\n\
+            }}\n\
+            0\n\
+        }}\n"
+    );
+    let loop_diags: Vec<_> = check_src(&chained_loop)
+        .into_iter()
+        .filter(|d| d.code.map(|c| c.as_str()) == Some("E_LINEAR_UNCONSUMED"))
+        .collect();
+    assert!(!loop_diags.is_empty(), "expected E_LINEAR_UNCONSUMED on chained loop");
+    let unique_spans: std::collections::HashSet<_> = loop_diags
+        .iter()
+        .map(|d| (d.primary_span(), d.message.clone()))
+        .collect();
+    assert_eq!(loop_diags.len(), unique_spans.len(), "duplicate loop diagnostics: {loop_diags:#?}");
+
+    // 5. Discarded `@linear` temporaries in Unary/Binary/Assert/Index/Call.
+    for (name, body, needle) in [
+        ("unary_discard", "fn f() { let _ = !make_tx(1); }", "unary operand"),
+        ("binary_discard", "fn f() { let _ = make_tx(1) + 1; }", "binary operand"),
+        ("assert_discard", "fn f() { assert make_tx(1); }", "`assert` condition"),
+        ("index_discard", "fn f(xs: [i64; 2]) { let _ = xs[make_tx(1)]; }", "index expression"),
+        ("call_callee_discard", "fn f() { let _ = (make_tx(1))(0); }", "callee expression"),
+    ] {
+        assert_err_msg(name, &format!("{TX_PRELUDE}\n{body}\n"), needle);
+    }
+
+    // 6. Container `retain_id_mut` and `set` over `@linear` table/columns elements are rejected.
+    assert_err_msg(
+        "table_retain_id_mut_drops_linear",
+        &format!(
+            "{TX_PRELUDE}\nfn f(mut t: table<Tx>) {{ t.retain_id_mut(|_id, _tx| false); }}\n"
+        ),
+        "may drop `@linear` elements",
+    );
+    assert_err_msg(
+        "columns_set_drops_linear",
+        &format!(
+            "{TX_PRELUDE}\nfn f(mut c: columns<Tx>) {{ c.set(0, make_tx(1)); }}\n"
+        ),
+        "may drop `@linear` elements",
+    );
+
+    // 7. 17-field tuple enum variant consumes all 17 `@linear` payloads cleanly (no 16-field cap).
+    let tys = (0..17).map(|_| "Tx").collect::<Vec<_>>().join(", ");
+    let args = (0..17)
+        .map(|i| format!("make_tx({i})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pats = (0..17)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let consumes = (0..17)
+        .map(|i| format!("t{i}.commit_or_zero()"))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    assert_ok(
+        "enum_variant_17_linear_fields",
+        &format!(
+            "{TX_PRELUDE}\n\
+            @linear enum Big {{ Many({tys}) }}\n\
+            fn f() -> i64 {{\n\
+                let b = Big.Many({args});\n\
+                match b {{ Big.Many({pats}) => {consumes} }}\n\
+            }}\n"
+        ),
+    );
+}
