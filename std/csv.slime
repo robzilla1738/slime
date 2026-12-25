@@ -591,3 +591,23 @@ test "CSV charges both CRLF bytes and reports the terminating field" {
     let Ok(n) = parse_csv_slice_events(data, cfg, mut out) else { assert false; return }
     assert n == 4usize && out[2].kind == 2u32 && out[2].field_or_count == 2u32
 }
+
+test "csv enforces field cap and splits bare CR records when enabled" {
+    let z = CsvSummaryEvent { kind: 0u32, record_idx: 0u64, field_or_count: 0u32, len: 0usize, hash: 0u64 }
+    let mut out = [z; 8]
+    let fcfg = CsvConfig { delimiter: 44u8, max_field_bytes: 2usize, max_record_bytes: 16usize, allow_bare_cr: false }
+    let Err(ferr) = parse_csv_slice_events([97u8, 98u8, 99u8], fcfg, mut out) else { assert false; return }
+    assert ferr.kind == .FieldTooLarge && ferr.offset == 2usize && ferr.field_idx == 0u32
+
+    // "a\r\rb" with allow_bare_cr=true -> Rec0("a"), Rec1(""), Rec2("b"), Done
+    let bcfg = CsvConfig { delimiter: 44u8, max_field_bytes: 16usize, max_record_bytes: 16usize, allow_bare_cr: true }
+    let Ok(m) = parse_csv_slice_events([97u8, 13u8, 13u8, 98u8], bcfg, mut out) else { assert false; return }
+    assert m == 7usize
+    assert out[0].kind == 1u32 && out[0].len == 1usize
+    assert out[1].kind == 2u32 && out[1].record_idx == 0u64
+    assert out[2].kind == 1u32 && out[2].len == 0usize
+    assert out[3].kind == 2u32 && out[3].record_idx == 1u64
+    assert out[4].kind == 1u32 && out[4].len == 1usize
+    assert out[5].kind == 2u32 && out[5].record_idx == 2u64
+    assert out[6].kind == 3u32
+}

@@ -68,7 +68,7 @@ if [[ "$(basename "$wasm_ld_bin")" != "wasm-ld" ]]; then
     probe=$(mktemp -d)
     trap 'rm -rf "$probe"' EXIT
     printf 'void _start(void) {}\n' >"$probe/p.c"
-    if ! "$clang_bin" --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry "$probe/p.c" -o "$probe/p.wasm" >/dev/null 2>&1; then
+    if ! "$clang_bin" --target=wasm32-unknown-unknown -nostdlib -Wl,--no-entry "$probe/p.c" -o "$probe/p.wasm" >/dev/null 2>&1 || [[ ! -s "$probe/p.wasm" ]]; then
         echo "Found $wasm_ld_bin, but clang cannot link wasm32 without unversioned wasm-ld on PATH. Install lld or symlink $wasm_ld_bin as wasm-ld." >&2
         exit 1
     fi

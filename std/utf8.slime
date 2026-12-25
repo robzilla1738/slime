@@ -605,7 +605,7 @@ pub fn escape_json_bytes(
 
 @no_alloc
 fn parse_hex4(src: [u8], pos: usize, lim: usize) -> Result<u32, EscapeError> {
-    if pos + 4usize > lim {
+    if pos > lim || lim - pos < 4usize {
         return Err(EscapeError { offset: pos, kind: .IncompleteEscape })
     }
     let d0 = parse_hex_digit(src[pos])

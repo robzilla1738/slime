@@ -529,3 +529,22 @@ test "ordered set, map, vector and string use the same first-occurrence order" {
     assert keys.remove(3u32)
     assert !keys.contains(3u32)
 }
+
+test "empty, single-element, and duplicate-key bounds for sort and binary search" {
+    let mut empty: [i32; 0] = []
+    sort_unstable(mut empty)
+    assert lower_bound(empty, 5) == 0usize
+    assert binary_search(empty, 5) == None
+
+    let mut one = [42]
+    sort_unstable(mut one)
+    assert binary_search(one, 42) == Some(0usize)
+    assert lower_bound(one, 43) == 1usize
+
+    let mut dups = [2, 2, 1, 2, 1, 3]
+    sort_unstable(mut dups)
+    assert binary_search(dups, 1) == Some(0usize)
+    assert binary_search(dups, 2) == Some(2usize)
+    assert lower_bound(dups, 3) == 5usize
+    assert binary_search(dups, 4) == None
+}

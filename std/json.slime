@@ -1290,3 +1290,45 @@ test "json chunk and slice summaries agree at every split and reject short outpu
     let Err(err) = parse_json_slice_events(data, config, mut short) else { assert false; return }
     match err.kind { .OutputTooSmall => {}, _ => { assert false } }
 }
+
+test "json rejects embedded newline, string overflow, and depth 65 while accepting depth 64 and scoped keys" {
+    let z = JsonSummaryEvent { kind: 0u32, aux: 0u32, len: 0usize, hash: 0u64 }
+    let mut events = [z; 16]
+    let config = JsonLimits.strict_default()
+
+    // Embedded unescaped LF inside string: "\"a\nb\""
+    let Err(nl) = parse_json_slice_events([34u8, 97u8, 10u8, 98u8, 34u8], config, mut events) else { assert false; return }
+    assert nl.kind == .UnescapedControlChar && nl.offset == 2usize
+
+    // StringTooLarge: max_string_bytes = 2 on "\"abc\""
+    let slim = JsonLimits { max_depth: 8u32, max_record_bytes: 32usize, max_string_bytes: 2usize, dup_key_policy: .Reject }
+    let Err(serr) = parse_json_slice_events([34u8, 97u8, 98u8, 99u8, 34u8], slim, mut events) else { assert false; return }
+    assert serr.kind == .StringTooLarge && serr.offset == 3usize
+
+    // Hard nesting cap: 64 nested arrays accepted, 65 rejected even if max_depth=100.
+    let mut deep64 = [91u8; 129]
+    deep64[64] = 48u8
+    for i in 65usize..129usize { deep64[i] = 93u8 }
+    let dlim = JsonLimits { max_depth: 100u32, max_record_bytes: 256usize, max_string_bytes: 16usize, dup_key_policy: .Reject }
+    let mut dev = [z; 132]
+    let Ok(dn) = parse_json_slice_events(deep64, dlim, mut dev) else { assert false; return }
+    assert dn == 130usize && dev[64].kind == 4u32
+
+    let mut deep65 = [91u8; 131]
+    deep65[65] = 48u8
+    for i in 66usize..131usize { deep65[i] = 93u8 }
+    let Err(derr) = parse_json_slice_events(deep65, dlim, mut dev) else { assert false; return }
+    assert derr.kind == .NestingLimitExceeded && derr.offset == 64usize
+
+    // Scoped key table: inner "a" does not collide with outer "a"; AllowLastWins marks duplicate.
+    let nested = [
+        123u8, 34u8, 97u8, 34u8, 58u8,
+        123u8, 34u8, 97u8, 34u8, 58u8, 49u8, 125u8, 44u8,
+        34u8, 97u8, 34u8, 58u8, 50u8, 125u8,
+    ]
+    let Err(dup_outer) = parse_json_slice_events(nested, config, mut events) else { assert false; return }
+    assert dup_outer.kind == .DuplicateKey && dup_outer.offset == 13usize
+    let allow = JsonLimits { max_depth: 8u32, max_record_bytes: 64usize, max_string_bytes: 16usize, dup_key_policy: .AllowLastWins }
+    let Ok(an) = parse_json_slice_events(nested, allow, mut events) else { assert false; return }
+    assert an == 10usize && events[1].aux == 0u32 && events[3].aux == 0u32 && events[6].aux == 1u32
+}
