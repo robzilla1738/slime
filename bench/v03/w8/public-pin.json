@@ -3,7 +3,7 @@
   "contracts_sha256": "198fb52b582848b612fb567ec2453f0972a188d22906b4e4ad6978bfd683c474",
   "files": {
     "LICENSE": "903d648acfc399f344e42748820791d5178ab4a7d218171b2a31e1e501a84628",
-    "runtime/slime-rt-web/slime_host.mjs": "de5d2f30b6bcfe28917960f658f3e4cd03238bd74803e5773fec6b774be423f8",
+    "runtime/slime-rt-web/slime_host.mjs": "efd982cf50b517d7e0ac5683056448eb51c22ed867c89056e183bdf0a9a2da7f",
     "tools/dist/lens.mjs": "33821a433552a95ee31c4455dc2c5801535664208e0cd05700e26e76d011b1b4",
     "tools/dist/package-lens.mjs": "6dbdb35178948ad88865857e51797c4187d0e75fc00d50c934c2d8ba4a0cfeab",
     "apps/lens/native/embed.c": "ee3f91bac67d39f0687ed1321bae345375102b5efa0f322e217e5708761cad8e",

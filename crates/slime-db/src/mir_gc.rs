@@ -285,14 +285,24 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
             | Rvalue::TableGet { handle: op, .. }
             | Rvalue::TableGetMut { handle: op, .. }
             | Rvalue::TableGetAt { dense_index: op, .. }
-            | Rvalue::TableHandleAt { dense_index: op, .. } => operand(op, f),
+            | Rvalue::TableHandleAt { dense_index: op, .. }
+            | Rvalue::ColumnsNew { capacity: op, .. }
+            | Rvalue::ColumnsTryPush { value: op, .. }
+            | Rvalue::ColumnsGetAt { index: op, .. } => operand(op, f),
             Rvalue::Borrow { .. }
             | Rvalue::EnumTag(_)
             | Rvalue::StaticBytes(_)
             | Rvalue::Len(_)
             | Rvalue::ReadGlobal(_)
             | Rvalue::TableLen { .. }
-            | Rvalue::BufferView { .. } => {}
+            | Rvalue::BufferView { .. }
+            | Rvalue::ColumnsLen { .. }
+            | Rvalue::ColumnsCap { .. }
+            | Rvalue::ColumnsProject { .. }
+            | Rvalue::ColumnsViewLen { .. }
+            | Rvalue::ColumnsViewField { .. }
+            | Rvalue::TableIntoColumns { .. }
+            | Rvalue::ColumnsIntoTable { .. } => {}
         }
     }
     for block in &func.blocks {
@@ -301,6 +311,10 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
                 Statement::Assign { rvalue: rv, .. } => rvalue(rv, &mut f),
                 Statement::WriteGlobal { value, .. }
                 | Statement::TableReserve { additional: value, .. }
+                | Statement::ColumnsReserve { additional: value, .. }
+                | Statement::ColumnsPush { value, .. }
+                | Statement::ColumnsRemove { index: value, .. }
+                | Statement::ColumnsSwapRemove { index: value, .. }
                 | Statement::Assert { cond: value, .. } => operand(value, &mut f),
                 Statement::TableSet { handle, value, .. } => {
                     operand(handle, &mut f);
@@ -312,7 +326,12 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
                     operand(dense_index, &mut f);
                     operand(value, &mut f);
                 }
+                Statement::ColumnsSetAt { index, value, .. } => {
+                    operand(index, &mut f);
+                    operand(value, &mut f);
+                }
                 Statement::TableRetainMut { callback, extra_args, .. }
+                | Statement::ColumnsRetainMut { callback, extra_args, .. }
                 | Statement::TableForEachPairMut { callback, extra_args, .. } => {
                     f(*callback);
                     operands(extra_args, &mut f);
@@ -330,7 +349,9 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
                     operands(extra_args, &mut f);
                 }
                 Statement::CapabilityCall { args, .. } => operands(args, &mut f),
-                Statement::Drop { .. }
+                Statement::ColumnsClear { .. }
+                | Statement::ColumnsPop { .. }
+                | Statement::Drop { .. }
                 | Statement::StorageLive { .. }
                 | Statement::StorageDead { .. }
                 | Statement::Nop { .. } => {}
@@ -403,6 +424,71 @@ fn main() -> i32 { a() }
         assert_eq!(res.evicted, 1);
         assert!(!res.invalidated_regular_index);
         assert_eq!(mir.specializations.len(), 1);
+        slime_lower::verify_mir_reusing(&mut mir, &reused).expect("verify after gc");
+        let val = slime_vm::Vm::new(&mir)
+            .call_by_name("main", vec![])
+            .expect("run");
+        assert!(matches!(val, slime_vm::Value::I32(1)));
+    }
+
+    #[test]
+    fn retains_columns_retain_mut_callback_specialization() {
+        let src = "\
+@copy
+struct Item { x: i32 }
+fn id<T>(x: T) -> T { x }
+fn dead() -> bool { id(true) }
+fn main() -> i32 {
+    let mut c = columns.<Item>.with_capacity(2u32)
+    c.push(Item { x: 1 })
+    c.push(Item { x: 2 })
+    c.retain_mut(|mut it| { it.x > 1 })
+    c.len().to_i32()
+}
+";
+        let mut mir = lower(src);
+        let main_id = mir.functions.iter().find(|f| f.name == "main").expect("main").id;
+        let dead_id = mir.functions.iter().find(|f| f.name == "dead").expect("dead").id;
+        let cb_id = mir.functions[main_id.index()]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.stmts)
+            .find_map(|s| match s {
+                slime_mir::Statement::ColumnsRetainMut { callback, .. } => Some(*callback),
+                _ => None,
+            })
+            .expect("ColumnsRetainMut callback");
+        let cb_name = mir.functions[cb_id.index()].name.clone();
+        // Register the lowered retain_mut callback as a specialization so GC
+        // must trace `Statement::ColumnsRetainMut.callback` to keep it alive.
+        let template = mir
+            .specializations
+            .values()
+            .next()
+            .cloned()
+            .expect("id::<bool> specialization metadata");
+        mir.specializations.insert(cb_name.clone(), template);
+        let regular_fn_len = mir.functions.len();
+        let mut gc = SpecializationGc::build(&mir).expect("has specs");
+        assert_eq!(gc.live_count(), 2);
+
+        // Remove the sole call to `id::<bool>` while keeping `ColumnsRetainMut`.
+        let ret_span = mir.functions[dead_id.index()].blocks[0].terminator.span();
+        mir.functions[dead_id.index()].blocks[0].stmts.clear();
+        mir.functions[dead_id.index()].blocks[0].terminator = slime_mir::Terminator::Return {
+            value: slime_mir::Operand::Const(slime_mir::ConstValue::Bool(false)),
+            span: ret_span,
+        };
+        let mut reused = mir
+            .functions
+            .iter()
+            .filter(|f| f.id != dead_id)
+            .map(|f| f.id)
+            .collect();
+        let res = gc.update_and_collect(&mut mir, &[dead_id], &mut reused, regular_fn_len);
+        assert_eq!(res.evicted, 1);
+        assert!(mir.specializations.contains_key(&cb_name));
+        assert!(mir.functions.iter().any(|f| f.name == cb_name));
         slime_lower::verify_mir_reusing(&mut mir, &reused).expect("verify after gc");
         let val = slime_vm::Vm::new(&mir)
             .call_by_name("main", vec![])

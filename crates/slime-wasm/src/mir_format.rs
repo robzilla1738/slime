@@ -142,6 +142,22 @@ pub(crate) fn fmt_type(module: &Module, ty: &Type) -> String {
                 || format!("table<#{}>", tid.0),
                 |t| format!("table<{}>", fmt_type(module, &t.elem_ty)),
             ),
+        Type::Columns(etid) => module
+            .table_types
+            .get(etid.index())
+            .map_or_else(
+                || format!("columns<#{}>", etid.0),
+                |t| format!("columns<{}>", fmt_type(module, &t.elem_ty)),
+            ),
+        Type::ColumnsView { mutable, elem_type, fields } => {
+            let mut_kw = if *mutable { "mut " } else { "" };
+            let elem = module
+                .table_types
+                .get(elem_type.index())
+                .map_or_else(|| format!("#{}", elem_type.0), |t| fmt_type(module, &t.elem_ty));
+            let cols: Vec<String> = fields.iter().map(|i| i.to_string()).collect();
+            format!("columns_view<{mut_kw}{elem}, [{}]>", cols.join(", "))
+        }
         Type::Handle(tid) => format!("Handle<{}>", tid.0),
         Type::Ref { mutable, inner } => {
             if *mutable {
@@ -312,6 +328,30 @@ fn fmt_rvalue(module: &Module, rv: &Rvalue) -> String {
         Rvalue::TableHandleAt { table, dense_index } => {
             format!("table_handle_at({}, {})", fmt_place(table), fmt_op(module, dense_index))
         }
+        Rvalue::ColumnsNew { elem_type, capacity } => {
+            format!("columns_new(elem={}, cap={})", elem_type.0, fmt_op(module, capacity))
+        }
+        Rvalue::ColumnsLen { columns } => format!("columns_len({})", fmt_place(columns)),
+        Rvalue::ColumnsCap { columns } => format!("columns_cap({})", fmt_place(columns)),
+        Rvalue::ColumnsTryPush { columns, value, .. } => {
+            format!("columns_try_push({}, {})", fmt_place(columns), fmt_op(module, value))
+        }
+        Rvalue::ColumnsGetAt { columns, index } => {
+            format!("columns_get_at({}, {})", fmt_place(columns), fmt_op(module, index))
+        }
+        Rvalue::ColumnsProject { columns, fields, mutable } => {
+            let kind = if *mutable { "mut" } else { "shared" };
+            let cols: Vec<String> = fields.iter().map(|i| i.to_string()).collect();
+            format!("columns_project.{kind}({}, [{}])", fmt_place(columns), cols.join(", "))
+        }
+        Rvalue::ColumnsViewLen { view } => format!("columns_view_len({})", fmt_place(view)),
+        Rvalue::ColumnsViewField { view, field_pos } => {
+            format!("columns_view_field({}, {field_pos})", fmt_place(view))
+        }
+        Rvalue::TableIntoColumns { table } => format!("table_into_columns({})", fmt_place(table)),
+        Rvalue::ColumnsIntoTable { columns, table_id } => {
+            format!("columns_into_table({}, id={})", fmt_place(columns), table_id.0)
+        }
         Rvalue::Alloc { ty, count } => {
             format!("alloc<{} x {}>", fmt_type(module, ty), fmt_op(module, count))
         }
@@ -379,6 +419,40 @@ fn fmt_stmt(module: &Module, _func: &Function, stmt: &Statement) -> String {
                 .get(callback.index())
                 .map_or_else(|| format!("@fn#{}", callback.0), |f| format!("@{}", f.name));
             format!("table_for_each_pair_mut({}, {cb}, [{}])", fmt_place(table), fmt_ops(module, extra_args))
+        }
+        Statement::ColumnsReserve { columns, additional, .. } => {
+            format!("columns_reserve({}, {})", fmt_place(columns), fmt_op(module, additional))
+        }
+        Statement::ColumnsClear { columns, .. } => {
+            format!("columns_clear({})", fmt_place(columns))
+        }
+        Statement::ColumnsPush { columns, value, .. } => {
+            format!("columns_push({}, {})", fmt_place(columns), fmt_op(module, value))
+        }
+        Statement::ColumnsSetAt { columns, index, value, .. } => format!(
+            "columns_set_at({}, {}, {})",
+            fmt_place(columns),
+            fmt_op(module, index),
+            fmt_op(module, value)
+        ),
+        Statement::ColumnsPop { columns, dst, .. } => {
+            let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
+            format!("{prefix}columns_pop({})", fmt_place(columns))
+        }
+        Statement::ColumnsRemove { columns, index, dst, .. } => {
+            let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
+            format!("{prefix}columns_remove({}, {})", fmt_place(columns), fmt_op(module, index))
+        }
+        Statement::ColumnsSwapRemove { columns, index, dst, .. } => {
+            let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
+            format!("{prefix}columns_swap_remove({}, {})", fmt_place(columns), fmt_op(module, index))
+        }
+        Statement::ColumnsRetainMut { columns, callback, extra_args, .. } => {
+            let cb = module
+                .functions
+                .get(callback.index())
+                .map_or_else(|| format!("@fn#{}", callback.0), |f| format!("@{}", f.name));
+            format!("columns_retain_mut({}, {cb}, [{}])", fmt_place(columns), fmt_ops(module, extra_args))
         }
         Statement::CapabilityCall { cap, method, args, dst, .. } => {
             let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
