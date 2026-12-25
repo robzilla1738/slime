@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "slime-app"
+version = "0.5.0"
+edition = "2021"
+description = "Cross-OS app shell, std.render 2D/SDF/text/3D builder, std.assets decoders, and state-preserving hot reload (T21 Phase A)"
+
+[dependencies]
