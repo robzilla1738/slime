@@ -100,6 +100,8 @@ fn integer_words(m: &Module, ty: &Type) -> u32 {
         Type::Handle(_) => 3,
         Type::Enum(_) => llvm_type_size_align(m, ty, Target::Native).0.div_ceil(8),
         Type::Table(_) => 6,
+        Type::Columns(_) => 2,
+        Type::ColumnsView { fields, .. } => u32::try_from(fields.len()).unwrap_or(0).saturating_add(1),
         _ => 1,
     }
 }

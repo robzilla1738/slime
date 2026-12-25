@@ -423,7 +423,7 @@ fn emit_inline_retire(
 /// Conservatively determines which top-level struct columns `cb` may mutate
 /// through its first `&mut row` parameter. Any escape or non-field access marks
 /// every column dirty.
-fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) -> Vec<bool> {
+pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) -> Vec<bool> {
     let mut dirty = vec![false; col_count];
     let Type::Struct(sid) = elem_ty else {
         return vec![true; col_count];
@@ -492,7 +492,23 @@ fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) ->
                         | Rvalue::TableHandleAt { table, dense_index: handle } => {
                             table.local != row_local && op_is_safe(handle)
                         }
-                        Rvalue::TableNew { capacity, .. } | Rvalue::Alloc { count: capacity, .. } => op_is_safe(capacity),
+                        Rvalue::TableNew { capacity, .. }
+                        | Rvalue::ColumnsNew { capacity, .. }
+                        | Rvalue::Alloc { count: capacity, .. } => op_is_safe(capacity),
+                        Rvalue::ColumnsLen { columns: p }
+                        | Rvalue::ColumnsCap { columns: p }
+                        | Rvalue::ColumnsProject { columns: p, .. }
+                        | Rvalue::ColumnsViewLen { view: p }
+                        | Rvalue::ColumnsViewField { view: p, .. }
+                        | Rvalue::TableIntoColumns { table: p }
+                        | Rvalue::ColumnsIntoTable { columns: p, .. } => {
+                            p.local != row_local
+                                && !p.projections.iter().any(|pr| matches!(pr, Projection::Index(l) if *l == row_local))
+                        }
+                        Rvalue::ColumnsTryPush { columns: table, value: handle, .. }
+                        | Rvalue::ColumnsGetAt { columns: table, index: handle } => {
+                            table.local != row_local && op_is_safe(handle)
+                        }
                         Rvalue::StaticBytes(_) | Rvalue::ReadGlobal(_) => true,
                     };
                     if !rhs_ok {
@@ -560,6 +576,45 @@ fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count: usize) ->
                     }
                 }
                 Statement::Nop { .. } => {}
+                Statement::ColumnsReserve { columns, additional, .. } => {
+                    if columns.local == row_local || !op_is_safe(additional) {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsClear { columns, .. } => {
+                    if columns.local == row_local {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsPush { columns, value, .. } => {
+                    if columns.local == row_local || !op_is_safe(value) {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsSetAt { columns, index, value, .. } => {
+                    if columns.local == row_local || !op_is_safe(index) || !op_is_safe(value) {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsPop { columns, dst, .. } => {
+                    if columns.local == row_local || dst.as_ref().is_some_and(|p| p.local == row_local) {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsRemove { columns, index, dst, .. }
+                | Statement::ColumnsSwapRemove { columns, index, dst, .. } => {
+                    if columns.local == row_local
+                        || !op_is_safe(index)
+                        || dst.as_ref().is_some_and(|p| p.local == row_local)
+                    {
+                        return all_dirty();
+                    }
+                }
+                Statement::ColumnsRetainMut { columns, extra_args, .. } => {
+                    if columns.local == row_local || !extra_args.iter().all(op_is_safe) {
+                        return all_dirty();
+                    }
+                }
             }
         }
         let term_ok = match &bb.terminator {

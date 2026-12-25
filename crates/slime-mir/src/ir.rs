@@ -173,7 +173,8 @@ impl Module {
             | Type::Func(_) => true,
             Type::Ref { mutable, .. } => !*mutable,
             Type::Slice { mutable, .. } => !*mutable,
-            Type::Table(_) => false,
+            Type::Table(_) | Type::Columns(_) => false,
+            Type::ColumnsView { mutable, .. } => !*mutable,
             Type::Tuple(elems) => elems.iter().all(|e| self.is_type_copy_inner(e, visiting)),
             Type::Array(elem, _) => self.is_type_copy_inner(elem, visiting),
             Type::Struct(sid) => {
@@ -224,7 +225,7 @@ impl Module {
 
     fn type_needs_drop_inner(&self, ty: &Type, visiting: &mut Vec<(bool, u32)>) -> bool {
         match ty {
-            Type::Table(_) => true,
+            Type::Table(_) | Type::Columns(_) => true,
             Type::Tuple(elems) => elems.iter().any(|e| self.type_needs_drop_inner(e, visiting)),
             Type::Array(elem, _) => self.type_needs_drop_inner(elem, visiting),
             Type::Struct(sid) => {
@@ -465,7 +466,14 @@ impl Function {
                 | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, map)?,
                 Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
                 | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
-                | Rvalue::BufferView { .. } => {}
+                | Rvalue::BufferView { .. }
+                | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
+                | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
+                | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. }
+                | Rvalue::ColumnsIntoTable { .. } => {}
+                Rvalue::ColumnsNew { capacity, .. }
+                | Rvalue::ColumnsGetAt { index: capacity, .. }
+                | Rvalue::ColumnsTryPush { value: capacity, .. } => operand(capacity, map)?,
             }
             Some(())
         }
@@ -486,10 +494,20 @@ impl Function {
                         operand(value, &mut map)?;
                     }
                     Statement::TableRetainMut { callback, extra_args, .. }
+                    | Statement::ColumnsRetainMut { callback, extra_args, .. }
                     | Statement::TableForEachPairMut { callback, extra_args, .. } => {
                         *callback = map(callback)?;
                         operands(extra_args, &mut map)?;
                     }
+                    Statement::ColumnsReserve { additional: value, .. }
+                    | Statement::ColumnsPush { value, .. }
+                    | Statement::ColumnsRemove { index: value, .. }
+                    | Statement::ColumnsSwapRemove { index: value, .. } => operand(value, &mut map)?,
+                    Statement::ColumnsSetAt { index, value, .. } => {
+                        operand(index, &mut map)?;
+                        operand(value, &mut map)?;
+                    }
+                    Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } => {}
                     Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
                         *callback = map(callback)?;
                         operand(handle_a, &mut map)?;
@@ -896,6 +914,30 @@ pub enum Rvalue {
     TableGetMut { table: Place, handle: Operand },
     TableGetAt { table: Place, dense_index: Operand },
     TableHandleAt { table: Place, dense_index: Operand },
+    /// Allocates a new handle-free SoA columns store (counts as an allocation site for `@no_alloc`).
+    ColumnsNew { elem_type: ElemTypeId, capacity: Operand },
+    ColumnsLen { columns: Place },
+    ColumnsCap { columns: Place },
+    /// Fixed-capacity, `@no_alloc`-safe append returning `result_enum` (`Ok(())` / `Err(CapacityError)`).
+    ColumnsTryPush {
+        columns: Place,
+        value: Operand,
+        result_enum: EnumId,
+    },
+    ColumnsGetAt { columns: Place, index: Operand },
+    /// Scoped, zero-copy borrowed view over a compile-time subset of columns.
+    ColumnsProject {
+        columns: Place,
+        fields: Vec<u32>,
+        mutable: bool,
+    },
+    ColumnsViewLen { view: Place },
+    /// Yields a borrowed slice for projected column index `field_pos` within the view.
+    ColumnsViewField { view: Place, field_pos: u32 },
+    /// Moves a `table<T>`'s dense columns directly into a handle-free `columns<T>`, freeing handle metadata.
+    TableIntoColumns { table: Place },
+    /// Moves a `columns<T>`'s dense columns directly into a generational `table<T>` with fresh identity slots.
+    ColumnsIntoTable { columns: Place, table_id: TableId },
     /// Explicit heap allocation returning an owned scoped mutable reference.
     Alloc { ty: Type, count: Operand },
 }
@@ -929,6 +971,19 @@ pub enum Statement {
         extra_args: Vec<Operand>,
         span: Span,
     },
+    ColumnsReserve { columns: Place, additional: Operand, span: Span },
+    ColumnsClear { columns: Place, span: Span },
+    ColumnsPush { columns: Place, value: Operand, span: Span },
+    ColumnsSetAt { columns: Place, index: Operand, value: Operand, span: Span },
+    ColumnsPop { columns: Place, dst: Option<Place>, span: Span },
+    ColumnsRemove { columns: Place, index: Operand, dst: Option<Place>, span: Span },
+    ColumnsSwapRemove { columns: Place, index: Operand, dst: Option<Place>, span: Span },
+    ColumnsRetainMut {
+        columns: Place,
+        callback: FuncId,
+        extra_args: Vec<Operand>,
+        span: Span,
+    },
     CapabilityCall {
         cap: String,
         method: String,
@@ -956,6 +1011,14 @@ impl Statement {
             | Statement::TableRetainMut { span, .. }
             | Statement::TablePairMut { span, .. }
             | Statement::TableForEachPairMut { span, .. }
+            | Statement::ColumnsReserve { span, .. }
+            | Statement::ColumnsClear { span, .. }
+            | Statement::ColumnsPush { span, .. }
+            | Statement::ColumnsSetAt { span, .. }
+            | Statement::ColumnsPop { span, .. }
+            | Statement::ColumnsRemove { span, .. }
+            | Statement::ColumnsSwapRemove { span, .. }
+            | Statement::ColumnsRetainMut { span, .. }
             | Statement::CapabilityCall { span, .. }
             | Statement::Drop { span, .. }
             | Statement::StorageLive { span, .. }
@@ -977,6 +1040,14 @@ impl Statement {
             | Statement::TableRetainMut { span, .. }
             | Statement::TablePairMut { span, .. }
             | Statement::TableForEachPairMut { span, .. }
+            | Statement::ColumnsReserve { span, .. }
+            | Statement::ColumnsClear { span, .. }
+            | Statement::ColumnsPush { span, .. }
+            | Statement::ColumnsSetAt { span, .. }
+            | Statement::ColumnsPop { span, .. }
+            | Statement::ColumnsRemove { span, .. }
+            | Statement::ColumnsSwapRemove { span, .. }
+            | Statement::ColumnsRetainMut { span, .. }
             | Statement::CapabilityCall { span, .. }
             | Statement::Drop { span, .. }
             | Statement::StorageLive { span, .. }

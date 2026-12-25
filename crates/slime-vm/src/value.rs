@@ -241,6 +241,46 @@ impl ColumnData {
             }
         }
     }
+
+    pub fn pop(&mut self) -> Option<Value> {
+        Some(match self {
+            Self::Unit(v) => { v.pop()?; Value::Unit }
+            Self::Bool(v) => Value::Bool(v.pop()?),
+            Self::I32(v) => Value::I32(v.pop()?),
+            Self::I64(v) => Value::I64(v.pop()?),
+            Self::U32(v) => Value::U32(v.pop()?),
+            Self::U64(v) => Value::U64(v.pop()?),
+            Self::F32(v) => Value::F32(v.pop()?),
+            Self::F64(v) => Value::F64(v.pop()?),
+            Self::Vec2(v) => Value::Vec2(v.pop()?),
+            Self::Vec3(v) => Value::Vec3(v.pop()?),
+            Self::Vec4(v) => Value::Vec4(v.pop()?),
+            Self::Mat4(v) => Value::Mat4(v.pop()?),
+            Self::Generic(v) => v.pop()?,
+        })
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Unit(v) => v.truncate(len),
+            Self::Bool(v) => v.truncate(len),
+            Self::I32(v) => v.truncate(len),
+            Self::I64(v) => v.truncate(len),
+            Self::U32(v) => v.truncate(len),
+            Self::U64(v) => v.truncate(len),
+            Self::F32(v) => v.truncate(len),
+            Self::F64(v) => v.truncate(len),
+            Self::Vec2(v) => v.truncate(len),
+            Self::Vec3(v) => v.truncate(len),
+            Self::Vec4(v) => v.truncate(len),
+            Self::Mat4(v) => v.truncate(len),
+            Self::Generic(v) => v.truncate(len),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
 }
 
 /// Complete SoA `table<T>` runtime instance with dense columns, slot map,
@@ -572,8 +612,8 @@ impl TableInstance {
         let mut write = 0usize;
         let orig_len = self.dense_to_slot.len();
         debug_assert_eq!(keep.len(), orig_len);
-        for read in 0..orig_len {
-            if keep[read] {
+        for (read, &alive) in keep.iter().enumerate().take(orig_len) {
+            if alive {
                 if write != read {
                     for col in &mut self.columns {
                         let v = col.get(read);
@@ -630,6 +670,254 @@ impl TableInstance {
             entry.gen = gen;
         }
     }
+
+    /// Consumes this generational table, transferring dense columns directly into
+    /// a handle-free [`ColumnsInstance`] without copying row payloads.
+    pub fn into_columns(self) -> ColumnsInstance {
+        let len = self.dense_to_slot.len() as u32;
+        ColumnsInstance {
+            struct_id: self.struct_id,
+            col_names: self.col_names,
+            columns: self.columns,
+            len,
+            capacity: self.capacity,
+        }
+    }
+}
+
+/// Handle-free dense SoA `columns<T>` runtime instance: parallel column arrays,
+/// `len`, and `capacity` only (zero slot map, zero generation array, zero reverse index).
+#[derive(Clone, Debug)]
+pub struct ColumnsInstance {
+    pub struct_id: Option<StructId>,
+    pub col_names: Vec<String>,
+    pub columns: Vec<ColumnData>,
+    pub len: u32,
+    pub capacity: u32,
+}
+
+impl ColumnsInstance {
+    pub fn new(
+        struct_id: Option<StructId>,
+        col_specs: Vec<(String, Type)>,
+        capacity: u32,
+    ) -> Self {
+        let mut col_names = Vec::with_capacity(col_specs.len());
+        let mut columns = Vec::with_capacity(col_specs.len());
+        for (name, ty) in col_specs {
+            col_names.push(name);
+            let mut col = ColumnData::new_for_type(&ty);
+            if capacity > 0 {
+                col.reserve(capacity as usize);
+            }
+            columns.push(col);
+        }
+        Self {
+            struct_id,
+            col_names,
+            columns,
+            len: 0,
+            capacity,
+        }
+    }
+
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn reserve(&mut self, additional: u32) -> Result<bool, TrapCode> {
+        let needed = self.len.checked_add(additional).ok_or(TrapCode::IntegerOverflow)?;
+        if needed > self.capacity {
+            let grow = self.capacity.saturating_mul(2).max(needed);
+            let extra = (grow - self.len) as usize;
+            for col in &mut self.columns {
+                col.reserve(extra);
+            }
+            self.capacity = grow;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for col in &mut self.columns {
+            col.clear();
+        }
+        self.len = 0;
+    }
+
+    fn split_row(&self, val: Value) -> Result<Vec<Value>, TrapCode> {
+        if self.struct_id.is_some() {
+            match val {
+                Value::Struct { fields, .. } if fields.len() == self.columns.len() => Ok(fields),
+                _ => Err(TrapCode::Panic),
+            }
+        } else {
+            Ok(vec![val])
+        }
+    }
+
+    fn join_row(&self, fields: Vec<Value>) -> Value {
+        if let Some(sid) = self.struct_id {
+            Value::Struct { id: sid, fields }
+        } else {
+            fields.into_iter().next().unwrap_or(Value::Unit)
+        }
+    }
+
+    pub fn read_row(&self, idx: usize) -> Value {
+        let fields = self.columns.iter().map(|c| c.get(idx)).collect();
+        self.join_row(fields)
+    }
+
+    pub fn get_at(&self, idx: u32) -> Result<Value, TrapCode> {
+        if idx >= self.len {
+            return Err(TrapCode::OutOfBounds);
+        }
+        Ok(self.read_row(idx as usize))
+    }
+
+    pub fn write_row(&mut self, idx: usize, val: Value) -> Result<(), TrapCode> {
+        let parts = self.split_row(val)?;
+        for (col, v) in self.columns.iter_mut().zip(parts) {
+            col.set(idx, v)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_at(&mut self, idx: u32, val: Value) -> Result<(), TrapCode> {
+        if idx >= self.len {
+            return Err(TrapCode::OutOfBounds);
+        }
+        self.write_row(idx as usize, val)
+    }
+
+    pub fn push(&mut self, val: Value) -> Result<bool, TrapCode> {
+        let did_alloc = if self.len >= self.capacity {
+            let new_cap = if self.capacity == 0 {
+                4
+            } else {
+                self.capacity.checked_mul(2).ok_or(TrapCode::OutOfMemory)?
+            };
+            let extra = (new_cap - self.len) as usize;
+            for col in &mut self.columns {
+                col.reserve(extra);
+            }
+            self.capacity = new_cap;
+            true
+        } else {
+            false
+        };
+        let parts = self.split_row(val)?;
+        for (col, v) in self.columns.iter_mut().zip(parts) {
+            col.push(v)?;
+        }
+        self.len += 1;
+        Ok(did_alloc)
+    }
+
+    pub fn try_push(&mut self, val: Value) -> Result<bool, TrapCode> {
+        if self.len >= self.capacity {
+            return Ok(false);
+        }
+        let parts = self.split_row(val)?;
+        for (col, v) in self.columns.iter_mut().zip(parts) {
+            col.push(v)?;
+        }
+        self.len += 1;
+        Ok(true)
+    }
+
+    pub fn pop(&mut self) -> Result<Value, TrapCode> {
+        if self.len == 0 {
+            return Err(TrapCode::OutOfBounds);
+        }
+        self.len -= 1;
+        let fields = self
+            .columns
+            .iter_mut()
+            .map(|c| c.pop().ok_or(TrapCode::OutOfBounds))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.join_row(fields))
+    }
+
+    pub fn remove_stable(&mut self, idx: u32) -> Result<Value, TrapCode> {
+        if idx >= self.len {
+            return Err(TrapCode::OutOfBounds);
+        }
+        let row = self.read_row(idx as usize);
+        for col in &mut self.columns {
+            col.remove_stable(idx as usize);
+        }
+        self.len -= 1;
+        Ok(row)
+    }
+
+    pub fn swap_remove(&mut self, idx: u32) -> Result<Value, TrapCode> {
+        if idx >= self.len {
+            return Err(TrapCode::OutOfBounds);
+        }
+        let row = self.read_row(idx as usize);
+        for col in &mut self.columns {
+            col.swap_remove(idx as usize);
+        }
+        self.len -= 1;
+        Ok(row)
+    }
+
+    pub fn compact_by_mask(&mut self, keep: &[bool]) {
+        let orig_len = self.len as usize;
+        let mut write = 0usize;
+        for (read, &alive) in keep.iter().enumerate().take(orig_len) {
+            if alive {
+                if write != read {
+                    for col in &mut self.columns {
+                        let v = col.get(read);
+                        let _ = col.set(write, v);
+                    }
+                }
+                write += 1;
+            }
+        }
+        for col in &mut self.columns {
+            col.truncate(write);
+        }
+        self.len = write as u32;
+    }
+
+    /// Consumes these dense columns and allocates fresh identity handle metadata
+    /// without copying row payloads.
+    pub fn into_table(self, table_id: u32) -> TableInstance {
+        let len = self.len;
+        let cap = self.capacity.max(len);
+        let mut slots = Vec::with_capacity(cap as usize);
+        let mut dense_to_slot = Vec::with_capacity(cap as usize);
+        for i in 0..len {
+            slots.push(SlotEntry {
+                gen: 1,
+                dense_idx: i,
+                alive: true,
+                exhausted: false,
+            });
+            dense_to_slot.push(i);
+        }
+        TableInstance {
+            table_id,
+            struct_id: self.struct_id,
+            col_names: self.col_names,
+            columns: self.columns,
+            slots,
+            dense_to_slot,
+            free_list: VecDeque::new(),
+            capacity: cap,
+            alloc_events: if cap > 0 { 1 } else { 0 },
+        }
+    }
 }
 
 /// Scoped target of a VM `Ref` value.
@@ -657,6 +945,11 @@ pub enum RefTarget {
     },
     Heap {
         alloc_id: u64,
+        steps: Vec<RefStep>,
+    },
+    ColumnSlice {
+        owner: Box<RefTarget>,
+        col_idx: u32,
         steps: Vec<RefStep>,
     },
 }
@@ -694,6 +987,12 @@ pub enum Value {
     Tuple(Vec<Value>),
     Array(Vec<Value>),
     Table(TableInstance),
+    Columns(ColumnsInstance),
+    ColumnsView {
+        owner: Box<RefTarget>,
+        fields: Vec<u32>,
+        len: u32,
+    },
     Handle(HandleValue),
     Func(FuncId),
     Ref(RefTarget),

@@ -32,8 +32,8 @@ fn is_gpu_legal_type(
         Type::I64 | Type::U64 | Type::F64 => {
             Err(format!("64-bit scalar {:?} is not supported in v0.1 @gpu subset", ty))
         }
-        Type::Table(_) | Type::Handle(_) => {
-            Err(format!("host table/handle type {:?} is not legal inside @gpu code (bind SoA column views instead)", ty))
+        Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. } | Type::Handle(_) => {
+            Err(format!("host table/columns/handle type {:?} is not legal inside @gpu code (bind SoA column views instead)", ty))
         }
         Type::Slice { .. } | Type::Func(_) => {
             Err(format!("type {:?} is not legal inside @gpu code", ty))
@@ -236,13 +236,23 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                                 | Rvalue::TableGet { .. }
                                 | Rvalue::TableGetMut { .. }
                                 | Rvalue::TableGetAt { .. }
-                                | Rvalue::TableHandleAt { .. },
+                                | Rvalue::TableHandleAt { .. }
+                                | Rvalue::ColumnsNew { .. }
+                                | Rvalue::ColumnsLen { .. }
+                                | Rvalue::ColumnsCap { .. }
+                                | Rvalue::ColumnsTryPush { .. }
+                                | Rvalue::ColumnsGetAt { .. }
+                                | Rvalue::ColumnsProject { .. }
+                                | Rvalue::ColumnsViewLen { .. }
+                                | Rvalue::ColumnsViewField { .. }
+                                | Rvalue::TableIntoColumns { .. }
+                                | Rvalue::ColumnsIntoTable { .. },
                             span,
                             ..
                         } => diags.push(
                             MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
-                                "@gpu code cannot allocate or directly operate on host table<T>",
+                                "@gpu code cannot allocate or directly operate on host table<T>/columns<T>",
                                 *span,
                             )
                             .with_func(&f.name),
@@ -254,10 +264,18 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                         | Statement::TableSwapRemove { span, .. }
                         | Statement::TableRetainMut { span, .. }
                         | Statement::TablePairMut { span, .. }
-                        | Statement::TableForEachPairMut { span, .. } => diags.push(
+                        | Statement::TableForEachPairMut { span, .. }
+                        | Statement::ColumnsReserve { span, .. }
+                        | Statement::ColumnsClear { span, .. }
+                        | Statement::ColumnsPush { span, .. }
+                        | Statement::ColumnsSetAt { span, .. }
+                        | Statement::ColumnsPop { span, .. }
+                        | Statement::ColumnsRemove { span, .. }
+                        | Statement::ColumnsSwapRemove { span, .. }
+                        | Statement::ColumnsRetainMut { span, .. } => diags.push(
                             MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
-                                "@gpu code cannot mutate host table<T>",
+                                "@gpu code cannot mutate host table<T>/columns<T>",
                                 *span,
                             )
                             .with_func(&f.name),

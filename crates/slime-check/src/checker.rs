@@ -40,7 +40,22 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
                 Resolution::TypeParam(idx, name) => Ty::TypeParam(*idx, name.clone()),
                 Resolution::SelfType(Some(def_id)) => self_type_for_def(hir, *def_id),
                 Resolution::Builtin(b) => {
-                    if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
+                    if *b == BuiltinSym::Columns && args.len() > 1 {
+                        let elem = resolve_hir_type(hir, &args[0]);
+                        let fields = args[1..]
+                            .iter()
+                            .filter_map(|a| match &a.kind {
+                                HirTypeKind::Named { name, args, .. } if args.is_empty() => {
+                                    Some(name.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        Ty::ColumnsView {
+                            elem: Box::new(elem),
+                            fields,
+                        }
+                    } else if let Some(ty) = Ty::from_builtin(*b, lowered_args) {
                         ty
                     } else if let Some(cap) = b.capability_name() {
                         Ty::Capability(cap.to_owned())
@@ -530,6 +545,11 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::Result(ok, err) => Ty::Result(map(ok)?, map(err)?),
         Ty::VecList(inner) => Ty::VecList(map(inner)?),
         Ty::Table(inner) => Ty::Table(map(inner)?),
+        Ty::Columns(inner) => Ty::Columns(map(inner)?),
+        Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
+            elem: map(elem)?,
+            fields: fields.clone(),
+        },
         Ty::Id(inner) => Ty::Id(map(inner)?),
         Ty::Map(key, value) => Ty::Map(map(key)?, map(value)?),
         Ty::Set(inner) => Ty::Set(map(inner)?),
@@ -666,6 +686,7 @@ struct ActiveMutIter {
 struct BorrowedViewInfo {
     // A conditional borrow can have more than one possible backing allocation.
     owners: Vec<LocalId>,
+    col_fields: Option<Vec<String>>,
     invalidated_at: Option<(LocalId, Span)>,
 }
 
@@ -837,6 +858,9 @@ impl<'a> Checker<'a> {
             if matches!(&ty, Ty::Range(elem) if !matches!(elem.as_ref(), Ty::Int(_) | Ty::TypeParam(..))) {
                 self.diagnostics.push(Diagnostic::error("Range requires an integer element type")
                     .with_code("E0304").with_primary(p.span, "expected Range of integers"));
+            }
+            if let Ty::ColumnsView { elem, fields } = &ty {
+                self.validate_columns_view_fields(elem, fields, p.span);
             }
             if p.default.is_some() {
                 has_default = true;
@@ -1053,13 +1077,13 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Map(_, _) | Ty::Set(_) => {
+            Ty::String | Ty::Str | Ty::VecList(_) | Ty::Table(_) | Ty::Columns(_) | Ty::Map(_, _) | Ty::Set(_) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` owns heap/borrowed storage and is not `Copy`", ty.display(self.hir)),
                 ))
             }
-            Ty::Slice(_) | Ty::Fn { .. } | Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => {
+            Ty::Slice(_) | Ty::ColumnsView { .. } | Ty::Fn { .. } | Ty::Tape(_) | Ty::Run(_, _) | Ty::Branch(_, _, _) => {
                 Some((
                     path.to_owned(),
                     format!("type `{}` is not `Copy`", ty.display(self.hir)),
@@ -1111,9 +1135,9 @@ impl<'a> Checker<'a> {
         visiting: &mut HashSet<DefId>,
     ) -> Option<(String, String)> {
         match ty {
-            Ty::Slice(_) => Some((
+            Ty::Slice(_) | Ty::ColumnsView { .. } => Some((
                 path.to_owned(),
-                "borrowed slice views cannot be stored in `@world` state".to_owned(),
+                "borrowed views cannot be stored in `@world` state".to_owned(),
             )),
             Ty::Str => Some((
                 path.to_owned(),
@@ -1127,7 +1151,7 @@ impl<'a> Checker<'a> {
                 path.to_owned(),
                 format!("capability `{name}` is a live host handle and cannot enter `@world` state"),
             )),
-            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Set(elem) | Ty::Option(elem) => {
+            Ty::Array(elem, _) | Ty::VecList(elem) | Ty::Table(elem) | Ty::Columns(elem) | Ty::Set(elem) | Ty::Option(elem) => {
                 self.find_non_world_path(elem, path, visiting)
             }
             Ty::Map(k, v) | Ty::Result(k, v) => self
@@ -1482,7 +1506,8 @@ impl<'a> Checker<'a> {
                 if resolved_final == Ty::Str || contains_view(&self.tctx.zonk(&resolved_final, false)) {
                     let owners = self.view_owners(init);
                     if !owners.is_empty() {
-                        self.record_borrowed_view_pattern(pattern, &owners);
+                        let col_fields = self.expr_projected_fields(init);
+                        self.record_borrowed_view_pattern(pattern, &owners, col_fields.as_deref());
                     }
                 }
             }
@@ -1802,7 +1827,7 @@ impl<'a> Checker<'a> {
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
                 if let HirExprKind::Path {
-                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Vec | BuiltinSym::Map)),
+                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns | BuiltinSym::Vec | BuiltinSym::Map)),
                     ..
                 } = &inner.kind
                 {
@@ -1866,7 +1891,7 @@ impl<'a> Checker<'a> {
                 match self.tctx.resolve(&bty) {
                     Ty::Vec(elem, _) => elem.scalar_ty(),
                     Ty::Str => Ty::Int(IntTy::U8),
-                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => *elem,
+                    Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) | Ty::Columns(elem) => *elem,
                     Ty::Error | Ty::Never => Ty::Error,
                     other => {
                         self.diagnostics.push(
@@ -2494,6 +2519,24 @@ impl<'a> Checker<'a> {
                 }
                 _ => Ty::Error,
             },
+            Ty::ColumnsView { elem, fields } => {
+                if !fields.iter().any(|f| f == field) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "column `{field}` is not in projected view `columns<{}, {}>`",
+                            elem.display(self.hir),
+                            fields.join(", ")
+                        ))
+                        .with_code("E0306")
+                        .with_primary(field_span, "column not projected"),
+                    );
+                    return Ty::Error;
+                }
+                match self.resolve_struct_field_ty(&elem, field) {
+                    Some(fty) => Ty::Slice(Box::new(fty)),
+                    None => Ty::Error,
+                }
+            }
             Ty::TypeRef(inner) => {
                 if let Ty::Named(enum_id, _) = *inner {
                     if let Some(e) = self.hir.enums.get(&enum_id) {
@@ -2719,6 +2762,8 @@ impl<'a> Checker<'a> {
                 let borrowed = match &arg.value.kind {
                     HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
                         && matches!(self.tctx.resolve(&pty), Ty::Slice(_)) => base.as_ref(),
+                    HirExprKind::MethodCall { base, method, .. } if method == "project"
+                        && matches!(self.tctx.resolve(&pty), Ty::ColumnsView { .. }) => base.as_ref(),
                     _ => &arg.value,
                 };
                 if let Some(root) = self.place_root_local(borrowed) {
@@ -2734,7 +2779,8 @@ impl<'a> Checker<'a> {
                             );
                         }
                     }
-                    self.invalidate_borrowed_views(root, arg.span);
+                    let proj = self.expr_projected_fields(&arg.value);
+                    self.invalidate_borrowed_views_for(root, proj.as_deref(), arg.span);
                 } else if borrowed.id != arg.value.id {
                     self.diagnostics.push(Diagnostic::error("mutable range requires writable backing storage")
                         .with_code("E0405").with_primary(arg.span, "expected a mutable array or slice"));
@@ -2999,7 +3045,9 @@ impl<'a> Checker<'a> {
         call_span: Span,
     ) -> Ty {
         // Check Law of Exclusivity across call args (and check mutable iteration structural mutation!).
-        self.check_exclusivity_in_args(args);
+        if method != "project" {
+            self.check_exclusivity_in_args(args);
+        }
         self.check_mut_iter_structural_op(base, method, method_span);
 
         let base_ty = self.check_expr(base, None);
@@ -3010,6 +3058,9 @@ impl<'a> Checker<'a> {
         }
 
         if let Some(result) = self.collection_method(base, &resolved, method, args, call_span) {
+            return result;
+        }
+        if let Some(result) = self.columns_or_table_conv_method(base, &resolved, method, args, call_span) {
             return result;
         }
 
@@ -3098,6 +3149,12 @@ impl<'a> Checker<'a> {
                         let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
                     }
                     return Ty::Table(elem);
+                }
+                (Ty::Columns(elem), "new" | "with_capacity") => {
+                    for a in args {
+                        let _ = self.check_expr(&a.value, Some(&Ty::Int(IntTy::Usize)));
+                    }
+                    return Ty::Columns(elem);
                 }
                 (Ty::Tape(_), "generate") => {
                     let i_ty = self.tctx.fresh(InferKind::General);
@@ -3745,7 +3802,7 @@ impl<'a> Checker<'a> {
                     // A nested view must be invalidated only by writes to its own half.
                     if !mutable {
                         self.shared_slices.insert(local);
-                        self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], invalidated_at: None });
+                        self.borrowed_views.insert(local, BorrowedViewInfo { owners: vec![owner], col_fields: None, invalidated_at: None });
                     }
                 }
             }
@@ -3818,6 +3875,35 @@ impl<'a> Checker<'a> {
                 }
             }
             (Ty::Table(elem), 1) => {
+                self.bind_pattern(&binders[0].1, elem);
+                if binders[0].0 {
+                    if let Some(place) = self.extract_place_path(iter) {
+                        let binder = pattern_name(&binders[0].1).unwrap_or("row").to_owned();
+                        self.active_mut_iters.push(ActiveMutIter {
+                            place,
+                            binder,
+                            for_span,
+                        });
+                        pushed_mut_iter = true;
+                    }
+                }
+            }
+            (Ty::Columns(elem), 2) => {
+                self.bind_pattern(&binders[0].1, &Ty::Int(IntTy::Usize));
+                self.bind_pattern(&binders[1].1, elem);
+                if binders[1].0 {
+                    if let Some(place) = self.extract_place_path(iter) {
+                        let binder = pattern_name(&binders[1].1).unwrap_or("row").to_owned();
+                        self.active_mut_iters.push(ActiveMutIter {
+                            place,
+                            binder,
+                            for_span,
+                        });
+                        pushed_mut_iter = true;
+                    }
+                }
+            }
+            (Ty::Columns(elem), 1) => {
                 self.bind_pattern(&binders[0].1, elem);
                 if binders[0].0 {
                     if let Some(place) = self.extract_place_path(iter) {
@@ -4117,11 +4203,12 @@ impl<'a> Checker<'a> {
     }
 
     fn check_exclusivity_in_args(&mut self, args: &[HirCallArg]) {
-        let mut places: Vec<(usize, ArgMode, PlacePath, Span)> = Vec::new();
+        type ArgPlace = (usize, ArgMode, PlacePath, Option<Vec<String>>, Span);
+        let mut places: Vec<ArgPlace> = Vec::new();
         let mut closure_caps: Vec<(usize, Vec<(LocalId, Span)>)> = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if let Some(place) = self.extract_place_path(&a.value) {
-                places.push((i, a.mode, place, a.span));
+            if let Some((place, col_fields)) = self.extract_place_path_and_cols(&a.value) {
+                places.push((i, a.mode, place, col_fields, a.span));
             }
             if let HirExprKind::Closure { params, body, .. } = &a.value.kind {
                 let mut bound = HashSet::new();
@@ -4136,19 +4223,28 @@ impl<'a> Checker<'a> {
             }
         }
         for i in 0..places.len() {
-            let (idx_i, mode_i, ref p_i, span_i) = places[i];
+            let (idx_i, mode_i, ref p_i, ref fi, span_i) = places[i];
             if mode_i != ArgMode::Mut {
                 continue;
             }
             let mut reported = false;
-            for (idx_j, _, ref p_j, span_j) in &places {
+            for (idx_j, _, ref p_j, ref fj, span_j) in &places {
                 if idx_i == *idx_j {
                     continue;
                 }
                 // Scalar and vector arguments are evaluated into values before
                 // the exclusive call loan begins. They retain no alias.
                 let aliased_views = p_i.root != p_j.root && self.views_alias(p_i.root, p_j.root);
-                if p_i.overlaps(p_j) || aliased_views {
+                let col_overlap = col_name_sets_overlap(
+                    self.effective_col_fields(p_i.root, fi.as_deref()),
+                    self.effective_col_fields(p_j.root, fj.as_deref()),
+                );
+                let same_place_overlap = if fi.is_some() || fj.is_some() {
+                    p_i.root == p_j.root && p_i.projs == p_j.projs && col_overlap
+                } else {
+                    p_i.overlaps(p_j)
+                };
+                if same_place_overlap || (aliased_views && col_overlap) {
                     let value = &args[*idx_j].value;
                     if args[*idx_j].mode != ArgMode::Mut
                         && matches!(value.kind, HirExprKind::Path { .. } | HirExprKind::Field { .. } | HirExprKind::Index { .. }) {
@@ -4364,11 +4460,321 @@ impl<'a> Checker<'a> {
     }
 
     fn invalidate_borrowed_views(&mut self, owner: LocalId, mut_span: Span) {
+        self.invalidate_borrowed_views_for(owner, None, mut_span);
+    }
+
+    fn invalidate_borrowed_views_for(
+        &mut self,
+        owner: LocalId,
+        mut_fields: Option<&[String]>,
+        mut_span: Span,
+    ) {
         for info in self.borrowed_views.values_mut() {
-            if info.owners.contains(&owner) && info.invalidated_at.is_none() {
+            if info.owners.contains(&owner)
+                && info.invalidated_at.is_none()
+                && col_name_sets_overlap(info.col_fields.as_deref(), mut_fields)
+            {
                 info.invalidated_at = Some((owner, mut_span));
             }
         }
+    }
+
+    fn resolve_struct_field_ty(&self, elem: &Ty, field: &str) -> Option<Ty> {
+        let Ty::Named(def_id, type_args) = self.tctx.resolve(elem) else {
+            return None;
+        };
+        let s = self.hir.structs.get(&def_id)?;
+        let f = s.fields.iter().find(|f| f.name == field)?;
+        Some(subst_ty(&self.lower_hir_type(&f.ty), &type_args))
+    }
+
+    fn validate_columns_view_fields(&mut self, elem: &Ty, fields: &[String], span: Span) {
+        if fields.is_empty() {
+            self.diagnostics.push(
+                Diagnostic::error("column projection requires at least one field")
+                    .with_code("E0302")
+                    .with_primary(span, "empty column projection"),
+            );
+            return;
+        }
+        let resolved = self.tctx.resolve(elem);
+        let struct_fields: Option<Vec<String>> = match resolved {
+            Ty::Named(def_id, _) => self
+                .hir
+                .structs
+                .get(&def_id)
+                .map(|s| s.fields.iter().map(|f| f.name.clone()).collect()),
+            Ty::Error | Ty::Infer(_) | Ty::TypeParam(..) => return,
+            _ => None,
+        };
+        let Some(struct_fields) = struct_fields else {
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "column projection requires a struct element type, found `{}`",
+                    resolved.display(self.hir)
+                ))
+                .with_code("E0304")
+                .with_primary(span, "not a struct"),
+            );
+            return;
+        };
+        let mut seen = HashSet::new();
+        for f in fields {
+            if !struct_fields.iter().any(|sf| sf == f) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "struct `{}` has no field `{f}`",
+                        resolved.display(self.hir)
+                    ))
+                    .with_code("E0306")
+                    .with_primary(span, "unknown column field"),
+                );
+            } else if !seen.insert(f.as_str()) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!("duplicate column `{f}` in projection"))
+                        .with_code("E0302")
+                        .with_primary(span, "column projected more than once"),
+                );
+            }
+        }
+    }
+
+    fn columns_or_table_conv_method(
+        &mut self,
+        base: &HirExpr,
+        resolved: &Ty,
+        method: &str,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) -> Option<Ty> {
+        let usize_ty = Ty::Int(IntTy::Usize);
+        match (resolved, method) {
+            (Ty::Table(elem), "into_columns") => {
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("into_columns expects 0 arguments")
+                            .with_code("E0309")
+                            .with_primary(call_span, "unexpected argument"),
+                    );
+                }
+                self.mark_moved_if_non_copy(base, resolved);
+                if let Some(owner) = self.place_root_local(base) {
+                    self.invalidate_borrowed_views(owner, call_span);
+                }
+                Some(Ty::Columns(elem.clone()))
+            }
+            (Ty::Columns(_) | Ty::ColumnsView { .. }, "len") => Some(usize_ty),
+            (Ty::Columns(_), "capacity") => Some(usize_ty),
+            (Ty::Columns(_) | Ty::ColumnsView { .. }, "is_empty") => Some(Ty::Bool),
+            (Ty::Columns(_), "reserve") => {
+                for a in args {
+                    let _ = self.check_expr(&a.value, Some(&usize_ty));
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Unit)
+            }
+            (Ty::Columns(_), "clear") => {
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Unit)
+            }
+            (Ty::Columns(elem), "push") => {
+                if let Some(v) = args.first() {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Unit)
+            }
+            (Ty::Columns(elem), "try_push") => {
+                if let Some(v) = args.first() {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Result(Box::new(Ty::Unit), Box::new(Ty::CapacityError)))
+            }
+            (Ty::Columns(elem), "get") => {
+                if let Some(idx_arg) = args.first() {
+                    let it = self.check_expr(&idx_arg.value, Some(&usize_ty));
+                    let _ = self.tctx.unify(&it, &usize_ty);
+                }
+                Some(Ty::Option(elem.clone()))
+            }
+            (Ty::Columns(elem), "set") => {
+                if let Some(idx_arg) = args.first() {
+                    let it = self.check_expr(&idx_arg.value, Some(&usize_ty));
+                    let _ = self.tctx.unify(&it, &usize_ty);
+                }
+                if let Some(v) = args.get(1) {
+                    let vt = self.check_expr(&v.value, Some(elem));
+                    let _ = self.tctx.unify(&vt, elem);
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Unit)
+            }
+            (Ty::Columns(elem), "pop") => {
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Option(elem.clone()))
+            }
+            (Ty::Columns(elem), "remove" | "swap_remove") => {
+                if let Some(idx_arg) = args.first() {
+                    let it = self.check_expr(&idx_arg.value, Some(&usize_ty));
+                    let _ = self.tctx.unify(&it, &usize_ty);
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Option(elem.clone()))
+            }
+            (Ty::Columns(elem), "retain_mut") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![(ParamMode::Mut, (**elem).clone())],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                    let _ = self.tctx.unify(&ct, &exp_cb);
+                }
+                self.require_mut_columns_receiver(base, method, args, call_span);
+                Some(Ty::Unit)
+            }
+            (Ty::Columns(elem), "project") => {
+                let mut fields = Vec::with_capacity(args.len());
+                for a in args {
+                    if a.label.is_some() || a.mode != ArgMode::Normal {
+                        self.diagnostics.push(
+                            Diagnostic::error("column projection takes bare field names")
+                                .with_code("E0302")
+                                .with_primary(a.span, "expected field name"),
+                        );
+                        continue;
+                    }
+                    if let HirExprKind::Path { segments, .. } = &a.value.kind {
+                        if segments.len() == 1 {
+                            fields.push(segments[0].clone());
+                            continue;
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error("column projection takes bare field names")
+                            .with_code("E0302")
+                            .with_primary(a.span, "expected field name"),
+                    );
+                }
+                self.validate_columns_view_fields(elem, &fields, call_span);
+                Some(Ty::ColumnsView {
+                    elem: elem.clone(),
+                    fields,
+                })
+            }
+            (Ty::Columns(elem), "into_table") => {
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error("into_table expects 0 arguments")
+                            .with_code("E0309")
+                            .with_primary(call_span, "unexpected argument"),
+                    );
+                }
+                self.mark_moved_if_non_copy(base, resolved);
+                if let Some(owner) = self.place_root_local(base) {
+                    self.invalidate_borrowed_views(owner, call_span);
+                }
+                Some(Ty::Table(elem.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn require_mut_columns_receiver(
+        &mut self,
+        base: &HirExpr,
+        method: &str,
+        args: &[HirCallArg],
+        call_span: Span,
+    ) {
+        if let Some(owner) = self
+            .place_root_local(base)
+            .filter(|id| self.hir.local(*id).is_some_and(|l| l.is_mut))
+        {
+            self.check_receiver_mut_exclusivity(base, args, call_span);
+            self.invalidate_borrowed_views(owner, call_span);
+        } else {
+            self.diagnostics.push(
+                Diagnostic::error(format!("{method} requires a mutable columns collection"))
+                    .with_code("E0405")
+                    .with_primary(base.span, "declare with let mut"),
+            );
+        }
+    }
+
+    fn expr_projected_fields(&self, expr: &HirExpr) -> Option<Vec<String>> {
+        match &expr.kind {
+            HirExprKind::MethodCall { method, args, .. } if method == "project" => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    if let HirExprKind::Path { segments, .. } = &a.value.kind {
+                        if segments.len() == 1 {
+                            out.push(segments[0].clone());
+                        }
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            HirExprKind::Field { base, field, .. } => {
+                if let Some(Ty::ColumnsView { .. }) = self.expr_types.get(&base.id) {
+                    Some(vec![field.clone()])
+                } else {
+                    None
+                }
+            }
+            HirExprKind::Path { res: Resolution::Local(lid), .. } => {
+                self.borrowed_views.get(lid).and_then(|v| v.col_fields.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn effective_col_fields<'b>(
+        &'b self,
+        root: LocalId,
+        explicit: Option<&'b [String]>,
+    ) -> Option<&'b [String]> {
+        explicit.or_else(|| self.borrowed_views.get(&root).and_then(|v| v.col_fields.as_deref()))
+    }
+
+    fn extract_place_path_and_cols(
+        &self,
+        expr: &HirExpr,
+    ) -> Option<(PlacePath, Option<Vec<String>>)> {
+        if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
+            if method == "project" {
+                let place = self.extract_place_path(base)?;
+                let mut fields = Vec::with_capacity(args.len());
+                for a in args {
+                    if let HirExprKind::Path { segments, .. } = &a.value.kind {
+                        if segments.len() == 1 {
+                            fields.push(segments[0].clone());
+                        }
+                    }
+                }
+                return Some((place, (!fields.is_empty()).then_some(fields)));
+            }
+        }
+        if let HirExprKind::Field { base, field, .. } = &expr.kind {
+            let is_col_view = match self.expr_types.get(&base.id) {
+                Some(Ty::ColumnsView { .. }) => true,
+                _ => matches!(
+                    &base.kind,
+                    HirExprKind::Path { res: Resolution::Local(lid), .. }
+                        if matches!(self.local_types.get(lid), Some(Ty::ColumnsView { .. }))
+                ),
+            };
+            if is_col_view {
+                if let Some(place) = self.extract_place_path(base) {
+                    return Some((place, Some(vec![field.clone()])));
+                }
+            }
+        }
+        Some((self.extract_place_path(expr)?, None))
     }
 
     fn views_alias(&self, a: LocalId, b: LocalId) -> bool {
@@ -4384,18 +4790,24 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn record_borrowed_view_pattern(&mut self, pat: &HirPattern, owners: &[LocalId]) {
+    fn record_borrowed_view_pattern(
+        &mut self,
+        pat: &HirPattern,
+        owners: &[LocalId],
+        col_fields: Option<&[String]>,
+    ) {
         match &pat.kind {
             HirPatternKind::Binding { local, subpattern, .. } => {
                 self.borrowed_views.insert(
                     *local,
                     BorrowedViewInfo {
                         owners: owners.to_vec(),
+                        col_fields: col_fields.map(<[String]>::to_vec),
                         invalidated_at: None,
                     },
                 );
                 if let Some(inner) = subpattern {
-                    self.record_borrowed_view_pattern(inner, owners);
+                    self.record_borrowed_view_pattern(inner, owners, col_fields);
                 }
             }
             HirPatternKind::Tuple(elems)
@@ -4403,7 +4815,7 @@ impl<'a> Checker<'a> {
             | HirPatternKind::Or(elems)
             | HirPatternKind::TupleStruct { fields: elems, .. } => {
                 for e in elems {
-                    self.record_borrowed_view_pattern(e, owners);
+                    self.record_borrowed_view_pattern(e, owners, col_fields);
                 }
             }
             HirPatternKind::Struct { fields, .. } => {
@@ -4413,12 +4825,13 @@ impl<'a> Checker<'a> {
                             lid,
                             BorrowedViewInfo {
                                 owners: owners.to_vec(),
+                                col_fields: col_fields.map(<[String]>::to_vec),
                                 invalidated_at: None,
                             },
                         );
                     }
                     if let Some(ref inner) = f.pattern {
-                        self.record_borrowed_view_pattern(inner, owners);
+                        self.record_borrowed_view_pattern(inner, owners, col_fields);
                     }
                 }
             }
@@ -4426,7 +4839,7 @@ impl<'a> Checker<'a> {
                 HirEnumPatPayload::Unit => {}
                 HirEnumPatPayload::Tuple(elems) => {
                     for e in elems {
-                        self.record_borrowed_view_pattern(e, owners);
+                        self.record_borrowed_view_pattern(e, owners, col_fields);
                     }
                 }
                 HirEnumPatPayload::Struct { fields, .. } => {
@@ -4436,12 +4849,13 @@ impl<'a> Checker<'a> {
                                 lid,
                                 BorrowedViewInfo {
                                     owners: owners.to_vec(),
+                                    col_fields: col_fields.map(<[String]>::to_vec),
                                     invalidated_at: None,
                                 },
                             );
                         }
                         if let Some(ref inner) = f.pattern {
-                            self.record_borrowed_view_pattern(inner, owners);
+                            self.record_borrowed_view_pattern(inner, owners, col_fields);
                         }
                     }
                 }
@@ -4800,11 +5214,18 @@ fn op_to_bin(op: AssignOp) -> BinaryOp {
     }
 }
 
+fn col_name_sets_overlap(a: Option<&[String]>, b: Option<&[String]>) -> bool {
+    match (a, b) {
+        (Some(xs), Some(ys)) => xs.iter().any(|x| ys.contains(x)),
+        _ => true,
+    }
+}
+
 fn contains_view(ty: &Ty) -> bool {
     match ty {
-        Ty::Slice(_) => true,
+        Ty::Slice(_) | Ty::ColumnsView { .. } => true,
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
-        Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Set(t) => contains_view(t),
+        Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => contains_view(t),
         Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),
         _ => false,
     }

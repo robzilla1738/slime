@@ -23,7 +23,8 @@ use slime_vm::{CapabilityProvider, NullCapabilities, Value};
 use crate::callback::CallbackFrame;
 use crate::layout::{
     array_elem_stride, encode_direct_arg, is_direct_arg_type, marshal_value, type_size_abi,
-    unmarshal_value, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
+    unmarshal_value, unmarshal_value_with_cols, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF,
+    NATIVE_SLICE_SIZE,
 };
 use crate::lower::{compile_function, RuntimeImports};
 use crate::runtime::JitHostState;
@@ -183,7 +184,13 @@ impl CodeEpoch {
     // Never dereference a returned pointer or leak JIT storage to the host.
     fn decode_result(&self, host: &JitHostState, ty: &Type, raw: &[u8]) -> Result<Value, TrapCode> {
         if !matches!(ty, Type::Slice { mutable: false, elem } if **elem == Type::U32) {
-            return unmarshal_value(&self.module, ty, raw, &|id| host.fetch_table(id));
+            return unmarshal_value_with_cols(
+                &self.module,
+                ty,
+                raw,
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            );
         }
         let word = |offset: u32| {
             let start = offset as usize;
@@ -880,6 +887,28 @@ impl LiveSession {
                             });
                         }
                     },
+                    (Type::Columns(etid), Value::Columns(cols)) => {
+                        let elem_ty = module
+                            .table_types
+                            .get(etid.index())
+                            .map(|d| d.elem_ty.clone())
+                            .ok_or_else(|| CraneliftError::Trap {
+                                code: TrapCode::Panic,
+                                message: format!("invalid columns elem type {}", etid.0),
+                                span: Span::synthetic(),
+                            })?;
+                        match self.host.register_columns(&elem_ty, cols) {
+                            Ok(id) => id,
+                            Err(code) => {
+                                self.host.release_tables(&arg_table_ids);
+                                return Err(CraneliftError::Trap {
+                                    code,
+                                    message: "failed to register columns arg".into(),
+                                    span: Span::synthetic(),
+                                });
+                            }
+                        }
+                    }
                     _ => encode_direct_arg(ty, val).map_err(|code| {
                         self.host.release_tables(&arg_table_ids);
                         CraneliftError::Trap {
@@ -1091,16 +1120,13 @@ fn marshal_host_arg(
             }
             Ok(())
         }
-        (_, HostArg::Value(val)) => marshal_value(module, ty, val, dst, &mut |tbl| {
-            let id = host.register_table(tbl)?;
-            arg_table_ids.push(id);
-            Ok(id)
-        })
-        .map_err(|code| CraneliftError::Trap {
-            code,
-            message: format!("failed to marshal argument for {:?}", ty),
-            span: Span::synthetic(),
-        }),
+        (_, HostArg::Value(val)) => host
+            .marshal_value_registered(module, ty, val, dst, arg_table_ids)
+            .map_err(|code| CraneliftError::Trap {
+                code,
+                message: format!("failed to marshal argument for {:?}", ty),
+                span: Span::synthetic(),
+            }),
         _ => Err(CraneliftError::Compile(format!(
             "host arg does not match expected type {:?}",
             ty
@@ -1169,6 +1195,28 @@ fn invoke_on_host(
                         });
                     }
                 },
+                (Type::Columns(etid), Value::Columns(cols)) => {
+                    let elem_ty = module
+                        .table_types
+                        .get(etid.index())
+                        .map(|d| d.elem_ty.clone())
+                        .ok_or_else(|| CraneliftError::Trap {
+                            code: TrapCode::Panic,
+                            message: format!("invalid columns elem type {}", etid.0),
+                            span: Span::synthetic(),
+                        })?;
+                    match host.register_columns(&elem_ty, cols) {
+                        Ok(id) => id,
+                        Err(code) => {
+                            host.release_tables(&arg_table_ids);
+                            return Err(CraneliftError::Trap {
+                                code,
+                                message: "failed to register columns arg".into(),
+                                span: Span::synthetic(),
+                            });
+                        }
+                    }
+                }
                 _ => encode_direct_arg(ty, val).map_err(|code| {
                     host.release_tables(&arg_table_ids);
                     CraneliftError::Trap {
@@ -1185,11 +1233,7 @@ fn invoke_on_host(
                 CraneliftError::Compile(e)
             })? as usize;
             let mut buf = AlignedBuf::new_zeroed(sz);
-            if let Err(code) = marshal_value(&module, ty, val, buf.as_bytes_mut(), &mut |tbl| {
-                let id = host.register_table(tbl)?;
-                arg_table_ids.push(id);
-                Ok(id)
-            }) {
+            if let Err(code) = host.marshal_value_registered(&module, ty, val, buf.as_bytes_mut(), &mut arg_table_ids) {
                 host.release_tables(&arg_table_ids);
                 return Err(CraneliftError::Trap {
                     code,

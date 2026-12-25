@@ -192,7 +192,10 @@ pub fn emit_module_with_sources(
     };
 
     let uses_tables = module_uses_tables(m);
-    let uses_alloc = uses_tables || module_uses_alloc(m)
+    let uses_columns = module_uses_columns(m);
+    let uses_alloc = uses_tables
+        || uses_columns
+        || module_uses_alloc(m)
         || (options.target == Target::Wasm32 && options.host_allocator);
     let uses_slices = module_mentions_slice_types(m);
 
@@ -253,6 +256,9 @@ pub fn emit_module_with_sources(
             out,
             "%slime.Table = type {{ ptr, i32, i32, i32, i32, i32, ptr, ptr, ptr, i32, i32, i32 }}"
         );
+    }
+    if uses_columns || module_mentions_columns_types(m) {
+        let _ = writeln!(out, "%slime.Columns = type {{ ptr, i32, i32 }}");
     }
     let _ = writeln!(out);
 
@@ -367,12 +373,41 @@ pub fn emit_module_with_sources(
         .map(|tt| m.soa_columns_for(&tt.elem_ty).len())
         .max()
         .unwrap_or(0);
-    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables, debug.as_mut());
+    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables || uses_columns, debug.as_mut());
 
     // Emit SoA table runtime helpers ONLY if used.
+    let mut table_conv_types = Vec::new();
+    for f in &m.functions {
+        for b in &f.blocks {
+            for s in &b.stmts {
+                match s {
+                    Statement::Assign {
+                        rvalue: Rvalue::TableIntoColumns { table },
+                        ..
+                    } => {
+                        if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
+                            table_conv_types.push(etid.0);
+                        }
+                    }
+                    Statement::Assign {
+                        rvalue: Rvalue::ColumnsIntoTable { columns, .. },
+                        ..
+                    } => {
+                        if let Ok((Type::Columns(etid), _)) = slime_mir::place_type(m, f, columns) {
+                            table_conv_types.push(etid.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    table_conv_types.sort();
+    table_conv_types.dedup();
+
     if uses_tables {
         emit_table_runtime_common(&mut out);
-        let mut used_elem_types = Vec::new();
+        let mut used_elem_types = table_conv_types.clone();
         for f in &m.functions {
             for b in &f.blocks {
                 for s in &b.stmts {
@@ -387,23 +422,69 @@ pub fn emit_module_with_sources(
         }
     }
 
+    if uses_columns {
+        columns::emit_common(&mut out);
+        let mut used_col_types = table_conv_types.clone();
+        for f in &m.functions {
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    collect_used_columns_elem_types(m, f, s, &mut used_col_types);
+                }
+            }
+        }
+        used_col_types.sort();
+        used_col_types.dedup();
+        for etid in used_col_types {
+            let emit_conv = table_conv_types.binary_search(&etid).is_ok();
+            columns::emit_helpers_for_type(&mut out, m, etid, options.target, &tbaa, emit_conv)?;
+        }
+    }
+
+    // Collect `columns.retain_mut` callbacks so LLVM always inlines them into the
+    // `noalias` bitmask compactor loop and auto-vectorizes the eval pass.
+    let mut retain_callbacks = std::collections::HashSet::new();
+    for f in &m.functions {
+        for b in &f.blocks {
+            for s in &b.stmts {
+                if let Statement::ColumnsRetainMut { callback, .. } = s {
+                    retain_callbacks.insert(*callback);
+                }
+            }
+        }
+    }
+
     // Emit functions.
     let mut exported = Vec::new();
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
+    let mut pending_retain_fns = Vec::new();
     for func in &m.functions {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
         let start = module.specializations.contains_key(&func.name).then(std::time::Instant::now);
         let offset = out.len();
-        emit_function(&mut out, m, func, options, &tbaa, &mut slice_checks, debug.as_mut())?;
+        let force_inline = retain_callbacks.contains(&func.id);
+        emit_function(
+            &mut out,
+            m,
+            func,
+            options,
+            &tbaa,
+            &mut slice_checks,
+            &mut pending_retain_fns,
+            force_inline,
+            debug.as_mut(),
+        )?;
         if let Some(start) = start {
             specializations.insert(func.name.clone(), EmissionCost {
                 elapsed: start.elapsed(),
                 ir_bytes: out.len() - offset,
             });
         }
+    }
+    for helper in pending_retain_fns {
+        out.push_str(&helper);
     }
 
     // Emit external symbol aliases for `@export("custom_sym")`, skipping any symbol owned by `app_adapter`.
@@ -492,9 +573,16 @@ pub fn emit_module_with_sources(
 }
 
 fn module_uses_tables(m: &Module) -> bool {
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
     for f in &m.functions {
-        if f.locals.iter().any(|l| m.type_needs_drop(&l.ty)) {
-            return true;
+        for l in &f.locals {
+            found.clear();
+            seen.clear();
+            collect_table_elem_types_in_ty(m, &l.ty, &mut found, &mut seen);
+            if !found.is_empty() {
+                return true;
+            }
         }
         for b in &f.blocks {
             for s in &b.stmts {
@@ -510,7 +598,9 @@ fn module_uses_tables(m: &Module) -> bool {
                             | Rvalue::TableGet { .. }
                             | Rvalue::TableGetMut { .. }
                             | Rvalue::TableGetAt { .. }
-                            | Rvalue::TableHandleAt { .. },
+                            | Rvalue::TableHandleAt { .. }
+                            | Rvalue::TableIntoColumns { .. }
+                            | Rvalue::ColumnsIntoTable { .. },
                         ..
                     }
                     | Statement::TableReserve { .. }
@@ -527,6 +617,77 @@ fn module_uses_tables(m: &Module) -> bool {
         }
     }
     false
+}
+
+fn module_uses_columns(m: &Module) -> bool {
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    for f in &m.functions {
+        for l in &f.locals {
+            found.clear();
+            seen.clear();
+            collect_columns_elem_types_in_ty(m, &l.ty, &mut found, &mut seen);
+            if !found.is_empty() {
+                return true;
+            }
+        }
+        for b in &f.blocks {
+            for s in &b.stmts {
+                match s {
+                    Statement::Assign {
+                        rvalue:
+                            Rvalue::ColumnsNew { .. }
+                            | Rvalue::ColumnsLen { .. }
+                            | Rvalue::ColumnsCap { .. }
+                            | Rvalue::ColumnsTryPush { .. }
+                            | Rvalue::ColumnsGetAt { .. }
+                            | Rvalue::ColumnsProject { .. }
+                            | Rvalue::ColumnsViewLen { .. }
+                            | Rvalue::ColumnsViewField { .. }
+                            | Rvalue::TableIntoColumns { .. }
+                            | Rvalue::ColumnsIntoTable { .. },
+                        ..
+                    }
+                    | Statement::ColumnsReserve { .. }
+                    | Statement::ColumnsClear { .. }
+                    | Statement::ColumnsPush { .. }
+                    | Statement::ColumnsSetAt { .. }
+                    | Statement::ColumnsPop { .. }
+                    | Statement::ColumnsRemove { .. }
+                    | Statement::ColumnsSwapRemove { .. }
+                    | Statement::ColumnsRetainMut { .. } => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn type_mentions_columns(ty: &Type) -> bool {
+    match ty {
+        Type::Columns(_) | Type::ColumnsView { .. } => true,
+        Type::Array(inner, _) | Type::Ref { inner, .. } => type_mentions_columns(inner),
+        Type::Slice { elem, .. } => type_mentions_columns(elem),
+        Type::Tuple(elems) => elems.iter().any(type_mentions_columns),
+        _ => false,
+    }
+}
+
+fn module_mentions_columns_types(m: &Module) -> bool {
+    m.structs
+        .iter()
+        .any(|s| s.fields.iter().any(|f| type_mentions_columns(&f.ty)))
+        || m.enums.iter().any(|e| {
+            e.variants
+                .iter()
+                .any(|v| v.payload.iter().any(type_mentions_columns))
+        })
+        || m.globals.iter().any(|g| type_mentions_columns(&g.ty))
+        || m.functions.iter().any(|f| {
+            type_mentions_columns(&f.ret_ty)
+                || f.locals.iter().any(|l| type_mentions_columns(&l.ty))
+        })
 }
 
 fn type_mentions_table_or_handle(ty: &Type) -> bool {
@@ -561,7 +722,7 @@ fn module_mentions_table_types(m: &Module) -> bool {
 
 fn type_mentions_slice(ty: &Type) -> bool {
     match ty {
-        Type::Slice { .. } => true,
+        Type::Slice { .. } | Type::ColumnsView { .. } => true,
         Type::Array(inner, _) | Type::Ref { inner, .. } => type_mentions_slice(inner),
         Type::Tuple(elems) => elems.iter().any(type_mentions_slice),
         _ => false,
@@ -668,6 +829,13 @@ fn collect_table_elem_types_in_ty(
                 }
             }
         }
+        Type::Columns(etid) => {
+            if let Some(def) = m.table_types.get(etid.index()) {
+                if m.type_needs_drop(&def.elem_ty) {
+                    collect_table_elem_types_in_ty(m, &def.elem_ty, out, seen);
+                }
+            }
+        }
         Type::Array(elem, _) => collect_table_elem_types_in_ty(m, elem, out, seen),
         Type::Tuple(elems) => {
             for elem in elems {
@@ -686,6 +854,102 @@ fn collect_table_elem_types_in_ty(
                 for variant in &def.variants {
                     for payload in &variant.payload {
                         collect_table_elem_types_in_ty(m, payload, out, seen);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_used_columns_elem_types(
+    m: &Module,
+    f: &Function,
+    s: &Statement,
+    out: &mut Vec<u32>,
+) {
+    let mut push_place = |p: &Place| {
+        if let Ok((Type::Columns(etid), _)) = slime_mir::place_type(m, f, p) {
+            out.push(etid.0);
+        }
+    };
+    match s {
+        Statement::Assign { rvalue, .. } => match rvalue {
+            Rvalue::ColumnsNew { elem_type, .. } => out.push(elem_type.0),
+            Rvalue::ColumnsLen { columns }
+            | Rvalue::ColumnsCap { columns }
+            | Rvalue::ColumnsTryPush { columns, .. }
+            | Rvalue::ColumnsGetAt { columns, .. }
+            | Rvalue::ColumnsProject { columns, .. }
+            | Rvalue::ColumnsIntoTable { columns, .. } => push_place(columns),
+            Rvalue::TableIntoColumns { table } => {
+                if let Ok((Type::Table(etid), _)) = slime_mir::place_type(m, f, table) {
+                    out.push(etid.0);
+                }
+            }
+            _ => {}
+        },
+        Statement::ColumnsReserve { columns, .. }
+        | Statement::ColumnsClear { columns, .. }
+        | Statement::ColumnsPush { columns, .. }
+        | Statement::ColumnsSetAt { columns, .. }
+        | Statement::ColumnsPop { columns, .. }
+        | Statement::ColumnsRemove { columns, .. }
+        | Statement::ColumnsSwapRemove { columns, .. }
+        | Statement::ColumnsRetainMut { columns, .. } => push_place(columns),
+        Statement::Drop { place, .. } => {
+            if let Ok((ty, _)) = slime_mir::place_type(m, f, place) {
+                collect_columns_elem_types_in_ty(m, &ty, out, &mut Vec::new());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_columns_elem_types_in_ty(
+    m: &Module,
+    ty: &Type,
+    out: &mut Vec<u32>,
+    seen: &mut Vec<Type>,
+) {
+    if seen.contains(ty) {
+        return;
+    }
+    seen.push(ty.clone());
+    match ty {
+        Type::Columns(etid) => {
+            out.push(etid.0);
+            if let Some(def) = m.table_types.get(etid.index()) {
+                if m.type_needs_drop(&def.elem_ty) {
+                    collect_columns_elem_types_in_ty(m, &def.elem_ty, out, seen);
+                }
+            }
+        }
+        Type::Table(etid) => {
+            if let Some(def) = m.table_types.get(etid.index()) {
+                if def.buffer.is_none() && m.type_needs_drop(&def.elem_ty) {
+                    collect_columns_elem_types_in_ty(m, &def.elem_ty, out, seen);
+                }
+            }
+        }
+        Type::Array(elem, _) => collect_columns_elem_types_in_ty(m, elem, out, seen),
+        Type::Tuple(elems) => {
+            for elem in elems {
+                collect_columns_elem_types_in_ty(m, elem, out, seen);
+            }
+        }
+        Type::Struct(id) => {
+            if let Some(def) = m.structs.get(id.index()) {
+                for field in &def.fields {
+                    collect_columns_elem_types_in_ty(m, &field.ty, out, seen);
+                }
+            }
+        }
+        Type::Enum(id) => {
+            if let Some(def) = m.enums.get(id.index()) {
+                for variant in &def.variants {
+                    for payload in &variant.payload {
+                        collect_columns_elem_types_in_ty(m, payload, out, seen);
                     }
                 }
             }
@@ -1118,6 +1382,8 @@ fn emit_table_runtime_common(out: &mut String) {
 
 #[path = "buffer.rs"]
 mod buffer;
+#[path = "columns.rs"]
+mod columns;
 #[path = "table_retain.rs"]
 mod table_retain;
 
@@ -1765,6 +2031,14 @@ pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32)
             Target::Native => (72, 8),
             Target::Wasm32 => (48, 4),
         },
+        Type::Columns(_) => match target {
+            Target::Native => (16, 8),
+            Target::Wasm32 => (12, 4),
+        },
+        Type::ColumnsView { fields, .. } => match target {
+            Target::Native => (align_up((fields.len() as u32) * 8 + 4, 8), 8),
+            Target::Wasm32 => ((fields.len() as u32) * 4 + 4, 4),
+        },
         Type::Array(elem, len) => {
             let (es, ea) = llvm_type_size_align(m, elem, target);
             let stride = align_up(es, ea);
@@ -1846,6 +2120,12 @@ pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
         }
         Type::Array(elem, len) => format!("[{} x {}]", len, llvm_type(_m, elem)),
         Type::Table(_) => "%slime.Table".into(),
+        Type::Columns(_) => "%slime.Columns".into(),
+        Type::ColumnsView { fields, .. } => {
+            let mut parts: Vec<&str> = vec!["ptr"; fields.len()];
+            parts.push("i32");
+            format!("{{ {} }}", parts.join(", "))
+        }
         Type::Handle(_) => "%slime.Handle".into(),
         Type::Ref { .. } | Type::Func(_) => "ptr".into(),
         Type::Slice { .. } => view::header(_m,ty).into(),
@@ -2059,6 +2339,7 @@ struct FnEmitter<'a> {
     opts: &'a CodegenOptions,
     tbaa: &'a crate::tbaa::Tbaa,
     slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
+    pending_retain_fns: &'a mut Vec<String>,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
@@ -2083,6 +2364,7 @@ impl<'a> FnEmitter<'a> {
         opts: &'a CodegenOptions,
         tbaa: &'a crate::tbaa::Tbaa,
         slice_checks: &'a mut std::collections::BTreeSet<(u32, u32)>,
+        pending_retain_fns: &'a mut Vec<String>,
     ) -> Self {
         Self {
             m,
@@ -2090,6 +2372,7 @@ impl<'a> FnEmitter<'a> {
             opts,
             tbaa,
             slice_checks,
+            pending_retain_fns,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,
@@ -3073,6 +3356,45 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
+            Type::Columns(id) => {
+                let elem_ty = self.m.table_types[id.index()].elem_ty.clone();
+                let columns = self.m.soa_columns_for(&elem_ty).len();
+                if self.m.type_needs_drop(&elem_ty) {
+                    let len_p = self.next_tmp();
+                    let len = self.next_tmp();
+                    let row_buf = self.next_tmp();
+                    let row_lty = llvm_type(self.m, &elem_ty);
+                    let init = self.next_lbl("col_drop_init");
+                    let check = self.next_lbl("col_drop_chk");
+                    let body = self.next_lbl("col_drop_body");
+                    let latch = self.next_lbl("col_drop_latch");
+                    let done = self.next_lbl("col_drop_done");
+                    let idx = self.next_tmp();
+                    let more = self.next_tmp();
+                    let rv = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {ptr}, i32 0, i32 1");
+                    let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}");
+                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{check}\n{check}:");
+                    let _ = writeln!(self.out, "  {idx} = phi i32 [ 0, %{init} ], [ {next}, %{latch} ]");
+                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {idx}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}");
+                    let _ = writeln!(self.out, "{body}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  {rv} = call {row_lty} @__slime_col{}_read_at(ptr {ptr}, i32 {idx})",
+                        id.0
+                    );
+                    let _ = writeln!(self.out, "  store {row_lty} {rv}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
+                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
+                    let _ = writeln!(self.out, "  br label %{check}\n{done}:");
+                }
+                let _ = writeln!(self.out, "  call void @__slime_col_drop(ptr {ptr}, i32 {columns})");
+                return;
+            }
             Type::Array(elem, count) => {
                 // A dedicated latch keeps the phi predecessor stable even when an
                 // element's drop branches (nested arrays and enum variants).
@@ -3319,6 +3641,190 @@ impl<'a> FnEmitter<'a> {
             } => {
                 table_retain::emit_table_retain_mut(self, table, callback, extra_args)?;
             }
+            Statement::ColumnsReserve {
+                columns, additional, ..
+            } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsReserve expects Columns"));
+                };
+                let (add, _) = self.eval_operand(additional)?;
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__slime_col{}_reserve(ptr {cptr}, i32 {add})",
+                    etid.0
+                );
+            }
+            Statement::ColumnsClear { columns, .. } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsClear expects Columns"));
+                };
+                let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
+                let len_p = self.next_tmp();
+                let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 1");
+                if self.m.type_needs_drop(&elem_ty) {
+                    let len = self.next_tmp();
+                    let row_buf = self.next_tmp();
+                    let row_lty = llvm_type(self.m, &elem_ty);
+                    let init = self.next_lbl("col_clr_init");
+                    let check = self.next_lbl("col_clr_chk");
+                    let body = self.next_lbl("col_clr_body");
+                    let latch = self.next_lbl("col_clr_latch");
+                    let done = self.next_lbl("col_clr_done");
+                    let idx = self.next_tmp();
+                    let more = self.next_tmp();
+                    let rv = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}{}", self.tbaa.hdr_suffix());
+                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{check}\n{check}:");
+                    let _ = writeln!(self.out, "  {idx} = phi i32 [ 0, %{init} ], [ {next}, %{latch} ]");
+                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {idx}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}");
+                    let _ = writeln!(self.out, "{body}:");
+                    let _ = writeln!(
+                        self.out,
+                        "  {rv} = call {row_lty} @__slime_col{}_read_at(ptr {cptr}, i32 {idx})",
+                        etid.0
+                    );
+                    let _ = writeln!(self.out, "  store {row_lty} {rv}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
+                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
+                    let _ = writeln!(self.out, "  br label %{check}\n{done}:");
+                }
+                let _ = writeln!(self.out, "  store i32 0, ptr {len_p}{}", self.tbaa.hdr_suffix());
+            }
+            Statement::ColumnsPush { columns, value, .. } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsPush expects Columns"));
+                };
+                let (v, vty) = self.eval_operand(value)?;
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__slime_col{}_push(ptr {cptr}, {} {v})",
+                    etid.0,
+                    llvm_type(self.m, &vty)
+                );
+            }
+            Statement::ColumnsSetAt {
+                columns,
+                index,
+                value,
+                ..
+            } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsSetAt expects Columns"));
+                };
+                let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
+                let (idx, _) = self.eval_operand(index)?;
+                let (v, vty) = self.eval_operand(value)?;
+                self.emit_columns_bounds_check(&cptr, &idx);
+                if self.m.type_needs_drop(&elem_ty) {
+                    let row_lty = llvm_type(self.m, &elem_ty);
+                    let old = self.next_tmp();
+                    let row_buf = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(
+                        self.out,
+                        "  {old} = call {row_lty} @__slime_col{}_read_at(ptr {cptr}, i32 {idx})",
+                        etid.0
+                    );
+                    let _ = writeln!(self.out, "  store {row_lty} {old}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                }
+                let _ = writeln!(
+                    self.out,
+                    "  call void @__slime_col{}_write_at(ptr {cptr}, i32 {idx}, {} {v})",
+                    etid.0,
+                    llvm_type(self.m, &vty)
+                );
+            }
+            Statement::ColumnsPop { columns, dst, .. } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsPop expects Columns"));
+                };
+                let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
+                let row_lty = llvm_type(self.m, &elem_ty);
+                let len_p = self.next_tmp();
+                let len = self.next_tmp();
+                let empty = self.next_tmp();
+                let bad = self.next_lbl("col_pop_oob");
+                let ok = self.next_lbl("col_pop_ok");
+                let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}{}", self.tbaa.hdr_suffix());
+                let _ = writeln!(self.out, "  {empty} = icmp eq i32 {len}, 0");
+                let _ = writeln!(self.out, "  br i1 {empty}, label %{bad}, label %{ok}{}", self.tbaa.cold_trap_true());
+                let _ = writeln!(self.out, "{bad}:");
+                self.emit_trap(TrapCode::OutOfBounds);
+                let _ = writeln!(self.out, "{ok}:");
+                let nlen = self.next_tmp();
+                let res = self.next_tmp();
+                let _ = writeln!(self.out, "  {nlen} = sub i32 {len}, 1");
+                let _ = writeln!(self.out, "  store i32 {nlen}, ptr {len_p}{}", self.tbaa.hdr_suffix());
+                let _ = writeln!(self.out, "  {res} = call {row_lty} @__slime_col{}_read_at(ptr {cptr}, i32 {nlen})", etid.0);
+                if let Some(d) = dst {
+                    let (dp, dt) = self.emit_place_ptr(d)?;
+                    self.store_place(d, &dp, &dt, &res);
+                } else if self.m.type_needs_drop(&elem_ty) {
+                    let row_buf = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  store {row_lty} {res}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                }
+            }
+            Statement::ColumnsRemove {
+                columns,
+                index,
+                dst,
+                ..
+            }
+            | Statement::ColumnsSwapRemove {
+                columns,
+                index,
+                dst,
+                ..
+            } => {
+                let is_swap = matches!(stmt, Statement::ColumnsSwapRemove { .. });
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsRemove expects Columns"));
+                };
+                let elem_ty = self.m.table_types[etid.index()].elem_ty.clone();
+                let row_lty = llvm_type(self.m, &elem_ty);
+                let (idx, _) = self.eval_operand(index)?;
+                let helper = if is_swap { "swap_remove" } else { "remove" };
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call {row_lty} @__slime_col{}_{helper}(ptr {cptr}, i32 {idx})",
+                    etid.0
+                );
+                if let Some(d) = dst {
+                    let (dp, dt) = self.emit_place_ptr(d)?;
+                    self.store_place(d, &dp, &dt, &res);
+                } else if self.m.type_needs_drop(&elem_ty) {
+                    let row_buf = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  store {row_lty} {res}, ptr {row_buf}");
+                    self.emit_table_drops(&row_buf, &elem_ty);
+                }
+            }
+            Statement::ColumnsRetainMut {
+                columns,
+                callback,
+                extra_args,
+                ..
+            } => {
+                let mut pending = std::mem::take(self.pending_retain_fns);
+                let res = columns::emit_columns_retain_mut(
+                    self,
+                    columns,
+                    callback,
+                    extra_args,
+                    &mut pending,
+                );
+                *self.pending_retain_fns = pending;
+                res?;
+            }
             Statement::TablePairMut {
                 table,
                 handle_a,
@@ -3548,6 +4054,25 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "{}:", ok);
     }
 
+    fn emit_columns_bounds_check(&mut self, cptr: &str, idx: &str) {
+        let len_p = self.next_tmp();
+        let len = self.next_tmp();
+        let oob = self.next_tmp();
+        let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 1");
+        let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}{}", self.tbaa.hdr_suffix());
+        let _ = writeln!(self.out, "  {oob} = icmp uge i32 {idx}, {len}");
+        let bad = self.next_lbl("col_oob");
+        let ok = self.next_lbl("col_ok");
+        let _ = writeln!(
+            self.out,
+            "  br i1 {oob}, label %{bad}, label %{ok}{}",
+            self.tbaa.cold_trap_true()
+        );
+        let _ = writeln!(self.out, "{bad}:");
+        self.emit_trap(TrapCode::OutOfBounds);
+        let _ = writeln!(self.out, "{ok}:");
+    }
+
     fn emit_rvalue(&mut self, rv: &Rvalue, _dst_ty: &Type) -> Result<String, CodegenError> {
         match rv {
             Rvalue::Use(op) => Ok(self.eval_operand(op)?.0),
@@ -3769,6 +4294,21 @@ impl<'a> FnEmitter<'a> {
                             lp, ptr
                         );
                         let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
+                        Ok(lv)
+                    }
+                    Type::Columns(_) => {
+                        let lp = self.next_tmp();
+                        let lv = self.next_tmp();
+                        let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Columns, ptr {ptr}, i32 0, i32 1");
+                        let _ = writeln!(self.out, "  {lv} = load i32, ptr {lp}{}", self.tbaa.hdr_suffix());
+                        Ok(lv)
+                    }
+                    Type::ColumnsView { ref fields, .. } => {
+                        let vty = llvm_type(self.m, &ty);
+                        let lp = self.next_tmp();
+                        let lv = self.next_tmp();
+                        let _ = writeln!(self.out, "  {lp} = getelementptr {vty}, ptr {ptr}, i32 0, i32 {}", fields.len());
+                        let _ = writeln!(self.out, "  {lv} = load i32, ptr {lp}{}", self.tbaa.hdr_suffix());
                         Ok(lv)
                     }
                     Type::Slice { ref elem, .. } => {
@@ -4022,6 +4562,187 @@ impl<'a> FnEmitter<'a> {
                     self.out,
                     "  {} = call %slime.Handle @__slime_tbl_handle_at(ptr {}, i32 {})",
                     res, tptr, idx
+                );
+                Ok(res)
+            }
+            Rvalue::ColumnsNew { elem_type, capacity } => {
+                let (cap, _) = self.eval_operand(capacity)?;
+                let t = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {t} = call %slime.Columns @__slime_col{}_new(i32 {cap})",
+                    elem_type.0
+                );
+                Ok(t)
+            }
+            Rvalue::ColumnsLen { columns } => {
+                let (cptr, _) = self.emit_place_ptr(columns)?;
+                let lp = self.next_tmp();
+                let lv = self.next_tmp();
+                let _ = writeln!(self.out, "  {lp} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {lv} = load i32, ptr {lp}{}", self.tbaa.hdr_suffix());
+                Ok(lv)
+            }
+            Rvalue::ColumnsCap { columns } => {
+                let (cptr, _) = self.emit_place_ptr(columns)?;
+                let cp = self.next_tmp();
+                let cv = self.next_tmp();
+                let _ = writeln!(self.out, "  {cp} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 2");
+                let _ = writeln!(self.out, "  {cv} = load i32, ptr {cp}{}", self.tbaa.hdr_suffix());
+                Ok(cv)
+            }
+            Rvalue::ColumnsTryPush {
+                columns,
+                value,
+                result_enum,
+            } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsTryPush expects Columns"));
+                };
+                let (v, vty) = self.eval_operand(value)?;
+                let ok = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {ok} = call i1 @__slime_col{}_try_push(ptr {cptr}, {} {v})",
+                    etid.0,
+                    llvm_type(self.m, &vty)
+                );
+                let ety = format!("%enum.E{}", result_enum.0);
+                let tag = self.next_tmp();
+                let e0 = self.next_tmp();
+                let _ = writeln!(self.out, "  {tag} = select i1 {ok}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {e0} = insertvalue {ety} zeroinitializer, i32 {tag}, 0");
+                Ok(e0)
+            }
+            Rvalue::ColumnsGetAt { columns, index } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsGetAt expects Columns"));
+                };
+                let elem_ty = &self.m.table_types[etid.index()].elem_ty;
+                let (idx, _) = self.eval_operand(index)?;
+                self.emit_columns_bounds_check(&cptr, &idx);
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call {} @__slime_col{}_read_at(ptr {cptr}, i32 {idx})",
+                    llvm_type(self.m, elem_ty),
+                    etid.0
+                );
+                Ok(res)
+            }
+            Rvalue::ColumnsProject {
+                columns,
+                fields,
+                mutable,
+            } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsProject expects Columns"));
+                };
+                let view_ty = llvm_type(
+                    self.m,
+                    &Type::ColumnsView {
+                        mutable: *mutable,
+                        elem_type: etid,
+                        fields: fields.clone(),
+                    },
+                );
+                let cols_p = self.next_tmp();
+                let cols = self.next_tmp();
+                let len_p = self.next_tmp();
+                let len = self.next_tmp();
+                let _ = writeln!(self.out, "  {cols_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 0");
+                let _ = writeln!(self.out, "  {cols} = load ptr, ptr {cols_p}{}", self.tbaa.hdr_suffix());
+                let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {cptr}, i32 0, i32 1");
+                let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}{}", self.tbaa.hdr_suffix());
+                let mut cur = "undef".to_owned();
+                for (vi, &fi) in fields.iter().enumerate() {
+                    let cp = self.next_tmp();
+                    let col = self.next_tmp();
+                    let next = self.next_tmp();
+                    let _ = writeln!(self.out, "  {cp} = getelementptr ptr, ptr {cols}, i32 {fi}");
+                    let _ = writeln!(self.out, "  {col} = load ptr, ptr {cp}{}", self.tbaa.cols_suffix());
+                    let _ = writeln!(self.out, "  {next} = insertvalue {view_ty} {cur}, ptr {col}, {vi}");
+                    cur = next;
+                }
+                let out = self.next_tmp();
+                let _ = writeln!(self.out, "  {out} = insertvalue {view_ty} {cur}, i32 {len}, {}", fields.len());
+                Ok(out)
+            }
+            Rvalue::ColumnsViewLen { view } => {
+                let (vptr, Type::ColumnsView { fields, .. }) = self.emit_place_ptr(view)? else {
+                    return Err(CodegenError::new("ColumnsViewLen expects ColumnsView"));
+                };
+                let vty = llvm_type(
+                    self.m,
+                    &Type::ColumnsView {
+                        mutable: false,
+                        elem_type: slime_mir::ElemTypeId(0),
+                        fields: fields.clone(),
+                    },
+                );
+                let lp = self.next_tmp();
+                let lv = self.next_tmp();
+                let _ = writeln!(self.out, "  {lp} = getelementptr {vty}, ptr {vptr}, i32 0, i32 {}", fields.len());
+                let _ = writeln!(self.out, "  {lv} = load i32, ptr {lp}{}", self.tbaa.hdr_suffix());
+                Ok(lv)
+            }
+            Rvalue::ColumnsViewField { view, field_pos } => {
+                let (vptr, Type::ColumnsView { elem_type, fields, mutable }) = self.emit_place_ptr(view)? else {
+                    return Err(CodegenError::new("ColumnsViewField expects ColumnsView"));
+                };
+                let vty = llvm_type(
+                    self.m,
+                    &Type::ColumnsView {
+                        mutable,
+                        elem_type,
+                        fields: fields.clone(),
+                    },
+                );
+                let fi = fields[*field_pos as usize] as usize;
+                let elem_struct = self.m.table_types[elem_type.index()].elem_ty.clone();
+                let col_ty = self.m.soa_columns_for(&elem_struct)[fi].1.clone();
+                let width = match elem_struct {
+                    Type::Struct(id) => field_width(self.m, id, fi, self.opts.target),
+                    _ => None,
+                };
+                let cp = self.next_tmp();
+                let col = self.next_tmp();
+                let lp = self.next_tmp();
+                let len = self.next_tmp();
+                let _ = writeln!(self.out, "  {cp} = getelementptr {vty}, ptr {vptr}, i32 0, i32 {field_pos}");
+                let _ = writeln!(self.out, "  {col} = load ptr, ptr {cp}");
+                let _ = writeln!(self.out, "  {lp} = getelementptr {vty}, ptr {vptr}, i32 0, i32 {}", fields.len());
+                let _ = writeln!(self.out, "  {len} = load i32, ptr {lp}{}", self.tbaa.hdr_suffix());
+                let length = if self.opts.target == Target::Native {
+                    let wide = self.next_tmp();
+                    let _ = writeln!(self.out, "  {wide} = zext i32 {len} to i64");
+                    format!("i64 {wide}")
+                } else {
+                    format!("i32 {len}")
+                };
+                Ok(self.make_view(&col_ty, width, None, &col, &length))
+            }
+            Rvalue::TableIntoColumns { table } => {
+                let (tptr, Type::Table(etid)) = self.emit_place_ptr(table)? else {
+                    return Err(CodegenError::new("TableIntoColumns expects Table"));
+                };
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call %slime.Columns @__slime_tbl{}_into_cols(ptr {tptr})",
+                    etid.0
+                );
+                Ok(res)
+            }
+            Rvalue::ColumnsIntoTable { columns, table_id } => {
+                let (cptr, Type::Columns(etid)) = self.emit_place_ptr(columns)? else {
+                    return Err(CodegenError::new("ColumnsIntoTable expects Columns"));
+                };
+                let res = self.next_tmp();
+                let _ = writeln!(
+                    self.out,
+                    "  {res} = call %slime.Table @__slime_col{}_into_tbl(ptr {cptr}, i32 {})",
+                    etid.0, table_id.0
                 );
                 Ok(res)
             }
@@ -4986,6 +5707,7 @@ impl<'a> FnEmitter<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_function(
     out: &mut String,
     m: &Module,
@@ -4993,6 +5715,8 @@ fn emit_function(
     options: &CodegenOptions,
     tbaa: &crate::tbaa::Tbaa,
     slice_checks: &mut std::collections::BTreeSet<(u32, u32)>,
+    pending_retain_fns: &mut Vec<String>,
+    force_inline: bool,
     mut debug: Option<&mut DebugInfo<'_>>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
@@ -5012,16 +5736,17 @@ fn emit_function(
         Some(info) => info.begin_function(f)?,
         None => String::new(),
     };
+    let inline_attr = if force_inline { " alwaysinline" } else { "" };
     let _ = writeln!(
         out,
-        "define {}{} @{}({}) nounwind{annotation} {{",
+        "define {}{} @{}({}) nounwind{inline_attr}{annotation} {{",
         linkage,
         ret_hdr,
         f.name,
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks);
+    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks, pending_retain_fns);
     for l in &f.locals {
         let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
         if lty != "{}" {

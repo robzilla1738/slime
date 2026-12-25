@@ -1844,7 +1844,37 @@ impl<'a> LowerCtx<'a> {
                     .map(|s| {
                         s.generics
                             .iter()
-                            .filter_map(|g| match g {
+                            .enumerate()
+                            .filter_map(|(idx, g)| match g {
+                                GenericArg::Type(t)
+                                    if res == Resolution::Builtin(BuiltinSym::Columns)
+                                        && idx > 0 =>
+                                {
+                                    if let TypeKind::Path(fp) = &t.kind {
+                                        if fp.segments.len() == 1
+                                            && fp.segments[0].generics.is_empty()
+                                        {
+                                            return Some(HirType {
+                                                id: self.alloc_hir_id(),
+                                                kind: HirTypeKind::Named {
+                                                    res: Resolution::Error,
+                                                    name: fp.segments[0].ident.name.clone(),
+                                                    args: Vec::new(),
+                                                },
+                                                attrs: ValidatedAttrs::default(),
+                                                span: t.span,
+                                            });
+                                        }
+                                    }
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "column projection expects bare field names after the element type",
+                                        )
+                                        .with_code("E0302")
+                                        .with_primary(t.span, "expected field name"),
+                                    );
+                                    Some(self.lower_type(t))
+                                }
                                 GenericArg::Type(t) => Some(self.lower_type(t)),
                                 GenericArg::Const(_) => None,
                             })

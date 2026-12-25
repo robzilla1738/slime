@@ -120,6 +120,8 @@ pub enum BuiltinSym {
     Vec,
     /// `table<T>`
     Table,
+    /// `columns<T>` (handle-free SoA columns) and `columns<T, f1, f2, ...>` (projected view)
+    Columns,
     /// `Id<T>`
     Id,
     /// `Map<K, V>`
@@ -280,6 +282,7 @@ impl BuiltinSym {
             "Result" => Self::Result,
             "Vec" => Self::Vec,
             "table" => Self::Table,
+            "columns" => Self::Columns,
             "Id" => Self::Id,
             "Map" => Self::Map,
             "Set" => Self::Set,

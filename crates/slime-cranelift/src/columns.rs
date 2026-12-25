@@ -1,0 +1,825 @@
+//! Safe Rust host storage and `extern "C"` runtime hooks for handle-free `columns<T>`.
+//!
+//! Zero `unsafe` code lives in this module; all raw pointer access goes through
+//! the audited scoped helpers in [`crate::trampoline`].
+
+use super::*;
+use slime_vm::ColumnsInstance;
+
+/// Persistent handle-free `columns<T>` entry owned by [`JitHostState`].
+pub(super) struct HostColumns {
+    pub(super) instance: ColumnsInstance,
+    pub(super) elem_ty: Type,
+    col_tys: Vec<Type>,
+    /// Optional contiguous ABI mirrors materialized for `ColumnsProject` views.
+    /// Each entry is `(buffer, elem_stride, row_len, mutable_dirty)`.
+    col_bufs: Vec<Option<(AlignedBuf, usize, u32, bool)>>,
+}
+
+impl HostColumns {
+    pub(super) fn new(module: &Module, instance: ColumnsInstance, elem_ty: Type) -> Self {
+        let col_tys: Vec<Type> = module
+            .soa_columns_for(&elem_ty)
+            .into_iter()
+            .map(|(_, ty)| ty)
+            .collect();
+        let col_bufs = (0..col_tys.len()).map(|_| None).collect();
+        Self {
+            instance,
+            elem_ty,
+            col_tys,
+            col_bufs,
+        }
+    }
+
+    pub(super) fn flush_dirty(
+        &mut self,
+        module: &Module,
+        tables: &HashMap<u64, HostTable>,
+        columns: &HashMap<u64, HostColumns>,
+    ) -> Result<(), TrapCode> {
+        self.flush_dirty_mode(module, tables, columns, true)
+    }
+
+    fn flush_dirty_mode(
+        &mut self,
+        module: &Module,
+        tables: &HashMap<u64, HostTable>,
+        columns: &HashMap<u64, HostColumns>,
+        clear_dirty: bool,
+    ) -> Result<(), TrapCode> {
+        for (ci, slot) in self.col_bufs.iter_mut().enumerate() {
+            let Some((buf, stride, len, dirty)) = slot.as_ref() else {
+                continue;
+            };
+            if !*dirty {
+                continue;
+            }
+            let cty = &self.col_tys[ci];
+            let stride = *stride;
+            let len = (*len).min(self.instance.len) as usize;
+            let bytes = buf.as_bytes();
+            for row in 0..len {
+                let start = row * stride;
+                let end = start + stride;
+                let slice = bytes.get(start..end).ok_or(TrapCode::Panic)?;
+                let val = unmarshal_value_with_cols(
+                    module,
+                    cty,
+                    slice,
+                    &|id| tables.get(&id).map(|t| t.instance.clone()),
+                    &|id| columns.get(&id).map(|c| c.instance.clone()),
+                )?;
+                self.instance.columns[ci].set(row, val)?;
+            }
+            if clear_dirty {
+                if let Some(s) = slot.as_mut() {
+                    s.3 = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn invalidate_bufs(&mut self) {
+        for slot in &mut self.col_bufs {
+            *slot = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_col(
+        &mut self,
+        module: &Module,
+        ci: usize,
+        mutable: bool,
+        tables: &mut HashMap<u64, HostTable>,
+        next_table_handle: &mut u64,
+        columns: &mut HashMap<u64, HostColumns>,
+        next_columns_handle: &mut u64,
+    ) -> Result<u64, TrapCode> {
+        if ci >= self.col_tys.len() {
+            return Err(TrapCode::Panic);
+        }
+        let cty = self.col_tys[ci].clone();
+        let stride = array_elem_stride(module, &cty).ok_or(TrapCode::Panic)? as usize;
+        let len = self.instance.len;
+        let bytes_len = stride.checked_mul(len as usize).ok_or(TrapCode::OutOfMemory)?;
+        let mut buf = AlignedBuf::try_new_zeroed(bytes_len).ok_or(TrapCode::OutOfMemory)?;
+        for row in 0..(len as usize) {
+            let val = self.instance.columns[ci].get(row);
+            let start = row * stride;
+            let end = start + stride;
+            let mut new_tables = Vec::new();
+            let mut new_cols = Vec::new();
+            let mut nid = *next_table_handle;
+            let mut cid = *next_columns_handle;
+            marshal_value_with_cols(
+                module,
+                &cty,
+                &val,
+                &mut buf.as_bytes_mut()[start..end],
+                &mut |t| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(module, t.table_id)?;
+                    let id = nid;
+                    nid += 1;
+                    new_tables.push((id, t.clone(), nt_ty));
+                    Ok(id)
+                },
+                &mut |et, c| {
+                    let id = cid;
+                    cid += 1;
+                    new_cols.push((id, c.clone(), et.clone()));
+                    Ok(id)
+                },
+            )?;
+            *next_table_handle = nid;
+            for (id, nt, nt_ty) in new_tables {
+                tables.insert(id, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+            *next_columns_handle = cid;
+            for (id, nc, n_et) in new_cols {
+                columns.insert(id, HostColumns::new(module, nc, n_et));
+            }
+        }
+        let ptr = buf.as_mut_ptr() as u64;
+        self.col_bufs[ci] = Some((buf, stride, len, mutable));
+        Ok(ptr)
+    }
+}
+
+fn cols_elem_spec(module: &Module, elem_type_id: u32) -> Result<TableElemSpec, TrapCode> {
+    let tt = module
+        .table_types
+        .get(elem_type_id as usize)
+        .ok_or(TrapCode::Panic)?;
+    let sid = match tt.elem_ty {
+        Type::Struct(sid) => Some(sid),
+        _ => None,
+    };
+    Ok((sid, module.soa_columns_for(&tt.elem_ty), tt.elem_ty.clone()))
+}
+
+pub(super) extern "C" fn rt_columns_new(
+    ctx: *mut JitContext,
+    elem_type_id: u32,
+    cap: u32,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Ok((sid, col_specs, elem_ty)) = cols_elem_spec(&host.module, elem_type_id) else {
+            return err_code(TrapCode::Panic);
+        };
+        let instance = ColumnsInstance::new(sid, col_specs, cap);
+        let id = host.next_columns_handle;
+        host.next_columns_handle += 1;
+        if cap > 0 {
+            host.alloc_count += 1;
+        }
+        let entry = HostColumns::new(&host.module, instance, elem_ty);
+        if !write_raw_u64(out_ptr, id) {
+            return err_code(TrapCode::Panic);
+        }
+        host.columns.insert(id, entry);
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_drop_columns(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        if handle != 0 && host.columns.remove(&handle).is_some() {
+            host.drop_count += 1;
+            host.free_count += 1;
+        }
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_len(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(cols) = host.columns.get(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if write_raw_u32(out_ptr, cols.instance.len()) { ok() } else { err_code(TrapCode::Panic) }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_cap(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(cols) = host.columns.get(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if write_raw_u32(out_ptr, cols.instance.capacity) { ok() } else { err_code(TrapCode::Panic) }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_reserve(
+    ctx: *mut JitContext,
+    handle: u64,
+    additional: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            cols.invalidate_bufs();
+            cols.instance.reserve(additional)
+        });
+        host.columns.insert(handle, cols);
+        match res {
+            Ok(did_alloc) => {
+                if did_alloc {
+                    host.alloc_count += 1;
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_clear(ctx: *mut JitContext, handle: u64) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(cols) = host.columns.get_mut(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        cols.invalidate_bufs();
+        cols.instance.clear();
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_push(
+    ctx: *mut JitContext,
+    handle: u64,
+    val_ptr: *const u8,
+    val_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let elem_ty = cols.elem_ty.clone();
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            let val = if val_len == 0 {
+                Value::Unit
+            } else {
+                with_bytes(val_ptr, val_len as usize, |b| {
+                    unmarshal_value_with_cols(
+                        &module,
+                        &elem_ty,
+                        b,
+                        &|id| host.fetch_table(id),
+                        &|id| host.fetch_columns(id),
+                    )
+                })
+                .ok_or(TrapCode::Panic)??
+            };
+            cols.invalidate_bufs();
+            cols.instance.push(val)
+        });
+        host.columns.insert(handle, cols);
+        match res {
+            Ok(did_alloc) => {
+                if did_alloc {
+                    host.alloc_count += 1;
+                }
+                ok()
+            }
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_try_push(
+    ctx: *mut JitContext,
+    handle: u64,
+    val_ptr: *const u8,
+    val_len: u32,
+    result_enum: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let elem_ty = cols.elem_ty.clone();
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            let val = if val_len == 0 {
+                Value::Unit
+            } else {
+                with_bytes(val_ptr, val_len as usize, |b| {
+                    unmarshal_value_with_cols(
+                        &module,
+                        &elem_ty,
+                        b,
+                        &|id| host.fetch_table(id),
+                        &|id| host.fetch_columns(id),
+                    )
+                })
+                .ok_or(TrapCode::Panic)??
+            };
+            cols.invalidate_bufs();
+            cols.instance.try_push(val)
+        });
+        host.columns.insert(handle, cols);
+        let pushed = match res {
+            Ok(p) => p,
+            Err(code) => return err_code(code),
+        };
+        let eid = slime_mir::EnumId(result_enum);
+        let Some(edef) = module.enums.get(eid.index()) else {
+            return err_code(TrapCode::Panic);
+        };
+        let (variant, payload) = if pushed {
+            (0u32, vec![Value::Unit])
+        } else {
+            let ep = edef
+                .variants
+                .get(1)
+                .map(|v| v.payload.iter().map(|t| default_val(&module, t)).collect())
+                .unwrap_or_default();
+            (1u32, ep)
+        };
+        let ev = Value::Enum { id: eid, variant, payload };
+        match with_bytes_mut(out_ptr, out_len as usize, |dst| {
+            marshal_value(&module, &Type::Enum(eid), &ev, dst, &mut |_| Err(TrapCode::Panic))
+        }) {
+            Some(Ok(())) => ok(),
+            Some(Err(code)) => err_code(code),
+            None => err_code(TrapCode::Panic),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_get_at(
+    ctx: *mut JitContext,
+    handle: u64,
+    idx: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let res = cols
+            .flush_dirty(&module, &host.tables, &host.columns)
+            .and_then(|()| cols.instance.get_at(idx));
+        let elem_ty = cols.elem_ty.clone();
+        host.columns.insert(handle, cols);
+        let val = match res {
+            Ok(v) => v,
+            Err(code) => return err_code(code),
+        };
+        marshal_removed(host, &elem_ty, &val, out_ptr, out_len)
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_set_at(
+    ctx: *mut JitContext,
+    handle: u64,
+    idx: u32,
+    val_ptr: *const u8,
+    val_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let elem_ty = cols.elem_ty.clone();
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            let val = if val_len == 0 {
+                Value::Unit
+            } else {
+                with_bytes(val_ptr, val_len as usize, |b| {
+                    unmarshal_value_with_cols(
+                        &module,
+                        &elem_ty,
+                        b,
+                        &|id| host.fetch_table(id),
+                        &|id| host.fetch_columns(id),
+                    )
+                })
+                .ok_or(TrapCode::Panic)??
+            };
+            cols.invalidate_bufs();
+            cols.instance.set_at(idx, val)
+        });
+        host.columns.insert(handle, cols);
+        match res {
+            Ok(()) => ok(),
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+fn marshal_removed(
+    host: &mut JitHostState,
+    elem_ty: &Type,
+    val: &Value,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    if out_len == 0 || out_ptr.is_null() {
+        return ok();
+    }
+    let module = Arc::clone(&host.module);
+    let mut new_tables = Vec::new();
+    let mut new_cols = Vec::new();
+    let mut next_id = host.next_table_handle;
+    let mut next_col_id = host.next_columns_handle;
+    let marshalled = with_bytes_mut(out_ptr, out_len as usize, |dst| {
+        marshal_value_with_cols(
+            &module,
+            elem_ty,
+            val,
+            dst,
+            &mut |t| {
+                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                let nid = next_id;
+                next_id += 1;
+                new_tables.push((nid, t.clone(), nt_ty));
+                Ok(nid)
+            },
+            &mut |et, c| {
+                let cid = next_col_id;
+                next_col_id += 1;
+                new_cols.push((cid, c.clone(), et.clone()));
+                Ok(cid)
+            },
+        )
+    });
+    match marshalled {
+        Some(Ok(())) => {
+            host.next_table_handle = next_id;
+            for (nid, nt, nt_ty) in new_tables {
+                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+            host.next_columns_handle = next_col_id;
+            for (cid, nc, n_et) in new_cols {
+                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
+            }
+            ok()
+        }
+        Some(Err(code)) => err_code(code),
+        None => err_code(TrapCode::Panic),
+    }
+}
+
+pub(super) extern "C" fn rt_columns_pop(
+    ctx: *mut JitContext,
+    handle: u64,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            cols.invalidate_bufs();
+            cols.instance.pop()
+        });
+        let elem_ty = cols.elem_ty.clone();
+        host.columns.insert(handle, cols);
+        match res {
+            Ok(val) => marshal_removed(host, &elem_ty, &val, out_ptr, out_len),
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_remove(
+    ctx: *mut JitContext,
+    handle: u64,
+    idx: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    columns_remove_impl(ctx, handle, idx, false, out_ptr, out_len)
+}
+
+pub(super) extern "C" fn rt_columns_swap_remove(
+    ctx: *mut JitContext,
+    handle: u64,
+    idx: u32,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    columns_remove_impl(ctx, handle, idx, true, out_ptr, out_len)
+}
+
+fn columns_remove_impl(
+    ctx: *mut JitContext,
+    handle: u64,
+    idx: u32,
+    swap: bool,
+    out_ptr: *mut u8,
+    out_len: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            cols.invalidate_bufs();
+            if swap {
+                cols.instance.swap_remove(idx)
+            } else {
+                cols.instance.remove_stable(idx)
+            }
+        });
+        let elem_ty = cols.elem_ty.clone();
+        host.columns.insert(handle, cols);
+        match res {
+            Ok(val) => marshal_removed(host, &elem_ty, &val, out_ptr, out_len),
+            Err(code) => err_code(code),
+        }
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_retain_mut(
+    ctx: *mut JitContext,
+    handle: u64,
+    callback_id: u32,
+    extra_ptr: *const u64,
+    extra_len: u32,
+) -> u32 {
+    let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    let setup = with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
+        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+            cols.invalidate_bufs();
+            let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
+            Ok((cols.instance.len(), cols.elem_ty.clone(), elem_size as usize))
+        });
+        host.columns.insert(handle, cols);
+        res
+    });
+    let (orig_len, elem_ty, elem_size) = match setup {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return err_code(code),
+        None => return err_code(TrapCode::Panic),
+    };
+
+    let mut keep = Vec::with_capacity(orig_len as usize);
+    let mut row_buf = AlignedBuf::new_zeroed(elem_size);
+    let mut cb_args = Vec::with_capacity(1 + extras.len());
+
+    for idx in 0..orig_len {
+        let read_res = with_host_mut(ctx, |host| {
+            let cols = host.columns.get(&handle).ok_or(TrapCode::StaleHandle)?;
+            let row = cols.instance.read_row(idx as usize);
+            if elem_size > 0 {
+                let module = Arc::clone(&host.module);
+                let mut new_nested = Vec::new();
+                let mut new_nested_cols = Vec::new();
+                let mut next_id = host.next_table_handle;
+                let mut next_col_id = host.next_columns_handle;
+                marshal_value_with_cols(
+                    &module,
+                    &elem_ty,
+                    &row,
+                    row_buf.as_bytes_mut(),
+                    &mut |t| {
+                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                        let nid = next_id;
+                        next_id += 1;
+                        new_nested.push((nid, t.clone(), nt_ty));
+                        Ok(nid)
+                    },
+                    &mut |et, c| {
+                        let cid = next_col_id;
+                        next_col_id += 1;
+                        new_nested_cols.push((cid, c.clone(), et.clone()));
+                        Ok(cid)
+                    },
+                )?;
+                host.next_table_handle = next_id;
+                for (nid, nt, nt_ty) in new_nested {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
+                host.next_columns_handle = next_col_id;
+                for (cid, nc, n_et) in new_nested_cols {
+                    host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
+                }
+            }
+            Ok(())
+        });
+        match read_res {
+            Some(Ok(())) => {}
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        }
+
+        cb_args.clear();
+        cb_args.push(row_buf.as_mut_ptr() as u64);
+        cb_args.extend_from_slice(&extras);
+        let mut ret_byte = [0u8; 1];
+        let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
+        if status != 0 {
+            return status;
+        }
+
+        let write_res = with_host_mut(ctx, |host| {
+            let updated = if elem_size == 0 {
+                Value::Unit
+            } else {
+                unmarshal_value_with_cols(
+                    &host.module,
+                    &elem_ty,
+                    row_buf.as_bytes(),
+                    &|id| host.fetch_table(id),
+                    &|id| host.fetch_columns(id),
+                )?
+            };
+            let cols = host.columns.get_mut(&handle).ok_or(TrapCode::StaleHandle)?;
+            cols.instance.write_row(idx as usize, updated)
+        });
+        match write_res {
+            Some(Ok(())) => {}
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        }
+        keep.push(ret_byte[0] != 0);
+    }
+
+    with_host_mut(ctx, |host| {
+        let Some(cols) = host.columns.get_mut(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        cols.instance.compact_by_mask(&keep);
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_project(
+    ctx: *mut JitContext,
+    handle: u64,
+    fields_ptr: *const u32,
+    fields_len: u32,
+    mutable: u32,
+    out_ptr: *mut u8,
+) -> u32 {
+    let Some(fields) = with_u32_slice(fields_ptr, fields_len as usize, |s| s.to_vec()) else {
+        return err_code(TrapCode::Panic);
+    };
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let is_mut = mutable != 0;
+        let len = cols.instance.len();
+        let mut ptrs = Vec::with_capacity(fields.len());
+        // Keep `dirty` set on sibling columns: another live disjoint mutable view
+        // (e.g. `integrate(mut c.project(pos), c.project(vel))`) has not written yet.
+        let res = cols
+            .flush_dirty_mode(&module, &host.tables, &host.columns, false)
+            .and_then(|()| {
+                for &fi in &fields {
+                    let p = cols.materialize_col(
+                        &module,
+                        fi as usize,
+                        is_mut,
+                        &mut host.tables,
+                        &mut host.next_table_handle,
+                        &mut host.columns,
+                        &mut host.next_columns_handle,
+                    )?;
+                    ptrs.push(p);
+                }
+                Ok(())
+            });
+        host.columns.insert(handle, cols);
+        if let Err(code) = res {
+            return err_code(code);
+        }
+        let byte_len = (fields.len() + 1) * 8;
+        with_bytes_mut(out_ptr, byte_len, |dst| {
+            for (i, &p) in ptrs.iter().enumerate() {
+                dst[i * 8..(i + 1) * 8].copy_from_slice(&p.to_ne_bytes());
+            }
+            let off = fields.len() * 8;
+            dst[off..off + 8].copy_from_slice(&u64::from(len).to_ne_bytes());
+            ok()
+        })
+        .unwrap_or_else(|| err_code(TrapCode::Panic))
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_table_into_columns(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        if let Err(code) = host.flush_table_borrows(Some(tbl_handle)) {
+            return err_code(code);
+        }
+        host.drop_pending_for(tbl_handle, None);
+        let Some(tbl) = host.tables.remove(&tbl_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        let entry = HostColumns::new(&host.module, tbl.instance.into_columns(), tbl.elem_ty);
+        let id = host.next_columns_handle;
+        host.next_columns_handle += 1;
+        if !write_raw_u64(out_ptr, id) {
+            return err_code(TrapCode::Panic);
+        }
+        host.columns.insert(id, entry);
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+pub(super) extern "C" fn rt_columns_into_table(
+    ctx: *mut JitContext,
+    cols_handle: u64,
+    table_id: u32,
+    out_ptr: *mut u8,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let module = Arc::clone(&host.module);
+        let Some(mut cols) = host.columns.remove(&cols_handle) else {
+            return err_code(TrapCode::StaleHandle);
+        };
+        if let Err(code) = cols.flush_dirty(&module, &host.tables, &host.columns) {
+            host.columns.insert(cols_handle, cols);
+            return err_code(code);
+        }
+        let tbl = cols.instance.into_table(table_id);
+        if tbl.capacity.max(tbl.len()) > 0 {
+            host.alloc_count += 1;
+        }
+        let id = host.next_table_handle;
+        host.next_table_handle += 1;
+        if !write_raw_u64(out_ptr, id) {
+            return err_code(TrapCode::Panic);
+        }
+        host.tables.insert(id, HostTable { instance: tbl, elem_ty: cols.elem_ty });
+        ok()
+    })
+    .unwrap_or_else(|| err_code(TrapCode::Panic))
+}
+
+fn default_val(module: &Module, ty: &Type) -> Value {
+    match ty {
+        Type::Unit => Value::Unit,
+        Type::Bool => Value::Bool(false),
+        Type::I32 => Value::I32(0),
+        Type::I64 => Value::I64(0),
+        Type::U32 => Value::U32(0),
+        Type::U64 => Value::U64(0),
+        Type::F32 => Value::F32(0.0),
+        Type::F64 => Value::F64(0.0),
+        Type::Vec2 => Value::Vec2([0.0; 2]),
+        Type::Vec3 => Value::Vec3([0.0; 3]),
+        Type::Vec4 => Value::Vec4([0.0; 4]),
+        Type::Mat4 => Value::Mat4([0.0; 16]),
+        Type::Struct(sid) => {
+            let fields = module.structs[sid.index()]
+                .fields
+                .iter()
+                .map(|f| default_val(module, &f.ty))
+                .collect();
+            Value::Struct { id: *sid, fields }
+        }
+        _ => Value::Unit,
+    }
+}

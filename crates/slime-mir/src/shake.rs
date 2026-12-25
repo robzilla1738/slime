@@ -120,7 +120,8 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         | Rvalue::TableGet { handle: op, .. }
                         | Rvalue::TableGetMut { handle: op, .. }
                         | Rvalue::TableGetAt { dense_index: op, .. }
-                        | Rvalue::TableHandleAt { dense_index: op, .. } => visit_op(op),
+                        | Rvalue::TableHandleAt { dense_index: op, .. }
+                        | Rvalue::ColumnsGetAt { index: op, .. } => visit_op(op),
                         Rvalue::TableTryInsert {
                             value: op,
                             result_enum,
@@ -154,6 +155,51 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                 }
                             }
                             visit_op(capacity);
+                        }
+                        Rvalue::ColumnsNew {
+                            elem_type, capacity, ..
+                        } => {
+                            mark_table_type(
+                                module,
+                                *elem_type,
+                                &mut live_structs,
+                                &mut live_enums,
+                                &mut live_table_types,
+                                &mut live_tables,
+                                &mut live_sigs,
+                            );
+                            visit_op(capacity);
+                        }
+                        Rvalue::ColumnsTryPush {
+                            value: op,
+                            result_enum,
+                            ..
+                        } => {
+                            visit_op(op);
+                            mark_enum(
+                                module,
+                                *result_enum,
+                                &mut live_structs,
+                                &mut live_enums,
+                                &mut live_table_types,
+                                &mut live_tables,
+                                &mut live_sigs,
+                            );
+                        }
+                        Rvalue::ColumnsIntoTable { table_id, .. } => {
+                            if live_tables.insert(*table_id) {
+                                if let Some(td) = module.tables.get(table_id.index()) {
+                                    mark_table_type(
+                                        module,
+                                        td.elem_type,
+                                        &mut live_structs,
+                                        &mut live_enums,
+                                        &mut live_table_types,
+                                        &mut live_tables,
+                                        &mut live_sigs,
+                                    );
+                                }
+                            }
                         }
                         Rvalue::BinaryOp { lhs, rhs, .. } => {
                             visit_op(lhs);
@@ -229,7 +275,10 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         | Rvalue::Borrow { .. }
                         | Rvalue::EnumTag(_)
                         | Rvalue::Len(_)
-                        | Rvalue::BufferView { .. } | Rvalue::TableLen { .. } => {}
+                        | Rvalue::BufferView { .. } | Rvalue::TableLen { .. }
+                        | Rvalue::ColumnsLen { .. } | Rvalue::ColumnsCap { .. }
+                        | Rvalue::ColumnsProject { .. } | Rvalue::ColumnsViewLen { .. }
+                        | Rvalue::ColumnsViewField { .. } | Rvalue::TableIntoColumns { .. } => {}
                     },
                     Statement::WriteGlobal { global, value, .. } => {
                         if live_globals.insert(*global) {
@@ -265,6 +314,11 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                         extra_args,
                         ..
                     }
+                    | Statement::ColumnsRetainMut {
+                        callback,
+                        extra_args,
+                        ..
+                    }
                     | Statement::TableForEachPairMut {
                         callback,
                         extra_args,
@@ -275,6 +329,15 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(op);
                         }
                     }
+                    Statement::ColumnsReserve { additional: op, .. }
+                    | Statement::ColumnsPush { value: op, .. }
+                    | Statement::ColumnsRemove { index: op, .. }
+                    | Statement::ColumnsSwapRemove { index: op, .. } => visit_op(op),
+                    Statement::ColumnsSetAt { index, value, .. } => {
+                        visit_op(index);
+                        visit_op(value);
+                    }
+                    Statement::ColumnsClear { .. } | Statement::ColumnsPop { .. } => {}
                     Statement::TablePairMut {
                         handle_a,
                         handle_b,
@@ -566,6 +629,56 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                                         dense_index: remap_op(dense_index),
                                     }
                                 }
+                                Rvalue::ColumnsNew { elem_type, capacity } => Rvalue::ColumnsNew {
+                                    elem_type: tt_map[elem_type],
+                                    capacity: remap_op(capacity),
+                                },
+                                Rvalue::ColumnsLen { columns } => Rvalue::ColumnsLen {
+                                    columns: columns.clone(),
+                                },
+                                Rvalue::ColumnsCap { columns } => Rvalue::ColumnsCap {
+                                    columns: columns.clone(),
+                                },
+                                Rvalue::ColumnsTryPush {
+                                    columns,
+                                    value,
+                                    result_enum,
+                                } => Rvalue::ColumnsTryPush {
+                                    columns: columns.clone(),
+                                    value: remap_op(value),
+                                    result_enum: enum_map[result_enum],
+                                },
+                                Rvalue::ColumnsGetAt { columns, index } => Rvalue::ColumnsGetAt {
+                                    columns: columns.clone(),
+                                    index: remap_op(index),
+                                },
+                                Rvalue::ColumnsProject {
+                                    columns,
+                                    fields,
+                                    mutable,
+                                } => Rvalue::ColumnsProject {
+                                    columns: columns.clone(),
+                                    fields: fields.clone(),
+                                    mutable: *mutable,
+                                },
+                                Rvalue::ColumnsViewLen { view } => Rvalue::ColumnsViewLen {
+                                    view: view.clone(),
+                                },
+                                Rvalue::ColumnsViewField { view, field_pos } => {
+                                    Rvalue::ColumnsViewField {
+                                        view: view.clone(),
+                                        field_pos: *field_pos,
+                                    }
+                                }
+                                Rvalue::TableIntoColumns { table } => Rvalue::TableIntoColumns {
+                                    table: table.clone(),
+                                },
+                                Rvalue::ColumnsIntoTable { columns, table_id } => {
+                                    Rvalue::ColumnsIntoTable {
+                                        columns: columns.clone(),
+                                        table_id: table_map[table_id],
+                                    }
+                                }
                                 Rvalue::Alloc { ty, count } => Rvalue::Alloc {
                                     ty: remap_ty(ty),
                                     count: remap_op(count),
@@ -642,6 +755,77 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             span,
                         } => Statement::TableRetainMut {
                             table: table.clone(),
+                            callback: func_map[callback],
+                            extra_args: extra_args.iter().map(remap_op).collect(),
+                            span: *span,
+                        },
+                        Statement::ColumnsReserve {
+                            columns,
+                            additional,
+                            span,
+                        } => Statement::ColumnsReserve {
+                            columns: columns.clone(),
+                            additional: remap_op(additional),
+                            span: *span,
+                        },
+                        Statement::ColumnsClear { columns, span } => Statement::ColumnsClear {
+                            columns: columns.clone(),
+                            span: *span,
+                        },
+                        Statement::ColumnsPush {
+                            columns,
+                            value,
+                            span,
+                        } => Statement::ColumnsPush {
+                            columns: columns.clone(),
+                            value: remap_op(value),
+                            span: *span,
+                        },
+                        Statement::ColumnsSetAt {
+                            columns,
+                            index,
+                            value,
+                            span,
+                        } => Statement::ColumnsSetAt {
+                            columns: columns.clone(),
+                            index: remap_op(index),
+                            value: remap_op(value),
+                            span: *span,
+                        },
+                        Statement::ColumnsPop { columns, dst, span } => Statement::ColumnsPop {
+                            columns: columns.clone(),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::ColumnsRemove {
+                            columns,
+                            index,
+                            dst,
+                            span,
+                        } => Statement::ColumnsRemove {
+                            columns: columns.clone(),
+                            index: remap_op(index),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::ColumnsSwapRemove {
+                            columns,
+                            index,
+                            dst,
+                            span,
+                        } => Statement::ColumnsSwapRemove {
+                            columns: columns.clone(),
+                            index: remap_op(index),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::ColumnsRetainMut {
+                            columns,
+                            callback,
+                            extra_args,
+                            span,
+                        } => Statement::ColumnsRetainMut {
+                            columns: columns.clone(),
                             callback: func_map[callback],
                             extra_args: extra_args.iter().map(remap_op).collect(),
                             span: *span,
@@ -770,7 +954,8 @@ fn mark_type(
     match ty {
         Type::Struct(sid) => mark_struct(module, *sid, structs, enums, tts, tables, sigs),
         Type::Enum(eid) => mark_enum(module, *eid, structs, enums, tts, tables, sigs),
-        Type::Table(etid) => mark_table_type(module, *etid, structs, enums, tts, tables, sigs),
+        Type::Table(etid) | Type::Columns(etid) => mark_table_type(module, *etid, structs, enums, tts, tables, sigs),
+        Type::ColumnsView { elem_type, .. } => mark_table_type(module, *elem_type, structs, enums, tts, tables, sigs),
         Type::Handle(tid) => {
             if tables.insert(*tid) {
                 if let Some(td) = module.tables.get(tid.index()) {

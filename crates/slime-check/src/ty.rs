@@ -195,6 +195,15 @@ pub enum Ty {
     VecList(Box<Ty>),
     /// SoA `table<T>`
     Table(Box<Ty>),
+    /// Handle-free SoA `columns<T>`
+    Columns(Box<Ty>),
+    /// Scoped borrowed column-subset view `columns<T, f1, f2, ...>`
+    ColumnsView {
+        /// Element struct type of the backing `columns<T>`.
+        elem: Box<Ty>,
+        /// Projected field names in view order.
+        fields: Vec<String>,
+    },
     /// Generational handle `Id<T>`
     Id(Box<Ty>),
     /// Insertion-ordered `Map<K, V>`
@@ -291,6 +300,7 @@ impl Ty {
             BuiltinSym::Result => Self::Result(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Vec => Self::VecList(Box::new(arg0(Self::Error))),
             BuiltinSym::Table => Self::Table(Box::new(arg0(Self::Error))),
+            BuiltinSym::Columns => Self::Columns(Box::new(arg0(Self::Error))),
             BuiltinSym::Id => Self::Id(Box::new(arg0(Self::Error))),
             BuiltinSym::Map => Self::Map(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Set => Self::Set(Box::new(arg0(Self::Error))),
@@ -337,6 +347,10 @@ impl Ty {
             Self::Result(t, e) => format!("Result<{}, {}>", t.display(hir), e.display(hir)),
             Self::VecList(t) => format!("Vec<{}>", t.display(hir)),
             Self::Table(t) => format!("table<{}>", t.display(hir)),
+            Self::Columns(t) => format!("columns<{}>", t.display(hir)),
+            Self::ColumnsView { elem, fields } => {
+                format!("columns<{}, {}>", elem.display(hir), fields.join(", "))
+            }
             Self::Id(t) => format!("Id<{}>", t.display(hir)),
             Self::Map(k, v) => format!("Map<{}, {}>", k.display(hir), v.display(hir)),
             Self::Set(t) => format!("Set<{}>", t.display(hir)),
@@ -429,6 +443,8 @@ impl Ty {
             | Self::String
             | Self::VecList(_)
             | Self::Table(_)
+            | Self::Columns(_)
+            | Self::ColumnsView { .. }
             | Self::Map(_, _)
             | Self::Set(_)
             | Self::Tape(_)
@@ -500,6 +516,11 @@ impl TypeCtx {
             ),
             Ty::VecList(t) => Ty::VecList(Box::new(self.zonk(&t, default_literals))),
             Ty::Table(t) => Ty::Table(Box::new(self.zonk(&t, default_literals))),
+            Ty::Columns(t) => Ty::Columns(Box::new(self.zonk(&t, default_literals))),
+            Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
+                elem: Box::new(self.zonk(&elem, default_literals)),
+                fields,
+            },
             Ty::Id(t) => Ty::Id(Box::new(self.zonk(&t, default_literals))),
             Ty::Map(k, v) => Ty::Map(
                 Box::new(self.zonk(&k, default_literals)),
@@ -605,6 +626,11 @@ impl TypeCtx {
             (Ty::Result(a1, a2), Ty::Result(b1, b2)) => self.unify(&a1, &b1) && self.unify(&a2, &b2),
             (Ty::VecList(a), Ty::VecList(b)) => self.unify(&a, &b),
             (Ty::Table(a), Ty::Table(b)) => self.unify(&a, &b),
+            (Ty::Columns(a), Ty::Columns(b)) => self.unify(&a, &b),
+            (
+                Ty::ColumnsView { elem: ea, fields: fa },
+                Ty::ColumnsView { elem: eb, fields: fb },
+            ) if fa == fb => self.unify(&ea, &eb),
             (Ty::Id(a), Ty::Id(b)) => self.unify(&a, &b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(&k1, &k2) && self.unify(&v1, &v2),
             (Ty::Set(a), Ty::Set(b)) => self.unify(&a, &b),
@@ -666,6 +692,8 @@ impl TypeCtx {
             Ty::Option(t)
             | Ty::VecList(t)
             | Ty::Table(t)
+            | Ty::Columns(t)
+            | Ty::ColumnsView { elem: t, .. }
             | Ty::Id(t)
             | Ty::Set(t)
             | Ty::Tape(t)
@@ -696,6 +724,11 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
         Ty::Result(t, e) => Ty::Result(Box::new(subst_ty(t, args)), Box::new(subst_ty(e, args))),
         Ty::VecList(t) => Ty::VecList(Box::new(subst_ty(t, args))),
         Ty::Table(t) => Ty::Table(Box::new(subst_ty(t, args))),
+        Ty::Columns(t) => Ty::Columns(Box::new(subst_ty(t, args))),
+        Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
+            elem: Box::new(subst_ty(elem, args)),
+            fields: fields.clone(),
+        },
         Ty::Id(t) => Ty::Id(Box::new(subst_ty(t, args))),
         Ty::Map(k, v) => Ty::Map(Box::new(subst_ty(k, args)), Box::new(subst_ty(v, args))),
         Ty::Set(t) => Ty::Set(Box::new(subst_ty(t, args))),

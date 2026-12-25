@@ -63,6 +63,16 @@ fn type_size_align_inner(
             LayoutRule::Wasm32Abi => Some((48, 4)),
             LayoutRule::Std140 | LayoutRule::Std430 => None,
         },
+        Type::Columns(_) => match rule {
+            LayoutRule::Abi => Some((16, 8)),
+            LayoutRule::Wasm32Abi => Some((12, 4)),
+            LayoutRule::Std140 | LayoutRule::Std430 => None,
+        },
+        Type::ColumnsView { fields, .. } => match rule {
+            LayoutRule::Abi => Some((u32::try_from(fields.len()).ok()?.checked_add(1)?.checked_mul(8)?, 8)),
+            LayoutRule::Wasm32Abi => Some((u32::try_from(fields.len()).ok()?.checked_add(1)?.checked_mul(4)?, 4)),
+            LayoutRule::Std140 | LayoutRule::Std430 => None,
+        },
         Type::Array(elem, len) => {
             let (elem_size, elem_align) = type_size_align_inner(module, elem, rule, visiting)?;
             let (stride, align) = match rule {

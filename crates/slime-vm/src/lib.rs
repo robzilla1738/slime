@@ -10,5 +10,5 @@ pub mod vm;
 pub use caps::{CapabilityProvider, NullCapabilities, ScriptedCapabilities};
 pub use snapshot::{restore_world, snapshot_world, WorldSnapshot};
 pub use trace::{VecWriteTracer, WriteEvent, WriteTraceHook};
-pub use value::{ColumnData, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};
+pub use value::{ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};
 pub use vm::{const_to_value, Vm, VmConfig, VmError};

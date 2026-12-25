@@ -1050,6 +1050,85 @@ impl<'a> MirLowerCtx<'a> {
         id
     }
 
+    fn column_field_indices(&self, elem: &Type, names: &[String]) -> Vec<u32> {
+        let cols = self.module.soa_columns_for(elem);
+        names
+            .iter()
+            .filter_map(|name| cols.iter().position(|(n, _)| n == name).map(|i| i as u32))
+            .collect()
+    }
+
+    fn column_field_ty(&self, elem_type: ElemTypeId, field_idx: u32) -> Type {
+        let elem = &self.module.table_types[elem_type.index()].elem_ty;
+        self.module
+            .soa_columns_for(elem)
+            .get(field_idx as usize)
+            .map(|(_, ty)| ty.clone())
+            .unwrap_or(Type::Unit)
+    }
+
+    fn columns_elem_ty(&self, func: &Function, columns: &Place) -> Type {
+        match self.place_ty(func, columns) {
+            Type::Columns(etid) => self.module.table_types[etid.index()].elem_ty.clone(),
+            _ => Type::Unit,
+        }
+    }
+
+    fn coerce_u32_index(&self, bc: &mut BodyCtx, raw: Operand, span: MirSpan) -> Operand {
+        match self.operand_ty(&bc.func, &raw) {
+            Type::I32 => emit_cast(bc, CastKind::I32ToU32Checked, raw, Type::U32, span),
+            Type::U64 => emit_cast(bc, CastKind::U64ToU32Checked, raw, Type::U32, span),
+            _ => raw,
+        }
+    }
+
+    fn lower_columns_project(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        args: &[HirCallArg],
+        mutable: bool,
+        span: MirSpan,
+    ) -> Operand {
+        let Some(place) = self.place_for_access(bc, base, mutable) else {
+            return Operand::Const(ConstValue::Unit);
+        };
+        let Type::Columns(etid) = self.place_ty(&bc.func, &place) else {
+            return Operand::Const(ConstValue::Unit);
+        };
+        let elem = self.module.table_types[etid.index()].elem_ty.clone();
+        let names: Vec<String> = args
+            .iter()
+            .filter_map(|a| match &a.value.kind {
+                HirExprKind::Path { segments, .. } if segments.len() == 1 => {
+                    Some(segments[0].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let fields = self.column_field_indices(&elem, &names);
+        let view_ty = Type::ColumnsView {
+            mutable,
+            elem_type: etid,
+            fields: fields.clone(),
+        };
+        let tmp = bc.new_temp(view_ty, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::ColumnsProject {
+                columns: place,
+                fields,
+                mutable,
+            },
+            span,
+        });
+        if mutable {
+            Operand::Move(Place::local(tmp))
+        } else {
+            Operand::Copy(Place::local(tmp))
+        }
+    }
+
     fn ensure_table_type(&mut self, elem: Type) -> (ElemTypeId, slime_mir::TableId) {
         if let Some(&pair) = self.table_types.get(&elem) {
             return pair;
@@ -1145,6 +1224,30 @@ impl<'a> MirLowerCtx<'a> {
                             .unwrap_or(Type::Unit);
                         let (etid, _) = self.ensure_table_type(inner);
                         Type::Table(etid)
+                    }
+                    BuiltinSym::Columns => {
+                        let inner = args
+                            .first()
+                            .map(|t| self.lower_hir_type(t))
+                            .unwrap_or(Type::Unit);
+                        let (etid, _) = self.ensure_table_type(inner.clone());
+                        if args.len() > 1 {
+                            let names: Vec<String> = args[1..]
+                                .iter()
+                                .filter_map(|a| match &a.kind {
+                                    HirTypeKind::Named { name, .. } => Some(name.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let fields = self.column_field_indices(&inner, &names);
+                            Type::ColumnsView {
+                                mutable: false,
+                                elem_type: etid,
+                                fields,
+                            }
+                        } else {
+                            Type::Columns(etid)
+                        }
                     }
                     BuiltinSym::Id => {
                         let inner = args
@@ -1261,6 +1364,21 @@ impl<'a> MirLowerCtx<'a> {
                 let (etid, _) = self.ensure_table_type(inner);
                 Type::Table(etid)
             }
+            Ty::Columns(t) => {
+                let inner = self.lower_checked_ty(t);
+                let (etid, _) = self.ensure_table_type(inner);
+                Type::Columns(etid)
+            }
+            Ty::ColumnsView { elem, fields } => {
+                let inner = self.lower_checked_ty(elem);
+                let (etid, _) = self.ensure_table_type(inner.clone());
+                let field_idxs = self.column_field_indices(&inner, fields);
+                Type::ColumnsView {
+                    mutable: false,
+                    elem_type: etid,
+                    fields: field_idxs,
+                }
+            }
             Ty::Id(t) => {
                 let inner = self.lower_checked_ty(t);
                 let (_, tid) = self.ensure_table_type(inner);
@@ -1347,6 +1465,12 @@ impl<'a> MirLowerCtx<'a> {
                         mutable: false,
                         elem,
                     }
+                }
+            } else if let Type::ColumnsView { elem_type, fields, .. } = base_ty {
+                Type::ColumnsView {
+                    mutable: p.mode == ParamMode::Mut,
+                    elem_type,
+                    fields,
                 }
             } else if p.mode == ParamMode::Mut
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
@@ -1735,6 +1859,16 @@ impl<'a> MirLowerCtx<'a> {
                 let init_op = if matches!(self.check.expr_types.get(&init.id), Some(Ty::VecList(_) | Ty::String))
                     && ty.as_ref().is_some_and(|t| self.lower_hir_type(t).is_slice()) {
                     Operand::Copy(self.as_view(bc, init, false, span))
+                } else if *is_mut {
+                    if let HirExprKind::MethodCall { base, method, args, .. } = &init.kind {
+                        if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                            self.lower_columns_project(bc, base, args, true, span)
+                        } else {
+                            self.lower_expr(bc, init)
+                        }
+                    } else {
+                        self.lower_expr(bc, init)
+                    }
                 } else {
                     self.lower_expr(bc, init)
                 };
@@ -1797,6 +1931,42 @@ impl<'a> MirLowerCtx<'a> {
                     if field.len() > 1 && matches!(self.check.expr_types.get(&base.id), Some(Ty::Vec(..))) {
                         if let Some(dst) = self.place_for_access(bc, base, true) {
                             self.assign_swizzle(bc, dst, field, *op, rhs, span);
+                        }
+                        return;
+                    }
+                }
+                if let HirExprKind::Index { base, index } = &target.kind {
+                    if matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                        if let Some(cols_place) = self.place_for_access(bc, base, true) {
+                            let raw_idx = self.lower_expr(bc, index);
+                            let idx = self.coerce_u32_index(bc, raw_idx, span);
+                            let final_op = match op {
+                                AssignOp::Assign => rhs,
+                                other => {
+                                    let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
+                                    let cur_op = bc.value(
+                                        elem_ty.clone(),
+                                        Rvalue::ColumnsGetAt {
+                                            columns: cols_place.clone(),
+                                            index: idx.clone(),
+                                        },
+                                        span,
+                                    );
+                                    let rhs_ty = self.operand_ty(&bc.func, &rhs);
+                                    let source_ty = self.check.expr_types.get(&target.id);
+                                    let bop = assign_op_to_binop(*other, &elem_ty, &rhs_ty);
+                                    let rhs = if elem_ty.is_vec() && rhs_ty == Type::F32 && bop != BinOp::VecScale {
+                                        vectors::splat(bc, rhs, &elem_ty, span)
+                                    } else { rhs };
+                                    emit_source_binary(bc, elem_ty, source_ty, bop, cur_op, rhs, span)
+                                }
+                            };
+                            bc.emit(Statement::ColumnsSetAt {
+                                columns: cols_place,
+                                index: idx,
+                                value: final_op,
+                                span,
+                            });
                         }
                         return;
                     }
@@ -1875,7 +2045,24 @@ impl<'a> MirLowerCtx<'a> {
             match step {
                 Step::Field(i) => {
                     let ty = self.place_ty(&bc.func, &place);
-                    place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
+                    if let Type::ColumnsView { mutable: vmut, elem_type, fields } = ty {
+                        let span = Self::mir_span(projected.span);
+                        let &fi = fields.get(i as usize)?;
+                        let col_ty = self.column_field_ty(elem_type, fi);
+                        let slice_ty = Type::Slice { mutable: vmut, elem: Box::new(col_ty) };
+                        let tmp = bc.new_temp(slice_ty, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::ColumnsViewField {
+                                view: place,
+                                field_pos: i,
+                            },
+                            span,
+                        });
+                        place = Place::local(tmp);
+                    } else {
+                        place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
+                    }
                 }
                 Step::Index(index) => {
                     let op = self.lower_expr(bc, index);
@@ -1920,6 +2107,7 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Named(did, _) => {
                 self.hir.structs.get(did)?.fields.iter().position(|f| f.name == field)
             }
+            Ty::ColumnsView { fields, .. } => fields.iter().position(|f| f == field),
             Ty::Vec(_, _) => match field {
                 "x" | "r" => Some(0),
                 "y" | "g" => Some(1),
@@ -2593,6 +2781,26 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(out));
                 }
+                if matches!(bty_chk, Ty::ColumnsView { .. }) {
+                    if let Some(place) = self.lower_place(bc, base) {
+                        if let Type::ColumnsView { mutable, elem_type, fields } = self.place_ty(&bc.func, &place) {
+                            let elem = self.module.table_types[elem_type.index()].elem_ty.clone();
+                            let cols = self.module.soa_columns_for(&elem);
+                            if let Some(pos) = fields.iter().position(|&fi| cols.get(fi as usize).is_some_and(|(n, _)| n == field)) {
+                                let fi = fields[pos];
+                                let col_ty = cols[fi as usize].1.clone();
+                                let slice_ty = Type::Slice { mutable, elem: Box::new(col_ty) };
+                                let tmp = bc.new_temp(slice_ty, span);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(tmp),
+                                    rvalue: Rvalue::ColumnsViewField { view: place, field_pos: pos as u32 },
+                                    span,
+                                });
+                                return Operand::Copy(Place::local(tmp));
+                            }
+                        }
+                    }
+                }
                 if let Some(place) = self.lower_place(bc, expr) {
                     return Operand::Copy(place);
                 }
@@ -2610,6 +2818,21 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::Index { base, index } => {
                 if matches!(index.kind, HirExprKind::Range { .. }) {
                     return self.lower_range_view(bc, base, index, span);
+                }
+                if matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                    if let Some(cols_place) = self.lower_place(bc, base) {
+                        let raw_idx = self.lower_expr(bc, index);
+                        let idx = self.coerce_u32_index(bc, raw_idx, span);
+                        let elem_ty = self.columns_elem_ty(&bc.func, &cols_place);
+                        return bc.value(
+                            elem_ty,
+                            Rvalue::ColumnsGetAt {
+                                columns: cols_place,
+                                index: idx,
+                            },
+                            span,
+                        );
+                    }
                 }
                 if let Some(place) = self.lower_place(bc, expr) {
                     return self.read_place_op(&bc.func, place);
@@ -3501,6 +3724,119 @@ impl<'a> MirLowerCtx<'a> {
                     bc.cur_block = exit_bb;
                     bc.terminated = false;
                 }
+                Type::Columns(etid) => {
+                    let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                    let len_local = bc.new_temp(Type::U32, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(len_local),
+                        rvalue: Rvalue::ColumnsLen { columns: place.clone() },
+                        span,
+                    });
+                    let idx_local = bc.new_temp(Type::U32, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(idx_local),
+                        rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(0))),
+                        span,
+                    });
+                    let head_bb = bc.func.add_block();
+                    let body_bb = bc.func.add_block();
+                    let step_bb = bc.func.add_block();
+                    let exit_bb = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(head_bb));
+                    bc.cur_block = head_bb;
+                    let cond = bc.new_temp(Type::Bool, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(cond),
+                        rvalue: Rvalue::BinaryOp {
+                            op: BinOp::Lt,
+                            lhs: Operand::Copy(Place::local(idx_local)),
+                            rhs: Operand::Copy(Place::local(len_local)),
+                        },
+                        span,
+                    });
+                    bc.func.block_mut(head_bb).set_term(Terminator::Branch {
+                        cond: Operand::Copy(Place::local(cond)),
+                        then_block: body_bb,
+                        else_block: exit_bb,
+                        span,
+                    });
+                    bc.cur_block = body_bb;
+                    bc.terminated = false;
+                    let row_slot = if binders.len() == 2 {
+                        if let Some((_, idx_pat)) = binders.first() {
+                            if let HirPatternKind::Binding { local, name, .. } = &idx_pat.kind {
+                                let il_ty = match self.check.pointer_width {
+                                    PointerWidth::W32 => Type::U32,
+                                    PointerWidth::W64 => Type::U64,
+                                };
+                                let il = bc.func.add_local(name.clone(), il_ty, false, span);
+                                bc.locals.insert(*local, il);
+                                let val = match self.check.pointer_width {
+                                    PointerWidth::W32 => Operand::Copy(Place::local(idx_local)),
+                                    PointerWidth::W64 => emit_cast(
+                                        bc,
+                                        CastKind::U32ToU64,
+                                        Operand::Copy(Place::local(idx_local)),
+                                        Type::U64,
+                                        span,
+                                    ),
+                                };
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(il),
+                                    rvalue: Rvalue::Use(val),
+                                    span,
+                                });
+                            }
+                        }
+                        binders.get(1)
+                    } else {
+                        binders.first()
+                    };
+                    let mut col_wb: Option<LoopWriteback> = None;
+                    if let Some((is_row_mut, row_pat)) = row_slot {
+                        if let HirPatternKind::Binding { local, name, .. } = &row_pat.kind {
+                            let rl = bc.func.add_local(name.clone(), elem.clone(), *is_row_mut, span);
+                            bc.locals.insert(*local, rl);
+                            bc.emit(Statement::Assign {
+                                place: Place::local(rl),
+                                rvalue: Rvalue::ColumnsGetAt {
+                                    columns: place.clone(),
+                                    index: Operand::Copy(Place::local(idx_local)),
+                                },
+                                span,
+                            });
+                            if *is_row_mut {
+                                col_wb = Some(LoopWriteback::Columns {
+                                    columns: place,
+                                    idx: idx_local,
+                                    row: rl,
+                                });
+                            }
+                        }
+                    }
+                    bc.loop_stack.push(LoopFrame::new(exit_bb, step_bb, col_wb.clone()));
+                    let _ = self.lower_block(bc, body);
+                    if !bc.terminated {
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(step_bb));
+                    }
+                    bc.loop_stack.pop();
+                    bc.cur_block = step_bb;
+                    if let Some(ref w) = col_wb {
+                        self.emit_loop_writeback(bc, w, span);
+                    }
+                    bc.emit(Statement::Assign {
+                        place: Place::local(idx_local),
+                        rvalue: Rvalue::BinaryOp {
+                            op: BinOp::CheckedAdd,
+                            lhs: Operand::Copy(Place::local(idx_local)),
+                            rhs: Operand::Const(ConstValue::U32(1)),
+                        },
+                        span,
+                    });
+                    bc.func.block_mut(step_bb).set_term(Terminator::Goto(head_bb));
+                    bc.cur_block = exit_bb;
+                    bc.terminated = false;
+                }
                 _ => self.diagnostics.push(Diagnostic::error("cannot iterate over this value")
                     .with_code("E0322").with_primary(iter.span, "expected a range, array, slice or table")),
             }
@@ -3774,6 +4110,14 @@ impl<'a> MirLowerCtx<'a> {
         pending_borrows: Option<&mut Vec<Statement>>,
         span: MirSpan,
     ) -> (Type, Operand, bool) {
+        if let HirExprKind::MethodCall { base, method, args, .. } = &expr.kind {
+            if method == "project" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Columns(_))) {
+                let mutable = param_mode == ParamMode::Mut;
+                let op = self.lower_columns_project(bc, base, args, mutable, span);
+                let ty = self.operand_ty(&bc.func, &op);
+                return (ty, op, false);
+            }
+        }
         let slice_param = match expected_pty {
             Some(Type::Ref { inner, .. }) => inner.is_slice(),
             Some(ty) => ty.is_slice(),
@@ -4172,6 +4516,28 @@ impl<'a> MirLowerCtx<'a> {
                     place: Place::local(tmp),
                     rvalue: Rvalue::TableNew {
                         table_id: tid,
+                        capacity: cap,
+                    },
+                    span,
+                });
+                return Operand::Move(Place::local(tmp));
+            }
+            if matches!(&expr.kind, HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Columns), .. }) {
+                let elem = type_args
+                    .first()
+                    .map(|t| self.lower_hir_type(t))
+                    .unwrap_or(Type::Unit);
+                let (etid, _) = self.ensure_table_type(elem);
+                let raw_cap = args
+                    .first()
+                    .map(|a| self.lower_expr(bc, &a.value))
+                    .unwrap_or(Operand::Const(ConstValue::U32(0)));
+                let cap = self.coerce_u32_index(bc, raw_cap, span);
+                let tmp = bc.new_temp(Type::Columns(etid), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(tmp),
+                    rvalue: Rvalue::ColumnsNew {
+                        elem_type: etid,
                         capacity: cap,
                     },
                     span,
@@ -4827,9 +5193,11 @@ impl<'a> MirLowerCtx<'a> {
             if method == "as_bytes" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Str)) {
                 return Operand::Copy(place);
             }
-            if matches!(method, "len" | "is_empty") && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_)) {
+            if matches!(method, "len" | "is_empty") && matches!(bty, Type::Array(_, _) | Type::Slice { .. } | Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. }) {
                 let len = match bty {
                     Type::Table(_) => Rvalue::TableLen { table: place },
+                    Type::Columns(_) => Rvalue::ColumnsLen { columns: place },
+                    Type::ColumnsView { .. } => Rvalue::ColumnsViewLen { view: place },
                     _ => Rvalue::Len(place),
                 };
                 let value = bc.value(Type::U32, len, span);
@@ -5011,6 +5379,217 @@ impl<'a> MirLowerCtx<'a> {
                             });
                         }
                         return Operand::Const(ConstValue::Unit);
+                    }
+                    "into_columns" => {
+                        let tmp = bc.new_temp(Type::Columns(etid), span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::TableIntoColumns { table: place },
+                            span,
+                        });
+                        return Operand::Move(Place::local(tmp));
+                    }
+                    _ => {}
+                }
+            }
+            if let Type::Columns(etid) = bty {
+                let elem = self.module.table_types[etid.index()].elem_ty.clone();
+                match method {
+                    "capacity" => {
+                        let cap = bc.value(Type::U32, Rvalue::ColumnsCap { columns: place }, span);
+                        return match self.check.pointer_width {
+                            PointerWidth::W32 => cap,
+                            PointerWidth::W64 => emit_cast(bc, CastKind::U32ToU64, cap, Type::U64, span),
+                        };
+                    }
+                    "reserve" => {
+                        let raw = self.lower_expr(bc, &args[0].value);
+                        let additional = self.coerce_u32_index(bc, raw, span);
+                        bc.emit(Statement::ColumnsReserve { columns: place, additional, span });
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                    "clear" => {
+                        bc.emit(Statement::ColumnsClear { columns: place, span });
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                    "push" => {
+                        let value = self.lower_expr(bc, &args[0].value);
+                        bc.emit(Statement::ColumnsPush { columns: place, value, span });
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                    "try_push" => {
+                        let value = self.lower_expr(bc, &args[0].value);
+                        let eid = self.ensure_result_enum(Type::Unit, Type::U32);
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::ColumnsTryPush { columns: place, value, result_enum: eid },
+                            span,
+                        });
+                        return self.read_place_op(&bc.func, Place::local(out));
+                    }
+                    "get" => {
+                        let raw = self.lower_expr(bc, &args[0].value);
+                        let idx = self.coerce_u32_index(bc, raw, span);
+                        let len = bc.value(Type::U32, Rvalue::ColumnsLen { columns: place.clone() }, span);
+                        let ok = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::Lt, lhs: idx.clone(), rhs: len },
+                            span,
+                        );
+                        let eid = self.ensure_option_enum(elem.clone());
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        let some_bb = bc.func.add_block();
+                        let none_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: ok,
+                            then_block: some_bb,
+                            else_block: none_bb,
+                            span,
+                        });
+                        bc.cur_block = some_bb;
+                        let val_op = bc.value(elem, Rvalue::ColumnsGetAt { columns: place, index: idx }, span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![val_op] },
+                            span,
+                        });
+                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = none_bb;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                            span,
+                        });
+                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return self.read_place_op(&bc.func, Place::local(out));
+                    }
+                    "set" => {
+                        let raw = self.lower_expr(bc, &args[0].value);
+                        let idx = self.coerce_u32_index(bc, raw, span);
+                        let value = self.lower_expr(bc, &args[1].value);
+                        bc.emit(Statement::ColumnsSetAt { columns: place, index: idx, value, span });
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                    "pop" => {
+                        let len = bc.value(Type::U32, Rvalue::ColumnsLen { columns: place.clone() }, span);
+                        let ok = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::Gt, lhs: len, rhs: Operand::Const(ConstValue::U32(0)) },
+                            span,
+                        );
+                        let eid = self.ensure_option_enum(elem.clone());
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        let some_bb = bc.func.add_block();
+                        let none_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: ok,
+                            then_block: some_bb,
+                            else_block: none_bb,
+                            span,
+                        });
+                        bc.cur_block = some_bb;
+                        let val_tmp = bc.new_temp(elem, span);
+                        bc.emit(Statement::ColumnsPop { columns: place, dst: Some(Place::local(val_tmp)), span });
+                        let val_op = self.read_place_op(&bc.func, Place::local(val_tmp));
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![val_op] },
+                            span,
+                        });
+                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = none_bb;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                            span,
+                        });
+                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return self.read_place_op(&bc.func, Place::local(out));
+                    }
+                    "remove" | "swap_remove" => {
+                        let raw = self.lower_expr(bc, &args[0].value);
+                        let idx = self.coerce_u32_index(bc, raw, span);
+                        let len = bc.value(Type::U32, Rvalue::ColumnsLen { columns: place.clone() }, span);
+                        let ok = bc.value(
+                            Type::Bool,
+                            Rvalue::BinaryOp { op: BinOp::Lt, lhs: idx.clone(), rhs: len },
+                            span,
+                        );
+                        let eid = self.ensure_option_enum(elem.clone());
+                        let out = bc.new_temp(Type::Enum(eid), span);
+                        let some_bb = bc.func.add_block();
+                        let none_bb = bc.func.add_block();
+                        let join_bb = bc.func.add_block();
+                        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                            cond: ok,
+                            then_block: some_bb,
+                            else_block: none_bb,
+                            span,
+                        });
+                        bc.cur_block = some_bb;
+                        let val_tmp = bc.new_temp(elem, span);
+                        let stmt = if method == "remove" {
+                            Statement::ColumnsRemove { columns: place, index: idx, dst: Some(Place::local(val_tmp)), span }
+                        } else {
+                            Statement::ColumnsSwapRemove { columns: place, index: idx, dst: Some(Place::local(val_tmp)), span }
+                        };
+                        bc.emit(stmt);
+                        let val_op = self.read_place_op(&bc.func, Place::local(val_tmp));
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 1 }, operands: vec![val_op] },
+                            span,
+                        });
+                        bc.func.block_mut(some_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = none_bb;
+                        bc.emit(Statement::Assign {
+                            place: Place::local(out),
+                            rvalue: Rvalue::Aggregate { kind: AggregateKind::Enum { enum_id: eid, variant: 0 }, operands: Vec::new() },
+                            span,
+                        });
+                        bc.func.block_mut(none_bb).set_term(Terminator::Goto(join_bb));
+                        bc.cur_block = join_bb;
+                        return self.read_place_op(&bc.func, Place::local(out));
+                    }
+                    "retain_mut" => {
+                        if let Some(HirExprKind::Closure { params, body, .. }) =
+                            args.first().map(|a| &a.value.kind)
+                        {
+                            let (cb_id, extra_args) = self.synthesize_table_callback(
+                                bc,
+                                "col_retain_cb",
+                                vec![Type::Ref { mutable: true, inner: Box::new(elem) }],
+                                params,
+                                Type::Bool,
+                                body,
+                                span,
+                            );
+                            bc.emit(Statement::ColumnsRetainMut {
+                                columns: place,
+                                callback: cb_id,
+                                extra_args,
+                                span,
+                            });
+                        }
+                        return Operand::Const(ConstValue::Unit);
+                    }
+                    "project" => {
+                        return self.lower_columns_project(bc, base, args, false, span);
+                    }
+                    "into_table" => {
+                        let (_, tid) = self.ensure_table_type(elem);
+                        let tmp = bc.new_temp(Type::Table(etid), span);
+                        bc.emit(Statement::Assign {
+                            place: Place::local(tmp),
+                            rvalue: Rvalue::ColumnsIntoTable { columns: place, table_id: tid },
+                            span,
+                        });
+                        return Operand::Move(Place::local(tmp));
                     }
                     _ => {}
                 }
@@ -5519,7 +6098,7 @@ impl<'a> MirLowerCtx<'a> {
                     let cap_ml = bc.func.add_param(cname, ty, false, span);
                     bc.locals.insert(hl, cap_ml);
                     extra_args.push(Operand::Copy(outer_place));
-                } else if !matches!(ty, Type::Table(_)) {
+                } else if !matches!(ty, Type::Table(_) | Type::Columns(_)) {
                     let cname = format!("_cap_ref_{}", hl.0);
                     let ref_ty = Type::Ref {
                         mutable: false,
@@ -5601,6 +6180,15 @@ impl<'a> MirLowerCtx<'a> {
                     span,
                 });
             }
+            LoopWriteback::Columns { columns, idx, row } => {
+                let val = self.read_place_op(&bc.func, Place::local(*row));
+                bc.emit(Statement::ColumnsSetAt {
+                    columns: columns.clone(),
+                    index: Operand::Copy(Place::local(*idx)),
+                    value: val,
+                    span,
+                });
+            }
             LoopWriteback::Index { target, idx, row } => {
                 let val = self.read_place_op(&bc.func, Place::local(*row));
                 bc.emit(Statement::Assign {
@@ -5677,6 +6265,11 @@ enum LoopWriteback {
     Map { table: Place, idx: LocalId, row: LocalId, value: LocalId },
     Table {
         table: Place,
+        idx: LocalId,
+        row: LocalId,
+    },
+    Columns {
+        columns: Place,
         idx: LocalId,
         row: LocalId,
     },

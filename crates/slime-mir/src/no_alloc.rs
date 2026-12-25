@@ -43,6 +43,30 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
                     kind: "TableReserve",
                     span: *span,
                 }),
+                Statement::Assign {
+                    rvalue: Rvalue::ColumnsNew { .. },
+                    span,
+                    ..
+                } => sites.push(DirectAllocSite {
+                    kind: "ColumnsNew",
+                    span: *span,
+                }),
+                Statement::Assign {
+                    rvalue: Rvalue::ColumnsIntoTable { .. },
+                    span,
+                    ..
+                } => sites.push(DirectAllocSite {
+                    kind: "ColumnsIntoTable",
+                    span: *span,
+                }),
+                Statement::ColumnsPush { span, .. } => sites.push(DirectAllocSite {
+                    kind: "ColumnsPush",
+                    span: *span,
+                }),
+                Statement::ColumnsReserve { span, .. } => sites.push(DirectAllocSite {
+                    kind: "ColumnsReserve",
+                    span: *span,
+                }),
                 _ => {}
             }
         }
@@ -58,6 +82,7 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
         for stmt in &block.stmts {
             match stmt {
                 Statement::TableRetainMut { callback, span, .. }
+                | Statement::ColumnsRetainMut { callback, span, .. }
                 | Statement::TablePairMut { callback, span, .. }
                 | Statement::TableForEachPairMut { callback, span, .. } => {
                     direct.push((*callback, *span));

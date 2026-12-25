@@ -7,7 +7,7 @@ use slime_mir::{
 
 use crate::caps::{CapabilityProvider, NullCapabilities};
 use crate::trace::{WriteEvent, WriteTraceHook};
-use crate::value::{HandleValue, RefStep, RefTarget, TableInstance, Value};
+use crate::value::{ColumnsInstance, HandleValue, RefStep, RefTarget, TableInstance, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
@@ -414,6 +414,80 @@ impl<'m> Vm<'m> {
                     Ok(())
                 })?;
             }
+            Statement::ColumnsReserve { columns, additional, span } => {
+                let n = as_u32(&self.eval_operand(frame_idx, additional, *span)?, *span)?;
+                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.reserve(n))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+            Statement::ColumnsClear { columns, span } => {
+                self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    c.clear();
+                    Ok(())
+                })?;
+            }
+            Statement::ColumnsPush { columns, value, span } => {
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                let did_alloc = self.with_columns_mut(frame_idx, columns, *span, |c| c.push(val))?;
+                if did_alloc {
+                    self.alloc_count += 1;
+                }
+            }
+            Statement::ColumnsSetAt { columns, index, value, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let val = self.eval_operand(frame_idx, value, *span)?;
+                self.with_columns_mut(frame_idx, columns, *span, |c| c.set_at(idx, val))?;
+            }
+            Statement::ColumnsPop { columns, dst, span } => {
+                let popped = self.with_columns_mut(frame_idx, columns, *span, |c| c.pop())?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, popped, *span, tracer)?;
+                } else {
+                    self.drop_value(popped);
+                }
+            }
+            Statement::ColumnsRemove { columns, index, dst, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| c.remove_stable(idx))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, removed, *span, tracer)?;
+                } else {
+                    self.drop_value(removed);
+                }
+            }
+            Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| c.swap_remove(idx))?;
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, removed, *span, tracer)?;
+                } else {
+                    self.drop_value(removed);
+                }
+            }
+            Statement::ColumnsRetainMut { columns, callback, extra_args, span } => {
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let orig_len = self.with_columns(frame_idx, columns, *span, |c| Ok(c.len()))?;
+                let mut keep = Vec::with_capacity(orig_len as usize);
+                for idx in 0..orig_len {
+                    let row = self.with_columns(frame_idx, columns, *span, |c| Ok(c.read_row(idx as usize)))?;
+                    let tid = self.alloc_temp(row);
+                    let mut cb_args = Vec::with_capacity(1 + extras.len());
+                    cb_args.push(Value::Ref(RefTarget::Temp { id: tid, steps: Vec::new() }));
+                    cb_args.extend(extras.iter().cloned());
+                    let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                    let updated = self.take_temp(tid);
+                    self.with_columns_mut(frame_idx, columns, *span, |c| c.write_row(idx as usize, updated))?;
+                    keep.push(as_bool(&res, *span)?);
+                }
+                self.with_columns_mut(frame_idx, columns, *span, |c| {
+                    c.compact_by_mask(&keep);
+                    Ok(())
+                })?;
+            }
             Statement::TablePairMut {
                 table,
                 handle_a,
@@ -548,7 +622,7 @@ impl<'m> Vm<'m> {
 
     fn drop_value(&mut self, val: Value) {
         match val {
-            Value::Table(_) => {
+            Value::Table(_) | Value::Columns(_) => {
                 self.drop_count += 1;
                 self.free_count += 1;
             }
@@ -777,6 +851,8 @@ impl<'m> Vm<'m> {
                         Value::Array(a) => a.len(),
                         Value::Slice { len, .. } => *len,
                         Value::Table(t) => t.len() as usize,
+                        Value::Columns(c) => c.len() as usize,
+                        Value::ColumnsView { len, .. } => *len as usize,
                         _ => return Err(VmError::Runtime("Len on unsupported value".into())),
                     };
                     Ok(Value::U32(len as u32))
@@ -808,6 +884,118 @@ impl<'m> Vm<'m> {
                     self.alloc_count += 1;
                 }
                 Ok(Value::Table(TableInstance::new(table_id.0, sid, cols, cap)))
+            }
+            Rvalue::ColumnsNew { elem_type, capacity } => {
+                let cap = as_u32(&self.eval_operand(frame_idx, capacity, span)?, span)?;
+                let tt = self
+                    .module
+                    .table_types
+                    .get(elem_type.index())
+                    .ok_or_else(|| VmError::Runtime(format!("invalid columns elem type {:?}", elem_type)))?;
+                let sid = match tt.elem_ty {
+                    Type::Struct(sid) => Some(sid),
+                    _ => None,
+                };
+                let cols = self.module.soa_columns_for(&tt.elem_ty);
+                if cap > 0 {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Columns(ColumnsInstance::new(sid, cols, cap)))
+            }
+            Rvalue::ColumnsLen { columns } => {
+                let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
+                Ok(Value::U32(len))
+            }
+            Rvalue::ColumnsCap { columns } => {
+                let cap = self.with_columns(frame_idx, columns, span, |c| Ok(c.capacity))?;
+                Ok(Value::U32(cap))
+            }
+            Rvalue::ColumnsTryPush { columns, value, result_enum } => {
+                let val = self.eval_operand(frame_idx, value, span)?;
+                let ok = self.with_columns_mut(frame_idx, columns, span, |c| c.try_push(val))?;
+                if ok {
+                    Ok(Value::Enum { id: *result_enum, variant: 0, payload: vec![Value::Unit] })
+                } else {
+                    let err_payload = self
+                        .module
+                        .enums
+                        .get(result_enum.index())
+                        .and_then(|e| e.variants.get(1))
+                        .map(|v| v.payload.iter().map(|ty| default_value(self.module, ty)).collect())
+                        .unwrap_or_default();
+                    Ok(Value::Enum { id: *result_enum, variant: 1, payload: err_payload })
+                }
+            }
+            Rvalue::ColumnsGetAt { columns, index } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, span)?, span)?;
+                self.with_columns(frame_idx, columns, span, |c| c.get_at(idx))
+            }
+            Rvalue::ColumnsProject { columns, fields, .. } => {
+                let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
+                let owner = self.make_ref_target(frame_idx, columns, span)?;
+                Ok(Value::ColumnsView {
+                    owner: Box::new(owner),
+                    fields: fields.clone(),
+                    len,
+                })
+            }
+            Rvalue::ColumnsViewLen { view } => {
+                let Value::ColumnsView { len, .. } = self.read_place(frame_idx, view, span)? else {
+                    return Err(VmError::Runtime("expected ColumnsView".into()));
+                };
+                Ok(Value::U32(len))
+            }
+            Rvalue::ColumnsViewField { view, field_pos } => {
+                let Value::ColumnsView { owner, fields, len } = self.read_place(frame_idx, view, span)? else {
+                    return Err(VmError::Runtime("expected ColumnsView".into()));
+                };
+                let Some(&col_idx) = fields.get(*field_pos as usize) else {
+                    return Err(VmError::Runtime("column field_pos out of bounds".into()));
+                };
+                Ok(Value::Slice {
+                    target: RefTarget::ColumnSlice { owner, col_idx, steps: Vec::new() },
+                    start: 0,
+                    len: len as usize,
+                })
+            }
+            Rvalue::TableIntoColumns { table } => {
+                let (rf, rl, steps) = self.resolve_table_root(frame_idx, table, span)?;
+                let val = if steps.is_empty() {
+                    self.frames[rf].locals[rl as usize]
+                        .take()
+                        .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?
+                } else {
+                    let root = self.frames[rf].locals[rl as usize]
+                        .as_mut()
+                        .ok_or_else(|| VmError::Runtime("table local uninitialized".into()))?;
+                    let slot = step_mut(root, &steps, span)?;
+                    std::mem::replace(slot, Value::Unit)
+                };
+                let Value::Table(tbl) = val else {
+                    return Err(VmError::Runtime("expected Table value".into()));
+                };
+                Ok(Value::Columns(tbl.into_columns()))
+            }
+            Rvalue::ColumnsIntoTable { columns, table_id } => {
+                let (rf, rl, steps) = self.resolve_table_root(frame_idx, columns, span)?;
+                let val = if steps.is_empty() {
+                    self.frames[rf].locals[rl as usize]
+                        .take()
+                        .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?
+                } else {
+                    let root = self.frames[rf].locals[rl as usize]
+                        .as_mut()
+                        .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?;
+                    let slot = step_mut(root, &steps, span)?;
+                    std::mem::replace(slot, Value::Unit)
+                };
+                let Value::Columns(cols) = val else {
+                    return Err(VmError::Runtime("expected Columns value".into()));
+                };
+                if cols.capacity.max(cols.len) > 0 {
+                    self.alloc_count += 1;
+                }
+                Ok(Value::Table(cols.into_table(table_id.0)))
             }
             Rvalue::BufferView { table, .. } => {
                 let len = self.with_table(frame_idx, table, span, |t| Ok(t.len()))?;
@@ -1053,7 +1241,8 @@ impl<'m> Vm<'m> {
             | RefTarget::Local { steps, .. }
             | RefTarget::TableRow { row_steps: steps, .. }
             | RefTarget::Temp { steps, .. }
-            | RefTarget::Heap { steps, .. } => steps.extend(tail),
+            | RefTarget::Heap { steps, .. }
+            | RefTarget::ColumnSlice { steps, .. } => steps.extend(tail),
         }
         Ok(target)
     }
@@ -1098,6 +1287,22 @@ impl<'m> Vm<'m> {
         rt: &RefTarget,
         span: Span,
         inspect: impl FnOnce(&Value, &[RefStep]) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        let mut once = Some(inspect);
+        self.inspect_target_dyn(rt, span, &mut |v, steps| {
+            match once.take() {
+                Some(f) => f(v, steps),
+                None => Err(VmError::Runtime("inspect_target called twice".into())),
+            }
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn inspect_target_dyn<T>(
+        &self,
+        rt: &RefTarget,
+        span: Span,
+        inspect: &mut dyn FnMut(&Value, &[RefStep]) -> Result<T, VmError>,
     ) -> Result<T, VmError> {
         match rt {
             RefTarget::StaticBytes { bytes, steps } => {
@@ -1168,6 +1373,23 @@ impl<'m> Vm<'m> {
                 }
                 let row = tbl.read_row(entry.dense_idx as usize);
                 inspect(&row, row_steps)
+            }
+            RefTarget::ColumnSlice { owner, col_idx, steps } => {
+                let Some((RefStep::Index(row_idx), rest)) = steps.split_first() else {
+                    return Err(VmError::Runtime("expected index into column slice".into()));
+                };
+                let row_idx = *row_idx;
+                let col_idx = *col_idx as usize;
+                self.inspect_target_dyn(owner, span, &mut |root, path| {
+                    let Value::Columns(cols) = step_ref(root, path, span)? else {
+                        return Err(VmError::Runtime("expected Columns".into()));
+                    };
+                    if row_idx >= cols.len as usize {
+                        return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
+                    }
+                    let elem = cols.columns[col_idx].get(row_idx);
+                    inspect(&elem, rest)
+                })
             }
         }
     }
@@ -1277,6 +1499,33 @@ impl<'m> Vm<'m> {
                     })?;
                 }
             }
+            RefTarget::ColumnSlice { owner, col_idx, steps } => {
+                let Some((RefStep::Index(row_idx), rest)) = steps.split_first() else {
+                    return Err(VmError::Runtime("expected index into column slice".into()));
+                };
+                let row_idx = *row_idx;
+                let col_idx = *col_idx as usize;
+                let (rf, rl, owner_steps) = match owner.as_ref() {
+                    RefTarget::Local { frame, local, steps } => (*frame, *local, steps.as_slice()),
+                    _ => return Err(VmError::Runtime("unsupported column slice owner".into())),
+                };
+                let root = self.frames[rf].locals[rl as usize]
+                    .as_mut()
+                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?;
+                let Value::Columns(ref mut cols) = step_mut(root, owner_steps, span)? else {
+                    return Err(VmError::Runtime("expected Columns".into()));
+                };
+                if row_idx >= cols.len as usize {
+                    return Err(trap(TrapCode::OutOfBounds, "column index out of bounds", span));
+                }
+                if rest.is_empty() {
+                    cols.columns[col_idx].set(row_idx, val.clone()).map_err(|code| trap(code, code.as_str(), span))?;
+                } else {
+                    let mut elem = cols.columns[col_idx].get(row_idx);
+                    step_write(&mut elem, rest, val.clone(), span)?;
+                    cols.columns[col_idx].set(row_idx, elem).map_err(|code| trap(code, code.as_str(), span))?;
+                }
+            }
         }
         if let Some(hook) = tracer.as_deref_mut() {
             let field_path = place
@@ -1340,6 +1589,74 @@ impl<'m> Vm<'m> {
             return Err(VmError::Runtime("expected Table value".into()));
         };
         f(tbl).map_err(|code| VmError::Trap {
+            code,
+            message: code.as_str().into(),
+            span,
+        })
+    }
+
+    fn with_columns<R>(
+        &self,
+        frame_idx: usize,
+        columns: &Place,
+        span: Span,
+        f: impl FnOnce(&ColumnsInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, columns, span)?;
+        let (root, steps) = match rt {
+            RefTarget::Local { frame, local, steps } => (
+                self.frames[frame].locals[local as usize]
+                    .as_ref()
+                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?,
+                steps,
+            ),
+            RefTarget::Temp { id, steps } => (
+                self.temp_cells
+                    .get(&id)
+                    .ok_or_else(|| VmError::Runtime("columns temp missing".into()))?,
+                steps,
+            ),
+            _ => return Err(VmError::Runtime("unsupported columns root target".into())),
+        };
+        let val = step_ref(root, &steps, span)?;
+        let Value::Columns(ref cols) = val else {
+            return Err(VmError::Runtime("expected Columns value".into()));
+        };
+        f(cols).map_err(|code| VmError::Trap {
+            code,
+            message: code.as_str().into(),
+            span,
+        })
+    }
+
+    fn with_columns_mut<R>(
+        &mut self,
+        frame_idx: usize,
+        columns: &Place,
+        span: Span,
+        f: impl FnOnce(&mut ColumnsInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, columns, span)?;
+        let (root, steps) = match rt {
+            RefTarget::Local { frame, local, steps } => (
+                self.frames[frame].locals[local as usize]
+                    .as_mut()
+                    .ok_or_else(|| VmError::Runtime("columns local uninitialized".into()))?,
+                steps,
+            ),
+            RefTarget::Temp { id, steps } => (
+                self.temp_cells
+                    .get_mut(&id)
+                    .ok_or_else(|| VmError::Runtime("columns temp missing".into()))?,
+                steps,
+            ),
+            _ => return Err(VmError::Runtime("unsupported columns root target".into())),
+        };
+        let val = step_mut(root, &steps, span)?;
+        let Value::Columns(ref mut cols) = val else {
+            return Err(VmError::Runtime("expected Columns value".into()));
+        };
+        f(cols).map_err(|code| VmError::Trap {
             code,
             message: code.as_str().into(),
             span,

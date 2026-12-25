@@ -1,0 +1,126 @@
+//! W2 · Handle-Free `columns<T>` Filtering Variant (v0.4 Ticket 01).
+//! Exact semantic mirror of `w2_stable_filter.slime` without handle/slot/gen/reverse-index maps,
+//! comparing directly against `rust_w2_scalar_soa_*` across all 17 survival strata.
+
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    life: f32,
+}
+
+struct ColumnsWorld {
+    particles: columns<Particle>,
+}
+
+@no_alloc
+fn xorshift32(state: u32) -> u32 {
+    let mut s = state
+    s = s ^ s.wrapping_shl(13u32)
+    s = s ^ s.wrapping_shr(17u32)
+    s = s ^ s.wrapping_shl(5u32)
+    s
+}
+
+@no_alloc
+fn unit_f32(state: u32) -> f32 {
+    (state & 65535u32).to_f32() * (1.0 / 65536.0)
+}
+
+@no_alloc
+fn should_survive(i: u32, survival_pct: u32, pattern: u32, draw: u32) -> bool {
+    if survival_pct == 0u32 {
+        return false
+    }
+    if survival_pct >= 100u32 {
+        return true
+    }
+    if pattern == 0u32 {
+        let cur = (i + 1u32) * survival_pct / 100u32
+        let prev = i * survival_pct / 100u32
+        return cur > prev
+    }
+    if pattern == 1u32 {
+        return (i % 100u32) < survival_pct
+    }
+    (draw % 100u32) < survival_pct
+}
+
+fn w2_make_columns(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> columns<Particle> {
+    let mut particles = columns.<Particle>.with_capacity(n)
+    let mut rng = seed
+    if rng == 0u32 {
+        rng = 2463534242u32
+    }
+    for i in 0u32..n {
+        rng = xorshift32(rng)
+        let px = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let py = unit_f32(rng) * 100.0
+        rng = xorshift32(rng)
+        let vx = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let vy = (unit_f32(rng) - 0.5) * 40.0
+        rng = xorshift32(rng)
+        let alive = should_survive(i, survival_pct, pattern, rng)
+        let life = if alive { 2.0 } else { 0.05 }
+        let _ = particles.try_push(Particle {
+            pos: vec2(px, py),
+            vel: vec2(vx, vy),
+            life: life,
+        })
+    }
+    particles
+}
+
+@export
+pub fn w2_columns_init_into(mut w: ColumnsWorld, n: u32, survival_pct: u32, pattern: u32, seed: u32) {
+    w.particles = w2_make_columns(n, survival_pct, pattern, seed)
+}
+
+@no_alloc
+fn w2_filter_columns(mut particles: columns<Particle>) {
+    let dt = 0.25
+    particles.retain_mut(|mut p| {
+        p.pos = p.pos + p.vel * dt
+        p.life = p.life - dt
+        p.life > 0.0
+    })
+}
+
+@export
+@no_alloc
+pub fn w2_columns_filter_only(mut w: ColumnsWorld) {
+    w2_filter_columns(mut w.particles)
+}
+
+@no_alloc
+fn w2_checksum_columns(mut particles: columns<Particle>) -> i32 {
+    let mut checksum = particles.len().to_i32()
+    for p in particles {
+        let qpx = (p.pos.x * 16.0).trunc_i32()
+        let qpy = (p.pos.y * 16.0).trunc_i32()
+        let qvx = (p.vel.x * 16.0).trunc_i32()
+        let qvy = (p.vel.y * 16.0).trunc_i32()
+        let qlf = (p.life * 256.0).trunc_i32()
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qpy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvx)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qvy)
+        checksum = checksum.wrapping_mul(31).wrapping_add(qlf)
+    }
+    checksum
+}
+
+@export
+@no_alloc
+pub fn w2_columns_checksum(mut w: ColumnsWorld) -> i32 {
+    w2_checksum_columns(mut w.particles)
+}
+
+@export
+pub fn w2_columns_combined(n: u32, survival_pct: u32, pattern: u32, seed: u32) -> i32 {
+    let mut particles = w2_make_columns(n, survival_pct, pattern, seed)
+    w2_filter_columns(mut particles)
+    w2_checksum_columns(mut particles)
+}

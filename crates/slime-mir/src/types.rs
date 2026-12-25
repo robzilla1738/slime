@@ -53,6 +53,8 @@ pub enum Type {
     Tuple(Vec<Type>),
     Array(Box<Type>, u32),
     Table(ElemTypeId),
+    Columns(ElemTypeId),
+    ColumnsView { mutable: bool, elem_type: ElemTypeId, fields: Vec<u32> },
     Handle(TableId),
     Ref { mutable: bool, inner: Box<Type> },
     Slice { mutable: bool, elem: Box<Type> },
@@ -110,11 +112,15 @@ impl Type {
     }
 
     pub fn is_scoped_borrow(&self) -> bool {
-        matches!(self, Type::Ref { .. } | Type::Slice { .. })
+        matches!(self, Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. })
     }
 
     pub fn is_table(&self) -> bool {
         matches!(self, Type::Table(_))
+    }
+
+    pub fn is_columns(&self) -> bool {
+        matches!(self, Type::Columns(_))
     }
 
     pub fn is_scalar_comparable(&self) -> bool {

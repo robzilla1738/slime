@@ -212,7 +212,7 @@ fn verify_world_type(
     visiting: &mut HashSet<StructId>,
 ) {
     match ty {
-        Type::Ref { .. } | Type::Slice { .. } | Type::Func(_) => {
+        Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } | Type::Func(_) => {
             diags.push(MirDiagnostic::error(
                 "E_WORLD_INVALID",
                 format!(
@@ -228,7 +228,7 @@ fn verify_world_type(
                 verify_world_type(module, e, &format!("{}.{}", path, i), span, diags, visiting);
             }
         }
-        Type::Table(etid) => {
+        Type::Table(etid) | Type::Columns(etid) => {
             if let Some(tt) = module.table_types.get(etid.index()) {
                 verify_world_type(
                     module,
@@ -774,6 +774,113 @@ fn verify_stmt(
                 diags,
             );
         }
+        Statement::ColumnsReserve { columns, additional, span } => {
+            if let Err(m) = check_columns_place(module, func, columns, true) {
+                diags.push(err("E_TABLE_OP", m, *span));
+                return;
+            }
+            match operand_type(module, func, additional) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err("E_TYPE_MISMATCH", format!("ColumnsReserve expects U32, got {:?}", t), *span)),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::ColumnsClear { columns, span } => {
+            if let Err(m) = check_columns_place(module, func, columns, true) {
+                diags.push(err("E_TABLE_OP", m, *span));
+            }
+        }
+        Statement::ColumnsPush { columns, value, span } => {
+            let elem_ty = match check_columns_place(module, func, columns, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            match operand_type(module, func, value) {
+                Ok(t) if t == elem_ty => {}
+                Ok(t) => diags.push(err("E_TYPE_MISMATCH", format!("ColumnsPush expects {:?}, got {:?}", elem_ty, t), *span)),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::ColumnsSetAt { columns, index, value, span } => {
+            let elem_ty = match check_columns_place(module, func, columns, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            match operand_type(module, func, index) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err("E_TYPE_MISMATCH", format!("ColumnsSetAt index expects U32, got {:?}", t), *span)),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+            match operand_type(module, func, value) {
+                Ok(t) if t == elem_ty => {}
+                Ok(t) => diags.push(err("E_TYPE_MISMATCH", format!("ColumnsSetAt expects {:?}, got {:?}", elem_ty, t), *span)),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+        }
+        Statement::ColumnsPop { columns, dst, span } => {
+            let elem_ty = match check_columns_place(module, func, columns, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            if let Some(d) = dst {
+                match place_type(module, func, d) {
+                    Ok((t, _)) if t == elem_ty => {}
+                    Ok((t, _)) => diags.push(err("E_TYPE_MISMATCH", format!("ColumnsPop dst expects {:?}, got {:?}", elem_ty, t), *span)),
+                    Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
+                }
+            }
+        }
+        Statement::ColumnsRemove { columns, index, dst, span }
+        | Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+            let elem_ty = match check_columns_place(module, func, columns, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            match operand_type(module, func, index) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err("E_TYPE_MISMATCH", format!("Columns remove index expects U32, got {:?}", t), *span)),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+            if let Some(d) = dst {
+                match place_type(module, func, d) {
+                    Ok((t, _)) if t == elem_ty => {}
+                    Ok((t, _)) => diags.push(err("E_TYPE_MISMATCH", format!("Columns remove dst expects {:?}, got {:?}", elem_ty, t), *span)),
+                    Err(m) => diags.push(err("E_BAD_PLACE", m, *span)),
+                }
+            }
+        }
+        Statement::ColumnsRetainMut { columns, callback, extra_args, span } => {
+            let elem_ty = match check_columns_place(module, func, columns, true) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            verify_table_callback(
+                module,
+                func,
+                *callback,
+                &[Type::Ref { mutable: true, inner: Box::new(elem_ty) }],
+                extra_args,
+                &Type::Bool,
+                "ColumnsRetainMut",
+                *span,
+                diags,
+            );
+        }
         Statement::TablePairMut {
             table,
             handle_a,
@@ -979,6 +1086,29 @@ fn check_table_place(
         .table_types
         .get(etid.index())
         .ok_or_else(|| format!("unknown table element type {:?}", etid))?;
+    Ok((etid, tt.elem_ty.clone()))
+}
+
+fn check_columns_place(
+    module: &Module,
+    func: &Function,
+    columns: &Place,
+    need_mut: bool,
+) -> Result<(crate::types::ElemTypeId, Type), String> {
+    let (ty, is_mut) = place_type(module, func, columns)?;
+    let Type::Columns(etid) = ty else {
+        return Err(format!("expected Columns type, got {:?}", ty));
+    };
+    if need_mut && !is_mut {
+        return Err(format!("columns place {:?} is not mutable", columns));
+    }
+    let tt = module
+        .table_types
+        .get(etid.index())
+        .ok_or_else(|| format!("unknown columns element type {:?}", etid))?;
+    if tt.buffer.is_some() {
+        return Err(format!("columns element type {:?} cannot be a contiguous buffer", etid));
+    }
     Ok((etid, tt.elem_ty.clone()))
 }
 
@@ -1195,10 +1325,10 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
         }
         Rvalue::Len(place) => {
             let (ty, _) = place_type(module, func, place)?;
-            if matches!(ty, Type::Array(..) | Type::Slice { .. } | Type::Table(_)) {
+            if matches!(ty, Type::Array(..) | Type::Slice { .. } | Type::Table(_) | Type::Columns(_) | Type::ColumnsView { .. }) {
                 Ok(Type::U32)
             } else {
-                Err(format!("Len expects Array/Slice/Table, got {:?}", ty))
+                Err(format!("Len expects Array/Slice/Table/Columns, got {:?}", ty))
             }
         }
         Rvalue::ReadGlobal(gid) => {
@@ -1313,6 +1443,114 @@ fn rvalue_type(module: &Module, func: &Function, rv: &Rvalue) -> Result<Type, St
                 .map(|t| t.id)
                 .ok_or_else(|| format!("no TableDef registered for elem type {:?}", etid))?;
             Ok(Type::Handle(tid))
+        }
+        Rvalue::ColumnsNew { elem_type, capacity } => {
+            let Some(tt) = module.table_types.get(elem_type.index()) else {
+                return Err(format!("invalid columns elem type {:?}", elem_type));
+            };
+            if tt.buffer.is_some() {
+                return Err(format!("columns elem type {:?} cannot be a contiguous buffer", elem_type));
+            }
+            let ct = operand_type(module, func, capacity)?;
+            if ct != Type::U32 {
+                return Err(format!("ColumnsNew capacity expects U32, got {:?}", ct));
+            }
+            Ok(Type::Columns(*elem_type))
+        }
+        Rvalue::ColumnsLen { columns } | Rvalue::ColumnsCap { columns } => {
+            check_columns_place(module, func, columns, false)?;
+            Ok(Type::U32)
+        }
+        Rvalue::ColumnsTryPush { columns, value, result_enum } => {
+            let (_, elem_ty) = check_columns_place(module, func, columns, true)?;
+            let vt = operand_type(module, func, value)?;
+            if vt != elem_ty {
+                return Err(format!("ColumnsTryPush expects {:?}, got {:?}", elem_ty, vt));
+            }
+            let edef = module
+                .enums
+                .get(result_enum.index())
+                .ok_or_else(|| format!("invalid result_enum {:?}", result_enum))?;
+            if edef.variants.len() < 2 || edef.variants[0].payload.as_slice() != [Type::Unit] {
+                return Err(format!(
+                    "ColumnsTryPush result_enum `{}` must have variant 0 payload [Unit] and variant 1 for capacity error",
+                    edef.name
+                ));
+            }
+            Ok(Type::Enum(*result_enum))
+        }
+        Rvalue::ColumnsGetAt { columns, index } => {
+            let (_, elem_ty) = check_columns_place(module, func, columns, false)?;
+            let it = operand_type(module, func, index)?;
+            if it != Type::U32 {
+                return Err(format!("ColumnsGetAt index expects U32, got {:?}", it));
+            }
+            Ok(elem_ty)
+        }
+        Rvalue::ColumnsProject { columns, fields, mutable } => {
+            let (etid, elem_ty) = check_columns_place(module, func, columns, *mutable)?;
+            let cols = module.soa_columns_for(&elem_ty);
+            let mut seen = HashSet::new();
+            for &fi in fields {
+                if (fi as usize) >= cols.len() {
+                    return Err(format!("ColumnsProject field index {} out of range ({})", fi, cols.len()));
+                }
+                if !seen.insert(fi) {
+                    return Err(format!("ColumnsProject duplicate field index {}", fi));
+                }
+            }
+            Ok(Type::ColumnsView {
+                mutable: *mutable,
+                elem_type: etid,
+                fields: fields.clone(),
+            })
+        }
+        Rvalue::ColumnsViewLen { view } => {
+            let (ty, _) = place_type(module, func, view)?;
+            if matches!(ty, Type::ColumnsView { .. }) {
+                Ok(Type::U32)
+            } else {
+                Err(format!("ColumnsViewLen expects ColumnsView, got {:?}", ty))
+            }
+        }
+        Rvalue::ColumnsViewField { view, field_pos } => {
+            let (ty, _) = place_type(module, func, view)?;
+            let Type::ColumnsView { mutable, elem_type, fields } = ty else {
+                return Err(format!("ColumnsViewField expects ColumnsView, got {:?}", ty));
+            };
+            let Some(&fi) = fields.get(*field_pos as usize) else {
+                return Err(format!("ColumnsViewField pos {} out of range ({})", field_pos, fields.len()));
+            };
+            let elem_ty = &module.table_types[elem_type.index()].elem_ty;
+            let cols = module.soa_columns_for(elem_ty);
+            let Some((_, col_ty)) = cols.get(fi as usize) else {
+                return Err(format!("ColumnsViewField column {} out of range", fi));
+            };
+            Ok(Type::Slice {
+                mutable,
+                elem: Box::new(col_ty.clone()),
+            })
+        }
+        Rvalue::TableIntoColumns { table } => {
+            let (etid, _) = check_table_place(module, func, table, false)?;
+            if module.table_types[etid.index()].buffer.is_some() {
+                return Err("TableIntoColumns cannot convert a contiguous buffer".into());
+            }
+            Ok(Type::Columns(etid))
+        }
+        Rvalue::ColumnsIntoTable { columns, table_id } => {
+            let (etid, _) = check_columns_place(module, func, columns, false)?;
+            let tdef = module
+                .tables
+                .get(table_id.index())
+                .ok_or_else(|| format!("invalid table id {:?}", table_id))?;
+            if tdef.elem_type != etid {
+                return Err(format!(
+                    "ColumnsIntoTable table {:?} (elem {:?}) does not match columns elem {:?}",
+                    table_id, tdef.elem_type, etid
+                ));
+            }
+            Ok(Type::Table(etid))
         }
         Rvalue::Alloc { ty, count } => {
             let ct = operand_type(module, func, count)?;

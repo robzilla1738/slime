@@ -621,7 +621,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             Type::Unit => self.builder.ins().iconst(types::I64, 0),
             Type::Bool => self.builder.ins().load(types::I8, MemFlagsData::new(), addr, 0),
             Type::I32 | Type::U32 => self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0),
-            Type::I64 | Type::U64 | Type::Func(_) | Type::Table(_) => {
+            Type::I64 | Type::U64 | Type::Func(_) | Type::Table(_) | Type::Columns(_) => {
                 self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0)
             }
             Type::Ref { .. } => self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, 0),
@@ -643,7 +643,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             | Type::F64
             | Type::Ref { .. }
             | Type::Func(_)
-            | Type::Table(_) => {
+            | Type::Table(_)
+            | Type::Columns(_) => {
                 self.builder.ins().store(MemFlagsData::new(), val, addr, 0);
             }
             _ => {}
@@ -755,6 +756,18 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     let h = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
                     self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
                     let call = self.runtime_call(Helper::DropTable, &[self.ctx_ptr, h])?;
+                    let status = self.builder.inst_results(call)[0];
+                    self.emit_check_status(status, span);
+                } else {
+                    self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
+                }
+            }
+            Type::Columns(_) => {
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                if let Some(span) = drop_span {
+                    let h = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                    self.builder.ins().store(MemFlagsData::new(), zero, addr, 0);
+                    let call = self.runtime_call(Helper::DropColumns, &[self.ctx_ptr, h])?;
                     let status = self.builder.inst_results(call)[0];
                     self.emit_check_status(status, span);
                 } else {
@@ -994,6 +1007,77 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_check_status(status, *span);
                 Ok(false)
             }
+            Statement::ColumnsReserve { columns, additional, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (add_v, _) = self.eval_operand_scalar(additional, *span)?;
+                let call = self.runtime_call(Helper::ColumnsReserve, &[self.ctx_ptr, ch, add_v])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsClear { columns, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let call = self.runtime_call(Helper::ColumnsClear, &[self.ctx_ptr, ch])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsPush { columns, value, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (vaddr, vty) = self.eval_operand_temp(value, *span)?;
+                let vsz = type_size_abi(self.module, &vty)?;
+                let vlen = self.builder.ins().iconst(types::I32, vsz as i64);
+                let call = self.runtime_call(Helper::ColumnsPush, &[self.ctx_ptr, ch, vaddr, vlen])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsSetAt { columns, index, value, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (idx_v, _) = self.eval_operand_scalar(index, *span)?;
+                let (vaddr, vty) = self.eval_operand_temp(value, *span)?;
+                let vsz = type_size_abi(self.module, &vty)?;
+                let vlen = self.builder.ins().iconst(types::I32, vsz as i64);
+                let call = self.runtime_call(Helper::ColumnsSetAt, &[self.ctx_ptr, ch, idx_v, vaddr, vlen])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsPop { columns, dst, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (out_ptr, out_len) = self.columns_removed_dst(dst.as_ref(), *span)?;
+                let call = self.runtime_call(Helper::ColumnsPop, &[self.ctx_ptr, ch, out_ptr, out_len])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsRemove { columns, index, dst, span }
+            | Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (idx_v, _) = self.eval_operand_scalar(index, *span)?;
+                let (out_ptr, out_len) = self.columns_removed_dst(dst.as_ref(), *span)?;
+                let helper = if matches!(stmt, Statement::ColumnsSwapRemove { .. }) {
+                    Helper::ColumnsSwapRemove
+                } else {
+                    Helper::ColumnsRemove
+                };
+                let call = self.runtime_call(helper, &[self.ctx_ptr, ch, idx_v, out_ptr, out_len])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
+            Statement::ColumnsRetainMut { columns, callback, extra_args, span } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
+                let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
+                let call = self.runtime_call(
+                    Helper::ColumnsRetainMut,
+                    &[self.ctx_ptr, ch, cb_id, extra_ptr, extra_len],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span);
+                Ok(false)
+            }
             Statement::CapabilityCall { cap, method, args, dst, span } => {
                 let cap_gv = self.ro_globals[cap];
                 let cap_ptr = self.builder.ins().symbol_value(self.ptr_ty, cap_gv);
@@ -1089,6 +1173,27 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             return Err(format!("expected Table place, got {:?}", ty));
         }
         Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0))
+    }
+
+    fn load_columns_handle(&mut self, columns: &Place, span: Span) -> Result<ClValue, String> {
+        let (addr, ty) = self.compute_place_addr(columns, span)?;
+        if !matches!(ty, Type::Columns(_)) {
+            return Err(format!("expected Columns place, got {:?}", ty));
+        }
+        Ok(self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0))
+    }
+
+    fn columns_removed_dst(&mut self, dst: Option<&Place>, span: Span) -> Result<(ClValue, ClValue), String> {
+        if let Some(d) = dst {
+            let (addr, dty) = self.compute_place_addr(d, span)?;
+            let sz = type_size_abi(self.module, &dty)?;
+            Ok((addr, self.builder.ins().iconst(types::I32, sz as i64)))
+        } else {
+            Ok((
+                self.builder.ins().iconst(self.ptr_ty, 0),
+                self.builder.ins().iconst(types::I32, 0),
+            ))
+        }
     }
 
     fn pack_args_buf(&mut self, args: &[Operand], span: Span) -> Result<(ClValue, ClValue), String> {
@@ -1351,6 +1456,17 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         let status = self.builder.inst_results(call)[0];
                         self.emit_check_status(status, span);
                     }
+                    Type::Columns(_) => {
+                        let ch = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0);
+                        let call = self.runtime_call(Helper::ColumnsLen, &[self.ctx_ptr, ch, dst_addr])?;
+                        let status = self.builder.inst_results(call)[0];
+                        self.emit_check_status(status, span);
+                    }
+                    Type::ColumnsView { fields, .. } => {
+                        let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), addr, (fields.len() * 8) as i32);
+                        let len32 = self.builder.ins().ireduce(types::I32, len64);
+                        self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
+                    }
                     _ => return Err(format!("Len on unsupported type {:?}", ty)),
                 }
                 Ok(())
@@ -1468,6 +1584,128 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let call = self.runtime_call(
                     Helper::TableHandleAt,
                     &[self.ctx_ptr, th, idx_val, dst_addr],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsNew { elem_type, capacity } => {
+                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                let (cap_val, _) = self.eval_operand_scalar(capacity, span)?;
+                let etid_val = self.builder.ins().iconst(types::I32, elem_type.0 as i64);
+                let call = self.runtime_call(
+                    Helper::ColumnsNew,
+                    &[self.ctx_ptr, etid_val, cap_val, dst_addr],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsLen { columns } => {
+                let ch = self.load_columns_handle(columns, span)?;
+                let call = self.runtime_call(Helper::ColumnsLen, &[self.ctx_ptr, ch, dst_addr])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsCap { columns } => {
+                let ch = self.load_columns_handle(columns, span)?;
+                let call = self.runtime_call(Helper::ColumnsCap, &[self.ctx_ptr, ch, dst_addr])?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsTryPush { columns, value, result_enum } => {
+                let ch = self.load_columns_handle(columns, span)?;
+                let (vaddr, vty) = self.eval_operand_temp(value, span)?;
+                let vsz = type_size_abi(self.module, &vty)?;
+                let vlen = self.builder.ins().iconst(types::I32, vsz as i64);
+                let eid = self.builder.ins().iconst(types::I32, result_enum.0 as i64);
+                let out_sz = type_size_abi(self.module, &Type::Enum(*result_enum))?;
+                let out_len = self.builder.ins().iconst(types::I32, out_sz as i64);
+                let call = self.runtime_call(
+                    Helper::ColumnsTryPush,
+                    &[self.ctx_ptr, ch, vaddr, vlen, eid, dst_addr, out_len],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsGetAt { columns, index } => {
+                let ch = self.load_columns_handle(columns, span)?;
+                let (idx_val, _) = self.eval_operand_scalar(index, span)?;
+                let out_sz = type_size_abi(self.module, dst_ty)?;
+                let out_len = self.builder.ins().iconst(types::I32, out_sz as i64);
+                let call = self.runtime_call(
+                    Helper::ColumnsGetAt,
+                    &[self.ctx_ptr, ch, idx_val, dst_addr, out_len],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsProject { columns, fields, mutable } => {
+                let ch = self.load_columns_handle(columns, span)?;
+                let (_, fbuf) = self.temp_slot((fields.len() as u32).max(1) * 4);
+                for (i, &fi) in fields.iter().enumerate() {
+                    let v = self.builder.ins().iconst(types::I32, fi as i64);
+                    self.builder.ins().store(MemFlagsData::new(), v, fbuf, (i * 4) as i32);
+                }
+                let flen = self.builder.ins().iconst(types::I32, fields.len() as i64);
+                let mut_v = self.builder.ins().iconst(types::I32, i64::from(*mutable));
+                let call = self.runtime_call(
+                    Helper::ColumnsProject,
+                    &[self.ctx_ptr, ch, fbuf, flen, mut_v, dst_addr],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsViewLen { view } => {
+                let (vaddr, vty) = self.compute_place_addr(view, span)?;
+                let Type::ColumnsView { fields, .. } = vty else {
+                    return Err(format!("ColumnsViewLen expects ColumnsView, got {:?}", vty));
+                };
+                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (fields.len() * 8) as i32);
+                let len32 = self.builder.ins().ireduce(types::I32, len64);
+                self.builder.ins().store(MemFlagsData::new(), len32, dst_addr, 0);
+                Ok(())
+            }
+            Rvalue::ColumnsViewField { view, field_pos } => {
+                let (vaddr, vty) = self.compute_place_addr(view, span)?;
+                let Type::ColumnsView { fields, .. } = vty else {
+                    return Err(format!("ColumnsViewField expects ColumnsView, got {:?}", vty));
+                };
+                let col_ptr = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (*field_pos as usize * 8) as i32);
+                let len64 = self.builder.ins().load(types::I64, MemFlagsData::new(), vaddr, (fields.len() * 8) as i32);
+                self.builder.ins().store(MemFlagsData::new(), col_ptr, dst_addr, NATIVE_SLICE_PTR_OFF as i32);
+                self.builder.ins().store(MemFlagsData::new(), len64, dst_addr, NATIVE_SLICE_LEN_OFF as i32);
+                Ok(())
+            }
+            Rvalue::TableIntoColumns { table } => {
+                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                let (taddr, _) = self.compute_place_addr(table, span)?;
+                let th = self.builder.ins().load(types::I64, MemFlagsData::new(), taddr, 0);
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().store(MemFlagsData::new(), zero, taddr, 0);
+                let call = self.runtime_call(
+                    Helper::TableIntoColumns,
+                    &[self.ctx_ptr, th, dst_addr],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, span);
+                Ok(())
+            }
+            Rvalue::ColumnsIntoTable { columns, table_id } => {
+                emit_memzero(&mut self.builder, dst_addr, type_size_abi(self.module, dst_ty)?);
+                let (caddr, _) = self.compute_place_addr(columns, span)?;
+                let ch = self.builder.ins().load(types::I64, MemFlagsData::new(), caddr, 0);
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().store(MemFlagsData::new(), zero, caddr, 0);
+                let tid = self.builder.ins().iconst(types::I32, table_id.0 as i64);
+                let call = self.runtime_call(
+                    Helper::ColumnsIntoTable,
+                    &[self.ctx_ptr, ch, tid, dst_addr],
                 )?;
                 let status = self.builder.inst_results(call)[0];
                 self.emit_check_status(status, span);
@@ -2262,7 +2500,7 @@ fn store_direct_value(builder: &mut FunctionBuilder<'_>, ty: &Type, raw_u64: ClV
             let w = builder.ins().ireduce(types::I32, raw_u64);
             builder.ins().store(MemFlagsData::new(), w, dst, 0);
         }
-        Type::I64 | Type::U64 | Type::F64 | Type::Ref { .. } | Type::Func(_) | Type::Table(_) => {
+        Type::I64 | Type::U64 | Type::F64 | Type::Ref { .. } | Type::Func(_) | Type::Table(_) | Type::Columns(_) => {
             builder.ins().store(MemFlagsData::new(), raw_u64, dst, 0);
         }
         _ => {}

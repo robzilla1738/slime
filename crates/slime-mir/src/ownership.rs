@@ -131,6 +131,13 @@ fn ranges_overlap(a: Option<BorrowRange>, b: Option<BorrowRange>) -> bool {
     }
 }
 
+fn col_fields_overlap(a: Option<&[u32]>, b: Option<&[u32]>) -> bool {
+    match (a, b) {
+        (Some(xs), Some(ys)) => xs.iter().any(|x| ys.contains(x)),
+        _ => true,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveBorrow {
     borrower: LocalId,
@@ -139,6 +146,7 @@ struct ActiveBorrow {
     mutable: bool,
     is_view: bool,
     range: Option<BorrowRange>,
+    col_fields: Option<Vec<u32>>,
     span: Span,
 }
 
@@ -358,9 +366,24 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                     add_op_locals(value, &mut uses);
                 }
                 Rvalue::TableGetAt { table, dense_index }
-                | Rvalue::TableHandleAt { table, dense_index } => {
+                | Rvalue::TableHandleAt { table, dense_index }
+                | Rvalue::ColumnsGetAt { columns: table, index: dense_index } => {
                     place_read_locals(table, &mut uses);
                     add_op_locals(dense_index, &mut uses);
+                }
+                Rvalue::ColumnsNew { capacity, .. } => add_op_locals(capacity, &mut uses),
+                Rvalue::ColumnsLen { columns: table }
+                | Rvalue::ColumnsCap { columns: table }
+                | Rvalue::ColumnsProject { columns: table, .. }
+                | Rvalue::ColumnsViewLen { view: table }
+                | Rvalue::ColumnsViewField { view: table, .. }
+                | Rvalue::TableIntoColumns { table }
+                | Rvalue::ColumnsIntoTable { columns: table, .. } => {
+                    place_read_locals(table, &mut uses)
+                }
+                Rvalue::ColumnsTryPush { columns, value, .. } => {
+                    place_read_locals(columns, &mut uses);
+                    add_op_locals(value, &mut uses);
                 }
                 Rvalue::Alloc { count, .. } => add_op_locals(count, &mut uses),
             }
@@ -411,12 +434,51 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
         Statement::TableRetainMut {
             table, extra_args, ..
         }
+        | Statement::ColumnsRetainMut {
+            columns: table, extra_args, ..
+        }
         | Statement::TableForEachPairMut {
             table, extra_args, ..
         } => {
             place_read_locals(table, &mut uses);
             for a in extra_args {
                 add_op_locals(a, &mut uses);
+            }
+        }
+        Statement::ColumnsReserve { columns, additional, .. } => {
+            place_read_locals(columns, &mut uses);
+            add_op_locals(additional, &mut uses);
+        }
+        Statement::ColumnsClear { columns, .. } => place_read_locals(columns, &mut uses),
+        Statement::ColumnsPush { columns, value, .. } => {
+            place_read_locals(columns, &mut uses);
+            add_op_locals(value, &mut uses);
+        }
+        Statement::ColumnsSetAt { columns, index, value, .. } => {
+            place_read_locals(columns, &mut uses);
+            add_op_locals(index, &mut uses);
+            add_op_locals(value, &mut uses);
+        }
+        Statement::ColumnsPop { columns, dst, .. } => {
+            place_read_locals(columns, &mut uses);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
+            }
+        }
+        Statement::ColumnsRemove { columns, index, dst, .. }
+        | Statement::ColumnsSwapRemove { columns, index, dst, .. } => {
+            place_read_locals(columns, &mut uses);
+            add_op_locals(index, &mut uses);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
             }
         }
         Statement::TablePairMut {
@@ -896,7 +958,7 @@ fn transfer_block(
 
 fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)>) -> bool {
     match ty {
-        Type::Ref { .. } | Type::Slice { .. } => true,
+        Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } => true,
         Type::Tuple(elems) => elems.iter().any(|t| can_hold_borrow(module, t, seen)),
         Type::Array(elem, _) => can_hold_borrow(module, elem, seen),
         Type::Struct(sid) => {
@@ -980,7 +1042,7 @@ fn check_stmt(
                 Rvalue::BufferView { mutable, table: target }
                 | Rvalue::Borrow { mutable, place: target } => {
                     check_place_initialized(func, target, state, *span, diags);
-                    check_borrow_exclusivity(func, target, *mutable, None, state, *span, diags);
+                    check_borrow_exclusivity(func, target, *mutable, None, None, state, *span, diags);
                     if place.is_plain_local() {
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
@@ -989,6 +1051,7 @@ fn check_stmt(
                             mutable: *mutable,
                             is_view: matches!(rvalue, Rvalue::BufferView { .. }),
                             range: None,
+                            col_fields: None,
                             span: *span,
                         });
                         if matches!(rvalue, Rvalue::Borrow { .. }) && target.is_plain_local() {
@@ -1011,7 +1074,7 @@ fn check_stmt(
                         start: operand_bound(start, state.indices, state.single_def),
                         end: operand_bound(end, state.indices, state.single_def),
                     };
-                    check_borrow_exclusivity(func, source, *mutable, Some(range), state, *span, diags);
+                    check_borrow_exclusivity(func, source, *mutable, Some(range), None, state, *span, diags);
                     if place.is_plain_local() && func.locals[place.local.index()].ty.is_slice() {
                         let source_prefix = static_proj_prefix(&source.projections);
                         let inherited: Vec<&ActiveBorrow> = state
@@ -1027,6 +1090,7 @@ fn check_stmt(
                                 mutable: *mutable,
                                 is_view: true,
                                 range: Some(range),
+                                col_fields: None,
                                 span: *span,
                             });
                         } else {
@@ -1043,6 +1107,7 @@ fn check_stmt(
                                     mutable: *mutable,
                                     is_view: true,
                                     range: sub_range,
+                                    col_fields: loan.col_fields.clone(),
                                     span: *span,
                                 });
                             }
@@ -1053,7 +1118,11 @@ fn check_stmt(
                     check_place_initialized(func, p, state, *span, diags);
                     check_read_exclusivity(func, p, false, state, *span, diags);
                 }
-                Rvalue::Len(p) | Rvalue::TableLen { table: p } => {
+                Rvalue::Len(p)
+                | Rvalue::TableLen { table: p }
+                | Rvalue::ColumnsLen { columns: p }
+                | Rvalue::ColumnsCap { columns: p }
+                | Rvalue::ColumnsViewLen { view: p } => {
                     check_place_initialized(func, p, state, *span, diags);
                     check_read_exclusivity(func, p, true, state, *span, diags);
                 }
@@ -1070,7 +1139,7 @@ fn check_stmt(
                 Rvalue::TableGetMut { table, handle } => {
                     check_place_initialized(func, table, state, *span, diags);
                     check_operand(module, func, handle, state, *span, diags);
-                    check_borrow_exclusivity(func, table, true, None, state, *span, diags);
+                    check_borrow_exclusivity(func, table, true, None, None, state, *span, diags);
                     if place.is_plain_local() {
                         new_borrows.push(ActiveBorrow {
                             borrower: place.local,
@@ -1079,6 +1148,7 @@ fn check_stmt(
                             mutable: true,
                             is_view: false,
                             range: None,
+                            col_fields: None,
                             span: *span,
                         });
                     }
@@ -1090,10 +1160,70 @@ fn check_stmt(
                     check_operand(module, func, value, state, *span, diags);
                 }
                 Rvalue::TableGetAt { table, dense_index }
-                | Rvalue::TableHandleAt { table, dense_index } => {
+                | Rvalue::TableHandleAt { table, dense_index }
+                | Rvalue::ColumnsGetAt { columns: table, index: dense_index } => {
                     check_place_initialized(func, table, state, *span, diags);
                     check_read_exclusivity(func, table, false, state, *span, diags);
                     check_operand(module, func, dense_index, state, *span, diags);
+                }
+                Rvalue::ColumnsNew { capacity, .. } => {
+                    check_operand(module, func, capacity, state, *span, diags);
+                }
+                Rvalue::ColumnsTryPush { columns, value, .. } => {
+                    check_place_initialized(func, columns, state, *span, diags);
+                    check_write_exclusivity(func, columns, state, *span, diags);
+                    check_operand(module, func, value, state, *span, diags);
+                }
+                Rvalue::ColumnsProject { columns, fields, mutable } => {
+                    check_place_initialized(func, columns, state, *span, diags);
+                    check_borrow_exclusivity(
+                        func,
+                        columns,
+                        *mutable,
+                        None,
+                        Some(fields.as_slice()),
+                        state,
+                        *span,
+                        diags,
+                    );
+                    if place.is_plain_local() {
+                        new_borrows.push(ActiveBorrow {
+                            borrower: place.local,
+                            borrower_path: Vec::new(),
+                            target: columns.clone(),
+                            mutable: *mutable,
+                            is_view: true,
+                            range: None,
+                            col_fields: Some(fields.clone()),
+                            span: *span,
+                        });
+                    }
+                }
+                Rvalue::ColumnsViewField { view, field_pos } => {
+                    check_place_initialized(func, view, state, *span, diags);
+                    if place.is_plain_local() {
+                        if let Ok((Type::ColumnsView { mutable, fields, .. }, _)) = place_type(module, func, view) {
+                            if let Some(&fi) = fields.get(*field_pos as usize) {
+                                let loans = state.borrows_for(view.local).to_vec();
+                                for loan in loans {
+                                    new_borrows.push(ActiveBorrow {
+                                        borrower: place.local,
+                                        borrower_path: Vec::new(),
+                                        target: loan.target,
+                                        mutable,
+                                        is_view: true,
+                                        range: loan.range,
+                                        col_fields: Some(vec![fi]),
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Rvalue::TableIntoColumns { table: src }
+                | Rvalue::ColumnsIntoTable { columns: src, .. } => {
+                    check_operand(module, func, &Operand::Move(src.clone()), state, *span, diags);
                 }
                 Rvalue::Alloc { count, .. } => {
                     check_operand(module, func, count, state, *span, diags);
@@ -1297,6 +1427,12 @@ fn check_stmt(
             span,
             ..
         }
+        | Statement::ColumnsRetainMut {
+            columns: table,
+            extra_args,
+            span,
+            ..
+        }
         | Statement::TableForEachPairMut {
             table,
             extra_args,
@@ -1331,6 +1467,48 @@ fn check_stmt(
                             *span,
                         ));
                     }
+                }
+            }
+        }
+        Statement::ColumnsReserve { columns, additional, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, additional, state, *span, diags);
+        }
+        Statement::ColumnsClear { columns, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+        }
+        Statement::ColumnsPush { columns, value, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::ColumnsSetAt { columns, index, value, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, index, state, *span, diags);
+            check_operand(module, func, value, state, *span, diags);
+        }
+        Statement::ColumnsPop { columns, dst, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves[d.local.index()] = MoveState::Init;
+                }
+            }
+        }
+        Statement::ColumnsRemove { columns, index, dst, span }
+        | Statement::ColumnsSwapRemove { columns, index, dst, span } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            check_write_exclusivity(func, columns, state, *span, diags);
+            check_operand(module, func, index, state, *span, diags);
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves[d.local.index()] = MoveState::Init;
                 }
             }
         }
@@ -1602,11 +1780,13 @@ fn check_place_initialized(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_borrow_exclusivity(
     func: &Function,
     target: &Place,
     mutable: bool,
     range: Option<BorrowRange>,
+    col_fields: Option<&[u32]>,
     state: &FlowState,
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
@@ -1614,6 +1794,7 @@ fn check_borrow_exclusivity(
     for brw in state.all_borrows() {
         if state.conflicts(&brw.target, target)
             && ranges_overlap(brw.range, range)
+            && col_fields_overlap(brw.col_fields.as_deref(), col_fields)
             && (mutable || brw.mutable)
         {
             let kind = if mutable { "mutable" } else { "shared" };
@@ -1714,7 +1895,8 @@ fn check_call_arg_aliasing(
     span: Span,
     diags: &mut Vec<MirDiagnostic>,
 ) {
-    let resolved: Vec<Vec<(Place, bool, Option<BorrowRange>)>> = args
+    type ResolvedArg<'a> = (Place, bool, Option<BorrowRange>, Option<&'a [u32]>);
+    let resolved: Vec<Vec<ResolvedArg<'_>>> = args
         .iter()
         .map(|arg| match arg {
             Operand::Copy(p) | Operand::Move(p) => {
@@ -1723,11 +1905,11 @@ fn check_call_arg_aliasing(
                     if !loans.is_empty() {
                         return loans
                             .iter()
-                            .map(|brw| (brw.target.clone(), brw.mutable, brw.range))
+                            .map(|brw| (brw.target.clone(), brw.mutable, brw.range, brw.col_fields.as_deref()))
                             .collect();
                     }
                 }
-                vec![(p.clone(), false, None)]
+                vec![(p.clone(), false, None, None)]
             }
             _ => Vec::new(),
         })
@@ -1735,9 +1917,13 @@ fn check_call_arg_aliasing(
 
     for i in 0..resolved.len() {
         for j in (i + 1)..resolved.len() {
-            'pair: for (pi, mi, ri) in &resolved[i] {
-                for (pj, mj, rj) in &resolved[j] {
-                    if (*mi || *mj) && state.conflicts(pi, pj) && ranges_overlap(*ri, *rj) {
+            'pair: for (pi, mi, ri, fi) in &resolved[i] {
+                for (pj, mj, rj, fj) in &resolved[j] {
+                    if (*mi || *mj)
+                        && state.conflicts(pi, pj)
+                        && ranges_overlap(*ri, *rj)
+                        && col_fields_overlap(*fi, *fj)
+                    {
                         diags.push(
                             MirDiagnostic::error(
                                 "E_ALIAS_CONFLICT",

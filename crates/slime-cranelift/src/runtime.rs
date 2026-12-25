@@ -6,6 +6,9 @@
 #[path = "buffer.rs"]
 mod buffer;
 use buffer::{Buffer, is_buffer, rt_buffer_view};
+#[path = "columns.rs"]
+mod columns;
+use columns::HostColumns;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,7 +16,8 @@ use slime_mir::{Module, TrapCode, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
-    array_elem_stride, marshal_value, type_size_abi, unmarshal_value, write_default_bytes,
+    array_elem_stride, marshal_value, marshal_value_with_cols, type_size_abi, unmarshal_value,
+    unmarshal_value_with_cols, write_default_bytes,
 };
 use crate::trampoline::{
     call_dispatch, read_arg_bytes, read_raw_handle, with_bytes, with_bytes_mut, with_host_mut,
@@ -52,6 +56,9 @@ pub struct JitHostState {
     tables: HashMap<u64, HostTable>,
     buffers: HashMap<u64, Buffer>,
     next_table_handle: u64,
+    /// Live handle-free `columns<T>` instances keyed by non-zero handle IDs.
+    columns: HashMap<u64, HostColumns>,
+    next_columns_handle: u64,
     /// Live explicit heap allocations (`Rvalue::Alloc`), 8-byte aligned.
     heap_cells: HashMap<u64, AlignedBuf>,
     heap_by_ptr: HashMap<usize, u64>,
@@ -86,6 +93,8 @@ impl JitHostState {
             tables: HashMap::new(),
             buffers: HashMap::new(),
             next_table_handle: 1,
+            columns: HashMap::new(),
+            next_columns_handle: 1,
             heap_cells: HashMap::new(),
             heap_by_ptr: HashMap::new(),
             next_heap_id: 1,
@@ -145,6 +154,87 @@ impl JitHostState {
         self.tables.get(&id).map(|t| t.instance.clone())
     }
 
+    /// Registers an external `ColumnsInstance` under a fresh opaque handle.
+    pub fn register_columns(
+        &mut self,
+        elem_ty: &Type,
+        cols: &slime_vm::ColumnsInstance,
+    ) -> Result<u64, TrapCode> {
+        let id = self.next_columns_handle;
+        self.next_columns_handle += 1;
+        self.columns
+            .insert(id, HostColumns::new(&self.module, cols.clone(), elem_ty.clone()));
+        Ok(id)
+    }
+
+    /// Releases temporary host-registered columns created solely for one invocation.
+    pub fn release_columns(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.columns.remove(&id);
+        }
+    }
+
+    /// Clones a `ColumnsInstance` out by opaque handle (for marshalling return values).
+    pub fn fetch_columns(&self, id: u64) -> Option<slime_vm::ColumnsInstance> {
+        self.columns.get(&id).map(|c| c.instance.clone())
+    }
+
+    /// Marshals `val` into `dst`, registering any nested tables/columns only if encoding succeeds.
+    pub(crate) fn marshal_value_registered(
+        &mut self,
+        module: &Module,
+        ty: &Type,
+        val: &Value,
+        dst: &mut [u8],
+        arg_table_ids: &mut Vec<u64>,
+    ) -> Result<(), TrapCode> {
+        let mut new_tables = Vec::new();
+        let mut new_cols = Vec::new();
+        let mut next_tbl = self.next_table_handle;
+        let mut next_col = self.next_columns_handle;
+        marshal_value_with_cols(
+            module,
+            ty,
+            val,
+            dst,
+            &mut |tbl| {
+                let (_, _, elem_ty) = table_elem_ty_for_id(module, tbl.table_id)?;
+                let id = next_tbl;
+                next_tbl += 1;
+                new_tables.push((id, tbl.clone(), elem_ty));
+                Ok(id)
+            },
+            &mut |elem_ty, cols| {
+                let id = next_col;
+                next_col += 1;
+                new_cols.push((id, cols.clone(), elem_ty.clone()));
+                Ok(id)
+            },
+        )?;
+        self.next_table_handle = next_tbl;
+        for (id, tbl, elem_ty) in new_tables {
+            if is_buffer(module, tbl.table_id) {
+                self.buffers
+                    .insert(id, Buffer::from_host(module, &tbl, elem_ty)?);
+            } else {
+                self.tables.insert(
+                    id,
+                    HostTable {
+                        instance: tbl,
+                        elem_ty,
+                    },
+                );
+            }
+            arg_table_ids.push(id);
+        }
+        self.next_columns_handle = next_col;
+        for (id, cols, elem_ty) in new_cols {
+            self.columns
+                .insert(id, HostColumns::new(module, cols, elem_ty));
+        }
+        Ok(())
+    }
+
     /// Flushes all pending `TableGetMut` materialized row buffers back to their tables.
     pub fn flush_table_borrows(&mut self, only_table: Option<u64>) -> Result<(), TrapCode> {
         for i in 0..self.pending_row_borrows.len() {
@@ -170,9 +260,13 @@ impl JitHostState {
             let elem_ty = self.pending_row_borrows[i].elem_ty.clone();
             let val = {
                 let bytes = self.pending_row_borrows[i].buf.as_bytes();
-                unmarshal_value(&self.module, &elem_ty, bytes, &|id| {
-                    self.tables.get(&id).map(|t| t.instance.clone())
-                })?
+                unmarshal_value_with_cols(
+                    &self.module,
+                    &elem_ty,
+                    bytes,
+                    &|id| self.tables.get(&id).map(|t| t.instance.clone()),
+                    &|id| self.columns.get(&id).map(|c| c.instance.clone()),
+                )?
             };
             if let Some(tbl) = self.tables.get_mut(&tbl_handle) {
                 tbl.instance.write_row(dense, val)?;
@@ -185,6 +279,14 @@ impl JitHostState {
     pub fn end_invocation(&mut self) -> Result<(), TrapCode> {
         let res = self.flush_table_borrows(None);
         self.pending_row_borrows.clear();
+        let keys: Vec<u64> = self.columns.keys().copied().collect();
+        for k in keys {
+            if let Some(mut c) = self.columns.remove(&k) {
+                let f = c.flush_dirty(&self.module, &self.tables, &self.columns);
+                self.columns.insert(k, c);
+                f?;
+            }
+        }
         res
     }
 
@@ -205,7 +307,14 @@ impl JitHostState {
     pub fn read_global_value(&self, idx: usize) -> Option<Value> {
         let g = self.module.globals.get(idx)?;
         let bytes = self.globals.get(idx)?;
-        unmarshal_value(&self.module, &g.ty, bytes, &|id| self.fetch_table(id)).ok()
+        unmarshal_value_with_cols(
+            &self.module,
+            &g.ty,
+            bytes,
+            &|id| self.fetch_table(id),
+            &|id| self.fetch_columns(id),
+        )
+        .ok()
     }
 
     /// Encodes and stores a global variable from a `Value`.
@@ -219,14 +328,33 @@ impl JitHostState {
         let sz = type_size_abi(&self.module, &g.ty)? as usize;
         let mut buf = vec![0u8; sz];
         let mut new_tables = Vec::new();
-        marshal_value(&self.module, &g.ty, val, &mut buf, &mut |tbl| {
-            let (_, _, elem_ty) = table_elem_ty_for_id(&self.module, tbl.table_id)?;
-            let id = self.next_table_handle;
-            self.next_table_handle += 1;
-            new_tables.push((id, tbl.clone(), elem_ty));
-            Ok(id)
-        })
+        let mut new_cols = Vec::new();
+        let mut next_col_id = self.next_columns_handle;
+        marshal_value_with_cols(
+            &self.module,
+            &g.ty,
+            val,
+            &mut buf,
+            &mut |tbl| {
+                let (_, _, elem_ty) = table_elem_ty_for_id(&self.module, tbl.table_id)?;
+                let id = self.next_table_handle;
+                self.next_table_handle += 1;
+                new_tables.push((id, tbl.clone(), elem_ty));
+                Ok(id)
+            },
+            &mut |elem_ty, cols| {
+                let id = next_col_id;
+                next_col_id += 1;
+                new_cols.push((id, cols.clone(), elem_ty.clone()));
+                Ok(id)
+            },
+        )
         .map_err(|code| format!("failed to marshal global `{}`: {:?}", g.name, code))?;
+        self.next_columns_handle = next_col_id;
+        for (id, cols, elem_ty) in new_cols {
+            self.columns
+                .insert(id, HostColumns::new(&self.module, cols, elem_ty));
+        }
         for (id, tbl, elem_ty) in new_tables {
             self.tables.insert(
                 id,
@@ -295,6 +423,23 @@ impl JitHostState {
                 "slime_rt_table_for_each_pair_mut",
                 rt_table_for_each_pair_mut as *const u8,
             ),
+            ("slime_rt_columns_new", columns::rt_columns_new as *const u8),
+            ("slime_rt_drop_columns", columns::rt_drop_columns as *const u8),
+            ("slime_rt_columns_len", columns::rt_columns_len as *const u8),
+            ("slime_rt_columns_cap", columns::rt_columns_cap as *const u8),
+            ("slime_rt_columns_reserve", columns::rt_columns_reserve as *const u8),
+            ("slime_rt_columns_clear", columns::rt_columns_clear as *const u8),
+            ("slime_rt_columns_push", columns::rt_columns_push as *const u8),
+            ("slime_rt_columns_try_push", columns::rt_columns_try_push as *const u8),
+            ("slime_rt_columns_get_at", columns::rt_columns_get_at as *const u8),
+            ("slime_rt_columns_set_at", columns::rt_columns_set_at as *const u8),
+            ("slime_rt_columns_pop", columns::rt_columns_pop as *const u8),
+            ("slime_rt_columns_remove", columns::rt_columns_remove as *const u8),
+            ("slime_rt_columns_swap_remove", columns::rt_columns_swap_remove as *const u8),
+            ("slime_rt_columns_retain_mut", columns::rt_columns_retain_mut as *const u8),
+            ("slime_rt_columns_project", columns::rt_columns_project as *const u8),
+            ("slime_rt_table_into_columns", columns::rt_table_into_columns as *const u8),
+            ("slime_rt_columns_into_table", columns::rt_columns_into_table as *const u8),
             ("slime_rt_capability_call", rt_capability_call as *const u8),
         ]
     }
@@ -1426,12 +1571,24 @@ extern "C" fn rt_capability_call(
                 Type::F32 => Value::F32(f32::from_bits(raw as u32)),
                 Type::F64 => Value::F64(f64::from_bits(raw)),
                 Type::Func(_) => Value::Func(slime_mir::FuncId(raw as u32)),
+                Type::Columns(_) => {
+                    let Some(cols) = host.fetch_columns(raw) else {
+                        return err_code(TrapCode::StaleHandle);
+                    };
+                    Value::Columns(cols)
+                }
                 _ => {
                     let Ok(sz) = type_size_abi(&host.module, &ty) else {
                         return err_code(TrapCode::Panic);
                     };
                     let decoded = read_arg_bytes(raw as *const u8, sz as usize, |b| {
-                        unmarshal_value(&host.module, &ty, b, &|id| host.fetch_table(id))
+                        unmarshal_value_with_cols(
+                            &host.module,
+                            &ty,
+                            b,
+                            &|id| host.fetch_table(id),
+                            &|id| host.fetch_columns(id),
+                        )
                     });
                     match decoded {
                         Some(Ok(v)) => v,
@@ -1458,20 +1615,38 @@ extern "C" fn rt_capability_call(
             };
             let module = Arc::clone(&host.module);
             let mut new_tables = Vec::new();
+            let mut new_cols = Vec::new();
             let mut next_id = host.next_table_handle;
+            let mut next_col_id = host.next_columns_handle;
             let marshalled = with_bytes_mut(out_ptr, out_len as usize, |dst| {
-                marshal_value(&module, &ret_ty, &val, dst, &mut |tbl| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, tbl.table_id)?;
-                    let id = next_id;
-                    next_id += 1;
-                    new_tables.push((id, tbl.clone(), nt_ty));
-                    Ok(id)
-                })
+                marshal_value_with_cols(
+                    &module,
+                    &ret_ty,
+                    &val,
+                    dst,
+                    &mut |tbl| {
+                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, tbl.table_id)?;
+                        let id = next_id;
+                        next_id += 1;
+                        new_tables.push((id, tbl.clone(), nt_ty));
+                        Ok(id)
+                    },
+                    &mut |elem_ty, cols| {
+                        let id = next_col_id;
+                        next_col_id += 1;
+                        new_cols.push((id, cols.clone(), elem_ty.clone()));
+                        Ok(id)
+                    },
+                )
             });
             if matches!(marshalled, Some(Ok(()))) {
                 host.next_table_handle = next_id;
                 for (id, tbl, nt_ty) in new_tables {
                     host.tables.insert(id, HostTable { instance: tbl, elem_ty: nt_ty });
+                }
+                host.next_columns_handle = next_col_id;
+                for (id, cols, elem_ty) in new_cols {
+                    host.columns.insert(id, HostColumns::new(&module, cols, elem_ty));
                 }
             }
             match marshalled {

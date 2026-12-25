@@ -68,6 +68,7 @@ fn callees_of(func: &Function) -> Vec<(FuncId, Span)> {
         for stmt in &block.stmts {
             match stmt {
                 Statement::TableRetainMut { callback, span, .. }
+                | Statement::ColumnsRetainMut { callback, span, .. }
                 | Statement::TablePairMut { callback, span, .. }
                 | Statement::TableForEachPairMut { callback, span, .. } => {
                     out.push((*callback, *span));

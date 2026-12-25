@@ -190,8 +190,27 @@ fn encode_value(val: &Value, out: &mut Vec<u8>) -> Result<(), TrapCode> {
                 encode_u32(s, out);
             }
         }
+        Value::Columns(c) => {
+            encode_u8(18, out);
+            match c.struct_id {
+                Some(sid) => {
+                    encode_u8(1, out);
+                    encode_u32(sid.0, out);
+                }
+                None => encode_u8(0, out),
+            }
+            encode_u32(c.len, out);
+            encode_u32(c.capacity, out);
+            encode_u32(c.col_names.len() as u32, out);
+            for (name, col) in c.col_names.iter().zip(&c.columns) {
+                encode_str(name, out);
+                encode_column(col, out)?;
+            }
+        }
         // Refs and Func pointers cannot appear inside a canonical @world snapshot.
-        Value::Ref(_) | Value::Slice { .. } | Value::Func(_) => return Err(TrapCode::WorldConstraint),
+        Value::Ref(_) | Value::Slice { .. } | Value::ColumnsView { .. } | Value::Func(_) => {
+            return Err(TrapCode::WorldConstraint)
+        }
     }
     Ok(())
 }
@@ -467,6 +486,29 @@ fn decode_value(cur: &mut Cursor<'_>) -> Result<Value, String> {
                 free_list,
                 capacity,
                 alloc_events: 0,
+            })
+        }
+        18 => {
+            let struct_id = if cur.read_u8()? != 0 {
+                Some(StructId(cur.read_u32()?))
+            } else {
+                None
+            };
+            let len = cur.read_u32()?;
+            let capacity = cur.read_u32()?;
+            let col_count = cur.read_u32()? as usize;
+            let mut col_names = Vec::with_capacity(col_count);
+            let mut columns = Vec::with_capacity(col_count);
+            for _ in 0..col_count {
+                col_names.push(cur.read_str()?);
+                columns.push(decode_column(cur)?);
+            }
+            Value::Columns(crate::value::ColumnsInstance {
+                struct_id,
+                col_names,
+                columns,
+                len,
+                capacity,
             })
         }
         other => return Err(format!("unknown snapshot value tag {}", other)),
