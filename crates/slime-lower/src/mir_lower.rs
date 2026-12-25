@@ -231,6 +231,13 @@ fn registered_function_ids<'a>(
         if old_function.span != MirSpan::new(old_hir.span.file.0, old_hir.span.start, old_hir.span.end) {
             continue;
         }
+        // A callee's effective MIR contract can change without a source
+        // signature change (for example, a Replay call adds an implicit need).
+        // Do not map that target: any retained caller referring to it must be
+        // lowered and verified against the current contract.
+        if !registered_function_contract_matches(old_function, function) {
+            continue;
+        }
         old_to_new.insert(old_function.id, function.id);
         old_by_new.insert(function.id, old_function.id);
     }
@@ -239,7 +246,12 @@ fn registered_function_ids<'a>(
 
 fn registered_function_matches(previous: &Function, registered: &Function) -> bool {
     previous.id == registered.id
-        && previous.name == registered.name
+        && registered_function_contract_matches(previous, registered)
+        && previous.param_locals() == registered.param_locals()
+}
+
+fn registered_function_contract_matches(previous: &Function, registered: &Function) -> bool {
+    previous.name == registered.name
         && previous.is_pub == registered.is_pub
         && previous.is_no_alloc == registered.is_no_alloc
         && previous.gpu_stage == registered.gpu_stage
@@ -251,7 +263,10 @@ fn registered_function_matches(previous: &Function, registered: &Function) -> bo
         && previous.narrow_views == registered.narrow_views
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
-        && previous.param_locals() == registered.param_locals()
+        && previous.param_locals().iter().zip(registered.param_locals()).all(|(a, b)| {
+            a.id == b.id && a.is_temporary == b.is_temporary && a.name == b.name
+                && a.ty == b.ty && a.mutable == b.mutable
+        })
 }
 
 struct MirLowerCtx<'a> {

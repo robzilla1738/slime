@@ -254,6 +254,37 @@ fn moved_public_functions_rekey_mir_calls_and_entry_points() {
 }
 
 #[test]
+fn moved_callee_with_implicit_replay_need_rechecks_retained_caller() {
+    let original = "@copy\npub struct Input { pub ok: bool }\nfn helper() -> u32 { 1u32 }\npub fn caller() -> u32 { helper() }\n";
+    let edited = "@copy\npub struct Input { pub ok: bool }\npub fn caller() -> u32 { helper() }\nfn helper() -> u32 {\n let tape = Tape.generate(4, |tick| Input { ok: tick == 0u32 })\n 1u32\n}\n";
+    let mut warm = SlimeDb::new();
+    let first = warm.set_file("replay.slime", original);
+    assert!(warm.diagnostics(first.file).is_empty());
+    let updated = warm.set_file("replay.slime", edited);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("replay.slime", edited);
+    assert_eq!(warm.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert!(warm.diagnostics_human(updated.file).contains("E_MISSING_CAPABILITY"));
+    assert_eq!(updated.mir_reused_functions, 0);
+    assert!(warm.verified_mir(updated.file).is_none());
+}
+
+#[test]
+fn moved_parameterized_callee_retains_verified_body() {
+    let original = "fn alpha(x: u32) -> u32 { x + 7u32 }\nfn beta(x: u32) -> u32 { x * 3u32 }\npub fn caller() -> u32 { alpha(beta(2u32)) }\n";
+    let edited = "fn beta(x: u32) -> u32 { x * 3u32 }\nfn alpha(x: u32) -> u32 { x + 7u32 }\npub fn caller() -> u32 { alpha(beta(2u32)) }\n";
+    let mut warm = SlimeDb::new();
+    warm.set_file("params.slime", original);
+    let updated = warm.set_file("params.slime", edited);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("params.slime", edited);
+    assert_eq!(warm.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert!(updated.mir_reused_functions >= 3);
+    assert_eq!(warm.verified_mir(updated.file).unwrap().functions,
+        cold.verified_mir(reference.file).unwrap().functions);
+}
+
+#[test]
 fn moved_declaration_relowers_generated_table_callback() {
     let prefix = "@copy pub struct Row { pub n: u32 }\n";
     let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\nlet _ = rows.insert(Row { n: 1u32 })\nrows.retain_mut(|mut row| row.n > 0u32)\nrows.len() }\n";
