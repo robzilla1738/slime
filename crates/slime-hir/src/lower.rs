@@ -81,6 +81,7 @@ struct LowerCtx<'a> {
     trait_impls_by_pair: HashMap<(DefId, DefId), Vec<Span>>,
     duplicate_inherent_methods: Vec<(DefId, String, Span, Span)>,
     enum_variant_ids: HashMap<(DefId, String), (DefId, usize)>,
+    enum_arity: HashMap<DefId, usize>,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, Resolution>>,
     capture_boundary: usize,
@@ -122,6 +123,7 @@ impl<'a> LowerCtx<'a> {
             trait_impls_by_pair: HashMap::new(),
             duplicate_inherent_methods: Vec::new(),
             enum_variant_ids: HashMap::new(),
+            enum_arity: HashMap::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
             capture_boundary: 0,
@@ -295,6 +297,7 @@ impl<'a> LowerCtx<'a> {
                         hash,
                     );
                     self.register_symbol(&e.name.name, enum_id, e.name.span);
+                    self.enum_arity.insert(enum_id, e.generics.len());
                     for (idx, v) in e.variants.iter().enumerate() {
                         let v_attrs = validate_attrs(&v.attrs, false, &mut self.diagnostics);
                         let vid = self.alloc_def(
@@ -1019,6 +1022,16 @@ impl<'a> LowerCtx<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
+                if let Resolution::Def(id) = &res {
+                    if let Some(&arity) = self.enum_arity.get(id) {
+                        if args.len() != arity {
+                            let name = &self.defs[id.0 as usize].name;
+                            self.diagnostics.push(Diagnostic::error(format!(
+                                "enum `{name}` expects {arity} type argument(s), found {}", args.len()))
+                                .with_code("E0309").with_primary(ty.span, "incorrect type argument count"));
+                        }
+                    }
+                }
                 if let Resolution::Builtin(BuiltinSym::GpuResource(resource)) = &res {
                     use crate::GpuResource::{Texture2d, TextureCube};
                     self.has_shader_operations = true;

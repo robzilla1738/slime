@@ -402,3 +402,20 @@ fn whole_value_bindings_require_one_owner_and_a_match() {
         "E0320", "cannot move a non-Copy field",
     );
 }
+
+#[test]
+fn generic_enum_payloads_are_checked_before_lowering() {
+    for (body, code, message) in [
+        ("fn f(o: E<u32>) -> bool { if let .A { x: true } = o { true } else { false } }", "E0301", "expected `u32`"),
+        ("fn f() -> E<bool> { .C(3u32) }", "E0301", "expected `bool`"),
+        ("fn f() -> E<bool> { E.C(false, true) }", "E0309", "variant expects 1"),
+        ("fn f(o: E) {}", "E0309", "expects 1 type argument"),
+        ("fn f(o: E<bool, u32>) {}", "E0309", "expects 1 type argument"),
+    ] {
+        assert_rejected_with(&format!("enum E<T> {{ A {{ x: T }}, B, C(T) }}\n{body}"), code, message);
+    }
+    assert_rejected_with(
+        "enum Loop<T> { More(Loop<Option<T>>), Done(T) }",
+        "E0408", "infinite size",
+    );
+}

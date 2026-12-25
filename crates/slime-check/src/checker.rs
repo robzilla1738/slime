@@ -618,6 +618,11 @@ impl<'a> Checker<'a> {
 
         let enums: Vec<_> = self.hir.enums.values().cloned().collect();
         for e in &enums {
+            if let Some(cycle) = self.find_recursive_value_cycle(e.def_id) {
+                self.diagnostics.push(Diagnostic::error(format!(
+                    "recursive value type `{}` has infinite size (`{cycle}`)", e.name))
+                    .with_code("E0408").with_primary(e.span, "direct value-type cycle without indirection"));
+            }
             if e.attrs.is_copy {
                 for v in &e.variants {
                     let mut visiting = HashSet::new();
@@ -672,18 +677,12 @@ impl<'a> Checker<'a> {
             .def(root)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "?".to_owned());
-        let mut stack = vec![root];
-        let mut path = vec![root_name];
-        let s = self.hir.structs.get(&root)?;
-        for field in &s.fields {
-            let fty = self.lower_hir_type(&field.ty);
-            path.push(field.name.clone());
-            if let Some(found) = self.walk_value_cycle(&fty, root, &mut stack, &mut path) {
-                return Some(found);
-            }
-            let _ = path.pop();
-        }
-        None
+        self.walk_value_cycle(
+            &self_type_for_def(self.hir, root),
+            root,
+            &mut Vec::new(),
+            &mut vec![root_name],
+        )
     }
 
     fn walk_value_cycle(
@@ -706,7 +705,7 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find_map(|e| self.walk_value_cycle(e, root, stack, path)),
             Ty::Named(id, _) => {
-                if *id == root {
+                if *id == root && !stack.is_empty() {
                     let next_name = self.hir.def(*id).map(|d| d.name.as_str()).unwrap_or("?");
                     path.push(next_name.to_owned());
                     let desc = path.join(" -> ");
@@ -1739,13 +1738,14 @@ impl<'a> Checker<'a> {
             Resolution::Variant(enum_id, vidx) => {
                 if let Some(e) = self.hir.enums.get(enum_id) {
                     if let Some(v) = e.variants.get(*vidx) {
-                        let ret = Ty::Named(*enum_id, Vec::new());
+                        let args: Vec<_> = e.generics.iter().map(|_| self.tctx.fresh(InferKind::General)).collect();
+                        let ret = Ty::Named(*enum_id, args.clone());
                         return match &v.kind {
                             HirVariantKind::Unit => ret,
                             HirVariantKind::Tuple(ts) => Ty::Fn {
                                 params: ts
                                     .iter()
-                                    .map(|t| (ParamMode::Read, self.lower_hir_type(t)))
+                                    .map(|t| (ParamMode::Read, subst_ty(&self.lower_hir_type(t), &args)))
                                     .collect(),
                                 ret: Box::new(ret),
                                 needs: Vec::new(),
@@ -1816,6 +1816,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_variant_args(
+        &mut self,
+        payload: &[HirType],
+        type_args: &[Ty],
+        args: &[HirCallArg],
+        span: Span,
+    ) {
+        if args.len() != payload.len() {
+            self.diagnostics.push(Diagnostic::error(format!(
+                "variant expects {} argument(s), found {}", payload.len(), args.len()))
+                .with_code("E0309").with_primary(span, "incorrect argument count"));
+        }
+        for (arg, field) in args.iter().zip(payload) {
+            let expected = subst_ty(&self.lower_hir_type(field), type_args);
+            let actual = self.check_expr(&arg.value, Some(&expected));
+            if !self.tctx.unify_coerce(&actual, &expected) {
+                self.type_mismatch(arg.span, &expected, &actual);
+            }
+        }
+    }
+
     fn check_enum_shorthand(
         &mut self,
         name: &str,
@@ -1824,23 +1845,20 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> Ty {
         let resolved_exp = expected.map(|e| self.tctx.resolve(e));
-        if let Some(Ty::Named(enum_id, _)) = &resolved_exp {
+        if let Some(Ty::Named(enum_id, type_args)) = &resolved_exp {
             if let Some(enum_def) = self.hir.enums.get(enum_id).cloned() {
                 if let Some(v) = enum_def.variants.iter().find(|v| v.name == name) {
                     match (&v.kind, args) {
-                        (HirVariantKind::Unit, None) => return Ty::Named(*enum_id, Vec::new()),
+                        (HirVariantKind::Unit, None) => {}
                         (HirVariantKind::Tuple(ts), Some(call_args)) => {
-                            for (arg, t) in call_args.iter().zip(ts.iter()) {
-                                let exp_t = self.lower_hir_type(t);
-                                let at = self.check_expr(&arg.value, Some(&exp_t));
-                                if !self.tctx.unify_coerce(&at, &exp_t) {
-                                    self.type_mismatch(arg.span, &exp_t, &at);
-                                }
-                            }
-                            return Ty::Named(*enum_id, Vec::new());
+                            self.check_variant_args(ts, type_args, call_args, span);
                         }
-                        _ => {}
+                        _ => {
+                            self.diagnostics.push(Diagnostic::error("incorrect variant payload")
+                                .with_code("E0309").with_primary(span, "expected the declared payload shape"));
+                        }
                     }
+                    return Ty::Named(*enum_id, type_args.clone());
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error(format!(
@@ -2742,14 +2760,10 @@ impl<'a> Checker<'a> {
                     if let Some(edef) = self.hir.enums.get(&def_id).cloned() {
                         if let Some(v) = edef.variants.iter().find(|v| v.name == m) {
                             if let HirVariantKind::Tuple(ts) = &v.kind {
-                                for (a, t) in args.iter().zip(ts.iter()) {
-                                    let exp = self.lower_hir_type(t);
-                                    let got = self.check_expr(&a.value, Some(&exp));
-                                    if !self.tctx.unify_coerce(&got, &exp) {
-                                        self.type_mismatch(a.span, &exp, &got);
-                                    }
-                                }
-                                return Ty::Named(def_id, Vec::new());
+                                let vars: Vec<_> = edef.generics.iter()
+                                    .map(|_| self.tctx.fresh(InferKind::General)).collect();
+                                self.check_variant_args(ts, &vars, args, call_span);
+                                return Ty::Named(def_id, vars);
                             }
                         }
                     }
@@ -3672,6 +3686,11 @@ impl<'a> Checker<'a> {
                                 .with_code("E0301").with_primary(bound.span, "expected an integer or float"),
                         );
                     }
+                }
+            }
+            HirPatternKind::Literal { lit: Literal::Bool(_), .. } => {
+                if !self.tctx.unify(&resolved, &Ty::Bool) {
+                    self.type_mismatch(pat.span, &resolved, &Ty::Bool);
                 }
             }
             HirPatternKind::Literal { .. } => {}

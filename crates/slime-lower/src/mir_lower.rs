@@ -277,6 +277,7 @@ struct MirLowerCtx<'a> {
     struct_map: HashMap<DefId, StructId>,
     struct_fields: HashMap<StructId, HashMap<String, usize>>,
     enum_map: HashMap<DefId, EnumId>,
+    enum_instances: HashMap<(DefId, Vec<Ty>), EnumId>,
     enum_variant_fields: HashMap<(EnumId, u32), HashMap<String, usize>>,
     option_enums: HashMap<Type, EnumId>,
     result_enums: HashMap<(Type, Type), EnumId>,
@@ -308,6 +309,7 @@ impl<'a> MirLowerCtx<'a> {
             struct_instances: HashMap::new(),
             struct_fields: HashMap::new(),
             enum_map: HashMap::new(),
+            enum_instances: HashMap::new(),
             enum_variant_fields: HashMap::new(),
             option_enums: HashMap::new(),
             result_enums: HashMap::new(),
@@ -347,6 +349,7 @@ impl<'a> MirLowerCtx<'a> {
         }
 
         let mut enum_ids: Vec<DefId> = self.hir.enums.keys().copied().collect();
+        enum_ids.retain(|did| self.hir.enums[did].generics.is_empty());
         enum_ids.sort();
         for did in &enum_ids {
             let e = &self.hir.enums[did];
@@ -383,34 +386,14 @@ impl<'a> MirLowerCtx<'a> {
             self.module.structs[sid.index()].fields = fields;
         }
 
-        // Fill enum variants.
-        for did in &enum_ids {
-            let e = self.hir.enums[did].clone();
-            let eid = self.enum_map[did];
-            let mut variants = Vec::new();
-            for (vidx, v) in e.variants.iter().enumerate() {
-                let payload = match &v.kind {
-                    HirVariantKind::Unit => Vec::new(),
-                    HirVariantKind::Tuple(ts) => ts.iter().map(|t| self.lower_hir_type(t)).collect(),
-                    HirVariantKind::Struct(fs) => {
-                        let mut fmap = HashMap::new();
-                        let mut p = Vec::new();
-                        for (fi, f) in fs.iter().enumerate() {
-                            fmap.insert(f.name.clone(), fi);
-                            p.push(self.lower_hir_type(&f.ty));
-                        }
-                        self.enum_variant_fields.insert((eid, vidx as u32), fmap);
-                        p
-                    }
-                };
-                variants.push(VariantDef {
-                    name: v.name.clone(),
-                    payload,
-                    span: Self::mir_span(v.span),
-                });
-            }
-            self.module.enums[eid.index()].variants = variants;
+        for did in enum_ids {
+            self.fill_enum(did, self.enum_map[&did], &[]);
         }
+    }
+
+    fn enum_for_expr(&mut self, id: HirId) -> Option<EnumId> {
+        let Ty::Named(did, args) = self.check.expr_types.get(&id)? else { return None };
+        self.enum_instance(*did, args)
     }
 
     fn ensure_option_enum(&mut self, inner: Type) -> EnumId {
@@ -586,10 +569,9 @@ impl<'a> MirLowerCtx<'a> {
                 Resolution::Def(did) => {
                     if let Some(&sid) = self.struct_map.get(did) {
                         Type::Struct(sid)
-                    } else if self.hir.structs.contains_key(did) || self.hir.type_aliases.contains_key(did) && !args.is_empty() {
+                    } else if self.hir.structs.contains_key(did) || self.hir.enums.contains_key(did)
+                        || self.hir.type_aliases.contains_key(did) && !args.is_empty() {
                         self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
-                    } else if let Some(&eid) = self.enum_map.get(did) {
-                        Type::Enum(eid)
                     } else if let Some(alias) = self.hir.type_aliases.get(did) {
                         if let Some(ref t) = alias.target {
                             self.lower_hir_type(t)
@@ -652,7 +634,7 @@ impl<'a> MirLowerCtx<'a> {
                     Type::Struct(sid)
                 } else if self.hir.structs.contains_key(did) {
                     self.specialize_struct(*did, args)
-                } else if let Some(&eid) = self.enum_map.get(did) {
+                } else if let Some(eid) = self.enum_instance(*did, args) {
                     Type::Enum(eid)
                 } else {
                     Type::Unit
@@ -1378,8 +1360,8 @@ impl<'a> MirLowerCtx<'a> {
                 }
                 Resolution::Def(did) if self.hir.consts.contains_key(did) => self.lower_constant(bc, *did),
                 Resolution::Def(_) => Operand::Const(ConstValue::Unit),
-                Resolution::Variant(enum_did, vidx) => {
-                    if let Some(&eid) = self.enum_map.get(enum_did) {
+                Resolution::Variant(_, vidx) => {
+                    if let Some(eid) = self.enum_for_expr(expr.id) {
                         let tmp = bc.new_temp(Type::Enum(eid), span);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
@@ -1429,9 +1411,9 @@ impl<'a> MirLowerCtx<'a> {
                     return Operand::Const(ConstValue::Unit);
                 };
                 let (eid, vidx) = match chk_ty {
-                    Ty::Named(enum_did, _) => {
-                        let Some(&eid) = self.enum_map.get(&enum_did) else {
-                            return Operand::Const(ConstValue::Unit);
+                    Ty::Named(enum_did, args) => {
+                        let Some(eid) = self.enum_instance(enum_did, &args) else {
+                            return self.unsupported_value(span, "missing concrete enum type");
                         };
                         let vidx = self.hir.enums[&enum_did]
                             .variants
@@ -1561,8 +1543,8 @@ impl<'a> MirLowerCtx<'a> {
                     self.read_place_op(&bc.func, Place::local(tmp))
                 }
                 Resolution::Variant(enum_did, vidx) => {
-                    let Some(&eid) = self.enum_map.get(enum_did) else {
-                        return Operand::Const(ConstValue::Unit);
+                    let Some(eid) = self.enum_for_expr(expr.id) else {
+                        return self.unsupported_value(span, "missing concrete enum type");
                     };
                     let ops = match &self.hir.enums[enum_did].variants[*vidx].kind {
                         HirVariantKind::Struct(declared) => self.named_operands(bc, &declared.clone(), fields, None),
@@ -3664,12 +3646,10 @@ impl<'a> MirLowerCtx<'a> {
             ..
         } = &base.kind
         {
-            if let Some(&eid) = self.enum_map.get(did) {
-                if let Some(vidx) = self.hir.enums[did]
-                    .variants
-                    .iter()
-                    .position(|v| v.name == method)
-                {
+            if let Some(vidx) = self.hir.enums.get(did)
+                .and_then(|decl| decl.variants.iter().position(|v| v.name == method))
+            {
+                if let Some(eid) = self.enum_for_expr(call_hir_id) {
                     let ops: Vec<Operand> = args.iter().map(|a| self.lower_expr(bc, &a.value)).collect();
                     let tmp = bc.new_temp(Type::Enum(eid), span);
                     bc.emit(Statement::Assign {

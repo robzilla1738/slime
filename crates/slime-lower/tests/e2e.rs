@@ -799,19 +799,48 @@ pub fn nested(n: u32) -> u32 {
     } else { 0u32 }
 }
 "#;
-    let mut mir = compile_to_mir("nested", src).expect("lower");
+    check_u32_vm_and_wasm("nested", src, &[(0, 0), (3, 4)]);
+}
+
+fn check_u32_vm_and_wasm(name: &str, src: &str, cases: &[(u32, u32)]) {
+    let mut mir = compile_to_mir(name, src).expect("lower");
     verify_all(&mut mir).expect("verify");
     let mut vm = Vm::new(&mir);
-    let mut web = compile_to_mir_for_target("nested", src, BuildProfile::Release, PointerWidth::W32).expect("web");
+    let mut web = compile_to_mir_for_target(name, src, BuildProfile::Release, PointerWidth::W32).expect("web");
     verify_all(&mut web).expect("verify web");
     let opts = CodegenOptions {
         target: Target::Wasm32, opt_level: OptLevel::Oz,
-        wasm_exports: vec!["nested".into()], ..Default::default()
+        wasm_exports: vec![name.into()], ..Default::default()
     };
     let emitted = emit_module(&web, &opts).expect("web IR");
-    let wasm = compile_wasm(&emitted.llvm_ir, &temp_dir("nested_binding").join("nested.wasm"), &opts).expect("wasm");
-    for (input, expected) in [(0, 0), (3, 4)] {
-        assert_eq!(vm.call_by_name("nested", vec![Value::U32(input)]), Ok(Value::U32(expected)));
-        assert_eq!(run_node_wasm(&wasm.path, "nested", &[input.into()]), (0, expected as i32));
+    let wasm = compile_wasm(&emitted.llvm_ir, &temp_dir(&format!("pattern_{name}")).join(format!("{name}.wasm")), &opts).expect("wasm");
+    for &(input, expected) in cases {
+        assert_eq!(vm.call_by_name(name, vec![Value::U32(input)]), Ok(Value::U32(expected)));
+        assert_eq!(run_node_wasm(&wasm.path, name, &[input.into()]), (0, expected as i32));
     }
+}
+
+#[test]
+fn generic_enum_payloads_keep_their_concrete_types() {
+    let src = r#"
+enum E<T> { A { x: T, y: bool }, B, C(T) }
+
+fn number(o: E<u32>) -> u32 {
+    match o { .A { x } => x, .C(x) => x, .B => 0u32 }
+}
+fn flag(o: E<bool>) -> u32 {
+    match o { .A { x: true } => 10u32, .C(false) => 20u32, _ => 0u32 }
+}
+fn wrap<T>(v: T) -> E<T> { .C(v) }
+
+@export("payload")
+pub fn payload(n: u32) -> u32 {
+    let a: E<u32> = E.A { y: false, x: n }
+    let b: E<bool> = E.A { x: n > 0u32, y: true }
+    let c: E<bool> = E.C(n > 0u32)
+    let d: E<u32> = .B
+    number(a) + flag(b) + flag(c) + number(d) + number(wrap(n))
+}
+"#;
+    check_u32_vm_and_wasm("payload", src, &[(0, 20), (3, 16)]);
 }
