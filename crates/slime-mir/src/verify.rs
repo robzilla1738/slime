@@ -445,13 +445,13 @@ fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
                     }
                     Statement::CapabilityCall { dst: Some(d), .. }
                     | Statement::TableRemove { dst: Some(d), .. }
-                    | Statement::TableSwapRemove { dst: Some(d), .. } => {
-                        if contains_borrow(module, &func.locals[d.local.index()].ty) {
-                            changed |= origins[d.local.index()].join(LoanOrigin {
-                                param_mask: 0,
-                                has_local_borrow: true,
-                            });
-                        }
+                    | Statement::TableSwapRemove { dst: Some(d), .. }
+                        if contains_borrow(module, &func.locals[d.local.index()].ty) =>
+                    {
+                        changed |= origins[d.local.index()].join(LoanOrigin {
+                            param_mask: 0,
+                            has_local_borrow: true,
+                        });
                     }
                     _ => {}
                 }

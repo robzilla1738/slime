@@ -2061,11 +2061,12 @@ impl<'a> Checker<'a> {
                     && !matches!(&init.kind, HirExprKind::MethodCall { method, .. } if method=="as_mut_slice") {
                     collect_pat_locals(pattern, &mut self.shared_slices);
                 }
-                // Track borrowed slice/view bindings back to their owner for refill/escape safety.
+                // Track borrowed slice/view bindings back to their owner for refill/escape safety
+                // (empty owners list marks proven static UTF-8 literals so `let s = text(); s` can return).
                 let resolved_final = self.tctx.resolve(&final_ty);
                 if resolved_final == Ty::Str || contains_view(&self.tctx.zonk(&resolved_final, false)) {
                     let owners = self.view_owners(init);
-                    if !owners.is_empty() {
+                    if !owners.is_empty() || self.is_static_view_expr(init) {
                         let col_fields = self.expr_projected_fields(init);
                         self.record_borrowed_view_pattern(pattern, &owners, col_fields.as_deref());
                     }
@@ -3695,7 +3696,17 @@ impl<'a> Checker<'a> {
                 });
                 let inner = args
                     .first()
-                    .map(|a| self.check_expr(&a.value, inner_exp.as_ref()))
+                    .map(|a| {
+                        let got = self.check_expr(&a.value, inner_exp.as_ref());
+                        if let Some(exp) = &inner_exp {
+                            if matches!(self.tctx.resolve(exp), Ty::View(_) | Ty::MutView(_) | Ty::Str | Ty::Slice(_))
+                                && self.tctx.unify_coerce(&got, exp)
+                            {
+                                return exp.clone();
+                            }
+                        }
+                        got
+                    })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 Some(Ty::Option(Box::new(inner)))
             }
@@ -3706,7 +3717,17 @@ impl<'a> Checker<'a> {
                 });
                 let ok = args
                     .first()
-                    .map(|a| self.check_expr(&a.value, ok_exp.as_ref()))
+                    .map(|a| {
+                        let got = self.check_expr(&a.value, ok_exp.as_ref());
+                        if let Some(exp) = &ok_exp {
+                            if matches!(self.tctx.resolve(exp), Ty::View(_) | Ty::MutView(_) | Ty::Str | Ty::Slice(_))
+                                && self.tctx.unify_coerce(&got, exp)
+                            {
+                                return exp.clone();
+                            }
+                        }
+                        got
+                    })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 let err = expected
                     .and_then(|e| match self.tctx.resolve(e) {
@@ -3723,7 +3744,17 @@ impl<'a> Checker<'a> {
                 });
                 let err = args
                     .first()
-                    .map(|a| self.check_expr(&a.value, err_exp.as_ref()))
+                    .map(|a| {
+                        let got = self.check_expr(&a.value, err_exp.as_ref());
+                        if let Some(exp) = &err_exp {
+                            if matches!(self.tctx.resolve(exp), Ty::View(_) | Ty::MutView(_) | Ty::Str | Ty::Slice(_))
+                                && self.tctx.unify_coerce(&got, exp)
+                            {
+                                return exp.clone();
+                            }
+                        }
+                        got
+                    })
                     .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
                 let ok = expected
                     .and_then(|e| match self.tctx.resolve(e) {
@@ -6380,6 +6411,44 @@ impl<'a> Checker<'a> {
                 Some(place) if !self.borrowed_views.contains_key(&place.root) => place.overlaps(other),
                 _ => self.view_owners(expr).contains(&other.root),
             }
+        }
+    }
+
+    fn is_static_view_expr(&self, expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Literal(Literal::String(_) | Literal::RawString { .. }) => true,
+            HirExprKind::Path { res: Resolution::Local(lid), .. } => {
+                self.borrowed_views.get(lid).is_some_and(|v| v.owners.is_empty())
+            }
+            HirExprKind::Call { callee, args, .. } => match &callee.kind {
+                HirExprKind::Path { res: Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err), .. } => {
+                    args.first().is_some_and(|a| self.is_static_view_expr(&a.value))
+                }
+                HirExprKind::Path { res: Resolution::Def(did), .. } => self
+                    .fn_sigs
+                    .get(did)
+                    .is_some_and(|sig| sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str)),
+                _ => false,
+            },
+            HirExprKind::MethodCall { base, method, .. } => views::resolve_method_def(
+                self.hir,
+                base,
+                method,
+                expr.id,
+                &self.expr_types,
+                &self.call_trait_ids,
+            )
+            .and_then(|mid| self.fn_sigs.get(&mid))
+            .is_some_and(|sig| sig.return_loans.is_empty() && matches!(sig.ret, Ty::Str)),
+            HirExprKind::Block(b) => b.tail.as_deref().is_some_and(|t| self.is_static_view_expr(t)),
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                then_branch.tail.as_deref().is_some_and(|t| self.is_static_view_expr(t))
+                    && else_branch.as_deref().is_some_and(|e| self.is_static_view_expr(e))
+            }
+            HirExprKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|a| self.is_static_view_expr(&a.body))
+            }
+            _ => false,
         }
     }
 

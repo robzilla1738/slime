@@ -2347,14 +2347,16 @@ impl<'a> MirLowerCtx<'a> {
                                     return self.read_place_op(&bc.func, Place::local(ml));
                                 }
                                 if src_mut && !*mutable {
-                                    return bc.value(
-                                        target_ty.clone(),
-                                        Rvalue::Borrow {
+                                    let tmp = bc.new_temp(target_ty.clone(), span);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(tmp),
+                                        rvalue: Rvalue::Borrow {
                                             mutable: false,
                                             place: Place::local(ml).deref(),
                                         },
                                         span,
-                                    );
+                                    });
+                                    return self.read_place_op(&bc.func, Place::local(tmp));
                                 }
                             }
                         }
@@ -2368,11 +2370,13 @@ impl<'a> MirLowerCtx<'a> {
             if let Some(place) = self.place_for_access(bc, expr, *mutable) {
                 let pty = self.place_ty(&bc.func, &place);
                 if pty == **inner {
-                    return bc.value(
-                        target_ty.clone(),
-                        Rvalue::Borrow { mutable: *mutable, place },
+                    let tmp = bc.new_temp(target_ty.clone(), span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(tmp),
+                        rvalue: Rvalue::Borrow { mutable: *mutable, place },
                         span,
-                    );
+                    });
+                    return self.read_place_op(&bc.func, Place::local(tmp));
                 }
             }
             let op = self.lower_expr(bc, expr);
@@ -2409,14 +2413,16 @@ impl<'a> MirLowerCtx<'a> {
                     rvalue: Rvalue::Use(op),
                     span,
                 });
-                return bc.value(
-                    target_ty.clone(),
-                    Rvalue::Borrow {
+                let ref_tmp = bc.new_temp(target_ty.clone(), span);
+                bc.emit(Statement::Assign {
+                    place: Place::local(ref_tmp),
+                    rvalue: Rvalue::Borrow {
                         mutable: *mutable,
                         place: Place::local(tmp),
                     },
                     span,
-                );
+                });
+                return self.read_place_op(&bc.func, Place::local(ref_tmp));
             }
             return op;
         }
