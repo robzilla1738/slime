@@ -410,11 +410,8 @@ pub fn prove_edit(
                     reason,
                     expected_call: None,
                     actual_call: None,
-                    sim_continuation: continue_sim_on_diverge.then_some(SimContinuationSummary {
-                        from_step: 0,
-                        runs: sim_perturbations.max(1),
-                        failures: 0,
-                    }),
+                    // Cannot run Sim continuation when state migration itself failed.
+                    sim_continuation: None,
                 },
             };
         }
@@ -519,30 +516,40 @@ pub fn prove_edit(
         };
     }
 
-    // Reject swallowed assertions or failed external post-condition oracles.
+    // Reject swallowed assertions or failed external post-condition oracles unconditionally.
     let swallowed_contract = required_contract
         .is_some_and(|req| !env.checked_contracts.iter().any(|c| c == req));
     let post_ok = postcondition(env.state());
-    if !post_ok {
+    if swallowed_contract || !post_ok {
         let trap = original_trap.clone().unwrap_or_else(|| TrapInfo {
             step: env.current_step,
             task_id: 1,
             kind: TrapKind::Assertion,
-            message: "post-condition failed".to_string(),
+            message: "contract or post-condition failed".to_string(),
             loc: SourceLoc::new("<prove>", 1, 1, "prove"),
         });
+        let (reason, diff) = if swallowed_contract {
+            (
+                format!(
+                    "required contract `{}` was removed/swallowed by candidate edit",
+                    required_contract.unwrap_or("")
+                ),
+                "swallowed assertion".to_string(),
+            )
+        } else {
+            (
+                "post-condition oracle failed on candidate final state".to_string(),
+                "post-condition mismatch".to_string(),
+            )
+        };
         return ProveReport {
             session_id: session.metadata.session_id.clone(),
             verdict: ProveVerdict::StillBroken {
                 step: trap.step,
-                reason: if swallowed_contract {
-                    "assertion was removed/swallowed and post-condition failed".to_string()
-                } else {
-                    "post-condition oracle failed on candidate final state".to_string()
-                },
+                reason,
                 original_trap,
                 new_trap: trap,
-                diff: "post-condition mismatch".to_string(),
+                diff,
             },
         };
     }
@@ -559,7 +566,53 @@ pub fn prove_edit(
             sim_schedule_id: s,
         };
         match candidate(&mut sim_env) {
-            CandidateOutcome::Ok if postcondition(sim_env.state()) => {
+            CandidateOutcome::Ok => {
+                if let Some((&tid, remaining)) =
+                    sim_env.per_task.iter().find(|(_, q)| !q.is_empty())
+                {
+                    let (step, expected, _) = &remaining[0];
+                    return ProveReport {
+                        session_id: session.metadata.session_id.clone(),
+                        verdict: ProveVerdict::Diverged {
+                            step: *step,
+                            reason: format!(
+                                "skipped recorded capability call `{}.{}({})` on task {tid} under sim schedule #{s}",
+                                expected.capability, expected.method, expected.canonical_args
+                            ),
+                            expected_call: Some(expected.clone()),
+                            actual_call: None,
+                            sim_continuation: None,
+                        },
+                    };
+                }
+                let sim_swallowed = required_contract
+                    .is_some_and(|req| !sim_env.checked_contracts.iter().any(|c| c == req));
+                if sim_swallowed || !postcondition(sim_env.state()) {
+                    let trap = original_trap.clone().unwrap_or_else(|| TrapInfo {
+                        step: sim_env.current_step,
+                        task_id: 1,
+                        kind: TrapKind::Assertion,
+                        message: format!("contract or post-condition failed under sim schedule #{s}"),
+                        loc: SourceLoc::new("<sim>", 1, 1, "sim"),
+                    });
+                    return ProveReport {
+                        session_id: session.metadata.session_id.clone(),
+                        verdict: ProveVerdict::StillBroken {
+                            step: trap.step,
+                            reason: if sim_swallowed {
+                                format!(
+                                    "required contract `{}` swallowed under sim schedule #{s}",
+                                    required_contract.unwrap_or("")
+                                )
+                            } else {
+                                format!("post-condition failed under sim schedule #{s}")
+                            },
+                            original_trap,
+                            new_trap: trap,
+                            diff: format!("sim_schedule={s}"),
+                        },
+                    };
+                }
                 sim_passed += 1;
             }
             CandidateOutcome::Trapped(new_trap) => {
@@ -570,25 +623,6 @@ pub fn prove_edit(
                         reason: format!("failed under sim schedule perturbation #{s}: {}", new_trap.message),
                         original_trap,
                         new_trap,
-                        diff: format!("sim_schedule={s}"),
-                    },
-                };
-            }
-            CandidateOutcome::Ok => {
-                let trap = original_trap.clone().unwrap_or_else(|| TrapInfo {
-                    step: sim_env.current_step,
-                    task_id: 1,
-                    kind: TrapKind::Assertion,
-                    message: format!("post-condition failed under sim schedule #{s}"),
-                    loc: SourceLoc::new("<sim>", 1, 1, "sim"),
-                });
-                return ProveReport {
-                    session_id: session.metadata.session_id.clone(),
-                    verdict: ProveVerdict::StillBroken {
-                        step: trap.step,
-                        reason: format!("post-condition failed under sim schedule #{s}"),
-                        original_trap,
-                        new_trap: trap,
                         diff: format!("sim_schedule={s}"),
                     },
                 };

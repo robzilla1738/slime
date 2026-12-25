@@ -4,13 +4,12 @@
 #include <string.h>
 
 typedef struct sc_page_t {
-    uint32_t refcount;
+    size_t refcount;
     uint8_t bytes[SLIME_CKPT_PAGE_SIZE];
 } sc_page_t;
 
 typedef struct sc_snap_t {
     uint64_t step;
-    size_t write_log_idx;
     size_t dirty_count;
     sc_page_t **pages; /* refcounted CoW page pointer table */
 } sc_snap_t;
@@ -56,30 +55,21 @@ static sc_page_t *page_alloc_copy(const uint8_t *src) {
     return p;
 }
 
-static void page_retain(sc_page_t *p) {
-    if (p) {
-        p->refcount++;
+static bool page_retain(sc_page_t *p) {
+    if (!p) {
+        return true;
     }
+    if (p->refcount == SIZE_MAX) {
+        return false;
+    }
+    p->refcount++;
+    return true;
 }
 
 static void page_release(sc_page_t *p) {
     if (p && --p->refcount == 0) {
         free(p);
     }
-}
-
-static sc_page_t *page_make_mut(sc_page_t **slot) {
-    sc_page_t *cur = *slot;
-    if (cur->refcount == 1) {
-        return cur;
-    }
-    sc_page_t *copy = page_alloc_copy(cur->bytes);
-    if (!copy) {
-        return NULL;
-    }
-    page_release(cur);
-    *slot = copy;
-    return copy;
 }
 
 slime_ckpt_ring_t *slime_ckpt_ring_create(size_t mem_len, size_t max_checkpoints) {
@@ -99,6 +89,11 @@ slime_ckpt_ring_t *slime_ckpt_ring_create(size_t mem_len, size_t max_checkpoints
         return NULL;
     }
     if (r->n_pages > 0) {
+        if (r->n_pages > SIZE_MAX / sizeof(sc_page_t *)) {
+            page_release(r->zero_page);
+            free(r);
+            return NULL;
+        }
         r->active_pages = (sc_page_t **)malloc(r->n_pages * sizeof(sc_page_t *));
         r->dirty_bits = (uint8_t *)calloc(r->n_pages, 1);
         if (!r->active_pages || !r->dirty_bits) {
@@ -109,7 +104,10 @@ slime_ckpt_ring_t *slime_ckpt_ring_create(size_t mem_len, size_t max_checkpoints
             return NULL;
         }
         for (size_t i = 0; i < r->n_pages; i++) {
-            page_retain(r->zero_page);
+            if (!page_retain(r->zero_page)) {
+                slime_ckpt_ring_destroy(r);
+                return NULL;
+            }
             r->active_pages[i] = r->zero_page;
         }
     }
@@ -186,7 +184,10 @@ bool slime_ckpt_write(
         return false;
     }
     if (ring->log_len == ring->log_cap) {
-        size_t nc = ring->log_cap == 0 ? 64 : ring->log_cap * 2;
+        size_t nc = ring->log_cap == 0 ? 64 : (ring->log_cap > SIZE_MAX / 2 ? 0 : ring->log_cap * 2);
+        if (nc == 0 || nc > SIZE_MAX / sizeof(sc_log_entry_t)) {
+            return false;
+        }
         sc_log_entry_t *nl = (sc_log_entry_t *)realloc(ring->log, nc * sizeof(sc_log_entry_t));
         if (!nl) {
             return false;
@@ -204,6 +205,38 @@ bool slime_ckpt_write(
     if (len > 0) {
         (void)slime_ckpt_read(ring, addr, prev, len);
         memcpy(copy, data, len);
+        /* Preflight all CoW page copies before mutating any active page slot. */
+        size_t first_p = addr / SLIME_CKPT_PAGE_SIZE;
+        size_t last_p = (addr + len - 1U) / SLIME_CKPT_PAGE_SIZE;
+        size_t span = last_p - first_p + 1U;
+        sc_page_t **staged = (sc_page_t **)calloc(span, sizeof(sc_page_t *));
+        if (!staged) {
+            free(prev);
+            free(copy);
+            return false;
+        }
+        for (size_t i = 0; i < span; i++) {
+            sc_page_t *cur = ring->active_pages[first_p + i];
+            if (cur->refcount > 1) {
+                staged[i] = page_alloc_copy(cur->bytes);
+                if (!staged[i]) {
+                    for (size_t j = 0; j < i; j++) {
+                        page_release(staged[j]);
+                    }
+                    free(staged);
+                    free(prev);
+                    free(copy);
+                    return false;
+                }
+            }
+        }
+        for (size_t i = 0; i < span; i++) {
+            if (staged[i]) {
+                page_release(ring->active_pages[first_p + i]);
+                ring->active_pages[first_p + i] = staged[i];
+            }
+        }
+        free(staged);
     }
 
     const uint8_t *src = (const uint8_t *)data;
@@ -215,13 +248,7 @@ bool slime_ckpt_write(
         if (take > len - done) {
             take = len - done;
         }
-        sc_page_t *p = page_make_mut(&ring->active_pages[pidx]);
-        if (!p) {
-            free(prev);
-            free(copy);
-            return false;
-        }
-        memcpy(p->bytes + off, src + done, take);
+        memcpy(ring->active_pages[pidx]->bytes + off, src + done, take);
         ring->dirty_bits[pidx] = 1;
         cur += take;
         done += take;
@@ -244,12 +271,21 @@ bool slime_ckpt_snapshot(slime_ckpt_ring_t *ring, uint64_t step) {
     }
     sc_page_t **table = NULL;
     if (ring->n_pages > 0) {
+        if (ring->n_pages > SIZE_MAX / sizeof(sc_page_t *)) {
+            return false;
+        }
         table = (sc_page_t **)malloc(ring->n_pages * sizeof(sc_page_t *));
         if (!table) {
             return false;
         }
         for (size_t i = 0; i < ring->n_pages; i++) {
-            page_retain(ring->active_pages[i]);
+            if (!page_retain(ring->active_pages[i])) {
+                for (size_t j = 0; j < i; j++) {
+                    page_release(table[j]);
+                }
+                free(table);
+                return false;
+            }
             table[i] = ring->active_pages[i];
         }
     }
@@ -273,7 +309,6 @@ bool slime_ckpt_snapshot(slime_ckpt_ring_t *ring, uint64_t step) {
     }
     sc_snap_t *s = &ring->snaps[ring->snaps_len++];
     s->step = step;
-    s->write_log_idx = ring->log_len;
     s->dirty_count = dirty;
     s->pages = table;
     ring->last_dirty_count = dirty;
@@ -299,7 +334,9 @@ bool slime_ckpt_restore_for_step(slime_ckpt_ring_t *ring, uint64_t target_step, 
     }
     const sc_snap_t *s = &ring->snaps[best];
     for (size_t i = 0; i < ring->n_pages; i++) {
-        page_retain(s->pages[i]);
+        if (!page_retain(s->pages[i])) {
+            return false;
+        }
         page_release(ring->active_pages[i]);
         ring->active_pages[i] = s->pages[i];
         ring->dirty_bits[i] = 0;

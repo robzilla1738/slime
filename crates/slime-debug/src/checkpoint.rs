@@ -246,6 +246,47 @@ impl PagedMemory {
         }
     }
 
+    /// Scrub matching byte substrings across all non-zero pages (CoW-safe).
+    pub(crate) fn scrub_substrings(&mut self, secrets: &[String]) {
+        for pidx in 0..self.pages.len() {
+            if Arc::ptr_eq(&self.pages[pidx], &self.zero_page) {
+                continue;
+            }
+            let hit = secrets.iter().any(|s| {
+                let sb = s.as_bytes();
+                !sb.is_empty() && self.pages[pidx].windows(sb.len()).any(|w| w == sb)
+            });
+            if hit {
+                let page = Arc::make_mut(&mut self.pages[pidx]);
+                for s in secrets {
+                    let sb = s.as_bytes();
+                    if sb.is_empty() || sb.len() > page.len() {
+                        continue;
+                    }
+                    let mut i = 0usize;
+                    while i + sb.len() <= page.len() {
+                        if &page[i..i + sb.len()] == sb {
+                            page[i..i + sb.len()].fill(b'*');
+                            i += sb.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if any non-zero page contains `needle`.
+    pub(crate) fn contains_bytes(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        self.pages.iter().any(|p| {
+            !Arc::ptr_eq(p, &self.zero_page) && p.windows(needle.len()).any(|w| w == needle)
+        })
+    }
+
     /// Return true if `page_idx` still points to the shared zero page.
     pub fn is_zero_page(&self, page_idx: usize) -> bool {
         self.pages
@@ -255,9 +296,9 @@ impl PagedMemory {
 
     /// Read bytes from `[addr..addr + len)`.
     pub fn read_bytes(&self, addr: usize, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len);
-        let mut cur = addr;
         let end = addr.saturating_add(len).min(self.total_len);
+        let mut out = Vec::with_capacity(end.saturating_sub(addr));
+        let mut cur = addr;
         while cur < end {
             let pidx = cur / PAGE_SIZE;
             let off = cur % PAGE_SIZE;
@@ -306,6 +347,51 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Scrub matching byte substrings across checkpoint keyframe and dirty pages.
+    pub(crate) fn scrub_pages(&mut self, secrets: &[String]) {
+        if let Some(fp) = self.full_pages.as_mut() {
+            fp.scrub_substrings(secrets);
+        }
+        for (_, page) in &mut self.dirty_pages {
+            let hit = secrets.iter().any(|s| {
+                let sb = s.as_bytes();
+                !sb.is_empty() && page.windows(sb.len()).any(|w| w == sb)
+            });
+            if hit {
+                let buf = Arc::make_mut(page);
+                for s in secrets {
+                    let sb = s.as_bytes();
+                    if sb.is_empty() || sb.len() > buf.len() {
+                        continue;
+                    }
+                    let mut i = 0usize;
+                    while i + sb.len() <= buf.len() {
+                        if &buf[i..i + sb.len()] == sb {
+                            buf[i..i + sb.len()].fill(b'*');
+                            i += sb.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if any checkpoint keyframe or dirty page contains `needle`.
+    pub(crate) fn pages_contain_bytes(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        self.full_pages
+            .as_ref()
+            .is_some_and(|fp| fp.contains_bytes(needle))
+            || self
+                .dirty_pages
+                .iter()
+                .any(|(_, p)| p.windows(needle.len()).any(|w| w == needle))
+    }
+
     /// Number of dirty 4 KiB pages recorded by this delta checkpoint.
     pub fn dirty_page_count(&self) -> usize {
         self.dirty_pages.len()
@@ -388,6 +474,21 @@ impl SessionTrace {
             return 0;
         }
         match self.checkpoints.binary_search_by_key(&target_step, |c| c.step) {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        }
+    }
+
+    /// Index of the latest checkpoint with `cp.op_index <= target_op_idx`.
+    pub fn checkpoint_index_for_op(&self, target_op_idx: usize) -> usize {
+        if self.checkpoints.is_empty() {
+            return 0;
+        }
+        match self
+            .checkpoints
+            .binary_search_by_key(&target_op_idx, |c| c.op_index)
+        {
             Ok(i) => i,
             Err(0) => 0,
             Err(i) => i - 1,
@@ -586,12 +687,7 @@ impl<'a> ReplayCursor<'a> {
     /// Step backward by one recorded operation via nearest checkpoint restore + replay.
     pub fn step_back(&mut self) -> Option<&'a TraceOp> {
         let target_idx = self.next_op_idx.checked_sub(1)?;
-        let target_step = if target_idx == 0 {
-            0
-        } else {
-            self.session.ops[target_idx - 1].step()
-        };
-        let ckpt_idx = self.session.checkpoint_index_for(target_step);
+        let ckpt_idx = self.session.checkpoint_index_for_op(target_idx);
         let (mem, tasks, op_idx, step) = self.session.restore_checkpoint(ckpt_idx);
         self.mem = mem;
         self.tasks = tasks;

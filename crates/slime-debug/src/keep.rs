@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::checkpoint::{SessionTrace, TraceOp};
+use crate::checkpoint::{hex_bytes, SessionTrace, TraceOp};
 
 /// Minimize `session` using Zeller's `ddmin` algorithm while preserving `reproduces(&candidate)`.
 ///
@@ -74,6 +74,7 @@ pub fn minimize_trace(
 }
 
 /// Scrub every registered `Secret<T>` plaintext substring (and `is_secret` capability payloads)
+/// across ops, `initial_mem`, checkpoint pages/keyframes, task-frame locals, and field paths
 /// using length-preserving redaction placeholders.
 pub fn scrub_secrets(session: &mut SessionTrace) {
     let secrets: Vec<String> = session
@@ -83,7 +84,19 @@ pub fn scrub_secrets(session: &mut SessionTrace) {
         .filter(|s| !s.is_empty())
         .cloned()
         .collect();
+    if secrets.is_empty() {
+        for op in &mut session.ops {
+            if let TraceOp::Cap(c) = op {
+                if c.is_secret {
+                    c.outcome = redact_len(c.outcome.len());
+                    c.canonical_args = redact_len(c.canonical_args.len());
+                }
+            }
+        }
+        return;
+    }
 
+    session.initial_mem.scrub_substrings(&secrets);
     for op in &mut session.ops {
         match op {
             TraceOp::Cap(c) => {
@@ -97,6 +110,9 @@ pub fn scrub_secrets(session: &mut SessionTrace) {
             }
             TraceOp::Write(w) => {
                 scrub_bytes(&mut w.new_bytes, &secrets);
+                if let Some(fp) = w.field_path.as_mut() {
+                    scrub_str(fp, &secrets);
+                }
             }
             TraceOp::Trap(t) => {
                 scrub_str(&mut t.message, &secrets);
@@ -105,21 +121,29 @@ pub fn scrub_secrets(session: &mut SessionTrace) {
         }
     }
     for cp in &mut session.checkpoints {
+        cp.scrub_pages(&secrets);
         for tf in &mut cp.task_frames {
-            for (_, v) in &mut tf.locals {
+            for (k, v) in &mut tf.locals {
+                scrub_str(k, &secrets);
                 scrub_str(v, &secrets);
+                scrub_hex_str(v, &secrets);
             }
         }
     }
 }
 
-/// Verify that no `Secret<T>` plaintext substring remains anywhere in `session`.
+/// Verify that no `Secret<T>` plaintext substring remains anywhere in `session`
+/// (ops, `initial_mem`, checkpoints, keyframe/dirty pages, task-frame locals, or field paths).
 pub fn verify_no_secret_leaks(session: &SessionTrace) -> Result<(), String> {
     for secret in &session.metadata.secrets {
         if secret.is_empty() {
             continue;
         }
         let sb = secret.as_bytes();
+        let shex = hex_bytes(sb);
+        if session.initial_mem.contains_bytes(sb) {
+            return Err("secret leaked in initial_mem".to_string());
+        }
         for op in &session.ops {
             match op {
                 TraceOp::Cap(c) => {
@@ -131,6 +155,9 @@ pub fn verify_no_secret_leaks(session: &SessionTrace) -> Result<(), String> {
                     if w.new_bytes.windows(sb.len()).any(|win| win == sb) {
                         return Err(format!("secret leaked in write payload @ step {}", w.step));
                     }
+                    if w.field_path.as_deref().is_some_and(|fp| fp.contains(secret)) {
+                        return Err(format!("secret leaked in write field_path @ step {}", w.step));
+                    }
                 }
                 TraceOp::Trap(t) => {
                     if t.message.contains(secret) {
@@ -138,6 +165,21 @@ pub fn verify_no_secret_leaks(session: &SessionTrace) -> Result<(), String> {
                     }
                 }
                 TraceOp::TaskSwitch { .. } => {}
+            }
+        }
+        for cp in &session.checkpoints {
+            if cp.pages_contain_bytes(sb) {
+                return Err(format!("secret leaked in checkpoint pages @ step {}", cp.step));
+            }
+            for tf in &cp.task_frames {
+                for (k, v) in &tf.locals {
+                    if k.contains(secret) || v.contains(secret) || v.contains(&shex) {
+                        return Err(format!(
+                            "secret leaked in task frame local @ step {} task {}",
+                            cp.step, tf.task_id
+                        ));
+                    }
+                }
             }
         }
     }
@@ -166,8 +208,9 @@ pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
         }
     }
 
+    let safe_name = escape_slime_str(name);
     let mut out = String::new();
-    let _ = writeln!(out, "test \"{name}\" {{");
+    let _ = writeln!(out, "test \"{safe_name}\" {{");
     let _ = write!(out, "  with {{ ");
     if caps.is_empty() {
         out.push_str("Random: Random.Seeded(");
@@ -185,21 +228,31 @@ pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
                     let _ = write!(out, "Random: Random.Seeded({})", session.metadata.seed);
                 }
                 other => {
-                    let _ = write!(out, "{other}: {other}.Mock()");
+                    let ident = sanitize_ident(other);
+                    let _ = write!(out, "{ident}: {ident}.Mock()");
                 }
             }
         }
     }
     out.push_str(" } {\n");
     if let Some(note) = trap_note {
-        let _ = writeln!(out, "    // Regression guard for original trap: {note}");
+        let _ = writeln!(
+            out,
+            "    // Regression guard for original trap: {}",
+            sanitize_comment(&note)
+        );
     }
     let _ = writeln!(out, "    let mut replayed = 0;");
     for c in cap_calls {
         let _ = writeln!(
             out,
             "    // step #{}: t{} {}.{}({}) -> {}",
-            c.step, c.task_id, c.capability, c.method, c.canonical_args, c.outcome
+            c.step,
+            c.task_id,
+            sanitize_comment(&c.capability),
+            sanitize_comment(&c.method),
+            sanitize_comment(&c.canonical_args),
+            sanitize_comment(&c.outcome)
         );
         out.push_str("    replayed = replayed + 1;\n");
     }
@@ -208,8 +261,50 @@ pub fn emit_slime_test(name: &str, session: &SessionTrace) -> String {
     out
 }
 
+fn sanitize_comment(s: &str) -> String {
+    s.chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect()
+}
+
+fn escape_slime_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn redact_len(len: usize) -> String {
     "*".repeat(len)
+}
+
+fn sanitize_ident(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect();
+    if clean.is_empty() || clean.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("Cap_{clean}")
+    } else {
+        clean
+    }
+}
+
+fn scrub_hex_str(target: &mut String, secrets: &[String]) {
+    for secret in secrets {
+        let shex = hex_bytes(secret.as_bytes());
+        if target.contains(shex.as_str()) {
+            let mask = hex_bytes(&vec![b'*'; secret.len()]);
+            *target = target.replace(shex.as_str(), &mask);
+        }
+    }
 }
 
 fn scrub_str(target: &mut String, secrets: &[String]) {

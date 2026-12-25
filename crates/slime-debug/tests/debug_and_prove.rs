@@ -413,7 +413,8 @@ fn prove_matrix_100_bugs_0_false_fixed_and_90_genuine_fixed() {
             ProveVerdict::Fixed { sim_runs_passed: 4, .. } => genuine_fixed += 1,
             ProveVerdict::Diverged { sim_continuation, .. } => {
                 if use_incompat {
-                    assert!(sim_continuation.is_some());
+                    // Schema migration failure cannot execute Sim continuation honestly.
+                    assert!(sim_continuation.is_none());
                 }
                 genuine_diverged += 1;
             }
@@ -563,4 +564,102 @@ fn keep_ddmin_minimizes_scrubs_secrets_and_emits_slime_test() {
     assert!(slime_code.contains("test \"auth_regression\""));
     assert!(slime_code.contains("Net: Net.Loopback()"));
     assert!(!slime_code.contains(secret));
+}
+
+#[test]
+fn regressions_swallowed_contract_secret_pages_comment_escape_and_frame_cap() {
+    // 1. Swallowed required_contract MUST be StillBroken even when post-condition holds.
+    let schema = StructSchema {
+        name: "S".into(),
+        fields: vec![FieldSpec { name: "x".into(), ty_tag: "i64".into(), default_val: None }],
+    };
+    let mut s = SessionTrace::new(
+        SessionMeta {
+            session_id: "swallow".into(),
+            target_triple: "arm64-apple-darwin".into(),
+            seed: 1,
+            secrets: vec!["TOPSECRET".into()],
+        },
+        8192,
+    );
+    let _ = s.initial_mem.write_bytes(0, b"init:TOPSECRET");
+    s.ops.push(TraceOp::Write(WriteOp {
+        step: 1,
+        task_id: 1,
+        addr: 16,
+        new_bytes: b"val:TOPSECRET".to_vec(),
+        field_path: Some("key_TOPSECRET".into()),
+        loc: SourceLoc::new("a.slime", 1, 1, "f"),
+        call_stack: vec![SourceLoc::new("a.slime", 1, 1, "f")],
+    }));
+    s.ops.push(TraceOp::Cap(CapEvent {
+        step: 2,
+        task_id: 1,
+        capability: "Fs".into(),
+        method: "read".into(),
+        canonical_args: "a\nassert(false); // injected".into(),
+        outcome: "ok\r\npanic()".into(),
+        is_secret: false,
+    }));
+    s.build_checkpoints(1, 1);
+
+    let init = BTreeMap::from([("x".to_string(), "0".to_string())]);
+    let rep = prove_edit(
+        &s,
+        &schema,
+        &schema,
+        &init,
+        Some("must_check"),
+        2,
+        false,
+        |env| {
+            let _ = env.call_cap(1, "Fs", "read", "a\nassert(false); // injected");
+            env.set_state("x", "42");
+            // Intentionally omits env.assert_contract("must_check", ...)!
+            CandidateOutcome::Ok
+        },
+        |st| st.get("x").map(String::as_str) == Some("42"),
+    );
+    assert!(matches!(rep.verdict, ProveVerdict::StillBroken { .. }), "got {:?}", rep.verdict);
+
+    // 2. Secret in initial_mem, field_path, checkpoint pages, and task_frames.locals must be scrubbed.
+    assert!(verify_no_secret_leaks(&s).is_err());
+    scrub_secrets(&mut s);
+    verify_no_secret_leaks(&s).expect("zero leaks across initial_mem/ckpts/locals/field_path");
+
+    // 3. Comment/string escaping in emit_slime_test prevents code injection.
+    let code = emit_slime_test("bad\"\nname", &s);
+    assert!(code.contains("test \"bad\\\"\\nname\""));
+    assert!(!code.contains("\nassert(false);"));
+    assert!(!code.contains("\npanic()"));
+
+    // 4. Oversized Content-Length frame must fail without allocating.
+    let huge = b"Content-Length: 999999999999\r\n\r\n";
+    let err = read_framed(&mut Cursor::new(&huge[..])).expect_err("must reject huge frame");
+    assert!(err.to_string().contains("exceeds"));
+
+    // 5. PagedMemory::read_bytes clamps capacity before allocating (no OOM on huge len).
+    assert_eq!(s.initial_mem.read_bytes(0, usize::MAX).len(), 8192);
+
+    // 6. step_back handles duplicate step numbers with an intervening checkpoint.
+    let mut dup = SessionTrace::new(SessionMeta::default(), 4096);
+    for idx in 0..4u32 {
+        dup.ops.push(TraceOp::Write(WriteOp {
+            step: 5,
+            task_id: 1,
+            addr: (idx as usize) * 4,
+            new_bytes: idx.to_le_bytes().to_vec(),
+            field_path: Some(format!("f{idx}")),
+            loc: SourceLoc::new("dup.slime", 10 + idx, 1, "dup"),
+            call_stack: vec![SourceLoc::new("dup.slime", 10 + idx, 1, "dup")],
+        }));
+    }
+    dup.build_checkpoints(2, 1);
+    let mut c = ReplayCursor::new(&dup);
+    let _ = c.step_forward(); // op 0
+    let _ = c.step_forward(); // op 1 (checkpoint lands at op_index=2)
+    let _ = c.step_forward(); // op 2
+    assert_eq!(c.next_op_index(), 3);
+    let _ = c.step_back(); // must move back to op_index=2 (not stall!)
+    assert_eq!(c.next_op_index(), 2);
 }

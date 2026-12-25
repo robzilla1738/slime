@@ -33,6 +33,7 @@ typedef struct slime_ckpt_provenance_t {
     uint32_t task_id;
     size_t addr;
     size_t len;
+    /* First min(len, 64) bytes before and after the write. */
     uint8_t prev_bytes[64];
     uint8_t new_bytes[64];
     slime_ckpt_loc_t loc;

@@ -185,7 +185,7 @@ impl<'a> DapSession<'a> {
                     if i > 0 {
                         body.push(',');
                     }
-                    let _ = write!(body, "{{\"id\":{},\"name\":", (tid as u64) * 1000 + i as u64);
+                    let _ = write!(body, "{{\"id\":{},\"name\":", ((tid as u64) + 1) * 1000 + i as u64);
                     push_json_str(&mut body, &loc.func);
                     body.push_str(",\"source\":{\"path\":");
                     push_json_str(&mut body, &loc.file);
@@ -199,7 +199,7 @@ impl<'a> DapSession<'a> {
                     .and_then(|a| a.get("frameId"))
                     .and_then(JsonValue::as_u64)
                     .unwrap_or(1000);
-                let tid = (fid / 1000).max(1);
+                let tid = (fid / 1000).saturating_sub(1);
                 let body = format!(
                     "{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{tid},\"expensive\":false}}]}}"
                 );

@@ -311,6 +311,8 @@ impl<'a> Parser<'a> {
     }
 }
 
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Read one `Content-Length` framed JSON-RPC/DAP message (`Ok(None)` on EOF).
 pub fn read_framed(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut content_length: Option<usize> = None;
@@ -334,6 +336,12 @@ pub fn read_framed(reader: &mut impl BufRead) -> io::Result<Option<String>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    if len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Content-Length {len} exceeds {MAX_FRAME_BYTES} byte limit"),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     String::from_utf8(buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
