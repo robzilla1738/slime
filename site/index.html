@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Slime Playground — In-Browser WASM Compiler &amp; Showcase</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 39 34'%3E%3Cpath fill='%23b8f35d' d='M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24'/%3E%3Cpath stroke='%23101707' stroke-width='4' stroke-linecap='round' fill='none' d='M16 14v4m9-4v4'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("slime-theme"); } catch (e) {}
+      var pref = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      document.documentElement.dataset.theme = saved || pref;
+    })();
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="Slime Playground">
+        <svg viewBox="0 0 39 34" aria-hidden="true">
+          <path class="brand-mark" d="M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24"/>
+          <path class="brand-eye" stroke-width="4" stroke-linecap="round" fill="none" d="M16 14v4m9-4v4"/>
+        </svg>
+        <span>Slime Playground</span>
+      </a>
+
+      <div class="select-wrap" title="Load example">
+        <select id="example-select" aria-label="Select example"></select>
+        <svg class="select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M4 6l4 4 4-4"/>
+        </svg>
+      </div>
+
+      <span class="topbar-spacer"></span>
+
+      <div class="toolbar-group">
+        <button id="btn-format" class="btn" type="button" title="Format code (Cmd/Ctrl+Shift+F)">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M2 4h12M2 8h8M2 12h10"/>
+          </svg>
+          <span>Format</span>
+        </button>
+        <button id="btn-test" class="btn" type="button">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M3 8.5l3 3 7-7"/>
+          </svg>
+          <span>Test</span>
+        </button>
+        <button id="btn-run" class="btn btn-primary" type="button" title="Run in slime-vm (Cmd/Ctrl+Enter)">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M4 2.8l9 5.2-9 5.2V2.8z"/>
+          </svg>
+          <span>Run</span>
+        </button>
+        <button id="btn-share" class="btn" type="button" title="Copy shareable link">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M6.5 9.5l3-3M5 11.5l-1.3 1.3a2.2 2.2 0 01-3.1-3.1L2 8.3m9-3.6l1.3-1.3a2.2 2.2 0 013.1 3.1L14 7.8"/>
+          </svg>
+          <span>Share</span>
+        </button>
+        <button id="btn-theme" class="btn btn-icon" type="button" aria-label="Toggle color theme" title="Toggle color theme">
+          <svg id="theme-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M13.5 9.8A5.8 5.8 0 016.2 2.5a5.8 5.8 0 107.3 7.3z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="editor-pane" aria-label="Slime code editor">
+        <div class="pane-bar">
+          <div class="pane-bar-left">
+            <span class="file-label">main.slime</span>
+            <span id="status-pill" class="status-pill status-idle" aria-live="polite">Loading engine...</span>
+          </div>
+          <div class="pane-bar-right">
+            <button id="btn-excl-toggle" class="btn btn-sm" type="button" hidden></button>
+            <div class="select-wrap" style="height:26px" title="Entry function">
+              <select id="entry-select" aria-label="Entry function"></select>
+              <svg class="select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M4 6l4 4 4-4"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+        <div class="editor-wrap">
+          <div id="gutter" class="gutter" aria-hidden="true"></div>
+          <textarea id="code-input" class="code-input" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Slime source code"></textarea>
+        </div>
+        <div class="editor-footer">
+          <span id="cursor-pos">Ln 1, Col 1</span>
+          <span id="engine-size">slime_wasm.wasm</span>
+        </div>
+      </section>
+
+      <section class="inspector-pane" aria-label="Compiler inspector">
+        <div class="tablist" role="tablist" aria-label="Inspector views">
+          <button class="tab" role="tab" type="button" data-tab="output" aria-selected="true">Output</button>
+          <button class="tab" role="tab" type="button" data-tab="diagnostics" aria-selected="false">
+            Diagnostics <span id="diag-count" class="tab-count">0</span>
+          </button>
+          <button class="tab" role="tab" type="button" data-tab="mir" aria-selected="false">MIR</button>
+          <button class="tab" role="tab" type="button" data-tab="shaders" aria-selected="false">Shaders</button>
+          <button class="tab" role="tab" type="button" data-tab="tests" aria-selected="false">Tests</button>
+          <button class="tab" role="tab" type="button" data-tab="ledger" aria-selected="false">Byte Ledger</button>
+          <button class="tab" role="tab" type="button" data-tab="demos" aria-selected="false">Live Demos</button>
+        </div>
+
+        <div id="panel-output" class="tab-panel" role="tabpanel"></div>
+        <div id="panel-diagnostics" class="tab-panel" role="tabpanel" hidden></div>
+        <div id="panel-mir" class="tab-panel" role="tabpanel" hidden></div>
+        <div id="panel-shaders" class="tab-panel" role="tabpanel" hidden></div>
+        <div id="panel-tests" class="tab-panel" role="tabpanel" hidden></div>
+        <div id="panel-ledger" class="tab-panel" role="tabpanel" hidden></div>
+        <div id="panel-demos" class="tab-panel" role="tabpanel" hidden></div>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="playground.mjs"></script>
+</body>
+</html>
