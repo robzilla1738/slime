@@ -349,6 +349,11 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
                     operands(extra_args, &mut f);
                 }
                 Statement::CapabilityCall { args, .. } => operands(args, &mut f),
+                Statement::Print { value, .. } => {
+                    if let Some(op) = value {
+                        operand(op, &mut f);
+                    }
+                }
                 Statement::ColumnsClear { .. }
                 | Statement::ColumnsPop { .. }
                 | Statement::Drop { .. }

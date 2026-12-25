@@ -76,6 +76,7 @@ pub struct Vm<'m> {
     heap_cells: HashMap<u64, Value>,
     next_heap_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
+    stdout: String,
 }
 
 impl<'m> Vm<'m> {
@@ -107,7 +108,18 @@ impl<'m> Vm<'m> {
             heap_cells: HashMap::new(),
             next_heap_id: 1,
             edge_trace: None,
+            stdout: String::new(),
         }
+    }
+
+    /// Returns accumulated stdout emitted by `print`/`println`.
+    pub fn stdout(&self) -> &str {
+        &self.stdout
+    }
+
+    /// Returns and clears accumulated stdout emitted by `print`/`println`.
+    pub fn take_stdout(&mut self) -> String {
+        std::mem::take(&mut self.stdout)
     }
 
     /// Enables or disables optional MIR branch-edge tracing `(func, from_bb, to_bb)`.
@@ -125,6 +137,91 @@ impl<'m> Vm<'m> {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    fn read_str_bytes(&self, val: &Value, span: Span) -> Result<Vec<u8>, VmError> {
+        match val {
+            Value::Ref(rt) => {
+                let inner = self.inspect_target(rt, span, |root, steps| {
+                    step_read(root, steps, span)
+                })?;
+                self.read_str_bytes(&inner, span)
+            }
+            Value::Slice { target, start, len } => match target {
+                RefTarget::StaticBytes { bytes, .. } => {
+                    let end = start.checked_add(*len).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "str slice bounds overflow".into(),
+                        span,
+                    })?;
+                    let slice = bytes.get(*start..end).ok_or_else(|| VmError::Trap {
+                        code: TrapCode::OutOfBounds,
+                        message: "str slice out of bounds".into(),
+                        span,
+                    })?;
+                    Ok(slice.to_vec())
+                }
+                other => {
+                    let mut out = Vec::with_capacity(*len);
+                    self.inspect_target(other, span, |root, steps| {
+                        let base = step_ref(root, steps, span)?;
+                        match base {
+                            Value::Table(tbl) => {
+                                let end = start.checked_add(*len).ok_or_else(|| VmError::Trap {
+                                    code: TrapCode::OutOfBounds,
+                                    message: "str buffer bounds overflow".into(),
+                                    span,
+                                })?;
+                                if end > tbl.len() as usize {
+                                    return Err(VmError::Trap {
+                                        code: TrapCode::OutOfBounds,
+                                        message: "str buffer index out of bounds".into(),
+                                        span,
+                                    });
+                                }
+                                for i in *start..end {
+                                    if let Value::U32(b) = tbl.read_row(i) {
+                                        out.push(b as u8);
+                                    }
+                                }
+                                Ok(())
+                            }
+                            Value::Array(items) => {
+                                let end = start.checked_add(*len).ok_or_else(|| VmError::Trap {
+                                    code: TrapCode::OutOfBounds,
+                                    message: "str array bounds overflow".into(),
+                                    span,
+                                })?;
+                                let slice = items.get(*start..end).ok_or_else(|| VmError::Trap {
+                                    code: TrapCode::OutOfBounds,
+                                    message: "str array index out of bounds".into(),
+                                    span,
+                                })?;
+                                for item in slice {
+                                    if let Value::U32(b) = item {
+                                        out.push(*b as u8);
+                                    }
+                                }
+                                Ok(())
+                            }
+                            other_val => Err(VmError::Runtime(format!("unsupported str backing {other_val:?}"))),
+                        }
+                    })?;
+                    Ok(out)
+                }
+            },
+            other => Err(VmError::Runtime(format!("expected str slice for print, got {other:?}"))),
+        }
+    }
+
+    fn read_string_bytes(&self, val: &Value, span: Span) -> Result<Vec<u8>, VmError> {
+        match val {
+            Value::Ref(rt) => self.inspect_target(rt, span, |root, steps| {
+                let v = step_ref(root, steps, span)?;
+                extract_table_bytes(v)
+            }),
+            other => extract_table_bytes(other),
+        }
     }
 
     pub fn read_global(&self, gid: GlobalId) -> Option<&Value> {
@@ -602,6 +699,83 @@ impl<'m> Vm<'m> {
                 })?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, res, *span, tracer)?;
+                }
+            }
+            Statement::Print {
+                format,
+                value,
+                newline,
+                span,
+            } => {
+                use slime_mir::PrintFormat;
+                match format {
+                    PrintFormat::Empty => {}
+                    PrintFormat::Str => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        let val = self.eval_operand(frame_idx, op, *span)?;
+                        let bytes = self.read_str_bytes(&val, *span)?;
+                        self.stdout.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    PrintFormat::String => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        let val = self.eval_operand(frame_idx, op, *span)?;
+                        let bytes = self.read_string_bytes(&val, *span)?;
+                        self.stdout.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    PrintFormat::Bool => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        let Value::Bool(b) = self.eval_operand(frame_idx, op, *span)? else {
+                            return Err(VmError::Runtime("expected bool for print".into()));
+                        };
+                        self.stdout.push_str(if b { "true" } else { "false" });
+                    }
+                    PrintFormat::Signed => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        match self.eval_operand(frame_idx, op, *span)? {
+                            Value::I32(n) => {
+                                use std::fmt::Write as _;
+                                let _ = write!(self.stdout, "{n}");
+                            }
+                            Value::I64(n) => {
+                                use std::fmt::Write as _;
+                                let _ = write!(self.stdout, "{n}");
+                            }
+                            other => return Err(VmError::Runtime(format!("expected signed int for print, got {other:?}"))),
+                        }
+                    }
+                    PrintFormat::Unsigned => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        match self.eval_operand(frame_idx, op, *span)? {
+                            Value::U32(n) => {
+                                use std::fmt::Write as _;
+                                let _ = write!(self.stdout, "{n}");
+                            }
+                            Value::U64(n) => {
+                                use std::fmt::Write as _;
+                                let _ = write!(self.stdout, "{n}");
+                            }
+                            other => return Err(VmError::Runtime(format!("expected unsigned int for print, got {other:?}"))),
+                        }
+                    }
+                    PrintFormat::F32 => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        let Value::F32(f) = self.eval_operand(frame_idx, op, *span)? else {
+                            return Err(VmError::Runtime("expected f32 for print".into()));
+                        };
+                        use std::fmt::Write as _;
+                        let _ = write!(self.stdout, "{f}");
+                    }
+                    PrintFormat::F64 => {
+                        let op = value.as_ref().ok_or_else(|| VmError::Runtime("missing print operand".into()))?;
+                        let Value::F64(f) = self.eval_operand(frame_idx, op, *span)? else {
+                            return Err(VmError::Runtime("expected f64 for print".into()));
+                        };
+                        use std::fmt::Write as _;
+                        let _ = write!(self.stdout, "{f}");
+                    }
+                }
+                if *newline {
+                    self.stdout.push('\n');
                 }
             }
             Statement::Drop { place, span } => {
@@ -1661,6 +1835,20 @@ fn step_ref<'a>(mut cur: &'a Value, steps: &[RefStep], span: Span) -> Result<&'a
         }
     }
     Ok(cur)
+}
+
+fn extract_table_bytes(val: &Value) -> Result<Vec<u8>, VmError> {
+    let Value::Table(tbl) = val else {
+        return Err(VmError::Runtime(format!("expected String table for print, got {val:?}")));
+    };
+    let len = tbl.len() as usize;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if let Value::U32(b) = tbl.read_row(i) {
+            out.push(b as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn step_read(cur: &Value, steps: &[RefStep], span: Span) -> Result<Value, VmError> {

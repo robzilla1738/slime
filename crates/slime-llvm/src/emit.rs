@@ -638,6 +638,8 @@ pub fn emit_module_with_sources(
     }
 
     emit_slice_check_helpers(&mut out, &slice_checks, options.target, &tbaa);
+    let print_usage = print::PrintUsage::scan(m);
+    print::emit_helpers(&mut out, print_usage, options.target);
 
     // Only declare helpers referenced by this translation unit. Native links
     // libm, while wasm32 uses the embedded freestanding implementation.
@@ -1696,6 +1698,8 @@ fn emit_drop_helpers(
 
 #[path = "buffer.rs"]
 mod buffer;
+#[path = "print.rs"]
+mod print;
 #[path = "columns.rs"]
 mod columns;
 #[path = "table_retain.rs"]
@@ -2572,6 +2576,8 @@ fn collect_funcrefs_in_stmt(stmt: &Statement, out: &mut std::collections::HashSe
                 collect_funcrefs_in_operand(op, out);
             }
         }
+        Statement::Print { value: Some(op), .. } => collect_funcrefs_in_operand(op, out),
+        Statement::Print { value: None, .. } => {}
         Statement::Drop { .. }
         | Statement::ColumnsClear { .. }
         | Statement::ColumnsPop { .. }
@@ -4730,6 +4736,144 @@ impl<'a> FnEmitter<'a> {
             Statement::CapabilityCall { .. } => {
                 // Unresolved capability call traps cleanly with MissingCapability.
                 self.emit_trap(TrapCode::MissingCapability);
+            }
+            Statement::Print {
+                format,
+                value,
+                newline,
+                ..
+            } => {
+                let nl = if *newline { "true" } else { "false" };
+                match format {
+                    slime_mir::PrintFormat::Empty => {
+                        let _ = writeln!(self.out, "  call void @__slime_print_nl()");
+                    }
+                    slime_mir::PrintFormat::Str => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print str operand"))?;
+                        let (slice_val, op_ty) = self.eval_operand(op)?;
+                        let header = self.next_tmp();
+                        let _ = writeln!(self.out, "  {header} = alloca %slime.Slice, align 8");
+                        let slice_ty = match &op_ty {
+                            Type::Ref { inner, .. } => {
+                                let loaded = self.next_tmp();
+                                let _ = writeln!(self.out, "  {loaded} = load %slime.Slice, ptr {slice_val}");
+                                let _ = writeln!(self.out, "  store %slime.Slice {loaded}, ptr {header}");
+                                inner.as_ref()
+                            }
+                            _ => {
+                                let _ = writeln!(self.out, "  store %slime.Slice {slice_val}, ptr {header}");
+                                &op_ty
+                            }
+                        };
+                        let data_ptr = self.next_tmp();
+                        let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {header}");
+                        let len_slot = self.next_tmp();
+                        let len_ty = if self.opts.target == Target::Wasm32 { "i32" } else { "i64" };
+                        let _ = writeln!(self.out, "  {len_slot} = getelementptr %slime.Slice, ptr {header}, i32 0, i32 1");
+                        let raw_len = self.next_tmp();
+                        let _ = writeln!(self.out, "  {raw_len} = load {len_ty}, ptr {len_slot}");
+                        let len64 = if self.opts.target == Target::Wasm32 {
+                            let w = self.next_tmp();
+                            let _ = writeln!(self.out, "  {w} = zext i32 {raw_len} to i64");
+                            w
+                        } else {
+                            raw_len
+                        };
+                        let is_byte_str = self.opts.target == Target::Native
+                            && match op {
+                                Operand::Copy(p) | Operand::Move(p) => {
+                                    self.view_widths.get(p.local.index()).copied().flatten() == Some(8)
+                                }
+                                _ => false,
+                            }
+                            && matches!(slice_ty, Type::Slice { elem, .. } if **elem == Type::U32);
+                        if is_byte_str {
+                            let _ = writeln!(self.out, "  call void @__slime_print_raw(ptr {data_ptr}, i64 {len64})");
+                            if *newline {
+                                let _ = writeln!(self.out, "  call void @__slime_print_nl()");
+                            }
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "  call void @__slime_print_u32_bytes(ptr {data_ptr}, i64 {len64}, i1 {nl})"
+                            );
+                        }
+                    }
+                    slime_mir::PrintFormat::String => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print String operand"))?;
+                        let (val, op_ty) = self.eval_operand(op)?;
+                        let tbl_ptr = match op_ty {
+                            Type::Ref { .. } => val,
+                            Type::Table(_) => {
+                                let slot = self.next_tmp();
+                                let _ = writeln!(self.out, "  {slot} = alloca %slime.Table, align 8");
+                                let _ = writeln!(self.out, "  store %slime.Table {val}, ptr {slot}");
+                                slot
+                            }
+                            _ => return Err(CodegenError::new("expected String table for print")),
+                        };
+                        let data_ptr = self.next_tmp();
+                        let _ = writeln!(self.out, "  {data_ptr} = load ptr, ptr {tbl_ptr}");
+                        let len_slot = self.next_tmp();
+                        let _ = writeln!(self.out, "  {len_slot} = getelementptr %slime.Table, ptr {tbl_ptr}, i32 0, i32 1");
+                        let len32 = self.next_tmp();
+                        let _ = writeln!(self.out, "  {len32} = load i32, ptr {len_slot}");
+                        let len64 = self.next_tmp();
+                        let _ = writeln!(self.out, "  {len64} = zext i32 {len32} to i64");
+                        if self.opts.target == Target::Native {
+                            let _ = writeln!(self.out, "  call void @__slime_print_raw(ptr {data_ptr}, i64 {len64})");
+                            if *newline {
+                                let _ = writeln!(self.out, "  call void @__slime_print_nl()");
+                            }
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "  call void @__slime_print_u32_bytes(ptr {data_ptr}, i64 {len64}, i1 {nl})"
+                            );
+                        }
+                    }
+                    slime_mir::PrintFormat::Bool => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print bool operand"))?;
+                        let (val, _) = self.eval_operand(op)?;
+                        let _ = writeln!(self.out, "  call void @__slime_print_bool(i1 {val}, i1 {nl})");
+                    }
+                    slime_mir::PrintFormat::Signed => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print signed operand"))?;
+                        let (val, op_ty) = self.eval_operand(op)?;
+                        let wide = if op_ty == Type::I32 {
+                            let w = self.next_tmp();
+                            let _ = writeln!(self.out, "  {w} = sext i32 {val} to i64");
+                            w
+                        } else {
+                            val
+                        };
+                        let _ = writeln!(self.out, "  call void @__slime_print_i64(i64 {wide}, i1 {nl})");
+                    }
+                    slime_mir::PrintFormat::Unsigned => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print unsigned operand"))?;
+                        let (val, op_ty) = self.eval_operand(op)?;
+                        let wide = if op_ty == Type::U32 {
+                            let w = self.next_tmp();
+                            let _ = writeln!(self.out, "  {w} = zext i32 {val} to i64");
+                            w
+                        } else {
+                            val
+                        };
+                        let _ = writeln!(self.out, "  call void @__slime_print_u64(i64 {wide}, i1 {nl})");
+                    }
+                    slime_mir::PrintFormat::F32 => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print f32 operand"))?;
+                        let (val, _) = self.eval_operand(op)?;
+                        let wide = self.next_tmp();
+                        let _ = writeln!(self.out, "  {wide} = fpext float {val} to double");
+                        let _ = writeln!(self.out, "  call void @__slime_print_f64(double {wide}, i1 {nl}, i1 true)");
+                    }
+                    slime_mir::PrintFormat::F64 => {
+                        let op = value.as_ref().ok_or_else(|| CodegenError::new("missing print f64 operand"))?;
+                        let (val, _) = self.eval_operand(op)?;
+                        let _ = writeln!(self.out, "  call void @__slime_print_f64(double {val}, i1 {nl}, i1 false)");
+                    }
+                }
             }
             Statement::Drop { place, .. } => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
@@ -7380,6 +7524,10 @@ fn analyze_slow_loop_outline(
                         collect_locals_in_operand(op, &mut read_outside);
                     }
                 }
+                Statement::Print { value: Some(op), .. } => {
+                    collect_locals_in_operand(op, &mut read_outside);
+                }
+                Statement::Print { value: None, .. } => {}
                 Statement::TablePairMut { handle_a, handle_b, extra_args, .. } => {
                     collect_locals_in_operand(handle_a, &mut read_outside);
                     collect_locals_in_operand(handle_b, &mut read_outside);

@@ -594,6 +594,22 @@ export class SlimeLinearMemory {
  */
 export function createSlimeImports(getMemory, options = {}) {
   const onLog = options.onLog ?? ((msg) => console.log(msg));
+  let printBuf = "";
+  const onPrint =
+    options.onPrint ??
+    ((chunk) => {
+      if (typeof process !== "undefined" && process.stdout?.write) {
+        process.stdout.write(chunk);
+        return;
+      }
+      printBuf += chunk;
+      let nl = printBuf.indexOf("\n");
+      while (nl !== -1) {
+        console.log(printBuf.slice(0, nl));
+        printBuf = printBuf.slice(nl + 1);
+        nl = printBuf.indexOf("\n");
+      }
+    });
   const onTrap =
     options.onTrap ??
     ((err) => {
@@ -647,6 +663,9 @@ export function createSlimeImports(getMemory, options = {}) {
     env: {
       __slime_trap: slime.trap,
       __slime_panic: slime.panic,
+      __slime_print_str(ptr, len) {
+        onPrint(readMsg(ptr, len));
+      },
       abort: slime.abort,
       ...(options.extraEnvImports ?? {}),
     },

@@ -1773,6 +1773,7 @@ impl SlimeDb {
                     shader_only: std::collections::HashSet::new(),
                     expr_types: slime_check::HirIdMap::default(),
                     call_type_args: slime_check::HirIdMap::default(),
+                    call_trait_ids: slime_check::HirIdMap::default(),
                     diagnostics: slime_diagnostics::DiagnosticBag::new(),
                     gpu_dispatches: Vec::new(),
                 }));
@@ -1804,6 +1805,7 @@ impl SlimeDb {
                 shader_only: std::collections::HashSet::new(),
                 expr_types: slime_check::HirIdMap::default(),
                 call_type_args: slime_check::HirIdMap::default(),
+                call_trait_ids: slime_check::HirIdMap::default(),
                 diagnostics: slime_diagnostics::DiagnosticBag::new(),
                 gpu_dispatches: Vec::new(),
             };

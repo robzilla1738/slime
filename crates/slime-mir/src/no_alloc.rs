@@ -67,6 +67,10 @@ fn direct_alloc_sites(func: &Function) -> Vec<DirectAllocSite> {
                     kind: "ColumnsReserve",
                     span: *span,
                 }),
+                Statement::Print { span, .. } => sites.push(DirectAllocSite {
+                    kind: "Print",
+                    span: *span,
+                }),
                 _ => {}
             }
         }
@@ -179,6 +183,8 @@ pub fn check_no_alloc(module: &Module) -> Result<(), Vec<MirDiagnostic>> {
             };
             let (code, message) = if site.kind == "IndirectCall" {
                 ("E_INDIRECT_IN_NO_ALLOC", format!("{attr} function `{}` reaches indirect call via shortest path: {path} (cannot prove allocation-free)", root.name))
+            } else if site.kind == "Print" {
+                ("E_ALLOC_IN_NO_ALLOC", format!("{attr} function `{}` reaches `print`/`println` via shortest path: {path} (I/O is forbidden in @no_alloc)", root.name))
             } else {
                 ("E_ALLOC_IN_NO_ALLOC",format!("{attr} function `{}` reaches `{}` via shortest path: {path} [allocates via {}]",root.name,site.kind,site.kind))
             };

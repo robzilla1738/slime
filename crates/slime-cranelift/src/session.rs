@@ -606,6 +606,16 @@ impl LiveSession {
         self.host.drop_count
     }
 
+    /// Returns accumulated stdout emitted by `print`/`println`.
+    pub fn stdout(&self) -> &str {
+        &self.host.stdout
+    }
+
+    /// Returns and clears accumulated stdout emitted by `print`/`println`.
+    pub fn take_stdout(&mut self) -> String {
+        std::mem::take(&mut self.host.stdout)
+    }
+
     /// Reads a global variable decoded into a `slime_vm::Value`.
     pub fn read_global(&self, gid: slime_mir::GlobalId) -> Option<Value> {
         self.host.read_global_value(gid.index())

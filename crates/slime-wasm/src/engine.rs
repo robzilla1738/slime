@@ -309,6 +309,7 @@ pub fn run_json(req_json: &str) -> (bool, String) {
         },
     );
     let result = vm.call_by_name(&req.entry, parsed_args);
+    let printed = vm.take_stdout();
     let (diags_json, human, _, _) = diags_payload(&unit.project.sources, &unit.diagnostics);
 
     let mut out = String::new();
@@ -320,6 +321,8 @@ pub fn run_json(req_json: &str) -> (bool, String) {
             write_json_str(&mut out, &req.entry);
             out.push_str(",\"value\":");
             write_json_str(&mut out, &formatted);
+            out.push_str(",\"stdout\":");
+            write_json_str(&mut out, &printed);
             let _ = write!(out, ",\"value_json\":{value_json},\"value_type\":");
             write_json_str(&mut out, &ret_ty_name);
             let _ = write!(
@@ -349,6 +352,8 @@ pub fn run_json(req_json: &str) -> (bool, String) {
             };
             let _ = write!(out, "{{\"ok\":false,\"entry\":");
             write_json_str(&mut out, &req.entry);
+            out.push_str(",\"stdout\":");
+            write_json_str(&mut out, &printed);
             let _ = write!(
                 out,
                 ",\"value\":null,\"value_json\":null,\"value_type\":null,\"steps\":{},\"max_steps\":{},\"alloc_count\":{},\"free_count\":{},\"drop_count\":{},\"tick\":{},\"trap\":{{\"code\":",

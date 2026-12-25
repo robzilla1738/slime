@@ -357,6 +357,11 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(op);
                         }
                     }
+                    Statement::Print { value, .. } => {
+                        if let Some(op) = value {
+                            visit_op(op);
+                        }
+                    }
                     Statement::Assert { cond, .. } => visit_op(cond),
                     Statement::Drop { .. }
                     | Statement::StorageLive { .. }
@@ -885,6 +890,17 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             method: method.clone(),
                             args: args.iter().map(remap_op).collect(),
                             dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::Print {
+                            format,
+                            value,
+                            newline,
+                            span,
+                        } => Statement::Print {
+                            format: *format,
+                            value: value.as_ref().map(remap_op),
+                            newline: *newline,
                             span: *span,
                         },
                         Statement::Assert { cond, code, span } => Statement::Assert {

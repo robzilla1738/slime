@@ -984,6 +984,13 @@ pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         return all_dirty();
                     }
                 }
+                Statement::Print { value, .. } => {
+                    if let Some(op) = value {
+                        if !op_is_safe(op) {
+                            return all_dirty();
+                        }
+                    }
+                }
                 Statement::Drop { place, .. } => {
                     if place.local == row_local {
                         return all_dirty();

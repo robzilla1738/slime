@@ -748,6 +748,11 @@ impl Function {
                         operands(extra_args, &mut map)?;
                     }
                     Statement::CapabilityCall { args, .. } => operands(args, &mut map)?,
+                    Statement::Print { value, .. } => {
+                        if let Some(op) = value {
+                            operand(op, &mut map)?;
+                        }
+                    }
                     Statement::Drop { .. } | Statement::StorageLive { .. }
                     | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
                 }
@@ -1177,6 +1182,19 @@ pub enum Rvalue {
     Alloc { ty: Type, count: Operand },
 }
 
+/// Formatting kind for [`Statement::Print`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrintFormat {
+    Empty,
+    Str,
+    String,
+    Bool,
+    Signed,
+    Unsigned,
+    F32,
+    F64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
     Assign { place: Place, rvalue: Rvalue, span: Span },
@@ -1226,6 +1244,12 @@ pub enum Statement {
         dst: Option<Place>,
         span: Span,
     },
+    Print {
+        format: PrintFormat,
+        value: Option<Operand>,
+        newline: bool,
+        span: Span,
+    },
     Drop { place: Place, span: Span },
     StorageLive { local: LocalId, span: Span },
     StorageDead { local: LocalId, span: Span },
@@ -1255,6 +1279,7 @@ impl Statement {
             | Statement::ColumnsSwapRemove { span, .. }
             | Statement::ColumnsRetainMut { span, .. }
             | Statement::CapabilityCall { span, .. }
+            | Statement::Print { span, .. }
             | Statement::Drop { span, .. }
             | Statement::StorageLive { span, .. }
             | Statement::StorageDead { span, .. }
@@ -1284,6 +1309,7 @@ impl Statement {
             | Statement::ColumnsSwapRemove { span, .. }
             | Statement::ColumnsRetainMut { span, .. }
             | Statement::CapabilityCall { span, .. }
+            | Statement::Print { span, .. }
             | Statement::Drop { span, .. }
             | Statement::StorageLive { span, .. }
             | Statement::StorageDead { span, .. }

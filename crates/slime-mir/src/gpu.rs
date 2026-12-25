@@ -216,6 +216,14 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                             )
                             .with_func(&f.name),
                         ),
+                        Statement::Print { span, .. } => diags.push(
+                            MirDiagnostic::error(
+                                "E_GPU_EFFECT",
+                                "@gpu code cannot perform host I/O (`print`/`println`)",
+                                *span,
+                            )
+                            .with_func(&f.name),
+                        ),
                         Statement::WriteGlobal { span, .. } => diags.push(
                             MirDiagnostic::error(
                                 "E_GPU_EFFECT",

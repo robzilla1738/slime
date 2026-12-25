@@ -80,6 +80,8 @@ pub struct JitHostState {
     pub free_count: u64,
     /// Total RAII drop events observed.
     pub drop_count: u64,
+    /// Captured stdout emitted by `print`/`println`.
+    pub stdout: String,
 }
 
 impl JitHostState {
@@ -116,6 +118,7 @@ impl JitHostState {
             alloc_count: 0,
             free_count: 0,
             drop_count: 0,
+            stdout: String::new(),
         })
     }
 
@@ -624,6 +627,14 @@ impl JitHostState {
             ("slime_rt_table_into_columns", columns::rt_table_into_columns as *const u8),
             ("slime_rt_columns_into_table", columns::rt_columns_into_table as *const u8),
             ("slime_rt_capability_call", rt_capability_call as *const u8),
+            ("slime_rt_print_empty", rt_print_empty as *const u8),
+            ("slime_rt_print_str", rt_print_str as *const u8),
+            ("slime_rt_print_string", rt_print_string as *const u8),
+            ("slime_rt_print_bool", rt_print_bool as *const u8),
+            ("slime_rt_print_signed", rt_print_signed as *const u8),
+            ("slime_rt_print_unsigned", rt_print_unsigned as *const u8),
+            ("slime_rt_print_f32", rt_print_f32 as *const u8),
+            ("slime_rt_print_f64", rt_print_f64 as *const u8),
             ("slime_rt_shadow_frame_push", rt_shadow_frame_push as *const u8),
             ("slime_rt_shadow_frame_pop", rt_shadow_frame_pop as *const u8),
             ("slime_rt_shadow_register_slot", rt_shadow_register_slot as *const u8),
@@ -2432,4 +2443,127 @@ extern "C" fn rt_shadow_mark_slot(
         0
     })
     .unwrap_or(JIT_VERIFY_TRAP_CODE)
+}
+
+extern "C" fn rt_print_empty(ctx: *mut JitContext) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.stdout.push('\n');
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_str(
+    ctx: *mut JitContext,
+    ptr: *const u8,
+    len: i64,
+    newline: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let count = len.max(0) as usize;
+        let byte_len = count.saturating_mul(4);
+        if count > 0 {
+            if let Err(st) = host.shadow_check_read(ptr, byte_len) {
+                return st;
+            }
+            let ok = with_bytes(ptr, byte_len, |raw| {
+                let mut bytes = Vec::with_capacity(count);
+                for &chunk in raw.as_chunks::<4>().0 {
+                    bytes.push(u32::from_ne_bytes(chunk) as u8);
+                }
+                host.stdout.push_str(&String::from_utf8_lossy(&bytes));
+            });
+            if ok.is_none() {
+                return TrapCode::Panic as u32;
+            }
+        }
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_string(
+    ctx: *mut JitContext,
+    tbl_handle: u64,
+    newline: u32,
+) -> u32 {
+    with_host_mut(ctx, |host| {
+        let Some(buf) = host.buffers.get(&tbl_handle) else {
+            return TrapCode::WrongTable as u32;
+        };
+        let used = buf.len as usize * 4;
+        let raw = &buf.data.as_bytes()[..used];
+        let mut bytes = Vec::with_capacity(buf.len as usize);
+        for &chunk in raw.as_chunks::<4>().0 {
+            bytes.push(u32::from_ne_bytes(chunk) as u8);
+        }
+        host.stdout.push_str(&String::from_utf8_lossy(&bytes));
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_bool(ctx: *mut JitContext, val: u32, newline: u32) -> u32 {
+    with_host_mut(ctx, |host| {
+        host.stdout.push_str(if val != 0 { "true" } else { "false" });
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_signed(ctx: *mut JitContext, val: i64, newline: u32) -> u32 {
+    use std::fmt::Write as _;
+    with_host_mut(ctx, |host| {
+        let _ = write!(host.stdout, "{val}");
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_unsigned(ctx: *mut JitContext, val: u64, newline: u32) -> u32 {
+    use std::fmt::Write as _;
+    with_host_mut(ctx, |host| {
+        let _ = write!(host.stdout, "{val}");
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_f32(ctx: *mut JitContext, val: f32, newline: u32) -> u32 {
+    use std::fmt::Write as _;
+    with_host_mut(ctx, |host| {
+        let _ = write!(host.stdout, "{val}");
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
+}
+
+extern "C" fn rt_print_f64(ctx: *mut JitContext, val: f64, newline: u32) -> u32 {
+    use std::fmt::Write as _;
+    with_host_mut(ctx, |host| {
+        let _ = write!(host.stdout, "{val}");
+        if newline != 0 {
+            host.stdout.push('\n');
+        }
+        0
+    })
+    .unwrap_or(1)
 }

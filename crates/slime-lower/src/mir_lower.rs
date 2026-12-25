@@ -88,6 +88,8 @@ pub struct PrevFnMeta {
     pub name: String,
     /// Whether `owner` (not just `trait_id`) is set, affecting `mir_registered_name`.
     pub has_owner: bool,
+    /// Trait name inserted between owner and method when multiple impls collide on `(owner, name)`.
+    pub trait_disambig: Option<String>,
     /// Function source span in the previous buffer.
     pub span: SrcSpan,
     /// Excluded from source-registered reuse (generic template, body-less, or GPU entry).
@@ -109,6 +111,9 @@ impl PrevFnMeta {
     fn matches_registered_name(&self, registered: &str) -> bool {
         if self.has_owner {
             if let Some(owner) = self.owner_name.as_deref() {
+                if let Some(tname) = self.trait_disambig.as_deref() {
+                    return registered == format!("{owner}_{tname}_{}", self.name);
+                }
                 return registered.len() == owner.len() + 1 + self.name.len()
                     && registered.starts_with(owner)
                     && registered.as_bytes()[owner.len()] == b'_'
@@ -133,7 +138,11 @@ impl PrevFnMeta {
     fn registered_name_owned(&self) -> String {
         if self.has_owner {
             let owner = self.owner_name.as_deref().unwrap_or("T");
-            format!("{owner}_{}", self.name)
+            if let Some(tname) = self.trait_disambig.as_deref() {
+                format!("{owner}_{tname}_{}", self.name)
+            } else {
+                format!("{owner}_{}", self.name)
+            }
         } else {
             self.name.clone()
         }
@@ -149,11 +158,13 @@ pub fn snapshot_fn_meta(hir: &HirModule) -> Vec<PrevFnMeta> {
                 .owner
                 .or(function.trait_id)
                 .and_then(|id| hir.def(id).map(|d| d.name.clone()));
+            let trait_disambig = trait_disambig_name(hir, function).map(str::to_owned);
             PrevFnMeta {
                 def_id: function.def_id,
                 owner_name,
                 name: function.name.clone(),
                 has_owner: function.owner.is_some(),
+                trait_disambig,
                 span: function.span,
                 skip_reuse: callbacks::is_template(function)
                     || function.body.is_none()
@@ -173,18 +184,14 @@ pub fn has_unique_fn_keys(hir: &HirModule) -> bool {
             .owner
             .or(f.trait_id)
             .and_then(|id| hir.def(id).map(|d| d.name.as_str()));
-        if !keys.insert((owner_name, f.name.as_str())) {
+        let t_key = f.trait_id.and_then(|id| hir.def(id).map(|d| d.name.as_str()));
+        if !keys.insert((owner_name, t_key, f.name.as_str())) {
             return false;
         }
         if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some() {
             continue;
         }
-        let reg: std::borrow::Cow<'_, str> = if let Some(owner) = f.owner {
-            let oname = hir.def(owner).map(|d| d.name.as_str()).unwrap_or("T");
-            std::borrow::Cow::Owned(format!("{oname}_{}", f.name))
-        } else {
-            std::borrow::Cow::Borrowed(f.name.as_str())
-        };
+        let reg = std::borrow::Cow::Owned(mir_registered_name(hir, f));
         if !reg_names.insert(reg) {
             return false;
         }
@@ -847,10 +854,27 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         })
 }
 
+fn trait_disambig_name<'a>(hir: &'a HirModule, function: &HirFn) -> Option<&'a str> {
+    let owner = function.owner?;
+    let tid = function.trait_id?;
+    let collides = hir
+        .all_trait_impl_methods
+        .get(&(owner, function.name.clone()))
+        .is_some_and(|cands| cands.len() > 1)
+        || hir
+            .inherent_methods
+            .contains_key(&(owner, function.name.clone()));
+    collides.then(|| hir.def(tid).map(|d| d.name.as_str()).unwrap_or("Trait"))
+}
+
 fn mir_registered_name(hir: &HirModule, function: &HirFn) -> String {
     if let Some(owner) = function.owner {
         let name = hir.def(owner).map(|def| def.name.as_str()).unwrap_or("T");
-        format!("{name}_{}", function.name)
+        if let Some(tname) = trait_disambig_name(hir, function) {
+            format!("{name}_{tname}_{}", function.name)
+        } else {
+            format!("{name}_{}", function.name)
+        }
     } else {
         function.name.clone()
     }
@@ -1370,12 +1394,14 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     _ => Type::Unit,
                 },
-                Resolution::Def(did) => {
+                Resolution::Def(did) | Resolution::SelfType(Some(did)) => {
                     if let Some(&sid) = self.struct_map.get(did) {
                         Type::Struct(sid)
                     } else if self.hir.structs.contains_key(did) || self.hir.enums.contains_key(did)
                         || self.hir.type_aliases.contains_key(did) && !args.is_empty() {
-                        self.lower_checked_ty(&slime_check::resolve_hir_type(self.hir, hty))
+                        let resolved = slime_check::resolve_hir_type(self.hir, hty);
+                        let concrete = slime_check::ty::subst_ty(&resolved, &self.type_args);
+                        self.lower_checked_ty(&concrete)
                     } else if let Some(alias) = self.hir.type_aliases.get(did) {
                         if let Some(ref t) = alias.target {
                             self.lower_hir_type(t)
@@ -4507,6 +4533,79 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     return Operand::Copy(Place::local(tmp));
                 }
+                BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
+                    let newline = *sym == BuiltinSym::FnPrintln;
+                    if let Some(arg) = args.first() {
+                        let arg_ty = self
+                            .check
+                            .expr_types
+                            .get(&arg.value.id)
+                            .map(|t| slime_check::ty::subst_ty(t, &self.type_args));
+                        let (format, op) = match arg_ty {
+                            Some(Ty::String) => {
+                                let place = self.materialize_place(bc, &arg.value, false, span);
+                                let inner = self.place_ty(&bc.func, &place);
+                                let ref_ty = Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(inner),
+                                };
+                                let tmp = bc.new_temp(ref_ty, span);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(tmp),
+                                    rvalue: Rvalue::Borrow {
+                                        mutable: false,
+                                        place,
+                                    },
+                                    span,
+                                });
+                                (slime_mir::PrintFormat::String, Operand::Move(Place::local(tmp)))
+                            }
+                            Some(Ty::Str) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::Str, self.freeze_call_operand(bc, val, span))
+                            }
+                            Some(Ty::Bool) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::Bool, self.freeze_call_operand(bc, val, span))
+                            }
+                            Some(Ty::Int(
+                                IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64 | IntTy::Isize,
+                            )) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::Signed, self.freeze_call_operand(bc, val, span))
+                            }
+                            Some(Ty::Int(
+                                IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::U64 | IntTy::Usize,
+                            )) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::Unsigned, self.freeze_call_operand(bc, val, span))
+                            }
+                            Some(Ty::Float(FloatTy::F32)) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::F32, self.freeze_call_operand(bc, val, span))
+                            }
+                            Some(Ty::Float(FloatTy::F64)) => {
+                                let val = self.lower_expr(bc, &arg.value);
+                                (slime_mir::PrintFormat::F64, self.freeze_call_operand(bc, val, span))
+                            }
+                            _ => return Operand::Const(ConstValue::Unit),
+                        };
+                        bc.emit(Statement::Print {
+                            format,
+                            value: Some(op),
+                            newline,
+                            span,
+                        });
+                    } else {
+                        bc.emit(Statement::Print {
+                            format: slime_mir::PrintFormat::Empty,
+                            value: None,
+                            newline: true,
+                            span,
+                        });
+                    }
+                    return Operand::Const(ConstValue::Unit);
+                }
                 BuiltinSym::FnSimulate => {
                     let init_op = self.lower_expr(bc, &args[0].value);
                     let tape_op = self.lower_expr(bc, &args[1].value);
@@ -4810,6 +4909,18 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
+        self.lower_known_call_with_recv(bc, hfn, args, call_hir_id, None, span)
+    }
+
+    fn lower_known_call_with_recv(
+        &mut self,
+        bc: &mut BodyCtx,
+        hfn: &HirFn,
+        args: &[HirCallArg],
+        call_hir_id: HirId,
+        recv_type_args: Option<&[Ty]>,
+        span: MirSpan,
+    ) -> Operand {
         let fid = self.lookup_func(&hfn.def_id);
         let mut call_args = Vec::new();
         let mut window_views = HashMap::new();
@@ -5012,13 +5123,13 @@ impl<'a> MirLowerCtx<'a> {
             Some(id) if !needs_slice_spec || hfn.body.is_none() => id,
             Some(id) => {
                 let ret_ty = self.module.functions[id.index()].ret_ty.clone();
-                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id)
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id, recv_type_args)
             }
             None => {
                 let ret_ty = self.check.expr_types.get(&call_hir_id)
                     .map(|ty| self.lower_checked_ty(ty))
                     .unwrap_or(Type::Unit);
-                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id)
+                self.monomorphize_fn(hfn, &spec_param_tys, ret_ty, &callbacks, call_hir_id, recv_type_args)
             }
         };
         self.emit_direct_call(bc, target_fid, call_args, span)
@@ -5706,17 +5817,7 @@ impl<'a> MirLowerCtx<'a> {
                     return self.read_place_op(&bc.func, Place::local(tmp));
                 }
             }
-            if let Some(&mid) = self
-                .hir
-                .inherent_methods
-                .get(&(*did, method.to_owned()))
-                .or_else(|| {
-                    self.hir
-                        .trait_impl_methods
-                        .get(&(*did, method.to_owned()))
-                        .map(|(_, f)| f)
-                })
-            {
+            if let Some(&mid) = self.resolve_method_def_id(*did, method, call_hir_id) {
                 if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
                     if self.lookup_func(&mid).is_some()
                         || (callbacks::is_template(&hfn) && hfn.body.is_some())
@@ -5727,19 +5828,44 @@ impl<'a> MirLowerCtx<'a> {
             }
         }
 
-        // User-defined inherent or trait impl methods.
-        if let Some(Ty::Named(did, _)) = self.check.expr_types.get(&base.id).cloned() {
-            if let Some(&mid) = self
-                .hir
-                .inherent_methods
-                .get(&(did, method.to_owned()))
-                .or_else(|| {
-                    self.hir
-                        .trait_impl_methods
-                        .get(&(did, method.to_owned()))
-                        .map(|(_, f)| f)
-                })
+        // Static trait-bounded associated calls (`T.default()` inside generic functions).
+        if let HirExprKind::Path {
+            res: Resolution::TypeParam(idx, _),
+            ..
+        } = &base.kind
+        {
+            if let Some(Ty::Named(did, recv_args)) = self
+                .type_args
+                .get(*idx as usize)
+                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
             {
+                if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
+                    if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
+                        if self.lookup_func(&mid).is_some()
+                            || (callbacks::is_template(&hfn) && hfn.body.is_some())
+                        {
+                            return self.lower_known_call_with_recv(
+                                bc,
+                                &hfn,
+                                args,
+                                call_hir_id,
+                                Some(&recv_args),
+                                span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // User-defined inherent or trait impl methods (including generic trait bounds `T: Trait`).
+        if let Some(Ty::Named(did, recv_args)) = self
+            .check
+            .expr_types
+            .get(&base.id)
+            .map(|ty| slime_check::ty::subst_ty(ty, &self.type_args))
+        {
+            if let Some(&mid) = self.resolve_method_def_id(did, method, call_hir_id) {
                 if let Some(hfn) = self.hir.fns.get(&mid).cloned() {
                     if self.lookup_func(&mid).is_some()
                         || (callbacks::is_template(&hfn) && hfn.body.is_some())
@@ -5752,7 +5878,14 @@ impl<'a> MirLowerCtx<'a> {
                             span: base.span,
                         });
                         actual.extend_from_slice(args);
-                        return self.lower_known_call(bc, &hfn, &actual, call_hir_id, span);
+                        return self.lower_known_call_with_recv(
+                            bc,
+                            &hfn,
+                            &actual,
+                            call_hir_id,
+                            Some(&recv_args),
+                            span,
+                        );
                     }
                 }
             }
@@ -6503,10 +6636,69 @@ impl<'a> MirLowerCtx<'a> {
         self.unsupported_value(span, &format!("unsupported method `{method}`"))
     }
 
-    fn monomorphize_fn(&mut self, hfn: &HirFn, param_tys: &[Type], ret_ty: Type, callbacks: &[callbacks::Callback], call_id: HirId) -> FuncId {
-        let type_args: Vec<Ty> = self.check.call_type_args.get(&call_id).into_iter().flatten()
-            .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
-            .collect();
+    fn resolve_method_def_id(&self, did: DefId, method: &str, call_hir_id: HirId) -> Option<&DefId> {
+        if let Some(&trait_id) = self.check.call_trait_ids.get(&call_hir_id) {
+            if let Some(cands) = self.hir.all_trait_impl_methods.get(&(did, method.to_owned())) {
+                if let Some(c) = cands.iter().find(|c| c.trait_id == trait_id) {
+                    return Some(&c.fn_id);
+                }
+            }
+        }
+        self.hir
+            .inherent_methods
+            .get(&(did, method.to_owned()))
+            .or_else(|| {
+                self.hir
+                    .trait_impl_methods
+                    .get(&(did, method.to_owned()))
+                    .map(|(_, f)| f)
+            })
+    }
+
+    fn monomorphize_fn(
+        &mut self,
+        hfn: &HirFn,
+        param_tys: &[Type],
+        ret_ty: Type,
+        callbacks: &[callbacks::Callback],
+        call_id: HirId,
+        recv_type_args: Option<&[Ty]>,
+    ) -> FuncId {
+        let mut type_args: Vec<Ty> = if let Some(recv) = recv_type_args {
+            if hfn.impl_generics_count > 0 && recv.len() >= hfn.impl_generics_count {
+                let mut combined = recv[..hfn.impl_generics_count].to_vec();
+                if let Some(call_args) = self.check.call_type_args.get(&call_id) {
+                    let start = if self.check.call_trait_ids.contains_key(&call_id) {
+                        0
+                    } else {
+                        hfn.impl_generics_count.min(call_args.len())
+                    };
+                    for t in &call_args[start..] {
+                        combined.push(slime_check::ty::subst_ty(t, &self.type_args));
+                    }
+                }
+                combined
+            } else {
+                self.check
+                    .call_type_args
+                    .get(&call_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                    .collect()
+            }
+        } else {
+            self.check
+                .call_type_args
+                .get(&call_id)
+                .into_iter()
+                .flatten()
+                .map(|t| slime_check::ty::subst_ty(t, &self.type_args))
+                .collect()
+        };
+        if type_args.len() < hfn.generics.len() {
+            type_args.resize(hfn.generics.len(), Ty::Error);
+        }
         let key = callbacks::Specialization {
             type_args: type_args.clone(),
             definition: hfn.def_id, parameters: param_tys.to_vec(),

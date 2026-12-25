@@ -54,6 +54,17 @@ mod tests {
     }
 
     #[test]
+    fn captures_stdout_from_print_and_println() {
+        let src = "pub fn main() {\n    println(\"hello, slime!\")\n    print(\"answer = \")\n    println(42)\n    println()\n}\n";
+        let (ok, ran) = run_json(&req(src));
+        assert!(ok, "expected ok run, got {ran}");
+        assert!(
+            ran.contains("\"stdout\":\"hello, slime!\\nanswer = 42\\n\\n\""),
+            "unexpected stdout payload: {ran}"
+        );
+    }
+
+    #[test]
     fn catches_e0404_exclusivity_violation() {
         let src = "fn bump(mut a: i32, mut b: i32) { a += 1; b += 1 }\npub fn main() { let mut x = 1\nbump(mut x, mut x) }\n";
         let (ok, res) = check_json(&req(src));

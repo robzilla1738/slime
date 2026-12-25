@@ -458,6 +458,13 @@ fn fmt_stmt(module: &Module, _func: &Function, stmt: &Statement) -> String {
             let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
             format!("{prefix}cap {cap}.{method}({})", fmt_ops(module, args))
         }
+        Statement::Print { format, value, newline, .. } => {
+            let name = if *newline { "println" } else { "print" };
+            match value {
+                Some(op) => format!("{name}<{format:?}>({})", fmt_op(module, op)),
+                None => format!("{name}()"),
+            }
+        }
         Statement::Drop { place, .. } => format!("drop {}", fmt_place(place)),
         Statement::StorageLive { local, .. } => format!("storage_live %{}", local.0),
         Statement::StorageDead { local, .. } => format!("storage_dead %{}", local.0),

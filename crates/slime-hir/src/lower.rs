@@ -1559,7 +1559,8 @@ impl<'a> LowerCtx<'a> {
                 ItemKind::Struct(s) => {
                     if let Some(&def_id) = self.symbols.get(&s.name.name) {
                         let attrs = self.def_attrs(def_id);
-                        let (generics, tp_map) = self.lower_generic_params(&s.generics, 0);
+                        let (mut generics, tp_map) = self.lower_generic_params(&s.generics, 0);
+                        apply_where_clause(&mut generics, s.where_clause.as_ref());
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let fields = match &s.body {
@@ -1585,7 +1586,8 @@ impl<'a> LowerCtx<'a> {
                 ItemKind::Enum(e) => {
                     if let Some(&def_id) = self.symbols.get(&e.name.name) {
                         let attrs = self.def_attrs(def_id);
-                        let (generics, tp_map) = self.lower_generic_params(&e.generics, 0);
+                        let (mut generics, tp_map) = self.lower_generic_params(&e.generics, 0);
+                        apply_where_clause(&mut generics, e.where_clause.as_ref());
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mut variants = Vec::new();
@@ -1639,7 +1641,16 @@ impl<'a> LowerCtx<'a> {
                 }
                 ItemKind::Trait(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
-                        let (generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+                        let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+                        apply_where_clause(&mut generics, t.where_clause.as_ref());
+                        let supertraits = t
+                            .supertraits
+                            .iter()
+                            .filter_map(|st| match &st.kind {
+                                TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
+                                _ => None,
+                            })
+                            .collect();
                         self.type_param_scopes.push(tp_map);
                         self.self_type_stack.push(Some(def_id));
                         let mids = trait_method_ids.remove(&def_id).unwrap_or_default();
@@ -1671,6 +1682,7 @@ impl<'a> LowerCtx<'a> {
                                 def_id,
                                 name: t.name.name.clone(),
                                 generics,
+                                supertraits,
                                 methods: mids,
                                 span: item.span,
                             },
@@ -1679,7 +1691,8 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 ItemKind::Impl(imp) => {
-                    let (impl_generics, tp_map) = self.lower_generic_params(&imp.generics, 0);
+                    let (mut impl_generics, tp_map) = self.lower_generic_params(&imp.generics, 0);
+                    apply_where_clause(&mut impl_generics, imp.where_clause.as_ref());
                     self.type_param_scopes.push(tp_map);
                     let target = self.lower_type(&imp.target);
                     let target_def = match &target.kind {
@@ -1784,7 +1797,8 @@ impl<'a> LowerCtx<'a> {
                 }
                 ItemKind::TypeAlias(t) => {
                     if let Some(&def_id) = self.symbols.get(&t.name.name) {
-                        let (generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+                        let (mut generics, tp_map) = self.lower_generic_params(&t.generics, 0);
+                        apply_where_clause(&mut generics, t.where_clause.as_ref());
                         self.type_param_scopes.push(tp_map);
                         let target = t.ty.as_ref().map(|ty| self.lower_type(ty));
                         self.type_param_scopes.pop();
@@ -2004,6 +2018,7 @@ impl<'a> LowerCtx<'a> {
             self.lower_generic_params(&f.generics, impl_generics.len() as u32);
         let mut generics = impl_generics.to_vec();
         generics.extend(fn_generics);
+        apply_where_clause(&mut generics, f.where_clause.as_ref());
         self.type_param_scopes.push(tp_map);
         self.push_scope();
 
@@ -2402,7 +2417,7 @@ impl<'a> LowerCtx<'a> {
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
             }
-            if let Some((idx, name)) = self.lookup_const_param(first) {
+            if let Some((idx, name)) = self.lookup_type_param(first) {
                 return Resolution::TypeParam(idx, name);
             }
             if let Some(def_id) = self.lookup_def(span, first) {
@@ -3431,5 +3446,37 @@ fn hash_expr(h: &mut Hasher, e: &Expr) {
         }
         ExprKind::Block(b) => hash_block(h, b),
         _ => h.write_str("expr_node"),
+    }
+}
+
+fn apply_where_clause(generics: &mut [HirGenericParam], where_clause: Option<&slime_syntax::ast::WhereClause>) {
+    let Some(wc) = where_clause else {
+        return;
+    };
+    for pred in &wc.predicates {
+        let slime_syntax::ast::WherePredicate::TypeBound { ty, bounds, .. } = pred else {
+            continue;
+        };
+        let TypeKind::Path(p) = &ty.kind else {
+            continue;
+        };
+        let Some(tp_name) = p.segments.last().filter(|_| p.segments.len() == 1).map(|s| &s.ident.name) else {
+            continue;
+        };
+        let Some(gp) = generics
+            .iter_mut()
+            .find(|g| !g.is_const && &g.name == tp_name)
+        else {
+            continue;
+        };
+        for bound in bounds {
+            if let TypeKind::Path(bp) = &bound.kind {
+                if let Some(seg) = bp.segments.last() {
+                    if !gp.bounds.contains(&seg.ident.name) {
+                        gp.bounds.push(seg.ident.name.clone());
+                    }
+                }
+            }
+        }
     }
 }

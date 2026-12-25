@@ -227,6 +227,8 @@ fn for_each_header_escape(stmt: &Statement, pred: &impl Fn(LocalId) -> bool, mut
                 check_op(op, &mut on_escape);
             }
         }
+        Statement::Print { value: Some(op), .. } => check_op(op, &mut on_escape),
+        Statement::Print { value: None, .. } => {}
         _ => {}
     }
 }
@@ -369,6 +371,7 @@ fn stmt_written_local(stmt: &Statement) -> Option<LocalId> {
         | Statement::ColumnsSwapRemove { dst: Some(place), .. }
         | Statement::CapabilityCall { dst: Some(place), .. } => Some(place.local),
         Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => Some(*local),
+        Statement::Print { .. } => None,
         _ => None,
     }
 }

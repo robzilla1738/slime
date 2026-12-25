@@ -507,6 +507,11 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                 }
             }
         }
+        Statement::Print { value, .. } => {
+            if let Some(v) = value {
+                add_op_locals(v, &mut uses);
+            }
+        }
         Statement::Drop { place, .. } => place_read_locals(place, &mut uses),
         Statement::StorageLive { local, .. } | Statement::StorageDead { local, .. } => {
             def = Some(*local);
@@ -1807,6 +1812,11 @@ fn check_stmt(
                     invalidate_bound_local(state, d.local);
                     state.moves[d.local.index()] = MoveState::Init;
                 }
+            }
+        }
+        Statement::Print { value, span, .. } => {
+            if let Some(v) = value {
+                check_operand(module, func, v, state, *span, diags);
             }
         }
         Statement::Drop { place, span } => {

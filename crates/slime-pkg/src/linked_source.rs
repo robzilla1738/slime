@@ -30,6 +30,8 @@ struct Resolver {
     declarations: BTreeMap<FileId, Vec<(Span, String)>>,
     exports: BTreeMap<String, Names>,
     private: BTreeMap<String, BTreeSet<String>>,
+    std_exports: BTreeMap<String, Names>,
+    std_files: BTreeSet<FileId>,
 }
 
 impl LinkedSource {
@@ -65,6 +67,7 @@ impl LinkedSource {
         if linker.diagnostics.iter().any(Diagnostic::is_error) {
             return Err(linker.diagnostics);
         }
+        dependency_files.extend(linker.std_files);
         module.items = linker.items;
         // Retain a human-readable listing for API consumers. It is never
         // reparsed, and plays no part in resolution or source locations.
@@ -307,6 +310,44 @@ impl Unit<'_> {
                 return self.error(span, "E0202", format!("unresolved dependency `{first}`"));
             };
             (exports, rest.join("."))
+        } else if first == "std" && rest.len() == 1 {
+            let std_name = &rest[0];
+            if !self.linker.std_exports.contains_key(std_name) {
+                let std_id = self
+                    .sources
+                    .add_file(format!("std/{std_name}.slime"), "");
+                self.linker.std_files.insert(std_id);
+                let Some(parsed) = slime_hir::resolve_std_module(std_name, std_id) else {
+                    return self.error(
+                        span,
+                        "E0211",
+                        format!("cannot find standard library module `std.{std_name}`"),
+                    );
+                };
+                if parsed.diagnostics.has_errors() {
+                    self.linker.diagnostics.extend(parsed.diagnostics.into_vec());
+                    return;
+                }
+                let std_span = parsed.module.span;
+                let mut all_names = Names::new();
+                let mut exports = Names::new();
+                for mut std_item in parsed.module.items {
+                    let is_pub = std_item.vis.is_pub();
+                    if let Some(ident) = declaration(&mut std_item) {
+                        let orig = ident.name.clone();
+                        let mangled = mangle_sym(&format!("std.{std_name}"), &orig);
+                        ident.name = mangled.clone();
+                        all_names.insert(orig.clone(), mangled.clone());
+                        if is_pub {
+                            exports.insert(orig, mangled);
+                        }
+                    }
+                    self.linker.items.push(std_item);
+                }
+                self.linker.scopes.insert(std_span, all_names);
+                self.linker.std_exports.insert(std_name.clone(), exports);
+            }
+            (&self.linker.std_exports[std_name], String::new())
         } else {
             return self.error(
                 span,

@@ -114,6 +114,66 @@ fn self_type_for_def(hir: &HirModule, def_id: DefId) -> Ty {
     Ty::Named(def_id, args)
 }
 
+fn subst_trait_self_sig(sig: &FnSigInfo, trait_id: DefId, replacement: &Ty) -> FnSigInfo {
+    let mut out = sig.clone();
+    for p in &mut out.params {
+        p.2 = subst_trait_self_ty(&p.2, trait_id, replacement);
+    }
+    out.ret = subst_trait_self_ty(&out.ret, trait_id, replacement);
+    out
+}
+
+fn subst_trait_self_ty(ty: &Ty, trait_id: DefId, replacement: &Ty) -> Ty {
+    match ty {
+        Ty::Named(id, _) if *id == trait_id => replacement.clone(),
+        Ty::Named(id, args) => Ty::Named(
+            *id,
+            args.iter()
+                .map(|a| subst_trait_self_ty(a, trait_id, replacement))
+                .collect(),
+        ),
+        Ty::Option(inner) => Ty::Option(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(subst_trait_self_ty(ok, trait_id, replacement)),
+            Box::new(subst_trait_self_ty(err, trait_id, replacement)),
+        ),
+        Ty::VecList(inner) => Ty::VecList(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Table(inner) => Ty::Table(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Columns(inner) => Ty::Columns(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::ColumnsView { elem, fields } => Ty::ColumnsView {
+            elem: Box::new(subst_trait_self_ty(elem, trait_id, replacement)),
+            fields: fields.clone(),
+        },
+        Ty::Id(inner) => Ty::Id(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Array(inner, len) => Ty::Array(
+            Box::new(subst_trait_self_ty(inner, trait_id, replacement)),
+            len.clone(),
+        ),
+        Ty::Slice(inner) => Ty::Slice(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Tuple(elems) => Ty::Tuple(
+            elems
+                .iter()
+                .map(|e| subst_trait_self_ty(e, trait_id, replacement))
+                .collect(),
+        ),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(subst_trait_self_ty(k, trait_id, replacement)),
+            Box::new(subst_trait_self_ty(v, trait_id, replacement)),
+        ),
+        Ty::Set(inner) => Ty::Set(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        Ty::Fn { params, ret, needs } => Ty::Fn {
+            params: params
+                .iter()
+                .map(|(m, t)| (*m, subst_trait_self_ty(t, trait_id, replacement)))
+                .collect(),
+            ret: Box::new(subst_trait_self_ty(ret, trait_id, replacement)),
+            needs: needs.clone(),
+        },
+        Ty::TypeRef(inner) => Ty::TypeRef(Box::new(subst_trait_self_ty(inner, trait_id, replacement))),
+        other => other.clone(),
+    }
+}
+
 /// Fast deterministic hasher for dense integer [`HirId`] keys.
 #[derive(Default)]
 pub struct HirIdHasher(u64);
@@ -154,6 +214,8 @@ pub struct CheckResult {
     pub shader_only: HashSet<DefId>,
     /// Resolved semantic arguments for direct generic calls, keyed by call expression.
     pub call_type_args: HirIdMap<Vec<Ty>>,
+    /// Resolved trait `DefId` for trait-bounded type-parameter method calls, keyed by call expression.
+    pub call_trait_ids: HirIdMap<DefId>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
     pub diagnostics: DiagnosticBag,
     /// Computed GPU dispatch barrier plans and dirty-column masks.
@@ -171,6 +233,7 @@ pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> 
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items(&HashSet::new());
+    checker.check_gpu_print_reachability();
     checker.check_default_cycles();
     checker.finish()
 }
@@ -337,6 +400,11 @@ pub fn check_module_same_bindings_owned(
                 result.call_type_args.insert(dst, args.clone());
             }
         }
+        for (&id, &tid) in &previous.call_trait_ids {
+            if let Some(dst) = map_merged_range(&ranges, id) {
+                result.call_trait_ids.insert(dst, tid);
+            }
+        }
         return OwnedCheckOutcome::WithErrors {
             current: result,
             previous,
@@ -357,12 +425,15 @@ pub fn check_module_same_bindings_owned(
                 let hid = HirId(id);
                 previous.expr_types.remove(&hid);
                 previous.call_type_args.remove(&hid);
+                previous.call_trait_ids.remove(&hid);
             }
         }
         previous.expr_types.extend(result.expr_types);
         previous.call_type_args.extend(result.call_type_args);
+        previous.call_trait_ids.extend(result.call_trait_ids);
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
+        result.call_trait_ids = previous.call_trait_ids;
         if !changed_sigs && !previous.diagnostics.is_empty() {
             // Preserve untouched diagnostics (e.g. unresolved cross-package imports
             // in unedited functions) when the caller confirmed no prior diagnostic
@@ -378,10 +449,13 @@ pub fn check_module_same_bindings_owned(
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
+        previous.call_trait_ids.retain(|id, _| in_reusable(*id));
         previous.expr_types.extend(result.expr_types);
         previous.call_type_args.extend(result.call_type_args);
+        previous.call_trait_ids.extend(result.call_trait_ids);
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
+        result.call_trait_ids = previous.call_trait_ids;
         return OwnedCheckOutcome::Clean(result);
     }
     result.expr_types.reserve(previous.expr_types.len());
@@ -393,6 +467,11 @@ pub fn check_module_same_bindings_owned(
     for (id, args) in previous.call_type_args {
         if let Some(dst) = map_merged_range(&ranges, id) {
             result.call_type_args.insert(dst, args);
+        }
+    }
+    for (id, tid) in previous.call_trait_ids {
+        if let Some(dst) = map_merged_range(&ranges, id) {
+            result.call_trait_ids.insert(dst, tid);
         }
     }
     OwnedCheckOutcome::Clean(result)
@@ -425,10 +504,13 @@ pub fn try_check_module_incremental_owned(
         let in_reusable = |id: HirId| map_merged_range(&ranges, id).is_some();
         previous.expr_types.retain(|id, _| in_reusable(*id));
         previous.call_type_args.retain(|id, _| in_reusable(*id));
+        previous.call_trait_ids.retain(|id, _| in_reusable(*id));
         previous.expr_types.extend(result.expr_types);
         previous.call_type_args.extend(result.call_type_args);
+        previous.call_trait_ids.extend(result.call_trait_ids);
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
+        result.call_trait_ids = previous.call_trait_ids;
         return OwnedCheckOutcome::Clean(result);
     }
 
@@ -464,6 +546,18 @@ pub fn try_check_module_incremental_owned(
                 result.call_type_args.insert(dst, args);
             }
         }
+        for (&id, &tid) in &previous.call_trait_ids {
+            if let Some(dst) = destination(id) {
+                let tid = match def_remap {
+                    Some(remap) => match remap.get(&tid).copied() {
+                        Some(t) => t,
+                        None => return OwnedCheckOutcome::Fallback(previous),
+                    },
+                    None => tid,
+                };
+                result.call_trait_ids.insert(dst, tid);
+            }
+        }
         return OwnedCheckOutcome::WithErrors {
             current: result,
             previous,
@@ -494,11 +588,23 @@ pub fn try_check_module_incremental_owned(
                 mapped_calls.push((dst, mapped));
             }
         }
+        let mut mapped_traits = Vec::with_capacity(previous.call_trait_ids.len());
+        for (&id, &tid) in &previous.call_trait_ids {
+            if let Some(dst) = destination(id) {
+                let Some(&mapped) = remap.get(&tid) else {
+                    return OwnedCheckOutcome::Fallback(previous);
+                };
+                mapped_traits.push((dst, mapped));
+            }
+        }
         for (dst, ty) in mapped_exprs {
             result.expr_types.insert(dst, ty);
         }
         for (dst, args) in mapped_calls {
             result.call_type_args.insert(dst, args);
+        }
+        for (dst, tid) in mapped_traits {
+            result.call_trait_ids.insert(dst, tid);
         }
         return OwnedCheckOutcome::Clean(result);
     }
@@ -511,6 +617,11 @@ pub fn try_check_module_incremental_owned(
     for (id, args) in previous.call_type_args {
         if let Some(dst) = destination(id) {
             result.call_type_args.insert(dst, args);
+        }
+    }
+    for (id, tid) in previous.call_trait_ids {
+        if let Some(dst) = destination(id) {
+            result.call_trait_ids.insert(dst, tid);
         }
     }
     OwnedCheckOutcome::Clean(result)
@@ -620,6 +731,15 @@ fn check_module_incremental_inner(
                 None => args.clone(),
             };
             result.call_type_args.insert(dst, args);
+        }
+    }
+    for (&id, &tid) in &previous.call_trait_ids {
+        if let Some(dst) = destination(id) {
+            let tid = match def_remap {
+                Some(remap) => *remap.get(&tid)?,
+                None => tid,
+            };
+            result.call_trait_ids.insert(dst, tid);
         }
     }
     Some(result)
@@ -821,6 +941,7 @@ struct Checker<'a> {
     shader_only: HashSet<DefId>,
     expr_types: HirIdMap<Ty>,
     call_type_args: HirIdMap<Vec<Ty>>,
+    call_trait_ids: HirIdMap<DefId>,
     local_types: HashMap<LocalId, Ty>,
     fn_sigs: HashMap<DefId, FnSigInfo>,
     const_types: HashMap<DefId, Ty>,
@@ -871,6 +992,7 @@ impl<'a> Checker<'a> {
             shader_only: HashSet::new(),
             expr_types: HirIdMap::default(),
             call_type_args: HirIdMap::default(),
+            call_trait_ids: HirIdMap::default(),
             integers: Vec::new(),
             local_types: HashMap::new(),
             fn_sigs: HashMap::new(),
@@ -933,6 +1055,7 @@ impl<'a> Checker<'a> {
             pointer_width,
             expr_types: self.expr_types,
             call_type_args: self.call_type_args,
+            call_trait_ids: self.call_trait_ids,
             diagnostics: self.diagnostics,
             shader_only: self.shader_only,
             gpu_dispatches,
@@ -2540,7 +2663,10 @@ impl<'a> Checker<'a> {
             Resolution::TypeParam(idx, _) if self.active_const_params.contains(idx) => {
                 Ty::Int(IntTy::Usize)
             }
-            Resolution::SelfType(None) | Resolution::TypeParam(_, _) | Resolution::Error => {
+            Resolution::TypeParam(idx, name) => {
+                Ty::TypeRef(Box::new(Ty::TypeParam(*idx, name.clone())))
+            }
+            Resolution::SelfType(None) | Resolution::Error => {
                 if !segments.is_empty() && matches!(res, Resolution::Error) {
                     self.diagnostics.push(
                         Diagnostic::error(format!("cannot find value `{}` in this scope", segments.join(".")))
@@ -3372,6 +3498,58 @@ impl<'a> Checker<'a> {
                 let _ = span;
                 Some(Ty::Run(Box::new(w_ty), Box::new(i_ty)))
             }
+            BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
+                if self.current_gpu_stage.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error("@gpu code cannot perform host I/O (`print`/`println`)")
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(span, "forbidden host I/O inside `@gpu` function"),
+                    );
+                }
+                let is_println = sym == BuiltinSym::FnPrintln;
+                let max_args = 1usize;
+                let min_args = usize::from(!is_println);
+                if args.len() < min_args || args.len() > max_args {
+                    let msg = if is_println {
+                        "println expects 0 or 1 argument".to_owned()
+                    } else {
+                        "print expects 1 argument".to_owned()
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::error(msg)
+                            .with_code("E0309")
+                            .with_primary(span, "incorrect argument count"),
+                    );
+                }
+                for a in args {
+                    let got = self.check_expr(&a.value, None);
+                    let resolved = self.tctx.zonk(&got, true);
+                    let printable = matches!(
+                        resolved,
+                        Ty::Str
+                            | Ty::String
+                            | Ty::Bool
+                            | Ty::Int(_)
+                            | Ty::Float(_)
+                            | Ty::Error
+                            | Ty::Never
+                    );
+                    if !printable {
+                        let ty_disp = resolved.display(self.hir);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cannot print value of type `{ty_disp}`"
+                            ))
+                            .with_code("E0302")
+                            .with_primary(
+                                a.span,
+                                "expected `str`, `String`, `bool`, integer, or float",
+                            ),
+                        );
+                    }
+                }
+                Some(Ty::Unit)
+            }
             BuiltinSym::FnReplay | BuiltinSym::FnLoadTape => {
                 for a in args {
                     let _ = self.check_expr(&a.value, None);
@@ -3592,6 +3770,33 @@ impl<'a> Checker<'a> {
                     }
                     return Ty::Float(fty);
                 }
+                (Ty::TypeParam(tp_idx, tp_name), m) => {
+                    if let Some((trait_id, mid)) =
+                        self.resolve_type_param_trait_method(tp_idx, &tp_name, m, method_span, args)
+                    {
+                        if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.require_capabilities(&sig.needs, call_span);
+                            let tp_ty = Ty::TypeParam(tp_idx, tp_name);
+                            let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
+                            let g_vars: Vec<Ty> = (0..sig.num_generics)
+                                .map(|i| {
+                                    type_args
+                                        .get(i)
+                                        .map(|t| self.lower_hir_type(t))
+                                        .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                                })
+                                .collect();
+                            self.check_call_against_sig(m, &sig, &g_vars, args, false, call_span);
+                            self.verify_trait_bounds(m, &sig.generic_bounds, &g_vars, call_span);
+                            self.call_trait_ids.insert(call_id, trait_id);
+                            if !g_vars.is_empty() {
+                                self.call_type_args.insert(call_id, g_vars.clone());
+                            }
+                            return subst_ty(&sig.ret, &g_vars);
+                        }
+                    }
+                    return Ty::Error;
+                }
                 (Ty::Named(def_id, _), m) => {
                     if m == "check" {
                         for a in args {
@@ -3668,60 +3873,35 @@ impl<'a> Checker<'a> {
 
         // Trait-bounded generic type parameter method calls (`src.next_byte()` where `S: ByteSource`).
         if let Ty::TypeParam(tp_idx, ref tp_name) = resolved {
-            if let Some(bounds) = self.active_type_param_bounds.get(&tp_idx).cloned() {
-                let mut matches: Vec<(String, DefId, Span)> = Vec::new();
-                for (tid_opt, tname, _) in &bounds {
-                    if let Some(tid) = tid_opt {
-                        if let Some(tr) = self.hir.traits.get(tid) {
-                            for &mid in &tr.methods {
-                                if let Some(mfn) = self.hir.fns.get(&mid) {
-                                    if mfn.name == method {
-                                        matches.push((tname.clone(), mid, mfn.span));
-                                    }
-                                }
-                            }
-                        }
+            if let Some((trait_id, mid)) =
+                self.resolve_type_param_trait_method(tp_idx, tp_name, method, method_span, args)
+            {
+                if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
+                        self.check_receiver_mut_exclusivity(base, args, call_span);
+                    } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+                        self.mark_moved_if_non_copy(base, &resolved);
                     }
-                }
-                if matches.len() > 1 {
-                    let mut diag = Diagnostic::error(format!(
-                        "ambiguous method `{method}` on bounded type parameter `{tp_name}`"
-                    ))
-                    .with_code("E0317")
-                    .with_primary(method_span, "multiple trait bounds provide this method");
-                    for (tname, _, sp) in &matches {
-                        diag = diag.with_secondary(*sp, format!("candidate from trait `{tname}`"));
+                    self.require_capabilities(&sig.needs, call_span);
+                    let sig = subst_trait_self_sig(&sig, trait_id, &resolved);
+                    let g_vars: Vec<Ty> = (0..sig.num_generics)
+                        .map(|i| {
+                            type_args
+                                .get(i)
+                                .map(|t| self.lower_hir_type(t))
+                                .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
+                        })
+                        .collect();
+                    self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
+                    self.verify_trait_bounds(method, &sig.generic_bounds, &g_vars, call_span);
+                    self.call_trait_ids.insert(call_id, trait_id);
+                    if !g_vars.is_empty() {
+                        self.call_type_args.insert(call_id, g_vars.clone());
                     }
-                    diag = diag.with_help(
-                        "separate the conflicting trait bounds or introduce a delegating helper",
-                    );
-                    self.diagnostics.push(diag);
-                    for a in args {
-                        let _ = self.check_expr(&a.value, None);
-                    }
-                    return Ty::Error;
-                }
-                if let Some((_, mid, _)) = matches.first() {
-                    if let Some(sig) = self.fn_sigs.get(mid).cloned() {
-                        if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
-                            self.check_receiver_mut_exclusivity(base, args, call_span);
-                        } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
-                            self.mark_moved_if_non_copy(base, &resolved);
-                        }
-                        self.require_capabilities(&sig.needs, call_span);
-                        let g_vars: Vec<Ty> = (0..sig.num_generics)
-                            .map(|i| {
-                                type_args
-                                    .get(i)
-                                    .map(|t| self.lower_hir_type(t))
-                                    .unwrap_or_else(|| self.tctx.fresh(InferKind::General))
-                            })
-                            .collect();
-                        self.check_call_against_sig(method, &sig, &g_vars, args, true, call_span);
-                        return subst_ty(&sig.ret, &g_vars);
-                    }
+                    return subst_ty(&sig.ret, &g_vars);
                 }
             }
+            return Ty::Error;
         }
 
         // User-defined inherent and trait methods on structs/enums (including generic containers!).
@@ -4928,6 +5108,98 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn expand_trait_bounds(
+        &self,
+        bounds: &[(Option<DefId>, String, Span)],
+    ) -> Vec<(Option<DefId>, String, Span)> {
+        let mut out = bounds.to_vec();
+        let mut seen: HashSet<DefId> = bounds.iter().filter_map(|(id, _, _)| *id).collect();
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let (tid_opt, _, bound_span) = out[cursor].clone();
+            cursor += 1;
+            let Some(tid) = tid_opt else { continue };
+            let Some(tr) = self.hir.traits.get(&tid) else {
+                continue;
+            };
+            for super_name in &tr.supertraits {
+                if let Some(&sid) = self
+                    .hir
+                    .symbols
+                    .get(super_name)
+                    .filter(|id| self.hir.traits.contains_key(id))
+                {
+                    if seen.insert(sid) {
+                        out.push((Some(sid), super_name.clone(), bound_span));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_type_param_trait_method(
+        &mut self,
+        tp_idx: u32,
+        tp_name: &str,
+        method: &str,
+        method_span: Span,
+        args: &[HirCallArg],
+    ) -> Option<(DefId, DefId)> {
+        let raw_bounds = self
+            .active_type_param_bounds
+            .get(&tp_idx)
+            .cloned()
+            .unwrap_or_default();
+        let bounds = self.expand_trait_bounds(&raw_bounds);
+        let mut matches: Vec<(DefId, String, DefId, Span)> = Vec::new();
+        for (tid_opt, tname, _) in &bounds {
+            if let Some(tid) = tid_opt {
+                if let Some(tr) = self.hir.traits.get(tid) {
+                    for &mid in &tr.methods {
+                        if let Some(mfn) = self.hir.fns.get(&mid) {
+                            if mfn.name == method && !matches.iter().any(|m| m.0 == *tid && m.2 == mid) {
+                                matches.push((*tid, tname.clone(), mid, mfn.span));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches.len() > 1 {
+            let mut diag = Diagnostic::error(format!(
+                "ambiguous method `{method}` on bounded type parameter `{tp_name}`"
+            ))
+            .with_code("E0317")
+            .with_primary(method_span, "multiple trait bounds provide this method");
+            for (_, tname, _, sp) in &matches {
+                diag = diag.with_secondary(*sp, format!("candidate from trait `{tname}`"));
+            }
+            diag = diag.with_help(
+                "separate the conflicting trait bounds or introduce a delegating helper",
+            );
+            self.diagnostics.push(diag);
+            for a in args {
+                let _ = self.check_expr(&a.value, None);
+            }
+            return None;
+        }
+        if let Some(&(tid, _, mid, _)) = matches.first() {
+            return Some((tid, mid));
+        }
+        for a in args {
+            let _ = self.check_expr(&a.value, None);
+        }
+        self.diagnostics.push(
+            Diagnostic::error(format!(
+                "no method `{method}` found for bounded type parameter `{tp_name}`"
+            ))
+            .with_code("E0310")
+            .with_primary(method_span, "method not found in trait bounds"),
+        );
+        None
+    }
+
     fn verify_trait_bounds(
         &mut self,
         callee_name: &str,
@@ -4954,9 +5226,11 @@ impl<'a> Checker<'a> {
                     Ty::TypeParam(tp_idx, _) => self
                         .active_type_param_bounds
                         .get(tp_idx)
-                        .is_some_and(|bounds| bounds.iter().any(|(id, name, _)| {
-                            id == tid_opt && name == trait_name
-                        })),
+                        .is_some_and(|bounds| {
+                            self.expand_trait_bounds(bounds)
+                                .iter()
+                                .any(|(id, name, _)| id == tid_opt && name == trait_name)
+                        }),
                     // NaN means a floating-point key does not define a total order.
                     _ if builtin_ord => matches!(concrete, Ty::Int(_) | Ty::Bool),
                     Ty::Named(target_def, _) => tid_opt.is_some_and(|tid| {
@@ -5746,6 +6020,169 @@ impl<'a> Checker<'a> {
                 res: Resolution::Local(_),
             } if segments.len() == 1
         )
+    }
+
+    fn check_gpu_print_reachability(&mut self) {
+        let gpu_roots: Vec<DefId> = self
+            .hir
+            .fns
+            .iter()
+            .filter(|(_, f)| f.attrs.gpu_stage.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        if gpu_roots.is_empty() {
+            return;
+        }
+        fn scan_block(
+            block: &HirBlock,
+            print_span: &mut Option<Span>,
+            callees: &mut Vec<DefId>,
+        ) {
+            for s in &block.stmts {
+                match &s.kind {
+                    HirStmtKind::Let { init, else_branch, .. } => {
+                        scan_expr(init, print_span, callees);
+                        if let Some(eb) = else_branch {
+                            scan_block(eb, print_span, callees);
+                        }
+                    }
+                    HirStmtKind::Expr { expr, .. } => {
+                        scan_expr(expr, print_span, callees);
+                    }
+                    HirStmtKind::Assign { target, value, .. } => {
+                        scan_expr(target, print_span, callees);
+                        scan_expr(value, print_span, callees);
+                    }
+                    HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+                }
+            }
+            if let Some(t) = &block.tail {
+                scan_expr(t, print_span, callees);
+            }
+        }
+        fn scan_expr(expr: &HirExpr, print_span: &mut Option<Span>, callees: &mut Vec<DefId>) {
+            match &expr.kind {
+                HirExprKind::Call { callee, args, .. } => {
+                    match &callee.kind {
+                        HirExprKind::Path {
+                            res: Resolution::Builtin(BuiltinSym::FnPrint | BuiltinSym::FnPrintln),
+                            ..
+                        } if print_span.is_none() => {
+                            *print_span = Some(expr.span);
+                        }
+                        HirExprKind::Path {
+                            res: Resolution::Def(did),
+                            ..
+                        } => callees.push(*did),
+                        _ => scan_expr(callee, print_span, callees),
+                    }
+                    for a in args {
+                        scan_expr(&a.value, print_span, callees);
+                    }
+                }
+                HirExprKind::MethodCall { base, args, .. } => {
+                    scan_expr(base, print_span, callees);
+                    for a in args {
+                        scan_expr(&a.value, print_span, callees);
+                    }
+                }
+                HirExprKind::Block(b) | HirExprKind::Loop(b) => scan_block(b, print_span, callees),
+                HirExprKind::If { cond, then_branch, else_branch, .. } => {
+                    scan_expr(cond, print_span, callees);
+                    scan_block(then_branch, print_span, callees);
+                    if let Some(e) = else_branch {
+                        scan_expr(e, print_span, callees);
+                    }
+                }
+                HirExprKind::While { cond, body, .. } => {
+                    scan_expr(cond, print_span, callees);
+                    scan_block(body, print_span, callees);
+                }
+                HirExprKind::For { iter, body, .. } => {
+                    scan_expr(iter, print_span, callees);
+                    scan_block(body, print_span, callees);
+                }
+                HirExprKind::Match { scrutinee, arms } => {
+                    scan_expr(scrutinee, print_span, callees);
+                    for a in arms {
+                        if let Some(g) = &a.guard {
+                            scan_expr(g, print_span, callees);
+                        }
+                        scan_expr(&a.body, print_span, callees);
+                    }
+                }
+                HirExprKind::Binary { lhs, rhs, .. } => {
+                    scan_expr(lhs, print_span, callees);
+                    scan_expr(rhs, print_span, callees);
+                }
+                HirExprKind::Unary { expr: e, .. }
+                | HirExprKind::Try(e)
+                | HirExprKind::Field { base: e, .. }
+                | HirExprKind::TypeApply { expr: e, .. }
+                | HirExprKind::Closure { body: e, .. } => scan_expr(e, print_span, callees),
+                HirExprKind::Index { base, index } => {
+                    scan_expr(base, print_span, callees);
+                    scan_expr(index, print_span, callees);
+                }
+                HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+                    for e in es {
+                        scan_expr(e, print_span, callees);
+                    }
+                }
+                HirExprKind::StructLit { fields, rest, .. } => {
+                    for (_, e, _) in fields {
+                        scan_expr(e, print_span, callees);
+                    }
+                    if let Some(r) = rest {
+                        scan_expr(r, print_span, callees);
+                    }
+                }
+                HirExprKind::ArrayRepeat { value, count, .. } => {
+                    scan_expr(value, print_span, callees);
+                    scan_expr(count, print_span, callees);
+                }
+                HirExprKind::MapLit(entries) => {
+                    for (k, v) in entries {
+                        scan_expr(k, print_span, callees);
+                        scan_expr(v, print_span, callees);
+                    }
+                }
+                HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+                    scan_expr(e, print_span, callees);
+                }
+                _ => {}
+            }
+        }
+        for root in gpu_roots {
+            let mut visited = HashSet::new();
+            let mut stack = vec![root];
+            visited.insert(root);
+            while let Some(fid) = stack.pop() {
+                let Some(f) = self.hir.fns.get(&fid) else { continue };
+                let Some(body) = &f.body else { continue };
+                let mut print_span = None;
+                let mut callees = Vec::new();
+                scan_block(body, &mut print_span, &mut callees);
+                if fid != root {
+                    if let Some(sp) = print_span {
+                        let root_name = self.hir.fns.get(&root).map_or("?", |rf| rf.name.as_str());
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "@gpu function `{root_name}` transitively reaches host I/O (`print`/`println`) in `{}`",
+                                f.name
+                            ))
+                            .with_code("E_GPU_EFFECT")
+                            .with_primary(sp, "forbidden host I/O reachable from `@gpu`"),
+                        );
+                    }
+                }
+                for cid in callees {
+                    if visited.insert(cid) {
+                        stack.push(cid);
+                    }
+                }
+            }
+        }
     }
 
     fn check_default_cycles(&mut self) {

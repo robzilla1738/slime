@@ -1048,6 +1048,14 @@ impl<'a> GpuLowerer<'a> {
                     res: Resolution::Builtin(sym),
                 } = &callee.kind
                 {
+                    if matches!(sym, BuiltinSym::FnPrint | BuiltinSym::FnPrintln) {
+                        self.diagnostics.push(
+                            Diagnostic::error("@gpu code cannot perform host I/O (`print`/`println`)")
+                                .with_code("E_GPU_EFFECT")
+                                .with_primary(callee.span, "forbidden host I/O inside `@gpu` function"),
+                        );
+                        return GpuExpr::Literal(GpuLiteral::F32(0.0));
+                    }
                     let gargs: Vec<GpuExpr> =
                         args.iter().map(|a| self.lower_expr(&a.value, ctx)).collect();
                     if let Some((size, scalar)) = builtin_vec_ctor(*sym) {

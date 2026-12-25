@@ -994,6 +994,48 @@ fn verify_stmt(
                 }
             }
         }
+        Statement::Print {
+            format,
+            value,
+            span,
+            ..
+        } => match (format, value) {
+            (crate::ir::PrintFormat::Empty, None) => {}
+            (crate::ir::PrintFormat::Empty, Some(_)) => {
+                diags.push(err("E_TYPE_MISMATCH", "empty print must not carry an operand".to_owned(), *span));
+            }
+            (_, None) => {
+                diags.push(err("E_TYPE_MISMATCH", "print format requires an operand".to_owned(), *span));
+            }
+            (fmt, Some(op)) => match operand_type(module, func, op) {
+                Ok(ty) => {
+                    let ok = match fmt {
+                        crate::ir::PrintFormat::Empty => false,
+                        crate::ir::PrintFormat::Str => {
+                            matches!(&ty, Type::Slice { elem, .. } if **elem == Type::U32)
+                                || matches!(&ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice { elem, .. } if **elem == Type::U32))
+                        }
+                        crate::ir::PrintFormat::String => {
+                            matches!(&ty, Type::Ref { mutable: false, inner } if matches!(inner.as_ref(), Type::Table(_)))
+                                || matches!(&ty, Type::Table(_))
+                        }
+                        crate::ir::PrintFormat::Bool => ty == Type::Bool,
+                        crate::ir::PrintFormat::Signed => matches!(ty, Type::I32 | Type::I64),
+                        crate::ir::PrintFormat::Unsigned => matches!(ty, Type::U32 | Type::U64),
+                        crate::ir::PrintFormat::F32 => ty == Type::F32,
+                        crate::ir::PrintFormat::F64 => ty == Type::F64,
+                    };
+                    if !ok {
+                        diags.push(err(
+                            "E_TYPE_MISMATCH",
+                            format!("print format `{fmt:?}` incompatible with operand type `{ty:?}`"),
+                            *span,
+                        ));
+                    }
+                }
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            },
+        },
         Statement::Drop { place, span } => {
             if let Err(m) = place_type(module, func, place) {
                 diags.push(err("E_BAD_PLACE", m, *span));

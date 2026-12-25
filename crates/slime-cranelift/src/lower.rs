@@ -1358,6 +1358,89 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_check_status(status, *span)?;
                 Ok(false)
             }
+            Statement::Print {
+                format,
+                value,
+                newline,
+                span,
+            } => {
+                use slime_mir::PrintFormat;
+                self.current_span = *span;
+                let nl = self.builder.ins().iconst(types::I32, i64::from(*newline));
+                let call = match format {
+                    PrintFormat::Empty => self.runtime_call(Helper::PrintEmpty, &[self.ctx_ptr])?,
+                    PrintFormat::Str => {
+                        let op = value.as_ref().ok_or("missing print str operand")?;
+                        let (addr, ty) = self.eval_operand_temp(op, *span)?;
+                        let (data_ptr, len, _stride) = match ty {
+                            Type::Slice { elem, .. } => self.validate_slice(addr, &elem, *span)?,
+                            Type::Ref { inner, .. } => match *inner {
+                                Type::Slice { elem, .. } => {
+                                    let inner_ptr = self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, 0);
+                                    self.validate_slice(inner_ptr, &elem, *span)?
+                                }
+                                _ => return Err("expected str slice".into()),
+                            },
+                            _ => return Err("expected str slice".into()),
+                        };
+                        self.runtime_call(Helper::PrintStr, &[self.ctx_ptr, data_ptr, len, nl])?
+                    }
+                    PrintFormat::String => {
+                        let op = value.as_ref().ok_or("missing print String operand")?;
+                        let (addr, ty) = self.eval_operand_temp(op, *span)?;
+                        let th = match ty {
+                            Type::Table(_) => {
+                                self.builder.ins().load(types::I64, MemFlagsData::new(), addr, 0)
+                            }
+                            Type::Ref { .. } => {
+                                let inner_ptr = self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), addr, 0);
+                                self.builder.ins().load(types::I64, MemFlagsData::new(), inner_ptr, 0)
+                            }
+                            _ => return Err("expected String table".into()),
+                        };
+                        self.runtime_call(Helper::PrintString, &[self.ctx_ptr, th, nl])?
+                    }
+                    PrintFormat::Bool => {
+                        let op = value.as_ref().ok_or("missing print bool operand")?;
+                        let (v, _) = self.eval_operand_scalar(op, *span)?;
+                        let flag = self.builder.ins().uextend(types::I32, v);
+                        self.runtime_call(Helper::PrintBool, &[self.ctx_ptr, flag, nl])?
+                    }
+                    PrintFormat::Signed => {
+                        let op = value.as_ref().ok_or("missing print signed operand")?;
+                        let (v, ty) = self.eval_operand_scalar(op, *span)?;
+                        let wide = if ty == Type::I32 {
+                            self.builder.ins().sextend(types::I64, v)
+                        } else {
+                            v
+                        };
+                        self.runtime_call(Helper::PrintSigned, &[self.ctx_ptr, wide, nl])?
+                    }
+                    PrintFormat::Unsigned => {
+                        let op = value.as_ref().ok_or("missing print unsigned operand")?;
+                        let (v, ty) = self.eval_operand_scalar(op, *span)?;
+                        let wide = if ty == Type::U32 {
+                            self.builder.ins().uextend(types::I64, v)
+                        } else {
+                            v
+                        };
+                        self.runtime_call(Helper::PrintUnsigned, &[self.ctx_ptr, wide, nl])?
+                    }
+                    PrintFormat::F32 => {
+                        let op = value.as_ref().ok_or("missing print f32 operand")?;
+                        let (v, _) = self.eval_operand_scalar(op, *span)?;
+                        self.runtime_call(Helper::PrintF32, &[self.ctx_ptr, v, nl])?
+                    }
+                    PrintFormat::F64 => {
+                        let op = value.as_ref().ok_or("missing print f64 operand")?;
+                        let (v, _) = self.eval_operand_scalar(op, *span)?;
+                        self.runtime_call(Helper::PrintF64, &[self.ctx_ptr, v, nl])?
+                    }
+                };
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span)?;
+                Ok(false)
+            }
             Statement::CapabilityCall { cap, method, args, dst, span } => {
                 self.current_span = *span;
                 let cap_gv = self.ro_globals[cap];

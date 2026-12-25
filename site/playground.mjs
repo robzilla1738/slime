@@ -711,6 +711,9 @@ function renderOutputPanel() {
     head.append(el("h3", "card-title", `VM Trap: ${lastRun.trap.code}`));
     head.append(el("span", "status-pill status-err", "Trapped"));
     card.append(head, el("p", "diag-msg", lastRun.trap.message));
+    if (lastRun.stdout) {
+      card.append(el("pre", "code-block", lastRun.stdout));
+    }
     if (lastRun.trap.line) {
       const locBtn = el("button", "btn btn-sm", `Jump to line ${lastRun.trap.line}`);
       locBtn.addEventListener("click", () => jumpToLineCol(lastRun.trap.line, lastRun.trap.col || 1));
@@ -732,6 +735,9 @@ function renderOutputPanel() {
   head.append(el("h3", "card-title", `${lastRun.entry}() -> ${lastRun.value_type}`));
   head.append(el("span", "status-pill status-ok", `${lastRun.elapsedMs} ms`));
   card.append(head, el("p", "value-display", lastRun.value));
+  if (lastRun.stdout) {
+    card.append(el("pre", "code-block", lastRun.stdout));
+  }
 
   const pct = Math.min(100, (lastRun.steps / lastRun.max_steps) * 100);
   const fuel = el("div", "fuel-track");

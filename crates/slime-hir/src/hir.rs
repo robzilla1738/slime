@@ -238,6 +238,10 @@ pub enum BuiltinSym {
     FnReplay,
     /// `load_tape(path)`
     FnLoadTape,
+    /// `print(value)`
+    FnPrint,
+    /// `println()` / `println(value)`
+    FnPrintln,
 }
 
 impl BuiltinSym {
@@ -343,6 +347,8 @@ impl BuiltinSym {
             "simulate" => Self::FnSimulate,
             "replay" => Self::FnReplay,
             "load_tape" => Self::FnLoadTape,
+            "print" => Self::FnPrint,
+            "println" => Self::FnPrintln,
             _ => return None,
         })
     }
@@ -791,6 +797,8 @@ pub struct HirTrait {
     pub name: String,
     /// Generic parameters.
     pub generics: Vec<HirGenericParam>,
+    /// Direct supertrait names (e.g. `trait Sub: Super`).
+    pub supertraits: Vec<String>,
     /// Method `DefId`s declared on this trait.
     pub methods: Vec<DefId>,
     /// Span.

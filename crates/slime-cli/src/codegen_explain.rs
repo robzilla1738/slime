@@ -830,6 +830,9 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
             format!("ColumnsRetainMut({})", mir.functions[callback.index()].name)
         }
         Statement::CapabilityCall { cap, method, .. } => format!("CapabilityCall({cap}.{method})"),
+        Statement::Print { format, newline, .. } => {
+            format!("{}({format:?})", if *newline { "Println" } else { "Print" })
+        }
         Statement::Drop { .. } => "Drop".to_owned(),
         Statement::StorageLive { local, .. } => format!("StorageLive(_{})", local.0),
         Statement::StorageDead { local, .. } => format!("StorageDead(_{})", local.0),

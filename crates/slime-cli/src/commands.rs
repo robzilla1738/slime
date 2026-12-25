@@ -411,7 +411,13 @@ fn format_c_f32(v: f32) -> String {
     }
 }
 
-fn build_native_harness(fn_name: &str, params: &[MirType], ret: &MirType, vals: &[Value]) -> Result<String, String> {
+fn build_native_harness(
+    fn_name: &str,
+    params: &[MirType],
+    ret: &MirType,
+    vals: &[Value],
+    has_print: bool,
+) -> Result<String, String> {
     let ret_c = c_type_for_mir(ret)
         .ok_or_else(|| format!("native CLI harness does not yet print return type `{ret:?}`"))?;
     let mut sig_params = Vec::with_capacity(params.len());
@@ -440,6 +446,7 @@ fn build_native_harness(fn_name: &str, params: &[MirType], ret: &MirType, vals: 
     };
     let call_expr = format!("{fn_name}({})", call_args.join(", "));
     let body = match ret {
+        MirType::Unit if has_print => format!("  {call_expr};\n"),
         MirType::Unit => format!("  {call_expr};\n  puts(\"()\");\n"),
         MirType::Bool => format!("  printf(\"%s\\n\", {call_expr} ? \"true\" : \"false\");\n"),
         MirType::I32 => format!("  printf(\"%d\\n\", (int)({call_expr}));\n"),
@@ -554,12 +561,17 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
     let source = read_source(file)?;
     let mut db = SlimeDb::new();
     let report = db.set_file(file, &source);
-    let diags = db.diagnostics(report.file);
+    let mut diags = db.diagnostics(report.file);
+    if let Some(hir) = db.hir(report.file) {
+        slime_hir::check_unresolved_imports(hir, &mut diags);
+    }
     let has_errors = diags
         .iter()
         .any(|d| d.severity == slime_diagnostics::Severity::Error);
     if json {
-        println!("{}", db.diagnostics_json(report.file));
+        let mut sources = SourceMap::new();
+        sources.add_file(file, source);
+        println!("{}", render_mapped_diags(&sources, &diags, true));
     } else if !diags.is_empty() {
         eprint!("{}", render_diags(file, &source, &diags, false));
     } else {
@@ -636,16 +648,31 @@ pub fn cmd_run(
         vals.push(parse_typed_arg(spec, ty)?);
     }
 
+    let has_print = mir.functions.iter().any(|f| {
+        f.blocks
+            .iter()
+            .any(|b| b.stmts.iter().any(|s| matches!(s, slime_mir::Statement::Print { .. })))
+    });
     let start = Instant::now();
-    let (backend_name, val_str, val_json) = match backend {
+    let (backend_name, val_str, val_json, printed) = match backend {
         RunBackend::Vm => {
             let mut vm = Vm::new(&mir);
             match vm.call_by_name(&target_name, vals) {
-                Ok(v) => ("vm", format_value(&v), value_to_json(&v)),
+                Ok(v) => ("vm", format_value(&v), value_to_json(&v), vm.take_stdout()),
                 Err(VmError::Trap { code, message, .. }) => {
+                    let stdout = vm.take_stdout();
+                    if !json && !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
                     return Err(format!("vm trap {code:?} ({}): {message}", code as u32));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    let stdout = vm.take_stdout();
+                    if !json && !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    return Err(e.to_string());
+                }
             }
         }
         RunBackend::Jit => {
@@ -657,8 +684,16 @@ pub fn cmd_run(
                 jit_opts = jit_opts.with_verify(true);
             }
             let mut session = LiveSession::new(mir, jit_opts).map_err(|e| e.to_string())?;
-            let v = session.call_by_name(&target_name, vals).map_err(|e| e.to_string())?;
-            ("jit", format_value(&v), value_to_json(&v))
+            match session.call_by_name(&target_name, vals) {
+                Ok(v) => ("jit", format_value(&v), value_to_json(&v), session.take_stdout()),
+                Err(e) => {
+                    let stdout = session.take_stdout();
+                    if !json && !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    return Err(e.to_string());
+                }
+            }
         }
         RunBackend::Native => {
             let (entry_sym, ir_owned);
@@ -675,7 +710,7 @@ pub fn cmd_run(
                 entry_sym = target_name.as_str();
                 ir_owned = emitted.llvm_ir;
             }
-            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals)?;
+            let harness = build_native_harness(entry_sym, &param_tys, &ret_ty, &vals, has_print)?;
             let bin = std::env::temp_dir().join(format!(
                 "slime_run_{}_{}",
                 module_stem(file),
@@ -688,6 +723,10 @@ pub fn cmd_run(
             let out = out_res.map_err(|e| format!("failed to execute native binary: {e}"))?;
             if !out.status.success() {
                 let code = out.status.code().unwrap_or(1);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if !json && !stdout.is_empty() {
+                    print!("{stdout}");
+                }
                 if code >= 100 {
                     return Err(format!(
                         "native trap code {} ({:?})",
@@ -700,22 +739,33 @@ pub fn cmd_run(
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let is_json_num = !s.starts_with('+') && s.parse::<f64>().is_ok_and(f64::is_finite);
-            let js = if is_json_num || s == "true" || s == "false" || s == "null" {
-                s.clone()
+            let raw = String::from_utf8_lossy(&out.stdout).into_owned();
+            if has_print && ret_ty == MirType::Unit {
+                ("native", "()".to_owned(), "null".to_owned(), raw)
             } else {
-                format!("\"{}\"", json_escape(&s))
-            };
-            ("native", s, js)
+                let s = raw.trim().to_owned();
+                let is_json_num = !s.starts_with('+') && s.parse::<f64>().is_ok_and(f64::is_finite);
+                let js = if is_json_num || s == "true" || s == "false" || s == "null" {
+                    s.clone()
+                } else {
+                    format!("\"{}\"", json_escape(&s))
+                };
+                ("native", s, js, String::new())
+            }
         }
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if json {
         println!(
-            "{{\"backend\":\"{backend_name}\",\"fn\":\"{}\",\"result\":{val_json},\"elapsed_ms\":{elapsed_ms:.3}}}",
-            json_escape(&target_name)
+            "{{\"backend\":\"{backend_name}\",\"fn\":\"{}\",\"result\":{val_json},\"stdout\":\"{}\",\"elapsed_ms\":{elapsed_ms:.3}}}",
+            json_escape(&target_name),
+            json_escape(&printed)
         );
+    } else if !printed.is_empty() {
+        print!("{printed}");
+        if ret_ty != MirType::Unit {
+            println!("{val_str}");
+        }
     } else {
         println!("{val_str}");
     }
@@ -831,7 +881,12 @@ pub fn cmd_test(
             let msg = match backend {
                 TestBackend::Vm => {
                     let mut vm = Vm::new(&mir);
-                    match vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None) {
+                    let res = vm.call_by_name_with_caps(fn_name, Vec::new(), &mut caps, None);
+                    let stdout = vm.take_stdout();
+                    if !json && !stdout.is_empty() {
+                        print!("{stdout}");
+                    }
+                    match res {
                         Ok(_) => None,
                         Err(VmError::Trap { code, message, span }) => {
                             Some(format_located_trap(&sources, span, code, &message))
@@ -840,13 +895,20 @@ pub fn cmd_test(
                     }
                 }
                 TestBackend::Jit => match LiveSession::new(mir.clone(), jit_opts.clone()) {
-                    Ok(mut session) => match session.call_by_name_with_caps(fn_name, Vec::new(), &mut caps) {
-                        Ok(_) => None,
-                        Err(CraneliftError::Trap { code, message, span }) => {
-                            Some(format_located_trap(&sources, span, code, &message))
+                    Ok(mut session) => {
+                        let res = session.call_by_name_with_caps(fn_name, Vec::new(), &mut caps);
+                        let stdout = session.take_stdout();
+                        if !json && !stdout.is_empty() {
+                            print!("{stdout}");
                         }
-                        Err(e) => Some(e.to_string()),
-                    },
+                        match res {
+                            Ok(_) => None,
+                            Err(CraneliftError::Trap { code, message, span }) => {
+                                Some(format_located_trap(&sources, span, code, &message))
+                            }
+                            Err(e) => Some(e.to_string()),
+                        }
+                    }
                     Err(e) => Some(e.to_string()),
                 },
             };
@@ -1894,9 +1956,16 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 let (ir_for_link, harness) = if let Some(main_fn) = mir.func_by_name("main") {
                     if main_fn.param_count == 0 {
                         let ptys: Vec<MirType> = Vec::new();
+                        let has_print = mir.functions.iter().any(|f| {
+                            f.blocks.iter().any(|b| {
+                                b.stmts
+                                    .iter()
+                                    .any(|s| matches!(s, slime_mir::Statement::Print { .. }))
+                            })
+                        });
                         (
                             rename_llvm_main(&emitted.llvm_ir),
-                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[])?,
+                            build_native_harness("__slime_user_main", &ptys, &main_fn.ret_ty, &[], has_print)?,
                         )
                     } else {
                         (
