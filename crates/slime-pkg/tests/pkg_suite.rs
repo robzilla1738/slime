@@ -769,3 +769,28 @@ fn imported_names_end_ranges_and_fields_keep_their_names() {
     assert_eq!(vm.call_by_name("main", Vec::new()), Ok(Value::U32(5231)));
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn manifest_parses_editions_and_defaults_to_v04() {
+    use slime_pkg::{Edition, Manifest};
+
+    let omitted = Manifest::parse("[package]\nname = \"demo\"\n").expect("omitted edition");
+    assert_eq!(omitted.package.expect("pkg").edition, Edition::V04);
+
+    let v04 = Manifest::parse("[package]\nname = \"demo\"\nedition = \"0.4\"\n").expect("0.4");
+    assert_eq!(v04.package.expect("pkg").edition, Edition::V04);
+
+    let v05 = Manifest::parse("[package]\nname = \"demo\"\nedition = \"0.5\"\n").expect("0.5");
+    assert_eq!(v05.package.expect("pkg").edition, Edition::V05);
+
+    let legacy = Manifest::parse("[package]\nname = \"demo\"\nedition = \"2026\"\n").expect("2026");
+    assert_eq!(legacy.package.expect("pkg").edition, Edition::V04);
+
+    let bad = Manifest::parse("[package]\nname = \"demo\"\nedition = \"0.3\"\n")
+        .expect_err("reject unsupported edition");
+    assert!(bad.contains("0.4") && bad.contains("0.5"), "got {bad}");
+
+    let non_str = Manifest::parse("[package]\nname = \"demo\"\nedition = 5\n")
+        .expect_err("reject non-string edition");
+    assert!(non_str.contains("must be a string"), "got {non_str}");
+}

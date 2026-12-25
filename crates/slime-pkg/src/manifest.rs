@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::toml::{parse_toml, TomlValue};
+pub use slime_syntax::Edition;
 
 /// Compilation target selector used for target-specific dependencies and interfaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,8 +43,8 @@ pub struct PackageMeta {
     pub name: String,
     /// Semantic version string (e.g. `"0.1.0"`).
     pub version: semver::Version,
-    /// Language edition string (defaults to `"2026"`).
-    pub edition: String,
+    /// Language edition (`0.4` or `0.5`; defaults to [`Edition::V04`], accepting legacy `"2026"` as `0.4`).
+    pub edition: Edition,
     /// Platforms enabled by this package, defaulting to native and web.
     pub targets: Vec<TargetKind>,
 }
@@ -155,11 +156,21 @@ impl Manifest {
                     .map_err(|e| format!("invalid package version for `{name}`: {e}"))?,
                 None => semver::Version::new(0, 1, 0),
             };
-            let edition = pkg
-                .get("edition")
-                .and_then(TomlValue::as_str)
-                .unwrap_or("2026")
-                .to_owned();
+            let edition = match pkg.get("edition") {
+                None => Edition::V04,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("package `{name}` edition must be a string"))?;
+                    // Existing v0.4 packages use `"2026"` prior to semver edition numbering.
+                    if raw == "2026" {
+                        Edition::V04
+                    } else {
+                        Edition::parse(raw)
+                            .map_err(|e| format!("invalid edition for package `{name}`: {e}"))?
+                    }
+                }
+            };
             let targets = match pkg.get("targets") {
                 None => vec![TargetKind::Native, TargetKind::Web],
                 Some(value) => {

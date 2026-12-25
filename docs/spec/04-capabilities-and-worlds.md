@@ -8,15 +8,18 @@ Slime keeps side effects explicit through statically specialized capabilities (`
 
 Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `uses { ... }` and bind concrete providers at composition boundaries via `with { ... } { ... }`:
 
-| Capability | Purpose | Typical Headless/Test Provider |
-| :--- | :--- | :--- |
-| `Gpu` | Pipelines, uploads, draw/compute dispatch | `Gpu.Null` / `Gpu.Headless` |
-| `Window` | Surface size, DPI, quit events | `Window.Virtual(w, h)` |
-| `Input` | Keyboard, mouse, gamepad, touch | `Input.Scripted([(tick, ev), ...])` |
-| `Audio` | Real-time audio output | `Audio.Capture` |
-| `Clock` | Monotonic frame/wall deltas | `Clock.Fixed(dt: 1.0 / 60.0)` |
-| `Fs` / `Net` | Scoped file I/O / sockets | `Fs.Memory` / `Net.Mock` |
-| `Random` | Seeded or OS entropy | `Random.Seeded(seed: u64)` |
+| Capability | Checked Built-in Operations | Provider Syntax | Runtime Status (`v0.5-dev`) |
+| :--- | :--- | :--- | :--- |
+| `Gpu` | `draw_instanced`, `dispatch`, `workgroup_barrier`, `storage_barrier` | `Gpu.Null`, `Gpu.Headless` | Active today (`Gpu.Null` in `slime test`/`slime-vm`; barriers in `@gpu(compute)` and `--gpu-oracle`) |
+| `Clock` | `delta_secs() -> f32` | `Clock.Fixed(dt: ...)` | Type-checked in library `uses { Clock }` functions; rejected in `main`/`test` (`E0315`) until T11 host/deterministic providers land |
+| `Input` | `pressed(key)`, `held(key)`, `released(key) -> bool` | `Input.Scripted([(tick, ev), ...])` | Type-checked in library `uses { Input }` functions; rejected in `main`/`test` (`E0315`) until T11 host/deterministic providers land |
+| `Window` | *(none yet — T11)* | `Window.Virtual(w, h)` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+| `Audio` | *(none yet — T11)* | `Audio.Capture` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+| `Fs` | *(none yet — T11)* | `Fs.Memory` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+| `Net` | *(none yet — T11)* | `Net.Mock` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+| `Random` | *(none yet — T11)* | `Random.Seeded(seed: u64)` | Provider syntax reserved; operation calls fail with `E0310` until T11 |
+
+Calling an unknown operation or provider name on any built-in or user-declared capability fails at compile time with **`E0310`**, listing valid operations/providers for that capability and suggesting the nearest match by edit distance. Under `edition = "0.4"` (including manifests without `edition` or with legacy `edition = "2026"`), string literals containing `{ident}` where `ident` resolves to an in-scope local, parameter, or `const` emit warning **`W0101`** ahead of `edition = "0.5"` interpolation.
 
 ```slime
 @copy
