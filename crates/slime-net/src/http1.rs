@@ -1,0 +1,488 @@
+//! Zero-copy-friendly HTTP/1.1 parser/serializer with strict bounds, chunked coding,
+//! keep-alive pooling, deadline enforcement, and linear `Reply` obligation tracking.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Configuration limits protecting HTTP/1.1 endpoints against DoS and runaway buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct Http1Config {
+    /// Maximum number of header lines per message.
+    pub max_headers: usize,
+    /// Maximum total bytes in the request/status line + header block.
+    pub max_header_bytes: usize,
+    /// Maximum payload body size in bytes.
+    pub max_body_bytes: usize,
+    /// Per-request read/write deadline.
+    pub deadline: Duration,
+    /// Maximum idle keep-alive connections retained per pool.
+    pub max_pool_idle: usize,
+}
+
+impl Default for Http1Config {
+    fn default() -> Self {
+        Self {
+            max_headers: 64,
+            max_header_bytes: 16 * 1024,
+            max_body_bytes: 16 * 1024 * 1024,
+            deadline: Duration::from_secs(30),
+            max_pool_idle: 32,
+        }
+    }
+}
+
+/// HTTP/1.1 parsing and framing errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Http1Error {
+    /// Incomplete message — caller should read more bytes.
+    Incomplete,
+    /// Syntax error in request/status line or header field.
+    Malformed(&'static str),
+    /// Header count or header bytes exceeded configured cap.
+    HeaderLimit,
+    /// Body size exceeded configured cap.
+    BodyLimit,
+    /// Deadline expired before operation completed.
+    DeadlineExceeded,
+}
+
+impl fmt::Display for Http1Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => write!(f, "incomplete HTTP/1.1 message"),
+            Self::Malformed(msg) => write!(f, "malformed HTTP/1.1 message: {msg}"),
+            Self::HeaderLimit => write!(f, "HTTP/1.1 header limit exceeded"),
+            Self::BodyLimit => write!(f, "HTTP/1.1 body limit exceeded"),
+            Self::DeadlineExceeded => write!(f, "HTTP/1.1 deadline exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for Http1Error {}
+
+/// Zero-copy borrowed HTTP/1.1 request view referencing the caller's read buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Http1Request<'a> {
+    /// HTTP method (e.g. `GET`, `POST`).
+    pub method: &'a str,
+    /// Request target path/query.
+    pub target: &'a str,
+    /// Protocol version token (`HTTP/1.1` or `HTTP/1.0`).
+    pub version: &'a str,
+    /// Borrowed header pairs `(name, value)`.
+    pub headers: Vec<(&'a str, &'a str)>,
+    /// Decoded or borrowed body bytes.
+    pub body: Vec<u8>,
+    /// True if connection should remain open for keep-alive reuse.
+    pub keep_alive: bool,
+    /// Total bytes consumed from the input buffer.
+    pub consumed: usize,
+}
+
+impl<'a> Http1Request<'a> {
+    /// Case-insensitive header lookup.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    }
+
+    /// Parse one HTTP/1.1 request from `buf` under `cfg` and optional `started_at`.
+    pub fn parse(
+        buf: &'a [u8],
+        cfg: &Http1Config,
+        started_at: Option<Instant>,
+    ) -> Result<Self, Http1Error> {
+        check_deadline(started_at, cfg.deadline)?;
+        let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
+            if buf.len() > cfg.max_header_bytes {
+                return Err(Http1Error::HeaderLimit);
+            }
+            return Err(Http1Error::Incomplete);
+        };
+        if head_end > cfg.max_header_bytes {
+            return Err(Http1Error::HeaderLimit);
+        }
+        let head = std::str::from_utf8(&buf[..head_end])
+            .map_err(|_| Http1Error::Malformed("non-UTF8 header bytes"))?;
+        let mut lines = head.split("\r\n");
+        let req_line = lines.next().ok_or(Http1Error::Malformed("missing request line"))?;
+        let mut parts = req_line.split(' ');
+        let method = parts.next().filter(|s| !s.is_empty()).ok_or(Http1Error::Malformed("bad method"))?;
+        let target = parts.next().filter(|s| !s.is_empty()).ok_or(Http1Error::Malformed("bad target"))?;
+        let version = parts.next().ok_or(Http1Error::Malformed("missing version"))?;
+        if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+            return Err(Http1Error::Malformed("invalid HTTP version"));
+        }
+
+        let mut headers = Vec::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut keep_alive = version == "HTTP/1.1";
+
+        for line in lines {
+            if headers.len() >= cfg.max_headers {
+                return Err(Http1Error::HeaderLimit);
+            }
+            let (name, raw_val) = line
+                .split_once(':')
+                .ok_or(Http1Error::Malformed("header missing ':'"))?;
+            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+                return Err(Http1Error::Malformed("invalid header name"));
+            }
+            let val = raw_val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| Http1Error::Malformed("invalid Content-Length"))?;
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(Http1Error::Malformed("conflicting Content-Length"));
+                }
+                if parsed > cfg.max_body_bytes {
+                    return Err(Http1Error::BodyLimit);
+                }
+                content_length = Some(parsed);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                if val.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(Http1Error::Malformed("unsupported Transfer-Encoding"));
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                if val.eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                } else if val.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
+                }
+            }
+            headers.push((name, val));
+        }
+        if chunked && content_length.is_some() {
+            return Err(Http1Error::Malformed("both Transfer-Encoding and Content-Length"));
+        }
+
+        let body_start = head_end + 4;
+        let (body, consumed) = if chunked {
+            let (decoded, used) = decode_chunked(&buf[body_start..], cfg.max_body_bytes)?;
+            (decoded, body_start + used)
+        } else if let Some(len) = content_length {
+            let end = body_start.checked_add(len).ok_or(Http1Error::BodyLimit)?;
+            if buf.len() < end {
+                return Err(Http1Error::Incomplete);
+            }
+            (buf[body_start..end].to_vec(), end)
+        } else {
+            (Vec::new(), body_start)
+        };
+
+        Ok(Self {
+            method,
+            target,
+            version,
+            headers,
+            body,
+            keep_alive,
+            consumed,
+        })
+    }
+}
+
+/// Owned HTTP/1.1 response ready to serialize to wire bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Http1Response {
+    /// Numeric HTTP status code (e.g. `200`, `404`, `503`).
+    pub status: u16,
+    /// Reason phrase.
+    pub reason: String,
+    /// Header pairs.
+    pub headers: Vec<(String, String)>,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+    /// Emit `Transfer-Encoding: chunked` instead of `Content-Length`.
+    pub chunked: bool,
+    /// Keep connection alive after sending.
+    pub keep_alive: bool,
+}
+
+impl Http1Response {
+    /// Construct a standard response.
+    pub fn new(status: u16, reason: impl Into<String>, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason: reason.into(),
+            headers: Vec::new(),
+            body,
+            chunked: false,
+            keep_alive: true,
+        }
+    }
+
+    /// Encode this response as HTTP/1.1 wire bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut head = String::new();
+        let _ = write!(head, "HTTP/1.1 {} {}\r\n", self.status, self.reason);
+        for (k, v) in &self.headers {
+            let _ = write!(head, "{k}: {v}\r\n");
+        }
+        if self.chunked {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+        } else {
+            let _ = write!(head, "Content-Length: {}\r\n", self.body.len());
+        }
+        if !self.keep_alive {
+            head.push_str("Connection: close\r\n");
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        if self.chunked {
+            out.extend_from_slice(&encode_chunked(&self.body, 16 * 1024));
+        } else {
+            out.extend_from_slice(&self.body);
+        }
+        out
+    }
+
+    /// Parse an HTTP/1.1 response from `buf`.
+    pub fn parse(buf: &[u8], cfg: &Http1Config) -> Result<(Self, usize), Http1Error> {
+        let Some(head_end) = find_subslice(buf, b"\r\n\r\n") else {
+            if buf.len() > cfg.max_header_bytes {
+                return Err(Http1Error::HeaderLimit);
+            }
+            return Err(Http1Error::Incomplete);
+        };
+        if head_end > cfg.max_header_bytes {
+            return Err(Http1Error::HeaderLimit);
+        }
+        let head = std::str::from_utf8(&buf[..head_end])
+            .map_err(|_| Http1Error::Malformed("non-UTF8 status headers"))?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().ok_or(Http1Error::Malformed("missing status line"))?;
+        let mut sp = status_line.splitn(3, ' ');
+        let ver = sp.next().ok_or(Http1Error::Malformed("missing version"))?;
+        if !matches!(ver, "HTTP/1.1" | "HTTP/1.0") {
+            return Err(Http1Error::Malformed("invalid response version"));
+        }
+        let status = sp
+            .next()
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or(Http1Error::Malformed("invalid status code"))?;
+        let reason = sp.next().unwrap_or("").to_string();
+
+        let mut headers = Vec::new();
+        let mut content_length = None;
+        let mut chunked = false;
+        let mut keep_alive = ver == "HTTP/1.1";
+        for line in lines {
+            if headers.len() >= cfg.max_headers {
+                return Err(Http1Error::HeaderLimit);
+            }
+            let (k, v) = line.split_once(':').ok_or(Http1Error::Malformed("header missing ':'"))?;
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                let n = val.parse::<usize>().map_err(|_| Http1Error::Malformed("bad Content-Length"))?;
+                if n > cfg.max_body_bytes {
+                    return Err(Http1Error::BodyLimit);
+                }
+                content_length = Some(n);
+            } else if k.eq_ignore_ascii_case("transfer-encoding") && val.eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else if k.eq_ignore_ascii_case("connection") && val.eq_ignore_ascii_case("close") {
+                keep_alive = false;
+            }
+            headers.push((k.to_string(), val.to_string()));
+        }
+        let body_start = head_end + 4;
+        let (body, consumed) = if chunked {
+            let (b, used) = decode_chunked(&buf[body_start..], cfg.max_body_bytes)?;
+            (b, body_start + used)
+        } else if let Some(n) = content_length {
+            let end = body_start.checked_add(n).ok_or(Http1Error::BodyLimit)?;
+            if buf.len() < end {
+                return Err(Http1Error::Incomplete);
+            }
+            (buf[body_start..end].to_vec(), end)
+        } else {
+            (Vec::new(), body_start)
+        };
+        Ok((
+            Self {
+                status,
+                reason,
+                headers,
+                body,
+                chunked,
+                keep_alive,
+            },
+            consumed,
+        ))
+    }
+}
+
+/// Encode `payload` using RFC 9112 chunked transfer coding with chunks up to `chunk_size`.
+pub fn encode_chunked(payload: &[u8], chunk_size: usize) -> Vec<u8> {
+    let step = chunk_size.max(1);
+    let mut out = Vec::with_capacity(payload.len() + 32);
+    for chunk in payload.chunks(step) {
+        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+/// Decode chunked transfer coding from `input`, returning `(body, bytes_consumed)`.
+pub fn decode_chunked(input: &[u8], max_body_bytes: usize) -> Result<(Vec<u8>, usize), Http1Error> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = find_subslice(&input[pos..], b"\r\n") else {
+            return Err(Http1Error::Incomplete);
+        };
+        let size_line = std::str::from_utf8(&input[pos..pos + crlf])
+            .map_err(|_| Http1Error::Malformed("non-UTF8 chunk size"))?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| Http1Error::Malformed("invalid hex chunk size"))?;
+        pos += crlf + 2;
+        if size == 0 {
+            if input.len() < pos + 2 {
+                return Err(Http1Error::Incomplete);
+            }
+            if &input[pos..pos + 2] != b"\r\n" {
+                return Err(Http1Error::Malformed("missing final CRLF after 0-chunk"));
+            }
+            return Ok((out, pos + 2));
+        }
+        if out.len().checked_add(size).map_or(true, |n| n > max_body_bytes) {
+            return Err(Http1Error::BodyLimit);
+        }
+        let end = pos.checked_add(size).and_then(|v| v.checked_add(2)).ok_or(Http1Error::BodyLimit)?;
+        if input.len() < end {
+            return Err(Http1Error::Incomplete);
+        }
+        out.extend_from_slice(&input[pos..pos + size]);
+        if &input[pos + size..pos + size + 2] != b"\r\n" {
+            return Err(Http1Error::Malformed("chunk missing trailing CRLF"));
+        }
+        pos = end;
+    }
+}
+
+/// Outcome recorded when a linear [`Reply`] obligation is satisfied or cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyStatus {
+    /// Handler called `respond(...)` normally.
+    Responded(u16),
+    /// Task cancellation triggered `abort_on_cancel()` (`503 Service Unavailable`).
+    Aborted503,
+    /// `Reply` was dropped without calling `respond` or `abort_on_cancel` (contract violation).
+    DroppedUnconsumed,
+}
+
+/// Linear response obligation handle enforcing that every HTTP request receives a reply.
+pub struct Reply {
+    consumed: bool,
+    sink: Vec<u8>,
+    violations: Option<Arc<AtomicUsize>>,
+    status: ReplyStatus,
+}
+
+impl Reply {
+    /// Create a new unconsumed `Reply` obligation (optionally tracking leaked drops).
+    pub fn new(violations: Option<Arc<AtomicUsize>>) -> Self {
+        Self {
+            consumed: false,
+            sink: Vec::new(),
+            violations,
+            status: ReplyStatus::DroppedUnconsumed,
+        }
+    }
+
+    /// Consume this `Reply` by encoding `response` into the outbound buffer.
+    pub fn respond(mut self, response: &Http1Response) -> Vec<u8> {
+        self.consumed = true;
+        self.status = ReplyStatus::Responded(response.status);
+        self.sink = response.encode();
+        std::mem::take(&mut self.sink)
+    }
+
+    /// Satisfy the obligation on task cancellation by emitting `503 Service Unavailable`.
+    pub fn abort_on_cancel(mut self) -> Vec<u8> {
+        self.consumed = true;
+        self.status = ReplyStatus::Aborted503;
+        let mut resp = Http1Response::new(503, "Service Unavailable", b"cancelled".to_vec());
+        resp.keep_alive = false;
+        self.sink = resp.encode();
+        std::mem::take(&mut self.sink)
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.consumed {
+            if let Some(v) = &self.violations {
+                v.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Bounded keep-alive connection pool with backpressure tracking.
+#[derive(Clone, Debug)]
+pub struct Http1ConnPool<T> {
+    idle: VecDeque<T>,
+    max_idle: usize,
+}
+
+impl<T> Http1ConnPool<T> {
+    /// Create a pool retaining at most `max_idle` idle connections.
+    pub fn new(max_idle: usize) -> Self {
+        Self {
+            idle: VecDeque::new(),
+            max_idle,
+        }
+    }
+
+    /// Acquire a pooled idle connection, if one is available.
+    pub fn acquire(&mut self) -> Option<T> {
+        self.idle.pop_front()
+    }
+
+    /// Return a healthy keep-alive connection; returns `false` if dropped due to backpressure cap.
+    pub fn release(&mut self, conn: T) -> bool {
+        if self.idle.len() >= self.max_idle {
+            return false;
+        }
+        self.idle.push_back(conn);
+        true
+    }
+
+    /// Current idle connection count.
+    pub fn len(&self) -> usize {
+        self.idle.len()
+    }
+
+    /// True if no idle connections are stored.
+    pub fn is_empty(&self) -> bool {
+        self.idle.is_empty()
+    }
+}
+
+fn check_deadline(started_at: Option<Instant>, deadline: Duration) -> Result<(), Http1Error> {
+    if let Some(t0) = started_at {
+        if t0.elapsed() > deadline {
+            return Err(Http1Error::DeadlineExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
