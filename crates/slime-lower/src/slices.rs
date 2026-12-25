@@ -347,10 +347,11 @@ impl MirLowerCtx<'_> {
                 self.wide_index(bc, x, span)
             });
         let end = end.as_ref().map(|x| self.wide_index(bc, x, span));
-        let is_utf8 = matches!(
-            self.check.expr_types.get(&base.id),
-            Some(Ty::String | Ty::Str)
-        );
+        let base_ty = match self.check.expr_types.get(&base.id) {
+            Some(Ty::View(inner) | Ty::MutView(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let is_utf8 = matches!(base_ty, Some(Ty::String | Ty::Str));
         let dst_local = bc.new_temp(Type::Slice { elem, mutable }, span);
         if is_utf8 {
             bc.func.narrow_views.insert(dst_local, 8);

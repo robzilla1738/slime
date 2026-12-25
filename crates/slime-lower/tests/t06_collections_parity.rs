@@ -64,6 +64,7 @@ fn check_vec_views() -> i32 {
     }
 
     items.swap(0usize, 2usize)
+    items.swap(0usize, 0usize)
     let after_swap = items[0usize].qty * 10 + items[2usize].qty
 
     items.sort_by(|a, b| a.price < b.price)
@@ -148,6 +149,12 @@ fn check_map_views_entry_and_index() -> i32 {
     let e3 = inv.entry("boots").or_insert(Item { name: String.from("Boots"), qty: 2, price: 25 })
     e3.price = 30
 
+    // Explicit `return` inside `or_insert_with` must return from the closure, not this function.
+    let e_ret = inv.entry("ret").or_insert_with(|| {
+        return Item { name: String.from("Ret"), qty: 3, price: 12 }
+    })
+    e_ret.qty += 1
+
     // Bound `let e = map.entry(k)` form.
     let ent = inv.entry("ring")
     let e4 = ent.or_insert(Item { name: String.from("Ring"), qty: 7, price: 15 })
@@ -168,8 +175,8 @@ fn check_map_views_entry_and_index() -> i32 {
         None => -1,
     }
 
-    // 50 + 9 + 54 + 60 + 5 + 30 + 9 + 1 + 17 + 23 = 258
-    v_ok + v_miss + direct + inv["sword"].price + inv["helm"].qty + inv["boots"].price + inv["ring"].qty + lazy_calls + c_copy + counts[2]
+    // 50 + 9 + 54 + 60 + 5 + 30 + 9 + 1 + 17 + 23 + 4 = 262
+    v_ok + v_miss + direct + inv["sword"].price + inv["helm"].qty + inv["boots"].price + inv["ring"].qty + lazy_calls + c_copy + counts[2] + inv["ret"].qty
 }
 
 pub fn check_utf8_slice_and_order() -> i32 {
@@ -243,6 +250,15 @@ pub fn trap_utf8_rev() -> i32 {
     let s = String.from("abc")
     s[2usize..1usize].len().to_i32()
 }
+
+pub fn trap_utf8_view_mid() -> i32 {
+    let mut m: Map<i32, String> = Map.new()
+    m.insert(1, String.from("é"))
+    match m.get(1) {
+        Some(s) => s[0usize..1usize].len().to_i32(),
+        None => -1,
+    }
+}
 "#;
 
 fn check_error_codes(src: &str) -> Vec<String> {
@@ -292,11 +308,11 @@ fn t06_four_backend_parity_and_asan_ubsan() {
         panic!("expected i32");
     };
     assert_eq!(expected_vec, 1610, "vec views checksum");
-    assert_eq!(expected_map, 258, "map views/entry/index checksum");
+    assert_eq!(expected_map, 262, "map views/entry/index checksum");
     assert_eq!(expected_all, expected_vec + expected_map + expected_utf8);
 
     // Traps on VM.
-    for trap_fn in ["trap_missing_key", "trap_utf8_mid", "trap_utf8_rev"] {
+    for trap_fn in ["trap_missing_key", "trap_utf8_mid", "trap_utf8_rev", "trap_utf8_view_mid"] {
         let err = vm.call_by_name(trap_fn, vec![]).expect_err(trap_fn);
         assert!(
             matches!(err, VmError::Trap { code: TrapCode::OutOfBounds, .. }),
@@ -319,7 +335,7 @@ fn t06_four_backend_parity_and_asan_ubsan() {
         session.call_by_name("check_utf8_slice_and_order", vec![]).expect("jit utf8"),
         Value::I32(expected_utf8)
     );
-    for trap_fn in ["trap_missing_key", "trap_utf8_mid", "trap_utf8_rev"] {
+    for trap_fn in ["trap_missing_key", "trap_utf8_mid", "trap_utf8_rev", "trap_utf8_view_mid"] {
         let err = session.call_by_name(trap_fn, vec![]).expect_err(trap_fn);
         assert!(
             err.to_string().contains("OutOfBounds") || format!("{err:?}").contains("OutOfBounds"),
@@ -428,7 +444,7 @@ fn t06_four_backend_parity_and_asan_ubsan() {
             console.error('mismatch', {{ all, utf8 }});
             process.exit(1);
         }}
-        for (const fn of ['trap_missing_key', 'trap_utf8_mid', 'trap_utf8_rev']) {{
+        for (const fn of ['trap_missing_key', 'trap_utf8_mid', 'trap_utf8_rev', 'trap_utf8_view_mid']) {{
             let trapped = false;
             try {{ instance.exports[fn](); }} catch (e) {{ trapped = true; }}
             if (!trapped) {{ console.error('no trap for', fn); process.exit(2); }}
@@ -571,6 +587,17 @@ fn f() -> Option<mut i32> {
 }
 "#,
             "E0409",
+        ),
+        (
+            "bound map entry used twice",
+            r#"
+fn f(mut m: Map<i32, i32>) {
+    let e = m.entry(1)
+    let _a = e.or_insert(10)
+    let _b = e.or_insert(20)
+}
+"#,
+            "E0407",
         ),
     ];
     for (name, src, expected) in cases {

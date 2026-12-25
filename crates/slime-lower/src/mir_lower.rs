@@ -2616,67 +2616,6 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
-                if let Some(row_expr) = self.find_non_copy_vec_index(bc, target) {
-                    if !bc.row_overrides.contains_key(&row_expr.id) {
-                        let rhs_raw = self.lower_expr(bc, value);
-                        let rhs_ty = self.operand_ty(&bc.func, &rhs_raw);
-                        let is_owned_replace =
-                            *op == AssignOp::Assign && !self.module.is_type_copy(&rhs_ty);
-                        let rhs_tmp = bc.new_temp(rhs_ty, span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(rhs_tmp),
-                            rvalue: Rvalue::Use(rhs_raw),
-                            span,
-                        });
-                        let rhs_id = value.id;
-                        let target_op = *op;
-                        self.with_non_copy_row(
-                            bc,
-                            row_expr,
-                            true,
-                            Type::Unit,
-                            &[(rhs_id, Operand::Copy(Place::local(rhs_tmp)), is_owned_replace)],
-                            span,
-                            |this, ibc| {
-                                if let Some(dst_place) = this.place_for_access(ibc, target, true) {
-                                    let rhs_ml = ibc.row_overrides[&rhs_id];
-                                    if is_owned_replace {
-                                        ibc.emit(Statement::Swap {
-                                            a: dst_place,
-                                            b: Place::local(rhs_ml).deref(),
-                                            span,
-                                        });
-                                    } else {
-                                        let rhs_op = Operand::Copy(Place::local(rhs_ml));
-                                        let final_op = match target_op {
-                                            AssignOp::Assign => rhs_op,
-                                            other => {
-                                                let cur_op = Operand::Copy(dst_place.clone());
-                                                let cur_ty = this.place_ty(&ibc.func, &dst_place);
-                                                let rty = this.operand_ty(&ibc.func, &rhs_op);
-                                                let source_ty = this.check.expr_types.get(&target.id);
-                                                let bop = assign_op_to_binop(other, &cur_ty, &rty);
-                                                let rhs_op = if cur_ty.is_vec() && rty == Type::F32 && bop != BinOp::VecScale {
-                                                    vectors::splat(ibc, rhs_op, &cur_ty, span)
-                                                } else {
-                                                    rhs_op
-                                                };
-                                                emit_source_binary(ibc, cur_ty, source_ty, bop, cur_op, rhs_op, span)
-                                            }
-                                        };
-                                        ibc.emit(Statement::Assign {
-                                            place: dst_place,
-                                            rvalue: Rvalue::Use(final_op),
-                                            span,
-                                        });
-                                    }
-                                }
-                                Operand::Const(ConstValue::Unit)
-                            },
-                        );
-                        return;
-                    }
-                }
                 let rhs = self.lower_expr(bc, value);
                 // Freeze a projected source before taking a mutable view of
                 // the destination, e.g. rows[i].x = rows[j].y.
@@ -3392,76 +3331,6 @@ impl<'a> MirLowerCtx<'a> {
                         (Some(Ty::String | Ty::Str), Some(Ty::Str | Ty::String))
                     )
                 {
-                    if let Some(row_expr) = self.find_non_copy_vec_index(bc, lhs) {
-                        if !bc.row_overrides.contains_key(&row_expr.id) {
-                            let mut extras = Vec::new();
-                            if let Some(r_row) = self.find_non_copy_vec_index(bc, rhs) {
-                                if let HirExprKind::Index { base: r_base, index: r_idx } = &r_row.kind {
-                                    if let Some(r_cols_place) = self.place_for_access(bc, r_base, false) {
-                                        let r_cols_ty = self.place_ty(&bc.func, &r_cols_place);
-                                        let ref_ty = Type::Ref {
-                                            mutable: false,
-                                            inner: Box::new(r_cols_ty),
-                                        };
-                                        let ref_tmp = bc.new_temp(ref_ty, span);
-                                        bc.emit(Statement::Assign {
-                                            place: Place::local(ref_tmp),
-                                            rvalue: Rvalue::Borrow {
-                                                mutable: false,
-                                                place: r_cols_place,
-                                            },
-                                            span,
-                                        });
-                                        extras.push((r_base.id, Operand::Copy(Place::local(ref_tmp)), false));
-                                        let ri_op = self.lower_expr(bc, r_idx);
-                                        let ri_ty = self.operand_ty(&bc.func, &ri_op);
-                                        let ri_tmp = bc.new_temp(ri_ty, span);
-                                        bc.emit(Statement::Assign {
-                                            place: Place::local(ri_tmp),
-                                            rvalue: Rvalue::Use(ri_op),
-                                            span,
-                                        });
-                                        extras.push((r_idx.id, Operand::Copy(Place::local(ri_tmp)), false));
-                                    }
-                                }
-                            }
-                            return self.with_non_copy_row(
-                                bc,
-                                row_expr,
-                                false,
-                                Type::Bool,
-                                &extras,
-                                span,
-                                |this, ibc| this.lower_expr_inner(ibc, expr),
-                            );
-                        }
-                    }
-                    if let Some(row_expr) = self.find_non_copy_vec_index(bc, rhs) {
-                        if !bc.row_overrides.contains_key(&row_expr.id) {
-                            let l_view = self.as_view(bc, lhs, false, span);
-                            let l_id = lhs.id;
-                            return self.with_non_copy_row(
-                                bc,
-                                row_expr,
-                                false,
-                                Type::Bool,
-                                &[(l_id, Operand::Copy(l_view), false)],
-                                span,
-                                |this, ibc| {
-                                    let l_ml = ibc.row_overrides[&l_id];
-                                    let r_view = this.as_view(ibc, rhs, false, span);
-                                    this.aggregate_eq(
-                                        ibc,
-                                        Operand::Copy(Place::local(l_ml)),
-                                        Operand::Copy(r_view),
-                                        &text_type(),
-                                        *op == BinaryOp::Eq,
-                                        span,
-                                    )
-                                },
-                            );
-                        }
-                    }
                     let l_view = self.as_view(bc, lhs, false, span);
                     let r_view = self.as_view(bc, rhs, false, span);
                     return self.aggregate_eq(
@@ -3698,25 +3567,6 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                 }
-                if let Some(row_expr) = self.find_non_copy_vec_index(bc, expr) {
-                    if !bc.row_overrides.contains_key(&row_expr.id) {
-                        let out_ty = self
-                            .check
-                            .expr_types
-                            .get(&expr.id)
-                            .map(|t| self.lower_checked_ty(t))
-                            .unwrap_or(Type::Unit);
-                        return self.with_non_copy_row(
-                            bc,
-                            row_expr,
-                            false,
-                            out_ty,
-                            &[],
-                            span,
-                            |this, ibc| this.lower_expr(ibc, expr),
-                        );
-                    }
-                }
                 if let Some(place) = self.lower_place(bc, expr) {
                     return self.read_place_op(&bc.func, place);
                 }
@@ -3752,25 +3602,6 @@ impl<'a> MirLowerCtx<'a> {
                                 index: idx,
                             },
                             span,
-                        );
-                    }
-                }
-                if let Some(row_expr) = self.find_non_copy_vec_index(bc, expr) {
-                    if !bc.row_overrides.contains_key(&row_expr.id) {
-                        let out_ty = self
-                            .check
-                            .expr_types
-                            .get(&expr.id)
-                            .map(|t| self.lower_checked_ty(t))
-                            .unwrap_or(Type::Unit);
-                        return self.with_non_copy_row(
-                            bc,
-                            row_expr,
-                            false,
-                            out_ty,
-                            &[],
-                            span,
-                            |this, ibc| this.lower_expr(ibc, expr),
                         );
                     }
                 }
@@ -5250,19 +5081,6 @@ impl<'a> MirLowerCtx<'a> {
                 BuiltinSym::FnPrint | BuiltinSym::FnPrintln => {
                     let newline = *sym == BuiltinSym::FnPrintln;
                     if let Some(arg) = args.first() {
-                        if let Some(row_expr) = self.find_non_copy_vec_index(bc, &arg.value) {
-                            if !bc.row_overrides.contains_key(&row_expr.id) {
-                                return self.with_non_copy_row(
-                                    bc,
-                                    row_expr,
-                                    false,
-                                    Type::Unit,
-                                    &[],
-                                    span,
-                                    |this, ibc| this.lower_call(ibc, callee, args, call_hir_id, span),
-                                );
-                            }
-                        }
                         let arg_ty = self
                             .check
                             .expr_types
@@ -5688,30 +5506,6 @@ impl<'a> MirLowerCtx<'a> {
         recv_type_args: Option<&[Ty]>,
         span: MirSpan,
     ) -> Operand {
-        if let Some((arg_idx, row_expr)) = args.iter().enumerate().find_map(|(i, a)| {
-            self.find_non_copy_vec_index(bc, &a.value)
-                .filter(|r| !bc.row_overrides.contains_key(&r.id))
-                .map(|r| (i, r))
-        }) {
-            let is_mut = args[arg_idx].mode == ArgMode::Mut;
-            let ret_ty = self
-                .check
-                .expr_types
-                .get(&call_hir_id)
-                .map(|t| self.lower_checked_ty(t))
-                .unwrap_or(Type::Unit);
-            return self.with_non_copy_row(
-                bc,
-                row_expr,
-                is_mut,
-                ret_ty,
-                &[],
-                span,
-                |this, ibc| {
-                    this.lower_known_call_with_recv(ibc, hfn, args, call_hir_id, recv_type_args, span)
-                },
-            );
-        }
         let fid = self.lookup_func(&hfn.def_id);
         let mut call_args = Vec::new();
         let mut window_views = HashMap::new();
@@ -5951,116 +5745,6 @@ impl<'a> MirLowerCtx<'a> {
         call_hir_id: HirId,
         span: MirSpan,
     ) -> Operand {
-        if let Some(row_expr) = self.find_non_copy_vec_index(bc, base) {
-            if !bc.row_overrides.contains_key(&row_expr.id) {
-                let is_mut = matches!(
-                    method,
-                    "push"
-                        | "push_str"
-                        | "pop"
-                        | "clear"
-                        | "reserve"
-                        | "insert"
-                        | "remove"
-                        | "swap_remove"
-                        | "retain_mut"
-                        | "sort_by"
-                        | "fill"
-                        | "copy_from"
-                        | "swap"
-                ) || self.user_method_is_mut(base, method);
-                let out_ty = self
-                    .check
-                    .expr_types
-                    .get(&call_hir_id)
-                    .map(|t| self.lower_checked_ty(t))
-                    .unwrap_or(Type::Unit);
-                let mut extras: Vec<(HirId, Operand, bool)> = Vec::new();
-                let mut wrapped_opts: Vec<(HirId, LocalId, Type)> = Vec::new();
-                for a in args {
-                    if matches!(a.value.kind, HirExprKind::Closure { .. }) {
-                        continue;
-                    }
-                    let op = self.lower_expr(bc, &a.value);
-                    let op_ty = self.operand_ty(&bc.func, &op);
-                    let by_mut = a.mode == ArgMode::Mut;
-                    let needs_opt_move = !by_mut
-                        && matches!(method, "push" | "insert")
-                        && !self.module.is_type_copy(&op_ty);
-                    if needs_opt_move {
-                        let opt_eid = self.ensure_option_enum(op_ty.clone());
-                        let opt_ty = Type::Enum(opt_eid);
-                        let opt_tmp = bc.new_temp(opt_ty.clone(), span);
-                        bc.emit(Statement::Assign {
-                            place: Place::local(opt_tmp),
-                            rvalue: Rvalue::Aggregate {
-                                kind: AggregateKind::Enum {
-                                    enum_id: opt_eid,
-                                    variant: 1,
-                                },
-                                operands: vec![op],
-                            },
-                            span,
-                        });
-                        extras.push((a.value.id, Operand::Copy(Place::local(opt_tmp)), true));
-                        wrapped_opts.push((a.value.id, opt_tmp, op_ty));
-                    } else {
-                        let tmp = bc.new_temp(op_ty.clone(), span);
-                        if let Operand::Copy(p) | Operand::Move(p) = &op {
-                            if let Some(&bits) = bc.func.narrow_views.get(&p.local) {
-                                bc.func.narrow_views.insert(tmp, bits);
-                            }
-                        }
-                        bc.emit(Statement::Assign {
-                            place: Place::local(tmp),
-                            rvalue: Rvalue::Use(op),
-                            span,
-                        });
-                        extras.push((a.value.id, Operand::Copy(Place::local(tmp)), by_mut));
-                    }
-                }
-                return self.with_non_copy_row(
-                    bc,
-                    row_expr,
-                    is_mut,
-                    out_ty,
-                    &extras,
-                    span,
-                    |this, ibc| {
-                        for (aid, _outer_opt, inner_ty) in &wrapped_opts {
-                            let ref_ml = ibc.row_overrides[aid];
-                            let opt_eid = this.ensure_option_enum(inner_ty.clone());
-                            let opt_ty = Type::Enum(opt_eid);
-                            let taken = ibc.new_temp(opt_ty, span);
-                            ibc.emit(Statement::Assign {
-                                place: Place::local(taken),
-                                rvalue: Rvalue::Aggregate {
-                                    kind: AggregateKind::Enum {
-                                        enum_id: opt_eid,
-                                        variant: 0,
-                                    },
-                                    operands: Vec::new(),
-                                },
-                                span,
-                            });
-                            ibc.emit(Statement::Swap {
-                                a: Place::local(ref_ml).deref(),
-                                b: Place::local(taken),
-                                span,
-                            });
-                            let val_ml = ibc.new_temp(inner_ty.clone(), span);
-                            ibc.emit(Statement::Assign {
-                                place: Place::local(val_ml),
-                                rvalue: Rvalue::Use(Operand::Move(Place::local(taken).downcast(1).field(0))),
-                                span,
-                            });
-                            ibc.row_overrides.insert(*aid, val_ml);
-                        }
-                        this.lower_method_call(ibc, base, method, args, call_hir_id, span)
-                    },
-                );
-            }
-        }
         if let Some(value) = self.collection_method(bc, base, method, args, call_hir_id, span) {
             return value;
         }
@@ -7760,33 +7444,6 @@ impl<'a> MirLowerCtx<'a> {
         freeze_copy_caps: bool,
     ) -> (FuncId, Vec<Operand>) {
         self.synthesize_callback_inner(outer_bc, prefix, param_tys, params, ret_ty, body, span, by_refs, freeze_copy_caps)
-    }
-
-    fn user_method_is_mut(&self, base: &HirExpr, method: &str) -> bool {
-        let mut ty = match self.check.expr_types.get(&base.id) {
-            Some(t) => t,
-            None => return false,
-        };
-        while let Ty::View(inner) | Ty::MutView(inner) = ty {
-            ty = inner;
-        }
-        let Ty::Named(def_id, _) = ty else {
-            return false;
-        };
-        let mid = self
-            .hir
-            .inherent_methods
-            .get(&(*def_id, method.to_owned()))
-            .copied()
-            .or_else(|| {
-                self.hir
-                    .all_trait_impl_methods
-                    .get(&(*def_id, method.to_owned()))
-                    .and_then(|c| c.first().map(|x| x.fn_id))
-            });
-        mid.and_then(|id| self.hir.fns.get(&id))
-            .and_then(|f| f.params.first())
-            .is_some_and(|p| p.mode == ParamMode::Mut)
     }
 
     fn reborrow_callback_extras(

@@ -5126,15 +5126,21 @@ impl<'a> Checker<'a> {
         let exp_ret = ret_ann
             .map(|r| self.lower_hir_type(r))
             .or_else(|| exp_fn.map(|(_, r, _)| r));
+        let ret_hint = exp_ret
+            .clone()
+            .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+        let outer_ret = self.cur_ret_ty.replace(ret_hint.clone());
         let outer_loops = std::mem::take(&mut self.loops);
         let body_ty = self.check_expr(body, exp_ret.as_ref());
         self.loops = outer_loops;
+        self.cur_ret_ty = outer_ret;
         self.in_scope_names.truncate(saved_scope);
         let ret_ty = if let Some(ref er) = exp_ret {
             let _ = self.tctx.unify_coerce(&body_ty, er);
             er.clone()
         } else {
-            body_ty
+            let _ = self.tctx.unify_coerce(&body_ty, &ret_hint);
+            ret_hint
         };
         Ty::Fn {
             params: param_tys,

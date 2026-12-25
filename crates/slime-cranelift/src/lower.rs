@@ -1491,10 +1491,19 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (sz, align) = type_size_align_abi(self.module, &ta)
                     .ok_or_else(|| format!("invalid swap layout for {:?}", ta))?;
                 if sz > 0 {
+                    let diff = self.builder.ins().icmp(IntCC::NotEqual, pa, pb);
+                    let swap_bb = self.builder.create_block();
+                    let done_bb = self.builder.create_block();
+                    self.builder.ins().brif(diff, swap_bb, &[], done_bb, &[]);
+                    self.builder.switch_to_block(swap_bb);
+                    self.builder.seal_block(swap_bb);
                     let (_, tmp) = self.temp_slot(sz);
                     self.emit_memcpy(tmp, pa, sz, align, align)?;
                     self.emit_memcpy(pa, pb, sz, align, align)?;
                     self.emit_memcpy(pb, tmp, sz, align, align)?;
+                    self.builder.ins().jump(done_bb, &[]);
+                    self.builder.switch_to_block(done_bb);
+                    self.builder.seal_block(done_bb);
                 }
                 Ok(false)
             }

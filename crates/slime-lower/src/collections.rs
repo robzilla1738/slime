@@ -1042,12 +1042,32 @@ impl MirLowerCtx<'_> {
         map.value_place(self, b, idx, mutable, s)
     }
 
-    fn eval_entry_value(&mut self, b: &mut BodyCtx, method: &str, arg: &HirExpr, s: MirSpan) -> Operand {
+    fn eval_entry_value(
+        &mut self,
+        b: &mut BodyCtx,
+        method: &str,
+        arg: &HirExpr,
+        val_ty: Type,
+        s: MirSpan,
+    ) -> Operand {
         if method == "or_insert" {
             return self.collection_arg(b, arg, s);
         }
         match &arg.kind {
-            HirExprKind::Closure { body, .. } => self.lower_expr(b, body),
+            HirExprKind::Closure { params, body, .. } => {
+                let (fid, extra_args) = self.synthesize_closure_callback(
+                    b,
+                    "entry_init_cb",
+                    Vec::new(),
+                    params,
+                    val_ty,
+                    body,
+                    s,
+                    &[],
+                    false,
+                );
+                self.emit_direct_call(b, fid, extra_args, s)
+            }
             _ => {
                 let callee = self.lower_expr(b, arg);
                 let cty = self.operand_ty(&b.func, &callee);
@@ -1111,7 +1131,14 @@ impl MirLowerCtx<'_> {
         b.jumps(join);
 
         b.cur_block = add;
-        let val = self.eval_entry_value(b, method, val_arg, s);
+        let val_ty = if map.keys.is_some() {
+            map.rows.elem.clone()
+        } else if let Type::Tuple(fs) = &map.rows.elem {
+            fs[1].clone()
+        } else {
+            map.rows.elem.clone()
+        };
+        let val = self.eval_entry_value(b, method, val_arg, val_ty, s);
         if let Some(ref keys) = map.keys {
             let new_key = if let Some(tmp) = owned_key {
                 Operand::move_local(tmp)
@@ -1688,7 +1715,7 @@ impl MirLowerCtx<'_> {
             "insert" | "get" | "get_mut" | "entry" | "contains_key" | "contains" | "remove" | "swap_remove" => {
                 let map = map.expect("map method");
                 if map.is_text_key {
-                    return Some(self.text_index_method(b, &map, &source, method, args, s));
+                    return Some(self.text_index_method(b, &map, at, &source, method, args, s));
                 }
                 let key = self.collection_arg(b, &args[0].value, s);
                 if method == "insert" {
@@ -1797,10 +1824,12 @@ impl MirLowerCtx<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn text_index_method(
         &mut self,
         b: &mut BodyCtx,
         map: &OrderedIndex,
+        map_place: Place,
         source: &Ty,
         method: &str,
         args: &[HirCallArg],
@@ -1888,15 +1917,6 @@ impl MirLowerCtx<'_> {
                 (self.copy_str_to_string(b, &v, s), v)
             };
             let (slot, entry) = map.probe_str(self, b, &view, s);
-            let map_place = if let Some(parent) = map.rows.at.projections.last() {
-                let mut p = map.rows.at.clone();
-                if matches!(parent, Projection::Field(0)) {
-                    p.projections.pop();
-                }
-                p
-            } else {
-                map.rows.at.clone()
-            };
             let map_ty = self.place_ty(&b.func, &map_place);
             let ref_ty = Type::Ref {
                 mutable: true,
@@ -1988,25 +2008,6 @@ impl MirLowerCtx<'_> {
                 val
             }
         })
-    }
-
-    pub(super) fn find_non_copy_vec_index<'a>(&self, _bc: &BodyCtx, _expr: &'a HirExpr) -> Option<&'a HirExpr> {
-        None
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(super) fn with_non_copy_row(
-        &mut self,
-        bc: &mut BodyCtx,
-        row_expr: &HirExpr,
-        mutable: bool,
-        ret_ty: Type,
-        extra_exprs: &[(HirId, Operand, bool /*by_mut_ref*/)],
-        span: MirSpan,
-        body_fn: impl FnOnce(&mut Self, &mut BodyCtx) -> Operand,
-    ) -> Operand {
-        let _ = (bc, row_expr, mutable, ret_ty, extra_exprs, body_fn);
-        self.unsupported_value(span, "unused legacy non-Copy Columns row helper")
     }
 
     fn bind_buffer_elem(

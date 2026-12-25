@@ -194,6 +194,13 @@ impl Checker<'_> {
                 self.type_mismatch(a.span, &want, &got);
             }
         }
+        if matches!(inner_receiver, Ty::MapEntry(..))
+            && matches!(method, "or_insert" | "or_insert_with")
+        {
+            if let Some(entry_local) = self.place_root_local(base) {
+                self.moved_locals.insert(entry_local, span);
+            }
+        }
         if write {
             let root_ok = self.place_root_local(base).filter(|id| {
                 let root_is_mut_view = self
