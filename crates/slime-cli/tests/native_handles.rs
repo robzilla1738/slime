@@ -204,6 +204,8 @@ pub fn bump_u8(mut x: u8) { x += 1u8 }
 @export
 pub fn echo_bool(x: bool) -> bool { x }
 @export
+pub fn flip_bool(mut x: bool) { x = !x }
+@export
 pub fn tail_u8(a: u64, b: u64, c: u64, d: u64, e: u64,
                f: u64, g: u64, h: u64, i: u8, j: u8) -> u32 {
     i.to_u32() + j.to_u32() + a.to_u32() + h.to_u32()
@@ -235,6 +237,9 @@ int main(void) {
     uint8_t narrow = 17;
     bump_u8(&narrow);
     assert(narrow == 18 && echo_bool(1) == 1 && echo_bool(0) == 0);
+    uint8_t flag = 0;
+    flip_bool(&flag);
+    assert(flag == 1);
     assert(tail_u8(3,0,0,0,0,0,0,4,5,6) == 18);
     return 0;
 }
@@ -273,6 +278,27 @@ int main(void) {
         ]));
         run(&mut Command::new(dir.join("client")));
     }
+    fs::write(dir.join("invalid_bool.c"),
+        "#include \"slices.h\"\nint main(int argc, char **argv) { (void)argv; if (argc > 1) { uint8_t bad = 2; flip_bool(&bad); } else { echo_bool(2); } return 0; }\n")
+        .expect("write invalid bool caller");
+    run(Command::new("cc").current_dir(&dir).args([
+        "-std=c11",
+        "-Wall",
+        "-Werror",
+        "invalid_bool.c",
+        "libslices.a",
+        "-o",
+        "invalid_bool",
+    ]));
+    let invalid = Command::new(dir.join("invalid_bool"))
+        .status()
+        .expect("run invalid bool caller");
+    assert_eq!(invalid.code(), Some(13));
+    let invalid_ref = Command::new(dir.join("invalid_bool"))
+        .arg("ref")
+        .status()
+        .expect("run invalid bool reference caller");
+    assert_eq!(invalid_ref.code(), Some(13));
 }
 
 #[test]

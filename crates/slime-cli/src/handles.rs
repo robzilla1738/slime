@@ -274,6 +274,9 @@ fn c_record_entry(
             args.push(format!("&a{i}"));
         } else if let Some(wide) = private_scalar(&p.ty) {
             if let Type::Ref { mutable, .. } = mode {
+                if matches!(p.ty, AbiType::Bool) {
+                    body.push_str(&format!("if (*a{i} > 1) __slime_trap(13); "));
+                }
                 body.push_str(&format!("{wide} wide{i} = *a{i}; "));
                 private.push(format!("{wide} *"));
                 args.push(format!("&wide{i}"));
