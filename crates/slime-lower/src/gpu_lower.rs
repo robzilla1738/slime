@@ -92,6 +92,7 @@ pub fn lower_to_gpu(
         module: GpuModule::new(name),
         struct_map: HashMap::new(),
         func_map: HashMap::new(),
+        storage_func_map: HashMap::new(),
         global_by_param: HashMap::new(),
         diagnostics: Vec::new(),
         next_binding: 0,
@@ -131,6 +132,26 @@ pub fn lower_to_gpu(
         );
         return Err(lower.diagnostics);
     }
+    if let Err(err) = slime_gpu::validate_derivative_uniformity(&lower.module) {
+        let code = err.code().unwrap_or("E_GPU_DIVERGENT_DERIVATIVE");
+        let span = err
+            .span
+            .map(|s| Span::new(slime_diagnostics::FileId(s.file), s.start, s.end))
+            .or_else(|| {
+                hir.fns
+                    .values()
+                    .find(|f| err.context.as_deref() == Some(f.name.as_str()))
+                    .map(|f| f.span)
+            })
+            .unwrap_or(Span::DUMMY);
+        lower.diagnostics.push(
+            Diagnostic::error(err.message)
+                .with_code(code)
+                .with_primary(span, "derivative or implicit-LOD sample executed in non-uniform control flow")
+                .with_help("hoist derivative/sample above the branch or use explicit-LOD sample_level"),
+        );
+        return Err(lower.diagnostics);
+    }
     Ok(lower.module)
 }
 
@@ -140,6 +161,7 @@ struct GpuLowerer<'a> {
     module: GpuModule,
     struct_map: HashMap<DefId, GpuStructId>,
     func_map: HashMap<DefId, GpuFuncId>,
+    storage_func_map: HashMap<(DefId, Vec<(usize, GpuGlobalId)>), GpuFuncId>,
     global_by_param: HashMap<LocalId, GpuGlobalId>,
     diagnostics: Vec<Diagnostic>,
     next_binding: u32,
@@ -229,16 +251,35 @@ impl<'a> GpuLowerer<'a> {
     }
 
     fn ensure_helper(&mut self, def_id: DefId) -> Option<GpuFuncId> {
-        if let Some(&id) = self.func_map.get(&def_id) {
+        self.ensure_helper_specialized(def_id, &[])
+    }
+
+    fn ensure_helper_specialized(
+        &mut self,
+        def_id: DefId,
+        bound_globals: &[(usize, GpuGlobalId)],
+    ) -> Option<GpuFuncId> {
+        if bound_globals.is_empty() {
+            if let Some(&id) = self.func_map.get(&def_id) {
+                return Some(id);
+            }
+        } else if let Some(&id) = self.storage_func_map.get(&(def_id, bound_globals.to_vec())) {
             return Some(id);
         }
         let f = self.hir.fns.get(&def_id)?.clone();
         let mut ctx = FnCtx::new();
         let mut params = Vec::new();
+        let mut saved_globals = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
+            if let Some(&(_, gid)) = bound_globals.iter().find(|&&(pi, _)| pi == i) {
+                let prev = self.global_by_param.insert(p.local, gid);
+                saved_globals.push((p.local, prev));
+                continue;
+            }
             let hty = p.ty.as_ref()?;
             let ty = self.lower_hir_type(hty, p.span)?;
-            ctx.param_index.insert(p.local, i as u32);
+            let idx = params.len() as u32;
+            ctx.param_index.insert(p.local, idx);
             if p.mode == slime_syntax::ast::ParamMode::Mut {
                 ctx.mutable_params.insert(p.local);
             }
@@ -255,9 +296,19 @@ impl<'a> GpuLowerer<'a> {
             .and_then(|r| self.lower_hir_type(r, r.span))
             .unwrap_or(GpuType::Unit);
         let return_tail = ret_ty != GpuType::Unit;
+        let name = if bound_globals.is_empty() {
+            f.name.clone()
+        } else {
+            let suffix = bound_globals
+                .iter()
+                .map(|(pi, gid)| format!("p{pi}g{}", gid.0))
+                .collect::<Vec<_>>()
+                .join("_");
+            format!("{}_{suffix}", f.name)
+        };
         // Reserve function slot first to avoid duplicate lowering (cycles caught by slime-gpu validator).
         let fid = self.module.add_function(GpuFunction {
-            name: f.name.clone(),
+            name,
             params,
             ret: GpuReturn {
                 ty: ret_ty,
@@ -275,11 +326,23 @@ impl<'a> GpuLowerer<'a> {
                 end: f.span.end,
             },
         );
-        self.func_map.insert(def_id, fid);
+        if bound_globals.is_empty() {
+            self.func_map.insert(def_id, fid);
+        } else {
+            self.storage_func_map
+                .insert((def_id, bound_globals.to_vec()), fid);
+        }
 
         if let Some(ref body) = f.body {
             let stmts = self.lower_block_body(body, &mut ctx, return_tail);
             self.module.functions[fid.0 as usize].body = stmts;
+        }
+        for (lid, prev) in saved_globals {
+            if let Some(g) = prev {
+                self.global_by_param.insert(lid, g);
+            } else {
+                self.global_by_param.remove(&lid);
+            }
         }
         Some(fid)
     }
@@ -337,6 +400,21 @@ impl<'a> GpuLowerer<'a> {
                     continue;
                 }
                 let (group, binding) = if let Some(explicit) = p.attrs.binding {
+                    if let Some(conflict) = self
+                        .module
+                        .globals
+                        .iter()
+                        .find(|g| g.group == explicit.0 && g.binding == explicit.1)
+                    {
+                        self.unsupported(
+                            p.span,
+                            &format!(
+                                "explicit @binding({}, {}) collides with resource `{}`",
+                                explicit.0, explicit.1, conflict.name
+                            ),
+                        );
+                        continue;
+                    }
                     explicit
                 } else {
                     while self.reserved_bindings.contains(&(0, self.next_binding))
@@ -1109,8 +1187,32 @@ impl<'a> GpuLowerer<'a> {
                     ..
                 } = &callee.kind
                 {
-                    if let Some(fid) = self.ensure_helper(*def_id) {
-                        for (param, arg) in self.module.functions[fid.0 as usize].params.iter().zip(args) {
+                    let mut bound_globals = Vec::new();
+                    let mut value_args = Vec::with_capacity(args.len());
+                    for (i, arg) in args.iter().enumerate() {
+                        if let HirExprKind::Path {
+                            res: Resolution::Local(lid),
+                            ..
+                        } = &arg.value.kind
+                        {
+                            if let Some(&gid) = self.global_by_param.get(lid) {
+                                bound_globals.push((i, gid));
+                                continue;
+                            }
+                        }
+                        value_args.push(arg);
+                    }
+                    let fid_opt = if bound_globals.is_empty() {
+                        self.ensure_helper(*def_id)
+                    } else {
+                        self.ensure_helper_specialized(*def_id, &bound_globals)
+                    };
+                    if let Some(fid) = fid_opt {
+                        for (param, arg) in self.module.functions[fid.0 as usize]
+                            .params
+                            .iter()
+                            .zip(value_args.iter())
+                        {
                             if param.mutable && !matches!(&arg.value.kind,
                                 HirExprKind::Path { res: Resolution::Local(id), .. }
                                     if ctx.local_index.contains_key(id) || ctx.mutable_params.contains(id)) {
@@ -1118,7 +1220,7 @@ impl<'a> GpuLowerer<'a> {
                             }
                         }
                         let gargs: Vec<GpuExpr> =
-                            args.iter().map(|a| self.lower_expr(&a.value, ctx)).collect();
+                            value_args.iter().map(|a| self.lower_expr(&a.value, ctx)).collect();
                         return GpuExpr::Call {
                             func: fid,
                             args: gargs,
@@ -1289,17 +1391,22 @@ fn map_math_fn(name: &str) -> Option<GpuMathFn> {
         "cos" => GpuMathFn::Cos,
         "tan" => GpuMathFn::Tan,
         "atan2" => GpuMathFn::Atan2,
+        "asin" => GpuMathFn::Asin,
+        "acos" => GpuMathFn::Acos,
         "pow" => GpuMathFn::Pow,
         "exp" => GpuMathFn::Exp,
+        "exp2" => GpuMathFn::Exp2,
         "log" => GpuMathFn::Log,
         "log2" => GpuMathFn::Log2,
         "sqrt" => GpuMathFn::Sqrt,
         "abs" => GpuMathFn::Abs,
+        "sign" => GpuMathFn::Sign,
         "floor" => GpuMathFn::Floor,
         "ceil" => GpuMathFn::Ceil,
         "round" => GpuMathFn::Round,
         "fract" => GpuMathFn::Fract,
         "reflect" => GpuMathFn::Reflect,
+        "refract" => GpuMathFn::Refract,
         "dpdx" => GpuMathFn::Dpdx,
         "dpdy" => GpuMathFn::Dpdy,
         "fwidth" => GpuMathFn::Fwidth,
