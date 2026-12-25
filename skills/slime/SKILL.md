@@ -313,7 +313,11 @@ Import with `use std.<module>.*` or `use std.<module>.{...}` (run `slime explain
   - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--json]`
   - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
 - **MCP server (stdio JSON-RPC 2.0, NDJSON or Content-Length):**
-  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`.
+  - `slime mcp` — tools: `slime_check`, `slime_fix`, `slime_context`, `slime_explain`, `slime_guide`, `slime_fmt`, `slime_query`, `slime_prove`, `slime_keep`, `slime_gpu_cost`, `slime_audit`.
+- **v0.5 time-travel, GPU cost, FFI & package trust:**
+  - `slime open|query|dap|prove|keep <file.slimerun>` (3-tier recording: `--save-run [PATH]` / `--no-record` on `run`/`test`; `--record` opt-in on `build --release`)
+  - `slime gpu cost <file|pkg> [--json]`, `slime bind <header.h> --out DIR [--json]`, `slime audit [<file|pkg>] [--json]`
+  - `slime add <source> [--path DIR] [--rev REV|--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]`, `slime publish [<pkg>] --dry-run [--baseline OLD] [--json]`
 - **Inspect & upgrade:**
   - `slime query <file> <diagnostics|hover|definition|symbols|completions|references|stats> [--offset N]`
   - `slime query <file|pkg> explain-allocation [--fn NAME]`

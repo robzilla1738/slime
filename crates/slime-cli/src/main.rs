@@ -19,6 +19,7 @@ mod replay;
 mod specializations;
 mod templates;
 mod upgrade;
+mod v05_cli;
 
 use args::{parse_args, Command, HELP_TEXT};
 
@@ -99,8 +100,19 @@ fn main() {
             args,
             backend,
             jit_verify,
+            save_run,
+            no_record,
             json,
-        } => commands::cmd_run(&file, func.as_deref(), &args, backend, jit_verify, json),
+        } => commands::cmd_run(
+            &file,
+            func.as_deref(),
+            &args,
+            backend,
+            jit_verify,
+            save_run.as_deref(),
+            no_record,
+            json,
+        ),
         Command::Test {
             file,
             filter,
@@ -111,6 +123,8 @@ fn main() {
             seed,
             locked,
             offline,
+            save_run,
+            no_record,
             json,
         } => commands::cmd_test(
             &file,
@@ -122,6 +136,8 @@ fn main() {
             seed,
             locked,
             offline,
+            save_run.as_deref(),
+            no_record,
             json,
         ),
         Command::Build {
@@ -130,6 +146,7 @@ fn main() {
             lib,
             window,
             release,
+            record,
             opt,
             target_cpu,
             simd128,
@@ -153,6 +170,7 @@ fn main() {
             lib,
             window,
             release,
+            record,
             opt,
             target_cpu,
             simd128,
@@ -303,6 +321,68 @@ fn main() {
             observe: observe.as_deref(),
         }),
         Command::Lsp => commands::cmd_lsp(),
+        Command::GpuCost { target, json } => v05_cli::cmd_gpu_cost(&target, json),
+        Command::Bind {
+            header,
+            out_dir,
+            name,
+            lib,
+            json,
+        } => v05_cli::cmd_bind(&header, &out_dir, name.as_deref(), lib.as_deref(), json),
+        Command::Audit { target, json } => v05_cli::cmd_audit(target.as_deref(), json),
+        Command::Add {
+            source,
+            client_path,
+            rev,
+            registry,
+            pubkey,
+            caps,
+            allow_trusted,
+            json,
+        } => v05_cli::cmd_add(
+            &source,
+            &client_path,
+            rev.as_deref(),
+            registry.as_deref(),
+            pubkey.as_deref(),
+            &caps,
+            allow_trusted,
+            json,
+        ),
+        Command::Publish {
+            pkg_path,
+            dry_run,
+            baseline,
+            json,
+        } => v05_cli::cmd_publish(&pkg_path, dry_run, baseline.as_deref(), json),
+        Command::Open { path, json } => v05_cli::cmd_open(&path, json),
+        Command::QuerySlimerun {
+            path,
+            kind,
+            at,
+            target,
+            json,
+        } => v05_cli::cmd_query_slimerun(
+            &path,
+            &kind,
+            at.as_deref(),
+            target.as_deref(),
+            json,
+        ),
+        Command::Dap { path } => v05_cli::cmd_dap(path.as_deref()),
+        Command::Prove {
+            path,
+            source,
+            continue_sim,
+            sims,
+            json,
+        } => v05_cli::cmd_prove(&path, source.as_deref(), continue_sim, sims, json),
+        Command::KeepSlimerun {
+            path,
+            name,
+            out,
+            json,
+        } => v05_cli::cmd_keep_slimerun(&path, &name, out.as_deref(), json),
     };
 
     match res {
