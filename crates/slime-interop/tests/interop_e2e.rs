@@ -126,6 +126,28 @@ fn abi_layout_and_validation_rules() {
 }
 
 #[test]
+fn c_header_rejects_names_reserved_in_c_or_cpp() {
+    let mut module = web_physics_lib_module();
+    let original = module.functions[0].export_symbol.clone();
+    module.functions[0].export_symbol = "double".into();
+    assert!(matches!(
+        emit_c_header(&module, &CEmitOptions::default()),
+        Err(AbiError::InvalidIdent { kind: "C/C++ reserved export symbol", name }) if name == "double"
+    ));
+    module.functions[0].export_symbol = "slime_double".into();
+    assert!(emit_c_header(&module, &CEmitOptions::default()).is_ok());
+    module.functions[0].export_symbol = original;
+    let field = module.structs[0].fields[0].name.clone();
+    module.structs[0].fields[0].name = "class".into();
+    assert!(matches!(
+        emit_c_header(&module, &CEmitOptions::default()),
+        Err(AbiError::InvalidIdent { kind: "C/C++ reserved field", name }) if name == "class"
+    ));
+    module.structs[0].fields[0].name = field;
+    assert!(emit_c_header(&module, &CEmitOptions::default()).is_ok());
+}
+
+#[test]
 fn c11_and_cpp17_generated_header_compiles_and_runs_strictly() {
     let tmp = TempDir::new("c_abi");
     let m = web_physics_lib_module();

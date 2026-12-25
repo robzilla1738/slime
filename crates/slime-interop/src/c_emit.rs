@@ -66,6 +66,7 @@ fn emit_header(
     handles: &[(usize, usize)],
 ) -> Result<String, AbiError> {
     module.validate()?;
+    validate_c_names(module)?;
     let layouts = &LayoutContext { module, handles };
     let native_records = !handles.is_empty();
 
@@ -321,6 +322,68 @@ fn emit_header(
     let _ = writeln!(out, "#endif /* {guard} */");
 
     Ok(out)
+}
+
+fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
+    let check = |kind, name: &str| {
+        if c_reserved(name) {
+            Err(AbiError::InvalidIdent {
+                kind,
+                name: name.to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    for record in &module.structs {
+        check("C/C++ reserved type", &record.name)?;
+        for field in &record.fields {
+            check("C/C++ reserved field", &field.name)?;
+        }
+    }
+    for enumeration in &module.enums {
+        check("C/C++ reserved enum", &enumeration.name)?;
+        for variant in &enumeration.variants {
+            check("C/C++ reserved variant", &variant.name)?;
+        }
+    }
+    for handle in &module.handles {
+        check("C/C++ reserved handle", &handle.name)?;
+        check("C/C++ reserved destructor", &handle.destroy_symbol)?;
+    }
+    for function in &module.functions {
+        check("C/C++ reserved export symbol", &function.export_symbol)?;
+        for parameter in &function.params {
+            check("C/C++ reserved parameter", &parameter.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn c_reserved(name: &str) -> bool {
+    // Include C11 and C++17 spellings because the same header serves both.
+    const WORDS: &[&str] = &[
+        "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
+        "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand",
+        "bitor", "bool", "break", "case", "catch", "char", "char16_t",
+        "char32_t", "class", "compl", "const", "constexpr", "const_cast",
+        "continue", "decltype", "default", "delete", "do", "double",
+        "dynamic_cast", "else", "enum", "explicit", "export", "extern",
+        "false", "float", "for", "friend", "goto", "if", "inline", "int",
+        "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected",
+        "public", "register", "reinterpret_cast", "return", "short",
+        "signed", "sizeof", "static", "static_assert", "static_cast",
+        "struct", "switch", "template", "this", "thread_local", "throw",
+        "true", "try", "typedef", "typeid", "typename", "union",
+        "unsigned", "using", "virtual", "void", "volatile", "wchar_t",
+        "while", "xor", "xor_eq",
+    ];
+    WORDS.contains(&name)
+        || name.starts_with("__")
+        || name.as_bytes().get(0) == Some(&b'_')
+            && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase)
 }
 
 fn emit_core_runtime_defs(out: &mut String) {
