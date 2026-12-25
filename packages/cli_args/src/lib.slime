@@ -1,0 +1,63 @@
+//! Zero-copy `--flag` / `--key=val` / positional CLI argument parser with typo distance.
+use text_fuzzy.levenshtein32
+
+@copy
+pub enum ArgKind {
+    Flag,
+    KeyValue,
+    Positional,
+    ShortFlag,
+    Terminator,
+}
+
+@no_alloc
+pub fn classify_arg(tok: [u8]) -> ArgKind {
+    if tok.len() == 2usize && tok[0] == 45u8 && tok[1] == 45u8 {
+        return .Terminator
+    }
+    if tok.len() > 2usize && tok[0] == 45u8 && tok[1] == 45u8 {
+        for i in 2usize..tok.len() {
+            if tok[i] == 61u8 { return .KeyValue }
+        }
+        return .Flag
+    }
+    if tok.len() >= 2usize && tok[0] == 45u8 {
+        return .ShortFlag
+    }
+    .Positional
+}
+
+@no_alloc
+pub fn split_long_kv(tok: [u8]) -> Option<([u8], [u8])> {
+    if tok.len() <= 2usize || tok[0] != 45u8 || tok[1] != 45u8 {
+        return None
+    }
+    for i in 2usize..tok.len() {
+        if tok[i] == 61u8 {
+            return Some((tok[2usize..i], tok[i + 1usize..tok.len()]))
+        }
+    }
+    None
+}
+
+@no_alloc
+pub fn pick_flag(use_alt: bool, primary: str, alt: str) -> str from primary, alt {
+    if use_alt { alt } else { primary }
+}
+
+@no_alloc
+pub fn flag_distance(given: [u8], known: [u8]) -> usize {
+    levenshtein32(given, known)
+}
+
+test "cli_args classifies flags and splits --key=val views" {
+    let kv = [45u8, 45u8, 111u8, 117u8, 116u8, 61u8, 97u8] // "--out=a"
+    assert classify_arg(kv) == .KeyValue
+    let Some((k, v)) = split_long_kv(kv) else { assert false; return }
+    assert k.len() == 3usize && v.len() == 1usize && v[0] == 97u8
+    assert classify_arg([45u8, 45u8]) == .Terminator
+    assert classify_arg([45u8, 118u8]) == .ShortFlag
+    assert classify_arg([102u8, 111u8, 111u8]) == .Positional
+    assert flag_distance([111u8, 117u8, 112u8], [111u8, 117u8, 116u8]) == 1usize
+    assert pick_flag(false, "--json", "--text").len() == 6usize
+}

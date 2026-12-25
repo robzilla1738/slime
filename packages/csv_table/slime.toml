@@ -1,0 +1,10 @@
+[package]
+name = "csv_table"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+crc_hash = { path = "../crc_hash", capabilities = [] }

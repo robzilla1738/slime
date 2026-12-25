@@ -1,0 +1,91 @@
+//! Pure `@copy` 3D ray, sphere, AABB, and plane signed-distance intersection helpers.
+
+@copy
+pub struct Ray3 {
+    pub origin: vec3,
+    pub dir: vec3,
+}
+
+@copy
+pub struct Aabb3 {
+    pub min_p: vec3,
+    pub max_p: vec3,
+}
+
+@no_alloc
+fn dot3(a: vec3, b: vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@no_alloc
+pub fn ray_sphere(ray: Ray3, center: vec3, radius: f32) -> Option<f32> {
+    let oc = ray.origin - center
+    let a = dot3(ray.dir, ray.dir)
+    if a <= 0.000001f32 { return None }
+    let b = dot3(oc, ray.dir)
+    let c = dot3(oc, oc) - radius * radius
+    let disc = b * b - a * c
+    if disc < 0.0f32 { return None }
+    let s = sqrt(disc)
+    let t0 = (-b - s) / a
+    if t0 >= 0.0f32 { return Some(t0) }
+    let t1 = (-b + s) / a
+    if t1 >= 0.0f32 { return Some(t1) }
+    None
+}
+
+@no_alloc
+fn slab_axis(origin: f32, dir: f32, bmin: f32, bmax: f32) -> Option<(f32, f32)> {
+    if abs(dir) < 0.000001f32 {
+        if origin < bmin || origin > bmax { return None }
+        return Some((-1000000000.0f32, 1000000000.0f32))
+    }
+    let inv = 1.0f32 / dir
+    let t0 = (bmin - origin) * inv
+    let t1 = (bmax - origin) * inv
+    if t0 <= t1 { Some((t0, t1)) } else { Some((t1, t0)) }
+}
+
+@no_alloc
+pub fn ray_aabb(ray: Ray3, box3: Aabb3) -> Option<f32> {
+    let Some((tx0, tx1)) = slab_axis(ray.origin.x, ray.dir.x, box3.min_p.x, box3.max_p.x) else { return None }
+    let Some((ty0, ty1)) = slab_axis(ray.origin.y, ray.dir.y, box3.min_p.y, box3.max_p.y) else { return None }
+    let Some((tz0, tz1)) = slab_axis(ray.origin.z, ray.dir.z, box3.min_p.z, box3.max_p.z) else { return None }
+    let mut tmin = if tx0 > ty0 { tx0 } else { ty0 }
+    if tz0 > tmin { tmin = tz0 }
+    let mut tmax = if tx1 < ty1 { tx1 } else { ty1 }
+    if tz1 < tmax { tmax = tz1 }
+    if tmax >= 0.0f32 && tmax >= tmin {
+        Some(if tmin >= 0.0f32 { tmin } else { tmax })
+    } else {
+        None
+    }
+}
+
+@no_alloc
+pub fn plane_signed_dist(normal: vec3, d: f32, p: vec3) -> f32 {
+    dot3(normal, p) + d
+}
+
+@no_alloc
+pub fn aabb_outside_plane(normal: vec3, d: f32, box3: Aabb3) -> bool {
+    let px = if normal.x >= 0.0f32 { box3.max_p.x } else { box3.min_p.x }
+    let py = if normal.y >= 0.0f32 { box3.max_p.y } else { box3.min_p.y }
+    let pz = if normal.z >= 0.0f32 { box3.max_p.z } else { box3.min_p.z }
+    plane_signed_dist(normal, d, vec3(px, py, pz)) < 0.0f32
+}
+
+test "ray sphere and aabb intersections hit and miss accurately" {
+    let ray = Ray3 { origin: vec3(0.0f32, 0.0f32, -5.0f32), dir: vec3(0.0f32, 0.0f32, 1.0f32) }
+    let Some(ts) = ray_sphere(ray, vec3(0.0f32, 0.0f32, 0.0f32), 2.0f32) else { assert false; return }
+    assert abs(ts - 3.0f32) < 0.001f32
+    let box3 = Aabb3 { min_p: vec3(-1.0f32, -1.0f32, -1.0f32), max_p: vec3(1.0f32, 1.0f32, 1.0f32) }
+    let Some(tb) = ray_aabb(ray, box3) else { assert false; return }
+    assert abs(tb - 4.0f32) < 0.001f32
+    let miss = Ray3 { origin: vec3(5.0f32, 5.0f32, -5.0f32), dir: vec3(0.0f32, 0.0f32, 1.0f32) }
+    match ray_aabb(miss, box3) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+    assert aabb_outside_plane(vec3(1.0f32, 0.0f32, 0.0f32), -2.0f32, box3)
+}
