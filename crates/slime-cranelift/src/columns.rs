@@ -488,23 +488,9 @@ fn marshal_removed(
         )
     });
     match marshalled {
-        Some(Ok(())) => {
-            host.next_table_handle = next_id;
-            for (nid, nt, nt_ty) in new_tables {
-                if is_buffer(&module, nt.table_id) {
-                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
-                        host.buffers.insert(nid, b);
-                    }
-                } else {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                }
-            }
-            host.next_columns_handle = next_col_id;
-            for (cid, nc, n_et) in new_cols {
-                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-            }
-            ok()
-        }
+        Some(Ok(())) => host
+            .commit_nested_handles(next_id, new_tables, next_col_id, new_cols)
+            .map_or_else(err_code, |()| ok()),
         Some(Err(code)) => err_code(code),
         None => err_code(TrapCode::Panic),
     }

@@ -607,4 +607,92 @@ fn esc(mut x: i32) -> fn() -> i32 {
 "#,
     );
     assert!(codes.iter().any(|c| c == "E0409"), "expected E0409, got {codes:?}");
+
+    // 10. `sort_by` on non-Copy elements rejected (E0401).
+    let codes = check_error_codes(
+        r#"
+fn bad_arr() {
+    let mut xs = [String.from("b"), String.from("a")]
+    xs.sort_by(|a, b| a.len() < b.len())
+}
+fn bad_vec() {
+    let mut v: Vec<String> = Vec.new()
+    v.sort_by(|a, b| a.len() < b.len())
+}
+"#,
+    );
+    assert!(
+        codes.iter().filter(|c| *c == "E0401").count() >= 2,
+        "expected >=2 E0401 for non-Copy sort_by, got {codes:?}"
+    );
+
+    // 11. Escaping closures through branches, match, wrappers, and locals rejected (E0409).
+    let esc_cases = [
+        r#"
+fn esc_if(c: bool, mut x: i32) -> fn() -> i32 {
+    if c { || { x += 1; x } } else { || 0 }
+}
+"#,
+        r#"
+fn esc_match(k: i32, mut x: i32) -> fn() -> i32 {
+    match k {
+        0 => || { x += 1; x },
+        _ => || 0,
+    }
+}
+"#,
+        r#"
+fn esc_some(mut x: i32) -> Option<fn() -> i32> {
+    Some(|| { x += 1; x })
+}
+"#,
+        r#"
+fn esc_tuple(mut x: i32) -> (fn() -> i32, i32) {
+    (|| { x += 1; x }, 0)
+}
+"#,
+        r#"
+struct Wrap { f: fn() -> i32 }
+fn esc_struct(mut x: i32) -> Wrap {
+    Wrap { f: || { x += 1; x } }
+}
+"#,
+        r#"
+fn esc_local(mut x: i32) -> fn() -> i32 {
+    let f = || { x += 1; x }
+    f
+}
+"#,
+        r#"
+fn esc_return_local() -> fn() -> i32 {
+    let mut x = 0
+    let f = || { x += 1; x }
+    return f
+}
+"#,
+    ];
+    for (idx, case) in esc_cases.iter().enumerate() {
+        let codes = check_error_codes(case);
+        assert!(
+            codes.iter().any(|c| c == "E0409"),
+            "case {idx}: expected E0409, got {codes:?}\n{case}"
+        );
+    }
+
+    // 12. Non-escaping local closure and scalar projection from tuple containing closure stay allowed.
+    let ok_codes = check_error_codes(
+        r#"
+fn ok_local() -> i32 {
+    let mut x = 0
+    let f = || { x += 1; x }
+    f()
+}
+fn ok_tuple_scalar() -> i32 {
+    let mut x = 0
+    let t = (|| { x += 1; x }, 42)
+    t.1
+}
+"#,
+    );
+    assert!(ok_codes.is_empty(), "expected no errors, got {ok_codes:?}");
 }

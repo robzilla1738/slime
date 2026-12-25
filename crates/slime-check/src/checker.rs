@@ -765,6 +765,8 @@ struct Checker<'a> {
     moved_locals: HashMap<LocalId, Span>,
     /// Borrowed slice/view locals tracked back to their owner for refill/escape checks.
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
+    /// Locals bound to (or wrapping) closures that capture outer state.
+    escaping_closure_locals: HashMap<LocalId, Vec<(LocalId, Span)>>,
     split_scrutinee: Option<HirId>,
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
@@ -797,6 +799,7 @@ impl<'a> Checker<'a> {
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
+            escaping_closure_locals: HashMap::new(),
             split_scrutinee: None,
             split_owners: Vec::new(),
             shared_slices: HashSet::new(),
@@ -1316,10 +1319,12 @@ impl<'a> Checker<'a> {
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
+        self.escaping_closure_locals.clear();
         let _ = self.check_block(&t.body, None);
         self.in_test = false;
         self.active_caps.clear();
         self.borrowed_views.clear();
+        self.escaping_closure_locals.clear();
     }
 
     fn check_fn(&mut self, f: &HirFn) {
@@ -1371,6 +1376,7 @@ impl<'a> Checker<'a> {
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
+        self.escaping_closure_locals.clear();
 
         let saved_moved = self.moved_locals.clone();
         let saved_views = self.borrowed_views.clone();
@@ -1452,6 +1458,7 @@ impl<'a> Checker<'a> {
         self.active_mut_iters.clear();
         self.moved_locals.clear();
         self.borrowed_views.clear();
+        self.escaping_closure_locals.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -1527,6 +1534,7 @@ impl<'a> Checker<'a> {
                         self.record_borrowed_view_pattern(pattern, &owners, col_fields.as_deref());
                     }
                 }
+                self.record_escaping_closure_let(pattern, init);
             }
             HirStmtKind::Assign { target, op, value } => {
                 // Reject assigning to duplicate swizzle lanes (`p.xx = ...`).
@@ -3502,6 +3510,22 @@ impl<'a> Checker<'a> {
                         .with_primary(base.span, "read-only view"),
                 );
             }
+            let elem_ty = match &resolved {
+                Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem) => {
+                    self.tctx.zonk(elem, true)
+                }
+                _ => unreachable!(),
+            };
+            if !matches!(elem_ty, Ty::Infer(_) | Ty::TypeParam(..)) && !elem_ty.is_copy(self.hir) {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot sort non-Copy elements with `sort_by`")
+                        .with_code("E0401")
+                        .with_primary(
+                            base.span,
+                            "elements must be Copy to sort in place with `sort_by`",
+                        ),
+                );
+            }
         }
 
         // Built-in instance methods.
@@ -5087,20 +5111,10 @@ impl<'a> Checker<'a> {
             self.diagnostics.push(Diagnostic::error("a nested borrowed view cannot escape this function")
                 .with_code("E0409").with_primary(expr.span, "returning a value containing borrowed storage")
                 .with_help("return owned elements or write to a caller-provided buffer"));
-        } else if let HirExprKind::Closure { params, body, .. } = &expr.kind {
-            let mut bound = HashSet::new();
-            for (_, pat, _) in params {
-                collect_pat_locals(pat, &mut bound);
-            }
+        } else if ty_may_contain_fn(&self.tctx.zonk(ret_ty, false)) {
             let mut caps = Vec::new();
-            collect_expr_free_locals(body, &bound, &mut caps);
-            let mut mut_caps = Vec::new();
-            collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
-            if let Some(&(cap_lid, cap_span)) = caps
-                .iter()
-                .find(|(lid, _)| !self.current_fn_params.contains(lid))
-                .or_else(|| mut_caps.first())
-            {
+            self.collect_escaping_closure_caps(expr, &mut caps);
+            if let Some(&(cap_lid, cap_span)) = caps.first() {
                 let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
                 self.diagnostics.push(
                     Diagnostic::error(format!(
@@ -5112,6 +5126,123 @@ impl<'a> Checker<'a> {
                     .with_help("return an owned struct holding the required state instead of a capturing closure"),
                 );
             }
+        }
+    }
+
+    fn record_escaping_closure_let(&mut self, pattern: &HirPattern, init: &HirExpr) {
+        if let (HirPatternKind::Tuple(ps), HirExprKind::Tuple(es)) = (&pattern.kind, &init.kind) {
+            if ps.len() == es.len() {
+                for (p, e) in ps.iter().zip(es.iter()) {
+                    self.record_escaping_closure_let(p, e);
+                }
+                return;
+            }
+        }
+        let mut caps = Vec::new();
+        self.collect_escaping_closure_caps(init, &mut caps);
+        if caps.is_empty() {
+            return;
+        }
+        let mut bound = HashSet::new();
+        collect_pat_locals(pattern, &mut bound);
+        for lid in bound {
+            let may_hold_fn = self
+                .local_types
+                .get(&lid)
+                .map_or(true, |t| ty_may_contain_fn(&self.tctx.zonk(t, false)));
+            if may_hold_fn {
+                self.escaping_closure_locals.insert(lid, caps.clone());
+            }
+        }
+    }
+
+    fn collect_escaping_closure_caps(&self, expr: &HirExpr, out: &mut Vec<(LocalId, Span)>) {
+        match &expr.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut caps = Vec::new();
+                collect_expr_free_locals(body, &bound, &mut caps);
+                let mut mut_caps = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                if let Some(&hit) = caps
+                    .iter()
+                    .find(|(lid, _)| !self.current_fn_params.contains(lid))
+                    .or_else(|| mut_caps.first())
+                {
+                    out.push(hit);
+                }
+            }
+            HirExprKind::Path { res: Resolution::Local(lid), .. } => {
+                if let Some(caps) = self.escaping_closure_locals.get(lid) {
+                    out.extend(caps.iter().copied());
+                }
+            }
+            HirExprKind::If { then_branch, else_branch, .. } => {
+                if let Some(tail) = &then_branch.tail {
+                    self.collect_escaping_closure_caps(tail, out);
+                }
+                if let Some(other) = else_branch {
+                    self.collect_escaping_closure_caps(other, out);
+                }
+            }
+            HirExprKind::Block(block) | HirExprKind::Provide { body: block, .. } => {
+                if let Some(tail) = &block.tail {
+                    self.collect_escaping_closure_caps(tail, out);
+                }
+            }
+            HirExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.collect_escaping_closure_caps(&arm.body, out);
+                }
+            }
+            HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+                for e in es {
+                    self.collect_escaping_closure_caps(e, out);
+                }
+            }
+            HirExprKind::ArrayRepeat { value, .. } => {
+                self.collect_escaping_closure_caps(value, out);
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                for (_, e, _) in fields {
+                    self.collect_escaping_closure_caps(e, out);
+                }
+                if let Some(r) = rest {
+                    self.collect_escaping_closure_caps(r, out);
+                }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for a in args {
+                    self.collect_escaping_closure_caps(&a.value, out);
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                let mut inner = callee.as_ref();
+                while let HirExprKind::TypeApply { expr, .. } = &inner.kind {
+                    inner = expr.as_ref();
+                }
+                if matches!(
+                    &inner.kind,
+                    HirExprKind::Path {
+                        res: Resolution::Variant(..)
+                            | Resolution::Builtin(BuiltinSym::Some | BuiltinSym::Ok | BuiltinSym::Err),
+                        ..
+                    }
+                ) {
+                    for a in args {
+                        self.collect_escaping_closure_caps(&a.value, out);
+                    }
+                }
+            }
+            HirExprKind::Field { base, .. }
+            | HirExprKind::Index { base, .. }
+            | HirExprKind::TypeApply { expr: base, .. } => {
+                self.collect_escaping_closure_caps(base, out);
+            }
+            _ => {}
         }
     }
 
@@ -5353,6 +5484,23 @@ fn contains_view(ty: &Ty) -> bool {
         Ty::Tuple(fields) | Ty::Named(_, fields) => fields.iter().any(contains_view),
         Ty::Array(t, _) | Ty::Option(t) | Ty::VecList(t) | Ty::Table(t) | Ty::Columns(t) | Ty::Set(t) => contains_view(t),
         Ty::Result(a, b) | Ty::Map(a, b) => contains_view(a) || contains_view(b),
+        _ => false,
+    }
+}
+
+fn ty_may_contain_fn(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fn { .. } | Ty::Infer(_) | Ty::TypeParam(..) | Ty::Named(..) => true,
+        Ty::Tuple(fields) => fields.iter().any(ty_may_contain_fn),
+        Ty::Array(t, _)
+        | Ty::Slice(t)
+        | Ty::Option(t)
+        | Ty::VecList(t)
+        | Ty::Table(t)
+        | Ty::Columns(t)
+        | Ty::Set(t)
+        | Ty::TypeRef(t) => ty_may_contain_fn(t),
+        Ty::Result(a, b) | Ty::Map(a, b) => ty_may_contain_fn(a) || ty_may_contain_fn(b),
         _ => false,
     }
 }

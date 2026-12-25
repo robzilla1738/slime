@@ -153,11 +153,22 @@ impl Checker<'_> {
                             .with_code("E0409")
                             .with_primary(base.span, "borrowed view cannot be stored in a collection"),
                     );
-                } else if method == "get" && !ty.is_copy(self.hir) {
+                } else if matches!(method, "get" | "sort_by") && !ty.is_copy(self.hir) {
+                    let (msg, hint) = if method == "sort_by" {
+                        (
+                            "cannot sort non-Copy elements with `sort_by`",
+                            "elements must be Copy to sort in place with `sort_by`",
+                        )
+                    } else {
+                        (
+                            "cannot copy non-Copy element out of collection",
+                            "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead",
+                        )
+                    };
                     self.diagnostics.push(
-                        Diagnostic::error("cannot copy non-Copy element out of collection")
+                        Diagnostic::error(msg)
                             .with_code("E0401")
-                            .with_primary(base.span, "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead"),
+                            .with_primary(base.span, hint),
                     );
                 } else if matches!(method, "as_slice" | "as_mut_slice") && !ty.is_copy(self.hir) {
                     self.diagnostics.push(

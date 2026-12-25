@@ -137,6 +137,40 @@ impl JitHostState {
         Ok(id)
     }
 
+    /// Commits newly marshalled nested table/buffer/columns handles atomically.
+    ///
+    /// Builds all `Buffer` entries before mutating handle counters or maps so
+    /// an error leaves zero dangling handles behind.
+    pub(super) fn commit_nested_handles(
+        &mut self,
+        next_table_handle: u64,
+        new_tables: Vec<(u64, TableInstance, Type)>,
+        next_columns_handle: u64,
+        new_cols: Vec<(u64, slime_vm::ColumnsInstance, Type)>,
+    ) -> Result<(), TrapCode> {
+        let mut built_buffers = Vec::new();
+        let mut built_tables = Vec::new();
+        for (nid, nt, nt_ty) in new_tables {
+            if is_buffer(&self.module, nt.table_id) {
+                built_buffers.push((nid, Buffer::from_host(&self.module, &nt, nt_ty)?));
+            } else {
+                built_tables.push((nid, HostTable { instance: nt, elem_ty: nt_ty }));
+            }
+        }
+        self.next_table_handle = next_table_handle;
+        for (nid, buf) in built_buffers {
+            self.buffers.insert(nid, buf);
+        }
+        for (nid, tbl) in built_tables {
+            self.tables.insert(nid, tbl);
+        }
+        self.next_columns_handle = next_columns_handle;
+        for (cid, nc, n_et) in new_cols {
+            self.columns.insert(cid, HostColumns::new(&self.module, nc, n_et));
+        }
+        Ok(())
+    }
+
     /// Releases temporary host-registered tables created solely for one invocation.
     pub fn release_tables(&mut self, ids: &[u64]) {
         for &id in ids {
@@ -961,24 +995,10 @@ extern "C" fn rt_table_get(
                 },
             )
         });
-        if matches!(res, Some(Ok(()))) {
-            host.next_table_handle = next_id;
-            for (nid, nt, nt_ty) in new_nested {
-                if is_buffer(&module, nt.table_id) {
-                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
-                        host.buffers.insert(nid, b);
-                    }
-                } else {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                }
-            }
-            host.next_columns_handle = next_col_id;
-            for (cid, nc, n_et) in new_nested_cols {
-                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-            }
-        }
         match res {
-            Some(Ok(())) => ok(),
+            Some(Ok(())) => host
+                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
+                .map_or_else(err_code, |()| ok()),
             Some(Err(code)) => err_code(code),
             None => err_code(TrapCode::Panic),
         }
@@ -1043,19 +1063,8 @@ extern "C" fn rt_table_get_mut(
         if let Err(code) = mres {
             return err_code(code);
         }
-        host.next_table_handle = next_id;
-        for (nid, nt, nt_ty) in new_nested {
-            if is_buffer(&module, nt.table_id) {
-                if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
-                    host.buffers.insert(nid, b);
-                }
-            } else {
-                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-            }
-        }
-        host.next_columns_handle = next_col_id;
-        for (cid, nc, n_et) in new_nested_cols {
-            host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
+        if let Err(code) = host.commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols) {
+            return err_code(code);
         }
         let ptr_addr = buf.as_mut_ptr() as u64;
         host.pending_row_borrows.push(PendingRowBorrow {
@@ -1120,24 +1129,10 @@ extern "C" fn rt_table_get_at(
                 },
             )
         });
-        if matches!(res, Some(Ok(()))) {
-            host.next_table_handle = next_id;
-            for (nid, nt, nt_ty) in new_nested {
-                if is_buffer(&module, nt.table_id) {
-                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
-                        host.buffers.insert(nid, b);
-                    }
-                } else {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
-                }
-            }
-            host.next_columns_handle = next_col_id;
-            for (cid, nc, n_et) in new_nested_cols {
-                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
-            }
-        }
         match res {
-            Some(Ok(())) => ok(),
+            Some(Ok(())) => host
+                .commit_nested_handles(next_id, new_nested, next_col_id, new_nested_cols)
+                .map_or_else(err_code, |()| ok()),
             Some(Err(code)) => err_code(code),
             None => err_code(TrapCode::Panic),
         }
@@ -1347,12 +1342,16 @@ extern "C" fn rt_table_retain_mut(
     if let Some(orig_len) = buf_info {
         let mut keep = Vec::with_capacity(orig_len as usize);
         let mut cb_args = Vec::with_capacity(1 + extras.len());
-        let elem_size = with_host_mut(ctx, |host| {
-            let buf = host.buffers.get(&tbl_handle)?;
-            type_size_abi(&host.module, &buf.elem).ok().map(|s| s as usize)
-        })
-        .flatten()
-        .unwrap_or(0);
+        let elem_size = match with_host_mut(ctx, |host| {
+            let buf = host.buffers.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+            type_size_abi(&host.module, &buf.elem)
+                .map(|s| s as usize)
+                .map_err(|_| TrapCode::Panic)
+        }) {
+            Some(Ok(sz)) => sz,
+            Some(Err(code)) => return err_code(code),
+            None => return err_code(TrapCode::Panic),
+        };
         let mut row_buf = AlignedBuf::new_zeroed(elem_size);
         for dense_idx in 0..orig_len {
             let rd = with_host_mut(ctx, |host| {
@@ -1874,26 +1873,13 @@ extern "C" fn rt_capability_call(
                     },
                 )
             });
-            if matches!(marshalled, Some(Ok(()))) {
-                host.next_table_handle = next_id;
-                for (id, tbl, nt_ty) in new_tables {
-                    if is_buffer(&module, tbl.table_id) {
-                        if let Ok(b) = Buffer::from_host(&module, &tbl, nt_ty) {
-                            host.buffers.insert(id, b);
-                        }
-                    } else {
-                        host.tables.insert(id, HostTable { instance: tbl, elem_ty: nt_ty });
-                    }
-                }
-                host.next_columns_handle = next_col_id;
-                for (id, cols, elem_ty) in new_cols {
-                    host.columns.insert(id, HostColumns::new(&module, cols, elem_ty));
-                }
-            }
-            match marshalled {
-                Some(Ok(())) => {}
-                Some(Err(code)) => return err_code(code),
-                None => return err_code(TrapCode::Panic),
+            let res = match marshalled {
+                Some(Ok(())) => host.commit_nested_handles(next_id, new_tables, next_col_id, new_cols),
+                Some(Err(code)) => Err(code),
+                None => Err(TrapCode::Panic),
+            };
+            if let Err(code) = res {
+                return err_code(code);
             }
         }
         ok()
