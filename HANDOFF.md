@@ -1,12 +1,12 @@
 # Slime v0.3 handoff
 
-**Branch** `main`
+**Development PR** [codex/v0.3 → main](https://github.com/robzilla1738/slime/pull/1) (draft)
 
 **Local development kit** `0.3.0-dev.2` at `ef12b32`
 
 **Stable release** `v0.2.0` at `70c5170`
 
-**Release status** Local development only. No v0.3 release tag.
+**Release status** Local development only. No v0.3 release tag or release candidate.
 
 Start with the [current evidence](docs/v0.3-dev2-verification.md),
 [roadmap](docs/v0.3-roadmap.md) and [installation](docs/v0.3-install.md).
@@ -22,7 +22,7 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 04 | Corpus and historical reductions implemented, review open | Review the [trust inventory](docs/v0.3-trust-inventory.md) independently and verify timing on a dedicated host. |
 | 05–07 | Waiting for independent benchmark and safety review | Preserve the preregistered comparison and isolate each optimization. |
 | 08 | [Release ledgers and reachability controls](docs/v0.3-release-size.md) | Reconcile remaining unattributed bytes and repeat across platforms. |
-| 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Distinct fixed-index borrows and partial initialization cleanup passed focused VM, JIT, native and WebAssembly tests; stream failure cleanup passed sanitizers. Native C typed views, including slices nested in tuples, arrays and active enum payloads, passed focused macOS and Linux callers. Nested `@` binding, constructor/arity validation, tuple ownership, irrefutable `let` and generic enum payloads pass focused Linux VM, JIT or WebAssembly checks as applicable. Independent review of generic specialization and remaining language scope are open. |
+| 09–10 | [Three package exercises](docs/v0.3-generics.md) and [standard library](docs/v0.3-stdlib.md) | Distinct fixed-index borrows and partial initialization cleanup passed focused VM, JIT, native and WebAssembly tests; stream failure cleanup passed sanitizers. Native C typed views, including slices nested in tuples, arrays and active enum payloads, passed focused macOS and Linux callers. Nested patterns, generic enum payloads, finite layout checks, mutable range loans and source-order named calls have focused regressions. Independent review found further accepted call and loan programs with wrong behavior; fix [those exact cases](docs/v0.3-open-call-order.md) before release qualification. |
 | 11, 13 | [Bounded native importer](docs/v0.3-native-importer.md) | Repeat worker, memory and throughput trials on independent hosts. |
 | 12 | [Vendoring](docs/v0.3-offline-packages.md) and [upgrades](docs/v0.3-upgrade.md) | Independent package compatibility trials. |
 | 14–15 | [Service and failure model](docs/v0.3-order-service.md) verified fixed-identity replies on both hosts. Only 11/40 Mac and 21/40 Linux runs met both original gates. No complete pair set qualified. Focused admission, allocation, delayed-acknowledgement, same-socket pipeline-order and shutdown-cutoff fixes are committed. | Paired controls isolate the old socket-expiry mechanism; the historical run has insufficient close-phase evidence for attribution. Aligned memory probes found startup V8/native capacity growth but not the later RSS trend. Repeat qualified runs after method registration. Physical power loss remains untested. |
@@ -34,6 +34,14 @@ Earlier [dev.1 results](docs/v0.3-dev1-verification.md) are historical.
 | 22 | Experimental Apple hardware evidence | Second machine, app, ABI and installer reproduction before support expansion. |
 
 The [roadmap delivery sequence](docs/v0.3-roadmap.md#11-delivery-sequence) defines the dev.2, alpha, beta and release-candidate gates. Maintain supported native claims for Linux x86-64 until another platform has the required evidence.
+
+## Receiving-agent checkpoint, 25 December 2026
+
+Work continues on the draft [v0.3 PR](https://github.com/robzilla1738/slime/pull/1). `99fb67b` adds mutable range loans and `b5417a6` changes named-call evaluation order. Focused macOS and Linux VM/WebAssembly checks passed for their intended cases. **Independent review then found accepted calls with wrong results and unsafe aliasing.** Start with the exact repros in [open call and range findings](docs/v0.3-open-call-order.md). Keep the PR draft and do not treat these changes as release-ready. The broad Slimefall corpus, Metal suite, full CI and long benchmarks have not been rerun on this revision.
+
+The next implementation priorities are the call/loan correctness defects, the editor's 50 ms diagnostic p95 target, and the service's unattributed later RSS rise. The strict DSP zero-miss gate still fails. The [editor](docs/v0.3-incremental.md), [service](docs/v0.3-order-service.md) and [DSP](docs/v0.3-dsp-review.md) evidence retain failed trials and focused controls. Ignored raw files under `target/v03-editor-evidence/` are local development evidence; copy what a new machine needs before discarding this workspace.
+
+Benchmark method approval, independently held W7/W8/W9 exercises, matched Rust/Blood baselines, two independent SDK installs, physical 48 kHz sustained output, final platform/safety reviews and the release-candidate gate suite remain open. Robert confirmed no physical Apple phone or tablet is available; mark mobile presentation unavailable. Do not tag v0.3 until the [roadmap release gates](docs/v0.3-roadmap.md) are verified.
 
 ## Immediate receiving-agent actions
 
