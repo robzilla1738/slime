@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-for module in io collections utf8 csv json; do
+for module in io collections utf8 csv json verify; do
     "${SLIME:-target/debug/slime}" test "std/$module.slime"
 done
 

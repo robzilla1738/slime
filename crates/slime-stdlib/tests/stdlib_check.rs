@@ -26,17 +26,18 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 10, "expected 10 std modules");
+    assert_eq!(ALL_MODULES.len(), 11, "expected 11 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
     assert!(get_module("json").is_some());
     assert!(get_module("csv").is_some());
     assert!(get_module("collections").is_some());
+    assert!(get_module("verify").is_some());
     assert!(get_module("nonexistent").is_none());
 
     assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 3);
-    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 1);
+    assert_eq!(modules_in_layer(StdLayer::Collections).count(), 2);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
 
@@ -67,6 +68,7 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
             "physics2d.slime",
             "ui.slime",
             "utf8.slime",
+            "verify.slime",
         ]
     );
 

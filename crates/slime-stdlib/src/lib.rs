@@ -52,6 +52,8 @@ pub const JSON_SLIME: &str = include_str!("../../../std/json.slime");
 pub const CSV_SLIME: &str = include_str!("../../../std/csv.slime");
 /// Deterministic `@no_alloc` `RingQueue16`, `MinHeap16`, and stable sorting helpers.
 pub const COLLECTIONS_SLIME: &str = include_str!("../../../std/collections.slime");
+/// Bounded VM-executed finite-state model checker (`explore`, `invariant`, `linearizable`).
+pub const VERIFY_SLIME: &str = include_str!("../../../std/verify.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -114,6 +116,12 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/collections.slime",
         layer: StdLayer::Collections,
         source: COLLECTIONS_SLIME,
+    },
+    StdModule {
+        name: "verify",
+        path: "std/verify.slime",
+        layer: StdLayer::Collections,
+        source: VERIFY_SLIME,
     },
 ];
 

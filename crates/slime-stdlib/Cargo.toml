@@ -12,6 +12,7 @@ slime-hir = { path = "../slime-hir" }
 slime-check = { path = "../slime-check" }
 slime-lower = { path = "../slime-lower" }
 slime-mir = { path = "../slime-mir" }
+slime-replay = { path = "../slime-replay" }
 slime-vm = { path = "../slime-vm" }
 
 [lints]

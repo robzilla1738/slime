@@ -1,0 +1,1326 @@
+//! Bounded finite-state model checker executed purely in `slime-vm`.
+//! - `explore`: bounded BFS state-graph exploration with visited deduplication
+//!   and shortest-counterexample trace reconstruction.
+//! - `explore_dfs`: bounded DFS exploration tracking minimum discovery depth
+//!   per state so depth caps never hide shallower paths.
+//! - `invariant`: checks a state predicate across every reachable state.
+//! - `invariant_transition`: checks a `(state, action, next)` predicate across
+//!   every enabled transition (including self-loops and revisits).
+//! - `linearizable`: memoized iterative Wing-Gong linearization checker for
+//!   bounded concurrent operation histories (up to 64 operations).
+//!
+//! States are packed into `u64` values so any bounded model fits directly in
+//! `Set<u64>` / `Map<u64, _>` with zero reflection or runtime dependencies.
+
+/// Outcome of a bounded state-space exploration.
+@copy
+pub enum SearchStatus {
+    Exhausted,
+    MaxStatesReached,
+    MaxDepthReached,
+    Violation,
+}
+
+/// Bounds controlling a finite-state exploration.
+@copy
+pub struct ExploreConfig {
+    pub action_count: u32,
+    pub max_depth: u32,
+    pub max_states: u32,
+}
+
+/// Result of `explore`, `explore_dfs`, `invariant`, or `invariant_transition`.
+/// When `status == .Violation`, `counterexample` holds the minimal failing
+/// sequence of action indices starting from `initial`.
+pub struct ExploreResult {
+    pub status: SearchStatus,
+    pub visited_states: u32,
+    pub explored_edges: u64,
+    pub max_depth_seen: u32,
+    pub failing_state: u64,
+    pub counterexample: Vec<u32>,
+}
+
+/// One completed operation in a concurrent history with inclusive interval
+/// `[invoke_time, response_time]`. Operation `i` strictly happens-before `j`
+/// iff `i.response_time < j.invoke_time`.
+@copy
+pub struct HistoryOp {
+    pub op_kind: u32,
+    pub arg: i32,
+    pub result: i32,
+    pub invoke_time: u32,
+    pub response_time: u32,
+}
+
+/// Outcome of applying one operation to a sequential reference model.
+@copy
+pub struct RefStep {
+    pub ok: bool,
+    pub next_state: u64,
+    pub output: i32,
+}
+
+/// Result of `linearizable`. When `linearizable` is `true`, `witness_order`
+/// holds a valid permutation of operation indices `0..ops.len()`.
+pub struct LinearizeResult {
+    pub linearizable: bool,
+    pub checked_states: u32,
+    pub witness_order: Vec<u32>,
+}
+
+fn reconstruct_trace(
+    parent_idx: [u32],
+    parent_action: [u32],
+    start_idx: usize,
+) -> Vec<u32> {
+    let mut idx = start_idx
+    let mut rev: Vec<u32> = Vec.new()
+    while idx > 0usize {
+        rev.push(parent_action[idx])
+        idx = parent_idx[idx].to_usize()
+    }
+    let mut trace: Vec<u32> = Vec.new()
+    let mut n = rev.len()
+    while n > 0usize {
+        n = n - 1usize
+        trace.push(rev[n])
+    }
+    trace
+}
+
+@no_alloc
+fn mix_u64(v: u64) -> u64 {
+    let mut x = v
+    x = x ^ (x >> 30u32)
+    x = x.wrapping_mul(13787848793156543929u64)
+    x = x ^ (x >> 27u32)
+    x = x.wrapping_mul(10723151780598845931u64)
+    x ^ (x >> 31u32)
+}
+
+fn memo_insert(
+    mut buckets: Map<u64, u32>,
+    mut memo_mask: Vec<u64>,
+    mut memo_state: Vec<u64>,
+    mut memo_next: Vec<u32>,
+    mask: u64,
+    state: u64,
+) -> bool {
+    let rot_state = (state << 17u32) | (state >> 47u32)
+    let key = mix_u64(mask ^ rot_state)
+    let mut head = match buckets.get(key) {
+        Some(h) => h,
+        None => 0u32,
+    }
+    let mut cur = head
+    while cur > 0u32 {
+        let idx = (cur - 1u32).to_usize()
+        if memo_mask[idx] == mask && memo_state[idx] == state {
+            return false
+        }
+        cur = memo_next[idx]
+    }
+    let new_idx = memo_mask.len().to_u32()
+    memo_mask.push(mask)
+    memo_state.push(state)
+    memo_next.push(head)
+    buckets.insert(key, new_idx + 1u32)
+    true
+}
+
+/// Bounded BFS state-graph explorer with visited-state deduplication.
+/// Returns the shortest action sequence leading to any state where `check(s)`
+/// returns `false`.
+pub fn explore(
+    initial: u64,
+    config: ExploreConfig,
+    step: fn(u64, u32) -> Option<u64>,
+    check: fn(u64) -> bool,
+) -> ExploreResult {
+    if !check(initial) {
+        return ExploreResult {
+            status: .Violation,
+            visited_states: 1u32,
+            explored_edges: 0u64,
+            max_depth_seen: 0u32,
+            failing_state: initial,
+            counterexample: Vec.new(),
+        }
+    }
+    if config.max_states == 0u32 {
+        return ExploreResult {
+            status: .MaxStatesReached,
+            visited_states: 0u32,
+            explored_edges: 0u64,
+            max_depth_seen: 0u32,
+            failing_state: 0u64,
+            counterexample: Vec.new(),
+        }
+    }
+
+    let mut visited: Set<u64> = Set.new()
+    let mut states: Vec<u64> = Vec.new()
+    let mut depths: Vec<u32> = Vec.new()
+    let mut parent_idx: Vec<u32> = Vec.new()
+    let mut parent_action: Vec<u32> = Vec.new()
+
+    let _ = visited.insert(initial)
+    states.push(initial)
+    depths.push(0u32)
+    parent_idx.push(0u32)
+    parent_action.push(0u32)
+
+    let mut head = 0usize
+    let mut explored_edges = 0u64
+    let mut max_depth_seen = 0u32
+    let mut truncated_depth = false
+    let mut truncated_states = false
+
+    while head < states.len() {
+        let cur_state = states[head]
+        let cur_depth = depths[head]
+        if cur_depth >= config.max_depth {
+            let mut probe = 0u32
+            while probe < config.action_count {
+                match step(cur_state, probe) {
+                    Some(next_s) => {
+                        if !visited.contains(next_s) {
+                            truncated_depth = true
+                            break
+                        }
+                    },
+                    None => {},
+                }
+                probe = probe + 1u32
+            }
+            head = head + 1usize
+            continue
+        }
+
+        let next_depth = cur_depth + 1u32
+        let mut action = 0u32
+        while action < config.action_count {
+            match step(cur_state, action) {
+                Some(next_state) => {
+                    explored_edges = explored_edges + 1u64
+                    if !check(next_state) {
+                        let mut trace = reconstruct_trace(parent_idx[..], parent_action[..], head)
+                        trace.push(action)
+                        return ExploreResult {
+                            status: .Violation,
+                            visited_states: visited.len().to_u32(),
+                            explored_edges,
+                            max_depth_seen: if next_depth > max_depth_seen { next_depth } else { max_depth_seen },
+                            failing_state: next_state,
+                            counterexample: trace,
+                        }
+                    }
+                    if !visited.contains(next_state) {
+                        if visited.len().to_u32() >= config.max_states {
+                            truncated_states = true
+                        } else {
+                            let _ = visited.insert(next_state)
+                            states.push(next_state)
+                            depths.push(next_depth)
+                            parent_idx.push(head.to_u32())
+                            parent_action.push(action)
+                            if next_depth > max_depth_seen {
+                                max_depth_seen = next_depth
+                            }
+                        }
+                    }
+                },
+                None => {},
+            }
+            action = action + 1u32
+        }
+        head = head + 1usize
+    }
+
+    let mut status = SearchStatus.Exhausted
+    if truncated_states {
+        status = SearchStatus.MaxStatesReached
+    } else if truncated_depth {
+        status = SearchStatus.MaxDepthReached
+    }
+    ExploreResult {
+        status,
+        visited_states: visited.len().to_u32(),
+        explored_edges,
+        max_depth_seen,
+        failing_state: 0u64,
+        counterexample: Vec.new(),
+    }
+}
+
+/// Bounded DFS state-graph explorer that tracks the shallowest discovery depth
+/// for each visited state so depth caps do not prune shallower alternative paths.
+pub fn explore_dfs(
+    initial: u64,
+    config: ExploreConfig,
+    step: fn(u64, u32) -> Option<u64>,
+    check: fn(u64) -> bool,
+) -> ExploreResult {
+    if !check(initial) {
+        return ExploreResult {
+            status: .Violation,
+            visited_states: 1u32,
+            explored_edges: 0u64,
+            max_depth_seen: 0u32,
+            failing_state: initial,
+            counterexample: Vec.new(),
+        }
+    }
+    if config.max_states == 0u32 {
+        return ExploreResult {
+            status: .MaxStatesReached,
+            visited_states: 0u32,
+            explored_edges: 0u64,
+            max_depth_seen: 0u32,
+            failing_state: 0u64,
+            counterexample: Vec.new(),
+        }
+    }
+
+    let mut best_depth: Map<u64, u32> = Map.new()
+    let mut states: Vec<u64> = Vec.new()
+    let mut depths: Vec<u32> = Vec.new()
+    let mut parent_idx: Vec<u32> = Vec.new()
+    let mut parent_action: Vec<u32> = Vec.new()
+    let mut stack: Vec<u32> = Vec.new()
+
+    best_depth.insert(initial, 0u32)
+    states.push(initial)
+    depths.push(0u32)
+    parent_idx.push(0u32)
+    parent_action.push(0u32)
+    stack.push(0u32)
+
+    let mut explored_edges = 0u64
+    let mut max_depth_seen = 0u32
+    let mut depth_cutoffs: Vec<u64> = Vec.new()
+    let mut truncated_states = false
+
+    while !stack.is_empty() {
+        let Some(node_u32) = stack.pop() else { break }
+        let node = node_u32.to_usize()
+        let cur_state = states[node]
+        let cur_depth = depths[node]
+        let stale = match best_depth.get(cur_state) {
+            Some(d) => cur_depth > d,
+            None => false,
+        }
+        if stale {
+            continue
+        }
+        if cur_depth >= config.max_depth {
+            let mut probe = 0u32
+            while probe < config.action_count {
+                match step(cur_state, probe) {
+                    Some(next_s) => {
+                        if !best_depth.contains_key(next_s) {
+                            depth_cutoffs.push(next_s)
+                        }
+                    },
+                    None => {},
+                }
+                probe = probe + 1u32
+            }
+            continue
+        }
+
+        let next_depth = cur_depth + 1u32
+        let mut action = 0u32
+        while action < config.action_count {
+            match step(cur_state, action) {
+                Some(next_state) => {
+                    explored_edges = explored_edges + 1u64
+                    if !check(next_state) {
+                        let mut trace = reconstruct_trace(parent_idx[..], parent_action[..], node)
+                        trace.push(action)
+                        return ExploreResult {
+                            status: .Violation,
+                            visited_states: best_depth.len().to_u32(),
+                            explored_edges,
+                            max_depth_seen: if next_depth > max_depth_seen { next_depth } else { max_depth_seen },
+                            failing_state: next_state,
+                            counterexample: trace,
+                        }
+                    }
+                    let is_better = match best_depth.get(next_state) {
+                        Some(d) => next_depth < d,
+                        None => true,
+                    }
+                    if is_better {
+                        let already_seen = best_depth.contains_key(next_state)
+                        if !already_seen && best_depth.len().to_u32() >= config.max_states {
+                            truncated_states = true
+                        } else if states.len().to_u32() >= config.max_states * 4u32 {
+                            truncated_states = true
+                        } else {
+                            best_depth.insert(next_state, next_depth)
+                            let next_node = states.len().to_u32()
+                            states.push(next_state)
+                            depths.push(next_depth)
+                            parent_idx.push(node_u32)
+                            parent_action.push(action)
+                            stack.push(next_node)
+                            if next_depth > max_depth_seen {
+                                max_depth_seen = next_depth
+                            }
+                        }
+                    }
+                },
+                None => {},
+            }
+            action = action + 1u32
+        }
+    }
+
+    let mut truncated_depth = false
+    let mut ci = 0usize
+    while ci < depth_cutoffs.len() {
+        if !best_depth.contains_key(depth_cutoffs[ci]) {
+            truncated_depth = true
+            break
+        }
+        ci = ci + 1usize
+    }
+
+    let mut status = SearchStatus.Exhausted
+    if truncated_states {
+        status = SearchStatus.MaxStatesReached
+    } else if truncated_depth {
+        status = SearchStatus.MaxDepthReached
+    }
+    ExploreResult {
+        status,
+        visited_states: best_depth.len().to_u32(),
+        explored_edges,
+        max_depth_seen,
+        failing_state: 0u64,
+        counterexample: Vec.new(),
+    }
+}
+
+/// Verifies a state invariant `pred` across all reachable states using BFS so
+/// any reported counterexample trace is shortest.
+pub fn invariant(
+    initial: u64,
+    config: ExploreConfig,
+    step: fn(u64, u32) -> Option<u64>,
+    pred: fn(u64) -> bool,
+) -> ExploreResult {
+    explore(initial, config, step, pred)
+}
+
+/// Verifies a transition invariant `transition_ok(state, action, next)` on
+/// every enabled transition from every reachable state using BFS. Unlike
+/// state-only invariants, this catches invalid self-loops and revisits.
+pub fn invariant_transition(
+    initial: u64,
+    config: ExploreConfig,
+    step: fn(u64, u32) -> Option<u64>,
+    transition_ok: fn(u64, u32, u64) -> bool,
+) -> ExploreResult {
+    if config.max_states == 0u32 {
+        return ExploreResult {
+            status: .MaxStatesReached,
+            visited_states: 0u32,
+            explored_edges: 0u64,
+            max_depth_seen: 0u32,
+            failing_state: 0u64,
+            counterexample: Vec.new(),
+        }
+    }
+
+    let mut visited: Set<u64> = Set.new()
+    let mut states: Vec<u64> = Vec.new()
+    let mut depths: Vec<u32> = Vec.new()
+    let mut parent_idx: Vec<u32> = Vec.new()
+    let mut parent_action: Vec<u32> = Vec.new()
+
+    let _ = visited.insert(initial)
+    states.push(initial)
+    depths.push(0u32)
+    parent_idx.push(0u32)
+    parent_action.push(0u32)
+
+    let mut head = 0usize
+    let mut explored_edges = 0u64
+    let mut max_depth_seen = 0u32
+    let mut truncated_depth = false
+    let mut truncated_states = false
+
+    while head < states.len() {
+        let cur_state = states[head]
+        let cur_depth = depths[head]
+        if cur_depth >= config.max_depth {
+            let mut probe = 0u32
+            while probe < config.action_count {
+                match step(cur_state, probe) {
+                    Some(next_s) => {
+                        if !visited.contains(next_s) {
+                            truncated_depth = true
+                            break
+                        }
+                    },
+                    None => {},
+                }
+                probe = probe + 1u32
+            }
+            head = head + 1usize
+            continue
+        }
+
+        let next_depth = cur_depth + 1u32
+        let mut action = 0u32
+        while action < config.action_count {
+            match step(cur_state, action) {
+                Some(next_state) => {
+                    explored_edges = explored_edges + 1u64
+                    if !transition_ok(cur_state, action, next_state) {
+                        let mut trace = reconstruct_trace(parent_idx[..], parent_action[..], head)
+                        trace.push(action)
+                        return ExploreResult {
+                            status: .Violation,
+                            visited_states: visited.len().to_u32(),
+                            explored_edges,
+                            max_depth_seen: if next_depth > max_depth_seen { next_depth } else { max_depth_seen },
+                            failing_state: next_state,
+                            counterexample: trace,
+                        }
+                    }
+                    if !visited.contains(next_state) {
+                        if visited.len().to_u32() >= config.max_states {
+                            truncated_states = true
+                        } else {
+                            let _ = visited.insert(next_state)
+                            states.push(next_state)
+                            depths.push(next_depth)
+                            parent_idx.push(head.to_u32())
+                            parent_action.push(action)
+                            if next_depth > max_depth_seen {
+                                max_depth_seen = next_depth
+                            }
+                        }
+                    }
+                },
+                None => {},
+            }
+            action = action + 1u32
+        }
+        head = head + 1usize
+    }
+
+    let mut status = SearchStatus.Exhausted
+    if truncated_states {
+        status = SearchStatus.MaxStatesReached
+    } else if truncated_depth {
+        status = SearchStatus.MaxDepthReached
+    }
+    ExploreResult {
+        status,
+        visited_states: visited.len().to_u32(),
+        explored_edges,
+        max_depth_seen,
+        failing_state: 0u64,
+        counterexample: Vec.new(),
+    }
+}
+
+@no_alloc
+fn op_is_minimal(ops: [HistoryOp], applied_mask: u64, candidate: usize) -> bool {
+    let invoke = ops[candidate].invoke_time
+    let mut j = 0usize
+    while j < ops.len() {
+        let bit = 1u64 << j.to_u32()
+        if (applied_mask & bit) == 0u64 && j != candidate {
+            if ops[j].response_time < invoke {
+                return false
+            }
+        }
+        j = j + 1usize
+    }
+    true
+}
+
+/// Checks whether a bounded concurrent history (`ops.len() <= 64`) admits a
+/// valid sequential linearization matching `ref_step` while respecting real-time
+/// happens-before order (`i.response_time < j.invoke_time`).
+pub fn linearizable(
+    initial_ref: u64,
+    ops: [HistoryOp],
+    max_states: u32,
+    ref_step: fn(u64, u32, i32) -> RefStep,
+) -> LinearizeResult {
+    let n = ops.len()
+    if n == 0usize {
+        return LinearizeResult {
+            linearizable: true,
+            checked_states: 1u32,
+            witness_order: Vec.new(),
+        }
+    }
+    if n > 64usize || max_states == 0u32 {
+        return LinearizeResult {
+            linearizable: false,
+            checked_states: 0u32,
+            witness_order: Vec.new(),
+        }
+    }
+
+    let full_mask = if n == 64usize {
+        18446744073709551615u64
+    } else {
+        (1u64 << n.to_u32()) - 1u64
+    }
+
+    let mut buckets: Map<u64, u32> = Map.new()
+    let mut memo_mask: Vec<u64> = Vec.new()
+    let mut memo_state: Vec<u64> = Vec.new()
+    let mut memo_next: Vec<u32> = Vec.new()
+
+    let _ = memo_insert(mut buckets, mut memo_mask, mut memo_state, mut memo_next, 0u64, initial_ref)
+    let mut checked_states = 1u32
+
+    let mut frame_mask: Vec<u64> = Vec.new()
+    let mut frame_state: Vec<u64> = Vec.new()
+    let mut frame_next_op: Vec<u32> = Vec.new()
+    let mut witness: Vec<u32> = Vec.new()
+
+    frame_mask.push(0u64)
+    frame_state.push(initial_ref)
+    frame_next_op.push(0u32)
+
+    let mut found = false
+    while !frame_mask.is_empty() && !found {
+        let top = frame_mask.len() - 1usize
+        let cur_mask = frame_mask[top]
+        let cur_state = frame_state[top]
+        let mut idx = frame_next_op[top].to_usize()
+        let mut pushed = false
+
+        while idx < n {
+            let bit = 1u64 << idx.to_u32()
+            if (cur_mask & bit) == 0u64 && op_is_minimal(ops, cur_mask, idx) {
+                let op = ops[idx]
+                let step_res = ref_step(cur_state, op.op_kind, op.arg)
+                if step_res.ok && step_res.output == op.result {
+                    let next_mask = cur_mask | bit
+                    if next_mask == full_mask {
+                        witness.push(idx.to_u32())
+                        found = true
+                        break
+                    }
+                    if memo_insert(
+                        mut buckets,
+                        mut memo_mask,
+                        mut memo_state,
+                        mut memo_next,
+                        next_mask,
+                        step_res.next_state,
+                    ) {
+                        if checked_states >= max_states {
+                            return LinearizeResult {
+                                linearizable: false,
+                                checked_states,
+                                witness_order: Vec.new(),
+                            }
+                        }
+                        checked_states = checked_states + 1u32
+                        frame_next_op[top] = (idx + 1usize).to_u32()
+                        frame_mask.push(next_mask)
+                        frame_state.push(step_res.next_state)
+                        frame_next_op.push(0u32)
+                        witness.push(idx.to_u32())
+                        pushed = true
+                        break
+                    }
+                }
+            }
+            idx = idx + 1usize
+        }
+
+        if found {
+            break
+        }
+        if !pushed {
+            let _ = frame_mask.pop()
+            let _ = frame_state.pop()
+            let _ = frame_next_op.pop()
+            if !witness.is_empty() {
+                let _ = witness.pop()
+            }
+        }
+    }
+
+    if found {
+        LinearizeResult {
+            linearizable: true,
+            checked_states,
+            witness_order: witness,
+        }
+    } else {
+        LinearizeResult {
+            linearizable: false,
+            checked_states,
+            witness_order: Vec.new(),
+        }
+    }
+}
+
+// ============================================================================
+// Model 1: Bounded SPSC audio ring buffer (capacity 4, real index wraparound)
+// ============================================================================
+// Packed state layout (u64):
+//   bits  0.. 2: head (0..3)
+//   bits  2.. 4: tail (0..3)
+//   bits  4.. 7: len (0..4)
+//   bits  7..19: slots[0..4] (4 x 3-bit token values 0..7)
+//   bits 19..22: next_push token (0..7, wraps mod 8)
+//   bits 22..25: next_pop expected token (0..7, wraps mod 8)
+//   bit  25:     corrupted flag (1 on FIFO mismatch or capacity overwrite)
+
+@no_alloc
+fn spsc_get_slot(s: u64, idx: u64) -> u64 {
+    (s >> (7u32 + idx.to_u32() * 3u32)) & 7u64
+}
+
+@no_alloc
+fn spsc_set_slot(s: u64, idx: u64, val: u64) -> u64 {
+    let shift = 7u32 + idx.to_u32() * 3u32
+    let cleared = s & (18446744073709551615u64 ^ (7u64 << shift))
+    cleared | ((val & 7u64) << shift)
+}
+
+@no_alloc
+fn spsc_pack(
+    head: u64,
+    tail: u64,
+    len: u64,
+    slots_bits: u64,
+    next_push: u64,
+    next_pop: u64,
+    corrupted: u64,
+) -> u64 {
+    (head & 3u64) |
+        ((tail & 3u64) << 2u32) |
+        ((len & 7u64) << 4u32) |
+        (slots_bits & (4095u64 << 7u32)) |
+        ((next_push & 7u64) << 19u32) |
+        ((next_pop & 7u64) << 22u32) |
+        ((corrupted & 1u64) << 25u32)
+}
+
+@no_alloc
+fn spsc_ok(s: u64) -> bool {
+    let head = s & 3u64
+    let tail = (s >> 2u32) & 3u64
+    let len = (s >> 4u32) & 7u64
+    let corrupted = (s >> 25u32) & 1u64
+    if corrupted != 0u64 {
+        return false
+    }
+    if len > 4u64 {
+        return false
+    }
+    ((head + len) & 3u64) == tail
+}
+
+@no_alloc
+fn spsc_step_correct(s: u64, action: u32) -> Option<u64> {
+    let head = s & 3u64
+    let tail = (s >> 2u32) & 3u64
+    let len = (s >> 4u32) & 7u64
+    let next_push = (s >> 19u32) & 7u64
+    let next_pop = (s >> 22u32) & 7u64
+    let corrupted = (s >> 25u32) & 1u64
+    if action == 0u32 {
+        // Producer push
+        if len >= 4u64 {
+            return None
+        }
+        let updated = spsc_set_slot(s, tail, next_push)
+        let new_tail = (tail + 1u64) & 3u64
+        Some(spsc_pack(head, new_tail, len + 1u64, updated, (next_push + 1u64) & 7u64, next_pop, corrupted))
+    } else if action == 1u32 {
+        // Consumer pop
+        if len == 0u64 {
+            return None
+        }
+        let val = spsc_get_slot(s, head)
+        let bad = if val != next_pop { 1u64 } else { corrupted }
+        let new_head = (head + 1u64) & 3u64
+        Some(spsc_pack(new_head, tail, len - 1u64, s, next_push, (next_pop + 1u64) & 7u64, bad))
+    } else {
+        None
+    }
+}
+
+@no_alloc
+fn spsc_step_buggy_wrap(s: u64, action: u32) -> Option<u64> {
+    let head = s & 3u64
+    let tail = (s >> 2u32) & 3u64
+    let len = (s >> 4u32) & 7u64
+    let next_push = (s >> 19u32) & 7u64
+    let next_pop = (s >> 22u32) & 7u64
+    let corrupted = (s >> 25u32) & 1u64
+    if action == 0u32 {
+        if len >= 4u64 {
+            return None
+        }
+        let updated = spsc_set_slot(s, tail, next_push)
+        // BUG: wraps mod 3 instead of mod 4.
+        let new_tail = (tail + 1u64) % 3u64
+        Some(spsc_pack(head, new_tail, len + 1u64, updated, (next_push + 1u64) & 7u64, next_pop, corrupted))
+    } else if action == 1u32 {
+        if len == 0u64 {
+            return None
+        }
+        let val = spsc_get_slot(s, head)
+        let bad = if val != next_pop { 1u64 } else { corrupted }
+        let new_head = (head + 1u64) & 3u64
+        Some(spsc_pack(new_head, tail, len - 1u64, s, next_push, (next_pop + 1u64) & 7u64, bad))
+    } else {
+        None
+    }
+}
+
+@no_alloc
+fn spsc_step_buggy_cap(s: u64, action: u32) -> Option<u64> {
+    let head = s & 3u64
+    let tail = (s >> 2u32) & 3u64
+    let len = (s >> 4u32) & 7u64
+    let next_push = (s >> 19u32) & 7u64
+    let next_pop = (s >> 22u32) & 7u64
+    let corrupted = (s >> 25u32) & 1u64
+    if action == 0u32 {
+        // BUG: off-by-one allows 5th push into 4-slot ring.
+        if len > 4u64 {
+            return None
+        }
+        let updated = spsc_set_slot(s, tail, next_push)
+        let new_tail = (tail + 1u64) & 3u64
+        Some(spsc_pack(head, new_tail, len + 1u64, updated, (next_push + 1u64) & 7u64, next_pop, corrupted))
+    } else if action == 1u32 {
+        if len == 0u64 {
+            return None
+        }
+        let val = spsc_get_slot(s, head)
+        let bad = if val != next_pop { 1u64 } else { corrupted }
+        let new_head = (head + 1u64) & 3u64
+        Some(spsc_pack(new_head, tail, len - 1u64, s, next_push, (next_pop + 1u64) & 7u64, bad))
+    } else {
+        None
+    }
+}
+
+// Reference model for `linearizable` on a capacity-2 FIFO ring with 3-bit items.
+// op_kind 0 = push(arg) -> 1 (ok) / 0 (full)
+// op_kind 1 = pop()     -> item value (ok) / -1 (empty)
+@no_alloc
+fn fifo2_ref(state: u64, op_kind: u32, arg: i32) -> RefStep {
+    let len = state & 3u64
+    let s0 = (state >> 2u32) & 7u64
+    let s1 = (state >> 5u32) & 7u64
+    if op_kind == 0u32 {
+        if len >= 2u64 {
+            return RefStep { ok: true, next_state: state, output: 0 }
+        }
+        let v = arg.to_u64() & 7u64
+        let next = if len == 0u64 {
+            1u64 | (v << 2u32) | (s1 << 5u32)
+        } else {
+            2u64 | (s0 << 2u32) | (v << 5u32)
+        }
+        RefStep { ok: true, next_state: next, output: 1 }
+    } else if op_kind == 1u32 {
+        if len == 0u64 {
+            return RefStep { ok: true, next_state: state, output: -1 }
+        }
+        let out = s0.to_i32()
+        let next = if len == 1u64 { 0u64 } else { 1u64 | (s1 << 2u32) }
+        RefStep { ok: true, next_state: next, output: out }
+    } else {
+        RefStep { ok: false, next_state: state, output: 0 }
+    }
+}
+
+// ============================================================================
+// Model 2: Bounded worker admission queue (apps/order_service/admission.mjs)
+// ============================================================================
+// Matches CAPACITY = 3 with slot states:
+//   0 = Free, 1 = Waiting, 2 = Active, 3 = Abandoned
+// Packed state layout (u64):
+//   bits  0.. 6: slot[0..3] states (2 bits each)
+//   bits  6.. 9: cancel flag per slot (1 bit each; must be 0 when Free/Waiting)
+//   bit   9:     late_cancel_corrupted
+//   bit  10:     slot_conservation_broken
+
+@no_alloc
+fn adm_slot_state(s: u64, slot: u64) -> u64 {
+    (s >> (slot.to_u32() * 2u32)) & 3u64
+}
+
+@no_alloc
+fn adm_set_slot_state(s: u64, slot: u64, st: u64) -> u64 {
+    let shift = slot.to_u32() * 2u32
+    (s & (18446744073709551615u64 ^ (3u64 << shift))) | ((st & 3u64) << shift)
+}
+
+@no_alloc
+fn adm_cancel_bit(s: u64, slot: u64) -> u64 {
+    (s >> (6u32 + slot.to_u32())) & 1u64
+}
+
+@no_alloc
+fn adm_set_cancel(s: u64, slot: u64, val: u64) -> u64 {
+    let bit = 1u64 << (6u32 + slot.to_u32())
+    if val != 0u64 { s | bit } else { s & (18446744073709551615u64 ^ bit) }
+}
+
+@no_alloc
+fn adm_count(s: u64, want: u64) -> u32 {
+    let mut c = 0u32
+    let mut i = 0u64
+    while i < 3u64 {
+        if adm_slot_state(s, i) == want {
+            c = c + 1u32
+        }
+        i = i + 1u64
+    }
+    c
+}
+
+@no_alloc
+fn adm_dispatch_waiting(s0: u64) -> u64 {
+    let mut s = s0
+    let active = adm_count(s, 2u64) + adm_count(s, 3u64)
+    if active > 0u32 {
+        return s
+    }
+    let mut i = 0u64
+    while i < 3u64 {
+        if adm_slot_state(s, i) == 1u64 {
+            s = adm_set_slot_state(s, i, 2u64)
+            s = adm_set_cancel(s, i, 0u64)
+        }
+        i = i + 1u64
+    }
+    s
+}
+
+@no_alloc
+fn adm_ok(s: u64) -> bool {
+    let free = adm_count(s, 0u32.to_u64())
+    let waiting = adm_count(s, 1u32.to_u64())
+    let active = adm_count(s, 2u32.to_u64())
+    let abandoned = adm_count(s, 3u32.to_u64())
+    let late_bad = (s >> 9u32) & 1u64
+    let leak_bad = (s >> 10u32) & 1u64
+    if late_bad != 0u64 || leak_bad != 0u64 {
+        return false
+    }
+    if free + waiting + active + abandoned != 3u32 {
+        return false
+    }
+    // Worker idle => no waiting request stranded.
+    if active + abandoned == 0u32 && waiting > 0u32 {
+        return false
+    }
+    // Every Free or Waiting slot must have a cleared cancel flag.
+    let mut i = 0u64
+    while i < 3u64 {
+        let st = adm_slot_state(s, i)
+        if (st == 0u64 || st == 1u64) && adm_cancel_bit(s, i) != 0u64 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+// Actions:
+//   0..2: enqueue into slot 0..2 if Free
+//   3..5: cancel slot 0..2 (Waiting -> Free; Active -> Abandoned + cancel flag)
+//   6:    worker_ack_batch (frees Active + Abandoned, dispatches all Waiting)
+//   7:    late_cancel on slot 0 (must be no-op once released)
+@no_alloc
+fn adm_step_correct(s0: u64, action: u32) -> Option<u64> {
+    let mut s = s0
+    if action < 3u32 {
+        let slot = action.to_u64()
+        if adm_slot_state(s, slot) != 0u64 {
+            return None
+        }
+        s = adm_set_slot_state(s, slot, 1u64)
+        s = adm_set_cancel(s, slot, 0u64)
+        Some(adm_dispatch_waiting(s))
+    } else if action < 6u32 {
+        let slot = (action - 3u32).to_u64()
+        let st = adm_slot_state(s, slot)
+        if st == 1u64 {
+            s = adm_set_slot_state(s, slot, 0u64)
+            s = adm_set_cancel(s, slot, 0u64)
+            Some(s)
+        } else if st == 2u64 {
+            s = adm_set_slot_state(s, slot, 3u64)
+            s = adm_set_cancel(s, slot, 1u64)
+            Some(s)
+        } else {
+            None
+        }
+    } else if action == 6u32 {
+        let active = adm_count(s, 2u64) + adm_count(s, 3u64)
+        if active == 0u32 {
+            return None
+        }
+        let mut i = 0u64
+        while i < 3u64 {
+            let st = adm_slot_state(s, i)
+            if st == 2u64 || st == 3u64 {
+                s = adm_set_slot_state(s, i, 0u64)
+                s = adm_set_cancel(s, i, 0u64)
+            }
+            i = i + 1u64
+        }
+        Some(adm_dispatch_waiting(s))
+    } else if action == 7u32 {
+        // Guarded late cancel of already-released request does nothing.
+        Some(s)
+    } else {
+        None
+    }
+}
+
+@no_alloc
+fn adm_step_buggy_cancel_leak(s0: u64, action: u32) -> Option<u64> {
+    let mut s = s0
+    if action < 6u32 && action >= 3u32 {
+        let slot = (action - 3u32).to_u64()
+        if adm_slot_state(s, slot) == 1u64 {
+            // BUG: forgets to reset slot to Free (leaks slot capacity).
+            s = adm_set_cancel(s, slot, 1u64)
+            s = s | (1u64 << 10u32)
+            return Some(s)
+        }
+    }
+    adm_step_correct(s, action)
+}
+
+@no_alloc
+fn adm_step_buggy_late_cancel(s0: u64, action: u32) -> Option<u64> {
+    let mut s = s0
+    if action == 7u32 {
+        // BUG: unguarded late cancel sets cancel bit on active slot 0.
+        if adm_slot_state(s, 0u64) == 2u64 {
+            s = adm_set_cancel(s, 0u64, 1u64)
+            s = s | (1u64 << 9u32)
+            return Some(s)
+        }
+        return Some(s)
+    }
+    adm_step_correct(s, action)
+}
+
+// ============================================================================
+// Model 3: Atomic transaction / WAL commit state machine (order_service model)
+// ============================================================================
+// Matches apps/order_service/test/model.mjs & split-transaction.json:
+// Requests A (value 7) and B (value 11), each in phase:
+//   0 = idle, 1 = pending, 2 = acknowledged, 3 = lost
+// Packed state layout (u64):
+//   bits  0.. 2: phase[A]
+//   bits  2.. 4: phase[B]
+//   bits  4.. 6: durable orders_mask (bit 0 = A, bit 1 = B)
+//   bits  6.. 8: durable requests_mask (bit 0 = A, bit 1 = B)
+//   bits  8..14: durable ledger_total (0..18)
+
+@no_alloc
+fn tx_phase(s: u64, id: u64) -> u64 {
+    (s >> (id.to_u32() * 2u32)) & 3u64
+}
+
+@no_alloc
+fn tx_set_phase(s: u64, id: u64, ph: u64) -> u64 {
+    let shift = id.to_u32() * 2u32
+    (s & (18446744073709551615u64 ^ (3u64 << shift))) | ((ph & 3u64) << shift)
+}
+
+@no_alloc
+fn tx_val(id: u64) -> u64 {
+    if id == 0u64 { 7u64 } else { 11u64 }
+}
+
+@no_alloc
+fn tx_pack(s_phases: u64, orders: u64, reqs: u64, total: u64) -> u64 {
+    (s_phases & 15u64) |
+        ((orders & 3u64) << 4u32) |
+        ((reqs & 3u64) << 6u32) |
+        ((total & 63u64) << 8u32)
+}
+
+@no_alloc
+fn tx_committed_mask(s: u64) -> u64 {
+    let mut mask = 0u64
+    if tx_phase(s, 0u64) >= 2u64 { mask = mask | 1u64 }
+    if tx_phase(s, 1u64) >= 2u64 { mask = mask | 2u64 }
+    mask
+}
+
+@no_alloc
+fn tx_expected_total(mask: u64) -> u64 {
+    let mut t = 0u64
+    if (mask & 1u64) != 0u64 { t = t + 7u64 }
+    if (mask & 2u64) != 0u64 { t = t + 11u64 }
+    t
+}
+
+@no_alloc
+fn tx_ok(s: u64) -> bool {
+    let orders = (s >> 4u32) & 3u64
+    let reqs = (s >> 6u32) & 3u64
+    let total = (s >> 8u32) & 63u64
+    let model = tx_committed_mask(s)
+    orders == reqs && reqs == model && total == tx_expected_total(model)
+}
+
+// Actions:
+//   0:     restart (all pending -> idle)
+//   1..2:  submit(A/B)       (idle -> pending)
+//   3..4:  duplicate(A/B)    (non-idle; lost -> acknowledged)
+//   5..6:  cancel(A/B)       (pending -> idle)
+//   7..8:  commit(A/B)       (pending -> acknowledged; writes order+req+ledger atomically)
+//   9..10: commit_fault(A/B) (injected failure persisting request row)
+//   11..12: lost(A/B)        (pending -> lost; commits atomically, ack dropped)
+//   13..14: query(A/B)       (read-only)
+@no_alloc
+fn tx_step_atomic(s: u64, action: u32) -> Option<u64> {
+    let mut orders = (s >> 4u32) & 3u64
+    let mut reqs = (s >> 6u32) & 3u64
+    let mut total = (s >> 8u32) & 63u64
+    if action == 0u32 {
+        let mut p = s & 15u64
+        if tx_phase(p, 0u64) == 1u64 { p = tx_set_phase(p, 0u64, 0u64) }
+        if tx_phase(p, 1u64) == 1u64 { p = tx_set_phase(p, 1u64, 0u64) }
+        return Some(tx_pack(p, orders, reqs, total))
+    }
+    let id = ((action - 1u32) % 2u32).to_u64()
+    let kind = (action - 1u32) / 2u32
+    let before = tx_phase(s, id)
+    let bit = 1u64 << id.to_u32()
+    if kind == 0u32 {
+        if before != 0u64 { return None }
+        Some(tx_pack(tx_set_phase(s, id, 1u64), orders, reqs, total))
+    } else if kind == 1u32 {
+        if before == 0u64 { return None }
+        let after = if before == 3u64 { 2u64 } else { before }
+        Some(tx_pack(tx_set_phase(s, id, after), orders, reqs, total))
+    } else if kind == 2u32 {
+        if before != 1u64 { return None }
+        Some(tx_pack(tx_set_phase(s, id, 0u64), orders, reqs, total))
+    } else if kind == 3u32 {
+        if before != 1u64 { return None }
+        orders = orders | bit
+        reqs = reqs | bit
+        total = total + tx_val(id)
+        Some(tx_pack(tx_set_phase(s, id, 2u64), orders, reqs, total))
+    } else if kind == 4u32 {
+        // Atomic rollback on injected request-persist failure.
+        if before != 1u64 { return None }
+        Some(tx_pack(tx_set_phase(s, id, 0u64), orders, reqs, total))
+    } else if kind == 5u32 {
+        if before != 1u64 { return None }
+        orders = orders | bit
+        reqs = reqs | bit
+        total = total + tx_val(id)
+        Some(tx_pack(tx_set_phase(s, id, 3u64), orders, reqs, total))
+    } else if kind == 6u32 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+@no_alloc
+fn tx_step_split_bug(s: u64, action: u32) -> Option<u64> {
+    if action == 9u32 || action == 10u32 {
+        let id = (action - 9u32).to_u64()
+        if tx_phase(s, id) != 1u64 { return None }
+        // BUG: split-transaction commits orders and ledger without requests row.
+        let mut orders = (s >> 4u32) & 3u64
+        let reqs = (s >> 6u32) & 3u64
+        let mut total = (s >> 8u32) & 63u64
+        orders = orders | (1u64 << id.to_u32())
+        total = total + tx_val(id)
+        return Some(tx_pack(tx_set_phase(s, id, 0u64), orders, reqs, total))
+    }
+    tx_step_atomic(s, action)
+}
+
+@no_alloc
+fn tx_transition_ok(before: u64, action: u32, after: u64) -> bool {
+    let total_before = (before >> 8u32) & 63u64
+    let total_after = (after >> 8u32) & 63u64
+    if action == 7u32 || action == 11u32 {
+        total_after == total_before + 7u64
+    } else if action == 8u32 || action == 12u32 {
+        total_after == total_before + 11u64
+    } else {
+        total_after == total_before && ((before >> 4u32) & 15u64) == ((after >> 4u32) & 15u64)
+    }
+}
+
+// ============================================================================
+// Verification tests (executed in `slime test` VM; stripped in `--release`)
+// ============================================================================
+
+test "spsc audio ring passes exhaustive BFS and DFS invariants" {
+    let cfg = ExploreConfig { action_count: 2u32, max_depth: 32u32, max_states: 8192u32 }
+    let bfs = invariant(0u64, cfg, spsc_step_correct, spsc_ok)
+    match bfs.status {
+        .Exhausted => {},
+        _ => { assert false },
+    }
+    // 40 steady-state wrapped states (8 token phases x 5 fill levels) + 10 ramp-up states.
+    assert bfs.visited_states == 50u32
+    assert bfs.max_depth_seen == 22u32
+    assert bfs.counterexample.is_empty()
+
+    let dfs = explore_dfs(0u64, cfg, spsc_step_correct, spsc_ok)
+    match dfs.status {
+        .Exhausted => {},
+        _ => { assert false },
+    }
+    assert dfs.visited_states == bfs.visited_states
+}
+
+test "spsc audio ring catches wraparound and off-by-one capacity bugs" {
+    let cfg = ExploreConfig { action_count: 2u32, max_depth: 12u32, max_states: 4096u32 }
+    let wrap_bug = invariant(0u64, cfg, spsc_step_buggy_wrap, spsc_ok)
+    match wrap_bug.status {
+        .Violation => {},
+        _ => { assert false },
+    }
+    // Shortest failing trace: 1 push advances tail (0+1)%3 = 1, wait: 3 pushes wrap tail -> 0!
+    assert wrap_bug.counterexample.len() == 3usize
+    assert wrap_bug.counterexample[0usize] == 0u32
+    assert wrap_bug.counterexample[1usize] == 0u32
+    assert wrap_bug.counterexample[2usize] == 0u32
+
+    let cap_bug = invariant(0u64, cfg, spsc_step_buggy_cap, spsc_ok)
+    match cap_bug.status {
+        .Violation => {},
+        _ => { assert false },
+    }
+    // Shortest failing trace: 5 consecutive pushes overflow capacity 4.
+    assert cap_bug.counterexample.len() == 5usize
+    for i in 0usize..5usize {
+        assert cap_bug.counterexample[i] == 0u32
+    }
+}
+
+test "worker admission queue passes invariants and catches cancel leak and late cancel" {
+    let cfg = ExploreConfig { action_count: 8u32, max_depth: 12u32, max_states: 4096u32 }
+    let ok = invariant(0u64, cfg, adm_step_correct, adm_ok)
+    match ok.status {
+        .Exhausted => {},
+        _ => { assert false },
+    }
+    assert ok.visited_states > 10u32
+
+    let leak = invariant(0u64, cfg, adm_step_buggy_cancel_leak, adm_ok)
+    match leak.status {
+        .Violation => {},
+        _ => { assert false },
+    }
+    // Minimal trace: enqueue slot 0 (active), enqueue slot 1 (waiting), cancel slot 1 (leaks).
+    assert leak.counterexample.len() == 3usize
+
+    let late = invariant(0u64, cfg, adm_step_buggy_late_cancel, adm_ok)
+    match late.status {
+        .Violation => {},
+        _ => { assert false },
+    }
+    // Minimal trace: enqueue slot 0 (active), late_cancel slot 0.
+    assert late.counterexample.len() == 2usize
+    assert late.counterexample[0usize] == 0u32
+    assert late.counterexample[1usize] == 7u32
+}
+
+test "wal transaction state machine matches order_service model and catches split tx" {
+    let cfg = ExploreConfig { action_count: 15u32, max_depth: 6u32, max_states: 1024u32 }
+    let ok_state = invariant(0u64, cfg, tx_step_atomic, tx_ok)
+    match ok_state.status {
+        .Exhausted => {},
+        _ => { assert false },
+    }
+    // Matches `assert.equal(frontier.size, 16)` in apps/order_service/test/model.mjs.
+    assert ok_state.visited_states == 16u32
+
+    let ok_tx = invariant_transition(0u64, cfg, tx_step_atomic, tx_transition_ok)
+    match ok_tx.status {
+        .Exhausted => {},
+        _ => { assert false },
+    }
+    assert ok_tx.visited_states == 16u32
+
+    let split = invariant(0u64, cfg, tx_step_split_bug, tx_ok)
+    match split.status {
+        .Violation => {},
+        _ => { assert false },
+    }
+    // Minimal trace matches split-transaction.json: [submit(A), commit_fault(A)].
+    assert split.counterexample.len() == 2usize
+    assert split.counterexample[0usize] == 1u32
+    assert split.counterexample[1usize] == 9u32
+}
+
+test "explore enforces max_states and max_depth bounds honestly" {
+    let tight_states = ExploreConfig { action_count: 2u32, max_depth: 10u32, max_states: 3u32 }
+    let r1 = explore(0u64, tight_states, spsc_step_correct, spsc_ok)
+    match r1.status {
+        .MaxStatesReached => {},
+        _ => { assert false },
+    }
+    assert r1.visited_states == 3u32
+
+    let tight_depth = ExploreConfig { action_count: 2u32, max_depth: 2u32, max_states: 1024u32 }
+    let r2 = explore(0u64, tight_depth, spsc_step_correct, spsc_ok)
+    match r2.status {
+        .MaxDepthReached => {},
+        _ => { assert false },
+    }
+    assert r2.max_depth_seen == 2u32
+}
+
+test "linearizable accepts overlapping FIFO history and rejects stale pop" {
+    // Concurrent push(1) and push(2) overlap [0..2], then pop()==2 and pop()==1
+    // strictly follow: valid linearization order is [push(2), push(1), pop(2), pop(1)].
+    let valid_ops = [
+        HistoryOp { op_kind: 0u32, arg: 1, result: 1, invoke_time: 0u32, response_time: 2u32 },
+        HistoryOp { op_kind: 0u32, arg: 2, result: 1, invoke_time: 0u32, response_time: 2u32 },
+        HistoryOp { op_kind: 1u32, arg: 0, result: 2, invoke_time: 3u32, response_time: 4u32 },
+        HistoryOp { op_kind: 1u32, arg: 0, result: 1, invoke_time: 5u32, response_time: 6u32 },
+    ]
+    let ok = linearizable(0u64, valid_ops[..], 256u32, fifo2_ref)
+    assert ok.linearizable
+    assert ok.witness_order.len() == 4usize
+    assert ok.witness_order[0usize] == 1u32
+    assert ok.witness_order[1usize] == 0u32
+    assert ok.witness_order[2usize] == 2u32
+    assert ok.witness_order[3usize] == 3u32
+
+    // Strict FIFO violation: push(1) completes before push(2) begins, yet pop() returns 2 first.
+    let invalid_ops = [
+        HistoryOp { op_kind: 0u32, arg: 1, result: 1, invoke_time: 0u32, response_time: 1u32 },
+        HistoryOp { op_kind: 0u32, arg: 2, result: 1, invoke_time: 2u32, response_time: 3u32 },
+        HistoryOp { op_kind: 1u32, arg: 0, result: 2, invoke_time: 4u32, response_time: 5u32 },
+        HistoryOp { op_kind: 1u32, arg: 0, result: 1, invoke_time: 6u32, response_time: 7u32 },
+    ]
+    let bad = linearizable(0u64, invalid_ops[..], 256u32, fifo2_ref)
+    assert !bad.linearizable
+    assert bad.witness_order.is_empty()
+}

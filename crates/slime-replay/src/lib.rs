@@ -5,6 +5,7 @@
 
 pub mod codec;
 pub mod error;
+pub mod prop;
 pub mod provider;
 pub mod run;
 pub mod schema;
@@ -12,6 +13,13 @@ pub mod tape;
 
 pub use codec::{decode_tape_bin, decode_tape_json, encode_tape_bin, encode_tape_json};
 pub use error::ReplayError;
+pub use prop::{
+    decode_replay_token, encode_replay_token, generate_args, generate_value, mutate_value,
+    render_regression_test, shrink_args, shrink_value, BranchEdge, CorpusEntry,
+    CoverageScheduler, EdgeCoverage, PropType, PropValue, PropVariantDef, ReplayToken, SeededRng,
+    ShrinkArgsResult, ShrinkConfig, ShrinkResult, MAX_PROP_DEPTH, MAX_PROP_SEQ_LEN,
+    MAX_REPLAY_TOKEN_BYTES, REPLAY_TOKEN_PREFIX, REPLAY_TOKEN_VERSION,
+};
 pub use provider::ReplayCapabilityProvider;
 pub use run::{
     Branch, CheckpointStore, DiffResult, DivergenceWitness, FailureReason, MinimizeResult, Run,

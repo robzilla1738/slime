@@ -685,6 +685,7 @@ dependencies = [
  "slime-hir",
  "slime-lower",
  "slime-mir",
+ "slime-replay",
  "slime-syntax",
  "slime-vm",
 ]
