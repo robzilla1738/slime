@@ -437,3 +437,17 @@ fn disambiguates_newline_enum_shorthand_from_postfix_chaining() {
         Some(ExprKind::Field { field, .. }) if field.name == "Red"
     ));
 }
+
+#[test]
+fn parses_and_roundtrips_view_types_and_contextual_from_clauses() {
+    assert_clean_roundtrip("fn trim(s: str) -> str { s }");
+    assert_clean_roundtrip("fn longer(a: str, b: str) -> str from a, b { a }");
+    assert_clean_roundtrip("fn get(self, key: str) -> Option<view User> from self { None }");
+    assert_clean_roundtrip("fn get_mut(mut self, key: str) -> Result<mut User, String> from self { Err(\"x\") }");
+    assert_clean_roundtrip("fn split(mut a: User, b: User) -> (mut User, view [u8]) from a, b { (a, b) }");
+    assert_clean_roundtrip("trait Store { fn lookup(self, key: str) -> Option<view User> from self }");
+
+    // Contextual `from` and `view` must remain valid ordinary identifiers and method calls.
+    assert_clean_roundtrip("fn from(x: i32) -> i32 { let view = String.from(\"alice\")\nx }");
+    assert_clean_roundtrip("struct View { view: i32 }");
+}

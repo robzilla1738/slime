@@ -247,6 +247,10 @@ pub enum Ty {
     ConstVal(usize),
     /// Borrowed contiguous slice view `[T]`.
     Slice(Box<Ty>),
+    /// Contextual read-only borrowed view `view T`.
+    View(Box<Ty>),
+    /// Contextual exclusive mutable borrowed view `mut T`.
+    MutView(Box<Ty>),
     /// Tuple `(T0, T1, ...)`.
     Tuple(Vec<Ty>),
     /// Range `start..end` / `start..=end`.
@@ -317,6 +321,8 @@ impl Ty {
             BuiltinSym::Table => Self::Table(Box::new(arg0(Self::Error))),
             BuiltinSym::Columns => Self::Columns(Box::new(arg0(Self::Error))),
             BuiltinSym::GpuBuf => Self::Slice(Box::new(arg0(Self::Error))),
+            BuiltinSym::View => Self::View(Box::new(arg0(Self::Error))),
+            BuiltinSym::MutView => Self::MutView(Box::new(arg0(Self::Error))),
             BuiltinSym::GpuColumns => Self::Columns(Box::new(arg0(Self::Error))),
             BuiltinSym::Id => Self::Id(Box::new(arg0(Self::Error))),
             BuiltinSym::Map => Self::Map(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
@@ -388,6 +394,8 @@ impl Ty {
             Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
             Self::ConstVal(n) => n.to_string(),
             Self::Slice(t) => format!("[{}]", t.display(hir)),
+            Self::View(t) => format!("view {}", t.display(hir)),
+            Self::MutView(t) => format!("mut {}", t.display(hir)),
             Self::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|e| e.display(hir)).collect();
                 format!("({})", parts.join(", "))
@@ -474,6 +482,8 @@ impl Ty {
             | Self::Branch(_, _, _)
             | Self::DiffWitness(_)
             | Self::Slice(_)
+            | Self::View(_)
+            | Self::MutView(_)
             | Self::Fn { .. }
             | Self::TypeParam(_, _)
             | Self::TypeRef(_)
@@ -636,6 +646,8 @@ impl TypeCtx {
                 }),
             ),
             Ty::Slice(t) => Ty::Slice(Box::new(self.zonk(&t, default_literals))),
+            Ty::View(t) => Ty::View(Box::new(self.zonk(&t, default_literals))),
+            Ty::MutView(t) => Ty::MutView(Box::new(self.zonk(&t, default_literals))),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.zonk(t, default_literals)).collect()),
             Ty::Range(t) => Ty::Range(Box::new(self.zonk(&t, default_literals))),
             Ty::Named(id, args) => Ty::Named(
@@ -746,6 +758,8 @@ impl TypeCtx {
             (Ty::DiffWitness(a), Ty::DiffWitness(b)) => self.unify(&a, &b),
             (Ty::Range(a), Ty::Range(b)) => self.unify(&a, &b),
             (Ty::Slice(a), Ty::Slice(b)) => self.unify(&a, &b),
+            (Ty::View(a), Ty::View(b)) => self.unify(&a, &b),
+            (Ty::MutView(a), Ty::MutView(b)) => self.unify(&a, &b),
             (Ty::Array(a, la), Ty::Array(b, lb)) => {
                 let len_ok = match (la, lb) {
                     (None, _) | (_, None) => true,
@@ -804,6 +818,34 @@ impl TypeCtx {
         if let (Ty::String, Ty::Str) = (&a, &e) {
             return true;
         }
+        // Prevent mutability escalation (`view T` -> `mut T`).
+        if matches!((&a, &e), (Ty::View(_), Ty::MutView(_))) {
+            return false;
+        }
+        if let (Ty::MutView(inner_a), Ty::View(inner_e)) = (&a, &e) {
+            return self.unify(inner_a, inner_e);
+        }
+        if let Ty::View(inner_e) = &e {
+            if !matches!(&a, Ty::View(_) | Ty::MutView(_)) {
+                return self.unify(&a, inner_e);
+            }
+        }
+        if let Ty::MutView(inner_e) = &e {
+            if !matches!(&a, Ty::View(_) | Ty::MutView(_)) {
+                return self.unify(&a, inner_e);
+            }
+        }
+        if let (Ty::Option(oa), Ty::Option(oe)) = (&a, &e) {
+            return self.unify_coerce(oa, oe);
+        }
+        if let (Ty::Result(oa, ea), Ty::Result(oe, ee)) = (&a, &e) {
+            return self.unify_coerce(oa, oe) && self.unify_coerce(ea, ee);
+        }
+        if let (Ty::Tuple(ta), Ty::Tuple(te)) = (&a, &e) {
+            if ta.len() == te.len() {
+                return ta.iter().zip(te.iter()).all(|(x, y)| self.unify_coerce(x, y));
+            }
+        }
         self.unify(&a, &e)
     }
 
@@ -820,6 +862,8 @@ impl TypeCtx {
             | Ty::Tape(t)
             | Ty::DiffWitness(t)
             | Ty::Slice(t)
+            | Ty::View(t)
+            | Ty::MutView(t)
             | Ty::Range(t) => self.occurs(var_id, &t),
             Ty::Array(t, len) => {
                 matches!(len, Some(ConstLen::Infer(v)) if v.id == var_id) || self.occurs(var_id, &t)
@@ -877,6 +921,8 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
             Ty::Array(Box::new(subst_ty(t, args)), len)
         }
         Ty::Slice(t) => Ty::Slice(Box::new(subst_ty(t, args))),
+        Ty::View(t) => Ty::View(Box::new(subst_ty(t, args))),
+        Ty::MutView(t) => Ty::MutView(Box::new(subst_ty(t, args))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, args)).collect()),
         Ty::Range(t) => Ty::Range(Box::new(subst_ty(t, args))),
         Ty::Named(id, inner) => Ty::Named(*id, inner.iter().map(|t| subst_ty(t, args)).collect()),

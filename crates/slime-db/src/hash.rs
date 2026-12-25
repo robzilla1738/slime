@@ -1022,6 +1022,9 @@ fn hash_fn_sig(hir: &HirModule, f: &HirFn) -> DefHash {
     for cap in &f.needs {
         h.write_str(cap);
     }
+    let loans = slime_check::infer_fn_return_loans(hir, f);
+    h.write_u64(loans.shared_mask);
+    h.write_u64(loans.mut_mask);
     h.finish()
 }
 

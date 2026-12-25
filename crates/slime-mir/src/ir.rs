@@ -434,6 +434,10 @@ pub struct Function {
     pub entry_block: BlockId,
     pub span: Span,
     pub gpu_io: Vec<GpuParamAttr>,
+    /// Parameter bitmask (bit `i` = param `i`) borrowed shared by the return value.
+    pub return_loan_shared_mask: u64,
+    /// Parameter bitmask (bit `i` = param `i`) borrowed mutably by the return value.
+    pub return_loan_mut_mask: u64,
 }
 
 impl Function {
@@ -800,6 +804,8 @@ impl Function {
             entry_block: BlockId(0),
             span,
             gpu_io: Vec::new(),
+            return_loan_shared_mask: 0,
+            return_loan_mut_mask: 0,
         }
     }
 

@@ -2016,6 +2016,38 @@ fn check_terminator(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     let l_idx = d.local.index();
+                    let mut inherited_borrows: Vec<ActiveBorrow> = Vec::new();
+                    if can_hold_borrow(module, &func.locals[l_idx].ty, &mut BTreeSet::new()) {
+                        if let Operand::FuncRef(fid) = callee {
+                            if let Some(target) = module.functions.get(fid.index()) {
+                                let loan_mask =
+                                    target.return_loan_shared_mask | target.return_loan_mut_mask;
+                                for (i, arg) in args.iter().enumerate().take(64) {
+                                    if ((loan_mask >> i) & 1) == 0 {
+                                        continue;
+                                    }
+                                    let (Operand::Copy(src) | Operand::Move(src)) = arg else {
+                                        continue;
+                                    };
+                                    let src_prefix = static_proj_prefix(&src.projections);
+                                    for loan in state.borrows_for(src.local) {
+                                        if !static_paths_conflict(&loan.borrower_path, &src_prefix)
+                                        {
+                                            continue;
+                                        }
+                                        let next = ActiveBorrow {
+                                            borrower: d.local,
+                                            borrower_path: Vec::new(),
+                                            ..loan.clone()
+                                        };
+                                        if !inherited_borrows.contains(&next) {
+                                            inherited_borrows.push(next);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if module.has_linear_types() && state.moves[l_idx].owns_storage() {
                         check_linear_unconsumed(
                             module,
@@ -2037,6 +2069,9 @@ fn check_terminator(
                     state.borrows.remove(&d.local);
                     invalidate_bound_local(state, d.local);
                     state.moves[l_idx] = MoveState::Init;
+                    if !inherited_borrows.is_empty() {
+                        state.borrows.insert(d.local, inherited_borrows);
+                    }
                 }
             }
         }

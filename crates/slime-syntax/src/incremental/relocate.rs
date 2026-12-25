@@ -61,7 +61,8 @@ fields! {
     UseItem { alias, path, suffix }
     UseTree { alias, segments, suffix, span }
     CapabilityItem { name, items }
-    FnItem { name, generics, params, ret, needs, where_clause, body }
+    FnItem { name, generics, params, ret, from_clause, needs, where_clause, body }
+    FromClause { sources, span }
     Param { attrs, name, ty, refinement, default, span; mode, is_self }
     NeedsClause { capabilities, span }
     WhereClause { predicates, span }

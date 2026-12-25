@@ -58,8 +58,19 @@ fn returned_literals_survive_calls_and_code_replacement() {
 
 #[test]
 fn never_return_storage_borrowed_from_a_caller() {
-    let mut mir =
-        compile_to_mir("escape", "pub fn forward(xs: [u32]) -> [u32] { xs }").expect("lower");
-    let diagnostics = verify_all(&mut mir).expect_err("parameter lifetime is not static");
+    // T05: returning a caller-borrowed slice is valid when declared via return-loan bitmask.
+    let mut ok_mir =
+        compile_to_mir("escape_ok", "pub fn forward(xs: [u32]) -> [u32] { xs }").expect("lower");
+    assert_eq!(ok_mir.functions[0].return_loan_shared_mask, 1);
+    verify_all(&mut ok_mir).expect("declared caller loan verifies");
+
+    // Returning a local array slice is still rejected at check time.
+    let errs = compile_to_mir("escape_local", "pub fn bad() -> [u32] { let xs = [1u32, 2u32]; xs }")
+        .expect_err("local slice cannot escape");
+    assert!(errs.iter().any(|d| d.code.is_some_and(|c| c.as_str() == "E0409")), "{errs:?}");
+
+    // At MIR level, stripping the loan mask must still fail with E_BORROW_ESCAPE.
+    ok_mir.functions[0].return_loan_shared_mask = 0;
+    let diagnostics = verify_all(&mut ok_mir).expect_err("undeclared parameter loan escapes");
     assert!(diagnostics.iter().any(|d| d.code == "E_BORROW_ESCAPE"));
 }

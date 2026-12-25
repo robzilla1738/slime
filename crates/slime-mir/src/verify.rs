@@ -94,17 +94,19 @@ pub fn verify_module_reusing(
                 }
             }
         }
-        for v in &e.variants {
-            for p in &v.payload {
-                if p.is_scoped_borrow() {
-                    diags.push(MirDiagnostic::error(
-                        "E_BORROW_ESCAPE",
-                        format!(
-                            "enum `{}` variant `{}` cannot store non-escaping borrow type {:?}",
-                            e.name, v.name, p
-                        ),
-                        v.span,
-                    ));
+        if !is_synth_option_or_result_enum(e) {
+            for v in &e.variants {
+                for p in &v.payload {
+                    if p.is_scoped_borrow() {
+                        diags.push(MirDiagnostic::error(
+                            "E_BORROW_ESCAPE",
+                            format!(
+                                "enum `{}` variant `{}` cannot store non-escaping borrow type {:?}",
+                                e.name, v.name, p
+                            ),
+                            v.span,
+                        ));
+                    }
                 }
             }
         }
@@ -322,6 +324,176 @@ fn contains_borrow(module: &Module, ty: &Type) -> bool {
     false
 }
 
+fn is_synth_option_or_result_enum(e: &crate::types::EnumDef) -> bool {
+    e.span.is_synthetic()
+        && e.variants.len() == 2
+        && ((e.name.starts_with("Option_")
+            && e.variants[0].name == "None"
+            && e.variants[0].payload.is_empty()
+            && e.variants[1].name == "Some"
+            && e.variants[1].payload.len() == 1)
+            || (e.name.starts_with("Result_")
+                && e.variants[0].name == "Ok"
+                && e.variants[0].payload.len() == 1
+                && e.variants[1].name == "Err"
+                && e.variants[1].payload.len() == 1))
+}
+
+// Verify every borrow returned directly or inside Option/Result/tuples derives solely
+// from static literals or parameters declared in `return_loan_{shared,mut}_mask`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct LoanOrigin {
+    param_mask: u64,
+    has_local_borrow: bool,
+}
+
+impl LoanOrigin {
+    fn join(&mut self, other: LoanOrigin) -> bool {
+        let next_mask = self.param_mask | other.param_mask;
+        let next_local = self.has_local_borrow || other.has_local_borrow;
+        let changed = next_mask != self.param_mask || next_local != self.has_local_borrow;
+        self.param_mask = next_mask;
+        self.has_local_borrow = next_local;
+        changed
+    }
+}
+
+fn returns_only_declared_loans(module: &Module, func: &Function) -> bool {
+    let declared_mask = func.return_loan_shared_mask | func.return_loan_mut_mask;
+    if func.param_count < 64 && (declared_mask >> func.param_count) != 0 {
+        return false;
+    }
+    let mut origins = vec![LoanOrigin::default(); func.locals.len()];
+    for (i, local) in func.locals.iter().enumerate().take(func.param_count) {
+        if i < 64 && (contains_borrow(module, &local.ty) || ((declared_mask >> i) & 1) != 0) {
+            origins[i].param_mask = 1u64 << i;
+        }
+    }
+    let op_origin = |origins: &[LoanOrigin], op: &Operand| match op {
+        Operand::Copy(p) | Operand::Move(p) => origins.get(p.local.index()).copied().unwrap_or_default(),
+        Operand::Const(_) | Operand::FuncRef(_) => LoanOrigin::default(),
+    };
+    let borrow_origin = |origins: &[LoanOrigin], place: &Place, allow_slice_base: bool| {
+        if place.projections.iter().any(|p| matches!(p, Projection::Deref)) {
+            return origins.get(place.local.index()).copied().unwrap_or_default();
+        }
+        if allow_slice_base
+            && matches!(place_type(module, func, place), Ok((Type::Slice { .. }, _)))
+        {
+            return origins.get(place.local.index()).copied().unwrap_or_default();
+        }
+        LoanOrigin { param_mask: 0, has_local_borrow: true }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::Assign { place, rvalue, .. } => {
+                        let rv_origin = match rvalue {
+                            Rvalue::StaticBytes(_)
+                            | Rvalue::EnumTag(_)
+                            | Rvalue::Len(_)
+                            | Rvalue::BinaryOp { .. }
+                            | Rvalue::UnaryOp { .. }
+                            | Rvalue::ReadGlobal(_)
+                            | Rvalue::TableNew { .. }
+                            | Rvalue::TableLen { .. }
+                            | Rvalue::TableContains { .. }
+                            | Rvalue::TableGet { .. }
+                            | Rvalue::TableInsert { .. }
+                            | Rvalue::TableTryInsert { .. }
+                            | Rvalue::TableGetAt { .. }
+                            | Rvalue::TableHandleAt { .. }
+                            | Rvalue::ColumnsNew { .. }
+                            | Rvalue::ColumnsLen { .. }
+                            | Rvalue::ColumnsCap { .. }
+                            | Rvalue::ColumnsTryPush { .. }
+                            | Rvalue::ColumnsGetAt { .. }
+                            | Rvalue::ColumnsViewLen { .. }
+                            | Rvalue::TableIntoColumns { .. }
+                            | Rvalue::ColumnsIntoTable { .. }
+                            | Rvalue::Alloc { .. } => LoanOrigin::default(),
+                            Rvalue::Use(op) | Rvalue::Cast { operand: op, .. } => {
+                                op_origin(&origins, op)
+                            }
+                            Rvalue::Aggregate { operands, .. } => {
+                                let mut acc = LoanOrigin::default();
+                                for op in operands {
+                                    acc.join(op_origin(&origins, op));
+                                }
+                                acc
+                            }
+                            Rvalue::Borrow { place: src, .. }
+                            | Rvalue::BufferView { table: src, .. }
+                            | Rvalue::TableGetMut { table: src, .. }
+                            | Rvalue::ColumnsProject { columns: src, .. } => {
+                                borrow_origin(&origins, src, false)
+                            }
+                            Rvalue::ColumnsViewField { view, .. } => {
+                                origins.get(view.local.index()).copied().unwrap_or_default()
+                            }
+                            Rvalue::Subslice { place: src, .. } => {
+                                borrow_origin(&origins, src, true)
+                            }
+                        };
+                        if let Some(slot) = origins.get_mut(place.local.index()) {
+                            changed |= slot.join(rv_origin);
+                        }
+                    }
+                    Statement::CapabilityCall { dst: Some(d), .. }
+                    | Statement::TableRemove { dst: Some(d), .. }
+                    | Statement::TableSwapRemove { dst: Some(d), .. }
+                        if contains_borrow(module, &func.locals[d.local.index()].ty) =>
+                    {
+                        changed |= origins[d.local.index()].join(LoanOrigin {
+                            param_mask: 0,
+                            has_local_borrow: true,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::Call { callee, args, dst: Some(d), .. } = &block.terminator {
+                let d_ty = &func.locals[d.local.index()].ty;
+                if contains_borrow(module, d_ty) {
+                    let call_origin = match callee {
+                        Operand::FuncRef(fid) => {
+                            let mut acc = LoanOrigin::default();
+                            if let Some(target) = module.functions.get(fid.index()) {
+                                let cmask =
+                                    target.return_loan_shared_mask | target.return_loan_mut_mask;
+                                for (i, arg) in args.iter().enumerate().take(64) {
+                                    if ((cmask >> i) & 1) != 0 {
+                                        acc.join(op_origin(&origins, arg));
+                                    }
+                                }
+                            } else {
+                                acc.has_local_borrow = true;
+                            }
+                            acc
+                        }
+                        _ => LoanOrigin { param_mask: 0, has_local_borrow: true },
+                    };
+                    changed |= origins[d.local.index()].join(call_origin);
+                }
+            }
+        }
+    }
+
+    for block in &func.blocks {
+        if let Terminator::Return { value, .. } = &block.terminator {
+            let ret_origin = op_origin(&origins, value);
+            if ret_origin.has_local_borrow || (ret_origin.param_mask & !declared_mask) != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Only literal-backed immutable byte slices may cross a return boundary.
 // Every definition must have static provenance, including other branches.
 // Direct callees are subject to the same module-wide rule.
@@ -404,7 +576,10 @@ fn verify_function(module: &Module, func: &Function, diags: &mut Vec<MirDiagnost
         }
     }
 
-    if contains_borrow(module, &func.ret_ty) && !returns_static_bytes(func) {
+    if contains_borrow(module, &func.ret_ty)
+        && !returns_static_bytes(func)
+        && !returns_only_declared_loans(module, func)
+    {
         diags.push(err(
             "E_BORROW_ESCAPE",
             format!("function `{}` cannot return non-escaping borrow {:?}", func.name, func.ret_ty),

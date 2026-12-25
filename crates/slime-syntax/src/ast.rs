@@ -221,6 +221,8 @@ pub struct FnItem {
     pub params: Vec<Param>,
     /// Optional explicit return type (may carry attributes such as `@location(0)`).
     pub ret: Option<TypeExpr>,
+    /// Optional contextual return-loan clause (`from a, b`).
+    pub from_clause: Option<FromClause>,
     /// Optional capability clause (`uses { Input, Clock, Gpu }`).
     pub needs: Option<NeedsClause>,
     /// Optional `where` clause (trait bounds and/or refinement predicates).
@@ -294,6 +296,15 @@ pub struct NeedsClause {
     /// Required capability paths.
     pub capabilities: Vec<Path>,
     /// Full span including `uses` and `{ ... }`.
+    pub span: Span,
+}
+
+/// Contextual return-loan disambiguation clause: `from a, b`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FromClause {
+    /// Parameter names (including `self`) that a returned view may borrow from.
+    pub sources: Vec<Ident>,
+    /// Full span starting at `from`.
     pub span: Span,
 }
 

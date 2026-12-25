@@ -28,6 +28,12 @@ pub struct IfaceFn {
     pub params: Vec<(String, String)>,
     /// Return type label.
     pub ret: String,
+    /// Compact bitmask of parameters borrowed (shared) by the return value.
+    pub return_loan_mask: u64,
+    /// Compact bitmask of parameters borrowed exclusively (`mut`) by the return value.
+    pub return_loan_mut_mask: u64,
+    /// Names of parameters referenced by the return-loan mask in declaration order.
+    pub return_from: Vec<String>,
     /// Declared capability effects (`needs { ... }`).
     pub needs: Vec<String>,
     /// Whether marked `@no_alloc`.
@@ -184,6 +190,12 @@ impl PackageInterface {
                 .as_ref()
                 .map(format_hir_ty)
                 .unwrap_or_else(|| "()".to_owned());
+            let loan_info = slime_check::infer_fn_return_loans(hir, f);
+            let return_from = loan_info
+                .param_names(&f.params)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             let mut needs = f.needs.clone();
             needs.sort();
             functions.push(IfaceFn {
@@ -199,6 +211,9 @@ impl PackageInterface {
                 }),
                 params,
                 ret,
+                return_loan_mask: loan_info.shared_mask,
+                return_loan_mut_mask: loan_info.mut_mask,
+                return_from,
                 needs,
                 no_alloc: f.attrs.is_no_alloc,
                 export_symbol: f
@@ -329,7 +344,20 @@ impl PackageInterface {
                 }
                 let _ = write!(out, "{{\"name\":{},\"ty\":{}}}", json_str(pn), json_str(pt));
             }
-            let _ = write!(out, "],\"ret\":{},\"needs\":[", json_str(&f.ret));
+            let _ = write!(
+                out,
+                "],\"ret\":{},\"return_loan_mask\":{},\"return_loan_mut_mask\":{},\"return_from\":[",
+                json_str(&f.ret),
+                f.return_loan_mask,
+                f.return_loan_mut_mask
+            );
+            for (j, src) in f.return_from.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_str(src));
+            }
+            out.push_str("],\"needs\":[");
             for (j, cap) in f.needs.iter().enumerate() {
                 if j > 0 {
                     out.push(',');
@@ -427,7 +455,16 @@ pub(crate) fn format_hir_ty(ty: &slime_hir::HirType) -> String {
 fn type_label(ty: &slime_hir::HirType, display: &dyn Fn(&str) -> String) -> String {
     let format_hir_ty = |ty: &slime_hir::HirType| type_label(ty, display);
     match &ty.kind {
-        slime_hir::HirTypeKind::Named { name, args, .. } => {
+        slime_hir::HirTypeKind::Named { name, res, args } => {
+            if matches!(
+                res,
+                slime_hir::Resolution::Builtin(
+                    slime_hir::BuiltinSym::View | slime_hir::BuiltinSym::MutView
+                )
+            ) && args.len() == 1
+            {
+                return format!("{name} {}", format_hir_ty(&args[0]));
+            }
             let name = display(name);
             if args.is_empty() {
                 name
