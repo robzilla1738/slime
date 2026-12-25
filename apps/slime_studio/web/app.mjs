@@ -423,103 +423,240 @@ function drawFrameCanvas2d(count) {
   }
 }
 
-// ── AudioWorklet + SharedArrayBuffer SPSC Ring (with offline fallback) ────────
+// ── AudioWorklet (SAB SPSC ring or MessagePort fallback for non-isolated hosts) ─
+const PORT_WORKLET_PROCESSOR = "slime-studio-port-processor";
+const PORT_WORKLET_SOURCE = `${ASSETS.worklet}
+class SlimeStudioPortProcessor extends SlimeSlimeStudioCoreProcessor {
+  constructor(options) {
+    super(options);
+    this._portQueue = [];
+    this._portBlocks = 0;
+    this._portCommands = 0;
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg) return;
+      if (msg.type === "cmd") {
+        this._portQueue.push(msg);
+      } else if (msg.type === "sync") {
+        this.port.postMessage({ type: "ack", queued: this._portQueue.length });
+      } else if (msg.type === "stats") {
+        this.port.postMessage({
+          type: "stats",
+          blocks: this._portBlocks,
+          commands: this._portCommands,
+          fault: this._faultCode,
+        });
+      }
+    };
+  }
+  process(inputs, outputs, parameters) {
+    if (this._faultCode !== 0) return false;
+    const queue = this._portQueue;
+    if (queue.length > 0) {
+      for (let i = 0; i < queue.length; i++) {
+        const cmd = queue[i];
+        const kind = cmd.kind >>> 0;
+        const ch = cmd.ch >>> 0;
+        const key = cmd.key >>> 0;
+        const vel = Number(cmd.vel) || 0;
+        this._u32[this._cmdWordIdx] = kind;
+        this._u32[this._cmdWordIdx + 1] = ch;
+        this._u32[this._cmdWordIdx + 2] = key;
+        this._f32[this._cmdWordIdx + 3] = vel;
+        if (kind === DSP_CMD_KIND.SET_PARAM) {
+          this._applyParam(key, this._f32[this._cmdWordIdx + 3]);
+        }
+        if (this._fnEvent) {
+          if (this._trapCell >= 0) this._u32[this._trapCell >>> 2] = 0;
+          try {
+            this._fnEvent(
+              this._statePtr,
+              this._dv.getInt32(this._cmdPtr, true),
+              this._dv.getInt32(this._cmdPtr + 4, true),
+              this._dv.getInt32(this._cmdPtr + 8, true),
+              this._dv.getFloat32(this._cmdPtr + 12, true),
+              this._sr,
+            );
+          } catch (_err) {
+            const tc = this._trapCell >= 0 ? (this._u32[this._trapCell >>> 2] >>> 0) : 0;
+            this._faultCode = tc !== 0 ? tc : (this._faultCode !== 0 ? this._faultCode : 5);
+            this.port.postMessage({ type: "fault", code: this._faultCode });
+            queue.length = 0;
+            return false;
+          }
+        }
+        this._portCommands += 1;
+      }
+      queue.length = 0;
+    }
+    const ok = super.process(inputs, outputs, parameters);
+    if (ok) {
+      this._portBlocks += 1;
+    } else if (this._faultCode !== 0) {
+      this.port.postMessage({ type: "fault", code: this._faultCode });
+    }
+    return ok;
+  }
+}
+if (typeof globalThis.registerProcessor === "function") {
+  globalThis.registerProcessor("${PORT_WORKLET_PROCESSOR}", SlimeStudioPortProcessor);
+}
+`;
+
 let audioCtx = null;
 let audioRing = null;
 let workletNode = null;
 let fallbackNode = null;
 let audioMode = "off";
+let audioToggling = false;
+
+function currentParamValue(id) {
+  return id === 6 ? dv.getUint32(paramsPtr + 24, true) : dv.getFloat32(paramsPtr + id * 4, true);
+}
+
+function attachScriptProcessorFallback(ctx) {
+  const node = ctx.createScriptProcessor(256, 0, 2);
+  node.onaudioprocess = (ev) => {
+    const outL = ev.outputBuffer.getChannelData(0);
+    const outR = ev.outputBuffer.getChannelData(1);
+    for (let off = 0; off < outL.length; off += AUDIO_FRAMES) {
+      const n = Math.min(AUDIO_FRAMES, outL.length - off);
+      u32[(audioLDescPtr + 4) >>> 2] = n;
+      u32[(audioRDescPtr + 4) >>> 2] = n;
+      ex.dsp_process(
+        dspPtr,
+        dv.getFloat32(paramsPtr + 0, true),
+        dv.getFloat32(paramsPtr + 4, true),
+        dv.getFloat32(paramsPtr + 8, true),
+        dv.getFloat32(paramsPtr + 12, true),
+        dv.getFloat32(paramsPtr + 16, true),
+        dv.getFloat32(paramsPtr + 20, true),
+        dv.getInt32(paramsPtr + 24, true),
+        dv.getFloat32(paramsPtr + 28, true),
+        ctx.sampleRate,
+        audioLDescPtr,
+        audioRDescPtr,
+      );
+      outL.set(f32.subarray(audioLPtr >>> 2, (audioLPtr >>> 2) + n), off);
+      outR.set(f32.subarray(audioRPtr >>> 2, (audioRPtr >>> 2) + n), off);
+    }
+  };
+  node.connect(ctx.destination);
+  fallbackNode = node;
+  audioMode = "script-wasm";
+  ui.audioLbl.textContent = "48 kHz · Wasm";
+}
 
 async function toggleAudio() {
-  if (audioCtx) {
-    await audioCtx.close();
-    audioCtx = null;
-    audioRing = null;
-    workletNode = null;
-    fallbackNode = null;
-    audioMode = "off";
-    ui.audioBtn.textContent = "Audio Off";
-    ui.audioBtn.setAttribute("aria-pressed", "false");
-    ui.audioLbl.textContent = "48 kHz";
-    return;
-  }
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx) {
-    toast("WebAudio unavailable");
-    return;
-  }
-  audioCtx = new Ctx({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
-  await audioCtx.resume();
-  if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function" && audioCtx.audioWorklet) {
-    const url = URL.createObjectURL(new Blob([ASSETS.worklet], { type: "text/javascript" }));
-    try {
-      await audioCtx.audioWorklet.addModule(url);
-      audioRing = new StudioRing(256, CMD_BYTES);
-      workletNode = new AudioWorkletNode(audioCtx, "slime-studio-core-processor", {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-        processorOptions: {
-          wasmModule,
-          ringBuffer: audioRing.buffer,
-          maxBlockFrames: 256,
-          sampleRate: audioCtx.sampleRate,
-        },
-      });
-      workletNode.connect(audioCtx.destination);
-      for (let id = 0; id < 8; id++) {
-        const val = id === 6 ? dv.getUint32(paramsPtr + 24, true) : dv.getFloat32(paramsPtr + id * 4, true);
-        audioRing.push(2, 0, id, val);
+  if (audioToggling) return;
+  audioToggling = true;
+  try {
+    if (audioCtx) {
+      if (workletNode) {
+        workletNode.port.onmessage = null;
+        workletNode.disconnect();
       }
-      audioMode = "worklet-spsc";
-      ui.audioLbl.textContent = "48 kHz · SAB";
-    } finally {
-      URL.revokeObjectURL(url);
+      if (fallbackNode) fallbackNode.disconnect();
+      await audioCtx.close();
+      audioCtx = null;
+      audioRing = null;
+      workletNode = null;
+      fallbackNode = null;
+      audioMode = "off";
+      ui.audioBtn.textContent = "Audio Off";
+      ui.audioBtn.setAttribute("aria-pressed", "false");
+      ui.audioLbl.textContent = "48 kHz";
+      return;
     }
-  } else {
-    fallbackNode = audioCtx.createScriptProcessor(256, 0, 2);
-    fallbackNode.onaudioprocess = (ev) => {
-      const outL = ev.outputBuffer.getChannelData(0);
-      const outR = ev.outputBuffer.getChannelData(1);
-      for (let off = 0; off < outL.length; off += AUDIO_FRAMES) {
-        const n = Math.min(AUDIO_FRAMES, outL.length - off);
-        u32[(audioLDescPtr + 4) >>> 2] = n;
-        u32[(audioRDescPtr + 4) >>> 2] = n;
-        ex.dsp_process(
-          dspPtr,
-          dv.getFloat32(paramsPtr + 0, true),
-          dv.getFloat32(paramsPtr + 4, true),
-          dv.getFloat32(paramsPtr + 8, true),
-          dv.getFloat32(paramsPtr + 12, true),
-          dv.getFloat32(paramsPtr + 16, true),
-          dv.getFloat32(paramsPtr + 20, true),
-          dv.getInt32(paramsPtr + 24, true),
-          dv.getFloat32(paramsPtr + 28, true),
-          audioCtx.sampleRate,
-          audioLDescPtr,
-          audioRDescPtr,
-        );
-        outL.set(f32.subarray(audioLPtr >>> 2, (audioLPtr >>> 2) + n), off);
-        outR.set(f32.subarray(audioRPtr >>> 2, (audioRPtr >>> 2) + n), off);
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) {
+      toast("WebAudio unavailable");
+      return;
+    }
+    audioCtx = new Ctx({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
+    await audioCtx.resume();
+    if (window.crossOriginIsolated && typeof SharedArrayBuffer === "function" && audioCtx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([ASSETS.worklet], { type: "text/javascript" }));
+      try {
+        await audioCtx.audioWorklet.addModule(url);
+        audioRing = new StudioRing(256, CMD_BYTES);
+        workletNode = new AudioWorkletNode(audioCtx, "slime-studio-core-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: {
+            wasmModule,
+            ringBuffer: audioRing.buffer,
+            maxBlockFrames: 256,
+            sampleRate: audioCtx.sampleRate,
+          },
+        });
+        workletNode.connect(audioCtx.destination);
+        for (let id = 0; id < 8; id++) {
+          audioRing.push(2, 0, id, currentParamValue(id));
+        }
+        audioMode = "worklet-spsc";
+        ui.audioLbl.textContent = "48 kHz · SAB";
+      } finally {
+        URL.revokeObjectURL(url);
       }
-    };
-    fallbackNode.connect(audioCtx.destination);
-    audioMode = "script-wasm";
-    ui.audioLbl.textContent = "48 kHz · Wasm";
+    } else if (audioCtx.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([PORT_WORKLET_SOURCE], { type: "text/javascript" }));
+      try {
+        await audioCtx.audioWorklet.addModule(url);
+        workletNode = new AudioWorkletNode(audioCtx, PORT_WORKLET_PROCESSOR, {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          processorOptions: {
+            wasmModule,
+            maxBlockFrames: 256,
+            sampleRate: audioCtx.sampleRate,
+          },
+        });
+        workletNode.port.onmessage = (ev) => {
+          if (ev.data?.type === "fault") {
+            ui.statusLbl.textContent = `audio fault ${ev.data.code}`;
+            ui.statusLbl.className = "err";
+          }
+        };
+        workletNode.connect(audioCtx.destination);
+        for (let id = 0; id < 8; id++) {
+          workletNode.port.postMessage({ type: "cmd", kind: 2, ch: 0, key: id, vel: currentParamValue(id) });
+        }
+        audioMode = "worklet-port";
+        ui.audioLbl.textContent = "48 kHz · Port";
+      } catch (_err) {
+        if (workletNode) {
+          workletNode.port.onmessage = null;
+          workletNode.disconnect();
+          workletNode = null;
+        }
+        attachScriptProcessorFallback(audioCtx);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } else {
+      attachScriptProcessorFallback(audioCtx);
+    }
+    ui.audioBtn.textContent = "Audio On";
+    ui.audioBtn.setAttribute("aria-pressed", "true");
+  } finally {
+    audioToggling = false;
   }
-  ui.audioBtn.textContent = "Audio On";
-  ui.audioBtn.setAttribute("aria-pressed", "true");
 }
 
 function sendDspCmd(kind, key, vel) {
   ex.dsp_event(dspPtr, kind, 0, key, vel, SAMPLE_RATE);
   if (audioRing) audioRing.push(kind, 0, key, vel);
+  else if (workletNode) workletNode.port.postMessage({ type: "cmd", kind, ch: 0, key, vel });
 }
 
 function setParam(id, val, isU32 = false) {
   if (isU32) dv.setUint32(paramsPtr + id * 4, val >>> 0, true);
   else dv.setFloat32(paramsPtr + id * 4, val, true);
   if (audioRing) audioRing.push(2, 0, id, val);
+  else if (workletNode) workletNode.port.postMessage({ type: "cmd", kind: 2, ch: 0, key: id, vel: val });
 }
 
 function syncHistoryUi() {
@@ -887,6 +1024,81 @@ window.__slimeStudio = {
         blocks: Atomics.load(ring.ctrl, 13),
         commands: Atomics.load(ring.ctrl, 14),
         fault: Atomics.load(ring.ctrl, 15),
+      };
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  },
+  testAudioWorkletPortInit: async () => {
+    const offCtx = new OfflineAudioContext(2, 2048, SAMPLE_RATE);
+    if (!offCtx.audioWorklet) {
+      return { ok: false, reason: "audioworklet-unavailable" };
+    }
+    const url = URL.createObjectURL(new Blob([PORT_WORKLET_SOURCE], { type: "text/javascript" }));
+    try {
+      await offCtx.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(offCtx, PORT_WORKLET_PROCESSOR, {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: {
+          wasmModule,
+          maxBlockFrames: 256,
+          sampleRate: SAMPLE_RATE,
+        },
+      });
+      const cmds = [
+        [2, 0, 0, 0.56],
+        [2, 0, 1, 0.30],
+        [2, 0, 2, 1.15],
+        [2, 0, 3, 0.20],
+        [2, 0, 4, 120.0],
+        [2, 0, 5, 0.72],
+        [2, 0, 6, 1],
+        [2, 0, 7, 0.5],
+        [0, 0, 60, 0.90],
+      ];
+      for (const [kind, ch, key, vel] of cmds) {
+        node.port.postMessage({ type: "cmd", kind, ch, key, vel });
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Port worklet sync timeout")), 3000);
+        node.port.onmessage = (ev) => {
+          if (ev.data?.type === "ack") {
+            clearTimeout(timer);
+            resolve(ev.data);
+          }
+        };
+        node.port.postMessage({ type: "sync" });
+      });
+      node.connect(offCtx.destination);
+      const buf = await offCtx.startRendering();
+      const stats = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Port worklet stats timeout")), 3000);
+        node.port.onmessage = (ev) => {
+          if (ev.data?.type === "stats") {
+            clearTimeout(timer);
+            resolve(ev.data);
+          }
+        };
+        node.port.postMessage({ type: "stats" });
+      });
+      const l = buf.getChannelData(0);
+      const r = buf.getChannelData(1);
+      let peak = 0;
+      for (let i = 0; i < l.length; i++) {
+        const a = Math.max(Math.abs(l[i]), Math.abs(r[i]));
+        if (a > peak) peak = a;
+      }
+      return {
+        ok: true,
+        frames: buf.length,
+        peak,
+        firstL: Array.from(l.slice(0, 8)),
+        midL: Array.from(l.slice(256, 264)),
+        blocks: stats.blocks,
+        commands: stats.commands,
+        fault: stats.fault,
       };
     } finally {
       URL.revokeObjectURL(url);

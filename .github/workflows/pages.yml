@@ -30,7 +30,9 @@ jobs:
       - name: Build slime-cli
         run: cargo build -p slime-cli --release
       - name: Build Slime WASM engine, playground & live demos
-        run: bash tools/build_playground.sh site
+        run: SLIME="$PWD/target/release/slime" bash tools/build_playground.sh site
+      - name: Smoke-test compiled WASM engine
+        run: node crates/slime-wasm/tests/node_smoke.mjs site/engine/slime_wasm.wasm
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

@@ -9,6 +9,10 @@ ENGINE_DIR="$SITE_DIR/engine"
 DEMOS_DIR="$SITE_DIR/demos"
 mkdir -p "$ENGINE_DIR" "$DEMOS_DIR"
 
+if [ "$(cd "$SITE_DIR" && pwd)" != "$(pwd)/site" ]; then
+  cp site/index.html site/style.css site/playground.mjs site/engine.mjs site/examples.mjs site/demo_runners.mjs "$SITE_DIR/"
+fi
+
 echo "==> Building crates/slime-wasm (wasm32-unknown-unknown, release)"
 cargo build --manifest-path crates/slime-wasm/Cargo.toml --release --target wasm32-unknown-unknown
 cp crates/slime-wasm/target/wasm32-unknown-unknown/release/slime_wasm.wasm "$ENGINE_DIR/slime_wasm.wasm"

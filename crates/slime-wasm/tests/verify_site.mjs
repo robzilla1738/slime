@@ -2,14 +2,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
 
 const siteDir = resolve(process.argv[2] ?? "site");
 const shotDir = process.argv[3] ? resolve(process.argv[3]) : null;
 if (shotDir) mkdirSync(shotDir, { recursive: true });
 
-const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const CHROME = [
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/usr/bin/google-chrome",
+  "/usr/bin/chromium",
+].find((p) => existsSync(p));
+if (!CHROME) throw new Error("Google Chrome / Chromium not found");
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -155,6 +160,21 @@ try {
       .map(el => Math.round(el.getBoundingClientRect().height))
   `);
   assert.ok(heights.every((h) => h === heights[0]), `Toolbar heights mismatch: ${JSON.stringify(heights)}`);
+
+  // Version badge, doc links, and syntax highlight layer parity
+  const chromeMeta = await evalJs(cdp, `({
+    version: document.querySelector(".version-badge")?.textContent?.trim(),
+    links: [...document.querySelectorAll('a[href^="https://github.com/robzilla1738/slime"]')].map(a => a.href),
+    kwCount: document.querySelectorAll("#code-highlight .tok-kw").length,
+    attrCount: document.querySelectorAll("#code-highlight .tok-attr").length,
+    commentCount: document.querySelectorAll("#code-highlight .tok-comment").length,
+    typeCount: document.querySelectorAll("#code-highlight .tok-type").length,
+    highlightMatches: document.getElementById("code-highlight").textContent === (document.getElementById("code-input").value.endsWith("\\n") ? document.getElementById("code-input").value + "\\n" : document.getElementById("code-input").value),
+  })`);
+  assert.equal(chromeMeta.version, "v0.4.0", `Unexpected version badge: ${chromeMeta.version}`);
+  assert.ok(chromeMeta.links.length >= 4, `Expected GitHub/Spec/SKILL.md links, got ${JSON.stringify(chromeMeta.links)}`);
+  assert.ok(chromeMeta.kwCount > 0 && chromeMeta.attrCount > 0 && chromeMeta.commentCount > 0 && chromeMeta.typeCount > 0, `Missing highlight tokens: ${JSON.stringify(chromeMeta)}`);
+  assert.equal(chromeMeta.highlightMatches, true, "Syntax highlight text drifted from textarea value");
   await saveShot(cdp, "01-desktop-dark-output.png");
 
   // Trigger E0404 live and switch to light mode screenshot
@@ -163,10 +183,28 @@ try {
   const hasGutterErr = await evalJs(cdp, `!!document.querySelector(".gutter-line.has-error")`);
   assert.equal(hasGutterErr, true, "Expected gutter error highlight");
   await evalJs(cdp, `document.getElementById("btn-theme").click()`);
+  await new Promise((r) => setTimeout(r, 220));
   await saveShot(cdp, "02-desktop-light-e0404.png");
   await evalJs(cdp, `document.getElementById("btn-theme").click()`);
+  await new Promise((r) => setTimeout(r, 220));
   await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
   await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 5000, "E0404 fixed");
+
+  // Check SoA Table Physics example
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "physics";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && !!document.getElementById("output-viz")`, 10000, "physics example");
+
+  // Check Stdlib & Unit Tests example
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "std_tests";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("panel-tests")?.textContent?.includes("2 passed, 0 failed")`, 10000, "std_tests example");
 
   // Check GPU Shader example (WGSL, MSL, HLSL + pruned columns)
   await evalJs(cdp, `{
@@ -262,9 +300,20 @@ try {
   await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Apex Vela").click()`);
   await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Apex Vela"`, 10000, "Apex Vela iframe");
 
-  // Check embedded Slime Studio Cartridge iframe loads HTTP 200
+  // Check embedded Slime Studio Cartridge iframe loads HTTP 200 and runs non-isolated AudioWorklet+MessagePort
   await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Studio Cartridge").click()`);
-  await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Slime Studio"`, 10000, "Slime Studio iframe");
+  await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentWindow?.__slimeStudio?.stats()?.frameCount >= 2`, 10000, "Slime Studio iframe");
+  const studioPort = await evalJs(cdp, `(async () => {
+    const win = document.querySelector("#panel-demos iframe").contentWindow;
+    const stats = win.__slimeStudio.stats();
+    const port = await win.__slimeStudio.testAudioWorkletPortInit();
+    return { crossOriginIsolated: stats.crossOriginIsolated, backend: stats.backend, portOk: port.ok, peak: port.peak, fault: port.fault, commands: port.commands };
+  })()`);
+  assert.equal(studioPort.crossOriginIsolated, false, "GitHub Pages iframe should not be crossOriginIsolated");
+  assert.equal(studioPort.portOk, true, `Studio iframe port worklet failed: ${JSON.stringify(studioPort)}`);
+  assert.equal(studioPort.fault, 0, "Studio iframe port worklet faulted");
+  assert.ok(studioPort.peak > 0.05 && studioPort.peak <= 1.0 && studioPort.commands === 9, `Unexpected studio port stats: ${JSON.stringify(studioPort)}`);
+  await saveShot(cdp, "08-desktop-dark-studio-iframe.png");
 
   // Mobile overflow checks: 390px and 320px
   await evalJs(cdp, `document.querySelector('[data-tab="output"]').click()`);

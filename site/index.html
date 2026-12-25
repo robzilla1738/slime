@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="In-browser Slime v0.4.0 compiler, ownership checker, deterministic VM, Naga shader emitter, and live WebAssembly demos.">
   <title>Slime Playground — In-Browser WASM Compiler &amp; Showcase</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 39 34'%3E%3Cpath fill='%23b8f35d' d='M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24'/%3E%3Cpath stroke='%23101707' stroke-width='4' stroke-linecap='round' fill='none' d='M16 14v4m9-4v4'/%3E%3C/svg%3E">
   <script>
@@ -18,13 +19,16 @@
 <body>
   <div class="app">
     <header class="topbar">
-      <a class="brand" href="./" aria-label="Slime Playground">
-        <svg viewBox="0 0 39 34" aria-hidden="true">
-          <path class="brand-mark" d="M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24"/>
-          <path class="brand-eye" stroke-width="4" stroke-linecap="round" fill="none" d="M16 14v4m9-4v4"/>
-        </svg>
-        <span>Slime Playground</span>
-      </a>
+      <div class="brand-wrap">
+        <a class="brand" href="./" aria-label="Slime Playground">
+          <svg viewBox="0 0 39 34" aria-hidden="true">
+            <path class="brand-mark" d="M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24"/>
+            <path class="brand-eye" stroke-width="4" stroke-linecap="round" fill="none" d="M16 14v4m9-4v4"/>
+          </svg>
+          <span>Slime Playground</span>
+        </a>
+        <span class="version-badge" title="Slime v0.4.0">v0.4.0</span>
+      </div>
 
       <div class="select-wrap" title="Load example">
         <select id="example-select" aria-label="Select example"></select>
@@ -60,6 +64,11 @@
           </svg>
           <span>Share</span>
         </button>
+        <a class="btn btn-icon" href="https://github.com/robzilla1738/slime" target="_blank" rel="noopener noreferrer" aria-label="Slime on GitHub" title="GitHub repository">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 005.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 014 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+        </a>
         <button id="btn-theme" class="btn btn-icon" type="button" aria-label="Toggle color theme" title="Toggle color theme">
           <svg id="theme-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <path d="M13.5 9.8A5.8 5.8 0 016.2 2.5a5.8 5.8 0 107.3 7.3z"/>
@@ -77,7 +86,7 @@
           </div>
           <div class="pane-bar-right">
             <button id="btn-excl-toggle" class="btn btn-sm" type="button" hidden></button>
-            <div class="select-wrap" style="height:26px" title="Entry function">
+            <div class="select-wrap select-wrap-sm" title="Entry function">
               <select id="entry-select" aria-label="Entry function"></select>
               <svg class="select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                 <path d="M4 6l4 4 4-4"/>
@@ -87,11 +96,23 @@
         </div>
         <div class="editor-wrap">
           <div id="gutter" class="gutter" aria-hidden="true"></div>
-          <textarea id="code-input" class="code-input" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Slime source code"></textarea>
+          <div class="code-stack">
+            <div id="code-highlight" class="code-highlight" aria-hidden="true"></div>
+            <textarea id="code-input" class="code-input" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Slime source code"></textarea>
+          </div>
         </div>
         <div class="editor-footer">
           <span id="cursor-pos">Ln 1, Col 1</span>
-          <span id="engine-size">slime_wasm.wasm</span>
+          <div class="footer-right">
+            <nav class="footer-links" aria-label="Documentation">
+              <a href="https://github.com/robzilla1738/slime/tree/main/docs/spec" target="_blank" rel="noopener noreferrer">Spec</a>
+              <span aria-hidden="true">&middot;</span>
+              <a href="https://github.com/robzilla1738/slime/blob/main/skills/slime/SKILL.md" target="_blank" rel="noopener noreferrer">SKILL.md</a>
+              <span aria-hidden="true">&middot;</span>
+              <a href="https://github.com/robzilla1738/slime" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </nav>
+            <span id="engine-size">slime_wasm.wasm</span>
+          </div>
         </div>
       </section>
 

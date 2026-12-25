@@ -4,6 +4,7 @@ import { mountDemoCanvas } from "./demo_runners.mjs";
 
 const $ = (id) => document.getElementById(id);
 const codeInput = $("code-input");
+const codeHighlight = $("code-highlight");
 const gutter = $("gutter");
 const exampleSelect = $("example-select");
 const entrySelect = $("entry-select");
@@ -166,7 +167,194 @@ $("btn-share").addEventListener("click", async () => {
   }
 });
 
-// Editor gutter & cursor tracking
+// Editor gutter, syntax highlighting, & cursor tracking
+const SLIME_KEYWORDS = new Set([
+  "assert", "break", "capability", "const", "continue", "else", "enum", "extern",
+  "fn", "for", "forall", "if", "impl", "in", "let", "loop", "match", "mod", "mut",
+  "needs", "provide", "pub", "return", "self", "struct", "take", "test", "trait",
+  "type", "use", "where", "while",
+]);
+const SLIME_TYPES = new Set([
+  "Self", "Option", "Result", "Vec", "Some", "None", "Ok", "Err", "String",
+  "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
+  "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+  "vec2", "vec3", "vec4", "vec2i", "vec3i", "vec4i", "vec2u", "vec3u", "vec4u",
+  "mat3", "mat4", "table", "columns", "gpu_buf", "gpu_columns",
+]);
+const MULTI_OPS = [
+  "..=", "<<=", ">>=", "..", "->", "=>", "==", "!=", "<=", ">=",
+  "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+];
+const SINGLE_OPS = new Set(["+", "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "~", "?"]);
+
+function escapeHtml(text) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function isIdentStart(ch) {
+  return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_";
+}
+
+function isIdentChar(ch) {
+  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function isDigit(ch) {
+  return ch >= "0" && ch <= "9";
+}
+
+function highlightSlime(source) {
+  const n = source.length;
+  let i = 0;
+  let out = "";
+  const emit = (cls, start, end) => {
+    out += `<span class="${cls}">${escapeHtml(source.slice(start, end))}</span>`;
+  };
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Comments (line, doc, and nested block comments)
+    if (ch === "/" && next === "/") {
+      const start = i;
+      i += 2;
+      while (i < n && source[i] !== "\n") i++;
+      emit("tok-comment", start, i);
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const start = i;
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (source[i] === "/" && source[i + 1] === "*") { depth++; i += 2; }
+        else if (source[i] === "*" && source[i + 1] === "/") { depth--; i += 2; }
+        else i++;
+      }
+      emit("tok-comment", start, i);
+      continue;
+    }
+
+    // Raw string literals r"..." / r#"..."#
+    if (ch === "r" && (next === '"' || next === "#")) {
+      let j = i + 1;
+      let hashes = 0;
+      while (j < n && source[j] === "#") { hashes++; j++; }
+      if (source[j] === '"') {
+        const start = i;
+        const closer = '"' + "#".repeat(hashes);
+        const end = source.indexOf(closer, j + 1);
+        i = end === -1 ? n : end + closer.length;
+        emit("tok-str", start, i);
+        continue;
+      }
+    }
+
+    // String literals
+    if (ch === '"') {
+      const start = i;
+      i++;
+      while (i < n && source[i] !== '"') {
+        if (source[i] === "\\" && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      emit("tok-str", start, i);
+      continue;
+    }
+
+    // Character literals
+    if (ch === "'") {
+      let j = i + 1;
+      if (j < n && source[j] === "\\") j += 2;
+      else if (j < n && source[j] !== "\n") j++;
+      if (j < n && source[j] === "'") {
+        emit("tok-str", i, j + 1);
+        i = j + 1;
+        continue;
+      }
+    }
+
+    // Attributes (@foo / @!budget)
+    if (ch === "@") {
+      let j = i + 1;
+      if (source[j] === "!") j++;
+      if (j < n && isIdentStart(source[j])) {
+        while (j < n && isIdentChar(source[j])) j++;
+        emit("tok-attr", i, j);
+        i = j;
+        continue;
+      }
+    }
+
+    // Numbers (radix prefixes, decimal floats, suffixes; preserves .. / ..=)
+    if (isDigit(ch)) {
+      const start = i;
+      if (ch === "0" && (next === "x" || next === "X" || next === "b" || next === "B" || next === "o" || next === "O")) {
+        i += 2;
+        while (i < n && (isIdentChar(source[i]))) i++;
+      } else {
+        while (i < n && (isDigit(source[i]) || source[i] === "_")) i++;
+        if (source[i] === "." && isDigit(source[i + 1] || "")) {
+          i++;
+          while (i < n && (isDigit(source[i]) || source[i] === "_")) i++;
+        }
+        if ((source[i] === "e" || source[i] === "E") && (isDigit(source[i + 1] || "") || ((source[i + 1] === "+" || source[i + 1] === "-") && isDigit(source[i + 2] || "")))) {
+          i++;
+          if (source[i] === "+" || source[i] === "-") i++;
+          while (i < n && (isDigit(source[i]) || source[i] === "_")) i++;
+        }
+        while (i < n && isIdentChar(source[i])) i++;
+      }
+      emit("tok-num", start, i);
+      continue;
+    }
+
+    // Identifiers, keywords, booleans, and types
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentChar(source[i])) i++;
+      const word = source.slice(start, i);
+      if (SLIME_KEYWORDS.has(word)) emit("tok-kw", start, i);
+      else if (word === "true" || word === "false") emit("tok-num", start, i);
+      else if (SLIME_TYPES.has(word) || (word[0] >= "A" && word[0] <= "Z" && /[a-z]/.test(word))) emit("tok-type", start, i);
+      else out += escapeHtml(word);
+      continue;
+    }
+
+    // Operators
+    const multi = MULTI_OPS.find((op) => source.startsWith(op, i));
+    if (multi) {
+      emit("tok-op", i, i + multi.length);
+      i += multi.length;
+      continue;
+    }
+    if (SINGLE_OPS.has(ch)) {
+      emit("tok-op", i, i + 1);
+      i++;
+      continue;
+    }
+
+    out += escapeHtml(ch);
+    i++;
+  }
+
+  return source.endsWith("\n") ? `${out}\n` : out;
+}
+
+function syncEditorScroll() {
+  gutter.scrollTop = codeInput.scrollTop;
+  codeHighlight.scrollTop = codeInput.scrollTop;
+  codeHighlight.scrollLeft = codeInput.scrollLeft;
+}
+
+function renderHighlight() {
+  codeHighlight.innerHTML = highlightSlime(codeInput.value);
+  syncEditorScroll();
+}
+
 function renderGutter() {
   const lineCount = Math.max(1, codeInput.value.split("\n").length);
   const errLines = new Set();
@@ -185,7 +373,13 @@ function renderGutter() {
     frag.append(span);
   }
   gutter.replaceChildren(frag);
-  gutter.scrollTop = codeInput.scrollTop;
+  syncEditorScroll();
+}
+
+function syncEditorView() {
+  renderHighlight();
+  renderGutter();
+  updateCursorPos();
 }
 
 function updateCursorPos() {
@@ -205,16 +399,16 @@ function jumpToLineCol(line, col = 1) {
   codeInput.setSelectionRange(offset, offset);
   const lineHeight = 12.5 * 1.65;
   codeInput.scrollTop = Math.max(0, (line - 4) * lineHeight);
-  gutter.scrollTop = codeInput.scrollTop;
+  syncEditorScroll();
   updateCursorPos();
 }
 
-codeInput.addEventListener("scroll", () => { gutter.scrollTop = codeInput.scrollTop; });
+codeInput.addEventListener("scroll", syncEditorScroll);
+window.addEventListener("resize", syncEditorScroll);
 codeInput.addEventListener("click", updateCursorPos);
 codeInput.addEventListener("keyup", updateCursorPos);
 codeInput.addEventListener("input", () => {
-  updateCursorPos();
-  renderGutter();
+  syncEditorView();
   clearTimeout(checkTimer);
   checkTimer = setTimeout(() => runCheck(), 160);
 });
@@ -230,7 +424,7 @@ codeInput.addEventListener("keydown", (ev) => {
     const s = codeInput.selectionStart;
     const e = codeInput.selectionEnd;
     codeInput.setRangeText("    ", s, e, "end");
-    renderGutter();
+    syncEditorView();
     clearTimeout(checkTimer);
     checkTimer = setTimeout(() => runCheck(), 160);
   }
@@ -298,8 +492,7 @@ exclToggleBtn.addEventListener("click", () => {
   isBrokenMode = !isBrokenMode;
   codeInput.value = isBrokenMode ? currentExample.brokenSource : currentExample.source;
   syncExclToggle();
-  renderGutter();
-  updateCursorPos();
+  syncEditorView();
   if (engine) runAll();
 });
 
@@ -310,8 +503,7 @@ function loadExample(id, preserveTab = false) {
   exampleSelect.value = found.id;
   codeInput.value = found.source;
   syncExclToggle();
-  renderGutter();
-  updateCursorPos();
+  syncEditorView();
   if (engine) {
     runCheck(found.entry);
     if (!preserveTab && found.defaultTab) selectTab(found.defaultTab);
@@ -403,7 +595,7 @@ function runFormat() {
   const res = engine.format(codeInput.value);
   if (res.ok) {
     codeInput.value = res.formatted;
-    renderGutter();
+    syncEditorView();
     runCheck();
     showToast("Formatted");
   } else {
@@ -1118,7 +1310,7 @@ function renderDemosPanel() {
 
 // Bootstrap
 async function init() {
-  renderGutter();
+  syncEditorView();
   try {
     const hashParams = new URLSearchParams(location.hash.slice(1));
     const sharedCode = hashParams.get("code");
@@ -1141,7 +1333,7 @@ async function init() {
       isBrokenMode = false;
       codeInput.value = initialCode;
       syncExclToggle();
-      renderGutter();
+      syncEditorView();
       runCheck();
       runProgram();
     } else {

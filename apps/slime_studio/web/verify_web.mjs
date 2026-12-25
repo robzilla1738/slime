@@ -314,3 +314,145 @@ try {
   server.close();
   fs.rmSync(userData, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 }
+
+// 4. Non-isolated GitHub Pages simulation (NO COOP/COEP headers -> AudioWorklet port.postMessage).
+const pagesServer = http.createServer((_req, res) => {
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(htmlBytes);
+});
+await new Promise((r) => pagesServer.listen(0, "127.0.0.1", r));
+const pagesPort = pagesServer.address().port;
+const pagesUrl = `http://127.0.0.1:${pagesPort}/`;
+
+const pagesUserData = fs.mkdtempSync(path.join(os.tmpdir(), "slime-studio-pages-"));
+const pagesChromeArgs = [
+  "--headless=new",
+  "--remote-debugging-port=0",
+  `--user-data-dir=${pagesUserData}`,
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-background-timer-throttling",
+  "--disable-renderer-backgrounding",
+  "--enable-unsafe-webgpu",
+  "--ignore-gpu-blocklist",
+  "--autoplay-policy=no-user-gesture-required",
+  "--window-size=1280,800",
+  pagesUrl,
+];
+if (process.platform === "darwin") {
+  pagesChromeArgs.push("--use-angle=metal", "--enable-features=Vulkan");
+}
+
+const pagesChrome = spawn(chromeBin, pagesChromeArgs, { stdio: ["ignore", "ignore", "pipe"] });
+try {
+  const pagesWsUrl = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`Chrome DevTools timeout (pages): ${stderr}`)), 15000);
+    pagesChrome.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    });
+    pagesChrome.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome exited early (${code}): ${stderr}`));
+    });
+  });
+
+  const targetsResp = await fetch(pagesWsUrl.replace("ws://", "http://").replace(/\/devtools\/browser\/.*/, "/json/list"));
+  const targets = await targetsResp.json();
+  const pageTarget = targets.find((t) => t.type === "page" && t.url.startsWith(pagesUrl)) ?? targets.find((t) => t.type === "page");
+  assert.ok(pageTarget?.webSocketDebuggerUrl, "No page target found (pages)");
+
+  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let nextId = 1;
+  const pending = new Map();
+  const consoleErrors = [];
+  const pageErrors = [];
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      pageErrors.push(msg.params.exceptionDetails?.text ?? "exception");
+    } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
+      consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    }
+  };
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  const evalJs = async (expression) => {
+    const res = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (res.exceptionDetails) {
+      const desc = res.exceptionDetails.exception?.description || res.exceptionDetails.text;
+      throw new Error(`JS error (pages): ${desc}`);
+    }
+    return res.result?.value;
+  };
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  let stats = null;
+  for (let i = 0; i < 60; i++) {
+    stats = await evalJs("window.__slimeStudio ? window.__slimeStudio.stats() : null");
+    if (stats && stats.frameCount >= 4) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(stats && stats.frameCount >= 4, `Studio did not boot without COOP/COEP: ${JSON.stringify(stats)}`);
+  assert.equal(stats.crossOriginIsolated, false, "GitHub Pages mode must have crossOriginIsolated=false");
+
+  const portRes = await evalJs("window.__slimeStudio.testAudioWorkletPortInit()");
+  assert.equal(portRes.ok, true, `Port AudioWorklet failed: ${JSON.stringify(portRes)}`);
+  assert.equal(portRes.fault, 0, "Port worklet reported fault");
+  assert.ok(portRes.peak > 0.05 && portRes.peak <= 1.0, `Unexpected port worklet peak: ${portRes.peak}`);
+  assert.ok(portRes.blocks > 0 && portRes.commands === 9, `Unexpected port counters: ${JSON.stringify(portRes)}`);
+  for (let i = 0; i < 8; i++) {
+    assert.ok(Math.abs(portRes.firstL[i] - g128.outL[i]) < 1e-6, `Port worklet vs Node PCM mismatch at ${i}`);
+  }
+
+  // Toggle live Audio On -> Chord -> Audio Off and verify worklet-port mode engages cleanly.
+  await evalJs("document.getElementById('audioBtn').click()");
+  let liveStats = null;
+  for (let i = 0; i < 40; i++) {
+    liveStats = await evalJs("window.__slimeStudio.stats()");
+    if (liveStats.audioMode !== "off") break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(liveStats.audioMode, "worklet-port", `Expected worklet-port mode, got ${JSON.stringify(liveStats)}`);
+  assert.equal(await evalJs("document.getElementById('audioLbl').textContent"), "48 kHz · Port");
+  await evalJs("document.getElementById('chordBtn').click()");
+  await new Promise((r) => setTimeout(r, 120));
+  await evalJs("document.getElementById('audioBtn').click()");
+  for (let i = 0; i < 30; i++) {
+    liveStats = await evalJs("window.__slimeStudio.stats()");
+    if (liveStats.audioMode === "off") break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(liveStats.audioMode, "off", "Audio failed to turn off cleanly");
+  assert.equal(consoleErrors.length, 0, `Console errors (pages): ${consoleErrors.join("; ")}`);
+  assert.equal(pageErrors.length, 0, `Page errors (pages): ${pageErrors.join("; ")}`);
+  console.log(`[web] GitHub Pages mode (crossOriginIsolated=false): AudioWorklet+MessagePort PASS (peak=${portRes.peak.toFixed(4)}, blocks=${portRes.blocks}, cmds=${portRes.commands}, liveToggle=worklet-port)`);
+  console.log(`[web] GitHub Pages mode console errors: 0, page errors: 0`);
+  ws.close();
+} finally {
+  if (pagesChrome.exitCode === null) {
+    const exited = new Promise((resolve) => pagesChrome.once("exit", resolve));
+    pagesChrome.kill("SIGKILL");
+    await exited;
+  }
+  pagesServer.close();
+  fs.rmSync(pagesUserData, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
