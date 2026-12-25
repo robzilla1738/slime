@@ -1,0 +1,95 @@
+//! Generic `@no_alloc` DSP delay-line and biquad package parameterized by const `N: usize`.
+
+@copy
+pub struct Ring<T, const N: usize> {
+    pub buf: [T; N],
+    pub head: usize,
+}
+
+@copy
+pub struct Biquad {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32,
+    pub x1: f32,
+    pub x2: f32,
+    pub y1: f32,
+    pub y2: f32,
+}
+
+@no_alloc
+pub fn ring_new<T, const N: usize>(init: T) -> Ring<T, N> {
+    Ring {
+        buf: [init; N],
+        head: 0usize,
+    }
+}
+
+@no_alloc
+pub fn ring_push_read<T, const N: usize>(mut r: Ring<T, N>, sample: T) -> T {
+    let old = r.buf[r.head]
+    r.buf[r.head] = sample
+    r.head = (r.head + 1usize) % N
+    old
+}
+
+@no_alloc
+pub fn sum_array<const N: usize>(xs: [f32; N]) -> f32 {
+    let mut acc = 0.0f32
+    for i in 0usize..N {
+        acc = acc + xs[i]
+    }
+    acc
+}
+
+@no_alloc
+pub fn delay_line_sum<const N: usize>(samples: [f32; N]) -> f32 {
+    let mut r: Ring<f32, N> = ring_new(0.0f32)
+    let mut acc = 0.0f32
+    for i in 0usize..N {
+        let _ = ring_push_read(mut r, samples[i])
+    }
+    acc = acc + sum_array(r.buf)
+    acc
+}
+
+@no_alloc
+pub fn biquad_step(mut f: Biquad, x: f32) -> f32 {
+    let y = f.b0 * x + f.b1 * f.x1 + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2
+    f.x2 = f.x1
+    f.x1 = x
+    f.y2 = f.y1
+    f.y1 = y
+    y
+}
+
+@no_alloc
+pub fn run_dsp_kernel() -> i32 {
+    let mut r4: Ring<f32, 4> = ring_new(0.0f32)
+    let mut r8: Ring<f32, 8> = ring_new(0.0f32)
+    let mut out = 0.0f32
+    for i in 0usize..6usize {
+        let s = (i + 1usize).to_f32()
+        let d4 = ring_push_read(mut r4, s)
+        let d8 = ring_push_read(mut r8, s * 0.5f32)
+        out = out + d4 + d8
+    }
+    let s4 = delay_line_sum([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    let s8 = delay_line_sum([1.0f32, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32])
+    let mut bq = Biquad {
+        b0: 0.5f32,
+        b1: 0.25f32,
+        b2: 0.0f32,
+        a1: -0.25f32,
+        a2: 0.0f32,
+        x1: 0.0f32,
+        x2: 0.0f32,
+        y1: 0.0f32,
+        y2: 0.0f32,
+    }
+    let y1 = biquad_step(mut bq, 4.0f32)
+    let y2 = biquad_step(mut bq, 2.0f32)
+    ((out + s4 + s8 + y1 + y2) * 100.0f32).round_i32()
+}

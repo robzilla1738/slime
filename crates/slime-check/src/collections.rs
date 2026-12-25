@@ -56,6 +56,27 @@ impl Checker<'_> {
                 "push" => (vec![*t.clone()], Ty::Unit, true),
                 "get" => (vec![index], Ty::Option(t.clone()), false),
                 "pop" => (vec![], Ty::Option(t.clone()), true),
+                "retain_mut" => (
+                    vec![Ty::Fn {
+                        params: vec![(ParamMode::Mut, (**t).clone())],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    }],
+                    Ty::Unit,
+                    true,
+                ),
+                "sort_by" => (
+                    vec![Ty::Fn {
+                        params: vec![
+                            (ParamMode::Read, (**t).clone()),
+                            (ParamMode::Read, (**t).clone()),
+                        ],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    }],
+                    Ty::Unit,
+                    true,
+                ),
                 _ => return None,
             },
             Ty::String if method == "as_str" => (vec![], Ty::Str, false),
@@ -124,14 +145,28 @@ impl Checker<'_> {
             Ty::VecList(t) | Ty::Map(_, t) => Some(self.tctx.zonk(t, true)),
             _ => None,
         };
-        if elem.is_some_and(|ty| {
-            !matches!(ty, Ty::Infer(_) | Ty::TypeParam(..)) && !ty.is_copy(self.hir)
-        }) {
-            self.diagnostics.push(
-                Diagnostic::error("collection rows must be Copy")
-                    .with_code("E0401")
-                    .with_primary(base.span, "owned or borrowed rows cannot be duplicated"),
-            );
+        if let Some(ty) = elem {
+            if !matches!(ty, Ty::Infer(_) | Ty::TypeParam(..)) {
+                if contains_view(&ty) {
+                    self.diagnostics.push(
+                        Diagnostic::error("collection rows cannot contain borrowed views")
+                            .with_code("E0409")
+                            .with_primary(base.span, "borrowed view cannot be stored in a collection"),
+                    );
+                } else if method == "get" && !ty.is_copy(self.hir) {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot copy non-Copy element out of collection")
+                            .with_code("E0401")
+                            .with_primary(base.span, "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead"),
+                    );
+                } else if matches!(method, "as_slice" | "as_mut_slice") && !ty.is_copy(self.hir) {
+                    self.diagnostics.push(
+                        Diagnostic::error("cannot create slice view over non-Copy collection elements")
+                            .with_code("E0401")
+                            .with_primary(base.span, "use `retain_mut` or `pop` for owned elements"),
+                    );
+                }
+            }
         }
         Some(result)
     }

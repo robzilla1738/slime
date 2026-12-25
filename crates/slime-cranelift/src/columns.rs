@@ -36,15 +36,17 @@ impl HostColumns {
         &mut self,
         module: &Module,
         tables: &HashMap<u64, HostTable>,
+        buffers: &HashMap<u64, Buffer>,
         columns: &HashMap<u64, HostColumns>,
     ) -> Result<(), TrapCode> {
-        self.flush_dirty_mode(module, tables, columns, true)
+        self.flush_dirty_mode(module, tables, buffers, columns, true)
     }
 
     fn flush_dirty_mode(
         &mut self,
         module: &Module,
         tables: &HashMap<u64, HostTable>,
+        buffers: &HashMap<u64, Buffer>,
         columns: &HashMap<u64, HostColumns>,
         clear_dirty: bool,
     ) -> Result<(), TrapCode> {
@@ -67,7 +69,12 @@ impl HostColumns {
                     module,
                     cty,
                     slice,
-                    &|id| tables.get(&id).map(|t| t.instance.clone()),
+                    &|id| {
+                        if let Some(buf) = buffers.get(&id) {
+                            return buf.to_host(module).ok();
+                        }
+                        tables.get(&id).map(|t| t.instance.clone())
+                    },
                     &|id| columns.get(&id).map(|c| c.instance.clone()),
                 )?;
                 self.instance.columns[ci].set(row, val)?;
@@ -94,6 +101,7 @@ impl HostColumns {
         ci: usize,
         mutable: bool,
         tables: &mut HashMap<u64, HostTable>,
+        buffers: &mut HashMap<u64, Buffer>,
         next_table_handle: &mut u64,
         columns: &mut HashMap<u64, HostColumns>,
         next_columns_handle: &mut u64,
@@ -135,7 +143,11 @@ impl HostColumns {
             )?;
             *next_table_handle = nid;
             for (id, nt, nt_ty) in new_tables {
-                tables.insert(id, HostTable { instance: nt, elem_ty: nt_ty });
+                if is_buffer(module, nt.table_id) {
+                    buffers.insert(id, Buffer::from_host(module, &nt, nt_ty)?);
+                } else {
+                    tables.insert(id, HostTable { instance: nt, elem_ty: nt_ty });
+                }
             }
             *next_columns_handle = cid;
             for (id, nc, n_et) in new_cols {
@@ -235,7 +247,7 @@ pub(super) extern "C" fn rt_columns_reserve(
         let Some(mut cols) = host.columns.remove(&handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             cols.invalidate_bufs();
             cols.instance.reserve(additional)
         });
@@ -277,7 +289,7 @@ pub(super) extern "C" fn rt_columns_push(
             return err_code(TrapCode::StaleHandle);
         };
         let elem_ty = cols.elem_ty.clone();
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             let val = if val_len == 0 {
                 Value::Unit
             } else {
@@ -324,7 +336,7 @@ pub(super) extern "C" fn rt_columns_try_push(
             return err_code(TrapCode::StaleHandle);
         };
         let elem_ty = cols.elem_ty.clone();
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             let val = if val_len == 0 {
                 Value::Unit
             } else {
@@ -386,7 +398,7 @@ pub(super) extern "C" fn rt_columns_get_at(
             return err_code(TrapCode::StaleHandle);
         };
         let res = cols
-            .flush_dirty(&module, &host.tables, &host.columns)
+            .flush_dirty(&module, &host.tables, &host.buffers, &host.columns)
             .and_then(|()| cols.instance.get_at(idx));
         let elem_ty = cols.elem_ty.clone();
         host.columns.insert(handle, cols);
@@ -412,7 +424,7 @@ pub(super) extern "C" fn rt_columns_set_at(
             return err_code(TrapCode::StaleHandle);
         };
         let elem_ty = cols.elem_ty.clone();
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             let val = if val_len == 0 {
                 Value::Unit
             } else {
@@ -479,7 +491,13 @@ fn marshal_removed(
         Some(Ok(())) => {
             host.next_table_handle = next_id;
             for (nid, nt, nt_ty) in new_tables {
-                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                if is_buffer(&module, nt.table_id) {
+                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
+                        host.buffers.insert(nid, b);
+                    }
+                } else {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
             }
             host.next_columns_handle = next_col_id;
             for (cid, nc, n_et) in new_cols {
@@ -503,7 +521,7 @@ pub(super) extern "C" fn rt_columns_pop(
         let Some(mut cols) = host.columns.remove(&handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             cols.invalidate_bufs();
             cols.instance.pop()
         });
@@ -550,7 +568,7 @@ fn columns_remove_impl(
         let Some(mut cols) = host.columns.remove(&handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             cols.invalidate_bufs();
             if swap {
                 cols.instance.swap_remove(idx)
@@ -581,7 +599,7 @@ pub(super) extern "C" fn rt_columns_retain_mut(
     let setup = with_host_mut(ctx, |host| {
         let module = Arc::clone(&host.module);
         let mut cols = host.columns.remove(&handle).ok_or(TrapCode::StaleHandle)?;
-        let res = cols.flush_dirty(&module, &host.tables, &host.columns).and_then(|()| {
+        let res = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns).and_then(|()| {
             cols.invalidate_bufs();
             let elem_size = type_size_abi(&module, &cols.elem_ty).map_err(|_| TrapCode::Panic)?;
             Ok((cols.instance.len(), cols.elem_ty.clone(), elem_size as usize))
@@ -630,7 +648,11 @@ pub(super) extern "C" fn rt_columns_retain_mut(
                 )?;
                 host.next_table_handle = next_id;
                 for (nid, nt, nt_ty) in new_nested {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                    if is_buffer(&module, nt.table_id) {
+                        host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                    } else {
+                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                    }
                 }
                 host.next_columns_handle = next_col_id;
                 for (cid, nc, n_et) in new_nested_cols {
@@ -709,7 +731,7 @@ pub(super) extern "C" fn rt_columns_project(
         // Keep `dirty` set on sibling columns: another live disjoint mutable view
         // (e.g. `integrate(mut c.project(pos), c.project(vel))`) has not written yet.
         let res = cols
-            .flush_dirty_mode(&module, &host.tables, &host.columns, false)
+            .flush_dirty_mode(&module, &host.tables, &host.buffers, &host.columns, false)
             .and_then(|()| {
                 for &fi in &fields {
                     let p = cols.materialize_col(
@@ -717,6 +739,7 @@ pub(super) extern "C" fn rt_columns_project(
                         fi as usize,
                         is_mut,
                         &mut host.tables,
+                        &mut host.buffers,
                         &mut host.next_table_handle,
                         &mut host.columns,
                         &mut host.next_columns_handle,
@@ -779,7 +802,7 @@ pub(super) extern "C" fn rt_columns_into_table(
         let Some(mut cols) = host.columns.remove(&cols_handle) else {
             return err_code(TrapCode::StaleHandle);
         };
-        if let Err(code) = cols.flush_dirty(&module, &host.tables, &host.columns) {
+        if let Err(code) = cols.flush_dirty(&module, &host.tables, &host.buffers, &host.columns) {
             host.columns.insert(cols_handle, cols);
             return err_code(code);
         }

@@ -12,11 +12,11 @@ use slime_syntax::ast::{
 
 use crate::attrs::{validate_attrs, ValidatedAttrs};
 use crate::hir::{
-    BuiltinSym, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability, HirConst, HirEnum,
-    HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl, HirImport,
-    HirItem, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind, HirStruct,
-    HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind, HirVariant,
-    HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
+    BuiltinSym, DefInfo, DefKind, HirBlock, HirCallArg, HirCapability, HirConst, HirConstArg,
+    HirEnum, HirEnumPatPayload, HirExpr, HirExprKind, HirField, HirFn, HirGenericParam, HirImpl,
+    HirImport, HirItem, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
+    HirStruct, HirStructPatField, HirTest, HirTrait, HirType, HirTypeAlias, HirTypeKind,
+    HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 use crate::ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
 
@@ -114,6 +114,9 @@ pub fn relower_module(
         .and_then(|n| n.checked_add(edit.new_item_count))
         .ok_or(RelowerFallback)?;
     if expected_len != module.items.len() {
+        return Err(RelowerFallback);
+    }
+    if !hir.array_const_params.is_empty() || !hir.const_generic_args.is_empty() {
         return Err(RelowerFallback);
     }
     if edit.old_items.is_empty() && edit.new_item_count == 0 {
@@ -466,6 +469,8 @@ pub fn relower_module(
         scopes: Vec::new(),
         capture_boundary: 0,
         type_param_scopes: Vec::new(),
+        array_const_params: HashMap::new(),
+        const_generic_args: HashMap::new(),
         self_type_stack: Vec::new(),
         next_hir_id: old_hir_start,
         diagnostics: DiagnosticBag::new(),
@@ -536,6 +541,9 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
 
+    if !ctx.array_const_params.is_empty() || !ctx.const_generic_args.is_empty() {
+        return Err(RelowerFallback);
+    }
     let hir_delta = i64::from(ctx.next_hir_id) - i64::from(old_hir_end);
     let local_delta = ctx.locals.len() as i64 - (old_local_end as i64 - old_local_start as i64);
 
@@ -914,7 +922,9 @@ struct LowerCtx<'a> {
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, Resolution>>,
     capture_boundary: usize,
-    type_param_scopes: Vec<HashMap<String, u32>>,
+    type_param_scopes: Vec<HashMap<String, (u32, bool)>>,
+    array_const_params: HashMap<HirId, (u32, String)>,
+    const_generic_args: HashMap<HirId, HirConstArg>,
     self_type_stack: Vec<Option<DefId>>,
     next_hir_id: u32,
     diagnostics: DiagnosticBag,
@@ -957,6 +967,8 @@ impl<'a> LowerCtx<'a> {
             scopes: Vec::new(),
             capture_boundary: 0,
             type_param_scopes: Vec::new(),
+            array_const_params: HashMap::new(),
+            const_generic_args: HashMap::new(),
             self_type_stack: Vec::new(),
             next_hir_id: 0,
             diagnostics,
@@ -1032,8 +1044,20 @@ impl<'a> LowerCtx<'a> {
 
     fn lookup_type_param(&self, name: &str) -> Option<(u32, String)> {
         for scope in self.type_param_scopes.iter().rev() {
-            if let Some(&idx) = scope.get(name) {
+            if let Some(&(idx, _)) = scope.get(name) {
                 return Some((idx, name.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn lookup_const_param(&self, name: &str) -> Option<(u32, String)> {
+        for scope in self.type_param_scopes.iter().rev() {
+            if let Some(&(idx, is_const)) = scope.get(name) {
+                if is_const {
+                    return Some((idx, name.to_owned()));
+                }
+                return None;
             }
         }
         None
@@ -1649,29 +1673,70 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         params: &[GenericParam],
         base_index: u32,
-    ) -> (Vec<HirGenericParam>, HashMap<String, u32>) {
+    ) -> (Vec<HirGenericParam>, HashMap<String, (u32, bool)>) {
         let mut out = Vec::new();
         let mut map = HashMap::new();
         for (i, gp) in params.iter().enumerate() {
-            if let GenericParam::Type {
-                name, bounds, span, ..
-            } = gp
-            {
-                let idx = base_index + i as u32;
-                let bound_names = bounds
-                    .iter()
-                    .filter_map(|b| match &b.kind {
-                        TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                map.insert(name.name.clone(), idx);
-                out.push(HirGenericParam {
-                    index: idx,
-                    name: name.name.clone(),
-                    bounds: bound_names,
-                    span: *span,
-                });
+            let idx = base_index + i as u32;
+            match gp {
+                GenericParam::Type {
+                    name, bounds, span, ..
+                } => {
+                    let bound_names = bounds
+                        .iter()
+                        .filter_map(|b| match &b.kind {
+                            TypeKind::Path(p) => p.segments.last().map(|s| s.ident.name.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    map.insert(name.name.clone(), (idx, false));
+                    out.push(HirGenericParam {
+                        index: idx,
+                        name: name.name.clone(),
+                        bounds: bound_names,
+                        is_const: false,
+                        const_ty: None,
+                        span: *span,
+                    });
+                }
+                GenericParam::Const {
+                    name,
+                    ty,
+                    default,
+                    span,
+                } => {
+                    let lowered_ty = self.lower_type(ty);
+                    if !matches!(
+                        &lowered_ty.kind,
+                        HirTypeKind::Named {
+                            res: Resolution::Builtin(BuiltinSym::Usize),
+                            args,
+                            ..
+                        } if args.is_empty()
+                    ) {
+                        self.diagnostics.push(
+                            Diagnostic::error("const generic parameter must have type `usize`")
+                                .with_code("E0320")
+                                .with_primary(ty.span, "expected `usize`"),
+                        );
+                    }
+                    if let Some(def) = default {
+                        self.diagnostics.push(
+                            Diagnostic::error("default values for const generic parameters are not supported in v0.4")
+                                .with_code("E0320")
+                                .with_primary(def.span, "remove this default value"),
+                        );
+                    }
+                    map.insert(name.name.clone(), (idx, true));
+                    out.push(HirGenericParam {
+                        index: idx,
+                        name: name.name.clone(),
+                        bounds: Vec::new(),
+                        is_const: true,
+                        const_ty: Some(Box::new(lowered_ty)),
+                        span: *span,
+                    });
+                }
             }
         }
         (out, map)
@@ -1821,6 +1886,106 @@ impl<'a> LowerCtx<'a> {
         self.lower_type_at(ty, false)
     }
 
+    fn const_param_from_expr(&self, expr: &Expr) -> Option<(u32, String)> {
+        let ExprKind::Path(p) = &expr.kind else {
+            return None;
+        };
+        if p.segments.len() != 1 || !p.segments[0].generics.is_empty() {
+            return None;
+        }
+        self.lookup_const_param(&p.segments[0].ident.name)
+    }
+
+    fn lower_generic_args(&mut self, args: &[GenericArg], columns_proj: bool) -> Vec<HirType> {
+        args.iter()
+            .enumerate()
+            .map(|(idx, g)| match g {
+                GenericArg::Type(t) if columns_proj && idx > 0 => {
+                    if let TypeKind::Path(fp) = &t.kind {
+                        if fp.segments.len() == 1 && fp.segments[0].generics.is_empty() {
+                            return HirType {
+                                id: self.alloc_hir_id(),
+                                kind: HirTypeKind::Named {
+                                    res: Resolution::Error,
+                                    name: fp.segments[0].ident.name.clone(),
+                                    args: Vec::new(),
+                                },
+                                attrs: ValidatedAttrs::default(),
+                                span: t.span,
+                            };
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "column projection expects bare field names after the element type",
+                        )
+                        .with_code("E0302")
+                        .with_primary(t.span, "expected field name"),
+                    );
+                    self.lower_type(t)
+                }
+                GenericArg::Type(t) => {
+                    if let TypeKind::Path(p) = &t.kind {
+                        if p.segments.len() == 1 && p.segments[0].generics.is_empty() {
+                            if let Some((pidx, pname)) =
+                                self.lookup_const_param(&p.segments[0].ident.name)
+                            {
+                                let aid = self.alloc_hir_id();
+                                self.const_generic_args
+                                    .insert(aid, HirConstArg::Param(pidx, pname.clone()));
+                                return HirType {
+                                    id: aid,
+                                    kind: HirTypeKind::Named {
+                                        res: Resolution::TypeParam(pidx, pname.clone()),
+                                        name: pname,
+                                        args: Vec::new(),
+                                    },
+                                    attrs: ValidatedAttrs::default(),
+                                    span: t.span,
+                                };
+                            }
+                        }
+                    }
+                    self.lower_type(t)
+                }
+                GenericArg::Const(e) => {
+                    let aid = self.alloc_hir_id();
+                    let label = if let Some((pidx, pname)) = self.const_param_from_expr(e) {
+                        self.const_generic_args
+                            .insert(aid, HirConstArg::Param(pidx, pname.clone()));
+                        pname
+                    } else if matches!(e.kind, ExprKind::Literal(Literal::Int { .. })) {
+                        if let Some(n) = self.array_length(e) {
+                            self.const_generic_args.insert(aid, HirConstArg::Literal(n));
+                            n.to_string()
+                        } else {
+                            "{error}".to_owned()
+                        }
+                    } else {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "const generic argument must be an integer literal or forwarded const parameter",
+                            )
+                            .with_code("E0320")
+                            .with_primary(e.span, "type-level arithmetic expressions are not supported in v0.4"),
+                        );
+                        "{error}".to_owned()
+                    };
+                    HirType {
+                        id: aid,
+                        kind: HirTypeKind::Named {
+                            res: Resolution::Error,
+                            name: label,
+                            args: Vec::new(),
+                        },
+                        attrs: ValidatedAttrs::default(),
+                        span: e.span,
+                    }
+                }
+            })
+            .collect()
+    }
+
     fn lower_type_at(&mut self, ty: &TypeExpr, parameter: bool) -> HirType {
         let id = self.alloc_hir_id();
         let (kind, attrs) = match &ty.kind {
@@ -1842,43 +2007,10 @@ impl<'a> LowerCtx<'a> {
                     .segments
                     .last()
                     .map(|s| {
-                        s.generics
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, g)| match g {
-                                GenericArg::Type(t)
-                                    if res == Resolution::Builtin(BuiltinSym::Columns)
-                                        && idx > 0 =>
-                                {
-                                    if let TypeKind::Path(fp) = &t.kind {
-                                        if fp.segments.len() == 1
-                                            && fp.segments[0].generics.is_empty()
-                                        {
-                                            return Some(HirType {
-                                                id: self.alloc_hir_id(),
-                                                kind: HirTypeKind::Named {
-                                                    res: Resolution::Error,
-                                                    name: fp.segments[0].ident.name.clone(),
-                                                    args: Vec::new(),
-                                                },
-                                                attrs: ValidatedAttrs::default(),
-                                                span: t.span,
-                                            });
-                                        }
-                                    }
-                                    self.diagnostics.push(
-                                        Diagnostic::error(
-                                            "column projection expects bare field names after the element type",
-                                        )
-                                        .with_code("E0302")
-                                        .with_primary(t.span, "expected field name"),
-                                    );
-                                    Some(self.lower_type(t))
-                                }
-                                GenericArg::Type(t) => Some(self.lower_type(t)),
-                                GenericArg::Const(_) => None,
-                            })
-                            .collect()
+                        self.lower_generic_args(
+                            &s.generics,
+                            res == Resolution::Builtin(BuiltinSym::Columns),
+                        )
                     })
                     .unwrap_or_default();
                 if let Resolution::Def(id) = &res {
@@ -1923,7 +2055,12 @@ impl<'a> LowerCtx<'a> {
                 ValidatedAttrs::default(),
             ),
             TypeKind::Array { elem, len } => {
-                let const_len = self.array_length(len);
+                let const_len = if let Some((pidx, pname)) = self.const_param_from_expr(len) {
+                    self.array_const_params.insert(id, (pidx, pname));
+                    None
+                } else {
+                    self.array_length(len)
+                };
                 (
                     HirTypeKind::Array {
                         elem: Box::new(self.lower_type(elem)),
@@ -2047,6 +2184,9 @@ impl<'a> LowerCtx<'a> {
             }
             if first == "Self" {
                 return Resolution::SelfType(self.self_type_stack.last().copied().flatten());
+            }
+            if let Some((idx, name)) = self.lookup_const_param(first) {
+                return Resolution::TypeParam(idx, name);
             }
             if let Some(def_id) = self.lookup_def(span, first) {
                 return Resolution::Def(def_id);
@@ -2266,11 +2406,19 @@ impl<'a> LowerCtx<'a> {
             ExprKind::Array(elems) => {
                 HirExprKind::Array(elems.iter().map(|e| self.lower_expr(e)).collect())
             }
-            ExprKind::ArrayRepeat { value, count } => HirExprKind::ArrayRepeat {
-                value: Box::new(self.lower_expr(value)),
-                const_len: self.array_length(count),
-                count: Box::new(self.lower_expr(count)),
-            },
+            ExprKind::ArrayRepeat { value, count } => {
+                let const_len = if let Some((pidx, pname)) = self.const_param_from_expr(count) {
+                    self.array_const_params.insert(id, (pidx, pname));
+                    None
+                } else {
+                    self.array_length(count)
+                };
+                HirExprKind::ArrayRepeat {
+                    value: Box::new(self.lower_expr(value)),
+                    const_len,
+                    count: Box::new(self.lower_expr(count)),
+                }
+            }
             ExprKind::MapLit(entries) => HirExprKind::MapLit(
                 entries
                     .iter()
@@ -2372,13 +2520,7 @@ impl<'a> LowerCtx<'a> {
                 turbofish,
                 args,
             } => {
-                let type_args = turbofish
-                    .iter()
-                    .filter_map(|g| match g {
-                        GenericArg::Type(t) => Some(self.lower_type(t)),
-                        GenericArg::Const(_) => None,
-                    })
-                    .collect();
+                let type_args = self.lower_generic_args(turbofish, false);
                 if let Some(segs) = expr_segments_with_field(base, &method.name) {
                     if self.lexical(&segs[0]).is_none() {
                         if let Some(name) = self.names.qualified(expr.span, &segs) {
@@ -2411,13 +2553,7 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::TypeApply { expr: inner, args } => HirExprKind::TypeApply {
                 expr: Box::new(self.lower_expr(inner)),
-                type_args: args
-                    .iter()
-                    .filter_map(|g| match g {
-                        GenericArg::Type(t) => Some(self.lower_type(t)),
-                        GenericArg::Const(_) => None,
-                    })
-                    .collect(),
+                type_args: self.lower_generic_args(args, false),
             },
             ExprKind::Call {
                 callee,
@@ -2425,13 +2561,7 @@ impl<'a> LowerCtx<'a> {
                 args,
             } => HirExprKind::Call {
                 callee: Box::new(self.lower_expr(callee)),
-                type_args: turbofish
-                    .iter()
-                    .filter_map(|g| match g {
-                        GenericArg::Type(t) => Some(self.lower_type(t)),
-                        GenericArg::Const(_) => None,
-                    })
-                    .collect(),
+                type_args: self.lower_generic_args(turbofish, false),
                 args: args.iter().map(|a| self.lower_call_arg(a)).collect(),
             },
             ExprKind::Index { base, index } => HirExprKind::Index {
@@ -2837,6 +2967,8 @@ impl<'a> LowerCtx<'a> {
             trait_impls_by_pair: self.trait_impls_by_pair,
             duplicate_inherent_methods: self.duplicate_inherent_methods,
             locals: self.locals,
+            array_const_params: self.array_const_params,
+            const_generic_args: self.const_generic_args,
             diagnostics: self.diagnostics,
         }
     }

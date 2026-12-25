@@ -6,7 +6,7 @@ use slime_vm::HandleValue;
 
 pub(super) struct Buffer {
     table_id: u32,
-    elem: Type,
+    pub(super) elem: Type,
     data: AlignedBuf,
     stride: usize,
     capacity: u32,

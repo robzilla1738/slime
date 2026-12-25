@@ -9,87 +9,202 @@ fn word(x: u32) -> Operand {
 }
 
 #[derive(Clone)]
+enum RowStorage {
+    Table(slime_mir::TableId),
+    Columns,
+}
+
+#[derive(Clone)]
 struct Rows {
     at: Place,
     elem: Type,
-    id: slime_mir::TableId,
+    storage: RowStorage,
 }
 
 impl Rows {
-    fn new(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
+    fn new_table(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
         let (_, id) = ctx.ensure_table_type(elem.clone());
-        Self { at, elem, id }
+        Self {
+            at,
+            elem,
+            storage: RowStorage::Table(id),
+        }
+    }
+    fn new_columns(ctx: &mut MirLowerCtx<'_>, elem: Type, at: Place) -> Self {
+        let _ = ctx.ensure_table_type(elem.clone());
+        Self {
+            at,
+            elem,
+            storage: RowStorage::Columns,
+        }
     }
     fn len(&self, b: &mut BodyCtx, s: MirSpan) -> Operand {
-        b.value(
-            Type::U32,
-            Rvalue::TableLen {
+        let rv = match self.storage {
+            RowStorage::Table(_) => Rvalue::TableLen {
                 table: self.at.clone(),
             },
-            s,
-        )
+            RowStorage::Columns => Rvalue::ColumnsLen {
+                columns: self.at.clone(),
+            },
+        };
+        b.value(Type::U32, rv, s)
     }
     fn get(&self, b: &mut BodyCtx, i: Operand, s: MirSpan) -> Operand {
-        b.value(
-            self.elem.clone(),
-            Rvalue::TableGetAt {
+        let rv = match self.storage {
+            RowStorage::Table(_) => Rvalue::TableGetAt {
                 table: self.at.clone(),
                 dense_index: i,
             },
-            s,
-        )
+            RowStorage::Columns => Rvalue::ColumnsGetAt {
+                columns: self.at.clone(),
+                index: i,
+            },
+        };
+        b.value(self.elem.clone(), rv, s)
     }
     fn set(&self, b: &mut BodyCtx, i: Operand, value: Operand, s: MirSpan) {
-        b.emit(Statement::TableSetAt {
-            table: self.at.clone(),
-            dense_index: i,
-            value,
-            span: s,
-        });
+        match self.storage {
+            RowStorage::Table(_) => b.emit(Statement::TableSetAt {
+                table: self.at.clone(),
+                dense_index: i,
+                value,
+                span: s,
+            }),
+            RowStorage::Columns => b.emit(Statement::ColumnsSetAt {
+                columns: self.at.clone(),
+                index: i,
+                value,
+                span: s,
+            }),
+        }
+    }
+    fn reserve(&self, b: &mut BodyCtx, additional: Operand, s: MirSpan) {
+        match self.storage {
+            RowStorage::Table(_) => b.emit(Statement::TableReserve {
+                table: self.at.clone(),
+                additional,
+                span: s,
+            }),
+            RowStorage::Columns => b.emit(Statement::ColumnsReserve {
+                columns: self.at.clone(),
+                additional,
+                span: s,
+            }),
+        }
     }
     fn push(&self, b: &mut BodyCtx, value: Operand, s: MirSpan) {
-        b.value(
-            Type::Handle(self.id),
-            Rvalue::TableInsert {
-                table: self.at.clone(),
+        match self.storage {
+            RowStorage::Table(id) => {
+                b.value(
+                    Type::Handle(id),
+                    Rvalue::TableInsert {
+                        table: self.at.clone(),
+                        value,
+                    },
+                    s,
+                );
+            }
+            RowStorage::Columns => b.emit(Statement::ColumnsPush {
+                columns: self.at.clone(),
                 value,
-            },
-            s,
-        );
+                span: s,
+            }),
+        }
     }
     fn remove(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) {
-        let handle = b.value(
-            Type::Handle(self.id),
-            Rvalue::TableHandleAt {
-                table: self.at.clone(),
-                dense_index: index,
-            },
-            s,
-        );
-        let table = self.at.clone();
-        b.emit(if swap {
-            Statement::TableSwapRemove {
-                table,
-                handle,
-                dst: None,
-                span: s,
+        match self.storage {
+            RowStorage::Table(id) => {
+                let handle = b.value(
+                    Type::Handle(id),
+                    Rvalue::TableHandleAt {
+                        table: self.at.clone(),
+                        dense_index: index,
+                    },
+                    s,
+                );
+                let table = self.at.clone();
+                b.emit(if swap {
+                    Statement::TableSwapRemove {
+                        table,
+                        handle,
+                        dst: None,
+                        span: s,
+                    }
+                } else {
+                    Statement::TableRemove {
+                        table,
+                        handle,
+                        dst: None,
+                        span: s,
+                    }
+                });
             }
-        } else {
-            Statement::TableRemove {
-                table,
-                handle,
-                dst: None,
-                span: s,
+            RowStorage::Columns => {
+                let columns = self.at.clone();
+                b.emit(if swap {
+                    Statement::ColumnsSwapRemove {
+                        columns,
+                        index,
+                        dst: None,
+                        span: s,
+                    }
+                } else {
+                    Statement::ColumnsRemove {
+                        columns,
+                        index,
+                        dst: None,
+                        span: s,
+                    }
+                });
             }
-        });
+        }
+    }
+    fn take_remove(&self, b: &mut BodyCtx, index: Operand, swap: bool, s: MirSpan) -> Operand {
+        match self.storage {
+            RowStorage::Table(_) => {
+                let val = self.get(b, index.clone(), s);
+                self.remove(b, index, swap, s);
+                val
+            }
+            RowStorage::Columns => {
+                let tmp = b.new_temp(self.elem.clone(), s);
+                let columns = self.at.clone();
+                b.emit(if swap {
+                    Statement::ColumnsSwapRemove {
+                        columns,
+                        index,
+                        dst: Some(Place::local(tmp)),
+                        span: s,
+                    }
+                } else {
+                    Statement::ColumnsRemove {
+                        columns,
+                        index,
+                        dst: Some(Place::local(tmp)),
+                        span: s,
+                    }
+                });
+                Operand::move_local(tmp)
+            }
+        }
     }
     fn clear(&self, b: &mut BodyCtx, s: MirSpan) {
-        let n = self.len(b, s);
-        b.dense_loop(n, s, |b, _| {
-            let len = self.len(b, s);
-            let last = b.word_op(BinOp::CheckedSub, len, word(1), s);
-            self.remove(b, last, true, s);
-        });
+        match self.storage {
+            RowStorage::Table(_) => {
+                let n = self.len(b, s);
+                b.dense_loop(n, s, |b, _| {
+                    let len = self.len(b, s);
+                    let last = b.word_op(BinOp::CheckedSub, len, word(1), s);
+                    self.remove(b, last, true, s);
+                });
+            }
+            RowStorage::Columns => {
+                b.emit(Statement::ColumnsClear {
+                    columns: self.at.clone(),
+                    span: s,
+                });
+            }
+        }
     }
 }
 
@@ -152,9 +267,12 @@ impl BodyCtx {
 
 // The bucket table holds one-based dense row indices. Zero denotes an empty
 // slot. Values stay in insertion order when the index grows or a key is updated.
+// For non-Copy Map payloads, keys live in a dedicated Copy buffer (`.2`) and
+// values live in `Columns` (`.0`) so probing never duplicates owned payloads.
 struct OrderedIndex {
     rows: Rows,
     slots: Rows,
+    keys: Option<Rows>,
     key_ty: Type,
 }
 
@@ -164,9 +282,20 @@ impl OrderedIndex {
             unreachable!("index row")
         };
         let key_ty = fields[0].clone();
+        if let Some(val_ty) = fields.get(1) {
+            if !ctx.module.is_type_copy(val_ty) {
+                return Self {
+                    rows: Rows::new_columns(ctx, val_ty.clone(), at.clone().field(0)),
+                    slots: Rows::new_table(ctx, Type::U32, at.clone().field(1)),
+                    keys: Some(Rows::new_table(ctx, key_ty.clone(), at.field(2))),
+                    key_ty,
+                };
+            }
+        }
         Self {
-            rows: Rows::new(ctx, elem, at.clone().field(0)),
-            slots: Rows::new(ctx, Type::U32, at.field(1)),
+            rows: Rows::new_table(ctx, elem, at.clone().field(0)),
+            slots: Rows::new_table(ctx, Type::U32, at.field(1)),
+            keys: None,
             key_ty,
         }
     }
@@ -254,12 +383,17 @@ impl OrderedIndex {
         b.fork(vacant, done, compare, s);
         b.cur_block = compare;
         let i = b.word_op(BinOp::CheckedSub, entry.clone(), word(1), s);
-        let row = self.rows.get(b, i, s);
+        let row_key = if let Some(ref keys) = self.keys {
+            keys.get(b, i, s)
+        } else {
+            let row = self.rows.get(b, i, s);
+            field(row, 0)
+        };
         let equal = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
                 op: BinOp::Eq,
-                lhs: field(row, 0),
+                lhs: row_key,
                 rhs: key,
             },
             s,
@@ -287,8 +421,13 @@ impl OrderedIndex {
         });
         let len = self.rows.len(b, s);
         b.dense_loop(len, s, |b, i| {
-            let row = self.rows.get(b, Operand::copy_local(i), s);
-            let (slot, _) = self.probe(b, field(row, 0), s);
+            let row_key = if let Some(ref keys) = self.keys {
+                keys.get(b, Operand::copy_local(i), s)
+            } else {
+                let row = self.rows.get(b, Operand::copy_local(i), s);
+                field(row, 0)
+            };
+            let (slot, _) = self.probe(b, row_key, s);
             let entry = b.word_op(BinOp::CheckedAdd, Operand::copy_local(i), word(1), s);
             self.slots.set(b, slot, entry, s);
         });
@@ -296,14 +435,6 @@ impl OrderedIndex {
 
     fn insert(&self, b: &mut BodyCtx, key: Operand, value: Option<Operand>, s: MirSpan) -> Operand {
         let (slot, entry) = self.probe(b, key.clone(), s);
-        let row = b.value(
-            self.rows.elem.clone(),
-            Rvalue::Aggregate {
-                kind: AggregateKind::Tuple,
-                operands: std::iter::once(key).chain(value).collect(),
-            },
-            s,
-        );
         let vacant = b.value(
             Type::Bool,
             Rvalue::BinaryOp {
@@ -317,13 +448,34 @@ impl OrderedIndex {
         let update = b.func.add_block();
         let grow = b.func.add_block();
         let done = b.func.add_block();
-        b.fork(vacant.clone(), add, update, s);
-        b.cur_block = update;
-        let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-        self.rows.set(b, i, row.clone(), s);
-        b.jumps(done);
-        b.cur_block = add;
-        self.rows.push(b, row, s);
+        if let Some(ref keys) = self.keys {
+            let val = value.expect("owned map value");
+            b.fork(vacant.clone(), add, update, s);
+            b.cur_block = update;
+            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            keys.set(b, i.clone(), key.clone(), s);
+            self.rows.set(b, i, val.clone(), s);
+            b.jumps(done);
+            b.cur_block = add;
+            keys.push(b, key, s);
+            self.rows.push(b, val, s);
+        } else {
+            let row = b.value(
+                self.rows.elem.clone(),
+                Rvalue::Aggregate {
+                    kind: AggregateKind::Tuple,
+                    operands: std::iter::once(key).chain(value).collect(),
+                },
+                s,
+            );
+            b.fork(vacant.clone(), add, update, s);
+            b.cur_block = update;
+            let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
+            self.rows.set(b, i, row.clone(), s);
+            b.jumps(done);
+            b.cur_block = add;
+            self.rows.push(b, row, s);
+        }
         let n = self.rows.len(b, s);
         self.slots.set(b, slot, n.clone(), s);
         let cap = self.slots.len(b, s);
@@ -432,6 +584,16 @@ impl MirLowerCtx<'_> {
         Operand::move_local(tmp)
     }
 
+    fn dense_columns(b: &mut BodyCtx, etid: ElemTypeId, capacity: Operand, s: MirSpan) -> Operand {
+        let tmp = b.new_temp(Type::Columns(etid), s);
+        b.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::ColumnsNew { elem_type: etid, capacity },
+            span: s,
+        });
+        Operand::move_local(tmp)
+    }
+
     // A set stores only the key column. A map adds a payload column.
     pub(super) fn index_row(&mut self, ty: &Ty) -> Type {
         match ty {
@@ -466,25 +628,41 @@ impl MirLowerCtx<'_> {
             if !matches!(
                 fields[0],
                 Type::I32 | Type::U32 | Type::I64 | Type::U64 | Type::Bool
-            ) || fields
-                .get(1)
-                .is_some_and(|v| !self.module.is_type_copy(v) || *v == Type::Unit)
+            ) || fields.get(1).is_some_and(|v| *v == Type::Unit)
             {
                 return self.unsupported_value(
                     s,
-                    "expected an integer, char or bool key and a Copy payload",
+                    "expected an integer, char or bool key and a non-unit payload",
                 );
             }
             let count = b.word_op(BinOp::CheckedMul, capacity.clone(), word(2), s);
             let cap = b.word_op(BinOp::CheckedAdd, count, word(1), s);
-            let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
             let slots = Self::dense_storage(b, self.ensure_table_type(Type::U32), cap.clone(), s);
+            let operands = if let Some(val_ty) = fields.get(1) {
+                if !self.module.is_type_copy(val_ty) {
+                    let (val_etid, _) = self.ensure_table_type(val_ty.clone());
+                    let values = Self::dense_columns(b, val_etid, capacity.clone(), s);
+                    let keys = Self::dense_storage(
+                        b,
+                        self.ensure_table_type(fields[0].clone()),
+                        capacity,
+                        s,
+                    );
+                    vec![values, slots, keys]
+                } else {
+                    let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
+                    vec![rows, slots]
+                }
+            } else {
+                let rows = Self::dense_storage(b, self.ensure_table_type(row.clone()), capacity, s);
+                vec![rows, slots]
+            };
             let tmp = b.new_temp(self.lower_checked_ty(ty), s);
             b.emit(Statement::Assign {
                 place: Place::local(tmp),
                 rvalue: Rvalue::Aggregate {
                     kind: AggregateKind::Tuple,
-                    operands: vec![rows, slots],
+                    operands,
                 },
                 span: s,
             });
@@ -497,8 +675,12 @@ impl MirLowerCtx<'_> {
             Ty::String => Type::U32,
             _ => return self.unsupported_value(s, "cannot infer collection type"),
         };
-        if !self.module.is_type_copy(&elem) || elem == Type::Unit {
-            return self.unsupported_value(s, "Vec needs a concrete Copy element type");
+        if elem == Type::Unit {
+            return self.unsupported_value(s, "Vec needs a non-unit element type");
+        }
+        if matches!(ty, Ty::VecList(_)) && !self.module.is_type_copy(&elem) {
+            let (etid, _) = self.ensure_table_type(elem);
+            return Self::dense_columns(b, etid, capacity, s);
         }
         let ids = self.buffer_type(ty);
         let storage = Self::dense_storage(b, ids, capacity, s);
@@ -509,7 +691,7 @@ impl MirLowerCtx<'_> {
             let rows = Rows {
                 elem,
                 at: at.clone(),
-                id: ids.1,
+                storage: RowStorage::Table(ids.1),
             };
             self.append_text(b, &rows, &args[0].value, s);
         }
@@ -529,7 +711,14 @@ impl MirLowerCtx<'_> {
 
     fn collection_arg(&mut self, b: &mut BodyCtx, arg: &HirExpr, s: MirSpan) -> Operand {
         let data = self.lower_expr(b, arg);
-        b.value(self.operand_ty(&b.func, &data), Rvalue::Use(data), s)
+        let ty = self.operand_ty(&b.func, &data);
+        let tmp = b.new_temp(ty, s);
+        b.emit(Statement::Assign {
+            place: Place::local(tmp),
+            rvalue: Rvalue::Use(data),
+            span: s,
+        });
+        self.read_place_op(&b.func, Place::local(tmp))
     }
 
     fn maybe_row(
@@ -542,38 +731,45 @@ impl MirLowerCtx<'_> {
     ) -> Operand {
         let enum_id = self.ensure_option_enum(elem);
         let ty = Type::Enum(enum_id);
-        b.select_operand(
-            ty.clone(),
-            test,
-            s,
-            |b| {
-                let value = read(b);
-                b.value(
-                    ty.clone(),
-                    Rvalue::Aggregate {
-                        kind: AggregateKind::Enum {
-                            enum_id,
-                            variant: 1,
-                        },
-                        operands: vec![value],
-                    },
-                    s,
-                )
+        let dst = b.new_temp(ty.clone(), s);
+        let then_block = b.func.add_block();
+        let else_block = b.func.add_block();
+        let join = b.func.add_block();
+        b.func.block_mut(b.cur_block).set_term(Terminator::Branch {
+            cond: test,
+            then_block,
+            else_block,
+            span: s,
+        });
+        b.cur_block = then_block;
+        let value = read(b);
+        b.emit(Statement::Assign {
+            place: Place::local(dst),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum {
+                    enum_id,
+                    variant: 1,
+                },
+                operands: vec![value],
             },
-            |b| {
-                b.value(
-                    ty.clone(),
-                    Rvalue::Aggregate {
-                        kind: AggregateKind::Enum {
-                            enum_id,
-                            variant: 0,
-                        },
-                        operands: vec![],
-                    },
-                    s,
-                )
+            span: s,
+        });
+        b.func.block_mut(b.cur_block).set_term(Terminator::Goto(join));
+        b.cur_block = else_block;
+        b.emit(Statement::Assign {
+            place: Place::local(dst),
+            rvalue: Rvalue::Aggregate {
+                kind: AggregateKind::Enum {
+                    enum_id,
+                    variant: 0,
+                },
+                operands: vec![],
             },
-        )
+            span: s,
+        });
+        b.func.block_mut(b.cur_block).set_term(Terminator::Goto(join));
+        b.cur_block = join;
+        self.read_place_op(&b.func, Place::local(dst))
     }
 
     pub(super) fn collection_method(
@@ -617,10 +813,15 @@ impl MirLowerCtx<'_> {
             } else {
                 Type::U32
             };
-            Rows {
-                elem,
-                at,
-                id: self.buffer_type(&source).1,
+            if matches!(source, Ty::VecList(_)) && !self.module.is_type_copy(&elem) {
+                Rows::new_columns(self, elem, at)
+            } else {
+                let tid = self.buffer_type(&source).1;
+                Rows {
+                    elem,
+                    at,
+                    storage: RowStorage::Table(tid),
+                }
             }
         };
         let unit = Operand::Const(ConstValue::Unit);
@@ -655,6 +856,9 @@ impl MirLowerCtx<'_> {
             "clear" => {
                 rows.clear(b, s);
                 if let Some(m) = map {
+                    if let Some(ref keys) = m.keys {
+                        keys.clear(b, s);
+                    }
                     let n = m.slots.len(b, s);
                     b.dense_loop(n, s, |b, i| {
                         m.slots.set(b, Operand::copy_local(i), word(0), s)
@@ -669,11 +873,49 @@ impl MirLowerCtx<'_> {
                 } else {
                     n
                 };
-                b.emit(Statement::TableReserve {
-                    table: rows.at,
-                    additional,
-                    span: s,
-                });
+                rows.reserve(b, additional, s);
+                unit
+            }
+            "retain_mut" => {
+                if let Some(HirExprKind::Closure { params, body, .. }) =
+                    args.first().map(|a| &a.value.kind)
+                {
+                    let (cb_id, extra_args) = self.synthesize_table_callback(
+                        b,
+                        "vec_retain_cb",
+                        vec![Type::Ref {
+                            mutable: true,
+                            inner: Box::new(rows.elem.clone()),
+                        }],
+                        params,
+                        Type::Bool,
+                        body,
+                        s,
+                    );
+                    match rows.storage {
+                        RowStorage::Columns => b.emit(Statement::ColumnsRetainMut {
+                            columns: rows.at,
+                            callback: cb_id,
+                            extra_args,
+                            span: s,
+                        }),
+                        RowStorage::Table(_) => b.emit(Statement::TableRetainMut {
+                            table: rows.at,
+                            callback: cb_id,
+                            extra_args,
+                            span: s,
+                        }),
+                    }
+                }
+                unit
+            }
+            "sort_by" => {
+                if let RowStorage::Table(_) = rows.storage {
+                    let view = self.buffer_view(b, rows.at, true, s);
+                    self.lower_slice_sort_by(b, Place::local(view), rows.elem, args, s);
+                } else {
+                    return Some(self.unsupported_value(s, "sort_by requires Copy elements"));
+                }
                 unit
             }
             "push_str" => {
@@ -698,9 +940,7 @@ impl MirLowerCtx<'_> {
                 );
                 self.maybe_row(b, rows.elem.clone(), present, s, |b| {
                     let i = b.word_op(BinOp::CheckedSub, n, word(1), s);
-                    let value = rows.get(b, i.clone(), s);
-                    rows.remove(b, i, true, s);
-                    value
+                    rows.take_remove(b, i, true, s)
                 })
             }
             "get" if map.is_none() => {
@@ -769,15 +1009,26 @@ impl MirLowerCtx<'_> {
                     return Some(present);
                 };
                 let value_ty = self.lower_checked_ty(&value);
+                if map.keys.is_some() && method == "get" {
+                    return Some(self.unsupported_value(s, "cannot copy non-Copy Map value"));
+                }
                 self.maybe_row(b, value_ty, present, s, |b| {
                     let i = b.word_op(BinOp::CheckedSub, entry, word(1), s);
-                    let row = rows.get(b, i.clone(), s);
-                    if method != "get" {
-                        rows.remove(b, i, method == "swap_remove", s);
+                    if let Some(ref keys) = map.keys {
+                        keys.remove(b, i.clone(), method == "swap_remove", s);
+                        let val = rows.take_remove(b, i, method == "swap_remove", s);
                         let cap = map.slots.len(b, s);
                         map.reindex(b, cap, s);
+                        val
+                    } else {
+                        let row = rows.get(b, i.clone(), s);
+                        if method != "get" {
+                            rows.remove(b, i, method == "swap_remove", s);
+                            let cap = map.slots.len(b, s);
+                            map.reindex(b, cap, s);
+                        }
+                        field(row, 1)
                     }
-                    field(row, 1)
                 })
             }
             _ => self.unsupported_value(s, "unsupported collection operation"),

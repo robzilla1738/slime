@@ -151,6 +151,19 @@ pub enum InferKind {
     Int,
     /// Un-suffixed floating-point literal (defaults to `f32`).
     Float,
+    /// Const generic `usize` length variable.
+    Const,
+}
+
+/// Length of a fixed-size array `[T; N]`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ConstLen {
+    /// Concrete compile-time length literal.
+    Value(usize),
+    /// Active const generic parameter `(index, name)`.
+    Param(u32, String),
+    /// Inference variable unified against a `Ty::ConstVal(n)`.
+    Infer(InferVar),
 }
 
 /// Identifier of an inference variable in [`TypeCtx`].
@@ -229,7 +242,9 @@ pub enum Ty {
     /// `CheckError`
     CheckError,
     /// Fixed-length inline array `[T; N]`.
-    Array(Box<Ty>, Option<usize>),
+    Array(Box<Ty>, Option<ConstLen>),
+    /// Concrete compile-time integer generic argument (e.g. `4` in `Ring<f32, 4>`).
+    ConstVal(usize),
     /// Borrowed contiguous slice view `[T]`.
     Slice(Box<Ty>),
     /// Tuple `(T0, T1, ...)`.
@@ -365,8 +380,11 @@ impl Ty {
             Self::HistoryError => "HistoryError".to_owned(),
             Self::TapeError => "TapeError".to_owned(),
             Self::CheckError => "CheckError".to_owned(),
-            Self::Array(t, Some(n)) => format!("[{}; {n}]", t.display(hir)),
+            Self::Array(t, Some(ConstLen::Value(n))) => format!("[{}; {n}]", t.display(hir)),
+            Self::Array(t, Some(ConstLen::Param(_, name))) => format!("[{}; {name}]", t.display(hir)),
+            Self::Array(t, Some(ConstLen::Infer(v))) => format!("[{}; _c{}]", t.display(hir), v.id),
             Self::Array(t, None) => format!("[{}; _]", t.display(hir)),
+            Self::ConstVal(n) => n.to_string(),
             Self::Slice(t) => format!("[{}]", t.display(hir)),
             Self::Tuple(elems) => {
                 let parts: Vec<String> = elems.iter().map(|e| e.display(hir)).collect();
@@ -391,6 +409,7 @@ impl Ty {
                 InferKind::General => format!("_{}", v.id),
                 InferKind::Int => "{integer}".to_owned(),
                 InferKind::Float => "{float}".to_owned(),
+                InferKind::Const => format!("_c{}", v.id),
             },
             Self::Never => "!".to_owned(),
             Self::Error => "{error}".to_owned(),
@@ -418,6 +437,7 @@ impl Ty {
             | Self::HistoryError
             | Self::TapeError
             | Self::CheckError
+            | Self::ConstVal(_)
             | Self::Never
             | Self::Error => true,
             Self::Option(t) => t.is_copy_inner(hir, visiting),
@@ -507,7 +527,7 @@ impl TypeCtx {
             Ty::Infer(v) if default_literals => match v.kind {
                 InferKind::Int => Ty::Int(IntTy::I32),
                 InferKind::Float => Ty::Float(FloatTy::F32),
-                InferKind::General => Ty::Infer(v),
+                InferKind::General | InferKind::Const => Ty::Infer(v),
             },
             Ty::Option(t) => Ty::Option(Box::new(self.zonk(&t, default_literals))),
             Ty::Result(t, e) => Ty::Result(
@@ -538,7 +558,18 @@ impl TypeCtx {
                 Box::new(self.zonk(&p, default_literals)),
             ),
             Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(self.zonk(&t, default_literals))),
-            Ty::Array(t, n) => Ty::Array(Box::new(self.zonk(&t, default_literals)), n),
+            Ty::Array(t, n) => Ty::Array(
+                Box::new(self.zonk(&t, default_literals)),
+                n.map(|len| match len {
+                    ConstLen::Infer(v) => match self.resolve(&Ty::Infer(v)) {
+                        Ty::ConstVal(k) => ConstLen::Value(k),
+                        Ty::Infer(v2) => ConstLen::Infer(v2),
+                        Ty::TypeParam(idx, name) => ConstLen::Param(idx, name),
+                        _ => ConstLen::Infer(v),
+                    },
+                    other => other,
+                }),
+            ),
             Ty::Slice(t) => Ty::Slice(Box::new(self.zonk(&t, default_literals))),
             Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.zonk(t, default_literals)).collect()),
             Ty::Range(t) => Ty::Range(Box::new(self.zonk(&t, default_literals))),
@@ -617,6 +648,14 @@ impl TypeCtx {
                             false
                         }
                     }
+                    InferKind::Const => {
+                        if matches!(other, Ty::ConstVal(_) | Ty::TypeParam(..)) {
+                            self.subs.insert(v.id, other);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             }
             (Ty::Named(da, aa), Ty::Named(db, ab)) if da == db && aa.len() == ab.len() => {
@@ -643,7 +682,24 @@ impl TypeCtx {
             (Ty::Range(a), Ty::Range(b)) => self.unify(&a, &b),
             (Ty::Slice(a), Ty::Slice(b)) => self.unify(&a, &b),
             (Ty::Array(a, la), Ty::Array(b, lb)) => {
-                (la.is_none() || lb.is_none() || la == lb) && self.unify(&a, &b)
+                let len_ok = match (la, lb) {
+                    (None, _) | (_, None) => true,
+                    (Some(ConstLen::Value(x)), Some(ConstLen::Value(y))) => x == y,
+                    (Some(ConstLen::Param(i, _)), Some(ConstLen::Param(j, _))) => i == j,
+                    (Some(ConstLen::Infer(v)), Some(ConstLen::Value(n)))
+                    | (Some(ConstLen::Value(n)), Some(ConstLen::Infer(v))) => {
+                        self.unify(&Ty::Infer(v), &Ty::ConstVal(n))
+                    }
+                    (Some(ConstLen::Infer(va)), Some(ConstLen::Infer(vb))) => {
+                        self.unify(&Ty::Infer(va), &Ty::Infer(vb))
+                    }
+                    (Some(ConstLen::Infer(v)), Some(ConstLen::Param(i, name)))
+                    | (Some(ConstLen::Param(i, name)), Some(ConstLen::Infer(v))) => {
+                        self.unify(&Ty::Infer(v), &Ty::TypeParam(i, name))
+                    }
+                    _ => false,
+                };
+                len_ok && self.unify(&a, &b)
             }
             (Ty::Tuple(aa), Ty::Tuple(ab)) if aa.len() == ab.len() => {
                 aa.iter().zip(ab.iter()).all(|(x, y)| self.unify(x, y))
@@ -699,8 +755,10 @@ impl TypeCtx {
             | Ty::Tape(t)
             | Ty::DiffWitness(t)
             | Ty::Slice(t)
-            | Ty::Range(t)
-            | Ty::Array(t, _) => self.occurs(var_id, &t),
+            | Ty::Range(t) => self.occurs(var_id, &t),
+            Ty::Array(t, len) => {
+                matches!(len, Some(ConstLen::Infer(v)) if v.id == var_id) || self.occurs(var_id, &t)
+            }
             Ty::Result(a, b) | Ty::Map(a, b) | Ty::Run(a, b) => {
                 self.occurs(var_id, &a) || self.occurs(var_id, &b)
             }
@@ -740,7 +798,19 @@ pub fn subst_ty(ty: &Ty, args: &[Ty]) -> Ty {
             Box::new(subst_ty(p, args)),
         ),
         Ty::DiffWitness(t) => Ty::DiffWitness(Box::new(subst_ty(t, args))),
-        Ty::Array(t, n) => Ty::Array(Box::new(subst_ty(t, args)), *n),
+        Ty::Array(t, n) => {
+            let len = match n {
+                Some(ConstLen::Param(idx, _)) => match args.get(*idx as usize) {
+                    Some(Ty::ConstVal(k)) => Some(ConstLen::Value(*k)),
+                    Some(Ty::Infer(v)) => Some(ConstLen::Infer(*v)),
+                    Some(Ty::TypeParam(p, pn)) => Some(ConstLen::Param(*p, pn.clone())),
+                    Some(Ty::Error) => None,
+                    _ => n.clone(),
+                },
+                other => other.clone(),
+            };
+            Ty::Array(Box::new(subst_ty(t, args)), len)
+        }
         Ty::Slice(t) => Ty::Slice(Box::new(subst_ty(t, args))),
         Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| subst_ty(t, args)).collect()),
         Ty::Range(t) => Ty::Range(Box::new(subst_ty(t, args))),

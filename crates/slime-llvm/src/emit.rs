@@ -405,6 +405,8 @@ pub fn emit_module_with_sources(
     table_conv_types.sort();
     table_conv_types.dedup();
 
+    let mut drop_tbl_ids = Vec::new();
+    let mut drop_col_ids = Vec::new();
     if uses_tables {
         emit_table_runtime_common(&mut out);
         let mut used_elem_types = table_conv_types.clone();
@@ -417,9 +419,10 @@ pub fn emit_module_with_sources(
         }
         used_elem_types.sort();
         used_elem_types.dedup();
-        for etid in used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, etid, options.target, &tbaa)?;
+        for etid in &used_elem_types {
+            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa)?;
         }
+        drop_tbl_ids = used_elem_types;
     }
 
     if uses_columns {
@@ -434,11 +437,14 @@ pub fn emit_module_with_sources(
         }
         used_col_types.sort();
         used_col_types.dedup();
-        for etid in used_col_types {
-            let emit_conv = table_conv_types.binary_search(&etid).is_ok();
-            columns::emit_helpers_for_type(&mut out, m, etid, options.target, &tbaa, emit_conv)?;
+        for etid in &used_col_types {
+            let emit_conv = table_conv_types.binary_search(etid).is_ok();
+            columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv)?;
         }
+        drop_col_ids = used_col_types;
     }
+
+    emit_drop_helpers(&mut out, m, options.target, &drop_tbl_ids, &drop_col_ids)?;
 
     // Collect `columns.retain_mut` callbacks so LLVM always inlines them into the
     // `noalias` bitmask compactor loop and auto-vectorizes the eval pass.
@@ -1380,6 +1386,210 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out);
 }
 
+fn emit_drop_helpers(
+    out: &mut String,
+    m: &Module,
+    target: Target,
+    tbl_ids: &[u32],
+    col_ids: &[u32],
+) -> Result<(), CodegenError> {
+    struct DropEmitter<'a> {
+        m: &'a Module,
+        target: Target,
+        out: String,
+        tmp: usize,
+        lbl: usize,
+        pending: Vec<(bool, u32)>,
+    }
+    impl<'a> DropEmitter<'a> {
+        fn nt(&mut self) -> String {
+            let n = self.tmp;
+            self.tmp += 1;
+            format!("%d{n}")
+        }
+        fn nl(&mut self, p: &str) -> String {
+            let n = self.lbl;
+            self.lbl += 1;
+            format!("{p}_{n}")
+        }
+        fn emit_ty(&mut self, ptr: &str, ty: &Type) {
+            let fields: Vec<_> = match ty {
+                Type::Table(id) => {
+                    let def = &self.m.table_types[id.index()];
+                    if def.buffer.is_some() && !self.m.type_needs_drop(&def.elem_ty) {
+                        let data = self.nt();
+                        let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
+                        let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
+                        let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
+                        return;
+                    }
+                    if self.m.type_needs_drop(&def.elem_ty) {
+                        self.pending.push((false, id.0));
+                        let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
+                        return;
+                    }
+                    let cols = self.m.soa_columns_for(&def.elem_ty).len();
+                    let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {cols})");
+                    return;
+                }
+                Type::Columns(id) => {
+                    let elem_ty = &self.m.table_types[id.index()].elem_ty;
+                    if self.m.type_needs_drop(elem_ty) {
+                        self.pending.push((true, id.0));
+                        let _ = writeln!(self.out, "  call void @__slime_drop_col_{}(ptr {ptr})", id.0);
+                        return;
+                    }
+                    let cols = self.m.soa_columns_for(elem_ty).len();
+                    let _ = writeln!(self.out, "  call void @__slime_col_drop(ptr {ptr}, i32 {cols})");
+                    return;
+                }
+                Type::Array(elem, count) => {
+                    if *count == 0 || !self.m.type_needs_drop(elem) {
+                        return;
+                    }
+                    let init = self.nl("drop_init");
+                    let body = self.nl("drop_elem");
+                    let latch = self.nl("drop_latch");
+                    let done = self.nl("drop_done");
+                    let idx = self.nt();
+                    let next = self.nt();
+                    let child = self.nt();
+                    let more = self.nt();
+                    let layout = llvm_type(self.m, ty);
+                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{body}\n{body}:");
+                    let _ = writeln!(self.out, "  {idx} = phi i32 [0, %{init}], [{next}, %{latch}]");
+                    let _ = writeln!(self.out, "  {child} = getelementptr {layout}, ptr {ptr}, i32 0, i32 {idx}");
+                    self.emit_ty(&child, elem);
+                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
+                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
+                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {next}, {count}");
+                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}\n{done}:");
+                    return;
+                }
+                Type::Enum(id) => {
+                    let variants = &self.m.enums[id.index()].variants;
+                    let invalid = self.nl("drop_inv");
+                    let done = self.nl("drop_done");
+                    let tag = self.nt();
+                    let _ = writeln!(self.out, "  {tag} = load i32, ptr {ptr}");
+                    let _ = writeln!(self.out, "  switch i32 {tag}, label %{invalid} [");
+                    let mut arms = Vec::new();
+                    for (i, v) in variants.iter().enumerate() {
+                        let lbl = if v.payload.iter().any(|t| self.m.type_needs_drop(t)) {
+                            let lbl = self.nl("drop_var");
+                            arms.push((lbl.clone(), &v.payload));
+                            lbl
+                        } else {
+                            done.clone()
+                        };
+                        let _ = writeln!(self.out, "    i32 {i}, label %{lbl}");
+                    }
+                    let _ = writeln!(self.out, "  ]\n{invalid}:");
+                    let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})\n  unreachable", TrapCode::InvalidEnumTag as u32);
+                    for (lbl, payload_tys) in arms {
+                        let payload = self.nt();
+                        let _ = writeln!(self.out, "{lbl}:");
+                        let _ = writeln!(self.out, "  {payload} = getelementptr %enum.E{}, ptr {ptr}, i32 0, i32 1", id.0);
+                        let mut off = 0u32;
+                        for fty in payload_tys {
+                            let (sz, al) = llvm_type_size_align(self.m, fty, self.target);
+                            if sz == 0 {
+                                continue;
+                            }
+                            off = align_up(off, al);
+                            if self.m.type_needs_drop(fty) {
+                                let child = self.nt();
+                                let _ = writeln!(self.out, "  {child} = getelementptr i8, ptr {payload}, i32 {off}");
+                                self.emit_ty(&child, fty);
+                            }
+                            off += sz;
+                        }
+                        let _ = writeln!(self.out, "  br label %{done}");
+                    }
+                    let _ = writeln!(self.out, "{done}:");
+                    return;
+                }
+                Type::Struct(id) => self.m.structs[id.index()].fields.iter().map(|f| &f.ty).collect(),
+                Type::Tuple(elems) => elems.iter().collect(),
+                _ => return,
+            };
+            let layout = llvm_type(self.m, ty);
+            for (idx, field) in fields.into_iter().enumerate() {
+                if self.m.type_needs_drop(field) {
+                    let child = self.nt();
+                    let _ = writeln!(self.out, "  {child} = getelementptr {layout}, ptr {ptr}, i32 0, i32 {idx}");
+                    self.emit_ty(&child, field);
+                }
+            }
+        }
+    }
+
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut worklist = Vec::new();
+    for &id in tbl_ids {
+        if m.type_needs_drop(&m.table_types[id as usize].elem_ty) {
+            worklist.push((false, id));
+        }
+    }
+    for &id in col_ids {
+        if m.type_needs_drop(&m.table_types[id as usize].elem_ty) {
+            worklist.push((true, id));
+        }
+    }
+    while let Some((is_col, id)) = worklist.pop() {
+        if !emitted.insert((is_col, id)) {
+            continue;
+        }
+        let def = &m.table_types[id as usize];
+        let elem_ty = def.elem_ty.clone();
+        let row_lty = llvm_type(m, &elem_ty);
+        let prefix = if is_col { "col" } else { "tbl" };
+        let mut de = DropEmitter {
+            m,
+            target,
+            out: String::new(),
+            tmp: 0,
+            lbl: 0,
+            pending: Vec::new(),
+        };
+        let _ = writeln!(de.out, "define internal void @__slime_drop_elem_{prefix}_{id}(ptr %row) nounwind {{");
+        let _ = writeln!(de.out, "entry:");
+        de.emit_ty("%row", &elem_ty);
+        let _ = writeln!(de.out, "  ret void\n}}");
+
+        let hdr_ty = if is_col { "%slime.Columns" } else { "%slime.Table" };
+        let cols = m.soa_columns_for(&elem_ty).len();
+        let _ = writeln!(de.out, "define internal void @__slime_drop_{prefix}_{id}(ptr %t) nounwind {{");
+        let _ = writeln!(de.out, "entry:");
+        let _ = writeln!(de.out, "  %row_buf = alloca {row_lty}");
+        let _ = writeln!(de.out, "  %len_p = getelementptr {hdr_ty}, ptr %t, i32 0, i32 1");
+        let _ = writeln!(de.out, "  %len = load i32, ptr %len_p");
+        let _ = writeln!(de.out, "  br label %chk\nchk:");
+        let _ = writeln!(de.out, "  %idx = phi i32 [ 0, %entry ], [ %next, %latch ]");
+        let _ = writeln!(de.out, "  %more = icmp ult i32 %idx, %len");
+        let _ = writeln!(de.out, "  br i1 %more, label %body, label %done\nbody:");
+        let _ = writeln!(de.out, "  %rv = call {row_lty} @__slime_{prefix}{id}_read_at(ptr %t, i32 %idx)");
+        let _ = writeln!(de.out, "  store {row_lty} %rv, ptr %row_buf");
+        let _ = writeln!(de.out, "  call void @__slime_drop_elem_{prefix}_{id}(ptr %row_buf)");
+        let _ = writeln!(de.out, "  br label %latch\nlatch:");
+        let _ = writeln!(de.out, "  %next = add i32 %idx, 1");
+        let _ = writeln!(de.out, "  br label %chk\ndone:");
+        if !is_col && def.buffer.is_some() {
+            let _ = writeln!(de.out, "  %data = load ptr, ptr %t");
+            let _ = writeln!(de.out, "  call void @__slime_free(ptr %data)");
+            let _ = writeln!(de.out, "  store %slime.Table zeroinitializer, ptr %t");
+        } else if is_col {
+            let _ = writeln!(de.out, "  call void @__slime_col_drop(ptr %t, i32 {cols})");
+        } else {
+            let _ = writeln!(de.out, "  call void @__slime_tbl_drop(ptr %t, i32 {cols})");
+        }
+        let _ = writeln!(de.out, "  ret void\n}}");
+        out.push_str(&de.out);
+        worklist.extend(de.pending);
+    }
+    Ok(())
+}
+
 #[path = "buffer.rs"]
 mod buffer;
 #[path = "columns.rs"]
@@ -1807,6 +2017,7 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  ret {{ i1, %slime.Handle }} zeroinitializer");
     let _ = writeln!(out, "}}");
 
+    let needs_drop = m.type_needs_drop(&tt.elem_ty);
     // 7. remove_stable(ptr %t, %slime.Handle %h) -> i1
     let _ = writeln!(
         out,
@@ -1814,6 +2025,9 @@ fn emit_table_helpers_for_type(
         etid
     );
     let _ = writeln!(out, "entry:");
+    if needs_drop {
+        let _ = writeln!(out, "  %rm_buf = alloca {row_ty}");
+    }
     let _ = writeln!(out, "  %tid_p = getelementptr %slime.Table, ptr %t, i32 0, i32 3");
     let _ = writeln!(out, "  %tid = load i32, ptr %tid_p");
     let _ = writeln!(out, "  %htid = extractvalue %slime.Handle %h, 0");
@@ -1829,6 +2043,11 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %ep = getelementptr %slime.Slot, ptr %slots, i32 %hslot");
     let _ = writeln!(out, "  %didx_p = getelementptr %slime.Slot, ptr %ep, i32 0, i32 1");
     let _ = writeln!(out, "  %didx = load i32, ptr %didx_p");
+    if needs_drop {
+        let _ = writeln!(out, "  %rm_val = call {row_ty} @__slime_tbl{etid}_read_at(ptr %t, i32 %didx)");
+        let _ = writeln!(out, "  store {row_ty} %rm_val, ptr %rm_buf");
+        let _ = writeln!(out, "  call void @__slime_drop_elem_tbl_{etid}(ptr %rm_buf)");
+    }
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p");
     let _ = writeln!(out, "  %nlen = sub i32 %len, 1");
@@ -1892,6 +2111,9 @@ fn emit_table_helpers_for_type(
         etid
     );
     let _ = writeln!(out, "entry:");
+    if needs_drop {
+        let _ = writeln!(out, "  %rm_buf = alloca {row_ty}");
+    }
     let _ = writeln!(out, "  %tid_p = getelementptr %slime.Table, ptr %t, i32 0, i32 3");
     let _ = writeln!(out, "  %tid = load i32, ptr %tid_p");
     let _ = writeln!(out, "  %htid = extractvalue %slime.Handle %h, 0");
@@ -1907,6 +2129,11 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %ep = getelementptr %slime.Slot, ptr %slots, i32 %hslot");
     let _ = writeln!(out, "  %didx_p = getelementptr %slime.Slot, ptr %ep, i32 0, i32 1");
     let _ = writeln!(out, "  %didx = load i32, ptr %didx_p");
+    if needs_drop {
+        let _ = writeln!(out, "  %rm_val = call {row_ty} @__slime_tbl{etid}_read_at(ptr %t, i32 %didx)");
+        let _ = writeln!(out, "  store {row_ty} %rm_val, ptr %rm_buf");
+        let _ = writeln!(out, "  call void @__slime_drop_elem_tbl_{etid}(ptr %rm_buf)");
+    }
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
     let _ = writeln!(out, "  %len = load i32, ptr %len_p");
     let _ = writeln!(out, "  %last = sub i32 %len, 1");
@@ -3307,91 +3534,35 @@ impl<'a> FnEmitter<'a> {
     }
 
     // Only follow owned fields. References always leave destruction to the owner.
+    // Delegate Table/Columns drops to named helper functions so recursive
+    // heap-backed types (Vec<Rec<T>>, table<Rec<T>>, columns<Rec<T>>) emit
+    // finite LLVM IR and destroy nested trees cleanly without compiler recursion.
     fn emit_table_drops(&mut self, ptr: &str, ty: &Type) {
         let fields: Vec<_> = match ty {
             Type::Table(id) => {
                 let def = &self.m.table_types[id.index()];
-                let elem_ty = def.elem_ty.clone();
-                if def.buffer.is_some() {
+                if def.buffer.is_some() && !self.m.type_needs_drop(&def.elem_ty) {
                     let data = self.next_tmp();
                     let _ = writeln!(self.out, "  {data} = load ptr, ptr {ptr}");
                     let _ = writeln!(self.out, "  call void @__slime_free(ptr {data})");
                     let _ = writeln!(self.out, "  store %slime.Table zeroinitializer, ptr {ptr}");
                     return;
                 }
-                let columns = self.m.soa_columns_for(&elem_ty).len();
-                if self.m.type_needs_drop(&elem_ty) {
-                    let len_p = self.next_tmp();
-                    let len = self.next_tmp();
-                    let row_buf = self.next_tmp();
-                    let row_lty = llvm_type(self.m, &elem_ty);
-                    let init = self.next_lbl("tbl_drop_init");
-                    let check = self.next_lbl("tbl_drop_chk");
-                    let body = self.next_lbl("tbl_drop_body");
-                    let latch = self.next_lbl("tbl_drop_latch");
-                    let done = self.next_lbl("tbl_drop_done");
-                    let idx = self.next_tmp();
-                    let more = self.next_tmp();
-                    let rv = self.next_tmp();
-                    let next = self.next_tmp();
-                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
-                    let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Table, ptr {ptr}, i32 0, i32 1");
-                    let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}");
-                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{check}\n{check}:");
-                    let _ = writeln!(self.out, "  {idx} = phi i32 [ 0, %{init} ], [ {next}, %{latch} ]");
-                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {idx}, {len}");
-                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}");
-                    let _ = writeln!(self.out, "{body}:");
-                    let _ = writeln!(
-                        self.out,
-                        "  {rv} = call {row_lty} @__slime_tbl{}_read_at(ptr {ptr}, i32 {idx})",
-                        id.0
-                    );
-                    let _ = writeln!(self.out, "  store {row_lty} {rv}, ptr {row_buf}");
-                    self.emit_table_drops(&row_buf, &elem_ty);
-                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
-                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
-                    let _ = writeln!(self.out, "  br label %{check}\n{done}:");
+                if self.m.type_needs_drop(&def.elem_ty) {
+                    let _ = writeln!(self.out, "  call void @__slime_drop_tbl_{}(ptr {ptr})", id.0);
+                    return;
                 }
+                let columns = self.m.soa_columns_for(&def.elem_ty).len();
                 let _ = writeln!(self.out, "  call void @__slime_tbl_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
             Type::Columns(id) => {
-                let elem_ty = self.m.table_types[id.index()].elem_ty.clone();
-                let columns = self.m.soa_columns_for(&elem_ty).len();
-                if self.m.type_needs_drop(&elem_ty) {
-                    let len_p = self.next_tmp();
-                    let len = self.next_tmp();
-                    let row_buf = self.next_tmp();
-                    let row_lty = llvm_type(self.m, &elem_ty);
-                    let init = self.next_lbl("col_drop_init");
-                    let check = self.next_lbl("col_drop_chk");
-                    let body = self.next_lbl("col_drop_body");
-                    let latch = self.next_lbl("col_drop_latch");
-                    let done = self.next_lbl("col_drop_done");
-                    let idx = self.next_tmp();
-                    let more = self.next_tmp();
-                    let rv = self.next_tmp();
-                    let next = self.next_tmp();
-                    let _ = writeln!(self.scratch, "  {row_buf} = alloca {row_lty}");
-                    let _ = writeln!(self.out, "  {len_p} = getelementptr %slime.Columns, ptr {ptr}, i32 0, i32 1");
-                    let _ = writeln!(self.out, "  {len} = load i32, ptr {len_p}");
-                    let _ = writeln!(self.out, "  br label %{init}\n{init}:\n  br label %{check}\n{check}:");
-                    let _ = writeln!(self.out, "  {idx} = phi i32 [ 0, %{init} ], [ {next}, %{latch} ]");
-                    let _ = writeln!(self.out, "  {more} = icmp ult i32 {idx}, {len}");
-                    let _ = writeln!(self.out, "  br i1 {more}, label %{body}, label %{done}");
-                    let _ = writeln!(self.out, "{body}:");
-                    let _ = writeln!(
-                        self.out,
-                        "  {rv} = call {row_lty} @__slime_col{}_read_at(ptr {ptr}, i32 {idx})",
-                        id.0
-                    );
-                    let _ = writeln!(self.out, "  store {row_lty} {rv}, ptr {row_buf}");
-                    self.emit_table_drops(&row_buf, &elem_ty);
-                    let _ = writeln!(self.out, "  br label %{latch}\n{latch}:");
-                    let _ = writeln!(self.out, "  {next} = add i32 {idx}, 1");
-                    let _ = writeln!(self.out, "  br label %{check}\n{done}:");
+                let elem_ty = &self.m.table_types[id.index()].elem_ty;
+                if self.m.type_needs_drop(elem_ty) {
+                    let _ = writeln!(self.out, "  call void @__slime_drop_col_{}(ptr {ptr})", id.0);
+                    return;
                 }
+                let columns = self.m.soa_columns_for(elem_ty).len();
                 let _ = writeln!(self.out, "  call void @__slime_col_drop(ptr {ptr}, i32 {columns})");
                 return;
             }
@@ -3565,6 +3736,15 @@ impl<'a> FnEmitter<'a> {
                     "  {} = call i32 @__slime_tbl_resolve(ptr {}, %slime.Handle {})",
                     didx, tptr, h
                 );
+                if self.m.type_needs_drop(&vty) {
+                    let row_lty = llvm_type(self.m, &vty);
+                    let old_buf = self.next_tmp();
+                    let old_val = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {old_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  {old_val} = call {row_lty} @__slime_tbl{}_read_at(ptr {tptr}, i32 {didx})", etid.0);
+                    let _ = writeln!(self.out, "  store {row_lty} {old_val}, ptr {old_buf}");
+                    let _ = writeln!(self.out, "  call void @__slime_drop_elem_tbl_{}(ptr {old_buf})", etid.0);
+                }
                 let _ = writeln!(
                     self.out,
                     "  call void @__slime_tbl{}_write_at(ptr {}, i32 {}, {} {})",
@@ -3587,6 +3767,15 @@ impl<'a> FnEmitter<'a> {
                 let (idx, _) = self.eval_operand(dense_index)?;
                 let (v, vty) = self.eval_operand(value)?;
                 self.emit_table_bounds_check(&tptr, &idx);
+                if self.m.type_needs_drop(&vty) {
+                    let row_lty = llvm_type(self.m, &vty);
+                    let old_buf = self.next_tmp();
+                    let old_val = self.next_tmp();
+                    let _ = writeln!(self.scratch, "  {old_buf} = alloca {row_lty}");
+                    let _ = writeln!(self.out, "  {old_val} = call {row_lty} @__slime_tbl{}_read_at(ptr {tptr}, i32 {idx})", etid.0);
+                    let _ = writeln!(self.out, "  store {row_lty} {old_val}, ptr {old_buf}");
+                    let _ = writeln!(self.out, "  call void @__slime_drop_elem_tbl_{}(ptr {old_buf})", etid.0);
+                }
                 let _ = writeln!(
                     self.out,
                     "  call void @__slime_tbl{}_write_at(ptr {}, i32 {}, {} {})",

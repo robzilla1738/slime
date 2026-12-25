@@ -1351,8 +1351,34 @@ impl<'a> MirLowerCtx<'a> {
                 let et = self.lower_checked_ty(err);
                 Type::Enum(self.ensure_result_enum(ot, et))
             }
-            Ty::String | Ty::VecList(_) => Type::Table(self.buffer_type(ty).0),
-            Ty::Map(..) | Ty::Set(_) => {
+            Ty::String => Type::Table(self.buffer_type(ty).0),
+            Ty::VecList(elem) => {
+                let inner = self.lower_checked_ty(elem);
+                if self.module.is_type_copy(&inner) {
+                    Type::Table(self.buffer_type(ty).0)
+                } else {
+                    let (etid, _) = self.ensure_table_type(inner);
+                    Type::Columns(etid)
+                }
+            }
+            Ty::Map(k, v) => {
+                let key_ty = self.lower_checked_ty(k);
+                let val_ty = self.lower_checked_ty(v);
+                if self.module.is_type_copy(&val_ty) {
+                    let row = Type::Tuple(vec![key_ty, val_ty]);
+                    Type::Tuple(vec![
+                        Type::Table(self.ensure_table_type(row).0),
+                        Type::Table(self.ensure_table_type(Type::U32).0),
+                    ])
+                } else {
+                    Type::Tuple(vec![
+                        Type::Columns(self.ensure_table_type(val_ty).0),
+                        Type::Table(self.ensure_table_type(Type::U32).0),
+                        Type::Table(self.ensure_table_type(key_ty).0),
+                    ])
+                }
+            }
+            Ty::Set(_) => {
                 let row = self.index_row(ty);
                 Type::Tuple(vec![
                     Type::Table(self.ensure_table_type(row).0),
@@ -1394,7 +1420,15 @@ impl<'a> MirLowerCtx<'a> {
             Ty::Tuple(ts) => Type::Tuple(ts.iter().map(|t| self.lower_checked_ty(t)).collect()),
             Ty::Array(elem, Some(len)) => {
                 let et = self.lower_checked_ty(elem);
-                Type::Array(Box::new(et), *len as u32)
+                let n = match len {
+                    slime_check::ConstLen::Value(k) => *k,
+                    slime_check::ConstLen::Param(idx, _) => match self.type_args.get(*idx as usize) {
+                        Some(Ty::ConstVal(k)) => *k,
+                        _ => 0,
+                    },
+                    slime_check::ConstLen::Infer(_) => 0,
+                };
+                Type::Array(Box::new(et), n as u32)
             }
             Ty::Slice(elem) => {
                 let et = self.lower_checked_ty(elem);
@@ -2380,6 +2414,17 @@ impl<'a> MirLowerCtx<'a> {
                     });
                     self.read_place_op(&bc.func, Place::local(tmp))
                 }
+                Resolution::TypeParam(idx, _) => {
+                    if let Some(Ty::ConstVal(n)) = self.type_args.get(*idx as usize) {
+                        if self.check.pointer_width == PointerWidth::W64 {
+                            Operand::Const(ConstValue::U64(*n as u64))
+                        } else {
+                            Operand::Const(ConstValue::U32(*n as u32))
+                        }
+                    } else {
+                        self.unsupported_value(span, "unresolved const generic parameter")
+                    }
+                }
                 _ => self.unsupported_value(span, "unresolved value path"),
             },
             HirExprKind::EnumShorthand { name, args } => {
@@ -2479,7 +2524,15 @@ impl<'a> MirLowerCtx<'a> {
             HirExprKind::ArrayRepeat { value, const_len, .. } => {
                 let v = self.lower_expr(bc, value);
                 let ety = self.operand_ty(&bc.func, &v);
-                let len = const_len.unwrap_or(0);
+                let len = const_len
+                    .or_else(|| {
+                        let (idx, _) = self.hir.array_const_params.get(&expr.id)?;
+                        match self.type_args.get(*idx as usize) {
+                            Some(Ty::ConstVal(k)) => Some(*k),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or(0);
                 let ops = vec![v; len];
                 let tmp = bc.new_temp(Type::Array(Box::new(ety.clone()), len as u32), span);
                 bc.emit(Statement::Assign {
@@ -2802,7 +2855,7 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
                 if let Some(place) = self.lower_place(bc, expr) {
-                    return Operand::Copy(place);
+                    return self.read_place_op(&bc.func, place);
                 }
                 let b_op = self.lower_expr(bc, base);
                 let b_ty = self.operand_ty(&bc.func, &b_op);
@@ -4065,7 +4118,25 @@ impl<'a> MirLowerCtx<'a> {
             bc.emit(stmt);
         }
         // Keep callback capture slots distinct from explicit argument slots.
-        values.extend(captures);
+        for cap in captures {
+            let cap_ty = self.operand_ty(&bc.func, &cap);
+            if matches!(cap_ty, Type::Ref { mutable: true, .. }) {
+                if let Operand::Copy(p) | Operand::Move(p) = cap {
+                    let re = bc.new_temp(cap_ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(re),
+                        rvalue: Rvalue::Borrow {
+                            mutable: true,
+                            place: p.deref(),
+                        },
+                        span,
+                    });
+                    values.push(Operand::Move(Place::local(re)));
+                    continue;
+                }
+            }
+            values.push(cap);
+        }
         self.emit_direct_call(bc, fid, values, span)
     }
 
@@ -5189,6 +5260,10 @@ impl<'a> MirLowerCtx<'a> {
                 if matches!(method, "split_at" | "split_at_mut" | "get") {
                     return self.lower_checked_slice_access(bc, place, *elem.clone(), method, &args[0].value, span);
                 }
+                if method == "sort_by" {
+                    self.lower_slice_sort_by(bc, place, *elem.clone(), args, span);
+                    return Operand::Const(ConstValue::Unit);
+                }
             }
             if method == "as_bytes" && matches!(self.check.expr_types.get(&base.id), Some(Ty::Str)) {
                 return Operand::Copy(place);
@@ -6048,11 +6123,13 @@ impl<'a> MirLowerCtx<'a> {
         }
         let mut free_hls: Vec<HirLocalId> = Vec::new();
         collect_free_locals_expr(body, &bound, &mut free_hls);
+        let mut mut_free_hls: Vec<HirLocalId> = Vec::new();
+        collect_mut_free_locals_expr(body, &bound, &mut mut_free_hls);
 
         let name = format!("__{prefix}_{}", self.synth_counter);
         self.synth_counter += 1;
         let mut func = Function::new(name, ret_ty.clone(), span);
-        func.is_no_alloc = prefix != "closure" || outer_bc.func.is_no_alloc;
+        func.is_no_alloc = outer_bc.func.is_no_alloc;
         let entry = func.add_block();
         func.entry_block = entry;
         let mut bc = BodyCtx {
@@ -6084,7 +6161,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
             }
         }
-        // Forward captured outer locals via `extra_args` (Copy by value, non-Copy by shared Ref).
+        // Forward captured outer locals via `extra_args`:
+        // - Mutated outer locals borrow exclusively (`&mut`) under the Law of Exclusivity.
+        // - Unmutated non-Copy locals borrow shared (`&`).
+        // - Unmutated Copy locals are captured by value.
         let mut extra_args = Vec::new();
         for hl in free_hls {
             if let Some(&outer_ml) = outer_bc.locals.get(&hl) {
@@ -6093,12 +6173,32 @@ impl<'a> MirLowerCtx<'a> {
                     outer_place = outer_place.deref();
                 }
                 let ty = self.place_ty(&outer_bc.func, &outer_place);
-                if self.module.is_type_copy(&ty) {
+                let is_mut_cap = mut_free_hls.contains(&hl);
+                if is_mut_cap {
+                    let cname = format!("_cap_mut_{}", hl.0);
+                    let ref_ty = Type::Ref {
+                        mutable: true,
+                        inner: Box::new(ty),
+                    };
+                    let ref_tmp = outer_bc.new_temp(ref_ty.clone(), span);
+                    outer_bc.emit(Statement::Assign {
+                        place: Place::local(ref_tmp),
+                        rvalue: Rvalue::Borrow {
+                            mutable: true,
+                            place: outer_place,
+                        },
+                        span,
+                    });
+                    let cap_ml = bc.func.add_param(cname, ref_ty, false, span);
+                    bc.locals.insert(hl, cap_ml);
+                    bc.is_ref_param.insert(cap_ml, true);
+                    extra_args.push(Operand::Move(Place::local(ref_tmp)));
+                } else if self.module.is_type_copy(&ty) {
                     let cname = format!("_cap_{}", hl.0);
                     let cap_ml = bc.func.add_param(cname, ty, false, span);
                     bc.locals.insert(hl, cap_ml);
                     extra_args.push(Operand::Copy(outer_place));
-                } else if !matches!(ty, Type::Table(_) | Type::Columns(_)) {
+                } else {
                     let cname = format!("_cap_ref_{}", hl.0);
                     let ref_ty = Type::Ref {
                         mutable: false,
@@ -6949,6 +7049,398 @@ fn collect_free_locals_expr(expr: &HirExpr, bound: &[HirLocalId], out: &mut Vec<
             }
         }
         _ => {}
+    }
+}
+
+fn root_local_in_expr(expr: &HirExpr) -> Option<HirLocalId> {
+    match &expr.kind {
+        HirExprKind::Path {
+            res: Resolution::Local(lid),
+            ..
+        } => Some(*lid),
+        HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+            root_local_in_expr(base)
+        }
+        _ => None,
+    }
+}
+
+fn record_mut_local(lid: HirLocalId, bound: &[HirLocalId], out: &mut Vec<HirLocalId>) {
+    if !bound.contains(&lid) && !out.contains(&lid) {
+        out.push(lid);
+    }
+}
+
+fn collect_mut_free_locals_block(
+    block: &HirBlock,
+    bound: &mut Vec<HirLocalId>,
+    out: &mut Vec<HirLocalId>,
+) {
+    let saved = bound.len();
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                pattern,
+                init,
+                else_branch,
+                ..
+            } => {
+                collect_mut_free_locals_expr(init, bound, out);
+                if let Some(eb) = else_branch {
+                    let mut inner = bound.clone();
+                    collect_mut_free_locals_block(eb, &mut inner, out);
+                }
+                collect_pattern_locals(pattern, bound);
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                if let Some(lid) = root_local_in_expr(target) {
+                    record_mut_local(lid, bound, out);
+                }
+                collect_mut_free_locals_expr(target, bound, out);
+                collect_mut_free_locals_expr(value, bound, out);
+            }
+            HirStmtKind::Expr { expr, .. } => collect_mut_free_locals_expr(expr, bound, out),
+            HirStmtKind::Item => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_mut_free_locals_expr(tail, bound, out);
+    }
+    bound.truncate(saved);
+}
+
+fn collect_mut_free_locals_expr(
+    expr: &HirExpr,
+    bound: &[HirLocalId],
+    out: &mut Vec<HirLocalId>,
+) {
+    match &expr.kind {
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. } => collect_mut_free_locals_expr(e, bound, out),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_mut_free_locals_expr(lhs, bound, out);
+            collect_mut_free_locals_expr(rhs, bound, out);
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_mut_free_locals_expr(s, bound, out);
+            }
+            if let Some(e) = end {
+                collect_mut_free_locals_expr(e, bound, out);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            collect_mut_free_locals_expr(value, bound, out);
+            collect_mut_free_locals_expr(count, bound, out);
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_mut_free_locals_expr(k, bound, out);
+                collect_mut_free_locals_expr(v, bound, out);
+            }
+        }
+        HirExprKind::For { binders, iter, body } => {
+            collect_mut_free_locals_expr(iter, bound, out);
+            let mut inner = bound.to_vec();
+            for (_, p) in binders {
+                collect_pattern_locals(p, &mut inner);
+            }
+            collect_mut_free_locals_block(body, &mut inner, out);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_mut_free_locals_expr(scrutinee, bound, out);
+            for a in arms {
+                let mut inner = bound.to_vec();
+                collect_pattern_locals(&a.pattern, &mut inner);
+                if let Some(ref g) = a.guard {
+                    collect_mut_free_locals_expr(g, &inner, out);
+                }
+                collect_mut_free_locals_expr(&a.body, &inner, out);
+            }
+        }
+        HirExprKind::Closure { params, body, .. } => {
+            let mut inner = bound.to_vec();
+            for (_, p, _) in params {
+                collect_pattern_locals(p, &mut inner);
+            }
+            collect_mut_free_locals_expr(body, &inner, out);
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_mut_free_locals_expr(p, bound, out);
+            }
+            let mut inner = bound.to_vec();
+            collect_mut_free_locals_block(body, &mut inner, out);
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_mut_free_locals_expr(e, bound, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_mut_free_locals_expr(e, bound, out);
+            }
+            if let Some(r) = rest {
+                collect_mut_free_locals_expr(r, bound, out);
+            }
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            collect_mut_free_locals_expr(callee, bound, out);
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    if let Some(lid) = root_local_in_expr(&a.value) {
+                        record_mut_local(lid, bound, out);
+                    }
+                }
+                collect_mut_free_locals_expr(&a.value, bound, out);
+            }
+        }
+        HirExprKind::MethodCall {
+            base, method, args, ..
+        } => {
+            if matches!(
+                method.as_str(),
+                "push"
+                    | "push_str"
+                    | "pop"
+                    | "clear"
+                    | "reserve"
+                    | "insert"
+                    | "try_insert"
+                    | "remove"
+                    | "swap_remove"
+                    | "set"
+                    | "retain_mut"
+                    | "retain_id_mut"
+                    | "for_each_pair_mut"
+                    | "pair_mut"
+                    | "refill"
+                    | "reset"
+                    | "write"
+                    | "write_all"
+                    | "swap"
+                    | "fill"
+                    | "copy_from"
+                    | "sort_by"
+            ) {
+                if let Some(lid) = root_local_in_expr(base) {
+                    record_mut_local(lid, bound, out);
+                }
+            }
+            collect_mut_free_locals_expr(base, bound, out);
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    if let Some(lid) = root_local_in_expr(&a.value) {
+                        record_mut_local(lid, bound, out);
+                    }
+                }
+                collect_mut_free_locals_expr(&a.value, bound, out);
+            }
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_mut_free_locals_expr(cond, bound, out);
+            let mut inner = bound.to_vec();
+            collect_mut_free_locals_block(then_branch, &mut inner, out);
+            if let Some(eb) = else_branch {
+                collect_mut_free_locals_expr(eb, bound, out);
+            }
+        }
+        HirExprKind::While { cond, body } => {
+            collect_mut_free_locals_expr(cond, bound, out);
+            let mut inner = bound.to_vec();
+            collect_mut_free_locals_block(body, &mut inner, out);
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+            let mut inner = bound.to_vec();
+            collect_mut_free_locals_block(b, &mut inner, out);
+        }
+        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+            collect_mut_free_locals_expr(e, bound, out);
+        }
+        HirExprKind::Assert { cond, message } => {
+            collect_mut_free_locals_expr(cond, bound, out);
+            if let Some(m) = message {
+                collect_mut_free_locals_expr(m, bound, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl MirLowerCtx<'_> {
+    /// Emits a zero-alloc, `@no_alloc`-safe in-place insertion sort on `place`
+    /// invoking comparator closure `args[0]` (`fn(T, T) -> bool`, returning `true` when `a < b`).
+    fn lower_slice_sort_by(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        elem: Type,
+        args: &[HirCallArg],
+        span: MirSpan,
+    ) {
+        let Some(HirExprKind::Closure { params, body, .. }) =
+            args.first().map(|a| &a.value.kind)
+        else {
+            return;
+        };
+        let (cb_id, extra_args) = self.synthesize_value_callback(
+            bc,
+            "sort_cmp_cb",
+            vec![elem.clone(), elem.clone()],
+            params,
+            Type::Bool,
+            body,
+            span,
+        );
+        let len = bc.value(Type::U32, Rvalue::Len(place.clone()), span);
+        let i = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::U32(1))),
+            span,
+        });
+        let outer_hdr = bc.func.add_block();
+        let outer_body = bc.func.add_block();
+        let inner_hdr = bc.func.add_block();
+        let inner_cmp = bc.func.add_block();
+        let inner_shift = bc.func.add_block();
+        let outer_store = bc.func.add_block();
+        let done = bc.func.add_block();
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(outer_hdr));
+
+        bc.cur_block = outer_hdr;
+        let i_ok = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Lt,
+                lhs: Operand::copy_local(i),
+                rhs: len,
+            },
+            span,
+        );
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+            cond: i_ok,
+            then_block: outer_body,
+            else_block: done,
+            span,
+        });
+
+        bc.cur_block = outer_body;
+        let key = bc.new_temp(elem.clone(), span);
+        bc.emit(Statement::Assign {
+            place: Place::local(key),
+            rvalue: Rvalue::Use(Operand::Copy(place.clone().index(i))),
+            span,
+        });
+        let j = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(j),
+            rvalue: Rvalue::Use(Operand::copy_local(i)),
+            span,
+        });
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(inner_hdr));
+
+        bc.cur_block = inner_hdr;
+        let j_gt = bc.value(
+            Type::Bool,
+            Rvalue::BinaryOp {
+                op: BinOp::Gt,
+                lhs: Operand::copy_local(j),
+                rhs: Operand::Const(ConstValue::U32(0)),
+            },
+            span,
+        );
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+            cond: j_gt,
+            then_block: inner_cmp,
+            else_block: outer_store,
+            span,
+        });
+
+        bc.cur_block = inner_cmp;
+        let prev = bc.new_temp(Type::U32, span);
+        bc.emit(Statement::Assign {
+            place: Place::local(prev),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedSub,
+                lhs: Operand::copy_local(j),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+            span,
+        });
+        let prev_val = Operand::Copy(place.clone().index(prev));
+        let mut call_args = Vec::with_capacity(2 + extra_args.len());
+        call_args.push(Operand::Copy(Place::local(key)));
+        call_args.push(prev_val.clone());
+        for ea in &extra_args {
+            let ea_ty = self.operand_ty(&bc.func, ea);
+            if matches!(ea_ty, Type::Ref { mutable: true, .. }) {
+                if let Operand::Copy(p) | Operand::Move(p) = ea {
+                    let re = bc.new_temp(ea_ty, span);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(re),
+                        rvalue: Rvalue::Borrow {
+                            mutable: true,
+                            place: p.clone().deref(),
+                        },
+                        span,
+                    });
+                    call_args.push(Operand::Move(Place::local(re)));
+                    continue;
+                }
+            }
+            call_args.push(ea.clone());
+        }
+        let less = self.emit_direct_call(bc, cb_id, call_args, span);
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+            cond: less,
+            then_block: inner_shift,
+            else_block: outer_store,
+            span,
+        });
+
+        bc.cur_block = inner_shift;
+        bc.emit(Statement::Assign {
+            place: place.clone().index(j),
+            rvalue: Rvalue::Use(prev_val),
+            span,
+        });
+        bc.emit(Statement::Assign {
+            place: Place::local(j),
+            rvalue: Rvalue::Use(Operand::copy_local(prev)),
+            span,
+        });
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(inner_hdr));
+
+        bc.cur_block = outer_store;
+        bc.emit(Statement::Assign {
+            place: place.index(j),
+            rvalue: Rvalue::Use(Operand::Copy(Place::local(key))),
+            span,
+        });
+        bc.emit(Statement::Assign {
+            place: Place::local(i),
+            rvalue: Rvalue::BinaryOp {
+                op: BinOp::CheckedAdd,
+                lhs: Operand::copy_local(i),
+                rhs: Operand::Const(ConstValue::U32(1)),
+            },
+            span,
+        });
+        bc.func.block_mut(bc.cur_block).set_term(Terminator::Goto(outer_hdr));
+
+        bc.cur_block = done;
     }
 }
 

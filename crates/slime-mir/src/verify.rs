@@ -111,13 +111,22 @@ pub fn verify_module_reusing(
     }
 
     for tt in &module.table_types {
+        if crate::layout::type_size_align(module, &tt.elem_ty, crate::types::LayoutRule::Abi)
+            .is_none()
+        {
+            diags.push(MirDiagnostic::error(
+                "E_BUFFER_LAYOUT",
+                format!("infinite or invalid storage layout for {:?}", tt.elem_ty),
+                crate::span::Span::synthetic(),
+            ));
+        }
         if let Some(layout) = &tt.buffer {
             let valid_width = match layout.narrow_bits {
                 None => true,
                 Some(8 | 16) => matches!(tt.elem_ty, Type::I32 | Type::U32),
                 _ => false,
             };
-            if !valid_width || !module.is_type_copy(&tt.elem_ty) || tt.elem_ty == Type::Unit {
+            if !valid_width || tt.elem_ty == Type::Unit {
                 diags.push(MirDiagnostic::error("E_BUFFER_LAYOUT",
                     format!("invalid contiguous storage for {:?}", tt.elem_ty),
                     crate::span::Span::synthetic()));

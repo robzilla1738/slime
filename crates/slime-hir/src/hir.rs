@@ -472,6 +472,10 @@ pub struct HirModule {
     pub duplicate_inherent_methods: Vec<(DefId, String, Span, Span)>,
     /// Metadata for all locals indexed by `LocalId.0`.
     pub locals: Vec<LocalInfo>,
+    /// Const generic parameter reference for `[T; N]` types and `[expr; N]` repeats.
+    pub array_const_params: HashMap<HirId, (u32, String)>,
+    /// Evaluated const generic arguments placed inside `Named.args` / `type_args`, keyed by argument `HirType.id`.
+    pub const_generic_args: HashMap<HirId, HirConstArg>,
     /// Lowering and attribute validation diagnostics.
     pub diagnostics: DiagnosticBag,
 }
@@ -558,7 +562,16 @@ pub enum HirItem {
     Error(Span),
 }
 
-/// Generic type parameter declaration on an item.
+/// Compile-time constant integer argument or forwarded const generic parameter.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HirConstArg {
+    /// Concrete nonnegative integer literal fitting in `usize`.
+    Literal(usize),
+    /// Forwarded `const N: usize` generic parameter `(index, name)`.
+    Param(u32, String),
+}
+
+/// Generic type or const parameter declaration on an item.
 #[derive(Clone, Debug)]
 pub struct HirGenericParam {
     /// Index within the item's generic list.
@@ -567,6 +580,10 @@ pub struct HirGenericParam {
     pub name: String,
     /// Trait bound names (e.g., `Ord`, `Copy`).
     pub bounds: Vec<String>,
+    /// True for `const N: usize` generic parameters.
+    pub is_const: bool,
+    /// Declared type for a const generic parameter.
+    pub const_ty: Option<Box<HirType>>,
     /// Span.
     pub span: Span,
 }

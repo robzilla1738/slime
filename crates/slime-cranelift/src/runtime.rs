@@ -282,7 +282,7 @@ impl JitHostState {
         let keys: Vec<u64> = self.columns.keys().copied().collect();
         for k in keys {
             if let Some(mut c) = self.columns.remove(&k) {
-                let f = c.flush_dirty(&self.module, &self.tables, &self.columns);
+                let f = c.flush_dirty(&self.module, &self.tables, &self.buffers, &self.columns);
                 self.columns.insert(k, c);
                 f?;
             }
@@ -801,7 +801,13 @@ extern "C" fn rt_table_insert(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+            unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                b,
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            )
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -840,7 +846,13 @@ extern "C" fn rt_table_try_insert(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+            unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                b,
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            )
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -926,19 +938,43 @@ extern "C" fn rt_table_get(
         let module = Arc::clone(&host.module);
         let mut new_nested = Vec::new();
         let mut next_id = host.next_table_handle;
+        let mut new_nested_cols = Vec::new();
+        let mut next_col_id = host.next_columns_handle;
         let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value(&module, &elem_ty, &val, dst, &mut |t| {
-                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                let nid = next_id;
-                next_id += 1;
-                new_nested.push((nid, t.clone(), nt_ty));
-                Ok(nid)
-            })
+            marshal_value_with_cols(
+                &module,
+                &elem_ty,
+                &val,
+                dst,
+                &mut |t| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                    let nid = next_id;
+                    next_id += 1;
+                    new_nested.push((nid, t.clone(), nt_ty));
+                    Ok(nid)
+                },
+                &mut |et, c| {
+                    let cid = next_col_id;
+                    next_col_id += 1;
+                    new_nested_cols.push((cid, c.clone(), et.clone()));
+                    Ok(cid)
+                },
+            )
         });
         if matches!(res, Some(Ok(()))) {
             host.next_table_handle = next_id;
             for (nid, nt, nt_ty) in new_nested {
-                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                if is_buffer(&module, nt.table_id) {
+                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
+                        host.buffers.insert(nid, b);
+                    }
+                } else {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
+            }
+            host.next_columns_handle = next_col_id;
+            for (cid, nc, n_et) in new_nested_cols {
+                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
             }
         }
         match res {
@@ -979,14 +1015,28 @@ extern "C" fn rt_table_get_mut(
         let module = Arc::clone(&host.module);
         let mut new_nested = Vec::new();
         let mut next_id = host.next_table_handle;
+        let mut new_nested_cols = Vec::new();
+        let mut next_col_id = host.next_columns_handle;
         let mres = if elem_size > 0 {
-            marshal_value(&module, &elem_ty, &val, buf.as_bytes_mut(), &mut |t| {
-                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                let nid = next_id;
-                next_id += 1;
-                new_nested.push((nid, t.clone(), nt_ty));
-                Ok(nid)
-            })
+            marshal_value_with_cols(
+                &module,
+                &elem_ty,
+                &val,
+                buf.as_bytes_mut(),
+                &mut |t| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                    let nid = next_id;
+                    next_id += 1;
+                    new_nested.push((nid, t.clone(), nt_ty));
+                    Ok(nid)
+                },
+                &mut |et, c| {
+                    let cid = next_col_id;
+                    next_col_id += 1;
+                    new_nested_cols.push((cid, c.clone(), et.clone()));
+                    Ok(cid)
+                },
+            )
         } else {
             Ok(())
         };
@@ -995,7 +1045,17 @@ extern "C" fn rt_table_get_mut(
         }
         host.next_table_handle = next_id;
         for (nid, nt, nt_ty) in new_nested {
-            host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            if is_buffer(&module, nt.table_id) {
+                if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
+                    host.buffers.insert(nid, b);
+                }
+            } else {
+                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+            }
+        }
+        host.next_columns_handle = next_col_id;
+        for (cid, nc, n_et) in new_nested_cols {
+            host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
         }
         let ptr_addr = buf.as_mut_ptr() as u64;
         host.pending_row_borrows.push(PendingRowBorrow {
@@ -1037,19 +1097,43 @@ extern "C" fn rt_table_get_at(
         let module = Arc::clone(&host.module);
         let mut new_nested = Vec::new();
         let mut next_id = host.next_table_handle;
+        let mut new_nested_cols = Vec::new();
+        let mut next_col_id = host.next_columns_handle;
         let res = with_bytes_mut(out_val_ptr, out_val_len as usize, |dst| {
-            marshal_value(&module, &elem_ty, &val, dst, &mut |t| {
-                let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                let nid = next_id;
-                next_id += 1;
-                new_nested.push((nid, t.clone(), nt_ty));
-                Ok(nid)
-            })
+            marshal_value_with_cols(
+                &module,
+                &elem_ty,
+                &val,
+                dst,
+                &mut |t| {
+                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                    let nid = next_id;
+                    next_id += 1;
+                    new_nested.push((nid, t.clone(), nt_ty));
+                    Ok(nid)
+                },
+                &mut |et, c| {
+                    let cid = next_col_id;
+                    next_col_id += 1;
+                    new_nested_cols.push((cid, c.clone(), et.clone()));
+                    Ok(cid)
+                },
+            )
         });
         if matches!(res, Some(Ok(()))) {
             host.next_table_handle = next_id;
             for (nid, nt, nt_ty) in new_nested {
-                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                if is_buffer(&module, nt.table_id) {
+                    if let Ok(b) = Buffer::from_host(&module, &nt, nt_ty) {
+                        host.buffers.insert(nid, b);
+                    }
+                } else {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
+            }
+            host.next_columns_handle = next_col_id;
+            for (cid, nc, n_et) in new_nested_cols {
+                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
             }
         }
         match res {
@@ -1105,7 +1189,13 @@ extern "C" fn rt_table_set(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+            unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                b,
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            )
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -1143,7 +1233,13 @@ extern "C" fn rt_table_set_at(
             return err_code(TrapCode::StaleHandle);
         };
         let val = match with_bytes(val_ptr, val_len as usize, |b| {
-            unmarshal_value(&host.module, &elem_ty, b, &|id| host.fetch_table(id))
+            unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                b,
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            )
         }) {
             Some(Ok(v)) => v,
             Some(Err(code)) => return err_code(code),
@@ -1243,6 +1339,71 @@ extern "C" fn rt_table_retain_mut(
     let Some(extras) = with_u64_slice(extra_ptr, extra_len as usize, |s| s.to_vec()) else {
         return err_code(TrapCode::Panic);
     };
+    let buf_info = with_host_mut(ctx, |host| {
+        let buf = host.buffers.get(&tbl_handle)?;
+        Some(buf.len)
+    })
+    .flatten();
+    if let Some(orig_len) = buf_info {
+        let mut keep = Vec::with_capacity(orig_len as usize);
+        let mut cb_args = Vec::with_capacity(1 + extras.len());
+        let elem_size = with_host_mut(ctx, |host| {
+            let buf = host.buffers.get(&tbl_handle)?;
+            type_size_abi(&host.module, &buf.elem).ok().map(|s| s as usize)
+        })
+        .flatten()
+        .unwrap_or(0);
+        let mut row_buf = AlignedBuf::new_zeroed(elem_size);
+        for dense_idx in 0..orig_len {
+            let rd = with_host_mut(ctx, |host| {
+                let buf = host.buffers.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+                buf.read(dense_idx, row_buf.as_mut_ptr(), elem_size as u32)
+            });
+            match rd {
+                Some(Ok(())) => {}
+                Some(Err(code)) => return err_code(code),
+                None => return err_code(TrapCode::Panic),
+            }
+            cb_args.clear();
+            cb_args.push(row_buf.as_mut_ptr() as u64);
+            cb_args.extend_from_slice(&extras);
+            let mut ret_byte = [0u8; 1];
+            let status = call_dispatch(ctx, callback_id, &cb_args, &mut ret_byte);
+            if status != 0 {
+                return status;
+            }
+            let wr = with_host_mut(ctx, |host| {
+                let buf = host.buffers.get_mut(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
+                buf.write(dense_idx, row_buf.as_bytes().as_ptr(), elem_size as u32)
+            });
+            match wr {
+                Some(Ok(())) => {}
+                Some(Err(code)) => return err_code(code),
+                None => return err_code(TrapCode::Panic),
+            }
+            keep.push(ret_byte[0] != 0);
+        }
+        return with_host_mut(ctx, |host| {
+            let Some(buf) = host.buffers.get_mut(&tbl_handle) else {
+                return err_code(TrapCode::StaleHandle);
+            };
+            let mut write = 0u32;
+            for (read, &alive) in keep.iter().enumerate() {
+                if alive {
+                    if write as usize != read
+                        && (buf.read(read as u32, row_buf.as_mut_ptr(), elem_size as u32).is_err()
+                            || buf.write(write, row_buf.as_bytes().as_ptr(), elem_size as u32).is_err())
+                    {
+                        return err_code(TrapCode::Panic);
+                    }
+                    write += 1;
+                }
+            }
+            buf.len = write;
+            ok()
+        })
+        .unwrap_or_else(|| err_code(TrapCode::Panic));
+    }
     let setup = with_host_mut(ctx, |host| {
         host.flush_table_borrows(Some(tbl_handle))?;
         host.drop_pending_for(tbl_handle, None);
@@ -1268,16 +1429,38 @@ extern "C" fn rt_table_retain_mut(
                 let module = Arc::clone(&host.module);
                 let mut new_nested = Vec::new();
                 let mut next_id = host.next_table_handle;
-                marshal_value(&module, &elem_ty, &row, row_buf.as_bytes_mut(), &mut |t| {
-                    let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
-                    let nid = next_id;
-                    next_id += 1;
-                    new_nested.push((nid, t.clone(), nt_ty));
-                    Ok(nid)
-                })?;
+                let mut new_nested_cols = Vec::new();
+                let mut next_col_id = host.next_columns_handle;
+                marshal_value_with_cols(
+                    &module,
+                    &elem_ty,
+                    &row,
+                    row_buf.as_bytes_mut(),
+                    &mut |t| {
+                        let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
+                        let nid = next_id;
+                        next_id += 1;
+                        new_nested.push((nid, t.clone(), nt_ty));
+                        Ok(nid)
+                    },
+                    &mut |et, c| {
+                        let cid = next_col_id;
+                        next_col_id += 1;
+                        new_nested_cols.push((cid, c.clone(), et.clone()));
+                        Ok(cid)
+                    },
+                )?;
                 host.next_table_handle = next_id;
                 for (nid, nt, nt_ty) in new_nested {
-                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                    if is_buffer(&module, nt.table_id) {
+                        host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                    } else {
+                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                    }
+                }
+                host.next_columns_handle = next_col_id;
+                for (cid, nc, n_et) in new_nested_cols {
+                    host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
                 }
             }
             Ok(())
@@ -1301,9 +1484,13 @@ extern "C" fn rt_table_retain_mut(
             let updated = if elem_size == 0 {
                 Value::Unit
             } else {
-                unmarshal_value(&host.module, &elem_ty, row_buf.as_bytes(), &|id| {
-                    host.fetch_table(id)
-                })?
+                unmarshal_value_with_cols(
+                    &host.module,
+                    &elem_ty,
+                    row_buf.as_bytes(),
+                    &|id| host.fetch_table(id),
+                    &|id| host.fetch_columns(id),
+                )?
             };
             let tbl = host
                 .tables
@@ -1360,18 +1547,34 @@ extern "C" fn rt_table_pair_mut(
             let module = Arc::clone(&host.module);
             let mut new_nested = Vec::new();
             let mut next_id = host.next_table_handle;
-            let mut reg = |t: &TableInstance| {
+            let mut new_nested_cols = Vec::new();
+            let mut next_col_id = host.next_columns_handle;
+            let mut reg_t = |t: &TableInstance| {
                 let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
                 let nid = next_id;
                 next_id += 1;
                 new_nested.push((nid, t.clone(), nt_ty));
                 Ok(nid)
             };
-            marshal_value(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg)?;
-            marshal_value(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg)?;
+            let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
+                let cid = next_col_id;
+                next_col_id += 1;
+                new_nested_cols.push((cid, c.clone(), et.clone()));
+                Ok(cid)
+            };
+            marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
+            marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
             host.next_table_handle = next_id;
             for (nid, nt, nt_ty) in new_nested {
-                host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                if is_buffer(&module, nt.table_id) {
+                    host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                } else {
+                    host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                }
+            }
+            host.next_columns_handle = next_col_id;
+            for (cid, nc, n_et) in new_nested_cols {
+                host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
             }
         }
         Ok((da, db, elem_ty, elem_size, buf_a, buf_b))
@@ -1396,9 +1599,13 @@ extern "C" fn rt_table_pair_mut(
         let ua = if elem_size == 0 {
             Value::Unit
         } else {
-            match unmarshal_value(&host.module, &elem_ty, buf_a.as_bytes(), &|id| {
-                host.fetch_table(id)
-            }) {
+            match unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                buf_a.as_bytes(),
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            ) {
                 Ok(v) => v,
                 Err(code) => return err_code(code),
             }
@@ -1406,9 +1613,13 @@ extern "C" fn rt_table_pair_mut(
         let ub = if elem_size == 0 {
             Value::Unit
         } else {
-            match unmarshal_value(&host.module, &elem_ty, buf_b.as_bytes(), &|id| {
-                host.fetch_table(id)
-            }) {
+            match unmarshal_value_with_cols(
+                &host.module,
+                &elem_ty,
+                buf_b.as_bytes(),
+                &|id| host.fetch_table(id),
+                &|id| host.fetch_columns(id),
+            ) {
                 Ok(v) => v,
                 Err(code) => return err_code(code),
             }
@@ -1464,18 +1675,34 @@ extern "C" fn rt_table_for_each_pair_mut(
                     let module = Arc::clone(&host.module);
                     let mut new_nested = Vec::new();
                     let mut next_id = host.next_table_handle;
-                    let mut reg = |t: &TableInstance| {
+                    let mut new_nested_cols = Vec::new();
+                    let mut next_col_id = host.next_columns_handle;
+                    let mut reg_t = |t: &TableInstance| {
                         let (_, _, nt_ty) = table_elem_ty_for_id(&module, t.table_id)?;
                         let nid = next_id;
                         next_id += 1;
                         new_nested.push((nid, t.clone(), nt_ty));
                         Ok(nid)
                     };
-                    marshal_value(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg)?;
-                    marshal_value(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg)?;
+                    let mut reg_c = |et: &Type, c: &slime_vm::ColumnsInstance| {
+                        let cid = next_col_id;
+                        next_col_id += 1;
+                        new_nested_cols.push((cid, c.clone(), et.clone()));
+                        Ok(cid)
+                    };
+                    marshal_value_with_cols(&module, &elem_ty, &ra, buf_a.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
+                    marshal_value_with_cols(&module, &elem_ty, &rb, buf_b.as_bytes_mut(), &mut reg_t, &mut reg_c)?;
                     host.next_table_handle = next_id;
                     for (nid, nt, nt_ty) in new_nested {
-                        host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                        if is_buffer(&module, nt.table_id) {
+                            host.buffers.insert(nid, Buffer::from_host(&module, &nt, nt_ty)?);
+                        } else {
+                            host.tables.insert(nid, HostTable { instance: nt, elem_ty: nt_ty });
+                        }
+                    }
+                    host.next_columns_handle = next_col_id;
+                    for (cid, nc, n_et) in new_nested_cols {
+                        host.columns.insert(cid, HostColumns::new(&module, nc, n_et));
                     }
                 }
                 Ok(())
@@ -1500,16 +1727,24 @@ extern "C" fn rt_table_for_each_pair_mut(
                 let ua = if elem_size == 0 {
                     Value::Unit
                 } else {
-                    unmarshal_value(&host.module, &elem_ty, buf_a.as_bytes(), &|id| {
-                        host.fetch_table(id)
-                    })?
+                    unmarshal_value_with_cols(
+                        &host.module,
+                        &elem_ty,
+                        buf_a.as_bytes(),
+                        &|id| host.fetch_table(id),
+                        &|id| host.fetch_columns(id),
+                    )?
                 };
                 let ub = if elem_size == 0 {
                     Value::Unit
                 } else {
-                    unmarshal_value(&host.module, &elem_ty, buf_b.as_bytes(), &|id| {
-                        host.fetch_table(id)
-                    })?
+                    unmarshal_value_with_cols(
+                        &host.module,
+                        &elem_ty,
+                        buf_b.as_bytes(),
+                        &|id| host.fetch_table(id),
+                        &|id| host.fetch_columns(id),
+                    )?
                 };
                 let tbl = host
                     .tables
@@ -1642,7 +1877,13 @@ extern "C" fn rt_capability_call(
             if matches!(marshalled, Some(Ok(()))) {
                 host.next_table_handle = next_id;
                 for (id, tbl, nt_ty) in new_tables {
-                    host.tables.insert(id, HostTable { instance: tbl, elem_ty: nt_ty });
+                    if is_buffer(&module, tbl.table_id) {
+                        if let Ok(b) = Buffer::from_host(&module, &tbl, nt_ty) {
+                            host.buffers.insert(id, b);
+                        }
+                    } else {
+                        host.tables.insert(id, HostTable { instance: tbl, elem_ty: nt_ty });
+                    }
                 }
                 host.next_columns_handle = next_col_id;
                 for (id, cols, elem_ty) in new_cols {

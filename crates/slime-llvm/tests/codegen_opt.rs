@@ -235,7 +235,7 @@ fn dropping_table_with_owned_nested_tables_releases_every_allocation() {
 
     let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
     let emitted = emit_module(&m, &opts).expect("emit nested drop");
-    assert!(emitted.llvm_ir.contains("tbl_drop_chk_"));
+    assert!(emitted.llvm_ir.contains(&format!("@__slime_drop_tbl_{}", outer_etid.0)));
     assert!(emitted.llvm_ir.contains(&format!("@__slime_tbl{}_read_at", outer_etid.0)));
 
     // Wrap @malloc/@free in a counting shim (works identically on macOS and Linux)

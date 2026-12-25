@@ -42,9 +42,7 @@ pub(crate) fn emit_table_retain_mut(
     };
     let tt = &em.m.table_types[etid.index()];
     if tt.buffer.is_some() {
-        return Err(CodegenError::new(
-            "TableRetainMut does not support contiguous buffers",
-        ));
+        return emit_buffer_retain_mut(em, &tptr, etid.0, &tt.elem_ty.clone(), callback, extra_args);
     }
     let elem_ty = tt.elem_ty.clone();
     let row_lty = llvm_type(em.m, &elem_ty);
@@ -633,6 +631,111 @@ pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
         }
     }
     dirty
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_buffer_retain_mut(
+    em: &mut FnEmitter<'_>,
+    tptr: &str,
+    etid: u32,
+    elem_ty: &Type,
+    callback: &slime_mir::FuncId,
+    extra_args: &[Operand],
+) -> Result<(), CodegenError> {
+    let bits = em.m.table_types[etid as usize]
+        .buffer
+        .as_ref()
+        .and_then(|b| b.narrow_bits)
+        .filter(|_| em.opts.target == Target::Native);
+    let row_lty = llvm_type(em.m, elem_ty);
+    let stored = storage_type(em.m, elem_ty, bits);
+    let needs_drop = em.m.type_needs_drop(elem_ty);
+    let cb_name = em.m.functions[callback.index()].name.clone();
+    let mut extra_vals = Vec::with_capacity(extra_args.len());
+    for ea in extra_args {
+        let (v, t) = em.eval_operand(ea)?;
+        extra_vals.push(format!("{} {}", llvm_type(em.m, &t), v));
+    }
+    let row_buf = em.next_tmp();
+    let _ = writeln!(em.scratch, "  {row_buf} = alloca {row_lty}");
+    let len_p = em.next_tmp();
+    let orig_len = em.next_tmp();
+    let non_empty = em.next_tmp();
+    let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Table, ptr {tptr}, i32 0, i32 1");
+    let _ = writeln!(em.out, "  {orig_len} = load i32, ptr {len_p}");
+    let _ = writeln!(em.out, "  {non_empty} = icmp ne i32 {orig_len}, 0");
+    let l_pre = em.next_lbl("bret_pre");
+    let l_hdr = em.next_lbl("bret_hdr");
+    let l_keep = em.next_lbl("bret_keep");
+    let l_drop = em.next_lbl("bret_drop");
+    let l_latch = em.next_lbl("bret_latch");
+    let l_commit = em.next_lbl("bret_commit");
+    let l_done = em.next_lbl("bret_done");
+    let _ = writeln!(em.out, "  br i1 {non_empty}, label %{l_pre}, label %{l_done}");
+    let _ = writeln!(em.out, "{l_pre}:");
+    let data = em.next_tmp();
+    let _ = writeln!(em.out, "  {data} = load ptr, ptr {tptr}");
+    let _ = writeln!(em.out, "  br label %{l_hdr}");
+    let _ = writeln!(em.out, "{l_hdr}:");
+    let r = em.next_tmp();
+    let w = em.next_tmp();
+    let r64 = em.next_tmp();
+    let rp = em.next_tmp();
+    let raw = em.next_tmp();
+    let r_next = em.next_tmp();
+    let w_next = em.next_tmp();
+    let _ = writeln!(em.out, "  {r} = phi i32 [ 0, %{l_pre} ], [ {r_next}, %{l_latch} ]");
+    let _ = writeln!(em.out, "  {w} = phi i32 [ 0, %{l_pre} ], [ {w_next}, %{l_latch} ]");
+    let _ = writeln!(em.out, "  {r64} = zext i32 {r} to i64");
+    let _ = writeln!(em.out, "  {rp} = getelementptr {stored}, ptr {data}, i64 {r64}");
+    let _ = writeln!(em.out, "  {raw} = load {stored}, ptr {rp}");
+    if stored != row_lty {
+        let ext = if *elem_ty == Type::I32 { "sext" } else { "zext" };
+        let wide = em.next_tmp();
+        let _ = writeln!(em.out, "  {wide} = {ext} {stored} {raw} to {row_lty}");
+        let _ = writeln!(em.out, "  store {row_lty} {wide}, ptr {row_buf}");
+    } else {
+        let _ = writeln!(em.out, "  store {row_lty} {raw}, ptr {row_buf}");
+    }
+    let mut cb_args = Vec::with_capacity(1 + extra_vals.len());
+    cb_args.push(format!("ptr {row_buf}"));
+    cb_args.extend(extra_vals);
+    let keep = em.next_tmp();
+    let _ = writeln!(em.out, "  {keep} = call i1 @{cb_name}({})", cb_args.join(", "));
+    let _ = writeln!(em.out, "  br i1 {keep}, label %{l_keep}, label %{l_drop}");
+    let _ = writeln!(em.out, "{l_keep}:");
+    let uv = em.next_tmp();
+    let w64 = em.next_tmp();
+    let wp = em.next_tmp();
+    let _ = writeln!(em.out, "  {uv} = load {row_lty}, ptr {row_buf}");
+    let _ = writeln!(em.out, "  {w64} = zext i32 {w} to i64");
+    let _ = writeln!(em.out, "  {wp} = getelementptr {stored}, ptr {data}, i64 {w64}");
+    if stored != row_lty {
+        let pk = em.next_tmp();
+        let _ = writeln!(em.out, "  {pk} = trunc {row_lty} {uv} to {stored}");
+        let _ = writeln!(em.out, "  store {stored} {pk}, ptr {wp}");
+    } else {
+        let _ = writeln!(em.out, "  store {row_lty} {uv}, ptr {wp}");
+    }
+    let w_inc = em.next_tmp();
+    let _ = writeln!(em.out, "  {w_inc} = add i32 {w}, 1");
+    let _ = writeln!(em.out, "  br label %{l_latch}");
+    let _ = writeln!(em.out, "{l_drop}:");
+    if needs_drop {
+        let _ = writeln!(em.out, "  call void @__slime_drop_elem_tbl_{etid}(ptr {row_buf})");
+    }
+    let _ = writeln!(em.out, "  br label %{l_latch}");
+    let _ = writeln!(em.out, "{l_latch}:");
+    let more = em.next_tmp();
+    let _ = writeln!(em.out, "  {w_next} = phi i32 [ {w_inc}, %{l_keep} ], [ {w}, %{l_drop} ]");
+    let _ = writeln!(em.out, "  {r_next} = add i32 {r}, 1");
+    let _ = writeln!(em.out, "  {more} = icmp ult i32 {r_next}, {orig_len}");
+    let _ = writeln!(em.out, "  br i1 {more}, label %{l_hdr}, label %{l_commit}");
+    let _ = writeln!(em.out, "{l_commit}:");
+    let _ = writeln!(em.out, "  store i32 {w_next}, ptr {len_p}");
+    let _ = writeln!(em.out, "  br label %{l_done}");
+    let _ = writeln!(em.out, "{l_done}:");
+    Ok(())
 }
 
 #[cfg(test)]

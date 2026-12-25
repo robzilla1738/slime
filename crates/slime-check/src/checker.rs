@@ -5,9 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use slime_diagnostics::{Diagnostic, DiagnosticBag, Span};
 use slime_hir::{
-    BuiltinSym, DefId, HirBlock, HirCallArg, HirEnumPatPayload, HirExpr, HirExprKind, HirField,
-    HirFn, HirId, HirMatchArm, HirModule, HirPattern, HirPatternKind, HirStmt, HirStmtKind,
-    HirType, HirTypeKind, HirVariantKind, LocalId, Resolution,
+    BuiltinSym, DefId, HirBlock, HirCallArg, HirConstArg, HirEnumPatPayload, HirExpr, HirExprKind,
+    HirField, HirFn, HirId, HirMatchArm, HirModule, HirPattern, HirPatternKind, HirStmt,
+    HirStmtKind, HirType, HirTypeKind, HirVariantKind, LocalId, Resolution,
 };
 use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp};
 
@@ -19,12 +19,18 @@ mod gpu_resources;
 mod layout_cycles;
 
 use crate::exhaust::check_match_exhaustiveness;
-use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
+use crate::ty::{subst_ty, ConstLen, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
 
 pub use slime_hir::PointerWidth;
 
 /// Resolves declared types, including alias arguments, before concrete substitution.
 pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
+    if let Some(carg) = hir.const_generic_args.get(&hty.id) {
+        return match carg {
+            HirConstArg::Literal(n) => Ty::ConstVal(*n),
+            HirConstArg::Param(idx, name) => Ty::TypeParam(*idx, name.clone()),
+        };
+    }
     match &hty.kind {
         HirTypeKind::Named { res, args, .. } => {
             let lowered_args: Vec<Ty> = args.iter().map(|a| resolve_hir_type(hir, a)).collect();
@@ -71,7 +77,12 @@ pub fn resolve_hir_type(hir: &HirModule, hty: &HirType) -> Ty {
             Ty::Tuple(elems.iter().map(|e| resolve_hir_type(hir, e)).collect())
         }
         HirTypeKind::Array { elem, len } => {
-            Ty::Array(Box::new(resolve_hir_type(hir, elem)), *len)
+            let arr_len = if let Some((idx, name)) = hir.array_const_params.get(&hty.id) {
+                Some(ConstLen::Param(*idx, name.clone()))
+            } else {
+                len.map(ConstLen::Value)
+            };
+            Ty::Array(Box::new(resolve_hir_type(hir, elem)), arr_len)
         }
         HirTypeKind::Slice(elem) => Ty::Slice(Box::new(resolve_hir_type(hir, elem))),
         HirTypeKind::Fn { params, ret, needs } => Ty::Fn {
@@ -557,7 +568,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
         Ty::Branch(world, input, params) => Ty::Branch(map(world)?, map(input)?, map(params)?),
         Ty::DiffWitness(inner) => Ty::DiffWitness(map(inner)?),
-        Ty::Array(inner, len) => Ty::Array(map(inner)?, *len),
+        Ty::Array(inner, len) => Ty::Array(map(inner)?, len.clone()),
         Ty::Slice(inner) => Ty::Slice(map(inner)?),
         Ty::Tuple(items) => Ty::Tuple(many(items)?),
         Ty::Range(inner) => Ty::Range(map(inner)?),
@@ -571,7 +582,7 @@ fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> 
         scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
             | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
             | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
-            | Ty::CheckError | Ty::TypeParam(..) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
+            | Ty::CheckError | Ty::TypeParam(..) | Ty::ConstVal(_) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
     })
 }
 
@@ -741,6 +752,7 @@ struct Checker<'a> {
     current_fn_params: HashSet<LocalId>,
     /// Active type parameter trait bounds in the currently checked function.
     active_type_param_bounds: HashMap<u32, Vec<(Option<DefId>, String, Span)>>,
+    active_const_params: HashSet<u32>,
     /// Whether inside a `test` block (`?` allowed for any `Result`/`Option`).
     in_test: bool,
     /// Capabilities available in the current scope (`needs` + active `provide`).
@@ -778,6 +790,7 @@ impl<'a> Checker<'a> {
             cur_ret_ty: None,
             current_fn_params: HashSet::new(),
             active_type_param_bounds: HashMap::new(),
+            active_const_params: HashSet::new(),
             in_test: false,
             active_caps: HashSet::new(),
             in_step: false,
@@ -1342,10 +1355,14 @@ impl<'a> Checker<'a> {
         self.cur_ret_ty = Some(ret_ty.clone());
         self.current_fn_params = f.params.iter().map(|p| p.local).collect();
         self.active_type_param_bounds.clear();
+        self.active_const_params.clear();
         if let Some(ref s) = sig {
             for (gp, bounds) in f.generics.iter().zip(s.generic_bounds.iter()) {
                 self.active_type_param_bounds
                     .insert(gp.index, bounds.clone());
+                if gp.is_const {
+                    self.active_const_params.insert(gp.index);
+                }
             }
         }
         self.in_test = false;
@@ -1652,7 +1669,7 @@ impl<'a> Checker<'a> {
                         self.type_mismatch(e.span, &elem_ty, &et);
                     }
                 }
-                Ty::Array(Box::new(elem_ty), Some(elems.len()))
+                Ty::Array(Box::new(elem_ty), Some(ConstLen::Value(elems.len())))
             }
             HirExprKind::ArrayRepeat {
                 value,
@@ -1665,7 +1682,14 @@ impl<'a> Checker<'a> {
                 });
                 let vt = self.check_expr(value, exp_elem.as_ref());
                 let repeated = self.tctx.zonk(&vt, true);
-                if const_len.is_some_and(|n| n > 1) && !repeated.is_copy(self.hir) && !matches!(repeated, Ty::TypeParam(..)) {
+                let arr_len = if let Some((idx, name)) = self.hir.array_const_params.get(&expr.id) {
+                    Some(ConstLen::Param(*idx, name.clone()))
+                } else {
+                    const_len.map(ConstLen::Value)
+                };
+                let may_repeat = matches!(arr_len, Some(ConstLen::Value(n)) if n > 1)
+                    || matches!(arr_len, Some(ConstLen::Param(..)));
+                if may_repeat && !repeated.is_copy(self.hir) && !matches!(repeated, Ty::TypeParam(..)) {
                     self.diagnostics.push(Diagnostic::error(format!(
                         "array repetition would copy a non-Copy value of type `{}`", repeated.display(self.hir)))
                         .with_code("E0407").with_primary(value.span, "this initializer is evaluated once")
@@ -1673,7 +1697,7 @@ impl<'a> Checker<'a> {
                 }
                 let ct = self.check_expr(count, Some(&Ty::Int(IntTy::Usize)));
                 let _ = self.tctx.unify(&ct, &Ty::Int(IntTy::Usize));
-                Ty::Array(Box::new(vt), *const_len)
+                Ty::Array(Box::new(vt), arr_len)
             }
             HirExprKind::MapLit(entries) => {
                 let kty = self.tctx.fresh(InferKind::General);
@@ -2188,6 +2212,9 @@ impl<'a> Checker<'a> {
                 }
             }
             Resolution::SelfType(Some(id)) => Ty::TypeRef(Box::new(Ty::Named(*id, Vec::new()))),
+            Resolution::TypeParam(idx, _) if self.active_const_params.contains(idx) => {
+                Ty::Int(IntTy::Usize)
+            }
             Resolution::SelfType(None) | Resolution::TypeParam(_, _) | Resolution::Error => {
                 if !segments.is_empty() && matches!(res, Resolution::Error) {
                     self.diagnostics.push(
@@ -3451,6 +3478,32 @@ impl<'a> Checker<'a> {
             return if method.starts_with("checked_") { Ty::Option(Box::new(resolved)) } else { resolved };
         }
 
+        if method == "sort_by" && matches!(resolved, Ty::Array(_, _) | Ty::Slice(_) | Ty::VecList(_)) {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::error("sort_by expects 1 comparator closure argument")
+                        .with_code("E0309")
+                        .with_primary(call_span, "incorrect argument count"),
+                );
+            }
+            if let Some(root) = self.place_root_local(base) {
+                if self.hir.local(root).is_some_and(|l| !l.is_mut) && !matches!(resolved, Ty::Slice(_)) {
+                    self.diagnostics.push(
+                        Diagnostic::error("sort_by requires a mutable array, slice, or Vec")
+                            .with_code("E0405")
+                            .with_primary(base.span, "declare the binding with `let mut`"),
+                    );
+                }
+            }
+            if self.is_shared_view(base) {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot sort through a shared slice")
+                        .with_code("E0405")
+                        .with_primary(base.span, "read-only view"),
+                );
+            }
+        }
+
         // Built-in instance methods.
         if let Some(ret) = self.check_builtin_method(&resolved, method, args) {
             return ret;
@@ -3653,6 +3706,23 @@ impl<'a> Checker<'a> {
             }
             (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "as_slice" | "as_mut_slice") => {
                 Some(Ty::Slice(elem.clone()))
+            }
+            (Ty::Array(elem, _) | Ty::Slice(elem) | Ty::VecList(elem), "sort_by") => {
+                if let Some(cb) = args.first() {
+                    let exp_cb = Ty::Fn {
+                        params: vec![
+                            (ParamMode::Read, (**elem).clone()),
+                            (ParamMode::Read, (**elem).clone()),
+                        ],
+                        ret: Box::new(Ty::Bool),
+                        needs: Vec::new(),
+                    };
+                    let ct = self.check_expr(&cb.value, Some(&exp_cb));
+                    if !self.tctx.unify(&ct, &exp_cb) {
+                        self.type_mismatch(cb.span, &exp_cb, &ct);
+                    }
+                }
+                Some(Ty::Unit)
             }
             // Tape<I>, Run<W, I>, Branch<W, I, P>
             (Ty::Tape(_), "len") => Some(Ty::Int(IntTy::Usize)),
@@ -4204,8 +4274,9 @@ impl<'a> Checker<'a> {
 
     fn check_exclusivity_in_args(&mut self, args: &[HirCallArg]) {
         type ArgPlace = (usize, ArgMode, PlacePath, Option<Vec<String>>, Span);
+        type ClosureCaps = (usize, Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
         let mut places: Vec<ArgPlace> = Vec::new();
-        let mut closure_caps: Vec<(usize, Vec<(LocalId, Span)>)> = Vec::new();
+        let mut closure_caps: Vec<ClosureCaps> = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if let Some((place, col_fields)) = self.extract_place_path_and_cols(&a.value) {
                 places.push((i, a.mode, place, col_fields, a.span));
@@ -4217,8 +4288,10 @@ impl<'a> Checker<'a> {
                 }
                 let mut caps = Vec::new();
                 collect_expr_free_locals(body, &bound, &mut caps);
-                if !caps.is_empty() {
-                    closure_caps.push((i, caps));
+                let mut mut_caps = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                if !caps.is_empty() || !mut_caps.is_empty() {
+                    closure_caps.push((i, caps, mut_caps));
                 }
             }
         }
@@ -4277,7 +4350,7 @@ impl<'a> Checker<'a> {
             if reported {
                 continue;
             }
-            for (idx_c, caps) in &closure_caps {
+            for (idx_c, caps, _) in &closure_caps {
                 if idx_i == *idx_c {
                     continue;
                 }
@@ -4296,6 +4369,56 @@ impl<'a> Checker<'a> {
                         .with_help("copy needed scalar values into temporaries before the closure, or pass disjoint fields"),
                     );
                     break;
+                }
+            }
+        }
+        // Check closures that mutably capture an outer binding against any other argument
+        // (including scalar reads) or another closure capturing the same/aliased binding.
+        for (idx_c, _, mut_caps) in &closure_caps {
+            for &(cap_lid, cap_span) in mut_caps {
+                let mut conflicted = false;
+                for (idx_j, _, ref p_j, _, span_j) in &places {
+                    if *idx_c == *idx_j {
+                        continue;
+                    }
+                    if self.views_alias(p_j.root, cap_lid) {
+                        let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
+                        let pj_s = p_j.display(self.hir);
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "Law of Exclusivity violation: mutable closure capture of `{cap_name}` conflicts with `{pj_s}`"
+                            ))
+                            .with_code("E0404")
+                            .with_primary(cap_span, format!("`{cap_name}` mutably captured inside closure here"))
+                            .with_secondary(*span_j, "conflicting access in the same call")
+                            .with_help("copy scalar values into a temporary before the call instead of reading the mutated local"),
+                        );
+                        conflicted = true;
+                        break;
+                    }
+                }
+                if conflicted {
+                    continue;
+                }
+                for (idx_c2, caps2, _) in &closure_caps {
+                    if *idx_c == *idx_c2 {
+                        continue;
+                    }
+                    if let Some(&(_, span2)) =
+                        caps2.iter().find(|(lid, _)| self.views_alias(cap_lid, *lid))
+                    {
+                        let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "Law of Exclusivity violation: mutable closure capture of `{cap_name}` conflicts with another closure capturing `{cap_name}`"
+                            ))
+                            .with_code("E0404")
+                            .with_primary(cap_span, format!("`{cap_name}` mutably captured here"))
+                            .with_secondary(span2, format!("`{cap_name}` also captured here"))
+                            .with_help("avoid capturing the same mutable binding in multiple closures in one call"),
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -4971,9 +5094,12 @@ impl<'a> Checker<'a> {
             }
             let mut caps = Vec::new();
             collect_expr_free_locals(body, &bound, &mut caps);
+            let mut mut_caps = Vec::new();
+            collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
             if let Some(&(cap_lid, cap_span)) = caps
                 .iter()
                 .find(|(lid, _)| !self.current_fn_params.contains(lid))
+                .or_else(|| mut_caps.first())
             {
                 let cap_name = self.hir.local(cap_lid).map(|l| l.name.as_str()).unwrap_or("?");
                 self.diagnostics.push(
@@ -5364,6 +5490,7 @@ fn is_builtin_mutating_method(method: &str) -> bool {
             | "reset"
             | "write"
             | "write_all"
+            | "sort_by"
     )
 }
 
@@ -5739,6 +5866,208 @@ fn collect_expr_free_locals(
             collect_expr_free_locals(cond, bound, out);
             if let Some(m) = message {
                 collect_expr_free_locals(m, bound, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn place_root_in_expr(e: &HirExpr) -> Option<(LocalId, Span)> {
+    match &e.kind {
+        HirExprKind::Path {
+            res: Resolution::Local(lid),
+            ..
+        } => Some((*lid, e.span)),
+        HirExprKind::Field { base, .. } | HirExprKind::Index { base, .. } => {
+            place_root_in_expr(base)
+        }
+        _ => None,
+    }
+}
+
+fn collect_block_mut_free_locals(
+    block: &HirBlock,
+    bound: &HashSet<LocalId>,
+    out: &mut Vec<(LocalId, Span)>,
+) {
+    let mut b = bound.clone();
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                pattern,
+                init,
+                else_branch,
+                ..
+            } => {
+                collect_expr_mut_free_locals(init, &b, out);
+                if let Some(eb) = else_branch {
+                    collect_block_mut_free_locals(eb, &b, out);
+                }
+                collect_pat_locals(pattern, &mut b);
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                if let Some((lid, sp)) = place_root_in_expr(target) {
+                    if !b.contains(&lid) && !out.iter().any(|(x, _)| *x == lid) {
+                        out.push((lid, sp));
+                    }
+                }
+                collect_expr_mut_free_locals(target, &b, out);
+                collect_expr_mut_free_locals(value, &b, out);
+            }
+            HirStmtKind::Expr { expr, .. } => collect_expr_mut_free_locals(expr, &b, out),
+            HirStmtKind::Item => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_expr_mut_free_locals(tail, &b, out);
+    }
+}
+
+fn collect_expr_mut_free_locals(
+    expr: &HirExpr,
+    bound: &HashSet<LocalId>,
+    out: &mut Vec<(LocalId, Span)>,
+) {
+    match &expr.kind {
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. } => collect_expr_mut_free_locals(e, bound, out),
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_expr_mut_free_locals(s, bound, out);
+            }
+            if let Some(e) = end {
+                collect_expr_mut_free_locals(e, bound, out);
+            }
+        }
+        HirExprKind::ArrayRepeat { value, count, .. } => {
+            collect_expr_mut_free_locals(value, bound, out);
+            collect_expr_mut_free_locals(count, bound, out);
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_expr_mut_free_locals(k, bound, out);
+                collect_expr_mut_free_locals(v, bound, out);
+            }
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers {
+                collect_expr_mut_free_locals(p, bound, out);
+            }
+            collect_block_mut_free_locals(body, bound, out);
+        }
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => {
+            collect_expr_mut_free_locals(lhs, bound, out);
+            collect_expr_mut_free_locals(rhs, bound, out);
+        }
+        HirExprKind::Call { callee, args, .. } => {
+            collect_expr_mut_free_locals(callee, bound, out);
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    if let Some((lid, sp)) = place_root_in_expr(&a.value) {
+                        if !bound.contains(&lid) && !out.iter().any(|(x, _)| *x == lid) {
+                            out.push((lid, sp));
+                        }
+                    }
+                }
+                collect_expr_mut_free_locals(&a.value, bound, out);
+            }
+        }
+        HirExprKind::MethodCall {
+            base, method, args, ..
+        } => {
+            if is_builtin_mutating_method(method) {
+                if let Some((lid, sp)) = place_root_in_expr(base) {
+                    if !bound.contains(&lid) && !out.iter().any(|(x, _)| *x == lid) {
+                        out.push((lid, sp));
+                    }
+                }
+            }
+            collect_expr_mut_free_locals(base, bound, out);
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    if let Some((lid, sp)) = place_root_in_expr(&a.value) {
+                        if !bound.contains(&lid) && !out.iter().any(|(x, _)| *x == lid) {
+                            out.push((lid, sp));
+                        }
+                    }
+                }
+                collect_expr_mut_free_locals(&a.value, bound, out);
+            }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es {
+                collect_expr_mut_free_locals(e, bound, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields {
+                collect_expr_mut_free_locals(e, bound, out);
+            }
+            if let Some(r) = rest {
+                collect_expr_mut_free_locals(r, bound, out);
+            }
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop(b) => {
+            collect_block_mut_free_locals(b, bound, out)
+        }
+        HirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_mut_free_locals(cond, bound, out);
+            collect_block_mut_free_locals(then_branch, bound, out);
+            if let Some(eb) = else_branch {
+                collect_expr_mut_free_locals(eb, bound, out);
+            }
+        }
+        HirExprKind::While { cond, body } => {
+            collect_expr_mut_free_locals(cond, bound, out);
+            collect_block_mut_free_locals(body, bound, out);
+        }
+        HirExprKind::For {
+            binders,
+            iter,
+            body,
+        } => {
+            collect_expr_mut_free_locals(iter, bound, out);
+            let mut nb = bound.clone();
+            for (_, p) in binders {
+                collect_pat_locals(p, &mut nb);
+            }
+            collect_block_mut_free_locals(body, &nb, out);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_expr_mut_free_locals(scrutinee, bound, out);
+            for a in arms {
+                let mut nb = bound.clone();
+                collect_pat_locals(&a.pattern, &mut nb);
+                if let Some(ref g) = a.guard {
+                    collect_expr_mut_free_locals(g, &nb, out);
+                }
+                collect_expr_mut_free_locals(&a.body, &nb, out);
+            }
+        }
+        HirExprKind::Closure { params, body, .. } => {
+            let mut nb = bound.clone();
+            for (_, p, _) in params {
+                collect_pat_locals(p, &mut nb);
+            }
+            collect_expr_mut_free_locals(body, &nb, out);
+        }
+        HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+            collect_expr_mut_free_locals(e, bound, out);
+        }
+        HirExprKind::Assert { cond, message } => {
+            collect_expr_mut_free_locals(cond, bound, out);
+            if let Some(m) = message {
+                collect_expr_mut_free_locals(m, bound, out);
             }
         }
         _ => {}

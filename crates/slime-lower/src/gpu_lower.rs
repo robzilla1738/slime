@@ -1065,7 +1065,9 @@ impl<'a> GpuLowerer<'a> {
             Ty::Mat(2) => Some(GpuType::mat2()),
             Ty::Mat(3) => Some(GpuType::mat3()),
             Ty::Mat(4) => Some(GpuType::mat4()),
-            Ty::Array(elem, Some(len)) => Some(GpuType::array(self.lower_checked_ty(elem)?, *len as u32)),
+            Ty::Array(elem, Some(slime_check::ConstLen::Value(len))) => {
+                Some(GpuType::array(self.lower_checked_ty(elem)?, *len as u32))
+            }
             Ty::Slice(elem) => Some(GpuType::runtime_array(self.lower_checked_ty(elem)?)),
             Ty::Named(def_id, _) => self.ensure_struct(*def_id).map(GpuType::Struct),
             _ => None,

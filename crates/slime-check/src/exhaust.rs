@@ -267,7 +267,7 @@ impl<'a> Matrix<'a, '_> {
             Ty::Tuple(ts) => vec![Case::positional(Tag::Tuple, "_", ts.clone())],
             Ty::Unit => vec![Case::unit(Tag::Tuple, "_")],
             // Never allocate columns based on an untrusted dimension alone.
-            Ty::Array(t, Some(n))
+            Ty::Array(t, Some(crate::ty::ConstLen::Value(n)))
                 if rows.iter().any(
                     |r| matches!(r[0].map(|p|&p.kind),Some(Pat::Slice(ps)) if ps.len()==*n),
                 ) =>
