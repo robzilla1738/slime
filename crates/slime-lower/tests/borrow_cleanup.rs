@@ -138,6 +138,88 @@ fn cannot_substitute_an_alias_after_checking() {
 }
 
 #[test]
+fn loop_carried_dynamic_bound_cannot_prove_disjoint_slices() {
+    use slime_mir::{Function, Module, Place, Span, Terminator, Type};
+    let span = Span::synthetic();
+    let mut module = Module::new("loop_bound");
+    let arr_ty = Type::Array(Box::new(Type::U32), 4);
+    let slice_ty = Type::Slice {
+        elem: Box::new(Type::U32),
+        mutable: true,
+    };
+    let mut func = Function::new("bad", Type::Unit, span);
+    let arr = func.add_param("arr", arr_ty, true, span);
+    let k0 = func.add_param("k0", Type::U64, false, span);
+    let flag = func.add_param("flag", Type::Bool, false, span);
+    let k = func.add_local("k", Type::U64, true, span);
+    let first = func.add_local("first", slice_ty.clone(), true, span);
+    let second = func.add_local("second", slice_ty, true, span);
+    let out = func.add_local("out", Type::U32, true, span);
+    let entry = func.add_block();
+    let init_bb = func.add_block();
+    let loop_bb = func.add_block();
+    let exit_bb = func.add_block();
+
+    func.block_mut(entry).set_term(Terminator::Goto(loop_bb));
+
+    // `k` has only ONE textual assignment, inside the CFG cycle.
+    // Re-executing `k = ...` on the back-edge must widen `first`'s `Local(k)` upper bound
+    // so `second = arr[k..4]` cannot prove itself disjoint from the previous iteration's `first`.
+    func.block_mut(loop_bb).push(Statement::Assign {
+        place: Place::local(k),
+        rvalue: Rvalue::Use(Operand::copy_local(k0)),
+        span,
+    });
+    func.block_mut(loop_bb).push(Statement::Assign {
+        place: Place::local(second),
+        rvalue: Rvalue::Subslice {
+            place: Place::local(arr),
+            start: Operand::copy_local(k),
+            end: Operand::Const(ConstValue::U64(4)),
+            mutable: true,
+        },
+        span,
+    });
+    func.block_mut(loop_bb).set_term(Terminator::Branch {
+        cond: Operand::copy_local(flag),
+        then_block: init_bb,
+        else_block: exit_bb,
+        span,
+    });
+    func.block_mut(init_bb).push(Statement::Assign {
+        place: Place::local(first),
+        rvalue: Rvalue::Subslice {
+            place: Place::local(arr),
+            start: Operand::Const(ConstValue::U64(0)),
+            end: Operand::copy_local(k),
+            mutable: true,
+        },
+        span,
+    });
+    func.block_mut(init_bb).set_term(Terminator::Goto(loop_bb));
+    func.block_mut(exit_bb).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::Len(Place::local(first)),
+        span,
+    });
+    func.block_mut(exit_bb).push(Statement::Assign {
+        place: Place::local(out),
+        rvalue: Rvalue::Len(Place::local(second)),
+        span,
+    });
+    func.block_mut(exit_bb).set_term(Terminator::Return {
+        value: Operand::Const(ConstValue::Unit),
+        span,
+    });
+    module.add_function(func);
+    let diagnostics = verify_all(&mut module).expect_err("loop-carried bound alias");
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E_ALIAS_CONFLICT"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn reject_unproved_pairs_and_borrowed_captures() {
     for (body,code) in [
         ("call(mut a, |x| x + a[1])","E0404"),

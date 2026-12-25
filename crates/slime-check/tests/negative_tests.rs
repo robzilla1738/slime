@@ -97,6 +97,30 @@ fn rejects_invalid_default_parameter_references() {
         "E0407",
         "move",
     );
+    assert_rejected_with(
+        "fn r(n: u32, m: u32 = if n == 0u32 { 0u32 } else { r(n - 1u32) }) -> u32 { m }\nfn main() -> u32 { r(0u32) }",
+        "E0301",
+        "cyclic default",
+    );
+    assert_rejected_with(
+        "fn a(x: u32, y: u32 = b(x)) -> u32 { y }\nfn b(x: u32, y: u32 = a(x)) -> u32 { y }\nfn main() -> u32 { a(1u32) }",
+        "E0301",
+        "cyclic default",
+    );
+}
+
+#[test]
+fn rejects_labeled_arguments_on_callback_calls() {
+    assert_rejected_with(
+        "fn apply(f: fn(u32, u32) -> u32) -> u32 { f(b: 2u32, a: 1u32) }",
+        "E0309",
+        "do not accept named argument labels",
+    );
+    assert_rejected_with(
+        "fn zero(mut x: u32) -> u32 { x = 0u32; 5u32 }\nfn apply(f: fn(u32, u32) -> u32) -> u32 { let mut x = 3u32; f(b: zero(mut x), a: x) }",
+        "E0309",
+        "do not accept named argument labels",
+    );
 }
 
 #[test]

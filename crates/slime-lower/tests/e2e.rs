@@ -1098,6 +1098,21 @@ pub fn partial_trap_order() -> u32 {
     c.push(2u32)
     take_partial(a, Err(7u32), c)
 }
+fn explicit_default_rec(n: u32, m: u32 = explicit_default_rec(n, 0u32)) -> u32 { m }
+@export("explicit_default_rec_ok")
+pub fn explicit_default_rec_ok() -> u32 { explicit_default_rec(3u32) }
+@export("loop_split_mut")
+pub fn loop_split_mut() -> u32 {
+    let mut arr = [1u32, 2u32, 3u32, 4u32]
+    let mut total = 0u32
+    for i in 1usize..4usize {
+        match arr.split_at_mut(i) {
+            Some((mut l, mut r)) => { total += l[0usize] + r[0usize] },
+            None => {}
+        }
+    }
+    total
+}
 "#;
     let cases = [
         ("static_named", 12),
@@ -1114,6 +1129,9 @@ pub fn partial_trap_order() -> u32 {
         ("callback_nested", 14),
         ("independent_view_capture", 5),
         ("partial_trap_order", 7),
+        ("explicit_default_rec_ok", 0),
+        // i=1: 1+2=3, i=2: 1+3=4, i=3: 1+4=5 => 12
+        ("loop_split_mut", 12),
     ];
     for width in [PointerWidth::W32, PointerWidth::W64] {
         let mut mir = compile_to_mir_for_target("open_calls", src, BuildProfile::Release, width)

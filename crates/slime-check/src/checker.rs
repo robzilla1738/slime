@@ -112,6 +112,7 @@ pub fn check_module_for_target(hir: &HirModule, pointer_width: PointerWidth) -> 
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items(&HashSet::new());
+    checker.check_default_cycles();
     checker.finish()
 }
 
@@ -152,6 +153,7 @@ fn check_module_incremental_inner(
     checker.collect_signatures();
     checker.validate_type_contracts();
     checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
+    checker.check_default_cycles();
     let mut result = checker.finish();
     // HIR IDs are dense. Map only the reused ranges, then visit each
     // populated type entry once. Most nodes have no generic call arguments.
@@ -2237,6 +2239,13 @@ impl<'a> Checker<'a> {
             } => {
                 self.require_capabilities(&needs, call_span);
                 for (i, arg) in args.iter().enumerate() {
+                    if arg.label.is_some() {
+                        self.diagnostics.push(
+                            Diagnostic::error("function-value calls do not accept named argument labels")
+                                .with_code("E0309")
+                                .with_primary(arg.span, "unexpected argument label"),
+                        );
+                    }
                     let exp_p = params.get(i).map(|(_, t)| t);
                     let got = self.check_expr(&arg.value, exp_p);
                     if let Some((pmode, pty)) = params.get(i) {
@@ -4332,6 +4341,64 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn check_default_cycles(&mut self) {
+        let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
+        fn_ids.sort_by_key(|id| id.0);
+        let mut edges: DefaultEdges = HashMap::new();
+        for did in fn_ids {
+            let f = &self.hir.fns[&did];
+            for (i, p) in f.params.iter().enumerate() {
+                let Some(ref default) = p.default else {
+                    continue;
+                };
+                let mut calls = Vec::new();
+                collect_default_omitted_edges(self.hir, &self.local_types, default, &mut calls);
+                if !calls.is_empty() {
+                    edges.insert((did, i), calls);
+                }
+            }
+        }
+        let mut state: HashMap<(DefId, usize), u8> = HashMap::new();
+        let mut keys: Vec<(DefId, usize)> = edges.keys().copied().collect();
+        keys.sort_by_key(|&(d, i)| (d.0, i));
+        for key in keys {
+            if state.get(&key).copied().unwrap_or(0) == 0 {
+                self.visit_default_cycle(key, &edges, &mut state);
+            }
+        }
+    }
+
+    fn visit_default_cycle(
+        &mut self,
+        node: (DefId, usize),
+        edges: &DefaultEdges,
+        state: &mut HashMap<(DefId, usize), u8>,
+    ) {
+        state.insert(node, 1);
+        if let Some(nexts) = edges.get(&node) {
+            for &(target_did, target_idx, span) in nexts {
+                let next = (target_did, target_idx);
+                match state.get(&next).copied().unwrap_or(0) {
+                    1 => {
+                        let f = &self.hir.fns[&target_did];
+                        let pname = f.params.get(target_idx).map(|p| p.name.as_str()).unwrap_or("?");
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "cyclic default argument expansion involving `{}` parameter `{pname}`",
+                                f.name
+                            ))
+                            .with_code("E0301")
+                            .with_primary(span, "call omits a parameter whose default forms a cycle"),
+                        );
+                    }
+                    0 => self.visit_default_cycle(next, edges, state),
+                    _ => {}
+                }
+            }
+        }
+        state.insert(node, 2);
+    }
+
     fn type_mismatch(&mut self, span: Span, expected: &Ty, found: &Ty) {
         let e = self.tctx.zonk(expected, true);
         let f = self.tctx.zonk(found, true);
@@ -4529,6 +4596,166 @@ fn eval_const_i64(expr: &HirExpr) -> Option<i64> {
             expr,
         } => eval_const_i64(expr).and_then(i64::checked_neg),
         _ => None,
+    }
+}
+
+type DefaultEdges = HashMap<(DefId, usize), Vec<(DefId, usize, Span)>>;
+
+fn collect_default_omitted_edges(
+    hir: &HirModule,
+    local_types: &HashMap<LocalId, Ty>,
+    expr: &HirExpr,
+    out: &mut Vec<(DefId, usize, Span)>,
+) {
+    let record_call = |callee: DefId, skip_self: bool, args: &[HirCallArg], span: Span, out: &mut Vec<_>| {
+        let Some(f) = hir.fns.get(&callee) else {
+            return;
+        };
+        let offset = usize::from(skip_self && !f.params.is_empty());
+        let params = &f.params[offset..];
+        let mut supplied = vec![false; params.len()];
+        let mut pos = 0usize;
+        for arg in args {
+            let slot = if let Some(label) = &arg.label {
+                params.iter().position(|p| p.name == *label)
+            } else {
+                let s = pos;
+                pos += 1;
+                Some(s)
+            };
+            if let Some(i) = slot.filter(|&i| i < params.len()) {
+                supplied[i] = true;
+            }
+        }
+        for (i, p) in params.iter().enumerate() {
+            if !supplied[i] && p.default.is_some() {
+                out.push((callee, offset + i, span));
+            }
+        }
+    };
+    let walk_block = |block: &HirBlock, out: &mut Vec<_>| {
+        for s in &block.stmts {
+            match &s.kind {
+                HirStmtKind::Let { init, else_branch, .. } => {
+                    collect_default_omitted_edges(hir, local_types, init, out);
+                    if let Some(eb) = else_branch {
+                        for es in &eb.stmts {
+                            if let HirStmtKind::Expr { expr, .. } = &es.kind {
+                                collect_default_omitted_edges(hir, local_types, expr, out);
+                            }
+                        }
+                        if let Some(t) = &eb.tail {
+                            collect_default_omitted_edges(hir, local_types, t, out);
+                        }
+                    }
+                }
+                HirStmtKind::Assign { target, value, .. } => {
+                    collect_default_omitted_edges(hir, local_types, target, out);
+                    collect_default_omitted_edges(hir, local_types, value, out);
+                }
+                HirStmtKind::Expr { expr, .. } => {
+                    collect_default_omitted_edges(hir, local_types, expr, out);
+                }
+                HirStmtKind::Item => {}
+            }
+        }
+        if let Some(t) = &block.tail {
+            collect_default_omitted_edges(hir, local_types, t, out);
+        }
+    };
+    match &expr.kind {
+        HirExprKind::Call { callee, args, .. } => {
+            collect_default_omitted_edges(hir, local_types, callee, out);
+            for a in args {
+                collect_default_omitted_edges(hir, local_types, &a.value, out);
+            }
+            if let HirExprKind::Path { res: Resolution::Def(did), .. } = &callee.kind {
+                record_call(*did, false, args, expr.span, out);
+            }
+        }
+        HirExprKind::MethodCall { base, method, args, .. } => {
+            collect_default_omitted_edges(hir, local_types, base, out);
+            for a in args {
+                collect_default_omitted_edges(hir, local_types, &a.value, out);
+            }
+            let target = match &base.kind {
+                HirExprKind::Path { res: Resolution::Def(did), .. } => Some((*did, false)),
+                HirExprKind::Path { res: Resolution::Local(lid), .. } => match local_types.get(lid) {
+                    Some(Ty::Named(did, _)) => Some((*did, true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((owner, skip_self)) = target {
+                if let Some(&mid) = hir
+                    .inherent_methods
+                    .get(&(owner, method.clone()))
+                    .or_else(|| hir.trait_impl_methods.get(&(owner, method.clone())).map(|(_, f)| f))
+                {
+                    record_call(mid, skip_self, args, expr.span, out);
+                }
+            }
+        }
+        HirExprKind::Unary { expr: e, .. }
+        | HirExprKind::Try(e)
+        | HirExprKind::Field { base: e, .. }
+        | HirExprKind::TypeApply { expr: e, .. }
+        | HirExprKind::Closure { body: e, .. }
+        | HirExprKind::Return(Some(e))
+        | HirExprKind::Break(Some(e)) => collect_default_omitted_edges(hir, local_types, e, out),
+        HirExprKind::Binary { lhs, rhs, .. }
+        | HirExprKind::Index { base: lhs, index: rhs }
+        | HirExprKind::ArrayRepeat { value: lhs, count: rhs, .. } => {
+            collect_default_omitted_edges(hir, local_types, lhs, out);
+            collect_default_omitted_edges(hir, local_types, rhs, out);
+        }
+        HirExprKind::Range { start, end, .. } => {
+            if let Some(s) = start { collect_default_omitted_edges(hir, local_types, s, out); }
+            if let Some(e) = end { collect_default_omitted_edges(hir, local_types, e, out); }
+        }
+        HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+            for e in es { collect_default_omitted_edges(hir, local_types, e, out); }
+        }
+        HirExprKind::MapLit(entries) => {
+            for (k, v) in entries {
+                collect_default_omitted_edges(hir, local_types, k, out);
+                collect_default_omitted_edges(hir, local_types, v, out);
+            }
+        }
+        HirExprKind::StructLit { fields, rest, .. } => {
+            for (_, e, _) in fields { collect_default_omitted_edges(hir, local_types, e, out); }
+            if let Some(r) = rest { collect_default_omitted_edges(hir, local_types, r, out); }
+        }
+        HirExprKind::Block(b) | HirExprKind::Loop(b) => walk_block(b, out),
+        HirExprKind::If { cond, then_branch, else_branch } => {
+            collect_default_omitted_edges(hir, local_types, cond, out);
+            walk_block(then_branch, out);
+            if let Some(eb) = else_branch { collect_default_omitted_edges(hir, local_types, eb, out); }
+        }
+        HirExprKind::While { cond, body } => {
+            collect_default_omitted_edges(hir, local_types, cond, out);
+            walk_block(body, out);
+        }
+        HirExprKind::For { iter, body, .. } => {
+            collect_default_omitted_edges(hir, local_types, iter, out);
+            walk_block(body, out);
+        }
+        HirExprKind::Match { scrutinee, arms } => {
+            collect_default_omitted_edges(hir, local_types, scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard { collect_default_omitted_edges(hir, local_types, g, out); }
+                collect_default_omitted_edges(hir, local_types, &a.body, out);
+            }
+        }
+        HirExprKind::Assert { cond, message } => {
+            collect_default_omitted_edges(hir, local_types, cond, out);
+            if let Some(m) = message { collect_default_omitted_edges(hir, local_types, m, out); }
+        }
+        HirExprKind::Provide { providers, body } => {
+            for p in providers { collect_default_omitted_edges(hir, local_types, p, out); }
+            walk_block(body, out);
+        }
+        _ => {}
     }
 }
 

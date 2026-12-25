@@ -568,17 +568,43 @@ fn compute_liveness(func: &Function) -> Liveness {
         live_after_stmt.push(after);
     }
 
+    let in_cycle: Vec<bool> = (0..n)
+        .map(|start| {
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = func.blocks[start]
+                .terminator
+                .successors()
+                .into_iter()
+                .map(|s| s.index())
+                .collect();
+            while let Some(cur) = stack.pop() {
+                if cur == start {
+                    return true;
+                }
+                if cur < n && !seen[cur] {
+                    seen[cur] = true;
+                    for next in func.blocks[cur].terminator.successors() {
+                        stack.push(next.index());
+                    }
+                }
+            }
+            false
+        })
+        .collect();
     let single_def: Vec<bool> = def_counts
         .iter()
         .zip(&mut_borrowed)
         .map(|(&defs, &borrowed)| defs == 1 && !borrowed)
         .collect();
     // Propagate constant values across plain copies, widening casts, and checked adds
-    // of single-definition temporaries so constant slice bounds stay exact on 32/64-bit targets.
+    // of acyclic single-definition temporaries so constant slice bounds stay exact on 32/64-bit targets.
     let mut propagated = true;
     while propagated {
         propagated = false;
-        for block in &func.blocks {
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if in_cycle[bi] {
+                continue;
+            }
             for stmt in &block.stmts {
                 let Statement::Assign { place, rvalue, .. } = stmt else {
                     continue;
@@ -896,6 +922,22 @@ fn can_hold_borrow(module: &Module, ty: &Type, seen: &mut BTreeSet<(bool, usize)
     }
 }
 
+fn invalidate_bound_local(state: &mut FlowState, local: LocalId) {
+    let target = BoundVal::Local(local);
+    for loans in state.borrows.values_mut() {
+        for loan in loans {
+            if let Some(ref mut range) = loan.range {
+                if range.start == Some(target) {
+                    range.start = None;
+                }
+                if range.end == Some(target) {
+                    range.end = None;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_stmt(
     module: &Module,
@@ -1142,6 +1184,8 @@ fn check_stmt(
                 }
                 // Ending previous borrow held by `place.local`.
                 state.borrows.remove(&place.local);
+                // Reassigning a bound local widens any live borrow range that referenced its old value.
+                invalidate_bound_local(state, place.local);
                 // Reject writing to a plain local that is currently borrowed by another live ref.
                 check_write_exclusivity(func, place, state, *span, diags);
                 state.moves[l_idx] = MoveState::Init;
@@ -1242,6 +1286,7 @@ fn check_stmt(
             check_operand(module, func, handle, state, *span, diags);
             if let Some(d) = dst {
                 if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
                     state.moves[d.local.index()] = MoveState::Init;
                 }
             }
@@ -1339,6 +1384,7 @@ fn check_stmt(
             check_call_arg_aliasing(func, args, state, *span, diags);
             if let Some(d) = dst {
                 if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
                     state.moves[d.local.index()] = MoveState::Init;
                 }
             }
@@ -1346,12 +1392,14 @@ fn check_stmt(
         Statement::Drop { place, span } => {
             if place.is_plain_local() {
                 check_write_exclusivity(func, place, state, *span, diags);
+                invalidate_bound_local(state, place.local);
                 state.moves[place.local.index()] = MoveState::Moved;
                 state.borrows.remove(&place.local);
                 state.heap_allocs.remove(&place.local);
             }
         }
         Statement::StorageLive { local, .. } => {
+            invalidate_bound_local(state, *local);
             state.moves[local.index()] = MoveState::Uninit;
             state.borrows.remove(local);
             state.heap_allocs.remove(local);
@@ -1365,6 +1413,7 @@ fn check_stmt(
                     p.before_stmt.insert((b, si), (Place::local(*local), None));
                 }
             }
+            invalidate_bound_local(state, *local);
             state.moves[l_idx] = MoveState::Uninit;
             state.borrows.remove(local);
             state.heap_allocs.remove(local);
@@ -1416,6 +1465,7 @@ fn check_terminator(
                         }
                     }
                     state.borrows.remove(&d.local);
+                    invalidate_bound_local(state, d.local);
                     state.moves[l_idx] = MoveState::Init;
                 }
             }

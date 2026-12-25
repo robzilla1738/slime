@@ -287,6 +287,7 @@ struct MirLowerCtx<'a> {
     specializations: HashMap<callbacks::Specialization, FuncId>,
     specialization_time: std::time::Duration,
     type_args: Vec<Ty>,
+    active_defaults: Vec<(DefId, usize)>,
     diagnostics: Vec<Diagnostic>,
     synth_counter: u32,
 }
@@ -319,6 +320,7 @@ impl<'a> MirLowerCtx<'a> {
             specializations: HashMap::new(),
             specialization_time: std::time::Duration::ZERO,
             type_args: Vec::new(),
+            active_defaults: Vec::new(),
             diagnostics: Vec::new(),
             synth_counter: 0,
         }
@@ -2906,6 +2908,12 @@ impl<'a> MirLowerCtx<'a> {
         );
         let mut values = Vec::with_capacity(args.len() + captures.len());
         for (i, a) in args.iter().enumerate() {
+            if a.label.is_some() {
+                return self.unsupported_value(
+                    Self::mir_span(a.span),
+                    "function-value calls do not accept named argument labels",
+                );
+            }
             let expected_pty = self.module.functions[fid.index()]
                 .locals
                 .get(i)
@@ -3147,10 +3155,25 @@ impl<'a> MirLowerCtx<'a> {
                 let expected_pty = fid
                     .and_then(|id| self.module.functions[id.index()].locals.get(i))
                     .map(|l| l.ty.clone());
+                let key = (hfn.def_id, i);
+                if self.active_defaults.contains(&key) {
+                    let src = SrcSpan::new(
+                        slime_diagnostics::FileId(def_expr.span.file.0),
+                        def_expr.span.start,
+                        def_expr.span.end,
+                    );
+                    self.diagnostics.push(
+                        Diagnostic::error("cyclic default argument expansion")
+                            .with_code("E0301")
+                            .with_primary(src, "default argument calls itself through an omitted parameter"),
+                    );
+                    return Operand::Const(ConstValue::Unit);
+                }
                 let outer_type_args = callee_type_args
                     .as_ref()
                     .map(|args| std::mem::replace(&mut self.type_args, args.clone()));
                 let mut def_windows = HashMap::new();
+                self.active_defaults.push(key);
                 let (def_ty, def_op, slice_spec) = self.lower_call_operand(
                     bc,
                     def_expr,
@@ -3160,6 +3183,7 @@ impl<'a> MirLowerCtx<'a> {
                     &mut def_windows,
                     span,
                 );
+                self.active_defaults.pop();
                 if let Some(outer) = outer_type_args {
                     self.type_args = outer;
                 }
