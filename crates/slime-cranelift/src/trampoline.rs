@@ -19,6 +19,7 @@
 //! | 10 | `allocation_probe` (unit tests only) | Forward the global allocator to `System` | Identical layouts and pointers, nonallocating thread-local counter | Unit test binary | Deallocation forwarded to `System` | `warmed_callback_keeps_host_storage_across_edits` |
 //! | 11 | `JitContext.edit_words` / `DispatchTable::{bind, edit_words}` | Raw pointer to immutable per-slot scalar literal words | `DispatchTable::edits` owns `Arc<Edit>` pinning `edit.words: Box<[u64]>` for the entire `CodeEpoch` lifetime; entries are never rebound after publication, and JIT code loads `edit_words[func_id]` only for functions compiled with `edit_words > 0`. | `CodeEpoch` (`Arc`) | Dropped with `DispatchTable` after last `Arc<CodeEpoch>` drains. | `live_inputs` |
 //! | 12 | `call_dispatch` shadow call-boundary registration | Passes `args.as_ptr()` and `ret_buf.as_mut_ptr()` as `usize` into `ShadowVerifier` | Registered only for the duration of `func(ctx_ptr, args_ptr, ret_ptr)` and popped before returning; no `&mut JitHostState` held across JIT entry. | `trampoline.rs` | Popped unconditionally on return from `func`. | `jit_verify` |
+//! | 13 | `read_trap_capture` / `JitContext.frame_stack_ptr` | Reads `host.frame_stack[0..depth]` via `slice::from_raw_parts` | `frame_stack_ptr` points to `host.frame_stack` with `frame_stack_len` initialized slots for the entire `with_scoped_host` call; no `&mut` borrow overlaps `read_trap_capture`. | `trampoline.rs` | `host.frame_stack` owned by `JitHostState`. | `trap_diagnostics` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -26,7 +27,7 @@ use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cranelift_jit::JITModule;
-use slime_mir::{FuncId, Span, TrapCode};
+use slime_mir::{FuncId, Span, TrapCode, TrapOperandKind};
 use slime_vm::CapabilityProvider;
 
 use crate::runtime::JitHostState;
@@ -111,8 +112,38 @@ pub const CTX_TRAP_SPAN_END_OFF: i32 = 24;
 pub const CTX_TRAP_CODE_OFF: i32 = 28;
 /// Byte offset of `call_depth` within [`JitContext`].
 pub const CTX_CALL_DEPTH_OFF: i32 = 32;
+/// Per-frame call-chain entry written by compiled Cranelift prologues and calls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrapFrameSlot {
+    pub(crate) func_id: u32,
+    pub(crate) call_file: u32,
+    pub(crate) call_start: u32,
+    pub(crate) call_end: u32,
+}
+
+/// Captured trap metadata read from [`JitContext`] after a non-zero return.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrapCapture {
+    pub(crate) span: Span,
+    pub(crate) operand_kind: TrapOperandKind,
+    pub(crate) val0: u64,
+    pub(crate) val1: u64,
+    pub(crate) stack: Vec<(FuncId, Span)>,
+}
+
 /// Byte offset of `max_call_depth` within [`JitContext`].
 pub const CTX_MAX_CALL_DEPTH_OFF: i32 = 36;
+/// Byte offset of `trap_operand_kind` within [`JitContext`].
+pub const CTX_TRAP_OPERAND_KIND_OFF: i32 = std::mem::offset_of!(JitContext, trap_operand_kind) as i32;
+/// Byte offset of `trap_val0` within [`JitContext`].
+pub const CTX_TRAP_VAL0_OFF: i32 = std::mem::offset_of!(JitContext, trap_val0) as i32;
+/// Byte offset of `trap_val1` within [`JitContext`].
+pub const CTX_TRAP_VAL1_OFF: i32 = std::mem::offset_of!(JitContext, trap_val1) as i32;
+/// Byte offset of `frame_stack_ptr` within [`JitContext`].
+pub const CTX_FRAME_STACK_PTR_OFF: i32 = std::mem::offset_of!(JitContext, frame_stack_ptr) as i32;
+/// Byte offset of `frame_stack_len` within [`JitContext`].
+pub const CTX_FRAME_STACK_LEN_OFF: i32 = std::mem::offset_of!(JitContext, frame_stack_len) as i32;
 
 /// Uniform compiled JIT entry-point signature.
 ///
@@ -148,6 +179,16 @@ pub struct JitContext {
     host_ptr: *mut JitHostState,
     /// Read-only scalar inputs retained alongside this epoch's dispatch slots.
     edit_words: *const usize,
+    /// `TrapOperandKind` discriminant recorded at the active inline trap site.
+    pub trap_operand_kind: u32,
+    /// First raw operand word recorded at the active inline trap site.
+    pub trap_val0: u64,
+    /// Second raw operand word recorded at the active inline trap site.
+    pub trap_val1: u64,
+    /// Host-owned call-frame ring used to reconstruct exact call chains on trap.
+    pub(crate) frame_stack_ptr: *mut TrapFrameSlot,
+    /// Capacity (in slots) of `frame_stack_ptr`.
+    pub frame_stack_len: u32,
 }
 
 pub(crate) const CTX_EDIT_WORDS_OFF: i32 = std::mem::offset_of!(JitContext, edit_words) as i32;
@@ -287,6 +328,13 @@ pub(crate) fn with_scoped_host<R>(
     max_call_depth: u32,
     f: impl FnOnce(*mut JitContext) -> R,
 ) -> R {
+    let needed = max_call_depth as usize;
+    if host.frame_stack.len() < needed {
+        host.frame_stack.resize(needed, TrapFrameSlot::default());
+    }
+    let frame_stack_ptr = host.frame_stack.as_mut_ptr();
+    let frame_stack_len = host.frame_stack.len() as u32;
+    let host_ptr = ptr::from_mut(host);
     let mut ctx = JitContext {
         dispatch_table: dispatch.as_ptr(),
         dispatch_len: dispatch.len() as u64,
@@ -296,8 +344,13 @@ pub(crate) fn with_scoped_host<R>(
         trap_code: 0,
         call_depth: 0,
         max_call_depth,
-        host_ptr: ptr::from_mut(host),
+        host_ptr,
         edit_words: dispatch.edit_words.as_ptr(),
+        trap_operand_kind: 0,
+        trap_val0: 0,
+        trap_val1: 0,
+        frame_stack_ptr,
+        frame_stack_len,
     };
     f(ptr::from_mut(&mut ctx))
 }
@@ -395,18 +448,56 @@ pub(crate) fn call_dispatch(
     status
 }
 
-/// Reads the last recorded trap span from `ctx_ptr`.
-pub(crate) fn read_trap_span(ctx_ptr: *mut JitContext) -> Span {
+/// Reads trap span, operand values, and live call chain from `ctx_ptr`.
+/// Must be called strictly inside `with_scoped_host`.
+pub(crate) fn read_trap_capture(ctx_ptr: *mut JitContext) -> TrapCapture {
     if ctx_ptr.is_null() {
-        return Span::synthetic();
+        return TrapCapture::default();
     }
-    // SAFETY: `ctx_ptr` is valid for the duration of `with_scoped_host`.
-    unsafe {
-        Span::new(
-            (*ctx_ptr).trap_span_file,
-            (*ctx_ptr).trap_span_start,
-            (*ctx_ptr).trap_span_end,
+    // SAFETY: `ctx_ptr` is valid inside `with_scoped_host`, and `frame_stack_ptr`
+    // points into `host.frame_stack` which outlives the JIT invocation.
+    let (span, kind, val0, val1, depth, stack_ptr, stack_len) = unsafe {
+        let c = &*ctx_ptr;
+        (
+            Span::new(c.trap_span_file, c.trap_span_start, c.trap_span_end),
+            TrapOperandKind::from_u32(c.trap_operand_kind).unwrap_or(TrapOperandKind::None),
+            c.trap_val0,
+            c.trap_val1,
+            c.call_depth as usize,
+            c.frame_stack_ptr,
+            c.frame_stack_len as usize,
         )
+    };
+    let count = if stack_ptr.is_null() {
+        0
+    } else {
+        depth.min(stack_len)
+    };
+    let mut stack = Vec::with_capacity(count);
+    if count > 0 {
+        // SAFETY: `stack_ptr` points to `stack_len >= count` initialized `TrapFrameSlot`s
+        // inside `host.frame_stack`, and no mutable reference is active here.
+        let slots = unsafe { slice::from_raw_parts(stack_ptr, count) };
+        for i in (0..count).rev() {
+            let call_span = if i + 1 < count {
+                let frame = slots[i];
+                if frame.call_file == u32::MAX {
+                    Span::synthetic()
+                } else {
+                    Span::new(frame.call_file, frame.call_start, frame.call_end)
+                }
+            } else {
+                span
+            };
+            stack.push((FuncId(slots[i].func_id), call_span));
+        }
+    }
+    TrapCapture {
+        span,
+        operand_kind: kind,
+        val0,
+        val1,
+        stack,
     }
 }
 

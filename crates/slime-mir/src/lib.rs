@@ -10,6 +10,7 @@ pub mod release;
 pub mod semantics;
 pub mod shake;
 pub mod span;
+pub mod trap;
 pub mod types;
 pub mod verify;
 
@@ -29,6 +30,12 @@ pub use semantics::{
 };
 pub use shake::{tree_shake, ShakeStats};
 pub use span::{DiagSeverity, MirDiagnostic, Span};
+pub use trap::{
+    clean_expr_label, default_trap_message, format_trap_detail, format_trap_float,
+    format_trap_report, is_internal_temp_name, pack_pair_u32, refinement_operand_for_assert,
+    TrapFrame, TrapFuncEntry, TrapOperandKind, TrapSiteEntry, TrapSiteId, TrapTable,
+    TRAP_SITE_NONE,
+};
 pub use types::{
     align_up, BlockId, BuildProfile, CapabilitySet, ElemTypeId, EnumDef, EnumId, FieldDef,
     FieldLayout, FuncId, FuncSig, FuncSigId, GlobalId, GpuParamAttr, GpuStage, LayoutRule, LocalId,

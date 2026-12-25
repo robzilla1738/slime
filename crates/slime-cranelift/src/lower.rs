@@ -17,7 +17,7 @@ use cranelift_module::{DataDescription, FuncId as ClFuncId, Linkage, Module as C
 use slime_mir::{
     align_up, compute_struct_layout, AggregateKind, BinOp, CastKind, ConstValue, Function,
     LayoutRule, LocalId, Module, Operand, Place, Projection, Rvalue, Span, Statement, Terminator,
-    TrapCode, Type, UnOp,
+    TrapCode, TrapOperandKind, Type, UnOp,
 };
 
 use crate::layout::{
@@ -27,8 +27,10 @@ use crate::layout::{
 };
 use crate::shadow::{AccessMode, SlotAction};
 use crate::trampoline::{
-    CTX_CALL_DEPTH_OFF, CTX_DISPATCH_LEN_OFF, CTX_DISPATCH_TABLE_OFF, CTX_MAX_CALL_DEPTH_OFF,
-    CTX_TRAP_CODE_OFF, CTX_TRAP_SPAN_END_OFF, CTX_TRAP_SPAN_FILE_OFF, CTX_TRAP_SPAN_START_OFF,
+    CTX_CALL_DEPTH_OFF, CTX_DISPATCH_LEN_OFF, CTX_DISPATCH_TABLE_OFF, CTX_FRAME_STACK_LEN_OFF,
+    CTX_FRAME_STACK_PTR_OFF, CTX_MAX_CALL_DEPTH_OFF, CTX_TRAP_CODE_OFF, CTX_TRAP_OPERAND_KIND_OFF,
+    CTX_TRAP_SPAN_END_OFF, CTX_TRAP_SPAN_FILE_OFF, CTX_TRAP_SPAN_START_OFF, CTX_TRAP_VAL0_OFF,
+    CTX_TRAP_VAL1_OFF,
 };
 
 #[path = "imports.rs"]
@@ -212,15 +214,37 @@ pub(crate) fn compile_body(
     let f = builder.ins().iconst(types::I32, mir_func.span.file as i64);
     let s = builder.ins().iconst(types::I32, mir_func.span.start as i64);
     let e = builder.ins().iconst(types::I32, mir_func.span.end as i64);
+    let k = builder.ins().iconst(types::I32, TrapOperandKind::CallDepth as i64);
+    let d0 = builder.ins().uextend(types::I64, saved_depth);
+    let d1 = builder.ins().uextend(types::I64, max_depth);
     builder.ins().store(MemFlagsData::new(), f, ctx_ptr, CTX_TRAP_SPAN_FILE_OFF);
     builder.ins().store(MemFlagsData::new(), s, ctx_ptr, CTX_TRAP_SPAN_START_OFF);
     builder.ins().store(MemFlagsData::new(), e, ctx_ptr, CTX_TRAP_SPAN_END_OFF);
+    builder.ins().store(MemFlagsData::new(), k, ctx_ptr, CTX_TRAP_OPERAND_KIND_OFF);
+    builder.ins().store(MemFlagsData::new(), d0, ctx_ptr, CTX_TRAP_VAL0_OFF);
+    builder.ins().store(MemFlagsData::new(), d1, ctx_ptr, CTX_TRAP_VAL1_OFF);
     builder.ins().store(MemFlagsData::new(), oom_code, ctx_ptr, CTX_TRAP_CODE_OFF);
     builder.ins().return_(&[oom_code]);
 
     builder.switch_to_block(prologue_blk);
     let next_depth = builder.ins().iadd_imm_s(saved_depth, 1);
     builder.ins().store(MemFlagsData::new(), next_depth, ctx_ptr, CTX_CALL_DEPTH_OFF);
+    let fs_len = builder.ins().load(types::I32, MemFlagsData::new(), ctx_ptr, CTX_FRAME_STACK_LEN_OFF);
+    let fs_ok = builder.ins().icmp(IntCC::UnsignedLessThan, saved_depth, fs_len);
+    let fs_write = builder.create_block();
+    let fs_done = builder.create_block();
+    builder.ins().brif(fs_ok, fs_write, &[], fs_done, &[]);
+    builder.switch_to_block(fs_write);
+    let fs_ptr = builder.ins().load(ptr_ty, MemFlagsData::new(), ctx_ptr, CTX_FRAME_STACK_PTR_OFF);
+    let slot_idx64 = builder.ins().uextend(types::I64, saved_depth);
+    let slot_off = builder.ins().imul_imm_s(slot_idx64, 16);
+    let slot_addr = builder.ins().iadd(fs_ptr, slot_off);
+    let fid_val = builder.ins().iconst(types::I32, i64::from(mir_func.id.0));
+    let no_file = builder.ins().iconst(types::I32, i64::from(u32::MAX));
+    builder.ins().store(MemFlagsData::new(), fid_val, slot_addr, 0);
+    builder.ins().store(MemFlagsData::new(), no_file, slot_addr, 4);
+    builder.ins().jump(fs_done, &[]);
+    builder.switch_to_block(fs_done);
 
     // Live-edit literals are read-only operands backed by this epoch, never
     // stack destinations. Their layout is fixed by the normalized function.
@@ -319,8 +343,8 @@ pub(crate) fn compile_body(
             let _ = lowerer.runtime_call(Helper::ShadowSetBlock, &[lowerer.ctx_ptr, bid_v])?;
         }
         let mut terminated = false;
-        for stmt in &bb.stmts {
-            if lowerer.lower_stmt(stmt)? {
+        for (si, stmt) in bb.stmts.iter().enumerate() {
+            if lowerer.lower_stmt(bb, si, stmt)? {
                 terminated = true;
                 break;
             }
@@ -571,9 +595,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     fn emit_return_code(&mut self, code: ClValue) -> Result<(), String> {
+        let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, code, 0);
+        let cur_depth = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlagsData::new(), self.ctx_ptr, CTX_CALL_DEPTH_OFF);
+        let restore_depth = self.builder.ins().select(is_ok, self.saved_depth, cur_depth);
         self.builder
             .ins()
-            .store(MemFlagsData::new(), self.saved_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
+            .store(MemFlagsData::new(), restore_depth, self.ctx_ptr, CTX_CALL_DEPTH_OFF);
         let ret_code = if self.verify_memory {
             let call = self.runtime_call(Helper::ShadowFramePop, &[self.ctx_ptr])?;
             let pop_status = self.builder.inst_results(call)[0];
@@ -587,25 +617,69 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     fn emit_trap_now(&mut self, code: TrapCode, span: Span) -> Result<(), String> {
+        let z = self.builder.ins().iconst(types::I64, 0);
+        self.emit_trap_now_ops(code, TrapOperandKind::None, z, z, span)
+    }
+
+    fn emit_trap_now_ops(
+        &mut self,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        val0: ClValue,
+        val1: ClValue,
+        span: Span,
+    ) -> Result<(), String> {
         let c = self.builder.ins().iconst(types::I32, code as i64);
         let f = self.builder.ins().iconst(types::I32, span.file as i64);
         let s = self.builder.ins().iconst(types::I32, span.start as i64);
         let e = self.builder.ins().iconst(types::I32, span.end as i64);
+        let k = self.builder.ins().iconst(types::I32, kind as i64);
         self.builder.ins().store(MemFlagsData::new(), f, self.ctx_ptr, CTX_TRAP_SPAN_FILE_OFF);
         self.builder.ins().store(MemFlagsData::new(), s, self.ctx_ptr, CTX_TRAP_SPAN_START_OFF);
         self.builder.ins().store(MemFlagsData::new(), e, self.ctx_ptr, CTX_TRAP_SPAN_END_OFF);
+        self.builder.ins().store(MemFlagsData::new(), k, self.ctx_ptr, CTX_TRAP_OPERAND_KIND_OFF);
+        self.builder.ins().store(MemFlagsData::new(), val0, self.ctx_ptr, CTX_TRAP_VAL0_OFF);
+        self.builder.ins().store(MemFlagsData::new(), val1, self.ctx_ptr, CTX_TRAP_VAL1_OFF);
         self.builder.ins().store(MemFlagsData::new(), c, self.ctx_ptr, CTX_TRAP_CODE_OFF);
         self.emit_return_code(c)
     }
 
     fn emit_trap_if(&mut self, cond: ClValue, code: TrapCode, span: Span) -> Result<(), String> {
+        let z = self.builder.ins().iconst(types::I64, 0);
+        self.emit_trap_if_ops(cond, code, TrapOperandKind::None, z, z, span)
+    }
+
+    fn emit_trap_if_ops(
+        &mut self,
+        cond: ClValue,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        val0: ClValue,
+        val1: ClValue,
+        span: Span,
+    ) -> Result<(), String> {
         let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
         self.builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
         self.builder.switch_to_block(trap_blk);
-        self.emit_trap_now(code, span)?;
+        self.emit_trap_now_ops(code, kind, val0, val1, span)?;
         self.builder.switch_to_block(ok_blk);
         Ok(())
+    }
+
+    fn value_as_u64(&mut self, v: ClValue, signed: bool) -> ClValue {
+        let ty = self.builder.func.dfg.value_type(v);
+        match ty {
+            types::I64 => v,
+            types::I32 if signed => self.builder.ins().sextend(types::I64, v),
+            types::I32 => self.builder.ins().uextend(types::I64, v),
+            types::F32 => {
+                let bits32 = self.builder.ins().bitcast(types::I32, MemFlagsData::new(), v);
+                self.builder.ins().uextend(types::I64, bits32)
+            }
+            types::F64 => self.builder.ins().bitcast(types::I64, MemFlagsData::new(), v),
+            _ => self.builder.ins().uextend(types::I64, v),
+        }
     }
 
     fn emit_check_status(&mut self, status: ClValue, span: Span) -> Result<(), String> {
@@ -684,7 +758,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     self.emit_shadow_check(addr, 4, 4, AccessMode::ReadInit)?;
                     let tag = self.builder.ins().load(types::I32, MemFlagsData::new(), addr, 0);
                     let bad = self.builder.ins().icmp_imm_s(IntCC::NotEqual, tag, *v as i64);
-                    self.emit_trap_if(bad, TrapCode::InvalidEnumTag, span)?;
+                    let tag64 = self.builder.ins().uextend(types::I64, tag);
+                    let exp64 = self.builder.ins().iconst(types::I64, *v as i64);
+                    self.emit_trap_if_ops(bad, TrapCode::InvalidEnumTag, TrapOperandKind::InvalidEnumTag, tag64, exp64, span)?;
                     let _ = eid;
                     active_variant = Some(*v);
                 }
@@ -738,7 +814,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     match cur_ty.clone() {
                         Type::Array(elem, len) => {
                             let oob = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, idx_val, len as i64);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
+                            let len_v = self.builder.ins().iconst(types::I64, len as i64);
+                            self.emit_trap_if_ops(oob, TrapCode::OutOfBounds, TrapOperandKind::Bounds, idx_val, len_v, span)?;
                             let stride = array_elem_stride(self.module, &elem).ok_or("array stride")?;
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
                             addr = self.builder.ins().iadd(addr, byte_off);
@@ -747,7 +824,7 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Slice { elem, .. } => {
                             let (base, len, stride) = self.validate_slice(addr, &elem, span)?;
                             let oob = self.builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, len);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
+                            self.emit_trap_if_ops(oob, TrapCode::OutOfBounds, TrapOperandKind::Bounds, idx_val, len, span)?;
                             // The complete byte range was checked before computing the offset.
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, stride as i64);
                             addr = self.builder.ins().iadd(base, byte_off);
@@ -756,7 +833,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                         Type::Vec2 | Type::Vec3 | Type::Vec4 | Type::Mat4 => {
                             let len = vec_or_mat_len(&cur_ty);
                             let oob = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, idx_val, len as i64);
-                            self.emit_trap_if(oob, TrapCode::OutOfBounds, span)?;
+                            let len_v = self.builder.ins().iconst(types::I64, len as i64);
+                            self.emit_trap_if_ops(oob, TrapCode::OutOfBounds, TrapOperandKind::Bounds, idx_val, len_v, span)?;
                             let byte_off = self.builder.ins().imul_imm_s(idx_val, 4);
                             addr = self.builder.ins().iadd(addr, byte_off);
                             cur_ty = Type::F32;
@@ -813,7 +891,8 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let bits = self.builder.ins().band(base, mask);
                 let misaligned = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bits, 0);
                 let invalid = self.builder.ins().band(nonempty, misaligned);
-                self.emit_trap_if(invalid, TrapCode::Alignment, span)?;
+                let al64 = self.builder.ins().iconst(types::I64, i64::from(align));
+                self.emit_trap_if_ops(invalid, TrapCode::Alignment, TrapOperandKind::Alignment, base, al64, span)?;
             }
         }
         Ok((base, len, stride))
@@ -1132,7 +1211,12 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
     }
 
     /// Lowers a statement; returns `true` if execution definitely trapped/terminated early.
-    fn lower_stmt(&mut self, stmt: &Statement) -> Result<bool, String> {
+    fn lower_stmt(
+        &mut self,
+        block: &slime_mir::BasicBlock,
+        stmt_idx: usize,
+        stmt: &Statement,
+    ) -> Result<bool, String> {
         match stmt {
             Statement::Nop { .. } => Ok(false),
             Statement::StorageLive { local, span } => {
@@ -1167,6 +1251,26 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.current_span = *span;
                 let (c, _) = self.eval_operand_scalar(cond, *span)?;
                 let is_false = self.builder.ins().icmp_imm_s(IntCC::Equal, c, 0);
+                if *code == TrapCode::InvalidRefinement {
+                    if let Some((op, ty)) =
+                        slime_mir::refinement_operand_for_assert(self.func, block, stmt_idx, cond)
+                    {
+                        let (rv, _) = self.eval_operand_scalar(&op, *span)?;
+                        let (kind, signed) = match ty {
+                            Type::I32 | Type::I64 => (TrapOperandKind::RefinementI64, true),
+                            Type::U32 | Type::U64 => (TrapOperandKind::RefinementU64, false),
+                            Type::F32 => (TrapOperandKind::RefinementF32, false),
+                            Type::F64 => (TrapOperandKind::RefinementF64, false),
+                            _ => (TrapOperandKind::None, false),
+                        };
+                        if kind != TrapOperandKind::None {
+                            let v0 = self.value_as_u64(rv, signed);
+                            let zero = self.builder.ins().iconst(types::I64, 0);
+                            self.emit_trap_if_ops(is_false, *code, kind, v0, zero, *span)?;
+                            return Ok(false);
+                        }
+                    }
+                }
                 self.emit_trap_if(is_false, *code, *span)?;
                 Ok(false)
             }
@@ -1699,6 +1803,25 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let is_null = self.builder.ins().icmp_imm_s(IntCC::Equal, code_ptr, 0);
                 self.emit_trap_if(is_null, TrapCode::Panic, *span)?;
 
+                let fs_len = self.builder.ins().load(types::I32, MemFlagsData::new(), self.ctx_ptr, CTX_FRAME_STACK_LEN_OFF);
+                let fs_ok = self.builder.ins().icmp(IntCC::UnsignedLessThan, self.saved_depth, fs_len);
+                let fs_write = self.builder.create_block();
+                let fs_done = self.builder.create_block();
+                self.builder.ins().brif(fs_ok, fs_write, &[], fs_done, &[]);
+                self.builder.switch_to_block(fs_write);
+                let fs_ptr = self.builder.ins().load(self.ptr_ty, MemFlagsData::new(), self.ctx_ptr, CTX_FRAME_STACK_PTR_OFF);
+                let slot_idx64 = self.builder.ins().uextend(types::I64, self.saved_depth);
+                let slot_off = self.builder.ins().imul_imm_s(slot_idx64, 16);
+                let slot_addr = self.builder.ins().iadd(fs_ptr, slot_off);
+                let cf = self.builder.ins().iconst(types::I32, i64::from(span.file));
+                let cs = self.builder.ins().iconst(types::I32, i64::from(span.start));
+                let ce = self.builder.ins().iconst(types::I32, i64::from(span.end));
+                self.builder.ins().store(MemFlagsData::new(), cf, slot_addr, 4);
+                self.builder.ins().store(MemFlagsData::new(), cs, slot_addr, 8);
+                self.builder.ins().store(MemFlagsData::new(), ce, slot_addr, 12);
+                self.builder.ins().jump(fs_done, &[]);
+                self.builder.switch_to_block(fs_done);
+
                 let call = self.builder.ins().call_indirect(
                     self.indirect_sig_ref,
                     code_ptr,
@@ -1846,9 +1969,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let (lo, _) = self.eval_operand_scalar(start, span)?;
                 let (hi, _) = self.eval_operand_scalar(end, span)?;
                 let reversed = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, lo, hi);
+                self.emit_trap_if_ops(reversed, TrapCode::OutOfBounds, TrapOperandKind::SliceRange, lo, hi, span)?;
                 let past_end = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, hi, len);
-                let invalid = self.builder.ins().bor(reversed, past_end);
-                self.emit_trap_if(invalid, TrapCode::OutOfBounds, span)?;
+                self.emit_trap_if_ops(past_end, TrapCode::OutOfBounds, TrapOperandKind::Bounds, hi, len, span)?;
                 let offset = self.builder.ins().imul_imm_s(lo, i64::from(stride));
                 let ptr = self.builder.ins().iadd(base, offset);
                 let count = self.builder.ins().isub(hi, lo);
@@ -2525,7 +2648,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().uadd_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
+                let kind = match ty {
+                    Type::I32 => TrapOperandKind::AddI32,
+                    Type::I64 => TrapOperandKind::AddI64,
+                    Type::U32 => TrapOperandKind::AddU32,
+                    _ => TrapOperandKind::AddU64,
+                };
+                let l64 = self.value_as_u64(l, is_signed);
+                let r64 = self.value_as_u64(r, is_signed);
+                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedSub => {
@@ -2534,7 +2665,15 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().usub_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
+                let kind = match ty {
+                    Type::I32 => TrapOperandKind::SubI32,
+                    Type::I64 => TrapOperandKind::SubI64,
+                    Type::U32 => TrapOperandKind::SubU32,
+                    _ => TrapOperandKind::SubU64,
+                };
+                let l64 = self.value_as_u64(l, is_signed);
+                let r64 = self.value_as_u64(r, is_signed);
+                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedMul => {
@@ -2543,12 +2682,33 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 } else {
                     self.builder.ins().umul_overflow(l, r)
                 };
-                self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
+                let kind = match ty {
+                    Type::I32 => TrapOperandKind::MulI32,
+                    Type::I64 => TrapOperandKind::MulI64,
+                    Type::U32 => TrapOperandKind::MulU32,
+                    _ => TrapOperandKind::MulU64,
+                };
+                let l64 = self.value_as_u64(l, is_signed);
+                let r64 = self.value_as_u64(r, is_signed);
+                self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, kind, l64, r64, span)?;
                 (res, ty.clone())
             }
             BinOp::CheckedDiv | BinOp::CheckedRem => {
+                let l64 = self.value_as_u64(l, is_signed);
+                let r64 = self.value_as_u64(r, is_signed);
+                let z = self.builder.ins().iconst(types::I64, 0);
                 let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, r, 0);
-                self.emit_trap_if(is_zero, TrapCode::DivideByZero, span)?;
+                let zkind = match (op, ty) {
+                    (BinOp::CheckedDiv, Type::I32) => TrapOperandKind::DivByZeroI32,
+                    (BinOp::CheckedDiv, Type::I64) => TrapOperandKind::DivByZeroI64,
+                    (BinOp::CheckedDiv, Type::U32) => TrapOperandKind::DivByZeroU32,
+                    (BinOp::CheckedDiv, _) => TrapOperandKind::DivByZeroU64,
+                    (BinOp::CheckedRem, Type::I32) => TrapOperandKind::RemByZeroI32,
+                    (BinOp::CheckedRem, Type::I64) => TrapOperandKind::RemByZeroI64,
+                    (BinOp::CheckedRem, Type::U32) => TrapOperandKind::RemByZeroU32,
+                    _ => TrapOperandKind::RemByZeroU64,
+                };
+                self.emit_trap_if_ops(is_zero, TrapCode::DivideByZero, zkind, l64, z, span)?;
                 if is_signed {
                     let min_val = if *ty == Type::I32 {
                         i32::MIN as i64
@@ -2558,7 +2718,13 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, l, min_val);
                     let is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, r, -1);
                     let ovf = self.builder.ins().band(is_min, is_neg1);
-                    self.emit_trap_if(ovf, TrapCode::IntegerOverflow, span)?;
+                    let okind = match (op, ty) {
+                        (BinOp::CheckedDiv, Type::I32) => TrapOperandKind::DivOverflowI32,
+                        (BinOp::CheckedDiv, _) => TrapOperandKind::DivOverflowI64,
+                        (_, Type::I32) => TrapOperandKind::RemOverflowI32,
+                        _ => TrapOperandKind::RemOverflowI64,
+                    };
+                    self.emit_trap_if_ops(ovf, TrapCode::IntegerOverflow, okind, l64, r64, span)?;
                 }
                 let res = match (op, is_signed) {
                     (BinOp::CheckedDiv, true) => self.builder.ins().sdiv(l, r),
@@ -2621,7 +2787,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     .builder
                     .ins()
                     .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, r, width as i64);
-                self.emit_trap_if(oob, TrapCode::IntegerOverflow, span)?;
+                let kind = if op == BinOp::Shl {
+                    TrapOperandKind::ShlOverflow
+                } else {
+                    TrapOperandKind::ShrOverflow
+                };
+                let r64 = self.value_as_u64(r, false);
+                let w64 = self.builder.ins().iconst(types::I64, width as i64);
+                self.emit_trap_if_ops(oob, TrapCode::IntegerOverflow, kind, r64, w64, span)?;
                 let res = match (op, is_signed) {
                     (BinOp::Shl, _) => self.builder.ins().ishl(l, r),
                     (BinOp::Shr, true) => self.builder.ins().sshr(l, r),
@@ -2782,7 +2955,14 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                             i64::MIN
                         };
                         let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, v, min_val);
-                        self.emit_trap_if(is_min, TrapCode::IntegerOverflow, span)?;
+                        let kind = if ty == Type::I32 {
+                            TrapOperandKind::NegOverflowI32
+                        } else {
+                            TrapOperandKind::NegOverflowI64
+                        };
+                        let v64 = self.value_as_u64(v, true);
+                        let z = self.builder.ins().iconst(types::I64, 0);
+                        self.emit_trap_if_ops(is_min, TrapCode::IntegerOverflow, kind, v64, z, span)?;
                         self.builder.ins().ineg(v)
                     }
                     UnOp::WrapNeg => self.builder.ins().ineg(v),
@@ -2846,24 +3026,35 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let too_lo = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, i32::MIN as i64);
                 let too_hi = self.builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, v, i32::MAX as i64);
                 let bad = self.builder.ins().bor(too_lo, too_hi);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastI64, v, z, span)?;
                 self.builder.ins().ireduce(types::I32, v)
             }
             CastKind::I64ToI32Trunc => self.builder.ins().ireduce(types::I32, v),
             CastKind::U32ToU64 | CastKind::U32ToI64 => self.builder.ins().uextend(types::I64, v),
             CastKind::U64ToU32Checked => {
                 let too_hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, u32::MAX as i64);
-                self.emit_trap_if(too_hi, TrapCode::IntegerOverflow, span)?;
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(too_hi, TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v, z, span)?;
                 self.builder.ins().ireduce(types::I32, v)
             }
             CastKind::I32ToU32Checked | CastKind::I64ToU64Checked | CastKind::U64ToI64Checked => {
                 let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
-                self.emit_trap_if(neg, TrapCode::IntegerOverflow, span)?;
+                let kind = if kind == CastKind::U64ToI64Checked {
+                    TrapOperandKind::CastU64
+                } else {
+                    TrapOperandKind::CastI64
+                };
+                let v64 = self.value_as_u64(v, kind == TrapOperandKind::CastI64);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(neg, TrapCode::IntegerOverflow, kind, v64, z, span)?;
                 v
             }
             CastKind::U32ToI32Checked => {
                 let hi = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, v, i32::MAX as i64);
-                self.emit_trap_if(hi, TrapCode::IntegerOverflow, span)?;
+                let v64 = self.value_as_u64(v, false);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(hi, TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v64, z, span)?;
                 v
             }
             CastKind::I32ToU32Wrap | CastKind::U32ToI32Wrap => v,
@@ -2875,16 +3066,18 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
             CastKind::F32ToF64 => self.builder.ins().fpromote(types::F64, v),
             CastKind::F64ToF32 => self.builder.ins().fdemote(types::F32, v),
             CastKind::F32ToU32Checked | CastKind::F64ToU32Checked => {
-                let (lo, hi) = if kind == CastKind::F32ToU32Checked {
-                    (self.builder.ins().f32const(0.0f32), self.builder.ins().f32const(4294967296.0f32))
+                let (lo, hi, ckind) = if kind == CastKind::F32ToU32Checked {
+                    (self.builder.ins().f32const(0.0f32), self.builder.ins().f32const(4294967296.0f32), TrapOperandKind::CastF32)
                 } else {
-                    (self.builder.ins().f64const(0.0f64), self.builder.ins().f64const(4294967296.0f64))
+                    (self.builder.ins().f64const(0.0f64), self.builder.ins().f64const(4294967296.0f64), TrapOperandKind::CastF64)
                 };
                 let nonnegative = self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, v, lo);
                 let fits = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(nonnegative, fits);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
+                let v64 = self.value_as_u64(v, false);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, ckind, v64, z, span)?;
                 self.builder.ins().fcvt_to_uint(types::I32, v)
             }
             CastKind::F32ToI32Checked => {
@@ -2894,7 +3087,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let lt_hi = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(ge_lo, lt_hi);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
+                let v64 = self.value_as_u64(v, false);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastF32, v64, z, span)?;
                 self.builder.ins().fcvt_to_sint(types::I32, v)
             }
             CastKind::F64ToI64Checked => {
@@ -2904,7 +3099,9 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 let lt_hi = self.builder.ins().fcmp(FloatCC::LessThan, v, hi);
                 let in_range = self.builder.ins().band(ge_lo, lt_hi);
                 let bad = self.builder.ins().bxor_imm_s(in_range, 1);
-                self.emit_trap_if(bad, TrapCode::IntegerOverflow, span)?;
+                let v64 = self.value_as_u64(v, false);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                self.emit_trap_if_ops(bad, TrapCode::IntegerOverflow, TrapOperandKind::CastF64, v64, z, span)?;
                 self.builder.ins().fcvt_to_sint(types::I64, v)
             }
             CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v,

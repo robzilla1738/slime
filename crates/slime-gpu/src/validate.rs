@@ -69,29 +69,34 @@ pub fn validate_gpu_module(module: &GpuModule, limits: &BackendLimits) -> Result
 fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
     for (idx, s) in module.structs.iter().enumerate() {
         let sid = GpuStructId(idx as u32);
+        let sspan = module.struct_span(sid);
         if !s.is_copy {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
                 &s.name,
                 "GPU struct must be annotated `@copy`",
-            ));
+            )
+            .with_span(sspan));
         }
         if s.fields.is_empty() {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
                 &s.name,
                 "GPU struct must have at least one field",
-            ));
+            )
+            .with_span(sspan));
         }
         // Check cycles and basic field legality using std430 (permits trailing runtime array).
-        let _ = compute_struct_layout(module, sid, LayoutRule::Std430)?;
+        let _ = compute_struct_layout(module, sid, LayoutRule::Std430)
+            .map_err(|e| if e.span.is_some() { e } else { e.with_span(sspan) })?;
         for f in &s.fields {
             if matches!(f.ty, GpuType::Unit) {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
                     format!("{}.{}", s.name, f.name),
                     "unit type `()` is illegal in GPU structs",
-                ));
+                )
+                .with_span(sspan));
             }
         }
     }
@@ -100,17 +105,21 @@ fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
 
 fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
     let mut seen_bindings: HashMap<(u32, u32), &str> = HashMap::new();
-    for g in &module.globals {
+    for (gi, g) in module.globals.iter().enumerate() {
+        let gspan = module.global_span(crate::ir::GpuGlobalId(gi as u32));
         if g.space == GpuAddressSpace::WorkGroup {
             if is_handle_type(&g.ty) || matches!(g.ty, GpuType::Unit) {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
                     &g.name,
                     "`@workgroup_var` cannot hold a resource handle or unit type",
-                ));
+                )
+                .with_span(gspan));
             }
-            validate_value_type_not_runtime(module, &g.ty, &g.name)?;
-            let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+            validate_value_type_not_runtime(module, &g.ty, &g.name)
+                .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
+            let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)
+                .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
             continue;
         }
         if let Some(prev) = seen_bindings.insert((g.group, g.binding), g.name.as_str()) {
@@ -118,7 +127,8 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 GpuErrorKind::Validation,
                 &g.name,
                 format!("duplicate @group({}) @binding({}) conflicts with `{prev}`", g.group, g.binding),
-            ));
+            )
+            .with_span(gspan));
         }
         if g.space == GpuAddressSpace::Handle {
             if !matches!(g.ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
@@ -126,7 +136,8 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                     GpuErrorKind::Validation,
                     &g.name,
                     "handle binding must be a texture or a sampler",
-                ));
+                )
+                .with_span(gspan));
             }
             continue;
         }
@@ -137,18 +148,22 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                         GpuErrorKind::Validation,
                         &g.name,
                         "runtime-sized array `[T]` is illegal in `@uniform` buffer",
-                    ));
+                    )
+                    .with_span(gspan));
                 }
-                let _ = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
+                let _ = compute_type_layout(module, &g.ty, LayoutRule::Std140)
+                    .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
             }
             GpuAddressSpace::Handle | GpuAddressSpace::WorkGroup => {}
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
-                let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+                let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)
+                    .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
             }
         }
     }
 
     for (index, function) in module.functions.iter().enumerate().filter(|(_, f)| f.stage.is_some()) {
+        let fspan = module.func_span(GpuFuncId(index as u32));
         let mut counts = [0usize; 4];
         let mut workgroup_bytes = 0u64;
         for gid in referenced_globals_from(module, vec![GpuFuncId(index as u32)]) {
@@ -159,9 +174,11 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                         GpuErrorKind::Validation,
                         &function.name,
                         format!("`@workgroup_var` `{}` is only valid in `@gpu(compute)` shaders", g.name),
-                    ));
+                    )
+                    .with_span(fspan));
                 }
-                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std430)
+                    .map_err(|e| if e.span.is_some() { e } else { e.with_span(module.global_span(gid).or(fspan)) })?;
                 workgroup_bytes += u64::from(tl.size.unwrap_or(0));
                 continue;
             }
@@ -182,7 +199,8 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                     "workgroup shared memory uses {workgroup_bytes} bytes, exceeding limit {}",
                     limits.max_workgroup_storage_bytes
                 ),
-            ));
+            )
+            .with_span(fspan));
         }
         for (count, limit, kind) in [
             (counts[0], limits.max_uniform_buffers, "uniform buffers"),
@@ -191,8 +209,12 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
             (counts[3], limits.max_samplers, "samplers"),
         ] {
             if count > limit {
-                return Err(GpuError::new(GpuErrorKind::Validation,
-                    format!("shader `{}` uses {count} {kind}, exceeding per-entry limit {limit}", function.name)));
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &function.name,
+                    format!("shader `{}` uses {count} {kind}, exceeding per-entry limit {limit}", function.name),
+                )
+                .with_span(fspan));
             }
         }
     }
@@ -421,13 +443,27 @@ fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), 
     let stage_masks = compute_stage_reachability(module);
     let mut entry_names = HashSet::new();
     for (idx, func) in module.functions.iter().enumerate() {
+        let fspan = module.func_span(GpuFuncId(idx as u32));
+        validate_single_function(module, limits, func, stage_masks[idx])
+            .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
         if func.stage.is_some() && !entry_names.insert(func.name.as_str()) {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
                 &func.name,
                 "duplicate shader entry point name",
-            ));
+            )
+            .with_span(fspan));
         }
+    }
+    Ok(())
+}
+
+fn validate_single_function(
+    module: &GpuModule,
+    limits: &BackendLimits,
+    func: &GpuFunction,
+    stage_mask: u8,
+) -> Result<(), GpuError> {
         for p in &func.params {
             if matches!(p.ty, GpuType::Unit) {
                 return Err(GpuError::with_context(
@@ -548,9 +584,8 @@ fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), 
             }
         }
 
-        validate_stmts(module, func, &func.body, stage_masks[idx])?;
-    }
-    Ok(())
+        validate_stmts(module, func, &func.body, stage_mask)?;
+        Ok(())
 }
 
 fn validate_stmts(
@@ -627,7 +662,18 @@ fn validate_stmts(
                 }
                 validate_stmts(module, func, body, stage_mask)?;
             }
-            GpuStmt::Barrier { .. } | GpuStmt::Expr(GpuExpr::Barrier(_)) => {
+            GpuStmt::Barrier { span, .. } => {
+                if (stage_mask & (STAGE_VERTEX | STAGE_FRAGMENT)) != 0 {
+                    let stage = if (stage_mask & STAGE_VERTEX) != 0 { "vertex" } else { "fragment" };
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("barrier is only valid in `@gpu(compute)` shaders (reachable from {stage})"),
+                    )
+                    .with_span(*span));
+                }
+            }
+            GpuStmt::Expr(GpuExpr::Barrier(_)) => {
                 if (stage_mask & (STAGE_VERTEX | STAGE_FRAGMENT)) != 0 {
                     let stage = if (stage_mask & STAGE_VERTEX) != 0 { "vertex" } else { "fragment" };
                     return Err(GpuError::with_context(
@@ -976,7 +1022,8 @@ fn dfs_cycle(module: &GpuModule, fid: GpuFuncId, state: &mut [u8]) -> Result<(),
                     "recursion is forbidden in `@gpu` shaders (cycle involving `{}`)",
                     module.functions[cidx].name
                 ),
-            ));
+            )
+            .with_span(module.func_span(fid)));
         }
         if state[cidx] == 0 {
             dfs_cycle(module, callee, state)?;
@@ -1036,19 +1083,23 @@ pub fn validate_stage_link(
             GpuErrorKind::Validation,
             &vert.name,
             "expected `@gpu(vertex)` entry point",
-        ));
+        )
+        .with_span(module.func_span(vert_id)));
     }
     if frag.stage != Some(GpuStage::Fragment) {
         return Err(GpuError::with_context(
             GpuErrorKind::Validation,
             &frag.name,
             "expected `@gpu(fragment)` entry point",
-        ));
+        )
+        .with_span(module.func_span(frag_id)));
     }
 
-    let vert_outs = collect_stage_locations(module, &[(&vert.ret.ty, vert.ret.binding)])?;
+    let vert_outs = collect_stage_locations(module, &[(&vert.ret.ty, vert.ret.binding)])
+        .map_err(|e| if e.span.is_some() { e } else { e.with_span(module.func_span(vert_id)) })?;
     let frag_in_items: Vec<_> = frag.params.iter().map(|p| (&p.ty, p.binding)).collect();
-    let frag_ins = collect_stage_locations(module, &frag_in_items)?;
+    let frag_ins = collect_stage_locations(module, &frag_in_items)
+        .map_err(|e| if e.span.is_some() { e } else { e.with_span(module.func_span(frag_id)) })?;
 
     for (loc, frag_ty) in &frag_ins {
         match vert_outs.get(loc) {
@@ -1059,7 +1110,8 @@ pub fn validate_stage_link(
                     format!(
                         "fragment expects `@location({loc})` ({frag_ty:?}), missing from vertex output"
                     ),
-                ));
+                )
+                .with_span(module.func_span(frag_id)));
             }
             Some(vert_ty) if vert_ty != frag_ty => {
                 return Err(GpuError::with_context(
@@ -1068,7 +1120,8 @@ pub fn validate_stage_link(
                     format!(
                         "stage type mismatch at `@location({loc})`: vertex outputs {vert_ty:?}, fragment expects {frag_ty:?}"
                     ),
-                ));
+                )
+                .with_span(module.func_span(frag_id)));
             }
             Some(_) => {}
         }

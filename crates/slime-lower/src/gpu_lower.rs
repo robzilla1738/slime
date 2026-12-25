@@ -197,6 +197,14 @@ impl<'a> GpuLowerer<'a> {
             fields: Vec::new(),
             is_copy: sdef.attrs.is_copy,
         });
+        self.module.set_struct_span(
+            placeholder,
+            GpuSpan {
+                file: sdef.span.file.0,
+                start: sdef.span.start,
+                end: sdef.span.end,
+            },
+        );
         self.struct_map.insert(def_id, placeholder);
         let mut fields = Vec::new();
         for f in &sdef.fields {
@@ -259,6 +267,14 @@ impl<'a> GpuLowerer<'a> {
             workgroup_size: None,
             body: Vec::new(),
         });
+        self.module.set_func_span(
+            fid,
+            GpuSpan {
+                file: f.span.file.0,
+                start: f.span.start,
+                end: f.span.end,
+            },
+        );
         self.func_map.insert(def_id, fid);
 
         if let Some(ref body) = f.body {
@@ -340,6 +356,14 @@ impl<'a> GpuLowerer<'a> {
                     source_table,
                     source_column,
                 });
+                self.module.set_global_span(
+                    gid,
+                    GpuSpan {
+                        file: p.span.file.0,
+                        start: p.span.start,
+                        end: p.span.end,
+                    },
+                );
                 self.global_by_param.insert(p.local, gid);
                 continue;
             }
@@ -517,6 +541,14 @@ impl<'a> GpuLowerer<'a> {
             workgroup_size,
             body: body_stmts,
         });
+        self.module.set_func_span(
+            fid,
+            GpuSpan {
+                file: f.span.file.0,
+                start: f.span.start,
+                end: f.span.end,
+            },
+        );
         self.func_map.insert(f.def_id, fid);
     }
 

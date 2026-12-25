@@ -893,6 +893,12 @@ pub struct GpuModule {
     pub functions: Vec<GpuFunction>,
     /// Optional explicit SoA vertex-buffer column metadata for `slime inspect draw`.
     pub soa_vertex_columns: Vec<GpuSoaVertexColumn>,
+    /// Optional source spans keyed by `GpuStructId.0` (preserves multi-file `FileId`).
+    pub struct_spans: std::collections::BTreeMap<u32, GpuSpan>,
+    /// Optional source spans keyed by `GpuGlobalId.0`.
+    pub global_spans: std::collections::BTreeMap<u32, GpuSpan>,
+    /// Optional source spans keyed by `GpuFuncId.0`.
+    pub func_spans: std::collections::BTreeMap<u32, GpuSpan>,
 }
 
 impl GpuModule {
@@ -951,5 +957,35 @@ impl GpuModule {
     /// Register a zero-copy SoA vertex column descriptor for manifest & pruning reports.
     pub fn add_soa_vertex_column(&mut self, col: GpuSoaVertexColumn) {
         self.soa_vertex_columns.push(col);
+    }
+
+    /// Record the originating source span (including `FileId`) for a struct definition.
+    pub fn set_struct_span(&mut self, id: GpuStructId, span: GpuSpan) {
+        self.struct_spans.insert(id.0, span);
+    }
+
+    /// Record the originating source span (including `FileId`) for a global binding.
+    pub fn set_global_span(&mut self, id: GpuGlobalId, span: GpuSpan) {
+        self.global_spans.insert(id.0, span);
+    }
+
+    /// Record the originating source span (including `FileId`) for a function or entry point.
+    pub fn set_func_span(&mut self, id: GpuFuncId, span: GpuSpan) {
+        self.func_spans.insert(id.0, span);
+    }
+
+    /// Look up the source span recorded for a struct definition, if any.
+    pub fn struct_span(&self, id: GpuStructId) -> Option<GpuSpan> {
+        self.struct_spans.get(&id.0).copied()
+    }
+
+    /// Look up the source span recorded for a global binding, if any.
+    pub fn global_span(&self, id: GpuGlobalId) -> Option<GpuSpan> {
+        self.global_spans.get(&id.0).copied()
+    }
+
+    /// Look up the source span recorded for a function or entry point, if any.
+    pub fn func_span(&self, id: GpuFuncId) -> Option<GpuSpan> {
+        self.func_spans.get(&id.0).copied()
     }
 }

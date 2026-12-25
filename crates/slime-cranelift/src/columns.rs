@@ -520,10 +520,16 @@ pub(super) extern "C" fn rt_columns_get_at(
             .flush_dirty(&module, &host.tables, &host.buffers, &host.columns)
             .and_then(|()| cols.instance.get_at(idx));
         let elem_ty = cols.elem_ty.clone();
+        let len = cols.instance.len();
         host.columns.insert(handle, cols);
         let val = match res {
             Ok(v) => v,
-            Err(code) => return err_code(code),
+            Err(code) => {
+                if code == TrapCode::OutOfBounds {
+                    host.record_rt_trap_ops(slime_mir::TrapOperandKind::Bounds, idx as u64, len as u64, None);
+                }
+                return err_code(code);
+            }
         };
         marshal_removed(host, &elem_ty, &val, out_ptr, out_len)
     })
@@ -567,13 +573,19 @@ pub(super) extern "C" fn rt_columns_set_at(
             can_st = cols.invalidate_bufs(&mut host.shadow, &module, RetireReason::Realloc);
             cols.instance.set_at(idx, val)
         });
+        let len = cols.instance.len();
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
         }
         match res {
             Ok(()) => ok(),
-            Err(code) => err_code(code),
+            Err(code) => {
+                if code == TrapCode::OutOfBounds {
+                    host.record_rt_trap_ops(slime_mir::TrapOperandKind::Bounds, idx as u64, len as u64, None);
+                }
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -644,13 +656,19 @@ pub(super) extern "C" fn rt_columns_pop(
             cols.instance.pop()
         });
         let elem_ty = cols.elem_ty.clone();
+        let len = cols.instance.len();
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
         }
         match res {
             Ok(val) => marshal_removed(host, &elem_ty, &val, out_ptr, out_len),
-            Err(code) => err_code(code),
+            Err(code) => {
+                if code == TrapCode::OutOfBounds {
+                    host.record_rt_trap_ops(slime_mir::TrapOperandKind::Bounds, 0, len as u64, None);
+                }
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -699,13 +717,19 @@ fn columns_remove_impl(
             }
         });
         let elem_ty = cols.elem_ty.clone();
+        let len = cols.instance.len();
         host.columns.insert(handle, cols);
         if can_st != 0 {
             return can_st;
         }
         match res {
             Ok(val) => marshal_removed(host, &elem_ty, &val, out_ptr, out_len),
-            Err(code) => err_code(code),
+            Err(code) => {
+                if code == TrapCode::OutOfBounds {
+                    host.record_rt_trap_ops(slime_mir::TrapOperandKind::Bounds, idx as u64, len as u64, None);
+                }
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))

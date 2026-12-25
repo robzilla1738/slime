@@ -2143,6 +2143,15 @@ fn check_operand(
     }
 }
 
+fn display_local_label(func: &Function, local: LocalId) -> String {
+    let decl = &func.locals[local.index()];
+    if decl.is_temporary || crate::trap::is_internal_temp_name(&decl.name) {
+        "this temporary expression".to_string()
+    } else {
+        format!("`{}`", decl.name)
+    }
+}
+
 fn check_place_initialized(
     func: &Function,
     place: &Place,
@@ -2153,33 +2162,33 @@ fn check_place_initialized(
     let err = |code: &'static str, msg: String| {
         MirDiagnostic::error(code, msg, span).with_func(&func.name)
     };
-    let name = &func.locals[place.local.index()].name;
+    let name = display_local_label(func, place.local);
     match &state.moves[place.local.index()] {
         MoveState::Init => {}
         MoveState::Uninit => diags.push(err(
             "E_USE_UNINIT",
-            format!("use of possibly uninitialized local `{}`", name),
+            format!("use of possibly uninitialized value {name}"),
         )),
         MoveState::Moved | MoveState::PartialUnknown => diags.push(err(
             "E_USE_AFTER_MOVE",
-            format!("use of moved value `{}`", name),
+            format!("use of moved value {name}"),
         )),
         MoveState::MaybeMoved => diags.push(err(
             "E_USE_AFTER_MOVE",
-            format!("use of possibly moved value `{}`", name),
+            format!("use of possibly moved value {name}"),
         )),
         MoveState::PartialMoved(set) => {
             if place.projections.is_empty() {
                 diags.push(err(
                     "E_USE_AFTER_MOVE",
-                    format!("use of partially moved value `{}`", name),
+                    format!("use of partially moved value {name}"),
                 ));
             } else {
                 let prefix = static_proj_prefix(&place.projections);
                 if set.iter().any(|moved| static_paths_conflict(&prefix, moved)) {
                     diags.push(err(
                         "E_USE_AFTER_MOVE",
-                        format!("use of moved projection of `{}`", name),
+                        format!("use of moved projection of {name}"),
                     ));
                 }
             }
@@ -2206,15 +2215,13 @@ fn check_borrow_exclusivity(
         {
             let kind = if mutable { "mutable" } else { "shared" };
             let other = if brw.mutable { "mutable" } else { "shared" };
+            let target_name = display_local_label(func, target.local);
+            let borrower_name = display_local_label(func, brw.borrower);
             diags.push(
                 MirDiagnostic::error(
                     "E_ALIAS_CONFLICT",
                     format!(
-                        "cannot take {} borrow of `{}` while an active {} borrow `{}` overlaps it",
-                        kind,
-                        func.locals[target.local.index()].name,
-                        other,
-                        func.locals[brw.borrower.index()].name
+                        "cannot take {kind} borrow of {target_name} while an active {other} borrow ({borrower_name}) overlaps it",
                     ),
                     span,
                 )
@@ -2247,14 +2254,12 @@ fn check_read_exclusivity(
             continue;
         }
         if brw.mutable && state.conflicts(&brw.target, place) {
+            let place_name = display_local_label(func, place.local);
+            let borrower_name = display_local_label(func, brw.borrower);
             diags.push(
                 MirDiagnostic::error(
                     "E_ALIAS_CONFLICT",
-                    format!(
-                        "cannot read `{}` while exclusively borrowed by `{}`",
-                        func.locals[place.local.index()].name,
-                        func.locals[brw.borrower.index()].name
-                    ),
+                    format!("cannot read {place_name} while exclusively borrowed by {borrower_name}"),
                     span,
                 )
                 .with_func(&func.name)
@@ -2277,15 +2282,12 @@ fn check_write_exclusivity(
     for brw in state.all_borrows() {
         if state.conflicts(&brw.target, place) {
             let kind = if brw.mutable { "mutable" } else { "shared" };
+            let place_name = display_local_label(func, place.local);
+            let borrower_name = display_local_label(func, brw.borrower);
             diags.push(
                 MirDiagnostic::error(
                     "E_ALIAS_CONFLICT",
-                    format!(
-                        "cannot mutate or move `{}` while active {} borrow `{}` overlaps it",
-                        func.locals[place.local.index()].name,
-                        kind,
-                        func.locals[brw.borrower.index()].name
-                    ),
+                    format!("cannot mutate or move {place_name} while active {kind} borrow ({borrower_name}) overlaps it"),
                     span,
                 )
                 .with_func(&func.name)
@@ -2331,14 +2333,14 @@ fn check_call_arg_aliasing(
                         && ranges_overlap(*ri, *rj)
                         && col_fields_overlap(*fi, *fj)
                     {
+                        let target_name = display_local_label(func, pi.local);
                         diags.push(
                             MirDiagnostic::error(
                                 "E_ALIAS_CONFLICT",
                                 format!(
-                                    "call arguments {} and {} violate Law of Exclusivity (overlapping mutable access to `{}`)",
+                                    "call arguments {} and {} violate Law of Exclusivity (overlapping mutable access to {target_name})",
                                     i,
                                     j,
-                                    func.locals[pi.local.index()].name
                                 ),
                                 span,
                             )

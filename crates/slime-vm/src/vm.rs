@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use slime_mir::{
-    AggregateKind, BinOp, BlockId, CastKind, ConstValue, FuncId, GlobalId, Module, Operand, Place,
-    Projection, Rvalue, Span, Statement, Terminator, TrapCode, Type, UnOp,
+    format_trap_detail, format_trap_report, pack_pair_u32, AggregateKind, BinOp, BlockId,
+    CastKind, ConstValue, FuncId, GlobalId, Module, Operand, Place, Projection, Rvalue, Span,
+    Statement, Terminator, TrapCode, TrapFrame, TrapOperandKind, Type, UnOp,
 };
 
 use crate::caps::{CapabilityProvider, NullCapabilities};
@@ -49,8 +50,22 @@ impl Default for VmConfig {
     }
 }
 
+/// Structured runtime metadata captured for the most recent trap in [`Vm`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmTrapDetail {
+    pub code: TrapCode,
+    pub span: Span,
+    pub operand_kind: TrapOperandKind,
+    pub val0: u64,
+    pub val1: u64,
+    pub detail: String,
+    /// Call stack ordered innermost-first: `(func_id, site_span_in_func)`.
+    pub stack: Vec<(FuncId, Span)>,
+}
+
 struct Frame {
     func_id: FuncId,
+    call_span: Span,
     locals: Vec<Option<Value>>,
     block: BlockId,
     stmt_idx: usize,
@@ -76,6 +91,7 @@ pub struct Vm<'m> {
     heap_cells: HashMap<u64, Value>,
     next_heap_id: u64,
     edge_trace: Option<Vec<BranchEdgeEvent>>,
+    last_trap: Option<VmTrapDetail>,
     stdout: String,
 }
 
@@ -108,7 +124,113 @@ impl<'m> Vm<'m> {
             heap_cells: HashMap::new(),
             next_heap_id: 1,
             edge_trace: None,
+            last_trap: None,
             stdout: String::new(),
+        }
+    }
+
+    /// Structured metadata for the most recent trap recorded by this VM instance.
+    pub fn last_trap(&self) -> Option<&VmTrapDetail> {
+        self.last_trap.as_ref()
+    }
+
+    /// Format the most recent trap identically to `slime-cranelift`, native LLVM
+    /// (`slime-rt-c`), and `wasm32` (`slime_host.mjs`).
+    ///
+    /// `resolve` maps a MIR `Span` to `(file, line, col, expr_label)`.
+    pub fn format_last_trap_with(
+        &self,
+        resolve: impl Fn(Span) -> (String, u32, u32, String),
+    ) -> Option<String> {
+        let info = self.last_trap.as_ref()?;
+        let (file, line, col, expr_label) = resolve(info.span);
+        let top_fn = info
+            .stack
+            .first()
+            .and_then(|(fid, _)| self.module.functions.get(fid.index()))
+            .map_or("", |f| f.name.as_str());
+        let mut frames = Vec::with_capacity(info.stack.len());
+        for (i, &(fid, caller_span)) in info.stack.iter().enumerate() {
+            let func = self.module.functions.get(fid.index());
+            let name = func.map_or("<unknown>", |f| f.name.as_str()).to_string();
+            let (ff, fl, fc) = if i == 0 {
+                (file.clone(), line, col)
+            } else if !caller_span.is_synthetic() {
+                let (cf, cl, cc, _) = resolve(caller_span);
+                (cf, cl, cc)
+            } else if let Some(f) = func {
+                let (ff, fl, fc, _) = resolve(f.span);
+                (ff, fl, fc)
+            } else {
+                (String::new(), 0, 0)
+            };
+            frames.push(TrapFrame {
+                function: name,
+                file: ff,
+                line: fl,
+                col: fc,
+            });
+        }
+        Some(format_trap_report(
+            info.code,
+            &info.detail,
+            &file,
+            line,
+            col,
+            top_fn,
+            &expr_label,
+            &frames,
+        ))
+    }
+
+    fn record_trap(
+        &mut self,
+        code: TrapCode,
+        operand_kind: TrapOperandKind,
+        val0: u64,
+        val1: u64,
+        site_detail: &str,
+        span: Span,
+    ) -> VmError {
+        let detail = format_trap_detail(operand_kind, val0, val1, code, site_detail);
+        let len = self.frames.len();
+        let stack = (0..len)
+            .rev()
+            .map(|i| {
+                let site_span = if i + 1 < len {
+                    self.frames[i + 1].call_span
+                } else {
+                    span
+                };
+                (self.frames[i].func_id, site_span)
+            })
+            .collect();
+        self.last_trap = Some(VmTrapDetail {
+            code,
+            span,
+            operand_kind,
+            val0,
+            val1,
+            detail: detail.clone(),
+            stack,
+        });
+        VmError::Trap {
+            code,
+            message: detail,
+            span,
+        }
+    }
+
+    fn capture_step_err(&mut self, err: StepErr, span: Span) -> VmError {
+        match err {
+            StepErr::Trap {
+                code,
+                kind,
+                val0,
+                val1,
+                detail,
+            } => self.record_trap(code, kind, val0, val1, detail, span),
+            StepErr::Error(e) => e,
         }
     }
 
@@ -275,8 +397,11 @@ impl<'m> Vm<'m> {
         tracer: &mut Option<&mut dyn WriteTraceHook>,
     ) -> Result<Value, VmError> {
         let base_depth = self.frames.len();
+        if base_depth == 0 {
+            self.last_trap = None;
+        }
         let first_temp = self.next_temp_id;
-        self.push_frame(func_id, args, None, BlockId(0), true)?;
+        self.push_frame(func_id, args, None, BlockId(0), true, Span::synthetic())?;
         let result = self.run_until_depth(base_depth, caps, tracer);
         if result.is_err() {
             // A trap bypasses Return and callback writeback. Discard this
@@ -317,13 +442,17 @@ impl<'m> Vm<'m> {
         dst: Option<Place>,
         ret_block: BlockId,
         is_boundary: bool,
+        call_span: Span,
     ) -> Result<(), VmError> {
         if self.frames.len() >= self.config.max_call_depth {
-            return Err(VmError::Trap {
-                code: TrapCode::OutOfMemory,
-                message: "call stack depth exceeded".into(),
-                span: Span::synthetic(),
-            });
+            return Err(self.record_trap(
+                TrapCode::OutOfMemory,
+                TrapOperandKind::CallDepth,
+                self.frames.len() as u64,
+                self.config.max_call_depth as u64,
+                "call stack depth exceeded",
+                call_span,
+            ));
         }
         let func = self
             .module
@@ -344,6 +473,7 @@ impl<'m> Vm<'m> {
         }
         self.frames.push(Frame {
             func_id,
+            call_span,
             locals,
             block: func.entry_block,
             stmt_idx: 0,
@@ -385,11 +515,20 @@ impl<'m> Vm<'m> {
             if stmt_idx < block.stmts.len() {
                 let stmt = &block.stmts[stmt_idx];
                 self.frames[frame_idx].stmt_idx += 1;
-                self.exec_stmt(frame_idx, stmt, caps, tracer)?;
+                if let Err(err) = self.exec_stmt(frame_idx, stmt, caps, tracer) {
+                    self.capture_missing_trap(&err);
+                    return Err(err);
+                }
             } else {
                 let term = &block.terminator;
-                if let Some(ret_val) = self.exec_term(frame_idx, term, caps, tracer)?
-                {
+                let maybe_ret = match self.exec_term(frame_idx, term, caps, tracer) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.capture_missing_trap(&err);
+                        return Err(err);
+                    }
+                };
+                if let Some(ret_val) = maybe_ret {
                     if self.frames.len() == target_depth {
                         return Ok(ret_val);
                     }
@@ -459,7 +598,7 @@ impl<'m> Vm<'m> {
             } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                self.with_table_mut(frame_idx, table, *span, |t| t.set(h, val))?;
+                self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.set(h, val))?;
             }
             Statement::TableSetAt {
                 table,
@@ -469,7 +608,7 @@ impl<'m> Vm<'m> {
             } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, dense_index, *span)?, *span)?;
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                self.with_table_mut(frame_idx, table, *span, |t| t.set_at(idx, val))?;
+                self.with_table_mut_diag(frame_idx, table, None, Some(idx as u64), *span, |t| t.set_at(idx, val))?;
             }
             Statement::TableRemove {
                 table,
@@ -479,7 +618,7 @@ impl<'m> Vm<'m> {
             } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
                 let removed =
-                    self.with_table_mut(frame_idx, table, *span, |t| t.remove_stable(h))?;
+                    self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.remove_stable(h))?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
                 }
@@ -492,7 +631,7 @@ impl<'m> Vm<'m> {
             } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, *span)?, *span)?;
                 let removed =
-                    self.with_table_mut(frame_idx, table, *span, |t| t.swap_remove(h))?;
+                    self.with_table_mut_diag(frame_idx, table, Some(h), None, *span, |t| t.swap_remove(h))?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, Value::Bool(removed), *span, tracer)?;
                 }
@@ -553,10 +692,10 @@ impl<'m> Vm<'m> {
             Statement::ColumnsSetAt { columns, index, value, span } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
                 let val = self.eval_operand(frame_idx, value, *span)?;
-                self.with_columns_mut(frame_idx, columns, *span, |c| c.set_at(idx, val))?;
+                self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.set_at(idx, val))?;
             }
             Statement::ColumnsPop { columns, dst, span } => {
-                let popped = self.with_columns_mut(frame_idx, columns, *span, |c| c.pop())?;
+                let popped = self.with_columns_mut_diag(frame_idx, columns, Some(0), *span, |c| c.pop())?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, popped, *span, tracer)?;
                 } else {
@@ -565,7 +704,7 @@ impl<'m> Vm<'m> {
             }
             Statement::ColumnsRemove { columns, index, dst, span } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
-                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| c.remove_stable(idx))?;
+                let removed = self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.remove_stable(idx))?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, removed, *span, tracer)?;
                 } else {
@@ -574,7 +713,7 @@ impl<'m> Vm<'m> {
             }
             Statement::ColumnsSwapRemove { columns, index, dst, span } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
-                let removed = self.with_columns_mut(frame_idx, columns, *span, |c| c.swap_remove(idx))?;
+                let removed = self.with_columns_mut_diag(frame_idx, columns, Some(idx as u64), *span, |c| c.swap_remove(idx))?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, removed, *span, tracer)?;
                 } else {
@@ -618,7 +757,7 @@ impl<'m> Vm<'m> {
                 for ea in extra_args {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
-                let row = self.with_columns(frame_idx, columns, *span, |c| {
+                let row = self.with_columns_diag(frame_idx, columns, Some(idx as u64), *span, |c| {
                     if idx >= c.len() {
                         return Err(TrapCode::OutOfBounds);
                     }
@@ -660,7 +799,7 @@ impl<'m> Vm<'m> {
                     extras.push(self.eval_operand(frame_idx, ea, *span)?);
                 }
                 let (da, db) =
-                    self.with_table(frame_idx, table, *span, |t| t.resolve_pair_mut(ha, hb))?;
+                    self.with_table_diag(frame_idx, table, Some(ha), None, *span, |t| t.resolve_pair_mut(ha, hb))?;
                 let row_a = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(da)))?;
                 let row_b = self.with_table(frame_idx, table, *span, |t| Ok(t.read_row(db)))?;
                 let ta = self.alloc_temp(row_a);
@@ -733,10 +872,9 @@ impl<'m> Vm<'m> {
                 for a in args {
                     eval_args.push(self.eval_operand(frame_idx, a, *span)?);
                 }
-                let res = caps.call(cap, method, &eval_args).map_err(|code| VmError::Trap {
-                    code,
-                    message: format!("capability call `{}.{}` failed", cap, method),
-                    span: *span,
+                let res = caps.call(cap, method, &eval_args).map_err(|code| {
+                    let msg = format!("capability call `{}.{}` failed", cap, method);
+                    self.record_trap(code, TrapOperandKind::None, 0, 0, &msg, *span)
                 })?;
                 if let Some(d) = dst {
                     self.write_place(frame_idx, d, res, *span, tracer)?;
@@ -841,12 +979,38 @@ impl<'m> Vm<'m> {
             Statement::Assert { cond, code, span } => {
                 let c = self.eval_operand(frame_idx, cond, *span)?;
                 if !as_bool(&c, *span)? {
-                    return Err(VmError::Trap {
-                        code: *code,
-                        message: self.module.assertion_messages.get(span).cloned()
-                            .unwrap_or_else(|| format!("assertion failed ({})", code.as_str())),
-                        span: *span,
-                    });
+                    let msg = self
+                        .module
+                        .assertion_messages
+                        .get(span)
+                        .cloned()
+                        .unwrap_or_default();
+                    if *code == TrapCode::InvalidRefinement {
+                        let func_id = self.frames[frame_idx].func_id;
+                        let block_id = self.frames[frame_idx].block;
+                        let stmt_idx = self.frames[frame_idx].stmt_idx.saturating_sub(1);
+                        let func = &self.module.functions[func_id.index()];
+                        let block = &func.blocks[block_id.index()];
+                        if let Some((op, ty)) =
+                            slime_mir::refinement_operand_for_assert(func, block, stmt_idx, cond)
+                        {
+                            if let Ok(val) = self.eval_operand(frame_idx, &op, *span) {
+                                let (kind, v0) = match (ty, val) {
+                                    (Type::I32, Value::I32(x)) => (TrapOperandKind::RefinementI64, x as i64 as u64),
+                                    (Type::I64, Value::I64(x)) => (TrapOperandKind::RefinementI64, x as u64),
+                                    (Type::U32, Value::U32(x)) => (TrapOperandKind::RefinementU64, x as u64),
+                                    (Type::U64, Value::U64(x)) => (TrapOperandKind::RefinementU64, x),
+                                    (Type::F32, Value::F32(x)) => (TrapOperandKind::RefinementF32, x.to_bits() as u64),
+                                    (Type::F64, Value::F64(x)) => (TrapOperandKind::RefinementF64, x.to_bits()),
+                                    _ => (TrapOperandKind::None, 0),
+                                };
+                                if kind != TrapOperandKind::None {
+                                    return Err(self.record_trap(*code, kind, v0, 0, &msg, *span));
+                                }
+                            }
+                        }
+                    }
+                    return Err(self.record_trap(*code, TrapOperandKind::None, 0, 0, &msg, *span));
                 }
             }
             Statement::Nop { .. } => {}
@@ -966,7 +1130,7 @@ impl<'m> Vm<'m> {
                 for a in args {
                     eval_args.push(self.eval_operand(frame_idx, a, *span)?);
                 }
-                self.push_frame(fid, eval_args, dst.clone(), *next, false)?;
+                self.push_frame(fid, eval_args, dst.clone(), *next, false, *span)?;
                 Ok(None)
             }
             Terminator::Return { value, span } => {
@@ -986,16 +1150,23 @@ impl<'m> Vm<'m> {
                 }
                 Ok(Some(ret))
             }
-            Terminator::Trap { code, span } => Err(VmError::Trap {
-                code: *code,
-                message: format!("explicit trap ({})", code.as_str()),
-                span: *span,
-            }),
-            Terminator::Unreachable { span } => Err(VmError::Trap {
-                code: TrapCode::Unreachable,
-                message: "executed unreachable terminator".into(),
-                span: *span,
-            }),
+            Terminator::Trap { code, span } => {
+                let msg = self
+                    .module
+                    .assertion_messages
+                    .get(span)
+                    .cloned()
+                    .unwrap_or_default();
+                Err(self.record_trap(*code, TrapOperandKind::None, 0, 0, &msg, *span))
+            }
+            Terminator::Unreachable { span } => Err(self.record_trap(
+                TrapCode::Unreachable,
+                TrapOperandKind::None,
+                0,
+                0,
+                "",
+                *span,
+            )),
         }
     }
 
@@ -1014,15 +1185,15 @@ impl<'m> Vm<'m> {
             Rvalue::BinaryOp { op, lhs, rhs } => {
                 let l = self.eval_operand(frame_idx, lhs, span)?;
                 let r = self.eval_operand(frame_idx, rhs, span)?;
-                eval_binop(*op, l, r, span)
+                eval_binop(*op, l, r, span).map_err(|e| self.capture_step_err(e, span))
             }
             Rvalue::UnaryOp { op, operand } => {
                 let v = self.eval_operand(frame_idx, operand, span)?;
-                eval_unop(*op, v, span)
+                eval_unop(*op, v, span).map_err(|e| self.capture_step_err(e, span))
             }
             Rvalue::Cast { kind, operand } => {
                 let v = self.eval_operand(frame_idx, operand, span)?;
-                eval_cast(*kind, v, span)
+                eval_cast(*kind, v, span).map_err(|e| self.capture_step_err(e, span))
             }
             Rvalue::Aggregate { kind, operands } => {
                 let mut vals = Vec::with_capacity(operands.len());
@@ -1090,8 +1261,25 @@ impl<'m> Vm<'m> {
                 ) else {
                     return Err(VmError::Runtime("expected u64 slice bounds".into()));
                 };
-                if lo > hi || hi > len as u64 {
-                    return Err(trap(TrapCode::OutOfBounds, "invalid slice range", span));
+                if lo > hi {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::SliceRange,
+                        lo,
+                        hi,
+                        "",
+                        span,
+                    ));
+                }
+                if hi > len as u64 {
+                    return Err(self.record_trap(
+                        TrapCode::OutOfBounds,
+                        TrapOperandKind::Bounds,
+                        hi,
+                        len as u64,
+                        "",
+                        span,
+                    ));
                 }
                 Ok(Value::Slice { target, start: offset + lo as usize, len: (hi - lo) as usize })
             }
@@ -1179,7 +1367,7 @@ impl<'m> Vm<'m> {
             }
             Rvalue::ColumnsGetAt { columns, index } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, index, span)?, span)?;
-                self.with_columns(frame_idx, columns, span, |c| c.get_at(idx))
+                self.with_columns_diag(frame_idx, columns, Some(idx as u64), span, |c| c.get_at(idx))
             }
             Rvalue::ColumnsProject { columns, fields, .. } => {
                 let len = self.with_columns(frame_idx, columns, span, |c| Ok(c.len()))?;
@@ -1288,11 +1476,11 @@ impl<'m> Vm<'m> {
             }
             Rvalue::TableGet { table, handle } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
-                self.with_table(frame_idx, table, span, |t| t.get(h))
+                self.with_table_diag(frame_idx, table, Some(h), None, span, |t| t.get(h))
             }
             Rvalue::TableGetMut { table, handle } => {
                 let h = as_handle(&self.eval_operand(frame_idx, handle, span)?, span)?;
-                let slot = self.with_table(frame_idx, table, span, |t| {
+                let slot = self.with_table_diag(frame_idx, table, Some(h), None, span, |t| {
                     let _ = t.resolve_handle(h)?;
                     Ok(h.slot)
                 })?;
@@ -1305,11 +1493,11 @@ impl<'m> Vm<'m> {
             }
             Rvalue::TableGetAt { table, dense_index } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
-                self.with_table(frame_idx, table, span, |t| t.get_at(idx))
+                self.with_table_diag(frame_idx, table, None, Some(idx as u64), span, |t| t.get_at(idx))
             }
             Rvalue::TableHandleAt { table, dense_index } => {
                 let idx = as_u32(&self.eval_operand(frame_idx, dense_index, span)?, span)?;
-                let h = self.with_table(frame_idx, table, span, |t| t.handle_at(idx))?;
+                let h = self.with_table_diag(frame_idx, table, None, Some(idx as u64), span, |t| t.handle_at(idx))?;
                 Ok(Value::Handle(h))
             }
             Rvalue::Alloc { ty, count } => {
@@ -1445,7 +1633,17 @@ impl<'m> Vm<'m> {
             if let Some(RefStep::Index(index)) = tail.first_mut() {
                 if let (Some(storage), start, len) = self.slice_window(&target, span)? {
                     if *index >= len {
-                        return Err(trap(TrapCode::OutOfBounds, "slice index out of bounds", span));
+                        return Err(trap(
+                            TrapCode::OutOfBounds,
+                            &format_trap_detail(
+                                TrapOperandKind::Bounds,
+                                *index as u64,
+                                len as u64,
+                                TrapCode::OutOfBounds,
+                                "",
+                            ),
+                            span,
+                        ));
                     }
                     *index += start;
                     if !matches!(
@@ -1756,6 +1954,222 @@ impl<'m> Vm<'m> {
         Ok(())
     }
 
+    fn with_table_diag<R>(
+        &mut self,
+        frame_idx: usize,
+        table: &Place,
+        handle: Option<HandleValue>,
+        idx: Option<u64>,
+        span: Span,
+        f: impl FnOnce(&TableInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, table, span)?;
+        let res = self.inspect_target(&rt, span, |root, steps| {
+            let Value::Table(ref tbl) = step_ref(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Table value".into()));
+            };
+            match f(tbl) {
+                Ok(v) => Ok(Ok(v)),
+                Err(code) => {
+                    let expected_gen = handle
+                        .and_then(|h| tbl.slots.get(h.slot as usize))
+                        .map_or(0, |e| e.gen);
+                    Ok(Err((code, tbl.table_id, tbl.len(), expected_gen)))
+                }
+            }
+        })?;
+        match res {
+            Ok(v) => Ok(v),
+            Err((code, table_id, len, expected_gen)) => Err(self.record_table_code(
+                table_id, len, expected_gen, handle, idx, code, span,
+            )),
+        }
+    }
+
+    fn with_table_mut_diag<R>(
+        &mut self,
+        frame_idx: usize,
+        table: &Place,
+        handle: Option<HandleValue>,
+        idx: Option<u64>,
+        span: Span,
+        f: impl FnOnce(&mut TableInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, table, span)?;
+        let res = self.mutate_target(&rt, span, |root, steps| {
+            let Value::Table(ref mut tbl) = step_mut(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Table value".into()));
+            };
+            match f(tbl) {
+                Ok(v) => Ok(Ok(v)),
+                Err(code) => {
+                    let expected_gen = handle
+                        .and_then(|h| tbl.slots.get(h.slot as usize))
+                        .map_or(0, |e| e.gen);
+                    Ok(Err((code, tbl.table_id, tbl.len(), expected_gen)))
+                }
+            }
+        })?;
+        match res {
+            Ok(v) => Ok(v),
+            Err((code, table_id, len, expected_gen)) => Err(self.record_table_code(
+                table_id, len, expected_gen, handle, idx, code, span,
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_table_code(
+        &mut self,
+        table_id: u32,
+        len: u32,
+        expected_gen: u32,
+        handle: Option<HandleValue>,
+        idx: Option<u64>,
+        code: TrapCode,
+        span: Span,
+    ) -> VmError {
+        match (code, handle) {
+            (TrapCode::WrongTable, Some(h)) => self.record_trap(
+                code,
+                TrapOperandKind::WrongTable,
+                table_id as u64,
+                h.table_id as u64,
+                "",
+                span,
+            ),
+            (TrapCode::StaleHandle, Some(h)) => self.record_trap(
+                code,
+                TrapOperandKind::Generation,
+                pack_pair_u32(table_id, h.slot),
+                pack_pair_u32(expected_gen, h.gen),
+                "",
+                span,
+            ),
+            (TrapCode::GenerationExhausted, Some(h)) => self.record_trap(
+                code,
+                TrapOperandKind::GenerationExhausted,
+                pack_pair_u32(table_id, h.slot),
+                h.gen as u64,
+                "",
+                span,
+            ),
+            (TrapCode::AliasedPairMut, Some(h)) => self.record_trap(
+                code,
+                TrapOperandKind::AliasedPairMut,
+                table_id as u64,
+                h.slot as u64,
+                "",
+                span,
+            ),
+            (TrapCode::OutOfBounds, _) => self.record_trap(
+                code,
+                TrapOperandKind::Bounds,
+                idx.unwrap_or(0),
+                len as u64,
+                "",
+                span,
+            ),
+            _ => self.record_trap(code, TrapOperandKind::None, 0, 0, "", span),
+        }
+    }
+
+    fn with_columns_diag<R>(
+        &mut self,
+        frame_idx: usize,
+        columns: &Place,
+        idx: Option<u64>,
+        span: Span,
+        f: impl FnOnce(&ColumnsInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, columns, span)?;
+        let res = self.inspect_target(&rt, span, |root, steps| {
+            let Value::Columns(ref cols) = step_ref(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Columns value".into()));
+            };
+            Ok(f(cols).map_err(|code| (code, cols.len())))
+        })?;
+        match res {
+            Ok(v) => Ok(v),
+            Err((TrapCode::OutOfBounds, len)) => Err(self.record_trap_err(
+                TrapCode::OutOfBounds,
+                TrapOperandKind::Bounds,
+                idx.unwrap_or(0),
+                len as u64,
+                span,
+            )),
+            Err((code, _)) => Err(self.record_trap_err(code, TrapOperandKind::None, 0, 0, span)),
+        }
+    }
+
+    fn with_columns_mut_diag<R>(
+        &mut self,
+        frame_idx: usize,
+        columns: &Place,
+        idx: Option<u64>,
+        span: Span,
+        f: impl FnOnce(&mut ColumnsInstance) -> Result<R, TrapCode>,
+    ) -> Result<R, VmError> {
+        let rt = self.make_ref_target(frame_idx, columns, span)?;
+        let res = self.mutate_target(&rt, span, |root, steps| {
+            let Value::Columns(ref mut cols) = step_mut(root, steps, span)? else {
+                return Err(VmError::Runtime("expected Columns value".into()));
+            };
+            Ok(f(cols).map_err(|code| (code, cols.len())))
+        })?;
+        match res {
+            Ok(v) => Ok(v),
+            Err((TrapCode::OutOfBounds, len)) => Err(self.record_trap_err(
+                TrapCode::OutOfBounds,
+                TrapOperandKind::Bounds,
+                idx.unwrap_or(0),
+                len as u64,
+                span,
+            )),
+            Err((code, _)) => Err(self.record_trap_err(code, TrapOperandKind::None, 0, 0, span)),
+        }
+    }
+
+    fn record_trap_err(
+        &mut self,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        val0: u64,
+        val1: u64,
+        span: Span,
+    ) -> VmError {
+        self.record_trap(code, kind, val0, val1, "", span)
+    }
+
+    fn capture_missing_trap(&mut self, err: &VmError) {
+        if self.last_trap.is_some() {
+            return;
+        }
+        if let VmError::Trap { code, message, span } = err {
+            let len = self.frames.len();
+            let stack = (0..len)
+                .rev()
+                .map(|i| {
+                    let site_span = if i + 1 < len {
+                        self.frames[i + 1].call_span
+                    } else {
+                        *span
+                    };
+                    (self.frames[i].func_id, site_span)
+                })
+                .collect();
+            self.last_trap = Some(VmTrapDetail {
+                code: *code,
+                span: *span,
+                operand_kind: TrapOperandKind::None,
+                val0: 0,
+                val1: 0,
+                detail: message.clone(),
+                stack,
+            });
+        }
+    }
+
     fn with_table<R>(
         &self,
         frame_idx: usize,
@@ -1854,7 +2268,13 @@ fn step_ref<'a>(mut cur: &'a Value, steps: &[RefStep], span: Span) -> Result<&'a
                 if *variant != *v {
                     return Err(VmError::Trap {
                         code: TrapCode::InvalidEnumTag,
-                        message: format!("expected variant {}, got {}", v, variant),
+                        message: format_trap_detail(
+                            TrapOperandKind::InvalidEnumTag,
+                            *variant as u64,
+                            *v as u64,
+                            TrapCode::InvalidEnumTag,
+                            "",
+                        ),
                         span,
                     });
                 }
@@ -1866,9 +2286,16 @@ fn step_ref<'a>(mut cur: &'a Value, steps: &[RefStep], span: Span) -> Result<&'a
                     .ok_or_else(|| VmError::Runtime("enum payload OOB".into()))?;
             }
             (Value::Array(elems), RefStep::Index(i)) => {
+                let len = elems.len();
                 cur = elems.get(*i).ok_or_else(|| VmError::Trap {
                     code: TrapCode::OutOfBounds,
-                    message: format!("array index {} out of bounds (len {})", i, elems.len()),
+                    message: format_trap_detail(
+                        TrapOperandKind::Bounds,
+                        *i as u64,
+                        len as u64,
+                        TrapCode::OutOfBounds,
+                        "",
+                    ),
                     span,
                 })?;
             }
@@ -1980,7 +2407,13 @@ fn step_mut<'a>(
                 let len = elems.len();
                 cur = elems.get_mut(*i).ok_or_else(|| VmError::Trap {
                     code: TrapCode::OutOfBounds,
-                    message: format!("array index {} out of bounds (len {})", i, len),
+                    message: format_trap_detail(
+                        TrapOperandKind::Bounds,
+                        *i as u64,
+                        len as u64,
+                        TrapCode::OutOfBounds,
+                        "",
+                    ),
                     span,
                 })?;
             }
@@ -2190,90 +2623,135 @@ fn trap(code: TrapCode, msg: &str, span: Span) -> VmError {
     }
 }
 
-fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, VmError> {
+enum StepErr {
+    Trap {
+        code: TrapCode,
+        kind: TrapOperandKind,
+        val0: u64,
+        val1: u64,
+        detail: &'static str,
+    },
+    Error(VmError),
+}
+
+fn step_trap(code: TrapCode, kind: TrapOperandKind, val0: u64, val1: u64) -> StepErr {
+    StepErr::Trap {
+        code,
+        kind,
+        val0,
+        val1,
+        detail: "",
+    }
+}
+
+fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, StepErr> {
     Ok(match (op, l, r) {
         // Checked integer arithmetic
-        (BinOp::CheckedAdd, Value::I32(a), Value::I32(b)) => {
-            Value::I32(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 add overflow", span))?)
-        }
-        (BinOp::CheckedAdd, Value::I64(a), Value::I64(b)) => {
-            Value::I64(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 add overflow", span))?)
-        }
-        (BinOp::CheckedAdd, Value::U32(a), Value::U32(b)) => {
-            Value::U32(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 add overflow", span))?)
-        }
-        (BinOp::CheckedAdd, Value::U64(a), Value::U64(b)) => {
-            Value::U64(a.checked_add(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 add overflow", span))?)
-        }
-        (BinOp::CheckedSub, Value::I32(a), Value::I32(b)) => {
-            Value::I32(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 sub overflow", span))?)
-        }
-        (BinOp::CheckedSub, Value::I64(a), Value::I64(b)) => {
-            Value::I64(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 sub overflow", span))?)
-        }
-        (BinOp::CheckedSub, Value::U32(a), Value::U32(b)) => {
-            Value::U32(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 sub underflow", span))?)
-        }
-        (BinOp::CheckedSub, Value::U64(a), Value::U64(b)) => {
-            Value::U64(a.checked_sub(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 sub underflow", span))?)
-        }
-        (BinOp::CheckedMul, Value::I32(a), Value::I32(b)) => {
-            Value::I32(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 mul overflow", span))?)
-        }
-        (BinOp::CheckedMul, Value::I64(a), Value::I64(b)) => {
-            Value::I64(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 mul overflow", span))?)
-        }
-        (BinOp::CheckedMul, Value::U32(a), Value::U32(b)) => {
-            Value::U32(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u32 mul overflow", span))?)
-        }
-        (BinOp::CheckedMul, Value::U64(a), Value::U64(b)) => {
-            Value::U64(a.checked_mul(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "u64 mul overflow", span))?)
-        }
+        (BinOp::CheckedAdd, Value::I32(a), Value::I32(b)) => Value::I32(
+            a.checked_add(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::AddI32, a as i64 as u64, b as i64 as u64))?,
+        ),
+        (BinOp::CheckedAdd, Value::I64(a), Value::I64(b)) => Value::I64(
+            a.checked_add(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::AddI64, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedAdd, Value::U32(a), Value::U32(b)) => Value::U32(
+            a.checked_add(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::AddU32, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedAdd, Value::U64(a), Value::U64(b)) => Value::U64(
+            a.checked_add(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::AddU64, a, b))?,
+        ),
+        (BinOp::CheckedSub, Value::I32(a), Value::I32(b)) => Value::I32(
+            a.checked_sub(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::SubI32, a as i64 as u64, b as i64 as u64))?,
+        ),
+        (BinOp::CheckedSub, Value::I64(a), Value::I64(b)) => Value::I64(
+            a.checked_sub(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::SubI64, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedSub, Value::U32(a), Value::U32(b)) => Value::U32(
+            a.checked_sub(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::SubU32, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedSub, Value::U64(a), Value::U64(b)) => Value::U64(
+            a.checked_sub(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::SubU64, a, b))?,
+        ),
+        (BinOp::CheckedMul, Value::I32(a), Value::I32(b)) => Value::I32(
+            a.checked_mul(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::MulI32, a as i64 as u64, b as i64 as u64))?,
+        ),
+        (BinOp::CheckedMul, Value::I64(a), Value::I64(b)) => Value::I64(
+            a.checked_mul(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::MulI64, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedMul, Value::U32(a), Value::U32(b)) => Value::U32(
+            a.checked_mul(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::MulU32, a as u64, b as u64))?,
+        ),
+        (BinOp::CheckedMul, Value::U64(a), Value::U64(b)) => Value::U64(
+            a.checked_mul(b)
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::MulU64, a, b))?,
+        ),
         (BinOp::CheckedDiv, Value::I32(a), Value::I32(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "i32 div by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::DivByZeroI32, a as i64 as u64, 0));
             }
-            Value::I32(a.checked_div(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 div overflow", span))?)
+            Value::I32(
+                a.checked_div(b)
+                    .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::DivOverflowI32, a as i64 as u64, b as i64 as u64))?,
+            )
         }
         (BinOp::CheckedDiv, Value::I64(a), Value::I64(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "i64 div by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::DivByZeroI64, a as u64, 0));
             }
-            Value::I64(a.checked_div(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 div overflow", span))?)
+            Value::I64(
+                a.checked_div(b)
+                    .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::DivOverflowI64, a as u64, b as u64))?,
+            )
         }
         (BinOp::CheckedDiv, Value::U32(a), Value::U32(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "u32 div by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::DivByZeroU32, a as u64, 0));
             }
             Value::U32(a / b)
         }
         (BinOp::CheckedDiv, Value::U64(a), Value::U64(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "u64 div by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::DivByZeroU64, a, 0));
             }
             Value::U64(a / b)
         }
         (BinOp::CheckedRem, Value::I32(a), Value::I32(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "i32 rem by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::RemByZeroI32, a as i64 as u64, 0));
             }
-            Value::I32(a.checked_rem(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 rem overflow", span))?)
+            Value::I32(
+                a.checked_rem(b)
+                    .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::RemOverflowI32, a as i64 as u64, b as i64 as u64))?,
+            )
         }
         (BinOp::CheckedRem, Value::I64(a), Value::I64(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "i64 rem by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::RemByZeroI64, a as u64, 0));
             }
-            Value::I64(a.checked_rem(b).ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 rem overflow", span))?)
+            Value::I64(
+                a.checked_rem(b)
+                    .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::RemOverflowI64, a as u64, b as u64))?,
+            )
         }
         (BinOp::CheckedRem, Value::U32(a), Value::U32(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "u32 rem by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::RemByZeroU32, a as u64, 0));
             }
             Value::U32(a % b)
         }
         (BinOp::CheckedRem, Value::U64(a), Value::U64(b)) => {
             if b == 0 {
-                return Err(trap(TrapCode::DivideByZero, "u64 rem by zero", span));
+                return Err(step_trap(TrapCode::DivideByZero, TrapOperandKind::RemByZeroU64, a, 0));
             }
             Value::U64(a % b)
         }
@@ -2317,35 +2795,35 @@ fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, VmErro
         (BinOp::BitXor, Value::U32(a), Value::U32(b)) => Value::U32(a ^ b),
         (BinOp::BitXor, Value::U64(a), Value::U64(b)) => Value::U64(a ^ b),
         (BinOp::Shl, Value::I32(a), Value::U32(b)) => {
-            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            if b >= 32 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShlOverflow, b as u64, 32)); }
             Value::I32(a << b)
         }
         (BinOp::Shl, Value::U32(a), Value::U32(b)) => {
-            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            if b >= 32 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShlOverflow, b as u64, 32)); }
             Value::U32(a << b)
         }
         (BinOp::Shl, Value::I64(a), Value::U32(b)) => {
-            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            if b >= 64 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShlOverflow, b as u64, 64)); }
             Value::I64(a << b)
         }
         (BinOp::Shl, Value::U64(a), Value::U32(b)) => {
-            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            if b >= 64 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShlOverflow, b as u64, 64)); }
             Value::U64(a << b)
         }
         (BinOp::Shr, Value::I32(a), Value::U32(b)) => {
-            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            if b >= 32 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShrOverflow, b as u64, 32)); }
             Value::I32(a >> b)
         }
         (BinOp::Shr, Value::U32(a), Value::U32(b)) => {
-            if b >= 32 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 32", span)); }
+            if b >= 32 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShrOverflow, b as u64, 32)); }
             Value::U32(a >> b)
         }
         (BinOp::Shr, Value::I64(a), Value::U32(b)) => {
-            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            if b >= 64 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShrOverflow, b as u64, 64)); }
             Value::I64(a >> b)
         }
         (BinOp::Shr, Value::U64(a), Value::U32(b)) => {
-            if b >= 64 { return Err(trap(TrapCode::IntegerOverflow, "shift >= 64", span)); }
+            if b >= 64 { return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::ShrOverflow, b as u64, 64)); }
             Value::U64(a >> b)
         }
         // Float ops
@@ -2445,18 +2923,20 @@ fn eval_binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, VmErro
         // Logical
         (BinOp::And, Value::Bool(a), Value::Bool(b)) => Value::Bool(a && b),
         (BinOp::Or, Value::Bool(a), Value::Bool(b)) => Value::Bool(a || b),
-        _ => return Err(VmError::Runtime(format!("invalid binop {:?} at {}", op, span))),
+        _ => return Err(StepErr::Error(VmError::Runtime(format!("invalid binop {:?} at {}", op, span)))),
     })
 }
 
-fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
+fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, StepErr> {
     Ok(match (op, v) {
-        (UnOp::CheckedNeg, Value::I32(x)) => {
-            Value::I32(x.checked_neg().ok_or_else(|| trap(TrapCode::IntegerOverflow, "i32 neg overflow", span))?)
-        }
-        (UnOp::CheckedNeg, Value::I64(x)) => {
-            Value::I64(x.checked_neg().ok_or_else(|| trap(TrapCode::IntegerOverflow, "i64 neg overflow", span))?)
-        }
+        (UnOp::CheckedNeg, Value::I32(x)) => Value::I32(
+            x.checked_neg()
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::NegOverflowI32, x as i64 as u64, 0))?,
+        ),
+        (UnOp::CheckedNeg, Value::I64(x)) => Value::I64(
+            x.checked_neg()
+                .ok_or_else(|| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::NegOverflowI64, x as u64, 0))?,
+        ),
         (UnOp::WrapNeg, Value::I32(x)) => Value::I32(x.wrapping_neg()),
         (UnOp::WrapNeg, Value::I64(x)) => Value::I64(x.wrapping_neg()),
         (UnOp::WrapNeg, Value::U32(x)) => Value::U32(x.wrapping_neg()),
@@ -2514,41 +2994,41 @@ fn eval_unop(op: UnOp, v: Value, span: Span) -> Result<Value, VmError> {
             let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2] + a[3] * a[3]).sqrt();
             if l == 0.0 { Value::Vec4([0.0, 0.0, 0.0, 0.0]) } else { Value::Vec4([a[0] / l, a[1] / l, a[2] / l, a[3] / l]) }
         }
-        _ => return Err(VmError::Runtime(format!("invalid unop {:?} at {}", op, span))),
+        _ => return Err(StepErr::Error(VmError::Runtime(format!("invalid unop {:?} at {}", op, span)))),
     })
 }
 
-fn checked_float_to_u32(x: f64, span: Span) -> Result<Value, VmError> {
+fn checked_float_to_u32(x: f64, kind: TrapOperandKind, raw: u64) -> Result<Value, StepErr> {
     if !(0.0..4294967296.0).contains(&x) {
-        return Err(trap(TrapCode::IntegerOverflow, "float->u32 out of range", span));
+        return Err(step_trap(TrapCode::IntegerOverflow, kind, raw, 0));
     }
     Ok(Value::U32(x.trunc() as u32))
 }
 
-fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
+fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, StepErr> {
     Ok(match (kind, v) {
         (CastKind::I32ToI64, Value::I32(x)) => Value::I64(x as i64),
-        (CastKind::I64ToI32Checked, Value::I64(x)) => {
-            Value::I32(i32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i64->i32 overflow", span))?)
-        }
+        (CastKind::I64ToI32Checked, Value::I64(x)) => Value::I32(
+            i32::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastI64, x as u64, 0))?,
+        ),
         (CastKind::I64ToI32Trunc, Value::I64(x)) => Value::I32(x as i32),
         (CastKind::U32ToI64, Value::U32(x)) => Value::I64(i64::from(x)),
         (CastKind::U32ToU64, Value::U32(x)) => Value::U64(x as u64),
-        (CastKind::I64ToU64Checked, Value::I64(x)) => {
-            Value::U64(u64::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i64->u64 overflow", span))?)
-        }
-        (CastKind::U64ToI64Checked, Value::U64(x)) => {
-            Value::I64(i64::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->i64 overflow", span))?)
-        }
-        (CastKind::U64ToU32Checked, Value::U64(x)) => {
-            Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u64->u32 overflow", span))?)
-        }
-        (CastKind::I32ToU32Checked, Value::I32(x)) => {
-            Value::U32(u32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "i32->u32 overflow", span))?)
-        }
-        (CastKind::U32ToI32Checked, Value::U32(x)) => {
-            Value::I32(i32::try_from(x).map_err(|_| trap(TrapCode::IntegerOverflow, "u32->i32 overflow", span))?)
-        }
+        (CastKind::I64ToU64Checked, Value::I64(x)) => Value::U64(
+            u64::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastI64, x as u64, 0))?,
+        ),
+        (CastKind::U64ToI64Checked, Value::U64(x)) => Value::I64(
+            i64::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, x, 0))?,
+        ),
+        (CastKind::U64ToU32Checked, Value::U64(x)) => Value::U32(
+            u32::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, x, 0))?,
+        ),
+        (CastKind::I32ToU32Checked, Value::I32(x)) => Value::U32(
+            u32::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastI64, x as i64 as u64, 0))?,
+        ),
+        (CastKind::U32ToI32Checked, Value::U32(x)) => Value::I32(
+            i32::try_from(x).map_err(|_| step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, x as u64, 0))?,
+        ),
         (CastKind::I32ToU32Wrap, Value::I32(x)) => Value::U32(x as u32),
         (CastKind::U32ToI32Wrap, Value::U32(x)) => Value::I32(x as i32),
         (CastKind::I32ToF32, Value::I32(x)) => Value::F32(x as f32),
@@ -2562,18 +3042,20 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::F32ToF64, Value::F32(x)) => Value::F64(x as f64),
         (CastKind::F64ToF32, Value::F64(x)) => Value::F32(x as f32),
         (CastKind::F32ToU32Checked, Value::F32(x)) => {
-            checked_float_to_u32(f64::from(x), span)?
+            checked_float_to_u32(f64::from(x), TrapOperandKind::CastF32, x.to_bits() as u64)?
         }
-        (CastKind::F64ToU32Checked, Value::F64(x)) => checked_float_to_u32(x, span)?,
+        (CastKind::F64ToU32Checked, Value::F64(x)) => {
+            checked_float_to_u32(x, TrapOperandKind::CastF64, x.to_bits())?
+        }
         (CastKind::F32ToI32Checked, Value::F32(x)) => {
             if !x.is_finite() || x < -2147483648.0f32 || x >= 2147483648.0f32 {
-                return Err(trap(TrapCode::IntegerOverflow, "f32->i32 out of range", span));
+                return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastF32, x.to_bits() as u64, 0));
             }
             Value::I32(x.trunc() as i32)
         }
         (CastKind::F64ToI64Checked, Value::F64(x)) => {
             if !x.is_finite() || x < -9223372036854775808.0f64 || x >= 9223372036854775808.0f64 {
-                return Err(trap(TrapCode::IntegerOverflow, "f64->i64 out of range", span));
+                return Err(step_trap(TrapCode::IntegerOverflow, TrapOperandKind::CastF64, x.to_bits(), 0));
             }
             Value::I64(x.trunc() as i64)
         }
@@ -2585,7 +3067,7 @@ fn eval_cast(kind: CastKind, v: Value, span: Span) -> Result<Value, VmError> {
         (CastKind::BitsToF64, Value::U64(x)) => Value::F64(f64::from_bits(x)),
         (CastKind::BoolToU32, Value::Bool(b)) => Value::U32(b as u32),
         (CastKind::U32ToBool, Value::U32(x)) => Value::Bool(x != 0),
-        _ => return Err(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span))),
+        _ => return Err(StepErr::Error(VmError::Runtime(format!("invalid cast {:?} at {}", kind, span)))),
     })
 }
 

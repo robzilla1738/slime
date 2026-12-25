@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import {
   alignUp,
   bootstrapWebGPU,
+  formatTrapDetail,
+  formatTrapReport,
   loadSlimeWasm,
   SLIME_TRAP,
   SlimeTrapError,
@@ -340,11 +342,100 @@ attributes #1 = { "wasm-import-module"="slime" "wasm-import-name"="log_i32" }
   console.log(`  [pass] clang wasm32 kernel (${sizes.rawBytes} B raw / ${sizes.gzipBytes} B gzip)`);
 }
 
+async function testTrapSiteFormatting() {
+  assert.equal(formatTrapDetail("bounds", 5n, 3n, SLIME_TRAP.BOUNDS), "index 5 >= len 3");
+  assert.equal(formatTrapDetail("slice_range", 3n, 1n, SLIME_TRAP.BOUNDS), "range start 3 > end 1");
+  assert.equal(
+    formatTrapDetail("add_i32", 2147483647n, 1n, SLIME_TRAP.OVERFLOW),
+    "2147483647 + 1 overflowed i32"
+  );
+  assert.equal(formatTrapDetail("div0_i32", 42n, 0n, SLIME_TRAP.DIV_ZERO), "42 / 0");
+  assert.equal(
+    formatTrapDetail("generation", (1n << 32n) | 2n, (3n << 32n) | 1n, SLIME_TRAP.GENERATION),
+    "stale handle (table 1, slot 2, got gen 1, expected gen 3)"
+  );
+  assert.equal(
+    formatTrapDetail("refine_i64", BigInt.asUintN(64, -3n), 0n, SLIME_TRAP.INVALID_REFINEMENT),
+    "refinement failed for value -3"
+  );
+  assert.equal(
+    formatTrapDetail("alignment", 0x1002n, 4n, SLIME_TRAP.ALIGNMENT),
+    "address 0x1002 is not 4-byte aligned"
+  );
+  const traps = {
+    funcs: [
+      { id: 0, name: "outer", file: "pkg_app/main.slime", line: 1, col: 1 },
+      { id: 1, name: "middle", file: "pkg_math/ops.slime", line: 1, col: 1 },
+      { id: 2, name: "inner", file: "pkg_math/ops.slime", line: 5, col: 1 },
+    ],
+    sites: [
+      {
+        id: 0,
+        file: "pkg_app/main.slime",
+        line: 3,
+        col: 5,
+        function: "outer",
+        code: SLIME_TRAP.PANIC,
+        expr: "middle()",
+        operand_kind: "none",
+        detail: "",
+      },
+      {
+        id: 1,
+        file: "pkg_math/ops.slime",
+        line: 3,
+        col: 5,
+        function: "middle",
+        code: SLIME_TRAP.PANIC,
+        expr: "inner()",
+        operand_kind: "none",
+        detail: "",
+      },
+      {
+        id: 2,
+        file: "pkg_math/ops.slime",
+        line: 7,
+        col: 5,
+        function: "inner",
+        code: SLIME_TRAP.BOUNDS,
+        expr: "arr[idx]",
+        operand_kind: "bounds",
+        detail: "",
+      },
+    ],
+  };
+  const r = formatTrapReport(
+    SLIME_TRAP.BOUNDS,
+    2,
+    5n,
+    3n,
+    [
+      [2, 0xffffffff],
+      [1, 1],
+      [0, 0],
+    ],
+    traps
+  );
+  assert.equal(
+    r.report,
+    [
+      "trap [3] BOUNDS: index 5 >= len 3",
+      "  at pkg_math/ops.slime:7:5 in inner (arr[idx])",
+      "  stack:",
+      "    0: inner (pkg_math/ops.slime:7:5)",
+      "    1: middle (pkg_math/ops.slime:3:5)",
+      "    2: outer (pkg_app/main.slime:3:5)",
+    ].join("\n")
+  );
+  console.log("  [pass] TrapSite formatting and multi-file stack order");
+}
+
 async function main() {
   const tmpDir = mkdtempSync(join(tmpdir(), "slime-rt-web-test-"));
   try {
     console.log("Running runtime/slime-rt-web self-tests:");
     await testMinimalEmbedded(tmpDir);
+    await testTrapSiteFormatting();
     if (hasClangWasm()) {
       await testClangCompiledWasm(tmpDir);
     } else {

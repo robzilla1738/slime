@@ -329,6 +329,30 @@ impl TrapCode {
             Self::WorldConstraint => "WorldConstraint",
         }
     }
+
+    /// Canonical short name matching `runtime/slime-rt-c/slime_rt.h` and
+    /// `runtime/slime-rt-web/slime_host.mjs`.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::IntegerOverflow => "OVERFLOW",
+            Self::DivideByZero => "DIV_ZERO",
+            Self::OutOfBounds => "BOUNDS",
+            Self::StaleHandle => "GENERATION",
+            Self::Panic => "PANIC",
+            Self::AssertFailed => "ASSERT",
+            Self::OutOfMemory => "OOM",
+            Self::Unreachable => "UNREACHABLE",
+            Self::AliasedPairMut => "EXCLUSIVITY",
+            Self::Alignment => "ALIGNMENT",
+            Self::WrongTable => "WRONG_TABLE",
+            Self::GenerationExhausted => "GENERATION_EXHAUSTED",
+            Self::InvalidEnumTag => "INVALID_ENUM_TAG",
+            Self::MissingCapability => "MISSING_CAPABILITY",
+            Self::InvalidRefinement => "INVALID_REFINEMENT",
+            Self::AllocationInNoAlloc => "ALLOCATION_IN_NO_ALLOC",
+            Self::WorldConstraint => "WORLD_CONSTRAINT",
+        }
+    }
 }
 
 /// Memory/buffer layout rules (`std140`, `std430`, 64-bit native C-ABI, and `wasm32` ABI).

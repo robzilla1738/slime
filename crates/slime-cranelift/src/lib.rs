@@ -19,7 +19,7 @@ pub use layout::{
     NATIVE_SLICE_ALIGN, NATIVE_SLICE_LEN_OFF, NATIVE_SLICE_PTR_OFF, NATIVE_SLICE_SIZE,
 };
 pub use session::{
-    CraneliftError, HostArg, JitOptions, LiveSession, PinnedEpoch, PreparedCallback, SwapReport,
-    VerifyMode,
+    CraneliftError, HostArg, JitOptions, JitTrapDetail, LiveSession, PinnedEpoch,
+    PreparedCallback, SwapReport, VerifyMode,
 };
 pub use shadow::{JitVerifyError, JitVerifyErrorKind, JIT_VERIFY_TRAP_CODE};

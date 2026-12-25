@@ -9,9 +9,10 @@ use crate::debug::DebugInfo;
 use crate::app_adapter::{emit_app_adapter, AppAdapterSpec};
 
 use slime_mir::{
-    align_up, check_release_invariants, place_type, release_roots, tree_shake, AggregateKind,
-    BinOp, BuildProfile, CastKind, ConstValue, Function, LocalId, Module, Operand, Place,
-    Projection, Rvalue, Statement, Terminator, TrapCode, Type, UnOp,
+    align_up, check_release_invariants, clean_expr_label, is_internal_temp_name, place_type,
+    refinement_operand_for_assert, release_roots, tree_shake, AggregateKind, BinOp, BuildProfile,
+    CastKind, ConstValue, Function, LocalId, Module, Operand, Place, Projection, Rvalue, Span,
+    Statement, Terminator, TrapCode, TrapOperandKind, TrapTable, Type, UnOp,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub enum TrapMode {
     Unreachable,
     /// Records exact `TrapCode` (`__slime_trap_code` global in wasm32, `__slime_trap(code)` call in native) before trapping.
     TrapCode,
+    /// Emits dense `TrapSiteId` + runtime operand values + call-frame tracking backed by a sidecar `.traps.json`.
+    TrapSite,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +135,7 @@ pub struct EmittedModule {
     pub exported_functions: Vec<String>,
     pub uses_allocator: bool,
     pub uses_tables: bool,
+    pub trap_table: TrapTable,
 }
 
 /// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
@@ -312,6 +316,89 @@ pub fn emit_module_with_sources(
         (Target::Native, TrapMode::TrapCode) => {
             let _ = writeln!(out, "declare void @__slime_trap(i32) cold noreturn nounwind");
         }
+        (Target::Wasm32, TrapMode::TrapSite) => {
+            let _ = writeln!(out, "@__slime_trap_code = global i32 0, align 4");
+            let _ = writeln!(out, "@__slime_trap_site_id = global i32 -1, align 4");
+            let _ = writeln!(out, "@__slime_trap_val0 = global i64 0, align 8");
+            let _ = writeln!(out, "@__slime_trap_val1 = global i64 0, align 8");
+            let _ = writeln!(out, "@__slime_frame_depth = global i32 0, align 4");
+            let _ = writeln!(out, "@__slime_frame_funcs = global [512 x i32] zeroinitializer, align 4");
+            let _ = writeln!(out, "@__slime_frame_sites = global [512 x i32] zeroinitializer, align 4");
+            let _ = writeln!(
+                out,
+                "define hidden void @__slime_trap_site(i32 %code, i32 %site, i64 %v0, i64 %v1) cold noreturn nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  store i32 %code, ptr @__slime_trap_code, align 4");
+            let _ = writeln!(out, "  %use_cur = icmp eq i32 %site, -1");
+            let _ = writeln!(out, "  %old_site = load i32, ptr @__slime_trap_site_id, align 4");
+            let _ = writeln!(out, "  %eff_site = select i1 %use_cur, i32 %old_site, i32 %site");
+            let _ = writeln!(out, "  store i32 %eff_site, ptr @__slime_trap_site_id, align 4");
+            let _ = writeln!(out, "  store i64 %v0, ptr @__slime_trap_val0, align 8");
+            let _ = writeln!(out, "  store i64 %v1, ptr @__slime_trap_val1, align 8");
+            let _ = writeln!(out, "  call void @llvm.trap()");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(
+                out,
+                "define hidden void @__slime_trap(i32 %code) cold noreturn nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  call void @__slime_trap_site(i32 %code, i32 -1, i64 0, i64 0)");
+            let _ = writeln!(out, "  unreachable");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(
+                out,
+                "define hidden void @__slime_set_trap_site_id(i32 %site) nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  store i32 %site, ptr @__slime_trap_site_id, align 4");
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(
+                out,
+                "define hidden i32 @__slime_frame_push(i32 %func_id) nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  %d = load i32, ptr @__slime_frame_depth, align 4");
+            let _ = writeln!(out, "  %ok = icmp ult i32 %d, 512");
+            let _ = writeln!(out, "  br i1 %ok, label %save, label %done");
+            let _ = writeln!(out, "save:");
+            let _ = writeln!(out, "  %fp = getelementptr [512 x i32], ptr @__slime_frame_funcs, i32 0, i32 %d");
+            let _ = writeln!(out, "  store i32 %func_id, ptr %fp, align 4");
+            let _ = writeln!(out, "  %sp = getelementptr [512 x i32], ptr @__slime_frame_sites, i32 0, i32 %d");
+            let _ = writeln!(out, "  store i32 -1, ptr %sp, align 4");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
+            let _ = writeln!(out, "  %nd = add i32 %d, 1");
+            let _ = writeln!(out, "  store i32 %nd, ptr @__slime_frame_depth, align 4");
+            let _ = writeln!(out, "  ret i32 %d");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(
+                out,
+                "define hidden void @__slime_frame_set_site(i32 %depth, i32 %site) nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  %ok = icmp ult i32 %depth, 512");
+            let _ = writeln!(out, "  br i1 %ok, label %save, label %done");
+            let _ = writeln!(out, "save:");
+            let _ = writeln!(out, "  %sp = getelementptr [512 x i32], ptr @__slime_frame_sites, i32 0, i32 %depth");
+            let _ = writeln!(out, "  store i32 %site, ptr %sp, align 4");
+            let _ = writeln!(out, "  br label %done");
+            let _ = writeln!(out, "done:");
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(
+                out,
+                "define hidden void @__slime_frame_restore(i32 %depth) nounwind #0 {{"
+            );
+            let _ = writeln!(out, "  store i32 %depth, ptr @__slime_frame_depth, align 4");
+            let _ = writeln!(out, "  ret void");
+            let _ = writeln!(out, "}}");
+        }
+        (Target::Native, TrapMode::TrapSite) => {
+            let _ = writeln!(out, "declare void @__slime_trap(i32) cold noreturn nounwind");
+            let _ = writeln!(out, "declare void @__slime_trap_site(i32, i32, i64, i64) cold noreturn nounwind");
+            let _ = writeln!(out, "declare void @__slime_set_trap_site_id(i32) nounwind");
+            let _ = writeln!(out, "declare i32 @__slime_frame_push(i32) nounwind");
+            let _ = writeln!(out, "declare void @__slime_frame_set_site(i32, i32) nounwind");
+            let _ = writeln!(out, "declare void @__slime_frame_restore(i32) nounwind");
+        }
         (_, TrapMode::Unreachable) => {
             let _ = writeln!(
                 out,
@@ -451,7 +538,7 @@ pub fn emit_module_with_sources(
     let mut drop_tbl_ids = Vec::new();
     let mut drop_col_ids = Vec::new();
     if uses_tables {
-        emit_table_runtime_common(&mut out);
+        emit_table_runtime_common(&mut out, options.trap_mode);
         let mut used_elem_types = table_conv_types.clone();
         for f in &m.functions {
             for b in &f.blocks {
@@ -463,7 +550,7 @@ pub fn emit_module_with_sources(
         used_elem_types.sort();
         used_elem_types.dedup();
         for etid in &used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &no_flat_tables)?;
+            emit_table_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, &no_flat_tables, options.trap_mode)?;
         }
         drop_tbl_ids = used_elem_types;
     }
@@ -482,7 +569,7 @@ pub fn emit_module_with_sources(
         used_col_types.dedup();
         for etid in &used_col_types {
             let emit_conv = table_conv_types.binary_search(etid).is_ok();
-            columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv)?;
+            columns::emit_helpers_for_type(&mut out, m, *etid, options.target, &tbaa, emit_conv, options.trap_mode)?;
         }
         drop_col_ids = used_col_types;
     }
@@ -546,12 +633,21 @@ pub fn emit_module_with_sources(
         }
     }
 
-    // Emit functions.
+    // Emit functions and populate sidecar trap metadata.
+    let mut trap_table = TrapTable::new();
+    let func_table_ids: Vec<u32> = m
+        .functions
+        .iter()
+        .map(|func| {
+            let (file, line, col, _) = resolve_site_loc(sources, func.span);
+            trap_table.add_func(func.name.clone(), file, func.span.file, line, col)
+        })
+        .collect();
     let mut exported = Vec::new();
     let mut specializations = std::collections::BTreeMap::new();
     let mut slice_checks = std::collections::BTreeSet::new();
     let mut pending_retain_fns = Vec::new();
-    for func in &m.functions {
+    for (fi, func) in m.functions.iter().enumerate() {
         if func.is_pub || func.name == "main" || m.entry_points.contains(&func.id) {
             exported.push(func.name.clone());
         }
@@ -570,6 +666,9 @@ pub fn emit_module_with_sources(
             &no_flat_tables,
             force_inline,
             debug.as_mut(),
+            func_table_ids[fi],
+            &mut trap_table,
+            sources,
         )?;
         if let Some(start) = start {
             specializations.insert(func.name.clone(), EmissionCost {
@@ -639,7 +738,7 @@ pub fn emit_module_with_sources(
         }
     }
 
-    emit_slice_check_helpers(&mut out, &slice_checks, options.target, &tbaa);
+    emit_slice_check_helpers(&mut out, &slice_checks, options.target, &tbaa, options.trap_mode);
     let print_usage = print::PrintUsage::scan(m);
     print::emit_helpers(&mut out, print_usage, options.target);
 
@@ -676,6 +775,7 @@ pub fn emit_module_with_sources(
         exported_functions: exported,
         uses_allocator: uses_alloc,
         uses_tables,
+        trap_table,
     })
 }
 
@@ -1248,7 +1348,19 @@ fn emit_wasm32_libc_shims(out: &mut String) {
     let _ = writeln!(out);
 }
 
-fn emit_table_runtime_common(out: &mut String) {
+fn emit_helper_trap(out: &mut String, trap_mode: TrapMode, code: TrapCode, v0: &str, v1: &str) {
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(
+            out,
+            "  call void @__slime_trap_site(i32 {}, i32 -1, i64 {v0}, i64 {v1})",
+            code as u32
+        );
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", code as u32);
+    }
+}
+
+fn emit_table_runtime_common(out: &mut String, trap_mode: TrapMode) {
     // Self-contained memcpy/memmove so freestanding wasm32 never emits undefined libc symbols.
     let _ = writeln!(
         out,
@@ -1337,10 +1449,31 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out, "  %didx = load i32, ptr %didx_p");
     let _ = writeln!(out, "  ret i32 %didx");
     let _ = writeln!(out, "wrong_tbl:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %wt_tid64 = zext i32 %tid to i64");
+        let _ = writeln!(out, "  %wt_htid64 = zext i32 %htid to i64");
+        emit_helper_trap(out, trap_mode, TrapCode::WrongTable, "%wt_tid64", "%wt_htid64");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "stale:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::StaleHandle as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %st_egen = phi i32 [ 0, %chk_gen ], [ 0, %chk_slot ], [ %egen, %chk_entry ]");
+        let _ = writeln!(out, "  %st_slot = extractvalue %slime.Handle %h, 1");
+        let _ = writeln!(out, "  %st_hgen = extractvalue %slime.Handle %h, 2");
+        let _ = writeln!(out, "  %st_tid64 = zext i32 %tid to i64");
+        let _ = writeln!(out, "  %st_tid_hi = shl i64 %st_tid64, 32");
+        let _ = writeln!(out, "  %st_slot64 = zext i32 %st_slot to i64");
+        let _ = writeln!(out, "  %st_v0 = or i64 %st_tid_hi, %st_slot64");
+        let _ = writeln!(out, "  %st_egen64 = zext i32 %st_egen to i64");
+        let _ = writeln!(out, "  %st_egen_hi = shl i64 %st_egen64, 32");
+        let _ = writeln!(out, "  %st_hgen64 = zext i32 %st_hgen to i64");
+        let _ = writeln!(out, "  %st_v1 = or i64 %st_egen_hi, %st_hgen64");
+        emit_helper_trap(out, trap_mode, TrapCode::StaleHandle, "%st_v0", "%st_v1");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::StaleHandle as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
 
@@ -1445,7 +1578,13 @@ fn emit_table_runtime_common(out: &mut String) {
     let _ = writeln!(out, "  %h2 = insertvalue %slime.Handle %h1, i32 %gen, 2");
     let _ = writeln!(out, "  ret %slime.Handle %h2");
     let _ = writeln!(out, "bad:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %b_idx64 = zext i32 %didx to i64");
+        let _ = writeln!(out, "  %b_len64 = zext i32 %len to i64");
+        emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%b_idx64", "%b_len64");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
 
@@ -1777,6 +1916,7 @@ fn emit_table_helpers_for_type(
     target: Target,
     tbaa: &crate::tbaa::Tbaa,
     no_flat_tables: &std::collections::HashSet<u32>,
+    trap_mode: TrapMode,
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if let Some(layout) = &tt.buffer {
@@ -1891,7 +2031,13 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %sc_ovf = extractvalue {{ i32, i1 }} %sc_res, 1");
     let _ = writeln!(out, "  br i1 %sc_ovf, label %gs_oom, label %gs_ok");
     let _ = writeln!(out, "gs_oom:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %gs_s64 = zext i32 %scap to i64");
+        let _ = writeln!(out, "  %gs_req = mul i64 %gs_s64, 24");
+        emit_helper_trap(out, trap_mode, TrapCode::OutOfMemory, "%gs_req", "0");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "gs_ok:");
     let _ = writeln!(out, "  %slen_p = getelementptr %slime.Table, ptr %t, i32 0, i32 4");
@@ -2060,7 +2206,12 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  %nc_ovf = extractvalue {{ i32, i1 }} %nc_res, 1");
     let _ = writeln!(out, "  br i1 %nc_ovf, label %ins_oom, label %ins_grow");
     let _ = writeln!(out, "ins_oom:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %ins_c64 = zext i32 %cap to i64");
+        emit_helper_trap(out, trap_mode, TrapCode::OutOfMemory, "%ins_c64", "0");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "ins_grow:");
     let _ = writeln!(out, "  call void @__slime_tbl{}_grow(ptr %t, i32 %ncap)", etid);
@@ -2305,7 +2456,13 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "ret_false:");
     let _ = writeln!(out, "  ret i1 false");
     let _ = writeln!(out, "wrong_tbl:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %wt_tid64 = zext i32 %tid to i64");
+        let _ = writeln!(out, "  %wt_htid64 = zext i32 %htid to i64");
+        emit_helper_trap(out, trap_mode, TrapCode::WrongTable, "%wt_tid64", "%wt_htid64");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
 
@@ -2372,7 +2529,13 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "ret_false:");
     let _ = writeln!(out, "  ret i1 false");
     let _ = writeln!(out, "wrong_tbl:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %wt_tid64 = zext i32 %tid to i64");
+        let _ = writeln!(out, "  %wt_htid64 = zext i32 %htid to i64");
+        emit_helper_trap(out, trap_mode, TrapCode::WrongTable, "%wt_tid64", "%wt_htid64");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::WrongTable as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "}}");
 
@@ -2398,7 +2561,14 @@ fn emit_table_helpers_for_type(
     let _ = writeln!(out, "  call void @__slime_tbl{}_grow(ptr %t, i32 %needed)", etid);
     let _ = writeln!(out, "  br label %done");
     let _ = writeln!(out, "oom:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %r_l64 = zext i32 %len to i64");
+        let _ = writeln!(out, "  %r_a64 = zext i32 %add to i64");
+        let _ = writeln!(out, "  %r_req = add i64 %r_l64, %r_a64");
+        emit_helper_trap(out, trap_mode, TrapCode::OutOfMemory, "%r_req", "0");
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfMemory as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "done:");
     let _ = writeln!(out, "  ret void");
@@ -2800,6 +2970,7 @@ fn emit_slice_check_helpers(
     checks: &std::collections::BTreeSet<(u32, u32)>,
     target: Target,
     tbaa: &crate::tbaa::Tbaa,
+    trap_mode: TrapMode,
 ) {
     let cold_true = tbaa.cold_trap_true();
     for &(elem_sz, elem_align) in checks {
@@ -2815,7 +2986,7 @@ fn emit_slice_check_helpers(
                 let _ = writeln!(out, "  %ovf = icmp ugt i64 %len, 4294967295");
                 let _ = writeln!(out, "  br i1 %ovf, label %len_bad, label %len_ok{cold_true}");
                 let _ = writeln!(out, "len_bad:");
-                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::IntegerOverflow as u32);
+                emit_helper_trap(out, trap_mode, TrapCode::IntegerOverflow, "%len", "0");
                 let _ = writeln!(out, "  unreachable");
                 let _ = writeln!(out, "len_ok:");
                 if stride > 1 {
@@ -2826,7 +2997,12 @@ fn emit_slice_check_helpers(
                     let _ = writeln!(out, "  %sbad = or i1 %mul_ovf, %too_big");
                     let _ = writeln!(out, "  br i1 %sbad, label %span_bad, label %span_ok{cold_true}");
                     let _ = writeln!(out, "span_bad:");
-                    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                    if trap_mode == TrapMode::TrapSite && target == Target::Wasm32 {
+                        let _ = writeln!(out, "  %sb_len64 = zext i32 %len to i64");
+                        emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%sb_len64", "0");
+                    } else {
+                        emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%len", "0");
+                    }
                     let _ = writeln!(out, "  unreachable");
                     let _ = writeln!(out, "span_ok:");
                     "%bytes"
@@ -2843,7 +3019,12 @@ fn emit_slice_check_helpers(
                     let _ = writeln!(out, "  %sbad = or i1 %mul_ovf, %too_big");
                     let _ = writeln!(out, "  br i1 %sbad, label %span_bad, label %span_ok{cold_true}");
                     let _ = writeln!(out, "span_bad:");
-                    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                    if trap_mode == TrapMode::TrapSite && target == Target::Wasm32 {
+                        let _ = writeln!(out, "  %sb_len64 = zext i32 %len to i64");
+                        emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%sb_len64", "0");
+                    } else {
+                        emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%len", "0");
+                    }
                     let _ = writeln!(out, "  unreachable");
                     let _ = writeln!(out, "span_ok:");
                     "%bytes"
@@ -2856,7 +3037,7 @@ fn emit_slice_check_helpers(
             let _ = writeln!(out, "  %is_null = icmp eq ptr %data_p, null");
             let _ = writeln!(out, "  br i1 %is_null, label %null_bad, label %null_ok{cold_true}");
             let _ = writeln!(out, "null_bad:");
-            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+            emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "0", "0");
             let _ = writeln!(out, "  unreachable");
             let _ = writeln!(out, "null_ok:");
             let _ = writeln!(out, "  %pi = ptrtoint ptr %data_p to {len_ty}");
@@ -2864,7 +3045,13 @@ fn emit_slice_check_helpers(
             let _ = writeln!(out, "  %wraps = icmp ult {len_ty} %end, %pi");
             let _ = writeln!(out, "  br i1 %wraps, label %wrap_bad, label %range_ok{cold_true}");
             let _ = writeln!(out, "wrap_bad:");
-            let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+            if trap_mode == TrapMode::TrapSite && target == Target::Wasm32 {
+                let _ = writeln!(out, "  %wb_pi64 = zext i32 %pi to i64");
+                let _ = writeln!(out, "  %wb_len64 = zext i32 %len to i64");
+                emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%wb_pi64", "%wb_len64");
+            } else {
+                emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%pi", "%len");
+            }
             let _ = writeln!(out, "  unreachable");
             let _ = writeln!(out, "range_ok:");
             if target == Target::Wasm32 {
@@ -2875,7 +3062,7 @@ fn emit_slice_check_helpers(
                 let _ = writeln!(out, "  %outside = icmp ugt i64 %end64, %cap");
                 let _ = writeln!(out, "  br i1 %outside, label %mem_bad, label %mem_ok{cold_true}");
                 let _ = writeln!(out, "mem_bad:");
-                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+                emit_helper_trap(out, trap_mode, TrapCode::OutOfBounds, "%end64", "%cap");
                 let _ = writeln!(out, "  unreachable");
                 let _ = writeln!(out, "mem_ok:");
             }
@@ -2884,7 +3071,12 @@ fn emit_slice_check_helpers(
                 let _ = writeln!(out, "  %mis = icmp ne {len_ty} %rem, 0");
                 let _ = writeln!(out, "  br i1 %mis, label %align_bad, label %unreach{cold_true}");
                 let _ = writeln!(out, "align_bad:");
-                let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::Alignment as u32);
+                if trap_mode == TrapMode::TrapSite && target == Target::Wasm32 {
+                    let _ = writeln!(out, "  %ab_pi64 = zext i32 %pi to i64");
+                    emit_helper_trap(out, trap_mode, TrapCode::Alignment, "%ab_pi64", &elem_align.to_string());
+                } else {
+                    emit_helper_trap(out, trap_mode, TrapCode::Alignment, "%pi", &elem_align.to_string());
+                }
                 let _ = writeln!(out, "  unreachable");
                 let _ = writeln!(out, "unreach:");
             }
@@ -2898,6 +3090,31 @@ fn emit_slice_check_helpers(
 type InvLenTrampolineMap =
     std::collections::BTreeMap<(u32, u32), (String, Vec<(LocalId, LocalId)>)>;
 
+fn resolve_site_loc(
+    sources: Option<&slime_diagnostics::SourceMap>,
+    span: Span,
+) -> (String, u32, u32, String) {
+    if span.is_synthetic() {
+        return (String::new(), 0, 0, String::new());
+    }
+    if let Some(src) = sources.and_then(|s| s.get(slime_diagnostics::FileId(span.file))) {
+        let pos = src.line_col(span.start);
+        let raw = src.slice(slime_diagnostics::Span::new(
+            slime_diagnostics::FileId(span.file),
+            span.start,
+            span.end,
+        ));
+        let label = clean_expr_label(raw);
+        let expr = if is_internal_temp_name(&label) {
+            String::new()
+        } else {
+            label
+        };
+        return (src.name().to_string(), pos.line as u32, pos.column as u32, expr);
+    }
+    (format!("file#{}", span.file), 0, 0, String::new())
+}
+
 struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
@@ -2907,6 +3124,10 @@ struct FnEmitter<'a> {
     pending_retain_fns: &'a mut Vec<String>,
     sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
     no_flat_tables: &'a std::collections::HashSet<u32>,
+    trap_table: &'a mut TrapTable,
+    sources: Option<&'a slime_diagnostics::SourceMap>,
+    cur_span: Span,
+    saved_depth: Option<String>,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
@@ -2959,6 +3180,8 @@ impl<'a> FnEmitter<'a> {
         pending_retain_fns: &'a mut Vec<String>,
         sroa_enum_rets: &'a std::collections::HashMap<slime_mir::FuncId, (slime_mir::EnumId, u32)>,
         no_flat_tables: &'a std::collections::HashSet<u32>,
+        trap_table: &'a mut TrapTable,
+        sources: Option<&'a slime_diagnostics::SourceMap>,
     ) -> Self {
         Self {
             m,
@@ -2969,6 +3192,10 @@ impl<'a> FnEmitter<'a> {
             pending_retain_fns,
             sroa_enum_rets,
             no_flat_tables,
+            trap_table,
+            sources,
+            cur_span: f.span,
+            saved_depth: None,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,
@@ -3090,9 +3317,103 @@ impl<'a> FnEmitter<'a> {
         format!("{}_{}", prefix, id)
     }
 
-    fn emit_trap(&mut self, code: TrapCode) {
-        let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+    fn register_site(
+        &mut self,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        detail: &str,
+        fallback_label: &str,
+    ) -> u32 {
+        let span = self.cur_span;
+        let (file, line, col, expr) = resolve_site_loc(self.sources, span);
+        let label = if expr.is_empty() {
+            fallback_label.to_string()
+        } else {
+            expr
+        };
+        self.trap_table
+            .add_site(file, span.file, line, col, self.f.name.clone(), code, label, kind, detail)
+            .0
+    }
+
+    fn emit_set_site_id(
+        &mut self,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        detail: &str,
+        fallback_label: &str,
+    ) {
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let id = self.register_site(code, kind, detail, fallback_label);
+            let _ = writeln!(self.out, "  call void @__slime_set_trap_site_id(i32 {id})");
+        }
+    }
+
+    fn as_i64_operand(&mut self, val: &str, lty: &str, signed: bool) -> String {
+        match lty {
+            "i64" => val.to_string(),
+            "i32" => {
+                let op = if signed { "sext" } else { "zext" };
+                let t = self.next_tmp();
+                let _ = writeln!(self.out, "  {t} = {op} i32 {val} to i64");
+                t
+            }
+            "float" => {
+                let bits = self.next_tmp();
+                let ext = self.next_tmp();
+                let _ = writeln!(self.out, "  {bits} = bitcast float {val} to i32");
+                let _ = writeln!(self.out, "  {ext} = zext i32 {bits} to i64");
+                ext
+            }
+            "double" => {
+                let bits = self.next_tmp();
+                let _ = writeln!(self.out, "  {bits} = bitcast double {val} to i64");
+                bits
+            }
+            "ptr" => {
+                let pi = self.next_tmp();
+                let _ = writeln!(self.out, "  {pi} = ptrtoint ptr {val} to i64");
+                pi
+            }
+            _ => "0".to_string(),
+        }
+    }
+
+    fn emit_trap_ops(
+        &mut self,
+        code: TrapCode,
+        kind: TrapOperandKind,
+        v0_i64: &str,
+        v1_i64: &str,
+        detail: &str,
+        fallback_label: &str,
+    ) {
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let site_id = self.register_site(code, kind, detail, fallback_label);
+            let _ = writeln!(
+                self.out,
+                "  call void @__slime_trap_site(i32 {}, i32 {site_id}, i64 {v0_i64}, i64 {v1_i64})",
+                code as u32
+            );
+        } else {
+            let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+        }
         let _ = writeln!(self.out, "  unreachable");
+    }
+
+    fn emit_trap(&mut self, code: TrapCode) {
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let detail = self
+                .m
+                .assertion_messages
+                .get(&self.cur_span)
+                .cloned()
+                .unwrap_or_default();
+            self.emit_trap_ops(code, TrapOperandKind::None, "0", "0", &detail, "");
+        } else {
+            let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
+            let _ = writeln!(self.out, "  unreachable");
+        }
     }
 
     fn emit_type_size_i64(&mut self, ty: &Type) -> String {
@@ -3356,7 +3677,11 @@ impl<'a> FnEmitter<'a> {
                     ovf, bad, ok, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, &l64, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", l32, l64);
                 (l64, l32)
@@ -3409,7 +3734,16 @@ impl<'a> FnEmitter<'a> {
                         bad_c, bad, ok, self.tbaa.cold_trap_true()
                     );
                     let _ = writeln!(self.out, "{}:", bad);
-                    self.emit_trap(TrapCode::OutOfBounds);
+                    if self.opts.trap_mode == TrapMode::TrapSite {
+                        let v0 = if self.opts.target == Target::Wasm32 {
+                            self.as_i64_operand(&len_i32, "i32", false)
+                        } else {
+                            len_i64.clone()
+                        };
+                        self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &v0, "0", "", "");
+                    } else {
+                        self.emit_trap(TrapCode::OutOfBounds);
+                    }
                     let _ = writeln!(self.out, "{}:", ok);
                 }
                 Target::Wasm32 => {
@@ -3438,7 +3772,16 @@ impl<'a> FnEmitter<'a> {
                         bad_c, bad, ok, self.tbaa.cold_trap_true()
                     );
                     let _ = writeln!(self.out, "{}:", bad);
-                    self.emit_trap(TrapCode::OutOfBounds);
+                    if self.opts.trap_mode == TrapMode::TrapSite {
+                        let v0 = if self.opts.target == Target::Wasm32 {
+                            self.as_i64_operand(&len_i32, "i32", false)
+                        } else {
+                            len_i64.clone()
+                        };
+                        self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &v0, "0", "", "");
+                    } else {
+                        self.emit_trap(TrapCode::OutOfBounds);
+                    }
                     let _ = writeln!(self.out, "{}:", ok);
                 }
             }
@@ -3476,7 +3819,11 @@ impl<'a> FnEmitter<'a> {
                 is_null, null_bad, null_ok, self.tbaa.cold_trap_true()
             );
             let _ = writeln!(self.out, "{}:", null_bad);
-            self.emit_trap(TrapCode::OutOfBounds);
+            if self.opts.trap_mode == TrapMode::TrapSite {
+                self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, "0", "0", "", "");
+            } else {
+                self.emit_trap(TrapCode::OutOfBounds);
+            }
             let _ = writeln!(self.out, "{}:", null_ok);
 
             // A representable byte count can still wrap when added to the base.
@@ -3498,7 +3845,12 @@ impl<'a> FnEmitter<'a> {
                 self.tbaa.cold_trap_true()
             );
             let _ = writeln!(self.out, "{wrap_bad}:");
-            self.emit_trap(TrapCode::OutOfBounds);
+            if self.opts.trap_mode == TrapMode::TrapSite {
+                let v0 = self.as_i64_operand(&pi, p_int_ty, false);
+                self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &v0, &len_i64, "", "");
+            } else {
+                self.emit_trap(TrapCode::OutOfBounds);
+            }
             let _ = writeln!(self.out, "{range_ok}:");
 
             if self.opts.target == Target::Wasm32 {
@@ -3522,7 +3874,11 @@ impl<'a> FnEmitter<'a> {
                     self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{memory_bad}:");
-                self.emit_trap(TrapCode::OutOfBounds);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &end64, &capacity, "", "");
+                } else {
+                    self.emit_trap(TrapCode::OutOfBounds);
+                }
                 let _ = writeln!(self.out, "{memory_ok}:");
             }
 
@@ -3548,7 +3904,20 @@ impl<'a> FnEmitter<'a> {
                     mis, align_bad, ptr_done, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", align_bad);
-                self.emit_trap(TrapCode::Alignment);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let v0 = self.as_i64_operand(&pi, p_int_ty, false);
+                    let v1 = if adapted {
+                        let m64 = self.as_i64_operand(&mask, "i64", false);
+                        let al = self.next_tmp();
+                        let _ = writeln!(self.out, "  {al} = add i64 {m64}, 1");
+                        al
+                    } else {
+                        elem_align.to_string()
+                    };
+                    self.emit_trap_ops(TrapCode::Alignment, TrapOperandKind::Alignment, &v0, &v1, "", "");
+                } else {
+                    self.emit_trap(TrapCode::Alignment);
+                }
             } else {
                 let _ = writeln!(self.out, "  br label %{}", ptr_done);
             }
@@ -3700,7 +4069,11 @@ impl<'a> FnEmitter<'a> {
                                 oob, bad, ok, self.tbaa.cold_trap_true()
                             );
                             let _ = writeln!(self.out, "{}:", bad);
-                            self.emit_trap(TrapCode::OutOfBounds);
+                            if self.opts.trap_mode == TrapMode::TrapSite {
+                                self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &idx_i64, &len.to_string(), "", "");
+                            } else {
+                                self.emit_trap(TrapCode::OutOfBounds);
+                            }
                             let _ = writeln!(self.out, "{}:", ok);
                             let qty = storage_type(self.m, &ty, self.place_width(place));
                             let np = self.next_tmp();
@@ -3734,7 +4107,11 @@ impl<'a> FnEmitter<'a> {
                                 oob, bad, ok, self.tbaa.cold_trap_true()
                             );
                             let _ = writeln!(self.out, "{}:", bad);
-                            self.emit_trap(TrapCode::OutOfBounds);
+                            if self.opts.trap_mode == TrapMode::TrapSite {
+                                self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &idx_i64, &len.to_string(), "", "");
+                            } else {
+                                self.emit_trap(TrapCode::OutOfBounds);
+                            }
                             let _ = writeln!(self.out, "{}:", ok);
                             let qty = llvm_type(self.m, &ty);
                             let np = self.next_tmp();
@@ -3769,7 +4146,11 @@ impl<'a> FnEmitter<'a> {
                                     oob, bad, ok, self.tbaa.cold_trap_true()
                                 );
                                 let _ = writeln!(self.out, "{}:", bad);
-                                self.emit_trap(TrapCode::OutOfBounds);
+                                if self.opts.trap_mode == TrapMode::TrapSite {
+                                    self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &idx_i64, &len_i64, "", "");
+                                } else {
+                                    self.emit_trap(TrapCode::OutOfBounds);
+                                }
                                 let _ = writeln!(self.out, "{}:", ok);
                                 // `idx < len` guarantees `len != 0`, so the dominating
                                 // slice header validation guarantees `!pbad` here.
@@ -3839,7 +4220,12 @@ impl<'a> FnEmitter<'a> {
                         mismatch, bad, ok, self.tbaa.cold_trap_true()
                     );
                     let _ = writeln!(self.out, "{}:", bad);
-                    self.emit_trap(TrapCode::InvalidEnumTag);
+                    if self.opts.trap_mode == TrapMode::TrapSite {
+                        let v0 = self.as_i64_operand(&tv, "i32", false);
+                        self.emit_trap_ops(TrapCode::InvalidEnumTag, TrapOperandKind::InvalidEnumTag, &v0, &variant.to_string(), "", "");
+                    } else {
+                        self.emit_trap(TrapCode::InvalidEnumTag);
+                    }
                     let _ = writeln!(self.out, "{}:", ok);
                     downcast = Some(*variant);
                 }
@@ -4274,6 +4660,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(CodegenError::new("TableReserve expects Table"));
                 };
                 let (add, _) = self.eval_operand(additional)?;
+                self.emit_set_site_id(TrapCode::OutOfMemory, TrapOperandKind::Oom, "", "table reserve");
                 let _ = writeln!(
                     self.out,
                     "  call void @__slime_tbl{}_reserve(ptr {}, i32 {})",
@@ -4291,6 +4678,7 @@ impl<'a> FnEmitter<'a> {
                 };
                 let (h, _) = self.eval_operand(handle)?;
                 let (v, vty) = self.eval_operand(value)?;
+                self.emit_set_site_id(TrapCode::StaleHandle, TrapOperandKind::Generation, "", "table set");
                 let didx = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -4354,6 +4742,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(CodegenError::new("TableRemove expects Table"));
                 };
                 let (h, _) = self.eval_operand(handle)?;
+                self.emit_set_site_id(TrapCode::WrongTable, TrapOperandKind::WrongTable, "", "table remove");
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -4372,6 +4761,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(CodegenError::new("TableSwapRemove expects Table"));
                 };
                 let (h, _) = self.eval_operand(handle)?;
+                self.emit_set_site_id(TrapCode::WrongTable, TrapOperandKind::WrongTable, "", "table swap_remove");
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -4398,6 +4788,7 @@ impl<'a> FnEmitter<'a> {
                     return Err(CodegenError::new("ColumnsReserve expects Columns"));
                 };
                 let (add, _) = self.eval_operand(additional)?;
+                self.emit_set_site_id(TrapCode::IntegerOverflow, TrapOperandKind::AddU32, "", "columns reserve");
                 let _ = writeln!(
                     self.out,
                     "  call void @__slime_col{}_reserve(ptr {cptr}, i32 {add})",
@@ -4505,7 +4896,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {empty} = icmp eq i32 {len}, 0");
                 let _ = writeln!(self.out, "  br i1 {empty}, label %{bad}, label %{ok}{}", self.tbaa.cold_trap_true());
                 let _ = writeln!(self.out, "{bad}:");
-                self.emit_trap(TrapCode::OutOfBounds);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, "0", "0", "", "columns pop");
+                } else {
+                    self.emit_trap(TrapCode::OutOfBounds);
+                }
                 let _ = writeln!(self.out, "{ok}:");
                 let nlen = self.next_tmp();
                 let res = self.next_tmp();
@@ -4542,6 +4937,7 @@ impl<'a> FnEmitter<'a> {
                 let row_lty = llvm_type(self.m, &elem_ty);
                 let (idx, _) = self.eval_operand(index)?;
                 let helper = if is_swap { "swap_remove" } else { "remove" };
+                self.emit_set_site_id(TrapCode::OutOfBounds, TrapOperandKind::Bounds, "", "columns remove");
                 let res = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -4621,6 +5017,7 @@ impl<'a> FnEmitter<'a> {
                 let row_lty = llvm_type(self.m, &elem_ty);
                 let (ha, _) = self.eval_operand(handle_a)?;
                 let (hb, _) = self.eval_operand(handle_b)?;
+                self.emit_set_site_id(TrapCode::StaleHandle, TrapOperandKind::Generation, "", "table pair_mut");
                 let da = self.next_tmp();
                 let db = self.next_tmp();
                 let _ = writeln!(
@@ -4639,7 +5036,17 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.next_lbl("alias_ok");
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", same, bad, ok);
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::AliasedPairMut);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let tid = self.next_tmp();
+                    let slot = self.next_tmp();
+                    let _ = writeln!(self.out, "  {tid} = extractvalue %slime.Handle {ha}, 0");
+                    let _ = writeln!(self.out, "  {slot} = extractvalue %slime.Handle {ha}, 1");
+                    let v0 = self.as_i64_operand(&tid, "i32", false);
+                    let v1 = self.as_i64_operand(&slot, "i32", false);
+                    self.emit_trap_ops(TrapCode::AliasedPairMut, TrapOperandKind::AliasedPairMut, &v0, &v1, "", "table pair_mut");
+                } else {
+                    self.emit_trap(TrapCode::AliasedPairMut);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let mut extra_vals = Vec::with_capacity(extra_args.len());
                 for ea in extra_args {
@@ -4775,9 +5182,21 @@ impl<'a> FnEmitter<'a> {
 
                 let _ = writeln!(self.out, "{}:", l_done);
             }
-            Statement::CapabilityCall { .. } => {
+            Statement::CapabilityCall { cap, method, .. } => {
                 // Unresolved capability call traps cleanly with MissingCapability.
-                self.emit_trap(TrapCode::MissingCapability);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let detail = format!("capability call `{cap}.{method}` failed");
+                    self.emit_trap_ops(
+                        TrapCode::MissingCapability,
+                        TrapOperandKind::None,
+                        "0",
+                        "0",
+                        &detail,
+                        &format!("{cap}.{method}"),
+                    );
+                } else {
+                    self.emit_trap(TrapCode::MissingCapability);
+                }
             }
             Statement::Print {
                 format,
@@ -4941,7 +5360,40 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.next_lbl("assert_ok");
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", c, ok, bad);
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(*code);
+                if self.opts.trap_mode == TrapMode::TrapSite && *code == TrapCode::InvalidRefinement {
+                    let refined = self
+                        .cur_block
+                        .and_then(|bb| self.f.blocks.iter().find(|b| b.id.0 == bb))
+                        .and_then(|blk| refinement_operand_for_assert(self.f, blk, self.cur_stmt, cond));
+                    if let Some((op, ty)) = refined {
+                        let (rv, _) = self.eval_operand(&op)?;
+                        let (kind, lty, signed) = match ty {
+                            Type::I32 => (TrapOperandKind::RefinementI64, "i32", true),
+                            Type::I64 => (TrapOperandKind::RefinementI64, "i64", true),
+                            Type::U32 => (TrapOperandKind::RefinementU64, "i32", false),
+                            Type::U64 => (TrapOperandKind::RefinementU64, "i64", false),
+                            Type::F32 => (TrapOperandKind::RefinementF32, "float", false),
+                            Type::F64 => (TrapOperandKind::RefinementF64, "double", false),
+                            _ => (TrapOperandKind::None, "i64", false),
+                        };
+                        if kind != TrapOperandKind::None {
+                            let v0 = self.as_i64_operand(&rv, lty, signed);
+                            let detail = self
+                                .m
+                                .assertion_messages
+                                .get(&self.cur_span)
+                                .cloned()
+                                .unwrap_or_default();
+                            self.emit_trap_ops(*code, kind, &v0, "0", &detail, "");
+                        } else {
+                            self.emit_trap(*code);
+                        }
+                    } else {
+                        self.emit_trap(*code);
+                    }
+                } else {
+                    self.emit_trap(*code);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
             }
             Statement::StorageLive { .. } | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
@@ -4968,7 +5420,13 @@ impl<'a> FnEmitter<'a> {
             oob, bad, ok, self.tbaa.cold_trap_true()
         );
         let _ = writeln!(self.out, "{}:", bad);
-        self.emit_trap(TrapCode::OutOfBounds);
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let v0 = self.as_i64_operand(idx, "i32", false);
+            let v1 = self.as_i64_operand(&len, "i32", false);
+            self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &v0, &v1, "", "");
+        } else {
+            self.emit_trap(TrapCode::OutOfBounds);
+        }
         let _ = writeln!(self.out, "{}:", ok);
     }
 
@@ -4987,7 +5445,13 @@ impl<'a> FnEmitter<'a> {
             self.tbaa.cold_trap_true()
         );
         let _ = writeln!(self.out, "{bad}:");
-        self.emit_trap(TrapCode::OutOfBounds);
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let v0 = self.as_i64_operand(idx, "i32", false);
+            let v1 = self.as_i64_operand(&len, "i32", false);
+            self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &v0, &v1, "", "");
+        } else {
+            self.emit_trap(TrapCode::OutOfBounds);
+        }
         let _ = writeln!(self.out, "{ok}:");
     }
 
@@ -5035,7 +5499,17 @@ impl<'a> FnEmitter<'a> {
                             self.tbaa.cold_trap_false()
                         );
                         let _ = writeln!(self.out, "{bl}:");
-                        self.emit_trap(TrapCode::IntegerOverflow);
+                        if self.opts.trap_mode == TrapMode::TrapSite {
+                            let v0 = self.as_i64_operand(&v, fty, false);
+                            let kind = if fty == "float" {
+                                TrapOperandKind::CastF32
+                            } else {
+                                TrapOperandKind::CastF64
+                            };
+                            self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, "0", "", "");
+                        } else {
+                            self.emit_trap(TrapCode::IntegerOverflow);
+                        }
                         let _ = writeln!(self.out, "{ok}:");
                         return Ok(out);
                     }
@@ -5226,7 +5700,12 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp uge i32 {}, {}", bad_c, tv, n_vars);
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", bad_c, bad, ok, self.tbaa.cold_trap_true());
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::InvalidEnumTag);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let v0 = self.as_i64_operand(&tv, "i32", false);
+                    self.emit_trap_ops(TrapCode::InvalidEnumTag, TrapOperandKind::InvalidEnumTagLt, &v0, &n_vars.to_string(), "", "");
+                } else {
+                    self.emit_trap(TrapCode::InvalidEnumTag);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 Ok(tv)
             }
@@ -5260,14 +5739,29 @@ impl<'a> FnEmitter<'a> {
                 let (hi, _) = self.eval_operand(end)?;
                 let reversed = self.next_tmp();
                 let past_end = self.next_tmp();
-                let invalid = self.next_tmp();
-                let trap = self.next_lbl("range_bad");
                 let ok = self.next_lbl("range_ok");
-                let _ = writeln!(self.out, "  {reversed} = icmp ugt i64 {lo}, {hi}");
-                let _ = writeln!(self.out, "  {past_end} = icmp ugt i64 {hi}, {len}");
-                let _ = writeln!(self.out, "  {invalid} = or i1 {reversed}, {past_end}");
-                let _ = writeln!(self.out, "  br i1 {invalid}, label %{trap}, label %{ok}{}\n{trap}:", self.tbaa.cold_trap_true());
-                self.emit_trap(TrapCode::OutOfBounds);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let trap_rev = self.next_lbl("range_rev");
+                    let chk_end = self.next_lbl("range_chk_end");
+                    let trap_end = self.next_lbl("range_end");
+                    let _ = writeln!(self.out, "  {reversed} = icmp ugt i64 {lo}, {hi}");
+                    let _ = writeln!(self.out, "  br i1 {reversed}, label %{trap_rev}, label %{chk_end}{}", self.tbaa.cold_trap_true());
+                    let _ = writeln!(self.out, "{trap_rev}:");
+                    self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::SliceRange, &lo, &hi, "", "");
+                    let _ = writeln!(self.out, "{chk_end}:");
+                    let _ = writeln!(self.out, "  {past_end} = icmp ugt i64 {hi}, {len}");
+                    let _ = writeln!(self.out, "  br i1 {past_end}, label %{trap_end}, label %{ok}{}", self.tbaa.cold_trap_true());
+                    let _ = writeln!(self.out, "{trap_end}:");
+                    self.emit_trap_ops(TrapCode::OutOfBounds, TrapOperandKind::Bounds, &hi, &len, "", "");
+                } else {
+                    let invalid = self.next_tmp();
+                    let trap = self.next_lbl("range_bad");
+                    let _ = writeln!(self.out, "  {reversed} = icmp ugt i64 {lo}, {hi}");
+                    let _ = writeln!(self.out, "  {past_end} = icmp ugt i64 {hi}, {len}");
+                    let _ = writeln!(self.out, "  {invalid} = or i1 {reversed}, {past_end}");
+                    let _ = writeln!(self.out, "  br i1 {invalid}, label %{trap}, label %{ok}{}\n{trap}:", self.tbaa.cold_trap_true());
+                    self.emit_trap(TrapCode::OutOfBounds);
+                }
                 let _ = writeln!(self.out, "{ok}:");
                 let width = self.place_width(place);
                 let physical = descriptor.as_deref().filter(|_| projected || self.m.adapted_slice_elements.contains(&elem));
@@ -5476,6 +5970,7 @@ impl<'a> FnEmitter<'a> {
                 };
                 let elem_ty = &self.m.table_types[etid.index()].elem_ty;
                 let (h, _) = self.eval_operand(handle)?;
+                self.emit_set_site_id(TrapCode::StaleHandle, TrapOperandKind::Generation, "", "table get");
                 let didx = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -5505,6 +6000,7 @@ impl<'a> FnEmitter<'a> {
                     ));
                 }
                 let (h, _) = self.eval_operand(handle)?;
+                self.emit_set_site_id(TrapCode::StaleHandle, TrapOperandKind::Generation, "", "table get_mut");
                 let didx = self.next_tmp();
                 let _ = writeln!(
                     self.out,
@@ -5560,6 +6056,7 @@ impl<'a> FnEmitter<'a> {
                         return Ok(res);
                     }
                 }
+                self.emit_set_site_id(TrapCode::OutOfBounds, TrapOperandKind::Bounds, "", "table handle_at");
                 let _ = writeln!(
                     self.out,
                     "  {} = call %slime.Handle @__slime_tbl_handle_at(ptr {}, i32 {})",
@@ -5774,7 +6271,11 @@ impl<'a> FnEmitter<'a> {
             ovf, bad, ok, self.tbaa.cold_trap_true()
         );
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::OutOfMemory);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::OutOfMemory, TrapOperandKind::Oom, &c64, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::OutOfMemory);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = call ptr @__slime_alloc(i64 {})", p, bytes);
                 Ok(p)
@@ -5782,7 +6283,15 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    fn emit_ovf_binop(&mut self, intrinsic: &str, lty: &str, l: &str, r: &str) -> String {
+    fn emit_ovf_binop(
+        &mut self,
+        intrinsic: &str,
+        lty: &str,
+        l: &str,
+        r: &str,
+        kind: TrapOperandKind,
+        signed: bool,
+    ) -> String {
         let pair = self.next_tmp();
         let val = self.next_tmp();
         let ovf = self.next_tmp();
@@ -5801,7 +6310,13 @@ impl<'a> FnEmitter<'a> {
             ovf, bad, ok, self.tbaa.cold_trap_true()
         );
         let _ = writeln!(self.out, "{}:", bad);
-        self.emit_trap(TrapCode::IntegerOverflow);
+        if self.opts.trap_mode == TrapMode::TrapSite {
+            let v0 = self.as_i64_operand(l, lty, signed);
+            let v1 = self.as_i64_operand(r, lty, signed);
+            self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, &v1, "", "");
+        } else {
+            self.emit_trap(TrapCode::IntegerOverflow);
+        }
         let _ = writeln!(self.out, "{}:", ok);
         val
     }
@@ -5813,15 +6328,33 @@ impl<'a> FnEmitter<'a> {
         Ok(match op {
             BinOp::CheckedAdd => {
                 let intr = format!("llvm.{}add.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r));
+                let kind = match (signed, lty.as_str()) {
+                    (true, "i32") => TrapOperandKind::AddI32,
+                    (true, _) => TrapOperandKind::AddI64,
+                    (false, "i32") => TrapOperandKind::AddU32,
+                    (false, _) => TrapOperandKind::AddU64,
+                };
+                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
             }
             BinOp::CheckedSub => {
                 let intr = format!("llvm.{}sub.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r));
+                let kind = match (signed, lty.as_str()) {
+                    (true, "i32") => TrapOperandKind::SubI32,
+                    (true, _) => TrapOperandKind::SubI64,
+                    (false, "i32") => TrapOperandKind::SubU32,
+                    (false, _) => TrapOperandKind::SubU64,
+                };
+                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
             }
             BinOp::CheckedMul => {
                 let intr = format!("llvm.{}mul.with.overflow.{}", if signed { "s" } else { "u" }, lty);
-                return Ok(self.emit_ovf_binop(&intr, &lty, l, r));
+                let kind = match (signed, lty.as_str()) {
+                    (true, "i32") => TrapOperandKind::MulI32,
+                    (true, _) => TrapOperandKind::MulI64,
+                    (false, "i32") => TrapOperandKind::MulU32,
+                    (false, _) => TrapOperandKind::MulU64,
+                };
+                return Ok(self.emit_ovf_binop(&intr, &lty, l, r, kind, signed));
             }
             BinOp::CheckedDiv | BinOp::CheckedRem => {
                 let is_z = self.next_tmp();
@@ -5830,7 +6363,23 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp eq {} {}, 0", is_z, lty, r);
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", is_z, bad_z, nz, self.tbaa.cold_trap_true());
                 let _ = writeln!(self.out, "{}:", bad_z);
-                self.emit_trap(TrapCode::DivideByZero);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let kind = match (op, signed, lty.as_str()) {
+                        (BinOp::CheckedDiv, true, "i32") => TrapOperandKind::DivByZeroI32,
+                        (BinOp::CheckedDiv, true, _) => TrapOperandKind::DivByZeroI64,
+                        (BinOp::CheckedDiv, false, "i32") => TrapOperandKind::DivByZeroU32,
+                        (BinOp::CheckedDiv, false, _) => TrapOperandKind::DivByZeroU64,
+                        (BinOp::CheckedRem, true, "i32") => TrapOperandKind::RemByZeroI32,
+                        (BinOp::CheckedRem, true, _) => TrapOperandKind::RemByZeroI64,
+                        (BinOp::CheckedRem, false, "i32") => TrapOperandKind::RemByZeroU32,
+                        (_, false, _) => TrapOperandKind::RemByZeroU64,
+                        _ => unreachable!(),
+                    };
+                    let v0 = self.as_i64_operand(l, &lty, signed);
+                    self.emit_trap_ops(TrapCode::DivideByZero, kind, &v0, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::DivideByZero);
+                }
                 let _ = writeln!(self.out, "{}:", nz);
                 if signed {
                     let min_v = if *lt == Type::I32 {
@@ -5848,7 +6397,19 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(self.out, "  {} = and i1 {}, {}", ovf, is_min, is_m1);
                     let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", ovf, bad_o, ok, self.tbaa.cold_trap_true());
                     let _ = writeln!(self.out, "{}:", bad_o);
-                    self.emit_trap(TrapCode::IntegerOverflow);
+                    if self.opts.trap_mode == TrapMode::TrapSite {
+                        let kind = match (op, lty.as_str()) {
+                            (BinOp::CheckedDiv, "i32") => TrapOperandKind::DivOverflowI32,
+                            (BinOp::CheckedDiv, _) => TrapOperandKind::DivOverflowI64,
+                            (BinOp::CheckedRem, "i32") => TrapOperandKind::RemOverflowI32,
+                            (_, _) => TrapOperandKind::RemOverflowI64,
+                        };
+                        let v0 = self.as_i64_operand(l, &lty, true);
+                        let v1 = self.as_i64_operand(r, &lty, true);
+                        self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, &v1, "", "");
+                    } else {
+                        self.emit_trap(TrapCode::IntegerOverflow);
+                    }
                     let _ = writeln!(self.out, "{}:", ok);
                 }
                 let insn = match (op, signed) {
@@ -5926,7 +6487,17 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp uge i32 {}, {}", bad_c, r, width);
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", bad_c, bad, ok, self.tbaa.cold_trap_true());
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let kind = if op == BinOp::Shl {
+                        TrapOperandKind::ShlOverflow
+                    } else {
+                        TrapOperandKind::ShrOverflow
+                    };
+                    let v0 = self.as_i64_operand(r, "i32", false);
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, &width.to_string(), "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let sh_amt = if *lt == Type::I64 || *lt == Type::U64 {
                     let t = self.next_tmp();
@@ -6255,7 +6826,17 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp eq {} {}, {}", is_min, lty, v, min_v);
                 let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}{}", is_min, bad, ok, self.tbaa.cold_trap_true());
                 let _ = writeln!(self.out, "{}:", bad);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let kind = if *t == Type::I32 {
+                        TrapOperandKind::NegOverflowI32
+                    } else {
+                        TrapOperandKind::NegOverflowI64
+                    };
+                    let v0 = self.as_i64_operand(v, &lty, true);
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, kind, &v0, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = sub {} 0, {}", out, lty, v);
                 out
@@ -6483,7 +7064,11 @@ impl<'a> FnEmitter<'a> {
                     bad, bl, ok, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", bl);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, TrapOperandKind::CastI64, v, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
                 out
@@ -6503,7 +7088,11 @@ impl<'a> FnEmitter<'a> {
                     bad, bl, ok, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", bl);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, TrapOperandKind::CastU64, v, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", out, v);
                 out
@@ -6521,7 +7110,18 @@ impl<'a> FnEmitter<'a> {
                     bad, bl, ok, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", bl);
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let (op_kind, lty, signed) = match kind {
+                        CastKind::I32ToU32Checked => (TrapOperandKind::CastI64, "i32", true),
+                        CastKind::I64ToU64Checked => (TrapOperandKind::CastI64, "i64", true),
+                        CastKind::U32ToI32Checked => (TrapOperandKind::CastU64, "i32", false),
+                        _ => (TrapOperandKind::CastU64, "i64", false),
+                    };
+                    let v0 = self.as_i64_operand(v, lty, signed);
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, op_kind, &v0, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{}:", ok);
                 v.to_string()
             }
@@ -6573,7 +7173,17 @@ impl<'a> FnEmitter<'a> {
                     self.tbaa.cold_trap_false()
                 );
                 let _ = writeln!(self.out, "{trap}:");
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let op_kind = if ty == "float" {
+                        TrapOperandKind::CastF32
+                    } else {
+                        TrapOperandKind::CastF64
+                    };
+                    let v0 = self.as_i64_operand(v, ty, false);
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, op_kind, &v0, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{ok}:");
                 let _ = writeln!(self.out, "  {out} = fptoui {ty} {v} to i32");
                 out
@@ -6606,7 +7216,17 @@ impl<'a> FnEmitter<'a> {
                     self.tbaa.cold_trap_false()
                 );
                 let _ = writeln!(self.out, "{bl}:");
-                self.emit_trap(TrapCode::IntegerOverflow);
+                if self.opts.trap_mode == TrapMode::TrapSite {
+                    let op_kind = if fty == "float" {
+                        TrapOperandKind::CastF32
+                    } else {
+                        TrapOperandKind::CastF64
+                    };
+                    let v0 = self.as_i64_operand(v, fty, false);
+                    self.emit_trap_ops(TrapCode::IntegerOverflow, op_kind, &v0, "0", "", "");
+                } else {
+                    self.emit_trap(TrapCode::IntegerOverflow);
+                }
                 let _ = writeln!(self.out, "{ok}:");
                 if !use_sat {
                     let _ = writeln!(self.out, "  {out} = fptosi {fty} {v} to {ity}");
@@ -6768,6 +7388,12 @@ impl<'a> FnEmitter<'a> {
                     None if ret_lty == "{}" => "void",
                     None => &ret_lty,
                 };
+                if self.outline_ctx.is_none() {
+                    if let Some(depth) = self.saved_depth.clone() {
+                        let site_id = self.register_site(TrapCode::Panic, TrapOperandKind::None, "", "");
+                        let _ = writeln!(self.out, "  call void @__slime_frame_set_site(i32 {depth}, i32 {site_id})");
+                    }
+                }
                 let _ = writeln!(self.out, "  {assign}call {result_ty} {callee_str}({})", arg_strs.join(", "));
                 for borrow in writebacks {
                     self.transfer_borrow(&borrow, true);
@@ -6817,13 +7443,18 @@ impl<'a> FnEmitter<'a> {
                         }
                         let _ = writeln!(self.out, "  ret {out_ty} {cur}");
                     }
-                } else if ret_lty == "{}" {
-                    let _ = writeln!(self.out, "  ret void");
-                } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
-                    let packed = self.pack_sroa_enum(eid.0, words, &v);
-                    let _ = writeln!(self.out, "  ret {} {}", sroa_enum_ret_ty(words), packed);
                 } else {
-                    let _ = writeln!(self.out, "  ret {} {}", ret_lty, v);
+                    if let Some(ref depth) = self.saved_depth {
+                        let _ = writeln!(self.out, "  call void @__slime_frame_restore(i32 {depth})");
+                    }
+                    if ret_lty == "{}" {
+                        let _ = writeln!(self.out, "  ret void");
+                    } else if let Some(&(eid, words)) = self.sroa_enum_rets.get(&self.f.id) {
+                        let packed = self.pack_sroa_enum(eid.0, words, &v);
+                        let _ = writeln!(self.out, "  ret {} {}", sroa_enum_ret_ty(words), packed);
+                    } else {
+                        let _ = writeln!(self.out, "  ret {} {}", ret_lty, v);
+                    }
                 }
             }
             Terminator::Trap { code, .. } => {
@@ -7241,6 +7872,8 @@ impl<'a> FnEmitter<'a> {
             self.pending_retain_fns,
             self.sroa_enum_rets,
             self.no_flat_tables,
+            self.trap_table,
+            self.sources,
         );
         helper.cloned_loop_blocks = plan.blocks.clone();
         helper.outline_ctx = Some(OutlineCtx {
@@ -7768,6 +8401,9 @@ fn emit_function(
     no_flat_tables: &std::collections::HashSet<u32>,
     force_inline: bool,
     mut debug: Option<&mut DebugInfo<'_>>,
+    func_table_id: u32,
+    trap_table: &mut TrapTable,
+    sources: Option<&slime_diagnostics::SourceMap>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
     let ret_hdr = match sroa_enum_rets.get(&f.id) {
@@ -7810,7 +8446,18 @@ fn emit_function(
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f, options, tbaa, slice_checks, pending_retain_fns, sroa_enum_rets, no_flat_tables);
+    let mut em = FnEmitter::new(
+        m,
+        f,
+        options,
+        tbaa,
+        slice_checks,
+        pending_retain_fns,
+        sroa_enum_rets,
+        no_flat_tables,
+        trap_table,
+        sources,
+    );
     let loop_plans = if debug.is_none() && matches!(options.opt_level, OptLevel::O2 | OptLevel::O3) {
         em.slice_dom.loop_plans.clone()
     } else {
@@ -7857,6 +8504,28 @@ fn emit_function(
             }
         }
     }
+    if options.trap_mode == TrapMode::TrapSite {
+        em.saved_depth = Some("%__slime_saved_depth".to_string());
+        let _ = writeln!(em.out, "  %__slime_saved_depth = call i32 @__slime_frame_push(i32 {func_table_id})");
+        let _ = writeln!(em.out, "  %__slime_depth_ok = icmp ult i32 %__slime_saved_depth, 512");
+        let _ = writeln!(
+            em.out,
+            "  br i1 %__slime_depth_ok, label %__slime_entry_ok, label %__slime_depth_bad{}",
+            tbaa.cold_trap_false()
+        );
+        let _ = writeln!(em.out, "__slime_depth_bad:");
+        let _ = writeln!(em.out, "  %__slime_depth_64 = zext i32 %__slime_saved_depth to i64");
+        em.cur_span = f.span;
+        em.emit_trap_ops(
+            TrapCode::OutOfMemory,
+            TrapOperandKind::CallDepth,
+            "%__slime_depth_64",
+            "512",
+            "",
+            &f.name,
+        );
+        let _ = writeln!(em.out, "__slime_entry_ok:");
+    }
     let _ = writeln!(em.out, "  br label %bb{}", f.entry_block.0);
 
     let mut outlined_plans = Vec::with_capacity(loop_plans.len());
@@ -7876,10 +8545,12 @@ fn emit_function(
         let _ = writeln!(em.out, "bb{}:", block.id.0);
         for (si, stmt) in block.stmts.iter().enumerate() {
             em.cur_stmt = si;
+            em.cur_span = stmt.span();
             let start = em.out.len();
             em.emit_stmt(stmt)?;
             if let Some(info) = &mut debug { info.annotate(&mut em.out, start, stmt.span()); }
         }
+        em.cur_span = block.terminator.span();
         let start = em.out.len();
         em.emit_term(&block.terminator)?;
         if !em.borrow_writes.is_empty() || !em.direct_writes.is_empty() {

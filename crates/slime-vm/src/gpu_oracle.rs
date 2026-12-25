@@ -1367,14 +1367,14 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     let slot = locals
                         .get_mut(&id)
                         .ok_or_else(|| OracleError::Execution(format!("uninitialized local {id}")))?;
-                    navigate_write(slot, &path, value, self.entry_name, &format!("local_{id}"))
+                    navigate_write(slot, &path, value, self.entry_name, "local variable")
                 }
             }
             GpuPlaceRoot::Param(pidx) => {
                 let slot = params
                     .get_mut(pidx as usize)
                     .ok_or_else(|| OracleError::Execution(format!("invalid param {pidx}")))?;
-                navigate_write(slot, &path, value, self.entry_name, &format!("param_{pidx}"))
+                navigate_write(slot, &path, value, self.entry_name, "parameter")
             }
             GpuPlaceRoot::Global(gid) => {
                 let g = self
