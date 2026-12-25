@@ -70,6 +70,7 @@ Emits three artifacts with zero npm runtime dependencies:
 Emits a static/shared native library plus a clean `<pkg>.h` header:
 - Explicit ownership rules (`slime_free_*` generated for owned returned allocations).
 - `Result<T, E>` lowers to a tagged status struct (matching `slime_trap_code` conventions in `runtime/slime-rt-c/slime_rt.h`).
+- Payload enums expose `Enum_Variant` integer constants and an `int32_t tag` field. The header does not invent an `EnumTag` typedef, leaving that valid user type name available. C clients that used the earlier generated typedef can read or write the tag as `int32_t`.
 - Slices lower to `(const T* ptr, size_t len)` / `(T* ptr, size_t len)`.
 - All `@export` signatures must use ABI-stable types (scalars, math vectors/matrices, `@copy` `repr(C)` structs, slices, `Result<T, E>`, `Option<T>`, and opaque handles).
 

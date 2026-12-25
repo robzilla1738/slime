@@ -184,10 +184,17 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
         fields: vec![AbiField { name: "value".into(), ty: AbiType::U32, doc: None }],
         doc: None,
     });
-    assert!(matches!(
-        emit_c_header(&collision, &CEmitOptions::default()),
-        Err(AbiError::DuplicateName { kind: "C/C++ emitted identifier", name }) if name == "StateTag"
-    ));
+    let collision_header = emit_c_header(&collision, &CEmitOptions::default()).unwrap();
+    let header = tmp.path().join("collision.h");
+    fs::write(&header, collision_header).unwrap();
+    for (compiler, lang) in [("clang", "c-header"), ("clang++", "c++-header")] {
+        let output = Command::new(compiler)
+            .args(["-Werror", "-pedantic", "-x", lang, "-fsyntax-only"])
+            .arg(&header)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{compiler}: {}", String::from_utf8_lossy(&output.stderr));
+    }
 }
 
 #[test]

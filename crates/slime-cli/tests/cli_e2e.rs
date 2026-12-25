@@ -73,11 +73,10 @@ fn c_header_name_error_is_located_before_artifacts() {
         "build", collision.to_str().unwrap(), "--lib", "--target", "c",
         "--out", collision_out.to_str().unwrap(),
     ], None);
-    assert!(!result.status.success());
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("collision.slime:2:1:"), "{stderr}");
-    assert!(stderr.contains("duplicate C/C++ emitted identifier name `StateTag`"), "{stderr}");
-    assert_eq!(fs::read_dir(collision_out).unwrap().count(), 0);
+    assert!(stderr.is_empty(), "{stderr}");
+    assert!(collision_out.join("collision.h").exists());
 }
 
 fn valid_json(raw: &str) -> bool {

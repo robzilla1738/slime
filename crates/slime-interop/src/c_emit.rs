@@ -393,7 +393,6 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
     for record in &module.structs { add(record.name.clone())?; }
     for enumeration in &module.enums {
         add(enumeration.name.clone())?;
-        if !enumeration.is_unit_only() { add(format!("{}Tag", enumeration.name))?; }
         for variant in &enumeration.variants {
             add(format!("{}_{}", enumeration.name, variant.name))?;
         }
@@ -558,12 +557,12 @@ fn emit_enum_deps(
             emit_type_deps(layouts, payload, options, emitted, out)?;
         }
     }
-    let _ = writeln!(out, "typedef enum {}Tag {{", e.name);
+    let _ = writeln!(out, "enum {{");
     for (i, v) in e.variants.iter().enumerate() {
         let comma = if i + 1 < e.variants.len() { "," } else { "" };
         let _ = writeln!(out, "    {}_{} = {}{comma}", e.name, v.name, v.tag);
     }
-    let _ = writeln!(out, "}} {}Tag;", e.name);
+    let _ = writeln!(out, "}};");
     if let Some(doc) = &e.doc {
         let _ = writeln!(out, "/* {} */", c_comment(doc));
     }

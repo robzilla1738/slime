@@ -336,9 +336,6 @@ impl<'a> InteropLowerer<'a> {
         self.enum_map.insert(def_id, placeholder);
         self.module.c_name_spans.insert(("C/C++ reserved enum", edef.name.clone()), edef.span);
         self.module.c_name_spans.insert(("C/C++ emitted identifier", edef.name.clone()), edef.span);
-        if edef.variants.iter().any(|variant| !matches!(&variant.kind, HirVariantKind::Unit)) {
-            self.module.c_name_spans.insert(("C/C++ emitted identifier", format!("{}Tag", edef.name)), edef.span);
-        }
         let mut variants = Vec::new();
         for (idx, v) in edef.variants.iter().enumerate() {
             let c_name = if matches!(&v.kind, HirVariantKind::Unit) {
