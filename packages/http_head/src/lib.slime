@@ -1,14 +1,6 @@
 //! Zero-copy HTTP/1.1 request-line, status-line, and header scanner returning `[u8]` views.
 use uri_path.split_path_query
 
-@copy
-pub struct HeaderSpan {
-    pub name_start: usize,
-    pub name_end: usize,
-    pub val_start: usize,
-    pub val_end: usize,
-}
-
 @no_alloc
 fn trim_ws_start(src: [u8], start: usize, end: usize) -> usize {
     let mut i = start

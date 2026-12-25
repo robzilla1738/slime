@@ -85,5 +85,17 @@ export async function loadSlimeEngine(wasmSource) {
       const view = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
       return withInputBytes(view, (ptr, len) => exports.slime_wasm_inspect_wasm(ptr, len));
     },
+    recordTrace(source, entryFn = "main", budget = 200_000, opts = {}) {
+      const req = makeReq(source, { ...opts, entry: entryFn, budget });
+      if (opts.target) req.target = opts.target;
+      return callJson("slime_wasm_record_trace", req);
+    },
+    proveEdit(source, entryFn = "main", recordedCaps = [], budget = 200_000, opts = {}) {
+      const req = makeReq(source, { ...opts, entry: entryFn, budget });
+      req.recorded_caps = recordedCaps;
+      if (opts.target) req.target = opts.target;
+      if (opts.expectValue != null) req.expect_value = String(opts.expectValue);
+      return callJson("slime_wasm_prove_edit", req);
+    },
   };
 }

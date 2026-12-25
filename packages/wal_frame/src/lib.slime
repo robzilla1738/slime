@@ -59,6 +59,9 @@ pub fn decode_kv_frame(frame: [u8]) -> Result<(u64, [u8], [u8]), WalError> {
     let (vlen_u64, p3) = match decode_u64(body, p2) { Ok(r) => r, Err(_) => return Err(.VarintFailed) }
     let klen = klen_u64.to_usize()
     let vlen = vlen_u64.to_usize()
+    if klen > body_end - p3 || vlen > body_end - p3 - klen {
+        return Err(.Truncated)
+    }
     if p3 + klen + vlen != body_end {
         return Err(.Truncated)
     }

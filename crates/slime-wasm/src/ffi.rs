@@ -147,3 +147,19 @@ pub extern "C" fn slime_wasm_inspect_wasm(ptr: *const u8, len: usize) -> i32 {
     store_result(json);
     i32::from(ok)
 }
+
+#[no_mangle]
+pub extern "C" fn slime_wasm_record_trace(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { read_utf8(ptr, len) };
+    let (ok, json) = crate::rewind::record_trace_json(req);
+    store_result(json);
+    i32::from(ok)
+}
+
+#[no_mangle]
+pub extern "C" fn slime_wasm_prove_edit(ptr: *const u8, len: usize) -> i32 {
+    let req = unsafe { read_utf8(ptr, len) };
+    let (ok, json) = crate::rewind::prove_edit_json(req);
+    store_result(json);
+    i32::from(ok)
+}

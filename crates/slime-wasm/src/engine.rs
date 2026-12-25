@@ -29,19 +29,19 @@ use crate::vfs::{load_project, VirtualProject};
 const DEFAULT_MAX_STEPS: u64 = 2_000_000;
 const HARD_MAX_STEPS: u64 = 20_000_000;
 
-struct Request {
-    source: String,
-    file: String,
-    files: BTreeMap<String, String>,
-    entry: String,
-    args: Vec<JsonValue>,
-    budget: u64,
-    fuzz_cases: usize,
-    seed: u64,
-    pointer_width: PointerWidth,
+pub(crate) struct Request {
+    pub(crate) source: String,
+    pub(crate) file: String,
+    pub(crate) files: BTreeMap<String, String>,
+    pub(crate) entry: String,
+    pub(crate) args: Vec<JsonValue>,
+    pub(crate) budget: u64,
+    pub(crate) fuzz_cases: usize,
+    pub(crate) seed: u64,
+    pub(crate) pointer_width: PointerWidth,
 }
 
-fn parse_request(req_json: &str) -> Result<Request, String> {
+pub(crate) fn parse_request(req_json: &str) -> Result<Request, String> {
     let val = parse_json(req_json)?;
     let obj = val
         .as_object()
@@ -110,7 +110,7 @@ fn parse_request(req_json: &str) -> Result<Request, String> {
     })
 }
 
-fn error_response(message: &str) -> (bool, String) {
+pub(crate) fn error_response(message: &str) -> (bool, String) {
     let mut out = String::from("{\"ok\":false,\"error\":");
     write_json_str(&mut out, message);
     out.push_str(",\"diagnostics\":[],\"human\":");
@@ -119,7 +119,7 @@ fn error_response(message: &str) -> (bool, String) {
     (false, out)
 }
 
-fn diags_payload(sources: &SourceMap, diagnostics: &[Diagnostic]) -> (String, String, usize, usize) {
+pub(crate) fn diags_payload(sources: &SourceMap, diagnostics: &[Diagnostic]) -> (String, String, usize, usize) {
     let json = render_diagnostics_json(diagnostics, sources);
     let human = render_diagnostics_human(
         diagnostics,
@@ -134,11 +134,11 @@ fn diags_payload(sources: &SourceMap, diagnostics: &[Diagnostic]) -> (String, St
     (json, human, errors, warnings)
 }
 
-struct CheckedUnit {
-    project: VirtualProject,
-    hir: HirModule,
-    check: slime_check::CheckResult,
-    diagnostics: Vec<Diagnostic>,
+pub(crate) struct CheckedUnit {
+    pub(crate) project: VirtualProject,
+    pub(crate) hir: HirModule,
+    pub(crate) check: slime_check::CheckResult,
+    pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
 fn compile_checked(req: &Request) -> Result<CheckedUnit, (SourceMap, Vec<Diagnostic>)> {
@@ -166,7 +166,7 @@ fn compile_checked(req: &Request) -> Result<CheckedUnit, (SourceMap, Vec<Diagnos
     })
 }
 
-fn compile_verified_mir(
+pub(crate) fn compile_verified_mir(
     req: &Request,
     profile: BuildProfile,
 ) -> Result<(CheckedUnit, MirModule), (SourceMap, Vec<Diagnostic>)> {
@@ -1023,7 +1023,7 @@ pub fn inspect_wasm_bytes_json(bytes: &[u8]) -> (bool, String) {
     (true, out)
 }
 
-fn parse_vm_arg(raw: &JsonValue, expected: &MirType) -> Result<Value, String> {
+pub(crate) fn parse_vm_arg(raw: &JsonValue, expected: &MirType) -> Result<Value, String> {
     if let Some(spec) = raw.as_str() {
         let Some((ty_name, val_str)) = spec.split_once(':') else {
             return Err(format!("expected `type:value`, got `{spec}`"));
@@ -1074,7 +1074,7 @@ fn parse_vec(raw: &JsonValue, len: usize) -> Result<Vec<f32>, String> {
         .collect()
 }
 
-fn format_value(module: &MirModule, val: &Value) -> String {
+pub(crate) fn format_value(module: &MirModule, val: &Value) -> String {
     match val {
         Value::Unit => "()".to_owned(),
         Value::Bool(v) => v.to_string(),

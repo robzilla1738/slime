@@ -13,12 +13,15 @@ mod json;
 #[forbid(unsafe_code)]
 mod mir_format;
 #[forbid(unsafe_code)]
+pub mod rewind;
+#[forbid(unsafe_code)]
 mod vfs;
 
 pub use engine::{
     check_json, emit_shaders_json, format_json, inspect_mir_json, inspect_wasm_bytes_json,
     list_std_json, read_std_json, run_json, run_tests_json,
 };
+pub use rewind::{prove_edit_json, record_trace_json};
 
 #[cfg(test)]
 mod tests {
@@ -155,5 +158,57 @@ test "always fails on large u32" (forall x: u32) {
         assert!(!ok, "forall fail unexpectedly passed: {fres}");
         assert!(fres.contains("\"forall\":true"), "got {fres}");
         assert!(fres.contains("slime-replay-v1:"), "missing replay token in {fres}");
+    }
+
+    #[test]
+    fn records_slimerun_rewind_trace_and_proves_fix_and_divergence() {
+        let broken = r#"
+@copy
+pub struct CheckoutState {
+    pub stock: i32,
+    pub reserved: i32,
+}
+pub fn main() -> i32 {
+    let mut state = CheckoutState { stock: 10, reserved: 0 }
+    let qty = 4
+    state.stock = state.stock - qty
+    state.reserved = state.reserved + qty
+    state.stock = state.stock - (qty * 2)
+    assert state.stock >= 0, "oversold inventory"
+    state.stock
+}
+"#;
+        let fixed = broken.replace("    state.stock = state.stock - (qty * 2)\n", "");
+        let diverged = r#"
+pub fn main() -> i32 uses { Clock } {
+    let _t = Clock.delta_secs()
+    6
+}
+"#;
+        let (ok_rec, trace) = record_trace_json(&req(broken));
+        assert!(!ok_rec, "broken run should trap: {trace}");
+        assert!(trace.contains("\"crash_step\":"), "got {trace}");
+        assert!(trace.contains("\"new_value\":\"-2\""), "expected last-write -2 in {trace}");
+
+        let (ok_still, p_still) = prove_edit_json(&req(broken));
+        assert!(!ok_still && p_still.contains("\"verdict\":\"still_broken\""), "got {p_still}");
+
+        let (ok_fix, p_fix) = prove_edit_json(&req(&fixed));
+        assert!(ok_fix && p_fix.contains("\"verdict\":\"fixed\""), "got {p_fix}");
+
+        let (ok_div, p_div) = prove_edit_json(&req(diverged));
+        assert!(!ok_div && p_div.contains("\"verdict\":\"diverged\""), "got {p_div}");
+
+        // Skipping a recorded capability call must also yield `diverged`.
+        let skipped_req = req(&fixed).replacen(
+            "{",
+            "{\"recorded_caps\":[{\"cap\":\"Clock\",\"method\":\"delta_secs\"}],",
+            1,
+        );
+        let (ok_skip, p_skip) = prove_edit_json(&skipped_req);
+        assert!(
+            !ok_skip && p_skip.contains("\"verdict\":\"diverged\"") && p_skip.contains("skipped recorded capability"),
+            "got {p_skip}"
+        );
     }
 }
