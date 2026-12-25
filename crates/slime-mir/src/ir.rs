@@ -356,6 +356,96 @@ impl Function {
         Some(function)
     }
 
+    /// Rekey every executable function reference after declaration-order IDs
+    /// change. The caller discards this copied body if any target is absent.
+    pub fn remap_function_ids(
+        &mut self,
+        id: FuncId,
+        ids: &std::collections::HashMap<FuncId, FuncId>,
+    ) -> Option<()> {
+        fn operand(value: &mut Operand, ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
+            if let Operand::FuncRef(id) = value {
+                *id = *ids.get(id)?;
+            }
+            Some(())
+        }
+        fn operands(values: &mut [Operand], ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
+            for value in values { operand(value, ids)?; }
+            Some(())
+        }
+        fn rvalue(value: &mut Rvalue, ids: &std::collections::HashMap<FuncId, FuncId>) -> Option<()> {
+            match value {
+                Rvalue::Use(value) | Rvalue::UnaryOp { operand: value, .. }
+                | Rvalue::Cast { operand: value, .. } => operand(value, ids)?,
+                Rvalue::BinaryOp { lhs, rhs, .. } => {
+                    operand(lhs, ids)?;
+                    operand(rhs, ids)?;
+                }
+                Rvalue::Aggregate { operands: values, .. } => operands(values, ids)?,
+                Rvalue::Subslice { start, end, .. } => {
+                    operand(start, ids)?;
+                    operand(end, ids)?;
+                }
+                Rvalue::TableNew { capacity, .. } | Rvalue::Alloc { count: capacity, .. }
+                | Rvalue::TableContains { handle: capacity, .. }
+                | Rvalue::TableInsert { value: capacity, .. }
+                | Rvalue::TableTryInsert { value: capacity, .. }
+                | Rvalue::TableGet { handle: capacity, .. }
+                | Rvalue::TableGetMut { handle: capacity, .. }
+                | Rvalue::TableGetAt { dense_index: capacity, .. }
+                | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity, ids)?,
+                Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
+                | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
+                | Rvalue::BufferView { .. } => {}
+            }
+            Some(())
+        }
+        self.id = id;
+        for block in &mut self.blocks {
+            for statement in &mut block.stmts {
+                match statement {
+                    Statement::Assign { rvalue: value, .. } => rvalue(value, ids)?,
+                    Statement::WriteGlobal { value, .. } | Statement::TableReserve { additional: value, .. }
+                    | Statement::Assert { cond: value, .. } => operand(value, ids)?,
+                    Statement::TableSet { handle, value, .. } => {
+                        operand(handle, ids)?;
+                        operand(value, ids)?;
+                    }
+                    Statement::TableRemove { handle, .. }
+                    | Statement::TableSwapRemove { handle, .. } => operand(handle, ids)?,
+                    Statement::TableSetAt { dense_index, value, .. } => {
+                        operand(dense_index, ids)?;
+                        operand(value, ids)?;
+                    }
+                    Statement::TableRetainMut { callback, extra_args, .. }
+                    | Statement::TableForEachPairMut { callback, extra_args, .. } => {
+                        *callback = *ids.get(callback)?;
+                        operands(extra_args, ids)?;
+                    }
+                    Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
+                        *callback = *ids.get(callback)?;
+                        operand(handle_a, ids)?;
+                        operand(handle_b, ids)?;
+                        operands(extra_args, ids)?;
+                    }
+                    Statement::CapabilityCall { args, .. } => operands(args, ids)?,
+                    Statement::Drop { .. } | Statement::StorageLive { .. }
+                    | Statement::StorageDead { .. } | Statement::Nop { .. } => {}
+                }
+            }
+            match &mut block.terminator {
+                Terminator::Branch { cond, .. } | Terminator::SwitchInt { discr: cond, .. }
+                | Terminator::Return { value: cond, .. } => operand(cond, ids)?,
+                Terminator::Call { callee, args, .. } => {
+                    operand(callee, ids)?;
+                    operands(args, ids)?;
+                }
+                Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            }
+        }
+        Some(())
+    }
+
     pub fn new(
         name: impl Into<String>,
         ret_ty: Type,
@@ -924,6 +1014,58 @@ impl BasicBlock {
 #[cfg(test)]
 mod relocation_tests {
     use super::*;
+
+    #[test]
+    fn rekeys_direct_calls_and_table_callback_slots_or_rejects_missing_targets() {
+        let span = Span::new(0, 10, 30);
+        let mut function = Function::new("caller", Type::Unit, span);
+        let block = function.add_block();
+        function.block_mut(block).push(Statement::TableRetainMut {
+            table: Place::local(LocalId(0)),
+            callback: FuncId(2),
+            extra_args: vec![Operand::FuncRef(FuncId(3))],
+            span,
+        });
+        function.block_mut(block).push(Statement::TableForEachPairMut {
+            table: Place::local(LocalId(0)),
+            callback: FuncId(2),
+            extra_args: Vec::new(),
+            span,
+        });
+        function.block_mut(block).push(Statement::TablePairMut {
+            table: Place::local(LocalId(0)),
+            handle_a: Operand::FuncRef(FuncId(3)),
+            handle_b: Operand::Const(ConstValue::U32(0)),
+            callback: FuncId(2),
+            extra_args: Vec::new(),
+            span,
+        });
+        function.block_mut(block).set_term(Terminator::Call {
+            callee: Operand::FuncRef(FuncId(2)),
+            args: vec![Operand::FuncRef(FuncId(3))],
+            dst: None,
+            next: block,
+            span,
+        });
+        let ids = std::collections::HashMap::from([(FuncId(2), FuncId(5)), (FuncId(3), FuncId(6))]);
+        let mut mapped = function.clone();
+        mapped.remap_function_ids(FuncId(7), &ids).expect("all references map");
+        assert_eq!(mapped.id, FuncId(7));
+        for statement in &mapped.blocks[0].stmts {
+            match statement {
+                Statement::TableRetainMut { callback, extra_args, .. } => {
+                    assert_eq!(*callback, FuncId(5));
+                    assert!(matches!(extra_args[0], Operand::FuncRef(FuncId(6))));
+                }
+                Statement::TableForEachPairMut { callback, .. }
+                | Statement::TablePairMut { callback, .. } => assert_eq!(*callback, FuncId(5)),
+                _ => unreachable!(),
+            }
+        }
+        assert!(matches!(mapped.blocks[0].terminator, Terminator::Call { callee: Operand::FuncRef(FuncId(5)), .. }));
+        let mut missing = function;
+        assert!(missing.remap_function_ids(FuncId(7), &std::collections::HashMap::from([(FuncId(2), FuncId(5))])).is_none());
+    }
 
     #[test]
     fn moves_every_function_location_and_rejects_foreign_spans() {

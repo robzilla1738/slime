@@ -249,17 +249,10 @@ impl SlimeDb {
         let mut mir_reused_functions = 0;
         let mut gpu_functions = BTreeSet::new();
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
-            // Re-keyed checker types do not establish MIR function-ID or
-            // signature-ID stability. Lower and verify all executable bodies
-            // until MIR references have their own complete remap proof.
-            let reusable_functions: BTreeSet<_> = if reuse.def_remap.is_some() {
-                BTreeSet::new()
-            } else {
-                hir.fns.iter()
-                    .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
-                    .map(|(id, _)| *id)
-                    .collect()
-            };
+            let reusable_functions: BTreeSet<_> = hir.fns.iter()
+                .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
+                .map(|(id, _)| *id)
+                .collect();
             let mir_reuse = prev
                 .filter(|_| !reusable_functions.is_empty())
                 .and_then(|old| old.verified.as_ref().map(|previous| slime_lower::MirReuse {

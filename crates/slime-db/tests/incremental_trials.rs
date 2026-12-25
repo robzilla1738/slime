@@ -326,7 +326,10 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
                     report.reused_defs.len() >= (lines - 10) / 10,
                     "{kind} rechecked unchanged function types"
                 );
-                assert_eq!(report.mir_reused_functions, 0, "{kind} reused unremapped MIR IDs");
+                assert!(
+                    report.mir_reused_functions >= (lines - 10) / 10,
+                    "{kind} rebuilt unchanged MIR bodies"
+                );
                 assert!(
                     report.navigation_reused_functions >= (lines - 10) / 10,
                     "{kind} did not retain unchanged rule navigation"

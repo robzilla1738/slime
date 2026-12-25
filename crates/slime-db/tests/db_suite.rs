@@ -234,6 +234,46 @@ fn checked_types_rekey_nested_nominals_after_declaration_removal() {
 }
 
 #[test]
+fn moved_public_functions_rekey_mir_calls_and_entry_points() {
+    let original = "pub fn alpha() -> u32 { 7u32 }\npub fn beta() -> u32 { 3u32 }\npub fn caller() -> u32 { alpha() * 10u32 + beta() }\n";
+    let edited = "pub fn beta() -> u32 { 3u32 }\npub fn alpha() -> u32 { 7u32 }\npub fn caller() -> u32 { alpha() * 10u32 + beta() }\n";
+    let mut db = SlimeDb::new();
+    db.set_file("moved.slime", original);
+    let updated = db.set_file("moved.slime", edited);
+    assert!(updated.mir_reused_functions >= 3);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("moved.slime", edited);
+    assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert_eq!(db.check_result(updated.file).unwrap().expr_types, cold.check_result(reference.file).unwrap().expr_types);
+    let warm = db.verified_mir(updated.file).unwrap();
+    let fresh = cold.verified_mir(reference.file).unwrap();
+    assert_eq!(warm.functions, fresh.functions);
+    assert_eq!(warm.entry_points, fresh.entry_points);
+    let result = slime_vm::Vm::new(warm).call_by_name("caller", vec![]).unwrap();
+    assert!(matches!(result, slime_vm::Value::U32(73)));
+}
+
+#[test]
+fn moved_declaration_relowers_generated_table_callback() {
+    let prefix = "@copy pub struct Row { pub n: u32 }\n";
+    let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\nlet _ = rows.insert(Row { n: 1u32 })\nrows.retain_mut(|mut row| row.n > 0u32)\nrows.len() }\n";
+    let original = format!("{prefix}fn alpha() -> u32 {{ 7u32 }}\nfn beta() -> u32 {{ 3u32 }}\n{tail}");
+    let edited = format!("{prefix}fn beta() -> u32 {{ 3u32 }}\nfn alpha() -> u32 {{ 7u32 }}\n{tail}");
+    let mut db = SlimeDb::new();
+    let first = db.set_file("callback.slime", &original);
+    assert!(db.diagnostics(first.file).is_empty(), "{}", db.diagnostics_human(first.file));
+    let updated = db.set_file("callback.slime", &edited);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("callback.slime", &edited);
+    assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    let warm = db.verified_mir(updated.file).unwrap();
+    let fresh = cold.verified_mir(reference.file).unwrap();
+    assert_eq!(warm.functions, fresh.functions);
+    let run = |module| slime_vm::Vm::new(module).call_by_name("count", vec![]).unwrap();
+    assert_eq!(run(warm), run(fresh));
+}
+
+#[test]
 fn semantic_queries_on_golden_particle_arena_and_landing_flight() {
     let root = repo_root();
     let arena_src = fs::read_to_string(root.join("examples/02_particle_arena.slime")).unwrap();

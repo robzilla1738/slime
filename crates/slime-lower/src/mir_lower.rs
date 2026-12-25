@@ -109,8 +109,9 @@ pub fn lower_to_mir_reusing(
     ctx.register_types();
     ctx.register_functions();
     let mut reused = Vec::new();
-    let reuse = reuse.filter(|old| registered_contracts_match(&ctx.module, old.previous, hir.tests.len()));
-    ctx.lower_all_bodies(reuse, &mut reused);
+    let reuse = reuse.filter(|old| registered_contracts_match(&ctx.module, old.previous));
+    let function_ids = reuse.and_then(|old| registered_function_ids(&ctx.module, old.previous, hir, old.previous_hir));
+    ctx.lower_all_bodies(reuse.zip(function_ids.as_ref()), &mut reused);
     if profile == BuildProfile::Dev {
         ctx.lower_tests();
     }
@@ -120,16 +121,15 @@ pub fn lower_to_mir_reusing(
     Ok((ctx.module, reused))
 }
 
-fn registered_contracts_match(registered: &Module, previous: &Module, tests: usize) -> bool {
+fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
     previous.name == registered.name
-        && previous.functions.len() >= registered.functions.len() + tests
         && previous.structs.len() == registered.structs.len()
         && previous.enums.len() == registered.enums.len()
         && previous.table_types == registered.table_types
         && previous.tables == registered.tables
         && previous.func_sigs == registered.func_sigs
+        && previous.adapted_slice_elements == registered.adapted_slice_elements
         && previous.narrow_fields == registered.narrow_fields
-        && previous.entry_points.starts_with(&registered.entry_points)
         && previous.world_type == registered.world_type
         && previous.budget_binary_kb == registered.budget_binary_kb
         && previous.budget_frame_ms == registered.budget_frame_ms
@@ -154,6 +154,89 @@ fn registered_contracts_match(registered: &Module, previous: &Module, tests: usi
         })
 }
 
+fn mir_registered_name(hir: &HirModule, function: &HirFn) -> String {
+    if let Some(owner) = function.owner {
+        let name = hir.def(owner).map(|def| def.name.as_str()).unwrap_or("T");
+        format!("{name}_{}", function.name)
+    } else {
+        function.name.clone()
+    }
+}
+
+fn fn_key_for_mir(hir: &HirModule, function: &HirFn) -> String {
+    if let Some(owner) = function.owner.or(function.trait_id) {
+        let name = hir.def(owner).map(|def| def.name.as_str()).unwrap_or("?");
+        format!("fn:{name}.{}", function.name)
+    } else {
+        format!("fn:{}", function.name)
+    }
+}
+
+/// Only source-registered functions participate in the mapping. Generated
+/// specializations and tests have no target; bodies referring to them lower
+/// afresh instead of inheriting a stale callback or call target.
+struct MirFunctionIds<'a> {
+    old_to_new: HashMap<FuncId, FuncId>,
+    old_by_new: HashMap<FuncId, FuncId>,
+    old_hir: HashMap<String, &'a HirFn>,
+}
+
+fn registered_function_ids<'a>(
+    registered: &Module,
+    previous: &Module,
+    hir: &HirModule,
+    previous_hir: &'a HirModule,
+) -> Option<MirFunctionIds<'a>> {
+    let mut source_names = HashMap::new();
+    let mut old_hir = HashMap::new();
+    for function in previous_hir.fns.values() {
+        if old_hir.insert(fn_key_for_mir(previous_hir, function), function).is_some() {
+            return None;
+        }
+        if callbacks::is_template(function) || function.body.is_none() || function.attrs.gpu_stage.is_some() {
+            continue;
+        }
+        if source_names.insert(mir_registered_name(previous_hir, function),
+            (fn_key_for_mir(previous_hir, function), function)).is_some() {
+            return None;
+        }
+    }
+    let mut current_names = HashMap::new();
+    for function in hir.fns.values() {
+        if callbacks::is_template(function) || function.body.is_none() || function.attrs.gpu_stage.is_some() {
+            continue;
+        }
+        if current_names.insert(mir_registered_name(hir, function), fn_key_for_mir(hir, function)).is_some() {
+            return None;
+        }
+    }
+    let mut old_by_name = HashMap::new();
+    for function in &previous.functions {
+        if old_by_name.insert(function.name.as_str(), function).is_some() {
+            return None;
+        }
+    }
+    let mut new_names = std::collections::HashSet::new();
+    let mut old_to_new = HashMap::new();
+    let mut old_by_new = HashMap::new();
+    for function in &registered.functions {
+        if !new_names.insert(function.name.as_str()) {
+            return None;
+        }
+        let Some((old_key, old_hir)) = source_names.get(&function.name) else { continue };
+        if current_names.get(&function.name) != Some(old_key) {
+            continue;
+        }
+        let Some(old_function) = old_by_name.get(function.name.as_str()) else { continue };
+        if old_function.span != MirSpan::new(old_hir.span.file.0, old_hir.span.start, old_hir.span.end) {
+            continue;
+        }
+        old_to_new.insert(old_function.id, function.id);
+        old_by_new.insert(function.id, old_function.id);
+    }
+    Some(MirFunctionIds { old_to_new, old_by_new, old_hir })
+}
+
 fn registered_function_matches(previous: &Function, registered: &Function) -> bool {
     previous.id == registered.id
         && previous.name == registered.name
@@ -169,57 +252,6 @@ fn registered_function_matches(previous: &Function, registered: &Function) -> bo
         && previous.ret_ty == registered.ret_ty
         && previous.gpu_io == registered.gpu_io
         && previous.param_locals() == registered.param_locals()
-}
-
-fn references_generated_function(function: &Function, registered_count: usize) -> bool {
-    let operand = |value: &Operand| {
-        matches!(value, Operand::FuncRef(id) if id.index() >= registered_count)
-    };
-    let rvalue = |value: &Rvalue| match value {
-        Rvalue::Use(value) | Rvalue::UnaryOp { operand: value, .. }
-        | Rvalue::Cast { operand: value, .. } => operand(value),
-        Rvalue::BinaryOp { lhs, rhs, .. } => operand(lhs) || operand(rhs),
-        Rvalue::Aggregate { operands, .. } => operands.iter().any(operand),
-        Rvalue::Subslice { start, end, .. } => operand(start) || operand(end),
-        Rvalue::TableNew { capacity, .. } | Rvalue::Alloc { count: capacity, .. }
-        | Rvalue::TableContains { handle: capacity, .. }
-        | Rvalue::TableInsert { value: capacity, .. }
-        | Rvalue::TableTryInsert { value: capacity, .. }
-        | Rvalue::TableGet { handle: capacity, .. }
-        | Rvalue::TableGetMut { handle: capacity, .. }
-        | Rvalue::TableGetAt { dense_index: capacity, .. }
-        | Rvalue::TableHandleAt { dense_index: capacity, .. } => operand(capacity),
-        Rvalue::Borrow { .. } | Rvalue::EnumTag(_) | Rvalue::StaticBytes(_)
-        | Rvalue::Len(_) | Rvalue::ReadGlobal(_) | Rvalue::TableLen { .. }
-        | Rvalue::BufferView { .. } => false,
-    };
-    function.blocks.iter().any(|block| {
-        block.stmts.iter().any(|statement| match statement {
-            Statement::Assign { rvalue: value, .. } => rvalue(value),
-            Statement::WriteGlobal { value, .. } | Statement::TableReserve { additional: value, .. }
-            | Statement::Assert { cond: value, .. } => operand(value),
-            Statement::TableSet { handle, value, .. } => operand(handle) || operand(value),
-            Statement::TableRemove { handle, .. }
-            | Statement::TableSwapRemove { handle, .. } => operand(handle),
-            Statement::TableSetAt { dense_index, value, .. } => operand(dense_index) || operand(value),
-            Statement::TableRetainMut { callback, extra_args, .. }
-            | Statement::TableForEachPairMut { callback, extra_args, .. } => {
-                callback.index() >= registered_count || extra_args.iter().any(operand)
-            }
-            Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
-                callback.index() >= registered_count || operand(handle_a) || operand(handle_b)
-                    || extra_args.iter().any(operand)
-            }
-            Statement::CapabilityCall { args, .. } => args.iter().any(operand),
-            Statement::Drop { .. } | Statement::StorageLive { .. }
-            | Statement::StorageDead { .. } | Statement::Nop { .. } => false,
-        }) || match &block.terminator {
-            Terminator::Branch { cond, .. } | Terminator::SwitchInt { discr: cond, .. }
-            | Terminator::Return { value: cond, .. } => operand(cond),
-            Terminator::Call { callee, args, .. } => operand(callee) || args.iter().any(operand),
-            Terminator::Goto(_) | Terminator::Trap { .. } | Terminator::Unreachable { .. } => false,
-        }
-    })
 }
 
 struct MirLowerCtx<'a> {
@@ -676,16 +708,7 @@ impl<'a> MirLowerCtx<'a> {
                 || self.check.shader_only.contains(&did) {
                 continue;
             }
-            let fn_name = if let Some(owner) = f.owner {
-                let oname = self
-                    .hir
-                    .def(owner)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("T");
-                format!("{oname}_{}", f.name)
-            } else {
-                f.name.clone()
-            };
+            let fn_name = mir_registered_name(self.hir, &f);
             let ret_ty = f
                 .ret
                 .as_ref()
@@ -761,11 +784,10 @@ impl<'a> MirLowerCtx<'a> {
         }
     }
 
-    fn lower_all_bodies(&mut self, reuse: Option<&MirReuse<'_>>, reused: &mut Vec<FuncId>) {
+    fn lower_all_bodies(&mut self, reuse: Option<(&MirReuse<'_>, &MirFunctionIds<'_>)>, reused: &mut Vec<FuncId>) {
         // Keep this reference independent of the mutable lowering context so
         // full rebuilds can read HIR bodies without cloning every function.
         let hir = self.hir;
-        let registered_count = self.module.functions.len();
         let entries: Vec<(DefId, FuncId)> = {
             let mut v: Vec<_> = self.func_map.iter().map(|(&d, &f)| (d, f)).collect();
             v.sort_by_key(|(d, _)| d.0);
@@ -773,18 +795,19 @@ impl<'a> MirLowerCtx<'a> {
         };
         for (did, fid) in entries {
             let hfn = &hir.fns[&did];
-            if let Some(old) = reuse.filter(|old| old.definitions.contains(&did)) {
-                let previous = old.previous_hir.fns.get(&did);
-                let previous_fn = old.previous.functions.get(fid.index());
+            if let Some((old, ids)) = reuse.filter(|(old, _)| old.definitions.contains(&did)) {
+                let previous = ids.old_hir.get(&fn_key_for_mir(hir, hfn)).copied();
+                let previous_fn = ids.old_by_new.get(&fid)
+                    .and_then(|id| old.previous.functions.get(id.index()));
                 if let (Some(previous), Some(previous_fn)) = (previous, previous_fn) {
                     let old_source = old.previous_text.get(previous.span.start as usize..previous.span.end as usize);
                     let new_source = old.text.get(hfn.span.start as usize..hfn.span.end as usize);
-                    if old_source.is_some() && old_source == new_source
-                        && !references_generated_function(previous_fn, registered_count) {
+                    if old_source.is_some() && old_source == new_source {
                         let old_span = Self::mir_span(previous.span);
                         let new_span = Self::mir_span(hfn.span);
-                        if let Some(function) = previous_fn.relocated_source_spans(old_span, new_span) {
-                            if registered_function_matches(&function, &self.module.functions[fid.index()]) {
+                        if let Some(mut function) = previous_fn.relocated_source_spans(old_span, new_span) {
+                            if function.remap_function_ids(fid, &ids.old_to_new).is_some()
+                                && registered_function_matches(&function, &self.module.functions[fid.index()]) {
                                 for (span, message) in old.previous.assertion_messages.range(old_span..) {
                                     if span.start >= old_span.end || span.end > old_span.end
                                         || span.file != old_span.file {
