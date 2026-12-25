@@ -315,6 +315,11 @@ fn c_nested_booleans_reject_invalid_values() {
 }
 @export pub fn bool_at(x: [bool]) -> bool { x[0usize] }
 @export pub fn flag_at(x: [Flags]) -> bool { x[0usize].bit }
+@export pub fn copy_flag(x: [Flags]) -> bool { let f = x[0usize]; f.bit }
+fn via_flag(x: Flags) -> bool { x.bit }
+@export pub fn forward_flag(x: [Flags]) -> bool { via_flag(x[0usize]) }
+fn flip(mut b: bool) -> bool { b = !b; b }
+@export pub fn flip_slice(mut x: [bool]) -> bool { flip(mut x[0usize]) }
 "#,
     )
     .expect("write bool record exports");
@@ -324,22 +329,32 @@ fn c_nested_booleans_reject_invalid_values() {
 #include "records.h"
 #include <assert.h>
 int main(int argc, char **argv) {
-    (void)argv;
     Flags flag = {1,5};
     SlimeOption_Bool opt = {1,1};
     uint8_t bit = 1;
     SlimeSlice_Bool bits = {&bit,1};
+    SlimeMutSlice_Bool writable = {&bit,1};
     SlimeSlice_Flags flags = {&flag,1};
-    if (argc == 2) flag.bit = 2;
-    if (argc == 3) opt.value = 2;
-    if (argc == 4) bit = 2;
-    if (argc == 5) flag.bit = 2;
-    if (argc == 4) { bool_at(bits); return 0; }
-    if (argc == 5) { flag_at(flags); return 0; }
+    if (argc == 2) {
+        bit = flag.bit = opt.value = 2;
+        switch (argv[1][0]) {
+            case 'r': check_flags(flag,1); break;
+            case 'o': check_option(opt,1); break;
+            case 'b': bool_at(bits); break;
+            case 'f': flag_at(flags); break;
+            case 'c': copy_flag(flags); break;
+            case 'p': forward_flag(flags); break;
+            case 'm': flip_slice(writable); break;
+            default: return 1;
+        }
+        return 0;
+    }
     assert(check_flags(flag,1) == 1);
     assert(check_option(opt,1) == 1);
     assert(bool_at(bits) == 1);
     assert(flag_at(flags) == 1);
+    assert(copy_flag(flags) == 1 && forward_flag(flags) == 1);
+    assert(flip_slice(writable) == 0 && bit == 0);
     return 0;
 }
 "#,
@@ -375,17 +390,12 @@ int main(int argc, char **argv) {
             "client",
         ]));
         run(&mut Command::new(dir.join("client")));
-        for arguments in [
-            vec!["bad-flag"],
-            vec!["bad", "option"],
-            vec!["bad", "slice", "bool"],
-            vec!["bad", "slice", "field", "bool"],
-        ] {
+        for case in ["record", "option", "bool", "field", "copy", "pass", "mut"] {
             let invalid = Command::new(dir.join("client"))
-                .args(&arguments)
+                .arg(case)
                 .status()
                 .expect("run invalid bool record caller");
-            assert_eq!(invalid.code(), Some(13), "{arguments:?}");
+            assert_eq!(invalid.code(), Some(13), "{case}");
         }
     }
 }
