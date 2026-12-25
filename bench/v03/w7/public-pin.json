@@ -1,6 +1,6 @@
 {
   "schema": "w7-public-fixtures-1",
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "note": "Public development fixtures; no reviewer-private test or seed is included.",
   "cases": [
     {
@@ -9,7 +9,7 @@
       "dependency": "packages/order_policy/src/lib.slime",
       "consumer": "apps/slime_importer/src/main.slime",
       "actual_dependency_lines": 1385,
-      "actual_source_lines": 2674,
+      "actual_source_lines": 2699,
       "stage_dependency_lines": {
         "baseline": 1385,
         "api_break": 1387,
@@ -18,11 +18,11 @@
         "revert_private": 1387
       },
       "stage_source_lines": {
-        "baseline": 2674,
-        "api_break": 2676,
-        "repair": 2676,
-        "private_body": 2676,
-        "revert_private": 2676
+        "baseline": 2699,
+        "api_break": 2701,
+        "repair": 2701,
+        "private_body": 2701,
+        "revert_private": 2701
       },
       "probe": {
         "executable": "slime-import",
@@ -40,7 +40,7 @@
           "packages/order_policy/src/lib.slime": "e30b7cded54a58d2d7b3de3d1150176087d557ffab4132ea951dd1f2e3d44c30",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -49,7 +49,7 @@
           "packages/order_policy/src/lib.slime": "76a77a5a2847cc3fb7a2e720c5b24ddd513048fe54fe86634b9db921f4ebd020",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -58,7 +58,7 @@
           "packages/order_policy/src/lib.slime": "76a77a5a2847cc3fb7a2e720c5b24ddd513048fe54fe86634b9db921f4ebd020",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -67,7 +67,7 @@
           "packages/order_policy/src/lib.slime": "813c87105e3ea84c9cd7ce9d8c8f09d78d78289b6ac8569affe2aa98d17e39d8",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -76,7 +76,7 @@
           "packages/order_policy/src/lib.slime": "76a77a5a2847cc3fb7a2e720c5b24ddd513048fe54fe86634b9db921f4ebd020",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         }
@@ -88,7 +88,7 @@
       "dependency": "packages/order_policy/src/lib.slime",
       "consumer": "apps/slime_importer/src/main.slime",
       "actual_dependency_lines": 10385,
-      "actual_source_lines": 11674,
+      "actual_source_lines": 11699,
       "stage_dependency_lines": {
         "baseline": 10385,
         "api_break": 10387,
@@ -97,11 +97,11 @@
         "revert_private": 10387
       },
       "stage_source_lines": {
-        "baseline": 11674,
-        "api_break": 11676,
-        "repair": 11676,
-        "private_body": 11676,
-        "revert_private": 11676
+        "baseline": 11699,
+        "api_break": 11701,
+        "repair": 11701,
+        "private_body": 11701,
+        "revert_private": 11701
       },
       "probe": {
         "executable": "slime-import",
@@ -119,7 +119,7 @@
           "packages/order_policy/src/lib.slime": "bb4db0945a84354eca24d16e2e481af1ad9edd0198983464f5b5fa351e7efb5a",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -128,7 +128,7 @@
           "packages/order_policy/src/lib.slime": "7af7dc46a9773e5da06d2b5e29daa6349181cc91e4d984ab77086d231c276fa5",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -137,7 +137,7 @@
           "packages/order_policy/src/lib.slime": "7af7dc46a9773e5da06d2b5e29daa6349181cc91e4d984ab77086d231c276fa5",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -146,7 +146,7 @@
           "packages/order_policy/src/lib.slime": "e07d63ec43e8e2ea55d593e89d5989329b27688e0753790c99fce7a213eb50b4",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -155,7 +155,7 @@
           "packages/order_policy/src/lib.slime": "7af7dc46a9773e5da06d2b5e29daa6349181cc91e4d984ab77086d231c276fa5",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         }
@@ -167,7 +167,7 @@
       "dependency": "packages/order_policy/src/lib.slime",
       "consumer": "apps/slime_importer/src/main.slime",
       "actual_dependency_lines": 50385,
-      "actual_source_lines": 51674,
+      "actual_source_lines": 51699,
       "stage_dependency_lines": {
         "baseline": 50385,
         "api_break": 50387,
@@ -176,11 +176,11 @@
         "revert_private": 50387
       },
       "stage_source_lines": {
-        "baseline": 51674,
-        "api_break": 51676,
-        "repair": 51676,
-        "private_body": 51676,
-        "revert_private": 51676
+        "baseline": 51699,
+        "api_break": 51701,
+        "repair": 51701,
+        "private_body": 51701,
+        "revert_private": 51701
       },
       "probe": {
         "executable": "slime-import",
@@ -198,7 +198,7 @@
           "packages/order_policy/src/lib.slime": "9adc910e45c61eb80cc20a32bf1eb9cd23d656ea15a8766f683df8c21b7586c3",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -207,7 +207,7 @@
           "packages/order_policy/src/lib.slime": "913e53680b124c1f799a6dfc91913f44224eec90aa9fec7ec87d715af0bb3b6e",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "b29071f2a14963345e3a958399704b8aa86b609dac25dc48011ee60ce8dc316c",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -216,7 +216,7 @@
           "packages/order_policy/src/lib.slime": "913e53680b124c1f799a6dfc91913f44224eec90aa9fec7ec87d715af0bb3b6e",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -225,7 +225,7 @@
           "packages/order_policy/src/lib.slime": "9e12498e1b05e3521c29c21159e9623f91441cf3cd074ce799f6e59b6b161057",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         },
@@ -234,7 +234,7 @@
           "packages/order_policy/src/lib.slime": "913e53680b124c1f799a6dfc91913f44224eec90aa9fec7ec87d715af0bb3b6e",
           "apps/slime_importer/slime.toml": "1feca1e9faf04a697b9323f9906f476ec33c95a9bda84971c9a78afb3d2f985d",
           "apps/slime_importer/src/main.slime": "1f346b789a1e7e59a12b2cefc6210afa7dc9280f7fd2b324d6a3f89c4f7ea378",
-          "apps/slime_importer/native/main.cpp": "53341a30670ef56c1a2f5f98e3d413f1f390822b14de8d0db845da80a4ff3ff1",
+          "apps/slime_importer/native/main.cpp": "f2082c9902bd59943961cc319153177293cf835ebd7c9f82facd5df439e0d7e3",
           "apps/slime_importer/native/orders.hpp": "1e19260a12a5203a22d76b9156b83773ccaec748b5db4225f09bcea3f8f00b89",
           "runtime/slime-rt-native/slime_workers.hpp": "8e1c1fa39c4e5d6f22c462784b19d6d627852c4e56959844622992d994115ed1"
         }
@@ -246,7 +246,7 @@
       "dependency": "packages/lens_core/src/lib.slime",
       "consumer": "apps/lens/native/lens.hpp",
       "actual_dependency_lines": 3187,
-      "actual_source_lines": 3733,
+      "actual_source_lines": 3742,
       "stage_dependency_lines": {
         "baseline": 3187,
         "api_break": 3201,
@@ -255,11 +255,11 @@
         "revert_private": 3201
       },
       "stage_source_lines": {
-        "baseline": 3733,
-        "api_break": 3747,
-        "repair": 3747,
-        "private_body": 3747,
-        "revert_private": 3747
+        "baseline": 3742,
+        "api_break": 3756,
+        "repair": 3756,
+        "private_body": 3756,
+        "revert_private": 3756
       },
       "probe": {
         "executable": "lens",
@@ -281,41 +281,41 @@
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "deea51e7d325bed4075a99d34db2b0fbdb33cec488ffed3a480f77408f7566ee",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "api_break": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "b72e4fe0000c38132ea44335fc238e0da1848395dc3b0d3bf2254f9f67791b3e",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "repair": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "b72e4fe0000c38132ea44335fc238e0da1848395dc3b0d3bf2254f9f67791b3e",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "private_body": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "55f88495c356f17ddedf5366b5cfe2bbcd353253af32a3a3d16be2d514434594",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "revert_private": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "b72e4fe0000c38132ea44335fc238e0da1848395dc3b0d3bf2254f9f67791b3e",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         }
       }
     },
@@ -325,7 +325,7 @@
       "dependency": "packages/lens_core/src/lib.slime",
       "consumer": "apps/lens/native/lens.hpp",
       "actual_dependency_lines": 12187,
-      "actual_source_lines": 12733,
+      "actual_source_lines": 12742,
       "stage_dependency_lines": {
         "baseline": 12187,
         "api_break": 12201,
@@ -334,11 +334,11 @@
         "revert_private": 12201
       },
       "stage_source_lines": {
-        "baseline": 12733,
-        "api_break": 12747,
-        "repair": 12747,
-        "private_body": 12747,
-        "revert_private": 12747
+        "baseline": 12742,
+        "api_break": 12756,
+        "repair": 12756,
+        "private_body": 12756,
+        "revert_private": 12756
       },
       "probe": {
         "executable": "lens",
@@ -360,41 +360,41 @@
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "b35b5ae60fa0e46ee197d27ab01257df7808da58eb5c119762c36b7012593c44",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "api_break": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "dc36daccb9aac9801c2692bf708b67f001e90e718716a1bed7741bc1eabc136d",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "repair": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "dc36daccb9aac9801c2692bf708b67f001e90e718716a1bed7741bc1eabc136d",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "private_body": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "5b1e90b9612b746c0afda2ba5dff0bed1294ce05984b9b6a67c8d40f5222f420",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "revert_private": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "dc36daccb9aac9801c2692bf708b67f001e90e718716a1bed7741bc1eabc136d",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         }
       }
     },
@@ -404,7 +404,7 @@
       "dependency": "packages/lens_core/src/lib.slime",
       "consumer": "apps/lens/native/lens.hpp",
       "actual_dependency_lines": 52187,
-      "actual_source_lines": 52733,
+      "actual_source_lines": 52742,
       "stage_dependency_lines": {
         "baseline": 52187,
         "api_break": 52201,
@@ -413,11 +413,11 @@
         "revert_private": 52201
       },
       "stage_source_lines": {
-        "baseline": 52733,
-        "api_break": 52747,
-        "repair": 52747,
-        "private_body": 52747,
-        "revert_private": 52747
+        "baseline": 52742,
+        "api_break": 52756,
+        "repair": 52756,
+        "private_body": 52756,
+        "revert_private": 52756
       },
       "probe": {
         "executable": "lens",
@@ -439,41 +439,41 @@
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "eb34e35a59b377c9b5ead07f9a1f60e1150d027a9a6379aeceaa2da0044dc9e0",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "api_break": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "d17b38ae316339613070091fd9e6a61bc1afc75d88cd5afc6a33d02f10bab171",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "38edb3a02a09045398e1f0f7da64607afe1f4ac649f2e02132d57ef5a690af95",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "8895d8759b00f458e032454d2fe4183daaf7f1234b2a5a9fd341e81ca46425e5",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "repair": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "d17b38ae316339613070091fd9e6a61bc1afc75d88cd5afc6a33d02f10bab171",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "private_body": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "9af41b9f7b19429740782d10cc905ec7d8a90936fc2004cdbc451d92846638c3",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         },
         "revert_private": {
           "packages/lens_core/slime.toml": "663f77f9d11c28cd1c514fd0930689eb9cfb493f0a1b8beeabb1ce9c828f432b",
           "packages/lens_core/src/lib.slime": "d17b38ae316339613070091fd9e6a61bc1afc75d88cd5afc6a33d02f10bab171",
           "packages/lens_core/fixtures/sample.jsonl": "a5adbc3788a6750abad38e595c787fca6a5ea38f3e0a3218103fb416e2b0d48a",
-          "apps/lens/native/cli.cpp": "d19d97b92744637f900a7b7816c05e056b2359c19933a9d20c1b3b8810cc3be2",
-          "apps/lens/native/lens.hpp": "8c7a0f61a087b9adfb61d6e879508582b18148b86d5c46aa96b53e22918d4051",
-          "apps/lens/native/store.hpp": "f660f8821a3db09f42123d6a9a880463bd6b825a1c022048c6d3f190c6547407"
+          "apps/lens/native/cli.cpp": "fc5e152bf42026ee91744284841f8d9da74ee73ca9a751c611d8abfed120dd03",
+          "apps/lens/native/lens.hpp": "3c70b908f12c4484b4ed231547741c5ad4964b01cf68f31312f67526225730f6",
+          "apps/lens/native/store.hpp": "5a761ddf734f7d3a31c0c1e5ac16adc92f255f5b9e6a83779b0ce3985f5cd11f"
         }
       }
     }

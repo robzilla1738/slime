@@ -184,7 +184,7 @@ export function publicPin(sourceRoot = root) {
   }
   return {
     schema: "w7-public-fixtures-1",
-    contract_revision: "v0.3-contract-2",
+    contract_revision: "v0.3-contract-3",
     note: "Public development fixtures; no reviewer-private test or seed is included.",
     cases,
   };
