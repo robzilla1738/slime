@@ -247,7 +247,9 @@ pub struct LiveSession {
     epoch: Arc<CodeEpoch>,
     /// Reusable Cranelift function builder context across hot-swaps.
     fb_ctx: FunctionBuilderContext,
-    callback: Option<CallbackFrame>,
+    /// Stable function IDs let alternating callbacks retain their own
+    /// warmed buffers without a hash lookup or a growing cache on dispatch.
+    callbacks: Box<[Option<Box<CallbackFrame>>]>,
 }
 
 impl LiveSession {
@@ -306,7 +308,7 @@ impl LiveSession {
             host,
             epoch,
             fb_ctx,
-            callback: None,
+            callbacks: (0..func_count).map(|_| None).collect(),
         })
     }
 
@@ -527,10 +529,8 @@ impl LiveSession {
         // change aggregate layouts. A frame owns its buffers and has no code
         // pointers. Each call refreshes values, addresses and lengths. Keep
         // that storage warm unless the edited function is no longer eligible.
-        if !module_arc.functions[fid.index()].is_no_alloc
-            && self.callback.as_ref().is_some_and(|frame| frame.id == fid)
-        {
-            self.callback = None;
+        if !module_arc.functions[fid.index()].is_no_alloc {
+            self.callbacks[fid.index()] = None;
         }
         self.host.module = module_arc;
         let swap_time = swap_start.elapsed();
@@ -698,10 +698,11 @@ impl LiveSession {
             )));
         }
         if func.is_no_alloc {
-            if self.callback.as_ref().is_none_or(|frame| frame.id != func_id) {
-                self.callback = CallbackFrame::new(module, func_id, func);
+            let slot = &mut self.callbacks[func_id.index()];
+            if slot.is_none() {
+                *slot = CallbackFrame::new(module, func).map(Box::new);
             }
-            if let Some(frame) = self.callback.as_mut() {
+            if let Some(frame) = slot {
                 if frame.prepare(module, args).is_some() {
                     Self::dispatch_host_args(
                         &mut self.host, self.options.max_call_depth, &epoch, func_id,
@@ -1199,31 +1200,37 @@ mod tests {
         let mut args = [HostArg::Slice {
             elem_ty: Type::F32, elems: vec![Value::F32(1.0); 256],
         }];
-        let mut call = |session: &mut LiveSession, expected| {
+        let mut call = |session: &mut LiveSession, callback, expected| {
             let before = calls();
-            let result = session.call_with_host_args(id, &mut args, &mut NullCapabilities);
+            let result = session.call_with_host_args(callback, &mut args, &mut NullCapabilities);
             let allocations = calls().wrapping_sub(before);
             assert_eq!(result.expect("callback"), Value::I32(expected));
             allocations
         };
-        assert!(call(&mut session, 1) > 0, "first use must allocate the host frame");
-        assert_eq!(call(&mut session, 1), 0, "warm call allocated");
+        assert!(call(&mut session, id, 1) > 0, "first use must allocate the host frame");
+        assert_eq!(call(&mut session, id, 1), 0, "warm call allocated");
+        assert!(call(&mut session, other_id, 20) > 0, "second callback was cold");
+        for _ in 0..3 {
+            assert_eq!(call(&mut session, id, 1), 0, "switching to a warmed callback allocated");
+            assert_eq!(call(&mut session, other_id, 20), 0, "switching back allocated");
+        }
         other.id = other_id;
         other.is_no_alloc = false;
         session.hot_swap_function(other).expect("edit unrelated function");
-        assert_eq!(call(&mut session, 1), 0, "unrelated edit discarded storage");
+        assert!(session.callbacks[other_id.index()].is_none(), "edited frame still cached");
+        assert_eq!(call(&mut session, id, 1), 0, "unrelated edit discarded storage");
         for result in 2..=5 {
             let mut edit = render(result);
             edit.id = id;
             session.hot_swap_function(edit).expect("compatible body edit");
-            assert_eq!(call(&mut session, result), 0, "first call after edit allocated");
+            assert_eq!(call(&mut session, id, result), 0, "first call after edit allocated");
         }
         let mut ordinary = render(6);
         ordinary.id = id;
         ordinary.is_no_alloc = false;
         session.hot_swap_function(ordinary).expect("remove no-alloc annotation");
-        assert!(session.callback.is_none(), "ineligible callback still cached");
-        assert!(call(&mut session, 6) > 0, "ordinary path must marshal new arguments");
+        assert!(session.callbacks[id.index()].is_none(), "ineligible callback still cached");
+        assert!(call(&mut session, id, 6) > 0, "ordinary path must marshal new arguments");
     }
 
     #[test]

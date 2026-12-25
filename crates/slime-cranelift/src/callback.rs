@@ -1,5 +1,5 @@
 //! Reusable host storage for no-alloc calls with scalar slices and plain data.
-//! One frame belongs to one session. Only layouts and storage survive a call.
+//! Each callback has one frame per session. Only layouts and storage survive a call.
 //! Input values, lengths and addresses are refreshed before every dispatch.
 
 use crate::layout::{
@@ -9,7 +9,7 @@ use crate::layout::{
 use crate::trampoline::AlignedBuf;
 use crate::HostArg;
 use slime_mir::{
-    compute_struct_layout, FuncId, Function, LayoutRule, Module, StructId, TrapCode, Type,
+    compute_struct_layout, Function, LayoutRule, Module, StructId, TrapCode, Type,
 };
 use slime_vm::Value;
 
@@ -91,14 +91,13 @@ enum Slot {
 }
 
 pub(crate) struct CallbackFrame {
-    pub(crate) id: FuncId,
     slots: Vec<Slot>,
     pub(crate) raw: Vec<u64>,
     pub(crate) result: AlignedBuf,
 }
 
 impl CallbackFrame {
-    pub(crate) fn new(m: &Module, id: FuncId, f: &Function) -> Option<Self> {
+    pub(crate) fn new(m: &Module, f: &Function) -> Option<Self> {
         if !f.is_no_alloc || !matches!(Plain::plan(m, &f.ret_ty)?, Plain::Scalar(_)) {
             return None;
         }
@@ -128,7 +127,6 @@ impl CallbackFrame {
             });
         }
         Some(Self {
-            id,
             slots,
             raw: vec![0; params.len()],
             result: AlignedBuf::new_zeroed(type_size_abi(m, &f.ret_ty).ok()? as usize),
