@@ -188,6 +188,52 @@ fn changed_signature_and_removed_reference_rebuild_navigation() {
 }
 
 #[test]
+fn checked_types_rekey_nested_nominals_after_declaration_removal() {
+    let original = "fn retired() -> u32 { 0u32 }\n@copy pub struct Item { pub value: u32 }\nfn item() -> Option<Item> { Some(Item { value: 7u32 }) }\nfn read() -> u32 { match item() { Some(v) => v.value, None => 0u32 } }\n";
+    let edited = original.replacen("fn retired() -> u32 { 0u32 }\n", "", 1);
+    let mut db = SlimeDb::new();
+    let first = db.set_file("nominal.slime", original);
+    assert!(db.diagnostics(first.file).is_empty(), "{}", db.diagnostics_human(first.file));
+    let old_item = db.hir(first.file).unwrap().structs.values().next().unwrap().def_id;
+    let updated = db.set_file("nominal.slime", &edited);
+    let new_item = db.hir(updated.file).unwrap().structs.values().next().unwrap().def_id;
+    assert_ne!(old_item, new_item);
+    assert!(updated.reused_defs.contains(&"fn:item".to_string()));
+    assert!(updated.reused_defs.contains(&"fn:read".to_string()));
+
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("nominal.slime", &edited);
+    assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert_eq!(db.check_result(updated.file).unwrap().expr_types, cold.check_result(reference.file).unwrap().expr_types);
+    assert_eq!(db.check_result(updated.file).unwrap().call_type_args, cold.check_result(reference.file).unwrap().call_type_args);
+    assert_eq!(db.verified_mir(updated.file).unwrap().functions, cold.verified_mir(reference.file).unwrap().functions);
+
+    let contract_changed = original.replace("fn item() -> Option<Item>", "fn item() -> Item");
+    let mut invalid = SlimeDb::new();
+    invalid.set_file("contract.slime", original);
+    let changed = invalid.set_file("contract.slime", &contract_changed);
+    assert!(!changed.reused_defs.contains(&"fn:item".to_string()));
+    assert!(!changed.reused_defs.contains(&"fn:read".to_string()));
+    let mut cold = SlimeDb::new();
+    let fresh = cold.set_file("contract.slime", &contract_changed);
+    assert_eq!(invalid.diagnostics_json(changed.file), cold.diagnostics_json(fresh.file));
+    assert_eq!(invalid.check_result(changed.file).unwrap().expr_types, cold.check_result(fresh.file).unwrap().expr_types);
+
+    let effect_changed = original.replace(
+        "fn item() -> Option<Item> {",
+        "fn item() -> Option<Item> needs { Clock } {",
+    );
+    let mut invalid = SlimeDb::new();
+    invalid.set_file("effect.slime", original);
+    let changed = invalid.set_file("effect.slime", &effect_changed);
+    assert!(!changed.reused_defs.contains(&"fn:read".to_string()));
+    let mut cold = SlimeDb::new();
+    let fresh = cold.set_file("effect.slime", &effect_changed);
+    assert_eq!(invalid.diagnostics_json(changed.file), cold.diagnostics_json(fresh.file));
+    assert_eq!(invalid.check_result(changed.file).unwrap().expr_types, cold.check_result(fresh.file).unwrap().expr_types);
+}
+
+#[test]
 fn semantic_queries_on_golden_particle_arena_and_landing_flight() {
     let root = repo_root();
     let arena_src = fs::read_to_string(root.join("examples/02_particle_arena.slime")).unwrap();

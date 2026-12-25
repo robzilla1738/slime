@@ -1,6 +1,6 @@
 //! Span- and whitespace-independent signature vs body hashing for HIR definitions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use slime_hir::{
     BuiltinSym, DefHash, DefId, Hasher, HirBlock, HirCallArg, HirConst, HirEnumPatPayload,
@@ -250,11 +250,45 @@ pub(crate) fn def_key(hir: &HirModule, id: DefId) -> Option<String> {
         slime_hir::DefKind::Struct => format!("struct:{}", info.name),
         slime_hir::DefKind::Enum => format!("enum:{}", info.name),
         slime_hir::DefKind::Trait => format!("trait:{}", info.name),
+        slime_hir::DefKind::Variant => {
+            let parent = hir.enums.values().find(|enumeration| {
+                enumeration.variants.iter().any(|variant| variant.def_id == id)
+            })?;
+            format!("variant:{}.{}", parent.name, info.name)
+        }
         slime_hir::DefKind::TypeAlias => format!("type:{}", info.name),
         slime_hir::DefKind::Const => format!("const:{}", info.name),
         slime_hir::DefKind::Test => format!("test:{}", info.name),
-        _ => format!("def:{}", info.name),
+        slime_hir::DefKind::Capability => format!("capability:{}", info.name),
+        slime_hir::DefKind::Mod => format!("module:{}", info.name),
+        slime_hir::DefKind::ExternFn => format!("extern_fn:{}", info.name),
+        slime_hir::DefKind::Impl => format!("impl:{}", info.name),
+        slime_hir::DefKind::Fn => format!("fn:{}", info.name),
     })
+}
+
+/// Map declaration-order IDs through unique semantic keys. An ambiguous key
+/// cannot prove identity and prevents checked-type or navigation reuse.
+pub(crate) fn unique_def_remap(old: &HirModule, new: &HirModule) -> Option<HashMap<DefId, DefId>> {
+    let mut new_defs = HashMap::new();
+    for info in &new.defs {
+        let key = def_key(new, info.id)?;
+        if new_defs.insert(key, info.id).is_some() {
+            return None;
+        }
+    }
+    let mut old_keys = HashSet::new();
+    let mut remap = HashMap::new();
+    for info in &old.defs {
+        let key = def_key(old, info.id)?;
+        if !old_keys.insert(key.clone()) {
+            return None;
+        }
+        if let Some(id) = new_defs.get(&key) {
+            remap.insert(info.id, *id);
+        }
+    }
+    Some(remap)
 }
 
 fn hash_fn_sig(hir: &HirModule, f: &HirFn) -> DefHash {
@@ -528,8 +562,8 @@ fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
     match res {
         Resolution::Def(id) => {
             h.write_u64(1);
-            if let Some(d) = hir.def(*id) {
-                h.write_str(&d.name);
+            if let Some(key) = def_key(hir, *id) {
+                h.write_str(&key);
             }
         }
         Resolution::Local(id) => {
@@ -550,15 +584,15 @@ fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
         Resolution::SelfType(def) => {
             h.write_u64(5);
             if let Some(id) = def {
-                if let Some(d) = hir.def(*id) {
-                    h.write_str(&d.name);
+                if let Some(key) = def_key(hir, *id) {
+                    h.write_str(&key);
                 }
             }
         }
         Resolution::Variant(def, idx) => {
             h.write_u64(6);
-            if let Some(d) = hir.def(*def) {
-                h.write_str(&d.name);
+            if let Some(key) = def_key(hir, *def) {
+                h.write_str(&key);
             }
             h.write_u64(*idx as u64);
         }
@@ -1065,4 +1099,23 @@ fn hash_binary_op(h: &mut Hasher, op: BinaryOp) {
 
 fn hash_assign_op(h: &mut Hasher, op: AssignOp) {
     h.write_u64(op as u64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_def_fingerprints;
+    use slime_diagnostics::FileId;
+    use slime_hir::{lower_module, ModuleId};
+
+    #[test]
+    fn body_resolution_hash_distinguishes_same_name_across_definition_kinds() {
+        let body_hash = |source: &str| {
+            let parsed = slime_syntax::parse(FileId(0), source);
+            let hir = lower_module(ModuleId(0), &parsed.module);
+            compute_def_fingerprints(&hir).defs["fn:use_value"].body_hash
+        };
+        let constant = body_hash("const VALUE: u32 = 1u32\nfn use_value() -> u32 { VALUE }");
+        let function = body_hash("fn VALUE() -> u32 { 1u32 }\nfn use_value() -> u32 { VALUE }");
+        assert_ne!(constant, function);
+    }
 }

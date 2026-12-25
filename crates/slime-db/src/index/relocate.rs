@@ -7,7 +7,7 @@ use slime_diagnostics::Span;
 use slime_hir::{DefId, HirFn, HirModule, LocalId};
 
 use super::FileIndex;
-use crate::hash::{def_key, fn_key};
+use crate::hash::{fn_key, unique_def_remap};
 
 struct Shift {
     old: Span,
@@ -61,24 +61,7 @@ pub(super) fn restore(
     // Definition IDs follow declaration order. Match unique semantic keys
     // before relocating references, so a move or deletion cannot leave an
     // occurrence pointing at a different definition with the old ID.
-    let mut new_defs = HashMap::new();
-    for info in &new.defs {
-        let Some(key) = def_key(new, info.id) else { return HashSet::new() };
-        if new_defs.insert(key, info.id).is_some() {
-            return HashSet::new();
-        }
-    }
-    let mut old_keys = HashSet::new();
-    let mut remapped_defs = HashMap::new();
-    for info in &old.defs {
-        let Some(key) = def_key(old, info.id) else { return HashSet::new() };
-        if !old_keys.insert(key.clone()) {
-            return HashSet::new();
-        }
-        if let Some(id) = new_defs.get(&key) {
-            remapped_defs.insert(info.id, *id);
-        }
-    }
+    let Some(remapped_defs) = unique_def_remap(old, new) else { return HashSet::new() };
     let mut old_fns: HashMap<String, &HirFn> = HashMap::new();
     for function in old.fns.values() {
         if old_fns.insert(fn_key(old, function), function).is_some() {

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 mod reuse;
 
-use slime_check::{check_module_for_target, check_module_incremental, CheckResult};
+use slime_check::{check_module_for_target, check_module_incremental, try_check_module_incremental_rekeyed, CheckResult};
 use slime_pkg::TargetKind;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
@@ -218,14 +218,25 @@ impl SlimeDb {
             None => (fingerprints.defs.keys().cloned().collect(), BTreeSet::new()),
         };
 
-        let reuse = prev
+        let mut reuse = prev
             .filter(|_| !target_changed && !config_changed && parse_diags.is_empty())
             .map(|old| reuse::plan(old, &hir, &fingerprints, &signatures, &bodies))
             .unwrap_or_default();
         let mut check = match prev {
             Some(old) if reuse.skip_module => old.check.clone(),
             Some(old) if !reuse.ranges.is_empty() => {
-                check_module_incremental(&hir, &old.check, &reuse.ranges)
+                match &reuse.def_remap {
+                    Some(remap) => match try_check_module_incremental_rekeyed(
+                        &hir, &old.check, &reuse.ranges, remap,
+                    ) {
+                        Some(result) => result,
+                        None => {
+                            reuse = reuse::Reuse::default();
+                            check_module_for_target(&hir, target.pointer_width())
+                        }
+                    },
+                    None => check_module_incremental(&hir, &old.check, &reuse.ranges),
+                }
             }
             _ => check_module_for_target(&hir, target.pointer_width()),
         };
@@ -238,10 +249,17 @@ impl SlimeDb {
         let mut mir_reused_functions = 0;
         let mut gpu_functions = BTreeSet::new();
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
-            let reusable_functions: BTreeSet<_> = hir.fns.iter()
-                .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
-                .map(|(id, _)| *id)
-                .collect();
+            // Re-keyed checker types do not establish MIR function-ID or
+            // signature-ID stability. Lower and verify all executable bodies
+            // until MIR references have their own complete remap proof.
+            let reusable_functions: BTreeSet<_> = if reuse.def_remap.is_some() {
+                BTreeSet::new()
+            } else {
+                hir.fns.iter()
+                    .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
+                    .map(|(id, _)| *id)
+                    .collect()
+            };
             let mir_reuse = prev
                 .filter(|_| !reusable_functions.is_empty())
                 .and_then(|old| old.verified.as_ref().map(|previous| slime_lower::MirReuse {
@@ -264,6 +282,7 @@ impl SlimeDb {
                 // of these bodies and no interface or layout changed.
                 if let Some(old) = prev.filter(|old| {
                     signatures.is_empty()
+                        && reuse.def_remap.is_none()
                         && !old.gpu_functions.is_empty()
                         && old.gpu_functions.is_subset(&reuse.keys)
                 }) {

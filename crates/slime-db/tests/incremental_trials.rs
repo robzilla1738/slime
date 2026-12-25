@@ -322,7 +322,11 @@ fn compare_range(lines: usize, first: usize, end: usize) -> Samples {
             "effect" => assert_eq!(report.changed_effects, ["fn:draw"]),
             "trivia" => assert!(report.check_skipped),
             "move" | "delete/restore" => {
-                assert!(report.reused_defs.is_empty());
+                assert!(
+                    report.reused_defs.len() >= (lines - 10) / 10,
+                    "{kind} rechecked unchanged function types"
+                );
+                assert_eq!(report.mir_reused_functions, 0, "{kind} reused unremapped MIR IDs");
                 assert!(
                     report.navigation_reused_functions >= (lines - 10) / 10,
                     "{kind} did not retain unchanged rule navigation"

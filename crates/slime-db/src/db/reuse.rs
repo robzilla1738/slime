@@ -1,17 +1,18 @@
 //! Eligibility and node relocation for definition-local type tables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use slime_hir::{DefId, HirFn, HirModule};
 
 use super::{FileEntry, FileFingerprints};
-use crate::hash::fn_key;
+use crate::hash::{fn_key, unique_def_remap};
 
 #[derive(Default)]
 pub(super) struct Reuse {
     pub keys: BTreeSet<String>,
     pub ranges: Vec<(DefId, Range<u32>, Range<u32>)>,
+    pub def_remap: Option<HashMap<DefId, DefId>>,
     pub skip_module: bool,
 }
 
@@ -54,10 +55,13 @@ pub(super) fn plan(
         || !prev.check.diagnostics.as_slice().is_empty()
         || !clean(&prev.hir)
         || !clean(hir)
-        || !same_bindings(&prev.hir, hir)
-        || hir.tests.len() != prev.hir.tests.len()
-        || hir.fns.len() != prev.hir.fns.len()
     {
+        return reuse;
+    }
+    if !same_bindings(&prev.hir, hir) {
+        return remapped_plan(prev, hir, fingerprints);
+    }
+    if hir.tests.len() != prev.hir.tests.len() || hir.fns.len() != prev.hir.fns.len() {
         return reuse;
     }
 
@@ -113,6 +117,29 @@ pub(super) fn plan(
     {
         reuse.skip_module = true;
         reuse.keys = fingerprints.defs.keys().cloned().collect();
+    }
+    reuse
+}
+
+fn remapped_plan(prev: &FileEntry, hir: &HirModule, fingerprints: &FileFingerprints) -> Reuse {
+    let keys = index_keys(prev, hir, fingerprints);
+    if keys.is_empty() || prev.fingerprints.effects.iter().any(|(key, effect)| {
+        fingerprints.effects.get(key).is_some_and(|next| next != effect)
+    }) {
+        return Reuse::default();
+    }
+    let Some(def_remap) = unique_def_remap(&prev.hir, hir) else {
+        return Reuse::default();
+    };
+    let old_functions: BTreeMap<_, _> = prev.hir.fns.values()
+        .map(|function| (fn_key(&prev.hir, function), function))
+        .collect();
+    let mut reuse = Reuse { def_remap: Some(def_remap), ..Reuse::default() };
+    for (id, function) in &hir.fns {
+        let key = fn_key(hir, function);
+        if let Some(previous) = old_functions.get(&key).filter(|_| keys.contains(&key)) {
+            reuse.add(key, *id, &previous.node_ids, &function.node_ids);
+        }
     }
     reuse
 }

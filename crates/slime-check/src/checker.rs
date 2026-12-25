@@ -124,6 +124,28 @@ pub fn check_module_incremental(
     previous: &CheckResult,
     reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
 ) -> CheckResult {
+    check_module_incremental_inner(hir, previous, reusable, None)
+        .expect("stable definition IDs need no rekeying")
+}
+
+/// Recheck changed bodies after declaration-order IDs changed. Every named
+/// type in retained results must map to a current definition; callers must
+/// perform a full check if any old nominal identity has no unique successor.
+pub fn try_check_module_incremental_rekeyed(
+    hir: &HirModule,
+    previous: &CheckResult,
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+    def_remap: &HashMap<DefId, DefId>,
+) -> Option<CheckResult> {
+    check_module_incremental_inner(hir, previous, reusable, Some(def_remap))
+}
+
+fn check_module_incremental_inner(
+    hir: &HirModule,
+    previous: &CheckResult,
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> Option<CheckResult> {
     let mut checker = Checker::new(hir, previous.pointer_width);
     checker.collect_signatures();
     checker.validate_type_contracts();
@@ -143,15 +165,57 @@ pub fn check_module_incremental(
     result.expr_types.reserve(previous.expr_types.len());
     for (&id, ty) in &previous.expr_types {
         if let Some(dst) = destination(id) {
-            result.expr_types.insert(dst, ty.clone());
+            let ty = match def_remap {
+                Some(remap) => remap_nominal_ty(ty, remap)?,
+                None => ty.clone(),
+            };
+            result.expr_types.insert(dst, ty);
         }
     }
     for (&id, args) in &previous.call_type_args {
         if let Some(dst) = destination(id) {
-            result.call_type_args.insert(dst, args.clone());
+            let args = match def_remap {
+                Some(remap) => args.iter().map(|ty| remap_nominal_ty(ty, remap)).collect::<Option<Vec<_>>>()?,
+                None => args.clone(),
+            };
+            result.call_type_args.insert(dst, args);
         }
     }
-    result
+    Some(result)
+}
+
+fn remap_nominal_ty(ty: &Ty, definitions: &HashMap<DefId, DefId>) -> Option<Ty> {
+    let map = |ty: &Ty| remap_nominal_ty(ty, definitions).map(Box::new);
+    let many = |items: &[Ty]| items.iter().map(|ty| remap_nominal_ty(ty, definitions)).collect::<Option<Vec<_>>>();
+    Some(match ty {
+        Ty::Named(id, args) => Ty::Named(*definitions.get(id)?, many(args)?),
+        Ty::Option(inner) => Ty::Option(map(inner)?),
+        Ty::Result(ok, err) => Ty::Result(map(ok)?, map(err)?),
+        Ty::VecList(inner) => Ty::VecList(map(inner)?),
+        Ty::Table(inner) => Ty::Table(map(inner)?),
+        Ty::Id(inner) => Ty::Id(map(inner)?),
+        Ty::Map(key, value) => Ty::Map(map(key)?, map(value)?),
+        Ty::Set(inner) => Ty::Set(map(inner)?),
+        Ty::Tape(inner) => Ty::Tape(map(inner)?),
+        Ty::Run(world, input) => Ty::Run(map(world)?, map(input)?),
+        Ty::Branch(world, input, params) => Ty::Branch(map(world)?, map(input)?, map(params)?),
+        Ty::DiffWitness(inner) => Ty::DiffWitness(map(inner)?),
+        Ty::Array(inner, len) => Ty::Array(map(inner)?, *len),
+        Ty::Slice(inner) => Ty::Slice(map(inner)?),
+        Ty::Tuple(items) => Ty::Tuple(many(items)?),
+        Ty::Range(inner) => Ty::Range(map(inner)?),
+        Ty::Fn { params, ret, needs } => Ty::Fn {
+            params: params.iter().map(|(mode, ty)| Some((*mode, remap_nominal_ty(ty, definitions)?))).collect::<Option<Vec<_>>>()?,
+            ret: map(ret)?,
+            needs: needs.clone(),
+        },
+        Ty::TypeRef(inner) => Ty::TypeRef(map(inner)?),
+        Ty::Infer(_) | Ty::Error => return None,
+        scalar @ (Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Char
+            | Ty::Str | Ty::String | Ty::GpuResource(_) | Ty::Vec(..) | Ty::Mat(_)
+            | Ty::TableStats | Ty::CapacityError | Ty::HistoryError | Ty::TapeError
+            | Ty::CheckError | Ty::TypeParam(..) | Ty::Capability(_) | Ty::Never) => scalar.clone(),
+    })
 }
 
 /// Single projection step in a [`PlacePath`].
