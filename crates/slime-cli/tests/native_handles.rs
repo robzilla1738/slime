@@ -189,6 +189,20 @@ pub fn copy_first(mut dst: [u32], src: [u32]) -> Summary {
 pub fn check_scalar(x: u32, a: [u32], b: [u32], c: [u32], d: [u32], e: u32) -> u32 {
     x + a[0usize] + b[0usize] + c[0usize] + d[0usize] + e
 }
+@export
+pub fn check_narrow(a: [u32], b: [u32], c: [u32], d: [u32],
+                    e: [u32], f: [u32], g: [u32], h: [u32],
+                    i: u8, j: u8, k: u32) -> u32 {
+    a[0usize] + b[0usize] + c[0usize] + d[0usize] +
+    e[0usize] + f[0usize] + g[0usize] + h[0usize] +
+    i.to_u32() + j.to_u32() + k
+}
+@export
+pub fn echo_u8(x: u8) -> u8 { x }
+@export
+pub fn bump_u8(mut x: u8) { x += 1u8 }
+@export
+pub fn echo_bool(x: bool) -> bool { x }
 "#,
     )
     .expect("write slice exports");
@@ -211,6 +225,11 @@ int main(void) {
     uint32_t aa[] = {1}, bb[] = {2}, cc[] = {3}, dd[] = {4};
     SlimeSlice_U32 aav = {aa,1}, bbv = {bb,1}, ccv = {cc,1}, ddv = {dd,1};
     assert(check_scalar(5, aav, bbv, ccv, ddv, 6) == 21);
+    assert(check_narrow(aav, aav, aav, aav, aav, aav, aav, aav, 7, 8, 16) == 39);
+    assert(echo_u8(255) == 255);
+    uint8_t narrow = 17;
+    bump_u8(&narrow);
+    assert(narrow == 18 && echo_bool(1) == 1 && echo_bool(0) == 0);
     return 0;
 }
 "#,

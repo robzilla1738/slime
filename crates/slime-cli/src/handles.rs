@@ -59,8 +59,9 @@ pub fn bind(
         let by_value = |i: usize| !matches!(func.param_locals()[i].ty, Type::Ref { .. });
         let indirect_result = record(&export.ret) || matches!(export.ret, AbiType::Handle(_));
         let c_entry = record(&export.ret)
+            || (native && private_scalar(&export.ret).is_some())
             || export.params.iter().enumerate().any(|(i, p)| {
-                (native && p.ty.is_fat_ptr())
+                (native && (p.ty.is_fat_ptr() || private_scalar(&p.ty).is_some()))
                     || (record(&p.ty) && (by_value(i) || needs_conversion(api, &p.ty)))
             });
         let takes = |i: usize| {
@@ -271,6 +272,21 @@ fn c_record_entry(
             // cannot disagree with the generated MIR function signature.
             private.push(format!("{ty} *"));
             args.push(format!("&a{i}"));
+        } else if let Some(wide) = private_scalar(&p.ty) {
+            if let Type::Ref { mutable, .. } = mode {
+                body.push_str(&format!("{wide} wide{i} = *a{i}; "));
+                private.push(format!("{wide} *"));
+                args.push(format!("&wide{i}"));
+                if *mutable {
+                    writeback.push_str(&format!("*a{i} = wide{i}; "));
+                }
+            } else {
+                if matches!(p.ty, AbiType::Bool) {
+                    body.push_str(&format!("if (a{i} > 1) __slime_trap(13); "));
+                }
+                private.push(wide.into());
+                args.push(format!("({wide})a{i}"));
+            }
         } else if !matches!(mode, Type::Ref { .. }) && is_record(&p.ty) {
             private.push(format!("{ty} *"));
             args.push(format!("&a{i}"));
@@ -279,7 +295,13 @@ fn c_record_entry(
             args.push(format!("a{i}"));
         }
     }
-    let inner_ret = if record_result { "void" } else { &ret };
+    let inner_ret = if record_result {
+        "void".to_owned()
+    } else {
+        private_scalar(&f.ret)
+            .map(str::to_owned)
+            .unwrap_or_else(|| ret.clone())
+    };
     if inner_ret != "void" {
         body.push_str(&format!("{ret} result = "));
     }
@@ -298,6 +320,18 @@ fn c_record_entry(
         f.export_symbol,
         params.join(", ")
     ))
+}
+
+/// Narrow Slime integers use 32-bit MIR carriers at the native boundary.
+/// The public header retains its exact C width; only the private adapter
+/// uses the wider carrier so stack argument slots agree with generated LLVM.
+fn private_scalar(ty: &AbiType) -> Option<&'static str> {
+    match ty {
+        AbiType::I8 | AbiType::I16 => Some("int32_t"),
+        AbiType::U8 | AbiType::U16 => Some("uint32_t"),
+        AbiType::Bool => Some("_Bool"),
+        _ => None,
+    }
 }
 
 fn is_record(ty: &AbiType) -> bool {
