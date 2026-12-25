@@ -93,13 +93,26 @@ fn capability_typos_providers_arity_and_user_caps() {
         );
     }
 
-    // Missing call parens on capability method.
+    // Missing call parens on capability method and provider constructor.
     let no_parens = check_errors("fn f() uses { Clock } { let _ = Clock.delta_secs }");
     assert!(
         no_parens.iter().any(|d| d.code.map(|c| c.as_str()) == Some("E0310")
             && d.helps.iter().any(|h| h.contains("Clock.delta_secs()"))),
         "got {no_parens:?}"
     );
+    for (src, expected_hint) in [
+        ("fn f() { with { Clock.Fixed } {} }", "Clock.Fixed(...)"),
+        ("fn f() { with { Input.Scripted } {} }", "Input.Scripted(...)"),
+        ("fn f() { with { Window.Virtual } {} }", "Window.Virtual(...)"),
+        ("fn f() { with { Random.Seeded } {} }", "Random.Seeded(...)"),
+    ] {
+        let errs = check_errors(src);
+        assert!(
+            errs.iter().any(|d| d.code.map(|c| c.as_str()) == Some("E0310")
+                && d.helps.iter().any(|h| h.contains(expected_hint))),
+            "expected `{expected_hint}` for `{src}`, got {errs:?}"
+        );
+    }
 
     // Arity checks on known capability methods.
     assert!(
@@ -155,6 +168,11 @@ fn rejects_unimplemented_capability_providers_in_main_and_tests() {
         "fn main() -> f32 uses { Clock } { Clock.delta_secs() }",
         "test \"clock\" { with { Clock.Fixed(dt: 0.5) } { let _ = Clock.delta_secs() } }",
         "enum Key { Space }\nfn read() -> bool uses { Input } { Input.held(Key.Space) }\nfn main() -> bool { with { Input.Scripted([]) } { read() } }",
+        "fn read_dt() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\nfn main() -> f32 { read_dt() }",
+        "fn read_dt() -> f32 { with { Clock.Fixed(dt: 0.5) } { Clock.delta_secs() } }\nfn wrap() -> f32 { read_dt() }\ntest \"transitive\" { let _ = wrap() }",
+        "capability Mail { fn send() -> bool }\nfn main() -> bool uses { Mail } { Mail.send() }",
+        "capability Mail { fn send() -> bool }\ntest \"mail\" uses { Mail } { let _ = Mail.send() }",
+        "capability Mail { fn send() -> bool }\nfn main() uses { Mail } {}",
     ];
     for src in cases {
         let errs = check_errors(src);
@@ -171,6 +189,9 @@ fn rejects_unimplemented_capability_providers_in_main_and_tests() {
 
     let gpu_ok = "fn draw() uses { Gpu } {}\nfn main() { with { Gpu.Null } { draw() } }\ntest \"gpu\" { with { Gpu.Null } { draw() } }";
     assert!(check_errors(gpu_ok).is_empty(), "{:?}", check_errors(gpu_ok));
+
+    let empty_with_ok = "fn main() { with { Clock.Fixed(dt: 0.5) } {} }";
+    assert!(check_errors(empty_with_ok).is_empty(), "{:?}", check_errors(empty_with_ok));
 }
 
 #[test]

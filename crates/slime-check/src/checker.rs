@@ -249,6 +249,7 @@ pub fn check_module_for_target_with_edition(
     checker.validate_type_contracts();
     checker.check_all_items(&HashSet::new());
     checker.check_gpu_print_reachability();
+    checker.check_entry_point_cap_reachability();
     checker.check_default_cycles();
     checker.finish()
 }
@@ -974,6 +975,16 @@ struct Checker<'a> {
     in_test: bool,
     /// Whether inside `fn main()` or a `test` block (requires active target runtime providers).
     in_entry_point: bool,
+    /// Currently checked function `DefId` (for entry-point capability reachability).
+    current_fn_id: Option<DefId>,
+    /// Direct callees of the currently checked `test` item.
+    current_test_callees: Vec<DefId>,
+    /// Direct callee graph recorded during checking.
+    fn_direct_callees: HashMap<DefId, Vec<DefId>>,
+    /// Unavailable runtime capability calls directly inside each function (including inside `with`).
+    fn_direct_unavailable_caps: HashMap<DefId, Vec<(String, Span)>>,
+    /// Test item entry points `(name, direct_callees)` checked after `check_all_items`.
+    test_roots: Vec<(String, Vec<DefId>)>,
     /// Lexical stack of in-scope local/param/pattern binding names for `W0101` checking.
     in_scope_names: Vec<String>,
     /// Capabilities available in the current scope (`needs` + active `provide`).
@@ -1036,6 +1047,11 @@ impl<'a> Checker<'a> {
             active_const_params: HashSet::new(),
             in_test: false,
             in_entry_point: false,
+            current_fn_id: None,
+            current_test_callees: Vec::new(),
+            fn_direct_callees: HashMap::new(),
+            fn_direct_unavailable_caps: HashMap::new(),
+            test_roots: Vec::new(),
             in_scope_names: Vec::new(),
             active_caps: HashSet::new(),
             in_step: false,
@@ -1703,6 +1719,8 @@ impl<'a> Checker<'a> {
     fn check_test_item(&mut self, t: &slime_hir::HirTest) {
         self.in_test = true;
         self.in_entry_point = true;
+        self.current_fn_id = None;
+        self.current_test_callees.clear();
         self.in_scope_names.clear();
         self.cur_ret_ty = None;
         self.current_fn_params.clear();
@@ -1740,6 +1758,10 @@ impl<'a> Checker<'a> {
                 t,
                 &mut self.diagnostics,
             );
+        }
+        let test_callees = std::mem::take(&mut self.current_test_callees);
+        if !test_callees.is_empty() {
+            self.test_roots.push((t.name.clone(), test_callees));
         }
         self.in_test = false;
         self.in_entry_point = false;
@@ -1799,6 +1821,7 @@ impl<'a> Checker<'a> {
         }
         self.in_test = false;
         self.in_entry_point = f.name == "main";
+        self.current_fn_id = Some(f.def_id);
         self.in_scope_names.clear();
         for p in &f.params {
             self.push_scope_local(p.local);
@@ -1910,6 +1933,7 @@ impl<'a> Checker<'a> {
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
         self.in_entry_point = false;
+        self.current_fn_id = None;
         self.in_scope_names.clear();
         self.in_step = false;
         self.current_gpu_stage = None;
@@ -3183,6 +3207,17 @@ impl<'a> Checker<'a> {
                         );
                         return Ty::Error;
                     }
+                    if spec.provider_ctors.contains(&field) {
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "capability provider `{cap}.{field}` must be called with `(...)`"
+                            ))
+                            .with_code("E0310")
+                            .with_primary(field_span, "missing provider arguments")
+                            .with_help(format!("write `{cap}.{field}(...)`")),
+                        );
+                        return Ty::Error;
+                    }
                     self.emit_unknown_cap_op(
                         &cap,
                         field,
@@ -3261,6 +3296,7 @@ impl<'a> Checker<'a> {
         } = &callee.kind
         {
             if let Some(sig) = self.fn_sigs.get(def_id).cloned() {
+                self.record_call_edge(*def_id);
                 self.require_capabilities(&sig.needs, call_span);
                 let g_vars: Vec<Ty> = (0..sig.num_generics)
                     .map(|i| {
@@ -3966,6 +4002,7 @@ impl<'a> Checker<'a> {
                         self.resolve_type_param_trait_method(tp_idx, &tp_name, m, method_span, args)
                     {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.record_call_edge(mid);
                             self.require_capabilities(&sig.needs, call_span);
                             let tp_ty = Ty::TypeParam(tp_idx, tp_name);
                             let sig = subst_trait_self_sig(&sig, trait_id, &tp_ty);
@@ -4029,6 +4066,7 @@ impl<'a> Checker<'a> {
                     };
                     if let Some(mid) = resolved_mid {
                         if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                            self.record_call_edge(mid);
                             self.require_capabilities(&sig.needs, call_span);
                             let g_vars: Vec<Ty> = (0..sig.num_generics)
                                 .map(|i| {
@@ -4068,6 +4106,7 @@ impl<'a> Checker<'a> {
                 self.resolve_type_param_trait_method(tp_idx, tp_name, method, method_span, args)
             {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    self.record_call_edge(mid);
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                         self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
@@ -4125,6 +4164,7 @@ impl<'a> Checker<'a> {
             };
             if let Some(mid) = resolved_mid {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
+                    self.record_call_edge(mid);
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                         self.check_receiver_mut_exclusivity(base, args, call_span);
                         if let Some(root) = self.place_root_local(base) {
@@ -5074,19 +5114,51 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn record_call_edge(&mut self, callee: DefId) {
+        if let Some(caller) = self.current_fn_id {
+            self.fn_direct_callees.entry(caller).or_default().push(callee);
+        } else if self.in_test {
+            self.current_test_callees.push(callee);
+        }
+    }
+
+    fn record_unavailable_cap_call(&mut self, cap: &str, span: Span) {
+        if is_cap_runtime_active(cap) {
+            return;
+        }
+        if let Some(fid) = self.current_fn_id {
+            self.fn_direct_unavailable_caps
+                .entry(fid)
+                .or_default()
+                .push((cap.to_owned(), span));
+        }
+    }
+
+    fn emit_unavailable_cap_provider(&mut self, cap: &str, span: Span, detail: Option<String>) {
+        let msg = detail.unwrap_or_else(|| {
+            format!("no runtime provider for capability `{cap}` is available on this target yet")
+        });
+        let help = if builtin_cap_spec(cap).is_some() {
+            format!(
+                "library functions may declare `uses {{ {cap} }}`; host and deterministic providers for `{cap}` land in v0.5 T11"
+            )
+        } else {
+            format!(
+                "library functions may declare `uses {{ {cap} }}`; runtime binding of user-defined capabilities lands in v0.5 T11"
+            )
+        };
+        self.diagnostics.push(
+            Diagnostic::error(msg)
+                .with_code("E0315")
+                .with_primary(span, format!("unavailable capability `{cap}`"))
+                .with_help(help),
+        );
+    }
+
     fn check_entry_point_caps(&mut self, caps: &[String], span: Span) {
         for cap in caps {
-            if builtin_cap_spec(cap).is_some_and(|spec| !spec.runtime_active) {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "no runtime provider for capability `{cap}` is available on this target yet"
-                    ))
-                    .with_code("E0315")
-                    .with_primary(span, format!("unavailable capability `{cap}`"))
-                    .with_help(format!(
-                        "library functions may declare `uses {{ {cap} }}`; host and deterministic providers for `{cap}` land in v0.5 T11"
-                    )),
-                );
+            if !is_cap_runtime_active(cap) {
+                self.emit_unavailable_cap_provider(cap, span, None);
             }
         }
     }
@@ -5101,6 +5173,7 @@ impl<'a> Checker<'a> {
         if let Some(cdef) = self.hir.capabilities.get(cap_name) {
             if let Some(&oid) = cdef.ops.get(method) {
                 self.require_capabilities(&[cap_name.to_owned()], call_span);
+                self.record_unavailable_cap_call(cap_name, call_span);
                 let Some(sig) = self.fn_sigs.get(&oid).cloned() else {
                     for a in args {
                         let _ = self.check_expr(&a.value, None);
@@ -5189,6 +5262,7 @@ impl<'a> Checker<'a> {
         }
 
         self.require_capabilities(&[cap_name.to_owned()], call_span);
+        self.record_unavailable_cap_call(cap_name, call_span);
         let expected_arity = match (cap_name, method) {
             ("Clock", "delta_secs") => Some(0),
             ("Input", "pressed" | "held" | "released") => Some(1),
@@ -5296,19 +5370,8 @@ impl<'a> Checker<'a> {
                             "add `uses {{ {cap} }}` to the enclosing function or wrap the call in `with {{ ... }} {{ ... }}`"
                         )),
                 );
-            } else if self.in_entry_point
-                && builtin_cap_spec(cap).is_some_and(|spec| !spec.runtime_active)
-            {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "no runtime provider for capability `{cap}` is available on this target yet"
-                    ))
-                    .with_code("E0315")
-                    .with_primary(span, format!("unavailable capability `{cap}`"))
-                    .with_help(format!(
-                        "library functions may declare `uses {{ {cap} }}`; host and deterministic providers for `{cap}` land in v0.5 T11"
-                    )),
-                );
+            } else if self.in_entry_point && !is_cap_runtime_active(cap) {
+                self.emit_unavailable_cap_provider(cap, span, None);
             }
         }
     }
@@ -6889,6 +6952,65 @@ impl<'a> Checker<'a> {
         )
     }
 
+    fn check_entry_point_cap_reachability(&mut self) {
+        if self.fn_direct_unavailable_caps.is_empty() {
+            return;
+        }
+        let mut main_roots: Vec<(String, DefId, Vec<DefId>)> = self
+            .hir
+            .fns
+            .iter()
+            .filter(|(_, f)| f.name == "main")
+            .map(|(&id, f)| {
+                let callees = self.fn_direct_callees.get(&id).cloned().unwrap_or_default();
+                (f.name.clone(), id, callees)
+            })
+            .collect();
+        main_roots.sort_by_key(|(_, id, _)| id.0);
+        let test_roots = std::mem::take(&mut self.test_roots);
+        let fn_direct_unavailable = std::mem::take(&mut self.fn_direct_unavailable_caps);
+        let fn_direct_callees = std::mem::take(&mut self.fn_direct_callees);
+
+        let mut report = |root_label: &str, root_fn: Option<DefId>, start_callees: &[DefId]| {
+            let mut visited = HashSet::new();
+            let mut reported = HashSet::new();
+            if let Some(id) = root_fn {
+                visited.insert(id);
+            }
+            let mut stack: Vec<DefId> = start_callees.to_vec();
+            while let Some(fid) = stack.pop() {
+                if !visited.insert(fid) {
+                    continue;
+                }
+                if let Some(caps) = fn_direct_unavailable.get(&fid) {
+                    let callee_name = self.hir.fns.get(&fid).map_or("?", |f| f.name.as_str());
+                    for (cap, cap_span) in caps {
+                        if reported.insert(cap.clone()) {
+                            self.emit_unavailable_cap_provider(
+                                cap,
+                                *cap_span,
+                                Some(format!(
+                                    "no runtime provider for capability `{cap}` is available on this target yet (`{root_label}` reaches `{callee_name}`)"
+                                )),
+                            );
+                        }
+                    }
+                }
+                if let Some(next) = fn_direct_callees.get(&fid) {
+                    stack.extend(next.iter().copied());
+                }
+            }
+        };
+
+        for (name, id, callees) in &main_roots {
+            report(name, Some(*id), callees);
+        }
+        for (name, callees) in &test_roots {
+            let label = format!("test \"{name}\"");
+            report(&label, None, callees);
+        }
+    }
+
     fn check_gpu_print_reachability(&mut self) {
         let gpu_roots: Vec<DefId> = self
             .hir
@@ -7352,6 +7474,10 @@ const BUILTIN_CAP_SPECS: &[BuiltinCapSpec] = &[
 
 fn builtin_cap_spec(name: &str) -> Option<&'static BuiltinCapSpec> {
     BUILTIN_CAP_SPECS.iter().find(|s| s.name == name)
+}
+
+fn is_cap_runtime_active(name: &str) -> bool {
+    builtin_cap_spec(name).is_some_and(|spec| spec.runtime_active)
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
