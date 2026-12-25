@@ -1,0 +1,382 @@
+//! T12 Phase A verification suite: 100k parked tasks RSS, bit-exact `par_for_reduce`,
+//! `@on_cancel` reverse unwind on sibling trap, MPMC `Chan` / ticket `Lock` stress,
+//! and 2-task / 4-task deadlock cycle detection.
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use slime_tasks::*;
+
+#[test]
+fn frame_projections_are_bounds_checked_and_movable() {
+    let mut f = TaskFrame::new(TaskId(7), 20);
+    let s0 = FrameRef::new(0, 0);
+    let s1 = FrameRef::new(1, 4);
+    let s2 = FrameRef::new(2, 12);
+    f.write_u32(s0, 0xDEAD_BEEF).expect("u32");
+    f.write_u64(s1, 0x0123_4567_89AB_CDEF).expect("u64");
+    f.write_f64(s2, std::f64::consts::PI).expect("f64");
+
+    // Moving the frame value invalidates zero interior pointers.
+    let moved = f;
+    assert_eq!(moved.read_u32(s0).expect("u32"), 0xDEAD_BEEF);
+    assert_eq!(moved.read_u64(s1).expect("u64"), 0x0123_4567_89AB_CDEF);
+    assert_eq!(moved.read_f64(s2).expect("f64").to_bits(), std::f64::consts::PI.to_bits());
+    assert!(matches!(
+        moved.read_u64(FrameRef::new(3, 16)),
+        Err(TaskError::FrameBounds { .. })
+    ));
+}
+
+#[test]
+fn hundred_thousand_parked_tasks_under_200mb() {
+    const N: usize = 100_000;
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let ch: Arc<Chan<u64>> =
+        Chan::with_runtime(N, "park", pool.ctx().waker(), None, None).expect("chan");
+    let mut scope = pool.scope();
+    let done = Arc::new(AtomicUsize::new(0));
+
+    for i in 0..N {
+        let ch = Arc::clone(&ch);
+        let done = Arc::clone(&done);
+        scope.spawn(
+            16,
+            move |frame| {
+                frame
+                    .write_u64(FrameRef::new(0, 0), i as u64)
+                    .expect("write slot");
+            },
+            Box::new(move |frame| {
+                match ch.poll_recv(frame.id) {
+                    Ok(Some(val)) => {
+                        let _ = frame.write_u64(FrameRef::new(1, 8), val);
+                        done.fetch_add(1, Ordering::Relaxed);
+                        TaskPoll::Completed
+                    }
+                    Ok(None) => TaskPoll::Pending,
+                    Err(_) => TaskPoll::Cancelled,
+                }
+            }),
+        );
+    }
+
+    // Drive every task once until all 100,000 are parked on the empty channel.
+    for id in 1..=(N as u64) {
+        let _ = pool.step_specific(TaskId(id));
+    }
+    assert_eq!(pool.parked_count(), N);
+    let bytes = pool.approx_task_bytes();
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    eprintln!("100,000 parked tasks approx_task_bytes = {bytes} B ({mb:.2} MiB)");
+    assert!(bytes < 200 * 1024 * 1024, "exceeded 200 MB ceiling: {mb:.2} MiB");
+
+    // Closing wakes every parked task cleanly without leaking or hanging.
+    ch.close(None);
+    scope.join_all().expect("scope join after close");
+    assert_eq!(done.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn par_for_reduce_bit_exact_f64_across_thread_counts() {
+    const LEN: usize = 200_000;
+    const LEAF: usize = 1024;
+    let xs: Vec<f64> = (0..LEN)
+        .map(|i| {
+            let t = (i as f64) * 0.000_137 + 1e-7;
+            t.sin() * 1e3 + (i as f64) * 1e-9 - (t * 0.3).cos() * 1e-4
+        })
+        .collect();
+    let ys: Vec<f64> = (0..LEN)
+        .map(|i| ((i as f64) * 0.001_91).cos() * 0.75 + 1e-11 * (i as f64))
+        .collect();
+
+    let mut ref_sum_bits = None;
+    let mut ref_dot_bits = None;
+    for threads in [1usize, 2, 4, 8, 16] {
+        let sum = par_for_reduce(
+            threads,
+            LEN,
+            LEAF,
+            0.0f64,
+            |r| xs[r].iter().copied().fold(0.0f64, |acc, v| acc + v),
+            |a, b| a + b,
+        );
+        let dot = par_for_reduce(
+            threads,
+            LEN,
+            LEAF,
+            0.0f64,
+            |r| {
+                xs[r.clone()]
+                    .iter()
+                    .zip(&ys[r])
+                    .fold(0.0f64, |acc, (&a, &b)| acc + a * b)
+            },
+            |a, b| a + b,
+        );
+        match (ref_sum_bits, ref_dot_bits) {
+            (None, None) => {
+                ref_sum_bits = Some(sum.to_bits());
+                ref_dot_bits = Some(dot.to_bits());
+            }
+            (Some(sb), Some(db)) => {
+                assert_eq!(sum.to_bits(), sb, "sum mismatch at threads={threads}");
+                assert_eq!(dot.to_bits(), db, "dot mismatch at threads={threads}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    // Also verify disarm_on_cancel suppresses handlers for normally consumed resources.
+    let mut f = TaskFrame::new(TaskId(99), 0);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f1 = Arc::clone(&fired);
+    let f2 = Arc::clone(&fired);
+    f.register_on_cancel(10, "kept", Box::new(move |_| { f1.fetch_add(1, Ordering::Relaxed); }));
+    f.register_on_cancel(20, "consumed", Box::new(move |_| { f2.fetch_add(1, Ordering::Relaxed); }));
+    assert!(f.disarm_on_cancel(20));
+    let mut seq = 0u64;
+    assert_eq!(f.run_on_cancel(None, &mut seq), 1);
+    assert_eq!(fired.load(Ordering::Relaxed), 1);
+
+    let out = Arc::new((0..128).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+    let out_ref = Arc::clone(&out);
+    par_for(4, 128, 16, move |i| {
+        out_ref[i].store(i * 3 + 1, Ordering::Relaxed);
+    });
+    for (i, slot) in out.iter().enumerate() {
+        assert_eq!(slot.load(Ordering::Relaxed), i * 3 + 1);
+    }
+}
+
+#[test]
+fn sibling_trap_cancels_parked_siblings_in_reverse_on_cancel_order() {
+    let events = Arc::new(Mutex::new(Vec::<RuntimeEvent>::new()));
+    let ev_hook = Arc::clone(&events);
+    let hook: EventHook = Arc::new(move |ev| {
+        if let Ok(mut log) = ev_hook.lock() {
+            log.push(ev);
+        }
+    });
+    let pool = TaskPool::new(ScheduleMode::WorkStealing { threads: 4 }, Some(hook));
+    let ch: Arc<Chan<u32>> =
+        Chan::with_runtime(1, "gate", pool.ctx().waker(), None, pool.ctx().hook()).expect("chan");
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+    let mut scope = pool.scope();
+    for tag in ["sib_a", "sib_b"] {
+        let ch = Arc::clone(&ch);
+        let o1 = Arc::clone(&order);
+        let o2 = Arc::clone(&order);
+        let o3 = Arc::clone(&order);
+        scope.spawn(
+            0,
+            move |frame| {
+                frame.register_on_cancel(1, "db_conn", Box::new(move |_| o1.lock().expect("m").push("db_conn")));
+                frame.register_on_cancel(2, "file_fd", Box::new(move |_| o2.lock().expect("m").push("file_fd")));
+                frame.register_on_cancel(3, "temp_buf", Box::new(move |_| o3.lock().expect("m").push("temp_buf")));
+                let _ = tag;
+            },
+            Box::new(move |frame| {
+                match ch.poll_recv(frame.id) {
+                    Ok(Some(_)) => TaskPoll::Completed,
+                    Ok(None) => TaskPoll::Pending,
+                    Err(_) => TaskPoll::Cancelled,
+                }
+            }),
+        );
+    }
+
+    // Give siblings a brief moment to park, then spawn the trapping task.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    scope.spawn(
+        0,
+        |_| {},
+        Box::new(|_| TaskPoll::Trapped("boom".into())),
+    );
+
+    let err = scope.join_all().expect_err("scope must surface trap");
+    assert!(matches!(err, TaskError::Trapped(ref t) if t.message == "boom"));
+    let unwind = order.lock().expect("m").clone();
+    assert_eq!(unwind.len(), 6, "both siblings must unwind 3 resources each: {unwind:?}");
+    for chunk in unwind.chunks(3) {
+        // Note: on multi-thread, two siblings' handlers may interleave, so check per-task via EventHook below.
+        let _ = chunk;
+    }
+    let evs = events.lock().expect("ev");
+    let mut by_task: std::collections::BTreeMap<u64, Vec<&'static str>> =
+        std::collections::BTreeMap::new();
+    for ev in evs.iter() {
+        if let RuntimeEvent::Cancel(c) = ev {
+            by_task.entry(c.task_id.0).or_default().push(c.label);
+        }
+    }
+    assert_eq!(by_task.len(), 2);
+    for labels in by_task.values() {
+        assert_eq!(labels.as_slice(), &["temp_buf", "file_fd", "db_conn"]);
+    }
+}
+
+#[test]
+fn deadlock_cycle_detector_2_task_and_4_task_with_call_sites() {
+    for n in [2usize, 4] {
+        let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+        let ctx = pool.ctx();
+        let locks: Vec<Arc<Lock<u32>>> = (0..n)
+            .map(|i| Lock::new(0, format!("L{i}"), Some(ctx.waker()), Some(ctx.wait_graph()), None))
+            .collect();
+        let mut scope = pool.scope();
+        let ready = Arc::new(AtomicUsize::new(0));
+        for i in 0..n {
+            let l_hold = Arc::clone(&locks[i]);
+            let l_want = Arc::clone(&locks[(i + 1) % n]);
+            let ready = Arc::clone(&ready);
+            let hold_site = format!("worker_{i}::acquire_L{i}");
+            let want_site = format!("worker_{i}::acquire_L{}", (i + 1) % n);
+            scope.spawn(
+                0,
+                move |frame| {
+                    frame.push_call_site(hold_site);
+                    frame.push_call_site(want_site);
+                },
+                Box::new(move |frame| {
+                    if frame.state_tag == 0 {
+                        if !l_hold.poll_acquire(frame.id) {
+                            return TaskPoll::Pending;
+                        }
+                        frame.state_tag = 1;
+                        ready.fetch_add(1, Ordering::Relaxed);
+                        return TaskPoll::Yielded;
+                    }
+                    if ready.load(Ordering::Relaxed) < n {
+                        return TaskPoll::Yielded;
+                    }
+                    if !l_want.poll_acquire(frame.id) {
+                        return TaskPoll::Pending;
+                    }
+                    let _ = l_want.release(frame.id);
+                    let _ = l_hold.release(frame.id);
+                    TaskPoll::Completed
+                }),
+            );
+        }
+        let err = scope.join_all().expect_err("must detect deadlock cycle");
+        match err {
+            TaskError::Deadlock(report) => {
+                assert_eq!(report.cycle.len(), n, "wrong cycle len: {}", report.summary);
+                for edge in &report.cycle {
+                    assert!(!edge.task_call_sites.is_empty());
+                    assert!(!edge.holder_call_sites.is_empty());
+                }
+            }
+            other => panic!("expected Deadlock, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn multithread_chan_and_lock_stress_randomized() {
+    for round in 0..500u64 {
+        let threads = [1usize, 2, 4, 8][(round as usize) % 4];
+        let pool = TaskPool::new(ScheduleMode::WorkStealing { threads }, None);
+        let ctx = pool.ctx();
+        let ch: Arc<Chan<u64>> =
+            Chan::with_runtime(4, "pipe", ctx.waker(), None, None).expect("chan");
+        let sum_lock: Arc<Lock<u64>> =
+            Lock::new(0, "sum", Some(ctx.waker()), None, None);
+        let total_items = 200u64;
+        let producers = 4u64;
+        let consumers = 4u64;
+        let prod_done = Arc::new(AtomicUsize::new(0));
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let recv_done = Arc::new(AtomicBool::new(false));
+        let mut scope = pool.scope();
+
+        for p in 0..producers {
+            let ch = Arc::clone(&ch);
+            let prod_done = Arc::clone(&prod_done);
+            let sent_count = Arc::clone(&sent_count);
+            scope.spawn(
+                16,
+                move |f| {
+                    f.write_u64(FrameRef::new(0, 0), p).expect("p");
+                },
+                Box::new(move |f| {
+                    let mut idx = f.read_u64(FrameRef::new(0, 0)).expect("idx");
+                    if f.state_tag == 1 {
+                        match ch.take_send_result(f.id) {
+                            Some(Ok(())) => {
+                                f.state_tag = 0;
+                                idx += producers;
+                                f.write_u64(FrameRef::new(0, 0), idx).expect("w");
+                                sent_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Some(Err(_)) => return TaskPoll::Cancelled,
+                            None => return TaskPoll::Pending,
+                        }
+                    }
+                    if idx >= total_items {
+                        if prod_done.fetch_add(1, Ordering::AcqRel) + 1 == producers as usize {
+                            ch.close(Some(f.id));
+                        }
+                        return TaskPoll::Completed;
+                    }
+                    let v = idx + 1;
+                    match ch.poll_send(f.id, v) {
+                        Ok(true) => {
+                            f.write_u64(FrameRef::new(0, 0), idx + producers).expect("w");
+                            sent_count.fetch_add(1, Ordering::Relaxed);
+                            TaskPoll::Yielded
+                        }
+                        Ok(false) => {
+                            f.state_tag = 1;
+                            TaskPoll::Pending
+                        }
+                        Err(_) => TaskPoll::Cancelled,
+                    }
+                }),
+            );
+        }
+
+        for _ in 0..consumers {
+            let ch = Arc::clone(&ch);
+            let sum_lock = Arc::clone(&sum_lock);
+            let recv_done = Arc::clone(&recv_done);
+            scope.spawn(
+                16,
+                |_| {},
+                Box::new(move |f| {
+                    if f.state_tag == 0 {
+                        match ch.poll_recv(f.id) {
+                            Ok(Some(val)) => {
+                                f.write_u64(FrameRef::new(0, 0), val).expect("w");
+                                f.state_tag = 1;
+                            }
+                            Ok(None) => return TaskPoll::Pending,
+                            Err(TaskError::ChannelClosed) => {
+                                recv_done.store(true, Ordering::Relaxed);
+                                return TaskPoll::Completed;
+                            }
+                            Err(_) => return TaskPoll::Cancelled,
+                        }
+                    }
+                    if !sum_lock.poll_acquire(f.id) {
+                        return TaskPoll::Pending;
+                    }
+                    let val = f.read_u64(FrameRef::new(0, 0)).expect("val");
+                    sum_lock
+                        .with_owner(f.id, |acc| *acc += val)
+                        .expect("owner");
+                    sum_lock.release(f.id).expect("release");
+                    f.state_tag = 0;
+                    TaskPoll::Yielded
+                }),
+            );
+        }
+
+        scope.join_all().expect("stress join");
+        assert_eq!(sent_count.load(Ordering::Relaxed), total_items as usize);
+        let expected = total_items * (total_items + 1) / 2;
+        assert_eq!(sum_lock.inspect(|&v| v), expected, "round {round}");
+    }
+}
