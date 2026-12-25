@@ -366,7 +366,7 @@ pub fn emit_swift_wrapper(
         for (i, p) in f.params.iter().enumerate() {
             let mode = passing(&f.name, i);
             let sw_ty = swift_param_type(module, &p.ty, mode);
-            sig_params.push(format!("{} {}: {sw_ty}", sw_ident(&p.name), sw_ident(&p.name)));
+            sig_params.push(format!("{}: {sw_ty}", sw_ident(&p.name)));
         }
 
         let (throws_kw, ret_sw, unwrap_result) = match &f.ret {
@@ -385,11 +385,7 @@ pub fn emit_swift_wrapper(
             out,
             "public func {}({}) {throws_kw}{ret_clause} {{",
             sw_ident(&fname),
-            sig_params
-                .iter()
-                .map(|s| s.split_once(' ').map(|(_, rest)| rest).unwrap_or(s))
-                .collect::<Vec<_>>()
-                .join(", ")
+            sig_params.join(", ")
         );
 
         let mut call_args = Vec::new();
@@ -414,7 +410,7 @@ pub fn emit_swift_wrapper(
                     let utf8 = format!("_utf8_{i}");
                     let buf = format!("_sbuf_{i}");
                     nested_closures.push((
-                        Some(format!("var {utf8} = Array({pname}.utf8)")),
+                        Some(format!("let {utf8} = Array({pname}.utf8)")),
                         format!("{utf8}.withUnsafeBufferPointer {{ {buf} in"),
                     ));
                     call_args.push(format!("{cmod}.SlimeStr(ptr: {buf}.baseAddress.map {{ UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) }}, len: {buf}.count)"));
@@ -875,7 +871,6 @@ fn type_is_swift_c_direct(module: &ExportModule, ty: &AbiType) -> bool {
             | AbiType::I64
             | AbiType::U64
             | AbiType::Isize
-            | AbiType::Usize
             | AbiType::F32
             | AbiType::F64
     )
@@ -884,6 +879,7 @@ fn type_is_swift_c_direct(module: &ExportModule, ty: &AbiType) -> bool {
 fn to_c_expr(module: &ExportModule, cmod: &str, ty: &AbiType, expr: &str) -> String {
     match ty {
         AbiType::Bool => format!("({expr} ? UInt8(1) : UInt8(0))"),
+        AbiType::Usize => format!("Int(bitPattern: {expr})"),
         AbiType::Vec2 | AbiType::Vec3 | AbiType::Vec4 | AbiType::Mat4 => format!("{expr}.cValue"),
         AbiType::Struct(_) | AbiType::Enum(_) => format!("{expr}.cValue"),
         AbiType::Array(_, _) | AbiType::Tuple(_) | AbiType::Option(_) | AbiType::Result { .. } => {
@@ -899,6 +895,7 @@ fn to_c_expr(module: &ExportModule, cmod: &str, ty: &AbiType, expr: &str) -> Str
 fn from_c_expr(module: &ExportModule, cmod: &str, ty: &AbiType, expr: &str) -> String {
     match ty {
         AbiType::Bool => format!("({expr} != 0)"),
+        AbiType::Usize => format!("UInt(bitPattern: {expr})"),
         AbiType::Vec2 => format!("Vec2(cValue: {expr})"),
         AbiType::Vec3 => format!("Vec3(cValue: {expr})"),
         AbiType::Vec4 => format!("Vec4(cValue: {expr})"),
@@ -997,8 +994,7 @@ fn c_swift_type(module: &ExportModule, cmod: &str, ty: &AbiType) -> String {
         AbiType::U32 => "UInt32".to_owned(),
         AbiType::I64 => "Int64".to_owned(),
         AbiType::U64 => "UInt64".to_owned(),
-        AbiType::Isize => "Int".to_owned(),
-        AbiType::Usize => "UInt".to_owned(),
+        AbiType::Isize | AbiType::Usize => "Int".to_owned(),
         AbiType::F32 => "Float".to_owned(),
         AbiType::F64 => "Double".to_owned(),
         AbiType::Vec2 => format!("{cmod}.SlimeVec2"),

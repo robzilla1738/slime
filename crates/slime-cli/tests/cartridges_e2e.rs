@@ -427,6 +427,12 @@ mod tests {
             Ok(PacketHeader { magic: 0x534c, version: 3, count: 5, flags: 9 })
         );
         assert_eq!(fnv1a_32(b"hello"), 0x4f9f2cab);
+        assert_eq!(fnv1a_32(&[]), 0x811c9dc5);
+        assert_eq!(parse_u32_ascii(&[]), Err(CartridgeError::EmptyInput));
+        let mut empty_bodies: [Body2D; 0] = [];
+        integrate_batch(&mut empty_bodies, Vec2 { x: 0.0, y: -10.0 }, 0.1);
+        let mut empty_pts: [Vec2; 0] = [];
+        assert_eq!(transform_points(&mut empty_pts, Vec2 { x: 1.0, y: 2.0 }, 3.0), 0);
     }
 }
 "#,
@@ -479,6 +485,11 @@ precondition(parsedNum == 4294967295)
 let hdr = try parse_packet_header(bytes: [0x4c, 0x53, 3, 9, 5, 0, 0, 0])
 precondition(hdr == PacketHeader(magic: 0x534c, version: 3, count: 5, flags: 9))
 precondition(fnv1a_32(bytes: Array("hello".utf8)) == 0x4f9f2cab)
+precondition(fnv1a_32(bytes: []) == 0x811c9dc5)
+var emptyBodies: [Body2D] = []
+integrate_batch(bodies: &emptyBodies, gravity: Vec2(x: 0, y: -10), dt: 0.1)
+var emptyPts: [Vec2] = []
+precondition(transform_points(pts: &emptyPts, offset: Vec2(x: 1, y: 2), scale: 3.0) == 0)
 #if canImport(Metal)
 if let device = MTLCreateSystemDefaultDevice() {
     let lib = try CartridgeDemoShaders.makeLibrary(device: device)
@@ -534,9 +545,12 @@ print("SWIFT_OK")
 fn rust_and_swift_cartridges_own_handles_tagged_enums_and_result_error_boxes() {
     let tmp = TempDir::new("handles_enums");
     let src = tmp.0.join("complex.slime");
+    let table = include_str!("../../../tools/slimefall/interop/web_host_heap/main.slime");
     fs::write(
         &src,
-        r#"
+        format!(
+            "{table}\n{}\n",
+            r#"
 @world
 pub struct Counter { pub count: u32 }
 pub enum Shape { Dot, Circle(f32), Rect(vec2) }
@@ -554,7 +568,10 @@ pub fn shape_area(s: Shape) -> f32 {
 pub fn flip_flag(mut b: bool) -> bool { b = !b; b }
 @export
 pub fn check_code(x: i32) -> Result<i32, i32> { if x < 0 { Err(x) } else { Ok(x * 2) } }
-"#,
+@export
+pub fn str_len_check(s: str) -> usize { s.len() }
+"#
+        ),
     )
     .expect("write complex.slime");
 
@@ -567,6 +584,13 @@ pub fn check_code(x: i32) -> Result<i32, i32> { if x < 0 { Err(x) } else { Ok(x 
             .arg(&rs_dir),
         "build complex rust",
     );
+    let generated_rs = fs::read_to_string(rs_dir.join("src/lib.rs")).expect("read generated lib.rs");
+    assert!(
+        !generated_rs.contains("into_raw_ptr"),
+        "must use stack-pinned take_raw_ptr(&mut self), not dangling into_raw_ptr(mut self)"
+    );
+    assert!(generated_rs.contains("take_raw_ptr(&mut self)"));
+
     let rs_app = tmp.0.join("rs_app");
     fs::create_dir_all(rs_app.join("src")).expect("create rs_app");
     fs::write(
@@ -585,13 +609,19 @@ mod tests {
     use complex::*;
     #[test]
     fn handles_enums_and_mut_refs() {
+        let mut owned = fresh();
+        fill(&mut owned, 2048);
+        assert_eq!(live(&owned), 2048);
+        // Exercises move-consume through `take_raw_ptr(&mut self)` in release mode!
+        assert_eq!(consume(owned), 2048);
+        {
+            let mut dropped = fresh();
+            fill(&mut dropped, 512);
+            assert_eq!(live(&dropped), 512);
+        }
         let mut c = start(10);
         assert_eq!(add(&mut c, 5), 15);
         assert_eq!(finish(&c), 15);
-        {
-            let mut c2 = start(7);
-            assert_eq!(add(&mut c2, 3), 10);
-        }
         assert!((shape_area(Shape::Circle(2.0)) - 12.56637).abs() < 0.001);
         assert!((shape_area(Shape::Rect(Vec2 { x: 3.0, y: 4.0 })) - 12.0).abs() < 0.001);
         assert_eq!(shape_area(Shape::Dot), 0.0);
@@ -599,6 +629,8 @@ mod tests {
         assert!(flip_flag(&mut f) && f);
         assert_eq!(check_code(6), Ok(12));
         assert_eq!(check_code(-3), Err(-3));
+        assert_eq!(str_len_check(""), 0);
+        assert_eq!(str_len_check("slime"), 5);
     }
 }
 "#,
@@ -606,9 +638,9 @@ mod tests {
     .expect("write rs test");
     run_ok(
         Command::new("cargo")
-            .args(["test", "--offline", "--manifest-path"])
+            .args(["test", "--release", "--offline", "--manifest-path"])
             .arg(rs_app.join("Cargo.toml")),
-        "cargo test complex rust consumer",
+        "cargo test --release complex rust consumer",
     );
 
     if cfg!(target_os = "macos") {
@@ -626,13 +658,20 @@ mod tests {
             &driver,
             r#"import Foundation
 do {
+    let owned = fresh()
+    fill(b: owned, n: 2048)
+    precondition(live(b: owned) == 2048)
+    precondition(consume(b: owned) == 2048)
+}
+do {
+    let dropped = fresh()
+    fill(b: dropped, n: 512)
+    precondition(live(b: dropped) == 512)
+}
+do {
     let c = start(initial: 10)
     precondition(add(c: c, delta: 5) == 15)
     precondition(finish(c: c) == 15)
-}
-do {
-    let c2 = start(initial: 7)
-    precondition(add(c: c2, delta: 3) == 10)
 }
 precondition(abs(shape_area(s: .Circle(2.0)) - 12.56637) < 0.001)
 precondition(abs(shape_area(s: .Rect(Vec2(x: 3.0, y: 4.0))) - 12.0) < 0.001)
@@ -647,6 +686,8 @@ do {
 } catch let err as ComplexErrorBox_Int32 {
     precondition(err.value == -3)
 }
+precondition(str_len_check(s: "") == 0)
+precondition(str_len_check(s: "slime") == 5)
 print("SWIFT_COMPLEX_OK")
 "#,
         )

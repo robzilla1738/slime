@@ -231,7 +231,7 @@ fn emit_lib_rs(
         let _ = writeln!(out, "        assert!(self.alive, \"{} handle already consumed\");", h.name);
         let _ = writeln!(out, "        self.raw.as_mut_ptr()");
         let _ = writeln!(out, "    }}");
-        let _ = writeln!(out, "    pub(crate) fn into_raw_ptr(mut self) -> *mut ffi::Raw{} {{", h.name);
+        let _ = writeln!(out, "    pub(crate) fn take_raw_ptr(&mut self) -> *mut ffi::Raw{} {{", h.name);
         let _ = writeln!(out, "        assert!(self.alive, \"{} handle already consumed\");", h.name);
         let _ = writeln!(out, "        self.alive = false;");
         let _ = writeln!(out, "        self.raw.as_mut_ptr()");
@@ -429,7 +429,10 @@ fn emit_lib_rs(
                 AbiType::Handle(_) => match mode {
                     Passing::ReadRef => call_args.push(format!("{pname}.as_ptr()")),
                     Passing::MutRef => call_args.push(format!("{pname}.as_mut_ptr()")),
-                    _ => call_args.push(format!("{pname}.into_raw_ptr()")),
+                    _ => {
+                        prelude.push(format!("let mut {pname} = {pname};"));
+                        call_args.push(format!("{pname}.take_raw_ptr()"));
+                    }
                 },
                 ty => match mode {
                     Passing::ReadRef => {
