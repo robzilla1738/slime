@@ -92,6 +92,7 @@ fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportM
             _ => f.name.clone(),
         };
         lower.module.c_name_spans.insert(("C/C++ reserved export symbol", export_symbol.clone()), f.span);
+        lower.module.c_name_spans.insert(("C/C++ emitted identifier", export_symbol.clone()), f.span);
 
         let mut params = Vec::new();
         for p in &f.params {
@@ -293,6 +294,8 @@ impl<'a> InteropLowerer<'a> {
             let handle = &self.module.handles[hid.0];
             self.module.c_name_spans.insert(("C/C++ reserved handle", handle.name.clone()), sdef.span);
             self.module.c_name_spans.insert(("C/C++ reserved destructor", handle.destroy_symbol.clone()), sdef.span);
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", handle.name.clone()), sdef.span);
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", handle.destroy_symbol.clone()), sdef.span);
             return AbiType::Handle(hid);
         }
         // Reserve a slot to handle mutual lookup cleanly (cycles rejected by check/validate).
@@ -303,6 +306,7 @@ impl<'a> InteropLowerer<'a> {
         });
         self.struct_map.insert(def_id, placeholder);
         self.module.c_name_spans.insert(("C/C++ reserved type", sdef.name.clone()), sdef.span);
+        self.module.c_name_spans.insert(("C/C++ emitted identifier", sdef.name.clone()), sdef.span);
         self.visiting.insert(def_id);
         let mut fields = Vec::new();
         for f in &sdef.fields {
@@ -331,14 +335,19 @@ impl<'a> InteropLowerer<'a> {
         });
         self.enum_map.insert(def_id, placeholder);
         self.module.c_name_spans.insert(("C/C++ reserved enum", edef.name.clone()), edef.span);
+        self.module.c_name_spans.insert(("C/C++ emitted identifier", edef.name.clone()), edef.span);
+        if edef.variants.iter().any(|variant| !matches!(&variant.kind, HirVariantKind::Unit)) {
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", format!("{}Tag", edef.name)), edef.span);
+        }
         let mut variants = Vec::new();
         for (idx, v) in edef.variants.iter().enumerate() {
-            let c_name = if edef.variants.iter().all(|variant| matches!(&variant.kind, HirVariantKind::Unit)) {
+            let c_name = if matches!(&v.kind, HirVariantKind::Unit) {
                 format!("{}_{}", edef.name, v.name)
             } else {
                 v.name.clone()
             };
             self.module.c_name_spans.insert(("C/C++ reserved variant", c_name), v.span);
+            self.module.c_name_spans.insert(("C/C++ emitted identifier", format!("{}_{}", edef.name, v.name)), v.span);
             let payload = match &v.kind {
                 HirVariantKind::Unit => None,
                 HirVariantKind::Tuple(ts) if ts.len() == 1 => {

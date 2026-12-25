@@ -136,7 +136,7 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
     ));
     module.functions[0].export_symbol = "slime_double".into();
     assert!(emit_c_header(&module, &CEmitOptions::default()).is_ok());
-    for name in ["a__b", "_hidden", "NULL"] {
+    for name in ["a__b", "_hidden", "NULL", "SIZE_MAX", "INT32_MAX"] {
         module.functions[0].export_symbol = name.into();
         assert!(matches!(
             emit_c_header(&module, &CEmitOptions::default()),
@@ -159,6 +159,24 @@ fn c_header_rejects_names_reserved_in_c_or_cpp() {
         doc: None,
     });
     assert!(emit_c_header(&enums, &CEmitOptions::default()).is_ok());
+    let mut collision = ExportModule::new("collision");
+    collision.add_enum(AbiEnum {
+        name: "State".into(),
+        variants: vec![
+            AbiEnumVariant { name: "Idle".into(), payload: None, tag: 0 },
+            AbiEnumVariant { name: "Busy".into(), payload: Some(AbiType::U32), tag: 1 },
+        ],
+        doc: None,
+    });
+    collision.add_struct(AbiStruct {
+        name: "StateTag".into(),
+        fields: vec![AbiField { name: "value".into(), ty: AbiType::U32, doc: None }],
+        doc: None,
+    });
+    assert!(matches!(
+        emit_c_header(&collision, &CEmitOptions::default()),
+        Err(AbiError::DuplicateName { kind: "C/C++ emitted identifier", name }) if name == "StateTag"
+    ));
 }
 
 #[test]

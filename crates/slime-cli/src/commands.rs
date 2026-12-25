@@ -956,7 +956,8 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     if req.target == BuildTarget::C || (req.target == BuildTarget::Native && req.lib) {
         if let Some(ref interop) = interop_opt {
             validate_c_names(interop).map_err(|error| {
-                if let slime_interop::AbiError::InvalidIdent { kind, name } = &error {
+                if let slime_interop::AbiError::InvalidIdent { kind, name }
+                | slime_interop::AbiError::DuplicateName { kind, name } = &error {
                     if let Some(span) = interop.c_name_spans.get(&(*kind, name.clone())) {
                         if let Some((file, start, _)) = sources.locate(*span) {
                             return format!("{}:{start}: {error}", file.name());
@@ -1016,9 +1017,6 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
         }
         if req.lib || req.target == BuildTarget::C {
-            if req.target != BuildTarget::Web {
-                crate::native_values::register_views(em, &mut mir);
-            }
             c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, req.target != BuildTarget::Web)?;
         }
     } else if req.target == BuildTarget::Web {

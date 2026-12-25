@@ -51,6 +51,33 @@ fn c_header_name_error_is_located_before_artifacts() {
     assert!(stderr.contains("bad.slime:1:1:"), "{stderr}");
     assert!(stderr.contains("reserved export symbol"), "{stderr}");
     assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+
+    let package = tmp.join("package");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("slime.toml"), "[package]\nname = \"badpkg\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(package.join("lib.slime"), "pub fn double() -> u32 { 3u32 }\n").unwrap();
+    let pkg_out = tmp.join("pkg_out");
+    let result = run_slime(&[
+        "build", package.to_str().unwrap(), "--lib", "--target", "c",
+        "--emit-iface", "--out", pkg_out.to_str().unwrap(),
+    ], None);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("lib.slime:1:1:"), "{stderr}");
+    assert_eq!(fs::read_dir(pkg_out).unwrap().count(), 0);
+
+    let collision = tmp.join("collision.slime");
+    fs::write(&collision, "@copy pub enum State { Idle, Busy(u32) }\n@copy pub struct StateTag { pub value: u32 }\n@export pub fn read(e: State, t: StateTag) -> u32 { t.value }\n").unwrap();
+    let collision_out = tmp.join("collision_out");
+    let result = run_slime(&[
+        "build", collision.to_str().unwrap(), "--lib", "--target", "c",
+        "--out", collision_out.to_str().unwrap(),
+    ], None);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("collision.slime:2:1:"), "{stderr}");
+    assert!(stderr.contains("duplicate C/C++ emitted identifier name `StateTag`"), "{stderr}");
+    assert_eq!(fs::read_dir(collision_out).unwrap().count(), 0);
 }
 
 fn valid_json(raw: &str) -> bool {

@@ -345,7 +345,7 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
     for enumeration in &module.enums {
         check("C/C++ reserved enum", &enumeration.name, true)?;
         for variant in &enumeration.variants {
-            if enumeration.is_unit_only() {
+            if variant.payload.is_none() {
                 check("C/C++ reserved variant", &format!("{}_{}", enumeration.name, variant.name), true)?;
             } else {
                 check("C/C++ reserved variant", &variant.name, false)?;
@@ -362,6 +362,59 @@ pub fn validate_c_names(module: &ExportModule) -> Result<(), AbiError> {
             check("C/C++ reserved parameter", &parameter.name, false)?;
         }
     }
+    // C typedefs, enum constants and function names share one ordinary
+    // identifier namespace. Check the complete generated spelling, including
+    // helpers and the tag typedef synthesized for payload enums.
+    let mut names = BTreeSet::new();
+    for built_in in [
+        "SlimeTrapCode", "SlimeVec2", "SlimeVec3", "SlimeVec4", "SlimeMat4",
+        "SLIME_ABI_STATIC_ASSERT", "SLIME_ABI_ALIGNOF", "SLIME_CORE_TYPES_DEFINED",
+        "size_t", "ptrdiff_t", "wchar_t", "max_align_t",
+        "int8_t", "int16_t", "int32_t", "int64_t",
+        "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+    ] {
+        names.insert(built_in.to_owned());
+    }
+    names.insert(format!("SLIME_{}_H", module.name.to_ascii_uppercase()));
+    for trap in crate::abi::TrapCode::ALL {
+        names.insert(format!("SLIME_TRAP_{}", trap.name()));
+    }
+    if uses_str(module) {
+        names.insert("SlimeStr".to_owned());
+        names.insert("SLIME_STR_DEFINED".to_owned());
+    }
+    let mut add = |name: String| {
+        if !names.insert(name.clone()) {
+            Err(AbiError::DuplicateName { kind: "C/C++ emitted identifier", name })
+        } else {
+            Ok(())
+        }
+    };
+    for record in &module.structs { add(record.name.clone())?; }
+    for enumeration in &module.enums {
+        add(enumeration.name.clone())?;
+        if !enumeration.is_unit_only() { add(format!("{}Tag", enumeration.name))?; }
+        for variant in &enumeration.variants {
+            add(format!("{}_{}", enumeration.name, variant.name))?;
+        }
+    }
+    for handle in &module.handles { add(handle.name.clone())?; }
+    for (elem, mutable) in collect_slice_types(module) {
+        let name = format!("Slime{}", module.mangle_type_name(&AbiType::Slice { elem: Box::new(elem), mutable }));
+        add(name.clone())?;
+        add(format!("{}_DEFINED", name.to_ascii_uppercase()))?;
+    }
+    for helper in module.collect_helper_types() {
+        let name = format!("Slime{}", module.mangle_type_name(&helper));
+        add(name.clone())?;
+        add(format!("{}_DEFINED", name.to_ascii_uppercase()))?;
+    }
+    for handle in &module.handles {
+        if !module.functions.iter().any(|function| function.export_symbol == handle.destroy_symbol) {
+            add(handle.destroy_symbol.clone())?;
+        }
+    }
+    for function in &module.functions { add(function.export_symbol.clone())?; }
     Ok(())
 }
 
@@ -385,8 +438,22 @@ fn c_reserved(name: &str) -> bool {
         "unsigned", "using", "virtual", "void", "volatile", "wchar_t",
         "while", "xor", "xor_eq",
     ];
+    let integer_macro = ["INT", "UINT", "INT_LEAST", "UINT_LEAST", "INT_FAST", "UINT_FAST"]
+        .iter()
+        .any(|prefix| [8, 16, 32, 64].iter().any(|width| {
+            let stem = format!("{prefix}{width}");
+            name == format!("{stem}_MAX")
+                || (!prefix.starts_with('U') && name == format!("{stem}_MIN"))
+                || matches!(*prefix, "INT" | "UINT") && name == format!("{stem}_C")
+        }));
     WORDS.contains(&name)
-        || matches!(name, "NULL" | "offsetof" | "size_t" | "ptrdiff_t" | "max_align_t" | "wchar_t")
+        || integer_macro
+        || matches!(name,
+            "NULL" | "offsetof" | "size_t" | "ptrdiff_t" | "max_align_t" | "wchar_t"
+            | "SIZE_MAX" | "PTRDIFF_MIN" | "PTRDIFF_MAX" | "INTPTR_MIN" | "INTPTR_MAX"
+            | "UINTPTR_MAX" | "INTMAX_MIN" | "INTMAX_MAX" | "UINTMAX_MAX"
+            | "WCHAR_MIN" | "WCHAR_MAX" | "WINT_MIN" | "WINT_MAX"
+            | "SIG_ATOMIC_MIN" | "SIG_ATOMIC_MAX")
         || name.contains("__")
         || name.as_bytes().get(0) == Some(&b'_')
             && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase)
@@ -745,7 +812,7 @@ fn collect_slice_types(module: &ExportModule) -> Vec<(AbiType, bool)> {
                     out.push(((**elem).clone(), *mutable));
                 }
             }
-            AbiType::Option(inner) => visit(module, inner, seen, out),
+            AbiType::Array(inner, _) | AbiType::Option(inner) => visit(module, inner, seen, out),
             AbiType::Tuple(elems) => elems.iter().for_each(|e| visit(module, e, seen, out)),
             AbiType::Result { ok, err } => {
                 visit(module, ok, seen, out);
