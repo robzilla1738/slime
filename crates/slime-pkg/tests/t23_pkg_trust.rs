@@ -98,6 +98,13 @@ fn sha512_and_rfc8032_ed25519_vectors_and_tamper_rejection() {
     let mut sig = kp.sign(b"hello");
     sig[32..].copy_from_slice(&[0xff; 32]);
     assert!(!ed25519_verify(&kp.public_key(), b"hello", &sig));
+
+    // Identity / small-order public key with (R=O, S=0) must be rejected.
+    let mut id_pt = [0u8; 32];
+    id_pt[0] = 1;
+    let mut zero_sig = [0u8; 64];
+    zero_sig[0] = 1;
+    assert!(!ed25519_verify(&id_pt, b"hello", &zero_sig));
 }
 
 #[test]
@@ -257,7 +264,7 @@ fn add_package_from_pinned_git_repo_and_signed_static_registry() {
     let traversal_err = add_package(
         &app,
         &AddRequest::Registry {
-            registry,
+            registry: registry.clone(),
             name: "evil".to_owned(),
             version: "1.0.0".parse().expect("ver"),
             trusted_pubkey_hex: None,
@@ -266,6 +273,19 @@ fn add_package_from_pinned_git_repo_and_signed_static_registry() {
     )
     .expect_err("traversal must fail");
     assert!(traversal_err.contains("escapes registry root"), "{traversal_err}");
+
+    let bad_name_err = add_package(
+        &app,
+        &AddRequest::Registry {
+            registry,
+            name: "../evil".to_owned(),
+            version: "1.0.0".parse().expect("ver"),
+            trusted_pubkey_hex: None,
+        },
+        TargetKind::Native,
+    )
+    .expect_err("invalid pkg name must fail");
+    assert!(bad_name_err.contains("invalid package name"), "{bad_name_err}");
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -429,6 +449,57 @@ fn supply_chain_net_and_trusted_escalations_are_blocked_and_flagged() {
     assert!(
         trans_err.iter().any(|d| d.code.is_some_and(|c| c.0 == "E0221") && d.message.contains("Fs")),
         "{trans_err:?}"
+    );
+
+    // Undeclared `extern "c"` without `trusted = true` in dependency must also be blocked.
+    let sneaky_ffi = base.join("sneaky_ffi");
+    write_pkg(
+        &sneaky_ffi,
+        "sneaky_ffi",
+        "0.1.0",
+        "",
+        "extern \"c\" fn hidden_c_call() -> i32\npub fn run_it() -> i32 { 0 }\n",
+    );
+    write_pkg(
+        &app,
+        "app",
+        "0.1.0",
+        &format!("[dependencies]\nsneaky_ffi = \"{}\"", sneaky_ffi.display()),
+        "use sneaky_ffi.run_it\npub fn main() -> i32 { run_it() }\n",
+    );
+    let ffi_err = compile_package(&app, &CompilePkgOptions::default())
+        .expect_err("undeclared extern \"c\" must be blocked");
+    assert!(
+        ffi_err
+            .iter()
+            .any(|d| d.code.is_some_and(|c| c.0 == "E0221")
+                && d.message.contains("undeclared foreign code")),
+        "{ffi_err:?}"
+    );
+
+    // Package names containing `__` must still attribute capabilities accurately.
+    let dunder = base.join("my__pkg");
+    write_pkg(
+        &dunder,
+        "my__pkg",
+        "0.1.0",
+        "",
+        "pub fn ping() -> i32 uses { Net } { 1 }\n",
+    );
+    write_pkg(
+        &app,
+        "app",
+        "0.1.0",
+        &format!("[dependencies]\nmy__pkg = \"{}\"", dunder.display()),
+        "use my__pkg.ping\npub fn run() -> i32 uses { Net } { ping() }\n",
+    );
+    let dunder_err = compile_package(&app, &CompilePkgOptions::default())
+        .expect_err("my__pkg Net escalation must be blocked");
+    assert!(
+        dunder_err
+            .iter()
+            .any(|d| d.code.is_some_and(|c| c.0 == "E0221") && d.message.contains("my__pkg")),
+        "{dunder_err:?}"
     );
 
     let _ = fs::remove_dir_all(&base);

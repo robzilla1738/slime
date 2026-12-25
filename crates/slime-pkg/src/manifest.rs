@@ -490,7 +490,7 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
     Ok(out)
 }
 
-fn is_valid_pkg_ident(s: &str) -> bool {
+pub(crate) fn is_valid_pkg_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::ed25519::verify_package_signature;
-use crate::manifest::is_safe_git_rev;
+use crate::manifest::{is_safe_git_rev, is_valid_pkg_ident};
 use crate::trust::{build_card_from_resolved, TrustCard};
 use crate::vendor::install_package_to;
 use crate::{hash_package_dir, resolve_package_graph, Lockfile, Manifest, TargetKind};
@@ -140,14 +140,32 @@ pub fn add_package(
                 .ok_or_else(|| format!("added package `{pkg_name}` missing from resolved graph"))?;
             build_card_from_resolved(&graph, resolved, None)
         }
-        Err(_) => {
+        Err(diags) => {
+            let only_unknown_imports = !diags.is_empty()
+                && diags
+                    .iter()
+                    .all(|d| d.message.contains("imports unknown dependency or module"));
+            if !only_unknown_imports {
+                let _ = fs::write(&manifest_path, &orig_manifest);
+                let msg = diags
+                    .into_iter()
+                    .map(|d| d.message)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(format!("failed to resolve graph after adding `{pkg_name}`: {msg}"));
+            }
             // Client may still have other un-added imports; validate the added package directly
-            // and keep its TrustCard (leaving `slime.lock` for the next complete graph resolve).
+            // and defer `slime.lock` until the remaining imports are added.
+            eprintln!(
+                "warning: deferred slime.lock update for `{}` ({} unresolved import(s))",
+                client.display(),
+                diags.len()
+            );
             let dep_graph = match resolve_package_graph(&vendor_dir, target) {
                 Ok(g) => g,
-                Err(diags) => {
+                Err(dep_diags) => {
                     let _ = fs::write(&manifest_path, &orig_manifest);
-                    let msg = diags
+                    let msg = dep_diags
                         .into_iter()
                         .map(|d| d.message)
                         .collect::<Vec<_>>()
@@ -254,6 +272,9 @@ fn install_from_registry(
     version: &semver::Version,
     trusted_pubkey_hex: Option<&str>,
 ) -> Result<(String, String, Option<String>, PathBuf, String, Option<String>, Option<String>, String), String> {
+    if !is_valid_pkg_ident(name) {
+        return Err(format!("invalid package name `{name}`"));
+    }
     let index_path = registry.join("index").join(format!("{name}.json"));
     let index_text = fs::read_to_string(&index_path)
         .map_err(|e| format!("failed to read registry index {}: {e}", index_path.display()))?;

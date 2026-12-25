@@ -122,7 +122,8 @@ impl PackageGraph {
             return;
         }
         if let Some(pkg) = self.packages.get(pkg_name) {
-            if pkg.manifest.package.as_ref().is_some_and(|m| m.trusted) {
+            if pkg.manifest.package.as_ref().is_some_and(|m| m.trusted) || pkg.extern_c_symbols > 0
+            {
                 out.insert(pkg.name.clone());
             }
             for dep_name in pkg.deps.values() {

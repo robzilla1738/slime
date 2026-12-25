@@ -114,6 +114,11 @@ pub(crate) fn record_items_stats(pkg: &mut ResolvedPackage, items: &[Item]) {
                     record_fn(pkg, sub);
                 }
             }
+            ItemKind::Trait(tr) => {
+                for sub in &tr.items {
+                    record_fn(pkg, sub);
+                }
+            }
             ItemKind::Extern(ext) => {
                 pkg.extern_c_symbols += ext.items.len();
                 for sub in &ext.items {
@@ -210,6 +215,27 @@ pub fn verify_package_permissions(graph: &PackageGraph, hir: Option<&HirModule>)
                 );
             }
 
+            if let Some(dep_pkg) = graph.packages.get(dep_pkg_name) {
+                let declared_trusted = dep_pkg
+                    .manifest
+                    .package
+                    .as_ref()
+                    .is_some_and(|m| m.trusted);
+                if dep_pkg.extern_c_symbols > 0 && !declared_trusted {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "undeclared foreign code in dependency `{dep_alias}` (`{dep_pkg_name}`): declares {} `extern \"c\"` symbol(s) without `trusted = true`",
+                            dep_pkg.extern_c_symbols
+                        ))
+                        .with_code("E0221")
+                        .with_help(format!(
+                            "set `trusted = true` in `{}/slime.toml` and `allow_trusted = true` under `[dependencies.{dep_alias}]` in `{}/slime.toml`",
+                            dep_pkg.root.display(),
+                            parent.root.display()
+                        )),
+                    );
+                }
+            }
             let trusted_mods = graph.trusted_closure(dep_pkg_name);
             if !trusted_mods.is_empty() && !spec.allow_trusted {
                 let list: Vec<&str> = trusted_mods.iter().map(String::as_str).collect();
@@ -232,16 +258,23 @@ pub fn verify_package_permissions(graph: &PackageGraph, hir: Option<&HirModule>)
 
 fn owner_for_symbol(graph: &PackageGraph, sym: &str) -> Option<String> {
     if let Some(rest) = sym.strip_prefix("__pkg_") {
-        if let Some((pkg, _)) = rest.split_once("__") {
-            if graph.packages.contains_key(pkg) {
-                return Some(pkg.to_owned());
-            }
+        // Choose the longest matching package key so names containing `__` (e.g. `my__pkg`) resolve safely.
+        let best = graph
+            .packages
+            .keys()
+            .filter(|pkg| {
+                rest.strip_prefix(pkg.as_str())
+                    .is_some_and(|tail| tail.starts_with("__"))
+            })
+            .max_by_key(|pkg| pkg.len());
+        if let Some(pkg) = best {
+            return Some(pkg.clone());
         }
     }
     if let Some(rest) = sym.strip_prefix("__module_") {
         if let Some((len_s, after)) = rest.split_once('_') {
             if let Ok(len) = len_s.parse::<usize>() {
-                if let Some(pkg) = after.get(..len) {
+                if let (Some(pkg), Some(b'_')) = (after.get(..len), after.as_bytes().get(len)) {
                     if graph.packages.contains_key(pkg) {
                         return Some(pkg.to_owned());
                     }

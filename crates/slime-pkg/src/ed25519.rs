@@ -235,6 +235,15 @@ pub fn ed25519_verify(public_key: &[u8; 32], msg: &[u8], signature: &[u8; 64]) -
     let Some(neg_a) = unpack_neg(public_key) else {
         return false;
     };
+    // Reject identity and small-order public keys ([8]A == O) to block degenerate forgeries.
+    let a2 = point_add(&neg_a, &neg_a);
+    let a4 = point_add(&a2, &a2);
+    let a8 = point_add(&a4, &a4);
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    if pack_point(&a8) == identity {
+        return false;
+    }
     if unpack_neg(r_bytes).is_none() {
         return false;
     }
