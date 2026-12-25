@@ -1,0 +1,171 @@
+#ifndef SLIME_TASKS_H
+#define SLIME_TASKS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint64_t slime_task_id_t;
+typedef uint64_t slime_sync_id_t;
+
+typedef enum slime_task_poll_t {
+    SLIME_POLL_PENDING = 0,
+    SLIME_POLL_YIELDED = 1,
+    SLIME_POLL_COMPLETED = 2,
+    SLIME_POLL_CANCELLED = 3,
+    SLIME_POLL_TRAPPED = 4
+} slime_task_poll_t;
+
+typedef enum slime_scope_status_t {
+    SLIME_SCOPE_OK = 0,
+    SLIME_SCOPE_TRAPPED = 1,
+    SLIME_SCOPE_DEADLOCK = 2,
+    SLIME_SCOPE_ERR = 3
+} slime_scope_status_t;
+
+typedef enum slime_event_kind_t {
+    SLIME_EV_TASK_SPAWN = 0,
+    SLIME_EV_TASK_TRAP = 1,
+    SLIME_EV_CANCEL = 2,
+    SLIME_EV_CHAN_SEND = 3,
+    SLIME_EV_CHAN_RECV = 4,
+    SLIME_EV_CHAN_CLOSE = 5,
+    SLIME_EV_LOCK_ACQUIRE = 6,
+    SLIME_EV_LOCK_RELEASE = 7
+} slime_event_kind_t;
+
+typedef struct slime_runtime_event_t {
+    slime_event_kind_t kind;
+    slime_task_id_t task_id;
+    slime_sync_id_t sync_id;
+    uint32_t resource_slot;
+    uint64_t seq;
+    const char *label;
+} slime_runtime_event_t;
+
+typedef void (*slime_event_fn)(const slime_runtime_event_t *ev, void *user_ctx);
+
+typedef struct slime_task_frame_t slime_task_frame_t;
+typedef void (*slime_on_cancel_fn)(slime_task_frame_t *frame, uint32_t resource_slot, void *cancel_ctx);
+typedef slime_task_poll_t (*slime_task_step_fn)(slime_task_frame_t *frame, void *task_ctx);
+
+typedef struct slime_cancel_entry_t {
+    uint32_t resource_slot;
+    const char *label;
+    slime_on_cancel_fn fn;
+    void *ctx;
+} slime_cancel_entry_t;
+
+/* Compact pin-free movable task frame: zero interior pointers. */
+struct slime_task_frame_t {
+    slime_task_id_t id;
+    uint32_t state_tag;
+    uint8_t cancelled;
+    uint8_t _pad[3];
+    uint8_t *bytes;
+    uint32_t byte_len;
+    slime_cancel_entry_t *on_cancel;
+    uint32_t on_cancel_len;
+    uint32_t on_cancel_cap;
+    const char *call_site;
+    const char *trap_msg;
+};
+
+typedef struct slime_deadlock_edge_t {
+    slime_task_id_t task_id;
+    slime_sync_id_t resource_id;
+    const char *resource_label;
+    slime_task_id_t holder_id;
+    const char *task_site;
+    const char *holder_site;
+} slime_deadlock_edge_t;
+
+typedef struct slime_deadlock_report_t {
+    slime_deadlock_edge_t *edges;
+    size_t len;
+} slime_deadlock_report_t;
+
+typedef struct slime_task_pool_t slime_task_pool_t;
+typedef struct slime_task_scope_t slime_task_scope_t;
+typedef struct slime_chan_t slime_chan_t;
+typedef struct slime_lock_t slime_lock_t;
+
+/* Frame helpers */
+bool slime_frame_register_on_cancel(
+    slime_task_frame_t *frame,
+    uint32_t resource_slot,
+    const char *label,
+    slime_on_cancel_fn fn,
+    void *ctx);
+bool slime_frame_disarm_on_cancel(slime_task_frame_t *frame, uint32_t resource_slot);
+bool slime_frame_write_bytes(slime_task_frame_t *frame, uint32_t offset, const void *src, size_t len);
+bool slime_frame_read_bytes(const slime_task_frame_t *frame, uint32_t offset, void *dst, size_t len);
+
+/* Pool & structured scope (`threads == 0` selects deterministic single-thread mode). */
+slime_task_pool_t *slime_task_pool_create(size_t threads, slime_event_fn hook, void *hook_ctx);
+void slime_task_pool_destroy(slime_task_pool_t *pool);
+size_t slime_task_pool_parked_count(slime_task_pool_t *pool);
+size_t slime_task_pool_approx_bytes(slime_task_pool_t *pool);
+bool slime_task_pool_step_specific(slime_task_pool_t *pool, slime_task_id_t task_id);
+bool slime_task_pool_detect_deadlock(slime_task_pool_t *pool, slime_deadlock_report_t *out);
+void slime_deadlock_report_free(slime_deadlock_report_t *report);
+
+slime_task_scope_t *slime_task_scope_create(slime_task_pool_t *pool);
+void slime_task_scope_destroy(slime_task_scope_t *scope);
+slime_task_id_t slime_task_scope_spawn(
+    slime_task_scope_t *scope,
+    uint32_t frame_bytes,
+    const char *call_site,
+    slime_task_step_fn step,
+    void *task_ctx);
+void slime_task_scope_cancel_all(slime_task_scope_t *scope);
+slime_scope_status_t slime_task_scope_join_all(
+    slime_task_scope_t *scope,
+    slime_task_id_t *out_trap_task,
+    const char **out_trap_msg,
+    slime_deadlock_report_t *out_deadlock);
+
+/* Bounded MPMC channel (stores fixed-size scalar/struct items). */
+slime_chan_t *slime_chan_create(
+    slime_task_pool_t *pool,
+    size_t capacity,
+    size_t elem_size,
+    const char *label);
+void slime_chan_destroy(slime_chan_t *chan);
+/* Returns 1 = sent, 0 = parked (check slime_chan_take_send_result on wake), -1 = closed. */
+int slime_chan_poll_send(slime_chan_t *chan, slime_task_id_t task_id, const void *item);
+/* Returns 1 = send completed, 0 = still parked, -1 = closed. */
+int slime_chan_take_send_result(slime_chan_t *chan, slime_task_id_t task_id);
+/* Returns 1 = received, 0 = parked, -1 = closed. */
+int slime_chan_poll_recv(slime_chan_t *chan, slime_task_id_t task_id, void *out_item);
+void slime_chan_close(slime_chan_t *chan, slime_task_id_t by_task);
+
+/* Fair FIFO ticket lock. */
+slime_lock_t *slime_lock_create(slime_task_pool_t *pool, const char *label);
+void slime_lock_destroy(slime_lock_t *lock);
+bool slime_lock_poll_acquire(slime_lock_t *lock, slime_task_id_t task_id);
+bool slime_lock_release(slime_lock_t *lock, slime_task_id_t task_id);
+
+/* Deterministic fixed-arity binary chunk-tree parallel reduction. */
+typedef void (*slime_reduce_leaf_fn)(size_t start, size_t end, void *out_accum, void *user_ctx);
+typedef void (*slime_reduce_merge_fn)(const void *left, const void *right, void *out_accum, void *user_ctx);
+bool slime_par_for_reduce(
+    size_t threads,
+    size_t len,
+    size_t leaf_size,
+    size_t accum_size,
+    void *out_result,
+    const void *identity,
+    slime_reduce_leaf_fn map_leaf,
+    slime_reduce_merge_fn merge,
+    void *user_ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SLIME_TASKS_H */

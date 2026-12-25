@@ -1,0 +1,21 @@
+//! Pin-free resumable task scheduler, structured concurrency scopes, bounded MPMC
+//! channels, fair ticket locks, wait-for-graph deadlock detection, and deterministic
+//! binary-tree `par_for` / `par_for_reduce`.
+//!
+//! All task frames are plain movable byte buffers addressed via explicit `(slot, offset)`
+//! [`FrameRef`] projections — zero interior pointers, zero `Pin`, zero `unsafe`.
+
+#![forbid(unsafe_code)]
+
+pub mod frame;
+pub mod par_for;
+pub mod scheduler;
+pub mod sync;
+
+pub use frame::{
+    CancelEntry, CancelEvent, CancelFn, EventHook, FrameRef, RuntimeEvent, TaskError, TaskFrame,
+    TaskId, TaskPoll, TaskTrap,
+};
+pub use par_for::{par_for, par_for_reduce};
+pub use scheduler::{ScheduleMode, TaskCtx, TaskPool, TaskScope};
+pub use sync::{Chan, DeadlockEdge, DeadlockReport, Lock, SyncId, WaitGraph};
