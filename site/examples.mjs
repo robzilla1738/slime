@@ -1,5 +1,65 @@
 export const EXAMPLES = [
   {
+    id: "slimerun_rewind",
+    label: "Rewind & Prove (.slimerun)",
+    entry: "main",
+    defaultTab: "rewind",
+    rewindTarget: ".stock",
+    summary: "Scrub backward through a crashed checkout trace, inspect last-write provenance, and click Apply 1-Line Fix to watch in-browser slime prove turn FIXED.",
+    fixedSource: `//! Slime v0.5.0 Rewind & Prove Challenge — FIXED!
+//! Removed the duplicate retry deduction so inventory conservation holds.
+
+@copy
+pub struct CheckoutState {
+    pub stock: i32,
+    pub reserved: i32,
+    pub charged_cents: i32,
+}
+
+pub fn main() -> i32 {
+    let mut state = CheckoutState { stock: 10, reserved: 0, charged_cents: 0 }
+    let qty = 4
+    state.stock = state.stock - qty
+    state.reserved = state.reserved + qty
+    state.charged_cents = qty * 1500
+    assert state.stock >= 0, "oversold inventory: stock dropped below zero"
+    assert state.stock + state.reserved == 10, "inventory conservation broken"
+    state.stock
+}
+`,
+    divergedSource: `//! Slime v0.5.0 Rewind & Prove Challenge — DIVERGED!
+//! Injecting an unrecorded Clock.delta_secs() capability call breaks deterministic replay.
+
+pub fn main() -> i32 uses { Clock } {
+    let _dt = Clock.delta_secs()
+    6
+}
+`,
+    source: `//! Slime v0.5.0 Rewind & Prove Challenge.
+//! Scrub the .slimerun timeline slider to see state.stock drop from 6 -> -2,
+//! then click "Apply 1-Line Fix" to re-run slime prove in the browser!
+
+@copy
+pub struct CheckoutState {
+    pub stock: i32,
+    pub reserved: i32,
+    pub charged_cents: i32,
+}
+
+pub fn main() -> i32 {
+    let mut state = CheckoutState { stock: 10, reserved: 0, charged_cents: 0 }
+    let qty = 4
+    state.stock = state.stock - qty
+    state.reserved = state.reserved + qty
+    state.stock = state.stock - (qty * 2)
+    state.charged_cents = qty * 1500
+    assert state.stock >= 0, "oversold inventory: stock dropped below zero"
+    assert state.stock + state.reserved == 10, "inventory conservation broken"
+    state.stock
+}
+`,
+  },
+  {
     id: "hello_slime",
     label: "Hello Slime (v0.4)",
     entry: "main",

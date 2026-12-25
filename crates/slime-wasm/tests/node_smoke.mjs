@@ -295,6 +295,42 @@ assert.equal(ddRun.value, "42");
 assert.equal(ddRun.stdout, "Hello, Slime!\nname=alice\n42\n");
 assert.deepEqual(ddRun.diagnostics, []);
 
+// 14. T26 Phase A: in-browser .slimerun rewind trace, last-write provenance, and proveEdit verdicts
+const brokenCheckout = `
+@copy
+pub struct CheckoutState {
+    pub stock: i32,
+    pub reserved: i32,
+}
+pub fn main() -> i32 {
+    let mut state = CheckoutState { stock: 10, reserved: 0 }
+    let qty = 4
+    state.stock = state.stock - qty
+    state.reserved = state.reserved + qty
+    state.stock = state.stock - (qty * 2)
+    assert state.stock >= 0, "oversold inventory"
+    state.stock
+}
+`;
+const fixedCheckout = brokenCheckout.replace("    state.stock = state.stock - (qty * 2)\n", "");
+const divergedCheckout = `
+pub fn main() -> i32 uses { Clock } {
+    let _t = Clock.delta_secs()
+    6
+}
+`;
+const trace = engine.recordTrace(brokenCheckout, "main", 200_000, { target: ".stock" });
+assert.equal(trace.ok, false);
+assert.ok(trace.crash_step > 0 && trace.events.length === trace.crash_step);
+assert.equal(trace.last_write?.new_value, "-2");
+const pStill = engine.proveEdit(brokenCheckout, "main", trace.caps, 200_000, { target: ".stock" });
+assert.equal(pStill.verdict, "still_broken", JSON.stringify(pStill));
+const pFixed = engine.proveEdit(fixedCheckout, "main", trace.caps, 200_000, { target: ".stock" });
+assert.equal(pFixed.verdict, "fixed", JSON.stringify(pFixed));
+assert.equal(pFixed.value, "6");
+const pDiv = engine.proveEdit(divergedCheckout, "main", trace.caps, 200_000, { target: ".stock" });
+assert.equal(pDiv.verdict, "diverged", JSON.stringify(pDiv));
+
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 13 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 14 engine checks passed.`
 );

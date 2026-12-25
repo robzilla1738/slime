@@ -1,0 +1,156 @@
+//! Full-stack v0.5 Slime Shop showcase (`apps/slime_shop`):
+//! Exercises `T05` returned views (`view` / `mut` / `from`), `@linear` checkout
+//! reservation tokens, idempotent retry deduplication, and `forall` inventory
+//! conservation proofs.
+
+@copy
+pub struct Item {
+    pub sku: u32,
+    pub stock: u32,
+    pub reserved: u32,
+    pub price_cents: u64,
+}
+
+@linear
+pub struct Reservation {
+    pub req_id: u64,
+    pub sku: u32,
+    pub qty: u32,
+    pub total_cents: u64,
+}
+
+@copy
+pub enum ShopError {
+    OutOfStock,
+    DuplicateRequest,
+    WrongSku,
+}
+
+pub struct Shop {
+    pub item: Item,
+    pub last_req_id: u64,
+    pub ledger_cents: u64,
+}
+
+impl Shop {
+    @no_alloc
+    pub fn new(sku: u32, stock: u32, price_cents: u64) -> Shop {
+        Shop {
+            item: Item { sku, stock, reserved: 0u32, price_cents },
+            last_req_id: 0u64,
+            ledger_cents: 0u64,
+        }
+    }
+
+    /// Returns a lifetime-free shared view of the shop's inventory record (`T05`).
+    @no_alloc
+    pub fn peek_item(self) -> view Item {
+        self.item
+    }
+
+    /// Returns a lifetime-free mutable view for in-place restocking (`T05`).
+    @no_alloc
+    pub fn item_mut(mut self) -> mut Item {
+        self.item
+    }
+
+    /// Selects a display label from two borrowed strings via contextual `from` (`T05`).
+    @no_alloc
+    pub fn status_label(self, ok_label: str, empty_label: str) -> str from ok_label, empty_label {
+        if self.item.stock > 0u32 { ok_label } else { empty_label }
+    }
+
+    /// Reserves stock and returns an `@linear` token that MUST be committed or rolled back.
+    @no_alloc
+    pub fn reserve(mut self, req_id: u64, sku: u32, qty: u32) -> Result<Reservation, ShopError> {
+        if sku != self.item.sku {
+            return Err(.WrongSku)
+        }
+        if req_id != 0u64 && req_id == self.last_req_id {
+            return Err(.DuplicateRequest)
+        }
+        if qty == 0u32 || self.item.stock < qty {
+            return Err(.OutOfStock)
+        }
+        self.item.stock -= qty
+        self.item.reserved += qty
+        Ok(Reservation {
+            req_id,
+            sku,
+            qty,
+            total_cents: qty.to_u64() * self.item.price_cents,
+        })
+    }
+
+    /// Consumes the `@linear` reservation and records idempotent payment ledger cents.
+    @no_alloc
+    pub fn commit_checkout(mut self, take res: Reservation) -> u64 {
+        let Reservation { req_id, sku: _, qty, total_cents } = res
+        self.item.reserved -= qty
+        self.ledger_cents += total_cents
+        self.last_req_id = req_id
+        total_cents
+    }
+
+    /// Consumes the `@linear` reservation on cancel/timeout, restoring exact stock.
+    @no_alloc
+    pub fn rollback_checkout(mut self, take res: Reservation) {
+        let Reservation { req_id: _, sku: _, qty, total_cents: _ } = res
+        self.item.reserved -= qty
+        self.item.stock += qty
+    }
+}
+
+pub fn run_checkout_demo() -> u64 {
+    let mut shop = Shop.new(101u32, 10u32, 1500u64)
+    match shop.reserve(1u64, 101u32, 3u32) {
+        Ok(tok) => shop.commit_checkout(take tok),
+        Err(_) => 0u64,
+    }
+}
+
+test "checkout commits once and rejects idempotent retry" {
+    let mut shop = Shop.new(101u32, 5u32, 1000u64)
+    match shop.reserve(7u64, 101u32, 2u32) {
+        Ok(res) => {
+            assert shop.peek_item().stock == 3u32 && shop.peek_item().reserved == 2u32
+            let paid = shop.commit_checkout(take res)
+            assert paid == 2000u64 && shop.ledger_cents == 2000u64
+            assert shop.status_label("in_stock", "sold_out").len() == 8usize
+            match shop.reserve(7u64, 101u32, 1u32) {
+                Err(.DuplicateRequest) => { assert true },
+                Ok(tok) => { shop.rollback_checkout(take tok); assert false },
+                Err(_) => { assert false },
+            }
+        },
+        Err(_) => { assert false },
+    }
+}
+
+test "rollback restores exact stock and keeps conservation" {
+    let mut shop = Shop.new(42u32, 8u32, 500u64)
+    match shop.reserve(1u64, 42u32, 5u32) {
+        Ok(res) => {
+            shop.rollback_checkout(take res)
+            assert shop.peek_item().stock == 8u32 && shop.peek_item().reserved == 0u32
+            let mv = shop.item_mut()
+            mv.stock += 2u32
+            assert shop.peek_item().stock == 10u32
+        },
+        Err(_) => { assert false },
+    }
+}
+
+test "inventory conservation holds across reserve and rollback" (forall stock: u8, qty: u8) {
+    let mut shop = Shop.new(1u32, stock.to_u32(), 100u64)
+    match shop.reserve(1u64, 1u32, qty.to_u32()) {
+        Ok(tok) => {
+            assert shop.peek_item().stock + shop.peek_item().reserved == stock.to_u32()
+            shop.rollback_checkout(take tok)
+            assert shop.peek_item().stock == stock.to_u32()
+        },
+        Err(_) => {
+            assert shop.peek_item().stock == stock.to_u32()
+        },
+    }
+}

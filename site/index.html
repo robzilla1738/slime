@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="In-browser Slime v0.4.0 compiler, ownership checker, deterministic VM, Naga shader emitter, and live WebAssembly demos.">
+  <meta name="description" content="In-browser Slime v0.5.0 compiler, .slimerun rewind debugger, slime prove verifier, ownership checker, deterministic VM, Naga shader emitter, and live WebAssembly demos.">
   <title>Slime Playground — In-Browser WASM Compiler &amp; Showcase</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 39 34'%3E%3Cpath fill='%23b8f35d' d='M1 24Q2 21 6 18C9 -2 32 -5 34 17Q44 30 33 31H7Q-1 31 1 24'/%3E%3Cpath stroke='%23101707' stroke-width='4' stroke-linecap='round' fill='none' d='M16 14v4m9-4v4'/%3E%3C/svg%3E">
   <script>
@@ -27,7 +27,7 @@
           </svg>
           <span>Slime Playground</span>
         </a>
-        <span class="version-badge" title="Slime v0.4.0">v0.4.0</span>
+        <span class="version-badge" title="Slime v0.5.0">v0.5.0</span>
       </div>
 
       <div class="select-wrap" title="Load example">
@@ -118,7 +118,8 @@
 
       <section class="inspector-pane" aria-label="Compiler inspector">
         <div class="tablist" role="tablist" aria-label="Inspector views">
-          <button class="tab" role="tab" type="button" data-tab="output" aria-selected="true">Output</button>
+          <button class="tab" role="tab" type="button" data-tab="rewind" aria-selected="true">Rewind &amp; Prove</button>
+          <button class="tab" role="tab" type="button" data-tab="output" aria-selected="false">Output</button>
           <button class="tab" role="tab" type="button" data-tab="diagnostics" aria-selected="false">
             Diagnostics <span id="diag-count" class="tab-count">0</span>
           </button>
@@ -129,7 +130,8 @@
           <button class="tab" role="tab" type="button" data-tab="demos" aria-selected="false">Live Demos</button>
         </div>
 
-        <div id="panel-output" class="tab-panel" role="tabpanel"></div>
+        <div id="panel-rewind" class="tab-panel" role="tabpanel"></div>
+        <div id="panel-output" class="tab-panel" role="tabpanel" hidden></div>
         <div id="panel-diagnostics" class="tab-panel" role="tabpanel" hidden></div>
         <div id="panel-mir" class="tab-panel" role="tabpanel" hidden></div>
         <div id="panel-shaders" class="tab-panel" role="tabpanel" hidden></div>

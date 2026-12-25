@@ -17,6 +17,7 @@ const toastEl = $("toast");
 
 const tabs = [...document.querySelectorAll(".tab")];
 const panels = {
+  rewind: $("panel-rewind"),
   output: $("panel-output"),
   diagnostics: $("panel-diagnostics"),
   mir: $("panel-mir"),
@@ -28,7 +29,7 @@ const panels = {
 
 let engine = null;
 let demoManifest = null;
-let activeTab = "output";
+let activeTab = "rewind";
 let activeShaderLang = "wgsl";
 let activeDemoId = "physics";
 let activeLedgerId = "order_policy";
@@ -37,6 +38,10 @@ let isBrokenMode = false;
 let checkTimer = 0;
 let lastDiags = [];
 let lastRun = null;
+let lastTrace = null;
+let lastProve = null;
+let recordedBaselineCaps = [];
+let rewindStep = 0;
 let lastMir = null;
 let lastShaders = null;
 let lastTests = null;
@@ -457,6 +462,7 @@ function selectTab(name) {
     gpuPreviewCleanup = null;
   }
   if (!engine) return;
+  if (name === "rewind") refreshRewind();
   if (name === "mir") refreshMir();
   if (name === "shaders") refreshShaders();
   if (name === "tests") refreshTests();
@@ -514,7 +520,14 @@ function loadExample(id, preserveTab = false) {
   if (engine) {
     runCheck(found.entry);
     if (!preserveTab && found.defaultTab) selectTab(found.defaultTab);
+    if (found.id === "slimerun_rewind") {
+      lastTrace = null;
+      lastProve = null;
+      recordedBaselineCaps = [];
+      refreshRewind(found.entry);
+    }
     runProgram(found.entry);
+    if (activeTab === "rewind" && found.id !== "slimerun_rewind") refreshRewind(found.entry);
     if (activeTab === "mir") refreshMir();
     if (activeTab === "shaders") refreshShaders();
     if (activeTab === "tests") refreshTests();
@@ -564,6 +577,165 @@ function runCheck(preferredEntry) {
   renderGutter();
   renderDiagnosticsPanel(res);
   return res;
+}
+
+// Rewind & Prove panel (.slimerun)
+function refreshRewind(explicitEntry) {
+  if (!engine) return;
+  const entry = explicitEntry || entrySelect.value || "main";
+  const target = currentExample?.rewindTarget || "";
+  if (!lastTrace) {
+    lastTrace = engine.recordTrace(codeInput.value, entry, 200_000, { target });
+    recordedBaselineCaps = lastTrace.caps || [];
+    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target });
+    rewindStep = Math.max(1, lastTrace.events?.length || 1);
+  } else {
+    lastProve = engine.proveEdit(codeInput.value, entry, recordedBaselineCaps, 200_000, { target });
+    if (lastProve.events?.length) {
+      lastTrace = {
+        ...lastTrace,
+        events: lastProve.events,
+        step_count: lastProve.step_count,
+        crash_step: lastProve.crash_step,
+        last_write: lastProve.last_write,
+      };
+      rewindStep = Math.max(1, lastProve.events.length);
+    }
+  }
+  renderRewindPanel();
+}
+
+function renderRewindPanel() {
+  const panel = panels.rewind;
+  if (!panel) return;
+  panel.replaceChildren();
+  const events = lastTrace?.events || [];
+  const verdict = lastProve?.verdict || (lastTrace?.ok ? "fixed" : "still_broken");
+  const verdictCls = verdict === "fixed" ? "status-ok" : verdict === "diverged" ? "status-warn" : "status-err";
+
+  const top = el("div", "card");
+  const head = el("div", "card-head");
+  head.append(
+    el("h3", "card-title", ".slimerun Rewind & slime prove"),
+    el("span", `status-pill ${verdictCls}`, verdict.toUpperCase())
+  );
+  top.append(head);
+  top.append(el("p", "empty-state", lastProve?.summary || currentExample?.summary || "Record and scrub through VM write events."));
+
+  const actions = el("div", "rewind-actions");
+  if (currentExample?.fixedSource) {
+    const fixBtn = el("button", "btn btn-primary btn-sm", "Apply 1-Line Fix");
+    fixBtn.type = "button";
+    fixBtn.addEventListener("click", () => {
+      codeInput.value = currentExample.fixedSource;
+      syncEditorView();
+      runCheck(currentExample.entry);
+      runProgram(currentExample.entry);
+      refreshRewind(currentExample.entry);
+      showToast("Applied fix and re-ran slime prove");
+    });
+    actions.append(fixBtn);
+  }
+  if (currentExample?.divergedSource) {
+    const divBtn = el("button", "btn btn-sm", "Test Diverged Edit");
+    divBtn.type = "button";
+    divBtn.addEventListener("click", () => {
+      codeInput.value = currentExample.divergedSource;
+      syncEditorView();
+      runCheck(currentExample.entry);
+      refreshRewind(currentExample.entry);
+      showToast("Unrecorded Clock.delta_secs() -> diverged");
+    });
+    actions.append(divBtn);
+  }
+  const proveBtn = el("button", "btn btn-sm", "Re-run Prove");
+  proveBtn.type = "button";
+  proveBtn.addEventListener("click", () => {
+    runCheck();
+    refreshRewind();
+  });
+  actions.append(proveBtn);
+  if (currentExample?.id === "slimerun_rewind") {
+    const resetBtn = el("button", "btn btn-sm", "Reset Bug");
+    resetBtn.type = "button";
+    resetBtn.addEventListener("click", () => {
+      codeInput.value = currentExample.source;
+      syncEditorView();
+      lastTrace = null;
+      runCheck(currentExample.entry);
+      runProgram(currentExample.entry);
+      refreshRewind(currentExample.entry);
+    });
+    actions.append(resetBtn);
+  }
+  top.append(actions);
+  panel.append(top);
+
+  const timeline = el("div", "card");
+  timeline.append(el("h3", "card-title", "Timeline Scrubber"));
+  if (events.length === 0) {
+    timeline.append(el("p", "empty-state", "No write events recorded for this run."));
+    panel.append(timeline);
+    return;
+  }
+  const clamped = Math.min(Math.max(1, rewindStep), events.length);
+  const cur = events[clamped - 1];
+  const sliderRow = el("div", "rewind-slider-row");
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "1";
+  slider.max = String(events.length);
+  slider.value = String(clamped);
+  slider.className = "rewind-slider";
+  slider.setAttribute("aria-label", "Rewind execution step");
+  const readout = el(
+    "span",
+    "mono rewind-readout",
+    `Step ${clamped}/${events.length}${cur.line ? ` · Ln ${cur.line}` : ""} · ${cur.target} = ${cur.new_value}`
+  );
+  slider.addEventListener("input", () => {
+    rewindStep = Number(slider.value);
+    const ev = events[rewindStep - 1];
+    if (ev?.line) jumpToLineCol(ev.line, ev.col || 1);
+    renderRewindPanel();
+  });
+  sliderRow.append(slider, readout);
+  timeline.append(sliderRow);
+
+  const tblWrap = el("div", "table-wrap");
+  const tbl = el("table");
+  const thead = el("thead");
+  const hr = el("tr");
+  hr.append(el("th", "", "Variable / Field"), el("th", "", "Value at Step"));
+  thead.append(hr);
+  const tb = el("tbody");
+  for (const [k, v] of Object.entries(cur.state || {})) {
+    const tr = el("tr");
+    if (k === cur.target) tr.className = "rewind-changed";
+    tr.append(el("td", "mono", k), el("td", "mono", v));
+    tb.append(tr);
+  }
+  tbl.append(thead, tb);
+  tblWrap.append(tbl);
+  timeline.append(tblWrap);
+  panel.append(timeline);
+
+  const lw = lastTrace?.last_write || cur;
+  const prov = el("div", "card");
+  prov.append(el("h3", "card-title", "last-write Provenance"));
+  const provDetail = el(
+    "p",
+    "mono empty-state",
+    `${lw.func}() · ${lw.target}: ${lw.old_value ?? "<init>"} -> ${lw.new_value}${lw.line ? ` (Ln ${lw.line}, Col ${lw.col || 1})` : ""}`
+  );
+  prov.append(provDetail);
+  if (lw.line) {
+    const jumpBtn = el("button", "btn btn-sm", `Jump to Ln ${lw.line}`);
+    jumpBtn.type = "button";
+    jumpBtn.addEventListener("click", () => jumpToLineCol(lw.line, lw.col || 1));
+    prov.append(jumpBtn);
+  }
+  panel.append(prov);
 }
 
 function runProgram(explicitEntry) {
@@ -1354,6 +1526,7 @@ async function init() {
       runCheck();
       runProgram();
     } else {
+      selectTab(EXAMPLES[0].defaultTab || "rewind");
       loadExample(EXAMPLES[0].id, true);
     }
   } catch (err) {
