@@ -732,6 +732,7 @@ struct Fiber<'m> {
     ret_val: OracleValue,
     done: bool,
     discarded: bool,
+    returned: bool,
 }
 
 impl<'m> Fiber<'m> {
@@ -747,6 +748,7 @@ impl<'m> Fiber<'m> {
             ret_val: OracleValue::Unit,
             done: false,
             discarded: false,
+            returned: false,
         }
     }
 }
@@ -889,6 +891,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                                 fiber.ret_val = self.eval(e, &fiber.params, &fiber.locals)?;
                             }
                             fiber.cursors.clear();
+                            fiber.returned = true;
                             fiber.done = true;
                             return Ok(FiberYield::Done);
                         }
@@ -1215,8 +1218,28 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     ret_val: OracleValue::Unit,
                     done: false,
                     discarded: false,
+                    returned: false,
                 };
-                let _ = self.run_fiber(&mut sub)?;
+                match self.run_fiber(&mut sub)? {
+                    FiberYield::Done => {}
+                    FiberYield::Barrier(_) => {
+                        return Err(OracleError::Unsupported(
+                            "barriers inside if-expression branches are not supported by oracle"
+                                .into(),
+                        ));
+                    }
+                }
+                if sub.discarded {
+                    return Err(OracleError::Unsupported(
+                        "discard inside if-expression branches is not supported by oracle".into(),
+                    ));
+                }
+                if sub.returned {
+                    return Err(OracleError::Unsupported(
+                        "early return inside if-expression branches is not supported by oracle"
+                            .into(),
+                    ));
+                }
                 self.eval(tail, &sub.params, &sub.locals)
             }
             GpuExpr::Math { func, args } => {
@@ -1298,9 +1321,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
             .globals
             .get(gid.0 as usize)
             .ok_or_else(|| OracleError::Execution(format!("invalid global {gid:?}")))?;
-        if matches!(g.space, GpuAddressSpace::WorkGroup | GpuAddressSpace::StorageReadWrite)
-            && !path.is_empty()
-        {
+        if matches!(g.space, GpuAddressSpace::WorkGroup | GpuAddressSpace::StorageReadWrite) {
             self.epoch.record_read(gid.0, path.to_vec(), self.inv_id);
         }
         let root = if g.space == GpuAddressSpace::WorkGroup {
@@ -1362,9 +1383,7 @@ impl<'a, 'm> ExecCtx<'a, 'm> {
                     .get(gid.0 as usize)
                     .ok_or_else(|| OracleError::Execution(format!("invalid global {gid:?}")))?;
                 let gname = g.name.clone();
-                if !path.is_empty() {
-                    self.epoch.record_write(gid.0, path.clone(), self.inv_id);
-                }
+                self.epoch.record_write(gid.0, path.clone(), self.inv_id);
                 let root = if g.space == GpuAddressSpace::WorkGroup {
                     self.wg_storage.get_mut(&gid.0)
                 } else {
@@ -1673,17 +1692,14 @@ fn eval_binary(op: GpuBinaryOp, l: OracleValue, r: OracleValue) -> Result<Oracle
                 ..
             },
         ) => {
-            let out: Vec<f32> = la
-                .iter()
-                .zip(&lb)
-                .map(|(&a, &b)| match op {
-                    Add => a + b,
-                    Sub => a - b,
-                    Mul => a * b,
-                    Div => a / b,
-                    _ => a,
-                })
-                .collect();
+            let f: fn(f32, f32) -> f32 = match op {
+                Add => |a, b| a + b,
+                Sub => |a, b| a - b,
+                Mul => |a, b| a * b,
+                Div => |a, b| a / b,
+                _ => return Err(OracleError::Execution(format!("invalid f32 vec op {op:?}"))),
+            };
+            let out: Vec<f32> = la.iter().zip(&lb).map(|(&a, &b)| f(a, b)).collect();
             Ok(OracleValue::vec_f32(&out))
         }
         (
@@ -1702,16 +1718,18 @@ fn eval_binary(op: GpuBinaryOp, l: OracleValue, r: OracleValue) -> Result<Oracle
                 ..
             },
         ) => {
-            let out: Vec<f32> = lanes
-                .iter()
-                .map(|&a| match op {
-                    Add => a + s,
-                    Sub => a - s,
-                    Mul => a * s,
-                    Div => a / s,
-                    _ => a,
-                })
-                .collect();
+            let f: fn(f32, f32) -> f32 = match op {
+                Add => |a, b| a + b,
+                Sub => |a, b| a - b,
+                Mul => |a, b| a * b,
+                Div => |a, b| a / b,
+                _ => {
+                    return Err(OracleError::Execution(format!(
+                        "invalid f32 vec-scalar op {op:?}"
+                    )));
+                }
+            };
+            let out: Vec<f32> = lanes.iter().map(|&a| f(a, s)).collect();
             Ok(OracleValue::vec_f32(&out))
         }
         (

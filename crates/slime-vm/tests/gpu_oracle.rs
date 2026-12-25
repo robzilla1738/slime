@@ -464,3 +464,105 @@ fn static_validator_rejects_divergent_barrier_before_oracle_run() {
         "got {err:?}"
     );
 }
+
+#[test]
+fn oracle_rejects_unsupported_vec_binop_and_scalar_workgroup_race() {
+    let mut vec_mod = GpuModule::new("bad_vec_op");
+    vec_mod.add_function(GpuFunction {
+        name: "vs_bad_eq".into(),
+        params: vec![GpuParam {
+            name: "p".into(),
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+            mutable: false,
+        }],
+        ret: GpuReturn {
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+        },
+        stage: Some(GpuStage::Vertex),
+        workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(bin(
+            GpuBinaryOp::Eq,
+            GpuExpr::Param(0),
+            GpuExpr::Param(0),
+        )))],
+    });
+    let err = run_vertex(
+        &vec_mod,
+        "vs_bad_eq",
+        vec![OracleValue::vec_f32(&[1.0, 2.0])],
+        &BTreeMap::new(),
+    )
+    .expect_err("unsupported vec eq must error");
+    assert!(matches!(err, OracleError::Execution(_)), "got {err:?}");
+
+    let mut race_mod = GpuModule::new("scalar_wg_race");
+    let acc = race_mod.add_workgroup_var("acc", GpuType::u32());
+    let out = race_mod.add_global(GpuGlobalVar {
+        name: "out".into(),
+        group: 0,
+        binding: 0,
+        space: GpuAddressSpace::StorageReadWrite,
+        ty: GpuType::runtime_array(GpuType::u32()),
+        source_table: None,
+        source_column: None,
+    });
+    race_mod.add_function(GpuFunction {
+        name: "scalar_race".into(),
+        params: vec![lid_param()],
+        ret: GpuReturn {
+            ty: GpuType::Unit,
+            binding: None,
+        },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([2, 1, 1]),
+        body: vec![
+            GpuStmt::Assign {
+                target: slime_gpu::GpuPlace {
+                    root: GpuPlaceRoot::Global(acc),
+                    projections: Vec::new(),
+                },
+                value: swizzle_x(GpuExpr::Param(0)),
+            },
+            store_idx(out, swizzle_x(GpuExpr::Param(0)), GpuExpr::Global(acc)),
+        ],
+    });
+    let mut globals = BTreeMap::from([(out.0, buf_u32(&[0; 2]))]);
+    let err = run_compute(&race_mod, "scalar_race", [1, 1, 1], &mut globals)
+        .expect_err("scalar workgroup_var race must error");
+    assert!(matches!(err, OracleError::DataRace { .. }), "got {err:?}");
+
+    let mut if_mod = GpuModule::new("if_expr_return");
+    if_mod.add_function(GpuFunction {
+        name: "vs_if_ret".into(),
+        params: vec![GpuParam {
+            name: "p".into(),
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+            mutable: false,
+        }],
+        ret: GpuReturn {
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+        },
+        stage: Some(GpuStage::Vertex),
+        workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::IfElse {
+            cond: Box::new(GpuExpr::Literal(GpuLiteral::Bool(true))),
+            then_body: vec![GpuStmt::Return(Some(GpuExpr::Param(0)))],
+            then_value: Box::new(GpuExpr::Param(0)),
+            else_body: Vec::new(),
+            else_value: Box::new(GpuExpr::Param(0)),
+            ty: GpuType::vec2(),
+        }))],
+    });
+    let err = run_vertex(
+        &if_mod,
+        "vs_if_ret",
+        vec![OracleValue::vec_f32(&[1.0, 2.0])],
+        &BTreeMap::new(),
+    )
+    .expect_err("early return inside IfElse must error");
+    assert!(matches!(err, OracleError::Unsupported(_)), "got {err:?}");
+}
