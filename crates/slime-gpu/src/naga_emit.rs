@@ -94,6 +94,7 @@ struct NagaLowerer<'a> {
     const_handles: Vec<Handle<Constant>>,
     global_handles: Vec<Handle<GlobalVariable>>,
     func_handles: HashMap<GpuFuncId, Handle<Function>>,
+    specialized_handles: HashMap<(GpuFuncId, Vec<Option<GpuGlobalId>>), Handle<Function>>,
     span_table: Vec<crate::ir::GpuSpan>,
 }
 
@@ -109,8 +110,38 @@ impl<'a> NagaLowerer<'a> {
             const_handles: Vec::new(),
             global_handles: Vec::new(),
             func_handles: HashMap::new(),
+            specialized_handles: HashMap::new(),
             span_table: Vec::new(),
         }
+    }
+
+    fn has_storage_params(&self, fid: GpuFuncId) -> bool {
+        self.src.storage_params.keys().any(|&(f, _)| f == fid.0)
+    }
+
+    fn get_or_lower_specialized(
+        &mut self,
+        fid: GpuFuncId,
+        bindings: Vec<Option<GpuGlobalId>>,
+    ) -> Result<Handle<Function>, GpuError> {
+        let key = (fid, bindings);
+        if let Some(&h) = self.specialized_handles.get(&key) {
+            return Ok(h);
+        }
+        let suffix: Vec<String> = key
+            .1
+            .iter()
+            .filter_map(|opt| opt.map(|gid| format!("g{}", gid.0)))
+            .collect();
+        let spec_name = format!("{}_{}", self.src.functions[fid.0 as usize].name, suffix.join("_"));
+        let fspan = self.src.func_span(fid);
+        let f = self
+            .lower_function_with(fid, false, &key.1, Some(spec_name))
+            .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
+        let nspan = self.record_span(fspan);
+        let fh = self.naga.functions.append(f, nspan);
+        self.specialized_handles.insert(key, fh);
+        Ok(fh)
     }
 
     fn record_span(&mut self, gpu_span: Option<crate::ir::GpuSpan>) -> Span {
@@ -346,6 +377,16 @@ impl<'a> NagaLowerer<'a> {
                 GpuBuiltin::WorkgroupId => BuiltIn::WorkGroupId,
                 GpuBuiltin::NumWorkgroups => BuiltIn::NumWorkGroups,
             }),
+            GpuIoBinding::FlatLocation(location) => Binding::Location {
+                location,
+                second_blend_source: false,
+                interpolation: if is_vertex_input {
+                    None
+                } else {
+                    Some(Interpolation::Flat)
+                },
+                sampling: None,
+            },
             GpuIoBinding::Location(location) => {
                 if is_vertex_input {
                     return Binding::Location {
@@ -477,9 +518,12 @@ impl<'a> NagaLowerer<'a> {
             }
         }
         for fid in order {
+            if self.has_storage_params(fid) {
+                continue;
+            }
             let fspan = self.src.func_span(fid);
             let f = self
-                .lower_function(fid, false)
+                .lower_function_with(fid, false, &[], None)
                 .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
             let nspan = self.record_span(fspan);
             let fh = self.naga.functions.append(f, nspan);
@@ -493,7 +537,7 @@ impl<'a> NagaLowerer<'a> {
                 let fspan = self.src.func_span(fid);
                 let src_fn = &self.src.functions[i];
                 let function = self
-                    .lower_function(fid, true)
+                    .lower_function_with(fid, true, &[], None)
                     .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
                 let naga_stage = match stage {
                     GpuStage::Vertex => ShaderStage::Vertex,
@@ -532,7 +576,13 @@ impl<'a> NagaLowerer<'a> {
         order.push(fid);
     }
 
-    fn lower_function(&mut self, fid: GpuFuncId, is_entry: bool) -> Result<Function, GpuError> {
+    fn lower_function_with(
+        &mut self,
+        fid: GpuFuncId,
+        is_entry: bool,
+        storage_spec: &[Option<GpuGlobalId>],
+        name_override: Option<String>,
+    ) -> Result<Function, GpuError> {
         let src_fn = &self.src.functions[fid.0 as usize];
         let is_vertex_entry = is_entry && src_fn.stage == Some(GpuStage::Vertex);
         let is_fragment_entry = is_entry && src_fn.stage == Some(GpuStage::Fragment);
@@ -541,13 +591,21 @@ impl<'a> NagaLowerer<'a> {
             name: if is_entry {
                 None
             } else {
-                Some(src_fn.name.clone())
+                Some(name_override.unwrap_or_else(|| src_fn.name.clone()))
             },
             ..Function::default()
         };
 
         let mut param_tys = Vec::with_capacity(src_fn.params.len());
-        for p in &src_fn.params {
+        let mut storage_bindings = HashMap::new();
+        let mut param_remap = Vec::with_capacity(src_fn.params.len());
+        for (i, p) in src_fn.params.iter().enumerate() {
+            param_tys.push(p.ty.clone());
+            if let Some(gid) = storage_spec.get(i).copied().flatten() {
+                storage_bindings.insert(i as u32, gid);
+                param_remap.push(None);
+                continue;
+            }
             let mut pty = self.intern_type(&p.ty, None)?;
             if p.mutable {
                 if is_entry {
@@ -565,12 +623,13 @@ impl<'a> NagaLowerer<'a> {
             } else {
                 None
             };
+            let arg_idx = func.arguments.len() as u32;
             func.arguments.push(FunctionArgument {
                 name: Some(p.name.clone()),
                 ty: pty,
                 binding,
             });
-            param_tys.push(p.ty.clone());
+            param_remap.push(Some(arg_idx));
         }
 
         if src_fn.ret.ty != GpuType::Unit {
@@ -608,6 +667,8 @@ impl<'a> NagaLowerer<'a> {
             func_name: &src_fn.name,
             func: &mut func,
             param_tys,
+            storage_bindings,
+            param_remap,
             locals: HashMap::new(),
         };
         let mut root_block = Block::new();
@@ -622,6 +683,8 @@ struct FnCtx<'a, 'b> {
     func_name: &'a str,
     func: &'a mut Function,
     param_tys: Vec<GpuType>,
+    storage_bindings: HashMap<u32, GpuGlobalId>,
+    param_remap: Vec<Option<u32>>,
     locals: HashMap<u32, (Handle<LocalVariable>, GpuType)>,
 }
 
@@ -1013,7 +1076,27 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     fn lower_place_ptr(&mut self, place: &GpuPlace, block: &mut Block) -> Result<Handle<Expression>, GpuError> {
         let mut ptr = match place.root {
-            GpuPlaceRoot::Param(i) => self.append_no_emit(Expression::FunctionArgument(i)),
+            GpuPlaceRoot::Param(i) => {
+                if let Some(&gid) = self.storage_bindings.get(&i) {
+                    let gv = self.lowerer.global_handles.get(gid.0 as usize).ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("unknown global id {}", gid.0),
+                        )
+                    })?;
+                    self.append_no_emit(Expression::GlobalVariable(*gv))
+                } else {
+                    let remapped = self.param_remap.get(i as usize).copied().flatten().ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("invalid param index {i}"),
+                        )
+                    })?;
+                    self.append_no_emit(Expression::FunctionArgument(remapped))
+                }
+            }
             GpuPlaceRoot::Local(id) => {
                 let (lv, _) = self.locals.get(&id).ok_or_else(|| {
                     GpuError::with_context(
@@ -1066,15 +1149,36 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 .ret
                 .ty
                 .clone();
-            let fh = *self.lowerer.func_handles.get(callee).ok_or_else(|| {
-                GpuError::with_context(
-                    GpuErrorKind::Lowering,
-                    self.func_name,
-                    format!("callee {} not yet lowered", callee.0),
-                )
-            })?;
+            let has_storage = self.lowerer.has_storage_params(*callee);
+            let mut spec_bindings = Vec::new();
             let mut arg_hs = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
+                if has_storage {
+                    if self.lowerer.src.storage_param_space(*callee, i as u32).is_some() {
+                        let gid = match a {
+                            GpuExpr::Global(gid) => *gid,
+                            GpuExpr::Param(pidx) => {
+                                *self.storage_bindings.get(pidx).ok_or_else(|| {
+                                    GpuError::with_context(
+                                        GpuErrorKind::Lowering,
+                                        self.func_name,
+                                        format!("storage parameter {pidx} was not specialized"),
+                                    )
+                                })?
+                            }
+                            _ => {
+                                return Err(GpuError::with_context(
+                                    GpuErrorKind::Lowering,
+                                    self.func_name,
+                                    "expected a `@storage` buffer argument",
+                                ));
+                            }
+                        };
+                        spec_bindings.push(Some(gid));
+                        continue;
+                    }
+                    spec_bindings.push(None);
+                }
                 let mutable = self.lowerer.src.functions[callee.0 as usize].params
                     .get(i).is_some_and(|p| p.mutable);
                 let arg = if mutable {
@@ -1086,6 +1190,17 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 };
                 arg_hs.push(arg);
             }
+            let fh = if has_storage {
+                self.lowerer.get_or_lower_specialized(*callee, spec_bindings)?
+            } else {
+                *self.lowerer.func_handles.get(callee).ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("callee {} not yet lowered", callee.0),
+                    )
+                })?
+            };
             if ret_ty == GpuType::Unit {
                 block.push(
                     Statement::Call {
@@ -1123,8 +1238,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     /// (avoiding illegal whole-`RuntimeArray` loads).
     fn lower_expr_ptr(&mut self, expr: &GpuExpr, block: &mut Block) -> Result<Option<Handle<Expression>>, GpuError> {
         match expr {
-            GpuExpr::Param(i) if self.is_pointer_param(*i) => {
-                Ok(Some(self.append_no_emit(Expression::FunctionArgument(*i))))
+            GpuExpr::Param(i) => {
+                if let Some(&gid) = self.storage_bindings.get(i) {
+                    let gv = self.lowerer.global_handles.get(gid.0 as usize).ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("unknown global id {}", gid.0),
+                        )
+                    })?;
+                    return Ok(Some(self.append_no_emit(Expression::GlobalVariable(*gv))));
+                }
+                if let Some(remapped) = self.param_remap.get(*i as usize).copied().flatten() {
+                    if self.is_pointer_param(remapped) {
+                        return Ok(Some(self.append_no_emit(Expression::FunctionArgument(remapped))));
+                    }
+                }
+                Ok(None)
             }
             GpuExpr::Local(id) => {
                 let (lv, _) = self.locals.get(id).ok_or_else(|| {
@@ -1185,7 +1315,16 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         format!("unknown resource binding id {}", gid.0)))?;
                 Ok(self.append_no_emit(Expression::GlobalVariable(handle)))
             }
-            GpuExpr::Param(index) => Ok(self.append_no_emit(Expression::FunctionArgument(*index))),
+            GpuExpr::Param(index) => {
+                let remapped = self.param_remap.get(*index as usize).copied().flatten().ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("invalid handle parameter index {index}"),
+                    )
+                })?;
+                Ok(self.append_no_emit(Expression::FunctionArgument(remapped)))
+            }
             _ => Err(GpuError::with_context(GpuErrorKind::Lowering, self.func_name,
                 "resource handle must be a shader binding or a forwarded parameter")),
         }
@@ -1203,8 +1342,26 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(self.append_no_emit(Expression::Literal(nl)))
             }
             GpuExpr::Param(idx) => {
-                let arg = self.append_no_emit(Expression::FunctionArgument(*idx));
-                Ok(if self.is_pointer_param(*idx) {
+                if let Some(&gid) = self.storage_bindings.get(idx) {
+                    let gv = self.lowerer.global_handles.get(gid.0 as usize).ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("unknown global id {}", gid.0),
+                        )
+                    })?;
+                    let ptr = self.append_no_emit(Expression::GlobalVariable(*gv));
+                    return Ok(self.emit_expr(block, Expression::Load { pointer: ptr }));
+                }
+                let remapped = self.param_remap.get(*idx as usize).copied().flatten().ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Lowering,
+                        self.func_name,
+                        format!("invalid param index {idx}"),
+                    )
+                })?;
+                let arg = self.append_no_emit(Expression::FunctionArgument(remapped));
+                Ok(if self.is_pointer_param(remapped) {
                     self.emit_expr(block, Expression::Load { pointer: arg })
                 } else { arg })
             }
@@ -1509,8 +1666,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Atan2 => (MathFunction::Atan2, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Pow => (MathFunction::Pow, pick(0)?, Some(pick(1)?), None, None),
                     GpuMathFn::Exp => (MathFunction::Exp, pick(0)?, None, None, None),
+                    GpuMathFn::Exp2 => (MathFunction::Exp2, pick(0)?, None, None, None),
                     GpuMathFn::Log => (MathFunction::Log, pick(0)?, None, None, None),
                     GpuMathFn::Log2 => (MathFunction::Log2, pick(0)?, None, None, None),
+                    GpuMathFn::Asin => (MathFunction::Asin, pick(0)?, None, None, None),
+                    GpuMathFn::Acos => (MathFunction::Acos, pick(0)?, None, None, None),
                     GpuMathFn::Sqrt => (MathFunction::Sqrt, pick(0)?, None, None, None),
                     GpuMathFn::Abs => (MathFunction::Abs, pick(0)?, None, None, None),
                     GpuMathFn::Floor => (MathFunction::Floor, pick(0)?, None, None, None),
@@ -1521,6 +1681,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     GpuMathFn::Reflect => {
                         (MathFunction::Reflect, pick(0)?, Some(pick(1)?), None, None)
                     }
+                    GpuMathFn::Refract => (
+                        MathFunction::Refract,
+                        pick(0)?,
+                        Some(pick(1)?),
+                        Some(pick(2)?),
+                        None,
+                    ),
                     GpuMathFn::InverseSqrt => {
                         (MathFunction::InverseSqrt, pick(0)?, None, None, None)
                     }

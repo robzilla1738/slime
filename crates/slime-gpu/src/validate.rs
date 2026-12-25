@@ -63,6 +63,7 @@ pub fn validate_gpu_module(module: &GpuModule, limits: &BackendLimits) -> Result
     validate_functions(module, limits)?;
     validate_no_recursion(module)?;
     crate::uniformity::validate_barrier_uniformity(module)?;
+    crate::uniformity::validate_derivative_uniformity(module)?;
     Ok(())
 }
 
@@ -104,7 +105,7 @@ fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
 }
 
 fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
-    let mut seen_bindings: HashMap<(u32, u32), &str> = HashMap::new();
+    let mut seen_bindings: HashMap<(u32, u32), (usize, &str)> = HashMap::new();
     for (gi, g) in module.globals.iter().enumerate() {
         let gspan = module.global_span(crate::ir::GpuGlobalId(gi as u32));
         if g.space == GpuAddressSpace::WorkGroup {
@@ -122,13 +123,25 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
             continue;
         }
-        if let Some(prev) = seen_bindings.insert((g.group, g.binding), g.name.as_str()) {
+        if let Some((prev_idx, prev)) =
+            seen_bindings.insert((g.group, g.binding), (gi, g.name.as_str()))
+        {
+            let override_note = if module.binding_overrides.contains_key(&(gi as u32))
+                || module.binding_overrides.contains_key(&(prev_idx as u32))
+            {
+                " (explicit @binding override)"
+            } else {
+                ""
+            };
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
                 &g.name,
-                format!("duplicate @group({}) @binding({}) conflicts with `{prev}`", g.group, g.binding),
+                format!(
+                    "duplicate @group({}) @binding({}){override_note} conflicts with `{prev}`",
+                    g.group, g.binding
+                ),
             )
-            .with_span(gspan));
+            .with_span(gspan.or_else(|| module.global_span(crate::ir::GpuGlobalId(prev_idx as u32)))));
         }
         if g.space == GpuAddressSpace::Handle {
             if !matches!(g.ty, GpuType::Texture(_) | GpuType::Sampler { .. }) {
@@ -345,7 +358,7 @@ fn check_single_binding(
     saw_position: &mut bool,
 ) -> Result<(), GpuError> {
     match binding {
-        GpuIoBinding::Location(loc) => {
+        GpuIoBinding::Location(loc) | GpuIoBinding::FlatLocation(loc) => {
             if !locations.insert(loc) {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
@@ -440,11 +453,28 @@ fn non_fragment_stage_label(stage_mask: u8) -> Option<&'static str> {
 }
 
 fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
+    for &(fid, pidx) in module.storage_params.keys() {
+        let Some(func) = module.functions.get(fid as usize) else {
+            return Err(GpuError::new(
+                GpuErrorKind::Validation,
+                format!("storage parameter references unknown function id {fid}"),
+            ));
+        };
+        if pidx as usize >= func.params.len() {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &func.name,
+                format!("storage parameter index {pidx} is out of bounds"),
+            )
+            .with_span(module.func_span(GpuFuncId(fid))));
+        }
+    }
     let stage_masks = compute_stage_reachability(module);
     let mut entry_names = HashSet::new();
     for (idx, func) in module.functions.iter().enumerate() {
-        let fspan = module.func_span(GpuFuncId(idx as u32));
-        validate_single_function(module, limits, func, stage_masks[idx])
+        let fid = GpuFuncId(idx as u32);
+        let fspan = module.func_span(fid);
+        validate_single_function(module, limits, fid, func, stage_masks[idx])
             .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
         if func.stage.is_some() && !entry_names.insert(func.name.as_str()) {
             return Err(GpuError::with_context(
@@ -461,16 +491,48 @@ fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), 
 fn validate_single_function(
     module: &GpuModule,
     limits: &BackendLimits,
+    fid: GpuFuncId,
     func: &GpuFunction,
     stage_mask: u8,
 ) -> Result<(), GpuError> {
-        for p in &func.params {
+        for (pidx, p) in func.params.iter().enumerate() {
             if matches!(p.ty, GpuType::Unit) {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
                     &func.name,
                     format!("parameter `{}` cannot have unit type `()`", p.name),
                 ));
+            }
+            if let Some(space) = module.storage_param_space(fid, pidx as u32) {
+                if func.stage.is_some() {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("entry point parameter `{}` cannot be `@storage` (only helper functions may accept storage buffers)", p.name),
+                    ));
+                }
+                if !matches!(space, GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("parameter `{}` has invalid `@storage` address space {space:?}", p.name),
+                    ));
+                }
+                if is_handle_type(&p.ty) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("`@storage` parameter `{}` cannot be a resource handle", p.name),
+                    ));
+                }
+                if space == GpuAddressSpace::StorageRead && p.mutable {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("`@storage(read)` parameter `{}` cannot be mutable", p.name),
+                    ));
+                }
+                continue;
             }
             if p.mutable && is_handle_type(&p.ty) {
                 return Err(GpuError::with_context(
@@ -584,12 +646,13 @@ fn validate_single_function(
             }
         }
 
-        validate_stmts(module, func, &func.body, stage_mask)?;
+        validate_stmts(module, fid, func, &func.body, stage_mask)?;
         Ok(())
 }
 
 fn validate_stmts(
     module: &GpuModule,
+    fid: GpuFuncId,
     func: &GpuFunction,
     stmts: &[GpuStmt],
     stage_mask: u8,
@@ -605,47 +668,63 @@ fn validate_stmts(
                     ));
                 }
                 validate_value_type_not_runtime(module, ty, &func.name)?;
-                validate_expr(module, func, init, stage_mask)?;
+                validate_expr(module, fid, func, init, stage_mask)?;
             }
             GpuStmt::Assign { target, value } => {
-                if let crate::ir::GpuPlaceRoot::Global(gid) = target.root {
-                    let g = module.globals.get(gid.0 as usize).ok_or_else(|| {
-                        GpuError::with_context(
-                            GpuErrorKind::Validation,
-                            &func.name,
-                            format!("unknown global id {}", gid.0),
-                        )
-                    })?;
-                    if !matches!(g.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup) {
-                        return Err(GpuError::with_context(
-                            GpuErrorKind::Validation,
-                            &func.name,
-                            format!(
-                                "cannot assign to read-only binding `{}` ({:?})",
-                                g.name, g.space
-                            ),
-                        ));
+                match target.root {
+                    crate::ir::GpuPlaceRoot::Global(gid) => {
+                        let g = module.globals.get(gid.0 as usize).ok_or_else(|| {
+                            GpuError::with_context(
+                                GpuErrorKind::Validation,
+                                &func.name,
+                                format!("unknown global id {}", gid.0),
+                            )
+                        })?;
+                        if !matches!(g.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup) {
+                            return Err(GpuError::with_context(
+                                GpuErrorKind::Validation,
+                                &func.name,
+                                format!(
+                                    "cannot assign to read-only binding `{}` ({:?})",
+                                    g.name, g.space
+                                ),
+                            ));
+                        }
                     }
+                    crate::ir::GpuPlaceRoot::Param(pidx) => {
+                        if module.storage_param_space(fid, pidx) == Some(GpuAddressSpace::StorageRead) {
+                            let pname = func
+                                .params
+                                .get(pidx as usize)
+                                .map_or("param", |p| p.name.as_str());
+                            return Err(GpuError::with_context(
+                                GpuErrorKind::Validation,
+                                &func.name,
+                                format!("cannot assign to read-only `@storage(read)` parameter `{pname}`"),
+                            ));
+                        }
+                    }
+                    crate::ir::GpuPlaceRoot::Local(_) => {}
                 }
                 for proj in &target.projections {
                     if let crate::ir::GpuPlaceProj::Index(idx) = proj {
-                        validate_expr(module, func, idx, stage_mask)?;
+                        validate_expr(module, fid, func, idx, stage_mask)?;
                     }
                 }
-                validate_expr(module, func, value, stage_mask)?;
+                validate_expr(module, fid, func, value, stage_mask)?;
             }
             GpuStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                validate_expr(module, func, cond, stage_mask)?;
-                validate_stmts(module, func, then_body, stage_mask)?;
-                validate_stmts(module, func, else_body, stage_mask)?;
+                validate_expr(module, fid, func, cond, stage_mask)?;
+                validate_stmts(module, fid, func, then_body, stage_mask)?;
+                validate_stmts(module, fid, func, else_body, stage_mask)?;
             }
             GpuStmt::Loop { body, continuing } => {
-                validate_stmts(module, func, body, stage_mask)?;
-                validate_stmts(module, func, continuing, stage_mask)?;
+                validate_stmts(module, fid, func, body, stage_mask)?;
+                validate_stmts(module, fid, func, continuing, stage_mask)?;
             }
             GpuStmt::For {
                 init,
@@ -654,13 +733,13 @@ fn validate_stmts(
                 body,
             } => {
                 if let Some(i) = init {
-                    validate_stmts(module, func, std::slice::from_ref(i.as_ref()), stage_mask)?;
+                    validate_stmts(module, fid, func, std::slice::from_ref(i.as_ref()), stage_mask)?;
                 }
-                validate_expr(module, func, cond, stage_mask)?;
+                validate_expr(module, fid, func, cond, stage_mask)?;
                 if let Some(s) = step {
-                    validate_stmts(module, func, std::slice::from_ref(s.as_ref()), stage_mask)?;
+                    validate_stmts(module, fid, func, std::slice::from_ref(s.as_ref()), stage_mask)?;
                 }
-                validate_stmts(module, func, body, stage_mask)?;
+                validate_stmts(module, fid, func, body, stage_mask)?;
             }
             GpuStmt::Barrier { span, .. } => {
                 if (stage_mask & (STAGE_VERTEX | STAGE_FRAGMENT)) != 0 {
@@ -684,7 +763,7 @@ fn validate_stmts(
                 }
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => {
-                validate_expr(module, func, expr, stage_mask)?;
+                validate_expr(module, fid, func, expr, stage_mask)?;
             }
             GpuStmt::Discard => {
                 if let Some(stage) = non_fragment_stage_label(stage_mask) {
@@ -701,8 +780,314 @@ fn validate_stmts(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageArgRoot {
+    Global(crate::ir::GpuGlobalId),
+    Param(u32),
+}
+
+fn validate_storage_call_args(
+    module: &GpuModule,
+    caller_id: GpuFuncId,
+    caller: &GpuFunction,
+    callee_id: GpuFuncId,
+    callee: &GpuFunction,
+    args: &[GpuExpr],
+) -> Result<(), GpuError> {
+    let mut bound: Vec<(usize, GpuAddressSpace, StorageArgRoot)> = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let Some(callee_space) = module.storage_param_space(callee_id, i as u32) else {
+            continue;
+        };
+        let (root, arg_space, label) = match arg {
+            GpuExpr::Global(gid) => {
+                let g = module.globals.get(gid.0 as usize).ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &caller.name,
+                        format!("unknown global id {}", gid.0),
+                    )
+                })?;
+                if !matches!(g.space, GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &caller.name,
+                        format!(
+                            "global `{}` ({:?}) cannot be passed to `@storage` parameter `{}` of `{}`",
+                            g.name, g.space, callee.params[i].name, callee.name
+                        ),
+                    ));
+                }
+                (StorageArgRoot::Global(*gid), g.space, g.name.as_str())
+            }
+            GpuExpr::Param(pidx) => {
+                let Some(pspace) = module.storage_param_space(caller_id, *pidx) else {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &caller.name,
+                        format!(
+                            "parameter index {pidx} is not a `@storage` buffer and cannot be passed to `{}`",
+                            callee.name
+                        ),
+                    ));
+                };
+                let pname = caller.params.get(*pidx as usize).map_or("param", |p| p.name.as_str());
+                (StorageArgRoot::Param(*pidx), pspace, pname)
+            }
+            _ => {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &caller.name,
+                    format!(
+                        "`@storage` parameter `{}` of `{}` requires a `@storage` global or forwarded `@storage` parameter",
+                        callee.params[i].name, callee.name
+                    ),
+                ));
+            }
+        };
+        if callee_space == GpuAddressSpace::StorageReadWrite
+            && arg_space != GpuAddressSpace::StorageReadWrite
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &caller.name,
+                format!(
+                    "cannot pass read-only `@storage(read)` buffer `{label}` as `@storage(read_write)` parameter `{}` of `{}`",
+                    callee.params[i].name, callee.name
+                ),
+            ));
+        }
+        bound.push((i, callee_space, root));
+    }
+    if bound.is_empty() {
+        return Ok(());
+    }
+    for a in 0..bound.len() {
+        for b in (a + 1)..bound.len() {
+            let (ia, sa, ra) = bound[a];
+            let (ib, sb, rb) = bound[b];
+            if ra == rb
+                && (sa == GpuAddressSpace::StorageReadWrite
+                    || sb == GpuAddressSpace::StorageReadWrite)
+            {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::BindingAlias,
+                    &caller.name,
+                    format!(
+                        "call to `{}` aliases mutable `@storage` buffer across parameters `{}` and `{}`",
+                        callee.name, callee.params[ia].name, callee.params[ib].name
+                    ),
+                ));
+            }
+        }
+    }
+    let (mut direct_reads, mut direct_writes) = (HashSet::new(), HashSet::new());
+    let mut visited = HashSet::new();
+    collect_direct_global_access(
+        module,
+        callee_id,
+        &mut visited,
+        &mut direct_reads,
+        &mut direct_writes,
+    );
+    for (i, callee_space, root) in bound {
+        let StorageArgRoot::Global(gid) = root else {
+            continue;
+        };
+        let conflicts = if callee_space == GpuAddressSpace::StorageReadWrite {
+            direct_reads.contains(&gid) || direct_writes.contains(&gid)
+        } else {
+            direct_writes.contains(&gid)
+        };
+        if conflicts {
+            let gname = module.globals[gid.0 as usize].name.as_str();
+            return Err(GpuError::with_context(
+                GpuErrorKind::BindingAlias,
+                &caller.name,
+                format!(
+                    "`@storage` argument `{gname}` for parameter `{}` aliases direct global access inside `{}`",
+                    callee.params[i].name, callee.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_direct_global_access(
+    module: &GpuModule,
+    fid: GpuFuncId,
+    visited: &mut HashSet<GpuFuncId>,
+    reads: &mut HashSet<crate::ir::GpuGlobalId>,
+    writes: &mut HashSet<crate::ir::GpuGlobalId>,
+) {
+    if !visited.insert(fid) {
+        return;
+    }
+    let Some(func) = module.functions.get(fid.0 as usize) else {
+        return;
+    };
+    collect_direct_global_stmts(module, &func.body, visited, reads, writes);
+}
+
+fn collect_direct_global_stmts(
+    module: &GpuModule,
+    stmts: &[GpuStmt],
+    visited: &mut HashSet<GpuFuncId>,
+    reads: &mut HashSet<crate::ir::GpuGlobalId>,
+    writes: &mut HashSet<crate::ir::GpuGlobalId>,
+) {
+    for stmt in stmts {
+        match stmt {
+            GpuStmt::Let { init, .. } | GpuStmt::Return(Some(init)) | GpuStmt::Expr(init) => {
+                collect_direct_global_expr(module, init, visited, reads, writes);
+            }
+            GpuStmt::Assign { target, value } => {
+                if let crate::ir::GpuPlaceRoot::Global(gid) = target.root {
+                    writes.insert(gid);
+                }
+                for proj in &target.projections {
+                    if let crate::ir::GpuPlaceProj::Index(idx) = proj {
+                        collect_direct_global_expr(module, idx, visited, reads, writes);
+                    }
+                }
+                collect_direct_global_expr(module, value, visited, reads, writes);
+            }
+            GpuStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_direct_global_expr(module, cond, visited, reads, writes);
+                collect_direct_global_stmts(module, then_body, visited, reads, writes);
+                collect_direct_global_stmts(module, else_body, visited, reads, writes);
+            }
+            GpuStmt::Loop { body, continuing } => {
+                collect_direct_global_stmts(module, body, visited, reads, writes);
+                collect_direct_global_stmts(module, continuing, visited, reads, writes);
+            }
+            GpuStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    collect_direct_global_stmts(
+                        module,
+                        std::slice::from_ref(i.as_ref()),
+                        visited,
+                        reads,
+                        writes,
+                    );
+                }
+                collect_direct_global_expr(module, cond, visited, reads, writes);
+                if let Some(s) = step {
+                    collect_direct_global_stmts(
+                        module,
+                        std::slice::from_ref(s.as_ref()),
+                        visited,
+                        reads,
+                        writes,
+                    );
+                }
+                collect_direct_global_stmts(module, body, visited, reads, writes);
+            }
+            GpuStmt::Return(None)
+            | GpuStmt::Break
+            | GpuStmt::Continue
+            | GpuStmt::Discard
+            | GpuStmt::Barrier { .. } => {}
+        }
+    }
+}
+
+fn collect_direct_global_expr(
+    module: &GpuModule,
+    expr: &GpuExpr,
+    visited: &mut HashSet<GpuFuncId>,
+    reads: &mut HashSet<crate::ir::GpuGlobalId>,
+    writes: &mut HashSet<crate::ir::GpuGlobalId>,
+) {
+    match expr {
+        GpuExpr::Global(gid) => {
+            reads.insert(*gid);
+        }
+        GpuExpr::Call { func: callee, args } => {
+            for (i, a) in args.iter().enumerate() {
+                // Arguments passed to `@storage` parameters are checked via callee param aliasing.
+                if module.storage_param_space(*callee, i as u32).is_none() {
+                    collect_direct_global_expr(module, a, visited, reads, writes);
+                }
+            }
+            collect_direct_global_access(module, *callee, visited, reads, writes);
+        }
+        GpuExpr::VectorCompose { args, .. }
+        | GpuExpr::ArrayCompose { args, .. }
+        | GpuExpr::StructCompose { args, .. }
+        | GpuExpr::Math { args, .. }
+        | GpuExpr::Sample { args, .. } => {
+            for a in args {
+                collect_direct_global_expr(module, a, visited, reads, writes);
+            }
+        }
+        GpuExpr::Load { coord, level, .. } => {
+            collect_direct_global_expr(module, coord, visited, reads, writes);
+            collect_direct_global_expr(module, level, visited, reads, writes);
+        }
+        GpuExpr::IfElse {
+            cond,
+            then_body,
+            then_value,
+            else_body,
+            else_value,
+            ..
+        } => {
+            collect_direct_global_expr(module, cond, visited, reads, writes);
+            collect_direct_global_stmts(module, then_body, visited, reads, writes);
+            collect_direct_global_expr(module, then_value, visited, reads, writes);
+            collect_direct_global_stmts(module, else_body, visited, reads, writes);
+            collect_direct_global_expr(module, else_value, visited, reads, writes);
+        }
+        GpuExpr::MatrixCompose { columns, .. } => {
+            for c in columns {
+                collect_direct_global_expr(module, c, visited, reads, writes);
+            }
+        }
+        GpuExpr::Field { base, .. }
+        | GpuExpr::Swizzle { base, .. }
+        | GpuExpr::Unary { expr: base, .. }
+        | GpuExpr::Cast { expr: base, .. } => {
+            collect_direct_global_expr(module, base, visited, reads, writes);
+        }
+        GpuExpr::Index { base, index } => {
+            collect_direct_global_expr(module, base, visited, reads, writes);
+            collect_direct_global_expr(module, index, visited, reads, writes);
+        }
+        GpuExpr::Binary { lhs, rhs, .. } => {
+            collect_direct_global_expr(module, lhs, visited, reads, writes);
+            collect_direct_global_expr(module, rhs, visited, reads, writes);
+        }
+        GpuExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_direct_global_expr(module, cond, visited, reads, writes);
+            collect_direct_global_expr(module, then_val, visited, reads, writes);
+            collect_direct_global_expr(module, else_val, visited, reads, writes);
+        }
+        GpuExpr::Literal(_)
+        | GpuExpr::Param(_)
+        | GpuExpr::Local(_)
+        | GpuExpr::Const(_)
+        | GpuExpr::Barrier(_) => {}
+    }
+}
+
 fn validate_expr(
     module: &GpuModule,
+    fid: GpuFuncId,
     func: &GpuFunction,
     expr: &GpuExpr,
     stage_mask: u8,
@@ -723,8 +1108,9 @@ fn validate_expr(
                     format!("cannot call `@gpu` entry point `{}` as a helper", target.name),
                 ));
             }
+            validate_storage_call_args(module, fid, func, *callee, target, args)?;
             for a in args {
-                validate_expr(module, func, a, stage_mask)?;
+                validate_expr(module, fid, func, a, stage_mask)?;
             }
         }
         GpuExpr::Swizzle { base, components } => {
@@ -742,7 +1128,7 @@ fn validate_expr(
                     "swizzle component index out of range (0..=3)",
                 ));
             }
-            validate_expr(module, func, base, stage_mask)?;
+            validate_expr(module, fid, func, base, stage_mask)?;
         }
         GpuExpr::Math { func: math_fn, args } => {
             if matches!(
@@ -760,14 +1146,14 @@ fn validate_expr(
                 }
             }
             for a in args {
-                validate_expr(module, func, a, stage_mask)?;
+                validate_expr(module, fid, func, a, stage_mask)?;
             }
         }
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
         | GpuExpr::StructCompose { args, .. } => {
             for a in args {
-                validate_expr(module, func, a, stage_mask)?;
+                validate_expr(module, fid, func, a, stage_mask)?;
             }
         }
         GpuExpr::Sample { texture, sampler, mode, args } => {
@@ -807,47 +1193,47 @@ fn validate_expr(
                 return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
                     "depth comparison requires a depth texture and comparison sampler; color sampling requires a regular sampler"));
             }
-            for a in args { validate_expr(module, func, a, stage_mask)?; }
+            for a in args { validate_expr(module, fid, func, a, stage_mask)?; }
         }
         GpuExpr::Load { texture, coord, level } => {
             if !matches!(resource_handle_type(module, func, texture)?, GpuType::Texture(GpuTextureKind::Float2d | GpuTextureKind::Depth2d)) {
                 return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
                     "texture load requires a 2D texture handle"));
             }
-            validate_expr(module, func, coord, stage_mask)?;
-            validate_expr(module, func, level, stage_mask)?;
+            validate_expr(module, fid, func, coord, stage_mask)?;
+            validate_expr(module, fid, func, level, stage_mask)?;
         }
         GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
-            validate_expr(module, func, cond, stage_mask)?;
-            validate_stmts(module, func, then_body, stage_mask)?;
-            validate_expr(module, func, then_value, stage_mask)?;
-            validate_stmts(module, func, else_body, stage_mask)?;
-            validate_expr(module, func, else_value, stage_mask)?;
+            validate_expr(module, fid, func, cond, stage_mask)?;
+            validate_stmts(module, fid, func, then_body, stage_mask)?;
+            validate_expr(module, fid, func, then_value, stage_mask)?;
+            validate_stmts(module, fid, func, else_body, stage_mask)?;
+            validate_expr(module, fid, func, else_value, stage_mask)?;
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
-                validate_expr(module, func, c, stage_mask)?;
+                validate_expr(module, fid, func, c, stage_mask)?;
             }
         }
         GpuExpr::Field { base, .. }
         | GpuExpr::Unary { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => validate_expr(module, func, base, stage_mask)?,
+        | GpuExpr::Cast { expr: base, .. } => validate_expr(module, fid, func, base, stage_mask)?,
         GpuExpr::Index { base, index } => {
-            validate_expr(module, func, base, stage_mask)?;
-            validate_expr(module, func, index, stage_mask)?;
+            validate_expr(module, fid, func, base, stage_mask)?;
+            validate_expr(module, fid, func, index, stage_mask)?;
         }
         GpuExpr::Binary { lhs, rhs, .. } => {
-            validate_expr(module, func, lhs, stage_mask)?;
-            validate_expr(module, func, rhs, stage_mask)?;
+            validate_expr(module, fid, func, lhs, stage_mask)?;
+            validate_expr(module, fid, func, rhs, stage_mask)?;
         }
         GpuExpr::Select {
             cond,
             then_val,
             else_val,
         } => {
-            validate_expr(module, func, cond, stage_mask)?;
-            validate_expr(module, func, then_val, stage_mask)?;
-            validate_expr(module, func, else_val, stage_mask)?;
+            validate_expr(module, fid, func, cond, stage_mask)?;
+            validate_expr(module, fid, func, then_val, stage_mask)?;
+            validate_expr(module, fid, func, else_val, stage_mask)?;
         }
         GpuExpr::Barrier(_) => {
             return Err(GpuError::with_context(
@@ -1036,7 +1422,7 @@ fn dfs_cycle(module: &GpuModule, fid: GpuFuncId, state: &mut [u8]) -> Result<(),
 fn collect_stage_locations(
     module: &GpuModule,
     items: &[(&GpuType, Option<GpuIoBinding>)],
-) -> Result<BTreeMap<u32, GpuType>, GpuError> {
+) -> Result<BTreeMap<u32, (GpuType, bool)>, GpuError> {
     let mut map = BTreeMap::new();
     for (ty, binding) in items {
         match (ty, binding) {
@@ -1048,13 +1434,22 @@ fn collect_stage_locations(
                     )
                 })?;
                 for f in &s.fields {
-                    if let Some(GpuIoBinding::Location(loc)) = f.binding {
-                        map.insert(loc, f.ty.clone());
+                    match f.binding {
+                        Some(GpuIoBinding::Location(loc)) => {
+                            map.insert(loc, (f.ty.clone(), false));
+                        }
+                        Some(GpuIoBinding::FlatLocation(loc)) => {
+                            map.insert(loc, (f.ty.clone(), true));
+                        }
+                        _ => {}
                     }
                 }
             }
             (_, Some(GpuIoBinding::Location(loc))) => {
-                map.insert(*loc, (*ty).clone());
+                map.insert(*loc, ((*ty).clone(), false));
+            }
+            (_, Some(GpuIoBinding::FlatLocation(loc))) => {
+                map.insert(*loc, ((*ty).clone(), true));
             }
             _ => {}
         }
@@ -1062,8 +1457,8 @@ fn collect_stage_locations(
     Ok(map)
 }
 
-/// Statically verify that a vertex shader's output `@location(n)` types match
-/// a fragment shader's input `@location(n)` types exactly.
+/// Statically verify that a vertex shader's output `@location(n)` types and interpolation
+/// qualifiers match a fragment shader's input `@location(n)` declarations exactly.
 pub fn validate_stage_link(
     module: &GpuModule,
     vert_id: GpuFuncId,
@@ -1101,7 +1496,7 @@ pub fn validate_stage_link(
     let frag_ins = collect_stage_locations(module, &frag_in_items)
         .map_err(|e| if e.span.is_some() { e } else { e.with_span(module.func_span(frag_id)) })?;
 
-    for (loc, frag_ty) in &frag_ins {
+    for (loc, (frag_ty, frag_flat)) in &frag_ins {
         match vert_outs.get(loc) {
             None => {
                 return Err(GpuError::with_context(
@@ -1113,12 +1508,24 @@ pub fn validate_stage_link(
                 )
                 .with_span(module.func_span(frag_id)));
             }
-            Some(vert_ty) if vert_ty != frag_ty => {
+            Some((vert_ty, _)) if vert_ty != frag_ty => {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
                     format!("{} -> {}", vert.name, frag.name),
                     format!(
                         "stage type mismatch at `@location({loc})`: vertex outputs {vert_ty:?}, fragment expects {frag_ty:?}"
+                    ),
+                )
+                .with_span(module.func_span(frag_id)));
+            }
+            Some((_, vert_flat)) if vert_flat != frag_flat => {
+                let v_mode = if *vert_flat { "flat" } else { "perspective" };
+                let f_mode = if *frag_flat { "flat" } else { "perspective" };
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    format!("{} -> {}", vert.name, frag.name),
+                    format!(
+                        "stage interpolation mismatch at `@location({loc})`: vertex outputs {v_mode}, fragment expects {f_mode}"
                     ),
                 )
                 .with_span(module.func_span(frag_id)));

@@ -1,13 +1,16 @@
-//! Static control-flow uniformity analysis for compute barriers (`E_GPU_DIVERGENT_BARRIER`).
+//! Static control-flow uniformity analysis for compute barriers (`E_GPU_DIVERGENT_BARRIER`)
+//! and fragment derivatives / implicit-LOD texture samples (`E_GPU_DIVERGENT_DERIVATIVE`).
 //!
-//! Enforces WebGPU/WGSL uniformity rules across `@gpu(compute)` entry points and
-//! any pure/compute helpers they call:
-//! - Uniform sources: literals, constants, `@uniform` globals, `WorkgroupId`, `NumWorkgroups`.
+//! Enforces WebGPU/WGSL uniformity rules across `@gpu(compute)` and `@gpu(fragment)` entry
+//! points and any helpers they call:
+//! - Compute barrier uniform sources: literals, constants, `@uniform` globals, `WorkgroupId`,
+//!   `NumWorkgroups`.
 //! - Non-uniform sources: `LocalInvocationId`, `LocalInvocationIndex`, `GlobalInvocationId`,
+//!   fragment inputs (`@location`, `@interpolate(flat)`, `@builtin(position)`/`front_facing`),
 //!   `@storage` loads, `@workgroup_var` loads, texture reads, and locals assigned inside
 //!   non-uniform control flow or from non-uniform expressions.
-//! - Divergent `return`, `break`, or `continue` taints subsequent control flow within the
-//!   enclosing function or loop; loops iterate to a monotone fixed point.
+//! - Divergent `return`, `discard`, `break`, or `continue` taints subsequent control flow
+//!   within the enclosing function or loop; loops iterate to a monotone fixed point.
 //! - Helper functions are summarized bottom-up over the validated DAG call graph.
 
 use std::collections::{HashMap, HashSet};
@@ -15,8 +18,18 @@ use std::collections::{HashMap, HashSet};
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
     GpuAddressSpace, GpuBarrier, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuIoBinding,
-    GpuModule, GpuPlaceRoot, GpuSpan, GpuStage, GpuStmt, GpuType,
+    GpuMathFn, GpuModule, GpuPlaceRoot, GpuSampleMode, GpuSpan, GpuStage, GpuStmt, GpuType,
 };
+
+const DERIV_HINT: &str = "hint: compute derivatives in uniform control flow before branching";
+const SAMPLE_HINT: &str =
+    "hint: use explicit-LOD sample_level or sample_grad inside non-uniform control flow";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UniformityMode {
+    Barrier,
+    Derivative,
+}
 
 /// Parameter dependency set: `non_uniform` or membership in `params` tracks what drives
 /// a value or barrier condition.
@@ -69,6 +82,13 @@ struct FnSummary {
     barrier_cond: Dep,
     /// Source span of the first barrier inside this callee, if recorded.
     barrier_span: Option<GpuSpan>,
+    contains_deriv: bool,
+    /// Condition under which a derivative or implicit-LOD sample executes.
+    deriv_cond: Dep,
+    /// Source span of the first derivative/sample inside this callee, if recorded.
+    deriv_span: Option<GpuSpan>,
+    deriv_label: Option<String>,
+    deriv_hint: &'static str,
     /// Dependency of the return value (if non-unit).
     ret_dep: Dep,
     /// Per-mutable-parameter dependency written into `*param`.
@@ -132,34 +152,82 @@ pub fn validate_barrier_uniformity(module: &GpuModule) -> Result<(), GpuError> {
     let mut summaries: HashMap<GpuFuncId, FnSummary> = HashMap::new();
     for fid in order {
         let func = &module.functions[fid.0 as usize];
-        let summary = analyze_helper(module, func, &summaries)?;
+        let summary = analyze_helper(module, fid, func, &summaries, UniformityMode::Barrier)?;
         summaries.insert(fid, summary);
     }
 
-    for func in &module.functions {
+    for (idx, func) in module.functions.iter().enumerate() {
         if func.stage != Some(GpuStage::Compute) {
             continue;
         }
+        let fid = GpuFuncId(idx as u32);
         let mut param_deps = Vec::with_capacity(func.params.len());
         for p in &func.params {
             let uniform = match p.binding {
                 Some(GpuIoBinding::Builtin(b)) => is_uniform_builtin(b),
-                Some(GpuIoBinding::Location(_)) => false,
+                Some(GpuIoBinding::Location(_) | GpuIoBinding::FlatLocation(_)) => false,
                 None => !struct_has_non_uniform_builtin(module, &p.ty),
             };
             param_deps.push(if uniform { Dep::uniform() } else { Dep::non_uniform() });
         }
-        let mut analyzer = Analyzer {
+        let mut analyzer = Analyzer::new(
             module,
+            fid,
             func,
-            summaries: &summaries,
+            &summaries,
             param_deps,
-            is_entry: true,
-            barrier_cond: Dep::uniform(),
-            barrier_span: None,
-            mut_param_writes: HashMap::new(),
-            ret_dep: Dep::uniform(),
-        };
+            true,
+            UniformityMode::Barrier,
+        );
+        let mut state = FlowState::new(Dep::uniform());
+        analyzer.check_stmts(&func.body, &mut state)?;
+    }
+    Ok(())
+}
+
+/// Statically verify before Naga lowering that every `dpdx`, `dpdy`, `fwidth`, and
+/// implicit-LOD `sample` reachable from any `@gpu(fragment)` entry point executes in
+/// uniform control flow.
+///
+/// Returns `GpuErrorKind::DivergentDerivative` (`E_GPU_DIVERGENT_DERIVATIVE`) on violation.
+pub fn validate_derivative_uniformity(module: &GpuModule) -> Result<(), GpuError> {
+    let mut visited = vec![false; module.functions.len()];
+    let mut order = Vec::with_capacity(module.functions.len());
+    for i in 0..module.functions.len() {
+        if module.functions[i].stage == Some(GpuStage::Fragment) {
+            let mut callees = Vec::new();
+            collect_callees_stmts(&module.functions[i].body, &mut callees);
+            for callee in callees {
+                if module.functions.get(callee.0 as usize).is_some_and(|f| f.stage.is_none()) {
+                    topo_order(module, callee, &mut visited, &mut order);
+                }
+            }
+        }
+    }
+
+    let mut summaries: HashMap<GpuFuncId, FnSummary> = HashMap::new();
+    for fid in order {
+        let func = &module.functions[fid.0 as usize];
+        let summary = analyze_helper(module, fid, func, &summaries, UniformityMode::Derivative)?;
+        summaries.insert(fid, summary);
+    }
+
+    for (idx, func) in module.functions.iter().enumerate() {
+        if func.stage != Some(GpuStage::Fragment) {
+            continue;
+        }
+        let fid = GpuFuncId(idx as u32);
+        // All fragment stage inputs vary across pixels/primitives in a 2x2 quad.
+        let param_deps = vec![Dep::non_uniform(); func.params.len()];
+        let mut analyzer = Analyzer::new(
+            module,
+            fid,
+            func,
+            &summaries,
+            param_deps,
+            true,
+            UniformityMode::Derivative,
+        );
         let mut state = FlowState::new(Dep::uniform());
         analyzer.check_stmts(&func.body, &mut state)?;
     }
@@ -179,12 +247,18 @@ fn struct_has_non_uniform_builtin(module: &GpuModule, ty: &GpuType) -> bool {
     };
     def.fields.iter().any(|f| match f.binding {
         Some(GpuIoBinding::Builtin(b)) => !is_uniform_builtin(b),
-        Some(GpuIoBinding::Location(_)) => true,
+        Some(GpuIoBinding::Location(_) | GpuIoBinding::FlatLocation(_)) => true,
         None => false,
     })
 }
 
-fn field_builtin_dep(module: &GpuModule, base: &GpuExpr, field_index: u32, func: &GpuFunction) -> Option<Dep> {
+fn field_builtin_dep(
+    module: &GpuModule,
+    base: &GpuExpr,
+    field_index: u32,
+    func: &GpuFunction,
+    mode: UniformityMode,
+) -> Option<Dep> {
     let GpuExpr::Param(pidx) = base else {
         return None;
     };
@@ -199,43 +273,60 @@ fn field_builtin_dep(module: &GpuModule, base: &GpuExpr, field_index: u32, func:
     let field = def.fields.get(field_index as usize)?;
     match field.binding {
         Some(GpuIoBinding::Builtin(b)) => {
-            Some(if is_uniform_builtin(b) { Dep::uniform() } else { Dep::non_uniform() })
+            let uniform = mode == UniformityMode::Barrier && is_uniform_builtin(b);
+            Some(if uniform { Dep::uniform() } else { Dep::non_uniform() })
         }
-        Some(GpuIoBinding::Location(_)) => Some(Dep::non_uniform()),
+        Some(GpuIoBinding::Location(_) | GpuIoBinding::FlatLocation(_)) => Some(Dep::non_uniform()),
         None => None,
     }
 }
 
 fn analyze_helper(
     module: &GpuModule,
+    fid: GpuFuncId,
     func: &GpuFunction,
     summaries: &HashMap<GpuFuncId, FnSummary>,
+    mode: UniformityMode,
 ) -> Result<FnSummary, GpuError> {
-    let param_deps = (0..func.params.len()).map(|i| Dep::param(i as u32)).collect();
-    let mut analyzer = Analyzer {
-        module,
-        func,
-        summaries,
-        param_deps,
-        is_entry: false,
-        barrier_cond: Dep::uniform(),
-        barrier_span: None,
-        mut_param_writes: HashMap::new(),
-        ret_dep: Dep::uniform(),
-    };
+    let param_deps = (0..func.params.len())
+        .map(|i| {
+            if module.storage_param_space(fid, i as u32).is_some() {
+                Dep::non_uniform()
+            } else {
+                Dep::param(i as u32)
+            }
+        })
+        .collect();
+    let mut analyzer = Analyzer::new(module, fid, func, summaries, param_deps, false, mode);
     let mut state = FlowState::new(Dep::uniform());
     let contains_barrier = analyzer.check_stmts(&func.body, &mut state)?;
-    if contains_barrier && analyzer.barrier_cond.non_uniform {
+    if mode == UniformityMode::Barrier && contains_barrier && analyzer.barrier_cond.non_uniform {
         return Err(divergent_barrier_error(
             &func.name,
             "barrier inside helper depends on non-uniform control flow or data",
             analyzer.barrier_span,
         ));
     }
+    if mode == UniformityMode::Derivative && analyzer.contains_deriv && analyzer.deriv_cond.non_uniform {
+        let label = analyzer.deriv_label.as_deref().unwrap_or("derivative");
+        return Err(divergent_derivative_error(
+            &func.name,
+            &format!(
+                "{label} inside helper depends on non-uniform control flow or data; {}",
+                analyzer.deriv_hint
+            ),
+            analyzer.deriv_span.or_else(|| module.func_span(fid)),
+        ));
+    }
     Ok(FnSummary {
         contains_barrier,
         barrier_cond: analyzer.barrier_cond,
         barrier_span: analyzer.barrier_span,
+        contains_deriv: analyzer.contains_deriv,
+        deriv_cond: analyzer.deriv_cond,
+        deriv_span: analyzer.deriv_span,
+        deriv_label: analyzer.deriv_label,
+        deriv_hint: analyzer.deriv_hint,
         ret_dep: analyzer.ret_dep,
         mut_param_writes: analyzer.mut_param_writes,
     })
@@ -243,6 +334,10 @@ fn analyze_helper(
 
 fn divergent_barrier_error(func_name: &str, detail: &str, span: Option<GpuSpan>) -> GpuError {
     GpuError::with_context(GpuErrorKind::DivergentBarrier, func_name, detail).with_span(span)
+}
+
+fn divergent_derivative_error(func_name: &str, detail: &str, span: Option<GpuSpan>) -> GpuError {
+    GpuError::with_context(GpuErrorKind::DivergentDerivative, func_name, detail).with_span(span)
 }
 
 fn barrier_label(b: GpuBarrier) -> &'static str {
@@ -255,23 +350,62 @@ fn barrier_label(b: GpuBarrier) -> &'static str {
 
 struct Analyzer<'a> {
     module: &'a GpuModule,
+    fid: GpuFuncId,
     func: &'a GpuFunction,
     summaries: &'a HashMap<GpuFuncId, FnSummary>,
     param_deps: Vec<Dep>,
     is_entry: bool,
+    mode: UniformityMode,
     barrier_cond: Dep,
     barrier_span: Option<GpuSpan>,
+    contains_deriv: bool,
+    deriv_cond: Dep,
+    deriv_span: Option<GpuSpan>,
+    deriv_label: Option<String>,
+    deriv_hint: &'static str,
     mut_param_writes: HashMap<u32, Dep>,
     ret_dep: Dep,
 }
 
 impl<'a> Analyzer<'a> {
+    fn new(
+        module: &'a GpuModule,
+        fid: GpuFuncId,
+        func: &'a GpuFunction,
+        summaries: &'a HashMap<GpuFuncId, FnSummary>,
+        param_deps: Vec<Dep>,
+        is_entry: bool,
+        mode: UniformityMode,
+    ) -> Self {
+        Self {
+            module,
+            fid,
+            func,
+            summaries,
+            param_deps,
+            is_entry,
+            mode,
+            barrier_cond: Dep::uniform(),
+            barrier_span: None,
+            contains_deriv: false,
+            deriv_cond: Dep::uniform(),
+            deriv_span: None,
+            deriv_label: None,
+            deriv_hint: DERIV_HINT,
+            mut_param_writes: HashMap::new(),
+            ret_dep: Dep::uniform(),
+        }
+    }
+
     fn check_barrier(
         &mut self,
         state: &FlowState,
         label: &str,
         span: Option<GpuSpan>,
     ) -> Result<(), GpuError> {
+        if self.mode != UniformityMode::Barrier {
+            return Ok(());
+        }
         if self.is_entry && !state.cf.is_uniform() {
             return Err(divergent_barrier_error(
                 &self.func.name,
@@ -290,6 +424,42 @@ impl<'a> Analyzer<'a> {
             self.barrier_span = span;
         }
         self.barrier_cond.merge_from(&state.cf);
+        Ok(())
+    }
+
+    fn check_derivative(
+        &mut self,
+        state: &FlowState,
+        label: &str,
+        hint: &'static str,
+        span: Option<GpuSpan>,
+    ) -> Result<(), GpuError> {
+        if self.mode != UniformityMode::Derivative {
+            return Ok(());
+        }
+        if self.is_entry && !state.cf.is_uniform() {
+            return Err(divergent_derivative_error(
+                &self.func.name,
+                &format!("{label} must execute in uniform control flow; {hint}"),
+                span,
+            ));
+        }
+        if !self.is_entry && state.cf.non_uniform {
+            return Err(divergent_derivative_error(
+                &self.func.name,
+                &format!("{label} inside helper executes in non-uniform control flow; {hint}"),
+                span,
+            ));
+        }
+        self.contains_deriv = true;
+        if self.deriv_span.is_none() {
+            self.deriv_span = span;
+        }
+        if self.deriv_label.is_none() {
+            self.deriv_label = Some(label.to_string());
+            self.deriv_hint = hint;
+        }
+        self.deriv_cond.merge_from(&state.cf);
         Ok(())
     }
 
@@ -529,7 +699,7 @@ impl<'a> Analyzer<'a> {
                 Ok((if uniform { Dep::uniform() } else { Dep::non_uniform() }, false))
             }
             GpuExpr::Field { base, index } => {
-                if let Some(dep) = field_builtin_dep(self.module, base, *index, self.func) {
+                if let Some(dep) = field_builtin_dep(self.module, base, *index, self.func, self.mode) {
                     return Ok((dep, false));
                 }
                 self.eval_expr(base, state)
@@ -563,8 +733,14 @@ impl<'a> Analyzer<'a> {
             }
             GpuExpr::VectorCompose { args, .. }
             | GpuExpr::ArrayCompose { args, .. }
-            | GpuExpr::StructCompose { args, .. }
-            | GpuExpr::Math { args, .. } => self.eval_list(args, state),
+            | GpuExpr::StructCompose { args, .. } => self.eval_list(args, state),
+            GpuExpr::Math { func: math_fn, args } => {
+                if matches!(math_fn, GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth) {
+                    let span = self.module.func_span(self.fid);
+                    self.check_derivative(state, &format!("{math_fn:?}"), DERIV_HINT, span)?;
+                }
+                self.eval_list(args, state)
+            }
             GpuExpr::MatrixCompose { columns, .. } => self.eval_list(columns, state),
             GpuExpr::IfElse {
                 cond,
@@ -596,7 +772,11 @@ impl<'a> Analyzer<'a> {
                 merge_branch_states(state, &d, &ts, &es);
                 Ok((d, b))
             }
-            GpuExpr::Sample { args, .. } => {
+            GpuExpr::Sample { mode, args, .. } => {
+                if *mode == GpuSampleMode::Auto {
+                    let span = self.module.func_span(self.fid);
+                    self.check_derivative(state, "implicit-LOD sample", SAMPLE_HINT, span)?;
+                }
                 let (_, b) = self.eval_list(args, state)?;
                 Ok((Dep::non_uniform(), b))
             }
@@ -633,7 +813,27 @@ impl<'a> Analyzer<'a> {
                         &format!("call to `{callee_name}` (contains barrier)"),
                         summary.barrier_span,
                     )?;
-                    saw_barrier = true;
+                    saw_barrier = self.mode == UniformityMode::Barrier;
+                }
+                if self.mode == UniformityMode::Derivative && summary.contains_deriv {
+                    let mut cond = state.cf.clone();
+                    if summary.deriv_cond.non_uniform {
+                        cond.non_uniform = true;
+                    }
+                    for &pidx in &summary.deriv_cond.params {
+                        if let Some(ad) = arg_deps.get(pidx as usize) {
+                            cond.merge_from(ad);
+                        }
+                    }
+                    let temp_state = FlowState::new(cond);
+                    let callee_name = &self.module.functions[callee.0 as usize].name;
+                    let label = summary.deriv_label.as_deref().unwrap_or("derivative");
+                    self.check_derivative(
+                        &temp_state,
+                        &format!("call to `{callee_name}` ({label})"),
+                        summary.deriv_hint,
+                        self.module.func_span(self.fid).or(summary.deriv_span),
+                    )?;
                 }
                 for (&mut_pidx, write_dep) in &summary.mut_param_writes {
                     let mut combined = state.cf.clone();
