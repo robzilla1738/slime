@@ -1,0 +1,11 @@
+[package]
+name = "wal_frame"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+path = "src/lib.slime"
+
+[dependencies]
+crc_hash = { path = "../crc_hash", capabilities = [] }
+varint_wire = { path = "../varint_wire", capabilities = [] }

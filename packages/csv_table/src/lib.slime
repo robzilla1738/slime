@@ -1,0 +1,96 @@
+//! Zero-copy RFC 4180 CSV field and row scanner returning `[u8]` / `str` views.
+use crc_hash.fnv1a64
+
+@copy
+pub struct CsvCursor {
+    pub pos: usize,
+    pub row_done: bool,
+}
+
+@no_alloc
+pub fn pick_header(use_first: bool, a: str, b: str) -> str from a, b {
+    if use_first { a } else { b }
+}
+
+@no_alloc
+pub fn next_field(line: [u8], cur: CsvCursor) -> Option<([u8], CsvCursor)> {
+    if cur.row_done || cur.pos > line.len() {
+        return None
+    }
+    let mut end = line.len()
+    if end > 0usize && line[end - 1usize] == 13u8 {
+        end -= 1usize
+    }
+    if cur.pos == end {
+        return Some((line[end..end], CsvCursor { pos: end, row_done: true }))
+    }
+    let mut i = cur.pos
+    let mut in_quotes = false
+    if line[i] == 34u8 {
+        in_quotes = true
+        i += 1usize
+    }
+    while i < end {
+        let b = line[i]
+        if in_quotes {
+            if b == 34u8 {
+                if i + 1usize < end && line[i + 1usize] == 34u8 {
+                    i += 2usize
+                } else {
+                    in_quotes = false
+                    i += 1usize
+                }
+            } else {
+                i += 1usize
+            }
+        } else {
+            if b == 44u8 {
+                let next_c = CsvCursor { pos: i + 1usize, row_done: false }
+                return Some((line[cur.pos..i], next_c))
+            }
+            if b == 10u8 {
+                let next_c = CsvCursor { pos: i + 1usize, row_done: true }
+                return Some((line[cur.pos..i], next_c))
+            }
+            i += 1usize
+        }
+    }
+    Some((line[cur.pos..end], CsvCursor { pos: end, row_done: true }))
+}
+
+@no_alloc
+pub fn field_hash(field: [u8]) -> u64 {
+    fnv1a64(field)
+}
+
+@no_alloc
+pub fn count_fields(line: [u8]) -> usize {
+    let mut cur = CsvCursor { pos: 0usize, row_done: false }
+    let mut n = 0usize
+    while !cur.row_done {
+        match next_field(line, cur) {
+            Some((_, next_c)) => {
+                n += 1usize
+                cur = next_c
+            },
+            None => { return n },
+        }
+    }
+    n
+}
+
+test "csv splits quoted and unquoted fields as zero-copy views" {
+    // "a,\"b,c\",d"
+    let row = [97u8, 44u8, 34u8, 98u8, 44u8, 99u8, 34u8, 44u8, 100u8]
+    assert count_fields(row) == 3usize
+    let Some((f0, c1)) = next_field(row, CsvCursor { pos: 0usize, row_done: false }) else { assert false; return }
+    assert f0.len() == 1usize && f0[0] == 97u8
+    let Some((f1, c2)) = next_field(row, c1) else { assert false; return }
+    assert f1.len() == 5usize && field_hash(f1) != field_hash(f0)
+    let Some((f2, c3)) = next_field(row, c2) else { assert false; return }
+    assert f2.len() == 1usize && f2[0] == 100u8 && c3.row_done
+}
+
+test "pick_header returns borrowed str view" {
+    assert pick_header(true, "id", "name").len() == 2usize
+}

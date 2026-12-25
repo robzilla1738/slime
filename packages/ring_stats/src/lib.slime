@@ -1,0 +1,94 @@
+//! Pure `@no_alloc` fixed-capacity ring accumulator and Welford streaming stats.
+
+@copy
+pub struct Welford {
+    pub count: u64,
+    pub mean: f64,
+    pub m2: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+}
+
+impl Welford {
+    @no_alloc
+    pub fn new() -> Welford {
+        Welford { count: 0u64, mean: 0.0f64, m2: 0.0f64, min_val: 0.0f64, max_val: 0.0f64 }
+    }
+
+    @no_alloc
+    pub fn push(mut self, x: f64) {
+        self.count += 1u64
+        if self.count == 1u64 {
+            self.min_val = x
+            self.max_val = x
+        } else {
+            if x < self.min_val { self.min_val = x }
+            if x > self.max_val { self.max_val = x }
+        }
+        let delta = x - self.mean
+        self.mean = self.mean + delta / self.count.to_f64()
+        let delta2 = x - self.mean
+        self.m2 = self.m2 + delta * delta2
+    }
+
+    @no_alloc
+    pub fn variance(self) -> f64 {
+        if self.count < 2u64 { 0.0f64 } else { self.m2 / (self.count - 1u64).to_f64() }
+    }
+}
+
+@copy
+pub struct RingAccum16 {
+    pub buf: [f64; 16],
+    pub head: usize,
+    pub len: usize,
+    pub sum: f64,
+}
+
+impl RingAccum16 {
+    @no_alloc
+    pub fn new() -> RingAccum16 {
+        RingAccum16 { buf: [0.0f64; 16], head: 0usize, len: 0usize, sum: 0.0f64 }
+    }
+
+    @no_alloc
+    pub fn push(mut self, x: f64) {
+        if self.len == 16usize {
+            self.sum = self.sum - self.buf[self.head]
+        } else {
+            self.len += 1usize
+        }
+        self.buf[self.head] = x
+        self.sum = self.sum + x
+        self.head = (self.head + 1usize) & 15usize
+    }
+
+    @no_alloc
+    pub fn mean(self) -> f64 {
+        if self.len == 0usize { 0.0f64 } else { self.sum / self.len.to_f64() }
+    }
+}
+
+test "welford mean and variance match textbook values" {
+    let mut w = Welford.new()
+    w.push(2.0f64)
+    w.push(4.0f64)
+    w.push(4.0f64)
+    w.push(4.0f64)
+    w.push(5.0f64)
+    w.push(5.0f64)
+    w.push(7.0f64)
+    w.push(9.0f64)
+    assert w.count == 8u64
+    assert abs(w.mean - 5.0f64) < 0.0001f64
+    assert abs(w.variance() - (32.0f64 / 7.0f64)) < 0.0001f64
+    assert w.min_val == 2.0f64 && w.max_val == 9.0f64
+}
+
+test "ring accumulator evicts oldest past 16" {
+    let mut r = RingAccum16.new()
+    for _ in 0u32..16u32 { r.push(1.0f64) }
+    r.push(17.0f64)
+    assert r.len == 16usize
+    assert abs(r.mean() - 2.0f64) < 0.0001f64
+}

@@ -1,0 +1,98 @@
+//! Zero-copy URI / POSIX path splitter, query lookup, and traversal validator.
+
+@no_alloc
+pub fn split_path_query(target: [u8]) -> ([u8], [u8]) {
+    for i in 0usize..target.len() {
+        if target[i] == 63u8 {
+            return (target[0usize..i], target[i + 1usize..target.len()])
+        }
+    }
+    (target, target[target.len()..target.len()])
+}
+
+@no_alloc
+pub fn basename(path: [u8]) -> [u8] {
+    let mut i = path.len()
+    while i > 0usize {
+        if path[i - 1usize] == 47u8 {
+            return path[i..path.len()]
+        }
+        i -= 1usize
+    }
+    path
+}
+
+@no_alloc
+pub fn dirname(path: [u8]) -> [u8] {
+    let mut i = path.len()
+    while i > 0usize {
+        if path[i - 1usize] == 47u8 {
+            if i == 1usize {
+                return path[0usize..1usize]
+            }
+            return path[0usize..i - 1usize]
+        }
+        i -= 1usize
+    }
+    path[0usize..0usize]
+}
+
+@no_alloc
+pub fn is_safe_relative_path(path: [u8]) -> bool {
+    if path.len() == 0usize || path[0] == 47u8 {
+        return false
+    }
+    let mut seg_start = 0usize
+    for i in 0usize..path.len() + 1usize {
+        if i == path.len() || path[i] == 47u8 {
+            let seg_len = i - seg_start
+            if seg_len == 2usize && path[seg_start] == 46u8 && path[seg_start + 1usize] == 46u8 {
+                return false
+            }
+            seg_start = i + 1usize
+        }
+    }
+    true
+}
+
+@no_alloc
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0usize..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@no_alloc
+pub fn query_param(query: [u8], key: [u8]) -> Option<[u8]> from query {
+    let mut start = 0usize
+    for i in 0usize..query.len() + 1usize {
+        if i == query.len() || query[i] == 38u8 {
+            let pair = query[start..i]
+            for j in 0usize..pair.len() {
+                if pair[j] == 61u8 {
+                    if bytes_eq(pair[0usize..j], key) {
+                        return Some(pair[j + 1usize..pair.len()])
+                    }
+                    break
+                }
+            }
+            start = i + 1usize
+        }
+    }
+    None
+}
+
+test "uri_path splits path/query, finds param, rejects traversal" {
+    // "/a/b?k=9&x=1"
+    let t = [47u8, 97u8, 47u8, 98u8, 63u8, 107u8, 61u8, 57u8, 38u8, 120u8, 61u8, 49u8]
+    let (p, q) = split_path_query(t)
+    assert basename(p).len() == 1usize && basename(p)[0] == 98u8
+    assert dirname(p).len() == 2usize && dirname(p)[1] == 97u8
+    let Some(v) = query_param(q, [107u8]) else { assert false; return }
+    assert v.len() == 1usize && v[0] == 57u8
+    assert is_safe_relative_path([97u8, 47u8, 98u8])
+    assert !is_safe_relative_path([46u8, 46u8, 47u8, 97u8])
+    assert !is_safe_relative_path([47u8, 97u8])
+}

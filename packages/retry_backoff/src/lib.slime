@@ -1,0 +1,91 @@
+//! Pure `@copy` deterministic exponential backoff and circuit breaker.
+
+@copy
+pub enum BreakerState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+@copy
+pub struct CircuitBreaker {
+    pub state: BreakerState,
+    pub failure_threshold: u32,
+    pub cooldown_ms: u64,
+    pub failures: u32,
+    pub opened_at_ms: u64,
+}
+
+impl CircuitBreaker {
+    @no_alloc
+    pub fn new(failure_threshold: u32, cooldown_ms: u64) -> CircuitBreaker {
+        CircuitBreaker {
+            state: .Closed,
+            failure_threshold: if failure_threshold == 0u32 { 1u32 } else { failure_threshold },
+            cooldown_ms,
+            failures: 0u32,
+            opened_at_ms: 0u64,
+        }
+    }
+
+    @no_alloc
+    pub fn allow(mut self, now_ms: u64) -> bool {
+        match self.state {
+            .Closed => true,
+            .HalfOpen => true,
+            .Open => {
+                if now_ms >= self.opened_at_ms.saturating_add(self.cooldown_ms) {
+                    self.state = .HalfOpen
+                    true
+                } else {
+                    false
+                }
+            },
+        }
+    }
+
+    @no_alloc
+    pub fn record_success(mut self) {
+        self.failures = 0u32
+        self.state = .Closed
+    }
+
+    @no_alloc
+    pub fn record_failure(mut self, now_ms: u64) {
+        self.failures = self.failures.saturating_add(1u32)
+        if self.failures >= self.failure_threshold {
+            self.state = .Open
+            self.opened_at_ms = now_ms
+        }
+    }
+}
+
+@no_alloc
+pub fn backoff_delay_ms(base_ms: u64, cap_ms: u64, attempt: u32, seed: u64) -> u64 {
+    let shift = if attempt > 20u32 { 20u32 } else { attempt }
+    let scaled = base_ms.saturating_mul(1u64 << shift)
+    let clamped = if scaled > cap_ms { cap_ms } else { scaled }
+    let jitter_span = clamped / 4u64
+    if jitter_span == 0u64 { return clamped }
+    let mix = seed.wrapping_add(attempt.to_u64().wrapping_mul(2654435761u64))
+    let jitter = mix % jitter_span
+    let total = clamped - jitter_span + jitter
+    if total > cap_ms { cap_ms } else { total }
+}
+
+test "circuit breaker opens after threshold and recovers after cooldown" {
+    let mut cb = CircuitBreaker.new(2u32, 500u64)
+    assert cb.allow(0u64)
+    cb.record_failure(10u64)
+    assert cb.allow(20u64)
+    cb.record_failure(30u64)
+    assert !cb.allow(100u64)
+    assert cb.allow(600u64)
+    cb.record_success()
+    assert cb.failures == 0u32
+}
+
+test "backoff never exceeds cap" (forall attempt: u8, seed: u64) {
+    let d = backoff_delay_ms(50u64, 5000u64, attempt.to_u32(), seed)
+    assert d <= 5000u64
+}

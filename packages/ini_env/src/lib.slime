@@ -1,0 +1,75 @@
+//! Zero-copy `.env` and INI line parser returning trimmed `[u8]` views.
+
+@no_alloc
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+@no_alloc
+pub fn trim_ascii(src: [u8]) -> [u8] {
+    let mut start = 0usize
+    let mut end = src.len()
+    while start < end && is_ws(src[start]) {
+        start += 1usize
+    }
+    while end > start && is_ws(src[end - 1usize]) {
+        end -= 1usize
+    }
+    src[start..end]
+}
+
+@no_alloc
+pub fn strip_quotes(src: [u8]) -> [u8] {
+    if src.len() >= 2usize {
+        let first = src[0]
+        let last = src[src.len() - 1usize]
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return src[1usize..src.len() - 1usize]
+        }
+    }
+    src
+}
+
+@no_alloc
+pub fn parse_section(line: [u8]) -> Option<[u8]> {
+    let t = trim_ascii(line)
+    if t.len() >= 3usize && t[0] == 91u8 && t[t.len() - 1usize] == 93u8 {
+        return Some(trim_ascii(t[1usize..t.len() - 1usize]))
+    }
+    None
+}
+
+@no_alloc
+pub fn parse_kv(line: [u8]) -> Option<([u8], [u8])> {
+    let t = trim_ascii(line)
+    if t.len() == 0usize || t[0] == 35u8 || t[0] == 59u8 || t[0] == 91u8 {
+        return None
+    }
+    for i in 0usize..t.len() {
+        if t[i] == 61u8 {
+            let k = trim_ascii(t[0usize..i])
+            if k.len() == 0usize {
+                return None
+            }
+            let v = strip_quotes(trim_ascii(t[i + 1usize..t.len()]))
+            return Some((k, v))
+        }
+    }
+    None
+}
+
+test "ini_env parses sections, skips comments, trims and unquotes" {
+    let sec = [91u8, 32u8, 97u8, 98u8, 93u8] // "[ ab]"
+    let Some(s) = parse_section(sec) else { assert false; return }
+    assert s.len() == 2usize && s[0] == 97u8 && s[1] == 98u8
+
+    let kv = [32u8, 75u8, 32u8, 61u8, 32u8, 34u8, 86u8, 34u8, 13u8] // " K = \"V\"\r"
+    let Some((k, v)) = parse_kv(kv) else { assert false; return }
+    assert k.len() == 1usize && k[0] == 75u8 && v.len() == 1usize && v[0] == 86u8
+
+    let comment = [35u8, 65u8, 61u8, 66u8]
+    match parse_kv(comment) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+}

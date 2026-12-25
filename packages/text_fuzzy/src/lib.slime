@@ -1,0 +1,91 @@
+//! Pure `@no_alloc` line/word metrics, bounded Levenshtein distance, and fuzzy scorer.
+
+@no_alloc
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@no_alloc
+pub fn count_lines(bytes: [u8]) -> usize {
+    if bytes.len() == 0usize { return 0usize }
+    let mut n = 1usize
+    for i in 0usize..bytes.len() {
+        if bytes[i] == 10u8 { n += 1usize }
+    }
+    n
+}
+
+@no_alloc
+pub fn count_words(bytes: [u8]) -> usize {
+    let mut words = 0usize
+    let mut in_word = false
+    for i in 0usize..bytes.len() {
+        let b = bytes[i]
+        let ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if !ws && !in_word {
+            words += 1usize
+            in_word = true
+        } else if ws {
+            in_word = false
+        }
+    }
+    words
+}
+
+/// Bounded Levenshtein edit distance (supports strings up to 32 bytes in fixed stack storage).
+@no_alloc
+pub fn levenshtein32(a: [u8], b: [u8]) -> usize {
+    let alen = if a.len() > 32usize { 32usize } else { a.len() }
+    let blen = if b.len() > 32usize { 32usize } else { b.len() }
+    let mut prev = [0usize; 33]
+    let mut cur = [0usize; 33]
+    for j in 0usize..blen + 1usize { prev[j] = j }
+    for i in 1usize..alen + 1usize {
+        cur[0] = i
+        for j in 1usize..blen + 1usize {
+            let cost = if a[i - 1usize] == b[j - 1usize] { 0usize } else { 1usize }
+            let del = prev[j] + 1usize
+            let ins = cur[j - 1usize] + 1usize
+            let sub = prev[j - 1usize] + cost
+            let mut m = if del < ins { del } else { ins }
+            if sub < m { m = sub }
+            cur[j] = m
+        }
+        for j in 0usize..blen + 1usize { prev[j] = cur[j] }
+    }
+    prev[blen]
+}
+
+@no_alloc
+pub fn fuzzy_score(needle: [u8], haystack: [u8]) -> i32 {
+    if needle.len() == 0usize { return 0i32 }
+    let mut ni = 0usize
+    let mut score = 0i32
+    let mut streak = 0i32
+    for hi in 0usize..haystack.len() {
+        if ni < needle.len() && to_lower_ascii(needle[ni]) == to_lower_ascii(haystack[hi]) {
+            streak += 1i32
+            score += 10i32 + streak * 2i32
+            ni += 1usize
+        } else {
+            streak = 0i32
+        }
+    }
+    if ni == needle.len() { score } else { -1i32 }
+}
+
+test "levenshtein and fuzzy match work accurately" {
+    let a = [107u8, 105u8, 116u8, 116u8, 101u8, 110u8] // kitten
+    let b = [115u8, 105u8, 116u8, 116u8, 105u8, 110u8, 103u8] // sitting
+    assert levenshtein32(a, b) == 3usize
+    assert levenshtein32(a, a) == 0usize
+    assert fuzzy_score([104u8, 108u8], [72u8, 101u8, 108u8, 108u8, 111u8]) > 0i32
+    assert fuzzy_score([122u8], [72u8, 101u8, 108u8]) == -1i32
+    assert count_words([97u8, 32u8, 32u8, 98u8, 10u8, 99u8]) == 3usize
+    assert count_lines([97u8, 10u8, 98u8]) == 2usize
+}
+
+test "levenshtein self-distance is always zero" (forall x: u8, y: u8) {
+    let s = [x, y]
+    assert levenshtein32(s, s) == 0usize
+}

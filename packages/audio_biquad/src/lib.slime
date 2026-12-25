@@ -1,0 +1,107 @@
+//! Pure `@no_alloc` RBJ biquad filter, ADSR envelope, and cubic soft-clip DSP primitives.
+
+const TAU_F32: f32 = 6.2831855f32
+
+@copy
+pub struct Biquad {
+    pub b0: f32,
+    pub b1: f32,
+    pub b2: f32,
+    pub a1: f32,
+    pub a2: f32,
+    pub x1: f32,
+    pub x2: f32,
+    pub y1: f32,
+    pub y2: f32,
+}
+
+impl Biquad {
+    @no_alloc
+    pub fn lowpass(sample_rate: f32, cutoff_hz: f32, q: f32) -> Biquad {
+        let fc = clamp(cutoff_hz, 10.0f32, sample_rate * 0.45f32)
+        let w0 = TAU_F32 * fc / sample_rate
+        let c = cos(w0)
+        let s = sin(w0)
+        let alpha = s / (2.0f32 * clamp(q, 0.1f32, 20.0f32))
+        let a0 = 1.0f32 + alpha
+        Biquad {
+            b0: ((1.0f32 - c) * 0.5f32) / a0,
+            b1: (1.0f32 - c) / a0,
+            b2: ((1.0f32 - c) * 0.5f32) / a0,
+            a1: (-2.0f32 * c) / a0,
+            a2: (1.0f32 - alpha) / a0,
+            x1: 0.0f32,
+            x2: 0.0f32,
+            y1: 0.0f32,
+            y2: 0.0f32,
+        }
+    }
+
+    @no_alloc
+    pub fn step(mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2
+        self.x2 = self.x1
+        self.x1 = x
+        self.y2 = self.y1
+        self.y1 = y
+        y
+    }
+}
+
+@no_alloc
+pub fn soft_clip(x: f32) -> f32 {
+    let c = clamp(x, -1.5f32, 1.5f32)
+    c - (c * c * c) / 6.75f32
+}
+
+@copy
+pub struct Adsr {
+    pub stage: u32, // 0=idle, 1=attack, 2=decay, 3=sustain, 4=release
+    pub level: f32,
+    pub attack_rate: f32,
+    pub decay_rate: f32,
+    pub sustain: f32,
+    pub release_rate: f32,
+}
+
+impl Adsr {
+    @no_alloc
+    pub fn step(mut self) -> f32 {
+        if self.stage == 1u32 {
+            self.level += self.attack_rate
+            if self.level >= 1.0f32 {
+                self.level = 1.0f32
+                self.stage = 2u32
+            }
+        } else if self.stage == 2u32 {
+            self.level -= self.decay_rate
+            if self.level <= self.sustain {
+                self.level = self.sustain
+                self.stage = 3u32
+            }
+        } else if self.stage == 4u32 {
+            self.level -= self.release_rate
+            if self.level <= 0.0f32 {
+                self.level = 0.0f32
+                self.stage = 0u32
+            }
+        }
+        self.level
+    }
+}
+
+test "lowpass biquad stabilizes and soft_clip bounds output" {
+    let mut lp = Biquad.lowpass(48000.0f32, 1000.0f32, 0.707f32)
+    let mut y = 0.0f32
+    for _ in 0u32..512u32 { y = lp.step(1.0f32) }
+    assert y > 0.95f32 && y < 1.05f32
+    assert soft_clip(10.0f32) <= 1.01f32 && soft_clip(-10.0f32) >= -1.01f32
+}
+
+test "adsr envelope rises to peak then decays to sustain" {
+    let mut env = Adsr { stage: 1u32, level: 0.0f32, attack_rate: 0.5f32, decay_rate: 0.25f32, sustain: 0.5f32, release_rate: 0.5f32 }
+    assert abs(env.step() - 0.5f32) < 0.001f32
+    assert abs(env.step() - 1.0f32) < 0.001f32
+    let _ = env.step()
+    assert abs(env.step() - 0.5f32) < 0.001f32
+}

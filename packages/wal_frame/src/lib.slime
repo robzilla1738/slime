@@ -1,0 +1,80 @@
+//! Pure `@no_alloc` CRC32C-framed KV WAL record codec composing `crc_hash` and `varint_wire`.
+use crc_hash.crc32c
+use varint_wire.{encode_u64, decode_u64}
+
+@copy
+pub enum WalError {
+    BufferTooSmall,
+    Truncated,
+    BadCrc,
+    VarintFailed,
+}
+
+@no_alloc
+fn u32_byte(v: u32, shift: u32) -> u8 {
+    ((v >> shift) & 255u32).to_u8()
+}
+
+@no_alloc
+pub fn encode_kv_frame(seq: u64, key: [u8], val: [u8], mut dst: [u8]) -> Result<usize, WalError> {
+    let mut pos = match encode_u64(seq, mut dst, 0usize) { Ok(p) => p, Err(_) => return Err(.BufferTooSmall) }
+    pos = match encode_u64(key.len().to_u64(), mut dst, pos) { Ok(p) => p, Err(_) => return Err(.BufferTooSmall) }
+    pos = match encode_u64(val.len().to_u64(), mut dst, pos) { Ok(p) => p, Err(_) => return Err(.BufferTooSmall) }
+    if pos + key.len() + val.len() + 4usize > dst.len() {
+        return Err(.BufferTooSmall)
+    }
+    for i in 0usize..key.len() {
+        dst[pos] = key[i]
+        pos += 1usize
+    }
+    for i in 0usize..val.len() {
+        dst[pos] = val[i]
+        pos += 1usize
+    }
+    let crc = crc32c(dst[0usize..pos])
+    dst[pos] = u32_byte(crc, 0u32)
+    dst[pos + 1usize] = u32_byte(crc, 8u32)
+    dst[pos + 2usize] = u32_byte(crc, 16u32)
+    dst[pos + 3usize] = u32_byte(crc, 24u32)
+    Ok(pos + 4usize)
+}
+
+@no_alloc
+pub fn decode_kv_frame(frame: [u8]) -> Result<(u64, [u8], [u8]), WalError> {
+    if frame.len() < 7usize {
+        return Err(.Truncated)
+    }
+    let body_end = frame.len() - 4usize
+    let b0 = frame[body_end].to_u32()
+    let b1 = frame[body_end + 1usize].to_u32() << 8u32
+    let b2 = frame[body_end + 2usize].to_u32() << 16u32
+    let b3 = frame[body_end + 3usize].to_u32() << 24u32
+    let got_crc = b0 | b1 | b2 | b3
+    if crc32c(frame[0usize..body_end]) != got_crc {
+        return Err(.BadCrc)
+    }
+    let body = frame[0usize..body_end]
+    let (seq, p1) = match decode_u64(body, 0usize) { Ok(r) => r, Err(_) => return Err(.VarintFailed) }
+    let (klen_u64, p2) = match decode_u64(body, p1) { Ok(r) => r, Err(_) => return Err(.VarintFailed) }
+    let (vlen_u64, p3) = match decode_u64(body, p2) { Ok(r) => r, Err(_) => return Err(.VarintFailed) }
+    let klen = klen_u64.to_usize()
+    let vlen = vlen_u64.to_usize()
+    if p3 + klen + vlen != body_end {
+        return Err(.Truncated)
+    }
+    Ok((seq, body[p3..p3 + klen], body[p3 + klen..body_end]))
+}
+
+test "wal_frame encodes, decodes views, and rejects bit flips" {
+    let mut buf = [0u8; 64]
+    let key = [107u8, 49u8]
+    let val = [118u8, 49u8, 50u8]
+    let n = encode_kv_frame(42u64, key, val, mut buf)?
+    let (seq, k, v) = decode_kv_frame(buf[0usize..n])?
+    assert seq == 42u64 && k.len() == 2usize && v.len() == 3usize && v[2] == 50u8
+    buf[n - 5usize] = buf[n - 5usize] ^ 1u8
+    match decode_kv_frame(buf[0usize..n]) {
+        Err(.BadCrc) => { assert true },
+        _ => { assert false },
+    }
+}

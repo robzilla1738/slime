@@ -1,0 +1,83 @@
+//! Pure `@copy` SemVer 2.0 parser, comparator, and caret/tilde compatibility matcher.
+
+@copy
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+@no_alloc
+fn parse_num(src: [u8], start: usize, end: usize) -> Option<u32> {
+    if start >= end { return None }
+    if end - start > 1usize && src[start] == 48u8 { return None }
+    let mut acc = 0u32
+    for i in start..end {
+        let b = src[i]
+        if b < 48u8 || b > 57u8 { return None }
+        let d = (b - 48u8).to_u32()
+        if acc > (4294967295u32 - d) / 10u32 { return None }
+        acc = acc * 10u32 + d
+    }
+    Some(acc)
+}
+
+@no_alloc
+pub fn parse_version(src: [u8]) -> Option<Version> {
+    let mut d1 = src.len()
+    let mut d2 = src.len()
+    let mut dots = 0u32
+    for i in 0usize..src.len() {
+        if src[i] == 46u8 {
+            if dots == 0u32 { d1 = i } else if dots == 1u32 { d2 = i } else { return None }
+            dots += 1u32
+        }
+    }
+    if dots != 2u32 { return None }
+    let maj = match parse_num(src, 0usize, d1) { Some(v) => v, None => return None }
+    let min = match parse_num(src, d1 + 1usize, d2) { Some(v) => v, None => return None }
+    let pat = match parse_num(src, d2 + 1usize, src.len()) { Some(v) => v, None => return None }
+    Some(Version { major: maj, minor: min, patch: pat })
+}
+
+@no_alloc
+pub fn cmp_version(a: Version, b: Version) -> i32 {
+    if a.major != b.major { return if a.major < b.major { -1i32 } else { 1i32 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1i32 } else { 1i32 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1i32 } else { 1i32 } }
+    0i32
+}
+
+@no_alloc
+pub fn caret_matches(req: Version, cand: Version) -> bool {
+    if cmp_version(cand, req) < 0i32 { return false }
+    if req.major > 0u32 {
+        return cand.major == req.major
+    }
+    if req.minor > 0u32 {
+        return cand.major == 0u32 && cand.minor == req.minor
+    }
+    cand.major == 0u32 && cand.minor == 0u32 && cand.patch == req.patch
+}
+
+@no_alloc
+pub fn tilde_matches(req: Version, cand: Version) -> bool {
+    cmp_version(cand, req) >= 0i32 && cand.major == req.major && cand.minor == req.minor
+}
+
+test "semver parses and matches caret/tilde ranges" {
+    let v = [49u8, 46u8, 50u8, 46u8, 51u8] // "1.2.3"
+    let Some(req) = parse_version(v) else { assert false; return }
+    assert req.major == 1u32 && req.minor == 2u32 && req.patch == 3u32
+    assert caret_matches(req, Version { major: 1u32, minor: 9u32, patch: 0u32 })
+    assert !caret_matches(req, Version { major: 2u32, minor: 0u32, patch: 0u32 })
+    assert tilde_matches(req, Version { major: 1u32, minor: 2u32, patch: 9u32 })
+    assert !tilde_matches(req, Version { major: 1u32, minor: 3u32, patch: 0u32 })
+}
+
+test "semver ordering is reflexive and antisymmetric" (forall a: u8, b: u8, c: u8) {
+    let v1 = Version { major: a.to_u32(), minor: b.to_u32(), patch: c.to_u32() }
+    let v2 = Version { major: b.to_u32(), minor: c.to_u32(), patch: a.to_u32() }
+    assert cmp_version(v1, v1) == 0i32
+    assert cmp_version(v1, v2) == -cmp_version(v2, v1)
+}

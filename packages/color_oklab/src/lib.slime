@@ -1,0 +1,92 @@
+//! Pure `@copy` sRGB, linear RGB, HSV, OKLab, luminance, and WCAG contrast math.
+
+@copy
+pub struct Rgb {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+@copy
+pub struct Oklab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+@no_alloc
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let x = clamp(c, 0.0f32, 1.0f32)
+    if x <= 0.04045f32 { x / 12.92f32 } else { pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+@no_alloc
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let x = clamp(c, 0.0f32, 1.0f32)
+    if x <= 0.0031308f32 { x * 12.92f32 } else { 1.055f32 * pow(x, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+@no_alloc
+fn cbrt_pos(x: f32) -> f32 {
+    if x <= 0.0f32 { 0.0f32 } else { pow(x, 1.0f32 / 3.0f32) }
+}
+
+@no_alloc
+pub fn linear_to_oklab(c: Rgb) -> Oklab {
+    let l = 0.41222146f32 * c.r + 0.53633255f32 * c.g + 0.051445995f32 * c.b
+    let m = 0.2119035f32 * c.r + 0.6806995f32 * c.g + 0.10739696f32 * c.b
+    let s = 0.08830246f32 * c.r + 0.28171885f32 * c.g + 0.6299787f32 * c.b
+    let l_ = cbrt_pos(l)
+    let m_ = cbrt_pos(m)
+    let s_ = cbrt_pos(s)
+    Oklab {
+        l: 0.21045426f32 * l_ + 0.7936178f32 * m_ - 0.004072047f32 * s_,
+        a: 1.9779985f32 * l_ - 2.4285922f32 * m_ + 0.4505937f32 * s_,
+        b: 0.025904037f32 * l_ + 0.78277177f32 * m_ - 0.80867577f32 * s_,
+    }
+}
+
+@no_alloc
+pub fn oklab_to_linear(lab: Oklab) -> Rgb {
+    let l_ = lab.l + 0.39633778f32 * lab.a + 0.21580376f32 * lab.b
+    let m_ = lab.l - 0.105561346f32 * lab.a - 0.06385417f32 * lab.b
+    let s_ = lab.l - 0.08948418f32 * lab.a - 1.2914855f32 * lab.b
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    Rgb {
+        r: 4.0767417f32 * l - 3.3077116f32 * m + 0.23096994f32 * s,
+        g: -1.268438f32 * l + 2.6097574f32 * m - 0.34131938f32 * s,
+        b: -0.0041960863f32 * l - 0.7034186f32 * m + 1.7076147f32 * s,
+    }
+}
+
+@no_alloc
+pub fn relative_luminance(lin: Rgb) -> f32 {
+    0.2126f32 * lin.r + 0.7152f32 * lin.g + 0.0722f32 * lin.b
+}
+
+@no_alloc
+pub fn wcag_contrast(a: Rgb, b: Rgb) -> f32 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let hi = if la > lb { la } else { lb }
+    let lo = if la > lb { lb } else { la }
+    (hi + 0.05f32) / (lo + 0.05f32)
+}
+
+test "black vs white contrast is 21 and oklab round trips" {
+    let black = Rgb { r: 0.0f32, g: 0.0f32, b: 0.0f32 }
+    let white = Rgb { r: 1.0f32, g: 1.0f32, b: 1.0f32 }
+    assert abs(wcag_contrast(black, white) - 21.0f32) < 0.01f32
+    let sample = Rgb { r: 0.2f32, g: 0.5f32, b: 0.8f32 }
+    let back = oklab_to_linear(linear_to_oklab(sample))
+    assert abs(back.r - sample.r) < 0.001f32
+    assert abs(back.g - sample.g) < 0.001f32
+    assert abs(back.b - sample.b) < 0.001f32
+}
+
+test "srgb transfer round trip stays accurate" (forall x: u8) {
+    let c = x.to_f32() / 255.0f32
+    assert abs(linear_to_srgb(srgb_to_linear(c)) - c) < 0.001f32
+}

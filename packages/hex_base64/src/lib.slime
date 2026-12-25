@@ -1,0 +1,175 @@
+//! Pure `@no_alloc` hexadecimal and Base64 / Base64URL codecs over `[u8]` slices.
+
+@copy
+pub enum CodecError {
+    BufferTooSmall,
+    InvalidLength,
+    InvalidChar,
+    InvalidPadding,
+}
+
+@no_alloc
+fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+@no_alloc
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return Some(b - 55u8) }
+    None
+}
+
+@no_alloc
+pub fn encode_hex(src: [u8], mut dst: [u8]) -> Result<usize, CodecError> {
+    let need = src.len() * 2usize
+    if dst.len() < need {
+        return Err(.BufferTooSmall)
+    }
+    for i in 0usize..src.len() {
+        let b = src[i]
+        dst[i * 2usize] = hex_char(b >> 4u32)
+        dst[i * 2usize + 1usize] = hex_char(b & 15u8)
+    }
+    Ok(need)
+}
+
+@no_alloc
+pub fn decode_hex(src: [u8], mut dst: [u8]) -> Result<usize, CodecError> {
+    if (src.len() & 1usize) != 0usize {
+        return Err(.InvalidLength)
+    }
+    let need = src.len() / 2usize
+    if dst.len() < need {
+        return Err(.BufferTooSmall)
+    }
+    for i in 0usize..need {
+        let hi = match hex_val(src[i * 2usize]) { Some(v) => v, None => return Err(.InvalidChar) }
+        let lo = match hex_val(src[i * 2usize + 1usize]) { Some(v) => v, None => return Err(.InvalidChar) }
+        dst[i] = (hi << 4u32) | lo
+    }
+    Ok(need)
+}
+
+@no_alloc
+fn b64_enc(v: u8, url_safe: bool) -> u8 {
+    if v < 26u8 { return 65u8 + v }
+    if v < 52u8 { return 71u8 + v }
+    if v < 62u8 { return v - 4u8 }
+    if v == 62u8 {
+        return if url_safe { 45u8 } else { 43u8 }
+    }
+    if url_safe { 95u8 } else { 47u8 }
+}
+
+@no_alloc
+fn b64_dec(b: u8, url_safe: bool) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 { return Some(b - 65u8) }
+    if b >= 97u8 && b <= 122u8 { return Some(b - 71u8) }
+    if b >= 48u8 && b <= 57u8 { return Some(b + 4u8) }
+    if url_safe {
+        if b == 45u8 { return Some(62u8) }
+        if b == 95u8 { return Some(63u8) }
+    } else {
+        if b == 43u8 { return Some(62u8) }
+        if b == 47u8 { return Some(63u8) }
+    }
+    None
+}
+
+@no_alloc
+pub fn encode_base64(src: [u8], mut dst: [u8], url_safe: bool) -> Result<usize, CodecError> {
+    let groups = (src.len() + 2usize) / 3usize
+    let need = groups * 4usize
+    if dst.len() < need {
+        return Err(.BufferTooSmall)
+    }
+    let mut si = 0usize
+    let mut di = 0usize
+    while si < src.len() {
+        let a = src[si]
+        let has_b = si + 1usize < src.len()
+        let has_c = si + 2usize < src.len()
+        let b = if has_b { src[si + 1usize] } else { 0u8 }
+        let c = if has_c { src[si + 2usize] } else { 0u8 }
+        dst[di] = b64_enc(a >> 2u32, url_safe)
+        dst[di + 1usize] = b64_enc(((a & 3u8) << 4u32) | (b >> 4u32), url_safe)
+        dst[di + 2usize] = if has_b { b64_enc(((b & 15u8) << 2u32) | (c >> 6u32), url_safe) } else { 61u8 }
+        dst[di + 3usize] = if has_c { b64_enc(c & 63u8, url_safe) } else { 61u8 }
+        si += 3usize
+        di += 4usize
+    }
+    Ok(di)
+}
+
+@no_alloc
+pub fn decode_base64(src: [u8], mut dst: [u8], url_safe: bool) -> Result<usize, CodecError> {
+    if (src.len() & 3usize) != 0usize {
+        return Err(.InvalidLength)
+    }
+    let mut si = 0usize
+    let mut di = 0usize
+    while si < src.len() {
+        let is_last = si + 4usize == src.len()
+        let c0 = match b64_dec(src[si], url_safe) { Some(v) => v, None => return Err(.InvalidChar) }
+        let c1 = match b64_dec(src[si + 1usize], url_safe) { Some(v) => v, None => return Err(.InvalidChar) }
+        let p2 = src[si + 2usize] == 61u8
+        let p3 = src[si + 3usize] == 61u8
+        if (p2 || p3) && !is_last {
+            return Err(.InvalidPadding)
+        }
+        if p2 && !p3 {
+            return Err(.InvalidPadding)
+        }
+        let c2 = if p2 { 0u8 } else { match b64_dec(src[si + 2usize], url_safe) { Some(v) => v, None => return Err(.InvalidChar) } }
+        let c3 = if p3 { 0u8 } else { match b64_dec(src[si + 3usize], url_safe) { Some(v) => v, None => return Err(.InvalidChar) } }
+        if di >= dst.len() { return Err(.BufferTooSmall) }
+        dst[di] = (c0 << 2u32) | (c1 >> 4u32)
+        di += 1usize
+        if !p2 {
+            if di >= dst.len() { return Err(.BufferTooSmall) }
+            dst[di] = (c1 << 4u32) | (c2 >> 2u32)
+            di += 1usize
+        }
+        if !p3 {
+            if di >= dst.len() { return Err(.BufferTooSmall) }
+            dst[di] = (c2 << 6u32) | c3
+            di += 1usize
+        }
+        si += 4usize
+    }
+    Ok(di)
+}
+
+test "hex and base64 match RFC 4648 vectors" {
+    let raw = [102u8, 111u8, 111u8] // "foo"
+    let mut hex = [0u8; 6]
+    let hn = encode_hex(raw, mut hex)?
+    assert hn == 6usize && hex[0] == 54u8 && hex[1] == 54u8
+    let mut back = [0u8; 4]
+    let bn = decode_hex(hex, mut back)?
+    assert bn == 3usize && back[0] == 102u8 && back[2] == 111u8
+    let mut b64 = [0u8; 8]
+    let en = encode_base64([102u8], mut b64, false)?
+    assert en == 4usize && b64[0] == 90u8 && b64[1] == 103u8 && b64[2] == 61u8 && b64[3] == 61u8
+    let dn = decode_base64(b64[0usize..4usize], mut back, false)?
+    assert dn == 1usize && back[0] == 102u8
+}
+
+test "rejects non-final base64 padding" {
+    let bad = [90u8, 103u8, 61u8, 61u8, 90u8, 103u8, 61u8, 61u8]
+    let mut out = [0u8; 8]
+    match decode_base64(bad, mut out, false) {
+        Err(.InvalidPadding) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "hex single byte round trip" (forall x: u8) {
+    let mut hex = [0u8; 2]
+    let mut back = [0u8; 1]
+    let _ = encode_hex([x], mut hex)?
+    let n = decode_hex(hex, mut back)?
+    assert n == 1usize && back[0] == x
+}

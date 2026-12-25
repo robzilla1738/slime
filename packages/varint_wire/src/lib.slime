@@ -1,0 +1,129 @@
+//! Pure `@no_alloc` unsigned LEB128 and ZigZag `i64` binary varint framing.
+
+@copy
+pub enum VarintError {
+    BufferTooSmall,
+    Truncated,
+    Overflow,
+}
+
+@no_alloc
+pub fn zigzag_encode(v: i64) -> u64 {
+    if v < 0i64 {
+        if v == (-9223372036854775807i64 - 1i64) {
+            return 18446744073709551615u64
+        }
+        ((0i64 - v).to_u64() << 1u32) - 1u64
+    } else {
+        v.to_u64() << 1u32
+    }
+}
+
+@no_alloc
+pub fn zigzag_decode(z: u64) -> i64 {
+    let half = z >> 1u32
+    if (z & 1u64) != 0u64 {
+        if half == 9223372036854775807u64 {
+            return -9223372036854775807i64 - 1i64
+        }
+        0i64 - (half + 1u64).to_i64()
+    } else {
+        half.to_i64()
+    }
+}
+
+@no_alloc
+fn low_byte(v: u64) -> u8 {
+    match v & 255u64 {
+        0u64 => 0u8,
+        x => x.to_u8(),
+    }
+}
+
+@no_alloc
+pub fn encode_u64(val_in: u64, mut dst: [u8], start: usize) -> Result<usize, VarintError> {
+    let mut val = val_in
+    let mut pos = start
+    while val >= 128u64 {
+        if pos >= dst.len() {
+            return Err(.BufferTooSmall)
+        }
+        dst[pos] = low_byte((val & 127u64) | 128u64)
+        val = val >> 7u32
+        pos += 1usize
+    }
+    if pos >= dst.len() {
+        return Err(.BufferTooSmall)
+    }
+    dst[pos] = low_byte(val)
+    Ok(pos + 1usize)
+}
+
+@no_alloc
+pub fn decode_u64(src: [u8], start: usize) -> Result<(u64, usize), VarintError> {
+    let mut pos = start
+    let mut val = 0u64
+    let mut shift = 0u32
+    while pos < src.len() {
+        let b = src[pos].to_u64()
+        pos += 1usize
+        if shift == 63u32 && (b & 127u64) > 1u64 {
+            return Err(.Overflow)
+        }
+        val = val | ((b & 127u64) << shift)
+        if (b & 128u64) == 0u64 {
+            return Ok((val, pos))
+        }
+        shift += 7u32
+        if shift >= 70u32 {
+            return Err(.Overflow)
+        }
+    }
+    Err(.Truncated)
+}
+
+@no_alloc
+pub fn encode_i64(val: i64, mut dst: [u8], start: usize) -> Result<usize, VarintError> {
+    encode_u64(zigzag_encode(val), mut dst, start)
+}
+
+@no_alloc
+pub fn decode_i64(src: [u8], start: usize) -> Result<(i64, usize), VarintError> {
+    let (z, next) = decode_u64(src, start)?
+    Ok((zigzag_decode(z), next))
+}
+
+test "leb128 encode decode round trips boundaries" {
+    let mut buf = [0u8; 16]
+    let e1 = encode_u64(300u64, mut buf, 0usize)?
+    assert e1 == 2usize
+    let (v1, n1) = decode_u64(buf, 0usize)?
+    assert v1 == 300u64 && n1 == 2usize
+    let e2 = encode_i64(-42i64, mut buf, 0usize)?
+    let (v2, n2) = decode_i64(buf, 0usize)?
+    assert v2 == -42i64 && n2 == e2
+}
+
+test "truncated and overflow varints fail" {
+    let trunc = [128u8]
+    match decode_u64(trunc, 0usize) {
+        Err(.Truncated) => { assert true },
+        _ => { assert false },
+    }
+    let big = [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 2u8]
+    match decode_u64(big, 0usize) {
+        Err(.Overflow) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "varint u64 round trip" (forall x: u64) {
+    let mut buf = [0u8; 12]
+    let end = encode_u64(x, mut buf, 0usize)?
+    let (out, next) = decode_u64(buf, 0usize)?
+    assert out == x && next == end
+}
+
+test "zigzag i64 round trip" (forall x: i64) {
+    assert zigzag_decode(zigzag_encode(x)) == x
+}

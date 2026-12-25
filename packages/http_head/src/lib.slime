@@ -1,0 +1,116 @@
+//! Zero-copy HTTP/1.1 request-line, status-line, and header scanner returning `[u8]` views.
+use uri_path.split_path_query
+
+@copy
+pub struct HeaderSpan {
+    pub name_start: usize,
+    pub name_end: usize,
+    pub val_start: usize,
+    pub val_end: usize,
+}
+
+@no_alloc
+fn trim_ws_start(src: [u8], start: usize, end: usize) -> usize {
+    let mut i = start
+    while i < end && (src[i] == 32u8 || src[i] == 9u8) { i += 1usize }
+    i
+}
+
+@no_alloc
+fn trim_ws_end(src: [u8], start: usize, end: usize) -> usize {
+    let mut i = end
+    while i > start && (src[i - 1usize] == 32u8 || src[i - 1usize] == 9u8 || src[i - 1usize] == 13u8) {
+        i -= 1usize
+    }
+    i
+}
+
+@no_alloc
+pub fn parse_request_line(line: [u8]) -> Option<([u8], [u8], [u8])> {
+    let end = trim_ws_end(line, 0usize, line.len())
+    let mut s1 = end
+    let mut s2 = end
+    let mut spaces = 0u32
+    for i in 0usize..end {
+        if line[i] == 32u8 {
+            if spaces == 0u32 { s1 = i } else if spaces == 1u32 { s2 = i } else { return None }
+            spaces += 1u32
+        }
+    }
+    if spaces != 2u32 || s1 == 0usize || s2 <= s1 + 1usize || s2 + 1usize >= end {
+        return None
+    }
+    Some((line[0usize..s1], line[s1 + 1usize..s2], line[s2 + 1usize..end]))
+}
+
+@no_alloc
+pub fn parse_status_code(line: [u8]) -> Option<u32> {
+    let end = trim_ws_end(line, 0usize, line.len())
+    let mut s1 = end
+    for i in 0usize..end {
+        if line[i] == 32u8 {
+            s1 = i
+            break
+        }
+    }
+    if s1 + 4usize > end { return None }
+    let d0 = line[s1 + 1usize]
+    let d1 = line[s1 + 2usize]
+    let d2 = line[s1 + 3usize]
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        return None
+    }
+    Some((d0 - 48u8).to_u32() * 100u32 + (d1 - 48u8).to_u32() * 10u32 + (d2 - 48u8).to_u32())
+}
+
+@no_alloc
+pub fn parse_header_line(line: [u8]) -> Option<([u8], [u8])> {
+    let end = trim_ws_end(line, 0usize, line.len())
+    for i in 0usize..end {
+        if line[i] == 58u8 {
+            if i == 0usize { return None }
+            let vs = trim_ws_start(line, i + 1usize, end)
+            return Some((line[0usize..i], line[vs..end]))
+        }
+    }
+    None
+}
+
+@no_alloc
+pub fn parse_strict_content_length(val: [u8]) -> Option<u64> {
+    if val.len() == 0usize { return None }
+    let mut acc = 0u64
+    for i in 0usize..val.len() {
+        let b = val[i]
+        if b < 48u8 || b > 57u8 { return None }
+        let d = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return None }
+        acc = acc * 10u64 + d
+    }
+    Some(acc)
+}
+
+@no_alloc
+pub fn request_path(target: [u8]) -> [u8] {
+    let (p, _) = split_path_query(target)
+    p
+}
+
+test "http_head parses request, status, header, and strict content length" {
+    // "GET /a?x=1 HTTP/1.1\r"
+    let req = [71u8, 69u8, 84u8, 32u8, 47u8, 97u8, 63u8, 120u8, 61u8, 49u8, 32u8, 72u8, 84u8, 84u8, 80u8, 47u8, 49u8, 46u8, 49u8, 13u8]
+    let Some((m, t, v)) = parse_request_line(req) else { assert false; return }
+    assert m.len() == 3usize && v.len() == 8usize && request_path(t).len() == 2usize
+    let st = [72u8, 84u8, 84u8, 80u8, 47u8, 49u8, 46u8, 49u8, 32u8, 50u8, 48u8, 48u8, 32u8, 79u8, 75u8]
+    let Some(code) = parse_status_code(st) else { assert false; return }
+    assert code == 200u32
+    let hdr = [72u8, 111u8, 115u8, 116u8, 58u8, 32u8, 120u8, 13u8]
+    let Some((n, hv)) = parse_header_line(hdr) else { assert false; return }
+    assert n.len() == 4usize && hv.len() == 1usize && hv[0] == 120u8
+    let Some(cl) = parse_strict_content_length([52u8, 50u8]) else { assert false; return }
+    assert cl == 42u64
+    match parse_strict_content_length([43u8, 53u8]) {
+        None => { assert true },
+        Some(_) => { assert false },
+    }
+}
