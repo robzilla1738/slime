@@ -402,6 +402,59 @@ static void test_mpmc_and_lock_stress(void) {
     printf("[c11] 200-round MPMC Chan + fair Lock stress: PASS\n");
 }
 
+/* 6. Cancelled waiter[0] must not strand waiter[1] on a fair ticket lock */
+typedef struct cwait_ctx_t {
+    slime_lock_t *lk;
+    int got;
+} cwait_ctx_t;
+
+static slime_task_poll_t hold_step(slime_task_frame_t *f, void *u) {
+    cwait_ctx_t *c = (cwait_ctx_t *)u;
+    if (f->state_tag == 0) {
+        assert(slime_lock_poll_acquire(c->lk, f->id));
+        f->state_tag = 1;
+        return SLIME_POLL_PENDING;
+    }
+    assert(slime_lock_release(c->lk, f->id));
+    return SLIME_POLL_COMPLETED;
+}
+
+static slime_task_poll_t waiter_step(slime_task_frame_t *f, void *u) {
+    cwait_ctx_t *c = (cwait_ctx_t *)u;
+    if (slime_lock_poll_acquire(c->lk, f->id)) {
+        c->got = 1;
+        assert(slime_lock_release(c->lk, f->id));
+        return SLIME_POLL_COMPLETED;
+    }
+    return SLIME_POLL_PENDING;
+}
+
+static void test_cancelled_lock_waiter(void) {
+    slime_task_pool_t *pool = slime_task_pool_create(0, NULL, NULL);
+    slime_lock_t *lk = slime_lock_create(pool, "mtx");
+    slime_task_scope_t *s_hold = slime_task_scope_create(pool);
+    slime_task_scope_t *s_cancel = slime_task_scope_create(pool);
+    slime_task_scope_t *s_wait = slime_task_scope_create(pool);
+    cwait_ctx_t ch = { lk, 0 }, cc = { lk, 0 }, cw = { lk, 0 };
+    slime_task_id_t th = slime_task_scope_spawn(s_hold, 0, "hold", hold_step, &ch);
+    slime_task_id_t tc = slime_task_scope_spawn(s_cancel, 0, "cancel", waiter_step, &cc);
+    slime_task_id_t tw = slime_task_scope_spawn(s_wait, 0, "wait", waiter_step, &cw);
+    assert(slime_task_pool_step_specific(pool, th));
+    assert(slime_task_pool_step_specific(pool, tc));
+    assert(slime_task_pool_step_specific(pool, tw));
+    slime_task_scope_cancel_all(s_cancel);
+    assert(slime_task_scope_join_all(s_cancel, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    slime_lock_release(lk, th);
+    assert(slime_task_scope_join_all(s_wait, NULL, NULL, NULL) == SLIME_SCOPE_OK);
+    assert(cw.got == 1);
+    slime_task_scope_destroy(s_wait);
+    slime_task_scope_destroy(s_cancel);
+    slime_task_scope_destroy(s_hold);
+    slime_lock_destroy(lk);
+    slime_task_pool_destroy(pool);
+    printf("[c11] cancelled lock waiter does not strand later tickets: PASS\n");
+}
+
 int main(void) {
     test_100k_parked();
     test_par_for_bit_exact();
@@ -410,5 +463,6 @@ int main(void) {
     run_deadlock_case(4);
     printf("[c11] 2-task & 4-task deadlock cycle detection: PASS\n");
     test_mpmc_and_lock_stress();
+    test_cancelled_lock_waiter();
     return 0;
 }

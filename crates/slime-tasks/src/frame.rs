@@ -1,6 +1,7 @@
 //! Pin-free movable task frame descriptors, `(slot, offset)` projections, and `@on_cancel` hooks.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Opaque unique identifier for a task within a [`crate::TaskPool`].
@@ -341,15 +342,14 @@ impl TaskFrame {
     }
 
     /// Drain and run all live `@on_cancel` handlers in reverse acquisition order.
-    pub fn run_on_cancel(&mut self, hook: Option<&EventHook>, next_seq: &mut u64) -> usize {
+    pub fn run_on_cancel(&mut self, hook: Option<&EventHook>, cancel_seq: &AtomicU64) -> usize {
         let Some(cold) = self.cold.as_mut() else {
             return 0;
         };
         let mut entries = std::mem::take(&mut cold.on_cancel);
         let count = entries.len();
         for entry in entries.drain(..).rev() {
-            *next_seq = next_seq.saturating_add(1);
-            let seq = *next_seq;
+            let seq = cancel_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             (entry.handler)(self);
             if let Some(h) = hook {
                 h(RuntimeEvent::Cancel(CancelEvent {

@@ -135,8 +135,8 @@ fn par_for_reduce_bit_exact_f64_across_thread_counts() {
     f.register_on_cancel(10, "kept", Box::new(move |_| { f1.fetch_add(1, Ordering::Relaxed); }));
     f.register_on_cancel(20, "consumed", Box::new(move |_| { f2.fetch_add(1, Ordering::Relaxed); }));
     assert!(f.disarm_on_cancel(20));
-    let mut seq = 0u64;
-    assert_eq!(f.run_on_cancel(None, &mut seq), 1);
+    let seq = std::sync::atomic::AtomicU64::new(0);
+    assert_eq!(f.run_on_cancel(None, &seq), 1);
     assert_eq!(fired.load(Ordering::Relaxed), 1);
 
     let out = Arc::new((0..128).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
@@ -199,18 +199,17 @@ fn sibling_trap_cancels_parked_siblings_in_reverse_on_cancel_order() {
     assert!(matches!(err, TaskError::Trapped(ref t) if t.message == "boom"));
     let unwind = order.lock().expect("m").clone();
     assert_eq!(unwind.len(), 6, "both siblings must unwind 3 resources each: {unwind:?}");
-    for chunk in unwind.chunks(3) {
-        // Note: on multi-thread, two siblings' handlers may interleave, so check per-task via EventHook below.
-        let _ = chunk;
-    }
     let evs = events.lock().expect("ev");
     let mut by_task: std::collections::BTreeMap<u64, Vec<&'static str>> =
         std::collections::BTreeMap::new();
+    let mut seqs = std::collections::BTreeSet::new();
     for ev in evs.iter() {
         if let RuntimeEvent::Cancel(c) = ev {
+            assert!(seqs.insert(c.seq), "duplicate cancel_seq {}", c.seq);
             by_task.entry(c.task_id.0).or_default().push(c.label);
         }
     }
+    assert_eq!(seqs.len(), 6);
     assert_eq!(by_task.len(), 2);
     for labels in by_task.values() {
         assert_eq!(labels.as_slice(), &["temp_buf", "file_fd", "db_conn"]);
@@ -283,7 +282,7 @@ fn multithread_chan_and_lock_stress_randomized() {
         let ch: Arc<Chan<u64>> =
             Chan::with_runtime(4, "pipe", ctx.waker(), None, None).expect("chan");
         let sum_lock: Arc<Lock<u64>> =
-            Lock::new(0, "sum", Some(ctx.waker()), None, None);
+            Lock::new(0, "sum", Some(ctx.waker()), Some(ctx.wait_graph()), None);
         let total_items = 200u64;
         let producers = 4u64;
         let consumers = 4u64;
@@ -379,4 +378,76 @@ fn multithread_chan_and_lock_stress_randomized() {
         let expected = total_items * (total_items + 1) / 2;
         assert_eq!(sum_lock.inspect(|&v| v), expected, "round {round}");
     }
+}
+
+#[test]
+fn cancelled_lock_waiter_does_not_strand_later_tickets() {
+    let pool = TaskPool::new(ScheduleMode::Deterministic, None);
+    let ctx = pool.ctx();
+    let lk = Lock::new(0u32, "mtx", Some(ctx.waker()), Some(ctx.wait_graph()), None);
+    let holder_scope = pool.scope();
+    let mut cancel_scope = pool.scope();
+    let mut waiter_scope = pool.scope();
+
+    let t_hold = holder_scope.spawn(
+        0,
+        |_| {},
+        {
+            let lk = Arc::clone(&lk);
+            Box::new(move |f| {
+                if f.state_tag == 0 {
+                    assert!(lk.poll_acquire(f.id));
+                    f.state_tag = 1;
+                    return TaskPoll::Pending;
+                }
+                lk.release(f.id).expect("release");
+                TaskPoll::Completed
+            })
+        },
+    );
+    let t_cancel = cancel_scope.spawn(
+        0,
+        |_| {},
+        {
+            let lk = Arc::clone(&lk);
+            Box::new(move |f| {
+                if lk.poll_acquire(f.id) {
+                    let _ = lk.release(f.id);
+                    TaskPoll::Completed
+                } else {
+                    TaskPoll::Pending
+                }
+            })
+        },
+    );
+    let got_lock = Arc::new(AtomicBool::new(false));
+    let t_wait = waiter_scope.spawn(
+        0,
+        |_| {},
+        {
+            let lk = Arc::clone(&lk);
+            let got_lock = Arc::clone(&got_lock);
+            Box::new(move |f| {
+                if lk.poll_acquire(f.id) {
+                    got_lock.store(true, Ordering::Release);
+                    lk.release(f.id).expect("release");
+                    TaskPoll::Completed
+                } else {
+                    TaskPoll::Pending
+                }
+            })
+        },
+    );
+
+    assert!(pool.step_specific(t_hold)); // acquires lock and parks
+    assert!(pool.step_specific(t_cancel)); // waiter[0]
+    assert!(pool.step_specific(t_wait)); // waiter[1]
+    cancel_scope.cancel_all();
+    cancel_scope.join_all().expect("cancel scope joins");
+    ctx.waker()(t_hold);
+    assert!(pool.step_specific(t_hold)); // releases lock; must wake waiter[1]
+    waiter_scope.join_all().expect("waiter scope joins");
+    let mut holder_scope = holder_scope;
+    holder_scope.join_all().expect("holder scope joins");
+    assert!(got_lock.load(Ordering::Acquire));
 }

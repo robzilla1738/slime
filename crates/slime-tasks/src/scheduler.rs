@@ -176,9 +176,7 @@ impl PoolShared {
         };
 
         let poll = if frame.cancelled {
-            let mut seq = self.cancel_seq.load(Ordering::Relaxed);
-            frame.run_on_cancel(self.hook.as_ref(), &mut seq);
-            self.cancel_seq.store(seq, Ordering::Relaxed);
+            frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
             TaskPoll::Cancelled
         } else if let Some(ref mut f) = step {
             f(&mut frame)
@@ -190,6 +188,7 @@ impl PoolShared {
             TaskPoll::Yielded => {
                 let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = tasks.get_mut(&id.0) {
+                    frame.cancelled |= entry.frame.cancelled;
                     entry.frame = frame;
                     entry.step = step;
                     entry.status = TaskStatus::Ready;
@@ -229,9 +228,7 @@ impl PoolShared {
                 self.finish_task(scope_id, id, frame, TaskStatus::Cancelled, None);
             }
             TaskPoll::Trapped(msg) => {
-                let mut seq = self.cancel_seq.load(Ordering::Relaxed);
-                frame.run_on_cancel(self.hook.as_ref(), &mut seq);
-                self.cancel_seq.store(seq, Ordering::Relaxed);
+                frame.run_on_cancel(self.hook.as_ref(), &self.cancel_seq);
                 if let Some(h) = &self.hook {
                     h(RuntimeEvent::TaskTrap {
                         task_id: id,

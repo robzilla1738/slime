@@ -46,6 +46,9 @@ pub struct DeadlockReport {
     pub summary: String,
 }
 
+/// Cleanup hook invoked when a parked task finishes or cancels before acquiring a resource.
+pub type WaiterCleanupFn = Arc<dyn Fn(TaskId) + Send + Sync>;
+
 #[derive(Default)]
 struct WaitGraphState {
     /// `waiter -> (resource_id, resource_label)`
@@ -54,6 +57,8 @@ struct WaitGraphState {
     holders: BTreeMap<SyncId, BTreeSet<TaskId>>,
     /// `task_id -> call-site chain`
     sites: BTreeMap<TaskId, Vec<String>>,
+    /// `task_id -> cleanup hooks` removing cancelled/finished tasks from sync wait queues.
+    cleanups: BTreeMap<TaskId, Vec<(SyncId, WaiterCleanupFn)>>,
 }
 
 /// Shared wait-for graph for deterministic dev/test deadlock cycle detection.
@@ -94,10 +99,27 @@ impl WaitGraph {
         }
     }
 
-    /// Record that `task_id` is parked waiting on `resource_id`.
+    /// Record that `task_id` is parked waiting on `resource_id`, with optional cleanup hook.
     pub fn set_waiting(&self, task_id: TaskId, resource_id: SyncId, label: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.waiting.insert(task_id, (resource_id, label.to_string()));
+        }
+    }
+
+    /// Record a wait edge and register a cleanup callback fired if `task_id` exits while waiting.
+    pub fn set_waiting_with_cleanup(
+        &self,
+        task_id: TaskId,
+        resource_id: SyncId,
+        label: &str,
+        cleanup: WaiterCleanupFn,
+    ) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.waiting.insert(task_id, (resource_id, label.to_string()));
+            let list = g.cleanups.entry(task_id).or_default();
+            if !list.iter().any(|(rid, _)| *rid == resource_id) {
+                list.push((resource_id, cleanup));
+            }
         }
     }
 
@@ -105,12 +127,14 @@ impl WaitGraph {
     pub fn clear_waiting(&self, task_id: TaskId) {
         if let Ok(mut g) = self.inner.lock() {
             g.waiting.remove(&task_id);
+            g.cleanups.remove(&task_id);
         }
     }
 
-    /// Remove all wait and holder edges referencing a completed or cancelled `task_id`.
+    /// Remove all wait and holder edges referencing a completed or cancelled `task_id`,
+    /// invoking registered waiter cleanup hooks outside the wait-graph lock.
     pub fn remove_task(&self, task_id: TaskId) {
-        if let Ok(mut g) = self.inner.lock() {
+        let cleanups = if let Ok(mut g) = self.inner.lock() {
             g.waiting.remove(&task_id);
             g.sites.remove(&task_id);
             let empty_keys: Vec<SyncId> = g
@@ -124,6 +148,12 @@ impl WaitGraph {
             for rid in empty_keys {
                 g.holders.remove(&rid);
             }
+            g.cleanups.remove(&task_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for (_, cb) in cleanups {
+            cb(task_id);
         }
     }
 
@@ -233,34 +263,10 @@ pub struct Chan<T> {
 }
 
 impl<T: Send + 'static> Chan<T> {
-    /// Create a bounded channel with `capacity >= 1`.
-    pub fn new(capacity: usize, label: impl Into<String>) -> Result<Arc<Self>, TaskError> {
-        if capacity == 0 {
-            return Err(TaskError::InvalidConfig("channel capacity must be >= 1"));
-        }
-        Ok(Arc::new(Self {
-            id: SyncId::next(),
-            label: label.into(),
-            state: Mutex::new(ChanState {
-                buf: VecDeque::with_capacity(capacity.min(64)),
-                cap: capacity,
-                closed: false,
-                seq: 0,
-                send_waiters: VecDeque::new(),
-                send_results: BTreeMap::new(),
-                recv_waiters: VecDeque::new(),
-            }),
-            wake: None,
-            wait_graph: None,
-            hook: None,
-        }))
-    }
-
-    /// Create a bounded channel attached to a scheduler waker, wait graph, and optional event hook.
-    pub fn with_runtime(
+    fn build(
         capacity: usize,
         label: impl Into<String>,
-        wake: WakeFn,
+        wake: Option<WakeFn>,
         wait_graph: Option<WaitGraph>,
         hook: Option<EventHook>,
     ) -> Result<Arc<Self>, TaskError> {
@@ -279,10 +285,26 @@ impl<T: Send + 'static> Chan<T> {
                 send_results: BTreeMap::new(),
                 recv_waiters: VecDeque::new(),
             }),
-            wake: Some(wake),
+            wake,
             wait_graph,
             hook,
         }))
+    }
+
+    /// Create a bounded channel with `capacity >= 1`.
+    pub fn new(capacity: usize, label: impl Into<String>) -> Result<Arc<Self>, TaskError> {
+        Self::build(capacity, label, None, None, None)
+    }
+
+    /// Create a bounded channel attached to a scheduler waker, wait graph, and optional event hook.
+    pub fn with_runtime(
+        capacity: usize,
+        label: impl Into<String>,
+        wake: WakeFn,
+        wait_graph: Option<WaitGraph>,
+        hook: Option<EventHook>,
+    ) -> Result<Arc<Self>, TaskError> {
+        Self::build(capacity, label, Some(wake), wait_graph, hook)
     }
 
     /// Return this channel's unique resource ID.
@@ -305,7 +327,10 @@ impl<T: Send + 'static> Chan<T> {
     }
 
     /// Attempt a cooperative send. If full, parks `(task_id, value)` and returns `Ok(false)`.
-    pub fn poll_send(&self, task_id: TaskId, value: T) -> Result<bool, TaskError> {
+    ///
+    /// Lock order is strictly `chan.state -> wait_graph.inner` so wait-graph edges never race
+    /// ahead of concurrent wake/clear calls.
+    pub fn poll_send(self: &Arc<Self>, task_id: TaskId, value: T) -> Result<bool, TaskError> {
         let wake_recv;
         let seq;
         {
@@ -318,17 +343,31 @@ impl<T: Send + 'static> Chan<T> {
                 st.seq = st.seq.saturating_add(1);
                 seq = st.seq;
                 wake_recv = st.recv_waiters.pop_front();
-            } else {
-                st.send_waiters.push_back((task_id, value));
-                drop(st);
                 if let Some(wg) = &self.wait_graph {
-                    wg.set_waiting(task_id, self.id, &self.label);
+                    wg.clear_waiting(task_id);
+                    if let Some(target) = wake_recv {
+                        wg.clear_waiting(target);
+                    }
+                }
+            } else {
+                if !st.send_waiters.iter().any(|(id, _)| *id == task_id) {
+                    st.send_waiters.push_back((task_id, value));
+                }
+                if let Some(wg) = &self.wait_graph {
+                    let weak = Arc::downgrade(self);
+                    wg.set_waiting_with_cleanup(
+                        task_id,
+                        self.id,
+                        &self.label,
+                        Arc::new(move |tid| {
+                            if let Some(ch) = weak.upgrade() {
+                                ch.remove_waiter(tid);
+                            }
+                        }),
+                    );
                 }
                 return Ok(false);
             }
-        }
-        if let Some(wg) = &self.wait_graph {
-            wg.clear_waiting(task_id);
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::ChanSend {
@@ -338,16 +377,13 @@ impl<T: Send + 'static> Chan<T> {
             });
         }
         if let (Some(target), Some(w)) = (wake_recv, &self.wake) {
-            if let Some(wg) = &self.wait_graph {
-                wg.clear_waiting(target);
-            }
             w(target);
         }
         Ok(true)
     }
 
     /// Attempt a cooperative recv. If empty and open, parks `task_id` and returns `Ok(None)`.
-    pub fn poll_recv(&self, task_id: TaskId) -> Result<Option<T>, TaskError> {
+    pub fn poll_recv(self: &Arc<Self>, task_id: TaskId) -> Result<Option<T>, TaskError> {
         let item: T;
         let seq: u64;
         let mut sender_event = None;
@@ -364,21 +400,33 @@ impl<T: Send + 'static> Chan<T> {
                     st.send_results.insert(sid, Ok(()));
                     sender_event = Some((sid, sseq));
                 }
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                    if let Some((sid, _)) = sender_event {
+                        wg.clear_waiting(sid);
+                    }
+                }
             } else if st.closed {
                 return Err(TaskError::ChannelClosed);
             } else {
                 if !st.recv_waiters.contains(&task_id) {
                     st.recv_waiters.push_back(task_id);
                 }
-                drop(st);
                 if let Some(wg) = &self.wait_graph {
-                    wg.set_waiting(task_id, self.id, &self.label);
+                    let weak = Arc::downgrade(self);
+                    wg.set_waiting_with_cleanup(
+                        task_id,
+                        self.id,
+                        &self.label,
+                        Arc::new(move |tid| {
+                            if let Some(ch) = weak.upgrade() {
+                                ch.remove_waiter(tid);
+                            }
+                        }),
+                    );
                 }
                 return Ok(None);
             }
-        }
-        if let Some(wg) = &self.wait_graph {
-            wg.clear_waiting(task_id);
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::ChanRecv {
@@ -395,12 +443,17 @@ impl<T: Send + 'static> Chan<T> {
             }
         }
         if let (Some((sid, _)), Some(w)) = (sender_event, &self.wake) {
-            if let Some(wg) = &self.wait_graph {
-                wg.clear_waiting(sid);
-            }
             w(sid);
         }
         Ok(Some(item))
+    }
+
+    /// Remove a cancelled or finished task from channel wait queues.
+    fn remove_waiter(&self, task_id: TaskId) {
+        let mut st = self.lock_state();
+        st.send_waiters.retain(|(id, _)| *id != task_id);
+        st.recv_waiters.retain(|id| *id != task_id);
+        st.send_results.remove(&task_id);
     }
 
     /// Collect the outcome of a previously parked `poll_send(task_id, value)`.
@@ -424,6 +477,11 @@ impl<T: Send + 'static> Chan<T> {
                 st.send_results.insert(sid, Err(TaskError::ChannelClosed));
             }
             receivers = st.recv_waiters.drain(..).collect::<Vec<_>>();
+            if let Some(wg) = &self.wait_graph {
+                for &id in senders.iter().chain(receivers.iter()) {
+                    wg.clear_waiting(id);
+                }
+            }
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::ChanClose {
@@ -434,9 +492,6 @@ impl<T: Send + 'static> Chan<T> {
         }
         if let Some(w) = &self.wake {
             for id in senders.into_iter().chain(receivers) {
-                if let Some(wg) = &self.wait_graph {
-                    wg.clear_waiting(id);
-                }
                 w(id);
             }
         }
@@ -513,7 +568,9 @@ impl<T: Send + 'static> Lock<T> {
 
     /// Attempt to acquire the lock in FIFO ticket order. Returns `true` if acquired,
     /// or `false` if parked waiting for the current holder.
-    pub fn poll_acquire(&self, task_id: TaskId) -> bool {
+    ///
+    /// Lock order is strictly `lock.state -> wait_graph.inner` to prevent phantom wait edges.
+    pub fn poll_acquire(self: &Arc<Self>, task_id: TaskId) -> bool {
         let ticket;
         {
             let mut st = self.lock_state();
@@ -522,6 +579,10 @@ impl<T: Send + 'static> Lock<T> {
                 st.next_ticket = st.next_ticket.saturating_add(1);
                 st.serving_ticket = ticket;
                 st.owner = Some((task_id, ticket));
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                    wg.add_holder(self.id, task_id);
+                }
             } else if st.owner.is_none()
                 && st.waiters.front().is_some_and(|&(id, _)| id == task_id)
             {
@@ -529,22 +590,31 @@ impl<T: Send + 'static> Lock<T> {
                 ticket = t;
                 st.serving_ticket = t;
                 st.owner = Some((task_id, t));
+                if let Some(wg) = &self.wait_graph {
+                    wg.clear_waiting(task_id);
+                    wg.add_holder(self.id, task_id);
+                }
             } else {
                 if !st.waiters.iter().any(|&(id, _)| id == task_id) {
                     let t = st.next_ticket;
                     st.next_ticket = st.next_ticket.saturating_add(1);
                     st.waiters.push_back((task_id, t));
                 }
-                drop(st);
                 if let Some(wg) = &self.wait_graph {
-                    wg.set_waiting(task_id, self.id, &self.label);
+                    let weak = Arc::downgrade(self);
+                    wg.set_waiting_with_cleanup(
+                        task_id,
+                        self.id,
+                        &self.label,
+                        Arc::new(move |tid| {
+                            if let Some(lk) = weak.upgrade() {
+                                lk.remove_waiter(tid);
+                            }
+                        }),
+                    );
                 }
                 return false;
             }
-        }
-        if let Some(wg) = &self.wait_graph {
-            wg.clear_waiting(task_id);
-            wg.add_holder(self.id, task_id);
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::LockAcquire {
@@ -554,6 +624,24 @@ impl<T: Send + 'static> Lock<T> {
             });
         }
         true
+    }
+
+    /// Remove a cancelled or finished task from the FIFO queue and wake the next waiter
+    /// if the lock is currently unowned.
+    fn remove_waiter(&self, task_id: TaskId) {
+        let next_waiter = {
+            let mut st = self.lock_state();
+            let was_front = st.waiters.front().is_some_and(|&(id, _)| id == task_id);
+            st.waiters.retain(|&(id, _)| id != task_id);
+            if was_front && st.owner.is_none() {
+                st.waiters.front().map(|&(id, _)| id)
+            } else {
+                None
+            }
+        };
+        if let (Some(target), Some(w)) = (next_waiter, &self.wake) {
+            w(target);
+        }
     }
 
     /// Run `f` with exclusive mutable access if `task_id` currently owns the lock.
@@ -579,6 +667,9 @@ impl<T: Send + 'static> Lock<T> {
                     released_ticket = ticket;
                     st.owner = None;
                     next_waiter = st.waiters.front().map(|&(id, _)| id);
+                    if let Some(wg) = &self.wait_graph {
+                        wg.remove_holder(self.id, task_id);
+                    }
                 }
                 other => {
                     return Err(TaskError::NotLockOwner {
@@ -587,9 +678,6 @@ impl<T: Send + 'static> Lock<T> {
                     });
                 }
             }
-        }
-        if let Some(wg) = &self.wait_graph {
-            wg.remove_holder(self.id, task_id);
         }
         if let Some(h) = &self.hook {
             h(RuntimeEvent::LockRelease {
