@@ -16,9 +16,9 @@ Slime is built to ship real, tiny binaries directly to end users **and** drop cl
 
 How Slime enforces these sizes structurally:
 1. **Whole-program MIR reachability shaking:** Unreachable functions, unused capabilities, unused stdlib routines, and unused history/replay code are dropped before LLVM codegen.
-2. **Freestanding `wasm32-unknown-unknown`:** Compiled via LLVM 18 + `wasm-ld` with `-nostdlib`, compact slab/bump allocator, zero libc, zero runtime reflection, and `wasm-opt -Oz`.
+2. **Freestanding `wasm32-unknown-unknown`:** Compiled via LLVM + `wasm-ld` (LLVM 18 on Linux x86-64; LLVM 23 on macOS arm64) with `-nostdlib`, compact slab/bump allocator, zero libc, zero runtime reflection, and optional `wasm-opt -Oz` where installed.
 3. **Static effect specialization:** No capability vtables or mock providers survive into release builds.
-4. **Numeric trap codes in release:** Instead of bundling string-formatting panic machinery, release builds trap with compact numeric codes (`0..=10`; see [02-memory-and-tables.md](02-memory-and-tables.md#6-standardized-runtime-trap-codes)).
+4. **Numeric trap codes in release:** Instead of bundling string-formatting panic machinery, release builds trap with compact numeric codes (`0..=17`; see [02-memory-and-tables.md](02-memory-and-tables.md#6-standardized-runtime-trap-codes)).
 5. **Opt-in history (`BuildProfile::Release`):** Programs without `@world`/`Run`/`Tape` omit the recorder, snapshot engine, and inspector entirely; `--release` rejects reachable dev-only `Replay.*` calls.
 
 ---
@@ -38,7 +38,8 @@ fn draw(world: World) needs { Gpu } { ... }
 
 - **`@!budget(binary_kb <= N)`** / **`@!budget(gzip_kb <= N)`**: Module-level build gates enforced in KiB (1,024-byte units); CLI `--budget-bytes N` / `--gzip-budget-bytes N` enforce strict decimal byte ceilings (e.g., `1000000`).
 - **`@budget(frame_ms <= N)`**: Frame-budget annotation for target workloads and devices (device timing verification remains open on physical GPUs).
-- **`slime size [--ledger] [--diff OLD]`**: Prints raw decimal bytes first (plus explicit `KiB`), per-section and per-function breakdowns, machine-readable byte attribution ledgers, and before/after build diffs.
+- **`slime size [--ledger] [--why --source FILE --target native|web] [--diff OLD]`**: Prints raw decimal bytes first (plus explicit `KiB`), per-section and per-function breakdowns, machine-readable byte attribution ledgers (`application`, `release_runtime`, `host_glue`, `private_dependency`, `asset`, `container_overhead`, `unassigned`; `0eff38d`), and before/after build diffs.
+- **`slime inspect layout <file|pkg> --type NAME --target native|web`**: Reports CPU/ABI offsets, padding, SoA column strides, and GPU `std140`/`std430` layout conversions.
 - **`slime inspect draw`**: Reports which SoA table fields a draw reads, pruned columns, logical upload bytes, and Naga shader sizes.
 
 ---
@@ -63,10 +64,10 @@ pub fn step_batch(mut pos: [vec2], vel: [vec2], dt: f32) {
 ```
 
 ### 3.1 TypeScript + WebAssembly (`slime build --lib --target web`)
-Emits three artifacts with zero npm runtime dependencies:
-1. `<pkg>.wasm` — stripped freestanding WebAssembly binary.
-2. `<pkg>.d.ts` — exact typed TypeScript declarations for exported functions, structs, enums, `Result` error unions, and slice views.
-3. `<pkg>.mjs` — tiny wrapper built on `runtime/slime-rt-web/slime_host.mjs` handling instantiation, linear memory allocation (`slime_alloc` / `slime_free`), UTF-8 strings, slice marshaling, typed trap decoding, and optional Canvas/WebGPU bootstrap hooks.
+Emits standalone artifacts with zero npm runtime dependencies:
+1. `<pkg>.wasm` — stripped freestanding WebAssembly binary (plus adjacent `<pkg>.wasm.sym` sidecar for attribution, never loaded at runtime).
+2. `<pkg>.d.ts` / `<pkg>.d.mts` — exact typed TypeScript declarations for exported functions, structs, enums, `Result` error unions, and slice views.
+3. `<pkg>.mjs` — tiny wrapper importing the emitted content-hashed `slime_host.<sha256>.mjs` runtime (`SlimeTrapError` extends `WebAssembly.RuntimeError`; `Result<T, E>` / `Option<T>` use `u32` tags at offset `0` with `Ok=0`/`Err=1` and payload at offset `8`). Always rebuild `.wasm`, `.mjs`, and `.d.ts` together.
 
 ### 3.2 C ABI (`slime build --lib --target c`)
 Emits a static/shared native library plus a clean `<pkg>.h` header:
@@ -113,18 +114,22 @@ Instead of Mun-style GC heap rewriting or positional field-rename heuristics, `s
 
 ---
 
-## 5. CLI Command Surface (v0.2 Shipped)
+## 5. CLI Command Surface (v0.3.0-dev.2 Shipped)
 
 ```text
+slime vendor <package> --into <client>               Install a pinned source package offline
 slime new <name> [--template app|game|lib]           Scaffold a new Slime project
 slime check <file|pkg> [--locked] [--offline] [--json]
                                                      Parse, resolve, and type-check source or package
+slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
+                                                     Check package changes and consumers (exit 3 on breakage)
 slime fmt <file> [--check]                           Format source (or verify formatting)
 slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
                                                      Compile and execute a Slime function
 slime test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                      Run all `test "name" { ... }` blocks in VM
-slime build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev]
+slime build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev] [--debug]
+                 [--opt size|speed] [--simd128 (web)] [--host-allocator (web)]
                  [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
                  [--emit-shaders] [--bundle-html] [--budget-bytes N]
                  [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
@@ -132,7 +137,13 @@ slime build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--d
 slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
               [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                      Inspect decimal bytes, ledger, or build diff
+slime size <binary> --why [--source FILE] [--target native|web] [--json]
+                                                     7-category attribution report (incl. container_overhead)
+slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]
+                                                     Inspect CPU/ABI/SoA/GPU struct or enum layout
 slime inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
+slime query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
+                                                     Explain shortest allocation path for @no_alloc
 slime query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
 slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
                                                      Live Cranelift hot-swap + Naga shader reload
@@ -147,4 +158,4 @@ slime keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
 slime lsp                                            Run Slime LSP 3.17 server over stdio
 ```
 
-*(Post-v0.2 planned additions: `slime inspect layout <TypeName>` and `slime bench`.)*
+*(Note: `slime bench` remains planned; benchmarks run via `node bench/run_benchmarks.mjs`.)*

@@ -18,7 +18,7 @@ Source files are UTF-8 encoded with extension `.slime`.
 ### 1.2 Identifiers & Keywords
 Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` (excluding keywords). `_` alone is a wildcard pattern, not a readable binding.
 
-Slime v0.1 has **34 reserved keywords**:
+Slime has **34 reserved keywords** (unchanged between v0.2.0 `70c5170` and v0.3 `f0fdfff`):
 
 ```text
 assert      break       capability  const       continue    else
@@ -304,10 +304,12 @@ Explicit call arguments evaluate exactly once in source order, regardless of
 their labels. Omitted defaults evaluate afterward in parameter declaration
 order. Evaluated values are then passed in parameter order. Supplying one
 parameter twice is an error. A default can read an earlier parameter.
+Named argument labels on function-value callbacks (`fn(T, U) -> R`) are
+rejected with `E0309`, and cyclic omitted default expressions are rejected
+with `E0301` (rather than overflowing the compiler stack).
 
-**Implementation warning** — The dev.2 compiler at `b5417a6` violates this
-contract for some static methods, defaults, callbacks and borrowed ranges.
-See the [five reproductions](../v0.3-open-call-order.md).
+**Status** — The [five call-order, default, callback, and borrowed-range defects](../v0.3-open-call-order.md)
+recorded at `b5417a6` were fixed at `9986c29`.
 
 A `loop` expression takes its result type from compatible `break value`
 exits. A loop with no reachable exit can diverge. A `while` loop cannot

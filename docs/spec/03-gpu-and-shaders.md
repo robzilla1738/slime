@@ -109,11 +109,11 @@ Before emitting Naga IR, `slime-mir`'s `@gpu` validator checks every entry point
 1. **Purity & `@no_alloc`:** Implicitly requires `@no_alloc` and empty `needs { }` capability set. Cannot access `Fs`, `Net`, `Audio`, `Clock`, `Input`, or `extern "c"` functions.
 2. **No recursion:** Direct or mutual recursion is forbidden (call graph must be a DAG).
 3. **Legal types only:**
-   - Allowed: `bool`, `i32`, `u32`, `f32`, `vec2/3/4`, `vec2i/3i/4i`, `vec2u/3u/4u`, `mat2/3/4`, fixed arrays `[T; N]`, `@copy` structs composed of legal types, and `[T]` slices in `@storage` parameters.
-   - Rejected: `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>` as a whole value (bind columns/row views instead), `Id<T>` inside GPU arithmetic unless converted to `u32`, `i8`/`i16`/`u8`/`u16`/`i64`/`u64`/`f64` (unless target feature enabled in future specs), `usize`/`isize`, closures, and non-POD enums.
-4. **Stage interface matching:** `Gpu.draw_instanced(vert, frag, ...)` statically verifies that `vert`'s output `@location(n)` types match `frag`'s input `@location(n)` types exactly.
+   - Allowed: `bool`, `i32`, `u32`, `f32`, `vec2/3/4`, `vec2i/3i/4i`, `vec2u/3u/4u`, `mat2/3/4`, fixed arrays `[T; N]`, `@copy` structs composed of legal types, `[T]` slices in `@storage` parameters, and opaque resource handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) **only** as `@binding(group, slot)` globals or immutable helper parameters.
+   - Rejected: `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>` as a whole value (bind columns/row views instead), `Id<T>` inside GPU arithmetic unless converted to `u32`, `i8`/`i16`/`u8`/`u16`/`i64`/`u64`/`f64` (unless target feature enabled in future specs), `usize`/`isize`, closures, non-POD enums, and resource handles in locals, return types, `@location` IO, structs, or mutable helper parameters.
+4. **Stage interface & fragment-only operations:** `Gpu.draw_instanced(vert, frag, ...)` statically verifies that `vert`'s output `@location(n)` types match `frag`'s input `@location(n)` types exactly. `slime-gpu` rejects duplicate entry-point names, enforces per-entry resource binding limits, and rejects `discard`, `dpdx`/`dpdy`/`fwidth`, and implicit-derivative `sample` (`GpuSampleMode::Auto`) in vertex/compute entry points and any helper transitively reachable from them (`3aca6ff`).
 5. **Refinements & bounds:** Dynamic array/storage indexing is bounds-checked or clamped according to target validation rules; `where` predicates that fail static proof inside `@gpu` produce a compile-time diagnostic or explicit branch guard (no unwinding/panic stack inside shaders).
-6. **Backend limits:** Checks workgroup size limits, uniform/storage binding counts, and buffer alignment against target WebGPU baseline limits.
+6. **Backend limits:** Checks workgroup size limits, uniform/storage binding counts, sampled texture/sampler counts, and buffer alignment per entry point against target WebGPU baseline limits.
 
 ---
 
@@ -163,11 +163,11 @@ Rules:
 1. **`slime-mir` `@gpu` pass:** Validates purity, `@no_alloc`, DAG call graph, legal types, stage interfaces, and computes `std140`/`std430` layouts.
 2. **`slime-gpu` Naga emitter:** Lowers validated `@gpu` MIR 1:1 into a `naga::Module` (preserving expressions, bindings, types, and entry points).
 3. **Mandatory Naga validation gate:** Every shader runs through `naga::valid::Validator` before backend emission—catching any invariant gap before a driver ever sees the shader.
-4. **Target emission:**
-   - Web / Browser (`--target web`): **WGSL** (executed via WebGPU, with optional WebGL2/GLSL fallback later).
-   - Native Linux / Windows / Android: **SPIR-V** (via `wgpu` / Vulkan).
-   - macOS / iOS: **MSL** (via `wgpu` / Metal).
-   - Windows DX12: **HLSL** (via `wgpu` / Direct3D 12).
+4. **Target emission (separate from validation/execution — see [v0.3-platforms.md](../v0.3-platforms.md)):**
+   - Web / Browser (`--target web`): **WGSL** (WebGPU, with Canvas 2D / CSS fallback where implemented per app).
+   - Native Linux / Windows / Android: **SPIR-V** (Vulkan).
+   - macOS / iOS: **MSL** (Metal, with per-entry packed buffer/texture/sampler slots emitted in the binding manifest).
+   - Windows DX12: **HLSL** (Shader Model 5.1 emitted; offline validated against DXC SM 6.0 profiles).
 5. **Live shader hot-swap (`slime dev`):** Editing a `@gpu` function recompiles only the affected shader pipeline and re-renders the **current frozen simulation state** without resetting or rerunning physics. If validation fails, the last working pipeline remains active and the diagnostic points to the exact `.slime` expression.
 
 ---

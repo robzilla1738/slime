@@ -1,6 +1,6 @@
 # Slime specification — 00 · Overview and design
 
-The v0.2 specification is the compatibility baseline. Chapters in this branch also document v0.3 development changes. See [grammar and control flow](01-grammar-and-types.md), [borrow rules](02-memory-and-tables.md), [GPU resources](../v0.3-gpu-resources.md) and [interop](05-interop-and-budgets.md). The [remaining work](../v0.3-remaining.md) distinguishes intended behavior from verified implementation, including [known call and loan defects](../v0.3-open-call-order.md).
+The v0.2 specification is the compatibility baseline. Chapters in this branch also document v0.3 development changes. See [grammar and control flow](01-grammar-and-types.md), [borrow rules](02-memory-and-tables.md), [GPU resources](../v0.3-gpu-resources.md), [interop](05-interop-and-budgets.md), [v0.2 compatibility & migration](../v0.3-compat.md), and the [platform & shader matrix](../v0.3-platforms.md). The [remaining work](../v0.3-remaining.md) distinguishes verified behavior from open release gates; the [five call and loan defects](../v0.3-open-call-order.md) were fixed at `9986c29`.
 
 Slime is a **fast, memory-safe, zero-GC, data-oriented systems language for building sub-megabyte (`< 1,000,000 B`) native desktop apps, web apps, games, creative tools, audio/DSP, and drop-in WASM or C libraries from one codebase.**
 
@@ -58,7 +58,7 @@ Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`, `slime replay`/`b
 
 To keep the language small, auditable (~10–15 pages of spec), and shippable:
 
-- **No custom optimizing backend:** Release native and freestanding `wasm32` codegen target **LLVM 18**; live dev targets **Cranelift** / MIR VM; GPU shaders target **Naga 24**.
+- **No custom optimizing backend:** Release native and freestanding `wasm32` codegen target **LLVM** (LLVM 18 on Linux x86-64; LLVM 23 verified locally on macOS arm64); live dev targets **Cranelift** / MIR VM; GPU shaders target **Naga 24**.
 - **No garbage collector and no heuristic heap-patching.**
 - **No lifetime annotations (`'a`), no inheritance, no `null`, no exceptions, no `unsafe` blocks in `.slime` source** (foreign code lives strictly behind `extern "c"` host adapter declarations).
 - **No separate `fails` effect channel** (`Result<T, E>` + `?` is the single error channel).
@@ -79,6 +79,9 @@ To keep the language small, auditable (~10–15 pages of spec), and shippable:
 | [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `needs` / `provide`, opt-in `@world`/`@step`/`@render`/`@params`, `Tape<I>`, `Run<W, I>`, 0-based ticks, determinism profiles, sub-tick & audio rates |
 | [05-interop-and-budgets.md](05-interop-and-budgets.md) | `<1 MB` targets, TS/WASM & C-ABI exports, `@budget`, `slime size`, `slime dev` live swap & replay, CLI surface |
 | [../v0.2-report.md](../v0.2-report.md) | Ticket 12 v0.2 engineering report: closure table, byte ledger, Rust benchmarks, trusted boundary catalogue & v0.3 gaps |
+| [../v0.3-compat.md](../v0.3-compat.md) | v0.2.0 (`70c5170`) compatibility, migration steps, and empirical comparisons |
+| [../v0.3-platforms.md](../v0.3-platforms.md) | Platform and shader support matrix (generation vs compilation vs execution vs display) |
+| [../v0.3-release-size.md](../v0.3-release-size.md) | Checked release sizes and 7-category byte attribution ledger |
 | [../architecture.md](../architecture.md) | 17-crate workspace, target ABI, app contract and 19 standard CI gates |
 | [../benchmarks.md](../benchmarks.md) | Reproduced v0.2 binary sizes, latencies, fuzzing evidence, Rust comparisons & known limitations |
 

@@ -5,8 +5,11 @@ storage. A call can lend an exclusive window such as `mut a[1usize..3usize]`
 from writable storage. Sibling loans must be provably disjoint when either
 is exclusive. Evaluate the bounds at the argument and preserve the backing
 loan through the call. A closure capturing an existing view has the same
-alias restrictions as a direct argument. **Two violations remain open** in
-dev.2 for vector growth and closure captures. See [examples 4 and 5](../v0.3-open-call-order.md).
+alias restrictions as a direct argument. Loop-carried dynamic bounds
+(`BoundVal::Local(k)`) are invalidated whenever `k` is reassigned or defined
+inside a CFG cycle (`E_ALIAS_CONFLICT` at compile time). The vector-growth
+and closure-capture defects in [examples 4 and 5](../v0.3-open-call-order.md)
+were fixed at `9986c29`.
 
 Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values and contiguous Structure-of-Arrays (SoA) `table<T>` collections addressed by generational handles (`Id<T>`).
 
@@ -195,5 +198,12 @@ When a checked invariant fails at runtime (overflow, bounds, generation check, a
 | `8` | `UNREACHABLE` | Reached supposedly unreachable branch |
 | `9` | `EXCLUSIVITY` | Runtime exclusivity / `pair_mut` same-ID trap (where unchecked) |
 | `10` | `ALIGNMENT` | Misaligned memory or GPU buffer access |
+| `11` | `WRONG_TABLE` | `Id<T>` handle belongs to a different `table<T>` instance |
+| `12` | `GENERATION_EXHAUSTED` | Table slot generation counter exhausted (slot retired) |
+| `13` | `INVALID_ENUM_TAG` | Invalid enum or `Result`/`Option` discriminant at ABI boundary |
+| `14` | `MISSING_CAPABILITY` | Required host capability absent at runtime |
+| `15` | `INVALID_REFINEMENT` | Failed `where` refinement predicate or invalid range step |
+| `16` | `ALLOCATION_IN_NO_ALLOC` | Allocation attempted inside a `@no_alloc` boundary |
+| `17` | `WORLD_CONSTRAINT` | Failed `@world` state invariant or constraint check |
 
 In `slime dev` and `slime-vm`, traps include full source spans, expressions, and active tick context. In size-optimized release WASM/native builds, string formatting panic tables are stripped and only compact numeric trap codes are emitted.
