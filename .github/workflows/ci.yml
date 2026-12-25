@@ -54,10 +54,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Install LLVM
+      - name: Install LLVM and LLD
         run: |
-          brew install llvm
+          brew install llvm lld
           echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
+          /opt/homebrew/opt/lld/bin/wasm-ld --version
       - name: Strict workspace clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests (excluding Linux-only X11 test)
@@ -78,7 +80,6 @@ jobs:
   windows-msvc:
     name: Windows x86-64 MSVC (COFF cartridge check)
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
