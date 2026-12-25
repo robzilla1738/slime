@@ -1,0 +1,123 @@
+Control output is verbatim. Trailing spaces on two objdump continuation lines are omitted.
+
+Pilot, 2026-12-25 01:17:53 UTC, stdout
+cpu  161976 5642 74794 4477160 15631 0 3446 165697 0 0
+nr_throttled 0
+throttled_usec 0
+samples=108417 unavailable_cpu=0 wall_over=[8, 3, 0] cpu_over=[8, 3, 0] worst(wall,cpu,events)=(3.81738ms, Some(3.82054ms), Some(Events { voluntary: 0, involuntary: 0, minor_faults: 0, major_faults: 0 }))
+cpu  162064 5642 74804 4477863 15631 0 3447 165713 0 0
+nr_throttled 0
+throttled_usec 0
+
+results, 2026-12-25T01:18:58.004Z, stdout
+level=0
+000000000001a6c0 <dsp_clock_control::work>:
+   1a6c0:	48 83 ec 38          	sub    $0x38,%rsp
+   1a6c4:	48 89 7c 24 08       	mov    %rdi,0x8(%rsp)
+   1a6c9:	31 ff                	xor    %edi,%edi
+   1a6cb:	be 00 04 00 00       	mov    $0x400,%esi
+   1a6d0:	e8 cb e1 ff ff       	call   188a0 <<core::ops::range::Range<i32> as core::iter::traits::collect::IntoIterator>::into_iter>
+   1a6d5:	89 44 24 10          	mov    %eax,0x10(%rsp)
+   1a6d9:	89 54 24 14          	mov    %edx,0x14(%rsp)
+   1a6dd:	48 8d 7c 24 10       	lea    0x10(%rsp),%rdi
+   1a6e2:	e8 39 e2 ff ff       	call   18920 <<core::ops::range::Range<i32> as core::iter::traits::iterator::Iterator>::next>
+   1a6e7:	89 c0                	mov    %eax,%eax
+   1a6e9:	48 a9 01 00 00 00    	test   $0x1,%rax
+   1a6ef:	74 3d                	je     1a72e <dsp_clock_control::work+0x6e>
+   1a6f1:	48 8b 7c 24 08       	mov    0x8(%rsp),%rdi
+   1a6f6:	48 89 7c 24 18       	mov    %rdi,0x18(%rsp)
+   1a6fb:	c7 44 24 24 07 00 00 	movl   $0x7,0x24(%rsp)
+   1a702:	00
+   1a703:	be 07 00 00 00       	mov    $0x7,%esi
+   1a708:	e8 73 ef ff ff       	call   19680 <core::intrinsics::rotate_left::<u64>>
+   1a70d:	48 89 c7             	mov    %rax,%rdi
+   1a710:	48 89 7c 24 28       	mov    %rdi,0x28(%rsp)
+   1a715:	48 c7 44 24 30 11 00 	movq   $0x11,0x30(%rsp)
+   1a71c:	00 00
+   1a71e:	48 83 c7 11          	add    $0x11,%rdi
+   1a722:	e8 b9 e7 ff ff       	call   18ee0 <core::hint::black_box::<u64>>
+   1a727:	48 89 44 24 08       	mov    %rax,0x8(%rsp)
+   1a72c:	eb af                	jmp    1a6dd <dsp_clock_control::work+0x1d>
+cpu  162383 5682 75432 4517160 15856 0 3471 166710 0 0
+samples=110939 unavailable_cpu=0 median_wall_ns=[4096,8192) counts_64_128_256=[Counts { wall_over: 1, cpu_over: 1, both_over: 1 }, Counts { wall_over: 1, cpu_over: 1, both_over: 1 }, Counts { wall_over: 0, cpu_over: 0, both_over: 0 }] worst(wall,cpu,events)=(2.800332ms, Some(2.802062ms), Some(Events { voluntary: 0, involuntary: 0, minor_faults: 0, major_faults: 0 }))
+cpu  162471 5682 75444 4517856 15856 0 3472 166723 0 0
+level=3
+0000000000016f90 <dsp_clock_control::work>:
+   16f90:	48 89 f8             	mov    %rdi,%rax
+   16f93:	b9 00 04 00 00       	mov    $0x400,%ecx
+   16f98:	48 8d 54 24 f8       	lea    -0x8(%rsp),%rdx
+   16f9d:	0f 1f 00             	nopl   (%rax)
+   16fa0:	48 c1 c0 07          	rol    $0x7,%rax
+   16fa4:	48 83 c0 11          	add    $0x11,%rax
+   16fa8:	48 89 44 24 f8       	mov    %rax,-0x8(%rsp)
+   16fad:	48 8b 44 24 f8       	mov    -0x8(%rsp),%rax
+   16fb2:	ff c9                	dec    %ecx
+   16fb4:	75 ea                	jne    16fa0 <dsp_clock_control::work+0x10>
+   16fb6:	c3                   	ret
+   16fb7:	cc                   	int3
+   16fb8:	cc                   	int3
+   16fb9:	cc                   	int3
+   16fba:	cc                   	int3
+   16fbb:	cc                   	int3
+   16fbc:	cc                   	int3
+   16fbd:	cc                   	int3
+   16fbe:	cc                   	int3
+   16fbf:	cc                   	int3
+
+0000000000016fc0 <main>:
+   16fc0:	50                   	push   %rax
+   16fc1:	48 89 f1             	mov    %rsi,%rcx
+   16fc4:	0f b6 05 d1 41 ff ff 	movzbl -0xbe2f(%rip),%eax        # b19c <__rustc_debug_gdb_scripts_section__>
+   16fcb:	48 63 d7             	movslq %edi,%rdx
+cpu  162536 5683 75517 4518282 15856 0 3474 166931 0 0
+samples=741186 unavailable_cpu=0 median_wall_ns=[512,1024) counts_64_128_256=[Counts { wall_over: 1, cpu_over: 2, both_over: 1 }, Counts { wall_over: 0, cpu_over: 0, both_over: 0 }, Counts { wall_over: 0, cpu_over: 0, both_over: 0 }] worst(wall,cpu,events)=(1.812586ms, Some(1.81393ms), Some(Events { voluntary: 0, involuntary: 0, minor_faults: 0, major_faults: 0 }))
+cpu  162587 5683 75567 4518981 15856 0 3475 166939 0 0
+nr_throttled 0
+throttled_usec 0
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+results, 2026-12-25T01:18:58.004Z, stderr
+ls: cannot access '/sys/class/thermal/thermal_zone*/temp': No such file or directory
+
+host, 2026-12-25T01:19:15.446Z, stdout
+Linux 7.0.0-44-generic x86_64
+rustc 1.100.1 (20ddd0171 2026-11-25)
+kvm-clock
+model name	: AMD EPYC 9135 16-Core Processor
+cpu MHz		: 3644.526
+/sys/class/thermal/thermal_zone*/temp unavailable
+/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq unavailable
+/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count unavailable
+/sys/class/hwmon/hwmon*/temp*_input unavailable
+nr_throttled 0
+throttled_usec 0
+4
+WARNING: perf not found for kernel 7.0.0-44
+
+  You may need to install the following packages for this specific kernel:
+    linux-tools-7.0.0-44-generic
+    linux-cloud-tools-7.0.0-44-generic
+4b061d0ecb94be3185172c04fe82ca5ec132b162d87446ea50fb51908ca041cb  crates/slime-cranelift/examples/dsp_clock_control.rs
+
+host, 2026-12-25T01:19:15.446Z, stderr
+
+empty, 2026-12-25T01:19:25.318Z, stdout
+303c97d441f3c24c1e9e85bbfe29f6546f20e57aa707266d5682a16f6a8f25ed  crates/slime-cranelift/examples/dsp_clock_empty.rs
+cpu  162807 5686 75840 4536961 15860 0 3486 167751 0 0
+samples=1134592 unavailable_cpu=0 median_wall_ns=[16,32) counts_64_128_256=[Counts { wall_over: 0, cpu_over: 2, both_over: 0 }, Counts { wall_over: 0, cpu_over: 1, both_over: 0 }, Counts { wall_over: 0, cpu_over: 0, both_over: 0 }] worst(wall,cpu,events)=(735.738µs, Some(736.785µs), Some(Events { voluntary: 0, involuntary: 0, minor_faults: 0, major_faults: 0 }))
+cpu  162831 5686 75912 4537659 15860 0 3486 167769 0 0
+nr_throttled 0
+throttled_usec 0
+
+empty, 2026-12-25T01:19:25.318Z, stderr
+warning: function `work` is never used
+  --> crates/slime-cranelift/examples/dsp_clock_empty.rs:30:4
+   |
+30 | fn work(mut state: u64) -> u64 {
+   |    ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
