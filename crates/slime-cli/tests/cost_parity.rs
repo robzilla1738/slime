@@ -316,3 +316,93 @@ fn allocation_chain_and_live_document_revision_agree() {
     assert_eq!(updated.get("allocation_free"), Some(&Json::Bool(true)));
     assert_eq!(f.request("explainAllocation", &params), updated);
 }
+
+#[test]
+fn size_why_excludes_unused_dependency_and_names_used_first_path() {
+    let mut attempt = 0;
+    let dir = loop {
+        let path = std::env::temp_dir().join(format!(
+            "slime-cost-deps-{}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => panic!("create dep fixture {}: {e}", path.display()),
+        }
+    };
+    let used_dir = dir.join("used_dep");
+    let unused_dir = dir.join("unused_dep");
+    let app_dir = dir.join("app");
+    fs::create_dir_all(used_dir.join("src")).unwrap();
+    fs::create_dir_all(unused_dir.join("src")).unwrap();
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        used_dir.join("slime.toml"),
+        "[package]\nname = \"used_dep\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .unwrap();
+    fs::write(
+        used_dir.join("src/lib.slime"),
+        "pub fn used_helper(n: u32) -> u32 {\n    if n < 2u32 { n } else { used_helper(n - 1u32).wrapping_add(used_helper(n - 2u32)) }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        unused_dir.join("slime.toml"),
+        "[package]\nname = \"unused_dep\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .unwrap();
+    fs::write(
+        unused_dir.join("src/lib.slime"),
+        "pub fn heavy_unused(n: u32) -> u32 {\n    let mut acc = n\n    let mut i = 0u32\n    while i < 16u32 {\n        acc = acc.wrapping_mul(1103515245u32).wrapping_add(12345u32)\n        i = i + 1u32\n    }\n    acc\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("slime.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nused_dep = { path = \"../used_dep\" }\nunused_dep = { path = \"../unused_dep\" }\n\n[lib]\npath = \"src/lib.slime\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/lib.slime"),
+        "use used_dep.{used_helper}\n@export\npub fn compute(n: u32) -> u32 { used_helper(n) }\n",
+    )
+    .unwrap();
+
+    let out = dir.join("out");
+    let app_str = app_dir.to_str().expect("UTF-8 app path");
+    let out_str = out.to_str().expect("UTF-8 out path");
+    let built = cli(&["build", app_str, "--target", "web", "--lib", "--release", "--out", out_str]);
+    assert_eq!(built.get("ok"), Some(&Json::Bool(true)));
+    let wasm = out.join("app.wasm");
+    let wasm_str = wasm.to_str().expect("UTF-8 wasm path");
+    let why = cli(&[
+        "size", wasm_str, "--why", "--source", app_str, "--target", "web",
+    ]);
+    let raw = why.to_json_string();
+    assert!(
+        raw.contains("__pkg_used_dep__used_helper"),
+        "expected used dependency symbol in {raw}"
+    );
+    assert!(
+        raw.contains(r#""category":"private_dependency""#),
+        "expected private_dependency category in {raw}"
+    );
+    assert!(
+        raw.contains(r#""first_path":["compute","__pkg_used_dep__used_helper"]"#),
+        "expected first inclusion path in {raw}"
+    );
+    assert!(
+        !raw.contains("heavy_unused") && !raw.contains("unused_dep"),
+        "unused dependency leaked into size report: {raw}"
+    );
+
+    let mut server = LspServer::new();
+    server.handle_raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    let source_uri = quote(&format!("file://{app_str}"));
+    let (resp, _) = server.handle_raw(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"slime/explainSize","params":{{"binaryPath":{},"sourceUri":{source_uri},"target":"web"}}}}"#,
+        quote(wasm_str)
+    ));
+    assert_eq!(resp[0].get("result"), Some(&why));
+    let _ = fs::remove_dir_all(&dir);
+}

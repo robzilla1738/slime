@@ -1,0 +1,104 @@
+#![allow(clippy::unwrap_used, missing_docs)]
+
+use slime_diagnostics::FileId;
+use slime_hir::{lower_module_for_target, relower_module, HirModule, ModuleId, PointerWidth};
+use slime_syntax::{parse, reparse_module_range};
+
+fn sorted_symbols(hir: &HirModule) -> Vec<(String, u32)> {
+    let mut out: Vec<_> = hir.symbols.iter().map(|(k, v)| (k.clone(), v.0)).collect();
+    out.sort();
+    out
+}
+
+fn sorted_fns(hir: &HirModule) -> Vec<(u32, String)> {
+    let mut out: Vec<_> = hir.fns.iter().map(|(id, f)| (id.0, format!("{f:?}"))).collect();
+    out.sort_by_key(|(id, _)| *id);
+    out
+}
+
+fn assert_hir_eq(actual: &HirModule, expected: &HirModule, label: &str) {
+    assert_eq!(actual.has_shader_operations, expected.has_shader_operations, "{label}: shader");
+    assert_eq!(format!("{:?}", actual.items), format!("{:?}", expected.items), "{label}: items");
+    assert_eq!(format!("{:?}", actual.defs), format!("{:?}", expected.defs), "{label}: defs");
+    assert_eq!(sorted_symbols(actual), sorted_symbols(expected), "{label}: symbols");
+    assert_eq!(format!("{:?}", actual.locals), format!("{:?}", expected.locals), "{label}: locals");
+    assert_eq!(sorted_fns(actual), sorted_fns(expected), "{label}: fns");
+    assert_eq!(format!("{:?}", actual.tests), format!("{:?}", expected.tests), "{label}: tests");
+    assert_eq!(
+        actual.diagnostics.is_empty(),
+        expected.diagnostics.is_empty(),
+        "{label}: diagnostics"
+    );
+}
+
+fn apply_and_check(prev: &str, next: &str, width: PointerWidth, label: &str) -> bool {
+    let parsed_prev = parse(FileId(0), prev);
+    assert!(parsed_prev.diagnostics.is_empty(), "{label}: prev parse");
+    let hir_prev = lower_module_for_target(ModuleId(0), &parsed_prev.module, width);
+    assert!(hir_prev.diagnostics.is_empty(), "{label}: prev hir");
+
+    let mut module = parsed_prev.module;
+    let edit = reparse_module_range(&mut module, prev, next).expect("reparse");
+    let Ok((actual, _summary)) = relower_module(hir_prev, &module, edit, width) else {
+        return false;
+    };
+
+    let parsed_cold = parse(FileId(0), next);
+    let expected = lower_module_for_target(ModuleId(0), &parsed_cold.module, width);
+    assert_hir_eq(&actual, &expected, label);
+    true
+}
+
+#[test]
+fn relower_matches_cold_across_body_sig_trivia_move_and_delete_edits() {
+    let base = "\
+fn price() -> i32 { 7 }
+fn limit() -> i32 { 100 }
+fn identity<T>(x: T) -> T { x }
+pub fn quote(x: i32) -> i32 { identity(x) + price() }
+fn entry() -> i32 { quote(3) }
+fn draw() {}
+fn retired() -> bool { false }
+test \"orders\" { assert entry() > 0 }
+test \"limits\" { assert limit() > 0 }
+// note
+fn leaf(units: i32) -> i32 {
+    let cost = units * 2
+    cost + 1
+}
+";
+    assert!(apply_and_check(base, &base.replace("{ 7 }", "{ 9 }"), PointerWidth::W64, "same size body"));
+    assert!(apply_and_check(base, &base.replace("{ 7 }", "{ let v = 7\n    v + 2 }"), PointerWidth::W64, "growing body with local"));
+    assert!(apply_and_check(base, &base.replace("cost + 1", "cost + 42"), PointerWidth::W64, "leaf body"));
+    assert!(apply_and_check(base, &base.replace("pub fn quote(x: i32) -> i32 { identity(x) + price() }", "pub fn quote(x: i32, fee: i32) -> i32 { identity(x) + price() + fee }"), PointerWidth::W64, "signature edit"));
+    assert!(apply_and_check(base, &base.replace("fn identity<T>", "fn identity<T: Ord>"), PointerWidth::W64, "constraint edit"));
+    assert!(apply_and_check(base, &base.replace("fn draw() {}", "fn draw() needs { Gpu } {}"), PointerWidth::W64, "effect edit"));
+    assert!(apply_and_check(base, &base.replace("// note", "// 🍃 123456"), PointerWidth::W64, "unicode trivia"));
+    assert!(apply_and_check(base, &base.replace("fn price() -> i32 { 7 }\nfn limit() -> i32 { 100 }", "fn limit() -> i32 { 100 }\nfn price() -> i32 { 7 }"), PointerWidth::W64, "move"));
+    let deleted = base.replace("fn retired() -> bool { false }\n", "");
+    assert!(apply_and_check(base, &deleted, PointerWidth::W64, "delete"));
+    assert!(apply_and_check(&deleted, base, PointerWidth::W64, "restore"));
+    assert!(apply_and_check(base, &base.replace("{ 7 }", "{ true }"), PointerWidth::W32, "w32 diagnostic"));
+}
+
+#[test]
+fn relower_falls_back_on_referenced_delete_shadowing_insert_and_type_edit() {
+    let referenced = "fn helper() -> i32 { 1 }\nfn sep() -> i32 { 2 }\nfn caller() -> i32 { helper() }\n";
+    let removed = "fn sep() -> i32 { 2 }\nfn caller() -> i32 { helper() }\n";
+    assert!(!apply_and_check(referenced, removed, PointerWidth::W64, "delete referenced fn"));
+
+    let shadowing = "fn sep() -> bool { true }\nfn caller() -> i32 { 1 }\n";
+    let inserted = "fn i32() -> i32 { 0 }\nfn sep() -> bool { true }\nfn caller() -> i32 { 1 }\n";
+    assert!(!apply_and_check(shadowing, inserted, PointerWidth::W64, "shadowing fn name"));
+
+    let with_struct = "struct S { x: i32 }\nfn sep() -> i32 { 0 }\nfn f(s: S) -> i32 { s.x }\n";
+    let edited_struct = "struct S { x: i32, y: i32 }\nfn sep() -> i32 { 0 }\nfn f(s: S) -> i32 { s.x }\n";
+    let parsed_prev = parse(FileId(0), with_struct);
+    let hir_prev = lower_module_for_target(ModuleId(0), &parsed_prev.module, PointerWidth::W64);
+    let mut module = parsed_prev.module;
+    if let Some(edit) = reparse_module_range(&mut module, with_struct, edited_struct) {
+        assert!(relower_module(hir_prev, &module, edit, PointerWidth::W64).is_err());
+    }
+    // Editing a trailing fn separated by a brace-terminated fn boundary succeeds incrementally.
+    assert!(apply_and_check(with_struct, &with_struct.replace("s.x", "s.x + 1"), PointerWidth::W64, "fn after struct"));
+}

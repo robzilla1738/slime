@@ -7,7 +7,7 @@ use slime_diagnostics::Span;
 use slime_hir::{DefId, HirFn, HirModule, LocalId};
 
 use super::FileIndex;
-use crate::hash::{fn_key, unique_def_remap};
+use crate::hash::{fn_def_key, fn_key, unique_def_remap, DefKey};
 
 struct Shift {
     old: Span,
@@ -48,8 +48,18 @@ fn source(text: &str, span: Span) -> Option<&str> {
     text.get(span.start as usize..span.end as usize)
 }
 
+pub(super) struct Restored {
+    pub kept: HashSet<DefId>,
+    /// Semantic keys of `old.fns` entries not retained in `kept`.
+    pub removed_fn_keys: Vec<String>,
+    /// True when shifted functions preserved relative source order, so retained
+    /// hovers and occurrences stay sorted without a full O(N log N) re-sort.
+    pub order_preserved: bool,
+}
+
 /// Returns the functions whose complete navigation entries have been restored.
 /// The caller has validated unchanged bodies and checked dependencies.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn restore(
     index: &mut FileIndex,
     old: &HirModule,
@@ -57,31 +67,71 @@ pub(super) fn restore(
     new: &HirModule,
     text: &str,
     reused: &BTreeSet<String>,
-) -> HashSet<DefId> {
-    // Definition IDs follow declaration order. Match unique semantic keys
-    // before relocating references, so a move or deletion cannot leave an
-    // occurrence pointing at a different definition with the old ID.
-    let Some(remapped_defs) = unique_def_remap(old, new) else { return HashSet::new() };
-    let mut old_fns: HashMap<String, &HirFn> = HashMap::new();
-    for function in old.fns.values() {
-        if old_fns.insert(fn_key(old, function), function).is_some() {
-            return HashSet::new();
+    reused_ids: Option<&BTreeSet<DefId>>,
+    precomputed_remap: Option<&HashMap<DefId, DefId>>,
+    identity_bindings: bool,
+) -> Restored {
+    // Definition IDs follow declaration order. When bindings are identical,
+    // every DefId maps to itself and we skip constructing full-module remap
+    // tables and the unmapped-reference scan.
+    let owned_remap;
+    let remapped_defs: Option<&HashMap<DefId, DefId>> = if identity_bindings {
+        None
+    } else {
+        match precomputed_remap {
+            Some(remap) => Some(remap),
+            None => match unique_def_remap(old, new) {
+                Some(remap) => {
+                    owned_remap = remap;
+                    Some(&owned_remap)
+                }
+                None => {
+                    return Restored {
+                        kept: HashSet::new(),
+                        removed_fn_keys: Vec::new(),
+                        order_preserved: false,
+                    };
+                }
+            },
         }
-    }
-    let mut kept = HashSet::new();
-    let mut shifts = Vec::new();
+    };
+    let old_fns: Option<HashMap<DefKey<'_>, &HirFn>> = if identity_bindings {
+        None
+    } else {
+        let mut map = HashMap::with_capacity(old.fns.len());
+        for function in old.fns.values() {
+            if map.insert(fn_def_key(old, function), function).is_some() {
+                return Restored {
+                    kept: HashSet::new(),
+                    removed_fn_keys: Vec::new(),
+                    order_preserved: false,
+                };
+            }
+        }
+        Some(map)
+    };
+    let mut kept = HashSet::with_capacity(reused.len());
+    let mut kept_old = HashSet::with_capacity(reused.len());
+    let mut shifts = Vec::with_capacity(reused.len());
     let mut constants: Vec<_> = old.consts.values().map(|c| c.span.start).collect();
     constants.sort_unstable();
     for (id, f) in &new.fns {
-        let key = fn_key(new, f);
-        let Some(previous) = old_fns.get(&key) else {
-            continue;
+        let previous = if identity_bindings {
+            let Some(prev) = old.fns.get(id) else {
+                continue;
+            };
+            prev
+        } else {
+            let bkey = fn_def_key(new, f);
+            let Some(prev) = old_fns.as_ref().and_then(|map| map.get(&bkey)) else {
+                continue;
+            };
+            *prev
         };
         let span = previous.span;
         let pos = constants.partition_point(|offset| *offset < span.start);
         // Nested constants are indexed independently of their outer function.
         if constants.get(pos).is_some_and(|offset| *offset < span.end)
-            || !reused.contains(&key)
             || f.local_ids.len() != previous.local_ids.len()
             || span.is_empty()
             || source(old_text, span).is_none()
@@ -89,7 +139,15 @@ pub(super) fn restore(
         {
             continue;
         }
+        let is_reused = match reused_ids {
+            Some(ids) => ids.contains(id),
+            None => reused.contains(&fn_key(new, f)),
+        };
+        if !is_reused {
+            continue;
+        }
         kept.insert(*id);
+        kept_old.insert(previous.def_id);
         shifts.push(Shift {
             old: span,
             new_id: *id,
@@ -101,42 +159,95 @@ pub(super) fn restore(
     shifts.sort_unstable_by_key(|shift| shift.old.start);
     // Do not retain a function if any of its old references cannot be mapped
     // to a current definition. Reindex that function from the fresh HIR.
-    let unmapped = {
-        let mut containing = lookup(&shifts);
-        let mut unmapped = HashSet::new();
-        for occurrence in &index.occurrences {
-            if let Some(shift) = containing(occurrence.span) {
-                if occurrence.target_def.is_some_and(|id| !remapped_defs.contains_key(&id)) {
-                    unmapped.insert(shift.new_id);
+    if let Some(remap) = remapped_defs {
+        let unmapped = {
+            let mut containing = lookup(&shifts);
+            let mut unmapped = HashSet::new();
+            for occurrence in &index.occurrences {
+                if let Some(shift) = containing(occurrence.span) {
+                    if occurrence.target_def.is_some_and(|id| !remap.contains_key(&id)) {
+                        unmapped.insert(shift.new_id);
+                    }
                 }
             }
+            unmapped
+        };
+        if !unmapped.is_empty() {
+            let old_by_new: HashMap<DefId, DefId> = shifts
+                .iter()
+                .filter(|shift| unmapped.contains(&shift.new_id))
+                .filter_map(|shift| {
+                    let f = new.fns.get(&shift.new_id)?;
+                    let prev = old_fns.as_ref()?.get(&fn_def_key(new, f))?;
+                    Some((shift.new_id, prev.def_id))
+                })
+                .collect();
+            kept.retain(|id| !unmapped.contains(id));
+            for old_id in old_by_new.values() {
+                kept_old.remove(old_id);
+            }
+            shifts.retain(|shift| !unmapped.contains(&shift.new_id));
         }
-        unmapped
-    };
-    if !unmapped.is_empty() {
-        kept.retain(|id| !unmapped.contains(id));
-        shifts.retain(|shift| !unmapped.contains(&shift.new_id));
     }
+    let removed_fn_keys: Vec<String> = old
+        .fns
+        .values()
+        .filter(|f| !kept_old.contains(&f.def_id))
+        .map(|f| fn_key(old, f))
+        .collect();
+    let order_preserved = shifts.windows(2).all(|pair| pair[0].start < pair[1].start);
+    let mut shifts_by_old = HashMap::with_capacity(shifts.len());
+    for (i, shift) in shifts.iter().enumerate() {
+        shifts_by_old.insert((shift.old.start, shift.old.end), i);
+    }
+    index.symbols.retain_mut(|sym| {
+        if sym.kind != super::SymbolKind::Function {
+            return false;
+        }
+        let Some(&si) = shifts_by_old.get(&(sym.span.start, sym.span.end)) else {
+            return false;
+        };
+        let shift = &shifts[si];
+        let Some(f) = new.fns.get(&shift.new_id) else {
+            return false;
+        };
+        if f.owner.is_some() || f.trait_id.is_some() || sym.name != f.name {
+            return false;
+        }
+        if shift.start != shift.old.start {
+            shift.relocate(&mut sym.span);
+            shift.relocate(&mut sym.selection_span);
+        }
+        true
+    });
     let mut containing = lookup(&shifts);
     index.hovers.retain_mut(|hover| {
         let Some(shift) = containing(hover.span) else {
             return false;
         };
-        shift.relocate(&mut hover.span);
+        if shift.start != shift.old.start {
+            shift.relocate(&mut hover.span);
+        }
         true
     });
+    let mut containing = lookup(&shifts);
     index.scopes.retain_mut(|(span, _)| {
         let Some(shift) = containing(*span) else {
             return false;
         };
-        shift.relocate(span);
+        if shift.start != shift.old.start {
+            shift.relocate(span);
+        }
         true
     });
+    let mut containing = lookup(&shifts);
     index.occurrences.retain_mut(|occ| {
         let Some(shift) = containing(occ.span) else {
             return false;
         };
-        shift.relocate(&mut occ.span);
+        if shift.start != shift.old.start {
+            shift.relocate(&mut occ.span);
+        }
         if let Some(local) = occ.target_local {
             let id = LocalId(shift.new_local_start + (local.0 - shift.local_start));
             let info = &new.locals[id.0 as usize];
@@ -146,7 +257,13 @@ pub(super) fn restore(
                 occ.key = format!("local:{}:{}", id.0, info.name);
             }
         } else if let Some(id) = occ.target_def {
-            let Some(&new_id) = remapped_defs.get(&id) else { return false };
+            let new_id = match remapped_defs {
+                Some(remap) => {
+                    let Some(&mapped) = remap.get(&id) else { return false };
+                    mapped
+                }
+                None => id,
+            };
             // A reference can point outside this function, including to an
             // edited declaration whose length changed independently.
             occ.target_span = if occ.is_def {
@@ -158,5 +275,9 @@ pub(super) fn restore(
         }
         true
     });
-    kept
+    Restored {
+        kept,
+        removed_fn_keys,
+        order_preserved,
+    }
 }

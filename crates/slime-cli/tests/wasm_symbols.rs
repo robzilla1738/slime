@@ -28,11 +28,14 @@ define i32 @entry(i32 %x) {
 "#;
 
 fn fixture() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("slime-size-{}-{nonce}", std::process::id()));
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("slime-size-{}-{nonce}-{seq}", std::process::id()));
     fs::create_dir(&dir).expect("fixture directory");
     dir
 }

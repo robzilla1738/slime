@@ -9,6 +9,7 @@ pub mod hir;
 pub mod ids;
 mod constants;
 mod lower;
+mod relocate;
 mod scopes;
 
 pub use attrs::{validate_attrs, BudgetAttr, GpuStage, StorageAccess, ValidatedAttrs};
@@ -20,6 +21,9 @@ pub use hir::{
     HirVariant, HirVariantKind, LocalInfo, Resolution, TraitMethodCandidate,
 };
 pub use ids::{DefHash, DefId, Hasher, HirId, LocalId, ModuleId};
-pub use lower::{lower_module, lower_module_for_target, lower_scoped_module, PointerWidth};
+pub use lower::{
+    lower_module, lower_module_for_target, lower_scoped_module, relower_module, PointerWidth,
+    RelowerFallback, RelowerSummary,
+};
 
 pub use scopes::ModuleScopes;

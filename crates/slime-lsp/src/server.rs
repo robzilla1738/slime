@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use slime_db::{CompletionKind, DocumentSymbol, SlimeDb, SymbolKind};
-use slime_diagnostics::{Diagnostic, Severity, Span};
+use slime_diagnostics::{Diagnostic, FileId, Severity, SourceFile, Span};
 use slime_pkg::TargetKind;
 
 use crate::json::{obj, parse_json, JsonValue};
@@ -16,6 +16,9 @@ use crate::transport::{read_message, write_message, TransportError};
 pub struct LspServer {
     db: SlimeDb,
     open_versions: BTreeMap<String, Option<i32>>,
+    // Per-file line offset tables for O(log N) LSP UTF-16 position conversion.
+    // Rebuilt lazily only when a document is updated.
+    line_indexes: std::cell::RefCell<BTreeMap<FileId, SourceFile>>,
     initialized: bool,
     shutdown_requested: bool,
 }
@@ -32,6 +35,7 @@ impl LspServer {
         Self {
             db: SlimeDb::new(),
             open_versions: BTreeMap::new(),
+            line_indexes: std::cell::RefCell::new(BTreeMap::new()),
             initialized: false,
             shutdown_requested: false,
         }
@@ -171,6 +175,9 @@ impl LspServer {
                             return (out, false);
                         }
                     }
+                    if let Some(fid) = self.file_id_for_uri(uri) {
+                        self.line_indexes.borrow_mut().remove(&fid);
+                    }
                     let _ = self.db.remove_file(uri);
                     return (
                         vec![obj([
@@ -203,7 +210,7 @@ impl LspServer {
                         // didSave has no version. A delayed save must never overwrite
                         // a newer unsaved buffer supplied through didChange.
                         if !self.open_versions.contains_key(uri) {
-                            return (self.apply_text_update(uri, text), false);
+                            return (self.apply_text_update(uri, text.to_owned()), false);
                         }
                     }
                     return (vec![self.publish_diagnostics_for_uri(uri)], false);
@@ -309,9 +316,10 @@ impl LspServer {
         }
     }
 
-    fn apply_text_update(&mut self, uri: &str, text: &str) -> Vec<JsonValue> {
+    fn apply_text_update(&mut self, uri: &str, text: String) -> Vec<JsonValue> {
         if let Some(path) = self.workspace_path_for_uri(uri) {
             let rep = self.db.update_overlay(&path, text);
+            self.line_indexes.borrow_mut().remove(&rep.file);
             let mut out = vec![self.publish_diagnostics_for_uri(uri)];
             for dep_name in &rep.invalidated_dependents {
                 if let Some(dep_uri) = self.uri_for_package(dep_name) {
@@ -320,8 +328,33 @@ impl LspServer {
             }
             return out;
         }
-        let _ = self.db.set_file(uri, text);
+        let rep = self.db.set_file(uri, text);
+        self.line_indexes.borrow_mut().remove(&rep.file);
         vec![self.publish_diagnostics_for_uri(uri)]
+    }
+
+    fn with_line_index<R>(&self, fid: FileId, src: &str, f: impl FnOnce(&SourceFile) -> R) -> R {
+        let mut cache = self.line_indexes.borrow_mut();
+        let entry = cache
+            .entry(fid)
+            .or_insert_with(|| SourceFile::new(fid, "", src));
+        f(entry)
+    }
+
+    fn offset_pos(&self, fid: FileId, src: &str, offset: usize) -> (usize, usize) {
+        self.with_line_index(fid, src, |file| source_offset_to_lsp_pos(file, offset))
+    }
+
+    fn lsp_offset(&self, fid: FileId, src: &str, line: usize, col: usize) -> Option<usize> {
+        self.with_line_index(fid, src, |file| source_lsp_pos_to_offset(file, line, col))
+    }
+
+    fn span_range(&self, fid: FileId, src: &str, span: Span) -> JsonValue {
+        self.with_line_index(fid, src, |file| {
+            let (sl, sc) = source_offset_to_lsp_pos(file, span.start as usize);
+            let (el, ec) = source_offset_to_lsp_pos(file, span.end as usize);
+            obj([("start", pos_json(sl, sc)), ("end", pos_json(el, ec))])
+        })
     }
 
     fn on_did_open(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
@@ -339,7 +372,7 @@ impl LspServer {
             return Vec::new();
         }
         self.open_versions.insert(uri.to_owned(), version);
-        self.apply_text_update(uri, text)
+        self.apply_text_update(uri, text.to_owned())
     }
 
     fn on_did_change(&mut self, params: Option<&JsonValue>) -> Vec<JsonValue> {
@@ -365,8 +398,15 @@ impl LspServer {
 
         // Changes are sequential within a notification. Commit text and version
         // together only after every range resolves against the staged buffer.
-        let mut text = self.file_id_for_uri(uri)
-            .and_then(|fid| self.db.source(fid)).unwrap_or_default().to_owned();
+        // Avoid cloning the previous buffer when the first change replaces all text.
+        let mut text = if changes.first().is_some_and(|c| c.get("range").is_none()) {
+            String::new()
+        } else {
+            self.file_id_for_uri(uri)
+                .and_then(|fid| self.db.source(fid))
+                .unwrap_or_default()
+                .to_owned()
+        };
         for change in changes {
             let Some(new_part) = change.get("text").and_then(JsonValue::as_str) else {
                 return Vec::new();
@@ -388,7 +428,7 @@ impl LspServer {
         if let Some(current) = self.open_versions.get_mut(uri) {
             *current = version;
         }
-        self.apply_text_update(uri, &text)
+        self.apply_text_update(uri, text)
     }
 
     fn on_hover(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
@@ -399,7 +439,7 @@ impl LspServer {
         let Some(src) = self.db.source(fid) else {
             return Ok(JsonValue::Null);
         };
-        let Some(off) = lsp_pos_to_offset(src, line, col) else {
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Null);
         };
         let Some(h) = self.db.hover_cross_pkg(fid, off as u32) else {
@@ -414,7 +454,7 @@ impl LspServer {
                     ("value", JsonValue::String(h.markdown)),
                 ]),
             ),
-            ("range", span_to_lsp_range(range_src, h.span)),
+            ("range", self.span_range(h.span.file, range_src, h.span)),
         ]))
     }
 
@@ -426,7 +466,7 @@ impl LspServer {
         let Some(src) = self.db.source(fid) else {
             return Ok(JsonValue::Null);
         };
-        let Some(off) = lsp_pos_to_offset(src, line, col) else {
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Null);
         };
         let Some(loc) = self.db.goto_definition_cross_pkg(fid, off as u32) else {
@@ -440,7 +480,7 @@ impl LspServer {
         let target_src = self.db.source(loc.file).unwrap_or(src);
         Ok(obj([
             ("uri", JsonValue::String(target_uri)),
-            ("range", span_to_lsp_range(target_src, loc.span)),
+            ("range", self.span_range(loc.file, target_src, loc.span)),
         ]))
     }
 
@@ -452,7 +492,7 @@ impl LspServer {
         let Some(src) = self.db.source(fid) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
-        let Some(off) = lsp_pos_to_offset(src, line, col) else {
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let locs = self.db.references(fid, off as u32);
@@ -467,7 +507,7 @@ impl LspServer {
                 let target_src = self.db.source(loc.file).unwrap_or(src);
                 obj([
                     ("uri", JsonValue::String(target_uri)),
-                    ("range", span_to_lsp_range(target_src, loc.span)),
+                    ("range", self.span_range(loc.file, target_src, loc.span)),
                 ])
             })
             .collect();
@@ -488,7 +528,9 @@ impl LspServer {
         };
         let syms = self.db.document_symbols(fid);
         Ok(JsonValue::Array(
-            syms.iter().map(|s| sym_to_json(src, s)).collect(),
+            self.with_line_index(fid, src, |file| {
+                syms.iter().map(|s| sym_to_json(file, s)).collect()
+            }),
         ))
     }
 
@@ -500,7 +542,7 @@ impl LspServer {
         let Some(src) = self.db.source(fid) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
-        let Some(off) = lsp_pos_to_offset(src, line, col) else {
+        let Some(off) = self.lsp_offset(fid, src, line, col) else {
             return Ok(JsonValue::Array(Vec::new()));
         };
         let items: Vec<JsonValue> = self
@@ -554,7 +596,7 @@ impl LspServer {
         if formatted == src {
             return Ok(JsonValue::Array(Vec::new()));
         }
-        let end = offset_to_lsp_pos(src, src.len());
+        let end = self.offset_pos(fid, src, src.len());
         Ok(JsonValue::Array(vec![obj([
             (
                 "range",
@@ -572,7 +614,13 @@ impl LspServer {
             let src = self.db.source(fid).unwrap_or("");
             let mut all = self.db.diagnostics(fid);
             all.extend(self.db.cross_pkg_diagnostics_for_file(fid));
-            all.into_iter().map(|d| diag_to_lsp(src, &d)).collect()
+            if all.is_empty() {
+                Vec::new()
+            } else {
+                self.with_line_index(fid, src, |file| {
+                    all.into_iter().map(|d| diag_to_lsp(file, &d)).collect()
+                })
+            }
         } else {
             Vec::new()
         };
@@ -645,13 +693,13 @@ fn pos_json(line: usize, ch: usize) -> JsonValue {
     ])
 }
 
-fn span_to_lsp_range(src: &str, span: Span) -> JsonValue {
-    let (sl, sc) = offset_to_lsp_pos(src, span.start as usize);
-    let (el, ec) = offset_to_lsp_pos(src, span.end as usize);
+fn span_to_lsp_range(file: &SourceFile, span: Span) -> JsonValue {
+    let (sl, sc) = source_offset_to_lsp_pos(file, span.start as usize);
+    let (el, ec) = source_offset_to_lsp_pos(file, span.end as usize);
     obj([("start", pos_json(sl, sc)), ("end", pos_json(el, ec))])
 }
 
-fn sym_to_json(src: &str, s: &DocumentSymbol) -> JsonValue {
+fn sym_to_json(file: &SourceFile, s: &DocumentSymbol) -> JsonValue {
     let kind = match s.kind {
         SymbolKind::Module => 2,
         SymbolKind::Method => 6,
@@ -664,9 +712,9 @@ fn sym_to_json(src: &str, s: &DocumentSymbol) -> JsonValue {
         SymbolKind::Variant => 22,
         SymbolKind::Struct | SymbolKind::TypeAlias | SymbolKind::Capability => 23,
     };
-    let children: Vec<JsonValue> = s.children.iter().map(|c| sym_to_json(src, c)).collect();
-    let range = span_to_lsp_range(src, s.span);
-    let sel_range = span_to_lsp_range(src, s.selection_span);
+    let children: Vec<JsonValue> = s.children.iter().map(|c| sym_to_json(file, c)).collect();
+    let range = span_to_lsp_range(file, s.span);
+    let sel_range = span_to_lsp_range(file, s.selection_span);
     obj([
         ("name", JsonValue::String(s.name.clone())),
         ("kind", JsonValue::Number(kind as f64)),
@@ -676,7 +724,7 @@ fn sym_to_json(src: &str, s: &DocumentSymbol) -> JsonValue {
     ])
 }
 
-fn diag_to_lsp(src: &str, d: &Diagnostic) -> JsonValue {
+fn diag_to_lsp(file: &SourceFile, d: &Diagnostic) -> JsonValue {
     let span = d
         .labels
         .first()
@@ -685,7 +733,7 @@ fn diag_to_lsp(src: &str, d: &Diagnostic) -> JsonValue {
     let range = if span.file.is_dummy() {
         obj([("start", pos_json(0, 0)), ("end", pos_json(0, 0))])
     } else {
-        span_to_lsp_range(src, span)
+        span_to_lsp_range(file, span)
     };
     let severity = match d.severity {
         Severity::Error => 1,
@@ -703,6 +751,35 @@ fn diag_to_lsp(src: &str, d: &Diagnostic) -> JsonValue {
         ("source", JsonValue::String("slime".to_string())),
         ("message", JsonValue::String(d.message.clone())),
     ])
+}
+
+fn source_offset_to_lsp_pos(file: &SourceFile, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(file.source().len());
+    let lc = file.line_col(clamped as u32);
+    let line_start = file.line_byte_range(lc.line).map_or(0, |(start, _)| start);
+    let end = clamped.min(file.source().len()).max(line_start);
+    let prefix = file.source().get(line_start..end).unwrap_or("");
+    let col_utf16: usize = prefix
+        .chars()
+        .filter(|&c| c != '\r')
+        .map(char::len_utf16)
+        .sum();
+    (lc.line.saturating_sub(1), col_utf16)
+}
+
+fn source_lsp_pos_to_offset(file: &SourceFile, target_line: usize, target_utf16: usize) -> Option<usize> {
+    let (start, _) = file.line_byte_range(target_line.checked_add(1)?)?;
+    let mut col = 0;
+    for (rel, ch) in file.source()[start..].char_indices() {
+        if col == target_utf16 || matches!(ch, '\r' | '\n') {
+            return Some(start + rel);
+        }
+        col += ch.len_utf16();
+        if col > target_utf16 {
+            return None; // Middle of a UTF-16 surrogate pair.
+        }
+    }
+    Some(file.source().len())
 }
 
 /// Converts a UTF-8 byte offset into a 0-based `(line, utf16_col)` LSP position.

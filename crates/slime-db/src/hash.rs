@@ -1,6 +1,6 @@
 //! Span- and whitespace-independent signature vs body hashing for HIR definitions.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use slime_hir::{
     BuiltinSym, DefHash, DefId, Hasher, HirBlock, HirCallArg, HirConst, HirEnumPatPayload,
@@ -34,28 +34,367 @@ pub struct FileFingerprints {
     pub combined_hash: DefHash,
 }
 
+/// Changed keys and undo records produced by an in-place fingerprint update.
+pub(crate) struct FingerprintDiff {
+    pub changed_sigs: BTreeSet<String>,
+    pub changed_bodies: BTreeSet<String>,
+    pub changed_generics: Vec<String>,
+    pub changed_effects: Vec<String>,
+    prev_combined: DefHash,
+    prev_defs: Vec<(String, Option<DefFingerprint>)>,
+    prev_generics: Vec<(String, Option<DefHash>)>,
+    prev_effects: Vec<(String, Option<DefHash>)>,
+}
+
+impl FingerprintDiff {
+    /// Reconstructs the pre-update [`FileFingerprints`] when saving a recovery snapshot.
+    pub(crate) fn restore_previous(&self, current: &FileFingerprints) -> FileFingerprints {
+        let mut prev = current.clone();
+        prev.combined_hash = self.prev_combined;
+        for (k, v) in &self.prev_defs {
+            match v {
+                Some(dfp) => {
+                    prev.defs.insert(k.clone(), *dfp);
+                }
+                None => {
+                    prev.defs.remove(k);
+                }
+            }
+        }
+        for (k, v) in &self.prev_generics {
+            match v {
+                Some(h) => {
+                    prev.generics.insert(k.clone(), *h);
+                }
+                None => {
+                    prev.generics.remove(k);
+                }
+            }
+        }
+        for (k, v) in &self.prev_effects {
+            match v {
+                Some(h) => {
+                    prev.effects.insert(k.clone(), *h);
+                }
+                None => {
+                    prev.effects.remove(k);
+                }
+            }
+        }
+        prev
+    }
+}
+
 /// Computes separate signature and body hashes for every definition in `hir`.
 ///
 /// Whitespace, comments, and byte spans are completely excluded so formatting-only
 /// edits produce identical fingerprints.
 pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
-    let mut defs = BTreeMap::new();
-    let mut generics = BTreeMap::new();
-    let mut effects = BTreeMap::new();
-    let mut record_generics = |key: String, params: &[HirGenericParam]| {
-        if !params.is_empty() {
-            let mut h = Hasher::new();
-            hash_generics(&mut h, params);
-            generics.insert(key, h.finish());
+    compute_def_fingerprints_reusing(hir, "", None)
+}
+
+fn compute_config_hash(hir: &HirModule) -> (Hasher, DefHash) {
+    let mut ch = Hasher::new();
+    hash_attrs(&mut ch, &hir.attrs);
+    for import in &hir.imports {
+        ch.write_u64(import.path.len() as u64);
+        for segment in &import.path {
+            ch.write_str(segment);
+        }
+        ch.write_bool(import.is_glob);
+        ch.write_u64(import.items.len() as u64);
+        for item in &import.items {
+            ch.write_str(item);
+        }
+    }
+    for imp in &hir.impls {
+        hash_generics(&mut ch, &imp.generics);
+        hash_type(&mut ch, hir, &imp.target);
+        ch.write_u64(imp.trait_id.map_or(u64::MAX, |id| u64::from(id.0)));
+    }
+    for info in &hir.defs {
+        if matches!(info.kind, slime_hir::DefKind::Capability | slime_hir::DefKind::Mod) {
+            ch.write_str(&info.name);
+            ch.write_u64(info.hash.0);
+        }
+    }
+    let config = ch.clone().finish();
+    (ch, config)
+}
+
+fn fn_source_unchanged(
+    old_hir: &HirModule,
+    old_text: &str,
+    new_text: &str,
+    id: DefId,
+    f: &HirFn,
+) -> bool {
+    let Some(old_f) = old_hir.fns.get(&id) else {
+        return false;
+    };
+    if old_f.owner != f.owner
+        || old_f.trait_id != f.trait_id
+        || old_f.vis != f.vis
+        || old_f.name != f.name
+        || old_f.span.is_empty()
+    {
+        return false;
+    }
+    let old_slice = old_text.get(old_f.span.start as usize..old_f.span.end as usize);
+    let new_slice = new_text.get(f.span.start as usize..f.span.end as usize);
+    old_slice.is_some() && old_slice == new_slice
+}
+
+fn hash_fn_entry(hir: &HirModule, f: &HirFn) -> (DefFingerprint, DefHash, Option<DefHash>) {
+    let gen = (!f.generics.is_empty()).then(|| {
+        let mut h = Hasher::new();
+        hash_generics(&mut h, &f.generics);
+        h.finish()
+    });
+    let eff = effect_hash(&f.needs, f.attrs.is_no_alloc);
+    let sig_hash = hash_fn_sig(hir, f);
+    let body_hash = match &f.body {
+        Some(b) => {
+            let mut bh = Hasher::new();
+            bh.write_str("body");
+            hash_block(&mut bh, hir, b);
+            bh.finish()
+        }
+        None => DefHash(0),
+    };
+    (DefFingerprint { sig_hash, body_hash }, eff, gen)
+}
+
+/// Updates `fp` in place when `same_bind` holds and module configuration matches,
+/// skipping hashing and map allocations for byte-identical functions.
+pub(crate) fn update_def_fingerprints_in_place(
+    fp: &mut FileFingerprints,
+    old_hir: &HirModule,
+    old_text: &str,
+    hir: &HirModule,
+    text: &str,
+) -> Option<FingerprintDiff> {
+    if text.is_empty()
+        || old_hir.fns.len() != hir.fns.len()
+        || old_hir.tests.len() != hir.tests.len()
+        || fp.effects.len() != old_hir.fns.len() + old_hir.tests.len()
+    {
+        return None;
+    }
+    let (mut ch, config) = compute_config_hash(hir);
+    if fp.config != config {
+        return None;
+    }
+    let prev_combined = fp.combined_hash;
+    let mut changed_sigs = BTreeSet::new();
+    let mut changed_bodies = BTreeSet::new();
+    let mut changed_generics = Vec::new();
+    let mut changed_effects = Vec::new();
+    let mut prev_defs = Vec::new();
+    let mut prev_generics = Vec::new();
+    let mut prev_effects = Vec::new();
+
+    let mut record_def = |fp: &mut FileFingerprints, key: String, next: DefFingerprint| {
+        match fp.defs.get_mut(&key) {
+            Some(slot) if *slot == next => {}
+            Some(slot) => {
+                prev_defs.push((key.clone(), Some(*slot)));
+                if slot.sig_hash == next.sig_hash {
+                    changed_bodies.insert(key);
+                } else {
+                    changed_sigs.insert(key);
+                }
+                *slot = next;
+            }
+            None => {
+                prev_defs.push((key.clone(), None));
+                fp.defs.insert(key.clone(), next);
+                changed_sigs.insert(key);
+            }
         }
     };
+    let record_opt_hash =
+        |map: &mut BTreeMap<String, DefHash>,
+         changed: &mut Vec<String>,
+         prev_log: &mut Vec<(String, Option<DefHash>)>,
+         key: &str,
+         next: Option<DefHash>| {
+            match (map.get(key).copied(), next) {
+                (a, b) if a == b => {}
+                (old_val, Some(val)) => {
+                    prev_log.push((key.to_owned(), old_val));
+                    map.insert(key.to_owned(), val);
+                    changed.push(key.to_owned());
+                }
+                (old_val @ Some(_), None) => {
+                    prev_log.push((key.to_owned(), old_val));
+                    map.remove(key);
+                    changed.push(key.to_owned());
+                }
+                (None, None) => {}
+            }
+        };
 
     for s in hir.structs.values() {
         let mut h = Hasher::new();
         h.write_str("struct");
         h.write_str(&s.name);
         hash_attrs(&mut h, &s.attrs);
-        record_generics(format!("struct:{}", s.name), &s.generics);
+        let key = format!("struct:{}", s.name);
+        let gen = (!s.generics.is_empty()).then(|| {
+            let mut gh = Hasher::new();
+            hash_generics(&mut gh, &s.generics);
+            gh.finish()
+        });
+        record_opt_hash(&mut fp.generics, &mut changed_generics, &mut prev_generics, &key, gen);
+        if let Some(info) = hir.def(s.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
+        hash_generics(&mut h, &s.generics);
+        hash_fields(&mut h, hir, &s.fields);
+        let sig_hash = h.finish();
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
+    }
+    for e in hir.enums.values() {
+        let mut h = Hasher::new();
+        h.write_str("enum");
+        h.write_str(&e.name);
+        hash_attrs(&mut h, &e.attrs);
+        let key = format!("enum:{}", e.name);
+        let gen = (!e.generics.is_empty()).then(|| {
+            let mut gh = Hasher::new();
+            hash_generics(&mut gh, &e.generics);
+            gh.finish()
+        });
+        record_opt_hash(&mut fp.generics, &mut changed_generics, &mut prev_generics, &key, gen);
+        if let Some(info) = hir.def(e.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
+        hash_generics(&mut h, &e.generics);
+        h.write_u64(e.variants.len() as u64);
+        for v in &e.variants {
+            h.write_str(&v.name);
+            match &v.kind {
+                HirVariantKind::Unit => h.write_u64(0),
+                HirVariantKind::Tuple(tys) => {
+                    h.write_u64(1);
+                    h.write_u64(tys.len() as u64);
+                    for t in tys {
+                        hash_type(&mut h, hir, t);
+                    }
+                }
+                HirVariantKind::Struct(fields) => {
+                    h.write_u64(2);
+                    hash_fields(&mut h, hir, fields);
+                }
+            }
+        }
+        let sig_hash = h.finish();
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
+    }
+    for (&id, f) in &hir.fns {
+        if fn_source_unchanged(old_hir, old_text, text, id, f) {
+            continue;
+        }
+        let key = fn_key(hir, f);
+        let (next, eff, gen) = hash_fn_entry(hir, f);
+        record_opt_hash(&mut fp.generics, &mut changed_generics, &mut prev_generics, &key, gen);
+        record_opt_hash(&mut fp.effects, &mut changed_effects, &mut prev_effects, &key, Some(eff));
+        record_def(fp, key, next);
+    }
+    for t in hir.traits.values() {
+        let mut h = Hasher::new();
+        h.write_str("trait");
+        h.write_str(&t.name);
+        let key = format!("trait:{}", t.name);
+        let gen = (!t.generics.is_empty()).then(|| {
+            let mut gh = Hasher::new();
+            hash_generics(&mut gh, &t.generics);
+            gh.finish()
+        });
+        record_opt_hash(&mut fp.generics, &mut changed_generics, &mut prev_generics, &key, gen);
+        if let Some(info) = hir.def(t.def_id) {
+            hash_vis(&mut h, info.vis);
+        }
+        hash_generics(&mut h, &t.generics);
+        h.write_u64(t.methods.len() as u64);
+        for mid in &t.methods {
+            if let Some(m) = hir.fns.get(mid) {
+                h.write_u64(hash_fn_sig(hir, m).0);
+            }
+        }
+        let sig_hash = h.finish();
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
+    }
+    for ta in hir.type_aliases.values() {
+        let key = format!("type:{}", ta.name);
+        let gen = (!ta.generics.is_empty()).then(|| {
+            let mut gh = Hasher::new();
+            hash_generics(&mut gh, &ta.generics);
+            gh.finish()
+        });
+        record_opt_hash(&mut fp.generics, &mut changed_generics, &mut prev_generics, &key, gen);
+        let sig_hash = hash_type_alias(hir, ta);
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash: sig_hash });
+    }
+    for c in hir.consts.values() {
+        let key = format!("const:{}", c.name);
+        let (sig_hash, body_hash) = hash_const(hir, c);
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash });
+    }
+    for t in &hir.tests {
+        let key = format!("test:{}", t.name);
+        let eff = effect_hash(&t.needs, false);
+        record_opt_hash(&mut fp.effects, &mut changed_effects, &mut prev_effects, &key, Some(eff));
+        let (sig_hash, body_hash) = hash_test(hir, t);
+        record_def(fp, key, DefFingerprint { sig_hash, body_hash });
+    }
+    changed_generics.sort();
+    changed_effects.sort();
+    ch.write_u64(fp.defs.len() as u64);
+    for (k, dfp) in &fp.defs {
+        ch.write_str(k);
+        ch.write_u64(dfp.sig_hash.0);
+        ch.write_u64(dfp.body_hash.0);
+    }
+    fp.combined_hash = ch.finish();
+    Some(FingerprintDiff {
+        changed_sigs,
+        changed_bodies,
+        changed_generics,
+        changed_effects,
+        prev_combined,
+        prev_defs,
+        prev_generics,
+        prev_effects,
+    })
+}
+
+/// Reuses cached per-function fingerprints when `old` has the same bindings,
+/// matching module configuration, and byte-identical function source slices.
+pub(crate) fn compute_def_fingerprints_reusing(
+    hir: &HirModule,
+    text: &str,
+    old: Option<(&HirModule, &str, &FileFingerprints, bool)>,
+) -> FileFingerprints {
+    let mut defs = BTreeMap::new();
+    let mut generics = BTreeMap::new();
+    let mut effects = BTreeMap::new();
+    let record_generics =
+        |generics: &mut BTreeMap<String, DefHash>, key: String, params: &[HirGenericParam]| {
+            if !params.is_empty() {
+                let mut h = Hasher::new();
+                hash_generics(&mut h, params);
+                generics.insert(key, h.finish());
+            }
+        };
+
+    for s in hir.structs.values() {
+        let mut h = Hasher::new();
+        h.write_str("struct");
+        h.write_str(&s.name);
+        hash_attrs(&mut h, &s.attrs);
+        record_generics(&mut generics, format!("struct:{}", s.name), &s.generics);
         if let Some(info) = hir.def(s.def_id) {
             hash_vis(&mut h, info.vis);
         }
@@ -76,7 +415,7 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
         h.write_str("enum");
         h.write_str(&e.name);
         hash_attrs(&mut h, &e.attrs);
-        record_generics(format!("enum:{}", e.name), &e.generics);
+        record_generics(&mut generics, format!("enum:{}", e.name), &e.generics);
         if let Some(info) = hir.def(e.def_id) {
             hash_vis(&mut h, info.vis);
         }
@@ -109,28 +448,39 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
         );
     }
 
-    for f in hir.fns.values() {
+    let (mut ch, config) = compute_config_hash(hir);
+    let can_reuse_fns = old
+        .filter(|(_, _, prev_fp, same)| *same && prev_fp.config == config && !text.is_empty());
+
+    for (id, f) in &hir.fns {
         let key = fn_key(hir, f);
-        record_generics(key.clone(), &f.generics);
-        effects.insert(key.clone(), effect_hash(&f.needs, f.attrs.is_no_alloc));
-        let sig_hash = hash_fn_sig(hir, f);
-        let body_hash = match &f.body {
-            Some(b) => {
-                let mut bh = Hasher::new();
-                bh.write_str("body");
-                hash_block(&mut bh, hir, b);
-                bh.finish()
+        if let Some((old_hir, old_text, old_fp, _)) = can_reuse_fns {
+            if fn_source_unchanged(old_hir, old_text, text, *id, f) {
+                if let (Some(&dfp), Some(&eff)) =
+                    (old_fp.defs.get(&key), old_fp.effects.get(&key))
+                {
+                    defs.insert(key.clone(), dfp);
+                    effects.insert(key.clone(), eff);
+                    if let Some(&gen) = old_fp.generics.get(&key) {
+                        generics.insert(key, gen);
+                    }
+                    continue;
+                }
             }
-            None => DefHash(0),
-        };
-        defs.insert(key, DefFingerprint { sig_hash, body_hash });
+        }
+        let (dfp, eff, gen) = hash_fn_entry(hir, f);
+        if let Some(g) = gen {
+            generics.insert(key.clone(), g);
+        }
+        effects.insert(key.clone(), eff);
+        defs.insert(key, dfp);
     }
 
     for t in hir.traits.values() {
         let mut h = Hasher::new();
         h.write_str("trait");
         h.write_str(&t.name);
-        record_generics(format!("trait:{}", t.name), &t.generics);
+        record_generics(&mut generics, format!("trait:{}", t.name), &t.generics);
         if let Some(info) = hir.def(t.def_id) {
             hash_vis(&mut h, info.vis);
         }
@@ -152,7 +502,7 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
     }
 
     for ta in hir.type_aliases.values() {
-        record_generics(format!("type:{}", ta.name), &ta.generics);
+        record_generics(&mut generics, format!("type:{}", ta.name), &ta.generics);
         let sig_hash = hash_type_alias(hir, ta);
         defs.insert(
             format!("type:{}", ta.name),
@@ -180,31 +530,6 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
         );
     }
 
-    let mut ch = Hasher::new();
-    hash_attrs(&mut ch, &hir.attrs);
-    for import in &hir.imports {
-        ch.write_u64(import.path.len() as u64);
-        for segment in &import.path {
-            ch.write_str(segment);
-        }
-        ch.write_bool(import.is_glob);
-        ch.write_u64(import.items.len() as u64);
-        for item in &import.items {
-            ch.write_str(item);
-        }
-    }
-    for imp in &hir.impls {
-        hash_generics(&mut ch, &imp.generics);
-        hash_type(&mut ch, hir, &imp.target);
-        ch.write_u64(imp.trait_id.map_or(u64::MAX, |id| u64::from(id.0)));
-    }
-    for info in &hir.defs {
-        if matches!(info.kind, slime_hir::DefKind::Capability | slime_hir::DefKind::Mod) {
-            ch.write_str(&info.name);
-            ch.write_u64(info.hash.0);
-        }
-    }
-    let config = ch.clone().finish();
     ch.write_u64(defs.len() as u64);
     for (k, fp) in &defs {
         ch.write_str(k);
@@ -221,71 +546,105 @@ pub fn compute_def_fingerprints(hir: &HirModule) -> FileFingerprints {
     }
 }
 
+/// Borrowed canonical definition key avoiding heap allocation in planning and remapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum DefKey<'a> {
+    Simple(&'static str, &'a str),
+    Qualified(&'static str, &'a str, &'a str),
+}
+
+impl DefKey<'_> {
+    fn write_to_hasher(self, h: &mut Hasher) {
+        match self {
+            DefKey::Simple(prefix, name) => {
+                h.write_u64((prefix.len() + name.len()) as u64);
+                h.write_bytes(prefix.as_bytes());
+                h.write_bytes(name.as_bytes());
+            }
+            DefKey::Qualified(prefix, owner, name) => {
+                h.write_u64((prefix.len() + owner.len() + 1 + name.len()) as u64);
+                h.write_bytes(prefix.as_bytes());
+                h.write_bytes(owner.as_bytes());
+                h.write_bytes(b".");
+                h.write_bytes(name.as_bytes());
+            }
+        }
+    }
+}
+
+pub(crate) fn fn_def_key<'a>(hir: &'a HirModule, f: &'a HirFn) -> DefKey<'a> {
+    if let Some(owner) = f.owner {
+        let owner_name = hir.def(owner).map(|d| d.name.as_str()).unwrap_or("?");
+        DefKey::Qualified("fn:", owner_name, &f.name)
+    } else if let Some(tid) = f.trait_id {
+        let tname = hir.def(tid).map(|d| d.name.as_str()).unwrap_or("?");
+        DefKey::Qualified("fn:", tname, &f.name)
+    } else {
+        DefKey::Simple("fn:", &f.name)
+    }
+}
+
+pub(crate) fn def_key_ref<'a>(hir: &'a HirModule, id: DefId) -> Option<DefKey<'a>> {
+    if let Some(f) = hir.fns.get(&id) {
+        return Some(fn_def_key(hir, f));
+    }
+    let info = hir.def(id)?;
+    Some(match info.kind {
+        slime_hir::DefKind::Struct => DefKey::Simple("struct:", &info.name),
+        slime_hir::DefKind::Enum => DefKey::Simple("enum:", &info.name),
+        slime_hir::DefKind::Trait => DefKey::Simple("trait:", &info.name),
+        slime_hir::DefKind::Variant => {
+            let parent = hir.enums.values().find(|enumeration| {
+                enumeration.variants.iter().any(|variant| variant.def_id == id)
+            })?;
+            DefKey::Qualified("variant:", &parent.name, &info.name)
+        }
+        slime_hir::DefKind::TypeAlias => DefKey::Simple("type:", &info.name),
+        slime_hir::DefKind::Const => DefKey::Simple("const:", &info.name),
+        slime_hir::DefKind::Test => DefKey::Simple("test:", &info.name),
+        slime_hir::DefKind::Capability => DefKey::Simple("capability:", &info.name),
+        slime_hir::DefKind::Mod => DefKey::Simple("module:", &info.name),
+        slime_hir::DefKind::ExternFn => DefKey::Simple("extern_fn:", &info.name),
+        slime_hir::DefKind::Impl => DefKey::Simple("impl:", &info.name),
+        slime_hir::DefKind::Fn => DefKey::Simple("fn:", &info.name),
+    })
+}
+
 /// Stable human-readable key for a function or method across edits.
 pub(crate) fn fn_key(hir: &HirModule, f: &HirFn) -> String {
-    if let Some(owner) = f.owner {
-        let owner_name = hir
-            .def(owner)
-            .map(|d| d.name.as_str())
-            .unwrap_or("?");
-        format!("fn:{owner_name}.{}", f.name)
-    } else if let Some(tid) = f.trait_id {
-        let tname = hir
-            .def(tid)
-            .map(|d| d.name.as_str())
-            .unwrap_or("?");
-        format!("fn:{tname}.{}", f.name)
-    } else {
-        format!("fn:{}", f.name)
+    match fn_def_key(hir, f) {
+        DefKey::Simple(prefix, name) => format!("{prefix}{name}"),
+        DefKey::Qualified(prefix, owner, name) => format!("{prefix}{owner}.{name}"),
     }
 }
 
 /// Stable key for any [`DefId`] present in `hir`.
 pub(crate) fn def_key(hir: &HirModule, id: DefId) -> Option<String> {
-    if let Some(f) = hir.fns.get(&id) {
-        return Some(fn_key(hir, f));
-    }
-    let info = hir.def(id)?;
-    Some(match info.kind {
-        slime_hir::DefKind::Struct => format!("struct:{}", info.name),
-        slime_hir::DefKind::Enum => format!("enum:{}", info.name),
-        slime_hir::DefKind::Trait => format!("trait:{}", info.name),
-        slime_hir::DefKind::Variant => {
-            let parent = hir.enums.values().find(|enumeration| {
-                enumeration.variants.iter().any(|variant| variant.def_id == id)
-            })?;
-            format!("variant:{}.{}", parent.name, info.name)
-        }
-        slime_hir::DefKind::TypeAlias => format!("type:{}", info.name),
-        slime_hir::DefKind::Const => format!("const:{}", info.name),
-        slime_hir::DefKind::Test => format!("test:{}", info.name),
-        slime_hir::DefKind::Capability => format!("capability:{}", info.name),
-        slime_hir::DefKind::Mod => format!("module:{}", info.name),
-        slime_hir::DefKind::ExternFn => format!("extern_fn:{}", info.name),
-        slime_hir::DefKind::Impl => format!("impl:{}", info.name),
-        slime_hir::DefKind::Fn => format!("fn:{}", info.name),
+    Some(match def_key_ref(hir, id)? {
+        DefKey::Simple(prefix, name) => format!("{prefix}{name}"),
+        DefKey::Qualified(prefix, owner, name) => format!("{prefix}{owner}.{name}"),
     })
 }
 
 /// Map declaration-order IDs through unique semantic keys. An ambiguous key
 /// cannot prove identity and prevents checked-type or navigation reuse.
 pub(crate) fn unique_def_remap(old: &HirModule, new: &HirModule) -> Option<HashMap<DefId, DefId>> {
-    let mut new_defs = HashMap::new();
+    let mut new_defs = HashMap::with_capacity(new.defs.len());
     for info in &new.defs {
-        let key = def_key(new, info.id)?;
+        let key = def_key_ref(new, info.id)?;
         if new_defs.insert(key, info.id).is_some() {
             return None;
         }
     }
-    let mut old_keys = HashSet::new();
-    let mut remap = HashMap::new();
+    let mut old_keys = HashSet::with_capacity(old.defs.len());
+    let mut remap = HashMap::with_capacity(old.defs.len().min(new.defs.len()));
     for info in &old.defs {
-        let key = def_key(old, info.id)?;
-        if !old_keys.insert(key.clone()) {
+        let key = def_key_ref(old, info.id)?;
+        if !old_keys.insert(key) {
             return None;
         }
-        if let Some(id) = new_defs.get(&key) {
-            remap.insert(info.id, *id);
+        if let Some(&id) = new_defs.get(&key) {
+            remap.insert(info.id, id);
         }
     }
     Some(remap)
@@ -562,8 +921,8 @@ fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
     match res {
         Resolution::Def(id) => {
             h.write_u64(1);
-            if let Some(key) = def_key(hir, *id) {
-                h.write_str(&key);
+            if let Some(key) = def_key_ref(hir, *id) {
+                key.write_to_hasher(h);
             }
         }
         Resolution::Local(id) => {
@@ -584,15 +943,15 @@ fn hash_res(h: &mut Hasher, hir: &HirModule, res: &Resolution) {
         Resolution::SelfType(def) => {
             h.write_u64(5);
             if let Some(id) = def {
-                if let Some(key) = def_key(hir, *id) {
-                    h.write_str(&key);
+                if let Some(key) = def_key_ref(hir, *id) {
+                    key.write_to_hasher(h);
                 }
             }
         }
         Resolution::Variant(def, idx) => {
             h.write_u64(6);
-            if let Some(key) = def_key(hir, *def) {
-                h.write_str(&key);
+            if let Some(key) = def_key_ref(hir, *def) {
+                key.write_to_hasher(h);
             }
             h.write_u64(*idx as u64);
         }

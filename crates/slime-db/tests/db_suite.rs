@@ -152,7 +152,9 @@ fn target_switch_reuses_index_only_when_indexed_semantics_agree() {
 
 #[test]
 fn ambiguous_definition_keys_rebuild_navigation_without_stale_entries() {
-    let original = "enum A { Same }\nenum B { Same }\nfn value() -> i32 { 7 }\nfn caller() -> i32 { value() }\n";
+    // Two distinct trait impls on the same type share `fn:Item.same`, so
+    // `unique_def_remap` cannot establish unique identity and must rebuild.
+    let original = "trait A { fn same(self) -> i32 }\ntrait B { fn same(self) -> i32 }\n@copy struct Item { n: i32 }\nimpl A for Item { fn same(self) -> i32 { self.n } }\nimpl B for Item { fn same(self) -> i32 { self.n + 1 } }\nfn value() -> i32 { 7 }\nfn caller() -> i32 { value() }\n";
     let edited = original.replace("{ 7 }", "{ 8 }");
     let mut db = SlimeDb::new();
     db.set_file("ambiguous.slime", original);
@@ -164,6 +166,19 @@ fn ambiguous_definition_keys_rebuild_navigation_without_stale_entries() {
     assert_eq!(db.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
     assert_eq!(db.file_index(updated.file).unwrap().hovers, cold.file_index(reference.file).unwrap().hovers);
     assert_eq!(db.file_index(updated.file).unwrap().occurrences, cold.file_index(reference.file).unwrap().occurrences);
+
+    // Distinct enums sharing a variant name are qualified as `variant:A.Same` vs `variant:B.Same`,
+    // so unchanged functions relocate safely while still matching cold compilation.
+    let qualified = "enum A { Same }\nenum B { Same }\nfn value() -> i32 { 7 }\nfn caller() -> i32 { value() }\n";
+    let qualified_edited = qualified.replace("{ 7 }", "{ 8 }");
+    let mut qdb = SlimeDb::new();
+    qdb.set_file("qualified.slime", qualified);
+    let qupdated = qdb.set_file("qualified.slime", &qualified_edited);
+    let mut qcold = SlimeDb::new();
+    let qref = qcold.set_file("qualified.slime", &qualified_edited);
+    assert_eq!(qdb.diagnostics_json(qupdated.file), qcold.diagnostics_json(qref.file));
+    assert_eq!(qdb.file_index(qupdated.file).unwrap().hovers, qcold.file_index(qref.file).unwrap().hovers);
+    assert_eq!(qdb.file_index(qupdated.file).unwrap().occurrences, qcold.file_index(qref.file).unwrap().occurrences);
 }
 
 #[test]

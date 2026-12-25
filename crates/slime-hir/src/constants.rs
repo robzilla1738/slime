@@ -59,6 +59,17 @@ pub(crate) struct Constants<'a> {
 }
 
 impl<'a> Constants<'a> {
+    pub fn empty(names: &'a crate::ModuleScopes, pointer_bits: u32) -> Self {
+        Self {
+            names,
+            declarations: HashMap::new(),
+            local_declarations: HashMap::new(),
+            locals: HashMap::new(),
+            values: HashMap::new(),
+            pointer_bits,
+        }
+    }
+
     pub fn new(module: &'a Module, names: &'a crate::ModuleScopes, pointer_bits: u32) -> Self {
         let declarations = module
             .items

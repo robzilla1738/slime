@@ -3,7 +3,7 @@
 
 mod relocate;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use slime_check::{CheckResult, Ty};
 use slime_diagnostics::{FileId, Span};
@@ -175,64 +175,180 @@ pub struct FileIndex {
 impl FileIndex {
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
-        Self::refresh(hir, check, "", None, &BTreeSet::new()).0
+        Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0
     }
 
     /// Relocate cached source ranges for unchanged functions, retaining
     /// dependency edges independently of source trivia.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh(
         hir: &HirModule,
         check: &CheckResult,
         text: &str,
         previous: Option<(Self, &HirModule, &str)>,
         reused: &BTreeSet<String>,
+        reused_ids: Option<&BTreeSet<DefId>>,
+        precomputed_remap: Option<&HashMap<DefId, DefId>>,
+        identity_bindings: bool,
     ) -> (Self, usize) {
         let mut idx = Self::default();
         let mut restored = HashSet::new();
-        let mut restored_keys = BTreeSet::new();
+        let mut order_preserved = false;
         if let Some((mut previous, old, old_text)) = previous.filter(|_| !reused.is_empty()) {
-            restored = relocate::restore(&mut previous, old, old_text, hir, text, reused);
+            let outcome = relocate::restore(
+                &mut previous,
+                old,
+                old_text,
+                hir,
+                text,
+                reused,
+                reused_ids,
+                precomputed_remap,
+                identity_bindings,
+            );
+            restored = outcome.kept;
+            order_preserved = outcome.order_preserved;
             if !restored.is_empty() {
+                idx.symbols = previous.symbols;
                 idx.hovers = previous.hovers;
                 idx.occurrences = previous.occurrences;
                 idx.scopes = previous.scopes;
+                let mut rev = previous.rev_deps;
+                let mut remove_edges = |from: &str| {
+                    if let Some(tos) = previous.deps.remove(from) {
+                        for to in tos {
+                            if let Some(set) = rev.get_mut(&to) {
+                                set.remove(from);
+                                if set.is_empty() {
+                                    rev.remove(&to);
+                                }
+                            }
+                        }
+                    }
+                };
+                for key in &outcome.removed_fn_keys {
+                    remove_edges(key);
+                }
+                for s in old.structs.values() {
+                    remove_edges(&format!("struct:{}", s.name));
+                }
+                for e in old.enums.values() {
+                    remove_edges(&format!("enum:{}", e.name));
+                }
+                for c in old.consts.values() {
+                    remove_edges(&format!("const:{}", c.name));
+                }
+                for t in &old.tests {
+                    remove_edges(&format!("test:{}", t.name));
+                }
                 idx.deps = previous.deps;
-                restored_keys = restored.iter()
-                    .filter_map(|id| hir.fns.get(id))
-                    .map(|function| fn_key(hir, function))
-                    .collect();
-                idx.deps.retain(|key, _| restored_keys.contains(key));
+                idx.rev_deps = rev;
             }
         }
         let reused_functions = restored.len();
+        let kept_hovers = idx.hovers.len();
+        let kept_occurrences = idx.occurrences.len();
+        let kept_symbols = idx.symbols.len();
         idx.collect_struct_and_method_tables(hir, check);
-        idx.collect_document_symbols(hir);
+        idx.collect_document_symbols(hir, &restored);
 
+        let incremental_deps = !restored.is_empty();
         let mut builder = IndexBuilder {
             hir,
             check,
             idx: &mut idx,
             cur_def_key: None,
             restored,
-            reused: &restored_keys,
+            inserted_keys: Vec::new(),
             scope_stack: Vec::new(),
         };
         builder.visit_all();
+        let inserted_keys = builder.inserted_keys;
 
-        // Build reverse dependency edges.
-        let mut rev: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (from, tos) in &idx.deps {
-            for to in tos {
-                rev.entry(to.clone()).or_default().insert(from.clone());
+        // Update reverse dependency edges only for newly indexed definitions.
+        if incremental_deps {
+            for from in &inserted_keys {
+                if let Some(tos) = idx.deps.get(from) {
+                    for to in tos {
+                        idx.rev_deps
+                            .entry(to.clone())
+                            .or_default()
+                            .insert(from.clone());
+                    }
+                }
+            }
+        } else {
+            for (from, tos) in &idx.deps {
+                for to in tos {
+                    idx.rev_deps
+                        .entry(to.clone())
+                        .or_default()
+                        .insert(from.clone());
+                }
             }
         }
-        idx.rev_deps = rev;
 
+        if order_preserved && kept_symbols > 0 {
+            merge_tail_by(
+                &mut idx.symbols,
+                kept_symbols,
+                |a, b| {
+                    (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
+                },
+                || DocumentSymbol {
+                    name: String::new(),
+                    kind: SymbolKind::Function,
+                    detail: None,
+                    span: Span::DUMMY,
+                    selection_span: Span::DUMMY,
+                    children: Vec::new(),
+                },
+            );
+        } else {
+            idx.symbols.sort_by(|a, b| {
+                (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
+            });
+        }
         // Sort hovers smallest-span-first for tightest-node selection.
-        idx.hovers.sort_by_key(|h| (h.span.len(), h.span.start));
+        if order_preserved && kept_hovers > 0 {
+            merge_tail_by(
+                &mut idx.hovers,
+                kept_hovers,
+                |a, b| (a.span.len(), a.span.start).cmp(&(b.span.len(), b.span.start)),
+                || HoverInfo {
+                    span: Span::DUMMY,
+                    label: String::new(),
+                    type_str: String::new(),
+                    attrs: Vec::new(),
+                    needs: Vec::new(),
+                    markdown: String::new(),
+                },
+            );
+        } else {
+            idx.hovers.sort_by_key(|h| (h.span.len(), h.span.start));
+        }
         // Sort occurrences smallest-span-first for tightest-node selection.
-        idx.occurrences
-            .sort_by_key(|o| (o.span.len(), o.span.start, !o.is_def));
+        if order_preserved && kept_occurrences > 0 {
+            merge_tail_by(
+                &mut idx.occurrences,
+                kept_occurrences,
+                |a, b| {
+                    (a.span.len(), a.span.start, !a.is_def)
+                        .cmp(&(b.span.len(), b.span.start, !b.is_def))
+                },
+                || SymbolOccurrence {
+                    span: Span::DUMMY,
+                    key: String::new(),
+                    target_def: None,
+                    target_local: None,
+                    target_span: Span::DUMMY,
+                    is_def: false,
+                },
+            );
+        } else {
+            idx.occurrences
+                .sort_by_key(|o| (o.span.len(), o.span.start, !o.is_def));
+        }
 
         (idx, reused_functions)
     }
@@ -546,7 +662,7 @@ impl FileIndex {
         }
     }
 
-    fn collect_document_symbols(&mut self, hir: &HirModule) {
+    fn collect_document_symbols(&mut self, hir: &HirModule, restored: &HashSet<DefId>) {
         for s in hir.structs.values() {
             let children = s
                 .fields
@@ -592,7 +708,7 @@ impl FileIndex {
             });
         }
         for f in hir.fns.values() {
-            if f.owner.is_some() || f.trait_id.is_some() {
+            if f.owner.is_some() || f.trait_id.is_some() || restored.contains(&f.def_id) {
                 continue;
             }
             self.symbols.push(DocumentSymbol {
@@ -647,6 +763,7 @@ impl FileIndex {
                 children: Vec::new(),
             });
         }
+        self.tests.clear();
         for t in &hir.tests {
             let key = format!("test:{}", t.name);
             self.tests.insert(key, t.name.clone());
@@ -669,9 +786,6 @@ impl FileIndex {
                 children: Vec::new(),
             });
         }
-        self.symbols.sort_by(|a, b| {
-            (a.span.start, a.span.end, &a.name).cmp(&(b.span.start, b.span.end, &b.name))
-        });
     }
 }
 
@@ -681,15 +795,20 @@ struct IndexBuilder<'a> {
     idx: &'a mut FileIndex,
     cur_def_key: Option<String>,
     restored: HashSet<DefId>,
-    reused: &'a BTreeSet<String>,
+    inserted_keys: Vec<String>,
     scope_stack: Vec<Vec<(String, String)>>,
 }
 
 impl<'a> IndexBuilder<'a> {
+    fn set_def_key(&mut self, key: String) {
+        self.inserted_keys.push(key.clone());
+        self.cur_def_key = Some(key);
+    }
+
     fn visit_all(&mut self) {
         for s in self.hir.structs.values() {
             let key = format!("struct:{}", s.name);
-            self.cur_def_key = Some(key.clone());
+            self.set_def_key(key.clone());
             self.idx.occurrences.push(SymbolOccurrence {
                 span: s.span,
                 key: key.clone(),
@@ -724,7 +843,7 @@ impl<'a> IndexBuilder<'a> {
 
         for e in self.hir.enums.values() {
             let key = format!("enum:{}", e.name);
-            self.cur_def_key = Some(key.clone());
+            self.set_def_key(key.clone());
             self.idx.occurrences.push(SymbolOccurrence {
                 span: e.span,
                 key,
@@ -763,7 +882,7 @@ impl<'a> IndexBuilder<'a> {
                 continue;
             }
             let key = fn_key(self.hir, f);
-            self.cur_def_key = Some(key.clone());
+            self.set_def_key(key.clone());
             self.idx.occurrences.push(SymbolOccurrence {
                 span: f.span,
                 key,
@@ -812,7 +931,7 @@ impl<'a> IndexBuilder<'a> {
         }
 
         for c in self.hir.consts.values() {
-            self.cur_def_key = Some(format!("const:{}", c.name));
+            self.set_def_key(format!("const:{}", c.name));
             self.visit_type(&c.ty);
             if let Some(v) = &c.value {
                 self.visit_expr(v);
@@ -820,7 +939,7 @@ impl<'a> IndexBuilder<'a> {
         }
 
         for t in &self.hir.tests {
-            self.cur_def_key = Some(format!("test:{}", t.name));
+            self.set_def_key(format!("test:{}", t.name));
             self.scope_stack.push(Vec::new());
             self.visit_block(&t.body);
             self.snapshot_scope(t.body.span);
@@ -1156,7 +1275,7 @@ impl<'a> IndexBuilder<'a> {
             Resolution::Def(def_id) => {
                 if let Some(info) = self.hir.def(*def_id) {
                     if let Some(key) = def_key(self.hir, *def_id) {
-                        if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
+                        if let Some(cur) = self.cur_def_key.as_ref() {
                             if cur != &key {
                                 self.idx
                                     .deps
@@ -1192,7 +1311,7 @@ impl<'a> IndexBuilder<'a> {
                 if let Some(e) = self.hir.enums.get(enum_def) {
                     if let Some(v) = e.variants.get(*vidx) {
                         let ekey = format!("enum:{}", e.name);
-                        if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
+                        if let Some(cur) = self.cur_def_key.as_ref() {
                             self.idx
                                 .deps
                                 .entry(cur.clone())
@@ -1251,7 +1370,7 @@ impl<'a> IndexBuilder<'a> {
         if let Some(mid) = target_def {
             if let Some(info) = self.hir.def(mid) {
                 if let Some(key) = def_key(self.hir, mid) {
-                    if let Some(cur) = self.cur_def_key.as_ref().filter(|key| !self.reused.contains(*key)) {
+                    if let Some(cur) = self.cur_def_key.as_ref() {
                         if cur != &key {
                             self.idx
                                 .deps
@@ -1358,6 +1477,35 @@ impl<'a> IndexBuilder<'a> {
             needs,
             markdown: md,
         });
+    }
+}
+
+fn merge_tail_by<T, F>(
+    items: &mut Vec<T>,
+    split: usize,
+    mut cmp: F,
+    mut empty: impl FnMut() -> T,
+) where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    if split >= items.len() {
+        return;
+    }
+    let mut tail = items.split_off(split);
+    tail.sort_by(|a, b| cmp(a, b));
+    let mut i = items.len();
+    let mut j = tail.len();
+    items.resize_with(i + j, &mut empty);
+    let mut w = i + j;
+    while j > 0 {
+        w -= 1;
+        if i > 0 && cmp(&items[i - 1], &tail[j - 1]) == std::cmp::Ordering::Greater {
+            i -= 1;
+            items.swap(i, w);
+        } else {
+            j -= 1;
+            items[w] = tail.pop().expect("j > 0");
+        }
     }
 }
 

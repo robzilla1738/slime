@@ -19,16 +19,40 @@ fn boundary(item: &Item) -> bool {
     }
 }
 
+/// Item range and byte shift applied by [`reparse_module_range`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReparseEdit {
+    /// Range of replaced items in the previous `module.items`.
+    pub old_items: std::ops::Range<usize>,
+    /// Number of newly parsed items spliced at `old_items.start`.
+    pub new_item_count: usize,
+    /// Byte length delta (`source.len() - previous.len()`) applied to suffix spans.
+    pub byte_delta: i64,
+}
+
 /// Update a previously clean parse of `previous` in place. Returns false
 /// without changing the module if a full parse is required. In particular,
 /// a comment, string or unclosed delimiter can consume the expected boundary,
 /// in which case only the full parser can emit accurate recovery diagnostics.
 pub fn reparse_module(module: &mut Module, previous: &str, source: &str) -> bool {
+    reparse_module_range(module, previous, source).is_some()
+}
+
+/// Like [`reparse_module`], returning the replaced item range and byte delta.
+pub fn reparse_module_range(
+    module: &mut Module,
+    previous: &str,
+    source: &str,
+) -> Option<ReparseEdit> {
     if previous == source {
-        return true;
+        return Some(ReparseEdit {
+            old_items: 0..0,
+            new_item_count: 0,
+            byte_delta: 0,
+        });
     }
     if previous.len().max(source.len()) > u32::MAX as usize {
-        return false;
+        return None;
     }
     let prefix = previous
         .bytes()
@@ -49,14 +73,12 @@ pub fn reparse_module(module: &mut Module, previous: &str, source: &str) -> bool
     };
     let old_end = previous.len() - suffix;
     let right = items.partition_point(|item| item.span.end as usize <= old_end);
-    let Some(offset) = items[right..].iter().position(boundary) else {
-        return false;
-    };
+    let offset = items[right..].iter().position(boundary)?;
     let last = right + offset;
     let delta = source.len() as i64 - previous.len() as i64;
     let end = (i64::from(items[last].span.end) + delta) as usize;
     if start >= end || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
-        return false;
+        return None;
     }
 
     let parsed = parse_from(module.span.file, &source[..end], start);
@@ -68,7 +90,7 @@ pub fn reparse_module(module: &mut Module, previous: &str, source: &str) -> bool
             .is_some_and(|item| boundary(item) && item.span.end as usize == end)
         || (first != 0 && (!fragment.inner_docs.is_empty() || !fragment.attrs.is_empty()))
     {
-        return false;
+        return None;
     }
 
     if first == 0 {
@@ -82,6 +104,11 @@ pub fn reparse_module(module: &mut Module, previous: &str, source: &str) -> bool
         }
         module.span.end = (i64::from(module.span.end) + delta) as u32;
     }
+    let new_item_count = fragment.items.len();
     module.items.splice(first..=last, fragment.items.drain(..));
-    true
+    Some(ReparseEdit {
+        old_items: first..last + 1,
+        new_item_count,
+        byte_delta: delta,
+    })
 }

@@ -239,7 +239,7 @@ impl Program {
                 .hir
                 .fns
                 .values()
-                .find(|h| h.name == f.name)
+                .find(|h| h.owner.is_none() && h.trait_id.is_none() && h.name == f.name)
                 .and_then(|h| h.attrs.export.as_ref());
             if f.name == "main" || export.is_some() || (!explicit && f.is_pub) {
                 let alias = export.and_then(|a| a.as_ref()).unwrap_or(&f.name);
