@@ -62,7 +62,7 @@ pub fn twice(x: i32, y: i32) -> i32 { x + y }
         "app",
         "app",
         "1.0.0",
-        "[dependencies]\nmath = \"../old\"",
+        "[dependencies]\nmath = { path = \"../old\", capabilities = [\"Clock\"] }",
         "use math.{twice as double}\npub fn calc() -> i32 { double(5) }\n",
     );
     let compiled = compile_package(&consumer, &CompilePkgOptions::default()).expect("baseline");

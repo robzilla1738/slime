@@ -35,6 +35,14 @@ pub struct ResolvedPackage {
     pub(crate) sources: std::sync::Arc<BTreeMap<PathBuf, String>>,
     /// Deterministic SHA-256 content digest.
     pub sha256: String,
+    /// Optional pinned Git commit hash if loaded from a `git` dependency.
+    pub git_rev: Option<String>,
+    /// Direct `uses` capabilities declared by non-test items in this package.
+    pub direct_capabilities: BTreeSet<String>,
+    /// Number of `extern "c"` declarations inside this package.
+    pub extern_c_symbols: usize,
+    /// Number of `test ... (forall ...)` property tests inside this package.
+    pub forall_test_count: usize,
     /// Active dependencies (`dep_alias -> canonical_pkg_name`) for the selected target.
     pub deps: BTreeMap<String, String>,
     /// Publicly exported top-level item names declared in this package.
@@ -81,6 +89,49 @@ impl PackageGraph {
     }
 
 
+    /// Returns the union of direct and transitive `uses` capabilities for `pkg_name`.
+    pub fn transitive_capabilities(&self, pkg_name: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        self.collect_caps(pkg_name, &mut visited, &mut out);
+        out
+    }
+
+    fn collect_caps(&self, pkg_name: &str, visited: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
+        if !visited.insert(pkg_name.to_owned()) {
+            return;
+        }
+        if let Some(pkg) = self.packages.get(pkg_name) {
+            out.extend(pkg.direct_capabilities.iter().cloned());
+            for dep_name in pkg.deps.values() {
+                self.collect_caps(dep_name, visited, out);
+            }
+        }
+    }
+
+    /// Returns all package names in `pkg_name`'s closure (including itself) declaring `trusted = true`.
+    pub fn trusted_closure(&self, pkg_name: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        self.collect_trusted(pkg_name, &mut visited, &mut out);
+        out
+    }
+
+    fn collect_trusted(&self, pkg_name: &str, visited: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
+        if !visited.insert(pkg_name.to_owned()) {
+            return;
+        }
+        if let Some(pkg) = self.packages.get(pkg_name) {
+            if pkg.manifest.package.as_ref().is_some_and(|m| m.trusted) || pkg.extern_c_symbols > 0
+            {
+                out.insert(pkg.name.clone());
+            }
+            for dep_name in pkg.deps.values() {
+                self.collect_trusted(dep_name, visited, out);
+            }
+        }
+    }
+
     /// Builds a deterministic [`Lockfile`] from this resolved graph.
     pub fn to_lockfile(&self) -> Lockfile {
         let mut packages = Vec::with_capacity(self.packages.len());
@@ -88,18 +139,28 @@ impl PackageGraph {
             let mut deps: Vec<String> = pkg.deps.values().cloned().collect();
             deps.sort();
             deps.dedup();
+            let source = if let Some(rev) = &pkg.git_rev {
+                format!("git:{rev}")
+            } else if pkg.name == self.root_name {
+                format!("path:{}", pkg.name)
+            } else {
+                format!("path:{}", pkg.root.file_name().unwrap_or_default().to_string_lossy())
+            };
+            let capabilities: Vec<String> = self.transitive_capabilities(&pkg.name).into_iter().collect();
+            let trusted = !self.trusted_closure(&pkg.name).is_empty();
             packages.push(LockedPackage {
                 name: pkg.name.clone(),
                 version: pkg.version.clone(),
                 // The checkout directory is not part of the root package identity.
                 // Imported paths remain pinned by their declaring manifests.
-                source: if pkg.name == self.root_name {
-                    format!("path:{}", pkg.name)
-                } else {
-                    format!("path:{}", pkg.root.file_name().unwrap_or_default().to_string_lossy())
-                },
+                source,
                 sha256: pkg.sha256.clone(),
                 dependencies: deps,
+                git_rev: pkg.git_rev.clone(),
+                ed25519_pubkey: None,
+                ed25519_sig: None,
+                capabilities,
+                trusted,
             });
         }
         packages.sort_by(|a, b| a.name.cmp(&b.name));
@@ -286,6 +347,10 @@ fn load_recursive(
         entry_file,
         entry_source: src,
         sha256,
+        git_rev: None,
+        direct_capabilities: BTreeSet::new(),
+        extern_c_symbols: 0,
+        forall_test_count: 0,
         deps: BTreeMap::new(),
         sources: sources.into(),
         public_items: BTreeSet::new(),
@@ -300,7 +365,11 @@ fn load_recursive(
     for (dep_alias, spec) in active_deps {
         let raw_dep_path = match &spec.source {
             crate::DepSource::Path(path) => canonical_dir.join(path),
-            crate::DepSource::Vendor(version) => resolver.vendor_root.join(&dep_alias).join(version.to_string()),
+            crate::DepSource::Vendor(version)
+            | crate::DepSource::Registry { version, .. } => {
+                resolver.vendor_root.join(&dep_alias).join(version.to_string())
+            }
+            crate::DepSource::Git { rev, .. } => resolver.vendor_root.join(&dep_alias).join(rev),
         };
         let dep_canon = match canonicalize_dir(&raw_dep_path) {
             Ok(p) => p,
@@ -332,14 +401,33 @@ fn load_recursive(
                 continue;
             }
         };
-        if let crate::DepSource::Vendor(version) = &spec.source {
-            let version = replacement.and_then(|r| r.proposed_pin).unwrap_or(version);
-            let found = &packages[&dep_name].version;
-            if dep_alias != dep_name || *found != version.to_string() {
-                diagnostics.push(Diagnostic::error(format!(
-                    "vendor cache expected `{dep_alias}@{version}`, found `{dep_name}@{found}`"
-                )).with_code("E0213"));
+        match &spec.source {
+            crate::DepSource::Vendor(version) | crate::DepSource::Registry { version, .. } => {
+                let version = replacement.and_then(|r| r.proposed_pin).unwrap_or(version);
+                let found = &packages[&dep_name].version;
+                if dep_alias != dep_name || *found != version.to_string() {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "vendor cache expected `{dep_alias}@{version}`, found `{dep_name}@{found}`"
+                        ))
+                        .with_code("E0213"),
+                    );
+                }
             }
+            crate::DepSource::Git { rev, .. } => {
+                if dep_alias != dep_name {
+                    diagnostics.push(
+                        Diagnostic::error(format!(
+                            "git cache expected `{dep_alias}@{rev}`, found `{dep_name}`"
+                        ))
+                        .with_code("E0213"),
+                    );
+                }
+                if let Some(node) = packages.get_mut(&dep_name) {
+                    node.git_rev = Some(rev.clone());
+                }
+            }
+            crate::DepSource::Path(_) => {}
         }
         if let Some(required) = spec.version {
             let resolved = &packages[&dep_name];

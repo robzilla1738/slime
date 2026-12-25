@@ -47,15 +47,31 @@ pub struct PackageMeta {
     pub edition: Edition,
     /// Platforms enabled by this package, defaulting to native and web.
     pub targets: Vec<TargetKind>,
+    /// Whether this package explicitly contains audited `extern "c"` / unsafe FFI code.
+    pub trusted: bool,
 }
 
-/// Explicit local dependency origin. Vendored versions resolve from the client cache.
+/// Dependency origin (local path, versioned vendor cache, pinned Git commit, or static registry).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DepSource {
     /// Path relative to the declaring manifest or an absolute path.
     Path(PathBuf),
     /// Exact package version under `.slime/vendor/<name>/<version>`.
     Vendor(semver::Version),
+    /// Pinned Git repository and commit hash, materialized under `.slime/vendor/<name>/<rev>`.
+    Git {
+        /// Local filesystem path or Git URL.
+        url: String,
+        /// Exact hex commit SHA.
+        rev: String,
+    },
+    /// Static index registry URL/path and exact semantic version under `.slime/vendor/<name>/<version>`.
+    Registry {
+        /// Registry directory path or URL.
+        registry: String,
+        /// Exact semantic version.
+        version: semver::Version,
+    },
 }
 
 /// Dependency specification inside `[dependencies]` or `[target.<t>.dependencies]`.
@@ -63,10 +79,14 @@ pub enum DepSource {
 pub struct DepSpec {
     /// Dependency alias/name as referenced in `use <name>...`.
     pub name: String,
-    /// Local source selected by this manifest.
+    /// Dependency source selected by this manifest.
     pub source: DepSource,
     /// Optional expected version constraint.
     pub version: Option<semver::VersionReq>,
+    /// Explicitly granted capabilities for this dependency (empty = pure library by default).
+    pub capabilities: Vec<String>,
+    /// Explicitly permits this dependency (or its transitive closure) to declare `trusted = true`.
+    pub allow_trusted: bool,
 }
 
 /// `[lib]` target entry.
@@ -192,11 +212,18 @@ impl Manifest {
                     targets
                 }
             };
+            let trusted = match pkg.get("trusted") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| format!("package `{name}` `trusted` must be a boolean"))?,
+            };
             m.package = Some(PackageMeta {
                 targets,
                 name,
                 version,
                 edition,
+                trusted,
             });
         }
 
@@ -334,27 +361,126 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
                 name: name.clone(),
                 source: DepSource::Path(PathBuf::from(p)),
                 version: None,
+                capabilities: Vec::new(),
+                allow_trusted: false,
             },
             TomlValue::Table(sub) => {
-                let source = match (sub.get("path"), sub.get("vendor")) {
-                    (Some(TomlValue::Str(path)), None) if !path.is_empty() => {
-                        DepSource::Path(PathBuf::from(path))
+                let path = sub.get("path").and_then(TomlValue::as_str);
+                let vendor = sub.get("vendor").and_then(TomlValue::as_str);
+                let git = sub.get("git").and_then(TomlValue::as_str);
+                let rev = sub.get("rev").and_then(TomlValue::as_str);
+                let registry = sub.get("registry").and_then(TomlValue::as_str);
+                let ver_str = sub.get("version").and_then(TomlValue::as_str);
+                if sub.get("path").is_some() && path.is_none()
+                    || sub.get("vendor").is_some() && vendor.is_none()
+                    || sub.get("git").is_some() && git.is_none()
+                    || sub.get("rev").is_some() && rev.is_none()
+                    || sub.get("registry").is_some() && registry.is_none()
+                    || sub.get("version").is_some() && ver_str.is_none()
+                {
+                    return Err(format!("dependency `{name}` source fields must be strings"));
+                }
+                let (source, version) = match (path, vendor, git, registry) {
+                    (Some(p), None, None, None) if !p.is_empty() && rev.is_none() => {
+                        let req = ver_str
+                            .map(|s| {
+                                s.parse().map_err(|e| {
+                                    format!("invalid version requirement for `{name}`: {e}")
+                                })
+                            })
+                            .transpose()?;
+                        (DepSource::Path(PathBuf::from(p)), req)
                     }
-                    (None, Some(TomlValue::Str(pin))) => DepSource::Vendor(
-                        pin.parse().map_err(|e| format!("invalid vendor pin for `{name}`: {e}"))?
-                    ),
-                    _ => return Err(format!("dependency `{name}` needs either a local path or an exact vendor version")),
+                    (None, Some(pin), None, None) if rev.is_none() => {
+                        let v: semver::Version = pin
+                            .parse()
+                            .map_err(|e| format!("invalid vendor pin for `{name}`: {e}"))?;
+                        let req = ver_str
+                            .map(|s| {
+                                s.parse().map_err(|e| {
+                                    format!("invalid version requirement for `{name}`: {e}")
+                                })
+                            })
+                            .transpose()?;
+                        (DepSource::Vendor(v), req)
+                    }
+                    (None, None, Some(url), None) if !url.is_empty() => {
+                        let r = rev.ok_or_else(|| {
+                            format!("git dependency `{name}` must pin a commit with `rev`")
+                        })?;
+                        if !is_safe_git_rev(r) {
+                            return Err(format!(
+                                "git dependency `{name}` has invalid `rev` `{r}` (expected 7..=64 hex chars)"
+                            ));
+                        }
+                        let req = ver_str
+                            .map(|s| {
+                                s.parse().map_err(|e| {
+                                    format!("invalid version requirement for `{name}`: {e}")
+                                })
+                            })
+                            .transpose()?;
+                        (
+                            DepSource::Git {
+                                url: url.to_owned(),
+                                rev: r.to_ascii_lowercase(),
+                            },
+                            req,
+                        )
+                    }
+                    (None, None, None, Some(reg)) if !reg.is_empty() && rev.is_none() => {
+                        let v_raw = ver_str.ok_or_else(|| {
+                            format!("registry dependency `{name}` must specify an exact `version`")
+                        })?;
+                        let v: semver::Version = v_raw.parse().map_err(|e| {
+                            format!("registry dependency `{name}` needs exact semver version: {e}")
+                        })?;
+                        (
+                            DepSource::Registry {
+                                registry: reg.to_owned(),
+                                version: v.clone(),
+                            },
+                            Some(semver::VersionReq::parse(&format!("={v}")).expect("exact req")),
+                        )
+                    }
+                    _ => {
+                        return Err(format!(
+                            "dependency `{name}` must specify exactly one of `path`, `vendor`, `git`+`rev`, or `registry`+`version`"
+                        ));
+                    }
                 };
-                let version = sub.get("version").map(|value| {
-                    value.as_str()
-                        .ok_or_else(|| format!("dependency `{name}` version must be a string"))?
-                        .parse()
-                        .map_err(|e| format!("invalid version requirement for `{name}`: {e}"))
-                }).transpose()?;
+                let mut capabilities = match sub.get("capabilities") {
+                    None => Vec::new(),
+                    Some(TomlValue::Array(arr)) => {
+                        let mut caps = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let c = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                                format!("dependency `{name}` capabilities must be non-empty strings")
+                            })?;
+                            caps.push(c.to_owned());
+                        }
+                        caps
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}` `capabilities` must be an array of strings"
+                        ));
+                    }
+                };
+                capabilities.sort();
+                capabilities.dedup();
+                let allow_trusted = match sub.get("allow_trusted") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        format!("dependency `{name}` `allow_trusted` must be a boolean")
+                    })?,
+                };
                 DepSpec {
                     name: name.clone(),
                     source,
                     version,
+                    capabilities,
+                    allow_trusted,
                 }
             }
             _ => return Err(format!("dependency `{name}` must be a path string or table")),
@@ -364,11 +490,15 @@ fn parse_dep_table(tbl: &BTreeMap<String, TomlValue>) -> Result<BTreeMap<String,
     Ok(out)
 }
 
-fn is_valid_pkg_ident(s: &str) -> bool {
+pub(crate) fn is_valid_pkg_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn is_safe_git_rev(rev: &str) -> bool {
+    (7..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }

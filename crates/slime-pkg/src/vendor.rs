@@ -30,13 +30,31 @@ pub fn vendor_package(source: &Path, client: &Path) -> Result<PathBuf, String> {
     let parent = client.join(".slime/vendor").join(&meta.name);
     let destination = parent.join(meta.version.to_string());
     let digest = hash_package_dir(source)?;
+    install_package_to(source, &destination, &manifest, &digest)?;
+    Ok(destination)
+}
+
+/// Atomically stages and installs a verified package directory into `destination`,
+/// rejecting divergent overwrites and ensuring `slime.toml` + `.slime` files match `digest`.
+pub(crate) fn install_package_to(
+    source: &Path,
+    destination: &Path,
+    manifest: &Manifest,
+    digest: &str,
+) -> Result<(), String> {
+    let meta = manifest
+        .package
+        .as_ref()
+        .ok_or("expected a package, not a workspace")?;
     if destination.try_exists().map_err(|e| e.to_string())? {
-        if hash_package_dir(&destination)? == digest {
-            return Ok(destination);
+        if hash_package_dir(destination)? == digest {
+            return Ok(());
         }
         return Err(format!(
-            "cache contains different sources for `{}@{}`. Verify the cache or publish a new version",
-            meta.name, meta.version
+            "cache contains different sources for `{}@{}` at `{}`. Verify the cache or publish a new version",
+            meta.name,
+            meta.version,
+            destination.display()
         ));
     }
     let mut files = vec!["slime.toml".to_owned()];
@@ -50,8 +68,16 @@ pub fn vendor_package(source: &Path, client: &Path) -> Result<PathBuf, String> {
     {
         return Err("entry must be a local .slime file in the package digest".into());
     }
-    fs::create_dir_all(&parent).map_err(|e| format!("cannot create vendor cache: {e}"))?;
-    let stage = parent.join(format!(".{}-{}", meta.version, std::process::id()));
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("invalid vendor destination `{}`", destination.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create vendor cache: {e}"))?;
+    let label = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pkg");
+    let stage = parent.join(format!(".{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
     fs::create_dir(&stage).map_err(|e| format!("cannot stage {}: {e}", meta.name))?;
     let install = || -> Result<(), String> {
         for path in files {
@@ -62,15 +88,15 @@ pub fn vendor_package(source: &Path, client: &Path) -> Result<PathBuf, String> {
             fs::copy(source.join(&path), to).map_err(|e| format!("cannot copy {path}: {e}"))?;
         }
         if hash_package_dir(&stage)? != digest
-            || Manifest::load(&stage.join("slime.toml"))? != manifest
+            || Manifest::load(&stage.join("slime.toml"))? != *manifest
         {
             return Err("package changed while staging. Retry from a stable source tree".into());
         }
-        fs::rename(&stage, &destination).map_err(|e| format!("cannot publish cache entry: {e}"))
+        fs::rename(&stage, destination).map_err(|e| format!("cannot publish cache entry: {e}"))
     };
     if let Err(error) = install() {
-        fs::remove_dir_all(&stage).map_err(|e| format!("{error}. Staging cleanup failed: {e}"))?;
+        let _ = fs::remove_dir_all(&stage);
         return Err(error);
     }
-    Ok(destination)
+    Ok(())
 }

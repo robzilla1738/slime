@@ -21,6 +21,7 @@ use crate::graph::{resolve_with_replacement, PackageGraph};
 use crate::iface::PackageInterface;
 use crate::lockfile::{verify_lockfile_for_target, Lockfile};
 use crate::manifest::{Manifest, TargetKind};
+use crate::trust::verify_package_permissions;
 
 /// Options controlling [`compile_package`] and [`compile_workspace`].
 #[derive(Clone, Debug, Default)]
@@ -109,6 +110,11 @@ pub(crate) fn compile_graph(
     let mut hir = slime_hir::lower_scoped_module(slime_hir::ModuleId(0), &linked.module, width, &linked.scopes);
     if hir.diagnostics.has_errors() {
         return Err(hir.diagnostics.into_vec());
+    }
+    // Enforce capability/`trusted` sandboxing before target-provider or body checks.
+    let perm_diags = verify_package_permissions(&graph, Some(&hir));
+    if !perm_diags.is_empty() {
+        return Err(perm_diags);
     }
     let check = slime_check::check_module_for_target(&hir,width);
     if check.diagnostics.has_errors() {
