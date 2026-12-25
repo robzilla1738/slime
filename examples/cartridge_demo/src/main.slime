@@ -1,0 +1,237 @@
+//! Unified Slime v0.4 Multi-Host Engine Cartridge Fixture:
+//! Geometry + Binary/ASCII Parser + @gpu Shader (WGSL/MSL/HLSL/SPIR-V).
+//!
+//! Builds cleanly into all host cartridges:
+//!   slime build examples/cartridge_demo --lib --target web --release
+//!   slime build examples/cartridge_demo --lib --target c --release
+//!   slime build examples/cartridge_demo --lib --target windows-x86_64-msvc --release
+//!   slime build examples/cartridge_demo --lib --target swift --release
+//!   slime build examples/cartridge_demo --lib --target rust --release
+
+@!budget(wasm_gz_kb <= 32)
+
+pub enum CartridgeError {
+    InvalidMass,
+    InvalidRadius,
+    EmptyInput,
+    InvalidDigit,
+    BufferTooSmall,
+    BadMagic,
+    Overflow,
+}
+
+@copy
+pub struct Body2D {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub inv_mass: f32,
+    pub radius: f32,
+}
+
+@copy
+pub struct Hit2D {
+    pub normal: vec2,
+    pub depth: f32,
+}
+
+@copy
+pub struct PacketHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub count: u32,
+    pub flags: u8,
+}
+
+@copy
+struct AdvectUniform {
+    dt: f32,
+    count: u32,
+}
+
+@copy
+struct QuadVarying {
+    @builtin(position) clip_pos: vec4,
+    @location(0) color: vec4,
+}
+
+/// Validates parameters and builds a rigid body with precomputed inverse mass.
+@no_alloc
+@export
+pub fn validate_body(pos: vec2, vel: vec2, mass: f32, radius: f32) -> Result<Body2D, CartridgeError> {
+    if mass < 0.0 {
+        return Err(.InvalidMass)
+    }
+    if radius <= 0.0 {
+        return Err(.InvalidRadius)
+    }
+    let inv_mass = if mass == 0.0 { 0.0 } else { 1.0 / mass }
+    Ok(Body2D { pos, vel, inv_mass, radius })
+}
+
+/// Advances a mutable slice of bodies under constant gravity using semi-implicit Euler.
+@no_alloc
+@export
+pub fn integrate_batch(mut bodies: [Body2D], gravity: vec2, dt: f32) {
+    let n = bodies.len()
+    for i in 0..n {
+        let b = bodies[i]
+        if b.inv_mass > 0.0 {
+            let next_vel = b.vel + gravity * dt
+            bodies[i].vel = next_vel
+            bodies[i].pos = b.pos + next_vel * dt
+        }
+    }
+}
+
+/// Computes circle-circle contact normal and penetration depth, if overlapping.
+@no_alloc
+@export
+pub fn circle_overlap(a: Body2D, b: Body2D) -> Option<Hit2D> {
+    let delta = b.pos - a.pos
+    let dist_sq = delta.len_sq()
+    let rad_sum = a.radius + b.radius
+    if dist_sq >= rad_sum * rad_sum {
+        return None
+    }
+    if dist_sq <= 0.000001 {
+        return Some(Hit2D { normal: vec2(1.0, 0.0), depth: rad_sum })
+    }
+    let dist = dist_sq.sqrt()
+    Some(Hit2D {
+        normal: delta / dist,
+        depth: rad_sum - dist,
+    })
+}
+
+/// Transforms a 2D point cloud in place and returns the number of points updated.
+@no_alloc
+@export
+pub fn transform_points(mut pts: [vec2], offset: vec2, scale: f32) -> u32 {
+    let n = pts.len()
+    for i in 0..n {
+        pts[i] = pts[i] * scale + offset
+    }
+    n.to_u32()
+}
+
+/// Returns midpoint and Euclidean distance as a tuple (verifies multi-field tuple ABI).
+@no_alloc
+@export
+pub fn segment_metrics(a: vec2, b: vec2) -> (vec2, f32) {
+    let mid = (a + b) * 0.5
+    let dist = (b - a).len_sq().sqrt()
+    (mid, dist)
+}
+
+/// Parses an unsigned decimal integer from ASCII bytes with checked overflow.
+@no_alloc
+@export
+pub fn parse_u32_ascii(bytes: [u8]) -> Result<u32, CartridgeError> {
+    let n = bytes.len()
+    if n == 0usize {
+        return Err(.EmptyInput)
+    }
+    let mut acc = 0u32
+    for i in 0usize..n {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return Err(.InvalidDigit)
+        }
+        let digit = (b - 48u8).to_u32()
+        if acc > 429496729u32 || (acc == 429496729u32 && digit > 5u32) {
+            return Err(.Overflow)
+        }
+        acc = acc * 10u32 + digit
+    }
+    Ok(acc)
+}
+
+/// Parses an 8-byte little-endian packet header (`magic == 0x534C` "SL").
+@no_alloc
+@export
+pub fn parse_packet_header(bytes: [u8]) -> Result<PacketHeader, CartridgeError> {
+    if bytes.len() < 8usize {
+        return Err(.BufferTooSmall)
+    }
+    let magic = bytes[0usize].to_u32() | (bytes[1usize].to_u32() << 8u32)
+    if magic != 0x534Cu32 {
+        return Err(.BadMagic)
+    }
+    let version = bytes[2usize].to_u32()
+    let flags = bytes[3usize]
+    let b4 = bytes[4usize].to_u32()
+    let b5 = bytes[5usize].to_u32() << 8u32
+    let b6 = bytes[6usize].to_u32() << 16u32
+    let b7 = bytes[7usize].to_u32() << 24u32
+    let count = b4 | b5 | b6 | b7
+    Ok(PacketHeader { magic, version, count, flags })
+}
+
+/// Computes the 32-bit FNV-1a checksum over a borrowed byte slice.
+@no_alloc
+@export
+pub fn fnv1a_32(bytes: [u8]) -> u32 {
+    let mut h = 2166136261u32
+    let n = bytes.len()
+    for i in 0usize..n {
+        h = h ^ bytes[i].to_u32()
+        h = h.wrapping_mul(16777619u32)
+    }
+    h
+}
+
+/// Explicit GPU compute kernel emitted to WGSL, SPIR-V, MSL, and HLSL.
+@gpu(compute)
+@workgroup_size(64, 1, 1)
+fn advect_positions(
+    @builtin(global_invocation_id) gid: vec3u,
+    @uniform cfg: AdvectUniform,
+    @storage(read_write) pos: [vec2],
+    @storage(read) vel: [vec2],
+) {
+    let i = gid.x
+    if i >= cfg.count {
+        return
+    }
+    pos[i] = pos[i] + vel[i] * cfg.dt
+}
+
+/// Explicit vertex shader for Metal / WebGPU / HLSL render pipeline descriptors.
+@gpu(vertex)
+fn quad_vert(@builtin(vertex_index) vi: u32) -> QuadVarying {
+    let corners = [
+        vec2(-1.0, -1.0),
+        vec2(1.0, -1.0),
+        vec2(-1.0, 1.0),
+        vec2(1.0, 1.0),
+    ]
+    let p = corners[vi % 4u32]
+    QuadVarying {
+        clip_pos: vec4(p.x, p.y, 0.0, 1.0),
+        color: vec4(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5, 0.9, 1.0),
+    }
+}
+
+/// Explicit fragment shader paired with `quad_vert`.
+@gpu(fragment)
+fn quad_frag(input: QuadVarying) -> @location(0) vec4 {
+    input.color
+}
+
+test "geometry integration, overlap, and segment metrics" {
+    let a = validate_body(vec2(0.0, 0.0), vec2(10.0, 0.0), 1.0, 1.0)?
+    let b = validate_body(vec2(1.5, 0.0), vec2(-10.0, 0.0), 1.0, 1.0)?
+    let hit = circle_overlap(a, b).expect("expected overlap")
+    assert hit.depth > 0.49 && hit.depth < 0.51
+    let (mid, dist) = segment_metrics(vec2(0.0, 0.0), vec2(3.0, 4.0))
+    assert abs(mid.x - 1.5) < 0.001 && abs(dist - 5.0) < 0.001
+}
+
+test "ascii integer parser, packet header, and fnv1a" {
+    let digits = [49u8, 50u8, 51u8, 52u8, 53u8]
+    assert parse_u32_ascii(digits)? == 12345u32
+    let hdr_bytes = [0x4Cu8, 0x53u8, 0x02u8, 0x07u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8]
+    let hdr = parse_packet_header(hdr_bytes)?
+    assert hdr.magic == 0x534Cu32 && hdr.version == 2u32 && hdr.flags == 7u8 && hdr.count == 4u32
+    assert fnv1a_32([104u8, 101u8, 108u8, 108u8, 111u8]) == 0x4f9f2cabu32
+}

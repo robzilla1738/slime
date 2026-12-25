@@ -16,12 +16,18 @@ pub enum RunBackend {
 /// Output target selected for `slime build`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildTarget {
-    /// Native Linux x86-64 binary (or `.o`/`.a` with `--lib`).
+    /// Host native executable (or `.o`/`.a` with `--lib`).
     Native,
-    /// Freestanding `wasm32-unknown-unknown` module (or library with `--lib`).
+    /// Freestanding `wasm32-unknown-unknown` module (or Web cartridge with `--lib`).
     Web,
     /// Native C-ABI library object/archive + `.h` header (`--lib --target c`).
     C,
+    /// Apple Swift cartridge (`.xcframework` + `module.modulemap` + `.swift` + `.msl`).
+    Swift,
+    /// Safe Rust wrapper crate cartridge (`.a` + `Cargo.toml` + `build.rs` + `src/lib.rs`).
+    Rust,
+    /// Windows x86-64 MSVC COFF library cartridge (`.obj` + `.lib` + `.h` + `.hlsl`).
+    WindowsX86_64Msvc,
 }
 
 /// Parsed top-level CLI command.
@@ -533,7 +539,14 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                     "native" => BuildTarget::Native,
                     "web" | "wasm" => BuildTarget::Web,
                     "c" => BuildTarget::C,
-                    _ => return Err(format!("unknown target `{t}` (expected native|web|c)")),
+                    "swift" => BuildTarget::Swift,
+                    "rust" => BuildTarget::Rust,
+                    "windows-x86_64-msvc" | "msvc" => BuildTarget::WindowsX86_64Msvc,
+                    _ => {
+                        return Err(format!(
+                            "unknown target `{t}` (expected native|web|c|swift|rust|windows-x86_64-msvc)"
+                        ))
+                    }
                 };
             }
             "--lib" => lib = true,
@@ -1011,12 +1024,12 @@ Commands:
                                                  Compile and execute a Slime function
   test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                  Run all `test \"name\" { ... }` blocks in VM
-  build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev] [--debug]
-                   [--opt size|speed] [--simd128 (web)] [--host-allocator (web)]
-                   [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
-                   [--emit-shaders] [--bundle-html] [--budget-bytes N]
+  build <file|pkg> [--target native|web|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
+                   [--release|--dev] [--debug] [--opt size|speed] [--simd128 (web)]
+                   [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--out DIR]
+                   [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Build native/X11, WebAssembly, shader, or C-ABI output
+                                                 Build native/X11, Web, C/MSVC, Swift, or Rust cartridge
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff

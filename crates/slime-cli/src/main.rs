@@ -1,6 +1,7 @@
 //! Entrypoint for the unified `slime` compiler and developer toolchain CLI.
 
 mod args;
+mod cartridge;
 mod commands;
 mod debugging;
 mod handles;
@@ -23,7 +24,7 @@ fn main() {
         }
     };
 
-    use slime_db::costs::{explain_size, Program};
+    use slime_db::costs::Program;
     let show = |report: String| {
         println!("{report}");
         0
@@ -50,13 +51,7 @@ fn main() {
             source,
             target,
             json,
-        } => explain_size(
-            &binary,
-            source.as_deref().map(|s| (s, None)),
-            target.as_deref(),
-            json,
-        )
-        .map(show),
+        } => commands::cmd_why(&binary, source.as_deref(), target.as_deref(), json),
         Command::UpgradeDiff(args) => args.run(),
         Command::Usage(usage) => {
             println!("{usage}");

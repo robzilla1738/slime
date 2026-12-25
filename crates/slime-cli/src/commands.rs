@@ -10,7 +10,7 @@ use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
 
 use slime_cranelift::{JitOptions, LiveSession, VerifyMode};
-use slime_db::{SlimeDb,costs::load_size_report};
+use slime_db::SlimeDb;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap,
@@ -37,6 +37,11 @@ use slime_syntax::{format_source, parse};
 use slime_vm::{Value, Vm, VmError};
 
 use crate::args::{BuildTarget, RunBackend};
+pub(crate) use crate::cartridge::cmd_why;
+use crate::cartridge::{
+    build_rust_cartridge, build_swift_cartridge, build_windows_msvc_cartridge, load_size_report_any,
+    rewrite_weak_trap_ir,
+};
 use crate::templates::ProjectTemplate;
 
 /// Parameters passed to [`cmd_build`].
@@ -909,7 +914,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let mut artifacts: Vec<String> = Vec::new();
     let target_kind = match req.target {
         BuildTarget::Web => TargetKind::Web,
-        BuildTarget::Native | BuildTarget::C => TargetKind::Native,
+        BuildTarget::Native
+        | BuildTarget::C
+        | BuildTarget::Swift
+        | BuildTarget::Rust
+        | BuildTarget::WindowsX86_64Msvc => TargetKind::Native,
     };
 
     let mut sources = SourceMap::new();
@@ -953,7 +962,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         };
 
     // Validate public native identifiers before writing interfaces or shader files.
-    if req.target == BuildTarget::C || (req.target == BuildTarget::Native && req.lib) {
+    if matches!(
+        req.target,
+        BuildTarget::C | BuildTarget::Swift | BuildTarget::Rust | BuildTarget::WindowsX86_64Msvc
+    ) || (req.target == BuildTarget::Native && req.lib)
+    {
         if let Some(ref interop) = interop_opt {
             validate_c_names(interop).map_err(|error| {
                 if let slime_interop::AbiError::InvalidIdent { kind, name }
@@ -1016,7 +1029,15 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 wasm_exports.push(f.name.clone());
             }
         }
-        if req.lib || req.target == BuildTarget::C {
+        if req.lib
+            || matches!(
+                req.target,
+                BuildTarget::C
+                    | BuildTarget::Swift
+                    | BuildTarget::Rust
+                    | BuildTarget::WindowsX86_64Msvc
+            )
+        {
             c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, req.target != BuildTarget::Web)?;
         }
     } else if req.target == BuildTarget::Web {
@@ -1049,7 +1070,17 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
         budget.max_gzip_kb = Some(g);
     }
 
-    let shaders = if req.emit_shaders || req.bundle_html || req.target == BuildTarget::Web {
+    let shaders = if req.emit_shaders
+        || req.bundle_html
+        || matches!(
+            req.target,
+            BuildTarget::Web
+                | BuildTarget::C
+                | BuildTarget::Swift
+                | BuildTarget::Rust
+                | BuildTarget::WindowsX86_64Msvc
+        )
+    {
         if let Some(src) = &source {
             try_compile_shaders(req.file, src)?
         } else {
@@ -1065,29 +1096,38 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let mut wgsl_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     if let Some(ref bundle) = shaders {
-        let wp = out_dir.join(format!("{stem}.wgsl"));
         let mp = out_dir.join(format!("{stem}.manifest.json"));
-        fs::write(&wp, &bundle.shaders.wgsl)
-            .map_err(|e| format!("failed to write {}: {e}", wp.display()))?;
         fs::write(&mp, bundle.manifest.to_json())
             .map_err(|e| format!("failed to write {}: {e}", mp.display()))?;
-        artifacts.push(wp.display().to_string());
         artifacts.push(mp.display().to_string());
-        wgsl_path = Some(wp);
         manifest_path = Some(mp);
-        if req.emit_shaders {
-            let spv = out_dir.join(format!("{stem}.spv"));
+
+        if req.emit_shaders || req.bundle_html || matches!(req.target, BuildTarget::Web | BuildTarget::Rust) {
+            let wp = out_dir.join(format!("{stem}.wgsl"));
+            fs::write(&wp, &bundle.shaders.wgsl)
+                .map_err(|e| format!("failed to write {}: {e}", wp.display()))?;
+            artifacts.push(wp.display().to_string());
+            wgsl_path = Some(wp);
+        }
+        if req.emit_shaders || req.target == BuildTarget::Swift {
             let msl = out_dir.join(format!("{stem}.msl"));
-            let hlsl = out_dir.join(format!("{stem}.hlsl"));
-            fs::write(&spv, bundle.shaders.spirv_bytes())
-                .map_err(|e| format!("failed to write {}: {e}", spv.display()))?;
             fs::write(&msl, &bundle.shaders.msl)
                 .map_err(|e| format!("failed to write {}: {e}", msl.display()))?;
+            artifacts.push(msl.display().to_string());
+        }
+        if req.emit_shaders
+            || matches!(req.target, BuildTarget::C | BuildTarget::WindowsX86_64Msvc)
+        {
+            let hlsl = out_dir.join(format!("{stem}.hlsl"));
             fs::write(&hlsl, &bundle.shaders.hlsl)
                 .map_err(|e| format!("failed to write {}: {e}", hlsl.display()))?;
-            artifacts.push(spv.display().to_string());
-            artifacts.push(msl.display().to_string());
             artifacts.push(hlsl.display().to_string());
+        }
+        if req.emit_shaders {
+            let spv = out_dir.join(format!("{stem}.spv"));
+            fs::write(&spv, bundle.shaders.spirv_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", spv.display()))?;
+            artifacts.push(spv.display().to_string());
         }
     }
 
@@ -1238,6 +1278,58 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             }
             wasm_out
         }
+        (BuildTarget::Swift, _, _) => {
+            export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
+            build_swift_cartridge(
+                &stem,
+                &out_dir,
+                &mir,
+                interop_opt.as_ref(),
+                passing,
+                &c_entries,
+                opt,
+                mir_profile,
+                export_aliases,
+                req.emit_llvm,
+                shaders.as_ref(),
+                &mut emit_build,
+                &mut artifacts,
+            )?
+        }
+        (BuildTarget::Rust, _, _) => {
+            export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
+            build_rust_cartridge(
+                &stem,
+                &out_dir,
+                &mir,
+                interop_opt.as_ref(),
+                passing,
+                &c_entries,
+                opt,
+                mir_profile,
+                export_aliases,
+                req.emit_llvm,
+                &mut emit_build,
+                &mut artifacts,
+            )?
+        }
+        (BuildTarget::WindowsX86_64Msvc, _, _) => {
+            export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
+            build_windows_msvc_cartridge(
+                &stem,
+                &out_dir,
+                &mir,
+                interop_opt.as_ref(),
+                passing,
+                &c_entries,
+                opt,
+                mir_profile,
+                export_aliases,
+                req.emit_llvm,
+                &mut emit_build,
+                &mut artifacts,
+            )?
+        }
         (BuildTarget::C, _, _) | (BuildTarget::Native, true, _) => {
             // An explicit root list overrides implicit public roots. Include
             // ordinary names even when only one export requests a custom name.
@@ -1250,27 +1342,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 ..CodegenOptions::default()
             };
             let emitted = emit_build(&opts)?;
-            let mut lib_ir = {
-                let mut out_ir = String::with_capacity(emitted.llvm_ir.len() + 128);
-                let mut replaced = false;
-                for line in emitted.llvm_ir.lines() {
-                    if !replaced && line.starts_with("declare void @__slime_trap(i32)") {
-                        out_ir.push_str(
-                            "declare void @_exit(i32) noreturn nounwind\n\
-                             define weak void @__slime_trap(i32 %code) noreturn nounwind {\n\
-                             entry:\n\
-                               call void @_exit(i32 %code)\n\
-                               unreachable\n\
-                             }\n",
-                        );
-                        replaced = true;
-                    } else {
-                        out_ir.push_str(line);
-                        out_ir.push('\n');
-                    }
-                }
-                out_ir
-            };
+            let mut lib_ir = rewrite_weak_trap_ir(&emitted.llvm_ir);
             if let Some(ref em) = interop_opt {
                 let hdr = emit_slime_c_header(em, &CEmitOptions::default(), passing, |name| {
                     mir.structs.iter().find(|s| s.name == name).map(|s| {
@@ -1554,7 +1626,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     if req.debug && req.target == BuildTarget::Native && !req.lib && (req.release || cfg!(target_os = "macos")) {
         debug_bytes += crate::debugging::split_symbols(&primary_path, &mut artifacts)?;
     }
-    let size_rep = load_size_report(&primary_path)?;
+    let size_rep = load_size_report_any(&primary_path)?;
     if size_rep.gzip_bytes.is_none() && req.gzip_budget_kb.is_none() {
         budget.max_gzip_kb = None;
     }
@@ -1603,7 +1675,7 @@ pub fn cmd_size(
     gzip_budget_kb: Option<f64>,
     json: bool,
 ) -> Result<i32, String> {
-    let report = load_size_report(Path::new(binary))?;
+    let report = load_size_report_any(Path::new(binary))?;
     let budget = BudgetDecl {
         max_binary_kb: budget_kb,
         max_gzip_kb: gzip_budget_kb,
@@ -1616,7 +1688,7 @@ pub fn cmd_size(
     };
     let checks = SizeChecks::new(&report, &budget, &byte_budget);
     if let Some(old_path) = diff {
-        let old_rep = load_size_report(Path::new(old_path))?;
+        let old_rep = load_size_report_any(Path::new(old_path))?;
         let d = diff_size_reports(&old_rep, &report);
         if json {
             println!("{}", format_size_diff_json_with_checks(&d, &checks));
