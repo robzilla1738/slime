@@ -203,6 +203,11 @@ pub fn echo_u8(x: u8) -> u8 { x }
 pub fn bump_u8(mut x: u8) { x += 1u8 }
 @export
 pub fn echo_bool(x: bool) -> bool { x }
+@export
+pub fn tail_u8(a: u64, b: u64, c: u64, d: u64, e: u64,
+               f: u64, g: u64, h: u64, i: u8, j: u8) -> u32 {
+    i.to_u32() + j.to_u32() + a.to_u32() + h.to_u32()
+}
 "#,
     )
     .expect("write slice exports");
@@ -230,6 +235,7 @@ int main(void) {
     uint8_t narrow = 17;
     bump_u8(&narrow);
     assert(narrow == 18 && echo_bool(1) == 1 && echo_bool(0) == 0);
+    assert(tail_u8(3,0,0,0,0,0,0,4,5,6) == 18);
     return 0;
 }
 "#,
