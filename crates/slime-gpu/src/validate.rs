@@ -36,6 +36,8 @@ pub struct BackendLimits {
     pub max_sampled_textures: usize,
     /// Max samplers visible to one shader stage (WebGPU baseline: 16).
     pub max_samplers: usize,
+    /// Max total workgroup shared memory bytes per compute entry point (WebGPU baseline: 16384).
+    pub max_workgroup_storage_bytes: u32,
 }
 
 impl Default for BackendLimits {
@@ -49,6 +51,7 @@ impl Default for BackendLimits {
             max_storage_buffers: 8,
             max_sampled_textures: 16,
             max_samplers: 16,
+            max_workgroup_storage_bytes: 16_384,
         }
     }
 }
@@ -59,6 +62,7 @@ pub fn validate_gpu_module(module: &GpuModule, limits: &BackendLimits) -> Result
     validate_globals(module, limits)?;
     validate_functions(module, limits)?;
     validate_no_recursion(module)?;
+    crate::uniformity::validate_barrier_uniformity(module)?;
     Ok(())
 }
 
@@ -97,6 +101,18 @@ fn validate_structs(module: &GpuModule) -> Result<(), GpuError> {
 fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
     let mut seen_bindings: HashMap<(u32, u32), &str> = HashMap::new();
     for g in &module.globals {
+        if g.space == GpuAddressSpace::WorkGroup {
+            if is_handle_type(&g.ty) || matches!(g.ty, GpuType::Unit) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &g.name,
+                    "`@workgroup_var` cannot hold a resource handle or unit type",
+                ));
+            }
+            validate_value_type_not_runtime(module, &g.ty, &g.name)?;
+            let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+            continue;
+        }
         if let Some(prev) = seen_bindings.insert((g.group, g.binding), g.name.as_str()) {
             return Err(GpuError::with_context(
                 GpuErrorKind::Validation,
@@ -125,7 +141,7 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
                 }
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std140)?;
             }
-            GpuAddressSpace::Handle => {}
+            GpuAddressSpace::Handle | GpuAddressSpace::WorkGroup => {}
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
                 let _ = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
             }
@@ -134,15 +150,39 @@ fn validate_globals(module: &GpuModule, limits: &BackendLimits) -> Result<(), Gp
 
     for (index, function) in module.functions.iter().enumerate().filter(|(_, f)| f.stage.is_some()) {
         let mut counts = [0usize; 4];
+        let mut workgroup_bytes = 0u64;
         for gid in referenced_globals_from(module, vec![GpuFuncId(index as u32)]) {
             let Some(g) = module.globals.get(gid.0 as usize) else { continue };
+            if g.space == GpuAddressSpace::WorkGroup {
+                if function.stage != Some(GpuStage::Compute) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &function.name,
+                        format!("`@workgroup_var` `{}` is only valid in `@gpu(compute)` shaders", g.name),
+                    ));
+                }
+                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+                workgroup_bytes += u64::from(tl.size.unwrap_or(0));
+                continue;
+            }
             let bucket = match g.space {
                 GpuAddressSpace::Uniform => 0,
                 GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => 1,
                 GpuAddressSpace::Handle if matches!(g.ty, GpuType::Texture(_)) => 2,
                 GpuAddressSpace::Handle => 3,
+                GpuAddressSpace::WorkGroup => unreachable!(),
             };
             counts[bucket] += 1;
+        }
+        if workgroup_bytes > u64::from(limits.max_workgroup_storage_bytes) {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &function.name,
+                format!(
+                    "workgroup shared memory uses {workgroup_bytes} bytes, exceeding limit {}",
+                    limits.max_workgroup_storage_bytes
+                ),
+            ));
         }
         for (count, limit, kind) in [
             (counts[0], limits.max_uniform_buffers, "uniform buffers"),
@@ -541,7 +581,7 @@ fn validate_stmts(
                             format!("unknown global id {}", gid.0),
                         )
                     })?;
-                    if g.space != GpuAddressSpace::StorageReadWrite {
+                    if !matches!(g.space, GpuAddressSpace::StorageReadWrite | GpuAddressSpace::WorkGroup) {
                         return Err(GpuError::with_context(
                             GpuErrorKind::Validation,
                             &func.name,
@@ -586,6 +626,16 @@ fn validate_stmts(
                     validate_stmts(module, func, std::slice::from_ref(s.as_ref()), stage_mask)?;
                 }
                 validate_stmts(module, func, body, stage_mask)?;
+            }
+            GpuStmt::Expr(GpuExpr::Barrier(_)) => {
+                if (stage_mask & (STAGE_VERTEX | STAGE_FRAGMENT)) != 0 {
+                    let stage = if (stage_mask & STAGE_VERTEX) != 0 { "vertex" } else { "fragment" };
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("barrier is only valid in `@gpu(compute)` shaders (reachable from {stage})"),
+                    ));
+                }
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => {
                 validate_expr(module, func, expr, stage_mask)?;
@@ -753,6 +803,13 @@ fn validate_expr(
             validate_expr(module, func, then_val, stage_mask)?;
             validate_expr(module, func, else_val, stage_mask)?;
         }
+        GpuExpr::Barrier(_) => {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &func.name,
+                "barrier cannot be used as a value expression",
+            ));
+        }
         GpuExpr::Literal(_)
         | GpuExpr::Param(_)
         | GpuExpr::Local(_)
@@ -835,7 +892,8 @@ fn direct_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Param(_)
         | GpuExpr::Local(_)
         | GpuExpr::Global(_)
-        | GpuExpr::Const(_) => {}
+        | GpuExpr::Const(_)
+        | GpuExpr::Barrier(_) => {}
     }
 }
 

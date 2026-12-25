@@ -3,14 +3,20 @@
 //! targeting **WGSL**, **SPIR-V**, **MSL**, and **HLSL**.
 
 pub mod error;
+pub mod exclusivity;
 pub mod ir;
 pub mod layout;
 pub mod naga_emit;
+pub mod uniformity;
 pub mod validate;
 
 pub use error::{GpuError, GpuErrorKind};
+pub use exclusivity::{
+    validate_entry_access, DirtyMask, GpuAccessMode, GpuBindingExclusivity, GpuDispatchPlan,
+    GpuDispatchSpec, GpuHazardKind, GpuResourceBinding, GpuResourceHazard, GpuResourceTarget,
+};
 pub use ir::{
-    GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuConst, GpuConstId, GpuExpr, GpuFuncId,
+    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuConst, GpuConstId, GpuExpr, GpuFuncId,
     GpuFunction, GpuGlobalId, GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule,
     GpuParam, GpuPlace, GpuPlaceProj, GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn,
     GpuSampleMode, GpuStage, GpuStmt, GpuStructDef, GpuStructField, GpuStructId, GpuTextureKind,
@@ -22,6 +28,7 @@ pub use layout::{
     VertexColumnEntry,
 };
 pub use naga_emit::{lower_and_emit, CompileOptions, EmittedShaders};
+pub use uniformity::validate_barrier_uniformity;
 pub use validate::{validate_gpu_module, validate_stage_link, BackendLimits};
 
 /// End-to-end compilation result combining shader outputs and zero-copy binding metadata.

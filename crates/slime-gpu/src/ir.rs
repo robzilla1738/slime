@@ -347,7 +347,18 @@ pub struct GpuConst {
     pub value: GpuLiteral,
 }
 
-/// Resource buffer address space for `@uniform` / `@storage` bindings.
+/// Compute-stage execution and memory synchronization barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuBarrier {
+    /// Synchronizes workgroup invocations and workgroup shared memory (`workgroupBarrier()`).
+    WorkGroup,
+    /// Synchronizes workgroup invocations and storage buffer memory (`storageBarrier()`).
+    Storage,
+    /// Synchronizes both workgroup shared memory and storage buffer memory.
+    All,
+}
+
+/// Resource buffer address space for `@uniform`, `@storage`, handle, or `@workgroup_var` bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuAddressSpace {
     /// Read-only `@uniform` buffer (`std140` layout rules).
@@ -358,6 +369,8 @@ pub enum GpuAddressSpace {
     StorageReadWrite,
     /// Texture or sampler handle.
     Handle,
+    /// Compute workgroup shared variable (`@workgroup_var`, `group`/`binding` ignored).
+    WorkGroup,
 }
 
 /// Module-level resource binding (`@uniform` or `@storage` SoA column view).
@@ -693,6 +706,8 @@ pub enum GpuExpr {
         /// Value when `cond` is false.
         else_val: Box<GpuExpr>,
     },
+    /// Compute synchronization barrier; valid only as `GpuStmt::Expr(GpuExpr::Barrier(_))`.
+    Barrier(GpuBarrier),
 }
 
 /// Assignment projection step on a [`GpuPlace`].
@@ -813,6 +828,13 @@ pub enum GpuStmt {
     Expr(GpuExpr),
 }
 
+impl GpuStmt {
+    /// Emit a compute synchronization barrier statement.
+    pub fn barrier(barrier: GpuBarrier) -> Self {
+        Self::Expr(GpuExpr::Barrier(barrier))
+    }
+}
+
 /// Pure GPU helper function or `@gpu(vertex|fragment|compute)` entry point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuFunction {
@@ -878,6 +900,19 @@ impl GpuModule {
         let id = GpuGlobalId(self.globals.len() as u32);
         self.globals.push(var);
         id
+    }
+
+    /// Add a compute `@workgroup_var` shared variable and return its [`GpuGlobalId`].
+    pub fn add_workgroup_var(&mut self, name: impl Into<String>, ty: GpuType) -> GpuGlobalId {
+        self.add_global(GpuGlobalVar {
+            name: name.into(),
+            group: 0,
+            binding: 0,
+            space: GpuAddressSpace::WorkGroup,
+            ty,
+            source_table: None,
+            source_column: None,
+        })
     }
 
     /// Add a pure helper or shader entry-point function and return its [`GpuFuncId`].

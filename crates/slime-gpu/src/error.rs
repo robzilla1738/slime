@@ -17,6 +17,26 @@ pub enum GpuErrorKind {
     BackendEmit,
     /// Failure while round-trip parsing emitted WGSL via `naga::front::wgsl`.
     WgslRoundTrip,
+    /// Barrier executed inside divergent (non-uniform) control flow (`E_GPU_DIVERGENT_BARRIER`).
+    DivergentBarrier,
+    /// Aliased mutable storage binding within a single dispatch (`E_GPU_BINDING_ALIAS`).
+    BindingAlias,
+}
+
+impl GpuErrorKind {
+    /// Stable diagnostic code for errors that map directly to compiler diagnostics.
+    pub fn code(self) -> Option<&'static str> {
+        match self {
+            Self::DivergentBarrier => Some("E_GPU_DIVERGENT_BARRIER"),
+            Self::BindingAlias => Some("E_GPU_BINDING_ALIAS"),
+            Self::Layout
+            | Self::Validation
+            | Self::Lowering
+            | Self::NagaValidation
+            | Self::BackendEmit
+            | Self::WgslRoundTrip => None,
+        }
+    }
 }
 
 /// Error produced by layout computation, validation, Naga lowering, or codegen.
@@ -52,13 +72,21 @@ impl GpuError {
             message: message.into(),
         }
     }
+
+    /// Stable diagnostic code, if this error kind defines one.
+    pub fn code(&self) -> Option<&'static str> {
+        self.kind.code()
+    }
 }
 
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.context {
-            Some(ctx) => write!(f, "[{:?}] {}: {}", self.kind, ctx, self.message),
-            None => write!(f, "[{:?}] {}", self.kind, self.message),
+        let label = self.code().unwrap_or("");
+        match (label.is_empty(), &self.context) {
+            (false, Some(ctx)) => write!(f, "[{label}] {ctx}: {}", self.message),
+            (false, None) => write!(f, "[{label}] {}", self.message),
+            (true, Some(ctx)) => write!(f, "[{:?}] {}: {}", self.kind, ctx, self.message),
+            (true, None) => write!(f, "[{:?}] {}", self.kind, self.message),
         }
     }
 }

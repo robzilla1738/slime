@@ -6,17 +6,17 @@ use std::num::NonZeroU32;
 
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use naga::{
-    AddressSpace, ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, DerivativeAxis,
-    DerivativeControl, EntryPoint, Expression, Function, FunctionArgument, FunctionResult,
-    GlobalVariable, Handle, ImageClass, ImageDimension, Interpolation, Literal, LocalVariable,
-    MathFunction, Module, Range, ResourceBinding, SampleLevel, Sampling, Scalar, ScalarKind,
-    ShaderStage, Span, Statement, StorageAccess, StructMember, SwizzleComponent, Type, TypeInner,
-    UnaryOperator, VectorSize,
+    AddressSpace, ArraySize, Barrier, BinaryOperator, Binding, Block, BuiltIn, Constant,
+    DerivativeAxis, DerivativeControl, EntryPoint, Expression, Function, FunctionArgument,
+    FunctionResult, GlobalVariable, Handle, ImageClass, ImageDimension, Interpolation, Literal,
+    LocalVariable, MathFunction, Module, Range, ResourceBinding, SampleLevel, Sampling, Scalar,
+    ScalarKind, ShaderStage, Span, Statement, StorageAccess, StructMember, SwizzleComponent, Type,
+    TypeInner, UnaryOperator, VectorSize,
 };
 
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
-    GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuGlobalId,
+    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuGlobalId,
     GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuPlace, GpuPlaceProj, GpuPlaceRoot,
     GpuSampleMode, GpuScalar, GpuStage, GpuStmt, GpuStructId, GpuTextureKind, GpuType,
     GpuUnaryOp, GpuVecSize,
@@ -393,31 +393,51 @@ impl<'a> NagaLowerer<'a> {
 
     fn lower_globals(&mut self) -> Result<(), GpuError> {
         for g in &self.src.globals {
-            let (space, rule) = match g.space {
-                GpuAddressSpace::Uniform => (AddressSpace::Uniform, LayoutRule::Std140),
+            let (space, rule, binding) = match g.space {
+                GpuAddressSpace::Uniform => (
+                    AddressSpace::Uniform,
+                    LayoutRule::Std140,
+                    Some(ResourceBinding {
+                        group: g.group,
+                        binding: g.binding,
+                    }),
+                ),
                 GpuAddressSpace::StorageRead => (
                     AddressSpace::Storage {
                         access: StorageAccess::LOAD,
                     },
                     LayoutRule::Std430,
+                    Some(ResourceBinding {
+                        group: g.group,
+                        binding: g.binding,
+                    }),
                 ),
                 GpuAddressSpace::StorageReadWrite => (
                     AddressSpace::Storage {
                         access: StorageAccess::LOAD | StorageAccess::STORE,
                     },
                     LayoutRule::Std430,
+                    Some(ResourceBinding {
+                        group: g.group,
+                        binding: g.binding,
+                    }),
                 ),
-                GpuAddressSpace::Handle => (AddressSpace::Handle, LayoutRule::Std430),
+                GpuAddressSpace::Handle => (
+                    AddressSpace::Handle,
+                    LayoutRule::Std430,
+                    Some(ResourceBinding {
+                        group: g.group,
+                        binding: g.binding,
+                    }),
+                ),
+                GpuAddressSpace::WorkGroup => (AddressSpace::WorkGroup, LayoutRule::Std430, None),
             };
             let ty = self.intern_type(&g.ty, Some(rule))?;
             let h = self.naga.global_variables.append(
                 GlobalVariable {
                     name: Some(g.name.clone()),
                     space,
-                    binding: Some(ResourceBinding {
-                        group: g.group,
-                        binding: g.binding,
-                    }),
+                    binding,
                     ty,
                     init: None,
                 },
@@ -829,6 +849,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 _ => Ok(GpuType::Scalar(*to)),
             },
             GpuExpr::Select { then_val, .. } => self.infer_expr_type(then_val),
+            GpuExpr::Barrier(_) => Ok(GpuType::Unit),
         }
     }
 
@@ -950,6 +971,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         None => None,
                     };
                     block.push(Statement::Return { value }, Span::UNDEFINED);
+                }
+                GpuStmt::Expr(GpuExpr::Barrier(b)) => {
+                    let flags = match b {
+                        GpuBarrier::WorkGroup => Barrier::WORK_GROUP,
+                        GpuBarrier::Storage => Barrier::STORAGE,
+                        GpuBarrier::All => Barrier::WORK_GROUP | Barrier::STORAGE,
+                    };
+                    block.push(Statement::Barrier(flags), Span::UNDEFINED);
                 }
                 GpuStmt::Expr(expr) => {
                     let _ = self.lower_expr_stmt(expr, block)?;
@@ -1596,6 +1625,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     },
                 ))
             }
+            GpuExpr::Barrier(_) => Err(GpuError::with_context(
+                GpuErrorKind::Lowering,
+                self.func_name,
+                "barrier cannot be lowered in value position",
+            )),
         }
     }
 }
@@ -1705,7 +1739,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Param(_)
         | GpuExpr::Local(_)
         | GpuExpr::Global(_)
-        | GpuExpr::Const(_) => {}
+        | GpuExpr::Const(_)
+        | GpuExpr::Barrier(_) => {}
     }
 }
 
@@ -1758,7 +1793,10 @@ pub fn lower_and_emit(
                 format!("unknown entry point `{}`", entry.name)))?;
         let used = referenced_globals_from(module, vec![GpuFuncId(function_index as u32)]);
         let mut resources: Vec<_> = module.globals.iter().enumerate()
-            .filter(|(index, _)| used.contains(&GpuGlobalId(*index as u32)))
+            .filter(|(index, g)| {
+                g.space != GpuAddressSpace::WorkGroup
+                    && used.contains(&GpuGlobalId(*index as u32))
+            })
             .map(|(_, g)| g).collect();
         resources.sort_by_key(|g| (g.group, g.binding));
         let mut bindings = naga::back::msl::EntryPointResources {

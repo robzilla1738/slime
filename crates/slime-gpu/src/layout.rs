@@ -427,6 +427,8 @@ pub struct BindingManifest {
     pub metal_bindings: Vec<MetalBindingEntry>,
     /// Vertex-stage SoA table columns (pruned + active).
     pub vertex_columns: Vec<VertexColumnEntry>,
+    /// Total `std430` bytes declared in `@workgroup_var` shared memory.
+    pub workgroup_storage_bytes: u32,
 }
 
 impl BindingManifest {
@@ -609,8 +611,9 @@ impl BindingManifest {
 
         let _ = write!(
             out,
-            ",\"active_vertex_row_bytes\":{}}}",
-            self.active_vertex_row_bytes()
+            ",\"active_vertex_row_bytes\":{},\"workgroup_storage_bytes\":{}}}",
+            self.active_vertex_row_bytes(),
+            self.workgroup_storage_bytes
         );
         out
     }
@@ -711,7 +714,11 @@ fn collect_globals_expr(expr: &GpuExpr, out: &mut HashSet<GpuGlobalId>) {
             collect_globals_expr(then_val, out);
             collect_globals_expr(else_val, out);
         }
-        GpuExpr::Literal(_) | GpuExpr::Param(_) | GpuExpr::Local(_) | GpuExpr::Const(_) => {}
+        GpuExpr::Literal(_)
+        | GpuExpr::Param(_)
+        | GpuExpr::Local(_)
+        | GpuExpr::Const(_)
+        | GpuExpr::Barrier(_) => {}
     }
 }
 
@@ -823,7 +830,8 @@ fn collect_callees_expr(expr: &GpuExpr, out: &mut Vec<GpuFuncId>) {
         | GpuExpr::Param(_)
         | GpuExpr::Local(_)
         | GpuExpr::Global(_)
-        | GpuExpr::Const(_) => {}
+        | GpuExpr::Const(_)
+        | GpuExpr::Barrier(_) => {}
     }
 }
 
@@ -922,6 +930,7 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
     let mut uniforms = Vec::new();
     let mut storage_columns = Vec::new();
     let mut resources = Vec::new();
+    let mut workgroup_storage_bytes = 0u32;
 
     for (idx, g) in module.globals.iter().enumerate() {
         let gid = GpuGlobalId(idx as u32);
@@ -963,6 +972,17 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
                     used.contains(&gid).then_some(name.clone())).collect();
                 resources.push(ResourceBindingEntry { name: g.name.clone(), group: g.group,
                     binding: g.binding, kind, stages, entries });
+            }
+            GpuAddressSpace::WorkGroup => {
+                let tl = compute_type_layout(module, &g.ty, LayoutRule::Std430)?;
+                let byte_size = tl.size.ok_or_else(|| {
+                    GpuError::with_context(
+                        GpuErrorKind::Layout,
+                        &g.name,
+                        "`@workgroup_var` must have a statically known size",
+                    )
+                })?;
+                workgroup_storage_bytes = workgroup_storage_bytes.saturating_add(byte_size);
             }
             GpuAddressSpace::StorageRead | GpuAddressSpace::StorageReadWrite => {
                 let elem_ty = match &g.ty {
@@ -1027,5 +1047,6 @@ pub fn build_binding_manifest(module: &GpuModule) -> Result<BindingManifest, Gpu
         })).collect(),
         metal_bindings: Vec::new(),
         vertex_columns,
+        workgroup_storage_bytes,
     })
 }
