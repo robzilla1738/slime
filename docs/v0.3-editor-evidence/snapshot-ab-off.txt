@@ -1,0 +1,36 @@
+
+running 1 test
+step=0 kind=private body update_us=66224 mir_reused=5003
+step=1 kind=private body update_us=60536 mir_reused=5003
+step=2 kind=public signature update_us=56416 mir_reused=5003
+step=3 kind=constraint update_us=53728 mir_reused=5004
+step=4 kind=generic body update_us=54833 mir_reused=5004
+step=5 kind=effect update_us=54197 mir_reused=5003
+step=6 kind=target update_us=82663 mir_reused=0
+step=7 kind=move update_us=66636 mir_reused=5004
+step=8 kind=delete/restore update_us=67914 mir_reused=5003
+step=9 kind=trivia update_us=53047 mir_reused=5003
+step=10 kind=diagnostic update_us=70964 mir_reused=0
+step=11 kind=private body update_us=123021 mir_reused=0
+test editor_cache_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.97s
+
+        1.14 real         0.92 user         0.05 sys
+           352845824  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               26320  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 548  involuntary context switches
+         12626521132  instructions retired
+          4084401901  cycles elapsed
+           293044920  peak memory footprint

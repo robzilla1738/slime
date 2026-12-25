@@ -1,0 +1,8 @@
+Focused release regression during staged checked-type rekeying, before MIR reuse was disabled for renumbered definitions:
+
+Command: cargo test --locked --release -p slime-db --test incremental_trials -- --ignored large_edit_smoke --nocapture
+Result: FAILED at 50,000 lines, edit 8 (delete/restore).
+Warm VM value: Some(1832)
+Cold VM value: Some(1829)
+Cause: checker reuse keys crossed a declaration-ID change and were also offered to the existing MIR reuse path, whose function-slot and signature-ID remap proof does not exist.
+Fix: checker rekeying may proceed; remapped revisions lower and verify every MIR body, and shader lowering runs fresh.

@@ -1,0 +1,9 @@
+Focused release regression during index relocation work (before corrected dependency retention):
+
+Command: cargo test --locked --release -p slime-db --test incremental_trials -- --ignored large_edit_smoke
+Result: FAILED, private body edit, index dependency mismatch.
+Warm: {"fn:entry": {"fn:quote", "fn:rule_0"}, "fn:quote": {"fn:identity", "fn:price"}}
+Cold: {"fn:entry": {"fn:quote", "fn:rule_0"}, "fn:quote": {"fn:identity", "fn:price"}, "test:limits": {"fn:limit"}, "test:orders": {"fn:entry"}}
+Cause: candidate reuse keys suppressed dependency recording for tests whose navigation had not been restored.
+Fix: only actual relocated function keys suppress rebuilt dependency edges; tests are revisited.
+Final focused 50k 12-edit differential: passed.
