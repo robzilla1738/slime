@@ -453,54 +453,6 @@ pub(super) fn restore_same_bindings(
     }
 }
 
-/// Variant of [`restore_same_bindings`] that also shifts `target_def` on suffix
-/// occurrences when an enum variant or similar item changes `DefId` numbering.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn restore_patched(
-    index: &mut FileIndex,
-    new: &HirModule,
-    old_range: std::ops::Range<u32>,
-    byte_delta: i64,
-    local_delta: i64,
-    old_def_end: u32,
-    def_delta: i64,
-    excluded_old_spans: &[Span],
-    changed_defs: &[DefId],
-) -> DirtyFrom {
-    if def_delta == 0 {
-        return restore_same_bindings(
-            index,
-            new,
-            old_range,
-            byte_delta,
-            local_delta,
-            excluded_old_spans,
-            changed_defs,
-        );
-    }
-    let dirty = restore_same_bindings(
-        index,
-        new,
-        old_range,
-        byte_delta,
-        local_delta,
-        excluded_old_spans,
-        changed_defs,
-    );
-    for occ in &mut index.occurrences {
-        if let Some(id) = occ.target_def {
-            if id.0 >= old_def_end {
-                let shifted = DefId((i64::from(id.0) + def_delta) as u32);
-                occ.target_def = Some(shifted);
-                if !occ.is_def {
-                    occ.target_span = new.defs[shifted.0 as usize].span;
-                }
-            }
-        }
-    }
-    dirty
-}
-
 /// Returns the functions whose complete navigation entries have been restored.
 /// The caller has validated unchanged bodies and checked dependencies.
 #[allow(clippy::too_many_arguments)]

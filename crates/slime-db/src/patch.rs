@@ -203,7 +203,6 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
         return Err(input);
     }
     old_slice_defs.sort_unstable();
-    let old_def_end = old_slice_defs.last().expect("non-empty").0 + 1;
 
     // Verify no function/struct/enum OUTSIDE `lo..hi` depends on anything in `patch_keys`.
     for k in &patch_keys {
@@ -248,10 +247,8 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
     let mini_hir = lower_module_for_target(ModuleId(input.fid.0), &mini_ast, width);
     if !mini_hir.diagnostics.is_empty() {
         // Pure clean -> syntax/HIR error path: keep clean `old` snapshot without cloning.
-        let mut bad_hir = mini_hir;
+        let bad_hir = mini_hir;
         let bad_check = check_module_for_target(&bad_hir, width);
-        let diags = bad_check.diagnostics.clone();
-        bad_hir.diagnostics.extend(diags);
         return Ok(make_error_outcome(input, bad_hir, bad_check, lo..hi));
     }
 
@@ -449,6 +446,24 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
         }
     }
 
+    // Remap patched functions before mutating `input.verified` so any missing callee ID
+    // bails out cleanly with the previous MIR completely intact.
+    let mut remapped_fns: Vec<(FuncId, slime_mir::Function)> =
+        Vec::with_capacity(patch_fn_names.len());
+    for new_f in mini_mir
+        .functions
+        .iter()
+        .filter(|f| patch_fn_names.contains(f.name.as_str()))
+    {
+        let full_fid = func_remap[&new_f.id];
+        let mut remapped_fn = new_f.clone();
+        remapped_fn.id = full_fid;
+        if remap_mir_function(&mut remapped_fn, &struct_remap, &enum_remap, &func_remap).is_none() {
+            return Err(input);
+        }
+        remapped_fns.push((full_fid, remapped_fn));
+    }
+
     // --- 1. Shift & splice `input.verified` (MIR) in place ---
     let mut mir = input.verified;
     for s in &mini_mir.structs {
@@ -479,15 +494,7 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
     }
     // Check no function outside `patched_fids` calls a patched function whose signature changed.
     let mut changed_sig_fids: BTreeSet<FuncId> = BTreeSet::new();
-    for new_f in mini_mir
-        .functions
-        .iter()
-        .filter(|f| patch_fn_names.contains(f.name.as_str()))
-    {
-        let full_fid = func_remap[&new_f.id];
-        let mut remapped_fn = new_f.clone();
-        remapped_fn.id = full_fid;
-        remap_mir_function(&mut remapped_fn, &struct_remap, &enum_remap, &func_remap);
+    for (full_fid, remapped_fn) in remapped_fns {
         let old_f = &mir.functions[full_fid.index()];
         let same_sig = old_f.ret_ty == remapped_fn.ret_ty
             && old_f.param_count == remapped_fn.param_count
@@ -760,9 +767,6 @@ pub(crate) fn try_patch_single_file(mut input: Box<PatchInput>) -> Result<PatchO
         input.index,
         input.edit.old_range.clone(),
         byte_delta,
-        0,
-        old_def_end,
-        0,
         &old_excluded_spans,
         &old_item_keys,
         &changed_defs_full,
@@ -822,18 +826,19 @@ fn make_error_outcome(
         input.verified,
         input.fingerprints.clone(),
     );
-    let mut bad_diags = DiagnosticBag::new();
-    bad_diags.extend(bad_check.diagnostics.as_slice().iter().cloned());
+    let mut bad_check_diags = DiagnosticBag::new();
+    bad_check_diags.extend(bad_check.diagnostics.as_slice().iter().cloned());
     let empty_check = CheckResult {
         pointer_width: bad_check.pointer_width,
         shader_only: HashSet::new(),
         expr_types: HirIdMap::default(),
         call_type_args: HirIdMap::default(),
         call_trait_ids: HirIdMap::default(),
-        diagnostics: bad_diags,
+        diagnostics: bad_check_diags,
         gpu_dispatches: Vec::new(),
     };
-    let _ = bad_hir;
+    let mut bad_hir_diags = DiagnosticBag::new();
+    bad_hir_diags.extend(bad_hir.diagnostics.as_slice().iter().cloned());
     let empty_hir = HirModule {
         has_shader_operations: false,
         id: ModuleId(input.fid.0),
@@ -859,7 +864,7 @@ fn make_error_outcome(
         locals: Vec::new(),
         array_const_params: HashMap::new(),
         const_generic_args: HashMap::new(),
-        diagnostics: DiagnosticBag::new(),
+        diagnostics: bad_hir_diags,
     };
     PatchOutcome {
         new_text: input.new_text,
@@ -1730,7 +1735,7 @@ fn remap_mir_function(
     struct_map: &HashMap<StructId, StructId>,
     enum_map: &HashMap<EnumId, EnumId>,
     func_map: &HashMap<FuncId, FuncId>,
-) {
+) -> Option<()> {
     remap_mir_type(&mut f.ret_ty, struct_map, enum_map);
     for l in &mut f.locals {
         remap_mir_type(&mut l.ty, struct_map, enum_map);
@@ -1766,7 +1771,7 @@ fn remap_mir_function(
         }
     }
     let id = f.id;
-    let _ = f.remap_function_ids(id, func_map);
+    f.remap_function_ids(id, func_map)
 }
 
 fn shift_mir_function_spans(f: &mut slime_mir::Function, edit_old_end: u32, byte_delta: i64) {

@@ -302,8 +302,8 @@ impl FileIndex {
     }
 
     /// Incremental index update for [`crate::patch::try_patch_single_file`]:
-    /// removes only `excluded_old_spans`, shifts suffix spans/local/def IDs, and
-    /// re-indexes patched structs, enums, and functions without touching unchanged items.
+    /// removes only `excluded_old_spans`, shifts suffix spans, and re-indexes patched
+    /// structs, enums, and functions without touching unchanged items.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refresh_patched(
         hir: &HirModule,
@@ -311,22 +311,17 @@ impl FileIndex {
         mut previous: Self,
         old_range: std::ops::Range<u32>,
         byte_delta: i64,
-        local_delta: i64,
-        old_def_end: u32,
-        def_delta: i64,
         excluded_old_spans: &[Span],
         removed_keys: &[String],
         changed_defs: &[DefId],
         reindex_fn_ids: &[DefId],
     ) -> (Self, usize) {
-        let dirty = relocate::restore_patched(
+        let dirty = relocate::restore_same_bindings(
             &mut previous,
             hir,
             old_range,
             byte_delta,
-            local_delta,
-            old_def_end,
-            def_delta,
+            0,
             excluded_old_spans,
             changed_defs,
         );

@@ -1169,3 +1169,47 @@ fn entry() -> i32 {{ quote(rule_0(3){arg}) + use_mode(Mode.A) }}
         percentiles(variant_add_us),
     );
 }
+
+#[test]
+fn patch_preserves_hir_and_check_error_parity() {
+    let mut rules = String::new();
+    for i in 0..140 {
+        writeln!(rules, "fn r_{i}(x: i32) -> i32 {{ x + {i} }}").expect("write rule");
+    }
+    let clean = format!(
+        "@copy struct Point {{ x: i32, y: i32 }}\n@copy enum Mode {{ A, B }}\nfn make_pt() -> Point {{ Point {{ x: 1, y: 2 }} }}\nfn use_mode(m: Mode) -> i32 {{ match m {{ Mode.A => 1, Mode.B => 2 }} }}\n{rules}"
+    );
+    let hir_err = clean.replacen("@copy struct Point", "@copy(1) struct Point", 1);
+    let check_err = clean.replacen("y: i32 }", "y: i32, z: i32 }", 1);
+
+    let mut db = SlimeDb::new();
+    let fid = db.set_file_for_target(SOURCE, &clean, TargetKind::Native).file;
+
+    // 1. Clean -> HIR error (E0200) must match cold build diagnostics JSON verbatim.
+    db.set_file_for_target(SOURCE, &hir_err, TargetKind::Native);
+    let mut cold_hir = SlimeDb::new();
+    let cid_hir = cold_hir
+        .set_file_for_target(SOURCE, &hir_err, TargetKind::Native)
+        .file;
+    assert!(
+        !db.diagnostics(fid).is_empty(),
+        "HIR error diagnostics were dropped on patch error path"
+    );
+    assert_eq!(db.diagnostics_json(fid), cold_hir.diagnostics_json(cid_hir));
+
+    // Recover back to clean via snapshot.
+    db.set_file_for_target(SOURCE, &clean, TargetKind::Native);
+    assert!(db.diagnostics(fid).is_empty());
+
+    // 2. Clean -> check error (E0307) must match cold build diagnostics JSON verbatim.
+    db.set_file_for_target(SOURCE, &check_err, TargetKind::Native);
+    let mut cold_check = SlimeDb::new();
+    let cid_check = cold_check
+        .set_file_for_target(SOURCE, &check_err, TargetKind::Native)
+        .file;
+    assert!(!db.diagnostics(fid).is_empty());
+    assert_eq!(
+        db.diagnostics_json(fid),
+        cold_check.diagnostics_json(cid_check)
+    );
+}
