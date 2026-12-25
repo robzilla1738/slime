@@ -412,9 +412,6 @@ fn emit_inline_retire(
     let _ = writeln!(em.out, "  {nflen} = add i32 {flen}, 1");
     let _ = writeln!(em.out, "  br label %{join_lbl}");
 
-    // Caller emits `{join_lbl}:`? No, emit it right here? Wait: caller expects `{join_lbl}:`
-    // immediately after calling `emit_inline_retire`, so return phi lines? Even cleaner:
-    // emit `{join_lbl}:` here and let caller continue emitting into it.
     let tail_out = em.next_tmp();
     let flen_out = em.next_tmp();
     let _ = writeln!(em.out, "{join_lbl}:");
