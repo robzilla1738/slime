@@ -285,7 +285,9 @@ for (const ex of EXAMPLES) {
 function syncExclToggle() {
   if (currentExample?.brokenSource) {
     exclToggleBtn.hidden = false;
-    exclToggleBtn.textContent = isBrokenMode ? "Apply Fix" : "Break E0404";
+    exclToggleBtn.textContent = isBrokenMode
+      ? currentExample.fixLabel || "Apply Fix"
+      : currentExample.brokenLabel || "Break E0404";
   } else {
     exclToggleBtn.hidden = true;
   }
@@ -822,15 +824,31 @@ function refreshShaders() {
     return;
   }
 
-  const previewCard = el("div", "card");
-  const pHead = el("div", "card-head");
-  pHead.append(el("h3", "card-title", `Shader preview · ${fmtBytes(lastShaders.spirv_bytes)} SPIR-V`));
-  const pStatus = el("span", "status-pill status-idle", "Checking GPU...");
-  pHead.append(pStatus);
-  const canvas = el("canvas", "viz-canvas");
-  previewCard.append(pHead, canvas);
-  panel.append(previewCard);
-  startShaderPreview(canvas, pStatus).then((fn) => { gpuPreviewCleanup = fn; });
+  const entries = lastShaders.manifest?.entry_points || [];
+  const hasRender = entries.some((e) => e.stage === "vertex" || e.stage === "fragment");
+  const computeEntry = entries.find((e) => e.stage === "compute");
+  if (hasRender) {
+    const previewCard = el("div", "card");
+    const pHead = el("div", "card-head");
+    pHead.append(el("h3", "card-title", `Shader preview · ${fmtBytes(lastShaders.spirv_bytes)} SPIR-V`));
+    const pStatus = el("span", "status-pill status-idle", "Checking GPU...");
+    pHead.append(pStatus);
+    const canvas = el("canvas", "viz-canvas");
+    previewCard.append(pHead, canvas);
+    panel.append(previewCard);
+    startShaderPreview(canvas, pStatus).then((fn) => { gpuPreviewCleanup = fn; });
+  } else if (computeEntry) {
+    const infoCard = el("div", "card");
+    const iHead = el("div", "card-head");
+    iHead.append(el("h3", "card-title", `Compute shader validated · ${fmtBytes(lastShaders.spirv_bytes)} SPIR-V`));
+    iHead.append(el("span", "status-pill status-ok", `@gpu(compute) · ${computeEntry.shader_name}`));
+    const wgBytes = computeEntry.workgroup_storage_bytes || 0;
+    const wgNote = wgBytes > 0
+      ? `Workgroup shared memory: ${wgBytes} B. Barrier uniformity verified statically by slime-gpu + Naga 24.`
+      : "Barrier uniformity verified statically by slime-gpu + Naga 24.";
+    infoCard.append(iHead, el("p", "empty-state", wgNote));
+    panel.append(infoCard);
+  }
 
   const pruned = lastShaders.pruned_columns || [];
   const colCard = el("div", "card");
@@ -915,7 +933,10 @@ function refreshTests() {
     const row = el("div", "test-row");
     const top = el("div", "test-row-top");
     top.append(el("span", "test-name", t.name));
-    top.append(el("span", `status-pill ${t.passed ? "status-ok" : "status-err"}`, `${t.passed ? "ok" : "fail"} · ${t.steps} steps`));
+    const meta = t.forall
+      ? `${t.passed ? "ok" : "fail"} · ${t.cases} cases · ${t.edges} edges`
+      : `${t.passed ? "ok" : "fail"} · ${t.steps} steps`;
+    top.append(el("span", `status-pill ${t.passed ? "status-ok" : "status-err"}`, meta));
     row.append(top);
     if (t.error) row.append(el("pre", "test-err", t.error));
     card.append(row);

@@ -196,6 +196,58 @@ const nanRun = engine.run("pub fn main() -> f32 { 0.0 / 0.0 }", "main", 1000);
 assert.equal(nanRun.ok, true);
 assert.equal(nanRun.value_json, null);
 
+// 12. v0.4 forall property tests (pass + fail with replay token), columns<T>, @linear, and @workgroup_var compute shader
+const forallPass = engine.runTests(
+  `test "wrapping add commutes" (forall a: i32, b: i32) { assert a.wrapping_add(b) == b.wrapping_add(a) }`,
+  200_000,
+  { fuzzCases: 64, seed: 7 }
+);
+assert.equal(forallPass.ok, true, JSON.stringify(forallPass));
+assert.equal(forallPass.tests[0].forall, true);
+assert.equal(forallPass.tests[0].cases, 64);
+
+const forallFail = engine.runTests(
+  `test "bound" (forall x: u32) { assert x < 5u32 }`,
+  200_000
+);
+assert.equal(forallFail.ok, false, JSON.stringify(forallFail));
+assert.match(forallFail.tests[0].replay_token || "", /^slime-replay-v1:/);
+
+const linearBad = engine.check(`
+@linear struct Tx { id: i32 }
+pub fn bad(ok: bool) -> i32 {
+    let tx = Tx { id: 1 }
+    if !ok { return -1 }
+    let Tx { id } = tx
+    id
+}
+`);
+assert.equal(linearBad.ok, false);
+assert.ok(linearBad.diagnostics.some((d) => d.code === "E_LINEAR_UNCONSUMED"), JSON.stringify(linearBad));
+
+const computeShader = engine.emitShaders(`
+@gpu(compute)
+@workgroup_size(64)
+fn tiled_scale(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    let gi = gid.x
+    tile[li] = input[gi]
+    Gpu.workgroup_barrier()
+    output[gi] = tile[li] * 2.0f32
+}
+`);
+assert.equal(computeShader.ok, true, JSON.stringify(computeShader));
+assert.ok(computeShader.wgsl.includes("var<workgroup>"), computeShader.wgsl);
+assert.ok(computeShader.wgsl.includes("workgroupBarrier()"), computeShader.wgsl);
+assert.ok(computeShader.msl.includes("threadgroup"), computeShader.msl);
+assert.ok(computeShader.hlsl.includes("groupshared"), computeShader.hlsl);
+
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 11 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 12 engine checks passed.`
 );

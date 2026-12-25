@@ -1,114 +1,112 @@
-# Slime specification — 02 · Memory, exclusivity and SoA tables
+# Slime Specification — 02 · Memory, Exclusivity, SoA Containers, and `@linear` (v0.4)
 
-**v0.3 range loans** — A shared window such as `v[..]` borrows its backing
-storage. A call can lend an exclusive window such as `mut a[1usize..3usize]`
-from writable storage. Sibling loans must be provably disjoint when either
-is exclusive. Evaluate the bounds at the argument and preserve the backing
-loan through the call. A closure capturing an existing view has the same
-alias restrictions as a direct argument. Loop-carried dynamic bounds
-(`BoundVal::Local(k)`) are invalidated whenever `k` is reassigned or defined
-inside a CFG cycle (`E_ALIAS_CONFLICT` at compile time). The vector-growth
-and closure-capture defects in [examples 4 and 5](../v0.3-open-call-order.md)
-were fixed at `9986c29`.
-
-Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values and contiguous Structure-of-Arrays (SoA) `table<T>` collections addressed by generational handles (`Id<T>`).
+Slime achieves compile-time memory safety with **zero garbage collection**, **zero reference-counting cycles**, and **zero `'a` lifetime annotations**. Data lives in flat owned values, handle-free dense SoA `columns<T>` containers, and generational `table<T>` collections (`Id<T>`).
 
 ---
 
-## 1. Value Semantics & Ownership
+## 1. Value Semantics, Ownership & Recursive Drops
 
 ### 1.1 Single Ownership & `@copy`
-- Every value has a **single owning binding** or container slot.
-- **Move by default:** Assigning or moving a non-`Copy` value (`String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, or structs/enums containing them) transfers ownership and invalidates the source binding. Using a moved-out binding is a compile-time error.
-- **`@copy` (opt-in POD):** Structs and enums whose fields are all `Copy` may declare `@copy`. Assigning or passing a `@copy` value duplicates its bytes instead of moving it. Scalar primitives, math types (`vec2`–`vec4`, `mat2`–`mat4`), `bool`, `char`, `()`, and `Id<T>` are implicitly `Copy`.
+- Every value has a single owning binding or slot.
+- **Move by default:** Assigning or moving `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>`, `columns<T>`, or structs/enums containing them transfers ownership and invalidates the source (`E0407` on reuse).
+- **`@copy` (opt-in POD):** Valid only when every field is `Copy` (`E0401` otherwise). Scalars, math vectors/matrices, `bool`, `char`, `()`, and `Id<T>` are implicitly `Copy`.
 
 ### 1.2 Parameter Passing Modes
-Functions have three explicit, lifetime-free parameter modes:
-
 | Signature | Call Site (free `fn`) | Semantics |
 | :--- | :--- | :--- |
-| `x: T` | `f(x)` | Scoped, **non-escaping read view** (caller retains ownership; zero copy for large structs) |
-| `mut x: T` | `f(mut x)` | Scoped, **exclusive mutable inout view** (caller must write `mut` at the call site) |
-| `take x: T` | `f(take x)` or rvalue `f(make())` | **Transfers ownership** into callee (copies if `T: Copy`) |
+| `x: T` | `f(x)` | Scoped, non-escaping read view (caller retains ownership) |
+| `mut x: T` | `f(mut x)` | Scoped, exclusive mutable inout view (`mut` required at call site, `E0406`) |
+| `take x: T` | `f(take x)` or rvalue | Transfers ownership into callee (copies if `T: Copy`) |
 
-Method receiver rules:
-- `self` borrows the receiver read-only; `mut self` borrows exclusively (receiver place must be mutable, no `mut` prefix before the dot: `world.particles.retain_mut(...)`); `take self` consumes the receiver.
-- **No escaping borrowed closures or references in v0.1:** Functions and structs cannot return borrowed views that outlive the call frame or store references inside structs or `@world` state. Use owned values or `Id<T>` handles instead.
+Method receivers follow `self`, `mut self` (no `mut` before the dot), and `take self`. Borrowed views and borrowing closures cannot escape their call frame via return values or struct fields (`E_BORROW_ESCAPE`).
 
-### 1.3 Deterministic RAII Drops
-- At scope exit, early `return`, loop `break`/`continue`, or variable overwrite, MIR drop insertion emits deterministic destructors in reverse declaration order.
-- Moving a value suppresses its drop at the source location; partial moves track exact initialized fields and drop only the remaining live fields.
-- Explicit field initializers in records and named enum variants evaluate in written order. The completed value uses declaration order for storage. A failing `?` skips later initializers and drops only initialized owners.
-- Returning a cancellation error follows the ordinary return path. Fatal traps do not guarantee unwinding. Resources with fallible cleanup must expose an explicit operation to report failure.
+### 1.3 Deterministic RAII & Recursive Heap Containers
+- MIR inserts destructors in reverse declaration order at scope exit, early `return`/`?`, `break`/`continue`, or overwrite. Field initializers evaluate in written order; a failing `?` drops only initialized owners.
+- **Recursive heap-backed types (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`):** Cycles routed through heap indirection have finite element stride and emit exact multi-level recursive drop glue across all backends. Direct unboxed value cycles fail with `E0408`.
 
 ---
 
-## 2. The Law of Exclusivity
+## 2. The Law of Exclusivity & Scoped `mut` Captures
 
-At every program point, an **exclusive mutable access** (`mut`) to a memory place must not overlap with **any other live read or write** to the same place or any aliasing prefix/descendant:
+At every program point, an exclusive mutable access (`mut`) cannot overlap any other live read or write to the same place or aliasing prefix/descendant:
+1. **Same root conflict (`E0404`):** `swap(mut a, mut a)` and `update(mut w, mut w.score)` are rejected.
+2. **Disjoint projections allowed:** Distinct struct fields (`step(mut w.players, mut w.bullets)`), disjoint `columns<T>.project(...)` subsets, distinct literal indices (`a[0]`, `a[2]`), and distinct fields of indexed rows (`rows[i].x`, `rows[j].y`) are valid.
+3. **Range loans (`E_ALIAS_CONFLICT`):** Shared (`v[..]`) and exclusive (`mut a[1usize..3usize]`) windows borrow backing storage; sibling loans must be provably disjoint when either is exclusive. Loop-carried dynamic bounds (`BoundVal::Local(k)`) invalidate when reassigned or defined inside a CFG cycle.
+4. **No structural mutation during iteration (`E0403`):** Calling `remove`, `insert`, `push`, or `clear` inside `for ... in` is rejected; use `retain_mut`.
+5. **Scoped mutable local captures:** Non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`, and higher-order `fn(...)` parameters) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity (`E0404` on conflicting concurrent access; `E0409` if a split/view escapes). `sort_by` requires `Copy` elements (`E0401` otherwise).
 
-1. **Same root conflict:** `swap(mut a, mut a)` and `update(mut world, mut world.score)` are compile-time errors.
-2. **Disjoint struct fields are allowed:** `step(mut world.players, mut world.particles)` is **valid** because `.players` and `.particles` are provably disjoint projections. Distinct fields such as `rows[i].x` and `rows[j].y` remain disjoint even when the indices coincide. Distinct literal array indices such as `a[0]` and `a[2]` also prove disjointness. Bounds checks still apply.
-3. **Dynamic indices and tables:** The compiler treats `xs[i]` and `xs[j]` (or `table.get_mut(a)` and `table.get_mut(b)`) as potentially aliasing unless separated sequentially or accessed through checked pair APIs (`pair_mut`, `for_each_pair_mut`).
-4. **No structural mutation during iteration:** Calling `table.remove(id)`, `table.insert(...)`, or `vec.push(...)` while iterating mutably over that same collection is a **compile-time error**:
+---
 
-```text
-scene.slime:18  Cannot remove a row during mutable iteration.
-  16  for id, mut p in scene.particles {
-  18      scene.particles.remove(id)
-          ^ table is exclusively borrowed by loop iterator `p`
-help: use `scene.particles.retain_mut(|mut p| ...)` to filter in place,
-      or collect IDs into a buffer and remove them after the loop.
+## 3. Handle-Free `columns<T>` & Disjoint Projections
+
+**`columns<T>`** stores `@copy` or owned struct elements as parallel dense `[Field]` arrays plus `len` and `capacity`—with **zero slot map, zero generation array, zero reverse index, and zero free list**.
+
+| Method | Behavior |
+| :--- | :--- |
+| `columns.<T>.new()` / `.with_capacity(n)` | Creates empty dense SoA container (may allocate) |
+| `len(self)` / `capacity(self)` / `is_empty(self)` | O(1) metadata access |
+| `reserve(mut self, add)` / `push(mut self, take v)` | Grows columns if needed (disallowed in `@no_alloc`) |
+| `try_push(mut self, take v) -> Result<(), CapacityError>` | **`@no_alloc`**: appends only within spare capacity |
+| `get(self, i)` / `remove(mut self, i)` / `swap_remove(mut self, i)` | Indexed access, stable delete, or O(1) unordered delete |
+| `retain_mut(mut self, f)` | **`@no_alloc`**: SIMD-friendly two-cursor bitmask compactor (no handle repair) |
+| `project(self \| mut self, f1, f2, ...)` | Returns disjoint SoA view `columns<T, f1, f2, ...>` |
+| `into_table(take self) -> table<T>` | Explicit move conversion assigning fresh `Id<T>` handles |
+
+Rules:
+- Overlapping mutable projections fail with **`E0404`**; reading/writing an unprojected field fails with **`E0306`**.
+- `columns<T>` binds directly to `Gpu.draw_instanced` and `@gpu(compute)` identically to `table<T>`.
+
+```slime,run
+@copy
+struct Particle {
+    pos: vec2,
+    vel: vec2,
+    life: f32,
+}
+
+fn advect(mut pv: columns<Particle, pos>, vv: columns<Particle, vel>, dt: f32) {
+    let n = pv.len()
+    for i in 0usize..n {
+        pv.pos[i] = pv.pos[i] + vv.vel[i] * dt
+    }
+}
+
+test "columns disjoint projections, mut capture, and into_table" {
+    let mut cols = columns.<Particle>.with_capacity(4u32)
+    cols.push(Particle { pos: vec2(0.0, 1.0), vel: vec2(2.0, 4.0), life: 1.0 })
+    cols.push(Particle { pos: vec2(0.0, 0.0), vel: vec2(1.0, 1.0), life: 0.0 })
+    advect(mut cols.project(pos), cols.project(vel), 0.5)
+    let mut dropped = 0u32
+    cols.retain_mut(|mut p| {
+        if p.life > 0.0 {
+            true
+        } else {
+            dropped += 1u32
+            false
+        }
+    })
+    assert dropped == 1u32 && cols.len() == 1usize
+    let tbl = cols.into_table()
+    assert tbl.len() == 1usize
+}
 ```
 
 ---
 
-## 3. First-Class SoA `table<T>` & Generational `Id<T>`
+## 4. Generational `table<T>` & `Id<T>`
 
-`table<T>` is a typed collection whose rows behave like `T` in source code while storing every field of `T` in **parallel contiguous Structure-of-Arrays (SoA) columns** automatically.
+Use **`table<T>`** when entities need stable identity across deletions and compaction. Internally it adds a slot map (`slot -> (dense_idx, gen, alive)`), reverse index, deterministic free list, and table tag.
 
-### 3.1 Internal Layout
-For a `@copy struct Particle { pos: vec2, vel: vec2, life: f32, color: vec4 }`, `table<Particle>` stores:
-- **Dense columns:** `pos: [vec2]`, `vel: [vec2]`, `life: [f32]`, `color: [vec4]` (packed with zero per-field wasted padding, cache-line contiguous, SIMD-vectorizable, and directly bindable to GPU buffers).
-- **Slot map:** Maps `slot: u32 -> (dense_index: u32, gen: u32, alive: bool)`.
-- **Reverse index:** Maps `dense_index: u32 -> slot: u32` (for O(1) swap-remove and compaction updates).
-- **Deterministic free list:** LIFO/FIFO free-slot queue stored canonically inside the table so snapshot + restore preserves exact future allocation order.
-- **Logical table tag:** Prevents accidentally looking up an `Id<Particle>` from `table_a` in `table_b`.
+- `Id<T>` is a `@copy` triple `(table_tag: u32, slot: u32, gen: u32)`. Exhausted slots are permanently retired (preventing ABA aliasing).
+- Core methods: `new`, `with_capacity`, `len`, `is_empty`, `capacity`, `reserve`, `insert`, `try_insert` (`@no_alloc`), `get`, `with_mut`, `remove` (stable), `swap_remove` (O(1)), `retain_mut`, `retain_id_mut`, `pair_mut` (checks `a != b`), `for_each_pair_mut`, `for_each_pair_id_mut`, `clear`, `stats`, and `into_columns(take self) -> columns<T>`.
 
-### 3.2 Generational Handles (`Id<T>`)
-`Id<T>` is a `@copy` triple: `(table_tag: u32, slot: u32, gen: u32)`.
-- Lookup checks **all three**: matching logical table tag, in-bounds slot, and live matching generation.
-- Wrong-table or stale handles return `None` via `.get(id)` / `.get_mut(id, ...)` or trap with `GENERATION` (`4`) on unchecked indexing.
-- **Generation exhaustion safety:** Each slot uses a `u32` generation counter (or `u64` opt-in). If a slot's generation reaches its maximum value, that slot is **permanently retired** and never reused—eliminating ABA aliasing bugs.
-- **Branch isolation:** Across forked `Run` branches, the same slot allocated independently after the fork is not guaranteed to identify the same logical entity. Cross-branch comparisons should use explicit domain keys or recorded lineage IDs.
+```slime,run
+@copy
+struct Enemy { pos: vec2, radius: f32, hp: i32 }
 
-### 3.3 Core `table<T>` Operations
+@copy
+struct Bullet { pos: vec2, vel: vec2, radius: f32, damage: i32, life: f32 }
 
-| Method | Complexity | Behavior |
-| :--- | :--- | :--- |
-| `table.<T>.new()` / `.with_capacity(n)` | O(1) / O(n) | Creates empty SoA table (pre-reserve before `@no_alloc` loops) |
-| `len(self) -> usize` | O(1) | Number of live rows |
-| `is_empty(self) -> bool` | O(1) | `len == 0` |
-| `capacity(self) -> usize` | O(1) | Allocated row capacity across columns |
-| `reserve(mut self, additional: usize)` | O(n) | Grows columns (may allocate — disallowed in `@no_alloc`) |
-| `insert(mut self, take value: T) -> Id<T>` | Amort. O(1) | Inserts row (allocates only if `len == capacity`; use `try_insert` in `@no_alloc`) |
-| `try_insert(mut self, take value: T) -> Result<Id<T>, CapacityError>` | O(1) | **`@no_alloc`**: inserts only if spare capacity exists |
-| `get(self, id: Id<T>) -> Option<T>` | O(1) | Reads row if tag, slot, and generation match (returns copy for `T: Copy` or scoped view) |
-| `with_mut<R>(mut self, id: Id<T>, f: fn(mut T) -> R) -> Option<R>` | O(1) | Scoped mutable access to one valid row |
-| `remove(mut self, id: Id<T>) -> Option<T>` | O(n) | **Stable ordered removal** (default); preserves dense row order |
-| `swap_remove(mut self, id: Id<T>) -> Option<T>` | O(1) | Explicit unordered removal (moves last row into vacated slot) |
-| `retain_mut(mut self, f: fn(mut T) -> bool)` | O(n) | **`@no_alloc`**: visits each original row once; keeps rows returning `true` with stable compaction |
-| `retain_id_mut(mut self, f: fn(Id<T>, mut T) -> bool)` | O(n) | Same as `retain_mut`, passing each row's `Id<T>` |
-| `pair_mut<R>(mut self, a: Id<T>, b: Id<T>, f: fn(mut T, mut T) -> R) -> Option<R>` | O(1) | **`@no_alloc`**: runtime-checks both IDs valid **and `a != b`**, then grants disjoint mutable access |
-| `for_each_pair_mut(mut self, f: fn(mut T, mut T))` | O(n²) | **`@no_alloc`**: visits every unordered pair `(i, j)` with `i < j` once with guaranteed disjoint mutation |
-| `for_each_pair_id_mut(mut self, f: fn(Id<T>, mut T, Id<T>, mut T))` | O(n²) | Same as `for_each_pair_mut`, also passing both IDs |
-| `column<C>(self, field) -> [C]` | O(1) | Zero-copy read slice of a single dense SoA column (`field` is a compile-time field selector intrinsic, not a runtime value) |
-| `clear(mut self)` | O(n) | Drops all live rows and bumps generations (retains capacity) |
-| `stats(self) -> TableStats` | O(1) | Exposes `len`, `capacity`, `holes`, `retired_slots`, `growth_count`, `bytes_used` |
-
-Example: safe collision resolution + stable expiry with zero aliasing violations and zero heap allocation:
-
-```slime
 @no_alloc
 fn step_arena(mut enemies: table<Enemy>, mut bullets: table<Bullet>, dt: f32) {
     enemies.for_each_pair_mut(|mut a, mut b| {
@@ -121,89 +119,118 @@ fn step_arena(mut enemies: table<Enemy>, mut bullets: table<Bullet>, dt: f32) {
             b.pos += push
         }
     })
-
     bullets.retain_mut(|mut b| {
         b.pos += b.vel * dt
         b.life -= dt
         b.life > 0.0
     })
 }
+
+test "table pair_mut and retain_mut under @no_alloc" {
+    let mut enemies = table.<Enemy>.with_capacity(4u32)
+    let mut bullets = table.<Bullet>.with_capacity(4u32)
+    let _ = enemies.try_insert(Enemy { pos: vec2(0.0, 0.0), radius: 1.0, hp: 10 })
+    let _ = enemies.try_insert(Enemy { pos: vec2(1.0, 0.0), radius: 1.0, hp: 10 })
+    let _ = bullets.try_insert(Bullet { pos: vec2(0.0, 0.0), vel: vec2(1.0, 0.0), radius: 0.5, damage: 2, life: 0.05 })
+    step_arena(mut enemies, mut bullets, 0.1)
+    assert bullets.len() == 0usize && enemies.len() == 2usize
+}
 ```
 
-### 3.4 Cross-Table Joins & Disjoint Views
-Because `enemies` and `bullets` are disjoint fields/parameters, nested iteration works directly without aliasing conflicts:
+Nested iteration over disjoint collections (`enemies` and `bullets`) is legal directly:
 
-```slime
-for _, mut b in bullets {
-    for _, mut e in enemies {
-        if (b.pos - e.pos).len_sq() <= (b.radius + e.radius) * (b.radius + e.radius) {
-            e.hp = e.hp.saturating_sub(b.damage)
-            b.life = 0.0
+```slime,run
+@copy
+struct Enemy { pos: vec2, radius: f32, hp: i32 }
+
+@copy
+struct Bullet { pos: vec2, radius: f32, damage: i32, life: f32 }
+
+fn apply_hits(mut enemies: table<Enemy>, mut bullets: table<Bullet>) {
+    for _, mut b in bullets {
+        for _, mut e in enemies {
+            let r = b.radius + e.radius
+            if (b.pos - e.pos).len_sq() <= r * r {
+                e.hp = e.hp.saturating_sub(b.damage)
+                b.life = 0.0
+            }
         }
+    }
+}
+
+test "disjoint cross-table join" {
+    let mut e = table.<Enemy>.with_capacity(2u32)
+    let mut b = table.<Bullet>.with_capacity(2u32)
+    let eid = match e.try_insert(Enemy { pos: vec2(0.0, 0.0), radius: 1.0, hp: 5 }) {
+        Ok(id) => id,
+        Err(_) => { assert false; return },
+    }
+    let _ = b.try_insert(Bullet { pos: vec2(0.5, 0.0), radius: 1.0, damage: 3, life: 1.0 })
+    apply_hits(mut e, mut b)
+    match e.get(eid) {
+        Some(en) => { assert en.hp == 2 },
+        None => { assert false },
     }
 }
 ```
 
-Note: `for id, mut row in table` gives exclusive access to `table`'s row values for the duration of the loop while forbidding structural changes (`insert`/`remove`/`clear`).
-
 ---
 
-## 4. Deterministic `Map<K, V>` and `Set<T>`
+## 5. Opt-In `@linear` Must-Consume Resource Types
 
-Standard hash maps with randomized seeds break deterministic replay, snapshots, and cross-target equivalence. In Slime v0.1:
+Memory containers keep deterministic RAII drops as the default. Annotate structs or enums **`@linear`** when silent scope-exit drop is a correctness bug (transactions, file commits, GPU command encoders, ring reservations):
 
-- **`Map<K, V>` and `Set<T>` preserve insertion order deterministically.**
-- Hashing uses a fixed, deterministic, platform-independent hash function (no OS CSPRNG seed in simulation or `Portable` profiles; keys requiring DoS-resistant hashing at untrusted network boundaries opt into explicit `Map.with_random_seed` behind `needs { Random }`).
-- Iteration order and canonical snapshot serialization are identical across runs, machines, native builds, and `wasm32`.
-- `remove(key)` preserves insertion order (shift-compact); `swap_remove(key)` explicitly trades order for O(1) deletion when order does not matter.
+- A `@linear` value **cannot** be implicitly dropped at scope exit, overwritten while live, discarded across `?`/`return`/`break`/`continue`, or overwritten inside containers (`retain_id_mut`, `set`, `Map`/`Set` `insert`). Violations fail with **`E_LINEAR_UNCONSUMED`**.
+- `@linear` types **cannot** be marked `@copy` or copied implicitly (**`E_LINEAR_COPY`**).
+- Consume via `take self` methods or explicit struct/enum destructuring. Linearity is verified at both HIR checking and MIR verification using monotonic fixed-point loop convergence.
 
----
+```slime,compile_fail(E_LINEAR_UNCONSUMED)
+@linear
+struct Tx { id: i64 }
 
-## 5. Transitive `@no_alloc` Enforcement
-
-Annotating a function with `@no_alloc` guarantees it performs **zero heap allocations** on every execution path:
-
-```slime
-@no_alloc
-fn mix_block(mut out: [f32], mut state: SynthState) { ... }
+pub fn bad(early: bool) -> Result<i64, i32> {
+    let tx = Tx { id: 1i64 }
+    if early { return Err(-1) }
+    let Tx { id } = tx
+    Ok(id)
+}
 ```
 
-The MIR `@no_alloc` pass computes the **transitive call-graph closure** of every `@no_alloc` function and rejects:
-1. Direct allocator calls (`Vec.push` that can grow, `String` growth, `Map.insert`, `table.insert` without bounded capacity—use `table.try_insert` or fixed arrays `[T; N]`).
-2. Calls to any function not provably `@no_alloc`.
-3. Indirect/closure calls whose target is not annotated/verified `@no_alloc`.
-4. `extern "c"` calls unless explicitly audited and annotated `@no_alloc extern "c" fn ...`.
-5. Returning heap-allocated values.
-
-`@no_alloc` is also **mandatory** on all `@gpu` entry points and helpers, and recommended on all audio/DSP callbacks and inner simulation loops.
-
-> **Note:** `@no_alloc` verifies language-level allocation paths. GPU buffer uploads, OS/driver allocations, and recorder trace buffers are tracked separately by `slime inspect` and runtime profilers.
-
 ---
 
-## 6. Standardized Runtime Trap Codes
+## 6. Deterministic `Map`/`Set`, `@no_alloc` & Trap Codes
 
-When a checked invariant fails at runtime (overflow, bounds, generation check, assertion, exclusivity bug, or OOM), Slime traps with a deterministic numeric code shared identically across `slime-vm`, native (`slime-rt-c`), and `wasm32` (`slime-rt-web`):
+- **`Map<K, V>` and `Set<T>`** preserve insertion order with a fixed platform-independent hash (identical iteration and snapshots across native and `wasm32`). `remove` preserves order; `swap_remove` is O(1) unordered.
+- **Transitive `@no_alloc`:** verifies the full call graph for zero heap allocation (`E_ALLOC_IN_NO_ALLOC`) and no unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`). Mandatory on all `@gpu` functions and `web-worklet`/`clap` real-time entry points. Trace failures with `slime query <file> explain-allocation --fn <NAME>`.
+
+```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)
+@no_alloc
+fn mix_block(mut out: [f32]) {
+    let mut tmp: Vec<f32> = Vec.new()
+    tmp.push(out[0usize])
+}
+```
+
+### Standardized Runtime Trap Codes
+Shared identically across `slime-vm`, native (`slime-rt-c`), and `wasm32` (`slime-rt-web`):
 
 | Code | Name | Meaning |
 | :--- | :--- | :--- |
-| `0` | `OK` | Normal exit (no trap) |
-| `1` | `OVERFLOW` | Checked integer overflow or invalid shift count |
+| `0` | `OK` | Normal exit |
+| `1` | `OVERFLOW` | Checked integer overflow or shift `>= width` |
 | `2` | `DIV_ZERO` | Integer division or remainder by zero |
-| `3` | `BOUNDS` | Array, slice, or vector index out of bounds |
-| `4` | `GENERATION` | Stale or wrong-table `Id<T>` handle lookup |
-| `5` | `PANIC` | Explicit unrecoverable panic / `unwrap` on `None` or `Err` |
-| `6` | `ASSERT` | Failed `assert` statement |
+| `3` | `BOUNDS` | Array, slice, vector, or column index out of bounds |
+| `4` | `GENERATION` | Stale `Id<T>` handle lookup |
+| `5` | `PANIC` | Unrecoverable panic / unwrap on `None` or `Err` |
+| `6` | `ASSERT` | Failed `assert` |
 | `7` | `OOM` | Allocator exhaustion |
-| `8` | `UNREACHABLE` | Reached supposedly unreachable branch |
-| `9` | `EXCLUSIVITY` | Runtime exclusivity / `pair_mut` same-ID trap (where unchecked) |
-| `10` | `ALIGNMENT` | Misaligned memory or GPU buffer access |
-| `11` | `WRONG_TABLE` | `Id<T>` handle belongs to a different `table<T>` instance |
-| `12` | `GENERATION_EXHAUSTED` | Table slot generation counter exhausted (slot retired) |
-| `13` | `INVALID_ENUM_TAG` | Invalid enum or `Result`/`Option` discriminant at ABI boundary |
-| `14` | `MISSING_CAPABILITY` | Required host capability absent at runtime |
-| `15` | `INVALID_REFINEMENT` | Failed `where` refinement predicate or invalid range step |
-| `16` | `ALLOCATION_IN_NO_ALLOC` | Allocation attempted inside a `@no_alloc` boundary |
-| `17` | `WORLD_CONSTRAINT` | Failed `@world` state invariant or constraint check |
-
-In `slime dev` and `slime-vm`, traps include full source spans, expressions, and active tick context. In size-optimized release WASM/native builds, string formatting panic tables are stripped and only compact numeric trap codes are emitted.
+| `8` | `UNREACHABLE` | Reached unreachable branch |
+| `9` | `EXCLUSIVITY` | Runtime exclusivity / `pair_mut` alias trap |
+| `10` | `ALIGNMENT` | Misaligned memory or buffer access |
+| `11` | `WRONG_TABLE` | `Id<T>` used with wrong `table<T>` instance |
+| `12` | `GENERATION_EXHAUSTED` | Retired slot generation counter exhausted |
+| `13` | `INVALID_ENUM_TAG` | Invalid discriminant at ABI boundary |
+| `14` | `MISSING_CAPABILITY` | Required capability absent at runtime |
+| `15` | `INVALID_REFINEMENT` | Failed `where` predicate or invalid range step |
+| `16` | `ALLOCATION_IN_NO_ALLOC` | Allocation attempted inside `@no_alloc` |
+| `17` | `WORLD_CONSTRAINT` | Failed `@world` state invariant |

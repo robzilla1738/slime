@@ -1390,3 +1390,65 @@ test "multi-seed deterministic property checks across dsp and scene" {
         assert count >= 113u32 && count <= 140u32
     }
 }
+
+test "preset codec round-trip and clamping invariants" (forall
+    cutoff: f32,
+    resonance: f32,
+    drive: f32,
+    mod_depth: f32,
+    bpm: f32,
+    gain: f32,
+    waveform: u32,
+    pan: f32,
+) {
+    // Skip NaN inputs because IEEE NaN propagates through `clamp_f32` comparisons.
+    if !(cutoff == cutoff && resonance == resonance && drive == drive && mod_depth == mod_depth && bpm == bpm && gain == gain && pan == pan) {
+        return
+    }
+    let scene = studio_init()
+    let params = DspParams {
+        cutoff,
+        resonance,
+        drive,
+        mod_depth,
+        bpm,
+        gain,
+        waveform,
+        pan,
+    }
+    let mut buf = [0u8; 360]
+    assert studio_encode_preset(scene, params, mut buf) == 360u32
+
+    let mut decoded_scene = studio_init()
+    let mut decoded = default_params()
+    assert studio_decode_preset(buf, mut decoded_scene, mut decoded) == 0u32
+
+    let lo = min_params()
+    let hi = max_params()
+    assert decoded.cutoff >= lo.cutoff && decoded.cutoff <= hi.cutoff
+    assert decoded.resonance >= lo.resonance && decoded.resonance <= hi.resonance
+    assert decoded.drive >= lo.drive && decoded.drive <= hi.drive
+    assert decoded.mod_depth >= lo.mod_depth && decoded.mod_depth <= hi.mod_depth
+    assert decoded.bpm >= lo.bpm && decoded.bpm <= hi.bpm
+    assert decoded.gain >= lo.gain && decoded.gain <= hi.gain
+    assert decoded.waveform == (waveform & 3u32)
+    assert decoded.pan >= lo.pan && decoded.pan <= hi.pan
+
+    // In-range parameters survive biased q4 quantization within 1e-3.
+    let exp_cutoff = clamp_f32(cutoff, lo.cutoff, hi.cutoff)
+    let exp_bpm = clamp_f32(bpm, lo.bpm, hi.bpm)
+    assert abs(decoded.cutoff - exp_cutoff) < 0.001
+    assert abs(decoded.bpm - exp_bpm) < 0.001
+
+    // Encoding -> decoding a decoded preset is a canonical fixed point (idempotent).
+    let mut buf2 = [0u8; 360]
+    assert studio_encode_preset(decoded_scene, decoded, mut buf2) == 360u32
+    let mut scene3 = studio_init()
+    let mut decoded3 = default_params()
+    assert studio_decode_preset(buf2, mut scene3, mut decoded3) == 0u32
+    let mut buf3 = [0u8; 360]
+    assert studio_encode_preset(scene3, decoded3, mut buf3) == 360u32
+    for i in 0usize..360usize {
+        assert buf2[i] == buf3[i]
+    }
+}

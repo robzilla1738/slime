@@ -13,10 +13,14 @@ use slime_gpu::{compile_gpu_module, BackendLimits, CompileOptions};
 use slime_hir::{lower_scoped_module, HirModule, ModuleId};
 use slime_interop::parse_wasm_size;
 use slime_lower::{lower_to_gpu, lower_to_mir_with_profile, verify_mir, BuildProfile};
-use slime_mir::{Module as MirModule, Type as MirType};
+use slime_mir::{ForallParam, ForallType, Module as MirModule, Type as MirType};
+use slime_replay::{
+    encode_replay_token, BranchEdge, CoverageScheduler, PropType, PropValue, PropVariantDef,
+    ReplayToken, REPLAY_TOKEN_VERSION,
+};
 use slime_stdlib::{get_module as get_std_module, StdLayer, ALL_MODULES as STD_MODULES};
 use slime_syntax::format_source;
-use slime_vm::{Value, Vm, VmConfig, VmError};
+use slime_vm::{ColumnsInstance, TableInstance, Value, Vm, VmConfig, VmError};
 
 use crate::json::{parse_json, write_json_str, write_opt_str, JsonValue};
 use crate::mir_format::{fmt_type, format_module as format_mir_module};
@@ -32,6 +36,8 @@ struct Request {
     entry: String,
     args: Vec<JsonValue>,
     budget: u64,
+    fuzz_cases: usize,
+    seed: u64,
     pointer_width: PointerWidth,
 }
 
@@ -74,6 +80,19 @@ fn parse_request(req_json: &str) -> Result<Request, String> {
             .ok_or_else(|| "field `budget` must be a non-negative integer".to_owned())?
             .clamp(1, HARD_MAX_STEPS),
     };
+    let fuzz_cases = match obj.get("fuzz_cases") {
+        None | Some(JsonValue::Null) => 64usize,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "field `fuzz_cases` must be a non-negative integer".to_owned())?
+            .clamp(1, 4096) as usize,
+    };
+    let seed = match obj.get("seed") {
+        None | Some(JsonValue::Null) => 0u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "field `seed` must be a non-negative integer".to_owned())?,
+    };
     let pointer_width = match obj.get("pointer_width").and_then(JsonValue::as_u64) {
         Some(64) => PointerWidth::W64,
         _ => PointerWidth::W32,
@@ -85,6 +104,8 @@ fn parse_request(req_json: &str) -> Result<Request, String> {
         entry,
         args,
         budget,
+        fuzz_cases,
+        seed,
         pointer_width,
     })
 }
@@ -463,7 +484,328 @@ pub fn emit_shaders_json(req_json: &str) -> (bool, String) {
     (true, out)
 }
 
-/// Executes every `test "..." { ... }` block in `slime-vm` with deterministic fuel budget.
+fn forall_ty_to_prop(ty: &ForallType) -> PropType {
+    match ty {
+        ForallType::Unit => PropType::Unit,
+        ForallType::Bool => PropType::Bool,
+        ForallType::I8 => PropType::I8,
+        ForallType::I16 => PropType::I16,
+        ForallType::I32 => PropType::I32,
+        ForallType::I64 => PropType::I64,
+        ForallType::Isize => PropType::Isize,
+        ForallType::U8 => PropType::U8,
+        ForallType::U16 => PropType::U16,
+        ForallType::U32 => PropType::U32,
+        ForallType::U64 => PropType::U64,
+        ForallType::Usize => PropType::Usize,
+        ForallType::F32 => PropType::F32,
+        ForallType::F64 => PropType::F64,
+        ForallType::String => PropType::String,
+        ForallType::Vec(elem) => PropType::Vec(Box::new(forall_ty_to_prop(elem))),
+        ForallType::Array(elem, len) => PropType::Array(Box::new(forall_ty_to_prop(elem)), *len),
+        ForallType::Struct {
+            name,
+            is_copy,
+            fields,
+        } => PropType::Struct {
+            name: name.clone(),
+            is_copy: *is_copy,
+            fields: fields
+                .iter()
+                .map(|(n, ft)| (n.clone(), forall_ty_to_prop(ft)))
+                .collect(),
+        },
+        ForallType::Enum { name, variants } => PropType::Enum {
+            name: name.clone(),
+            variants: variants
+                .iter()
+                .map(|v| PropVariantDef {
+                    name: v.name.clone(),
+                    payload: v.payload.iter().map(forall_ty_to_prop).collect(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn prop_to_vm_value(val: &PropValue, mir_ty: &MirType, module: &MirModule) -> Result<Value, String> {
+    match (val, mir_ty) {
+        (PropValue::Unit, MirType::Unit) => Ok(Value::Unit),
+        (PropValue::Bool(b), MirType::Bool) => Ok(Value::Bool(*b)),
+        (PropValue::I8(v), MirType::I32) => Ok(Value::I32(i32::from(*v))),
+        (PropValue::I16(v), MirType::I32) => Ok(Value::I32(i32::from(*v))),
+        (PropValue::I32(v), MirType::I32) => Ok(Value::I32(*v)),
+        (PropValue::I64(v), MirType::I64) => Ok(Value::I64(*v)),
+        (PropValue::Isize(v), MirType::I64) => Ok(Value::I64(*v)),
+        (PropValue::Isize(v), MirType::I32) => i32::try_from(*v)
+            .map(Value::I32)
+            .map_err(|_| format!("isize value {v} out of 32-bit range")),
+        (PropValue::U8(v), MirType::U32) => Ok(Value::U32(u32::from(*v))),
+        (PropValue::U16(v), MirType::U32) => Ok(Value::U32(u32::from(*v))),
+        (PropValue::U32(v), MirType::U32) => Ok(Value::U32(*v)),
+        (PropValue::U64(v), MirType::U64) => Ok(Value::U64(*v)),
+        (PropValue::Usize(v), MirType::U64) => Ok(Value::U64(*v)),
+        (PropValue::Usize(v), MirType::U32) => u32::try_from(*v)
+            .map(Value::U32)
+            .map_err(|_| format!("usize value {v} out of 32-bit range")),
+        (PropValue::F32(v), MirType::F32) => Ok(Value::F32(*v)),
+        (PropValue::F64(v), MirType::F64) => Ok(Value::F64(*v)),
+        (PropValue::String(s), MirType::Table(etid)) => {
+            let mut tbl = TableInstance::new(
+                etid.0,
+                None,
+                vec![("value".into(), MirType::U32)],
+                s.len() as u32,
+            );
+            for b in s.bytes() {
+                tbl.insert(Value::U32(u32::from(b)))
+                    .map_err(|tc| format!("failed building String value: {tc:?}"))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        (PropValue::Vec(items), MirType::Table(etid)) => {
+            let tt = module
+                .table_types
+                .get(etid.index())
+                .ok_or_else(|| format!("invalid table type id {etid:?}"))?;
+            let sid = match tt.elem_ty {
+                MirType::Struct(sid) if tt.buffer.is_none() => Some(sid),
+                _ => None,
+            };
+            let cols = if tt.buffer.is_some() {
+                vec![("value".into(), tt.elem_ty.clone())]
+            } else {
+                module.soa_columns_for(&tt.elem_ty)
+            };
+            let mut tbl = TableInstance::new(etid.0, sid, cols, items.len() as u32);
+            for item in items {
+                tbl.insert(prop_to_vm_value(item, &tt.elem_ty, module)?)
+                    .map_err(|tc| format!("failed building Vec value: {tc:?}"))?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        (PropValue::Vec(items), MirType::Columns(etid)) => {
+            let tt = module
+                .table_types
+                .get(etid.index())
+                .ok_or_else(|| format!("invalid columns type id {etid:?}"))?;
+            let sid = match tt.elem_ty {
+                MirType::Struct(sid) => Some(sid),
+                _ => None,
+            };
+            let mut col_inst =
+                ColumnsInstance::new(sid, module.soa_columns_for(&tt.elem_ty), items.len() as u32);
+            for item in items {
+                col_inst
+                    .push(prop_to_vm_value(item, &tt.elem_ty, module)?)
+                    .map_err(|tc| format!("failed building Vec value: {tc:?}"))?;
+            }
+            Ok(Value::Columns(col_inst))
+        }
+        (PropValue::Array(items), MirType::Array(elem_ty, _)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(prop_to_vm_value(item, elem_ty, module)?);
+            }
+            Ok(Value::Array(out))
+        }
+        (PropValue::Struct { name, fields }, MirType::Struct(sid)) => {
+            let def = module
+                .structs
+                .get(sid.index())
+                .ok_or_else(|| format!("invalid struct id {sid:?}"))?;
+            if def.name != *name || def.fields.len() != fields.len() {
+                return Err(format!("struct `{name}` does not match MIR `{}`", def.name));
+            }
+            let mut out = Vec::with_capacity(fields.len());
+            for (df, (_, fv)) in def.fields.iter().zip(fields) {
+                out.push(prop_to_vm_value(fv, &df.ty, module)?);
+            }
+            Ok(Value::Struct {
+                id: *sid,
+                fields: out,
+            })
+        }
+        (
+            PropValue::Enum {
+                name,
+                variant_index,
+                payload,
+                ..
+            },
+            MirType::Enum(eid),
+        ) => {
+            let def = module
+                .enums
+                .get(eid.index())
+                .ok_or_else(|| format!("invalid enum id {eid:?}"))?;
+            let vdef = def
+                .variants
+                .get(*variant_index as usize)
+                .ok_or_else(|| format!("enum `{name}` variant {variant_index} out of range"))?;
+            if vdef.payload.len() != payload.len() {
+                return Err(format!("enum `{name}` variant payload count mismatch"));
+            }
+            let mut out = Vec::with_capacity(payload.len());
+            for (ft, pv) in vdef.payload.iter().zip(payload) {
+                out.push(prop_to_vm_value(pv, ft, module)?);
+            }
+            Ok(Value::Enum {
+                id: *eid,
+                variant: *variant_index,
+                payload: out,
+            })
+        }
+        (v, ty) => Err(format!("cannot convert prop value {v:?} to MIR type {ty:?}")),
+    }
+}
+
+fn format_vm_test_error(sources: &SourceMap, err: &VmError) -> String {
+    match err {
+        VmError::Trap {
+            code,
+            message,
+            span,
+        } => {
+            let loc = sources.locate(Span::new(FileId(span.file), span.start, span.end));
+            match loc {
+                Some((src, start, _)) => format!("{}:{start}: {}: {message}", src.name(), code.as_str()),
+                None => err.to_string(),
+            }
+        }
+        _ => err.to_string(),
+    }
+}
+
+struct ForallRun {
+    ok: bool,
+    steps: u64,
+    alloc_count: u64,
+    cases_run: usize,
+    edges_covered: usize,
+    counterexample: Option<String>,
+    replay_token: Option<String>,
+    error: Option<String>,
+}
+
+fn run_forall_in_browser(
+    req: &Request,
+    mir: &MirModule,
+    sources: &SourceMap,
+    test_name: &str,
+    fn_name: &str,
+    params: &[ForallParam],
+) -> ForallRun {
+    let Some(func) = mir.func_by_name(fn_name) else {
+        return ForallRun {
+            ok: false,
+            steps: 0,
+            alloc_count: 0,
+            cases_run: 0,
+            edges_covered: 0,
+            counterexample: None,
+            replay_token: None,
+            error: Some(format!("missing test function `{fn_name}`")),
+        };
+    };
+    let param_mir_tys: Vec<MirType> = func
+        .locals
+        .iter()
+        .take(func.param_count)
+        .map(|l| l.ty.clone())
+        .collect();
+    let prop_types: Vec<PropType> = params.iter().map(|p| forall_ty_to_prop(&p.ty)).collect();
+    // Use CoverageScheduler + encode_replay_token only (never shrink_args, which calls Instant::now).
+    let mut scheduler = CoverageScheduler::new(req.seed);
+    let mut total_steps = 0u64;
+    let mut total_allocs = 0u64;
+    let per_case_budget = req.budget.max(1);
+
+    for case_idx in 0..req.fuzz_cases {
+        let (case_seed, args) = scheduler.next_input(&prop_types, 24);
+        let mut vm_args = Vec::with_capacity(args.len());
+        for (val, mir_ty) in args.iter().zip(&param_mir_tys) {
+            match prop_to_vm_value(val, mir_ty, mir) {
+                Ok(v) => vm_args.push(v),
+                Err(msg) => {
+                    return ForallRun {
+                        ok: false,
+                        steps: total_steps,
+                        alloc_count: total_allocs,
+                        cases_run: case_idx + 1,
+                        edges_covered: scheduler.coverage().edge_count(),
+                        counterexample: None,
+                        replay_token: None,
+                        error: Some(msg),
+                    };
+                }
+            }
+        }
+        let mut vm = Vm::with_config(
+            mir,
+            VmConfig {
+                max_steps: per_case_budget,
+                max_call_depth: 256,
+            },
+        );
+        vm.set_edge_tracing(true);
+        let res = vm.call_by_name(fn_name, vm_args);
+        total_steps = total_steps.saturating_add(vm.steps);
+        total_allocs = total_allocs.saturating_add(vm.alloc_count);
+        let edges: Vec<BranchEdge> = vm
+            .take_edge_trace()
+            .into_iter()
+            .map(|e| BranchEdge::from_mir(e.func, e.from, e.to))
+            .collect();
+        scheduler.record_execution(case_seed, args.clone(), &edges);
+
+        if let Err(err) = res {
+            let msg = format_vm_test_error(sources, &err);
+            let args_str = params
+                .iter()
+                .zip(&args)
+                .map(|(p, v)| format!("{} = {v:?}", p.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let token = ReplayToken {
+                version: REPLAY_TOKEN_VERSION,
+                seed: req.seed,
+                case_index: case_idx as u64,
+                module_path: req.file.clone(),
+                test_name: test_name.to_owned(),
+                args,
+            };
+            let encoded = encode_replay_token(&token).ok();
+            let detail = match &encoded {
+                Some(tok) => format!("{msg} | counterexample: ({args_str}) | replay: {tok}"),
+                None => format!("{msg} | counterexample: ({args_str})"),
+            };
+            return ForallRun {
+                ok: false,
+                steps: total_steps,
+                alloc_count: total_allocs,
+                cases_run: case_idx + 1,
+                edges_covered: scheduler.coverage().edge_count(),
+                counterexample: Some(args_str),
+                replay_token: encoded,
+                error: Some(detail),
+            };
+        }
+    }
+
+    ForallRun {
+        ok: true,
+        steps: total_steps,
+        alloc_count: total_allocs,
+        cases_run: req.fuzz_cases,
+        edges_covered: scheduler.coverage().edge_count(),
+        counterexample: None,
+        replay_token: None,
+        error: None,
+    }
+}
+
+/// Executes every `test "..." { ... }` and `test "..." (forall ...) { ... }` block in `slime-vm` with deterministic fuel budget.
 pub fn run_tests_json(req_json: &str) -> (bool, String) {
     let req = match parse_request(req_json) {
         Ok(r) => r,
@@ -489,38 +831,56 @@ pub fn run_tests_json(req_json: &str) -> (bool, String) {
         let label = idx
             .and_then(|i| unit.project.test_names.get(i).cloned())
             .unwrap_or_else(|| f.name.clone());
-        let mut vm = Vm::with_config(
-            &mir,
-            VmConfig {
-                max_steps: req.budget,
-                max_call_depth: 256,
-            },
-        );
-        let (ok, err_msg) = match vm.call_by_name(&f.name, Vec::new()) {
-            Ok(_) => {
-                passed += 1;
-                (true, None)
-            }
-            Err(err) => {
-                failed += 1;
-                let msg = match &err {
-                    VmError::Trap { code, message, span } => {
-                        let loc = unit
-                            .project
-                            .sources
-                            .locate(Span::new(FileId(span.file), span.start, span.end));
-                        match loc {
-                            Some((src, start, _)) => {
-                                format!("{}:{start}: {}: {message}", src.name(), code.as_str())
-                            }
-                            None => err.to_string(),
-                        }
-                    }
-                    _ => err.to_string(),
-                };
-                (false, Some(msg))
-            }
-        };
+        let (ok, steps, alloc_count, err_msg, extra_json) =
+            if let Some(params) = mir.forall_tests.get(&f.name) {
+                let outcome = run_forall_in_browser(
+                    &req,
+                    &mir,
+                    &unit.project.sources,
+                    &label,
+                    &f.name,
+                    params,
+                );
+                let mut extra = String::new();
+                let _ = write!(
+                    extra,
+                    ",\"forall\":true,\"cases\":{},\"edges\":{},\"counterexample\":",
+                    outcome.cases_run, outcome.edges_covered
+                );
+                write_opt_str(&mut extra, outcome.counterexample.as_deref());
+                extra.push_str(",\"replay_token\":");
+                write_opt_str(&mut extra, outcome.replay_token.as_deref());
+                (
+                    outcome.ok,
+                    outcome.steps,
+                    outcome.alloc_count,
+                    outcome.error,
+                    extra,
+                )
+            } else {
+                let mut vm = Vm::with_config(
+                    &mir,
+                    VmConfig {
+                        max_steps: req.budget,
+                        max_call_depth: 256,
+                    },
+                );
+                match vm.call_by_name(&f.name, Vec::new()) {
+                    Ok(_) => (true, vm.steps, vm.alloc_count, None, String::new()),
+                    Err(err) => (
+                        false,
+                        vm.steps,
+                        vm.alloc_count,
+                        Some(format_vm_test_error(&unit.project.sources, &err)),
+                        String::new(),
+                    ),
+                }
+            };
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
         if !first {
             results.push(',');
         }
@@ -531,10 +891,10 @@ pub fn run_tests_json(req_json: &str) -> (bool, String) {
         write_json_str(&mut results, &f.name);
         let _ = write!(
             results,
-            ",\"passed\":{ok},\"steps\":{},\"alloc_count\":{},\"error\":",
-            vm.steps, vm.alloc_count
+            ",\"passed\":{ok},\"steps\":{steps},\"alloc_count\":{alloc_count},\"error\":"
         );
         write_opt_str(&mut results, err_msg.as_deref());
+        results.push_str(&extra_json);
         results.push('}');
     }
     results.push(']');

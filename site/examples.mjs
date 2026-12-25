@@ -315,7 +315,7 @@ test "negative amount is rejected" {
     entry: "main",
     defaultTab: "tests",
     summary: "Virtual filesystem imports embedded std/ modules (use std.math.*) directly in browser.",
-    source: `//! Embedded std/ modules (math, color, io, utf8, json, csv, collections, audio, physics2d, ui)
+    source: `//! Embedded std/ modules (math, color, io, utf8, json, csv, collections, audio, physics2d, ui, verify)
 //! live inside slime_wasm.wasm and resolve cleanly with zero network requests.
 
 use std.math.{lerp, clamp01, smoothstep}
@@ -337,6 +337,225 @@ test "smoothstep midpoint maps to exact band center" {
 test "clamps values outside unit range" {
     assert ease_band(-2.0) == 10.0
     assert ease_band(3.0) == 90.0
+}
+`,
+  },
+  {
+    id: "columns_v04",
+    label: "v0.4 columns<T> & Captures",
+    entry: "main",
+    defaultTab: "output",
+    summary: "Handle-free columns<T>, disjoint project(...) views, and scoped mut local capture in retain_mut.",
+    source: `//! v0.4 handle-free columns<T>: zero slot map, zero generation checks.
+//! Disjoint column views (pos vs vel) satisfy the Law of Exclusivity statically,
+//! and retain_mut borrows outer \`let mut\` counters directly.
+
+@copy
+pub struct Particle {
+    pub pos: vec2,
+    pub vel: vec2,
+    pub life: f32 where self >= 0.0,
+}
+
+fn integrate(mut pv: columns<Particle, pos>, vv: columns<Particle, vel>, dt: f32) {
+    let n = pv.len()
+    for i in 0usize..n {
+        pv.pos[i] = pv.pos[i] + vv.vel[i] * dt
+    }
+}
+
+pub fn main() -> i32 {
+    let mut cols = columns.<Particle>.with_capacity(4u32)
+    cols.push(Particle { pos: vec2(1.0, 2.0), vel: vec2(4.0, 6.0), life: 1.0 })
+    cols.push(Particle { pos: vec2(0.0, 0.0), vel: vec2(1.0, 1.0), life: 0.0 })
+    cols.push(Particle { pos: vec2(2.0, 1.0), vel: vec2(2.0, 0.0), life: 0.5 })
+    integrate(mut cols.project(pos), cols.project(vel), 0.5)
+
+    let mut dropped = 0
+    cols.retain_mut(|mut p| {
+        if p.life > 0.0 {
+            true
+        } else {
+            dropped += 1
+            false
+        }
+    })
+    assert cols.len() == 2usize
+    let pv = cols.project(pos)
+    (pv.pos[0u32].x.round_i32() * 10) + dropped
+}
+
+test "columns project and scoped mut capture" {
+    assert main() == 31
+}
+`,
+  },
+  {
+    id: "linear_v04",
+    label: "v0.4 @linear Handles",
+    entry: "main",
+    defaultTab: "output",
+    brokenLabel: "Break E_LINEAR_UNCONSUMED",
+    fixLabel: "Apply Fix",
+    summary: "Opt-in @linear must-consume types prevent silent transaction leaks across early return or ?.",
+    source: `//! v0.4 @linear forces every live handle to be consumed via \`take self\`
+//! on every control-flow path. Click "Break E_LINEAR_UNCONSUMED" to drop a Tx early.
+
+@linear
+pub struct Tx {
+    pub id: i32,
+    pub active: bool,
+}
+
+impl Tx {
+    pub fn begin(id: i32) -> Tx {
+        Tx { id, active: true }
+    }
+
+    pub fn commit(take self) -> Result<i32, i32> {
+        let Tx { id, active } = self
+        if active { Ok(id) } else { Err(-1) }
+    }
+
+    pub fn rollback(take self) -> i32 {
+        let Tx { id, active: _ } = self
+        id
+    }
+}
+
+fn finish_tx(id: i32, ok: bool) -> Result<i32, i32> {
+    let tx = Tx.begin(id)
+    if ok {
+        tx.commit()
+    } else {
+        let _ = tx.rollback()
+        Err(-2)
+    }
+}
+
+pub fn main() -> i32 {
+    match finish_tx(42, true) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+
+test "linear tx consumes on both branches" {
+    assert main() == 42
+    match finish_tx(9, false) {
+        Ok(_) => { assert false },
+        Err(code) => { assert code == -2 },
+    }
+}
+`,
+    brokenSource: `//! Intentional E_LINEAR_UNCONSUMED demo: returning Err(-2) forgets to consume \`tx\`.
+//! Click "Apply Fix" to call \`tx.rollback()\` on the error branch.
+
+@linear
+pub struct Tx {
+    pub id: i32,
+    pub active: bool,
+}
+
+impl Tx {
+    pub fn begin(id: i32) -> Tx {
+        Tx { id, active: true }
+    }
+
+    pub fn commit(take self) -> Result<i32, i32> {
+        let Tx { id, active } = self
+        if active { Ok(id) } else { Err(-1) }
+    }
+
+    pub fn rollback(take self) -> i32 {
+        let Tx { id, active: _ } = self
+        id
+    }
+}
+
+fn finish_tx(id: i32, ok: bool) -> Result<i32, i32> {
+    let tx = Tx.begin(id)
+    if !ok {
+        return Err(-2)
+    }
+    tx.commit()
+}
+
+pub fn main() -> i32 {
+    match finish_tx(42, true) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
+}
+`,
+  },
+  {
+    id: "gpu_compute_v04",
+    label: "v0.4 @workgroup_var Compute",
+    entry: "main",
+    defaultTab: "shaders",
+    summary: "Explicit @workgroup_var shared memory and uniform Gpu.workgroup_barrier() lowered to WGSL, MSL, HLSL & SPIR-V.",
+    source: `//! v0.4 explicit compute shader with workgroup shared memory and barrier uniformity.
+//! Inspect real Naga output: var<workgroup> / workgroupBarrier() (WGSL),
+//! threadgroup (MSL), and groupshared (HLSL).
+
+@gpu(compute)
+@workgroup_size(64)
+fn tiled_scale(
+    @builtin(local_invocation_id) lid: vec3u,
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    let gi = gid.x
+    tile[li] = input[gi]
+    Gpu.workgroup_barrier()
+    output[gi] = tile[li] * 2.0f32
+}
+
+pub fn main() -> f32 {
+    21.0 * 2.0
+}
+`,
+  },
+  {
+    id: "forall_v04",
+    label: "v0.4 forall & Const Generics",
+    entry: "main",
+    defaultTab: "tests",
+    summary: "Seeded forall property tests run live in slime-vm alongside const-generic Ring<T, const N: usize>.",
+    source: `//! v0.4 seeded forall property tests execute right inside the browser VM
+//! alongside const integer generics (\`Ring<T, const N: usize>\`).
+
+@copy
+pub struct Ring<T, const N: usize> {
+    pub buf: [T; N],
+    pub head: usize,
+}
+
+pub fn ring_push_i32<const N: usize>(mut r: Ring<i32, N>, val: i32) {
+    r.buf[r.head % N] = val
+    r.head = r.head.wrapping_add(1usize)
+}
+
+pub fn main() -> i32 {
+    let mut r = Ring { buf: [0; 4], head: 0usize }
+    ring_push_i32(mut r, 10)
+    ring_push_i32(mut r, 42)
+    r.buf[1usize]
+}
+
+test "wrapping add commutes and preserves ring slot" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
+    let mut r = Ring { buf: [0; 4], head: 0usize }
+    ring_push_i32(mut r, a)
+    assert r.buf[0usize] == a
+}
+
+test "u32 xor is self-inverse" (forall x: u32, mask: u32) {
+    assert ((x ^ mask) ^ mask) == x
 }
 `,
   },

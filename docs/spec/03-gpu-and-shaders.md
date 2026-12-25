@@ -1,26 +1,16 @@
-# Slime specification — 03 · CPU and GPU shaders
+# Slime Specification — 03 · CPU and GPU Shaders (v0.4)
 
-For v0.3, use [typed resources and explicit bindings](../v0.3-gpu-resources.md)
-for textures, samplers and depth comparison. The [Apex Vela port](../v0.3-apex-comparison.md)
-demonstrates the API. Target generation, validation and physical execution
-have [separate evidence](../v0.3-shader-validation.md).
-
-Slime compiles pure, `@no_alloc` functions directly into GPU shaders via **Naga IR**, outputting **WGSL** (WebGPU), **SPIR-V** (Vulkan), **MSL** (Metal), and **HLSL** (Direct3D 12). Host CPU code and GPU shader code live in the same `.slime` module, share exact struct definitions and pure helper functions, and bind `table<T>` SoA columns directly with compile-time verified layouts.
+Slime keeps GPU compute explicit and hardware-sympathetic while making CPU/GPU data hazards impossible in safe code. Pure, `@no_alloc` functions compile through **Naga 24** to **WGSL** (WebGPU), **SPIR-V 1.3** (Vulkan), **MSL 2.1** (Metal), and **HLSL SM 6.0** (Direct3D 12), sharing `@copy` structs, math helpers, and `table<T>`/`columns<T>` layouts with CPU code.
 
 ---
 
 ## 1. Shader Entry Points
 
-Shader stages are ordinary Slime functions annotated with `@gpu(...)`:
-
-| Annotation | Stage | Typical Inputs | Typical Output |
+| Annotation | Stage | Key Attributes / Inputs | Output |
 | :--- | :--- | :--- | :--- |
-| `@gpu(vertex)` | Vertex | Per-vertex / per-instance structs or `@location(n)`, `@builtin(vertex_index \| instance_index)`, `@uniform`, `@storage(read)` | Struct with `@builtin(position)` + `@location(n)` varyings (or `-> @builtin(position) vec4`) |
-| `@gpu(fragment)` | Fragment | Varying struct matching vertex output (or `@location(n)` params), `@builtin(position \| front_facing)`, `@uniform`, `@storage(read)` | `-> @location(0) vec4` or struct of `@location(n)` color targets |
-| `@gpu(compute)` | Compute | `@workgroup_size(x, y, z)` (shorthand `@workgroup_size(x)` sets `y=1, z=1`), `@builtin(global_invocation_id \| local_invocation_id \| workgroup_id)`, `@uniform`, `@storage(read \| read_write)` | `()` |
-
-### 1.1 Shared Structs & Pure Helper Functions
-Any `@copy` struct containing only GPU-legal types and any pure `@no_alloc` helper function whose entire transitive call graph satisfies the `@gpu` subset can be called from **both** CPU and GPU code without duplication:
+| `@gpu(vertex)` | Vertex | Per-instance structs or `@location(n)`, `@builtin(vertex_index \| instance_index)`, `@uniform`, `@storage(read)` | Struct with `@builtin(position)` + `@location(n)` varyings |
+| `@gpu(fragment)` | Fragment | Matching varying struct, `@builtin(position \| front_facing)`, `@uniform`, `@storage(read)` | `@location(0) vec4` or color-target struct |
+| `@gpu(compute)` | Compute | `@workgroup_size(x, y, z)` (shorthand `(x)`), `@builtin(global_invocation_id \| local_invocation_id \| workgroup_id)`, `@uniform`, `@storage(read \| read_write)` (`[T]`, `gpu_buf<T>`, `gpu_columns<T>`) | `()` |
 
 ```slime
 @copy
@@ -44,7 +34,6 @@ struct ParticleVarying {
     @location(1) color: vec4,
 }
 
-/// Legal on both CPU and GPU.
 @no_alloc
 fn fade_color(color: vec4, alpha_scale: f32) -> vec4 {
     vec4(color.rgb, clamp(color.a * alpha_scale, 0.0, 1.0))
@@ -56,16 +45,10 @@ fn particle_vert(
     @uniform cam: Camera,
     @builtin(vertex_index) vi: u32,
 ) -> ParticleVarying {
-    let corners = [
-        vec2(-1.0, -1.0),
-        vec2(1.0, -1.0),
-        vec2(-1.0, 1.0),
-        vec2(1.0, 1.0),
-    ]
+    let corners = [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)]
     let uv = corners[vi % 4u32]
-    let world_pos = p.pos + uv * 4.0
     ParticleVarying {
-        clip_pos: cam.view_proj * vec4(world_pos, 0.0, 1.0),
+        clip_pos: cam.view_proj * vec4(p.pos + uv * 4.0, 0.0, 1.0),
         uv,
         color: fade_color(p.color, clamp(p.life, 0.0, 1.0)),
     }
@@ -73,106 +56,132 @@ fn particle_vert(
 
 @gpu(fragment)
 fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
-    let falloff = clamp(1.0 - input.uv.len_sq(), 0.0, 1.0)
-    fade_color(input.color, falloff)
-}
-```
-
-### 1.2 Compute Shaders
-```slime
-@copy
-struct SimUniform {
-    dt: f32,
-    count: u32,
+    fade_color(input.color, clamp(1.0 - input.uv.len_sq(), 0.0, 1.0))
 }
 
 @gpu(compute)
-@workgroup_size(64, 1, 1)
-fn integrate_particles(
+@workgroup_size(64)
+fn tiled_scale(
+    @builtin(local_invocation_id) lid: vec3u,
     @builtin(global_invocation_id) gid: vec3u,
-    @uniform cfg: SimUniform,
-    @storage(read_write) pos: [vec2],
-    @storage(read) vel: [vec2],
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
 ) {
-    let i = gid.x
-    if i >= cfg.count { return }
-    pos[i] = pos[i] + vel[i] * cfg.dt
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    let gi = gid.x
+    tile[li] = input[gi]
+    Gpu.workgroup_barrier()
+    output[gi] = tile[li] * 2.0f32
 }
 ```
 
 ---
 
-## 2. The `@gpu` Subset (Static Validation)
+## 2. Static `@gpu` Subset Validation
 
-Before emitting Naga IR, `slime-mir`'s `@gpu` validator checks every entry point and its transitive call graph. Violations are reported at the exact offending expression:
-
-1. **Purity & `@no_alloc`:** Implicitly requires `@no_alloc` and empty `needs { }` capability set. Cannot access `Fs`, `Net`, `Audio`, `Clock`, `Input`, or `extern "c"` functions.
-2. **No recursion:** Direct or mutual recursion is forbidden (call graph must be a DAG).
-3. **Legal types only:**
-   - Allowed: `bool`, `i32`, `u32`, `f32`, `vec2/3/4`, `vec2i/3i/4i`, `vec2u/3u/4u`, `mat2/3/4`, fixed arrays `[T; N]`, `@copy` structs composed of legal types, `[T]` slices in `@storage` parameters, and opaque resource handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) **only** as `@binding(group, slot)` globals or immutable helper parameters.
-   - Rejected: `String`, `Vec<T>`, `Map<K, V>`, `Set<T>`, `table<T>` as a whole value (bind columns/row views instead), `Id<T>` inside GPU arithmetic unless converted to `u32`, `i8`/`i16`/`u8`/`u16`/`i64`/`u64`/`f64` (unless target feature enabled in future specs), `usize`/`isize`, closures, non-POD enums, and resource handles in locals, return types, `@location` IO, structs, or mutable helper parameters.
-4. **Stage interface & fragment-only operations:** `Gpu.draw_instanced(vert, frag, ...)` statically verifies that `vert`'s output `@location(n)` types match `frag`'s input `@location(n)` types exactly. `slime-gpu` rejects duplicate entry-point names, enforces per-entry resource binding limits, and rejects `discard`, `dpdx`/`dpdy`/`fwidth`, and implicit-derivative `sample` (`GpuSampleMode::Auto`) in vertex/compute entry points and any helper transitively reachable from them (`3aca6ff`).
-5. **Refinements & bounds:** Dynamic array/storage indexing is bounds-checked or clamped according to target validation rules; `where` predicates that fail static proof inside `@gpu` produce a compile-time diagnostic or explicit branch guard (no unwinding/panic stack inside shaders).
-6. **Backend limits:** Checks workgroup size limits, uniform/storage binding counts, sampled texture/sampler counts, and buffer alignment per entry point against target WebGPU baseline limits.
+Before Naga lowering, `slime-mir` and `slime-gpu` enforce:
+1. **Purity & `@no_alloc`:** Empty `needs { }` (`E_GPU_EFFECT`), zero allocations (`E_ALLOC_IN_NO_ALLOC`), no `extern "c"` calls.
+2. **DAG call graph:** Direct or mutual recursion is forbidden (`E_GPU_RECURSION`).
+3. **Legal types (`E_GPU_ILLEGAL_TYPE` / `E0510`):** `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage` slices/`gpu_buf<T>`/`gpu_columns<T>`, and opaque handles (`texture2d<f32>`, `texturecube<f32>`, `depth_texture2d`, `sampler`, `comparison_sampler`) restricted to `@binding(group, slot)` parameters (`E0330`). Rejects `String`, `Vec`, `Map`, `Set`, `table`, `columns`, `usize`/`isize`, `i64`/`u64`/`f64`, closures, and non-POD enums.
+4. **Stage interfaces:** Vertex `@location(n)` outputs must match fragment `@location(n)` inputs. Fragment-only ops (`discard`, `dpdx`/`dpdy`/`fwidth`, implicit-derivative `sample`) are rejected in vertex/compute stages and helpers reachable from them.
+5. **Backend limits:** Duplicate entry names, binding slots (`group 0..=3`, `slot 0..=999`, `E0215`), workgroup sizes, and buffer alignments validate against WebGPU baseline limits.
 
 ---
 
-## 3. Zero-Copy SoA `table<T>` Column Views
+## 3. Workgroup Memory, Barrier Uniformity & Buffer Exclusivity
 
-Because `table<T>` already stores every field of `T` in separate contiguous dense arrays (columns), binding a CPU table to a vertex or compute shader requires **no AoS-to-SoA transpose and no manual vertex attribute descriptor boilerplate**:
+- **`@workgroup_var var tile: [T; N]`** allocates workgroup-shared memory lowered to `var<workgroup>` (WGSL), `threadgroup` (MSL), `groupshared` (HLSL), and SPIR-V Workgroup storage.
+- **`Gpu.workgroup_barrier()`** synchronizes all invocations in the workgroup. Static uniformity analysis rejects barriers inside divergent branches, loops, or after non-uniform early `return`/`break`/`continue` with **`E_GPU_DIVERGENT_BARRIER`**.
+- **GPU buffer exclusivity (`gpu_buf<T>`, `gpu_columns<T>`):** Dispatch encoders track `@storage(read)` vs `@storage(read_write)` access across arguments under the Law of Exclusivity. Passing the same buffer or overlapping `cols.project(...)` columns where any binding is `@storage(read_write)` fails with **`E_GPU_BINDING_ALIAS`**. Disjoint projections compile cleanly and drive automatic pipeline barriers (RAW/WAR/WAW) and dirty-column upload masks.
 
-```slime
-Gpu.draw_instanced(particle_vert, particle_frag, world.particles, world.camera)
+```slime,compile_fail(E_GPU_DIVERGENT_BARRIER)
+@gpu(compute)
+@workgroup_size(64)
+fn bad_barrier(
+    @builtin(local_invocation_id) lid: vec3u,
+    @storage(read_write) out: gpu_buf<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    if li < 32u32 {
+        tile[li] = 1.0f32
+        Gpu.workgroup_barrier()
+    }
+    out[li] = tile[li]
+}
 ```
 
-What the compiler generates automatically:
-1. **Column pruning:** Inspects which fields of `Particle` `particle_vert` actually reads (e.g., if `vel` is unused in the shader, `vel[]` is **never uploaded**).
-2. **Binding layout:** Generates exact vertex-buffer-per-column (or storage-buffer-per-column) descriptors, byte strides, shader offsets, and bind group layouts.
-3. **Upload accounting:** Reports exact logical vs. physical upload bytes (accounting for alignment/staging padding) in `slime inspect draw`:
-   - Example: 100,000 particles reading only `pos: vec2` (8 B) + `color: vec4` (16 B) = **2.4 MB** logical data. If only `pos` changed since the last upload, the dirty column update is **0.8 MB**.
-4. **Direct binding vs. staging:** On unified memory or WebGPU `writeBuffer`, columns upload directly without interleaved CPU copies. For compute-heavy simulations, explicit GPU-resident buffers avoid CPU round-trips entirely.
+```slime,compile_fail(E_GPU_BINDING_ALIAS)
+@gpu(compute)
+@workgroup_size(64)
+fn copy_buf(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<f32>,
+    @storage(read_write) dst: gpu_buf<f32>,
+) {
+    let i = gid.x
+    dst[i] = src[i]
+}
+
+fn bad_dispatch(buf: gpu_buf<f32>) needs { Gpu } {
+    Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf)
+}
+```
 
 ---
 
-## 4. std140 & std430 Layout Rules
+## 4. Zero-Copy SoA Column Pruning
 
-Slime computes exact field offsets, padding, array strides, and total sizes at compile time—never relying on C compiler heuristics:
+Both `table<T>` and `columns<T>` bind directly to `Gpu.draw_instanced` and `@gpu(compute)`:
+1. **Automatic column pruning:** Unused fields (e.g., `vel` unread in `particle_vert`) are omitted from vertex/storage uploads.
+2. **Exact layout manifests:** `slime inspect draw <file>` and `slime explain codegen <file> --fn <NAME> --target gpu` report active/pruned columns, logical vs aligned bytes, bindings, and Naga shader sizes.
 
-| Type | Size (bytes) | `std140` (`@uniform`) Align | `std430` (`@storage`) Align |
+```slime
+@copy
+struct Camera { view_proj: mat4 }
+
+@copy
+struct Particle { pos: vec2, vel: vec2, color: vec4 }
+
+@copy
+struct Varying { @builtin(position) clip: vec4, @location(0) color: vec4 }
+
+@gpu(vertex)
+fn vert(p: Particle, @uniform cam: Camera) -> Varying {
+    Varying { clip: cam.view_proj * vec4(p.pos, 0.0, 1.0), color: p.color }
+}
+
+@gpu(fragment)
+fn frag(v: Varying) -> @location(0) vec4 { v.color }
+
+fn render(particles: columns<Particle>, cam: Camera) needs { Gpu } {
+    Gpu.draw_instanced(vert, frag, particles, cam)
+}
+```
+
+---
+
+## 5. `std140` & `std430` Layouts
+
+| Type | Size (B) | `std140` (`@uniform`) Align | `std430` (`@storage`) Align |
 | :--- | :--- | :--- | :--- |
 | `i32`, `u32`, `f32` | 4 | 4 | 4 |
 | `vec2`, `vec2i`, `vec2u` | 8 | 8 | 8 |
 | `vec3`, `vec3i`, `vec3u` | 12 | 16 | 16 |
 | `vec4`, `vec4i`, `vec4u` | 16 | 16 | 16 |
-| `mat2` (2×`vec2`) | 16 (`std430`) / 32 (`std140`) | 16 per col | 8 per col |
-| `mat3` (3×`vec3`) | 48 | 16 per col | 16 per col |
-| `mat4` (4×`vec4`) | 64 | 16 per col | 16 per col |
-| `struct S` | rounded up to align | `round_up(max_field_align, 16)` | `max_field_align` |
-| `[T; N]` | `N * stride` | `stride = round_up(elem_size, max(elem_align, 16))` | `stride = round_up(elem_size, elem_align)` |
+| `mat2` | 16 (`std430`) / 32 (`std140`) | 16 / col | 8 / col |
+| `mat3` / `mat4` | 48 / 64 | 16 / col | 16 / col |
+| `struct S` | rounded to align | `round_up(max_align, 16)` | `max_align` |
+| `[T; N]` | `N * stride` | `round_up(elem_size, max(elem_align, 16))` | `round_up(elem_size, elem_align)` |
 
-Rules:
-- `@uniform` structs **must** satisfy `std140` alignment (in particular, total struct size and array element stride are multiples of 16 bytes; avoid raw `vec3` followed by `f32` ambiguity without checking layout—or inspect via `slime inspect layout TypeName`).
-- `@storage` buffers satisfy `std430` rules (tighter packing for scalars and `vec2` arrays; `vec3` still aligns to 16 bytes).
-- Individual SoA table columns (`[vec2]`, `[vec4]`, `[f32]`) are **always densely packed** with zero inter-field padding between unrelated columns!
-- Compile-time layout assertions ensure host serialization bytes match Naga's generated buffer layout bit-for-bit.
+Verify exact offsets with `slime inspect layout <file> --type <T>`. Individual SoA columns are always densely packed with zero inter-field padding.
 
 ---
 
-## 5. Lowering Pipeline (MIR → Naga IR → Backends)
+## 6. Naga Pipeline, `slime-vm` Oracle & Determinism
 
-1. **`slime-mir` `@gpu` pass:** Validates purity, `@no_alloc`, DAG call graph, legal types, stage interfaces, and computes `std140`/`std430` layouts.
-2. **`slime-gpu` Naga emitter:** Lowers validated `@gpu` MIR 1:1 into a `naga::Module` (preserving expressions, bindings, types, and entry points).
-3. **Mandatory Naga validation gate:** Every shader runs through `naga::valid::Validator` before backend emission—catching any invariant gap before a driver ever sees the shader.
-4. **Target emission (separate from validation/execution — see [v0.3-platforms.md](../v0.3-platforms.md)):**
-   - Web / Browser (`--target web`): **WGSL** (WebGPU, with Canvas 2D / CSS fallback where implemented per app).
-   - Native Linux / Windows / Android: **SPIR-V** (Vulkan).
-   - macOS / iOS: **MSL** (Metal, with per-entry packed buffer/texture/sampler slots emitted in the binding manifest).
-   - Windows DX12: **HLSL** (Shader Model 5.1 emitted; offline validated against DXC SM 6.0 profiles).
-5. **Live shader hot-swap (`slime dev`):** Editing a `@gpu` function recompiles only the affected shader pipeline and re-renders the **current frozen simulation state** without resetting or rerunning physics. If validation fails, the last working pipeline remains active and the diagnostic points to the exact `.slime` expression.
-
----
-
-## 6. Determinism & GPU Readbacks
-
-- Floating-point shaders execute under the **Presentation** determinism profile (minor ULP/rounding differences across GPU vendors are permitted and compared with declared tolerances in visual tests).
-- A GPU compute readback that feeds back into `@step` simulation state **must** either be recorded as an explicit input on the `Tape<I>` or remain behind a validated deterministic path.
+1. `slime-mir` validates purity, `@no_alloc`, types, workgroup barriers, and binding exclusivity.
+2. `slime-gpu` emits `naga::Module` IR and gates every shader through `naga::valid::Validator` before writing WGSL, SPIR-V, MSL, and HLSL.
+3. **`slime-vm` `@gpu` oracle (`slime test <file|pkg> --gpu-oracle`):** Executes `@gpu(vertex|fragment|compute)` entry points across workgroup grids inside `slime-vm` using deterministic access epochs to catch `@workgroup_var` and `@storage(read_write)` data races, cross-checking Metal/WebGPU/Vulkan readbacks within declared ULP tolerances.
+4. Shaders run under the **Presentation** determinism profile. Any GPU readback fed back into `@step` state must be recorded as an input on `Tape<I>`.

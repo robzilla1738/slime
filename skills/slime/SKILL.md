@@ -1,24 +1,24 @@
 ---
 name: slime
-description: Write, inspect, test, debug, and package Slime (.slime) code using the compiler-verified syntax, exclusivity rules, columns<T>/table<T>, @no_alloc, @gpu, stdlib, and Engine Cartridge build targets.
+description: Write, inspect, test, verify, debug, and package Slime (.slime) v0.4 code using compiler-verified syntax, Law of Exclusivity, columns<T>/table<T>, const generics, @linear handles, forall property tests, std.verify, @no_alloc, @gpu workgroup/exclusivity, and Engine Cartridge build targets.
 ---
 
-# Slime Agent Guide
+# Slime Agent Guide (v0.4)
 
-Slime is a zero-GC, lifetime-free, data-oriented systems language targeting native binaries, freestanding WebAssembly (`wasm32`), Naga-compiled GPU shaders, real-time `@no_alloc` audio, and multi-host Engine Cartridges.
+Slime is a zero-GC, lifetime-free, data-oriented systems language targeting native executables, freestanding WebAssembly (`wasm32`), Naga-compiled GPU shaders, real-time `@no_alloc` audio, and multi-host Engine Cartridges.
 
-Every `slime` code block below is compiled, executed, or checked for its exact error code by `tools/check_docs_codeblocks.sh` in CI.
+Every `slime` code block below is compiled, executed, or checked for its exact diagnostic code by `tools/check_docs_codeblocks.sh` in CI (zero `ignore` blocks).
 
 ## 1. Non-Negotiable Syntax Rules
 
-- **No `::` separator:** use `.` for module paths, associated functions, and enum variants (`Option.None`, `columns.<Particle>.new()`). Rejects `::` with `E0008`.
+- **No `::` separator:** use `.` for module paths, associated functions, and enum variants (`Option.None`, `columns.<Particle>.new()`). `::` fails with `E0008`.
 - **Optional semicolons** at newlines. Keep binary operators at the end of the previous line; method chains may start with `.`.
 - **34 keywords:** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut needs provide pub return self Self struct take test trait true type use where while`.
 - **No** `'a` lifetimes, `unsafe`, `null`, `nil`, `fails`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
-- **Numeric defaults & casts:** unsuffixed ints default to `i32` (explicit suffixes: `i8 i16 i32 i64 isize u8 u16 u32 u64 usize`); unsuffixed floats default to `f32` (`f32`/`f64`). No implicit numeric widening or narrowing — convert explicitly (`.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`).
-- **Checked arithmetic everywhere** (debug and release trap with `OVERFLOW = 1` / `DIV_ZERO = 2`). Use `.wrapping_add`, `.saturating_sub`, or `.checked_mul` explicitly when desired.
+- **Numeric defaults & casts:** unsuffixed ints default to `i32` (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`); unsuffixed floats default to `f32` (`f32`/`f64`). No implicit widening/narrowing — use `.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`.
+- **Checked arithmetic everywhere** (debug and release trap with `OVERFLOW = 1` / `DIV_ZERO = 2`). Use `.wrapping_add`, `.saturating_sub`, or `.checked_mul` explicitly.
 - **Explicit generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
-- **Call-site passing modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move ownership).
+- **Parameter passing modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move ownership).
 - **Single error channel:** `Result<T, E>` + `Option<T>` + `?` (`E0313` on mismatch). `match` must be exhaustive (`E0312`).
 - **`where` refinements:** put `where` before `= default` on struct fields (`life: f32 where self >= 0.0 = 1.0`). Non-bool predicate is `E0501`.
 
@@ -34,9 +34,7 @@ enum ParseErr {
 }
 
 fn checked_positive(x: i32) -> Result<Sample, ParseErr> {
-    if x < 0 {
-        return Err(ParseErr.Negative)
-    }
+    if x < 0 { return Err(ParseErr.Negative) }
     Ok(Sample { value: x, gain: 1.0 })
 }
 
@@ -79,7 +77,7 @@ pub fn bad() -> i32 {
 
 ## 3. `columns<T>` vs `table<T>`
 
-Choose **`columns<T>`** for handle-free dense SoA layout (particles, DSP voices, telemetry, predicate filtering): parallel `[Field]` arrays + `len` + `capacity` with zero slot map, reverse index, free list, or generation checks. Access individual columns through a bound projection (`let pv = cols.project(pos); pv.pos[i]`), a `columns<T, field>` parameter, or full rows via `for p in cols` / `cols.get(i)`.
+Choose **`columns<T>`** for handle-free dense SoA layout (particles, DSP voices, telemetry, filtering): parallel `[Field]` arrays + `len` + `capacity` with zero slot map, reverse index, free list, or generation checks. Access columns via `cols.project(field...)` or `columns<T, field>` parameters.
 
 Choose **`table<T>`** when you need stable generational **`Id<T>`** handles across removals and reordering (`insert`/`try_insert`, `get`, `with_mut`, `remove`, `swap_remove`, `pair_mut`, `for_each_pair_mut`).
 
@@ -100,29 +98,23 @@ fn integrate(mut pv: columns<Particle, pos>, vv: columns<Particle, vel>, dt: f32
     }
 }
 
-fn damp(mut vv: columns<Particle, vel>, factor: f32) {
-    let n = vv.len()
-    for i in 0usize..n {
-        vv.vel[i] = vv.vel[i] * factor
-    }
-}
-
-test "columns disjoint projections and retain_mut" {
+test "columns project, retain_mut, and explicit conversions" {
     let mut cols = columns.<Particle>.with_capacity(4u32)
     cols.push(Particle { pos: vec2(1.0, 2.0), vel: vec2(4.0, 6.0), life: 1.0 })
     cols.push(Particle { pos: vec2(0.0, 0.0), vel: vec2(1.0, 1.0), life: 0.0 })
     integrate(mut cols.project(pos), cols.project(vel), 0.5)
-    damp(mut cols.project(vel), 0.5)
     cols.retain_mut(|mut p| p.life > 0.0)
     assert cols.len() == 1usize
     let pv = cols.project(pos)
-    let vv = cols.project(vel)
-    assert pv.pos[0u32].x == 3.0
-    assert vv.vel[0u32].y == 3.0
+    assert pv.pos[0u32].x == 3.0 && pv.pos[0u32].y == 5.0
+
+    let tbl = cols.into_table()
+    let cols2 = tbl.into_columns()
+    assert cols2.len() == 1usize
 }
 ```
 
-Overlapping mutable projections are rejected statically with `E0404`, and reading an unprojected field is rejected with `E0306`:
+Overlapping mutable projections fail with `E0404`, and reading an unprojected field fails with `E0306`:
 
 ```slime,compile_fail(E0404)
 @copy
@@ -176,12 +168,162 @@ test "table handles and pair_mut" {
 }
 ```
 
-## 4. Transitive `@no_alloc`
+## 4. Const Generics `[T; N]`, Recursive Containers & Scoped `mut` Captures
+
+- **Const integer generics:** parameterize structs/functions by `const N: usize` for fixed inline `[T; N]` buffers (literals or forwarded `const N`; no type-level arithmetic).
+- **Recursive heap containers:** cycles passing through heap indirection (`Vec<Node<T>>`, `table<Node<T>>`, `columns<Node<T>>`, `Map<K, Node<T>>`) have finite stride and emit full multi-level RAII drop glue. Direct recursive value cycles fail with `E0408`.
+- **Scoped mutable local captures:** non-escaping callbacks (`retain_mut`, `for_each_pair_mut`, `sort_by`) exclusively borrow outer `let mut` scalars and aggregates under the Law of Exclusivity. `sort_by` requires `Copy` elements (`E0401` otherwise).
+
+```slime,run
+@copy
+struct Ring<T, const N: usize> {
+    buf: [T; N],
+    head: usize,
+}
+
+fn ring_push<const N: usize>(mut r: Ring<i32, N>, val: i32) {
+    r.buf[r.head % N] = val
+    r.head = r.head.wrapping_add(1usize)
+}
+
+struct Node<T> {
+    label: String,
+    val: T,
+    children: Vec<Node<T>>,
+}
+
+test "const generics, recursive Vec, and scoped mut captures" {
+    let mut ring = Ring { buf: [0; 4], head: 0usize }
+    ring_push(mut ring, 11)
+    ring_push(mut ring, 42)
+    assert ring.buf[1usize] == 42
+
+    let mut kids: Vec<Node<i32>> = Vec.new()
+    kids.push(Node { label: String.from("keep"), val: 2, children: Vec.new() })
+    kids.push(Node { label: String.from("drop"), val: 9, children: Vec.new() })
+    let mut root = Node { label: String.from("root"), val: 1, children: kids }
+    let mut visited = 0u32
+    root.children.retain_mut(|mut ch| {
+        visited += 1u32
+        ch.val < 5
+    })
+    assert visited == 2u32 && root.children.len() == 1usize
+
+    let mut arr = [9, 3, 7, 1]
+    let mut comps = 0u32
+    arr.sort_by(|a, b| {
+        comps += 1u32
+        a < b
+    })
+    assert arr[0usize] == 1 && arr[3usize] == 9 && comps > 0u32
+}
+```
+
+## 5. Opt-In `@linear` Must-Consume Handles
+
+Annotate structs or enums with **`@linear`** when silent scope-exit drop is a bug (transactions, command encoders, stream commits). Every live `@linear` value must be explicitly consumed via a `take self` method or destructuring on **every** path — including early `?`, `return`, `break`, and overwrites (`E_LINEAR_UNCONSUMED`). `@linear` types cannot be marked `@copy` or copied implicitly (`E_LINEAR_COPY`).
+
+```slime,run
+@linear
+struct Tx {
+    id: i64,
+    active: bool,
+}
+
+impl Tx {
+    fn begin(id: i64) -> Tx {
+        Tx { id, active: true }
+    }
+
+    fn commit(take self) -> Result<i64, i32> {
+        let Tx { id, active } = self
+        if active { Ok(id) } else { Err(-1) }
+    }
+
+    fn rollback(take self) -> i64 {
+        let Tx { id, active: _ } = self
+        id
+    }
+}
+
+fn finish_tx(id: i64, ok: bool) -> Result<i64, i32> {
+    let tx = Tx.begin(id)
+    if ok {
+        tx.commit()
+    } else {
+        let _ = tx.rollback()
+        Err(-2)
+    }
+}
+
+test "linear handle consumed on every branch" {
+    match finish_tx(7, true) {
+        Ok(id) => { assert id == 7i64 },
+        Err(_) => { assert false },
+    }
+    match finish_tx(7, false) {
+        Ok(_) => { assert false },
+        Err(code) => { assert code == -2 },
+    }
+}
+```
+
+Dropping a `@linear` value on an early return fails at compile time with `E_LINEAR_UNCONSUMED`:
+
+```slime,compile_fail(E_LINEAR_UNCONSUMED)
+@linear
+struct Tx {
+    id: i64,
+}
+
+pub fn bad(abort: bool) -> i64 {
+    let tx = Tx { id: 1i64 }
+    if abort {
+        return -1i64
+    }
+    let Tx { id } = tx
+    id
+}
+```
+
+## 6. Property Testing (`forall`), `keep --replay`, and `std.verify`
+
+- **Seeded `forall` property tests** run inside `slime-vm` with MIR branch-edge coverage scheduling and automatic counterexample shrinking (< 500 ms), adding **zero bytes** to `--release`. Supported types (`E0332` otherwise): `bool`, integers, `f32`/`f64`, `String`, `Vec<T>`, `[T; N]`, and non-linear structs/enums.
+- Run with `slime test <file|pkg> [--fuzz-cases N] [--seed S] [--json]` (default `64` cases).
+- On failure, materialize the shrunk regression fixture: `slime keep --replay <slime-replay-v1:...> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]`.
+- **`std.verify`** provides bounded finite-state model checking purely in `slime-vm`: `explore`, `explore_dfs`, `invariant`, `invariant_transition`, and `linearizable` (Wing-Gong up to 64 ops; check `LinearizeResult.truncated`).
+
+```slime,run
+test "wrapping addition commutes" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
+}
+
+test "xor is self-inverse" (forall x: u32, mask: u32) {
+    assert ((x ^ mask) ^ mask) == x
+}
+```
+
+`std.verify` API (embedded in `slime-wasm`/Playground VFS as `use std.verify.{...}`; for standalone `slime` CLI runs, include `std/verify.slime` in your package or concatenate it):
+
+```text
+use std.verify.{
+    SearchStatus, ExploreConfig, ExploreResult,
+    HistoryOp, RefStep, LinearizeResult,
+    explore, explore_dfs, invariant, invariant_transition, linearizable,
+}
+
+let cfg = ExploreConfig { action_count: 2u32, max_depth: 8u32, max_states: 64u32 }
+let ok = invariant(0u64, cfg, step_counter, within_limit)       // status == SearchStatus.Exhausted
+let bad = explore(0u64, cfg, step_counter, below_two)           // status == SearchStatus.Violation
+let lin = linearizable(0u64, ops, 1024u32, ref_step)            // check lin.truncated before trusting false
+```
+
+## 7. Transitive `@no_alloc`
 
 `@no_alloc` proves zero heap allocations across the entire transitive call graph.
 - Allowed: `try_push`, `try_insert`, `retain_mut`, `pair_mut`, `for_each_pair_mut`, fixed arrays, stack values.
 - Rejected: `new`, `with_capacity`, `reserve`, `push`, `insert`, `into_table`, growing `Vec`/`String`/`Map` (`E_ALLOC_IN_NO_ALLOC`), and unverified indirect calls (`E_INDIRECT_IN_NO_ALLOC`).
-- Trace the exact shortest allocation chain with `slime query <file> explain-allocation --fn <NAME>`.
+- Trace the shortest allocation chain with `slime query <file> explain-allocation --fn <NAME>`.
 
 ```slime,compile_fail(E_ALLOC_IN_NO_ALLOC)
 @copy
@@ -195,20 +337,16 @@ pub fn bad(mut cols: columns<Sample>) {
 }
 ```
 
-## 5. Unified CPU + GPU Shaders (`@gpu`)
+## 8. Unified CPU + GPU Shaders (`@gpu`, `@workgroup_var`, Exclusivity & Oracle)
 
 `@gpu(vertex|fragment|compute)` functions are pure, `@no_alloc`, non-recursive (`E_GPU_RECURSION`), with empty `needs { }` (`E_GPU_EFFECT`). Naga lowers them to WGSL, SPIR-V, MSL, and HLSL.
-- Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices, and `@binding(group, slot)` textures/samplers.
-- `@uniform` uses `std140` (16-byte struct/array rounding); `@storage` uses `std430`. Verify offsets with `slime inspect layout <file> --type <T>` and bindings/pruned columns with `slime inspect draw <file>`.
-- Both `table<T>` and `columns<T>` bind directly to `Gpu.draw_instanced` and `@gpu(compute)` with automatic unused-column pruning.
+- Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices or `gpu_buf<T>`/`gpu_columns<T>`, and `@binding(group, slot)` textures/samplers.
+- `@uniform` uses `std140`; `@storage` uses `std430`. Inspect with `slime inspect layout <file> --type <T>` and `slime inspect draw <file>`.
+- **Workgroup memory & barriers:** declare `@workgroup_var var tile: [T; N]` and call `Gpu.workgroup_barrier()`. Barriers inside divergent control flow fail with `E_GPU_DIVERGENT_BARRIER`.
+- **GPU buffer exclusivity:** passing overlapping `gpu_buf<T>` or `gpu_columns<T>` bindings to a dispatch with `@storage(read_write)` fails with `E_GPU_BINDING_ALIAS`.
+- **VM shader oracle:** run `@gpu` entry points in `slime-vm` with `slime test <file|pkg> --gpu-oracle [--json]`.
 
 ```slime
-@copy
-struct Camera {
-    view_proj: mat4,
-    time: f32,
-}
-
 @copy
 struct Particle {
     pos: vec2,
@@ -225,89 +363,113 @@ struct ParticleVarying {
 }
 
 @copy
-struct SimUniform {
-    dt: f32,
-    count: u32,
-}
-
-@no_alloc
-fn fade_color(color: vec4, alpha_scale: f32) -> vec4 {
-    vec4(color.rgb, clamp(color.a * alpha_scale, 0.0, 1.0))
+struct Camera {
+    view_proj: mat4,
+    time: f32,
 }
 
 @gpu(vertex)
-fn particle_vert(
-    p: Particle,
-    @uniform cam: Camera,
-    @builtin(vertex_index) vi: u32,
-) -> ParticleVarying {
-    let corners = [
-        vec2(-1.0, -1.0),
-        vec2(1.0, -1.0),
-        vec2(-1.0, 1.0),
-        vec2(1.0, 1.0),
-    ]
+fn particle_vert(p: Particle, @uniform cam: Camera, @builtin(vertex_index) vi: u32) -> ParticleVarying {
+    let corners = [vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)]
     let uv = corners[vi % 4u32]
-    let world_pos = p.pos + uv * 4.0
     ParticleVarying {
-        clip_pos: cam.view_proj * vec4(world_pos, 0.0, 1.0),
+        clip_pos: cam.view_proj * vec4(p.pos + uv * 4.0, 0.0, 1.0),
         uv,
-        color: fade_color(p.color, clamp(p.life, 0.0, 1.0)),
+        color: vec4(p.color.rgb, clamp(p.color.a * clamp(p.life, 0.0, 1.0), 0.0, 1.0)),
     }
 }
 
 @gpu(fragment)
 fn particle_frag(input: ParticleVarying) -> @location(0) vec4 {
-    let falloff = clamp(1.0 - input.uv.len_sq(), 0.0, 1.0)
-    fade_color(input.color, falloff)
+    vec4(input.color.rgb, input.color.a * clamp(1.0 - input.uv.len_sq(), 0.0, 1.0))
 }
 
 @gpu(compute)
-@workgroup_size(64, 1, 1)
-fn integrate_particles(
+@workgroup_size(64)
+fn tiled_scale(
+    @builtin(local_invocation_id) lid: vec3u,
     @builtin(global_invocation_id) gid: vec3u,
-    @uniform cfg: SimUniform,
-    @storage(read_write) pos: [vec2],
-    @storage(read) vel: [vec2],
+    @storage(read) input: gpu_buf<f32>,
+    @storage(read_write) output: gpu_columns<f32>,
 ) {
-    let i = gid.x
-    if i >= cfg.count { return }
-    pos[i] = pos[i] + vel[i] * cfg.dt
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    let gi = gid.x
+    tile[li] = input[gi]
+    Gpu.workgroup_barrier()
+    output[gi] = tile[li] * 2.0f32
 }
 ```
 
-## 6. Standard Library (`std/`)
+Divergent barriers and aliased mutable GPU storage bindings are rejected statically:
 
-Run `slime explain std.<module>` for exact signatures and details:
+```slime,compile_fail(E_GPU_DIVERGENT_BARRIER)
+@gpu(compute)
+@workgroup_size(64)
+fn bad_barrier(
+    @builtin(local_invocation_id) lid: vec3u,
+    @storage(read_write) out: gpu_buf<f32>,
+) {
+    @workgroup_var var tile: [f32; 64]
+    let li = lid.x
+    if li < 32u32 {
+        tile[li] = 1.0f32
+        Gpu.workgroup_barrier()
+    }
+    out[li] = tile[li]
+}
+```
+
+```slime,compile_fail(E_GPU_BINDING_ALIAS)
+@gpu(compute)
+@workgroup_size(64)
+fn copy_buf(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<f32>,
+    @storage(read_write) dst: gpu_buf<f32>,
+) {
+    let i = gid.x
+    dst[i] = src[i]
+}
+
+fn bad_dispatch(buf: gpu_buf<f32>) needs { Gpu } {
+    Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf)
+}
+```
+
+## 9. Standard Library (`std/`)
+
+Run `slime explain std.<module>` for exact signatures:
 - `std.math`: pure `@no_alloc` GPU-compatible math (`lerp`, `clamp01`, `smoothstep`, `mat4_ortho`, PRNG).
-- `std.io`: freestanding `@no_alloc` byte cursors, total comparisons, checked numeric parse/format into `[u8]`.
-- `std.collections`: `RingQueue16`, `MinHeap16`, `insertion_sort_stable`, `Deque<T>` (with `try_push_*`).
+- `std.io`: freestanding `@no_alloc` byte cursors, total comparisons, checked parse/format into `[u8]`.
+- `std.collections`: `RingQueue16`, `MinHeap16`, `insertion_sort_stable`, `Deque<T>` (`try_push_*`).
 - `std.audio`: `@no_alloc` `Oscillator`, `Adsr`, `OnePoleLowpass`, `soft_clip`.
 - `std.color`: `Rgba`, `Hsva`, `premultiply`, `srgb_to_linear`, `palette_neon`.
-- `std.csv` / `std.json` / `std.utf8`: strict bounded `@no_alloc` chunk-safe streaming parsers/codecs.
+- `std.csv` / `std.json` / `std.utf8`: strict bounded `@no_alloc` streaming parsers/codecs.
 - `std.physics2d`: deterministic `table<Body2D>` integration & `for_each_pair_mut` collisions.
 - `std.ui`: immediate-mode GPU UI emitting flat `table<UiQuad>` instances.
+- `std.verify`: bounded VM model checker (`explore`, `explore_dfs`, `invariant`, `invariant_transition`, `linearizable`).
 
-## 7. CLI Discovery & Workflows
+## 10. CLI Discovery, Codegen Inspection & Verified JIT
 
-Prefer deterministic offline CLI inspection before guessing:
-- **Map a repo or package:** `slime map [--sig] [--path DIR] [glob] [--json]`
-- **Explain an error or topic:** `slime explain <E0xxx|E_*|topic> [--json]` or `slime explain --list`
+- **Map / explain:**
+  - `slime map [--sig] [--path DIR] [glob] [--json]`
+  - `slime explain <E0xxx|E_*|topic> [--json]` or `slime explain --list`
+  - `slime explain codegen <file|pkg> --fn <NAME> [--target native|web|gpu] [--opt speed|size|none] [--target-cpu generic|x86-64-v3|apple-m1|native] [--simd128|--no-simd128] [--json]`
 - **Check / format / test / run:**
   - `slime check <file|pkg> [--locked] [--offline] [--json]`
   - `slime fmt <file> [--check]`
-  - `slime test <file|pkg> [--filter PAT] [--json]`
-  - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]`
-- **Incremental & layout inspection:**
+  - `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
+  - `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
+  - `slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]`
+- **Incremental, layout & upgrade inspection:**
   - `slime query <file> <diagnostics|hover|definition|symbols|completions|references|stats> [--offset N]`
   - `slime query <file|pkg> explain-allocation [--fn NAME]`
   - `slime inspect layout <file|pkg> --type <NAME> [--target native|web] [--json]`
   - `slime inspect draw <file> [--json]`
-- **Upgrade audit / contract diff:**
-  - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]`
-  - `slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]`
+  - `slime upgrade-diff <path> [--baseline OLD.wasm] [--json]` / `slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]`
 
-## 8. Engine Cartridges & Byte Budgets
+## 11. Engine Cartridges, Target Tuning & Byte Budgets
 
 Export ABI-safe functions with `@export` (or `@export("c_name")`) and declare module budgets with `@!budget(...)`:
 
@@ -321,17 +483,18 @@ pub fn step_scalar(x: f32, vel: f32, dt: f32) -> f32 {
 }
 ```
 
-Single-command multi-host packaging (`slime build <file|pkg> --lib --target <T> --release`):
-- `web`: stripped `.wasm` + `.wasm.sym` + `.d.ts` + zero-dep `.mjs` loader (add `--simd128` or `--bundle-html`).
-- `web-worklet`: zero-alloc `@no_alloc` `AudioWorkletProcessor` + `SharedArrayBuffer` SPSC ring (add `--simd128`).
+Single-command packaging (`slime build <file|pkg> --lib --target <T> --release`):
+- `web`: stripped `.wasm` + `.wasm.sym` + `.d.ts` + zero-dep `.mjs` loader (`--simd128|--no-simd128`, `--bundle-html`).
+- `web-worklet`: zero-alloc `@no_alloc` `AudioWorkletProcessor` + `SharedArrayBuffer` SPSC ring (`--simd128|--no-simd128`).
 - `clap`: single-file CLAP 1.2 DSP plugin bundle (`.clap`, verified `@no_alloc`, optional `slime.hotswap`).
 - `c`: static `.a` + C11/C++17 `.h` header.
 - `swift`: `.xcframework` + `module.modulemap` + safe `.swift` wrapper + `.msl`.
 - `rust`: static `.a` + safe Rust crate (`#![forbid(unsafe_code)]` caller).
 - `windows-x86_64-msvc`: COFF `.obj`/`.lib` + `.h` + `.hlsl`.
 
-Byte-budget inspection & CI gates (strict decimal bytes; `1 MB = 1,000,000 B`):
-- `slime build <pkg> --target web --release --locked --offline --opt size --budget-bytes 35000 --json`
+Native CPU tuning & byte budgets (strict decimal bytes; `1 MB = 1,000,000 B`):
+- `slime build <pkg> --target native --release --target-cpu <generic|x86-64-v3|apple-m1|native>`
+- `slime build <pkg> --target web --release --locked --offline --opt size --simd128 --budget-bytes 35000 --json`
 - `slime size <bin> --ledger [--budget-bytes N] [--gzip-budget-bytes N]`
 - `slime size <bin> --why --source <file> --target native|web [--json]` (target: `0 B` unassigned)
 - `slime size <new> --diff <old>`

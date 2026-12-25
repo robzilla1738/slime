@@ -1,161 +1,115 @@
-# Slime specification — 05 · Interop, budgets and live development
+# Slime Specification — 05 · Interop, Engine Cartridges, Budgets, and CLI (v0.4)
 
-For v0.3, see [v0.2 compatibility & migration](../v0.3-compat.md), [native C views](../v0.3-native-slice-abi.md), [generic ABI restrictions](../v0.3-generics.md), [WebAssembly allocation](../v0.3-wasm-memory.md) and the [release size ledger](../v0.3-release-size.md).
-
-Slime is built to ship real, tiny binaries directly to end users **and** drop cleanly into existing TypeScript/Web, Rust, C/C++, or game-engine codebases with zero friction.
+Slime compiles one locked `.slime` package into sub-megabyte standalone apps and zero-glue multi-host **Engine Cartridges** with deterministic byte attribution.
 
 ---
 
-## 1. Size Targets & Sub-Megabyte Guarantees
+## 1. Size Targets & Reproducibility
 
 | Artifact Class | Decimal Target | Notes |
 | :--- | :--- | :--- |
-| Stripped WASM compute kernel | **< 15,000 B** raw | Freestanding `wasm32-unknown-unknown`, zero libc |
-| Drop-in TypeScript + WASM library | **< 50,000 B** gzipped | `.wasm` + generated `.d.ts` + zero-dependency loader |
-| Standalone native or WebGPU/WASM app | **< 1,000,000 B** raw | Complete executable/HTML excluding user-supplied media assets *(strictly decimal, distinct from 1,024 KiB = 1,048,576 B)* |
+| Core compute/parser/DSP `.wasm` cartridge | **`< 35,000 B`** raw | Freestanding `wasm32-unknown-unknown`, zero libc |
+| Drop-in TypeScript + WASM library | **`< 50,000 B`** gzipped | `.wasm` + `.d.ts` + zero-dep `.mjs` loader |
+| Standalone native or WebGPU/WASM app | **`< 1,000,000 B`** raw | Strictly decimal (`1 MB = 1,000,000 B`, distinct from `1,024 KiB`) |
 
-How Slime enforces these sizes structurally:
-1. **Whole-program MIR reachability shaking:** Unreachable functions, unused capabilities, unused stdlib routines, and unused history/replay code are dropped before LLVM codegen.
-2. **Freestanding `wasm32-unknown-unknown`:** Compiled via LLVM + `wasm-ld` (LLVM 18 on Linux x86-64; LLVM 23 on macOS arm64) with `-nostdlib`, compact slab/bump allocator, zero libc, zero runtime reflection, and optional `wasm-opt -Oz` where installed.
-3. **Static effect specialization:** No capability vtables or mock providers survive into release builds.
-4. **Numeric trap codes in release:** Instead of bundling string-formatting panic machinery, release builds trap with compact numeric codes (`0..=17`; see [02-memory-and-tables.md](02-memory-and-tables.md#6-standardized-runtime-trap-codes)).
-5. **Opt-in history (`BuildProfile::Release`):** Programs without `@world`/`Run`/`Tape` omit the recorder, snapshot engine, and inspector entirely; `--release` rejects reachable dev-only `Replay.*` calls.
+Key mechanisms: whole-program MIR reachability shaking (removing unused functions, capabilities, stdlib, `forall`, `std.verify`, and `@world`/`Tape` code), freestanding LLVM `wasm-ld` + bundled musl math bitcode (bit-identical SHA-256 `.wasm` across Linux x86-64 and macOS ARM64 with `--release --locked --offline`), static effect monomorphization, numeric trap codes (`0..=17`), and `--release` rejection of dev-only `Replay.*` calls (`E_RELEASE_DEV_CAP`).
 
 ---
 
-## 2. Hard Budgets (`@budget`) & Inspection (`slime size`)
-
-Performance and binary-size limits are declared directly in source and verified by the compiler/CI:
+## 2. Budgets (`@budget`) & Glass-Box Inspection
 
 ```slime
 @!budget(binary_kb <= 512)
 @!budget(gzip_kb <= 48)
 
-@budget(frame_ms <= 8.0)
-@render
-fn draw(world: World) needs { Gpu } { ... }
-```
-
-- **`@!budget(binary_kb <= N)`** / **`@!budget(gzip_kb <= N)`**: Module-level build gates enforced in KiB (1,024-byte units); CLI `--budget-bytes N` / `--gzip-budget-bytes N` enforce strict decimal byte ceilings (e.g., `1000000`).
-- **`@budget(frame_ms <= N)`**: Frame-budget annotation for target workloads and devices (device timing verification remains open on physical GPUs).
-- **`slime size [--ledger] [--why --source FILE --target native|web] [--diff OLD]`**: Prints raw decimal bytes first (plus explicit `KiB`), per-section and per-function breakdowns, machine-readable byte attribution ledgers (`application`, `release_runtime`, `host_glue`, `private_dependency`, `asset`, `container_overhead`, `unassigned`; `0eff38d`), and before/after build diffs.
-- **`slime inspect layout <file|pkg> --type NAME --target native|web`**: Reports CPU/ABI offsets, padding, SoA column strides, and GPU `std140`/`std430` layout conversions.
-- **`slime inspect draw`**: Reports which SoA table fields a draw reads, pruned columns, logical upload bytes, and Naga shader sizes.
-
----
-
-## 3. Drop-In Interop (TypeScript/WASM & C ABI)
-
-Functions intended for external hosts use `@export` (optionally overriding the exported symbol with `@export("symbol_name")`):
-
-```slime
-@export
+@export("step_body")
+@no_alloc
 pub fn step_body(pos: vec2, vel: vec2, dt: f32) -> vec2 {
     pos + vel * dt
 }
+```
 
+- `@!budget(binary_kb <= N)` / `@!budget(gzip_kb <= N)` enforce KiB limits; `--budget-bytes N` / `--gzip-budget-bytes N` enforce strict decimal bytes.
+- `slime size <bin> [--ledger] [--why --source FILE --target native|web] [--diff OLD]` reports raw/gzip bytes and 7-category attribution (`application`, `release_runtime`, `host_glue`, `private_dependency`, `asset`, `container_overhead`, `unassigned`, targeting `0 B` unassigned across WASM, ELF, Mach-O, and COFF).
+- `slime inspect layout <file|pkg> --type NAME [--target native|web]` reports CPU/ABI/SoA/`std140`/`std430` offsets.
+- `slime explain codegen <file|pkg> --fn NAME [--target native|web|gpu]` maps source lines → MIR blocks → surviving traps, allocations, SIMD vector width, emitted symbol bytes, and Naga shader bindings/pruned columns (surfaced live via `slime-lsp` code lenses).
+
+---
+
+## 3. Universal Engine Cartridges (`--lib --target <T>`)
+
+Export ABI-safe functions with `@export` or `@export("symbol_name")` (`E0611` rejects non-ABI types):
+
+```slime
 @export("slime_physics_step")
+@no_alloc
 pub fn step_batch(mut pos: [vec2], vel: [vec2], dt: f32) {
     let n = min(pos.len(), vel.len())
-    for i in 0..n {
+    for i in 0usize..n {
         pos[i] = pos[i] + vel[i] * dt
     }
 }
 ```
 
-### 3.1 TypeScript + WebAssembly (`slime build --lib --target web`)
-Emits standalone artifacts with zero npm runtime dependencies:
-1. `<pkg>.wasm` — stripped freestanding WebAssembly binary (plus adjacent `<pkg>.wasm.sym` sidecar for attribution, never loaded at runtime).
-2. `<pkg>.d.ts` / `<pkg>.d.mts` — exact typed TypeScript declarations for exported functions, structs, enums, `Result` error unions, and slice views.
-3. `<pkg>.mjs` — tiny wrapper importing the emitted content-hashed `slime_host.<sha256>.mjs` runtime (`SlimeTrapError` extends `WebAssembly.RuntimeError`; `Result<T, E>` / `Option<T>` use `u32` tags at offset `0` with `Ok=0`/`Err=1` and payload at offset `8`). Always rebuild `.wasm`, `.mjs`, and `.d.ts` together.
+| Target (`--lib --target`) | Emitted Bundle |
+| :--- | :--- |
+| **`web`** | Stripped `.wasm` + `.wasm.sym` + `.d.ts`/`.d.mts` + zero-dep `.mjs` loader (auto-refreshes views on `memory.grow`) + `.wgsl` + `BindingManifest` (`--simd128\|--no-simd128`, `--bundle-html`) |
+| **`web-worklet`** | Freestanding `wasm32` (`+simd128`) + zero-alloc `AudioWorkletProcessor` ES module + `SharedArrayBuffer` SPSC command ring (rejects non-`@no_alloc` entries) |
+| **`clap`** | Single-file **CLAP 1.2** `.clap` DSP plugin bundle mapping `@params` to sample-accurate automation, state save/load, and optional `slime.hotswap` |
+| **`c`** | Static `.a` + C11/C++17 `.h` with `_Static_assert` layout checks and `slime_free_*` ownership helpers |
+| **`swift`** | `.xcframework` (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`) + `module.modulemap` + safe `.swift` wrapper (inline C-backed structs, `throws` on `Result`, Metal slot-safe pipeline descriptors) + `.msl` |
+| **`rust`** | Static `.a` + safe Rust wrapper crate (`Cargo.toml`, `build.rs`, `src/lib.rs`) usable from `#![forbid(unsafe_code)]` callers |
+| **`windows-x86_64-msvc`** | COFF `.obj`/`.lib` + `.h` + DXC-validated `.hlsl` |
 
-### 3.2 C ABI (`slime build --lib --target c`)
-Emits a static/shared native library plus a clean `<pkg>.h` header:
-- Explicit ownership rules (`slime_free_*` generated for owned returned allocations).
-- `Result<T, E>` lowers to a tagged status struct (matching `slime_trap_code` conventions in `runtime/slime-rt-c/slime_rt.h`).
-- Payload enums expose `Enum_Variant` integer constants and an `int32_t tag` field. The header does not invent an `EnumTag` typedef, leaving that valid user type name available. C clients that used the earlier generated typedef can read or write the tag as `int32_t`.
-- Slices lower to `(const T* ptr, size_t len)` / `(T* ptr, size_t len)`.
-- All `@export` signatures must use ABI-stable types (scalars, math vectors/matrices, `@copy` `repr(C)` structs, slices, `Result<T, E>`, `Option<T>`, and opaque handles).
+ABI notes:
+- `Result<T, E>` / `Option<T>` in WASM use `u32` tag at offset `0` (`Ok=0`, `Err=1`) and payload at offset `8`.
+- In C headers, payload enums expose `Enum_Variant` integer constants and `int32_t tag`. Slices lower to `(const T* ptr, size_t len)` / `(T* ptr, size_t len)`.
+- Multi-target `slime.lock` files (`targets = ["native", "web"]`) lock one source package revision across all web and native cartridge targets.
 
-### 3.3 Foreign Imports (`extern "c"`)
-Slime code itself has **no `unsafe` blocks**. Audited native/host functions enter through `extern "c"` declarations inside host adapter modules:
-
-```slime
-@no_alloc
-extern "c" fn slime_host_sinf(x: f32) -> f32
-```
-
-Rules:
-- `extern "c"` declarations cannot enter `@gpu` shaders.
-- Calling an `extern "c"` function from `@no_alloc` requires explicit `@no_alloc` attestation on the declaration.
-- Calling raw `extern "c"` code inside a pure `@step` is disallowed unless wrapped in a `capability` provider (so replay stays deterministic and auditable).
+### Foreign Imports (`extern "c"`)
+Slime source has no `unsafe` blocks. Audited host adapters declare `@no_alloc extern "c" fn name(...)`: disallowed inside `@gpu`, requires `@no_alloc` attestation when called from `@no_alloc`, and must sit behind a `capability` provider when used from `@step`.
 
 ---
 
-## 4. Replay-Native Live Development (`slime dev`)
+## 4. Target-CPU Tuning, SROA & Incremental Hot-Swap
 
-Instead of Mun-style GC heap rewriting or positional field-rename heuristics, `slime dev` exploits flat zero-GC memory and explicit `needs` capabilities:
-
-1. **Automatic `.tape` recording & ring-buffer snapshots:**
-   - Captures the tiny stream of typed inputs/events per tick and periodic canonical world snapshots.
-   - Explicit history budget evicts optional write traces before checkpoints and never silently discards pinned regression tests.
-2. **Three editing modes (always shown explicitly):**
-   - **Continue (body-only or `@gpu` shader edit):** `slime-db` + `slime-cranelift` recompile only the modified function (`<20 ms` target), or `slime-gpu` rebuilds only the shader pipeline, committing atomically at a tick boundary with no active old frames. Visual edits re-render the current frozen state without rerunning physics.
-   - **Branch (behavior edit while scrubbed to tick `t`):** Forks from `state[t]` (`inputs[t]` onward), preserving the original history prefix so you can compare old vs. new outcomes side-by-side (`diff`) before accepting.
-   - **Replay (schema / initial-state / input edit):**
-     - Strict deterministic upgrades (adding a field with an explicit `= default_expr`, removing a field, or reordering fields with identical names/types) transform flat SoA columns with zero guessing and validate all `where` invariants.
-     - Field renames, type changes, or initial-state changes **never** use positional/type heuristics and **never** silently zero-fill fields. Instead, Slime fast-replays the recorded `.tape` through the real constructor headlessly and resumes at the same tick with 100% valid invariants.
-3. **Failure isolation:** A compile error, failed refinement check, invalid shader, trap during preview, or failed migration leaves the last working build, state, rendered output, and pending effects completely untouched.
-
-### 4.1 `.tape` Artifact Policy
-- Portable `.tape` headers record: format version, world/input/params schema hashes, execution profile (`Local`/`Portable`/`Presentation`), tick rate, seed, code/asset identities, events (0-based tick + sequence + typed payload), recorded effect responses (matched by request ID + normalized args), branch ancestry, and optional assertions.
-- Imported `.tape` files are treated as **untrusted data** with explicit size/work limits—they **never** automatically execute embedded code.
-- Local acceleration caches (checkpoints, write traces, rendered frames) live separately from portable `.tape` fixtures.
+- `--target-cpu <generic|x86-64-v3|apple-m1|native>` tunes native LLVM codegen (recorded in build manifests); `--simd128` / `--no-simd128` controls WebAssembly SIMD.
+- Local non-exported `Result`/`Option`/small enums undergo register-pair scalar replacement (SROA) while keeping ABI representations exact at `@export` boundaries.
+- Canonical `0..slice.len()` induction variables drive LLVM `ScalarEvolution` bounds-check elision without weakening entry-path traps.
+- `slime dev` provides three explicit modes: **Continue** (Cranelift/Naga live swap, last good build retained on error), **Branch** (fork from tick `t`), and **Replay** (strict schema upgrades for defaulted adds/removals/reorders; fast `.tape` replay for renames/type edits, never positional heuristics).
+- **Verified JIT (`--jit-verify`):** `slime test --backend jit --jit-verify` and `slime run --backend jit --jit-verify` (or `SLIME_JIT_VERIFY=1`) enable Cranelift shadow-bounds, alignment, init, and active-epoch checks inside emitted machine pages.
 
 ---
 
-## 5. CLI Command Surface (v0.3.0-dev.2 Shipped)
+## 5. Frozen v0.4 CLI Surface
 
 ```text
-slime vendor <package> --into <client>               Install a pinned source package offline
-slime new <name> [--template app|game|lib]           Scaffold a new Slime project
+slime vendor <pkg> --into <client>                 Install pinned package offline
+slime new <name> [--template app|game|lib]         Scaffold project
+slime map [--sig] [--path DIR] [glob] [--json]     List packages, items, and signatures
+slime explain <E0xxx|E_*|topic|--list> [--json]    Offline error & topic guide
+slime explain codegen <file|pkg> --fn NAME         MIR, traps, allocs, SIMD, bytes, GPU
+              [--target native|web|gpu] [--opt speed|size|none]
+              [--target-cpu ...] [--simd128|--no-simd128] [--json]
 slime check <file|pkg> [--locked] [--offline] [--json]
-                                                     Parse, resolve, and type-check source or package
+slime upgrade-diff <path> [--baseline OLD.wasm] [--json]
 slime upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
-                                                     Check package changes and consumers (exit 3 on breakage)
-slime fmt <file> [--check]                           Format source (or verify formatting)
-slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--json]
-                                                     Compile and execute a Slime function
-slime test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
-                                                     Run all `test "name" { ... }` blocks in VM
-slime build <file|pkg> [--target native|web|c] [--lib] [--window] [--release|--dev] [--debug]
-                 [--opt size|speed] [--simd128 (web)] [--host-allocator (web)]
-                 [--locked] [--offline] [--emit-iface] [--out DIR] [--emit-llvm]
-                 [--emit-shaders] [--bundle-html] [--budget-bytes N]
-                 [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                     Build native/X11, WebAssembly, shader, or C-ABI output
-slime size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
-              [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                     Inspect decimal bytes, ledger, or build diff
-slime size <binary> --why [--source FILE] [--target native|web] [--json]
-                                                     7-category attribution report (incl. container_overhead)
+slime fmt <file> [--check]
+slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
+slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify]
+           [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]
+slime build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc]
+            [--lib] [--window] [--release|--dev] [--debug] [--opt size|speed]
+            [--target-cpu generic|x86-64-v3|apple-m1|native]
+            [--simd128|--no-simd128] [--host-allocator] [--locked] [--offline]
+            [--emit-iface] [--out DIR] [--emit-llvm] [--emit-shaders] [--bundle-html]
+            [--budget-bytes N] [--gzip-budget-bytes N] [--json]
+slime size <bin> [--ledger] [--diff OLD] [--why --source FILE --target native|web] [--json]
 slime inspect layout <file|pkg> --type NAME [--target native|web] [--json]
-                                                     Inspect CPU/ABI/SoA/GPU struct or enum layout
-slime inspect draw <file> [--json]                   Inspect SoA draw bindings & Naga shaders
-slime query <file|pkg> explain-allocation [--fn NAME] [--offset N] [--json]
-                                                     Explain shortest allocation path for @no_alloc
-slime query <file> <kind> [--offset N] [--json]      Incremental DB query for IDE/agent tooling
+slime inspect draw <file> [--json]
+slime query <file|pkg> <kind|explain-allocation> [--fn NAME] [--offset N] [--json]
 slime dev <file> [--fn F] [--once|--watch] [--max-reloads N] [--json]
-                                                     Live Cranelift hot-swap + Naga shader reload
-slime replay <file> --tape T [--tick N] [--init F] [--step F] [--params F] [--json]
-                                                     Replay a recorded `.tape` and inspect tick N
-slime branch <orig> --tape T --after N --candidate C [--observe F] [--json]
-                                                     Branch from tick N onto edited code & trace diff
-slime compare <orig> <edited> --tape T [--after N] [--observe F] [--json]
-                                                     Diff baseline vs edited outcome over a `.tape`
-slime keep <orig> --tape T --candidate C --after N --out OUT.slime [--observe F]
-                                                     Emit a runnable `.slime` regression test
-slime lsp                                            Run Slime LSP 3.17 server over stdio
+slime replay|branch|compare|keep ...               .tape replay/diff & regression export
+slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
+slime lsp                                          LSP 3.17 server with code lenses
 ```
-
-*(Note: `slime bench` remains planned; benchmarks run via `node bench/run_benchmarks.mjs`.)*

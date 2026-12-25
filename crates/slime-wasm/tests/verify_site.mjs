@@ -197,6 +197,39 @@ try {
   }`);
   await waitFor(cdp, `document.getElementById("panel-tests")?.textContent?.includes("3 passed, 0 failed")`, 10000, "order_policy tests");
 
+  // Check v0.4 interactive examples (columns<T>, @linear E_LINEAR_UNCONSUMED toggle, @workgroup_var compute shader, forall tests)
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "columns_v04";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === "31"`, 10000, "columns_v04 result 31");
+
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "linear_v04";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK") && document.querySelector(".value-display")?.textContent === "42"`, 10000, "linear_v04 result 42");
+  await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.includes("E_LINEAR_UNCONSUMED")`, 5000, "E_LINEAR_UNCONSUMED status");
+  await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 5000, "linear_v04 fixed");
+
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "gpu_compute_v04";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("panel-shaders")?.textContent?.includes("workgroupBarrier()")`, 10000, "gpu_compute_v04 WGSL barrier");
+
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "forall_v04";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("panel-tests")?.textContent?.includes("2 passed, 0 failed") && document.getElementById("panel-tests")?.textContent?.includes("64 cases")`, 10000, "forall_v04 64-case tests");
+
   // Check Synth DSP waveform visualization
   await evalJs(cdp, `{
     const s = document.getElementById("example-select");

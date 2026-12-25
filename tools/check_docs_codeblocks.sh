@@ -40,24 +40,10 @@ slime_bin = sys.argv[2]
 files = [os.path.join(root, "skills/slime/SKILL.md")]
 files.extend(sorted(glob.glob(os.path.join(root, "docs/spec/*.md"))))
 
-# Explicit audited allowlist for pre-existing unannotated partial fragments in docs/spec/*.md.
-# Entries are (relative_path, first_non_empty_line).
-# If an allowlisted fragment begins passing `slime check`, this script fails loudly so the
-# entry is removed and the block stays permanently verified.
-LEGACY_SPEC_FRAGMENTS = {
-    ("docs/spec/01-grammar-and-types.md", "let result = items"),
-    ("docs/spec/02-memory-and-tables.md", "@no_alloc"),
-    ("docs/spec/02-memory-and-tables.md", "for _, mut b in bullets {"),
-    ("docs/spec/03-gpu-and-shaders.md", "Gpu.draw_instanced(particle_vert, particle_frag, world.particles, world.camera)"),
-    ("docs/spec/04-capabilities-and-worlds.md", "fn read_controls() -> Controls needs { Input } {"),
-    ("docs/spec/04-capabilities-and-worlds.md", 'test "particles expire deterministically" {'),
-    ("docs/spec/05-interop-and-budgets.md", "@!budget(binary_kb <= 512)"),
-}
-
-# Exact count guard for duplicate first lines (docs/spec/02-memory-and-tables.md has two `@no_alloc` fragments).
-LEGACY_SPEC_FIRST_LINE_COUNTS = {
-    ("docs/spec/02-memory-and-tables.md", "@no_alloc"): 2,
-}
+# All code blocks in skills/slime/SKILL.md and docs/spec/*.md are verified directly;
+# zero legacy unannotated fragments remain.
+LEGACY_SPEC_FRAGMENTS = set()
+LEGACY_SPEC_FIRST_LINE_COUNTS = {}
 
 FENCE_RE = re.compile(r"^[ \t]*```(slime[^\n]*)\n(.*?)^[ \t]*```[ \t]*$", re.M | re.S)
 

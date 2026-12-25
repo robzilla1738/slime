@@ -7,5 +7,5 @@ targets = ["native", "web"]
 name = "slime_studio_core"
 version = "0.4.0"
 source = "path:slime_studio_core"
-sha256 = "f1f47ca218bedef1a297e9f0043cc5c7690138612cc4b43ea730932927044de7"
+sha256 = "b4aa26da9ae377731402dfce8484c9836751507c969dbef0b2ed86ca8cb32ddd"
 dependencies = []

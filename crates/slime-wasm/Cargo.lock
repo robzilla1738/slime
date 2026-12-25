@@ -240,6 +240,14 @@ name = "slime-mir"
 version = "0.3.0-dev.2"
 
 [[package]]
+name = "slime-replay"
+version = "0.3.0-dev.2"
+dependencies = [
+ "slime-mir",
+ "slime-vm",
+]
+
+[[package]]
 name = "slime-stdlib"
 version = "0.3.0-dev.2"
 
@@ -269,6 +277,7 @@ dependencies = [
  "slime-interop",
  "slime-lower",
  "slime-mir",
+ "slime-replay",
  "slime-stdlib",
  "slime-syntax",
  "slime-vm",

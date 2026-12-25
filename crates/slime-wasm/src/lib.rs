@@ -121,4 +121,28 @@ test "doubles cleanly" {
         assert!(ok, "wasm inspect failed: {info}");
         assert!(info.contains("\"raw_bytes\":8"), "got {info}");
     }
+
+    #[test]
+    fn runs_forall_property_tests_pass_and_fail_with_replay_token() {
+        let pass_src = r#"
+test "wrapping add commutes" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
+}
+"#;
+        let (ok, res) = run_tests_json(&req(pass_src));
+        assert!(ok, "forall pass failed: {res}");
+        assert!(res.contains("\"forall\":true"), "got {res}");
+        assert!(res.contains("\"cases\":64"), "got {res}");
+        assert!(res.contains("\"replay_token\":null"), "got {res}");
+
+        let fail_src = r#"
+test "always fails on large u32" (forall x: u32) {
+    assert x < 10u32
+}
+"#;
+        let (ok, fres) = run_tests_json(&req(fail_src));
+        assert!(!ok, "forall fail unexpectedly passed: {fres}");
+        assert!(fres.contains("\"forall\":true"), "got {fres}");
+        assert!(fres.contains("slime-replay-v1:"), "missing replay token in {fres}");
+    }
 }

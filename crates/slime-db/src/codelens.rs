@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use slime_diagnostics::{FileId, Span};
 use slime_lower::summarize_gpu_entries;
-use slime_mir::{Rvalue, Statement, Terminator};
+use slime_mir::{BinOp, CastKind, Operand, Place, Projection, Rvalue, Statement, Terminator, UnOp};
 
 use crate::db::SlimeDb;
 
@@ -31,6 +31,49 @@ pub struct CodeLensInfo {
     pub pruned_columns: usize,
 }
 
+fn place_has_index(place: &Place) -> bool {
+    place
+        .projections
+        .iter()
+        .any(|p| matches!(p, Projection::Index(_)))
+}
+
+fn operand_has_index(op: &Operand) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_has_index(p),
+        Operand::Const(_) | Operand::FuncRef(_) => false,
+    }
+}
+
+fn binop_can_trap(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::CheckedAdd
+            | BinOp::CheckedSub
+            | BinOp::CheckedMul
+            | BinOp::CheckedDiv
+            | BinOp::CheckedRem
+            | BinOp::Shl
+            | BinOp::Shr
+    )
+}
+
+fn cast_can_trap(kind: CastKind) -> bool {
+    matches!(
+        kind,
+        CastKind::I64ToI32Checked
+            | CastKind::U64ToU32Checked
+            | CastKind::I64ToU64Checked
+            | CastKind::U64ToI64Checked
+            | CastKind::I32ToU32Checked
+            | CastKind::U32ToI32Checked
+            | CastKind::F32ToI32Checked
+            | CastKind::F32ToU32Checked
+            | CastKind::F64ToU32Checked
+            | CastKind::F64ToI64Checked
+    )
+}
+
 fn count_mir_traps_allocs(func: &slime_mir::Function) -> (usize, usize) {
     let mut traps = 0usize;
     let mut allocs = 0usize;
@@ -45,27 +88,103 @@ fn count_mir_traps_allocs(func: &slime_mir::Function) -> (usize, usize) {
                 | Statement::ColumnsSetAt { .. }
                 | Statement::ColumnsRemove { .. }
                 | Statement::ColumnsSwapRemove { .. } => traps += 1,
-                Statement::Assign { rvalue, .. } => match rvalue {
-                    Rvalue::Subslice { .. }
-                    | Rvalue::TableGet { .. }
-                    | Rvalue::TableGetMut { .. }
-                    | Rvalue::TableGetAt { .. }
-                    | Rvalue::ColumnsGetAt { .. } => traps += 1,
-                    Rvalue::TableNew { .. }
-                    | Rvalue::TableInsert { .. }
-                    | Rvalue::ColumnsNew { .. }
-                    | Rvalue::ColumnsIntoTable { .. }
-                    | Rvalue::Alloc { .. } => allocs += 1,
-                    _ => {}
-                },
+                Statement::Assign { place, rvalue, .. } => {
+                    if place_has_index(place) {
+                        traps += 1;
+                    }
+                    match rvalue {
+                        Rvalue::Use(op) => {
+                            if operand_has_index(op) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::UnaryOp { op, operand } => {
+                            if operand_has_index(operand) {
+                                traps += 1;
+                            }
+                            if matches!(op, UnOp::CheckedNeg) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::Cast { kind, operand } => {
+                            if operand_has_index(operand) {
+                                traps += 1;
+                            }
+                            if cast_can_trap(*kind) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::BinaryOp { op, lhs, rhs } => {
+                            if operand_has_index(lhs) || operand_has_index(rhs) {
+                                traps += 1;
+                            }
+                            if binop_can_trap(*op) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            if operands.iter().any(operand_has_index) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::Borrow { place: bp, .. } => {
+                            if place_has_index(bp) {
+                                traps += 1;
+                            }
+                        }
+                        Rvalue::Subslice {
+                            place: sp,
+                            start,
+                            end,
+                            ..
+                        } => {
+                            if place_has_index(sp)
+                                || operand_has_index(start)
+                                || operand_has_index(end)
+                            {
+                                traps += 1;
+                            }
+                            traps += 1;
+                        }
+                        Rvalue::TableGet { .. }
+                        | Rvalue::TableGetMut { .. }
+                        | Rvalue::TableGetAt { .. }
+                        | Rvalue::TableHandleAt { .. }
+                        | Rvalue::ColumnsGetAt { .. } => traps += 1,
+                        Rvalue::TableNew { .. }
+                        | Rvalue::TableInsert { .. }
+                        | Rvalue::ColumnsNew { .. }
+                        | Rvalue::ColumnsIntoTable { .. }
+                        | Rvalue::Alloc { .. } => allocs += 1,
+                        _ => {}
+                    }
+                }
                 Statement::TableReserve { .. }
                 | Statement::ColumnsReserve { .. }
                 | Statement::ColumnsPush { .. } => allocs += 1,
                 _ => {}
             }
         }
-        if matches!(bb.terminator, Terminator::Trap { .. }) {
-            traps += 1;
+        match &bb.terminator {
+            Terminator::Branch { cond, .. }
+            | Terminator::SwitchInt { discr: cond, .. }
+            | Terminator::Return { value: cond, .. } => {
+                if operand_has_index(cond) {
+                    traps += 1;
+                }
+            }
+            Terminator::Call {
+                callee, args, dst, ..
+            } => {
+                if operand_has_index(callee)
+                    || args.iter().any(operand_has_index)
+                    || dst.as_ref().is_some_and(place_has_index)
+                {
+                    traps += 1;
+                }
+            }
+            Terminator::Trap { .. } => traps += 1,
+            Terminator::Goto(_) | Terminator::Unreachable { .. } => {}
         }
     }
     (traps, allocs)
@@ -128,5 +247,39 @@ impl SlimeDb {
             });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_checked_ops_casts_and_index_projections() {
+        let mut db = SlimeDb::new();
+        let report = db.set_file(
+            "lens_traps.slime",
+            r#"
+fn trap_heavy(xs: [i64], i: usize) -> i32 {
+    let v = -xs[i]
+    let doubled = v + 1i64
+    doubled.to_i32()
+}
+
+fn wrapping_clean(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+"#,
+        );
+        let lenses = db.code_lenses(report.file);
+        let heavy = lenses.iter().find(|l| l.fn_name == "trap_heavy").expect("trap_heavy lens");
+        // Expect >= 4 traps: Projection::Index on xs[i], CheckedNeg, CheckedAdd, I64ToI32Checked.
+        assert!(heavy.traps >= 4, "expected >= 4 traps for trap_heavy, got {:?}", heavy);
+        let clean = lenses
+            .iter()
+            .find(|l| l.fn_name == "wrapping_clean")
+            .expect("wrapping_clean lens");
+        assert_eq!(clean.traps, 0, "expected 0 traps for wrapping_clean, got {:?}", clean);
+        assert_eq!(clean.allocs, 0);
     }
 }

@@ -1,6 +1,6 @@
 # Slime Studio
 
-Flagship v0.4 Engine Cartridge proof (`docs/v0.4-roadmap.md`, Ticket 14): one shared `.slime` core (`apps/slime_studio/core/`) powering three shipping targets from a single locked package revision (`slime_studio_core`, SHA-256 `f1f47ca218bedef1a297e9f0043cc5c7690138612cc4b43ea730932927044de7`).
+Flagship v0.4 Engine Cartridge proof (`docs/v0.4-roadmap.md`, Ticket 14): one shared `.slime` core (`apps/slime_studio/core/`) powering three shipping targets from a single locked package revision (`slime_studio_core`, SHA-256 `b4aa26da9ae377731402dfce8484c9836751507c969dbef0b2ed86ca8cb32ddd`).
 
 ## Architecture
 
@@ -24,17 +24,17 @@ bash apps/slime_studio/verify_all.sh
 KEEP_ARTIFACTS=1 DURATION=1800 bash apps/slime_studio/verify_all.sh
 ```
 
-## Verified Results (Apple M5 Max, `f9d2b66`)
+## Verified Results (Apple M5 Max, `6483059` + `forall` preset test)
 
 | Target | Artifact | Raw Bytes | Gzip Bytes | Budget | Unassigned |
 | :--- | :--- | ---: | ---: | :--- | ---: |
-| Web (`--target web --simd128`) | `slime_studio_core.wasm` | 31,055 B | 15,077 B | `< 240 KiB` | 0 B |
-| Web Worklet (`--target web-worklet --simd128`) | `slime_studio_core.wasm` | 36,306 B | 16,485 B | `< 240 KiB` | 0 B |
-| Face 1 (single-file HTML) | `dist/slime_studio.html` | 128,056 B | 41,541 B | `< 500,000 B` raw / `< 180,000 B` gz | — |
-| Face 2 (`--target swift`) | `libslime_studio_core.o` | 21,864 B | — | `< 250,000 B` | 0 B |
+| Web (`--target web --simd128`) | `slime_studio_core.wasm` | 31,034 B | 15,072 B | `< 240 KiB` | 0 B |
+| Web Worklet (`--target web-worklet --simd128`) | `slime_studio_core.wasm` | 34,932 B | 16,462 B | `< 240 KiB` | 0 B |
+| Face 1 (single-file HTML) | `dist/slime_studio.html` | 126,224 B | 41,373 B | `< 500,000 B` raw / `< 180,000 B` gz | — |
+| Face 2 (`--target swift`) | `libslime_studio_core.o` | 20,688 B | — | `< 250,000 B` | 0 B |
 | Face 3 (`--target clap`) | `Contents/MacOS/slime_studio_core` | 52,848 B | — | `< 250,000 B` | 0 B |
 
-- **`slime test apps/slime_studio/core`**: 5 passed, 0 failed (`171.39 ms`).
+- **`slime test apps/slime_studio/core`**: 6 passed, 0 failed (`440.29 ms`, incl. `forall` preset round-trip & clamping invariants; release `.wasm` stays bit-for-bit identical at `31,034 B`, SHA-256 `8ce2b3857eb6bce0...`).
 - **`clap-validator 0.4.1`**: `44 tests run, 35 passed, 0 failed, 0 warnings, 9 skipped`.
 - **CLAP C11 host**: `params=8`, `stateBytes=640`, state save/load bit-exact, `mallocBlocksDelta=0`.
 - **Audio THD+N (440 Hz pure sine @ 48 kHz)**: `-98.06 dB` (`fund=0.18328`), block-size `64/128/256` bit-exact.
@@ -47,7 +47,9 @@ KEEP_ARTIFACTS=1 DURATION=1800 bash apps/slime_studio/verify_all.sh
 
 ## Compiler/Interop Dogfood Findings
 
-1. **`crates/slime-pkg/src/lockfile.rs:165-171` (`E0221`)**: `slime.lock` binds a single `target = "native" | "web"`, preventing one committed lockfile from passing `--locked` for both `web`/`web-worklet` and `swift`/`clap`. `web/build_web.sh` stages a copy of `core/` and asserts the package `sha256` matches `core/slime.lock`.
-2. **`crates/slime-interop/src/swift_emit.rs:808-817`**: `makeRenderPipelineDescriptor` assigns vertex column buffers starting at `bufferIndex = 0`, colliding with Naga's MSL uniform buffer slot `constant FrameUniform& [[buffer(0)]]`. `SlimeStudioHost.swift` shifts vertex attributes to `bufferIndex = 1..6`.
-3. **`crates/slime-interop/src/swift_emit.rs:916-922`**: generated Swift `inout` wrappers copy fixed-size array struct fields (`[Voice; 8]`, `[f32; 64]`) into heap-allocated Swift `[T]` arrays via `(0..<N).map { ... }` on every call. `SlimeStudioHost.swift` calls `SlimeStudioCoreC.*` directly with C value structs in the real-time loop (zero pointer arithmetic, zero steady-state allocations).
-4. **Minor DX note**: `f32.to_bits` / `f32.from_bits` are not exposed; preset serialization uses canonical biased fixed-point `1e-4` encoding (NaN/Inf-free across all hosts).
+All three compiler/interop findings surfaced while building Slime Studio were resolved at `72290e4`:
+
+1. **Resolved (`72290e4`) — `crates/slime-pkg/src/lockfile.rs` (`E0221`):** Multi-target lockfiles (`targets = ["native", "web"]`) let one committed `core/slime.lock` pass `--locked` across `web`, `web-worklet`, `swift`, and `clap`.
+2. **Resolved (`72290e4`) — `crates/slime-interop/src/swift_emit.rs`:** `makeRenderPipelineDescriptor` reserves Metal buffer slots used by vertex-stage uniforms/storage (and Naga's slot `30`) so vertex attributes never collide with `[[buffer(0)]]`; `SlimeStudioHost.swift` uses the generated descriptor directly.
+3. **Resolved (`72290e4`) — `crates/slime-interop/src/swift_emit.rs`:** Inline C-backed Swift structs wrap the C value struct directly with zero heap allocations on `inout` real-time calls.
+4. **Minor DX note:** `f32.to_bits` is available; `f32.from_bits` is not exposed, so preset serialization uses canonical biased fixed-point `1e-4` encoding (NaN/Inf-free across all hosts).

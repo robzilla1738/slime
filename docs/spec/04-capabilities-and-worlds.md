@@ -1,157 +1,104 @@
-# Slime specification — 04 · Capabilities, worlds and programmable history
+# Slime Specification — 04 · Capabilities, Verification, and Worlds (v0.4)
 
-An edit can change an implicit `Replay` requirement without changing the
-source signature. The [incremental checker and MIR reuse rules](../v0.3-incremental.md)
-explain when callers must be checked against the new contract.
-
-Slime keeps side effects explicit through statically specialized capabilities (`needs` / `provide`) and provides **opt-in programmable history** (`@world`, `@step`, `@render`, `@params`, `Tape<I>`, `Run<W, I>`) with **zero release-build overhead** for programs that do not use it.
+Slime keeps side effects explicit through statically specialized capabilities (`needs` / `provide`), bakes seeded property shrinking (`forall`) and bounded model checking (`std.verify`) into `slime test`, and retains opt-in programmable history (`@world`, `Tape<I>`, `Run<W, I>`) with **zero bytes** linked into `--release` builds that omit them.
 
 ---
 
 ## 1. Explicit Capabilities (`needs` / `provide`)
 
-Ordinary Slime functions have no ambient access to the clock, filesystem, network, GPU, audio hardware, input devices, or OS randomness. Any function performing external I/O declares its required capabilities in its signature:
-
-```slime
-fn read_controls() -> Controls needs { Input } {
-    Controls { braking: Input.held(.Space) }
-}
-```
-
-### 1.1 Standard Capabilities (v0.1)
+Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `needs { ... }` and bind concrete providers at composition boundaries via `provide { ... } { ... }`:
 
 | Capability | Purpose | Typical Headless/Test Provider |
 | :--- | :--- | :--- |
-| `Gpu` | Pipelines, buffer uploads, draw/compute dispatch | `Gpu.Null` (no-op) or `Gpu.Headless` (offscreen capture) |
-| `Window` | Surface size, DPI scale, quit events | `Window.Virtual(width, height)` |
-| `Input` | Keyboard, mouse, gamepad, touch state | `Input.Scripted([(tick, event), ...])` |
-| `Audio` | Real-time audio device output | `Audio.Capture` (offline buffer recording) |
-| `Clock` | Monotonic frame/wall clock deltas | `Clock.Fixed(dt: 1.0 / 60.0)` |
-| `Fs` | Explicit scoped file I/O | `Fs.Memory(files)` |
-| `Net` | Explicit sockets/HTTP | `Net.Mock(responses)` |
+| `Gpu` | Pipelines, uploads, draw/compute dispatch | `Gpu.Null` / `Gpu.Headless` |
+| `Window` | Surface size, DPI, quit events | `Window.Virtual(w, h)` |
+| `Input` | Keyboard, mouse, gamepad, touch | `Input.Scripted([(tick, ev), ...])` |
+| `Audio` | Real-time audio output | `Audio.Capture` |
+| `Clock` | Monotonic frame/wall deltas | `Clock.Fixed(dt: 1.0 / 60.0)` |
+| `Fs` / `Net` | Scoped file I/O / sockets | `Fs.Memory` / `Net.Mock` |
 | `Random` | Seeded or OS entropy | `Random.Seeded(seed: u64)` |
 
-Custom capabilities are declared with `capability`:
-
 ```slime
-capability Storage {
-    fn load(key: str) -> Result<Vec<u8>, StorageError>
-    fn save(key: str, data: [u8]) -> Result<(), StorageError>
+@copy
+struct Controls { braking: bool }
+
+enum Key { Space }
+
+fn read_controls() -> Controls needs { Input } {
+    Controls { braking: Input.held(Key.Space) }
 }
 ```
 
-### 1.2 Static Specialization (`provide`)
-Composition boundaries bind concrete providers using `provide { ... } { ... }`:
+Capability calls are statically monomorphized—no vtables or mock code survive into release builds. Errors still flow through `Result<T, E>` (no `fails` keyword).
 
-```slime
-test "particles expire deterministically" {
-    provide {
-        Clock.Fixed(dt: 1.0 / 60.0),
-        Input.Scripted([(0, .Space)]),
-        Gpu.Null,
-    } {
-        let mut world = World.new()
-        for _ in 0..120 {
-            tick(mut world)
-        }
-        assert world.particles.len() == 0
-    }
+---
+
+## 2. Seeded `forall` Property Tests & `std.verify`
+
+### 2.1 `forall` Property Tests
+Any module can declare property tests directly alongside unit tests:
+- `test "name" (forall x: T, y: U) { ... }`
+- Legal parameter types (`E0332` otherwise): `bool`, integers, `f32`/`f64`, `String`, `Vec<T>`, `[T; N]`, and non-linear structs/enums.
+- `slime-vm` runs deterministic seeds (`0..64` default, `--fuzz-cases N`, `--seed S`), tracks MIR branch edges to prioritize novel paths, and shrinks failing counterexamples structurally within `< 500 ms` budget.
+- Failures emit a self-contained `slime-replay-v1:<base64url>` token. **`slime keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]`** materializes a standalone zero-dependency regression `test "..."`.
+- `--release` shakes out all `test` and `forall` items for byte-for-byte identical release artifacts.
+
+```slime,run
+test "wrapping add commutes" (forall a: i32, b: i32) {
+    assert a.wrapping_add(b) == b.wrapping_add(a)
 }
 ```
 
-Compile-time guarantees:
-- **Zero runtime overhead:** Capability calls are statically monomorphized against the active `provide` set. No vtables or mock code survive into release builds.
-- **No hidden ambient errors:** Error-returning capability calls return `Result<T, E>` (single error channel; no `fails` keyword).
-- **Speculative safety in previews:** In `slime dev` preview branches, external write capabilities are intercepted and logged as *proposed effects* rather than executed against live disks or networks.
+### 2.2 Bounded Model Checker (`std.verify`)
+`std.verify` runs purely in `slime-vm` over `u64`-packed states with zero reflection or release-binary cost:
+- `explore(initial, cfg, step, check) -> ExploreResult`: BFS with shortest-counterexample trace reconstruction.
+- `explore_dfs(initial, cfg, step, check) -> ExploreResult`: DFS tracking minimum discovery depth per state.
+- `invariant(initial, cfg, step, pred) -> ExploreResult`: BFS state-invariant verifier.
+- `invariant_transition(initial, cfg, step, transition_ok) -> ExploreResult`: verifies `(state, action, next)` transitions including self-loops and revisits.
+- `linearizable(initial_ref, ops, max_states, ref_step) -> LinearizeResult`: memoized Wing-Gong linearization checker for bounded concurrent histories (`ops.len() <= 64`). Check `truncated` to distinguish budget exhaustion from a proven counterexample.
+
+`std/verify.slime` is embedded in `slime-wasm`'s virtual filesystem (`use std.verify.{...}`); standalone CLI builds include `std/verify.slime` directly in the package:
+
+```text
+let cfg = ExploreConfig { action_count: 1u32, max_depth: 8u32, max_states: 32u32 }
+assert invariant(0u64, cfg, next_state, bounded).status == SearchStatus.Exhausted
+```
 
 ---
 
-## 2. Opt-In Worlds (`@world`, `@step`, `@render`, `@params`)
+## 3. Opt-In Worlds & 0-Based Replay (`@world`, `Tape<I>`, `Run<W, I>`)
 
-Plain math libraries, CLI tools, audio synthesizers, and physics kernels **never** need `@world`. Programs that opt into deterministic simulation, live time-scrubbing, or rollback annotate their state boundary explicitly:
+Plain libraries and DSP kernels never require `@world`. Programs opting into rewind/branch/diff annotate:
+- **`@world struct W`**: closed, pointer-free serializable state graph (`E0402` / `E_WORLD_INVALID` if it contains raw pointers, live OS/GPU handles, views, or closures).
+- **`@params struct P`**: typed tunable parameters swapped cleanly without arbitrary symbol patching.
+- **`@step fn advance(mut w: W, input: I [, params: P])`**: pure logical step (rejects `Gpu`/`Window`/`Fs`/`Net`, `E0315`).
+- **`@render fn draw(w: W [, alpha: f32]) needs { Gpu }`**: read-only presentation.
 
-- **`@world struct W { ... }`**: Declares a closed, pointer-free, canonically serializable state graph.
-  - Allowed: primitives, math types, `@copy` structs/enums, owned `String`/`Vec`/`Map`/`Set`/`table<T>`/`Id<T>` containing valid world types.
-  - Rejected (at the exact offending field path): raw pointers, live OS/file/socket handles, GPU device buffers, borrowed views, closures, and opaque foreign objects. Asset references use stable typed keys (e.g., `AssetId`).
-- **`@params struct P { ... }`**: Declares explicit, typed, tunable simulation parameters (gravity, friction, braking multiplier, gain). **Replaces arbitrary symbol patching:** experiments and live tuning can only swap typed `@params` values—never rewrite arbitrary variables or memory.
-- **`@step fn advance(mut world: W, input: I)`** (or **`(mut world: W, input: I, params: P)`**): Pure logical transition function (no `Gpu`/`Window`/`Fs`/`Net` capabilities). Advances state by one logical tick.
-- **`@render fn draw(world: W)`** (or **`(world: W, alpha: f32)`**): Reads completed state with `needs { Gpu }`. May execute zero, one, or multiple times per tick (interpolation) and is skipped automatically during headless replay unless visual capture is requested.
+**Strict 0-based tick indexing:** `run.at(0)` is the initial state before any inputs execute; `inputs[t]` (`0 <= t < N`) transitions `state[t]` → `state[t + 1]`; `run.branch(after: t)` inherits `0..=t` untouched and first executes `inputs[t]`.
 
----
+| API | Semantics |
+| :--- | :--- |
+| `Tape<I>` (`len`, `get`, `shift`) | Immutable input sequence `0..N` |
+| `simulate(init, tape, ticks:, using:, params:)` | Runs `tape` to produce `Run<W, I>` |
+| `run.at(t)` / `run.final_state()` | Reconstruct state `0..=N` |
+| `run.branch(after: t)` | Private fork (`set_params`, `set_step`, `run(count)`) |
+| `run.first(pred)` / `run.contains(pred)` | Query earliest matching tick |
+| `a.diff(b, observe)` | Earliest differing tick via shared projection |
+| `run.minimize(pred)` | Shrinks failing `Tape<I>` within step budget |
 
-## 3. Canonical 0-Based Tick Indexing
-
-**All Slime APIs, specs, tools, and tests use strict 0-based tick indexing:**
-
-- **State index `0`** (`run.at(0)`) is the **initial world state** produced by the constructor before any inputs run.
-- **`inputs: Tape<I>`** of length `N` is indexed **`0..N`**: **`inputs[t]` transitions `state[t]` → `state[t + 1]`**.
-- After running `N` steps, `Run<W, I>` contains **`N + 1` states** (`0..=N`). `run.final_state()` equals `run.at(N)`.
-- **`run.branch(after: t)`** forks a private mutable branch initialized at `state[t]`:
-  - States `0..=t` are inherited untouched from the parent run.
-  - The **first input executed** on the branch is **`inputs[t]`**, producing `state[t + 1]`.
-  - Editing code or `@params` on a branch created with `after: t` **cannot** alter states `0..=t`.
-
-Example trace (nominal flight starting at `h = 240, v = 4`, brake engaged starting at input index `12`):
-- `state[0] = (h = 240, v = 4)`
-- `inputs[0]` (`braking: false`) transitions `state[0]` → `state[1] = (h = 235, v = 5)`
-- ...
-- `state[12] = (h = 114, v = 16)`
-- `inputs[12]` (`braking: true`) transitions `state[12]` → `state[13]` (`v = 16` under `×1`, `v = 15` under `×2`, `v = 14` under `max(4, v + 1 - b*3)`).
+Canonical snapshots exclude allocator addresses and struct padding; cross-schema diffs require `observe`.
 
 ---
 
-## 4. Programmable History API (`Tape<I>`, `Run<W, I>`, `Branch<W, I, P>`)
+## 4. Determinism Profiles & Multi-Rate Real-Time Audio
 
-Recorded histories are ordinary typed values in the standard library (linked only when referenced):
+| Profile | Guarantee |
+| :--- | :--- |
+| **`Local`** | Bit-identical replay on the same pinned build, arch, and environment |
+| **`Portable`** | Bit-identical across native x86-64/ARM64 and `wasm32` (checked integer/fixed-point, canonical `Map`/`Set`, no unrecorded GPU readbacks) |
+| **`Presentation`** | Tolerance-based visual/audio comparison (`@gpu`, DSP playback) |
 
-| Type / Operation | Signature Summary | Semantics |
-| :--- | :--- | :--- |
-| `Tape<I>` | Immutable sequence of typed inputs | Indexed `0..N`; construct with `Tape.from(items)` or `Tape.generate(len, \|tick\| ...)` |
-| `tape.len()` | `-> usize` | Number of input transitions `N` |
-| `tape.get(t)` | `-> Option<I>` | Input at tick transition `t -> t + 1` |
-| `tape.shift(pred, delta)` | `-> Result<Tape<I>, TapeError>` | Shifts matching gesture events by signed offset `delta` (errors if out of bounds or reordered) |
-| `simulate(init, tape, ticks:, using:, params:)` | `-> Run<W, I>` | Executes `tape` from `init` for `ticks` transitions (default step or explicit `using:` fn) |
-| `Run<W, I>` | Initial state + `Tape<I>` + checkpoints + build/profile/schema metadata | Immutable recorded run |
-| `run.at(t)` | `-> Result<W, HistoryError>` | Reconstructs read-only state at tick `t` (`0 <= t <= N`) |
-| `run.final_state()` | `-> W` | State at final tick `N` |
-| `run.branch(after: t)` | `-> Result<Branch<W, I, P>, HistoryError>` | Forks private experiment starting at `state[t]` (next input is `inputs[t]`) |
-| `branch.set_params(p)` | `-> Result<(), HistoryError>` | Replaces typed `@params` value `P` cleanly |
-| `branch.set_step(step_fn)` | `-> Result<(), HistoryError>` | Selects an alternative `@step` implementation |
-| `branch.run(count)` | `-> Result<Run<W, I>, HistoryError>` | Advances `count` transitions from the branch point using recorded inputs (or error if unavailable) |
-| `run.first(pred)` | `-> Option<(u32, W)>` | Earliest `(tick, state)` satisfying `pred` |
-| `run.contains(pred)` | `-> bool` | Whether any tick satisfies `pred` |
-| `a.diff(b, observe)` | `-> Result<Option<DiffWitness<O>>, HistoryError>` | Compares `observe(state)` at every aligned tick `0..=min(len_a, len_b)` and returns the earliest differing tick (plus unpaired suffix length separately) |
-| `run.minimize(pred)` | `-> Result<MinimizeReport<I>, HistoryError>` | Searches for a smaller valid `Tape<I>` that still triggers the exact failure predicate within an explicit step budget |
-
-Notes:
-- Missing history, incompatible schemas, or unavailable inputs always return typed `Result<_, HistoryError>`—never silently synthesize bogus states.
-- Cross-schema comparisons require projecting both runs into a shared comparison struct via `observe`.
-- Canonical snapshots exclude allocator addresses and struct padding bytes.
-
----
-
-## 5. Determinism Profiles
-
-Every simulation and `.tape` header declares one of three explicit execution profiles:
-
-| Profile | Guarantee | Rules |
-| :--- | :--- | :--- |
-| **`Local`** | Bit-identical replay on the same pinned build, target architecture, and environment | Allows IEEE `f32`/`f64`, math intrinsics, seeded state, captured inputs |
-| **`Portable`** | Bit-identical state at every tick across **native x86-64/ARM64 and `wasm32`** | Checked integer or explicit fixed-point math, canonical insertion-ordered `Map`/`Set`, deterministic reductions, no platform-divergent libm or unrecorded GPU readbacks |
-| **`Presentation`** | Perceptual / tolerance-based comparison | Render shaders (`@gpu`), audio playback, and device-dependent effects compared against declared tolerances separately from gameplay state |
-
-Parallel simulation passes (post-v0.1 or explicit jobs) must write disjoint slices/columns and merge in canonical deterministic order against a sequential reference path.
-
----
-
-## 6. Multi-Rate Loops: Fixed Simulation, Presentation & Audio/DSP
-
-Interactive applications routinely run at three distinct rates simultaneously:
-
-1. **Logical Simulation Rate** (e.g., 60 Hz or 120 Hz): Fixed `dt`, driven by accumulator outside `@step`, recorded as 0-based ticks on `Tape<I>`.
-2. **Presentation Frame Rate** (e.g., 60 / 120 / 144 / variable Hz): Calls `@render(world, alpha)` where `alpha: f32` is in `[0.0, 1.0)` for smooth interpolation between previous and current states without mutating `@world`.
-3. **Sub-Tick & Real-Time Audio / DSP Rate** (e.g., 44.1 kHz / 48 kHz in fixed blocks of 64, 128, or 256 samples):
-   - Audio callbacks are strictly **`@no_alloc`**, panic/trap-free via checked bounds and explicit `.saturating_*` / clamping, and **never** lock a mutex held by the simulation or UI thread.
-   - Simulation ticks emit compact, `@copy` audio command structs (e.g., `NoteOn`, `SetCutoff`) into a bounded lock-free single-producer/single-consumer (SPSC) queue stamped with sample offset (`0..block_size`).
-   - Under `provide { Audio.Capture }`, the exact same `@no_alloc` DSP kernel renders deterministically offline into a sample buffer for regression tests and golden waveform checks.
-   - In `slime-cranelift`, `LiveSession::prepare_callback` returns a `session_id`-guarded `PreparedCallback` so warmed real-time audio callbacks execute across compatible epoch-pinned hot-swaps with zero Rust or Slime allocations (see [v0.3-dsp-review.md](../v0.3-dsp-review.md); sustained 10-minute × 3 CoreAudio trial remains pending on the final candidate).
+Interactive apps separate three rates:
+1. **Logical simulation** (e.g., 60/120 Hz): fixed `dt`, recorded on `Tape<I>`.
+2. **Presentation** (e.g., 60/120/144 Hz): `@render(world, alpha)` with `alpha` in `[0.0, 1.0)`.
+3. **Real-time audio/DSP** (44.1/48 kHz, blocks of 64/128/256 samples): strictly `@no_alloc`, lock-free SPSC command rings (`@copy` structs), offline reproducible under `Audio.Capture`, and epoch-pinned `PreparedCallback` live hot-swaps in `slime-cranelift`.
