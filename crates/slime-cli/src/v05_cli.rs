@@ -25,7 +25,7 @@ use slime_interop::bind::{bind_header_to_package, BindOptions};
 use slime_lower::{compile_to_gpu, BuildProfile};
 use slime_lsp::json::{parse_json, JsonValue};
 use slime_pkg::{
-    add_package, compare_upgrade, compile_package_with_sources, compute_trust_card,
+    add_package, compare_upgrade, compile_package_with_sources, compute_trust_card, parse_toml,
     resolve_package_graph, sha256, AddRequest, CompilePkgOptions, TargetKind,
 };
 use slime_replay::slimerun::{
@@ -213,6 +213,8 @@ fn scan_items_audit(
                     scan_items_audit(body, out_syms, out_caps);
                 }
             }
+            ItemKind::Trait(t) => scan_items_audit(&t.items, out_syms, out_caps),
+            ItemKind::Impl(im) => scan_items_audit(&im.items, out_syms, out_caps),
             ItemKind::Fn(f) => {
                 if let Some(needs) = &f.needs {
                     for p in &needs.capabilities {
@@ -383,7 +385,7 @@ pub(crate) fn cmd_add(
         let manifest_path = client.join("slime.toml");
         let text = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-        let updated = apply_dep_grants(&text, &res.name, caps, allow_trusted);
+        let updated = apply_dep_grants(&text, &res.name, caps, allow_trusted)?;
         fs::write(&manifest_path, updated)
             .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
     }
@@ -403,45 +405,158 @@ pub(crate) fn cmd_add(
     Ok(0)
 }
 
-fn apply_dep_grants(text: &str, dep_name: &str, caps: &[String], allow_trusted: bool) -> String {
-    let mut extras = Vec::new();
-    if !caps.is_empty() {
-        let list = caps
-            .iter()
-            .map(|c| format!("\"{}\"", json_escape(c)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        extras.push(format!("capabilities = [{list}]"));
+fn split_inline_toml_fields(inner: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' | '{' => bracket_depth += 1,
+            ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if bracket_depth == 0 => {
+                let part = inner[start..idx].trim();
+                if !part.is_empty() {
+                    fields.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
     }
-    if allow_trusted {
-        extras.push("allow_trusted = true".to_owned());
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        fields.push(tail);
     }
-    let suffix = extras.join(", ");
-    let mut in_deps = false;
+    fields
+}
+
+fn format_caps_toml(caps: &[String]) -> String {
+    let list = caps
+        .iter()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("capabilities = [{list}]")
+}
+
+fn apply_dep_grants(
+    text: &str,
+    dep_name: &str,
+    caps: &[String],
+    allow_trusted: bool,
+) -> Result<String, String> {
     let mut out = Vec::new();
+    let mut in_deps = false;
+    let mut in_dep_table = false;
+    let mut matched = false;
+    let mut wrote_caps = false;
+    let mut wrote_trusted = false;
+    let table_header = format!("[dependencies.{dep_name}]");
+    let quoted_table_header = format!("[dependencies.\"{dep_name}\"]");
+
+    let flush_table_missing =
+        |out: &mut Vec<String>, wrote_caps: &mut bool, wrote_trusted: &mut bool| {
+            if !caps.is_empty() && !*wrote_caps {
+                out.push(format_caps_toml(caps));
+                *wrote_caps = true;
+            }
+            if allow_trusted && !*wrote_trusted {
+                out.push("allow_trusted = true".to_owned());
+                *wrote_trusted = true;
+            }
+        };
+
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
+            if in_dep_table {
+                flush_table_missing(&mut out, &mut wrote_caps, &mut wrote_trusted);
+            }
             in_deps = t == "[dependencies]";
+            in_dep_table = t == table_header || t == quoted_table_header;
+            if in_dep_table {
+                matched = true;
+                wrote_caps = false;
+                wrote_trusted = false;
+            }
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_dep_table {
+            if let Some((lhs, _)) = t.split_once('=') {
+                let key = lhs.trim();
+                if key == "capabilities" && !caps.is_empty() {
+                    out.push(format_caps_toml(caps));
+                    wrote_caps = true;
+                    continue;
+                }
+                if key == "allow_trusted" && allow_trusted {
+                    out.push("allow_trusted = true".to_owned());
+                    wrote_trusted = true;
+                    continue;
+                }
+            }
             out.push(line.to_owned());
             continue;
         }
         if in_deps {
             if let Some((lhs, rhs)) = t.split_once('=') {
-                if lhs.trim() == dep_name {
+                let lhs_key = lhs.trim().trim_matches('"');
+                if lhs_key == dep_name {
                     let rhs_t = rhs.trim();
                     if let Some(inner) = rhs_t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                        out.push(format!("{dep_name} = {{ {}, {suffix} }}", inner.trim()));
+                        let mut kept: Vec<String> = split_inline_toml_fields(inner)
+                            .into_iter()
+                            .filter(|field| {
+                                let k = field.split_once('=').map_or("", |(k, _)| k.trim());
+                                !((k == "capabilities" && !caps.is_empty())
+                                    || (k == "allow_trusted" && allow_trusted))
+                            })
+                            .map(str::to_owned)
+                            .collect();
+                        if !caps.is_empty() {
+                            kept.push(format_caps_toml(caps));
+                        }
+                        if allow_trusted {
+                            kept.push("allow_trusted = true".to_owned());
+                        }
+                        out.push(format!("{} = {{ {} }}", lhs.trim(), kept.join(", ")));
+                        matched = true;
                         continue;
                     }
+                    return Err(format!(
+                        "dependency `{dep_name}` uses unsupported non-table syntax in slime.toml; use inline table `{{ ... }}` or `[dependencies.{dep_name}]`"
+                    ));
                 }
             }
         }
         out.push(line.to_owned());
     }
+    if in_dep_table {
+        flush_table_missing(&mut out, &mut wrote_caps, &mut wrote_trusted);
+    }
+    if !matched {
+        return Err(format!(
+            "dependency `{dep_name}` not found in slime.toml; cannot apply `--cap` / `--allow-trusted`"
+        ));
+    }
     let mut joined = out.join("\n");
     joined.push('\n');
-    joined
+    parse_toml(&joined).map_err(|e| format!("updated slime.toml is invalid TOML: {e}"))?;
+    Ok(joined)
 }
 
 pub(crate) fn cmd_publish(
@@ -519,7 +634,11 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
             let file_path = Path::new(rec.file);
             let base_dir = if file_path.is_absolute() && file_path.starts_with(std::env::temp_dir())
             {
-                file_path.parent().unwrap_or_else(|| Path::new("."))
+                if file_path.is_dir() {
+                    file_path
+                } else {
+                    file_path.parent().unwrap_or_else(|| Path::new("."))
+                }
             } else {
                 Path::new(".")
             };
@@ -532,9 +651,17 @@ pub(crate) fn save_crash_slimerun(rec: &CrashRecord<'_>) -> Result<PathBuf, Stri
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
     }
-    let src_bytes = fs::read(rec.file).unwrap_or_default();
+    let build_sha256 = if let Some(pkg_dir) = resolve_package_dir(rec.file) {
+        let toml_bytes = fs::read(pkg_dir.join("slime.toml"))
+            .map_err(|e| format!("failed to read `{}/slime.toml`: {e}", pkg_dir.display()))?;
+        sha256(&toml_bytes)
+    } else {
+        let src_bytes = fs::read(rec.file)
+            .map_err(|e| format!("failed to read `{}`: {e}", rec.file))?;
+        sha256(&src_bytes)
+    };
     let header = SlimerunHeader {
-        build_sha256: sha256(&src_bytes),
+        build_sha256,
         target_triple: std::env::consts::ARCH.to_owned(),
         fidelity: ReplayFidelity::Exact,
         ..Default::default()
@@ -805,8 +932,30 @@ pub(crate) fn prove_render(
         format!("`.slimerun` `{slimerun_path}` has no recorded entrypoint metadata for `prove`")
     })?;
     let target_file = source_opt.unwrap_or(&meta.file);
-    let source = read_source(target_file)?;
-    let mir = compile_verified_mir(target_file, &source)?;
+    let mir = if let Some(pkg_dir) = resolve_package_dir(target_file) {
+        let mut sources = SourceMap::new();
+        let compiled = compile_package_with_sources(
+            &pkg_dir,
+            &CompilePkgOptions {
+                target: TargetKind::Native,
+                profile: BuildProfile::Dev,
+                locked: false,
+                offline: true,
+            },
+            &mut sources,
+        )
+        .map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        compiled.mir
+    } else {
+        let source = read_source(target_file)?;
+        compile_verified_mir(target_file, &source)?
+    };
 
     let old_schema = StructSchema {
         name: "run_state".to_owned(),

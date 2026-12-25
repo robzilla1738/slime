@@ -290,5 +290,119 @@ fn v05_unified_cli_and_mcp_work_end_to_end() {
         assert!(reply.contains("\"isError\":false"), "MCP tool error: {reply}");
     }
 
+    // 8. Regressions: `slime add --cap --allow-trusted` avoids duplicate keys,
+    //    `slime audit` scans impl/trait `uses { ... }`, package `slime prove`,
+    //    and explicit `--save-run` surfaces write failures.
+    let add_grant_out = Command::new(slime_bin())
+        .args([
+            "add",
+            "helper_pkg@1.0.0",
+            "--path",
+            p(&app_dir),
+            "--registry",
+            p(&reg_dir),
+            "--pubkey",
+            &pk,
+            "--cap",
+            "Net",
+            "--allow-trusted",
+            "--json",
+        ])
+        .output()
+        .expect("run slime add with grants");
+    assert!(
+        add_grant_out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&add_grant_out.stdout),
+        String::from_utf8_lossy(&add_grant_out.stderr)
+    );
+    let add_grant_out2 = Command::new(slime_bin())
+        .args([
+            "add",
+            "helper_pkg@1.0.0",
+            "--path",
+            p(&app_dir),
+            "--registry",
+            p(&reg_dir),
+            "--pubkey",
+            &pk,
+            "--cap",
+            "Fs",
+            "--allow-trusted",
+            "--json",
+        ])
+        .output()
+        .expect("re-run slime add with updated grants");
+    assert!(
+        add_grant_out2.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&add_grant_out2.stdout),
+        String::from_utf8_lossy(&add_grant_out2.stderr)
+    );
+    let app_toml = fs::read_to_string(app_dir.join("slime.toml")).expect("read updated slime.toml");
+    assert_eq!(app_toml.matches("capabilities").count(), 1, "{app_toml}");
+    assert_eq!(app_toml.matches("allow_trusted").count(), 1, "{app_toml}");
+    assert!(app_toml.contains("\"Fs\""), "{app_toml}");
+
+    let impl_file = dir.join("impl_cap.slime");
+    fs::write(
+        &impl_file,
+        "extern \"c\" { fn c_ping() -> i32 }\ntrait Reader { fn read(self) -> i32 uses { Net } { 0 } }\nstruct S { x: i32 }\nimpl S { fn save(self) -> i32 uses { Fs } { self.x } }\n",
+    )
+    .expect("write impl_cap.slime");
+    let impl_audit = Command::new(slime_bin())
+        .args(["audit", p(&impl_file), "--json"])
+        .output()
+        .expect("audit impl/trait file");
+    let impl_audit_out = String::from_utf8_lossy(&impl_audit.stdout);
+    assert!(impl_audit.status.success(), "{impl_audit_out} {}", String::from_utf8_lossy(&impl_audit.stderr));
+    assert!(impl_audit_out.contains("Net") && impl_audit_out.contains("Fs"), "{impl_audit_out}");
+
+    let pkg_bad = dir.join("pkg_bad");
+    let pkg_fixed = dir.join("pkg_fixed");
+    fs::create_dir_all(&pkg_bad).expect("mkdir pkg_bad");
+    fs::create_dir_all(&pkg_fixed).expect("mkdir pkg_fixed");
+    fs::write(pkg_bad.join("slime.toml"), "[package]\nname = \"pkg_demo\"\nversion = \"0.1.0\"\n").expect("pkg_bad toml");
+    fs::write(pkg_bad.join("lib.slime"), "test \"boom\" { assert 1 == 2 }\n").expect("pkg_bad lib");
+    fs::write(pkg_fixed.join("slime.toml"), "[package]\nname = \"pkg_demo\"\nversion = \"0.1.0\"\n").expect("pkg_fixed toml");
+    fs::write(pkg_fixed.join("lib.slime"), "test \"boom\" { assert 1 == 1 }\n").expect("pkg_fixed lib");
+    let pkg_run = dir.join("pkg_fail.slimerun");
+    let pkg_test_out = Command::new(slime_bin())
+        .args(["test", p(&pkg_bad), "--save-run", p(&pkg_run)])
+        .output()
+        .expect("slime test pkg_bad");
+    assert!(!pkg_test_out.status.success());
+    assert!(pkg_run.is_file(), "expected pkg_fail.slimerun");
+    let pkg_prove_out = Command::new(slime_bin())
+        .args(["prove", p(&pkg_run), "--source", p(&pkg_fixed), "--json"])
+        .output()
+        .expect("slime prove pkg_fixed");
+    let pkg_prove_stdout = String::from_utf8_lossy(&pkg_prove_out.stdout);
+    assert!(
+        pkg_prove_out.status.success(),
+        "{pkg_prove_stdout} {}",
+        String::from_utf8_lossy(&pkg_prove_out.stderr)
+    );
+    assert!(pkg_prove_stdout.contains("\"verdict\":\"fixed\""), "{pkg_prove_stdout}");
+
+    // Writing `--save-run` to a directory path must surface an error on `run` and `test`.
+    let bad_save = dir.join("unwritable.slimerun");
+    fs::create_dir_all(&bad_save).expect("mkdir bad_save");
+    let bad_run_out = Command::new(slime_bin())
+        .args(["run", p(&buggy), "--save-run", p(&bad_save)])
+        .output()
+        .expect("run with unwritable save-run");
+    let bad_run_err = String::from_utf8_lossy(&bad_run_out.stderr);
+    assert!(!bad_run_out.status.success());
+    assert!(bad_run_err.contains("failed to save"), "{bad_run_err}");
+
+    let bad_test_out = Command::new(slime_bin())
+        .args(["test", p(&fail_test), "--save-run", p(&bad_save)])
+        .output()
+        .expect("test with unwritable save-run");
+    let bad_test_err = String::from_utf8_lossy(&bad_test_out.stderr);
+    assert!(!bad_test_out.status.success());
+    assert!(bad_test_err.contains("failed to save"), "{bad_test_err}");
+
     let _ = fs::remove_dir_all(&dir);
 }

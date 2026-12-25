@@ -796,7 +796,7 @@ pub fn cmd_run(
                             _ => slime_debug::TrapKind::Assertion,
                         };
                         let code_s = format!("{code:?}");
-                        if let Ok(p) = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                        match crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
                             save_path: save_override,
                             file,
                             func: &target_name,
@@ -808,7 +808,13 @@ pub fn cmd_run(
                             col,
                             stdout: &stdout,
                         }) {
-                            saved_note = format!(" (saved .slimerun: {})", p.display());
+                            Ok(p) => saved_note = format!(" (saved .slimerun: {})", p.display()),
+                            Err(e) => {
+                                saved_note = format!(" (failed to save .slimerun: {e})");
+                                if !json {
+                                    eprintln!("warning: failed to save .slimerun: {e}");
+                                }
+                            }
                         }
                     }
                     return Err(format!("vm trap {code:?} ({}): {message}{saved_note}", code as u32));
@@ -1094,7 +1100,7 @@ pub fn cmd_test(
             if !no_record {
                 let save_override = save_run.filter(|s| !s.is_empty());
                 let msg = err_msg.as_deref().unwrap_or("test failed");
-                if let Ok(p) = crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                match crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
                     save_path: save_override,
                     file,
                     func: fn_name,
@@ -1106,8 +1112,18 @@ pub fn cmd_test(
                     col: 1,
                     stdout: "",
                 }) {
-                    if !json {
-                        eprintln!("saved failure recording: {}", p.display());
+                    Ok(p) => {
+                        if !json {
+                            eprintln!("saved failure recording: {}", p.display());
+                        }
+                    }
+                    Err(e) => {
+                        if !json {
+                            eprintln!("warning: failed to save failure recording: {e}");
+                        }
+                        if save_override.is_some() {
+                            return Err(format!("failed to save `--save-run` recording: {e}"));
+                        }
                     }
                 }
             }
