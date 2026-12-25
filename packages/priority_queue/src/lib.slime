@@ -162,15 +162,19 @@ pub fn shortest_paths(offsets: [usize], targets: [usize], weights: [i64], source
     if offsets[0] != 0usize || offsets[n] != targets.len() {
         return Err(.InvalidEdges)
     }
+    let m = targets.len()
     let mut i = 0usize
+    let mut prev_off = 0usize
     while i < n {
-        if offsets[i] > offsets[i + 1usize] {
+        let next_off = offsets[i + 1usize]
+        if prev_off > next_off {
             return Err(.InvalidEdges)
         }
+        prev_off = next_off
         i += 1usize
     }
     i = 0usize
-    while i < targets.len() {
+    while i < m {
         if targets[i] >= n {
             return Err(.InvalidEdges)
         }
@@ -185,31 +189,80 @@ pub fn shortest_paths(offsets: [usize], targets: [usize], weights: [i64], source
         distances[i] = -1i64
         i += 1usize
     }
-    let mut size = 0usize
-    match decrease(mut heap, mut positions, mut distances, mut size, source, 0i64) {
-        Err(_) => return Err(.QueueInvariant),
-        Ok(_) => {},
-    }
+    // Entry checks establish positions.len() == n <= heap.len(), targets in 0..n,
+    // weights >= 0, and distances initialized to -1. Keep heap operations inline
+    // so the optimizer avoids repeated Result/length checks and key reloads.
+    distances[source] = 0i64
+    heap[0] = source
+    positions[source] = 1usize
+    let mut size = 1usize
     let mut overflow = false
     while size > 0usize {
-        let node = match pop_min(mut heap, mut positions, distances, mut size) {
-            Err(_) => return Err(.QueueInvariant),
-            Ok(id) => id,
+        let node = heap[0]
+        positions[node] = 0usize
+        size -= 1usize
+        if size > 0usize {
+            let last = heap[size]
+            let last_key = distances[last]
+            let half = size / 2usize
+            let mut idx = 0usize
+            while idx < half {
+                let mut child = idx * 2usize + 1usize
+                let mut other = heap[child]
+                let mut other_key = distances[other]
+                let right = child + 1usize
+                if right < size {
+                    let rnode = heap[right]
+                    let rkey = distances[rnode]
+                    if rkey < other_key || (rkey == other_key && rnode < other) {
+                        child = right
+                        other = rnode
+                        other_key = rkey
+                    }
+                }
+                if other_key > last_key || (other_key == last_key && other >= last) {
+                    break
+                }
+                heap[idx] = other
+                positions[other] = idx + 1usize
+                idx = child
+            }
+            heap[idx] = last
+            positions[last] = idx + 1usize
         }
         let d = distances[node]
         let mut edge = offsets[node]
-        while edge < offsets[node + 1usize] {
+        let row_end = offsets[node + 1usize]
+        while edge < row_end {
             let to = targets[edge]
             let weight = weights[edge]
             if d > 9223372036854775807i64 - weight {
                 overflow = true
             } else {
                 let candidate = d + weight
-                if distances[to] < 0i64 || candidate < distances[to] {
-                    match decrease(mut heap, mut positions, mut distances, mut size, to, candidate) {
-                        Err(_) => return Err(.QueueInvariant),
-                        Ok(_) => {},
+                let old = distances[to]
+                if old < 0i64 || candidate < old {
+                    let slot = positions[to]
+                    let mut idx = size
+                    if slot == 0usize {
+                        size += 1usize
+                    } else {
+                        idx = slot - 1usize
                     }
+                    distances[to] = candidate
+                    while idx > 0usize {
+                        let parent = (idx - 1usize) / 2usize
+                        let other = heap[parent]
+                        let other_key = distances[other]
+                        if candidate > other_key || (candidate == other_key && to >= other) {
+                            break
+                        }
+                        heap[idx] = other
+                        positions[other] = idx + 1usize
+                        idx = parent
+                    }
+                    heap[idx] = to
+                    positions[to] = idx + 1usize
                 }
             }
             edge += 1usize

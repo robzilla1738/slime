@@ -7,5 +7,5 @@ target = "web"
 name = "priority_queue"
 version = "0.1.0"
 source = "path:priority_queue"
-sha256 = "8c9896957a39f9e1446afa3c91e57289cc693f4fdf241e39caccb96b2a842f90"
+sha256 = "cdd12458bd83c3648bfa0abf4c1610806bb194593bc719645062589f4bc210e8"
 dependencies = []
