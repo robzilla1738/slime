@@ -15,7 +15,10 @@ pub use app_descriptor::{
 };
 pub use gpu_lower::lower_to_gpu;
 pub use interop_lower::{inspect_type, lower_to_interop};
-pub use mir_lower::{lower_to_mir, lower_to_mir_reusing, lower_to_mir_with_profile, MirReuse};
+pub use mir_lower::{
+    lower_to_mir, lower_to_mir_reusing, lower_to_mir_reusing_owned, lower_to_mir_with_profile,
+    snapshot_fn_meta, MirReuse, MirReuseOwned, PrevFnMeta,
+};
 
 use slime_check::{check_module_for_target, CheckResult, PointerWidth};
 use slime_diagnostics::{Diagnostic, FileId};

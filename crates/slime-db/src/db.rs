@@ -7,17 +7,21 @@ use std::time::Instant;
 
 mod reuse;
 
-use slime_check::{check_module_for_target, check_module_incremental, try_check_module_incremental_rekeyed, CheckResult};
+use slime_check::{
+    check_module_for_target, check_module_incremental, try_check_module_incremental_owned,
+    try_check_module_incremental_rekeyed, CheckResult, OwnedCheckOutcome,
+};
 use slime_pkg::TargetKind;
 use slime_diagnostics::{
     render_diagnostics_human, render_diagnostics_json, ColorMode, Diagnostic, FileId, RenderConfig,
     SourceMap, Span,
 };
-use slime_hir::{lower_module_for_target, DefHash, DefId, HirModule, ModuleId};
+use slime_hir::{lower_module_for_target, relower_module, DefHash, DefId, HirModule, ModuleId};
 use slime_syntax::{ast, format_source, parse, reparse_module_range};
 
 use crate::hash::{
-    compute_def_fingerprints_reusing, fn_key, update_def_fingerprints_in_place, FileFingerprints,
+    compute_def_fingerprints, compute_def_fingerprints_reusing, fn_key,
+    update_def_fingerprints_for_changed, update_def_fingerprints_in_place, FileFingerprints,
 };
 use crate::index::{CompletionItem, DocumentSymbol, FileIndex, HoverInfo, Location};
 use crate::workspace::WorkspaceState;
@@ -102,7 +106,6 @@ struct RecoverySnapshot {
 struct ReuseView<'a> {
     text: &'a str,
     target: TargetKind,
-    gpu_functions: &'a BTreeSet<String>,
     fingerprints: &'a FileFingerprints,
     hir: &'a HirModule,
     check: &'a CheckResult,
@@ -117,7 +120,6 @@ impl FileEntry {
         ReuseView {
             text: &self.text,
             target: self.target,
-            gpu_functions: &self.gpu_functions,
             fingerprints: &self.fingerprints,
             hir: &self.hir,
             check: &self.check,
@@ -134,7 +136,6 @@ impl RecoverySnapshot {
         ReuseView {
             text: &self.text,
             target: self.target,
-            gpu_functions: &self.gpu_functions,
             fingerprints: &self.fingerprints,
             hir: &self.hir,
             check: &self.check,
@@ -262,17 +263,386 @@ impl SlimeDb {
         self.source_map.take();
 
         let mut prior = self.files.remove(&fid);
-        let reparsed = prior.as_mut().and_then(|old| {
+        let mut reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
             let edit = reparse_module_range(&mut module, &old.text, &text)?;
             Some((module, edit))
         });
+
+        // Fast path 2: clean -> clean incremental edit with stable bindings.
+        // Moves `hir`, `fingerprints`, `check`, `verified`, and `index` directly
+        // without retaining duplicate copies of the 50k-line module.
+        let can_try_owned = reparsed.as_ref().is_some_and(|(module, edit)| {
+            prior.as_ref().is_some_and(|old| {
+                old.last_good.is_none()
+                    && old.target == target
+                    && old.parse_diags.is_empty()
+                    && old.hir.diagnostics.is_empty()
+                    && old.check.diagnostics.is_empty()
+                    && old.verified.is_some()
+                    && edit.old_items.len() == edit.new_item_count
+                    && old.hir.items.get(edit.old_items.clone()).is_some_and(|old_slice| {
+                        module
+                            .items
+                            .get(edit.old_items.start..edit.old_items.start + edit.new_item_count)
+                            .is_some_and(|new_slice| {
+                                old_slice.iter().zip(new_slice).all(|(old_item, new_item)| {
+                                    match (old_item, &new_item.kind) {
+                                        (slime_hir::HirItem::Fn(id), ast::ItemKind::Fn(f)) => {
+                                            old.hir
+                                                .fns
+                                                .get(id)
+                                                .is_some_and(|old_f| old_f.name == f.name.name)
+                                        }
+                                        (slime_hir::HirItem::Test(idx), ast::ItemKind::Test(t)) => {
+                                            old.hir
+                                                .tests
+                                                .get(*idx)
+                                                .is_some_and(|old_t| old_t.name == t.name)
+                                        }
+                                        _ => false,
+                                    }
+                                })
+                            })
+                    })
+            })
+        });
+        if can_try_owned {
+            let (module, edit) = reparsed.take().expect("checked is_some");
+            let old = prior.take().expect("checked is_some");
+            let prev_fn_meta = slime_lower::snapshot_fn_meta(&old.hir);
+            let prev_index_snap = crate::index::PrevIndexSnapshot::capture(&old.hir);
+            let old_text = old.text;
+            let old_rev = old.revision;
+            let old_gpu = old.gpu_functions;
+            let old_verified = old.verified.expect("checked is_some");
+            let mut old_fp = old.fingerprints;
+            let old_check = old.check;
+            let old_index = old.index;
+            let old_hir = old.hir;
+
+            match relower_module(old_hir, &module, edit, target.pointer_width()) {
+                Ok((hir, summary)) if summary.same_bindings => {
+                    let fp_diff = update_def_fingerprints_for_changed(
+                        &mut old_fp,
+                        &hir,
+                        &summary.changed_defs,
+                    );
+                    let (fingerprints, fp_diff) = match fp_diff {
+                        Some(diff) => (old_fp, Some(diff)),
+                        None => (compute_def_fingerprints(&hir), None),
+                    };
+                    let (signatures, bodies) = match &fp_diff {
+                        Some(diff) => (diff.changed_sigs.clone(), diff.changed_bodies.clone()),
+                        None => (fingerprints.defs.keys().cloned().collect(), BTreeSet::new()),
+                    };
+                    let config_changed = fp_diff.is_none();
+                    let mut reuse = if fp_diff.is_some() {
+                        let all_ranges: Vec<_> = summary
+                            .unchanged_ranges
+                            .iter()
+                            .chain(&summary.replaced_ranges)
+                            .cloned()
+                            .collect();
+                        reuse::plan_from_ranges(
+                            &hir,
+                            &fingerprints,
+                            &signatures,
+                            &bodies,
+                            &old_index.rev_deps,
+                            &all_ranges,
+                        )
+                    } else {
+                        reuse::Reuse::default()
+                    };
+                    let (mut check, saved_check) = if reuse.skip_module {
+                        (old_check, None)
+                    } else if !reuse.ranges.is_empty() {
+                        match try_check_module_incremental_owned(
+                            &hir,
+                            old_check,
+                            &reuse.ranges,
+                            None,
+                        ) {
+                            OwnedCheckOutcome::Clean(res) => (res, None),
+                            OwnedCheckOutcome::WithErrors { current, previous } => {
+                                (current, Some(previous))
+                            }
+                            OwnedCheckOutcome::Fallback(previous) => {
+                                reuse = reuse::Reuse::default();
+                                (
+                                    check_module_for_target(&hir, target.pointer_width()),
+                                    Some(previous),
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            check_module_for_target(&hir, target.pointer_width()),
+                            Some(old_check),
+                        )
+                    };
+                    if reuse.skip_module {
+                        self.total_cache_hits += 1;
+                    } else {
+                        self.total_checks_run += 1;
+                    }
+                    let mut verified = None;
+                    let mut saved_verified = Some(old_verified);
+                    let mut mir_reused_functions = 0;
+                    let mut gpu_functions = BTreeSet::new();
+                    if !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
+                        let mir_reuse = saved_verified.take().map(|previous| {
+                            slime_lower::MirReuseOwned {
+                                previous,
+                                previous_fns: &prev_fn_meta,
+                                previous_text: &old_text,
+                                text: &text,
+                                definitions: &reuse.ids,
+                            }
+                        });
+                        let result = slime_lower::lower_to_mir_reusing_owned(
+                            &path,
+                            &hir,
+                            &check,
+                            slime_lower::BuildProfile::Dev,
+                            mir_reuse,
+                        )
+                        .and_then(|(mut mir, reused)| {
+                            slime_lower::verify_mir_reusing(&mut mir, &reused)?;
+                            mir_reused_functions = reused.len();
+                            Ok(mir)
+                        });
+                        if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
+                            if signatures.is_empty()
+                                && !old_gpu.is_empty()
+                                && old_gpu.is_subset(&reuse.keys)
+                            {
+                                gpu_functions = old_gpu;
+                            } else {
+                                match slime_lower::lower_to_gpu(&path, &hir, &check) {
+                                    Ok(gm) => {
+                                        let names: BTreeSet<_> = gm
+                                            .functions
+                                            .iter()
+                                            .map(|function| function.name.as_str())
+                                            .collect();
+                                        gpu_functions.extend(
+                                            hir.fns
+                                                .values()
+                                                .filter(|function| {
+                                                    names.contains(function.name.as_str())
+                                                })
+                                                .map(|function| fn_key(&hir, function)),
+                                        );
+                                    }
+                                    Err(errors) => check.diagnostics.extend(errors),
+                                }
+                            }
+                        }
+                        match result {
+                            Ok(mir) if !check.diagnostics.has_errors() => verified = Some(mir),
+                            Ok(_) => {}
+                            Err(errors) => check.diagnostics.extend(errors),
+                        }
+                    }
+                    let changed: BTreeSet<_> = signatures.union(&bodies).cloned().collect();
+                    let mut affected: BTreeSet<_> =
+                        old_index.affected_tests_for(&changed).into_iter().collect();
+                    let current_valid = hir.diagnostics.is_empty()
+                        && check.diagnostics.is_empty()
+                        && verified.is_some();
+                    let saved_rev_deps = (!current_valid).then(|| old_index.rev_deps.clone());
+                    let navigation_keys = reuse.keys.clone();
+                    let nav_ids = (!reuse.ids.is_empty()).then_some(&reuse.ids);
+                    let (index, navigation_reused_functions) = FileIndex::refresh_from_snapshot(
+                        &hir,
+                        &check,
+                        &text,
+                        (old_index, &prev_index_snap, old_text.as_str()),
+                        &navigation_keys,
+                        nav_ids,
+                    );
+                    affected.extend(index.affected_tests_for(&changed));
+                    if config_changed {
+                        affected.extend(index.tests.values().cloned());
+                    }
+                    let (changed_generics, changed_effects) = match fp_diff.as_ref() {
+                        Some(diff) => (diff.changed_generics.clone(), diff.changed_effects.clone()),
+                        None => (
+                            fingerprints.generics.keys().cloned().collect(),
+                            fingerprints.effects.keys().cloned().collect(),
+                        ),
+                    };
+                    let report = UpdateReport {
+                        file: fid,
+                        revision: old_rev + 1,
+                        cache_hit: reuse.skip_module,
+                        check_skipped: reuse.skip_module,
+                        changed_generics,
+                        changed_effects,
+                        target_changed: false,
+                        config_changed,
+                        changed_sigs: signatures.into_iter().collect(),
+                        reused_callers: index
+                            .direct_callers_of(&bodies)
+                            .intersection(&reuse.keys)
+                            .cloned()
+                            .collect(),
+                        changed_bodies: bodies.into_iter().collect(),
+                        rechecked_defs: fingerprints
+                            .defs
+                            .keys()
+                            .filter(|k| !reuse.keys.contains(*k))
+                            .cloned()
+                            .collect(),
+                        reused_defs: reuse.keys.into_iter().collect(),
+                        mir_reused_functions,
+                        index_reused: false,
+                        navigation_reused_functions,
+                        affected_tests: affected.into_iter().collect(),
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                    };
+                    let last_good = if current_valid {
+                        None
+                    } else {
+                        drop(prev_fn_meta);
+                        drop(prev_index_snap);
+                        // Rebuild the prior clean snapshot only on the rare clean -> invalid edge.
+                        let saved_fp = match fp_diff {
+                            Some(diff) => diff.restore_previous(&fingerprints),
+                            None => {
+                                let p = parse(fid, &old_text);
+                                let h = lower_module_for_target(
+                                    ModuleId(fid.0),
+                                    &p.module,
+                                    target.pointer_width(),
+                                );
+                                compute_def_fingerprints(&h)
+                            }
+                        };
+                        let rebuilt_parsed = parse(fid, &old_text);
+                        let rebuilt_hir = lower_module_for_target(
+                            ModuleId(fid.0),
+                            &rebuilt_parsed.module,
+                            target.pointer_width(),
+                        );
+                        let rebuilt_check = match saved_check {
+                            Some(c) => c,
+                            None => check_module_for_target(&rebuilt_hir, target.pointer_width()),
+                        };
+                        let rebuilt_mir = match saved_verified {
+                            Some(m) => Some(m),
+                            None => slime_lower::lower_to_mir_with_profile(
+                                &path,
+                                &rebuilt_hir,
+                                &rebuilt_check,
+                                slime_lower::BuildProfile::Dev,
+                            )
+                            .ok()
+                            .and_then(|mut m| {
+                                slime_lower::verify_mir(&mut m).ok().map(|()| m)
+                            }),
+                        };
+                        let rebuilt_gpu = if rebuilt_hir
+                            .fns
+                            .values()
+                            .any(|f| f.attrs.gpu_stage.is_some())
+                        {
+                            slime_lower::lower_to_gpu(&path, &rebuilt_hir, &rebuilt_check)
+                                .ok()
+                                .map(|gm| {
+                                    let names: BTreeSet<_> = gm
+                                        .functions
+                                        .iter()
+                                        .map(|f| f.name.as_str())
+                                        .collect();
+                                    rebuilt_hir
+                                        .fns
+                                        .values()
+                                        .filter(|f| names.contains(f.name.as_str()))
+                                        .map(|f| fn_key(&rebuilt_hir, f))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        rebuilt_mir.map(|verified| {
+                            Box::new(RecoverySnapshot {
+                                text: old_text,
+                                target,
+                                gpu_functions: rebuilt_gpu,
+                                fingerprints: saved_fp,
+                                hir: rebuilt_hir,
+                                check: rebuilt_check,
+                                verified,
+                                rev_deps: saved_rev_deps.unwrap_or_default(),
+                            })
+                        })
+                    };
+                    self.files.insert(
+                        fid,
+                        FileEntry {
+                            path,
+                            text,
+                            revision: old_rev + 1,
+                            gpu_functions: if current_valid {
+                                gpu_functions
+                            } else {
+                                BTreeSet::new()
+                            },
+                            target,
+                            verified,
+                            fingerprints,
+                            syntax: Some(module),
+                            parse_diags: Vec::new(),
+                            hir,
+                            check,
+                            index,
+                            last_good,
+                        },
+                    );
+                    return report;
+                }
+                _ => {
+                    // Fall back cleanly when bindings changed (move/delete/add) or
+                    // `relower_module` declined. Rebuild prior HIR from `old_text`
+                    // so the general remapping path has the exact clean baseline.
+                    let prev_parsed = parse(fid, &old_text);
+                    let rebuilt_hir = lower_module_for_target(
+                        ModuleId(fid.0),
+                        &prev_parsed.module,
+                        target.pointer_width(),
+                    );
+                    prior = Some(FileEntry {
+                        path: path.clone(),
+                        text: old_text,
+                        revision: old_rev,
+                        gpu_functions: old_gpu,
+                        target,
+                        verified: Some(old_verified),
+                        fingerprints: old_fp,
+                        syntax: Some(module),
+                        parse_diags: Vec::new(),
+                        hir: rebuilt_hir,
+                        check: old_check,
+                        index: old_index,
+                        last_good: None,
+                    });
+                }
+            }
+        }
+
         let (module, parse_diags) = match reparsed {
             Some((module, _edit)) => (module, Vec::new()),
-            None => {
-                let parsed = parse(fid, &text);
-                (parsed.module, parsed.diagnostics.as_slice().to_vec())
-            }
+            None => match prior.as_mut().and_then(|old| old.syntax.take()) {
+                Some(module) => (module, Vec::new()),
+                None => {
+                    let parsed = parse(fid, &text);
+                    (parsed.module, parsed.diagnostics.as_slice().to_vec())
+                }
+            },
         };
         let hir = lower_module_for_target(ModuleId(fid.0), &module, target.pointer_width());
         let syntax = parse_diags.is_empty().then_some(module);
@@ -361,12 +731,120 @@ impl SlimeDb {
             })
             .map(|old| reuse::plan(old, &hir, &fingerprints, &reuse_signatures, &reuse_bodies, same_bind))
             .unwrap_or_default();
-        let mut check = match reusable {
-            Some(old) if reuse.skip_module => old.check.clone(),
-            Some(old) if !reuse.ranges.is_empty() => {
-                match &reuse.def_remap {
+        let use_owned_recovery = recovering_from_invalid
+            && !target_changed
+            && parse_diags.is_empty()
+            && !hir.diagnostics.has_errors()
+            && !reuse.ranges.is_empty()
+            && !reuse.skip_module
+            && prior.as_ref().is_some_and(|old| {
+                old.last_good
+                    .as_ref()
+                    .is_some_and(|snap| snap.target == target)
+            });
+        let use_owned_general = !recovering_from_invalid
+            && !target_changed
+            && parse_diags.is_empty()
+            && !hir.diagnostics.has_errors()
+            && !reuse.ranges.is_empty()
+            && !reuse.skip_module
+            && prior
+                .as_ref()
+                .is_some_and(|old| old.last_good.is_none() && old.verified.is_some());
+        let (mut check, general_saved_check, general_saved_verified, mut recovery_mir_hir) =
+            if use_owned_recovery {
+                let mut snap = prior
+                    .as_mut()
+                    .and_then(|o| o.last_good.take())
+                    .expect("checked is_some");
+                let (c, restored_chk) = match try_check_module_incremental_owned(
+                    &hir,
+                    snap.check,
+                    &reuse.ranges,
+                    reuse.def_remap.as_ref(),
+                ) {
+                    OwnedCheckOutcome::Clean(res) => (res, None),
+                    OwnedCheckOutcome::WithErrors { current, previous } => (current, Some(previous)),
+                    OwnedCheckOutcome::Fallback(previous) => {
+                        reuse = reuse::Reuse::default();
+                        (
+                            check_module_for_target(&hir, target.pointer_width()),
+                            Some(previous),
+                        )
+                    }
+                };
+                snap.check = restored_chk.unwrap_or(CheckResult {
+                    pointer_width: c.pointer_width,
+                    shader_only: std::collections::HashSet::new(),
+                    expr_types: std::collections::HashMap::new(),
+                    call_type_args: std::collections::HashMap::new(),
+                    diagnostics: slime_diagnostics::DiagnosticBag::new(),
+                });
+                let (saved_v, rec_hir) = if c.diagnostics.has_errors() || reuse.ids.is_empty() {
+                    if let Some(old) = prior.as_mut() {
+                        old.last_good = Some(snap);
+                    }
+                    (None, None)
+                } else {
+                    (
+                        Some(snap.verified),
+                        Some((
+                            snap.hir,
+                            snap.text,
+                            snap.target,
+                            snap.gpu_functions,
+                            snap.fingerprints,
+                            snap.check,
+                            snap.rev_deps,
+                        )),
+                    )
+                };
+                (c, None, saved_v, rec_hir)
+            } else if use_owned_general {
+            let old = prior.as_mut().expect("checked is_some");
+            let dummy_check = CheckResult {
+                pointer_width: old.check.pointer_width,
+                shader_only: std::collections::HashSet::new(),
+                expr_types: std::collections::HashMap::new(),
+                call_type_args: std::collections::HashMap::new(),
+                diagnostics: slime_diagnostics::DiagnosticBag::new(),
+            };
+            let old_check = std::mem::replace(&mut old.check, dummy_check);
+            let old_verified = old.verified.take();
+            match try_check_module_incremental_owned(
+                &hir,
+                old_check,
+                &reuse.ranges,
+                reuse.def_remap.as_ref(),
+            ) {
+                OwnedCheckOutcome::Clean(res) => (res, None, old_verified, None),
+                OwnedCheckOutcome::WithErrors { current, previous } => {
+                    (current, Some(previous), old_verified, None)
+                }
+                OwnedCheckOutcome::Fallback(previous) => {
+                    reuse = reuse::Reuse::default();
+                    (
+                        check_module_for_target(&hir, target.pointer_width()),
+                        Some(previous),
+                        old_verified,
+                        None,
+                    )
+                }
+            }
+        } else {
+            let reusable = prior.as_ref().map(|old| {
+                old.last_good
+                    .as_deref()
+                    .map_or_else(|| old.as_reuse_view(), RecoverySnapshot::as_reuse_view)
+            });
+            let c = match reusable {
+                Some(old) if reuse.skip_module => old.check.clone(),
+                Some(old) if !reuse.ranges.is_empty() => match &reuse.def_remap {
                     Some(remap) => match try_check_module_incremental_rekeyed(
-                        &hir, old.check, &reuse.ranges, remap,
+                        &hir,
+                        old.check,
+                        &reuse.ranges,
+                        remap,
                     ) {
                         Some(result) => result,
                         None => {
@@ -375,9 +853,10 @@ impl SlimeDb {
                         }
                     },
                     None => check_module_incremental(&hir, old.check, &reuse.ranges),
-                }
-            }
-            _ => check_module_for_target(&hir, target.pointer_width()),
+                },
+                _ => check_module_for_target(&hir, target.pointer_width()),
+            };
+            (c, None, None, None)
         };
         if reuse.skip_module {
             self.total_cache_hits += 1;
@@ -387,34 +866,101 @@ impl SlimeDb {
         let mut verified = None;
         let mut mir_reused_functions = 0;
         let mut gpu_functions = BTreeSet::new();
+        let mut restored_verified = general_saved_verified;
         if parse_diags.is_empty() && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
-            let mir_reuse = reusable
-                .filter(|_| !reuse.ids.is_empty())
-                .and_then(|old| old.verified.map(|previous| slime_lower::MirReuse {
+            let owned_recovery_mir = if use_owned_recovery && !reuse.ids.is_empty() {
+                restored_verified.take().zip(recovery_mir_hir.as_ref())
+            } else {
+                None
+            };
+            let owned_mir = if use_owned_general && !reuse.ids.is_empty() {
+                restored_verified.take().zip(prior.as_ref())
+            } else {
+                None
+            };
+            let result = if let Some((previous, (old_hir, old_text, _, _, _, _, _))) =
+                owned_recovery_mir
+            {
+                let prev_fn_meta = slime_lower::snapshot_fn_meta(old_hir);
+                let mir_reuse = slime_lower::MirReuseOwned {
                     previous,
-                    previous_hir: old.hir,
-                    previous_text: old.text,
+                    previous_fns: &prev_fn_meta,
+                    previous_text: old_text,
                     text: &text,
                     definitions: &reuse.ids,
-                }));
-            let result = slime_lower::lower_to_mir_reusing(
-                &path, &hir, &check, slime_lower::BuildProfile::Dev, mir_reuse.as_ref(),
-            ).and_then(|(mut module, reused)| {
+                };
+                slime_lower::lower_to_mir_reusing_owned(
+                    &path,
+                    &hir,
+                    &check,
+                    slime_lower::BuildProfile::Dev,
+                    Some(mir_reuse),
+                )
+            } else if let Some((previous, old)) = owned_mir {
+                let prev_fn_meta = slime_lower::snapshot_fn_meta(&old.hir);
+                let mir_reuse = slime_lower::MirReuseOwned {
+                    previous,
+                    previous_fns: &prev_fn_meta,
+                    previous_text: &old.text,
+                    text: &text,
+                    definitions: &reuse.ids,
+                };
+                slime_lower::lower_to_mir_reusing_owned(
+                    &path,
+                    &hir,
+                    &check,
+                    slime_lower::BuildProfile::Dev,
+                    Some(mir_reuse),
+                )
+            } else {
+                let reusable = prior.as_ref().map(|old| {
+                    old.last_good
+                        .as_deref()
+                        .map_or_else(|| old.as_reuse_view(), RecoverySnapshot::as_reuse_view)
+                });
+                let mir_reuse = reusable.filter(|_| !reuse.ids.is_empty()).and_then(|old| {
+                    old.verified.map(|previous| slime_lower::MirReuse {
+                        previous,
+                        previous_hir: old.hir,
+                        previous_text: old.text,
+                        text: &text,
+                        definitions: &reuse.ids,
+                    })
+                });
+                slime_lower::lower_to_mir_reusing(
+                    &path,
+                    &hir,
+                    &check,
+                    slime_lower::BuildProfile::Dev,
+                    mir_reuse.as_ref(),
+                )
+            }
+            .and_then(|(mut module, reused)| {
                 slime_lower::verify_mir_reusing(&mut module, &reused)?;
                 mir_reused_functions = reused.len();
                 Ok(module)
             });
+            let reusable_gpu = recovery_mir_hir
+                .as_ref()
+                .map(|(_, _, _, g, _, _, _)| g)
+                .or_else(|| {
+                    prior.as_ref().map(|old| {
+                        old.last_good
+                            .as_deref()
+                            .map_or(&old.gpu_functions, |s| &s.gpu_functions)
+                    })
+                });
             if hir.fns.values().any(|f| f.attrs.gpu_stage.is_some()) {
                 // Successful GPU lowering enumerates all transitive helpers.
                 // Reuse its clean verdict only when the checker reused each
                 // of these bodies and no interface or layout changed.
-                if let Some(old) = reusable.filter(|old| {
+                if let Some(old_gpu) = reusable_gpu.filter(|g| {
                     reuse_signatures.is_empty()
                         && reuse.def_remap.is_none()
-                        && !old.gpu_functions.is_empty()
-                        && old.gpu_functions.is_subset(&reuse.keys)
+                        && !g.is_empty()
+                        && g.is_subset(&reuse.keys)
                 }) {
-                    gpu_functions.clone_from(old.gpu_functions);
+                    gpu_functions.clone_from(old_gpu);
                 } else {
                     match slime_lower::lower_to_gpu(&path, &hir, &check) {
                         Ok(module) => {
@@ -437,16 +983,60 @@ impl SlimeDb {
                 Err(errors) => check.diagnostics.extend(errors),
             }
         }
+        if use_owned_recovery && verified.is_none() {
+            if let Some((old_hir, old_text, old_target, old_gpu, old_fp, old_check, old_rev_deps)) =
+                recovery_mir_hir.take()
+            {
+                let rebuilt_check = if old_check.expr_types.is_empty() && !old_hir.fns.is_empty() {
+                    check_module_for_target(&old_hir, old_target.pointer_width())
+                } else {
+                    old_check
+                };
+                if let Ok(mut m) = slime_lower::lower_to_mir_with_profile(
+                    &path,
+                    &old_hir,
+                    &rebuilt_check,
+                    slime_lower::BuildProfile::Dev,
+                ) {
+                    if slime_lower::verify_mir(&mut m).is_ok() {
+                        if let Some(old) = prior.as_mut() {
+                            old.last_good = Some(Box::new(RecoverySnapshot {
+                                text: old_text,
+                                target: old_target,
+                                gpu_functions: old_gpu,
+                                fingerprints: old_fp,
+                                hir: old_hir,
+                                check: rebuilt_check,
+                                verified: m,
+                                rev_deps: old_rev_deps,
+                            }));
+                        }
+                    }
+                }
+            }
+        } else {
+            drop(recovery_mir_hir);
+        }
+        if use_owned_general {
+            if let Some(old) = prior.as_mut() {
+                if let Some(c) = general_saved_check {
+                    old.check = c;
+                }
+                if let Some(v) = restored_verified {
+                    old.verified = Some(v);
+                }
+            }
+        }
         let changed: BTreeSet<_> = signatures.union(&bodies).cloned().collect();
         let mut affected = BTreeSet::new();
-        if let Some(old) = prev {
+        if let Some(old) = prior.as_ref() {
             affected.extend(old.index.affected_tests_for(&changed));
         }
         // A target switch can require a fresh checker and MIR while leaving
         // navigation byte-for-byte identical. The index depends on source
         // spans, bindings and checked expression types, not pointer width
         // directly. Retain it only after those inputs agree exactly.
-        let index_reused = prev.is_some_and(|old| {
+        let index_reused = prior.as_ref().is_some_and(|old| {
             old.text == text
                 && old.parse_diags.is_empty()
                 && parse_diags.is_empty()
@@ -465,6 +1055,11 @@ impl SlimeDb {
             || (same_bind
                 && reuse.keys.len() + bodies.len() >= hir.fns.len() + hir.tests.len());
         if reuse.def_remap.is_none() && !already_covered {
+            let reusable = prior.as_ref().map(|old| {
+                old.last_good
+                    .as_deref()
+                    .map_or_else(|| old.as_reuse_view(), RecoverySnapshot::as_reuse_view)
+            });
             if let Some(old) = reusable.filter(|old| {
                 old.target == target
                     && parse_diags.is_empty()
@@ -491,7 +1086,12 @@ impl SlimeDb {
             None
         };
         let previous_index = match prior.as_mut() {
-            Some(_) if recovering_from_invalid => None,
+            Some(old) if recovering_from_invalid => {
+                if current_valid {
+                    drop(std::mem::take(&mut old.index));
+                }
+                None
+            }
             Some(old) => Some((std::mem::take(&mut old.index), &old.hir, old.text.as_str())),
             None => None,
         };

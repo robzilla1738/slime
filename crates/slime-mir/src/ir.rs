@@ -318,42 +318,72 @@ impl Function {
     /// generated locations stay synthetic. A caller can fall back to lowering
     /// when an embedded location does not satisfy that invariant.
     pub fn relocated_source_spans(&self, old: Span, new: Span) -> Option<Self> {
-        if old.is_synthetic()
-            || new.is_synthetic()
-            || old.file != new.file
-            || old.end.checked_sub(old.start)? != new.end.checked_sub(new.start)?
-        {
-            return None;
+        let mut function = self.clone();
+        function
+            .relocate_source_spans_in_place(old, new)
+            .then_some(function)
+    }
+
+    /// Relocate every source location in place after a byte-identical move.
+    /// Returns `false` if any embedded location falls outside `old`.
+    pub fn relocate_source_spans_in_place(&mut self, old: Span, new: Span) -> bool {
+        if old.is_synthetic() || new.is_synthetic() || old.file != new.file {
+            return false;
         }
-        let shift = |span: &mut Span| -> Option<()> {
+        let Some(old_len) = old.end.checked_sub(old.start) else {
+            return false;
+        };
+        let Some(new_len) = new.end.checked_sub(new.start) else {
+            return false;
+        };
+        if old_len != new_len {
+            return false;
+        }
+        if old == new {
+            return true;
+        }
+        let shift = |span: &mut Span| -> bool {
             if span.is_synthetic() {
-                return Some(());
+                return true;
             }
             if span.file != old.file || span.start < old.start || span.end > old.end {
-                return None;
+                return false;
             }
-            let start = new.start.checked_add(span.start - old.start)?;
-            let end = new.start.checked_add(span.end - old.start)?;
+            let Some(start) = new.start.checked_add(span.start - old.start) else {
+                return false;
+            };
+            let Some(end) = new.start.checked_add(span.end - old.start) else {
+                return false;
+            };
             *span = Span::new(new.file, start, end);
-            Some(())
+            true
         };
-        let mut function = self.clone();
-        shift(&mut function.span)?;
-        for span in &mut function.lexical_scopes {
-            shift(span)?;
+        if !shift(&mut self.span) {
+            return false;
         }
-        for local in &mut function.locals {
-            shift(&mut local.span)?;
+        for span in &mut self.lexical_scopes {
+            if !shift(span) {
+                return false;
+            }
         }
-        for block in &mut function.blocks {
+        for local in &mut self.locals {
+            if !shift(&mut local.span) {
+                return false;
+            }
+        }
+        for block in &mut self.blocks {
             for statement in &mut block.stmts {
-                shift(statement.span_mut())?;
+                if !shift(statement.span_mut()) {
+                    return false;
+                }
             }
             if let Some(span) = block.terminator.span_mut() {
-                shift(span)?;
+                if !shift(span) {
+                    return false;
+                }
             }
         }
-        Some(function)
+        true
     }
 
     /// Rekey every executable function reference after declaration-order IDs

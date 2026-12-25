@@ -172,10 +172,69 @@ pub struct FileIndex {
     pub type_methods: BTreeMap<String, Vec<(String, String)>>,
 }
 
+pub(crate) use relocate::PrevIndexSnapshot;
+
 impl FileIndex {
     /// Builds a [`FileIndex`] from a lowered [`HirModule`] and its [`CheckResult`].
     pub fn build(hir: &HirModule, check: &CheckResult) -> Self {
         Self::refresh(hir, check, "", None, &BTreeSet::new(), None, None, false).0
+    }
+
+    /// Relocate cached navigation using a lightweight prior snapshot captured
+    /// before `slime_hir::relower_module` moved and updated the HIR in place.
+    pub(crate) fn refresh_from_snapshot(
+        hir: &HirModule,
+        check: &CheckResult,
+        text: &str,
+        previous: (Self, &PrevIndexSnapshot, &str),
+        reused: &BTreeSet<String>,
+        reused_ids: Option<&BTreeSet<DefId>>,
+    ) -> (Self, usize) {
+        let mut idx = Self::default();
+        let mut restored = HashSet::new();
+        let mut order_preserved = false;
+        if !reused.is_empty() {
+            let (mut previous, snap, old_text) = previous;
+            let outcome = relocate::restore_from_snapshot(
+                &mut previous,
+                snap,
+                old_text,
+                hir,
+                text,
+                reused,
+                reused_ids,
+            );
+            restored = outcome.kept;
+            order_preserved = outcome.order_preserved;
+            if !restored.is_empty() {
+                idx.symbols = previous.symbols;
+                idx.hovers = previous.hovers;
+                idx.occurrences = previous.occurrences;
+                idx.scopes = previous.scopes;
+                let mut rev = previous.rev_deps;
+                let mut remove_edges = |from: &str| {
+                    if let Some(tos) = previous.deps.remove(from) {
+                        for to in tos {
+                            if let Some(set) = rev.get_mut(&to) {
+                                set.remove(from);
+                                if set.is_empty() {
+                                    rev.remove(&to);
+                                }
+                            }
+                        }
+                    }
+                };
+                for key in &outcome.removed_fn_keys {
+                    remove_edges(key);
+                }
+                for key in &snap.non_fn_keys {
+                    remove_edges(key);
+                }
+                idx.deps = previous.deps;
+                idx.rev_deps = rev;
+            }
+        }
+        Self::finish_refresh(idx, hir, check, restored, order_preserved)
     }
 
     /// Relocate cached source ranges for unchanged functions, retaining
@@ -245,6 +304,16 @@ impl FileIndex {
                 idx.rev_deps = rev;
             }
         }
+        Self::finish_refresh(idx, hir, check, restored, order_preserved)
+    }
+
+    fn finish_refresh(
+        mut idx: Self,
+        hir: &HirModule,
+        check: &CheckResult,
+        restored: HashSet<DefId>,
+        order_preserved: bool,
+    ) -> (Self, usize) {
         let reused_functions = restored.len();
         let kept_hovers = idx.hovers.len();
         let kept_occurrences = idx.occurrences.len();

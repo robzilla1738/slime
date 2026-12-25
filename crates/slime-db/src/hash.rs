@@ -165,6 +165,126 @@ fn hash_fn_entry(hir: &HirModule, f: &HirFn) -> (DefFingerprint, DefHash, Option
     (DefFingerprint { sig_hash, body_hash }, eff, gen)
 }
 
+/// Updates `fp` in place using the exact `changed_defs` reported by
+/// `slime_hir::relower_module` when `same_bindings` holds.
+pub(crate) fn update_def_fingerprints_for_changed(
+    fp: &mut FileFingerprints,
+    hir: &HirModule,
+    changed_defs: &[DefId],
+) -> Option<FingerprintDiff> {
+    if fp.effects.len() != hir.fns.len() + hir.tests.len() {
+        return None;
+    }
+    let (mut ch, config) = compute_config_hash(hir);
+    if fp.config != config {
+        return None;
+    }
+    let prev_combined = fp.combined_hash;
+    let mut changed_sigs = BTreeSet::new();
+    let mut changed_bodies = BTreeSet::new();
+    let mut changed_generics = Vec::new();
+    let mut changed_effects = Vec::new();
+    let mut prev_defs = Vec::new();
+    let mut prev_generics = Vec::new();
+    let mut prev_effects = Vec::new();
+
+    for &def_id in changed_defs {
+        if let Some(f) = hir.fns.get(&def_id) {
+            let key = fn_key(hir, f);
+            let (next, eff, gen) = hash_fn_entry(hir, f);
+            match (fp.generics.get(&key).copied(), gen) {
+                (a, b) if a == b => {}
+                (old_val, Some(val)) => {
+                    prev_generics.push((key.clone(), old_val));
+                    fp.generics.insert(key.clone(), val);
+                    changed_generics.push(key.clone());
+                }
+                (old_val @ Some(_), None) => {
+                    prev_generics.push((key.clone(), old_val));
+                    fp.generics.remove(&key);
+                    changed_generics.push(key.clone());
+                }
+                (None, None) => {}
+            }
+            match fp.effects.get(&key).copied() {
+                Some(old_eff) if old_eff == eff => {}
+                old_val => {
+                    prev_effects.push((key.clone(), old_val));
+                    fp.effects.insert(key.clone(), eff);
+                    changed_effects.push(key.clone());
+                }
+            }
+            match fp.defs.get_mut(&key) {
+                Some(slot) if *slot == next => {}
+                Some(slot) => {
+                    prev_defs.push((key.clone(), Some(*slot)));
+                    if slot.sig_hash == next.sig_hash {
+                        changed_bodies.insert(key);
+                    } else {
+                        changed_sigs.insert(key);
+                    }
+                    *slot = next;
+                }
+                None => {
+                    prev_defs.push((key.clone(), None));
+                    fp.defs.insert(key.clone(), next);
+                    changed_sigs.insert(key);
+                }
+            }
+        } else {
+            let t = hir.tests.iter().find(|t| t.def_id == def_id)?;
+            let key = format!("test:{}", t.name);
+            let eff = effect_hash(&t.needs, false);
+            match fp.effects.get(&key).copied() {
+                Some(old_eff) if old_eff == eff => {}
+                old_val => {
+                    prev_effects.push((key.clone(), old_val));
+                    fp.effects.insert(key.clone(), eff);
+                    changed_effects.push(key.clone());
+                }
+            }
+            let (sig_hash, body_hash) = hash_test(hir, t);
+            let next = DefFingerprint { sig_hash, body_hash };
+            match fp.defs.get_mut(&key) {
+                Some(slot) if *slot == next => {}
+                Some(slot) => {
+                    prev_defs.push((key.clone(), Some(*slot)));
+                    if slot.sig_hash == next.sig_hash {
+                        changed_bodies.insert(key);
+                    } else {
+                        changed_sigs.insert(key);
+                    }
+                    *slot = next;
+                }
+                None => {
+                    prev_defs.push((key.clone(), None));
+                    fp.defs.insert(key.clone(), next);
+                    changed_sigs.insert(key);
+                }
+            }
+        }
+    }
+    changed_generics.sort();
+    changed_effects.sort();
+    ch.write_u64(fp.defs.len() as u64);
+    for (k, dfp) in &fp.defs {
+        ch.write_str(k);
+        ch.write_u64(dfp.sig_hash.0);
+        ch.write_u64(dfp.body_hash.0);
+    }
+    fp.combined_hash = ch.finish();
+    Some(FingerprintDiff {
+        changed_sigs,
+        changed_bodies,
+        changed_generics,
+        changed_effects,
+        prev_combined,
+        prev_defs,
+        prev_generics,
+        prev_effects,
+    })
+}
+
 /// Updates `fp` in place when `same_bind` holds and module configuration matches,
 /// skipping hashing and map allocations for byte-identical functions.
 pub(crate) fn update_def_fingerprints_in_place(

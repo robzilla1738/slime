@@ -143,6 +143,161 @@ pub fn try_check_module_incremental_rekeyed(
     check_module_incremental_inner(hir, previous, reusable, Some(def_remap))
 }
 
+/// Outcome of [`try_check_module_incremental_owned`], preserving `previous`
+/// untouched when errors occur or nominal remapping falls back.
+pub enum OwnedCheckOutcome {
+    /// Error-free check with untouched tables moved directly out of `previous`.
+    Clean(CheckResult),
+    /// Check emitted diagnostics; `previous` is returned unmodified for recovery.
+    WithErrors {
+        /// Complete check result for the current revision.
+        current: CheckResult,
+        /// Unmodified clean check result from the prior revision.
+        previous: CheckResult,
+    },
+    /// Nominal remapping failed; run a full check while keeping `previous`.
+    Fallback(CheckResult),
+}
+
+/// Owned variant of incremental checking that moves untouched `expr_types` and
+/// `call_type_args` entries out of `previous` without cloning unchanged types
+/// on error-free revisions.
+pub fn try_check_module_incremental_owned(
+    hir: &HirModule,
+    mut previous: CheckResult,
+    reusable: &[(DefId, std::ops::Range<u32>, std::ops::Range<u32>)],
+    def_remap: Option<&HashMap<DefId, DefId>>,
+) -> OwnedCheckOutcome {
+    let mut checker = Checker::new(hir, previous.pointer_width);
+    checker.collect_signatures();
+    checker.validate_type_contracts();
+    checker.check_all_items(&reusable.iter().map(|entry| entry.0).collect());
+    checker.check_default_cycles();
+    let mut result = checker.finish();
+
+    let all_identity = def_remap.is_none()
+        && reusable.iter().all(|(_, old, new)| old == new);
+    if all_identity && !result.diagnostics.has_errors() {
+        let mut ranges: Vec<(u32, u32)> = reusable
+            .iter()
+            .filter(|(_, old, _)| old.start < old.end)
+            .map(|(_, old, _)| (old.start, old.end))
+            .collect();
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        let in_reusable = |id: HirId| {
+            let pos = ranges.partition_point(|&(start, _)| start <= id.0);
+            pos > 0 && id.0 < ranges[pos - 1].1
+        };
+        previous.expr_types.retain(|id, _| in_reusable(*id));
+        previous.call_type_args.retain(|id, _| in_reusable(*id));
+        previous.expr_types.extend(result.expr_types);
+        previous.call_type_args.extend(result.call_type_args);
+        result.expr_types = previous.expr_types;
+        result.call_type_args = previous.call_type_args;
+        return OwnedCheckOutcome::Clean(result);
+    }
+
+    let mut ranges: Vec<(u32, u32, i64)> = reusable
+        .iter()
+        .filter(|(_, old, _)| old.start < old.end)
+        .map(|(_, old, new)| {
+            assert_eq!(old.len(), new.len());
+            (old.start, old.end, i64::from(new.start) - i64::from(old.start))
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    let destination = |id: HirId| -> Option<HirId> {
+        let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
+        let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
+        if id.0 >= start && id.0 < end {
+            Some(HirId((i64::from(id.0) + delta) as u32))
+        } else {
+            None
+        }
+    };
+    result.expr_types.reserve(previous.expr_types.len());
+
+    if result.diagnostics.has_errors() {
+        for (&id, ty) in &previous.expr_types {
+            if let Some(dst) = destination(id) {
+                let ty = match def_remap {
+                    Some(remap) => match remap_nominal_ty(ty, remap) {
+                        Some(t) => t,
+                        None => return OwnedCheckOutcome::Fallback(previous),
+                    },
+                    None => ty.clone(),
+                };
+                result.expr_types.insert(dst, ty);
+            }
+        }
+        for (&id, args) in &previous.call_type_args {
+            if let Some(dst) = destination(id) {
+                let args = match def_remap {
+                    Some(remap) => match args
+                        .iter()
+                        .map(|ty| remap_nominal_ty(ty, remap))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(v) => v,
+                        None => return OwnedCheckOutcome::Fallback(previous),
+                    },
+                    None => args.clone(),
+                };
+                result.call_type_args.insert(dst, args);
+            }
+        }
+        return OwnedCheckOutcome::WithErrors {
+            current: result,
+            previous,
+        };
+    }
+
+    if let Some(remap) = def_remap {
+        // Validate remapping before consuming `previous` so fallback never drops it.
+        let mut mapped_exprs = Vec::with_capacity(previous.expr_types.len());
+        for (&id, ty) in &previous.expr_types {
+            if let Some(dst) = destination(id) {
+                let Some(mapped) = remap_nominal_ty(ty, remap) else {
+                    return OwnedCheckOutcome::Fallback(previous);
+                };
+                mapped_exprs.push((dst, mapped));
+            }
+        }
+        let mut mapped_calls = Vec::with_capacity(previous.call_type_args.len());
+        for (&id, args) in &previous.call_type_args {
+            if let Some(dst) = destination(id) {
+                let Some(mapped) = args
+                    .iter()
+                    .map(|ty| remap_nominal_ty(ty, remap))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return OwnedCheckOutcome::Fallback(previous);
+                };
+                mapped_calls.push((dst, mapped));
+            }
+        }
+        for (dst, ty) in mapped_exprs {
+            result.expr_types.insert(dst, ty);
+        }
+        for (dst, args) in mapped_calls {
+            result.call_type_args.insert(dst, args);
+        }
+        return OwnedCheckOutcome::Clean(result);
+    }
+
+    for (id, ty) in previous.expr_types {
+        if let Some(dst) = destination(id) {
+            result.expr_types.insert(dst, ty);
+        }
+    }
+    for (id, args) in previous.call_type_args {
+        if let Some(dst) = destination(id) {
+            result.call_type_args.insert(dst, args);
+        }
+    }
+    OwnedCheckOutcome::Clean(result)
+}
+
 fn check_module_incremental_inner(
     hir: &HirModule,
     previous: &CheckResult,
@@ -157,15 +312,24 @@ fn check_module_incremental_inner(
     let mut result = checker.finish();
     // HIR IDs are dense. Map only the reused ranges, then visit each
     // populated type entry once. Most nodes have no generic call arguments.
-    let extent = reusable.iter().map(|(_, old, _)| old.end).max().unwrap_or(0);
-    let mut relocated = vec![None; extent as usize];
-    for (_, old, new) in reusable {
-        assert_eq!(old.len(), new.len());
-        for (src, dst) in old.clone().zip(new.clone()) {
-            relocated[src as usize] = Some(HirId(dst));
+    let mut ranges: Vec<(u32, u32, i64)> = reusable
+        .iter()
+        .filter(|(_, old, _)| old.start < old.end)
+        .map(|(_, old, new)| {
+            assert_eq!(old.len(), new.len());
+            (old.start, old.end, i64::from(new.start) - i64::from(old.start))
+        })
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _, _)| start);
+    let destination = |id: HirId| -> Option<HirId> {
+        let pos = ranges.partition_point(|&(start, _, _)| start <= id.0);
+        let &(start, end, delta) = ranges.get(pos.checked_sub(1)?)?;
+        if id.0 >= start && id.0 < end {
+            Some(HirId((i64::from(id.0) + delta) as u32))
+        } else {
+            None
         }
-    }
-    let destination = |id: HirId| relocated.get(id.0 as usize).copied().flatten();
+    };
     result.expr_types.reserve(previous.expr_types.len());
     for (&id, ty) in &previous.expr_types {
         if let Some(dst) = destination(id) {
@@ -4342,6 +4506,14 @@ impl<'a> Checker<'a> {
     }
 
     fn check_default_cycles(&mut self) {
+        if !self
+            .hir
+            .fns
+            .values()
+            .any(|f| f.params.iter().any(|p| p.default.is_some()))
+        {
+            return;
+        }
         let mut fn_ids: Vec<DefId> = self.hir.fns.keys().copied().collect();
         fn_ids.sort_by_key(|id| id.0);
         let mut edges: DefaultEdges = HashMap::new();

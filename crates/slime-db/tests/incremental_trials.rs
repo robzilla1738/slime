@@ -470,6 +470,119 @@ fn cache_peak() {
     println!("cache_peak_summary lines={lines} edits=12 peak_rss_bytes={peak_rss}");
 }
 
+/// Measure the separate roadmap warm-loop targets (leaf edit, body replacement,
+/// public signature, trivia, error recovery, and save-to-visible) at 1k/10k/50k lines.
+#[test]
+#[ignore = "focused warm-loop latency breakdown"]
+fn warm_loop_targets() {
+    let iters = 30usize;
+    for lines in [1_000usize, 10_000, 50_000] {
+        let mut buf = Buffer::new(lines);
+        let mut db = SlimeDb::new();
+        let last_rule = (lines - 10) / 10 - 1;
+        let id = db.set_file_for_target(SOURCE, buf.render(), TargetKind::Native).file;
+
+        let mut leaf_us = Vec::with_capacity(iters);
+        let mut body_us = Vec::with_capacity(iters);
+        let mut sig_us = Vec::with_capacity(iters);
+        let mut trivia_us = Vec::with_capacity(iters);
+        let mut recovery_us = Vec::with_capacity(iters);
+        let mut save_us = Vec::with_capacity(iters);
+
+        // 1. Leaf edit at the end of the file (same-size and growing edits).
+        for step in 0..iters {
+            let needle = format!("fn rule_{last_rule}(units: i32) -> i32 {{\n    let cost = units * ");
+            let src = db.source(id).expect("loaded").to_owned();
+            let pos = src.find(&needle).expect("last rule") + needle.len();
+            let end = src[pos..].find('\n').expect("eol") + pos;
+            let mut next = String::with_capacity(src.len() + 8);
+            next.push_str(&src[..pos]);
+            let _ = write!(next, "{}", 2 + (step % 25));
+            next.push_str(&src[end..]);
+            let t = Instant::now();
+            let rep = db.set_file_for_target(SOURCE, &next, TargetKind::Native);
+            let _ = db.diagnostics_json(rep.file);
+            leaf_us.push(t.elapsed().as_micros() as u64);
+            let ts = Instant::now();
+            let _ = output(&db, rep.file);
+            save_us.push(ts.elapsed().as_micros() as u64);
+            assert!(rep.mir_reused_functions >= last_rule);
+        }
+
+        // 2. Private body replacement near the top of the file.
+        db.set_file_for_target(SOURCE, buf.render(), TargetKind::Native);
+        for step in 0..iters {
+            buf.broken = false;
+            buf.price = 3 + (step as u32) * 2;
+            let src = buf.render();
+            let t = Instant::now();
+            let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+            let _ = db.diagnostics_json(rep.file);
+            body_us.push(t.elapsed().as_micros() as u64);
+            assert_eq!(rep.rechecked_defs, ["fn:price"]);
+        }
+
+        // 3. Public signature edit.
+        for _ in 0..iters {
+            buf.two_args = !buf.two_args;
+            let src = buf.render();
+            let t = Instant::now();
+            let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+            let _ = db.diagnostics_json(rep.file);
+            sig_us.push(t.elapsed().as_micros() as u64);
+            assert!(rep.mir_reused_functions >= last_rule);
+        }
+
+        // 4. Trivia edit.
+        for step in 0..iters {
+            buf.annotation = format!("🍃 note-{step}");
+            let src = buf.render();
+            let t = Instant::now();
+            let rep = db.set_file_for_target(SOURCE, &src, TargetKind::Native);
+            let _ = db.diagnostics_json(rep.file);
+            trivia_us.push(t.elapsed().as_micros() as u64);
+            assert!(rep.check_skipped);
+        }
+
+        // 5. Error -> recovery cycle.
+        for step in 0..iters / 2 {
+            buf.broken = true;
+            let bad = buf.render();
+            let rep_bad = db.set_file_for_target(SOURCE, &bad, TargetKind::Native);
+            assert!(db.verified_mir(rep_bad.file).is_none());
+            buf.broken = false;
+            buf.price = 5 + (step as u32) * 2;
+            let good = buf.render();
+            let t = Instant::now();
+            let rep = db.set_file_for_target(SOURCE, &good, TargetKind::Native);
+            let _ = db.diagnostics_json(rep.file);
+            recovery_us.push(t.elapsed().as_micros() as u64);
+            assert!(db.verified_mir(rep.file).is_some());
+        }
+
+        // Final cold parity check.
+        let final_src = buf.render();
+        let mut cold = SlimeDb::new();
+        let cid = cold.set_file_for_target(SOURCE, &final_src, TargetKind::Native).file;
+        assert_eq!(db.diagnostics_json(id), cold.diagnostics_json(cid));
+        assert_eq!(output(&db, id), output(&cold, cid));
+        assert_eq!(
+            db.verified_mir(id).expect("warm mir").functions,
+            cold.verified_mir(cid).expect("cold mir").functions
+        );
+
+        println!(
+            "warm_targets lines={lines} iters={iters} p50,p95_us leaf={:?} body={:?} sig={:?} trivia={:?} recovery={:?} save={:?}",
+            percentiles(leaf_us),
+            percentiles(body_us),
+            percentiles(sig_us),
+            percentiles(trivia_us),
+            percentiles(recovery_us),
+            percentiles(save_us),
+        );
+    }
+}
+
 /// Show where clean-build latency comes from on the same large fixture.
 #[test]
 #[ignore = "release-mode stage profile"]

@@ -76,6 +76,323 @@ pub struct MirReuse<'a> {
     pub definitions: &'a BTreeSet<DefId>,
 }
 
+/// Lightweight per-function metadata from the previous HIR revision so callers
+/// can move `HirModule` into incremental re-lowering without retaining a duplicate HIR.
+#[derive(Clone, Debug)]
+pub struct PrevFnMeta {
+    /// Original definition ID in the previous HIR.
+    pub def_id: DefId,
+    /// Optional owner or trait name when this is a method (avoids allocating for free functions).
+    pub owner_name: Option<String>,
+    /// Function identifier name.
+    pub name: String,
+    /// Whether `owner` (not just `trait_id`) is set, affecting `mir_registered_name`.
+    pub has_owner: bool,
+    /// Function source span in the previous buffer.
+    pub span: SrcSpan,
+    /// Excluded from source-registered reuse (generic template, body-less, or GPU entry).
+    pub skip_reuse: bool,
+}
+
+impl PrevFnMeta {
+    fn key_matches(&self, hir: &HirModule, f: &HirFn) -> bool {
+        if self.name != f.name {
+            return false;
+        }
+        let cur_owner = f
+            .owner
+            .or(f.trait_id)
+            .and_then(|id| hir.def(id).map(|d| d.name.as_str()));
+        self.owner_name.as_deref() == cur_owner
+    }
+
+    fn matches_registered_name(&self, registered: &str) -> bool {
+        if self.has_owner {
+            if let Some(owner) = self.owner_name.as_deref() {
+                return registered.len() == owner.len() + 1 + self.name.len()
+                    && registered.starts_with(owner)
+                    && registered.as_bytes()[owner.len()] == b'_'
+                    && registered.ends_with(&self.name);
+            }
+            registered.len() == 2 + self.name.len()
+                && registered.starts_with("T_")
+                && registered.ends_with(&self.name)
+        } else {
+            registered == self.name
+        }
+    }
+
+    fn key_owned(&self) -> String {
+        if let Some(owner) = &self.owner_name {
+            format!("fn:{owner}.{}", self.name)
+        } else {
+            format!("fn:{}", self.name)
+        }
+    }
+
+    fn registered_name_owned(&self) -> String {
+        if self.has_owner {
+            let owner = self.owner_name.as_deref().unwrap_or("T");
+            format!("{owner}_{}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// Captures [`PrevFnMeta`] for every function in `hir` before mutating or dropping it.
+pub fn snapshot_fn_meta(hir: &HirModule) -> Vec<PrevFnMeta> {
+    hir.fns
+        .values()
+        .map(|function| {
+            let owner_name = function
+                .owner
+                .or(function.trait_id)
+                .and_then(|id| hir.def(id).map(|d| d.name.clone()));
+            PrevFnMeta {
+                def_id: function.def_id,
+                owner_name,
+                name: function.name.clone(),
+                has_owner: function.owner.is_some(),
+                span: function.span,
+                skip_reuse: callbacks::is_template(function)
+                    || function.body.is_none()
+                    || function.attrs.gpu_stage.is_some(),
+            }
+        })
+        .collect()
+}
+
+/// Owned counterpart of [`MirReuse`] moving unchanged `Function` bodies in place
+/// without cloning the previous MIR module or retaining the previous HIR.
+pub struct MirReuseOwned<'a> {
+    /// Previously verified MIR module moved out of the caller's cache.
+    pub previous: Module,
+    /// Metadata captured from the previous HIR before incremental re-lowering.
+    pub previous_fns: &'a [PrevFnMeta],
+    /// Complete previous source text.
+    pub previous_text: &'a str,
+    /// Complete current source text.
+    pub text: &'a str,
+    /// Stable definitions validated by incremental type checking.
+    pub definitions: &'a BTreeSet<DefId>,
+}
+
+/// Lower a development revision, moving verified byte-identical `Function` bodies
+/// out of `reuse.previous` and relocating their spans in place.
+pub fn lower_to_mir_reusing_owned(
+    name: &str,
+    hir: &HirModule,
+    check: &CheckResult,
+    profile: BuildProfile,
+    reuse: Option<MirReuseOwned<'_>>,
+) -> Result<(Module, Vec<FuncId>), Vec<Diagnostic>> {
+    let mut ctx = MirLowerCtx::new(name, hir, check);
+    if profile == BuildProfile::Release {
+        let mut fn_ids: Vec<DefId> = hir.fns.keys().copied().collect();
+        fn_ids.sort();
+        for did in fn_ids {
+            let f = &hir.fns[&did];
+            if f.body.as_ref().is_some_and(block_uses_host_replay) {
+                ctx.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "development-only `Replay` API used in `{}` is forbidden in `--release` builds",
+                        f.name
+                    ))
+                    .with_code("E0590")
+                    .with_primary(f.span, "remove or guard dev-only replay call for release"),
+                );
+            }
+        }
+        if !ctx.diagnostics.is_empty() {
+            return Err(ctx.diagnostics);
+        }
+    }
+    ctx.register_types();
+    ctx.register_functions();
+    let mut reused = Vec::new();
+    if let Some(mut old) = reuse {
+        let ids = registered_contracts_match(&ctx.module, &old.previous)
+            .then(|| registered_function_ids_meta(&ctx.module, &old.previous, hir, old.previous_fns))
+            .flatten();
+        ctx.lower_all_bodies_owned(ids.as_ref().map(|ids| (&mut old, ids)), &mut reused);
+    } else {
+        ctx.lower_all_bodies(None, &mut reused);
+    }
+    if profile == BuildProfile::Dev {
+        ctx.lower_tests();
+    }
+    if !ctx.diagnostics.is_empty() {
+        return Err(ctx.diagnostics);
+    }
+    Ok((ctx.module, reused))
+}
+
+fn registered_function_ids_meta(
+    registered: &Module,
+    previous: &Module,
+    hir: &HirModule,
+    previous_fns: &[PrevFnMeta],
+) -> Option<MirFunctionIdsMeta> {
+    let reg_len = registered.functions.len();
+    let trailing_tests_only = previous.functions.len() >= reg_len
+        && previous
+            .functions
+            .iter()
+            .skip(reg_len)
+            .all(|f| f.name.starts_with("__test_"));
+
+    // Fast path: 1-to-1 same declaration order and names (covers body, sig,
+    // constraint, effect, and trivia edits without allocating per-fn maps).
+    if trailing_tests_only
+        && previous_fns.len() == hir.fns.len()
+        && registered
+            .functions
+            .iter()
+            .zip(&previous.functions)
+            .all(|(cur, prev)| {
+                cur.id == prev.id
+                    && cur.name == prev.name
+                    && registered_function_contract_matches(prev, cur)
+            })
+    {
+        let mut by_def: HashMap<DefId, &PrevFnMeta> = HashMap::with_capacity(previous_fns.len());
+        let mut dup_check = std::collections::HashSet::with_capacity(previous_fns.len());
+        let mut ok = true;
+        for meta in previous_fns {
+            if !dup_check.insert((meta.owner_name.as_deref(), meta.name.as_str()))
+                || by_def.insert(meta.def_id, meta).is_some()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut old_spans = vec![SrcSpan::DUMMY; reg_len];
+            let mut cur_id = 0usize;
+            let mut sorted_ids: Vec<DefId> = hir.fns.keys().copied().collect();
+            sorted_ids.sort_by_key(|d| d.0);
+            for did in sorted_ids {
+                let f = &hir.fns[&did];
+                if callbacks::is_template(f) || f.body.is_none() || f.attrs.gpu_stage.is_some() {
+                    continue;
+                }
+                let Some(&meta) = by_def.get(&did) else {
+                    ok = false;
+                    break;
+                };
+                if meta.skip_reuse || !meta.key_matches(hir, f) {
+                    ok = false;
+                    break;
+                }
+                if cur_id >= reg_len
+                    || !meta.matches_registered_name(&registered.functions[cur_id].name)
+                {
+                    ok = false;
+                    break;
+                }
+                let old_span = meta.span;
+                if previous.functions[cur_id].span
+                    != MirSpan::new(old_span.file.0, old_span.start, old_span.end)
+                {
+                    ok = false;
+                    break;
+                }
+                old_spans[cur_id] = old_span;
+                cur_id += 1;
+            }
+            if ok && cur_id == reg_len {
+                // Verify uniqueness of registered names.
+                let mut seen = std::collections::HashSet::with_capacity(reg_len);
+                if registered
+                    .functions
+                    .iter()
+                    .all(|f| seen.insert(f.name.as_str()))
+                {
+                    return Some(MirFunctionIdsMeta::Identity { old_spans });
+                }
+            }
+        }
+    }
+
+    let mut source_names: HashMap<String, (String, SrcSpan)> =
+        HashMap::with_capacity(previous_fns.len());
+    let mut old_keys = std::collections::HashSet::with_capacity(previous_fns.len());
+    for meta in previous_fns {
+        let key = meta.key_owned();
+        if !old_keys.insert(key.clone()) {
+            return None;
+        }
+        if meta.skip_reuse {
+            continue;
+        }
+        if source_names
+            .insert(meta.registered_name_owned(), (key, meta.span))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    let mut current_names = HashMap::with_capacity(hir.fns.len());
+    for function in hir.fns.values() {
+        if callbacks::is_template(function) || function.body.is_none() || function.attrs.gpu_stage.is_some() {
+            continue;
+        }
+        if current_names.insert(mir_registered_name(hir, function), fn_key_for_mir(hir, function)).is_some() {
+            return None;
+        }
+    }
+    let mut old_by_name = HashMap::with_capacity(previous.functions.len());
+    for function in &previous.functions {
+        if old_by_name.insert(function.name.as_str(), function).is_some() {
+            return None;
+        }
+    }
+    let mut new_names = std::collections::HashSet::with_capacity(reg_len);
+    let mut old_to_new = HashMap::with_capacity(reg_len);
+    let mut old_by_new = HashMap::with_capacity(reg_len);
+    let mut old_spans = vec![SrcSpan::DUMMY; previous.functions.len()];
+    for function in &registered.functions {
+        if !new_names.insert(function.name.as_str()) {
+            return None;
+        }
+        let Some((old_key, old_span)) = source_names.get(&function.name) else {
+            continue;
+        };
+        if current_names.get(&function.name) != Some(old_key) {
+            continue;
+        }
+        let Some(old_function) = old_by_name.get(function.name.as_str()) else {
+            continue;
+        };
+        if old_function.span != MirSpan::new(old_span.file.0, old_span.start, old_span.end) {
+            continue;
+        }
+        if !registered_function_contract_matches(old_function, function) {
+            continue;
+        }
+        old_spans[old_function.id.index()] = *old_span;
+        old_to_new.insert(old_function.id, function.id);
+        old_by_new.insert(function.id, old_function.id);
+    }
+    Some(MirFunctionIdsMeta::Mapped {
+        old_to_new,
+        old_by_new,
+        old_spans,
+    })
+}
+
+enum MirFunctionIdsMeta {
+    Identity {
+        old_spans: Vec<SrcSpan>,
+    },
+    Mapped {
+        old_to_new: HashMap<FuncId, FuncId>,
+        old_by_new: HashMap<FuncId, FuncId>,
+        old_spans: Vec<SrcSpan>,
+    },
+}
+
 /// Lower a development revision while preserving verified, byte-identical
 /// function bodies. Returns the IDs whose prior ownership checks remain valid.
 pub fn lower_to_mir_reusing(
@@ -780,6 +1097,101 @@ impl<'a> MirLowerCtx<'a> {
                 self.module.entry_points.push(fid);
             }
             self.func_map.insert(did, fid);
+        }
+    }
+
+    fn lower_all_bodies_owned(
+        &mut self,
+        reuse: Option<(&mut MirReuseOwned<'_>, &MirFunctionIdsMeta)>,
+        reused: &mut Vec<FuncId>,
+    ) {
+        let hir = self.hir;
+        let entries: Vec<(DefId, FuncId)> = {
+            let mut v: Vec<_> = self.func_map.iter().map(|(&d, &f)| (d, f)).collect();
+            v.sort_by_key(|(d, _)| d.0);
+            v
+        };
+        let Some((old, ids)) = reuse else {
+            for (did, fid) in entries {
+                if let Some(body) = &hir.fns[&did].body {
+                    self.lower_fn_body(&hir.fns[&did], fid, body);
+                }
+            }
+            return;
+        };
+        let mut prev_slots: Vec<Option<Function>> =
+            std::mem::take(&mut old.previous.functions)
+                .into_iter()
+                .map(Some)
+                .collect();
+        let has_asserts = !old.previous.assertion_messages.is_empty();
+        for (did, fid) in entries {
+            let hfn = &hir.fns[&did];
+            if old.definitions.contains(&did) {
+                let (old_fid, old_src_span, map_opt) = match ids {
+                    MirFunctionIdsMeta::Identity { old_spans } => {
+                        (Some(fid), old_spans.get(fid.index()).copied(), None)
+                    }
+                    MirFunctionIdsMeta::Mapped {
+                        old_to_new,
+                        old_by_new,
+                        old_spans,
+                    } => {
+                        let of = old_by_new.get(&fid).copied();
+                        let os = of.and_then(|id| old_spans.get(id.index()).copied());
+                        (of, os, Some(old_to_new))
+                    }
+                };
+                if let (Some(old_fid), Some(old_src_span)) = (old_fid, old_src_span) {
+                    let old_source =
+                        old.previous_text.get(old_src_span.start as usize..old_src_span.end as usize);
+                    let new_source = old.text.get(hfn.span.start as usize..hfn.span.end as usize);
+                    if old_source.is_some() && old_source == new_source {
+                        if let Some(slot) = prev_slots.get_mut(old_fid.index()) {
+                            if let Some(mut function) = slot.take() {
+                                let old_span = Self::mir_span(old_src_span);
+                                let new_span = Self::mir_span(hfn.span);
+                                let remap_ok = match map_opt {
+                                    None => true,
+                                    Some(map) => function.remap_function_ids(fid, map).is_some(),
+                                };
+                                if function.relocate_source_spans_in_place(old_span, new_span)
+                                    && remap_ok
+                                    && registered_function_matches(
+                                        &function,
+                                        &self.module.functions[fid.index()],
+                                    )
+                                {
+                                    if has_asserts {
+                                        for (span, message) in
+                                            old.previous.assertion_messages.range(old_span..)
+                                        {
+                                            if span.start >= old_span.end
+                                                || span.end > old_span.end
+                                                || span.file != old_span.file
+                                            {
+                                                break;
+                                            }
+                                            let start = new_span.start + (span.start - old_span.start);
+                                            let end = new_span.start + (span.end - old_span.start);
+                                            self.module.assertion_messages.insert(
+                                                MirSpan::new(new_span.file, start, end),
+                                                message.clone(),
+                                            );
+                                        }
+                                    }
+                                    self.module.functions[fid.index()] = function;
+                                    reused.push(fid);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(body) = &hfn.body {
+                self.lower_fn_body(hfn, fid, body);
+            }
         }
     }
 

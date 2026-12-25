@@ -52,6 +52,8 @@ pub struct RelowerSummary {
     pub changed_defs: Vec<DefId>,
     /// `(new_def_id, old_node_ids, new_node_ids)` for untouched functions and tests.
     pub unchanged_ranges: Vec<(DefId, std::ops::Range<u32>, std::ops::Range<u32>)>,
+    /// `(def_id, old_node_ids, new_node_ids)` for re-lowered items when `same_bindings` holds.
+    pub replaced_ranges: Vec<(DefId, std::ops::Range<u32>, std::ops::Range<u32>)>,
     /// Old-to-new `DefId` map when `same_bindings` is false.
     pub def_remap: Option<HashMap<DefId, DefId>>,
     /// Byte shift applied to suffix items after `suffix_new_start`.
@@ -121,6 +123,7 @@ pub fn relower_module(
                 same_bindings: true,
                 changed_defs: Vec::new(),
                 unchanged_ranges: Vec::new(),
+                replaced_ranges: Vec::new(),
                 def_remap: None,
                 byte_delta: 0,
                 hir_delta: 0,
@@ -583,6 +586,23 @@ pub fn relower_module(
         || def_remap.is_some()
         || !added_names.is_empty();
 
+    let mut old_replaced_ranges = Vec::new();
+    if same_bindings {
+        for item in &hir.items[first..old_end] {
+            match *item {
+                HirItem::Fn(id) => {
+                    if let Some(f) = hir.fns.get(&id) {
+                        old_replaced_ranges.push((id, f.node_ids.clone()));
+                    }
+                }
+                HirItem::Test(tidx) => {
+                    let t = &hir.tests[tidx];
+                    old_replaced_ranges.push((t.def_id, t.node_ids.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
     // Remove replaced old fns before re-keying suffix fns.
     for item in &hir.items[first..old_end] {
         if let HirItem::Fn(old_id) = item {
@@ -614,6 +634,13 @@ pub fn relower_module(
                         }
                         unchanged_ranges.push((f.def_id, old_range, f.node_ids.clone()));
                     }
+                } else if same_bindings {
+                    let f = hir.fns.get_mut(&old_id).ok_or(RelowerFallback)?;
+                    let old_range = f.node_ids.clone();
+                    if needs_suffix_visit && !suffix_reloc.relocate_fn(f) {
+                        return Err(RelowerFallback);
+                    }
+                    unchanged_ranges.push((f.def_id, old_range, f.node_ids.clone()));
                 } else {
                     let mut f = hir.fns.remove(&old_id).ok_or(RelowerFallback)?;
                     let old_range = f.node_ids.clone();
@@ -698,6 +725,18 @@ pub fn relower_module(
     }
     hir.locals.splice(old_local_slice, ctx.locals);
 
+    let mut replaced_ranges = Vec::with_capacity(old_replaced_ranges.len());
+    for (id, old_r) in old_replaced_ranges {
+        let new_r = if let Some(f) = new_fns.iter().find(|(did, _)| *did == id).map(|(_, f)| f) {
+            f.node_ids.clone()
+        } else if let Some(t) = new_tests.iter().find(|t| t.def_id == id) {
+            t.node_ids.clone()
+        } else {
+            continue;
+        };
+        replaced_ranges.push((id, old_r, new_r));
+    }
+
     for (id, f) in moved_suffix_fns {
         hir.fns.insert(id, f);
     }
@@ -749,6 +788,7 @@ pub fn relower_module(
             same_bindings,
             changed_defs,
             unchanged_ranges,
+            replaced_ranges,
             def_remap,
             byte_delta: edit.byte_delta,
             hir_delta,

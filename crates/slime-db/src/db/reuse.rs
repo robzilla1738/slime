@@ -1,6 +1,6 @@
 //! Eligibility and node relocation for definition-local type tables.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use slime_hir::{DefId, HirFn, HirModule};
@@ -43,6 +43,75 @@ pub(super) fn same_bindings(old: &HirModule, new: &HirModule) -> bool {
 
 fn clean(hir: &HirModule) -> bool {
     hir.diagnostics.as_slice().is_empty()
+}
+
+pub(super) fn plan_from_ranges(
+    hir: &HirModule,
+    fingerprints: &FileFingerprints,
+    signatures: &BTreeSet<String>,
+    bodies: &BTreeSet<String>,
+    rev_deps: &BTreeMap<String, BTreeSet<String>>,
+    unchanged_ranges: &[(DefId, Range<u32>, Range<u32>)],
+) -> Reuse {
+    let mut reuse = Reuse::default();
+    if !clean(hir) {
+        return reuse;
+    }
+    let changed_direct: BTreeSet<String> = signatures.union(bodies).cloned().collect();
+    let count = hir.fns.len() + hir.tests.len();
+    if fingerprints.effects.len() != count
+        || changed_direct
+            .iter()
+            .any(|key| !fingerprints.effects.contains_key(key))
+    {
+        return reuse;
+    }
+    let mut intervals: Vec<_> = hir
+        .fns
+        .values()
+        .map(|f| &f.node_ids)
+        .chain(hir.tests.iter().map(|t| &t.node_ids))
+        .collect();
+    intervals.sort_unstable_by_key(|r| r.start);
+    if intervals.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return reuse;
+    }
+    let mut changed = changed_direct;
+    for k in signatures {
+        if let Some(rev) = rev_deps.get(k) {
+            for r in rev {
+                if !signatures.contains(r) {
+                    changed.insert(r.clone());
+                }
+            }
+        }
+    }
+    for (id, old_range, new_range) in unchanged_ranges {
+        let key = if let Some(f) = hir.fns.get(id) {
+            if signatures.contains(&fn_key(hir, f))
+                && (f.owner.is_some() || f.trait_id.is_some() || !hir.capabilities.is_empty())
+            {
+                return Reuse::default();
+            }
+            fn_key(hir, f)
+        } else if let Some(t) = hir.tests.iter().find(|t| t.def_id == *id) {
+            format!("test:{}", t.name)
+        } else {
+            return Reuse::default();
+        };
+        if !changed.contains(&key) {
+            reuse.add(key, *id, old_range, new_range);
+        }
+    }
+    if changed.is_empty()
+        && reuse.keys.len() == count
+        && reuse.ranges.iter().all(|(_, a, b)| a == b)
+    {
+        reuse.skip_module = true;
+        reuse.keys = fingerprints.defs.keys().cloned().collect();
+        reuse.ids = hir.fns.keys().copied().collect();
+    }
+    reuse
 }
 
 pub(super) fn plan(
