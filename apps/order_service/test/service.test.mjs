@@ -33,6 +33,12 @@ test("bounded independent model enumerates six actions", () => {
   assert.equal(depths.at(-1).paths, 63343);
 });
 
+test("the production writer cannot enable extensions or call the diagnostic meter", async t => {
+  const { port, database } = await start(t, "writer.sealed");
+  assert.deepEqual(await call(port, "/import", a), reply);
+  assert.equal(readFileSync(database + ".checked", "utf8"), "BEGIN IMMEDIATE");
+});
+
 test("submit, concurrent duplicate, acknowledged commit, query and conflict", async t => {
   const { port, database } = await start(t, "rows");
   assert.deepEqual(await call(port, "/health"), [200, '{"ok":true}']);

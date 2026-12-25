@@ -1,0 +1,20 @@
+node:internal/modules/run_main:107
+    triggerUncaughtException(
+    ^
+
+AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert(point.worker.native.cacheBytes > 0 && point.worker.native.sqliteBytes > 0)
+
+    at sample (file:///home/user/w5-memory-diag-c851aa8/apps/order_service/test/memory-replay.mjs:67:3)
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async file:///home/user/w5-memory-diag-c851aa8/apps/order_service/test/memory-replay.mjs:82:3 {
+  generatedMessage: true,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '==',
+  diff: 'simple'
+}
+
+Node.js v24.22.1

@@ -32,10 +32,12 @@ test("cancel frees a waiting slot immediately but retains the active slot throug
   const queue = writerQueue(worker, 3, flag, (response, status) => replies.push([response, status]));
 
   for (const id of ["A", "B", "C"]) assert.equal(queue.admit(id, { id }), true);
+  assert.deepEqual(queue.counts(), { waiting: 2, active: 1, abandoned: false });
   queue.cancel("A");
   assert.equal(Atomics.load(flag, 0), 1);
   assert.equal(queue.admit("D", { id: "D" }), false);
   queue.cancel("B");
+  assert.deepEqual(queue.counts(), { waiting: 1, active: 1, abandoned: true });
   assert.equal(queue.admit("D", { id: "D" }), true);
   assert.deepEqual(sent, [{ id: "A" }]);
 
@@ -45,5 +47,6 @@ test("cancel frees a waiting slot immediately but retains the active slot throug
   worker.emit("message", { status: 200 });
   worker.emit("message", { status: 200 });
   assert.deepEqual(sent, [{ id: "A" }, { id: "C" }, { id: "D" }]);
+  assert.deepEqual(queue.counts(), { waiting: 0, active: 0, abandoned: false });
   assert.deepEqual(replies, [["C", 200], ["D", 200]]);
 });

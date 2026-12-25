@@ -258,3 +258,29 @@ compares the first and last 30-second medians without forcing garbage
 collection. New samples include V8 heap and external memory from both
 isolates, worker sampling delay, HTTP Wasm capacity and cumulative socket
 expiry, drain and drain-timeout counters. See [the measured evidence](../../docs/v0.3-order-service.md).
+
+### Short memory diagnostic
+
+From the repository root, with the importer built as above, run
+`node apps/order_service/test/memory-replay.mjs` to emit JSONL. Set
+`IMPORTER_WASM` to select a different importer with its adjacent bindings.
+Use a Node build with SQLite extension support, Clang (or `CC`), and
+extension-capable SQLite headers. On Linux this probe uses glibc 2.33+
+and reads `/proc/self/smaps_rollup`. On macOS the SDK headers can disable
+extensions. With Homebrew SQLite installed, use Fish as follows.
+
+```fish
+env SQLITE_INCLUDE=(brew --prefix sqlite)/include node apps/order_service/test/memory-replay.mjs
+```
+
+The probe compiles a meter in a private temporary directory. Only its test
+worker allows an extension at database creation, then disables loading
+before invoking the shared writer loop. The meter uses the connection's
+own SQLite API. Production never enables extension loading. The service,
+worker and load generator keep their usual process and thread boundaries.
+
+Each sample brackets the worker read with monotonic main-thread timestamps.
+`before` and `after` count replies completed in the load generator. Check
+the final `verified` row and process exit status for success. The meter adds
+one prepared statement, sample messages and transient allocations. It runs
+separately from the scored ladder and five-minute endurance control.

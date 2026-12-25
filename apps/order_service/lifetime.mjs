@@ -100,5 +100,6 @@ export function trackConnections(server, tls) {
     },
     lookup: socket => sockets.get(socket),
     counters: () => ({ ...counts }),
+    liveSockets: () => live.size,
   };
 }

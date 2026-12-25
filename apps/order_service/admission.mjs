@@ -23,6 +23,9 @@ export function writerQueue(worker, capacity, cancelled, reply) {
   });
 
   return {
+    counts: () => ({
+      waiting: waiting.size, active: active === undefined ? 0 : 1, abandoned: active === abandoned,
+    }),
     admit(response, job) {
       if (!active) dispatch(response, job);
       else if (waiting.size < capacity - 1) waiting.set(response, job);

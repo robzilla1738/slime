@@ -125,6 +125,9 @@ export async function startService({
   return {
     port: server.address().port,
     socketCounters: connections.counters,
+    currentLoad: () => ({
+      sockets: connections.liveSockets(), jobs: queue.counts(), wasmBytes: api.memory.buffer.byteLength,
+    }),
     async memoryUsage() {
       const stats = await writer.getHeapStatistics();
       return {

@@ -164,6 +164,8 @@ test("shutdown drains one outstanding request without renewing keep-alive", asyn
   const { server, socket, database, closed, response } = await fixture(t, "shutdown.pause");
   socket.write(request("A"));
   await paused(database);
+  assert.equal(server.currentLoad().sockets, 1);
+  assert.deepEqual(server.currentLoad().jobs, { waiting: 0, active: 1, abandoned: false });
   const shutdown = server.close();
   const first = once(socket, "data");
   writeFileSync(database + ".resume", "");
@@ -174,6 +176,7 @@ test("shutdown drains one outstanding request without renewing keep-alive", asyn
   }
   await closed;
   await shutdown;
+  assert.equal(server.currentLoad().sockets, 0);
   assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
   assert.match(response(), /^HTTP\/1.1 200 /);
   assert.match(response(), /"req_id":"A"/);
