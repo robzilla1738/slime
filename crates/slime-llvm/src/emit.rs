@@ -268,7 +268,7 @@ pub fn emit_module_with_sources(
             let _ = writeln!(out, "@__slime_trap_code = global i32 0, align 4");
             let _ = writeln!(
                 out,
-                "define hidden void @__slime_trap(i32 %code) noreturn nounwind {{"
+                "define hidden void @__slime_trap(i32 %code) cold noreturn nounwind {{"
             );
             let _ = writeln!(out, "  store i32 %code, ptr @__slime_trap_code, align 4");
             let _ = writeln!(out, "  call void @llvm.trap()");
@@ -276,12 +276,12 @@ pub fn emit_module_with_sources(
             let _ = writeln!(out, "}}");
         }
         (Target::Native, TrapMode::TrapCode) => {
-            let _ = writeln!(out, "declare void @__slime_trap(i32) noreturn nounwind");
+            let _ = writeln!(out, "declare void @__slime_trap(i32) cold noreturn nounwind");
         }
         (_, TrapMode::Unreachable) => {
             let _ = writeln!(
                 out,
-                "define internal void @__slime_trap(i32 %code) noreturn nounwind alwaysinline {{"
+                "define internal void @__slime_trap(i32 %code) cold noreturn nounwind alwaysinline {{"
             );
             let _ = writeln!(out, "  call void @llvm.trap()");
             let _ = writeln!(out, "  unreachable");
@@ -359,6 +359,16 @@ pub fn emit_module_with_sources(
         let _ = writeln!(out);
     }
 
+    // Initialize debug + TBAA metadata pools before emitting table helpers.
+    let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
+    let max_cols = m
+        .table_types
+        .iter()
+        .map(|tt| m.soa_columns_for(&tt.elem_ty).len())
+        .max()
+        .unwrap_or(0);
+    let tbaa = crate::tbaa::Tbaa::new(max_cols, uses_tables, debug.as_mut());
+
     // Emit SoA table runtime helpers ONLY if used.
     if uses_tables {
         emit_table_runtime_common(&mut out);
@@ -373,12 +383,11 @@ pub fn emit_module_with_sources(
         used_elem_types.sort();
         used_elem_types.dedup();
         for etid in used_elem_types {
-            emit_table_helpers_for_type(&mut out, m, etid, options.target)?;
+            emit_table_helpers_for_type(&mut out, m, etid, options.target, &tbaa)?;
         }
     }
 
     // Emit functions.
-    let mut debug = sources.map(|sources| DebugInfo::new(sources, options)).transpose()?;
     let mut exported = Vec::new();
     let mut specializations = std::collections::BTreeMap::new();
     for func in &m.functions {
@@ -387,7 +396,7 @@ pub fn emit_module_with_sources(
         }
         let start = module.specializations.contains_key(&func.name).then(std::time::Instant::now);
         let offset = out.len();
-        emit_function(&mut out, m, func, options, debug.as_mut())?;
+        emit_function(&mut out, m, func, options, &tbaa, debug.as_mut())?;
         if let Some(start) = start {
             specializations.insert(func.name.clone(), EmissionCost {
                 elapsed: start.elapsed(),
@@ -464,7 +473,11 @@ pub fn emit_module_with_sources(
             }
         }
     }
-    if let Some(debug) = debug { debug.finish(&mut out); }
+    if let Some(debug) = debug {
+        debug.finish(&mut out);
+    } else {
+        tbaa.finish(&mut out);
+    }
     Ok(EmittedModule {
         specializations,
         llvm_ir: out,
@@ -1054,12 +1067,20 @@ fn emit_table_runtime_common(out: &mut String) {
 #[path = "buffer.rs"]
 mod buffer;
 
-fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: Target) -> Result<(), CodegenError> {
+fn emit_table_helpers_for_type(
+    out: &mut String,
+    m: &Module,
+    etid: u32,
+    target: Target,
+    tbaa: &crate::tbaa::Tbaa,
+) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if let Some(layout) = &tt.buffer {
         buffer::emit(out, m, etid, target, layout.narrow_bits);
         return Ok(());
     }
+    let hdr_tbaa = tbaa.hdr_suffix();
+    let cols_tbaa = tbaa.cols_suffix();
     let col_specs = m.soa_columns_for(&tt.elem_ty);
     let col_count = col_specs.len();
     let row_ty = llvm_type(m, &tt.elem_ty);
@@ -1092,7 +1113,7 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
         let _ = writeln!(out, "  %cb{} = mul i64 %cap64, {}", ci, sz);
         let _ = writeln!(out, "  %c{} = call ptr @__slime_alloc(i64 %cb{})", ci, ci);
         let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  store ptr %c{}, ptr %cp{}", ci, ci);
+        let _ = writeln!(out, "  store ptr %c{}, ptr %cp{}{}", ci, ci, cols_tbaa);
     }
     let _ = writeln!(out, "  %sb = mul i64 %cap64, 12");
     let _ = writeln!(out, "  %slots = call ptr @__slime_alloc(i64 %sb)");
@@ -1122,14 +1143,14 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
     );
     let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p");
+    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     let _ = writeln!(out, "  %len_p = getelementptr %slime.Table, ptr %t, i32 0, i32 1");
-    let _ = writeln!(out, "  %len = load i32, ptr %len_p");
+    let _ = writeln!(out, "  %len = load i32, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  %len64 = zext i32 %len to i64");
     let _ = writeln!(out, "  %ncap64 = zext i32 %ncap to i64");
     for (ci, (_, sz)) in col_meta.iter().enumerate() {
         let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  %old{} = load ptr, ptr %cp{}", ci, ci);
+        let _ = writeln!(out, "  %old{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
         let _ = writeln!(out, "  %nb{} = mul i64 %ncap64, {}", ci, sz);
         let _ = writeln!(out, "  %new{} = call ptr @__slime_alloc(i64 %nb{})", ci, ci);
         let _ = writeln!(out, "  %ob{} = mul i64 %len64, {}", ci, sz);
@@ -1139,10 +1160,10 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
             ci, ci, ci
         );
         let _ = writeln!(out, "  call void @__slime_free(ptr %old{})", ci);
-        let _ = writeln!(out, "  store ptr %new{}, ptr %cp{}", ci, ci);
+        let _ = writeln!(out, "  store ptr %new{}, ptr %cp{}{}", ci, ci, cols_tbaa);
     }
     let _ = writeln!(out, "  %d2s_p = getelementptr %slime.Table, ptr %t, i32 0, i32 7");
-    let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p");
+    let _ = writeln!(out, "  %old_d2s = load ptr, ptr %d2s_p{hdr_tbaa}");
     let _ = writeln!(out, "  %ndb = mul i64 %ncap64, 4");
     let _ = writeln!(out, "  %new_d2s = call ptr @__slime_alloc(i64 %ndb)");
     let _ = writeln!(out, "  %odb = mul i64 %len64, 4");
@@ -1151,9 +1172,9 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
         "  call void @__slime_memcpy(ptr %new_d2s, ptr %old_d2s, i64 %odb)"
     );
     let _ = writeln!(out, "  call void @__slime_free(ptr %old_d2s)");
-    let _ = writeln!(out, "  store ptr %new_d2s, ptr %d2s_p");
+    let _ = writeln!(out, "  store ptr %new_d2s, ptr %d2s_p{hdr_tbaa}");
     let _ = writeln!(out, "  %cap_p = getelementptr %slime.Table, ptr %t, i32 0, i32 2");
-    let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p");
+    let _ = writeln!(out, "  store i32 %ncap, ptr %cap_p{hdr_tbaa}");
     let _ = writeln!(out, "  ret void");
     let _ = writeln!(out, "}}");
 
@@ -1229,17 +1250,19 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
         etid, row_ty
     );
     let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p");
+    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     for (ci, (cty, _)) in col_meta.iter().enumerate() {
+        let col_tbaa = tbaa.col_suffix(ci, &col_specs[ci].1);
         let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-        let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}", ci, ci);
-        let _ = writeln!(out, "  %ep{} = getelementptr {}, ptr %c{}, i32 %didx", ci, cty, ci);
+        let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+        let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
         if is_struct {
             let _ = writeln!(out, "  %fv{} = extractvalue {} %val, {}", ci, row_ty, ci);
-            let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}", cty, ci, ci);
+            let _ = writeln!(out, "  store {} %fv{}, ptr %ep{}{}", cty, ci, ci, col_tbaa);
         } else {
-            let _ = writeln!(out, "  store {} %val, ptr %ep{}", cty, ci);
+            let _ = writeln!(out, "  store {} %val, ptr %ep{}{}", cty, ci, col_tbaa);
         }
     }
     let _ = writeln!(out, "  ret void");
@@ -1252,15 +1275,17 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
         row_ty, etid
     );
     let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %didx64 = zext i32 %didx to i64");
     let _ = writeln!(out, "  %cols_p = getelementptr %slime.Table, ptr %t, i32 0, i32 0");
-    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p");
+    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
     if is_struct {
         let mut prev = "undef".to_string();
         for (ci, (cty, _)) in col_meta.iter().enumerate() {
+            let col_tbaa = tbaa.col_suffix(ci, &col_specs[ci].1);
             let _ = writeln!(out, "  %cp{} = getelementptr ptr, ptr %cols, i32 {}", ci, ci);
-            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}", ci, ci);
-            let _ = writeln!(out, "  %ep{} = getelementptr {}, ptr %c{}, i32 %didx", ci, cty, ci);
-            let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}", ci, cty, ci);
+            let _ = writeln!(out, "  %c{} = load ptr, ptr %cp{}{}", ci, ci, cols_tbaa);
+            let _ = writeln!(out, "  %ep{} = getelementptr inbounds {}, ptr %c{}, i64 %didx64", ci, cty, ci);
+            let _ = writeln!(out, "  %fv{} = load {}, ptr %ep{}{}", ci, cty, ci, col_tbaa);
             let cur = format!("%acc{}", ci);
             let _ = writeln!(
                 out,
@@ -1272,10 +1297,11 @@ fn emit_table_helpers_for_type(out: &mut String, m: &Module, etid: u32, target: 
         let _ = writeln!(out, "  ret {} {}", row_ty, prev);
     } else {
         let cty = &col_meta[0].0;
+        let col_tbaa = tbaa.col_suffix(0, &col_specs[0].1);
         let _ = writeln!(out, "  %cp0 = getelementptr ptr, ptr %cols, i32 0");
-        let _ = writeln!(out, "  %c0 = load ptr, ptr %cp0");
-        let _ = writeln!(out, "  %ep0 = getelementptr {}, ptr %c0, i32 %didx", cty);
-        let _ = writeln!(out, "  %v = load {}, ptr %ep0", cty);
+        let _ = writeln!(out, "  %c0 = load ptr, ptr %cp0{cols_tbaa}");
+        let _ = writeln!(out, "  %ep0 = getelementptr inbounds {}, ptr %c0, i64 %didx64", cty);
+        let _ = writeln!(out, "  %v = load {}, ptr %ep0{}", cty, col_tbaa);
         let _ = writeln!(out, "  ret {} %v", cty);
     }
     let _ = writeln!(out, "}}");
@@ -1877,6 +1903,7 @@ struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
     opts: &'a CodegenOptions,
+    tbaa: &'a crate::tbaa::Tbaa,
     // Fixed-size operation scratch belongs in the entry block. An alloca
     // inside a loop would keep growing the stack until function return.
     scratch: String,
@@ -1893,11 +1920,17 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
-    fn new(m: &'a Module, f: &'a Function, opts: &'a CodegenOptions) -> Self {
+    fn new(
+        m: &'a Module,
+        f: &'a Function,
+        opts: &'a CodegenOptions,
+        tbaa: &'a crate::tbaa::Tbaa,
+    ) -> Self {
         Self {
             m,
             f,
             opts,
+            tbaa,
             scratch: String::new(),
             out: String::new(),
             tmp: 0,
@@ -1984,7 +2017,11 @@ impl<'a> FnEmitter<'a> {
                 let l32 = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = load i64, ptr {}", l64, len_p);
                 let _ = writeln!(self.out, "  {} = icmp ugt i64 {}, 4294967295", ovf, l64);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, bad, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    ovf, bad, ok, self.tbaa.cold_branch_suffix()
+                );
                 let _ = writeln!(self.out, "{}:", bad);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -2029,7 +2066,11 @@ impl<'a> FnEmitter<'a> {
                         too_big, bytes
                     );
                     let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad_c, mul_ovf, too_big);
-                    let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad_c, bad, ok);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}{}",
+                        bad_c, bad, ok, self.tbaa.cold_branch_suffix()
+                    );
                     let _ = writeln!(self.out, "{}:", bad);
                     self.emit_trap(TrapCode::OutOfBounds);
                     let _ = writeln!(self.out, "{}:", ok);
@@ -2054,7 +2095,11 @@ impl<'a> FnEmitter<'a> {
                         too_big, bytes
                     );
                     let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad_c, mul_ovf, too_big);
-                    let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad_c, bad, ok);
+                    let _ = writeln!(
+                        self.out,
+                        "  br i1 {}, label %{}, label %{}{}",
+                        bad_c, bad, ok, self.tbaa.cold_branch_suffix()
+                    );
                     let _ = writeln!(self.out, "{}:", bad);
                     self.emit_trap(TrapCode::OutOfBounds);
                     let _ = writeln!(self.out, "{}:", ok);
@@ -2090,8 +2135,8 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  {} = icmp eq ptr {}, null", is_null, data_p);
             let _ = writeln!(
                 self.out,
-                "  br i1 {}, label %{}, label %{}",
-                is_null, null_bad, null_ok
+                "  br i1 {}, label %{}, label %{}{}",
+                is_null, null_bad, null_ok, self.tbaa.cold_branch_suffix()
             );
             let _ = writeln!(self.out, "{}:", null_bad);
             self.emit_trap(TrapCode::OutOfBounds);
@@ -2110,7 +2155,11 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(self.out, "  {pi} = ptrtoint ptr {data_p} to {p_int_ty}");
             let _ = writeln!(self.out, "  {end} = add {p_int_ty} {pi}, {bytes}");
             let _ = writeln!(self.out, "  {wraps} = icmp ult {p_int_ty} {end}, {pi}");
-            let _ = writeln!(self.out, "  br i1 {wraps}, label %{wrap_bad}, label %{range_ok}");
+            let _ = writeln!(
+                self.out,
+                "  br i1 {wraps}, label %{wrap_bad}, label %{range_ok}{}",
+                self.tbaa.cold_branch_suffix()
+            );
             let _ = writeln!(self.out, "{wrap_bad}:");
             self.emit_trap(TrapCode::OutOfBounds);
             let _ = writeln!(self.out, "{range_ok}:");
@@ -2130,7 +2179,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {capacity} = shl i64 {pages64}, 16");
                 let _ = writeln!(self.out, "  {end64} = zext i32 {end} to i64");
                 let _ = writeln!(self.out, "  {outside} = icmp ugt i64 {end64}, {capacity}");
-                let _ = writeln!(self.out, "  br i1 {outside}, label %{memory_bad}, label %{memory_ok}");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {outside}, label %{memory_bad}, label %{memory_ok}{}",
+                    self.tbaa.cold_branch_suffix()
+                );
                 let _ = writeln!(self.out, "{memory_bad}:");
                 self.emit_trap(TrapCode::OutOfBounds);
                 let _ = writeln!(self.out, "{memory_ok}:");
@@ -3163,7 +3216,7 @@ impl<'a> FnEmitter<'a> {
                 let ba = self.next_tmp();
                 let bb = self.next_tmp();
                 let _ = writeln!(self.out, "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1", len_p, tptr);
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", len, len_p);
+                let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", len, len_p, self.tbaa.hdr_suffix());
                 let _ = writeln!(self.scratch, "  {} = alloca i32", ip);
                 let _ = writeln!(self.scratch, "  {} = alloca i32", jp);
                 let _ = writeln!(self.scratch, "  {} = alloca {}", ba, row_lty);
@@ -3272,11 +3325,15 @@ impl<'a> FnEmitter<'a> {
             "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
             len_p, tptr
         );
-        let _ = writeln!(self.out, "  {} = load i32, ptr {}", len, len_p);
+        let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", len, len_p, self.tbaa.hdr_suffix());
         let _ = writeln!(self.out, "  {} = icmp uge i32 {}, {}", oob, idx, len);
         let bad = self.next_lbl("tbl_oob");
         let ok = self.next_lbl("tbl_ok");
-        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", oob, bad, ok);
+        let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}{}",
+            oob, bad, ok, self.tbaa.cold_branch_suffix()
+        );
         let _ = writeln!(self.out, "{}:", bad);
         self.emit_trap(TrapCode::OutOfBounds);
         let _ = writeln!(self.out, "{}:", ok);
@@ -3499,7 +3556,7 @@ impl<'a> FnEmitter<'a> {
                             "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
                             lp, ptr
                         );
-                        let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
+                        let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                         Ok(lv)
                     }
                     Type::Slice { ref elem, .. } => {
@@ -3556,7 +3613,7 @@ impl<'a> FnEmitter<'a> {
                     "  {} = getelementptr %slime.Table, ptr {}, i32 0, i32 1",
                     lp, tptr
                 );
-                let _ = writeln!(self.out, "  {} = load i32, ptr {}", lv, lp);
+                let _ = writeln!(self.out, "  {} = load i32, ptr {}{}", lv, lp, self.tbaa.hdr_suffix());
                 Ok(lv)
             }
             Rvalue::TableContains { table, handle } => {
@@ -4687,6 +4744,7 @@ fn emit_function(
     m: &Module,
     f: &Function,
     options: &CodegenOptions,
+    tbaa: &crate::tbaa::Tbaa,
     mut debug: Option<&mut DebugInfo<'_>>,
 ) -> Result<(), CodegenError> {
     let ret_lty = llvm_type(m, &f.ret_ty);
@@ -4715,7 +4773,7 @@ fn emit_function(
         params.join(", ")
     );
     let _ = writeln!(out, "entry_allocas:");
-    let mut em = FnEmitter::new(m, f, options);
+    let mut em = FnEmitter::new(m, f, options, tbaa);
     for l in &f.locals {
         let lty = storage_type(m, &l.ty, em.view_widths[l.id.index()]);
         if lty != "{}" {

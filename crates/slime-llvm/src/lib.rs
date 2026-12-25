@@ -5,6 +5,7 @@ pub mod app_adapter;
 mod debug;
 pub mod driver;
 pub mod emit;
+mod tbaa;
 mod wasm_math;
 
 pub use app_adapter::{AppAdapterObserver, AppAdapterSpec};

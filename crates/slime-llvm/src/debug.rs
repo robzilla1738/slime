@@ -76,6 +76,10 @@ impl<'a> DebugInfo<'a> {
         Ok(info)
     }
 
+    pub(crate) fn add_raw_node(&mut self, text: String) -> usize {
+        self.node(text)
+    }
+
     fn node(&mut self, text: String) -> usize {
         self.nodes.push(text);
         self.nodes.len() - 1

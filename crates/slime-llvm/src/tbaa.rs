@@ -1,0 +1,97 @@
+//! Disjoint LLVM TBAA metadata for compiler-owned SoA table internals and
+//! plain leaf columns, plus cold branch-weight metadata for trap checks.
+//!
+//! Soundness invariants:
+//! - `%slime.Table` header fields (`hdr`), column pointer arrays (`cols`), and
+//!   per-column buffers (`col[i]` for plain scalar/vector leaves only) are
+//!   distinct allocations whose internal header/pointer addresses never escape
+//!   into Slime or C user pointers.
+//! - Whole-struct table stores, `memset`, `free`, foreign slices, and
+//!   non-leaf columns remain untagged, so LLVM treats them as `MayAlias`.
+
+use std::fmt::Write;
+
+use slime_mir::Type;
+
+use crate::debug::DebugInfo;
+
+pub(crate) fn is_plain_soa_leaf(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Bool
+            | Type::I32
+            | Type::I64
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Vec4
+            | Type::Mat4
+            | Type::Handle(_)
+    )
+}
+
+pub(crate) struct Tbaa {
+    nodes: Vec<String>,
+    pub(crate) cold_prof: usize,
+    pub(crate) hdr: Option<usize>,
+    pub(crate) cols: Option<usize>,
+    col_tags: Vec<usize>,
+}
+
+impl Tbaa {
+    pub(crate) fn new(max_cols: usize, uses_tables: bool, mut debug: Option<&mut DebugInfo<'_>>) -> Self {
+        let mut nodes = Vec::new();
+        let mut alloc = |text: String| -> usize {
+            if let Some(info) = debug.as_deref_mut() {
+                info.add_raw_node(text)
+            } else {
+                let id = nodes.len();
+                nodes.push(text);
+                id
+            }
+        };
+        let cold_prof = alloc("!{!\"branch_weights\", i32 1, i32 2000}".to_owned());
+        if !uses_tables {
+            return Self { nodes, cold_prof, hdr: None, cols: None, col_tags: Vec::new() };
+        }
+        let root = alloc("!{!\"Slime TBAA\"}".to_owned());
+        let hdr_ty = alloc(format!("!{{!\"slime_tbl_hdr\", !{root}, i64 0}}"));
+        let hdr = alloc(format!("!{{!{hdr_ty}, !{hdr_ty}, i64 0}}"));
+        let cols_ty = alloc(format!("!{{!\"slime_tbl_cols\", !{root}, i64 0}}"));
+        let cols = alloc(format!("!{{!{cols_ty}, !{cols_ty}, i64 0}}"));
+        let mut col_tags = Vec::with_capacity(max_cols);
+        for ci in 0..max_cols {
+            let ty = alloc(format!("!{{!\"slime_tbl_col_{ci}\", !{root}, i64 0}}"));
+            col_tags.push(alloc(format!("!{{!{ty}, !{ty}, i64 0}}")));
+        }
+        Self { nodes, cold_prof, hdr: Some(hdr), cols: Some(cols), col_tags }
+    }
+
+    pub(crate) fn hdr_suffix(&self) -> String {
+        self.hdr.map_or_else(String::new, |id| format!(", !tbaa !{id}"))
+    }
+
+    pub(crate) fn cols_suffix(&self) -> String {
+        self.cols.map_or_else(String::new, |id| format!(", !tbaa !{id}"))
+    }
+
+    pub(crate) fn col_suffix(&self, ci: usize, ty: &Type) -> String {
+        if !is_plain_soa_leaf(ty) {
+            return String::new();
+        }
+        self.col_tags.get(ci).map_or_else(String::new, |id| format!(", !tbaa !{id}"))
+    }
+
+    pub(crate) fn cold_branch_suffix(&self) -> String {
+        format!(", !prof !{}", self.cold_prof)
+    }
+
+    pub(crate) fn finish(&self, out: &mut String) {
+        for (id, node) in self.nodes.iter().enumerate() {
+            let _ = writeln!(out, "!{id} = {node}");
+        }
+    }
+}
