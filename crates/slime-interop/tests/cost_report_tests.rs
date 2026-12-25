@@ -436,3 +436,112 @@ fn shader_conversion_tracks_nested_fields_and_array_strides_without_predicting_u
     assert!(samples.fields[0].shader_status.contains("std430 12 B"));
     assert_eq!(samples.fields[0].observed_upload_bytes_per_row, None);
 }
+
+fn category_bytes(report: &slime_interop::SizeWhyReport, cat: ByteCategory) -> u64 {
+    report
+        .category_totals
+        .iter()
+        .find(|c| c.category == cat)
+        .map(|c| c.bytes)
+        .unwrap_or(0)
+}
+
+#[test]
+fn wasm_container_overhead_excludes_unnamed_bodies_and_custom_sections() {
+    use slime_interop::parse_wasm_size;
+
+    // Valid WASM v1: magic+version (8) + type (7) + function (4) + memory (5) + export (11)
+    // + code (8 = 1 id + 1 size + 1 count + 5 body) + custom "slime.musl.license" (22) = 65 B.
+    let mut wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version (8)
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type: () -> i32 (7)
+        0x03, 0x02, 0x01, 0x00, // function: 1 func of type 0 (4)
+        0x05, 0x03, 0x01, 0x00, 0x01, // memory: min 1 (5)
+        0x07, 0x09, 0x01, 0x05, b'e', b'n', b't', b'r', b'y', 0x00, 0x00, // export "entry" (11)
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b, // code: 1 func returning 42 (8)
+    ];
+    let cname = b"slime.musl.license";
+    let cpayload = [1u8 + cname.len() as u8]
+        .into_iter()
+        .chain(cname.iter().copied())
+        .chain(*b"MIT")
+        .collect::<Vec<_>>();
+    wasm.push(0x00);
+    wasm.push(cpayload.len() as u8);
+    wasm.extend_from_slice(&cpayload);
+
+    let parsed = parse_wasm_size(&wasm).expect("valid wasm");
+    let mut sr = SizeReport::from_wasm("fixture.wasm", &parsed);
+    // Unnamed body remains unassigned while structural sections + magic/version + code header move to ContainerOverhead.
+    sr.functions[0].name = "func[0]".to_string();
+    let why = build_size_why_report(&sr, "release", None, Vec::new(), Vec::new(), &BTreeMap::new());
+    why.verify_invariants().unwrap();
+    // 8 (header) + 7 (type) + 4 (function) + 5 (memory) + 11 (export) + 3 (code id/size/count) = 38 B.
+    assert_eq!(category_bytes(&why, ByteCategory::ContainerOverhead), 38);
+    // 5 (unnamed func[0]) + custom section (24 B) = 29 B.
+    assert_eq!(why.unassigned_bytes, 5 + (2 + cpayload.len() as u64));
+
+    // When named, only the custom section remains unassigned.
+    sr.functions[0].name = "entry".to_string();
+    let named = build_size_why_report(&sr, "release", None, Vec::new(), Vec::new(), &BTreeMap::new());
+    named.verify_invariants().unwrap();
+    assert_eq!(category_bytes(&named, ByteCategory::Application), 5);
+    assert_eq!(category_bytes(&named, ByteCategory::ContainerOverhead), 38);
+    assert_eq!(named.unassigned_bytes, 2 + cpayload.len() as u64);
+
+    // Non-matching raw_bytes (trailing unknown bytes) must NOT classify the 8-byte header blindly.
+    sr.raw_bytes += 3;
+    let padded = build_size_why_report(&sr, "release", None, Vec::new(), Vec::new(), &BTreeMap::new());
+    padded.verify_invariants().unwrap();
+    assert_eq!(category_bytes(&padded, ByteCategory::ContainerOverhead), 30);
+    assert_eq!(padded.unassigned_bytes, 2 + cpayload.len() as u64 + 8 + 3);
+}
+
+#[test]
+fn elf_and_macho_container_sections_avoid_double_counting() {
+    use slime_interop::{parse_elf_size, parse_macho_size};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let compile = |target: &str| -> Vec<u8> {
+        let mut child = Command::new("clang")
+            .args(["-target", target, "-O2", "-ffunction-sections", "-x", "c", "-c", "-", "-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("clang");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"int app_fn(int x){return x*3+7;} int app_data = 42;")
+            .expect("write C");
+        let out = child.wait_with_output().expect("output");
+        assert!(out.status.success());
+        out.stdout
+    };
+
+    let elf_bytes = compile("x86_64-linux-gnu");
+    let elf = parse_elf_size(&elf_bytes).expect("valid ELF");
+    let elf_sr = SizeReport::from_elf("fixture.o", &elf);
+    let elf_why = build_size_why_report(&elf_sr, "release", None, Vec::new(), Vec::new(), &BTreeMap::new());
+    elf_why.verify_invariants().unwrap();
+    let app_fn_bytes = elf_sr.functions.iter().find(|f| f.name == "app_fn").unwrap().bytes;
+    assert_eq!(
+        category_bytes(&elf_why, ByteCategory::Application),
+        app_fn_bytes + 4,
+        "ELF .text.app_fn must not be double-counted against function symbol"
+    );
+    assert!(category_bytes(&elf_why, ByteCategory::ContainerOverhead) > 0);
+    assert!(elf_why.unassigned_bytes > 0);
+
+    let macho_bytes = compile("arm64-apple-macos12");
+    let macho_sr = parse_macho_size("fixture.o", &macho_bytes).expect("valid Mach-O");
+    let macho_why = build_size_why_report(&macho_sr, "release", None, Vec::new(), Vec::new(), &BTreeMap::new());
+    macho_why.verify_invariants().unwrap();
+    assert!(category_bytes(&macho_why, ByteCategory::Application) >= macho_sr.code_bytes);
+    if macho_sr.sections.iter().any(|s| s.name == "__LD,__compact_unwind") {
+        assert!(category_bytes(&macho_why, ByteCategory::ContainerOverhead) >= 32);
+    }
+    assert!(macho_why.unassigned_bytes > 0);
+}

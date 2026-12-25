@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::abi::{AbiError, AbiType, EnumId, ExportModule, StructId, TargetAbi};
-use crate::size_report::SizeReport;
+use crate::size_report::{SizeKind, SizeReport};
 
 /// Schema version for Ticket 18 cost, layout, and allocation reports.
 pub const COST_REPORT_SCHEMA_VERSION: u32 = 1;
@@ -223,18 +223,21 @@ pub enum ByteCategory {
     PrivateDependency,
     /// Bundled shaders, fonts, or static media assets.
     Asset,
+    /// Standardized binary container framing and metadata (WASM header/structural sections, ELF/Mach-O metadata sections).
+    ContainerOverhead,
     /// Bytes whose exact attribution could not be proven from linker/section data.
     Unassigned,
 }
 
 impl ByteCategory {
     /// All shipping categories in deterministic order.
-    pub const ALL: [ByteCategory; 6] = [
+    pub const ALL: [ByteCategory; 7] = [
         ByteCategory::Application,
         ByteCategory::ReleaseRuntime,
         ByteCategory::HostGlue,
         ByteCategory::PrivateDependency,
         ByteCategory::Asset,
+        ByteCategory::ContainerOverhead,
         ByteCategory::Unassigned,
     ];
 
@@ -246,6 +249,7 @@ impl ByteCategory {
             ByteCategory::HostGlue => "host_glue",
             ByteCategory::PrivateDependency => "private_dependency",
             ByteCategory::Asset => "asset",
+            ByteCategory::ContainerOverhead => "container_overhead",
             ByteCategory::Unassigned => "unassigned",
         }
     }
@@ -597,22 +601,37 @@ pub fn build_size_why_report(
     let mut accounted = 0u64;
 
     if !report.functions.is_empty() {
+        let mut attributed = BTreeMap::<&str, u64>::new();
         for f in &report.functions {
+            *attributed.entry(&f.section).or_default() += f.bytes;
             let cat = classify_symbol(&f.name, symbol_categories);
             if let Some(slot) = totals.get_mut(&cat) {
                 *slot = slot.saturating_add(f.bytes);
             }
             accounted = accounted.saturating_add(f.bytes);
         }
+        // Only charge section bytes not already owned by attributed symbols so
+        // `-ffunction-sections` ELF objects (`.text.*`) and WASM `code` are never double-counted.
         for s in &report.sections {
-            if s.name == "code" || s.name == ".text" {
+            let remaining = attributed.entry(&s.name).or_default();
+            let had_symbol = *remaining > 0;
+            let used = (*remaining).min(s.bytes);
+            *remaining -= used;
+            let leftover = s.bytes - used;
+            if leftover == 0 {
                 continue;
             }
-            let cat = classify_section(&s.name, symbol_categories);
+            let cat = if report.kind == SizeKind::Wasm && s.name == "code" {
+                ByteCategory::ContainerOverhead
+            } else if had_symbol {
+                ByteCategory::Unassigned
+            } else {
+                classify_section(&s.name, symbol_categories)
+            };
             if let Some(slot) = totals.get_mut(&cat) {
-                *slot = slot.saturating_add(s.bytes);
+                *slot = slot.saturating_add(leftover);
             }
-            accounted = accounted.saturating_add(s.bytes);
+            accounted = accounted.saturating_add(leftover);
         }
     } else {
         for s in &report.sections {
@@ -624,19 +643,34 @@ pub fn build_size_why_report(
         }
     }
 
-    // Reconcile any remaining section/header/padding bytes into Unassigned (never double-count).
+    // Attribute the exact 8-byte `\0asm` + version header only when sections partition the file.
+    let sections_sum = report
+        .sections
+        .iter()
+        .try_fold(0u64, |acc, s| acc.checked_add(s.bytes));
+    if report.kind == SizeKind::Wasm
+        && sections_sum.and_then(|n| n.checked_add(8)) == Some(report.raw_bytes)
+        && accounted.checked_add(8) == Some(report.raw_bytes)
+    {
+        if let Some(slot) = totals.get_mut(&ByteCategory::ContainerOverhead) {
+            *slot = slot.saturating_add(8);
+        }
+        accounted += 8;
+    }
+
+    // Reconcile any remaining unparsed header/padding/gap bytes into Unassigned (never double-count).
     if accounted <= report.raw_bytes {
         let rem = report.raw_bytes - accounted;
         if let Some(slot) = totals.get_mut(&ByteCategory::Unassigned) {
             *slot = slot.saturating_add(rem);
         }
     } else {
-        // ELF virtual/unallocated sections (e.g. `.bss`) can exceed file bytes on disk;
-        // normalize proportionally? No — keep exact file accounting by trimming virtual-only
-        // bytes out of Unassigned/Application cleanly to exact `raw_bytes`.
+        // ELF virtual/unallocated sections (e.g. `.bss`) or malformed synthetic reports can exceed
+        // file bytes on disk; trim back to exact `raw_bytes`.
         let mut excess = accounted - report.raw_bytes;
         for cat in [
             ByteCategory::Unassigned,
+            ByteCategory::ContainerOverhead,
             ByteCategory::HostGlue,
             ByteCategory::ReleaseRuntime,
             ByteCategory::PrivateDependency,
@@ -730,6 +764,10 @@ pub fn build_html_bundle_why_report(
         CategoryBytes {
             category: ByteCategory::Asset,
             bytes: shader_and_asset_bytes,
+        },
+        CategoryBytes {
+            category: ByteCategory::ContainerOverhead,
+            bytes: 0,
         },
         CategoryBytes {
             category: ByteCategory::Unassigned,
@@ -1130,15 +1168,100 @@ fn classify_symbol(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> By
     ByteCategory::Application
 }
 
+pub(crate) fn is_container_section(name: &str) -> bool {
+    matches!(
+        name,
+        // Standard WebAssembly structural/metadata sections.
+        "type"
+            | "import"
+            | "function"
+            | "table"
+            | "memory"
+            | "global"
+            | "export"
+            | "start"
+            | "element"
+            | "datacount"
+            | "tag"
+            // Standard ELF metadata, symbol, dynamic-link, and unwind sections.
+            | ".shstrtab"
+            | ".strtab"
+            | ".symtab"
+            | ".dynsym"
+            | ".dynstr"
+            | ".hash"
+            | ".gnu.hash"
+            | ".gnu.version"
+            | ".gnu.version_r"
+            | ".gnu.version_d"
+            | ".eh_frame"
+            | ".eh_frame_hdr"
+            | ".comment"
+            | ".interp"
+            | ".dynamic"
+            | ".got"
+            | ".got.plt"
+            | ".plt"
+            | ".plt.got"
+            | ".plt.sec"
+            | ".init_array"
+            | ".fini_array"
+            | ".ctors"
+            | ".dtors"
+            | ".ARM.exidx"
+            | ".ARM.extab"
+            | ".sframe"
+            // Standard Mach-O unwind, stub, GOT, and linker metadata sections.
+            | "__LD,__compact_unwind"
+            | "__TEXT,__unwind_info"
+            | "__TEXT,__eh_frame"
+            | "__TEXT,__stubs"
+            | "__TEXT,__stub_helper"
+            | "__DATA,__got"
+            | "__DATA_CONST,__got"
+            | "__DATA,__la_symbol_ptr"
+            | "__DATA,__nl_symbol_ptr"
+            | "__DATA_CONST,__mod_init_func"
+            | "__DATA,__mod_init_func"
+            | "__LLVM,__bitcode"
+            | "__LLVM,__cmdline"
+    ) || name.starts_with(".rela.")
+        || name.starts_with(".rel.")
+        || name.starts_with(".note")
+        || name == ".gnu.build-id"
+        || name == ".llvm_addrsig"
+}
+
 fn classify_section(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> ByteCategory {
     if let Some(&cat) = overrides.get(name) {
         return cat;
     }
-    match name {
-        ".text" | "__TEXT,__text" | "code" => ByteCategory::Application,
-        ".rodata" | "data" => ByteCategory::Application,
-        _ => ByteCategory::Unassigned,
+    if is_container_section(name) {
+        return ByteCategory::ContainerOverhead;
     }
+    if matches!(
+        name,
+        ".text"
+            | "__TEXT,__text"
+            | "code"
+            | ".rodata"
+            | "data"
+            | ".data"
+            | "__TEXT,__const"
+            | "__TEXT,__cstring"
+            | "__TEXT,__literal4"
+            | "__TEXT,__literal8"
+            | "__TEXT,__literal16"
+            | "__DATA,__data"
+            | "__DATA,__const"
+            | "__DATA_CONST,__const"
+    ) || name.starts_with(".text.")
+        || name.starts_with(".rodata.")
+        || name.starts_with(".data.")
+    {
+        return ByteCategory::Application;
+    }
+    ByteCategory::Unassigned
 }
 
 fn describe_slime_ty(module: &ExportModule, ty: &AbiType) -> String {

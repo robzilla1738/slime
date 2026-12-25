@@ -236,32 +236,45 @@ pub fn build_byte_ledger(
             if bytes == 0 {
                 continue;
             }
+            let (attribution, reason) = match attribution_map.get(&s.name) {
+                Some(pkg) => (pkg.clone(), "section payload/header".to_string()),
+                None if crate::cost_report::is_container_section(&s.name) => (
+                    "container_overhead".to_string(),
+                    "container/metadata section".to_string(),
+                ),
+                None => (
+                    "unattributed".to_string(),
+                    "section payload/header".to_string(),
+                ),
+            };
             accounted = accounted.saturating_add(bytes);
             entries.push(ByteLedgerEntry {
                 target: report.kind.as_str().to_string(),
                 section: s.name.clone(),
                 linked_bytes: bytes,
-                attribution: attribution_map
-                    .get(&s.name)
-                    .cloned()
-                    .unwrap_or_else(|| "unattributed".to_string()),
+                attribution,
                 consumer: s.name.clone(),
-                reason: "section payload/header".to_string(),
+                reason,
             });
         }
     } else {
         for s in &report.sections {
+            let (attribution, reason) = match attribution_map.get(&s.name) {
+                Some(pkg) => (pkg.clone(), "section bytes".to_string()),
+                None if crate::cost_report::is_container_section(&s.name) => (
+                    "container_overhead".to_string(),
+                    "container/metadata section".to_string(),
+                ),
+                None => ("unattributed".to_string(), "section bytes".to_string()),
+            };
             accounted = accounted.saturating_add(s.bytes);
             entries.push(ByteLedgerEntry {
                 target: report.kind.as_str().to_string(),
                 section: s.name.clone(),
                 linked_bytes: s.bytes,
-                attribution: attribution_map
-                    .get(&s.name)
-                    .cloned()
-                    .unwrap_or_else(|| "unattributed".to_string()),
+                attribution,
                 consumer: s.name.clone(),
-                reason: "section bytes".to_string(),
+                reason,
             });
         }
     }
