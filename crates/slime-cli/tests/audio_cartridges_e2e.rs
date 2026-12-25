@@ -694,9 +694,8 @@ static void slime_malloc_logger(uint32_t type, uintptr_t a1, uintptr_t a2, uintp
 static void alloc_probe_enable(void) { malloc_logger = slime_malloc_logger; }
 static void alloc_probe_disable(void) { malloc_logger = NULL; }
 #else
-static bool g_probe_active = false;
-static void alloc_probe_enable(void) { g_probe_active = true; }
-static void alloc_probe_disable(void) { g_probe_active = false; }
+static void alloc_probe_enable(void) {}
+static void alloc_probe_disable(void) {}
 #endif
 
 typedef struct {

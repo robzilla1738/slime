@@ -1267,7 +1267,7 @@ print("SLOTS_OK")
 
 #[test]
 fn swift_inline_c_backed_structs_with_fixed_arrays_are_zero_alloc() {
-    use slime_interop::{emit_module_map, emit_slime_c_header, emit_swift_wrapper, Passing, SwiftEmitOptions};
+    use slime_interop::{emit_swift_wrapper, Passing, SwiftEmitOptions};
 
     let mut m = ExportModule::new("rt_state");
     let voice = m.add_struct(AbiStruct {
@@ -1323,6 +1323,8 @@ fn swift_inline_c_backed_structs_with_fixed_arrays_are_zero_alloc() {
 
     #[cfg(target_os = "macos")]
     {
+        use slime_interop::{emit_module_map, emit_slime_c_header};
+
         let tmp = TempDir::new("swift_zero_alloc");
         let h_path = tmp.path().join("rt_state.h");
         let c_path = tmp.path().join("rt_state.c");

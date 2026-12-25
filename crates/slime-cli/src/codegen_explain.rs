@@ -1214,14 +1214,14 @@ fn analyze_llvm_in_dir(
         size_source,
         stack_frame_bytes,
         asm_lines,
-        sym_addrs,
+        asm_syms,
     ) = if is_web {
         inspect_wasm_artifact(tmp, stem, ir_text, opts, simd128, func_name, export_symbol)?
     } else {
         inspect_native_artifact(tmp, stem, &ll_path, opts, func_name, export_symbol)?
     };
 
-    let (asm_trap_count, surviving_asm_traps) = scan_asm_traps(&asm_lines, &sym_addrs, is_web);
+    let (asm_trap_count, surviving_asm_traps) = scan_asm_traps(&asm_lines, &asm_syms, is_web);
     let vectorization = analyze_vectorization(
         is_web,
         &opts.native_triple,
@@ -1261,6 +1261,19 @@ fn analyze_llvm_in_dir(
     })
 }
 
+#[derive(Default)]
+struct AsmSymbols {
+    section: Option<String>,
+    by_addr: BTreeMap<(String, u64), String>,
+}
+
+struct TextSymbol<'a> {
+    section: &'a str,
+    addr: u64,
+    size: u64,
+    name: &'a str,
+}
+
 #[allow(clippy::type_complexity)]
 fn inspect_wasm_artifact(
     tmp: &Path,
@@ -1270,7 +1283,7 @@ fn inspect_wasm_artifact(
     simd128: bool,
     func_name: &str,
     export_symbol: Option<&str>,
-) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, BTreeMap<u64, String>), String> {
+) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, AsmSymbols), String> {
     let wasm_path = tmp.join(format!("{stem}.wasm"));
     let mut symbols = Vec::new();
     slime_llvm::driver::compile_wasm_with_symbols(
@@ -1306,7 +1319,7 @@ fn inspect_wasm_artifact(
             "inlined_or_stripped",
             stack_frame_bytes,
             Vec::new(),
-            BTreeMap::new(),
+            AsmSymbols::default(),
         ));
     };
 
@@ -1320,7 +1333,7 @@ fn inspect_wasm_artifact(
         "wasm_sym",
         stack_frame_bytes,
         asm_lines,
-        BTreeMap::new(),
+        AsmSymbols::default(),
     ))
 }
 
@@ -1422,7 +1435,7 @@ fn inspect_native_artifact(
     opts: &CodegenOptions,
     func_name: &str,
     export_symbol: Option<&str>,
-) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, BTreeMap<u64, String>), String> {
+) -> Result<(String, bool, u64, u64, &'static str, Option<u32>, Vec<String>, AsmSymbols), String> {
     let obj_path = tmp.join(format!("lib{stem}.o"));
     let mut cc = ProcessCommand::new("clang");
     if let Some(flag) = opts.target_cpu.clang_flag(&opts.native_triple) {
@@ -1447,9 +1460,9 @@ fn inspect_native_artifact(
     let sec_text = run_llvm_objdump(&["-h"], &obj_path)?;
     let is_macho = opts.native_triple.contains("apple");
     let text_syms = parse_text_symbols(&syms_text, is_macho);
-    let sym_addrs: BTreeMap<u64, String> = text_syms
+    let by_addr: BTreeMap<(String, u64), String> = text_syms
         .iter()
-        .map(|(addr, _, name)| (*addr, (*name).to_owned()))
+        .map(|sym| ((sym.section.to_owned(), sym.addr), sym.name.to_owned()))
         .collect();
     let display_name = export_symbol.unwrap_or(func_name);
     let wanted = if is_macho {
@@ -1463,9 +1476,9 @@ fn inspect_native_artifact(
         if let Some(sym) = size_rep.functions.iter().find(|f| wanted.iter().any(|w| w == &f.name)) {
             let objdump = run_llvm_objdump(&["-d", "-r"], &obj_path)?;
             let range = symbol_addr_range(&text_syms, &sec_text, &sym.name);
-            let asm_lines = match range {
-                Some((start, end)) => slice_disasm_by_addr(&objdump, start, end),
-                None => Vec::new(),
+            let (section, asm_lines) = match range {
+                Some((sec, start, end)) => (Some(sec.to_owned()), slice_disasm_by_addr(&objdump, sec, start, end)),
+                None => (None, Vec::new()),
             };
             return Ok((
                 sym.name.clone(),
@@ -1475,7 +1488,7 @@ fn inspect_native_artifact(
                 "elf_symtab",
                 None,
                 asm_lines,
-                sym_addrs,
+                AsmSymbols { section, by_addr },
             ));
         }
         return Ok((
@@ -1486,15 +1499,15 @@ fn inspect_native_artifact(
             "inlined_or_stripped",
             None,
             Vec::new(),
-            sym_addrs,
+            AsmSymbols { section: None, by_addr },
         ));
     }
 
     // Mach-O: compute exact symbol extent in `__TEXT,__text` via `llvm-objdump --syms` + `-h`.
     for cand in &wanted {
-        if let Some((start, end)) = symbol_addr_range(&text_syms, &sec_text, cand) {
+        if let Some((sec, start, end)) = symbol_addr_range(&text_syms, &sec_text, cand) {
             let objdump = run_llvm_objdump(&["-d", "-r"], &obj_path)?;
-            let asm_lines = slice_disasm_by_addr(&objdump, start, end);
+            let asm_lines = slice_disasm_by_addr(&objdump, sec, start, end);
             let canonical = cand.strip_prefix('_').unwrap_or(cand).to_owned();
             return Ok((
                 canonical,
@@ -1504,7 +1517,7 @@ fn inspect_native_artifact(
                 "macho_symtab",
                 None,
                 asm_lines,
-                sym_addrs,
+                AsmSymbols { section: Some(sec.to_owned()), by_addr },
             ));
         }
     }
@@ -1517,7 +1530,7 @@ fn inspect_native_artifact(
         "inlined_or_stripped",
         None,
         Vec::new(),
-        sym_addrs,
+        AsmSymbols { section: None, by_addr },
     ))
 }
 
@@ -1536,8 +1549,8 @@ fn run_llvm_objdump(flags: &[&str], artifact: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn parse_text_symbols(syms_text: &str, is_macho: bool) -> Vec<(u64, u64, &str)> {
-    let mut text_syms: Vec<(u64, u64, &str)> = Vec::new();
+fn parse_text_symbols(syms_text: &str, is_macho: bool) -> Vec<TextSymbol<'_>> {
+    let mut text_syms: Vec<TextSymbol<'_>> = Vec::new();
     for line in syms_text.lines() {
         let mut parts = line.split_whitespace();
         let Some(addr_s) = parts.next() else { continue };
@@ -1550,33 +1563,39 @@ fn parse_text_symbols(syms_text: &str, is_macho: bool) -> Vec<(u64, u64, &str)> 
         if is_macho && is_macho_local_label(name) {
             continue;
         }
-        let in_text = rest.iter().any(|&tok| tok == ".text" || tok.starts_with(".text.") || tok == "__TEXT,__text");
-        if !in_text {
+        let Some(&section) = rest
+            .iter()
+            .find(|&&tok| tok == ".text" || tok.starts_with(".text.") || tok == "__TEXT,__text")
+        else {
             continue;
-        }
+        };
         let size = if !is_macho && rest.len() >= 2 {
             u64::from_str_radix(rest[rest.len() - 2], 16).unwrap_or(0)
         } else {
             0
         };
-        text_syms.push((addr, size, name));
+        text_syms.push(TextSymbol { section, addr, size, name });
     }
-    text_syms.sort_by_key(|(addr, _, name)| (*addr, *name));
+    text_syms.sort_by_key(|sym| (sym.section, sym.addr, sym.name));
     text_syms
 }
 
-fn symbol_addr_range(
-    text_syms: &[(u64, u64, &str)],
+fn symbol_addr_range<'a>(
+    text_syms: &'a [TextSymbol<'a>],
     sec_text: &str,
     target_sym: &str,
-) -> Option<(u64, u64)> {
-    let &(start, explicit_size, _) = text_syms.iter().find(|(_, _, n)| *n == target_sym)?;
-    if explicit_size > 0 {
-        return Some((start, start.saturating_add(explicit_size)));
+) -> Option<(&'a str, u64, u64)> {
+    let sym = text_syms.iter().find(|s| s.name == target_sym)?;
+    if sym.size > 0 {
+        return Some((sym.section, sym.addr, sym.addr.saturating_add(sym.size)));
     }
-    let next_start = text_syms.iter().map(|(a, _, _)| *a).find(|&a| a > start);
-    let end = next_start.or_else(|| find_text_section_end(sec_text))?;
-    Some((start, end))
+    let next_start = text_syms
+        .iter()
+        .filter(|s| s.section == sym.section && s.addr > sym.addr)
+        .map(|s| s.addr)
+        .next();
+    let end = next_start.or_else(|| find_section_end(sec_text, sym.section))?;
+    Some((sym.section, sym.addr, end))
 }
 
 fn is_macho_local_label(name: &str) -> bool {
@@ -1584,10 +1603,11 @@ fn is_macho_local_label(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn find_text_section_end(sec_text: &str) -> Option<u64> {
+fn find_section_end(sec_text: &str, section: &str) -> Option<u64> {
+    let target = if section == "__TEXT,__text" { "__text" } else { section };
     for line in sec_text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4 && (cols[1] == "__text" || cols[1] == ".text") {
+        if cols.len() >= 4 && cols[1] == target {
             let size = u64::from_str_radix(cols[2], 16).ok()?;
             let vma = u64::from_str_radix(cols[3], 16).ok()?;
             return Some(vma.saturating_add(size));
@@ -1596,9 +1616,17 @@ fn find_text_section_end(sec_text: &str) -> Option<u64> {
     None
 }
 
-fn slice_disasm_by_addr(objdump: &str, start: u64, end: u64) -> Vec<String> {
+fn slice_disasm_by_addr(objdump: &str, section: &str, start: u64, end: u64) -> Vec<String> {
+    let mut current_section: Option<&str> = None;
     let mut lines = Vec::new();
     for line in objdump.lines() {
+        if let Some(rest) = line.strip_prefix("Disassembly of section ") {
+            current_section = Some(rest.trim_end_matches(':'));
+            continue;
+        }
+        if current_section != Some(section) {
+            continue;
+        }
         let trimmed = line.trim_start();
         let Some((addr_s, _)) = trimmed.split_once(':') else { continue };
         if addr_s.is_empty() || !addr_s.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1817,7 +1845,7 @@ fn parse_llvm_vector_type(inner: &str) -> Option<(u32, u32)> {
 
 fn scan_asm_traps(
     asm_lines: &[String],
-    sym_addrs: &BTreeMap<u64, String>,
+    syms: &AsmSymbols,
     is_web: bool,
 ) -> (usize, Vec<String>) {
     let mut traps = Vec::new();
@@ -1831,13 +1859,23 @@ fn scan_asm_traps(
             }
             continue;
         }
+        let reloc_sym = if is_reloc_line(line) {
+            resolve_reloc_trap_symbol(line, &syms.by_addr)
+        } else {
+            None
+        };
         let is_reloc_trap = is_reloc_line(line)
-            && (line.contains("__slime_trap") || line.contains("__slime_chk_slice_"));
-        let direct_target_trap = branch_target_addr(line)
-            .and_then(|addr| sym_addrs.get(&addr))
-            .is_some_and(|name| {
-                name.contains("__slime_trap") || name.contains("__slime_chk_slice_")
-            });
+            && (line.contains("__slime_trap")
+                || line.contains("__slime_chk_slice_")
+                || reloc_sym.is_some());
+        let direct_sym = branch_target_addr(line).and_then(|addr| {
+            syms.section
+                .as_ref()
+                .and_then(|sec| syms.by_addr.get(&(sec.clone(), addr)))
+                .map(String::as_str)
+        });
+        let direct_target_trap = direct_sym
+            .is_some_and(|name| name.contains("__slime_trap") || name.contains("__slime_chk_slice_"));
         let direct_named_trap = !is_reloc_line(line)
             && (line.contains("__slime_trap")
                 || line.contains("__slime_chk_slice_")
@@ -1845,16 +1883,50 @@ fn scan_asm_traps(
                 || has_mnemonic(line, "udf")
                 || has_mnemonic(line, "ud2"));
         if is_reloc_trap || direct_target_trap || direct_named_trap {
-            let label = match branch_target_addr(line).and_then(|addr| sym_addrs.get(&addr)) {
-                Some(sym) if direct_target_trap && !line.contains(sym.as_str()) => {
-                    format!("{line} -> {sym}")
-                }
+            let label = match reloc_sym.or_else(|| direct_target_trap.then_some(direct_sym).flatten()) {
+                Some(sym) if !line.contains(sym) => format!("{line} -> {sym}"),
                 _ => line.clone(),
             };
             traps.push(label);
         }
     }
     (traps.len(), traps)
+}
+
+/// Resolves x86-64 ELF section-relative call/jump relocations (e.g.
+/// `R_X86_64_PLT32 .text.unlikely.+0x7c`) back to their target trap helper.
+fn resolve_reloc_trap_symbol<'a>(
+    line: &str,
+    by_addr: &'a BTreeMap<(String, u64), String>,
+) -> Option<&'a str> {
+    let (_, rhs) = line.split_once(':')?;
+    let mut parts = rhs.split_whitespace();
+    let reloc_ty = parts.next()?;
+    if !matches!(reloc_ty, "R_X86_64_PLT32" | "R_X86_64_PC32") {
+        return None;
+    }
+    let target = parts.next()?;
+    let (sec, addend) = parse_section_reloc_target(target)?;
+    // x86-64 rel32 branches compute target = (P + 4) + (S + A - P) = S + A + 4.
+    let off = u64::try_from(addend.checked_add(4)?).ok()?;
+    let sym = by_addr.get(&(sec.to_owned(), off))?.as_str();
+    (sym.contains("__slime_trap") || sym.contains("__slime_chk_slice_")).then_some(sym)
+}
+
+fn parse_section_reloc_target(target: &str) -> Option<(&str, i64)> {
+    if !target.starts_with('.') {
+        return None;
+    }
+    let idx = target.rfind(['+', '-'])?;
+    let sec = &target[..idx];
+    let sign = if target.as_bytes()[idx] == b'-' { -1i64 } else { 1i64 };
+    let mag_s = &target[idx + 1..];
+    let mag = if let Some(hex) = mag_s.strip_prefix("0x") {
+        i64::from_str_radix(hex, 16).ok()?
+    } else {
+        mag_s.parse::<i64>().ok()?
+    };
+    Some((sec, sign.checked_mul(mag)?))
 }
 
 fn is_reloc_line(line: &str) -> bool {
@@ -2336,7 +2408,11 @@ impl CodegenExplainReport {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_x86_simd, ir_trap_code};
+    use super::{
+        detect_x86_simd, ir_trap_code, parse_text_symbols, scan_asm_traps, slice_disasm_by_addr,
+        AsmSymbols,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn trap_label_and_x86_zeroing_idioms_are_accurate() {
@@ -2355,5 +2431,42 @@ mod tests {
             detect_x86_simd("  14:\taddps xmm0, xmm1"),
             Some((128, "SSE2 (128-bit)"))
         );
+    }
+
+    #[test]
+    fn elf_sections_stay_isolated_and_section_relocs_resolve_trap_helpers() {
+        let syms_text = "\
+0000000000000000 l     F .text.unlikely.\t000000000000003a __slime_chk_slice_24_4
+0000000000000080 l     F .text.unlikely.\t000000000000001e __slime_chk_slice_1_1
+0000000000000000 g     F .text\t00000000000000a0 integrate_batch
+0000000000000590  w    F .text\t0000000000000006 __slime_trap
+";
+        let parsed = parse_text_symbols(syms_text, false);
+        let by_addr: BTreeMap<(String, u64), String> = parsed
+            .iter()
+            .map(|s| ((s.section.to_owned(), s.addr), s.name.to_owned()))
+            .collect();
+        let objdump = "\
+Disassembly of section .text:
+0000000000000000 <integrate_batch>:
+      90: e8 00 00 00 00\tcallq\t0x95 <integrate_batch+0x95>
+\t\t0000000000000091:  R_X86_64_PLT32\t.text.unlikely.-0x4
+      95: e8 00 00 00 00\tcallq\t0x9a <integrate_batch+0x9a>
+\t\t0000000000000096:  R_X86_64_PLT32\t.text.unlikely.+0x7c
+Disassembly of section .text.unlikely.:
+0000000000000000 <__slime_chk_slice_24_4>:
+      95: e8 00 00 00 00\tcallq\t0x9a <__slime_chk_slice_24_4+0x3a>
+\t\t0000000000000096:  R_X86_64_PLT32\t__slime_trap-0x4
+";
+        let sliced = slice_disasm_by_addr(objdump, ".text", 0x0, 0xa0);
+        assert!(
+            sliced.iter().all(|l| !l.contains("__slime_chk_slice_24_4+0x3a")),
+            "cold section bled into .text slice: {sliced:?}"
+        );
+        let syms = AsmSymbols { section: Some(".text".to_owned()), by_addr };
+        let (count, traps) = scan_asm_traps(&sliced, &syms, false);
+        assert_eq!(count, 2, "{traps:?}");
+        assert!(traps[0].ends_with("-> __slime_chk_slice_24_4"), "{traps:?}");
+        assert!(traps[1].ends_with("-> __slime_chk_slice_1_1"), "{traps:?}");
     }
 }

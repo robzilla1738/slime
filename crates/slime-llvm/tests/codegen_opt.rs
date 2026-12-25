@@ -1112,7 +1112,7 @@ fn table_vec_fields_flatten_to_scalar_columns_with_matching_attrs() {
     let opts = CodegenOptions {
         target: Target::Native,
         opt_level: OptLevel::O3,
-        target_cpu: slime_llvm::TargetCpu::AppleM1,
+        target_cpu: slime_llvm::TargetCpu::Native,
         ..Default::default()
     };
     let ir = emit_module(&m, &opts).expect("emit tbl_vec_flat").llvm_ir;
