@@ -87,18 +87,32 @@ if [ "$QUIET" -eq 0 ]; then
   echo "Required tools:"
 fi
 
+resolve_first() {
+  for candidate in "$@"; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      command -v "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 check_req rustc   "Install Rust via https://rustup.rs"
 check_req cargo   "Install Rust/Cargo via https://rustup.rs"
 check_req clang   "${PKG} clang"
-check_req wasm-ld "${PKG} lld"
+WASM_LD_BIN="$(resolve_first wasm-ld wasm-ld-18 wasm-ld-19 wasm-ld-20 wasm-ld-21 wasm-ld-22 wasm-ld-23 || true)"
+if [ -n "$WASM_LD_BIN" ]; then
+  ok "wasm-ld" "$(first_version "$WASM_LD_BIN") ($WASM_LD_BIN)"
+else
+  fail "wasm-ld" "${PKG} lld"
+fi
 check_req node    "Install Node.js 18+ (https://nodejs.org or ${PKG} nodejs)"
 check_req python3 "${PKG} python3"
 
-# Check native lld / linker availability (lld or gcc/cc fallback noted).
-if command -v ld.lld >/dev/null 2>&1; then
-  ok "ld.lld" "$(first_version ld.lld) ($(command -v ld.lld))"
-elif command -v lld >/dev/null 2>&1; then
-  ok "lld" "$(first_version lld) ($(command -v lld))"
+# Check native lld / linker availability (accept versioned Ubuntu ld.lld-N).
+LD_LLD_BIN="$(resolve_first ld.lld lld ld.lld-18 ld.lld-19 ld.lld-20 ld.lld-21 ld.lld-22 ld.lld-23 || true)"
+if [ -n "$LD_LLD_BIN" ]; then
+  ok "$(basename "$LD_LLD_BIN")" "$(first_version "$LD_LLD_BIN") ($LD_LLD_BIN)"
 else
   fail "ld.lld" "${PKG} lld"
 fi
@@ -126,9 +140,9 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 # Verify clang major matches lld major if both exist (avoids subtle flag mismatches).
-if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
+if command -v clang >/dev/null 2>&1 && [ -n "$WASM_LD_BIN" ]; then
   CLANG_VER="$(clang --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  WASM_LD_VER="$(wasm-ld --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  WASM_LD_VER="$("$WASM_LD_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
   if [ -n "$CLANG_VER" ] && [ -n "$WASM_LD_VER" ]; then
     CLANG_MAJ="${CLANG_VER%%.*}"
     WASM_LD_MAJ="${WASM_LD_VER%%.*}"

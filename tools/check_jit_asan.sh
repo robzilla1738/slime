@@ -12,7 +12,10 @@ fi
 
 rustc -V
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Zsanitizer=address -Cdebuginfo=1"
-export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:halt_on_error=1"
+case ":${ASAN_OPTIONS:-}:" in
+    *:allocator_may_return_null=*) export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:halt_on_error=1" ;;
+    *) export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_leaks=1:halt_on_error=1:allocator_may_return_null=1" ;;
+esac
 export RUST_TEST_THREADS=1
 # An explicit target keeps build scripts and procedural macros on the host.
 check_jit_test() {

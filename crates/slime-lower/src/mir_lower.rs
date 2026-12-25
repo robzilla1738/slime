@@ -3319,6 +3319,7 @@ impl<'a> MirLowerCtx<'a> {
             &mut window_views,
         );
         let mut values = Vec::with_capacity(args.len() + captures.len());
+        let mut pending_borrows = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if a.label.is_some() {
                 return self.unsupported_value(
@@ -3333,6 +3334,11 @@ impl<'a> MirLowerCtx<'a> {
             let is_mut = a.mode == ArgMode::Mut
                 || matches!(&expected_pty, Some(Type::Ref { mutable: true, .. }));
             let mode = if is_mut { ParamMode::Mut } else { ParamMode::Read };
+            if !self.is_pure_deferred_call_arg(a, mode) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
+            }
             let (_, op, _) = self.lower_call_operand(
                 bc,
                 &a.value,
@@ -3340,13 +3346,46 @@ impl<'a> MirLowerCtx<'a> {
                 expected_pty.as_ref(),
                 None,
                 &mut window_views,
+                Some(&mut pending_borrows),
                 span,
             );
             values.push(op);
         }
+        for stmt in pending_borrows {
+            bc.emit(stmt);
+        }
         // Keep callback capture slots distinct from explicit argument slots.
         values.extend(captures);
         self.emit_direct_call(bc, fid, values, span)
+    }
+
+    fn is_pure_place_read(expr: &HirExpr) -> bool {
+        match &expr.kind {
+            HirExprKind::Path { .. } => true,
+            HirExprKind::Field { base, .. } => Self::is_pure_place_read(base),
+            HirExprKind::Index { base, index } => {
+                Self::is_pure_place_read(base)
+                    && (matches!(index.kind, HirExprKind::Literal(_))
+                        || Self::is_pure_place_read(index))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_pure_deferred_call_arg(&self, arg: &HirCallArg, mode: ParamMode) -> bool {
+        if !Self::is_pure_place_read(&arg.value) {
+            return false;
+        }
+        if mode == ParamMode::Mut {
+            return true;
+        }
+        self.check.expr_types.get(&arg.value.id).is_some_and(|ty| {
+            let concrete = slime_check::ty::subst_ty(ty, &self.type_args);
+            matches!(
+                concrete,
+                Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Float(_) | Ty::Vec(_, _) | Ty::Mat(_)
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3358,6 +3397,7 @@ impl<'a> MirLowerCtx<'a> {
         expected_pty: Option<&Type>,
         hir_ty: Option<&HirType>,
         window_views: &mut HashMap<Place, (bool, Option<LocalId>)>,
+        pending_borrows: Option<&mut Vec<Statement>>,
         span: MirSpan,
     ) -> (Type, Operand, bool) {
         let slice_param = match expected_pty {
@@ -3409,6 +3449,7 @@ impl<'a> MirLowerCtx<'a> {
         };
         let window = self.range_argument(bc, expr, param_mode == ParamMode::Mut, window_views);
         if let Some(mutable) = borrow {
+            let is_window = window.is_some();
             let place = window.unwrap_or_else(|| self.materialize_place(bc, expr, mutable, span));
             let inner = self.place_ty(&bc.func, &place);
             let needs_slice_spec =
@@ -3419,11 +3460,19 @@ impl<'a> MirLowerCtx<'a> {
                 inner: Box::new(inner),
             };
             let ref_tmp = bc.new_temp(ref_ty.clone(), span);
-            bc.emit(Statement::Assign {
+            let stmt = Statement::Assign {
                 place: Place::local(ref_tmp),
                 rvalue: Rvalue::Borrow { mutable, place },
                 span,
-            });
+            };
+            // Defer non-window `&mut` loan activation across pure scalar
+            // projections (`push(mut p, p.x)`, `put(mut l, l[1])`) while
+            // keeping window loans and mutating arguments strictly immediate.
+            if let (true, false, Some(pending)) = (mutable, is_window, pending_borrows) {
+                pending.push(stmt);
+            } else {
+                bc.emit(stmt);
+            }
             return (ref_ty, Operand::Move(Place::local(ref_tmp)), needs_slice_spec);
         }
         let is_window = window.is_some();
@@ -3510,6 +3559,7 @@ impl<'a> MirLowerCtx<'a> {
             &mut window_views,
         );
         let mut evaluated: Vec<Option<(Type, Vec<Operand>)>> = vec![None; hfn.params.len()];
+        let mut pending_borrows = Vec::new();
         // Evaluate explicit arguments in source order. Parameter order only
         // determines where the already evaluated values are passed.
         for (a, i) in args.iter().zip(slots) {
@@ -3518,6 +3568,9 @@ impl<'a> MirLowerCtx<'a> {
                 .and_then(|id| self.module.functions[id.index()].locals.get(i))
                 .map(|l| l.ty.clone());
             if matches!(p.ty.as_ref().map(|t| &t.kind), Some(HirTypeKind::Fn { .. })) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
                 let Some((function, values)) = self.resolve_callback(bc, &a.value) else {
                     return self.unsupported_value(Self::mir_span(a.span), "expected a non-escaping function argument");
                 };
@@ -3529,6 +3582,11 @@ impl<'a> MirLowerCtx<'a> {
                 evaluated[i] = Some((Type::Unit, values));
                 continue;
             }
+            if !self.is_pure_deferred_call_arg(a, p.mode) {
+                for stmt in pending_borrows.drain(..) {
+                    bc.emit(stmt);
+                }
+            }
             let (arg_ty, arg_op, slice_spec) = self.lower_call_operand(
                 bc,
                 &a.value,
@@ -3536,10 +3594,15 @@ impl<'a> MirLowerCtx<'a> {
                 expected_pty.as_ref(),
                 p.ty.as_ref(),
                 &mut window_views,
+                Some(&mut pending_borrows),
                 span,
             );
             needs_slice_spec |= slice_spec;
             evaluated[i] = Some((arg_ty, vec![arg_op]));
+        }
+        // Activate deferred exclusive loans before defaults or the call itself.
+        for stmt in pending_borrows {
+            bc.emit(stmt);
         }
         // Defaults run after explicit source arguments in declaration order, with
         // earlier evaluated parameters bound in a scoped environment.
@@ -3593,6 +3656,7 @@ impl<'a> MirLowerCtx<'a> {
                     expected_pty.as_ref(),
                     p.ty.as_ref(),
                     &mut def_windows,
+                    None,
                     span,
                 );
                 self.active_defaults.pop();
