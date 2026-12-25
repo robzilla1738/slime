@@ -156,6 +156,30 @@ class Output {
     }
 };
 
+std::string json_escape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char ch : text) {
+        if (ch == '"' || ch == '\\') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(ch));
+        } else if (ch == '\n')
+            out += "\\n";
+        else if (ch == '\r')
+            out += "\\r";
+        else if (ch == '\t')
+            out += "\\t";
+        else if (ch < 0x20) {
+            constexpr char hex[] = "0123456789abcdef";
+            out += "\\u00";
+            out.push_back(hex[ch >> 4]);
+            out.push_back(hex[ch & 0x0f]);
+        } else
+            out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
 [[noreturn]] void invalid(std::uint64_t number, std::uint64_t first, std::uint64_t end,
                           const char *field, const char *error) {
     std::cerr << "{\"error\":\"" << error << "\",\"line\":" << number << ",\"byte_start\":" << first
@@ -354,13 +378,14 @@ int main(int argc, char **argv) {
         std::cerr << "{\"error\":\"cancelled\"}\n";
         return 128 + interrupted;
     } catch (const std::invalid_argument &e) {
-        std::cerr << "{\"error\":\"usage\",\"message\":\"" << e.what() << "\"}\n";
+        std::cerr << "{\"error\":\"usage\",\"message\":\"" << json_escape(e.what()) << "\"}\n";
         return 2;
     } catch (const std::filesystem::filesystem_error &e) {
         std::cerr << "{\"error\":\"file_path\",\"code\":" << e.code().value() << "}\n";
         return 4;
     } catch (const std::exception &e) {
-        std::cerr << "{\"error\":\"import_failed\",\"message\":\"" << e.what() << "\"}\n";
+        std::cerr << "{\"error\":\"import_failed\",\"message\":\"" << json_escape(e.what())
+                  << "\"}\n";
         return 4;
     }
 }
