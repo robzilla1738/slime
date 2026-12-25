@@ -96,6 +96,11 @@ The first two responses are identical.
   The socket drains for at most two additional seconds.
   The two-second job deadline starts with
   the parsed header and includes body collection, validation and queue time.
+  On one pipelined connection the server validates and admits requests in
+  wire order. A lookup following an import cannot overtake it while the
+  body reader awaits the final chunk. The turn ends at admission, before
+  SQLite acknowledges the job. Time spent waiting for the turn counts
+  against the original deadline. Separate connections proceed independently.
   Slime validates CSV before admission. The host reads contiguous bodies
   in place and allocates one bounded buffer only for fragmented bodies.
   The 64 jobs include one transaction in the SQLite worker and up to 63
@@ -174,6 +179,15 @@ worth 7 cents with no request record and reduces six actions to the
 reproduces that violation. The ordinary transaction leaves the database empty.
 These are selected process executions, separate from bounded enumeration
 and from the load experiment.
+
+## Check HTTP object retention
+
+After building the importer, run `node apps/order_service/test/retention.mjs`.
+Four pooled clients replay one fixed request through multiple socket lifetimes
+and check every original reply and the final database. V8's experimental
+`queryObjects` forces collection, and the clients share the server process.
+The samples help spot HTTP objects that survive connection cleanup. Use the
+separate endurance experiment for process memory trends.
 
 ## Reproduce W5
 

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, writeFileSync } from "node:fs";
+import { Server } from "node:http";
 import { connect } from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -113,4 +115,47 @@ test("a delayed connection alarm still marks the last acknowledged request for c
   assert.match(response(), /^HTTP\/1.1 200/);
   assert.match(response(), /Connection: close/i);
   assert.equal(server.socketCounters().draining, 1);
+});
+
+const lookupA = "GET /requests/A HTTP/1.1\r\nHost: localhost\r\n";
+
+test("a pipelined lookup sees the preceding durable write", async t => {
+  const { socket, database, closed, response } = await fixture(t, "ordered");
+  socket.write(request("A") + lookupA + "Connection: close\r\n\r\n");
+  await closed;
+  const replies = response().split("HTTP/1.1 ").slice(1);
+  assert.equal(replies.length, 2);
+  for (const reply of replies) {
+    assert.match(reply, /^200 /);
+    assert.match(reply, /"req_id":"A","decisions":\[1\],"total_cents":"7"/);
+  }
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+});
+
+test("expiry closes after the final wire reply in a mixed pipeline", async t => {
+  const { socket, database, expire, closed, response } = await fixture(t, "pipeline.pause");
+  socket.write(request("A"));
+  await paused(database);
+
+  // Wait for the final header and the body reader's microtasks, independent of disk speed.
+  const parsed = Promise.withResolvers();
+  const emit = Server.prototype.emit;
+  t.mock.method(Server.prototype, "emit", function (event, ...args) {
+    const result = emit.call(this, event, ...args);
+    if (event === "request" && args[0].url === "/requests/A") parsed.resolve();
+    return result;
+  });
+  socket.write(request("B") + lookupA + "\r\n");
+  await parsed.promise;
+  await nextTurn();
+  expire();
+  writeFileSync(database + ".resume", "");
+  await closed;
+  const replies = response().split("HTTP/1.1 ").slice(1);
+  assert.equal(replies.length, 3);
+  assert.deepEqual(replies.map(r => /"req_id":"(\w+)"/.exec(r)?.[1]), ["A", "B", "A"]);
+  for (const reply of replies) assert.match(reply, /^200 /);
+  for (const reply of replies.slice(0, -1)) assert.doesNotMatch(reply, /Connection: close/i);
+  assert.match(replies.at(-1), /Connection: close/i);
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A", "B"], total: 7 });
 });

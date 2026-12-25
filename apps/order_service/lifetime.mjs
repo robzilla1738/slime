@@ -24,6 +24,8 @@ export function trackConnections(server, tls) {
     const id = tls && key(socket);
     const until = performance.now() + lifetimeMs;
     const pending = new Map();
+    let reading = false;
+    const readers = [];
     let expired = false;
     let timer = setTimeout(expire, lifetimeMs);
 
@@ -52,6 +54,16 @@ export function trackConnections(server, tls) {
       accepts() {
         if (performance.now() >= until) expire();
         return !expired && !socket.destroyed;
+      },
+      // The HTTP parser can emit several requests before a preceding
+      // body's async iterator completes. Only overlapping requests wait.
+      beginRead() {
+        if (reading) return new Promise(resolve => readers.push(resolve));
+        reading = true;
+      },
+      endRead() {
+        if (readers.length) readers.shift()();
+        else reading = false;
       },
       admitted(response, deadline) {
         pending.set(response, deadline);

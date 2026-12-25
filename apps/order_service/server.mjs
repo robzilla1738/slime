@@ -63,7 +63,6 @@ export async function startService({
     const connection = connections.lookup(req.socket);
     if (!connection?.accepts()) return;
     const deadline = performance.now() + deadlineMs;
-    if (req.method === "GET" && req.url === "/health") return send(res, 200, '{"ok":true}');
     const alarm = setTimeout(() => {
       queue.cancel(res);
       reject(res, 504, "deadline");
@@ -73,7 +72,17 @@ export async function startService({
       connection.finished(res);
       queue.cancel(res);
     });
+    const turn = connection.beginRead();
     try {
+      if (turn) {
+        await turn;
+        if (res.destroyed || res.writableEnded || !connection.accepts()) return;
+        if (performance.now() >= deadline) return reject(res, 504, "deadline");
+      }
+      if (req.method === "GET" && req.url === "/health") {
+        connection.admitted(res, deadline);
+        return send(res, 200, '{"ok":true}');
+      }
       const job = await readJob(req, api);
       if (res.destroyed || res.writableEnded || !connection.accepts()) return;
       if (performance.now() >= deadline) return reject(res, 504, "deadline");
@@ -85,6 +94,9 @@ export async function startService({
         console.error(error);
         reject(res, 500, "internal");
       }
+    } finally {
+      // Preserve admission order without waiting for the SQLite response.
+      connection.endRead();
     }
   }
 
