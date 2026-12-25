@@ -4,8 +4,11 @@
 //! pinned through [`PinnedCodeGen`] inside immutable [`CodeEpoch`] snapshots and
 //! invoked strictly through [`crate::trampoline`].
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
@@ -165,6 +168,7 @@ pub enum HostArg {
 /// bundles stored in `modules`, so holding a [`PinnedEpoch`] keeps all reachable
 /// executable pages alive for the full duration of any in-flight call.
 struct CodeEpoch {
+    session_id: u64,
     generation: u64,
     module: Arc<Module>,
     dispatch: DispatchTable,
@@ -240,6 +244,7 @@ impl PinnedEpoch {
 /// transactional single-function hot-swapping in `<20 ms` while keeping globals,
 /// runtime state, and in-flight calls completely safe and intact.
 pub struct LiveSession {
+    session_id: u64,
     options: JitOptions,
     isa: OwnedTargetIsa,
     host: JitHostState,
@@ -260,6 +265,7 @@ pub struct LiveSession {
 /// epochs. Warm with the maximum expected block size before entering a
 /// real-time deadline context.
 pub struct PreparedCallback {
+    session_id: u64,
     host: JitHostState,
     max_call_depth: u32,
     func_id: FuncId,
@@ -269,6 +275,8 @@ pub struct PreparedCallback {
 impl PreparedCallback {
     /// Invokes the prepared callback against `epoch` without taking `&mut LiveSession`.
     ///
+    /// Rejects epochs belonging to any other [`LiveSession`] so `self.frame`'s
+    /// preallocated ABI buffers can never mismatch compiled code layouts.
     /// Performs zero Rust heap allocations once warmed at `args`'s maximum slice length
     /// (assuming the caller retains retired epochs off the real-time thread so dropping
     /// a superseded `host.module` reference never runs final deallocation here).
@@ -278,6 +286,12 @@ impl PreparedCallback {
         args: &mut [HostArg],
         caps: &mut dyn CapabilityProvider,
     ) -> Result<Value, CraneliftError> {
+        if epoch.inner.session_id != self.session_id {
+            return Err(CraneliftError::Compile(format!(
+                "epoch belongs to session {}, not prepared callback session {}",
+                epoch.inner.session_id, self.session_id
+            )));
+        }
         let module = epoch.inner.module.as_ref();
         let func = module
             .functions
@@ -345,6 +359,7 @@ impl LiveSession {
         })?;
         let host = JitHostState::new(module).map_err(CraneliftError::Compile)?;
         Ok(PreparedCallback {
+            session_id: self.session_id,
             host,
             max_call_depth: self.options.max_call_depth,
             func_id,
@@ -392,8 +407,10 @@ impl LiveSession {
             dispatch.store(FuncId(i as u32), code_ptr);
         }
 
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let pinned = Arc::new(PinnedCodeGen::new(owner, 0, literals));
         let epoch = Arc::new(CodeEpoch {
+            session_id,
             generation: 0,
             module: module_arc,
             dispatch,
@@ -402,6 +419,7 @@ impl LiveSession {
         });
 
         Ok(Self {
+            session_id,
             options,
             isa,
             host,
@@ -617,6 +635,7 @@ impl LiveSession {
         new_slot_owners[fid.index()] = fresh_idx;
 
         let new_epoch = Arc::new(CodeEpoch {
+            session_id: self.session_id,
             generation: next_gen,
             module: Arc::clone(&module_arc),
             dispatch: new_dispatch,
@@ -691,6 +710,12 @@ impl LiveSession {
         args: Vec<Value>,
         caps: &mut dyn CapabilityProvider,
     ) -> Result<Value, CraneliftError> {
+        if epoch.inner.session_id != self.session_id {
+            return Err(CraneliftError::Compile(format!(
+                "epoch belongs to session {}, not session {}",
+                epoch.inner.session_id, self.session_id
+            )));
+        }
         let prev_host_mod = Arc::clone(&self.host.module);
         self.host.module = Arc::clone(&epoch.inner.module);
         let res = invoke_on_host(
@@ -1337,6 +1362,42 @@ mod tests {
         assert!(r1.bit_eq(&Value::F32(0.25)));
         assert!(r2.bit_eq(&Value::F32(0.75)));
         assert_eq!(cb.alloc_count(), 0);
+
+        // Cross-session epoch with matching func_id/param_count/StructId(0) but a
+        // larger struct layout must be rejected before touching `cb.frame`.
+        use slime_mir::{FieldDef, StructDef};
+        let mut other_m = Module::new("other_session");
+        let big_sid = other_m.add_struct(StructDef {
+            id: StructId(0),
+            name: "Big".into(),
+            fields: vec![
+                FieldDef { name: "a".into(), ty: Type::U64, span, default_value: None },
+                FieldDef { name: "b".into(), ty: Type::U64, span, default_value: None },
+            ],
+            is_copy: true,
+            is_world: false,
+            span,
+        });
+        let mut other_f = Function::new("gain", Type::F32, span);
+        other_f.is_no_alloc = true;
+        let _big = other_f.add_param("big", Type::Struct(big_sid), false, span);
+        let ob = other_f.add_block();
+        other_f.block_mut(ob).set_term(Terminator::Return {
+            value: Operand::Const(ConstValue::F32(9.0)),
+            span,
+        });
+        let other_id = other_m.add_function(other_f);
+        let mut other_session = LiveSession::new(other_m, JitOptions::default()).expect("other");
+        let foreign_ep = other_session.pin_epoch();
+        assert!(matches!(
+            cb.call_in_epoch(&foreign_ep, &mut args, &mut caps),
+            Err(CraneliftError::Compile(msg)) if msg.contains("session")
+        ));
+        assert!(matches!(
+            other_session.call_in_epoch(&ep1, other_id, vec![], &mut caps),
+            Err(CraneliftError::Compile(msg)) if msg.contains("session")
+        ));
+        drop(foreign_ep);
         drop(ep1);
         drop(ep2);
     }

@@ -430,6 +430,9 @@ mod macos {
         /// Odd while the RT thread is inside the callback; incremented before
         /// and after each invocation with SeqCst pairing against `current_epoch`.
         rt_seq: AtomicU64,
+        /// Highest epoch generation that has completed `call_in_epoch` on the RT thread
+        /// (guaranteeing `PreparedCallback::host.module` has transitioned to at least this gen).
+        rt_epoch_gen: AtomicU64,
         callbacks: AtomicU64,
         frames_total: AtomicU64,
         unexpected_frames: AtomicU64,
@@ -470,6 +473,10 @@ mod macos {
         let rt = unsafe { &mut *(in_ref_con as *mut RtState) };
         let seq = rt.rt_seq.load(Ordering::Relaxed);
         rt.rt_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
+        // SAFETY: `current_epoch` points to a heap-allocated `Box<PinnedEpoch>` whose
+        // address stays stable when moved between `active_epoch`, `prev`, and `retiring`.
+        // The control thread waits for both `wait_rt_quiescent` and `rt_epoch_gen >= next_gen`
+        // before dropping `prev`, so this borrow remains valid for the entire callback.
         let epoch_ptr = rt.current_epoch.load(Ordering::SeqCst);
         let epoch = unsafe { &*epoch_ptr };
 
@@ -483,7 +490,11 @@ mod macos {
         }
         let mut caps = NullCapabilities;
         let result = if frames == rt.expected_frames as usize {
-            rt.prepared.call_in_epoch(epoch, &mut rt.args, &mut caps)
+            let res = rt.prepared.call_in_epoch(epoch, &mut rt.args, &mut caps);
+            if res.is_ok() {
+                rt.rt_epoch_gen.fetch_max(epoch.generation(), Ordering::Release);
+            }
+            res
         } else {
             Err(CraneliftError::Compile("unexpected frame count".into()))
         };
@@ -515,26 +526,28 @@ mod macos {
 
         match result {
             Ok(Value::F32(peak)) if peak.is_finite() && peak > 0.0 && peak <= 1.0 => {
-                // SAFETY: `io_data` is provided by CoreAudio with `number_buffers`
-                // float32 non-interleaved channels of `in_number_frames` floats.
-                unsafe {
-                    let list = &mut *io_data;
-                    let gain = rt.output_gain;
-                    if let HostArg::Slice { elems, .. } = &rt.args[1] {
-                        let ptr = list.buffers.as_mut_ptr();
-                        for ch in 0..list.number_buffers as usize {
-                            let buf = &mut *ptr.add(ch);
-                            if !buf.data.is_null() && buf.data_byte_size >= frames as u32 * 4 {
-                                let dst = std::slice::from_raw_parts_mut(buf.data as *mut f32, frames);
-                                if gain == 0.0 {
-                                    dst.fill(0.0);
-                                } else {
-                                    for (out, v) in dst.iter_mut().zip(elems.iter()) {
-                                        let s = match v {
-                                            Value::F32(x) => *x,
-                                            _ => 0.0,
-                                        };
-                                        *out = s * gain;
+                if !io_data.is_null() {
+                    // SAFETY: `io_data` is non-null and provided by CoreAudio with
+                    // `number_buffers` float32 non-interleaved channels of `frames` floats.
+                    unsafe {
+                        let list = &mut *io_data;
+                        let gain = rt.output_gain;
+                        if let HostArg::Slice { elems, .. } = &rt.args[1] {
+                            let ptr = list.buffers.as_mut_ptr();
+                            for ch in 0..list.number_buffers as usize {
+                                let buf = &mut *ptr.add(ch);
+                                if !buf.data.is_null() && buf.data_byte_size >= frames as u32 * 4 {
+                                    let dst = std::slice::from_raw_parts_mut(buf.data as *mut f32, frames);
+                                    if gain == 0.0 {
+                                        dst.fill(0.0);
+                                    } else {
+                                        for (out, v) in dst.iter_mut().zip(elems.iter()) {
+                                            let s = match v {
+                                                Value::F32(x) => *x,
+                                                _ => 0.0,
+                                            };
+                                            *out = s * gain;
+                                        }
                                     }
                                 }
                             }
@@ -646,6 +659,55 @@ mod macos {
         (sorted[lo] as f64 + (sorted[lo + 1] - sorted[lo]) as f64 * frac).round() as u64
     }
 
+    /// RAII cleanup ensuring CoreAudio unit, listener, and buffer size are
+    /// always torn down and restored even if an assertion panics mid-trial.
+    struct DeviceGuard {
+        device_id: AudioObjectId,
+        buf_addr: AudioObjectPropertyAddress,
+        orig_frames: u32,
+        overload_addr: AudioObjectPropertyAddress,
+        overload_installed: bool,
+        ref_con: *mut c_void,
+        unit: AudioUnit,
+        initialized: bool,
+        started: bool,
+    }
+
+    impl Drop for DeviceGuard {
+        fn drop(&mut self) {
+            // SAFETY: each flag strictly tracks successful acquisition of the
+            // matching CoreAudio resource, and `DeviceGuard` is dropped before
+            // `RtState` and `active_epoch` so callbacks cease before deallocation.
+            unsafe {
+                if self.started {
+                    let _ = AudioOutputUnitStop(self.unit);
+                }
+                if self.initialized {
+                    let _ = AudioUnitUninitialize(self.unit);
+                }
+                if !self.unit.is_null() {
+                    let _ = AudioComponentInstanceDispose(self.unit);
+                }
+                if self.overload_installed {
+                    let _ = AudioObjectRemovePropertyListener(
+                        self.device_id,
+                        &self.overload_addr,
+                        overload_listener,
+                        self.ref_con,
+                    );
+                }
+                let _ = AudioObjectSetPropertyData(
+                    self.device_id,
+                    &self.buf_addr,
+                    0,
+                    ptr::null(),
+                    std::mem::size_of::<u32>() as u32,
+                    &self.orig_frames as *const _ as *const c_void,
+                );
+            }
+        }
+    }
+
     pub fn run() {
         let mut frames = 64u32;
         let mut seconds = 10u64;
@@ -673,6 +735,7 @@ mod macos {
         )
         .expect("LiveSession");
         let mut active_epoch = Box::new(session.pin_epoch());
+        let mut retiring: Option<(u64, Box<PinnedEpoch>)> = None;
         let mut prepared = session.prepare_callback(render_id).expect("PreparedCallback");
         let init_pcm_err = verify_pcm_against_vm(
             session.module(),
@@ -697,6 +760,7 @@ mod macos {
             expected_frames: frames,
             current_epoch: AtomicPtr::new(active_epoch.as_mut()),
             rt_seq: AtomicU64::new(0),
+            rt_epoch_gen: AtomicU64::new(active_epoch.generation()),
             callbacks: AtomicU64::new(0),
             frames_total: AtomicU64::new(0),
             unexpected_frames: AtomicU64::new(0),
@@ -749,26 +813,42 @@ mod macos {
             unsafe { AudioObjectGetPropertyData(device_id, &buf_addr, 0, ptr::null(), &mut bf_sz, &mut orig_frames as *mut _ as *mut c_void) },
             "get original buffer size",
         );
-        check_os(
-            unsafe { AudioObjectSetPropertyData(device_id, &buf_addr, 0, ptr::null(), std::mem::size_of::<u32>() as u32, &frames as *const _ as *const c_void) },
-            "set buffer size",
-        );
-        let mut negotiated_frames: u32 = 0;
-        check_os(
-            unsafe { AudioObjectGetPropertyData(device_id, &buf_addr, 0, ptr::null(), &mut bf_sz, &mut negotiated_frames as *mut _ as *mut c_void) },
-            "get negotiated buffer size",
-        );
-        assert_eq!(negotiated_frames, frames, "CoreAudio negotiated {negotiated_frames} frames, requested {frames}");
-
         let overload_addr = AudioObjectPropertyAddress {
             selector: K_AUDIO_DEVICE_PROCESSOR_OVERLOAD,
             scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
             element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
         };
+        let mut guard = DeviceGuard {
+            device_id,
+            buf_addr: AudioObjectPropertyAddress {
+                selector: K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+                scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            },
+            orig_frames,
+            overload_addr,
+            overload_installed: false,
+            ref_con: rt.as_mut() as *mut _ as *mut c_void,
+            unit: ptr::null_mut(),
+            initialized: false,
+            started: false,
+        };
         check_os(
-            unsafe { AudioObjectAddPropertyListener(device_id, &overload_addr, overload_listener, rt.as_mut() as *mut _ as *mut c_void) },
+            unsafe { AudioObjectSetPropertyData(device_id, &guard.buf_addr, 0, ptr::null(), std::mem::size_of::<u32>() as u32, &frames as *const _ as *const c_void) },
+            "set buffer size",
+        );
+        let mut negotiated_frames: u32 = 0;
+        check_os(
+            unsafe { AudioObjectGetPropertyData(device_id, &guard.buf_addr, 0, ptr::null(), &mut bf_sz, &mut negotiated_frames as *mut _ as *mut c_void) },
+            "get negotiated buffer size",
+        );
+        assert_eq!(negotiated_frames, frames, "CoreAudio negotiated {negotiated_frames} frames, requested {frames}");
+
+        check_os(
+            unsafe { AudioObjectAddPropertyListener(device_id, &guard.overload_addr, overload_listener, guard.ref_con) },
             "add overload listener",
         );
+        guard.overload_installed = true;
 
         let desc = AudioComponentDescription {
             component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
@@ -779,8 +859,7 @@ mod macos {
         };
         let comp = unsafe { AudioComponentFindNext(ptr::null_mut(), &desc) };
         assert!(!comp.is_null(), "DefaultOutput AudioComponent not found");
-        let mut unit: AudioUnit = ptr::null_mut();
-        check_os(unsafe { AudioComponentInstanceNew(comp, &mut unit) }, "AudioComponentInstanceNew");
+        check_os(unsafe { AudioComponentInstanceNew(comp, &mut guard.unit) }, "AudioComponentInstanceNew");
 
         let asbd = AudioStreamBasicDescription {
             sample_rate: SAMPLE_RATE,
@@ -794,38 +873,39 @@ mod macos {
             reserved: 0,
         };
         check_os(
-            unsafe { AudioUnitSetProperty(unit, K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT, K_AUDIO_UNIT_SCOPE_INPUT, 0, &asbd as *const _ as *const c_void, std::mem::size_of::<AudioStreamBasicDescription>() as u32) },
+            unsafe { AudioUnitSetProperty(guard.unit, K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT, K_AUDIO_UNIT_SCOPE_INPUT, 0, &asbd as *const _ as *const c_void, std::mem::size_of::<AudioStreamBasicDescription>() as u32) },
             "set stream format",
         );
         check_os(
-            unsafe { AudioUnitSetProperty(unit, K_AUDIO_UNIT_PROPERTY_MAX_FRAMES_PER_SLICE, K_AUDIO_UNIT_SCOPE_INPUT, 0, &frames as *const _ as *const c_void, std::mem::size_of::<u32>() as u32) },
+            unsafe { AudioUnitSetProperty(guard.unit, K_AUDIO_UNIT_PROPERTY_MAX_FRAMES_PER_SLICE, K_AUDIO_UNIT_SCOPE_INPUT, 0, &frames as *const _ as *const c_void, std::mem::size_of::<u32>() as u32) },
             "set max frames",
         );
         let cb_struct = AuRenderCallbackStruct {
             input_proc: Some(render_proc),
-            input_proc_ref_con: rt.as_mut() as *mut _ as *mut c_void,
+            input_proc_ref_con: guard.ref_con,
         };
         check_os(
-            unsafe { AudioUnitSetProperty(unit, K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK, K_AUDIO_UNIT_SCOPE_INPUT, 0, &cb_struct as *const _ as *const c_void, std::mem::size_of::<AuRenderCallbackStruct>() as u32) },
+            unsafe { AudioUnitSetProperty(guard.unit, K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK, K_AUDIO_UNIT_SCOPE_INPUT, 0, &cb_struct as *const _ as *const c_void, std::mem::size_of::<AuRenderCallbackStruct>() as u32) },
             "set render callback",
         );
-        check_os(unsafe { AudioUnitInitialize(unit) }, "AudioUnitInitialize");
+        check_os(unsafe { AudioUnitInitialize(guard.unit) }, "AudioUnitInitialize");
+        guard.initialized = true;
         let rss_start = max_rss_bytes();
-        check_os(unsafe { AudioOutputUnitStart(unit) }, "AudioOutputUnitStart");
+        check_os(unsafe { AudioOutputUnitStart(guard.unit) }, "AudioOutputUnitStart");
+        guard.started = true;
 
         let start = Instant::now();
         let mut accepted_swaps = 0u64;
         let mut rejected_swaps = 0u64;
         let mut drained_epochs = 0u64;
-        let mut retiring: Option<(u64, Box<PinnedEpoch>)> = None;
         let mut rss_mid = rss_start;
         let swap_interval = Duration::from_millis((seconds * 1000 / 10).clamp(100, 1000));
         let mut next_swap = start + swap_interval;
         let mut recorded_mid = false;
 
         while start.elapsed() < Duration::from_secs(seconds) {
-            if let Some((min_callbacks, _)) = retiring.as_ref() {
-                if rt.callbacks.load(Ordering::Acquire) >= *min_callbacks {
+            if let Some((target_gen, _)) = retiring.as_ref() {
+                if rt.rt_epoch_gen.load(Ordering::Acquire) >= *target_gen {
                     drop(retiring.take());
                     drained_epochs += 1;
                 }
@@ -840,14 +920,14 @@ mod macos {
                 cand.id = soft_clip_id;
                 session.hot_swap_function(cand).expect("live swap");
                 let mut next_epoch = Box::new(session.pin_epoch());
+                let target_gen = next_epoch.generation();
                 let prev = active_epoch;
+                // SAFETY: `Box<PinnedEpoch>` keeps a stable heap address when moved into
+                // `active_epoch` or `retiring`; `prev` is not dropped until both
+                // `wait_rt_quiescent` and `rt_epoch_gen >= target_gen` succeed.
                 rt.current_epoch.store(next_epoch.as_mut(), Ordering::SeqCst);
                 wait_rt_quiescent(&rt);
-                // Keep `prev` alive until at least two callbacks complete so a fresh
-                // callback on `next_epoch` definitely replaces `PreparedCallback::host.module`
-                // before `prev` is dropped off the real-time thread.
-                let min_cb = rt.callbacks.load(Ordering::Acquire).saturating_add(2);
-                retiring = Some((min_cb, prev));
+                retiring = Some((target_gen, prev));
                 active_epoch = next_epoch;
                 accepted_swaps += 1;
 
@@ -863,15 +943,8 @@ mod macos {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        check_os(unsafe { AudioOutputUnitStop(unit) }, "AudioOutputUnitStop");
-        check_os(unsafe { AudioUnitUninitialize(unit) }, "AudioUnitUninitialize");
-        check_os(unsafe { AudioComponentInstanceDispose(unit) }, "AudioComponentInstanceDispose");
-        check_os(
-            unsafe { AudioObjectRemovePropertyListener(device_id, &overload_addr, overload_listener, rt.as_mut() as *mut _ as *mut c_void) },
-            "remove overload listener",
-        );
-        // Restore original CoreAudio buffer frame size.
-        let _ = unsafe { AudioObjectSetPropertyData(device_id, &buf_addr, 0, ptr::null(), std::mem::size_of::<u32>() as u32, &orig_frames as *const _ as *const c_void) };
+        // Stop unit, remove listener, and restore original buffer size before draining.
+        drop(guard);
         if retiring.take().is_some() {
             drained_epochs += 1;
         }
