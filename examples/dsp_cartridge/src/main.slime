@@ -1,0 +1,238 @@
+//! Real-time `@no_alloc` 48 kHz stereo polyphonic DSP cartridge fixture.
+//!
+//! Shared source for both browser `AudioWorklet` (`--lib --target web-worklet`)
+//! and native `CLAP 1.2` (`--lib --target clap`) audio plugin targets.
+
+pub const TWO_PI: f32 = 6.283185307179586
+
+@copy
+pub struct DspCmd {
+    pub kind: u32,
+    pub channel: u32,
+    pub key: u32,
+    pub velocity: f32,
+}
+
+@copy
+pub struct DspParams {
+    pub gain: f32,
+    pub cutoff: f32,
+    pub waveform: u32,
+    pub pan: f32,
+}
+
+@copy
+pub struct Voice {
+    pub phase: f32,
+    pub freq: f32,
+    pub amp: f32,
+    pub gate: u32,
+    pub key: u32,
+    pub env: f32,
+}
+
+@copy
+pub struct DspState {
+    pub voices: [Voice; 8],
+    pub lp_l: f32,
+    pub lp_r: f32,
+}
+
+@no_alloc
+fn midi_note_to_hz(key: u32) -> f32 {
+    440.0 * pow(2.0, (key.to_f32() - 69.0) / 12.0)
+}
+
+@no_alloc
+fn osc_sample(waveform: u32, phase: f32) -> f32 {
+    if waveform == 0u32 {
+        sin(phase * TWO_PI)
+    } else if waveform == 1u32 {
+        phase * 2.0 - 1.0
+    } else if waveform == 2u32 {
+        if phase < 0.5 {
+            phase * 4.0 - 1.0
+        } else {
+            3.0 - phase * 4.0
+        }
+    } else {
+        if phase < 0.5 { 1.0 } else { -1.0 }
+    }
+}
+
+@no_alloc
+@export("dsp_default_params")
+pub fn default_params() -> DspParams {
+    DspParams {
+        gain: 0.5,
+        cutoff: 1.0,
+        waveform: 0u32,
+        pan: 0.5,
+    }
+}
+
+@no_alloc
+@export("dsp_min_params")
+pub fn min_params() -> DspParams {
+    DspParams {
+        gain: 0.0,
+        cutoff: 0.02,
+        waveform: 0u32,
+        pan: 0.0,
+    }
+}
+
+@no_alloc
+@export("dsp_max_params")
+pub fn max_params() -> DspParams {
+    DspParams {
+        gain: 1.0,
+        cutoff: 1.0,
+        waveform: 3u32,
+        pan: 1.0,
+    }
+}
+
+@no_alloc
+@export("dsp_init")
+pub fn init(sample_rate: f32) -> DspState {
+    let _sr = sample_rate
+    let idle = Voice {
+        phase: 0.0,
+        freq: 440.0,
+        amp: 0.0,
+        gate: 0u32,
+        key: 0u32,
+        env: 0.0,
+    }
+    DspState {
+        voices: [idle; 8],
+        lp_l: 0.0,
+        lp_r: 0.0,
+    }
+}
+
+@no_alloc
+@export("dsp_event")
+pub fn handle_event(mut state: DspState, cmd: DspCmd, sample_rate: f32) {
+    let sr = if sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+    if cmd.kind == 0u32 {
+        // NoteOn: reuse matching key slot, else first idle slot, else voice 0.
+        if cmd.key > 127u32 {
+            return
+        }
+        let vel = clamp(cmd.velocity, 0.0, 1.0)
+        if vel <= 0.0 {
+            return
+        }
+        let mut slot = 0usize
+        let mut found = false
+        for i in 0usize..8usize {
+            if !found && state.voices[i].gate != 0u32 && state.voices[i].key == cmd.key {
+                slot = i
+                found = true
+            }
+        }
+        if !found {
+            for i in 0usize..8usize {
+                if !found && state.voices[i].gate == 0u32 && state.voices[i].env <= 0.0001 {
+                    slot = i
+                    found = true
+                }
+            }
+        }
+        let freq = clamp(midi_note_to_hz(cmd.key), 20.0, sr * 0.45)
+        state.voices[slot].freq = freq
+        state.voices[slot].amp = vel
+        state.voices[slot].gate = 1u32
+        state.voices[slot].key = cmd.key
+        state.voices[slot].env = 1.0
+    } else if cmd.kind == 1u32 {
+        // NoteOff: gate off matching key (or all matching when key == 0xFFFFFFFF).
+        for i in 0usize..8usize {
+            if state.voices[i].gate != 0u32 && (cmd.key == 0xFFFFFFFFu32 || state.voices[i].key == cmd.key) {
+                state.voices[i].gate = 0u32
+            }
+        }
+    } else if cmd.kind == 3u32 {
+        // AllNotesOff: hard silence all voices.
+        for i in 0usize..8usize {
+            state.voices[i].gate = 0u32
+            state.voices[i].env = 0.0
+            state.voices[i].amp = 0.0
+        }
+        state.lp_l = 0.0
+        state.lp_r = 0.0
+    }
+}
+
+@no_alloc
+@export("dsp_process")
+pub fn process(
+    mut state: DspState,
+    params: DspParams,
+    sample_rate: f32,
+    mut left: [f32],
+    mut right: [f32],
+) {
+    let sr = if sample_rate >= 8000.0 { sample_rate } else { 48000.0 }
+    let dt = 1.0 / sr
+    let gain = clamp(params.gain, 0.0, 1.0)
+    let cutoff = clamp(params.cutoff, 0.02, 1.0)
+    let pan = clamp(params.pan, 0.0, 1.0)
+    let gain_l = gain * (1.0 - pan) * 1.4142135
+    let gain_r = gain * pan * 1.4142135
+    let frames = if left.len() < right.len() { left.len() } else { right.len() }
+
+    for i in 0usize..frames {
+        let mut mix = 0.0
+        for v in 0usize..8usize {
+            let env = state.voices[v].env
+            if env > 0.00001 {
+                let s = osc_sample(params.waveform, state.voices[v].phase) * state.voices[v].amp * env
+                mix += s
+                let next_phase = state.voices[v].phase + state.voices[v].freq * dt
+                state.voices[v].phase = if next_phase >= 1.0 { next_phase - 1.0 } else { next_phase }
+                if state.voices[v].gate == 0u32 {
+                    let decayed = env - 0.005
+                    state.voices[v].env = if decayed <= 0.00001 { 0.0 } else { decayed }
+                }
+            } else {
+                state.voices[v].env = 0.0
+            }
+        }
+        let scaled = mix * 0.25
+        let target_l = scaled * gain_l
+        let target_r = scaled * gain_r
+        state.lp_l = state.lp_l + cutoff * (target_l - state.lp_l)
+        state.lp_r = state.lp_r + cutoff * (target_r - state.lp_r)
+        // Flush denormals to zero so real-time audio never slows on subnormals.
+        let out_l = if abs(state.lp_l) < 1e-20 { 0.0 } else { clamp(state.lp_l, -1.0, 1.0) }
+        let out_r = if abs(state.lp_r) < 1e-20 { 0.0 } else { clamp(state.lp_r, -1.0, 1.0) }
+        state.lp_l = out_l
+        state.lp_r = out_r
+        left[i] = out_l
+        right[i] = out_r
+    }
+}
+
+test "silent when idle and clean sine when gated" {
+    let mut state = init(48000.0)
+    let params = default_params()
+    let mut l = [0.0; 128]
+    let mut r = [0.0; 128]
+    process(mut state, params, 48000.0, mut l, mut r)
+    for i in 0usize..128usize {
+        assert l[i] == 0.0 && r[i] == 0.0
+    }
+    let note = DspCmd { kind: 0u32, channel: 0u32, key: 69u32, velocity: 1.0 }
+    handle_event(mut state, note, 48000.0)
+    process(mut state, params, 48000.0, mut l, mut r)
+    let mut peak = 0.0
+    for i in 0usize..128usize {
+        assert l[i] == r[i]
+        let a = abs(l[i])
+        if a > peak { peak = a }
+    }
+    assert peak > 0.05 && peak <= 1.0
+}

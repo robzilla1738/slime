@@ -9,7 +9,9 @@
 //! - Strict `@budget(binary_kb <= N)` and `@budget(wasm_gz_kb <= N)` enforcement.
 
 pub mod abi;
+pub mod audio_abi;
 pub mod c_emit;
+pub mod clap_emit;
 pub mod coff_size;
 pub mod cost_report;
 pub mod elf_size;
@@ -22,13 +24,21 @@ pub use slime_wasm::Passing;
 pub mod swift_emit;
 pub mod ts_emit;
 pub mod wasm_size;
+pub mod worklet_emit;
 
 pub use abi::{
     AbiEnum, AbiEnumVariant, AbiError, AbiField, AbiFunc, AbiParam, AbiStruct, AbiType,
     BudgetDecl, EnumId, ExportModule, FieldLayout, HandleId, OpaqueHandle, StructId,
     TargetAbi, TrapCode, TypeLayout, VariantLayout,
 };
+pub use audio_abi::{
+    emit_audio_manifest_json, extract_audio_contract, verify_audio_no_alloc, AudioAbiError,
+    AudioContract, AudioFieldLayout, AudioParamKind, AudioParamSpec, AudioStructLayout,
+    AUDIO_ABI_VERSION, DSP_CMD_ALL_NOTES_OFF, DSP_CMD_NOTE_OFF, DSP_CMD_NOTE_ON,
+    DSP_CMD_SET_PARAM,
+};
 pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
+pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};
 pub use coff_size::{is_coff_archive, is_coff_object, parse_coff_archive_size, parse_coff_size};
 pub use cost_report::{
     build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
@@ -56,3 +66,4 @@ pub use ts_emit::{emit_mjs_wrapper, emit_slime_mjs_wrapper, emit_ts_declarations
 pub use wasm_size::{
     gzip_len, parse_wasm_size, WasmFunctionSize, WasmSection, WasmSizeError, WasmSizeReport,
 };
+pub use worklet_emit::{emit_worklet_cartridge, WorkletFiles, SPSC_HEADER_BYTES};

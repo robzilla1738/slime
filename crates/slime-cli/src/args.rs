@@ -20,6 +20,10 @@ pub enum BuildTarget {
     Native,
     /// Freestanding `wasm32-unknown-unknown` module (or Web cartridge with `--lib`).
     Web,
+    /// Zero-allocation browser `AudioWorklet` DSP cartridge (`--lib --target web-worklet`).
+    WebWorklet,
+    /// Native single-file CLAP 1.2 DSP plugin bundle (`--lib --target clap`).
+    Clap,
     /// Native C-ABI library object/archive + `.h` header (`--lib --target c`).
     C,
     /// Apple Swift cartridge (`.xcframework` + `module.modulemap` + `.swift` + `.msl`).
@@ -538,13 +542,15 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
                 target = match t.as_str() {
                     "native" => BuildTarget::Native,
                     "web" | "wasm" => BuildTarget::Web,
+                    "web-worklet" | "worklet" => BuildTarget::WebWorklet,
+                    "clap" => BuildTarget::Clap,
                     "c" => BuildTarget::C,
                     "swift" => BuildTarget::Swift,
                     "rust" => BuildTarget::Rust,
                     "windows-x86_64-msvc" | "msvc" => BuildTarget::WindowsX86_64Msvc,
                     _ => {
                         return Err(format!(
-                            "unknown target `{t}` (expected native|web|c|swift|rust|windows-x86_64-msvc)"
+                            "unknown target `{t}` (expected native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc)"
                         ))
                     }
                 };
@@ -601,8 +607,11 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     if host_allocator && target != BuildTarget::Web {
         return Err("--host-allocator requires --target web".into());
     }
-    if simd128 && target != BuildTarget::Web {
-        return Err("--simd128 requires --target web".into());
+    if simd128 && !matches!(target, BuildTarget::Web | BuildTarget::WebWorklet) {
+        return Err("--simd128 requires --target web or web-worklet".into());
+    }
+    if bundle_html && target == BuildTarget::WebWorklet {
+        return Err("--bundle-html is not supported with --target web-worklet".into());
     }
     if opt.is_some() && !release {
         return Err("--opt requires --release".into());
@@ -1024,12 +1033,12 @@ Commands:
                                                  Compile and execute a Slime function
   test <file|pkg> [--filter PAT] [--locked] [--offline] [--json]
                                                  Run all `test \"name\" { ... }` blocks in VM
-  build <file|pkg> [--target native|web|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
-                   [--release|--dev] [--debug] [--opt size|speed] [--simd128 (web)]
+  build <file|pkg> [--target native|web|web-worklet|clap|c|swift|rust|windows-x86_64-msvc] [--lib] [--window]
+                   [--release|--dev] [--debug] [--opt size|speed] [--simd128 (web|web-worklet)]
                    [--host-allocator (web)] [--locked] [--offline] [--emit-iface] [--out DIR]
                    [--emit-llvm] [--emit-shaders] [--bundle-html] [--budget-bytes N]
                    [--gzip-budget-bytes N] [--budget-kib N] [--gzip-budget-kib N] [--json]
-                                                 Build native/X11, Web, C/MSVC, Swift, or Rust cartridge
+                                                 Build native/X11, Web, AudioWorklet, CLAP, C/MSVC, Swift, or Rust cartridge
   size <binary> [--ledger] [--diff OLD] [--budget-bytes N] [--gzip-budget-bytes N]
                 [--budget-kib N] [--gzip-budget-kib N] [--json]
                                                  Inspect decimal bytes, ledger, or build diff

@@ -1267,6 +1267,9 @@ fn classify_section(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> B
     if let Some(&cat) = overrides.get(name) {
         return cat;
     }
+    if name == "custom:slime.musl.license" {
+        return ByteCategory::PrivateDependency;
+    }
     if is_container_section(name) {
         return ByteCategory::ContainerOverhead;
     }

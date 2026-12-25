@@ -39,7 +39,8 @@ use slime_vm::{Value, Vm, VmError};
 use crate::args::{BuildTarget, RunBackend};
 pub(crate) use crate::cartridge::cmd_why;
 use crate::cartridge::{
-    build_rust_cartridge, build_swift_cartridge, build_windows_msvc_cartridge, load_size_report_any,
+    build_clap_cartridge, build_rust_cartridge, build_swift_cartridge,
+    build_web_worklet_cartridge, build_windows_msvc_cartridge, load_size_report_any,
     rewrite_weak_trap_ir,
 };
 use crate::templates::ProjectTemplate;
@@ -913,8 +914,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
 
     let mut artifacts: Vec<String> = Vec::new();
     let target_kind = match req.target {
-        BuildTarget::Web => TargetKind::Web,
+        BuildTarget::Web | BuildTarget::WebWorklet => TargetKind::Web,
         BuildTarget::Native
+        | BuildTarget::Clap
         | BuildTarget::C
         | BuildTarget::Swift
         | BuildTarget::Rust
@@ -964,7 +966,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     // Validate public native identifiers before writing interfaces or shader files.
     if matches!(
         req.target,
-        BuildTarget::C | BuildTarget::Swift | BuildTarget::Rust | BuildTarget::WindowsX86_64Msvc
+        BuildTarget::Clap
+            | BuildTarget::C
+            | BuildTarget::Swift
+            | BuildTarget::Rust
+            | BuildTarget::WindowsX86_64Msvc
     ) || (req.target == BuildTarget::Native && req.lib)
     {
         if let Some(ref interop) = interop_opt {
@@ -1007,6 +1013,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let mut modes = BTreeMap::new();
     let mut export_aliases = Vec::new();
     let mut wasm_exports = Vec::new();
+    let mut audio_contract = None;
     if let Some(ref em) = interop_opt {
         for f in &em.functions {
             let lowered = mir.functions.iter().find(|func| func.name == f.name)
@@ -1017,7 +1024,7 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             let parameters: Vec<_> = lowered.param_locals().iter().zip(&f.params).map(|(p, abi)| match &p.ty {
                 MirType::Ref { mutable: true, .. } => slime_interop::Passing::MutRef,
                 MirType::Ref { .. } => slime_interop::Passing::ReadRef,
-                ty if req.target == BuildTarget::Web
+                ty if matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet)
                     && !matches!(abi.ty, slime_interop::AbiType::Handle(_))
                     && slime_llvm::emit::uses_byval(&mir, ty, Target::Wasm32) => slime_interop::Passing::IndirectValue,
                 _ => slime_interop::Passing::Value,
@@ -1029,18 +1036,33 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 wasm_exports.push(f.name.clone());
             }
         }
+        // Validate audio `@no_alloc` proofs and extract ABI contract before `handles::bind`
+        // renames original MIR functions into `__slime_take_*` wrappers.
+        if matches!(req.target, BuildTarget::WebWorklet | BuildTarget::Clap) {
+            let abi_target = if req.target == BuildTarget::WebWorklet {
+                slime_interop::TargetAbi::WASM32
+            } else {
+                slime_interop::TargetAbi::NATIVE64
+            };
+            audio_contract = Some(
+                slime_interop::extract_audio_contract(em, &mir, abi_target)
+                    .map_err(|e| format!("audio cartridge validation failed:\n{e}"))?,
+            );
+        }
         if req.lib
             || matches!(
                 req.target,
-                BuildTarget::C
+                BuildTarget::Clap
+                    | BuildTarget::C
                     | BuildTarget::Swift
                     | BuildTarget::Rust
                     | BuildTarget::WindowsX86_64Msvc
             )
         {
-            c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, req.target != BuildTarget::Web)?;
+            let native = !matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet);
+            c_entries = crate::handles::bind(&mut mir, em, &mut wasm_exports, &mut export_aliases, native)?;
         }
-    } else if req.target == BuildTarget::Web {
+    } else if matches!(req.target, BuildTarget::Web | BuildTarget::WebWorklet) {
         for f in &mir.functions {
             if f.gpu_stage.is_none() && f.needs.is_empty() && !f.name.starts_with("__test_") {
                 wasm_exports.push(f.name.clone());
@@ -1277,6 +1299,45 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 artifacts.push(html_out.display().to_string());
             }
             wasm_out
+        }
+        (BuildTarget::WebWorklet, _, _) => {
+            build_web_worklet_cartridge(
+                &stem,
+                &out_dir,
+                interop_opt.as_ref(),
+                audio_contract.as_ref(),
+                passing,
+                opt,
+                mir_profile,
+                wasm_exports,
+                export_aliases,
+                req.simd128,
+                req.debug,
+                req.emit_llvm,
+                &mut emit_build,
+                &mut artifacts,
+            )?
+        }
+        (BuildTarget::Clap, _, _) => {
+            let rt_dir = find_repo_runtime_dir()
+                .ok_or_else(|| "could not locate runtime/slime-rt-clap/slime_clap_shim.c".to_owned())?;
+            export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
+            build_clap_cartridge(
+                &stem,
+                &out_dir,
+                &rt_dir,
+                &mir,
+                interop_opt.as_ref(),
+                audio_contract.as_ref(),
+                passing,
+                &c_entries,
+                opt,
+                mir_profile,
+                export_aliases,
+                req.emit_llvm,
+                &mut emit_build,
+                &mut artifacts,
+            )?
         }
         (BuildTarget::Swift, _, _) => {
             export_aliases.extend(wasm_exports.into_iter().map(|name| (name.clone(), name)));
