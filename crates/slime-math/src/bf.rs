@@ -498,7 +498,7 @@ impl Bf {
             return (0, *self);
         }
         let int_bits = self.exp + 1;
-        let mut k = if int_bits >= 63 {
+        let mut k = if int_bits <= 0 || int_bits >= 63 {
             0
         } else {
             (self.limbs[0] >> (64 - int_bits)) as i64

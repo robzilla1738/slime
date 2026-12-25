@@ -5,23 +5,59 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn prepare(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
-    let needs = |name: &str| ir.contains(&format!("call float @__slime_{name}f("));
-    let wide = |name: &str| ir.contains(&format!("call double @__slime_{name}("));
-    let names = ["pow", "exp", "log", "log2", "atan2", "tan", "sin", "cos", "round"];
-    if !names.iter().any(|name| needs(name) || wide(name)) {
+const CR_FLAGS: &[&str] = &[
+    "-O3",
+    "-ffreestanding",
+    "-fno-stack-protector",
+    "-ffp-contract=off",
+    "-fno-builtin",
+    "-fvisibility=hidden",
+];
+
+/// Stage only the correctly-rounded freestanding C math sources needed by `ir`.
+/// Returns empty lists when no `__slime_cr_*` call is present (0 B overhead).
+pub fn prepare_cr(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+    let need_f32 = ir.contains("call float @__slime_cr_");
+    let need_f64 = ir.contains("call double @__slime_cr_");
+    if !need_f32 && !need_f64 {
         return Ok((Vec::new(), Vec::new()));
     }
     let mut sources = Vec::new();
-    let mut flags = vec![
+    macro_rules! stage_cr {
+        ($($name:literal),+) => {
+            $(fs::write(dir.join($name), include_bytes!(concat!("cr/", $name)))?;
+              if $name.ends_with(".c") { sources.push(dir.join($name)); })+
+        }
+    }
+    stage_cr!(
+        "slime_math.h",
+        "slime_math_bf.h",
+        "slime_math_tables.h",
+        "slime_math_bf.c"
+    );
+    if need_f32 {
+        stage_cr!("slime_math_f32.c");
+    }
+    if need_f64 {
+        stage_cr!("slime_math_fma.c", "slime_math_f64.c");
+    }
+    Ok((sources, CR_FLAGS.iter().map(|s| (*s).to_owned()).collect()))
+}
+
+pub fn prepare(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> {
+    let need_round_f32 = ir.contains("call float @__slime_roundf(");
+    let need_round_f64 = ir.contains("call double @__slime_round(");
+    if !need_round_f32 && !need_round_f64 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut sources = Vec::new();
+    let flags = vec![
         "-ffreestanding".to_owned(),
         "-ffp-contract=off".to_owned(),
         "-fvisibility=hidden".to_owned(),
+        "-Dround=__slime_round".to_owned(),
+        "-Droundf=__slime_roundf".to_owned(),
     ];
-    for name in names.into_iter().chain(["atan", "scalbn"]) {
-        flags.push(format!("-D{name}=__slime_{name}"));
-        flags.push(format!("-D{name}f=__slime_{name}f"));
-    }
     macro_rules! stage {
         ($($name:literal),+) => {
             $(fs::write(dir.join($name), include_bytes!($name))?;
@@ -29,99 +65,22 @@ pub fn prepare(dir: &Path, ir: &str) -> io::Result<(Vec<PathBuf>, Vec<String>)> 
         }
     }
     stage!("math.h", "features.h", "libm.h");
-    if needs("pow") || needs("exp") {
-        stage!("exp2f_data.h", "exp2f_data.c");
-    }
-    if wide("pow") || wide("exp") {
-        stage!("exp_data.h", "exp_data.c");
-    }
-    if needs("pow") {
-        stage!("powf.c", "powf_data.h", "powf_data.c");
-    }
-    if wide("pow") {
-        stage!("pow.c", "pow_data.h", "pow_data.c");
-    }
-    if needs("exp") {
-        stage!("expf.c");
-    }
-    if wide("exp") {
-        stage!("exp.c");
-    }
-    if needs("log") {
-        stage!("logf.c", "logf_data.h", "logf_data.c");
-    }
-    if wide("log") {
-        stage!("log.c", "log_data.h", "log_data.c");
-    }
-    if needs("log2") {
-        stage!("log2f.c", "log2f_data.h", "log2f_data.c");
-    }
-    if wide("log2") {
-        stage!("log2.c", "log2_data.h", "log2_data.c");
-    }
-    if needs("atan2") {
-        stage!("atan2f.c", "atanf.c");
-    }
-    if wide("atan2") {
-        stage!("atan2.c", "atan.c");
-    }
-    if needs("round") {
+    if need_round_f32 {
         stage!("roundf.c");
     }
-    if wide("round") {
+    if need_round_f64 {
         stage!("round.c");
-    }
-    let trig32 = needs("sin") || needs("cos");
-    let trig64 = wide("sin") || wide("cos");
-    if trig32 || trig64 || needs("tan") || wide("tan") {
-        stage!("__rem_pio2_large.c", "scalbn.c");
-    }
-    if trig32 || needs("tan") {
-        stage!("__rem_pio2f.c");
-    }
-    if trig64 || wide("tan") {
-        stage!("__rem_pio2.c");
-    }
-    if needs("tan") {
-        stage!("tanf.c", "__tandf.c");
-    }
-    if wide("tan") {
-        stage!("tan.c", "__tan.c");
-    }
-    if trig32 {
-        stage!("__sindf.c", "__cosdf.c");
-    }
-    if trig64 {
-        stage!("__sin.c", "__cos.c");
-    }
-    if needs("sin") {
-        stage!("sinf.c");
-    }
-    if needs("cos") {
-        stage!("cosf.c");
-    }
-    if wide("sin") {
-        stage!("sin.c");
-    }
-    if wide("cos") {
-        stage!("cos.c");
     }
     Ok((sources, flags))
 }
 
-// Retain the applicable MIT notice even in stripped standalone builds.
-pub fn add_notice(path: &Path, ir: &str) -> io::Result<()> {
+// Retain the applicable MIT notice when musl `round`/`roundf` is linked into wasm32.
+pub fn add_notice(path: &Path, _ir: &str) -> io::Result<()> {
     let license = include_str!("COPYRIGHT")
         .split("Authors/contributors")
         .next()
         .expect("splitting the license yields at least one section");
-    let mut text = format!("Copyright (c) 2017-2018, Arm Limited.\n{license}");
-    if ["sin", "cos", "tan", "atan2"].iter().any(|name| {
-        ir.contains(&format!("call float @__slime_{name}f("))
-            || ir.contains(&format!("call double @__slime_{name}("))
-    }) {
-        text.push_str(include_str!("SUN-NOTICES"));
-    }
+    let text = format!("Copyright (c) 2017-2018, Arm Limited.\n{license}");
     let name = b"slime.musl.license";
     let mut file = fs::OpenOptions::new().append(true).open(path)?;
     let mut size = text.len() + name.len() + 1;

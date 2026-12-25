@@ -2967,7 +2967,24 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                     }
                     UnOp::WrapNeg => self.builder.ins().ineg(v),
                     UnOp::FNeg => self.builder.ins().fneg(v),
-                    UnOp::FSqrt => self.builder.ins().sqrt(v),
+                    UnOp::FSqrt => {
+                        let res = self.builder.ins().sqrt(v);
+                        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, res, res);
+                        let nan = if ty == Type::F32 {
+                            let bits = self
+                                .builder
+                                .ins()
+                                .iconst(types::I32, i64::from(slime_math::CANON_NAN_F32_BITS));
+                            self.builder.ins().bitcast(types::F32, MemFlagsData::new(), bits)
+                        } else {
+                            let bits = self
+                                .builder
+                                .ins()
+                                .iconst(types::I64, slime_math::CANON_NAN_F64_BITS as i64);
+                            self.builder.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+                        };
+                        self.builder.ins().select(is_nan, nan, res)
+                    }
                     UnOp::FAbs => self.builder.ins().fabs(v),
                     UnOp::FFloor => self.builder.ins().floor(v),
                     UnOp::FCeil => self.builder.ins().ceil(v),

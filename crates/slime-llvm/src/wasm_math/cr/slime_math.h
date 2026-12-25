@@ -26,11 +26,13 @@ static inline uint64_t slime_f64_to_u64(double f) {
 }
 
 static inline float slime_canon_f32(float x) {
-    return (x != x) ? slime_u32_to_f32(SLIME_CANON_NAN_F32_BITS) : x;
+    uint32_t u = slime_f32_to_u32(x);
+    return slime_u32_to_f32(((u & 0x7fffffffu) > 0x7f800000u) ? SLIME_CANON_NAN_F32_BITS : u);
 }
 
 static inline double slime_canon_f64(double x) {
-    return (x != x) ? slime_u64_to_f64(SLIME_CANON_NAN_F64_BITS) : x;
+    uint64_t u = slime_f64_to_u64(x);
+    return slime_u64_to_f64(((u & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL) ? SLIME_CANON_NAN_F64_BITS : u);
 }
 
 /* f32 functions */

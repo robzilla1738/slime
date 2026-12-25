@@ -337,11 +337,9 @@ double __slime_cr_fma(double a, double b, double c) {
 }
 
 float __slime_cr_sqrtf(float x) {
-    if (x != x || x < 0.0f) return slime_u32_to_f32(SLIME_CANON_NAN_F32_BITS);
-    return __builtin_sqrtf(x);
+    return slime_canon_f32(__builtin_sqrtf(x));
 }
 
 double __slime_cr_sqrt(double x) {
-    if (x != x || x < 0.0) return slime_u64_to_f64(SLIME_CANON_NAN_F64_BITS);
-    return __builtin_sqrt(x);
+    return slime_canon_f64(__builtin_sqrt(x));
 }

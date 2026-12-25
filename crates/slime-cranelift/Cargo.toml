@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Fast Cranelift native JIT backend and <20 ms live hot-swap engine for Slime"
 
 [dependencies]
+slime-math = { path = "../slime-math" }
 slime-mir = { path = "../slime-mir" }
 slime-vm = { path = "../slime-vm" }
 cranelift-codegen = "0.139.1"

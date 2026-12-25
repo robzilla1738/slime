@@ -28,19 +28,15 @@ pub const CANON_NAN_F64_BITS: u64 = 0x7ff8_0000_0000_0000;
 /// Normalizes any NaN payload/sign to `0x7fc0_0000`, leaving all other values untouched.
 #[inline(always)]
 pub fn canon_f32(x: f32) -> f32 {
-    if x.is_nan() {
-        f32::from_bits(CANON_NAN_F32_BITS)
-    } else {
-        x
-    }
+    let bits = x.to_bits();
+    let is_nan = (bits & 0x7fff_ffff) > 0x7f80_0000;
+    f32::from_bits(if is_nan { CANON_NAN_F32_BITS } else { bits })
 }
 
 /// Normalizes any NaN payload/sign to `0x7ff8_0000_0000_0000`, leaving all other values untouched.
 #[inline(always)]
 pub fn canon_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        f64::from_bits(CANON_NAN_F64_BITS)
-    } else {
-        x
-    }
+    let bits = x.to_bits();
+    let is_nan = (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000;
+    f64::from_bits(if is_nan { CANON_NAN_F64_BITS } else { bits })
 }

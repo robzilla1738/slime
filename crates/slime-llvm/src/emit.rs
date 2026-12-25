@@ -440,12 +440,6 @@ pub fn emit_module_with_sources(
         let _ = writeln!(out, "declare float @llvm.{op}.f32(float)");
         let _ = writeln!(out, "declare double @llvm.{op}.f64(double)");
     }
-    if options.target == Target::Wasm32 {
-        let _ = writeln!(out, "declare float @__slime_powf(float, float)");
-        let _ = writeln!(out, "declare double @__slime_pow(double, double)");
-    }
-    let _ = writeln!(out, "declare float @llvm.pow.f32(float, float)");
-    let _ = writeln!(out, "declare double @llvm.pow.f64(double, double)");
     let _ = writeln!(out, "declare float @llvm.trunc.f32(float)");
     let _ = writeln!(out, "declare double @llvm.trunc.f64(double)");
     let _ = writeln!(
@@ -742,13 +736,13 @@ pub fn emit_module_with_sources(
     let print_usage = print::PrintUsage::scan(m);
     print::emit_helpers(&mut out, print_usage, options.target);
 
-    // Only declare helpers referenced by this translation unit. Native links
-    // libm, while wasm32 uses the embedded freestanding implementation.
-    for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "round"] {
+    // Only declare helpers referenced by this translation unit. Transcendentals
+    // use the shared correctly-rounded freestanding C runtime across native and wasm32.
+    for name in ["exp", "log", "log2", "tan", "atan2", "sin", "cos", "pow", "round"] {
         for (suffix, ty) in [("f", "float"), ("", "double")] {
             let symbol = math_symbol(options.target, name, suffix == "f");
             if out.contains(&format!("call {ty} @{symbol}(")) {
-                let second = if name == "atan2" { format!(", {ty}") } else { String::new() };
+                let second = if matches!(name, "atan2" | "pow") { format!(", {ty}") } else { String::new() };
                 let _ = writeln!(out, "declare {ty} @{symbol}({ty}{second})");
             }
         }
@@ -2578,9 +2572,12 @@ fn emit_table_helpers_for_type(
 }
 
 fn math_symbol(target: Target, name: &str, single: bool) -> String {
-    let prefix = if target == Target::Wasm32 { "__slime_" } else { "" };
     let suffix = if single { "f" } else { "" };
-    format!("{prefix}{name}{suffix}")
+    if name == "round" {
+        let prefix = if target == Target::Wasm32 { "__slime_" } else { "" };
+        return format!("{prefix}{name}{suffix}");
+    }
+    format!("__slime_cr_{name}{suffix}")
 }
 
 fn field_width(m: &Module, id: slime_mir::StructId, i: usize, target: Target) -> Option<u32> {
@@ -6537,14 +6534,11 @@ impl<'a> FnEmitter<'a> {
                 out
             }
             BinOp::FPow => {
-                let symbol = match (self.opts.target, lt) {
-                    (Target::Wasm32, Type::F32) => "__slime_powf",
-                    (Target::Wasm32, _) => "__slime_pow",
-                    (Target::Native, Type::F32) => "llvm.pow.f32",
-                    (Target::Native, _) => "llvm.pow.f64",
-                };
-                let _ = writeln!(self.out,
-                    "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})");
+                let symbol = math_symbol(self.opts.target, "pow", *lt == Type::F32);
+                let _ = writeln!(
+                    self.out,
+                    "  {out} = call {lty} @{symbol}({lty} {l}, {lty} {r})"
+                );
                 out
             }
             BinOp::FRem => {
@@ -6854,7 +6848,26 @@ impl<'a> FnEmitter<'a> {
                 };
                 let width = if *t == Type::F32 { "f32" } else { "f64" };
                 let _ = writeln!(self.out, "  {out} = call {lty} @llvm.{name}.{width}({lty} {v})");
-                out
+                if op == UnOp::FSqrt {
+                    let bits = self.next_tmp();
+                    let abs_bits = self.next_tmp();
+                    let is_nan = self.next_tmp();
+                    let canon_bits = self.next_tmp();
+                    let canon = self.next_tmp();
+                    let (ity, abs_mask, inf_bits, canon_val) = if *t == Type::F32 {
+                        ("i32", "2147483647", "2139095040", "2143289344")
+                    } else {
+                        ("i64", "9223372036854775807", "9218868437227405312", "9221120237041090560")
+                    };
+                    let _ = writeln!(self.out, "  {bits} = bitcast {lty} {out} to {ity}");
+                    let _ = writeln!(self.out, "  {abs_bits} = and {ity} {bits}, {abs_mask}");
+                    let _ = writeln!(self.out, "  {is_nan} = icmp ugt {ity} {abs_bits}, {inf_bits}");
+                    let _ = writeln!(self.out, "  {canon_bits} = select i1 {is_nan}, {ity} {canon_val}, {ity} {bits}");
+                    let _ = writeln!(self.out, "  {canon} = bitcast {ity} {canon_bits} to {lty}");
+                    canon
+                } else {
+                    out
+                }
             }
             UnOp::FExp | UnOp::FLog | UnOp::FLog2 | UnOp::FTan | UnOp::FSin | UnOp::FCos | UnOp::FRound => {
                 let name = match op {

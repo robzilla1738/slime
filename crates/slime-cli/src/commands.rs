@@ -1753,13 +1753,23 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             if req.release && req.debug {
                 debug_bytes = crate::debugging::split_symbols(&obj_out, &mut artifacts)?;
             }
+            let cr_dir = out_dir.join(".slime_cr_tmp");
+            let _ = fs::create_dir_all(&cr_dir);
+            let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &["-fPIC"])
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&cr_dir);
+                    e.to_string()
+                })?;
             let archive_out = out_dir.join(format!("lib{stem}.a"));
-            let ar_out = ProcessCommand::new("ar")
-                .arg("rcs")
-                .arg(&archive_out)
-                .arg(&obj_out)
+            let mut ar_cmd = ProcessCommand::new("ar");
+            ar_cmd.arg("rcs").arg(&archive_out).arg(&obj_out);
+            for cr in &cr_objs {
+                ar_cmd.arg(cr);
+            }
+            let ar_out = ar_cmd
                 .output()
                 .map_err(|e| format!("failed to invoke `ar`: {e}"))?;
+            let _ = fs::remove_dir_all(&cr_dir);
             if !ar_out.status.success() {
                 return Err(format!(
                     "`ar rcs` failed:\n{}",
@@ -1846,9 +1856,21 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             if has_obs {
                 cmd.arg("-DSLIME_APP_HAS_OBSERVERS");
             }
-            cmd.args(["-x", "ir"])
-                .arg(&ll)
-                .args(["-x", "c"])
+            let cr_dir = out_dir.join(".slime_cr_tmp");
+            let _ = fs::create_dir_all(&cr_dir);
+            let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &[])
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&cr_dir);
+                    e.to_string()
+                })?;
+            cmd.args(["-x", "ir"]).arg(&ll);
+            if !cr_objs.is_empty() {
+                cmd.args(["-x", "none"]);
+                for cr in &cr_objs {
+                    cmd.arg(cr);
+                }
+            }
+            cmd.args(["-x", "c"])
                 .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                 .arg(rt_dir.join("slime-rt-native/slime_native_host.c"))
                 .arg(rt_dir.join("slime-rt-native/slime_window_x11.c"))
@@ -1857,7 +1879,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 .arg(&bin_out);
             let output = cmd
                 .output()
-                .map_err(|e| format!("failed to invoke clang for X11 window build: {e}"))?;
+                .map_err(|e| format!("failed to invoke clang for X11 window build: {e}"));
+            let _ = fs::remove_dir_all(&cr_dir);
+            let output = output?;
             if !output.status.success() {
                 return Err(format!(
                     "native X11 build failed:\n{}",
@@ -1942,10 +1966,22 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                 cmd.arg(if req.release { opt.as_flag() } else if req.debug { "-O0" } else { "-O2" })
                     .args(["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"])
                     .arg(format!("-I{}", rt_dir.join("slime-rt-native").display()))
-                    .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()))
-                    .args(["-x", "ir"])
-                    .arg(&ll)
-                    .args(["-x", "c"])
+                    .arg(format!("-I{}", rt_dir.join("slime-rt-c").display()));
+                let cr_dir = out_dir.join(".slime_cr_tmp");
+                let _ = fs::create_dir_all(&cr_dir);
+                let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &ir_final, None, &[])
+                    .map_err(|e| {
+                        let _ = fs::remove_dir_all(&cr_dir);
+                        e.to_string()
+                    })?;
+                cmd.args(["-x", "ir"]).arg(&ll);
+                if !cr_objs.is_empty() {
+                    cmd.args(["-x", "none"]);
+                    for cr in &cr_objs {
+                        cmd.arg(cr);
+                    }
+                }
+                cmd.args(["-x", "c"])
                     .arg(rt_dir.join("slime-rt-c/slime_rt.c"))
                     .arg(rt_dir.join("slime-rt-native/slime_streams.c"))
                     .arg(&cli_main_path)
@@ -1958,7 +1994,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
                             let _ = fs::remove_file(&ll);
                         }
                         format!("failed to invoke clang for CLI host build: {e}")
-                    })?;
+                    });
+                let _ = fs::remove_dir_all(&cr_dir);
+                let output = output?;
                 if !output.status.success() {
                     if !req.emit_llvm {
                         let _ = fs::remove_file(&ll);

@@ -396,7 +396,7 @@ int slime_bf_round_f32_checked(const slime_bf_t *a, int64_t err_exp, float *out)
 static int64_t nearest_int(const slime_bf_t *x) {
     if (x->zero || x->exp < -1) return 0;
     int64_t int_bits = x->exp + 1;
-    int64_t k = (int_bits >= 63) ? 0 : (int64_t)(x->limbs[0] >> (64 - int_bits));
+    int64_t k = (int_bits <= 0 || int_bits >= 63) ? 0 : (int64_t)(x->limbs[0] >> (64 - int_bits));
     int64_t frac = (int_bits < 64) ? (int64_t)((x->limbs[0] >> (63 - int_bits)) & 1ULL) : 0;
     if (frac) k++;
     return x->neg ? -k : k;

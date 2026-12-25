@@ -17,6 +17,7 @@ use crate::tables::{
     ATAN_TBL, COS_TBL, EXP2_TBL, INV_LN2_HI, INV_LN2_LO, LOG2_TBL, LOG_INV_C, LOG_TBL, PI_2_HI,
     PI_2_LO, PI_2_TAIL, PI_HI, PI_LO, SIN_TBL, TWO_OVER_PI_HI,
 };
+use crate::canon_f64;
 use crate::CANON_NAN_F64_BITS;
 
 const NAN64: f64 = f64::from_bits(CANON_NAN_F64_BITS);
@@ -81,10 +82,7 @@ fn round_f64_fast(hi: f64, lo: f64, err: f64) -> Option<f64> {
 /// Correctly-rounded `f64` square root with canonical quiet NaN.
 #[inline(always)]
 pub fn sqrt(x: f64) -> f64 {
-    if x.is_nan() || x < 0.0 {
-        return NAN64;
-    }
-    x.sqrt()
+    canon_f64(x.sqrt())
 }
 
 /// Stage-2 accurate `exp` (~85 bits) returning `(hi, lo, scale_exp)`.

@@ -565,6 +565,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "libc",
+ "slime-math",
  "slime-mir",
  "slime-vm",
 ]
@@ -650,6 +651,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "slime-math"
+version = "0.4.0"
+
+[[package]]
 name = "slime-mir"
 version = "0.4.0"
 
@@ -704,6 +709,7 @@ name = "slime-vm"
 version = "0.4.0"
 dependencies = [
  "slime-gpu",
+ "slime-math",
  "slime-mir",
 ]
 

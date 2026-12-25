@@ -779,22 +779,22 @@ extern "C" fn rt_write_global(ctx: *mut JitContext, gid: u32, in_ptr: *const u8,
 }
 
 extern "C" fn rt_f32_exp(x: f32) -> f32 {
-    x.exp()
+    slime_math::expf(x)
 }
 
 extern "C" fn rt_f32_log(x: f32) -> f32 {
-    x.ln()
+    slime_math::logf(x)
 }
 extern "C" fn rt_f32_log2(x: f32) -> f32 {
-    x.log2()
+    slime_math::log2f(x)
 }
 
 extern "C" fn rt_f32_tan(x: f32) -> f32 {
-    x.tan()
+    slime_math::tanf(x)
 }
 
 extern "C" fn rt_f32_atan2(y: f32, x: f32) -> f32 {
-    y.atan2(x)
+    slime_math::atan2f(y, x)
 }
 
 extern "C" fn rt_f32_round(x: f32) -> f32 {
@@ -802,34 +802,34 @@ extern "C" fn rt_f32_round(x: f32) -> f32 {
 }
 
 extern "C" fn rt_f32_sin(x: f32) -> f32 {
-    x.sin()
+    slime_math::sinf(x)
 }
 
 extern "C" fn rt_f32_cos(x: f32) -> f32 {
-    x.cos()
+    slime_math::cosf(x)
 }
 
 extern "C" fn rt_f32_pow(a: f32, b: f32) -> f32 {
-    a.powf(b)
+    slime_math::powf(a, b)
 }
 
 extern "C" fn rt_f64_exp(x: f64) -> f64 {
-    x.exp()
+    slime_math::exp(x)
 }
 
 extern "C" fn rt_f64_log(x: f64) -> f64 {
-    x.ln()
+    slime_math::log(x)
 }
 extern "C" fn rt_f64_log2(x: f64) -> f64 {
-    x.log2()
+    slime_math::log2(x)
 }
 
 extern "C" fn rt_f64_tan(x: f64) -> f64 {
-    x.tan()
+    slime_math::tan(x)
 }
 
 extern "C" fn rt_f64_atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
+    slime_math::atan2(y, x)
 }
 
 extern "C" fn rt_f64_round(x: f64) -> f64 {
@@ -837,15 +837,15 @@ extern "C" fn rt_f64_round(x: f64) -> f64 {
 }
 
 extern "C" fn rt_f64_sin(x: f64) -> f64 {
-    x.sin()
+    slime_math::sin(x)
 }
 
 extern "C" fn rt_f64_cos(x: f64) -> f64 {
-    x.cos()
+    slime_math::cos(x)
 }
 
 extern "C" fn rt_f64_pow(a: f64, b: f64) -> f64 {
-    a.powf(b)
+    slime_math::pow(a, b)
 }
 
 extern "C" fn rt_f32_min(a: f32, b: f32) -> f32 {

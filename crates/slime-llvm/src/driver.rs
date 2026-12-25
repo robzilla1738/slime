@@ -28,6 +28,46 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Compile only the correctly-rounded C math objects needed by `llvm_ir`.
+/// Returns an empty list when `llvm_ir` references no `__slime_cr_*` symbols (0 B overhead).
+pub fn compile_cr_math_objects(
+    dir: &Path,
+    llvm_ir: &str,
+    target_triple: Option<&str>,
+    extra_flags: &[&str],
+) -> Result<Vec<PathBuf>, CodegenError> {
+    let (cr_sources, cr_flags) = crate::wasm_math::prepare_cr(dir, llvm_ir)
+        .map_err(|e| CodegenError::new(format!("cannot stage math sources: {e}")))?;
+    let mut cr_objs = Vec::with_capacity(cr_sources.len());
+    for src in &cr_sources {
+        let obj = src.with_extension("o");
+        let mut cc = Command::new("clang");
+        if let Some(triple) = target_triple {
+            cc.arg("-target").arg(triple);
+        }
+        cc.arg("-c")
+            .arg("-I")
+            .arg(dir)
+            .args(&cr_flags)
+            .args(extra_flags)
+            .arg(src)
+            .arg("-o")
+            .arg(&obj);
+        let out = cc
+            .output()
+            .map_err(|e| CodegenError::new(format!("failed to invoke clang: {e}")))?;
+        if !out.status.success() {
+            return Err(CodegenError::new(format!(
+                "clang math compilation failed for {}:\n{}",
+                src.display(),
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        cr_objs.push(obj);
+    }
+    Ok(cr_objs)
+}
+
 /// Compiles emitted LLVM IR to a native executable linked against a minimal trap shim
 /// and an optional C driver `harness_c` (which can define `main` and call exported Slime functions).
 pub fn compile_native(
@@ -97,15 +137,30 @@ pub fn compile_native(
         })?;
     }
 
+    let cr_objs = match compile_cr_math_objects(&tmp, llvm_ir, None, &[]) {
+        Ok(objs) => objs,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+
     let mut cmd = Command::new("clang");
     if debug { cmd.arg("-g"); }
     if let Some(cpu_flag) = options.target_cpu.clang_flag(&options.native_triple) {
         cmd.arg(cpu_flag);
     }
-    cmd.arg(options.opt_level.as_flag())
+    cmd.arg("-ffp-contract=off")
+        .arg(options.opt_level.as_flag())
         .arg("-x")
         .arg("ir")
         .arg(&ll_path);
+    if !cr_objs.is_empty() {
+        cmd.arg("-x").arg("none");
+        for obj in &cr_objs {
+            cmd.arg(obj);
+        }
+    }
     if has_shim {
         cmd.arg("-x").arg("c");
         if uses_trap_site {
@@ -342,8 +397,13 @@ pub fn compile_wasm_with_symbols(
             .map_err(|e| CodegenError::new(format!("cannot stage wasm multiply helper: {e}")))?;
         cmd.arg(compile_c(&helper, &[])?);
     }
-    let (math_sources, math_flags) = crate::wasm_math::prepare(&tmp, llvm_ir)
+    let (cr_sources, cr_flags) = crate::wasm_math::prepare_cr(&tmp, llvm_ir)
         .map_err(|e| CodegenError::new(format!("cannot stage wasm math sources: {e}")))?;
+    for src in cr_sources {
+        cmd.arg(compile_c(&src, &cr_flags)?);
+    }
+    let (math_sources, math_flags) = crate::wasm_math::prepare(&tmp, llvm_ir)
+        .map_err(|e| CodegenError::new(format!("cannot stage wasm round sources: {e}")))?;
     let math = !math_sources.is_empty();
     for src in math_sources {
         cmd.arg(compile_c(&src, &math_flags)?);

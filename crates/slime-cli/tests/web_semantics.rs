@@ -93,7 +93,7 @@ fn wasm_pow_special_cases_and_widths() {
         import assert from 'node:assert/strict';
         const {instance,module} = await WebAssembly.instantiate(fs.readFileSync('power.wasm'));
         assert.equal(WebAssembly.Module.imports(module).length,0);
-        assert.equal(WebAssembly.Module.customSections(module, 'slime.musl.license').length,1);
+        assert.equal(WebAssembly.Module.customSections(module, 'slime.musl.license').length,0);
         const {power32,power64,method64} = instance.exports;
         for (const f of [power32,power64,method64]) {
             for (const [x,y,want] of [[-2,3,-8],[-2,2,4],[-2,0.5,NaN],[NaN,0,1],

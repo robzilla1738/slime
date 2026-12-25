@@ -8,6 +8,7 @@ members = [
     "crates/slime-lower",
     "crates/slime-mir",
     "crates/slime-vm",
+    "crates/slime-math",
     "crates/slime-llvm",
     "crates/slime-cranelift",
     "crates/slime-gpu",

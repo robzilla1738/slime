@@ -420,11 +420,20 @@ pub(crate) fn build_swift_cartridge(
                     String::from_utf8_lossy(&compile.stderr)
                 ));
             }
+            let cr_objs = slime_llvm::compile_cr_math_objects(
+                &sdir,
+                &lib_ir,
+                Some(slice.triple),
+                &["-isysroot", &slice.sdk_path, "-fPIC"],
+            )
+            .map_err(|e| e.to_string())?;
             let lib_path = sdir.join(format!("lib{stem}.a"));
-            let ar = ProcessCommand::new("ar")
-                .args(["rcs"])
-                .arg(&lib_path)
-                .arg(&obj)
+            let mut ar_cmd = ProcessCommand::new("ar");
+            ar_cmd.args(["rcs"]).arg(&lib_path).arg(&obj);
+            for cr in &cr_objs {
+                ar_cmd.arg(cr);
+            }
+            let ar = ar_cmd
                 .output()
                 .map_err(|e| format!("failed to invoke ar for {}: {e}", slice.name))?;
             if !ar.status.success() {
@@ -588,13 +597,23 @@ pub(crate) fn build_rust_cartridge(
     } else {
         artifacts.push(ll.display().to_string());
     }
+    let cr_dir = out_dir.join(".slime_cr_tmp");
+    let _ = fs::create_dir_all(&cr_dir);
+    let cr_objs = slime_llvm::compile_cr_math_objects(&cr_dir, &lib_ir, None, &["-fPIC"])
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&cr_dir);
+            e.to_string()
+        })?;
     let archive_out = out_dir.join(format!("lib{stem}.a"));
-    let ar_out = ProcessCommand::new("ar")
-        .arg("rcs")
-        .arg(&archive_out)
-        .arg(&obj_out)
+    let mut ar_cmd = ProcessCommand::new("ar");
+    ar_cmd.arg("rcs").arg(&archive_out).arg(&obj_out);
+    for cr in &cr_objs {
+        ar_cmd.arg(cr);
+    }
+    let ar_out = ar_cmd
         .output()
         .map_err(|e| format!("failed to invoke `ar`: {e}"))?;
+    let _ = fs::remove_dir_all(&cr_dir);
     if !ar_out.status.success() {
         return Err(format!(
             "`ar rcs` failed:\n{}",
@@ -995,6 +1014,8 @@ pub(crate) fn build_clap_cartridge(
             ));
         }
 
+        let cr_objs = slime_llvm::compile_cr_math_objects(&tmp, &lib_ir, None, &["-fPIC"])
+            .map_err(|e| e.to_string())?;
         let clap_bundle = out_dir.join(format!("{stem}.clap"));
         let primary_bin = if cfg!(target_os = "macos") {
             if clap_bundle.exists() {
@@ -1005,14 +1026,19 @@ pub(crate) fn build_clap_cartridge(
             fs::create_dir_all(&macos_dir)
                 .map_err(|e| format!("failed to create {}: {e}", macos_dir.display()))?;
             let bin = macos_dir.join(stem);
-            let link = ProcessCommand::new("clang")
+            let mut link_cmd = ProcessCommand::new("clang");
+            link_cmd
                 .args([
                     "-bundle",
                     "-Wl,-exported_symbol,_clap_entry",
                     "-Wl,-dead_strip",
                 ])
                 .arg(&dsp_obj)
-                .arg(&shim_obj)
+                .arg(&shim_obj);
+            for cr in &cr_objs {
+                link_cmd.arg(cr);
+            }
+            let link = link_cmd
                 .args(["-lm", "-o"])
                 .arg(&bin)
                 .output()
@@ -1049,7 +1075,8 @@ pub(crate) fn build_clap_cartridge(
             let map_path = tmp.join("clap.map");
             fs::write(&map_path, "{ global: clap_entry; local: *; };\n")
                 .map_err(|e| format!("failed to write version script: {e}"))?;
-            let link = ProcessCommand::new("clang")
+            let mut link_cmd = ProcessCommand::new("clang");
+            link_cmd
                 .args([
                     "-shared",
                     "-fPIC",
@@ -1058,7 +1085,11 @@ pub(crate) fn build_clap_cartridge(
                 ])
                 .arg(format!("-Wl,--version-script={}", map_path.display()))
                 .arg(&dsp_obj)
-                .arg(&shim_obj)
+                .arg(&shim_obj);
+            for cr in &cr_objs {
+                link_cmd.arg(cr);
+            }
+            let link = link_cmd
                 .args(["-lm", "-o"])
                 .arg(&clap_bundle)
                 .output()

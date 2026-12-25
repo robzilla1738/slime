@@ -7,6 +7,7 @@ description = "Deterministic MIR Reference Oracle interpreter for Slime"
 
 [dependencies]
 slime-gpu = { path = "../slime-gpu" }
+slime-math = { path = "../slime-math" }
 slime-mir = { path = "../slime-mir" }
 
 [lints]

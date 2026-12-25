@@ -1,22 +1,10 @@
-[workspace]
-
 [package]
 name = "slime-math"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.83"
-license = "MIT OR Apache-2.0"
+license.workspace = true
 description = "Pure-Rust correctly-rounded IEEE-754 f32/f64 math with canonical NaN and zero FMA contraction."
 
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-
-[lints.clippy]
-all = "warn"
-unwrap_used = "warn"
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
+[lints]
+workspace = true

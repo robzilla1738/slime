@@ -47,10 +47,7 @@ fn round_f32_fast(y: f64, rel_margin: f64) -> Option<f32> {
 /// Correctly-rounded `f32` square root with canonical quiet NaN.
 #[inline(always)]
 pub fn sqrtf(x: f32) -> f32 {
-    if x.is_nan() || x < 0.0 {
-        return NAN32;
-    }
-    x.sqrt()
+    canon_f32(x.sqrt())
 }
 
 /// Correctly-rounded `f32` exponential (`e^x`).
