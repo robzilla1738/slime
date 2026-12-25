@@ -2,10 +2,11 @@ import { once } from "node:events";
 import http from "node:http";
 import https from "node:https";
 import { Worker } from "node:worker_threads";
-import { loadImporter, parseImport, Problem, requestId } from "./importer.mjs";
+import { loadImporter, parseImportInto, Problem, requestId } from "./importer.mjs";
 import { writerQueue } from "./admission.mjs";
 import { trackConnections } from "./lifetime.mjs";
 import { readBody } from "./body.mjs";
+import { attachSlotArena, createSlotBuffer, OP_GET_ORDER, OP_GET_REQUEST } from "./slot-arena.mjs";
 
 function send(res, status, body, connection) {
   if (res.destroyed || res.writableEnded || res.headersSent) return;
@@ -21,24 +22,18 @@ function send(res, status, body, connection) {
 }
 
 function reject(res, status, error, connection) {
-  send(res, status, JSON.stringify({ error }), connection);
+  send(res, status, `{"error":"${error}"}`, connection);
 }
 
 function lookup(url) {
   const [, resource, id, ...rest] = url.split("/");
   if (id && !rest.length) {
-    if (resource === "requests" && requestId.test(id)) return { reqId: id };
+    if (resource === "requests" && requestId.test(id)) return { op: OP_GET_REQUEST, key: id };
     if (resource === "orders" && /^\d{1,20}$/.test(id) && BigInt(id) <= 0xffffffffffffffffn) {
-      return { orderId: String(BigInt(id)) };
+      return { op: OP_GET_ORDER, key: String(BigInt(id)) };
     }
   }
   throw new Problem(404, "not_found");
-}
-
-async function readJob(req, api) {
-  if (req.method === "GET") return lookup(req.url);
-  if (req.method !== "POST" || req.url !== "/import") throw new Problem(404, "not_found");
-  return parseImport(api, await readBody(req));
 }
 
 export async function startService({
@@ -52,12 +47,13 @@ export async function startService({
   const server = tls
     ? https.createServer({ ...options, ...tls, minVersion: "TLSv1.3" }, handle)
     : http.createServer(options, handle);
-  const cancelled = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-  const writer = new Worker(writerUrl, { workerData: { database, wasm, cancelled } });
+  const sab = createSlotBuffer(capacity);
+  const arena = attachSlotArena(sab, capacity);
+  const writer = new Worker(writerUrl, { workerData: { database, wasm, arena: sab, capacity } });
   const [ready] = await once(writer, "message");
   if (ready !== "ready") throw new Error("writer initialization failed");
   const connections = trackConnections(server, tls);
-  const queue = writerQueue(writer, capacity, cancelled, (res, status, body) => {
+  const queue = writerQueue(writer, arena, (res, status, body) => {
     if (res.destroyed || res.writableEnded) return;
     // A worker message can reach the HTTP event loop ahead of an overdue timer.
     const connection = connections.lookup(res.req.socket);
@@ -92,13 +88,30 @@ export async function startService({
         connection.admitted(res, deadline);
         return send(res, 200, '{"ok":true}', connection);
       }
-      const job = await readJob(req, api);
+      let target;
+      let bytes;
+      if (req.method === "GET") {
+        target = lookup(req.url);
+      } else if (req.method === "POST" && req.url === "/import") {
+        bytes = await readBody(req);
+      } else {
+        throw new Problem(404, "not_found");
+      }
       if (res.destroyed || res.writableEnded || !connection.accepts()) {
         clearTimeout(alarm);
         return;
       }
       if (performance.now() >= deadline) return reject(res, 504, "deadline", connection);
-      if (!queue.admit(res, { ...job, deadline })) return reject(res, 429, "queue_full", connection);
+      const slot = queue.reserve();
+      if (slot < 0) return reject(res, 429, "queue_full", connection);
+      try {
+        if (target) arena.writeLookup(slot, target.op, target.key, deadline);
+        else parseImportInto(api, bytes, arena, slot, deadline);
+      } catch (error) {
+        queue.release(slot);
+        throw error;
+      }
+      queue.enqueue(res, slot);
       connection.admitted(res, deadline);
     } catch (error) {
       if (error instanceof Problem) return reject(res, error.status, error.message, connection);

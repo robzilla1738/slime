@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { writerQueue } from "../admission.mjs";
 import { readBody } from "../body.mjs";
+import { attachSlotArena, createSlotBuffer } from "../slot-arena.mjs";
 
 function request(...chunks) {
   return {
@@ -28,30 +29,53 @@ test("a contiguous body is consumed in place and fragments preserve the exact by
   }
 });
 
-test("cancel frees a waiting slot immediately but retains the active slot through acknowledgement", () => {
+test("cancel frees a waiting slot immediately, isolates active cancel flags, and coalesces batches", () => {
   const worker = new EventEmitter();
   const sent = [];
   const replies = [];
-  const flag = new Int32Array(new SharedArrayBuffer(4));
-  worker.postMessage = job => sent.push(job);
-  const queue = writerQueue(worker, 3, flag, (response, status) => replies.push([response, status]));
+  const arena = attachSlotArena(createSlotBuffer(3), 3);
+  worker.postMessage = count => {
+    const batch = [];
+    for (let i = 0; i < count; i++) batch.push(arena.ring[i]);
+    sent.push(batch);
+  };
+  const queue = writerQueue(worker, arena, (response, status, body) => replies.push([response, status, body]));
 
-  for (const id of ["A", "B", "C"]) assert.equal(queue.admit(id, { id }), true);
+  const slots = new Map();
+  for (const id of ["A", "B", "C"]) {
+    const slot = queue.reserve();
+    assert.ok(slot >= 0);
+    slots.set(id, slot);
+    queue.enqueue(id, slot);
+  }
   assert.deepEqual(queue.counts(), { waiting: 2, active: 1, abandoned: false });
+  assert.equal(queue.reserve(), -1);
   queue.cancel("A");
-  assert.equal(Atomics.load(flag, 0), 1);
-  assert.equal(queue.admit("D", { id: "D" }), false);
+  assert.equal(arena.isCancelled(slots.get("A")), true);
+  assert.equal(queue.reserve(), -1);
   queue.cancel("B");
   assert.deepEqual(queue.counts(), { waiting: 1, active: 1, abandoned: true });
-  assert.equal(queue.admit("D", { id: "D" }), true);
-  assert.deepEqual(sent, [{ id: "A" }]);
+  const slotD = queue.reserve();
+  assert.ok(slotD >= 0);
+  queue.enqueue("D", slotD);
+  assert.deepEqual(sent.length, 1);
+  assert.equal(sent[0].length, 1);
 
-  worker.emit("message", { status: 504 });
-  queue.cancel("A"); // late close after the same flag has passed to C
-  assert.equal(Atomics.load(flag, 0), 0);
-  worker.emit("message", { status: 200 });
-  worker.emit("message", { status: 200 });
-  assert.deepEqual(sent, [{ id: "A" }, { id: "C" }, { id: "D" }]);
+  // Completing A coalesces both waiting jobs (C and D) into one batch of 2.
+  arena.writeReply(sent[0][0], 504, '{"error":"deadline"}');
+  worker.emit("message", 1);
+  queue.cancel("A"); // late close after A's slot was released must not affect C or D
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].length, 2);
+  assert.equal(arena.isCancelled(sent[1][0]), false);
+  assert.equal(arena.isCancelled(sent[1][1]), false);
+  // Cancelling C inside the active batch must NOT cancel sibling D.
+  queue.cancel("C");
+  assert.equal(arena.isCancelled(sent[1][0]), true);
+  assert.equal(arena.isCancelled(sent[1][1]), false);
+  arena.writeReply(sent[1][0], 504, '{"error":"deadline"}');
+  arena.writeReply(sent[1][1], 200, "ok-D");
+  worker.emit("message", 2);
   assert.deepEqual(queue.counts(), { waiting: 0, active: 0, abandoned: false });
-  assert.deepEqual(replies, [["C", 200], ["D", 200]]);
+  assert.deepEqual(replies, [["D", 200, "ok-D"]]);
 });
