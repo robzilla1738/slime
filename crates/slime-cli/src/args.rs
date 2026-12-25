@@ -56,7 +56,7 @@ pub enum Command {
     Map(crate::map::MapArgs),
     /// Offline error code and topic reference (`slime explain <E0xxx|topic|--list> [--json]`).
     Explain(crate::explain::ExplainArgs),
-    /// Apply safe, verified machine-applicable fixes (`slime fix <path> [--plan] [--edition 0.5] [--json]`).
+    /// Apply safe, verified machine-applicable fixes (`slime fix <path> [--plan] [--edition 0.4|0.5] [--json]`).
     Fix(crate::fix::FixArgs),
     /// Compare two packages and recheck known consumers.
     UpgradeDiff(crate::upgrade::UpgradeArgs),
@@ -1161,7 +1161,7 @@ Commands:
                                                  Explain MIR, traps, allocs, SIMD, bytes, and GPU bindings
   check <file|pkg> [--locked] [--offline] [--json]
                                                  Parse, resolve, and type-check source or package
-  fix <file|pkg> [--plan] [--edition 0.5] [--json]
+  fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
                                                  Apply safe, verified compiler quick-fixes
   upgrade-diff <path> [--baseline OLD.wasm] [--json]
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades

@@ -569,9 +569,7 @@ mod tests {
                             && lit.starts_with("E_")
                             && lit[2..].bytes().all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
                             && lit[2..].bytes().any(|b| b.is_ascii_uppercase());
-                        if (is_num_code || is_named_code)
-                            && !matches!(lit, "E_OK" | "E_ERR")
-                        {
+                        if is_num_code || is_named_code {
                             out.insert(lit.to_owned());
                         }
                     }

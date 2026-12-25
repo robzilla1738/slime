@@ -9,6 +9,7 @@ use slime_diagnostics::{
     Diagnostic, FixContext, Severity, SourceMap, Suggestion,
 };
 use slime_lower::BuildProfile;
+use slime_syntax::Edition;
 
 use crate::commands::{json_escape, read_source};
 
@@ -19,7 +20,7 @@ const MAX_FIX_ROUNDS: usize = 5;
 pub(crate) struct FixArgs {
     pub path: String,
     pub plan: bool,
-    pub edition_05: bool,
+    pub edition: Option<Edition>,
     pub json: bool,
 }
 
@@ -42,7 +43,7 @@ impl FixArgs {
     pub(crate) fn parse(args: &[String]) -> Result<Self, String> {
         let mut path = None;
         let mut plan = false;
-        let mut edition_05 = false;
+        let mut edition = None;
         let mut json = false;
         let mut i = 0;
         while i < args.len() {
@@ -51,13 +52,10 @@ impl FixArgs {
                 "--json" => json = true,
                 "--edition" => {
                     i += 1;
-                    let raw = args
-                        .get(i)
-                        .ok_or_else(|| "missing value after `--edition` (expected `0.5`)".to_owned())?;
-                    if raw != "0.5" {
-                        return Err(format!("unsupported `--edition` value `{raw}` (expected `0.5`)"));
-                    }
-                    edition_05 = true;
+                    let raw = args.get(i).ok_or_else(|| {
+                        "missing value after `--edition` (expected `0.4` or `0.5`)".to_owned()
+                    })?;
+                    edition = Some(Edition::parse(raw)?);
                 }
                 flag if flag.starts_with('-') => {
                     return Err(format!("unknown option `{flag}` for `slime fix`"));
@@ -72,12 +70,12 @@ impl FixArgs {
             i += 1;
         }
         let path = path.ok_or_else(|| {
-            "usage: slime fix <file|pkg> [--plan] [--edition 0.5] [--json]".to_owned()
+            "usage: slime fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]".to_owned()
         })?;
         Ok(Self {
             path,
             plan,
-            edition_05,
+            edition,
             json,
         })
     }
@@ -88,7 +86,7 @@ impl FixArgs {
         for file in &files {
             let label = file.display().to_string();
             let source = read_source(&label)?;
-            let report = fix_source(&label, &source, self.edition_05);
+            let report = fix_source(&label, &source, self.edition);
             if !self.plan && report.rewritten != report.original {
                 fs::write(file, &report.rewritten)
                     .map_err(|e| format!("failed to write `{label}`: {e}"))?;
@@ -97,7 +95,7 @@ impl FixArgs {
         }
 
         if self.json {
-            println!("{}", render_json(&reports, self.plan, self.edition_05));
+            println!("{}", render_json(&reports, self.plan, self.edition));
         } else {
             print!("{}", render_human(&reports, self.plan));
         }
@@ -153,7 +151,7 @@ fn error_count(diags: &[Diagnostic]) -> usize {
 }
 
 /// Applies safe, verified autofixes (and optional `--edition 0.5` brace migration) in memory.
-pub(crate) fn fix_source(file_name: &str, source: &str, edition_05: bool) -> FixFileReport {
+pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>) -> FixFileReport {
     let (_sm0, initial_diags) = check_source_full(file_name, source);
     let errors_before = error_count(&initial_diags);
     #[cfg(test)]
@@ -167,7 +165,7 @@ pub(crate) fn fix_source(file_name: &str, source: &str, edition_05: bool) -> Fix
     let mut edition_edits = 0usize;
 
     // 1. Optional `--edition 0.5` literal brace migration (retained only if errors do not increase).
-    if edition_05 {
+    if edition == Some(Edition::V05) {
         let mut sm = SourceMap::new();
         let fid = sm.add_file(file_name, &current);
         let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
@@ -342,8 +340,11 @@ fn render_human(reports: &[FixFileReport], plan: bool) -> String {
     out
 }
 
-fn render_json(reports: &[FixFileReport], plan: bool, edition_05: bool) -> String {
-    let edition = if edition_05 { "\"0.5\"" } else { "null" };
+fn render_json(reports: &[FixFileReport], plan: bool, edition: Option<Edition>) -> String {
+    let edition = match edition {
+        Some(ed) => format!("\"{}\"", ed.as_str()),
+        None => "null".to_owned(),
+    };
     let files_json: Vec<String> = reports
         .iter()
         .map(|r| {
@@ -549,7 +550,7 @@ mod tests {
         let mut no_sugg_samples = Vec::new();
 
         for (name, src) in &corpus {
-            let rep = fix_source(name, src, false);
+            let rep = fix_source(name, src, None);
             assert!(
                 rep.errors_before > 0,
                 "corpus program {name} compiled cleanly before fix:\n{src}"
@@ -592,7 +593,7 @@ mod tests {
             "@world struct W { t: i32 }\n@step fn step(mut w: W) { w.t += 1 }\n",
         ];
         for (i, src) in compiling_fixtures.iter().enumerate() {
-            let rep = fix_source(&format!("ok_{i}.slime"), src, false);
+            let rep = fix_source(&format!("ok_{i}.slime"), src, None);
             assert_eq!(rep.errors_before, 0, "fixture {i} should compile");
             assert_eq!(rep.errors_after, 0);
             assert_eq!(rep.rewritten, *src, "fix modified compiling fixture {i}");
@@ -600,7 +601,7 @@ mod tests {
         }
 
         let ed_src = "fn msg() -> str { \"literal {brace} and {{already}} and \\u{41}\" }\n/* {comment} */\nfn ch() -> char { '{' }\n";
-        let once = fix_source("ed.slime", ed_src, true);
+        let once = fix_source("ed.slime", ed_src, Some(Edition::V05));
         assert_eq!(once.errors_after, 0, "ed diags: {:?}", check_source_full("ed.slime", &once.rewritten).1);
         assert!(
             once.rewritten.contains("\"literal {{brace}} and {{already}} and \\u{41}\""),
@@ -609,7 +610,7 @@ mod tests {
         );
         assert!(once.rewritten.contains("/* {comment} */"));
         assert!(once.rewritten.contains("let") || once.rewritten.contains("'{'"));
-        let twice = fix_source("ed.slime", &once.rewritten, true);
+        let twice = fix_source("ed.slime", &once.rewritten, Some(Edition::V05));
         assert_eq!(twice.rewritten, once.rewritten, "edition 0.5 migration must be idempotent");
         assert_eq!(twice.edition_edits, 0);
     }
