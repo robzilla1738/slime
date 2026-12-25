@@ -904,6 +904,87 @@ fn verify_stmt(
                 diags,
             );
         }
+        Statement::ColumnsWithAt {
+            columns,
+            index,
+            mutable,
+            callback,
+            extra_args,
+            dst,
+            span,
+        } => {
+            let elem_ty = match check_columns_place(module, func, columns, *mutable) {
+                Ok((_, et)) => et,
+                Err(m) => {
+                    diags.push(err("E_TABLE_OP", m, *span));
+                    return;
+                }
+            };
+            match operand_type(module, func, index) {
+                Ok(Type::U32) => {}
+                Ok(t) => diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("ColumnsWithAt index expects U32, got {:?}", t),
+                    *span,
+                )),
+                Err(m) => diags.push(err("E_TYPE_MISMATCH", m, *span)),
+            }
+            let expected_ret = if let Some(d) = dst {
+                match place_type(module, func, d) {
+                    Ok((t, _)) => t,
+                    Err(m) => {
+                        diags.push(err("E_BAD_PLACE", m, *span));
+                        return;
+                    }
+                }
+            } else {
+                Type::Unit
+            };
+            verify_table_callback(
+                module,
+                func,
+                *callback,
+                &[Type::Ref { mutable: *mutable, inner: Box::new(elem_ty) }],
+                extra_args,
+                &expected_ret,
+                "ColumnsWithAt",
+                *span,
+                diags,
+            );
+        }
+        Statement::Swap { a, b, span } => {
+            let ta = match place_type(module, func, a) {
+                Ok((t, is_mut)) => {
+                    if !is_mut {
+                        diags.push(err("E_MUTABILITY", "Swap left place is not mutable".into(), *span));
+                    }
+                    t
+                }
+                Err(m) => {
+                    diags.push(err("E_BAD_PLACE", m, *span));
+                    return;
+                }
+            };
+            let tb = match place_type(module, func, b) {
+                Ok((t, is_mut)) => {
+                    if !is_mut {
+                        diags.push(err("E_MUTABILITY", "Swap right place is not mutable".into(), *span));
+                    }
+                    t
+                }
+                Err(m) => {
+                    diags.push(err("E_BAD_PLACE", m, *span));
+                    return;
+                }
+            };
+            if ta != tb {
+                diags.push(err(
+                    "E_TYPE_MISMATCH",
+                    format!("Swap expects matching types, got {:?} and {:?}", ta, tb),
+                    *span,
+                ));
+            }
+        }
         Statement::TablePairMut {
             table,
             handle_a,

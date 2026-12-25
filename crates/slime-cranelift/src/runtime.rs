@@ -623,6 +623,7 @@ impl JitHostState {
             ("slime_rt_columns_remove", columns::rt_columns_remove as *const u8),
             ("slime_rt_columns_swap_remove", columns::rt_columns_swap_remove as *const u8),
             ("slime_rt_columns_retain_mut", columns::rt_columns_retain_mut as *const u8),
+            ("slime_rt_columns_with_at", columns::rt_columns_with_at as *const u8),
             ("slime_rt_columns_project", columns::rt_columns_project as *const u8),
             ("slime_rt_table_into_columns", columns::rt_table_into_columns as *const u8),
             ("slime_rt_columns_into_table", columns::rt_columns_into_table as *const u8),

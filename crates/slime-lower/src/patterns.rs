@@ -344,6 +344,11 @@ impl MirLowerCtx<'_> {
         let lhs = bc.new_temp(ty.clone(), span);
         let rhs = bc.new_temp(ty.clone(), span);
         for (id, value) in [(lhs, l), (rhs, r)] {
+            if let Operand::Copy(p) | Operand::Move(p) = &value {
+                if let Some(&bits) = bc.func.narrow_views.get(&p.local) {
+                    bc.func.narrow_views.insert(id, bits);
+                }
+            }
             bc.emit(Statement::Assign {
                 place: Place::local(id),
                 rvalue: Rvalue::Use(value),

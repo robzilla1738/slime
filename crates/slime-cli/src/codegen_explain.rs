@@ -829,6 +829,11 @@ fn format_stmt(mir: &MirModule, stmt: &Statement) -> String {
         Statement::ColumnsRetainMut { callback, .. } => {
             format!("ColumnsRetainMut({})", mir.functions[callback.index()].name)
         }
+        Statement::ColumnsWithAt { callback, mutable, .. } => {
+            let kind = if *mutable { "mut" } else { "read" };
+            format!("ColumnsWithAt({kind}, {})", mir.functions[callback.index()].name)
+        }
+        Statement::Swap { .. } => "Swap".to_owned(),
         Statement::CapabilityCall { cap, method, .. } => format!("CapabilityCall({cap}.{method})"),
         Statement::Print { format, newline, .. } => {
             format!("{}({format:?})", if *newline { "Println" } else { "Print" })

@@ -280,7 +280,8 @@ pub fn check_gpu(module: &Module) -> Result<GpuReport, Vec<MirDiagnostic>> {
                         | Statement::ColumnsPop { span, .. }
                         | Statement::ColumnsRemove { span, .. }
                         | Statement::ColumnsSwapRemove { span, .. }
-                        | Statement::ColumnsRetainMut { span, .. } => diags.push(
+                        | Statement::ColumnsRetainMut { span, .. }
+                        | Statement::ColumnsWithAt { span, .. } => diags.push(
                             MirDiagnostic::error(
                                 "E_GPU_ILLEGAL_OP",
                                 "@gpu code cannot mutate host table<T>/columns<T>",

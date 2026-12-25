@@ -1358,6 +1358,42 @@ impl<'a, 'f> FnLowerer<'a, 'f> {
                 self.emit_check_status(status, *span)?;
                 Ok(false)
             }
+            Statement::ColumnsWithAt {
+                columns,
+                index,
+                mutable,
+                callback,
+                extra_args,
+                dst,
+                span,
+            } => {
+                let ch = self.load_columns_handle(columns, *span)?;
+                let (idx_v, _) = self.eval_operand_scalar(index, *span)?;
+                let mut_v = self.builder.ins().iconst(types::I32, i64::from(*mutable));
+                let cb_id = self.builder.ins().iconst(types::I32, callback.0 as i64);
+                let (extra_ptr, extra_len) = self.pack_args_buf(extra_args, *span)?;
+                let (out_ptr, out_len) = self.columns_removed_dst(dst.as_ref(), *span)?;
+                let call = self.runtime_call(
+                    Helper::ColumnsWithAt,
+                    &[self.ctx_ptr, ch, idx_v, mut_v, cb_id, extra_ptr, extra_len, out_ptr, out_len],
+                )?;
+                let status = self.builder.inst_results(call)[0];
+                self.emit_check_status(status, *span)?;
+                Ok(false)
+            }
+            Statement::Swap { a, b, span } => {
+                let (pa, ta) = self.compute_place_addr(a, *span)?;
+                let (pb, _tb) = self.compute_place_addr(b, *span)?;
+                let (sz, align) = type_size_align_abi(self.module, &ta)
+                    .ok_or_else(|| format!("invalid swap layout for {:?}", ta))?;
+                if sz > 0 {
+                    let (_, tmp) = self.temp_slot(sz);
+                    self.emit_memcpy(tmp, pa, sz, align, align)?;
+                    self.emit_memcpy(pa, pb, sz, align, align)?;
+                    self.emit_memcpy(pb, tmp, sz, align, align)?;
+                }
+                Ok(false)
+            }
             Statement::Print {
                 format,
                 value,

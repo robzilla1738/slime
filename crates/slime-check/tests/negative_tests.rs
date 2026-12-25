@@ -548,10 +548,15 @@ fn generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations()
 
 #[test]
 fn rejects_indexing_non_copy_vec_with_e0401_without_mir_leak() {
-    let index_src = r#"
+    let field_ok_src = r#"
 struct Node {
+    val: i32,
     label: String,
     children: Vec<Node>,
+}
+
+fn first_val(node: Node) -> i32 {
+    node.children[0usize].val
 }
 
 fn tree_depth(node: Node) -> usize {
@@ -563,12 +568,29 @@ fn tree_depth(node: Node) -> usize {
     best.wrapping_add(1usize)
 }
 "#;
+    assert!(
+        check_src(field_ok_src).is_empty(),
+        "expected field read and read-borrow call on Vec<Node>[i] to pass: {:?}",
+        check_src(field_ok_src)
+    );
+
+    let index_src = r#"
+struct Node {
+    label: String,
+    children: Vec<Node>,
+}
+
+fn move_child(node: Node) -> usize {
+    let n = node.children[0usize]
+    n.children.len()
+}
+"#;
     let index_errors = check_src(index_src);
     assert!(
         index_errors
             .iter()
             .any(|(c, m)| *c == Some("E0401") && m.contains("non-Copy")),
-        "expected E0401 for Vec<Node>[i], got {index_errors:?}"
+        "expected E0401 for `let n = Vec<Node>[0]`, got {index_errors:?}"
     );
     assert!(
         index_errors.iter().all(|(c, m)| {

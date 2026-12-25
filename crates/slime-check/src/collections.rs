@@ -85,14 +85,15 @@ impl Checker<'_> {
             }
             Ty::String if method == "push_str" => (vec![Ty::Str], Ty::Unit, true),
             Ty::Map(k, _) | Ty::Set(k) => {
+                let resolved_k = self.tctx.resolve(k);
                 if !matches!(
-                    self.tctx.resolve(k),
-                    Ty::Bool | Ty::Char | Ty::Int(_) | Ty::Infer(_) | Ty::Error
+                    resolved_k,
+                    Ty::Bool | Ty::Char | Ty::Int(_) | Ty::String | Ty::Str | Ty::Infer(_) | Ty::Error
                 ) {
                     self.diagnostics.push(
                         Diagnostic::error("unsupported collection key")
                             .with_code("E0301")
-                            .with_primary(base.span, "use an integer, bool or char key"),
+                            .with_primary(base.span, "use an integer, bool, char, String or str key"),
                     );
                 }
                 if let Ty::Map(_, v) = receiver {
@@ -120,9 +121,20 @@ impl Checker<'_> {
                     .with_primary(span, "incorrect argument count"),
             );
         }
-        for (a, want) in args.iter().zip(params) {
-            let got = self.check_expr(&a.value, Some(&want));
-            if !self.tctx.unify_coerce(&got, &want) {
+        let allow_str_lookup = matches!(
+            receiver,
+            Ty::Map(k, _) | Ty::Set(k) if self.tctx.resolve(k) == Ty::String
+        ) && matches!(method, "get" | "contains_key" | "contains" | "remove" | "swap_remove");
+        for (idx, (a, want)) in args.iter().zip(params).enumerate() {
+            let got = self.check_expr(&a.value, if allow_str_lookup && idx == 0 { None } else { Some(&want) });
+            let ok = if allow_str_lookup && idx == 0 {
+                let rg = self.tctx.resolve(&got);
+                matches!(rg, Ty::String | Ty::Str | Ty::Error | Ty::Never)
+                    || self.tctx.unify_coerce(&got, &want)
+            } else {
+                self.tctx.unify_coerce(&got, &want)
+            };
+            if !ok {
                 self.type_mismatch(a.span, &want, &got);
             }
         }
@@ -131,6 +143,7 @@ impl Checker<'_> {
                 .place_root_local(base)
                 .filter(|id| self.hir.local(*id).is_some_and(|l| l.is_mut))
             {
+                self.mut_access_exprs.insert(base.id);
                 self.check_receiver_mut_exclusivity(base, args, span);
                 self.invalidate_borrowed_views(owner, span);
             } else {

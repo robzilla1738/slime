@@ -329,6 +329,19 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             visit_op(op);
                         }
                     }
+                    Statement::ColumnsWithAt {
+                        index,
+                        callback,
+                        extra_args,
+                        ..
+                    } => {
+                        visit_op(index);
+                        visit_op(&Operand::FuncRef(*callback));
+                        for op in extra_args {
+                            visit_op(op);
+                        }
+                    }
+                    Statement::Swap { .. } => {}
                     Statement::ColumnsReserve { additional: op, .. }
                     | Statement::ColumnsPush { value: op, .. }
                     | Statement::ColumnsRemove { index: op, .. }
@@ -851,6 +864,28 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
                             columns: columns.clone(),
                             callback: func_map[callback],
                             extra_args: extra_args.iter().map(remap_op).collect(),
+                            span: *span,
+                        },
+                        Statement::ColumnsWithAt {
+                            columns,
+                            index,
+                            mutable,
+                            callback,
+                            extra_args,
+                            dst,
+                            span,
+                        } => Statement::ColumnsWithAt {
+                            columns: columns.clone(),
+                            index: remap_op(index),
+                            mutable: *mutable,
+                            callback: func_map[callback],
+                            extra_args: extra_args.iter().map(remap_op).collect(),
+                            dst: dst.clone(),
+                            span: *span,
+                        },
+                        Statement::Swap { a, b, span } => Statement::Swap {
+                            a: a.clone(),
+                            b: b.clone(),
                             span: *span,
                         },
                         Statement::TablePairMut {

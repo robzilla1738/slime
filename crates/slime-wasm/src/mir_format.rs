@@ -454,6 +454,16 @@ fn fmt_stmt(module: &Module, _func: &Function, stmt: &Statement) -> String {
                 .map_or_else(|| format!("@fn#{}", callback.0), |f| format!("@{}", f.name));
             format!("columns_retain_mut({}, {cb}, [{}])", fmt_place(columns), fmt_ops(module, extra_args))
         }
+        Statement::ColumnsWithAt { columns, index, mutable, callback, extra_args, dst, .. } => {
+            let cb = module
+                .functions
+                .get(callback.index())
+                .map_or_else(|| format!("@fn#{}", callback.0), |f| format!("@{}", f.name));
+            let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
+            let mode = if *mutable { "mut" } else { "read" };
+            format!("{prefix}columns_with_at({mode}, {}, {}, {cb}, [{}])", fmt_place(columns), fmt_op(module, index), fmt_ops(module, extra_args))
+        }
+        Statement::Swap { a, b, .. } => format!("swap({}, {})", fmt_place(a), fmt_place(b)),
         Statement::CapabilityCall { cap, method, args, dst, .. } => {
             let prefix = dst.as_ref().map_or_else(String::new, |p| format!("{} = ", fmt_place(p)));
             format!("{prefix}cap {cap}.{method}({})", fmt_ops(module, args))

@@ -817,3 +817,63 @@ fn emit_owned_retain_mut(
     let _ = writeln!(em.out, "{l_done}:");
     Ok(())
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_columns_with_at(
+    em: &mut FnEmitter<'_>,
+    columns: &Place,
+    index: &Operand,
+    mutable: bool,
+    callback: &slime_mir::FuncId,
+    extra_args: &[Operand],
+    dst: Option<&Place>,
+) -> Result<(), CodegenError> {
+    let (cptr, Type::Columns(etid)) = em.emit_place_ptr(columns)? else {
+        return Err(CodegenError::new("ColumnsWithAt expects Columns"));
+    };
+    let elem_ty = em.m.table_types[etid.index()].elem_ty.clone();
+    let row_lty = llvm_type(em.m, &elem_ty);
+    let cb = &em.m.functions[callback.index()];
+    let cb_name = cb.name.clone();
+    let ret_ty = cb.ret_ty.clone();
+    let (idx, _) = em.eval_operand(index)?;
+    let mut cb_args = Vec::with_capacity(1 + extra_args.len());
+    let row_buf = em.next_tmp();
+    let _ = writeln!(em.scratch, "  {row_buf} = alloca {row_lty}");
+    cb_args.push(format!("ptr {row_buf}"));
+    for ea in extra_args {
+        let (v, t) = em.eval_operand(ea)?;
+        cb_args.push(format!("{} {v}", llvm_type(em.m, &t)));
+    }
+    em.emit_columns_bounds_check(&cptr, &idx);
+    let rv = em.next_tmp();
+    let _ = writeln!(
+        em.out,
+        "  {rv} = call {row_lty} @__slime_col{}_read_at(ptr {cptr}, i32 {idx})",
+        etid.0
+    );
+    let _ = writeln!(em.out, "  store {row_lty} {rv}, ptr {row_buf}");
+    let res_val = if ret_ty == Type::Unit {
+        let _ = writeln!(em.out, "  call void @{cb_name}({})", cb_args.join(", "));
+        None
+    } else {
+        let res = em.next_tmp();
+        let ret_lty = llvm_type(em.m, &ret_ty);
+        let _ = writeln!(em.out, "  {res} = call {ret_lty} @{cb_name}({})", cb_args.join(", "));
+        Some((res, ret_lty))
+    };
+    if mutable {
+        let uv = em.next_tmp();
+        let _ = writeln!(em.out, "  {uv} = load {row_lty}, ptr {row_buf}");
+        let _ = writeln!(
+            em.out,
+            "  call void @__slime_col{}_write_at(ptr {cptr}, i32 {idx}, {row_lty} {uv})",
+            etid.0
+        );
+    }
+    if let (Some(d), Some((res, ret_lty))) = (dst, res_val) {
+        let (dptr, _) = em.emit_place_ptr(d)?;
+        let _ = writeln!(em.out, "  store {ret_lty} {res}, ptr {dptr}");
+    }
+    Ok(())
+}

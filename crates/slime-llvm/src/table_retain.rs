@@ -1046,6 +1046,20 @@ pub(super) fn dirty_columns(m: &Module, cb: &Function, elem_ty: &Type, col_count
                         return all_dirty();
                     }
                 }
+                Statement::ColumnsWithAt { columns, index, extra_args, dst, .. } => {
+                    if columns.local == row_local
+                        || !op_is_safe(index)
+                        || !extra_args.iter().all(op_is_safe)
+                        || dst.as_ref().is_some_and(|p| p.local == row_local)
+                    {
+                        return all_dirty();
+                    }
+                }
+                Statement::Swap { a, b, .. } => {
+                    if a.local == row_local || b.local == row_local {
+                        return all_dirty();
+                    }
+                }
             }
         }
         let term_ok = match &bb.terminator {

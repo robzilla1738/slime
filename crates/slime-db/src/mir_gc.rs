@@ -336,6 +336,12 @@ fn visit_func_ids(func: &slime_mir::Function, mut f: impl FnMut(FuncId)) {
                     f(*callback);
                     operands(extra_args, &mut f);
                 }
+                Statement::ColumnsWithAt { index, callback, extra_args, .. } => {
+                    operand(index, &mut f);
+                    f(*callback);
+                    operands(extra_args, &mut f);
+                }
+                Statement::Swap { .. } => {}
                 Statement::TablePairMut {
                     callback,
                     handle_a,

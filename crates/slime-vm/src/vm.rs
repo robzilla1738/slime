@@ -604,6 +604,47 @@ impl<'m> Vm<'m> {
                     Ok(())
                 })?;
             }
+            Statement::ColumnsWithAt {
+                columns,
+                index,
+                mutable,
+                callback,
+                extra_args,
+                dst,
+                span,
+            } => {
+                let idx = as_u32(&self.eval_operand(frame_idx, index, *span)?, *span)?;
+                let mut extras = Vec::with_capacity(extra_args.len());
+                for ea in extra_args {
+                    extras.push(self.eval_operand(frame_idx, ea, *span)?);
+                }
+                let row = self.with_columns(frame_idx, columns, *span, |c| {
+                    if idx >= c.len() {
+                        return Err(TrapCode::OutOfBounds);
+                    }
+                    Ok(c.read_row(idx as usize))
+                })?;
+                let tid = self.alloc_temp(row);
+                let mut cb_args = Vec::with_capacity(1 + extras.len());
+                cb_args.push(Value::Ref(RefTarget::Temp { id: tid, steps: Vec::new() }));
+                cb_args.extend(extras);
+                let res = self.call_with_tracer_ref(*callback, cb_args, caps, tracer)?;
+                let updated = self.take_temp(tid);
+                if *mutable {
+                    self.with_columns_mut(frame_idx, columns, *span, |c| {
+                        c.write_row(idx as usize, updated)
+                    })?;
+                }
+                if let Some(d) = dst {
+                    self.write_place(frame_idx, d, res, *span, tracer)?;
+                }
+            }
+            Statement::Swap { a, b, span } => {
+                let va = self.read_place(frame_idx, a, *span)?;
+                let vb = self.read_place(frame_idx, b, *span)?;
+                self.write_place(frame_idx, a, vb, *span, tracer)?;
+                self.write_place(frame_idx, b, va, *span, tracer)?;
+            }
             Statement::TablePairMut {
                 table,
                 handle_a,

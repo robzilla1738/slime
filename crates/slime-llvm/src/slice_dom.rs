@@ -220,6 +220,7 @@ fn for_each_header_escape(stmt: &Statement, pred: &impl Fn(LocalId) -> bool, mut
         | Statement::TableSetAt { value: op, .. } => check_op(op, &mut on_escape),
         Statement::TableRetainMut { extra_args, .. }
         | Statement::ColumnsRetainMut { extra_args, .. }
+        | Statement::ColumnsWithAt { extra_args, .. }
         | Statement::TablePairMut { extra_args, .. }
         | Statement::TableForEachPairMut { extra_args, .. }
         | Statement::CapabilityCall { args: extra_args, .. } => {

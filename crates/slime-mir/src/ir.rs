@@ -732,6 +732,12 @@ impl Function {
                         *callback = map(callback)?;
                         operands(extra_args, &mut map)?;
                     }
+                    Statement::ColumnsWithAt { index, callback, extra_args, .. } => {
+                        operand(index, &mut map)?;
+                        *callback = map(callback)?;
+                        operands(extra_args, &mut map)?;
+                    }
+                    Statement::Swap { .. } => {}
                     Statement::ColumnsReserve { additional: value, .. }
                     | Statement::ColumnsPush { value, .. }
                     | Statement::ColumnsRemove { index: value, .. }
@@ -1237,6 +1243,20 @@ pub enum Statement {
         extra_args: Vec<Operand>,
         span: Span,
     },
+    ColumnsWithAt {
+        columns: Place,
+        index: Operand,
+        mutable: bool,
+        callback: FuncId,
+        extra_args: Vec<Operand>,
+        dst: Option<Place>,
+        span: Span,
+    },
+    Swap {
+        a: Place,
+        b: Place,
+        span: Span,
+    },
     CapabilityCall {
         cap: String,
         method: String,
@@ -1278,6 +1298,8 @@ impl Statement {
             | Statement::ColumnsRemove { span, .. }
             | Statement::ColumnsSwapRemove { span, .. }
             | Statement::ColumnsRetainMut { span, .. }
+            | Statement::ColumnsWithAt { span, .. }
+            | Statement::Swap { span, .. }
             | Statement::CapabilityCall { span, .. }
             | Statement::Print { span, .. }
             | Statement::Drop { span, .. }
@@ -1308,6 +1330,8 @@ impl Statement {
             | Statement::ColumnsRemove { span, .. }
             | Statement::ColumnsSwapRemove { span, .. }
             | Statement::ColumnsRetainMut { span, .. }
+            | Statement::ColumnsWithAt { span, .. }
+            | Statement::Swap { span, .. }
             | Statement::CapabilityCall { span, .. }
             | Statement::Print { span, .. }
             | Statement::Drop { span, .. }

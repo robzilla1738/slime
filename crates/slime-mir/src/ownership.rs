@@ -481,6 +481,24 @@ fn stmt_uses_and_def(stmt: &Statement) -> (BTreeSet<LocalId>, Option<LocalId>) {
                 }
             }
         }
+        Statement::ColumnsWithAt { columns, index, extra_args, dst, .. } => {
+            place_read_locals(columns, &mut uses);
+            add_op_locals(index, &mut uses);
+            for a in extra_args {
+                add_op_locals(a, &mut uses);
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    def = Some(d.local);
+                } else {
+                    place_read_locals(d, &mut uses);
+                }
+            }
+        }
+        Statement::Swap { a, b, .. } => {
+            place_read_locals(a, &mut uses);
+            place_read_locals(b, &mut uses);
+        }
         Statement::TablePairMut {
             table,
             handle_a,
@@ -813,6 +831,31 @@ struct DropPlan {
     on_edge: Vec<(usize, usize, LocalId, Span)>,
 }
 
+fn compute_rpo(func: &Function) -> Vec<usize> {
+    let n = func.blocks.len();
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let entry = func.entry_block.index();
+    visited[entry] = true;
+    let mut stack = vec![(entry, 0usize)];
+    while let Some((b, next_i)) = stack.last_mut() {
+        let succs = func.blocks[*b].terminator.successors();
+        if *next_i < succs.len() {
+            let s = succs[*next_i].index();
+            *next_i += 1;
+            if s < n && !visited[s] {
+                visited[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            postorder.push(*b);
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    postorder
+}
+
 fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Option<DropPlan>) {
     let mut diags = Vec::new();
     if func.blocks.is_empty() || func.entry_block.index() >= func.blocks.len() {
@@ -821,50 +864,57 @@ fn analyze_function(module: &Module, func: &Function) -> (Vec<MirDiagnostic>, Op
 
     let liveness = compute_liveness(func);
     let n = func.blocks.len();
+    let rpo = compute_rpo(func);
     let mut in_states: Vec<Option<FlowState>> = vec![None; n];
-    let mut out_states: Vec<Option<FlowState>> = vec![None; n];
     in_states[func.entry_block.index()] = Some(FlowState::entry_for(
         func,
         &liveness.indices,
         &liveness.single_def,
     ));
 
-    // Fixpoint dataflow without emitting duplicates (emit diagnostics on final pass!).
-    let mut worklist = vec![func.entry_block.index()];
-    let mut iters = 0usize;
-    let max_iters = n.saturating_mul(16).max(32);
-    while let Some(b) = worklist.pop() {
-        iters += 1;
-        if iters > max_iters {
-            break;
-        }
-        let Some(mut state) = in_states[b].clone() else {
-            continue;
-        };
-        prune_dead_borrows(&mut state, &liveness.live_in[b]);
-        let mut dummy = Vec::new();
-        transfer_block(module, func, b, &mut state, &liveness, &mut dummy, None);
-        out_states[b] = Some(state.clone());
-
-        for succ in func.blocks[b].terminator.successors() {
-            let s = succ.index();
-            let next = match &in_states[s] {
-                None => Some(state.clone()),
-                Some(existing) => {
-                    let joined = existing.join(&state);
-                    if joined != *existing {
-                        Some(joined)
-                    } else {
-                        None
-                    }
-                }
+    // Fixpoint dataflow in reverse postorder so sequential loops converge in a
+    // few passes without dropping late-block states.
+    let mut dirty = vec![false; n];
+    dirty[func.entry_block.index()] = true;
+    let mut rounds = 0usize;
+    let max_rounds = n.saturating_mul(2).max(64);
+    while rounds < max_rounds {
+        rounds += 1;
+        let mut changed = false;
+        for &b in &rpo {
+            if !dirty[b] {
+                continue;
+            }
+            dirty[b] = false;
+            let Some(mut state) = in_states[b].clone() else {
+                continue;
             };
-            if let Some(updated) = next {
-                in_states[s] = Some(updated);
-                if !worklist.contains(&s) {
-                    worklist.push(s);
+            prune_dead_borrows(&mut state, &liveness.live_in[b]);
+            let mut dummy = Vec::new();
+            transfer_block(module, func, b, &mut state, &liveness, &mut dummy, None);
+
+            for succ in func.blocks[b].terminator.successors() {
+                let s = succ.index();
+                let next = match &in_states[s] {
+                    None => Some(state.clone()),
+                    Some(existing) => {
+                        let joined = existing.join(&state);
+                        if joined != *existing {
+                            Some(joined)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(updated) = next {
+                    in_states[s] = Some(updated);
+                    dirty[s] = true;
+                    changed = true;
                 }
             }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -1758,6 +1808,63 @@ fn check_stmt(
                     state.moves[d.local.index()] = MoveState::Init;
                 }
             }
+        }
+        Statement::ColumnsWithAt {
+            columns,
+            index,
+            mutable,
+            extra_args,
+            dst,
+            span,
+            ..
+        } => {
+            check_place_initialized(func, columns, state, *span, diags);
+            if *mutable {
+                check_write_exclusivity(func, columns, state, *span, diags);
+            }
+            check_operand(module, func, index, state, *span, diags);
+            for ea in extra_args {
+                check_operand(module, func, ea, state, *span, diags);
+                if *mutable {
+                    let mut ps = Vec::new();
+                    operand_places(ea, &mut ps);
+                    for p in ps {
+                        let loans = state.borrows_for(p.local);
+                        if !loans.is_empty() {
+                            for brw in loans {
+                                if state.conflicts(&brw.target, columns) {
+                                    diags.push(err(
+                                        "E_ALIAS_CONFLICT",
+                                        format!(
+                                            "columns callback extra arg `{}` aliases exclusively borrowed columns",
+                                            func.locals[p.local.index()].name
+                                        ),
+                                        *span,
+                                    ));
+                                }
+                            }
+                        } else if state.conflicts(&p, columns) {
+                            diags.push(err(
+                                "E_ALIAS_CONFLICT",
+                                "columns callback extra arg aliases exclusively borrowed columns".to_string(),
+                                *span,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(d) = dst {
+                if d.is_plain_local() {
+                    invalidate_bound_local(state, d.local);
+                    state.moves[d.local.index()] = MoveState::Init;
+                }
+            }
+        }
+        Statement::Swap { a, b, span } => {
+            check_place_initialized(func, a, state, *span, diags);
+            check_place_initialized(func, b, state, *span, diags);
+            check_write_exclusivity(func, a, state, *span, diags);
+            check_write_exclusivity(func, b, state, *span, diags);
         }
         Statement::TablePairMut {
             table,

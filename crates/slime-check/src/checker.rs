@@ -932,6 +932,8 @@ impl IntegerLiteral {
     }
 }
 
+type ClosureCaptures = (Vec<(LocalId, Span)>, Vec<(LocalId, Span)>);
+
 struct Checker<'a> {
     pointer_width: PointerWidth,
     integers: Vec<IntegerLiteral>,
@@ -968,6 +970,16 @@ struct Checker<'a> {
     borrowed_views: HashMap<LocalId, BorrowedViewInfo>,
     /// Locals bound to (or wrapping) closures that capture outer state.
     escaping_closure_locals: HashMap<LocalId, Vec<(LocalId, Span)>>,
+    /// Locals bound to closures, storing (all_caps, mut_caps) for exclusivity checks.
+    closure_captures: HashMap<LocalId, ClosureCaptures>,
+    /// Expressions whose immediate value is borrowed in place (allows non-Copy `Vec[i]`).
+    borrowed_place_exprs: HashSet<HirId>,
+    /// Index/field expressions rooted at a non-Copy `Vec[i]` (rejected with E0401 if moved/copied out).
+    non_copy_index_ids: HashSet<HirId>,
+    /// Temporary `str`/slice views derived from a non-Copy `Vec[i]` row.
+    temp_row_view_ids: HashSet<HirId>,
+    /// Receiver/place expressions mutated during checking (used by closure exclusivity liveness).
+    pub(super) mut_access_exprs: HashSet<HirId>,
     split_scrutinee: Option<HirId>,
     split_owners: Vec<(LocalId, Span)>,
     shared_slices: HashSet<LocalId>,
@@ -1009,6 +1021,11 @@ impl<'a> Checker<'a> {
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
             escaping_closure_locals: HashMap::new(),
+            closure_captures: HashMap::new(),
+            borrowed_place_exprs: HashSet::new(),
+            non_copy_index_ids: HashSet::new(),
+            temp_row_view_ids: HashSet::new(),
+            mut_access_exprs: HashSet::new(),
             split_scrutinee: None,
             split_owners: Vec::new(),
             shared_slices: HashSet::new(),
@@ -1670,6 +1687,11 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
+        self.closure_captures.clear();
+        self.borrowed_place_exprs.clear();
+        self.non_copy_index_ids.clear();
+        self.temp_row_view_ids.clear();
+        self.mut_access_exprs.clear();
         for p in &t.params {
             let ty = self.lower_hir_type(&p.ty);
             let mut visited = HashSet::new();
@@ -1677,6 +1699,9 @@ impl<'a> Checker<'a> {
             self.local_types.insert(p.local, ty);
         }
         let _ = self.check_block(&t.body, None);
+        if !self.closure_captures.is_empty() {
+            self.check_closure_var_exclusivity(&t.body);
+        }
         if self.module_has_linear {
             linear::check_test(
                 self.hir,
@@ -1693,6 +1718,11 @@ impl<'a> Checker<'a> {
         self.active_caps.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
+        self.closure_captures.clear();
+        self.borrowed_place_exprs.clear();
+        self.non_copy_index_ids.clear();
+        self.temp_row_view_ids.clear();
+        self.mut_access_exprs.clear();
     }
 
     fn check_fn(&mut self, f: &HirFn) {
@@ -1746,6 +1776,11 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
+        self.closure_captures.clear();
+        self.borrowed_place_exprs.clear();
+        self.non_copy_index_ids.clear();
+        self.temp_row_view_ids.clear();
+        self.mut_access_exprs.clear();
 
         let saved_moved = self.moved_locals.clone();
         let saved_views = self.borrowed_views.clone();
@@ -1818,6 +1853,9 @@ impl<'a> Checker<'a> {
         if let Some(ref tail) = body.tail {
             self.check_escaping_return(tail, &body_ty);
         }
+        if !self.closure_captures.is_empty() {
+            self.check_closure_var_exclusivity(body);
+        }
         if self.module_has_linear {
             linear::check_fn(
                 self.hir,
@@ -1841,6 +1879,11 @@ impl<'a> Checker<'a> {
         self.moved_locals.clear();
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
+        self.closure_captures.clear();
+        self.borrowed_place_exprs.clear();
+        self.non_copy_index_ids.clear();
+        self.temp_row_view_ids.clear();
+        self.mut_access_exprs.clear();
     }
 
     // -------------------------------------------------------------------------
@@ -1890,7 +1933,8 @@ impl<'a> Checker<'a> {
                     res: Resolution::Local(src_id),
                 } = &init.kind
                 {
-                    if segments.len() == 1 && !matches!(final_ty, Ty::Slice(_) | Ty::Str)
+                    if segments.len() == 1
+                        && !matches!(final_ty, Ty::Slice(_) | Ty::Str | Ty::Fn { .. })
                         && !self.tctx.zonk(&final_ty, true).is_copy(self.hir) {
                         self.moved_locals.insert(*src_id, init.span);
                     }
@@ -1917,6 +1961,15 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.record_escaping_closure_let(pattern, init);
+                self.record_closure_captures_let(pattern, init);
+                if self.temp_row_view_ids.contains(&init.id) {
+                    self.diagnostics.push(
+                        Diagnostic::error("borrowed view of non-Copy Vec element cannot outlive the expression")
+                            .with_code("E0409")
+                            .with_primary(init.span, "view derived from temporary row borrow")
+                            .with_help("use `v[i].field.as_str()` inline (e.g. in `==`, `println`, or a function call)"),
+                    );
+                }
             }
             HirStmtKind::Assign { target, op, value } => {
                 // Reject assigning to duplicate swizzle lanes (`p.xx = ...`).
@@ -1926,6 +1979,7 @@ impl<'a> Checker<'a> {
                     field_span,
                 } = &target.kind
                 {
+                    self.borrowed_place_exprs.insert(base.id);
                     let bty = self.check_expr(base, None);
                     if let Ty::Vec(_, _) = self.tctx.resolve(&bty) {
                         if has_duplicate_chars(field) && is_swizzle_name(field) {
@@ -1963,6 +2017,8 @@ impl<'a> Checker<'a> {
                     }
                     self.invalidate_borrowed_views(root, target.span);
                 }
+                self.borrowed_place_exprs.insert(target.id);
+                self.mut_access_exprs.insert(target.id);
                 let t_ty = self.check_expr(target, None);
                 let is_shift = matches!(op, AssignOp::ShlAssign | AssignOp::ShrAssign);
                 let count = Ty::Int(IntTy::U32);
@@ -2024,6 +2080,25 @@ impl<'a> Checker<'a> {
             self.record_integer(expr.id, expr.span, lit, negated);
         }
         let ty = self.check_expr_inner(expr, expected);
+        if self.non_copy_index_ids.contains(&expr.id)
+            && !self.borrowed_place_exprs.contains(&expr.id)
+        {
+            let resolved = self.tctx.zonk(&ty, true);
+            if !matches!(resolved, Ty::Infer(_) | Ty::TypeParam(..) | Ty::Error)
+                && !resolved.is_copy(self.hir)
+            {
+                self.diagnostics.push(
+                    Diagnostic::error("cannot copy non-Copy element out of collection")
+                        .with_code("E0401")
+                        .with_primary(
+                            expr.span,
+                            "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead",
+                        ),
+                );
+                self.expr_types.insert(expr.id, Ty::Error);
+                return Ty::Error;
+            }
+        }
         self.expr_types.insert(expr.id, ty.clone());
         ty
     }
@@ -2155,6 +2230,10 @@ impl<'a> Checker<'a> {
                 }
             }
             HirExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    self.borrowed_place_exprs.insert(lhs.id);
+                    self.borrowed_place_exprs.insert(rhs.id);
+                }
                 let l_ty = self.check_expr(lhs, None);
                 let count = Ty::Int(IntTy::U32);
                 let expected = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) { &count } else { &l_ty };
@@ -2244,7 +2323,14 @@ impl<'a> Checker<'a> {
                 base,
                 field,
                 field_span,
-            } => self.check_field_access(base, field, *field_span),
+            } => {
+                self.borrowed_place_exprs.insert(base.id);
+                let ty = self.check_field_access(base, field, *field_span);
+                if self.non_copy_index_ids.contains(&base.id) {
+                    self.non_copy_index_ids.insert(expr.id);
+                }
+                ty
+            }
             HirExprKind::MethodCall {
                 base,
                 method,
@@ -2260,12 +2346,19 @@ impl<'a> Checker<'a> {
                         .with_code("E0409").with_primary(expr.span, "match the split result here")
                         .with_help("use match buffer.split_at_mut(mid) { Some((mut left, mut right)) => { ... }, None => { ... } }"));
                 }
-                self.check_method_call(expr.id, base, method, *method_span, type_args, args, expr.span)
+                self.borrowed_place_exprs.insert(base.id);
+                let ty = self.check_method_call(expr.id, base, method, *method_span, type_args, args, expr.span);
+                if self.non_copy_index_ids.contains(&base.id)
+                    && matches!(self.tctx.resolve(&ty), Ty::Str | Ty::Slice(_))
+                {
+                    self.temp_row_view_ids.insert(expr.id);
+                }
+                ty
             }
             HirExprKind::TypeApply { expr: inner, type_args } => {
                 let lowered: Vec<Ty> = type_args.iter().map(|t| self.lower_hir_type(t)).collect();
                 if let HirExprKind::Path {
-                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns | BuiltinSym::Vec | BuiltinSym::Map)),
+                    res: Resolution::Builtin(sym @ (BuiltinSym::Table | BuiltinSym::Columns | BuiltinSym::Vec | BuiltinSym::Map | BuiltinSym::Set)),
                     ..
                 } = &inner.kind
                 {
@@ -2284,6 +2377,7 @@ impl<'a> Checker<'a> {
                 args,
             } => self.check_call(expr.id, callee, type_args, args, expected, expr.span),
             HirExprKind::Index { base, index } => {
+                self.borrowed_place_exprs.insert(base.id);
                 let bty = self.check_expr(base, None);
                 if let HirExprKind::Range { start, end, inclusive } = &index.kind {
                     let width = Ty::Int(IntTy::Usize);
@@ -2334,15 +2428,7 @@ impl<'a> Checker<'a> {
                         if !matches!(elem_ty, Ty::Infer(_) | Ty::TypeParam(..))
                             && !elem_ty.is_copy(self.hir)
                         {
-                            self.diagnostics.push(
-                                Diagnostic::error("cannot copy non-Copy element out of collection")
-                                    .with_code("E0401")
-                                    .with_primary(
-                                        expr.span,
-                                        "use `pop`, `remove`, `swap_remove`, or `retain_mut` instead",
-                                    ),
-                            );
-                            return Ty::Error;
+                            self.non_copy_index_ids.insert(expr.id);
                         }
                         *elem
                     }
@@ -2892,6 +2978,14 @@ impl<'a> Checker<'a> {
                 Ty::Bool
             }
             BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && matches!(
+                        (&l, &r),
+                        (Ty::String, Ty::Str) | (Ty::Str, Ty::String) | (Ty::String, Ty::String)
+                    )
+                {
+                    return Ty::Bool;
+                }
                 if !self.tctx.unify(&l, &r) {
                     self.type_mismatch(span, &l, &r);
                 }
@@ -3120,6 +3214,18 @@ impl<'a> Checker<'a> {
                         );
                     }
                     let exp_p = params.get(i).map(|(_, t)| t);
+                    if params
+                        .get(i)
+                        .is_some_and(|(pmode, _)| *pmode != ParamMode::Take && arg.mode != ArgMode::Take)
+                    {
+                        self.borrowed_place_exprs.insert(arg.value.id);
+                    }
+                    if params
+                        .get(i)
+                        .is_some_and(|(pmode, _)| *pmode == ParamMode::Mut || arg.mode == ArgMode::Mut)
+                    {
+                        self.mut_access_exprs.insert(arg.value.id);
+                    }
                     let got = self.check_expr(&arg.value, exp_p);
                     if let Some((pmode, pty)) = params.get(i) {
                         if *pmode == ParamMode::Mut && arg.mode != ArgMode::Mut {
@@ -3206,6 +3312,12 @@ impl<'a> Checker<'a> {
             satisfied[idx] = true;
             let (ref pname, pmode, ref raw_pty, _, ref pref) = params[idx];
             let pty = subst_ty(raw_pty, g_vars);
+            if pmode != ParamMode::Take && arg.mode != ArgMode::Take {
+                self.borrowed_place_exprs.insert(arg.value.id);
+            }
+            if pmode == ParamMode::Mut || arg.mode == ArgMode::Mut {
+                self.mut_access_exprs.insert(arg.value.id);
+            }
             let got = self.check_expr(&arg.value, Some(&pty));
 
             if matches!(self.tctx.resolve(&pty), Ty::Slice(_)) {
@@ -3522,6 +3634,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 for a in args {
+                    self.borrowed_place_exprs.insert(a.value.id);
                     let got = self.check_expr(&a.value, None);
                     let resolved = self.tctx.zonk(&got, true);
                     let printable = matches!(
@@ -3878,8 +3991,16 @@ impl<'a> Checker<'a> {
             {
                 if let Some(sig) = self.fn_sigs.get(&mid).cloned() {
                     if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
+                        self.mut_access_exprs.insert(base.id);
                         self.check_receiver_mut_exclusivity(base, args, call_span);
                     } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+                        if self.non_copy_index_ids.contains(&base.id) && !resolved.is_copy(self.hir) {
+                            self.diagnostics.push(
+                                Diagnostic::error("cannot copy non-Copy element out of collection")
+                                    .with_code("E0401")
+                                    .with_primary(base.span, "cannot pass non-Copy element by `take`"),
+                            );
+                        }
                         self.mark_moved_if_non_copy(base, &resolved);
                     }
                     self.require_capabilities(&sig.needs, call_span);
@@ -4881,6 +5002,18 @@ impl<'a> Checker<'a> {
                 if !caps.is_empty() || !mut_caps.is_empty() {
                     closure_caps.push((i, caps, mut_caps));
                 }
+            } else if let HirExprKind::Path {
+                segments,
+                res: Resolution::Local(lid),
+            } = &a.value.kind
+            {
+                if segments.len() == 1 {
+                    if let Some((caps, mut_caps)) = self.closure_captures.get(lid) {
+                        if !caps.is_empty() || !mut_caps.is_empty() {
+                            closure_caps.push((i, caps.clone(), mut_caps.clone()));
+                        }
+                    }
+                }
             }
         }
         for i in 0..places.len() {
@@ -5059,6 +5192,30 @@ impl<'a> Checker<'a> {
                         .with_help("copy scalar values before calling this mutating method, or use `retain_mut`/`for_each_pair_mut`"),
                     );
                     return;
+                }
+            } else if let HirExprKind::Path {
+                segments,
+                res: Resolution::Local(lid),
+            } = &a.value.kind
+            {
+                if segments.len() == 1 {
+                    if let Some((caps, _)) = self.closure_captures.get(lid) {
+                        if let Some(&(_, cap_span)) =
+                            caps.iter().find(|(cap_lid, _)| self.views_alias(base_place.root, *cap_lid))
+                        {
+                            let bs = base_place.display(self.hir);
+                            self.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "Law of Exclusivity violation: mutating receiver `{bs}` conflicts with closure capture"
+                                ))
+                                .with_code("E0404")
+                                .with_primary(call_span, "exclusive mutable receiver access here")
+                                .with_secondary(cap_span, "receiver captured inside closure here")
+                                .with_help("copy scalar values before calling this mutating method, or use `retain_mut`/`for_each_pair_mut`"),
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -5729,6 +5886,14 @@ impl<'a> Checker<'a> {
 
     fn check_escaping_return(&mut self, expr: &HirExpr, ret_ty: &Ty) {
         let resolved = self.tctx.resolve(ret_ty);
+        if self.temp_row_view_ids.contains(&expr.id) {
+            self.diagnostics.push(
+                Diagnostic::error("borrowed view of non-Copy Vec element cannot escape this function")
+                    .with_code("E0409")
+                    .with_primary(expr.span, "view derived from temporary row borrow"),
+            );
+            return;
+        }
         if matches!(resolved, Ty::Slice(_)) {
             if matches!(self.expr_types.get(&expr.id), Some(Ty::Array(..) | Ty::VecList(_))) {
                 self.diagnostics.push(Diagnostic::error("a view of temporary array or vector storage cannot escape this function")
@@ -5814,6 +5979,380 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn record_closure_captures_let(&mut self, pattern: &HirPattern, init: &HirExpr) {
+        let HirPatternKind::Binding { local, .. } = &pattern.kind else {
+            return;
+        };
+        let entry = match &init.kind {
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut caps = Vec::new();
+                collect_expr_free_locals(body, &bound, &mut caps);
+                let mut mut_caps = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                let mut extra_caps = Vec::new();
+                let mut extra_mut = Vec::new();
+                for &(cid, _) in &caps {
+                    if let Some((cc, cm)) = self.closure_captures.get(&cid) {
+                        extra_caps.extend(cc.iter().copied());
+                        extra_mut.extend(cm.iter().copied());
+                    }
+                }
+                caps.extend(extra_caps);
+                mut_caps.extend(extra_mut);
+                (!caps.is_empty() || !mut_caps.is_empty()).then_some((caps, mut_caps))
+            }
+            HirExprKind::Path {
+                segments,
+                res: Resolution::Local(src),
+            } if segments.len() == 1 => self.closure_captures.get(src).cloned(),
+            _ => None,
+        };
+        if let Some(pair) = entry {
+            self.closure_captures.insert(*local, pair);
+        }
+    }
+
+    fn check_closure_var_exclusivity(&mut self, body: &HirBlock) {
+        let mut live = HashSet::new();
+        self.walk_closure_block(body, &mut live, true);
+    }
+
+    fn check_local_against_live_closures(
+        &mut self,
+        lid: LocalId,
+        span: Span,
+        is_mut: bool,
+        live_after: &HashSet<LocalId>,
+    ) {
+        let mut live_sorted: Vec<LocalId> = live_after.iter().copied().collect();
+        live_sorted.sort_by_key(|l| l.0);
+        for clid in live_sorted {
+            if clid == lid {
+                continue;
+            }
+            let Some((caps, mut_caps)) = self.closure_captures.get(&clid) else {
+                continue;
+            };
+            if let Some(&(_, cap_span)) = mut_caps.iter().find(|(c, _)| self.views_alias(lid, *c)) {
+                let cname = self.hir.local(clid).map(|l| l.name.as_str()).unwrap_or("closure");
+                let vname = self.hir.local(lid).map(|l| l.name.as_str()).unwrap_or("?");
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "Law of Exclusivity violation: cannot access `{vname}` while closure `{cname}` holds an active mutable capture of `{vname}`"
+                    ))
+                    .with_code("E0404")
+                    .with_primary(span, format!("conflicting access to `{vname}` while `{cname}` is still live"))
+                    .with_secondary(cap_span, format!("`{vname}` mutably captured by `{cname}` here"))
+                    .with_help(format!("finish calling `{cname}` before reading or modifying `{vname}`")),
+                );
+                return;
+            }
+            if is_mut {
+                if let Some(&(cap_id, cap_span)) = caps.iter().find(|(c, _)| self.views_alias(lid, *c)) {
+                    let is_copy_cap = self
+                        .local_types
+                        .get(&cap_id)
+                        .is_some_and(|t| self.tctx.zonk(t, true).is_copy(self.hir));
+                    if !is_copy_cap {
+                        let cname = self.hir.local(clid).map(|l| l.name.as_str()).unwrap_or("closure");
+                        let vname = self.hir.local(lid).map(|l| l.name.as_str()).unwrap_or("?");
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "Law of Exclusivity violation: cannot mutate `{vname}` while closure `{cname}` holds an active borrow of `{vname}`"
+                            ))
+                            .with_code("E0404")
+                            .with_primary(span, format!("conflicting mutation of `{vname}` while `{cname}` is still live"))
+                            .with_secondary(cap_span, format!("`{vname}` borrowed by `{cname}` here"))
+                            .with_help(format!("finish calling `{cname}` before modifying `{vname}`")),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_closure_block(
+        &mut self,
+        block: &HirBlock,
+        live: &mut HashSet<LocalId>,
+        emit: bool,
+    ) {
+        if let Some(tail) = &block.tail {
+            self.walk_closure_expr(tail, live, emit);
+        }
+        for stmt in block.stmts.iter().rev() {
+            self.walk_closure_stmt(stmt, live, emit);
+        }
+    }
+
+    fn walk_closure_stmt(
+        &mut self,
+        stmt: &HirStmt,
+        live: &mut HashSet<LocalId>,
+        emit: bool,
+    ) {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                pattern,
+                init,
+                else_branch,
+                ..
+            } => {
+                if let HirPatternKind::Binding { local, .. } = &pattern.kind {
+                    live.remove(local);
+                }
+                if let Some(eb) = else_branch {
+                    let mut elive = live.clone();
+                    self.walk_closure_block(eb, &mut elive, emit);
+                    live.extend(elive);
+                }
+                if !matches!(init.kind, HirExprKind::Closure { .. }) {
+                    self.walk_closure_expr(init, live, emit);
+                }
+            }
+            HirStmtKind::Assign { target, value, .. } => {
+                if let Some(root) = self.place_root_local(target) {
+                    if emit {
+                        self.check_local_against_live_closures(root, target.span, true, live);
+                    }
+                }
+                if let HirExprKind::Index { index, .. } = &target.kind {
+                    self.walk_closure_expr(index, live, emit);
+                }
+                self.walk_closure_expr(value, live, emit);
+            }
+            HirStmtKind::Expr { expr, .. } => self.walk_closure_expr(expr, live, emit),
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
+        }
+    }
+
+    fn walk_closure_expr(
+        &mut self,
+        expr: &HirExpr,
+        live: &mut HashSet<LocalId>,
+        emit: bool,
+    ) {
+        match &expr.kind {
+            HirExprKind::Path {
+                segments,
+                res: Resolution::Local(lid),
+            } if segments.len() == 1 => {
+                if emit {
+                    let is_mut = self.mut_access_exprs.contains(&expr.id);
+                    self.check_local_against_live_closures(*lid, expr.span, is_mut, live);
+                }
+                if self.closure_captures.contains_key(lid) {
+                    live.insert(*lid);
+                }
+            }
+            HirExprKind::Closure { params, body, .. } => {
+                let mut bound = HashSet::new();
+                for (_, pat, _) in params {
+                    collect_pat_locals(pat, &mut bound);
+                }
+                let mut caps = Vec::new();
+                collect_expr_free_locals(body, &bound, &mut caps);
+                let mut mut_caps = Vec::new();
+                collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
+                if emit {
+                    for (cid, cspan) in caps {
+                        let is_mut = mut_caps.iter().any(|(m, _)| *m == cid);
+                        self.check_local_against_live_closures(cid, cspan, is_mut, live);
+                    }
+                }
+            }
+            HirExprKind::Call { callee, args, .. } => {
+                if let HirExprKind::Path {
+                    segments,
+                    res: Resolution::Local(clid),
+                } = &callee.kind
+                {
+                    if segments.len() == 1 && self.closure_captures.contains_key(clid) {
+                        live.insert(*clid);
+                    }
+                }
+                for a in args.iter().rev() {
+                    self.walk_closure_expr(&a.value, live, emit);
+                }
+                self.walk_closure_expr(callee, live, emit);
+            }
+            HirExprKind::MethodCall { base, args, .. } => {
+                for a in args.iter().rev() {
+                    self.walk_closure_expr(&a.value, live, emit);
+                }
+                if emit && self.mut_access_exprs.contains(&base.id) {
+                    if let Some(root) = self.place_root_local(base) {
+                        self.check_local_against_live_closures(root, base.span, true, live);
+                    }
+                }
+                self.walk_closure_expr(base, live, emit);
+            }
+            HirExprKind::Field { base, .. }
+            | HirExprKind::Unary { expr: base, .. }
+            | HirExprKind::Try(base)
+            | HirExprKind::TypeApply { expr: base, .. } => {
+                self.walk_closure_expr(base, live, emit);
+            }
+            HirExprKind::Index { base, index } => {
+                self.walk_closure_expr(index, live, emit);
+                self.walk_closure_expr(base, live, emit);
+            }
+            HirExprKind::Binary { lhs, rhs, .. } => {
+                self.walk_closure_expr(rhs, live, emit);
+                self.walk_closure_expr(lhs, live, emit);
+            }
+            HirExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let mut tlive = live.clone();
+                self.walk_closure_block(then_branch, &mut tlive, emit);
+                let mut elive = live.clone();
+                if let Some(eb) = else_branch {
+                    self.walk_closure_expr(eb, &mut elive, emit);
+                }
+                live.clear();
+                live.extend(tlive);
+                live.extend(elive);
+                self.walk_closure_expr(cond, live, emit);
+            }
+            HirExprKind::Match { scrutinee, arms } => {
+                let mut joined = HashSet::new();
+                for arm in arms {
+                    let mut alive = live.clone();
+                    self.walk_closure_expr(&arm.body, &mut alive, emit);
+                    if let Some(g) = &arm.guard {
+                        self.walk_closure_expr(g, &mut alive, emit);
+                    }
+                    joined.extend(alive);
+                }
+                *live = joined;
+                self.walk_closure_expr(scrutinee, live, emit);
+            }
+            HirExprKind::Block(b) | HirExprKind::Provide { body: b, .. } => {
+                self.walk_closure_block(b, live, emit);
+            }
+            HirExprKind::While { cond, body } => {
+                let after = live.clone();
+                let mut cur = after.clone();
+                for _ in 0..3 {
+                    let prev = cur.clone();
+                    let mut iter = cur.clone();
+                    self.walk_closure_block(body, &mut iter, false);
+                    self.walk_closure_expr(cond, &mut iter, false);
+                    iter.extend(after.iter().copied());
+                    cur = iter;
+                    if cur == prev {
+                        break;
+                    }
+                }
+                if emit {
+                    let mut body_live = cur.clone();
+                    self.walk_closure_block(body, &mut body_live, true);
+                    self.walk_closure_expr(cond, &mut body_live, true);
+                }
+                *live = cur;
+            }
+            HirExprKind::Loop(body) => {
+                let after = live.clone();
+                let mut cur = after.clone();
+                for _ in 0..3 {
+                    let prev = cur.clone();
+                    let mut iter = cur.clone();
+                    self.walk_closure_block(body, &mut iter, false);
+                    iter.extend(after.iter().copied());
+                    cur = iter;
+                    if cur == prev {
+                        break;
+                    }
+                }
+                if emit {
+                    let mut body_live = cur.clone();
+                    self.walk_closure_block(body, &mut body_live, true);
+                }
+                *live = cur;
+            }
+            HirExprKind::For { iter, body, .. } => {
+                let after = live.clone();
+                let mut cur = after.clone();
+                for _ in 0..3 {
+                    let prev = cur.clone();
+                    let mut il = cur.clone();
+                    self.walk_closure_block(body, &mut il, false);
+                    il.extend(after.iter().copied());
+                    cur = il;
+                    if cur == prev {
+                        break;
+                    }
+                }
+                if emit {
+                    let mut body_live = cur.clone();
+                    self.walk_closure_block(body, &mut body_live, true);
+                }
+                *live = cur;
+                self.walk_closure_expr(iter, live, emit);
+            }
+            HirExprKind::Tuple(es) | HirExprKind::Array(es) => {
+                for e in es.iter().rev() {
+                    self.walk_closure_expr(e, live, emit);
+                }
+            }
+            HirExprKind::MapLit(entries) => {
+                for (k, v) in entries.iter().rev() {
+                    self.walk_closure_expr(v, live, emit);
+                    self.walk_closure_expr(k, live, emit);
+                }
+            }
+            HirExprKind::ArrayRepeat { value, count, .. } => {
+                self.walk_closure_expr(count, live, emit);
+                self.walk_closure_expr(value, live, emit);
+            }
+            HirExprKind::StructLit { fields, rest, .. } => {
+                if let Some(r) = rest {
+                    self.walk_closure_expr(r, live, emit);
+                }
+                for (_, e, _) in fields.iter().rev() {
+                    self.walk_closure_expr(e, live, emit);
+                }
+            }
+            HirExprKind::EnumShorthand { args: Some(args), .. } => {
+                for a in args.iter().rev() {
+                    self.walk_closure_expr(&a.value, live, emit);
+                }
+            }
+            HirExprKind::Range { start, end, .. } => {
+                if let Some(e) = end {
+                    self.walk_closure_expr(e, live, emit);
+                }
+                if let Some(s) = start {
+                    self.walk_closure_expr(s, live, emit);
+                }
+            }
+            HirExprKind::Return(Some(e)) | HirExprKind::Break(Some(e)) => {
+                self.walk_closure_expr(e, live, emit);
+            }
+            HirExprKind::Assert { cond, message } => {
+                if let Some(m) = message {
+                    self.walk_closure_expr(m, live, emit);
+                }
+                self.walk_closure_expr(cond, live, emit);
+            }
+            HirExprKind::Literal(_)
+            | HirExprKind::Path { .. }
+            | HirExprKind::EnumShorthand { args: None, .. }
+            | HirExprKind::Return(None)
+            | HirExprKind::Break(None)
+            | HirExprKind::Continue
+            | HirExprKind::Error => {}
+        }
+    }
+
     fn collect_escaping_closure_caps(&self, expr: &HirExpr, out: &mut Vec<(LocalId, Span)>) {
         match &expr.kind {
             HirExprKind::Closure { params, body, .. } => {
@@ -5825,11 +6364,7 @@ impl<'a> Checker<'a> {
                 collect_expr_free_locals(body, &bound, &mut caps);
                 let mut mut_caps = Vec::new();
                 collect_expr_mut_free_locals(body, &bound, &mut mut_caps);
-                if let Some(&hit) = caps
-                    .iter()
-                    .find(|(lid, _)| !self.current_fn_params.contains(lid))
-                    .or_else(|| mut_caps.first())
-                {
+                if let Some(&hit) = mut_caps.first().or_else(|| caps.first()) {
                     out.push(hit);
                 }
             }

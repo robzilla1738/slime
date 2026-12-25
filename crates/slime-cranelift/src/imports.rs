@@ -87,6 +87,7 @@ runtime_api! {
     ColumnsRemove => columns_remove(ptr, I64, I32, ptr, I32) -> I32,
     ColumnsSwapRemove => columns_swap_remove(ptr, I64, I32, ptr, I32) -> I32,
     ColumnsRetainMut => columns_retain_mut(ptr, I64, I32, ptr, I32) -> I32,
+    ColumnsWithAt => columns_with_at(ptr, I64, I32, I32, I32, ptr, I32, ptr, I32) -> I32,
     ColumnsProject => columns_project(ptr, I64, ptr, I32, I32, ptr) -> I32,
     TableIntoColumns => table_into_columns(ptr, I64, ptr) -> I32,
     ColumnsIntoTable => columns_into_table(ptr, I64, I32, ptr) -> I32,

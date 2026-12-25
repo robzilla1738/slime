@@ -87,6 +87,7 @@ pub fn callees_of(func: &Function) -> (Vec<(FuncId, Span)>, Vec<Span>) {
             match stmt {
                 Statement::TableRetainMut { callback, span, .. }
                 | Statement::ColumnsRetainMut { callback, span, .. }
+                | Statement::ColumnsWithAt { callback, span, .. }
                 | Statement::TablePairMut { callback, span, .. }
                 | Statement::TableForEachPairMut { callback, span, .. } => {
                     direct.push((*callback, *span));

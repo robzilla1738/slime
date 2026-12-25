@@ -496,7 +496,9 @@ pub fn emit_module_with_sources(
     for f in &m.functions {
         for b in &f.blocks {
             for s in &b.stmts {
-                if let Statement::ColumnsRetainMut { callback, .. } = s {
+                if let Statement::ColumnsRetainMut { callback, .. }
+                | Statement::ColumnsWithAt { callback, .. } = s
+                {
                     retain_callbacks.insert(*callback);
                 }
                 collect_funcrefs_in_stmt(s, &mut addr_taken_fns);
@@ -760,7 +762,8 @@ fn module_uses_columns(m: &Module) -> bool {
                     | Statement::ColumnsPop { .. }
                     | Statement::ColumnsRemove { .. }
                     | Statement::ColumnsSwapRemove { .. }
-                    | Statement::ColumnsRetainMut { .. } => return true,
+                    | Statement::ColumnsRetainMut { .. }
+                    | Statement::ColumnsWithAt { .. } => return true,
                     _ => {}
                 }
             }
@@ -1001,7 +1004,8 @@ fn collect_used_columns_elem_types(
         | Statement::ColumnsPop { columns, .. }
         | Statement::ColumnsRemove { columns, .. }
         | Statement::ColumnsSwapRemove { columns, .. }
-        | Statement::ColumnsRetainMut { columns, .. } => push_place(columns),
+        | Statement::ColumnsRetainMut { columns, .. }
+        | Statement::ColumnsWithAt { columns, .. } => push_place(columns),
         Statement::Drop { place, .. } => {
             if let Ok((ty, _)) = slime_mir::place_type(m, f, place) {
                 collect_columns_elem_types_in_ty(m, &ty, out, &mut Vec::new());
@@ -2548,6 +2552,14 @@ fn collect_funcrefs_in_stmt(stmt: &Statement, out: &mut std::collections::HashSe
                 collect_funcrefs_in_operand(op, out);
             }
         }
+        Statement::ColumnsWithAt { index, callback, extra_args, .. } => {
+            out.insert(*callback);
+            collect_funcrefs_in_operand(index, out);
+            for op in extra_args {
+                collect_funcrefs_in_operand(op, out);
+            }
+        }
+        Statement::Swap { .. } => {}
         Statement::TablePairMut { callback, handle_a, handle_b, extra_args, .. } => {
             out.insert(*callback);
             collect_funcrefs_in_operand(handle_a, out);
@@ -4562,6 +4574,36 @@ impl<'a> FnEmitter<'a> {
                 );
                 *self.pending_retain_fns = pending;
                 res?;
+            }
+            Statement::ColumnsWithAt {
+                columns,
+                index,
+                mutable,
+                callback,
+                extra_args,
+                dst,
+                ..
+            } => {
+                columns::emit_columns_with_at(
+                    self,
+                    columns,
+                    index,
+                    *mutable,
+                    callback,
+                    extra_args,
+                    dst.as_ref(),
+                )?;
+            }
+            Statement::Swap { a, b, .. } => {
+                let (pa, ta) = self.emit_place_ptr(a)?;
+                let (pb, _) = self.emit_place_ptr(b)?;
+                let lty = llvm_type(self.m, &ta);
+                let va = self.next_tmp();
+                let vb = self.next_tmp();
+                let _ = writeln!(self.out, "  {va} = load {lty}, ptr {pa}");
+                let _ = writeln!(self.out, "  {vb} = load {lty}, ptr {pb}");
+                let _ = writeln!(self.out, "  store {lty} {vb}, ptr {pa}");
+                let _ = writeln!(self.out, "  store {lty} {va}, ptr {pb}");
             }
             Statement::TablePairMut {
                 table,
@@ -7523,6 +7565,16 @@ fn analyze_slow_loop_outline(
                     for op in extra_args {
                         collect_locals_in_operand(op, &mut read_outside);
                     }
+                }
+                Statement::ColumnsWithAt { index, extra_args, .. } => {
+                    collect_locals_in_operand(index, &mut read_outside);
+                    for op in extra_args {
+                        collect_locals_in_operand(op, &mut read_outside);
+                    }
+                }
+                Statement::Swap { a, b, .. } => {
+                    collect_locals_in_place(a, &mut read_outside);
+                    collect_locals_in_place(b, &mut read_outside);
                 }
                 Statement::Print { value: Some(op), .. } => {
                     collect_locals_in_operand(op, &mut read_outside);
