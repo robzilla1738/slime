@@ -237,7 +237,9 @@ run_step "toolchain: tools/check_env.sh --verify" ./tools/check_env.sh --verify
 
 if [ "$RUNTIME_ONLY" -eq 0 ]; then
   if [ -f Cargo.toml ]; then
-    run_step "rust workspace: cargo test --workspace --no-fail-fast" cargo test --workspace --no-fail-fast
+    # Separate wall-clock steal-sensitive timing budgets into tools/perf_gate.sh (release mode).
+    run_step "rust workspace: cargo test --workspace --no-fail-fast" \
+      env SLIME_ENFORCE_TIMING=0 cargo test --workspace --no-fail-fast
     run_step "rust workspace: cargo clippy --workspace --all-targets -- -D warnings" \
       cargo clippy --workspace --all-targets -- -D warnings
   fi
