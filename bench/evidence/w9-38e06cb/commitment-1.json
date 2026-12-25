@@ -1,0 +1,19 @@
+{
+  "schema": "w9-commitment-1",
+  "hidden_manifest_sha256": "a708105735cbe2e511927907703b9d1668912dc7cb510e69932797921a9ed68f",
+  "public_pin_sha256": "442fb1cd9df267eb3f0172a35253abaa72b088f44f74ffb047b01c0498e1f90a",
+  "contract_sha256": "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5",
+  "categories": [
+    "empty",
+    "malformed",
+    "non_ascii",
+    "valid",
+    "very_long"
+  ],
+  "cases": 6,
+  "selections": 14,
+  "platforms": [
+    "linux_x86_64_x11",
+    "offline_web"
+  ]
+}
