@@ -1,0 +1,31 @@
+[package]
+name = "slime-wasm"
+version = "0.4.0-dev.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+description = "In-browser Slime compiler, MIR inspector, VM runner, and Naga shader emitter targeting wasm32-unknown-unknown."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+slime-diagnostics = { path = "../slime-diagnostics" }
+slime-syntax = { path = "../slime-syntax" }
+slime-hir = { path = "../slime-hir" }
+slime-check = { path = "../slime-check" }
+slime-lower = { path = "../slime-lower" }
+slime-mir = { path = "../slime-mir" }
+slime-vm = { path = "../slime-vm" }
+slime-gpu = { path = "../slime-gpu" }
+slime-interop = { path = "../slime-interop" }
+slime-stdlib = { path = "../slime-stdlib" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

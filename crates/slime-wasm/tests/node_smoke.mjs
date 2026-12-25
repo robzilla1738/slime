@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { loadSlimeEngine } from "../../../site/engine.mjs";
+
+const wasmPath = resolve(
+  process.argv[2] ?? "crates/slime-wasm/target/wasm32-unknown-unknown/release/slime_wasm.wasm"
+);
+const wasmBytes = readFileSync(wasmPath);
+const engine = await loadSlimeEngine(wasmBytes);
+
+// 1. Check + Run basic program
+const hello = `
+pub fn main() -> i32 {
+    let mut sum = 0
+    for i in 1..=10 {
+        sum += i
+    }
+    sum
+}
+`;
+const chk = engine.check(hello);
+assert.equal(chk.ok, true, JSON.stringify(chk));
+assert.equal(chk.stats.errors, 0);
+
+const runRes = engine.run(hello, "main", 100_000);
+assert.equal(runRes.ok, true, JSON.stringify(runRes));
+assert.equal(runRes.value, "55");
+assert.equal(runRes.alloc_count, 0);
+assert.ok(runRes.steps > 0);
+
+// 2. Exclusivity violation E0404
+const badExcl = `
+fn swap_pair(mut a: i32, mut b: i32) {
+    let t = a
+    a = b
+    b = t
+}
+pub fn main() {
+    let mut x = 10
+    swap_pair(mut x, mut x)
+}
+`;
+const excl = engine.check(badExcl);
+assert.equal(excl.ok, false);
+assert.ok(
+  excl.diagnostics.some((d) => d.code === "E0404"),
+  `Expected E0404, got: ${JSON.stringify(excl.diagnostics)}`
+);
+
+// 3. Generics + Option/Result + table<T> retain_mut (exercises monomorphization without Instant::now panic!)
+const genericsAndTable = `
+@copy
+pub struct Particle {
+    pub x: f32,
+    pub life: f32,
+}
+
+pub fn pick<T>(flag: bool, a: T, b: T) -> T {
+    if flag { a } else { b }
+}
+
+pub fn main() -> i32 {
+    let mut t = table.<Particle>.with_capacity(4)
+    let _ = t.try_insert(Particle { x: 1.0, life: 1.0 })
+    let _ = t.try_insert(Particle { x: 2.0, life: 0.0 })
+    let _ = t.try_insert(Particle { x: 3.0, life: 2.0 })
+    t.retain_mut(|mut p| {
+        p.x += 10.0
+        p.life > 0.0
+    })
+    pick.<i32>(t.len() == 2, 42, -1)
+}
+`;
+const tblRun = engine.run(genericsAndTable, "main", 500_000);
+assert.equal(tblRun.ok, true, JSON.stringify(tblRun));
+assert.equal(tblRun.value, "42");
+
+// 4. Fuel budget trap
+const spin = `
+pub fn main() -> i32 {
+    let mut x = 0
+    while true { x = x.wrapping_add(1) }
+    x
+}
+`;
+const trapRes = engine.run(spin, "main", 250);
+assert.equal(trapRes.ok, false);
+assert.ok(trapRes.trap, `Expected trap, got ${JSON.stringify(trapRes)}`);
+
+// 5. MIR inspection
+const mirRes = engine.inspectMir(hello);
+assert.equal(mirRes.ok, true, JSON.stringify(mirRes));
+assert.ok(mirRes.mir.includes("fn main("));
+assert.ok(mirRes.stats.blocks >= 1);
+
+// 6. Naga-validated WGSL/MSL/HLSL shaders + pruned columns
+const arenaSrc = readFileSync(resolve("examples/02_particle_arena.slime"), "utf8");
+const sh = engine.emitShaders(arenaSrc);
+assert.equal(sh.ok, true, JSON.stringify(sh));
+assert.equal(sh.has_shaders, true);
+assert.ok(sh.wgsl.includes("@vertex") && sh.wgsl.includes("@fragment"));
+assert.ok(sh.msl.includes("vertex") || sh.msl.includes("fragment"));
+assert.ok(sh.hlsl.length > 0);
+assert.ok(Array.isArray(sh.pruned_columns));
+assert.ok(sh.spirv_bytes > 0);
+
+// 7. Unit tests in VM (including order_policy using Option/Result generics!)
+const orderSrc = readFileSync(resolve("packages/order_policy/src/lib.slime"), "utf8");
+const testsRes = engine.runTests(orderSrc, 500_000);
+assert.equal(testsRes.ok, true, JSON.stringify(testsRes));
+assert.equal(testsRes.passed, 3);
+assert.equal(testsRes.failed, 0);
+
+// 8. Embedded std library + virtual multi-file import
+const stdList = engine.listStd();
+assert.ok(stdList.some((m) => m.name === "math"));
+assert.ok(stdList.some((m) => m.name === "color"));
+const stdMath = engine.readStd("math");
+assert.equal(stdMath.ok, true);
+const usingStd = `
+use std.math.{lerp, clamp01}
+pub fn main() -> f32 { lerp(10.0, 20.0, clamp01(0.5)) }
+`;
+const stdRun = engine.run(usingStd, "main", 200_000);
+assert.equal(stdRun.ok, true, JSON.stringify(stdRun));
+assert.equal(stdRun.value, "15");
+
+const multiRun = engine.run(
+  `use helper.{triple}\npub fn main() -> i32 { triple(14) }`,
+  "main",
+  100_000,
+  { files: { "helper.slime": "pub fn triple(x: i32) -> i32 { x * 3 }" } }
+);
+assert.equal(multiRun.ok, true, JSON.stringify(multiRun));
+assert.equal(multiRun.value, "42");
+
+// 9. Canonical formatter + WASM byte analyzer (inspecting slime_wasm.wasm itself!)
+const fmt = engine.format("pub fn   f( x:i32 )->i32{x+1}");
+assert.equal(fmt.ok, true);
+assert.ok(fmt.formatted.includes("pub fn f(x: i32) -> i32"));
+
+const sizeInfo = engine.inspectWasm(wasmBytes);
+assert.equal(sizeInfo.ok, true, JSON.stringify(sizeInfo));
+assert.equal(sizeInfo.raw_bytes, wasmBytes.byteLength);
+assert.ok(sizeInfo.gzip_bytes > 0 && sizeInfo.gzip_bytes < sizeInfo.raw_bytes);
+assert.ok(sizeInfo.sections.length > 0);
+
+// 10. DSP array output returning real PCM samples for WebAudio playback
+const synthDsp = `
+@no_alloc
+pub fn render_tone() -> [f32; 64] {
+    let mut out: [f32; 64] = [0.0; 64]
+    for i in 0i32..64i32 {
+        let t = i.to_f32() / 64.0
+        out[i] = sin(t * 6.2831855) * 0.5
+    }
+    out
+}
+`;
+const dspRun = engine.run(synthDsp, "render_tone", 200_000);
+assert.equal(dspRun.ok, true, JSON.stringify(dspRun));
+assert.equal(dspRun.alloc_count, 0);
+assert.equal(dspRun.value_json.length, 64);
+assert.ok(Math.abs(dspRun.value_json[16] - 0.5) < 0.01);
+
+console.log(
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 10 engine checks passed.`
+);

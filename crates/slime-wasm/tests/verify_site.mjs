@@ -1,0 +1,257 @@
+// Zero-dependency headless Chrome (CDP) verification for site/ over local HTTP.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { extname, join, normalize, resolve } from "node:path";
+
+const siteDir = resolve(process.argv[2] ?? "site");
+const shotDir = process.argv[3] ? resolve(process.argv[3]) : null;
+if (shotDir) mkdirSync(shotDir, { recursive: true });
+
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".wgsl": "text/plain; charset=utf-8",
+};
+
+const httpServer = createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  const rel = urlPath === "/" ? "index.html" : urlPath.replace(/^\/+/, "");
+  const full = normalize(join(siteDir, rel));
+  if (!full.startsWith(siteDir)) {
+    res.writeHead(403).end("forbidden");
+    return;
+  }
+  try {
+    const st = statSync(full);
+    const target = st.isDirectory() ? join(full, "index.html") : full;
+    const body = readFileSync(target);
+    res.writeHead(200, { "content-type": MIME[extname(target)] || "application/octet-stream" });
+    res.end(body);
+  } catch {
+    res.writeHead(404).end("not found");
+  }
+});
+
+await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
+const port = httpServer.address().port;
+const baseUrl = `http://127.0.0.1:${port}/`;
+
+const chrome = spawn(CHROME, [
+  "--headless=new",
+  "--disable-gpu-sandbox",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-extensions",
+  "--enable-unsafe-webgpu",
+  "--remote-debugging-port=0",
+  "about:blank",
+], { stdio: ["ignore", "pipe", "pipe"] });
+
+const wsUrl = await new Promise((resolveUrl, reject) => {
+  let buf = "";
+  const timer = setTimeout(() => reject(new Error("Chrome debug URL timeout: " + buf)), 15000);
+  const onData = (chunk) => {
+    buf += chunk.toString();
+    const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+    if (m) {
+      clearTimeout(timer);
+      resolveUrl(m[1]);
+    }
+  };
+  chrome.stderr.on("data", onData);
+  chrome.stdout.on("data", onData);
+  chrome.on("exit", (code) => {
+    clearTimeout(timer);
+    reject(new Error(`Chrome exited early (${code}): ${buf}`));
+  });
+});
+
+let nextId = 1;
+const pending = new Map();
+const consoleErrors = [];
+const pageErrors = [];
+const failedRequests = [];
+
+function createCdp(url) {
+  const ws = new WebSocket(url);
+  ws.addEventListener("message", (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve: res, reject: rej } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) rej(new Error(JSON.stringify(msg.error)));
+      else res(msg.result);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      pageErrors.push(msg.params.exceptionDetails?.text || JSON.stringify(msg.params));
+    } else if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
+      consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? "").join(" "));
+    } else if (msg.method === "Network.responseReceived" && msg.params.response.status >= 400) {
+      failedRequests.push(`${msg.params.response.status} ${msg.params.response.url}`);
+    }
+  });
+  return new Promise((r, j) => {
+    ws.addEventListener("open", () => r({
+      send(method, params = {}) {
+        const id = nextId++;
+        ws.send(JSON.stringify({ id, method, params }));
+        return new Promise((res, rej) => pending.set(id, { resolve: res, reject: rej }));
+      },
+      close() { ws.close(); },
+    }));
+    ws.addEventListener("error", j);
+  });
+}
+
+async function evalJs(cdp, expression) {
+  const res = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+  if (res.exceptionDetails) {
+    throw new Error(`Eval error: ${res.exceptionDetails.text} :: ${res.exceptionDetails.exception?.description || ""}`);
+  }
+  return res.result?.value;
+}
+
+async function waitFor(cdp, predicateExpr, timeoutMs = 15000, label = predicateExpr) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await evalJs(cdp, predicateExpr)) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+async function saveShot(cdp, filename) {
+  if (!shotDir) return;
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(shotDir, filename), Buffer.from(data, "base64"));
+}
+
+const targetRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/new?about:blank"), { method: "PUT" });
+const target = await targetRes.json();
+const cdp = await createCdp(target.webSocketDebuggerUrl);
+
+try {
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Network.enable");
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+  await cdp.send("Page.navigate", { url: baseUrl });
+
+  // Wait for engine load and initial execution
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 15000, "initial OK check");
+  const initVal = await evalJs(cdp, `document.querySelector(".value-display")?.textContent`);
+  assert.equal(initVal, "42", `Expected 42 output, got ${initVal}`);
+
+  // Toolbar uniform height check
+  const heights = await evalJs(cdp, `
+    [...document.querySelectorAll(".topbar .btn, .topbar .select-wrap")]
+      .map(el => Math.round(el.getBoundingClientRect().height))
+  `);
+  assert.ok(heights.every((h) => h === heights[0]), `Toolbar heights mismatch: ${JSON.stringify(heights)}`);
+  await saveShot(cdp, "01-desktop-dark-output.png");
+
+  // Trigger E0404 live and switch to light mode screenshot
+  await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.includes("E0404")`, 5000, "E0404 status");
+  const hasGutterErr = await evalJs(cdp, `!!document.querySelector(".gutter-line.has-error")`);
+  assert.equal(hasGutterErr, true, "Expected gutter error highlight");
+  await evalJs(cdp, `document.getElementById("btn-theme").click()`);
+  await saveShot(cdp, "02-desktop-light-e0404.png");
+  await evalJs(cdp, `document.getElementById("btn-theme").click()`);
+  await evalJs(cdp, `document.getElementById("btn-excl-toggle").click()`);
+  await waitFor(cdp, `document.getElementById("status-pill")?.textContent?.startsWith("OK")`, 5000, "E0404 fixed");
+
+  // Check GPU Shader example (WGSL, MSL, HLSL + pruned columns)
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "gpu";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("panel-shaders")?.textContent?.includes("@vertex")`, 10000, "WGSL vertex stage");
+  const prunedText = await evalJs(cdp, `document.getElementById("panel-shaders").textContent`);
+  assert.ok(prunedText.includes("Pruned:"), "Expected pruned column report");
+  await evalJs(cdp, `document.querySelector('[data-lang="msl"]').click()`);
+  assert.ok(await evalJs(cdp, `document.querySelector("#panel-shaders .code-block").textContent.length > 20`));
+  await evalJs(cdp, `document.querySelector('[data-lang="hlsl"]').click()`);
+  assert.ok(await evalJs(cdp, `document.querySelector("#panel-shaders .code-block").textContent.length > 20`));
+  await evalJs(cdp, `document.querySelector('[data-lang="wgsl"]').click()`);
+  await new Promise((r) => setTimeout(r, 300));
+  await saveShot(cdp, "03-desktop-dark-shaders.png");
+
+  // Check MIR tab
+  await evalJs(cdp, `document.querySelector('[data-tab="mir"]').click()`);
+  await waitFor(cdp, `document.querySelector("#panel-mir .code-block")?.textContent?.includes("fn main(")`, 5000, "MIR dump");
+
+  // Check Order Policy unit tests tab
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "order_policy";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `document.getElementById("panel-tests")?.textContent?.includes("3 passed, 0 failed")`, 10000, "order_policy tests");
+
+  // Check Synth DSP waveform visualization
+  await evalJs(cdp, `{
+    const s = document.getElementById("example-select");
+    s.value = "synth";
+    s.dispatchEvent(new Event("change"));
+  }`);
+  await waitFor(cdp, `!!document.getElementById("output-viz")`, 10000, "synth waveform canvas");
+  await saveShot(cdp, "04-desktop-dark-synth.png");
+
+  // Check Byte Ledger (slime-interop live WASM inspection!)
+  await evalJs(cdp, `document.querySelector('[data-tab="ledger"]').click()`);
+  await waitFor(cdp, `document.getElementById("ledger-detail")?.textContent?.includes("766 B raw")`, 10000, "order_policy 766 B ledger");
+  await saveShot(cdp, "05-desktop-dark-ledger.png");
+
+  // Check Live Demos tab (physics, asteroids, synth, order_policy, lens, apex_vela, studio)
+  await evalJs(cdp, `document.querySelector('[data-tab="demos"]').click()`);
+  for (const label of ["Physics Lab", "Asteroids", "Synth Clipper", "Order Policy"]) {
+    await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "${label}").click()`);
+    await waitFor(cdp, `document.querySelector("#panel-demos .status-pill")?.textContent?.includes("instantiated")`, 10000, `${label} instantiated`);
+  }
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Asteroids").click()`);
+  await waitFor(cdp, `document.querySelector("#panel-demos .demo-metrics")?.textContent?.includes("Lives 3")`, 5000, "Asteroids running");
+  await saveShot(cdp, "06-desktop-dark-demos-asteroids.png");
+
+  // Check embedded Lens iframe loads HTTP 200
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Lens").click()`);
+  await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.body?.textContent?.includes("Explore a log file")`, 10000, "Lens iframe");
+
+  // Check embedded Apex Vela iframe loads HTTP 200
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Apex Vela").click()`);
+  await waitFor(cdp, `document.querySelector("#panel-demos iframe")?.contentDocument?.title === "Apex Vela"`, 10000, "Apex Vela iframe");
+
+  // Check Studio Cartridge reserved slot
+  await evalJs(cdp, `[...document.querySelectorAll("#panel-demos .chip")].find(b => b.textContent === "Studio Cartridge").click()`);
+  assert.ok(await evalJs(cdp, `document.getElementById("panel-demos").textContent.includes("reserved slot")`));
+
+  // Mobile overflow checks: 390px and 320px
+  await evalJs(cdp, `document.querySelector('[data-tab="output"]').click()`);
+  for (const width of [390, 320]) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 2, mobile: true });
+    await new Promise((r) => setTimeout(r, 150));
+    const overflow = await evalJs(cdp, `document.documentElement.scrollWidth - window.innerWidth`);
+    assert.ok(overflow <= 1, `Horizontal overflow at ${width}px: ${overflow}px`);
+    if (width === 390) await saveShot(cdp, "07-mobile-390-dark.png");
+  }
+
+  assert.deepEqual(failedRequests, [], `Failed HTTP requests: ${JSON.stringify(failedRequests)}`);
+  assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);
+  assert.deepEqual(consoleErrors, [], `Console errors: ${JSON.stringify(consoleErrors)}`);
+  console.log("PASS headless Chrome verification: 0 console errors, 0 page errors, 0 HTTP errors, all tabs + E0404 + shaders + ledger + live demos + mobile widths verified.");
+} catch (err) {
+  console.error(err);
+  process.exitCode = 1;
+} finally {
+  cdp.close();
+  chrome.kill();
+  httpServer.close();
+}

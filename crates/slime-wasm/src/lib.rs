@@ -1,0 +1,124 @@
+//! In-browser Slime compiler, MIR inspector, deterministic VM, and Naga shader engine.
+//!
+//! All compiler, VM, shader, JSON, and virtual filesystem logic runs under
+//! `#[forbid(unsafe_code)]`. Only the tiny `wasm32` C-ABI buffer shim in `ffi.rs`
+//! crosses raw pointers, keeping the module free of `wasm-bindgen` glue.
+
+#[forbid(unsafe_code)]
+pub mod engine;
+#[cfg(target_arch = "wasm32")]
+mod ffi;
+#[forbid(unsafe_code)]
+mod json;
+#[forbid(unsafe_code)]
+mod mir_format;
+#[forbid(unsafe_code)]
+mod vfs;
+
+pub use engine::{
+    check_json, emit_shaders_json, format_json, inspect_mir_json, inspect_wasm_bytes_json,
+    list_std_json, read_std_json, run_json, run_tests_json,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(source: &str) -> String {
+        let mut s = String::from("{\"source\":\"");
+        for ch in source.chars() {
+            match ch {
+                '"' => s.push_str("\\\""),
+                '\\' => s.push_str("\\\\"),
+                '\n' => s.push_str("\\n"),
+                '\r' => s.push_str("\\r"),
+                '\t' => s.push_str("\\t"),
+                c => s.push(c),
+            }
+        }
+        s.push_str("\"}");
+        s
+    }
+
+    #[test]
+    fn checks_and_runs_basic_module() {
+        let src = "pub fn add_scaled(a: i32, b: i32) -> i32 { a * 2 + b }\npub fn main() -> i32 { add_scaled(20, 2) }\n";
+        let (ok, checked) = check_json(&req(src));
+        assert!(ok, "expected ok check, got {checked}");
+        assert!(checked.contains("\"gpu_entries\":0"));
+
+        let (ok, ran) = run_json(&req(src));
+        assert!(ok, "expected ok run, got {ran}");
+        assert!(ran.contains("\"value\":\"42\""), "got {ran}");
+        assert!(ran.contains("\"alloc_count\":0"), "got {ran}");
+    }
+
+    #[test]
+    fn catches_e0404_exclusivity_violation() {
+        let src = "fn bump(mut a: i32, mut b: i32) { a += 1; b += 1 }\npub fn main() { let mut x = 1\nbump(mut x, mut x) }\n";
+        let (ok, res) = check_json(&req(src));
+        assert!(!ok, "expected E0404 failure, got {res}");
+        assert!(res.contains("\"code\":\"E0404\""), "expected E0404 in {res}");
+    }
+
+    #[test]
+    fn inspects_mir_and_runs_unit_tests() {
+        let src = r#"
+pub fn double(x: i32) -> i32 { x + x }
+test "doubles cleanly" {
+    assert double(21) == 42
+}
+"#;
+        let (ok, mir) = inspect_mir_json(&req(src));
+        assert!(ok, "mir failed: {mir}");
+        assert!(mir.contains("fn double("), "got {mir}");
+
+        let (ok, tests) = run_tests_json(&req(src));
+        assert!(ok, "tests failed: {tests}");
+        assert!(tests.contains("\"passed\":1,\"failed\":0"), "got {tests}");
+    }
+
+    #[test]
+    fn emits_naga_validated_shaders_and_pruned_columns() {
+        let src = include_str!("../../../examples/02_particle_arena.slime");
+        let (ok, res) = emit_shaders_json(&req(src));
+        assert!(ok, "shader emit failed: {res}");
+        assert!(res.contains("\"has_shaders\":true"), "got {res}");
+        assert!(res.contains("@vertex"), "missing WGSL vertex stage in {res}");
+        assert!(res.contains("@fragment"), "missing WGSL fragment stage in {res}");
+        assert!(res.contains("vertex_main") || res.contains("particle_vert"), "got {res}");
+        assert!(res.contains("\"msl\":"), "missing MSL in {res}");
+        assert!(res.contains("\"hlsl\":"), "missing HLSL in {res}");
+        assert!(res.contains("\"pruned_columns\":"), "missing pruned_columns in {res}");
+    }
+
+    #[test]
+    fn resolves_embedded_std_and_virtual_files() {
+        let list = list_std_json();
+        assert!(list.contains("\"name\":\"math\""), "got {list}");
+        let (ok, math_mod) = read_std_json("math");
+        assert!(ok && math_mod.contains("pub fn lerp"), "got {math_mod}");
+
+        let using_std = "use std.math.{lerp, clamp01}\npub fn main() -> f32 { lerp(10.0, 20.0, clamp01(0.5)) }\n";
+        let (ok, ran) = run_json(&req(using_std));
+        assert!(ok, "std.math run failed: {ran}");
+        assert!(ran.contains("\"value\":\"15\""), "got {ran}");
+
+        let multi = r#"{"source":"use helper.{triple}\npub fn main() -> i32 { triple(14) }","files":{"helper.slime":"pub fn triple(x: i32) -> i32 { x * 3 }"}}"#;
+        let (ok, ran_multi) = run_json(multi);
+        assert!(ok, "multi-file run failed: {ran_multi}");
+        assert!(ran_multi.contains("\"value\":\"42\""), "got {ran_multi}");
+    }
+
+    #[test]
+    fn formats_source_and_inspects_real_wasm_header() {
+        let (ok, fmt) = format_json(&req("pub fn   f( x:i32 )->i32{x+1}"));
+        assert!(ok, "format failed: {fmt}");
+        assert!(fmt.contains("pub fn f(x: i32) -> i32"), "got {fmt}");
+
+        let minimal_wasm = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let (ok, info) = inspect_wasm_bytes_json(&minimal_wasm);
+        assert!(ok, "wasm inspect failed: {info}");
+        assert!(info.contains("\"raw_bytes\":8"), "got {info}");
+    }
+}
