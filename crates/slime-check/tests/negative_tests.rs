@@ -373,3 +373,32 @@ fn generic_ord_requires_a_total_order_at_the_call_site() {
     let valid = format!("{less}\nfn cmp<T: Ord>(a: T, b: T) -> bool {{ less(a, b) }}\nfn run() -> bool {{ cmp(1i64, 2i64) }}");
     assert!(check_src(&valid).is_empty());
 }
+
+#[test]
+fn nested_patterns_must_match_constructor_identity_and_payload() {
+    for (ty, pattern, error) in [
+        ("Option<u32>", "Err(3u32)", "constructor does not belong"),
+        ("Option<u32>", "Some(x, 3u32)", "expected 1 pattern field"),
+        ("Option<Result<u32,u32>>", "Some(None)", "constructor does not belong"),
+        ("Option<u32>", ".Some", "payload shape"),
+        ("Option<(bool, bool)>", "Some((true, _, false))", "expected 2 pattern field"),
+        ("Option<E>", "Some(.A(x, _))", "expected 1 pattern field"),
+        ("Option<E>", "Some(.A { n })", "payload shape"),
+        ("Option<E>", "Some(.B { n, n })", "duplicate pattern field"),
+    ] {
+        let src = format!("enum E {{ A(u32), B {{ n: u32 }} }}\nfn f(o: {ty}) -> bool {{ if let {pattern} = o {{ true }} else {{ false }} }}");
+        assert_rejected_with(&src, "E0320", error);
+    }
+}
+
+#[test]
+fn whole_value_bindings_require_one_owner_and_a_match() {
+    assert_rejected_with(
+        "fn f(o: Option<u32>) { let outer @ Some(x) = o }",
+        "E0320", "refutable binding",
+    );
+    assert_rejected_with(
+        "struct Owned { n: u32 }\nfn f(o: Option<Owned>) { if let outer @ Some(x) = o {} }",
+        "E0320", "cannot move a non-Copy field",
+    );
+}

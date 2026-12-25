@@ -1107,6 +1107,13 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.bind_pattern(pattern, &final_ty);
+                if else_branch.is_none()
+                    && !matches!(pattern.kind, HirPatternKind::Binding { subpattern: None, .. } | HirPatternKind::Wildcard)
+                    && !crate::exhaust::is_irrefutable(self.hir, &self.tctx.zonk(&final_ty, true),
+                        pattern, self.pointer_width, &|t| self.lower_hir_type(t))
+                {
+                    self.invalid_pattern(pattern.span, "refutable binding requires if let, let else or match");
+                }
                 if matches!(self.tctx.resolve(&final_ty), Ty::Slice(_))
                     && !matches!(&init.kind, HirExprKind::MethodCall { method, .. } if method=="as_mut_slice") {
                     collect_pat_locals(pattern, &mut self.shared_slices);
@@ -3512,6 +3519,70 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn invalid_pattern(&mut self, span: Span, message: impl Into<String>) {
+        self.diagnostics.push(Diagnostic::error(message.into())
+            .with_code("E0320").with_primary(span, "invalid pattern for this value"));
+    }
+
+    fn bind_positional<'t>(&mut self, span: Span, patterns: &[HirPattern], types: impl ExactSizeIterator<Item = &'t Ty>) {
+        if patterns.len() != types.len() {
+            self.invalid_pattern(span, format!("expected {} pattern field(s), found {}", types.len(), patterns.len()));
+            return;
+        }
+        for (pattern, ty) in patterns.iter().zip(types) {
+            self.bind_pattern(pattern, ty);
+        }
+    }
+
+    fn bind_constructor(&mut self, pat: &HirPattern, ty: &Ty) {
+        use crate::exhaust::{constructor_fields, Form};
+        use HirEnumPatPayload as Payload;
+        use HirPatternKind as Pat;
+
+        if matches!(ty, Ty::Error | Ty::Never) {
+            return;
+        }
+        let Some((form, types)) = constructor_fields(self.hir, ty, &pat.kind, self.pointer_width, &|t| self.lower_hir_type(t)) else {
+            if let Pat::Path(res, _) | Pat::TupleStruct { res, .. } | Pat::Struct { res, .. } = &pat.kind {
+                if let (Resolution::Variant(found, _) | Resolution::Def(found), Ty::Named(expected, _)) = (res, ty) {
+                    if found != expected {
+                        self.type_mismatch(pat.span, ty, &Ty::Named(*found, Vec::new()));
+                        return;
+                    }
+                }
+            }
+            self.invalid_pattern(pat.span, format!("constructor does not belong to `{}`", ty.display(self.hir)));
+            return;
+        };
+        match &pat.kind {
+            Pat::Path(..) | Pat::EnumShorthand { payload: Payload::Unit, .. } if form == Form::Unit => {}
+            Pat::TupleStruct { fields, .. } | Pat::EnumShorthand { payload: Payload::Tuple(fields), .. }
+                if form == Form::Tuple => {
+                self.bind_positional(pat.span, fields, types.iter().map(|(_, ty)| ty));
+            }
+            Pat::Struct { fields, .. } | Pat::EnumShorthand { payload: Payload::Struct { fields, .. }, .. }
+                if form == Form::Record => {
+                let mut seen = HashSet::new();
+                for field in fields {
+                    let Some((_, ty)) = types.iter().find(|(name, _)| *name == Some(&field.name)) else {
+                        self.invalid_pattern(field.span, format!("unknown pattern field `{}`", field.name));
+                        continue;
+                    };
+                    if !seen.insert(&field.name) {
+                        self.invalid_pattern(field.span, format!("duplicate pattern field `{}`", field.name));
+                    }
+                    if let Some(local) = field.shorthand_local {
+                        self.local_types.insert(local, ty.clone());
+                    }
+                    if let Some(inner) = &field.pattern {
+                        self.bind_pattern(inner, ty);
+                    }
+                }
+            }
+            _ => self.invalid_pattern(pat.span, "pattern does not match the declared payload shape"),
+        }
+    }
+
     fn bind_pattern(&mut self, pat: &HirPattern, ty: &Ty) {
         let resolved = self.tctx.resolve(ty);
         match &pat.kind {
@@ -3522,14 +3593,23 @@ impl<'a> Checker<'a> {
                 self.local_types.insert(*local, resolved.clone());
                 if let Some(sub) = subpattern {
                     self.bind_pattern(sub, &resolved);
+                    // The outer binding owns the whole value. A second move
+                    // of one of its fields would give two owners of that field.
+                    let mut inner = HashSet::new();
+                    collect_pat_locals(sub, &mut inner);
+                    if inner.iter().filter_map(|id| self.local_types.get(id))
+                        .any(|ty| !self.copy_proven(&self.tctx.zonk(ty, true))) {
+                        self.invalid_pattern(sub.span, "cannot move a non-Copy field out of an @ binding");
+                    }
                 }
             }
             HirPatternKind::Tuple(elems) => {
                 if let Ty::Tuple(ts) = resolved {
-                    for (p, t) in elems.iter().zip(ts.iter()) {
-                        self.bind_pattern(p, t);
+                    self.bind_positional(pat.span, elems, ts.iter());
+                } else if !elems.is_empty() || resolved != Ty::Unit {
+                    if resolved != Ty::Error {
+                        self.invalid_pattern(pat.span, "expected a tuple");
                     }
-                } else {
                     for p in elems {
                         self.bind_pattern(p, &Ty::Error);
                     }
@@ -3542,148 +3622,6 @@ impl<'a> Checker<'a> {
                 };
                 for p in elems {
                     self.bind_pattern(p, &elem_ty);
-                }
-            }
-            HirPatternKind::TupleStruct { res, fields, .. } => match (res, &resolved) {
-                (Resolution::Builtin(BuiltinSym::Some), Ty::Option(t)) => {
-                    if let Some(p) = fields.first() {
-                        self.bind_pattern(p, t);
-                    }
-                }
-                (Resolution::Builtin(BuiltinSym::Ok), Ty::Result(t, _)) => {
-                    if let Some(p) = fields.first() {
-                        self.bind_pattern(p, t);
-                    }
-                }
-                (Resolution::Builtin(BuiltinSym::Err), Ty::Result(_, e)) => {
-                    if let Some(p) = fields.first() {
-                        self.bind_pattern(p, e);
-                    }
-                }
-                (Resolution::Variant(enum_id, vidx), _) => {
-                    if let Ty::Named(exp_id, _) = resolved {
-                        if *enum_id != exp_id {
-                            self.type_mismatch(
-                                pat.span,
-                                &Ty::Named(exp_id, Vec::new()),
-                                &Ty::Named(*enum_id, Vec::new()),
-                            );
-                        }
-                    }
-                    if let Some(e) = self.hir.enums.get(enum_id) {
-                        if let Some(v) = e.variants.get(*vidx) {
-                            if let HirVariantKind::Tuple(ts) = &v.kind {
-                                for (p, t) in fields.iter().zip(ts.iter()) {
-                                    self.bind_pattern(p, &self.lower_hir_type(t));
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    for p in fields {
-                        self.bind_pattern(p, &Ty::Error);
-                    }
-                }
-            },
-            HirPatternKind::EnumShorthand { name, payload } => match resolved {
-                Ty::Option(inner) => {
-                    if name == "Some" {
-                        if let HirEnumPatPayload::Tuple(ps) = payload {
-                            if let Some(p) = ps.first() {
-                                self.bind_pattern(p, &inner);
-                            }
-                        }
-                    }
-                }
-                Ty::Result(ok, err) => {
-                    let target = if name == "Ok" {
-                        Some(&ok)
-                    } else if name == "Err" {
-                        Some(&err)
-                    } else {
-                        None
-                    };
-                    if let (Some(ty), HirEnumPatPayload::Tuple(ps)) = (target, payload) {
-                        if let Some(p) = ps.first() {
-                            self.bind_pattern(p, ty);
-                        }
-                    }
-                }
-                Ty::Named(enum_id, _) => {
-                    if let Some(edef) = self.hir.enums.get(&enum_id).cloned() {
-                        if let Some(v) = edef.variants.iter().find(|v| v.name == *name) {
-                            match (&v.kind, payload) {
-                                (HirVariantKind::Tuple(ts), HirEnumPatPayload::Tuple(ps)) => {
-                                    for (p, t) in ps.iter().zip(ts.iter()) {
-                                        self.bind_pattern(p, &self.lower_hir_type(t));
-                                    }
-                                }
-                                (HirVariantKind::Struct(fs), HirEnumPatPayload::Struct { fields, .. }) => {
-                                    for f in fields {
-                                        let fty = fs
-                                            .iter()
-                                            .find(|df| df.name == f.name)
-                                            .map(|df| self.lower_hir_type(&df.ty))
-                                            .unwrap_or(Ty::Error);
-                                        if let Some(lid) = f.shorthand_local {
-                                            self.local_types.insert(lid, fty.clone());
-                                        }
-                                        if let Some(ref sub) = f.pattern {
-                                            self.bind_pattern(sub, &fty);
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            HirPatternKind::Struct { res, fields, .. } => {
-                if let (Resolution::Variant(enum_id, _) | Resolution::Def(enum_id), Ty::Named(exp_id, _)) =
-                    (res, &resolved)
-                {
-                    if enum_id != exp_id {
-                        self.type_mismatch(
-                            pat.span,
-                            &Ty::Named(*exp_id, Vec::new()),
-                            &Ty::Named(*enum_id, Vec::new()),
-                        );
-                    }
-                }
-                let decl_fields = match res {
-                    Resolution::Def(def_id) => self
-                        .hir
-                        .structs
-                        .get(def_id)
-                        .map(|s| s.fields.clone())
-                        .unwrap_or_default(),
-                    Resolution::Variant(eid, vidx) => self
-                        .hir
-                        .enums
-                        .get(eid)
-                        .and_then(|e| e.variants.get(*vidx))
-                        .and_then(|v| match &v.kind {
-                            HirVariantKind::Struct(fs) => Some(fs.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                for f in fields {
-                    let fty = decl_fields
-                        .iter()
-                        .find(|df| df.name == f.name)
-                        .map(|df| self.lower_hir_type(&df.ty))
-                        .unwrap_or(Ty::Error);
-                    if let Some(lid) = f.shorthand_local {
-                        self.local_types.insert(lid, fty.clone());
-                    }
-                    if let Some(ref sub) = f.pattern {
-                        self.bind_pattern(sub, &fty);
-                    }
                 }
             }
             HirPatternKind::Or(alts) => {
@@ -3701,16 +3639,9 @@ impl<'a> Checker<'a> {
                 }
                 self.expr_types.insert(pat.id, ty);
             }
-            HirPatternKind::Path(res, _) => {
-                if let (Resolution::Variant(enum_id, _), Ty::Named(exp_id, _)) = (res, &resolved) {
-                    if enum_id != exp_id {
-                        self.type_mismatch(
-                            pat.span,
-                            &Ty::Named(*exp_id, Vec::new()),
-                            &Ty::Named(*enum_id, Vec::new()),
-                        );
-                    }
-                }
+            HirPatternKind::Path(..) | HirPatternKind::TupleStruct { .. }
+            | HirPatternKind::Struct { .. } | HirPatternKind::EnumShorthand { .. } => {
+                self.bind_constructor(pat, &resolved);
             }
             HirPatternKind::Literal { lit: lit @ Literal::Int { suffix, .. }, negated } => {
                 let pattern_ty = suffix.as_deref().and_then(IntTy::from_suffix)
@@ -4462,10 +4393,13 @@ fn eval_const_i64(expr: &HirExpr) -> Option<i64> {
 
 fn collect_pat_locals(pat: &HirPattern, out: &mut HashSet<LocalId>) {
     match &pat.kind {
-        HirPatternKind::Binding { local, .. } => {
+        HirPatternKind::Binding { local, subpattern, .. } => {
             out.insert(*local);
+            if let Some(inner) = subpattern {
+                collect_pat_locals(inner, out);
+            }
         }
-        HirPatternKind::Tuple(ps) | HirPatternKind::TupleStruct { fields: ps, .. } => {
+        HirPatternKind::Slice(ps) | HirPatternKind::Or(ps) | HirPatternKind::Tuple(ps) | HirPatternKind::TupleStruct { fields: ps, .. } => {
             for p in ps {
                 collect_pat_locals(p, out);
             }

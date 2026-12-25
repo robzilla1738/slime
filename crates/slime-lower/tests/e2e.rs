@@ -783,3 +783,35 @@ int main(int argc, char **argv) { printf("%d\n", classify(atoi(argv[1]))); }
         assert_eq!(run_node_wasm(&wasm.path, "classify", &[input.into()]), (0, expected));
     }
 }
+
+#[test]
+fn conditional_binding_keeps_whole_value_and_nested_payload() {
+    let src = r#"
+fn choose(n: u32) -> Option<u32> {
+    if n == 0u32 { return None }
+    Some(n)
+}
+
+@export("nested")
+pub fn nested(n: u32) -> u32 {
+    if let outer @ Some(x) = choose(n) {
+        match outer { Some(y) if y == x => x + 1u32, _ => 99u32 }
+    } else { 0u32 }
+}
+"#;
+    let mut mir = compile_to_mir("nested", src).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let mut vm = Vm::new(&mir);
+    let mut web = compile_to_mir_for_target("nested", src, BuildProfile::Release, PointerWidth::W32).expect("web");
+    verify_all(&mut web).expect("verify web");
+    let opts = CodegenOptions {
+        target: Target::Wasm32, opt_level: OptLevel::Oz,
+        wasm_exports: vec!["nested".into()], ..Default::default()
+    };
+    let emitted = emit_module(&web, &opts).expect("web IR");
+    let wasm = compile_wasm(&emitted.llvm_ir, &temp_dir("nested_binding").join("nested.wasm"), &opts).expect("wasm");
+    for (input, expected) in [(0, 0), (3, 4)] {
+        assert_eq!(vm.call_by_name("nested", vec![Value::U32(input)]), Ok(Value::U32(expected)));
+        assert_eq!(run_node_wasm(&wasm.path, "nested", &[input.into()]), (0, expected as i32));
+    }
+}

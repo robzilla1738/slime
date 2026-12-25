@@ -990,7 +990,7 @@ impl<'a> MirLowerCtx<'a> {
                     return;
                 }
                 match &pattern.kind {
-                    HirPatternKind::Binding { local, name, .. } => {
+                    HirPatternKind::Binding { local, name, subpattern, .. } => {
                         let ml = bc.func.add_local(name.clone(), init_ty, *is_mut, span);
                         bc.locals.insert(*local, ml);
                         bc.emit(Statement::Assign {
@@ -998,6 +998,10 @@ impl<'a> MirLowerCtx<'a> {
                             rvalue: Rvalue::Use(init_op),
                             span,
                         });
+                        if let Some(inner) = subpattern {
+                            let ty = bc.func.locals[ml.index()].ty.clone();
+                            self.bind_pattern_mir(bc, Place::local(ml), &ty, inner, span);
+                        }
                     }
                     HirPatternKind::Wildcard => {}
                     HirPatternKind::Tuple(_) | HirPatternKind::Struct { .. } | HirPatternKind::Slice(_) => {
@@ -2202,7 +2206,7 @@ impl<'a> MirLowerCtx<'a> {
         span: MirSpan,
     ) {
         match &pat.kind {
-            HirPatternKind::Binding { local, name, is_mut, .. } => {
+            HirPatternKind::Binding { local, name, is_mut, subpattern } => {
                 let ml = bc.func.add_local(name.clone(), ty.clone(), *is_mut, span);
                 bc.locals.insert(*local, ml);
                 bc.emit(Statement::Assign {
@@ -2210,6 +2214,9 @@ impl<'a> MirLowerCtx<'a> {
                     rvalue: Rvalue::Use(self.read_place_op(&bc.func, place)),
                     span,
                 });
+                if let Some(inner) = subpattern {
+                    self.bind_pattern_mir(bc, Place::local(ml), ty, inner, span);
+                }
             }
             HirPatternKind::Or(alts) => self.bind_alternatives(bc, place, ty, pat, alts, span),
             HirPatternKind::Slice(items) => {

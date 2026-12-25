@@ -28,10 +28,20 @@ enum Tag {
     Other,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Form {
+    Unit,
+    Tuple,
+    Record,
+}
+
+type Fields<'a> = Vec<(Option<&'a str>, Ty)>;
+
 struct Case<'a> {
+    form: Form,
     tag: Tag,
     label: &'a str,
-    fields: Vec<(Option<&'a str>, Ty)>,
+    fields: Fields<'a>,
 }
 
 impl<'a> Case<'a> {
@@ -39,6 +49,7 @@ impl<'a> Case<'a> {
         Self {
             tag,
             label,
+            form: Form::Unit,
             fields: vec![],
         }
     }
@@ -47,6 +58,7 @@ impl<'a> Case<'a> {
         Self {
             tag,
             label,
+            form: Form::Tuple,
             fields: types.into_iter().map(|t| (None, t)).collect(),
         }
     }
@@ -60,6 +72,7 @@ impl<'a> Case<'a> {
         Self {
             tag,
             label,
+            form: Form::Record,
             fields: fields
                 .iter()
                 .map(|f| (Some(f.name.as_str()), lower(&f.ty)))
@@ -84,6 +97,18 @@ impl<'a> Case<'a> {
         }
     }
 
+    fn matches_constructor(&self, pattern: &Pat) -> bool {
+        match pattern {
+            Pat::Path(res, _) | Pat::TupleStruct { res, .. } | Pat::Struct { res, .. } => {
+                self.resolves(res)
+            }
+            Pat::EnumShorthand { name, .. } => {
+                matches!(self.tag, Tag::Variant(..) | Tag::Builtin(_)) && name == self.label
+            }
+            _ => false,
+        }
+    }
+
     fn named_fields<'p>(&self, fields: &'p [HirStructPatField]) -> Row<'p> {
         self.fields
             .iter()
@@ -97,10 +122,36 @@ impl<'a> Case<'a> {
     }
 }
 
-struct Matrix<'a> {
+struct Matrix<'a, 'f> {
     hir: &'a HirModule,
-    lower: &'a dyn Fn(&HirType) -> Ty,
+    lower: &'f dyn Fn(&HirType) -> Ty,
     width: PointerWidth,
+}
+
+/// Binding and coverage must agree on the constructor's identity and substituted field types.
+pub(crate) fn constructor_fields<'a>(
+    hir: &'a HirModule,
+    ty: &Ty,
+    pattern: &Pat,
+    width: PointerWidth,
+    lower: &dyn Fn(&HirType) -> Ty,
+) -> Option<(Form, Fields<'a>)> {
+    let matrix = Matrix { hir, lower, width };
+    let case = matrix.cases(ty, &[]).into_iter()
+        .find(|case| case.matches_constructor(pattern))?;
+    Some((case.form, case.fields))
+}
+
+pub(crate) fn is_irrefutable(
+    hir: &HirModule,
+    ty: &Ty,
+    pattern: &HirPattern,
+    width: PointerWidth,
+    lower: &dyn Fn(&HirType) -> Ty,
+) -> bool {
+    let matrix = Matrix { hir, lower, width };
+    let rows = expand_heads(vec![vec![Some(pattern)]]);
+    matrix.cases(ty, &rows).iter().all(|case| matrix.covered(case, &rows, &[]))
 }
 
 /// Guards can reject a matching input, so they never contribute coverage.
@@ -173,7 +224,7 @@ fn expand_heads(rows: Vec<Row<'_>>) -> Vec<Row<'_>> {
     out
 }
 
-impl<'a> Matrix<'a> {
+impl<'a> Matrix<'a, '_> {
     fn cases(&self, ty: &Ty, rows: &[Row<'_>]) -> Vec<Case<'a>> {
         use BuiltinSym as B;
         match ty {
@@ -296,14 +347,12 @@ impl<'a> Matrix<'a> {
                 }
                 vec![]
             }
-            Pat::Path(res, _) if case.resolves(res) => vec![],
+            Pat::Path(..) if case.matches_constructor(&p.kind) => vec![],
             Pat::Tuple(fields) if case.tag == Tag::Tuple => positional(fields),
             Pat::Slice(fields) if case.tag == Tag::Array => positional(fields),
-            Pat::TupleStruct { res, fields, .. } if case.resolves(res) => positional(fields),
-            Pat::Struct { res, fields, .. } if case.resolves(res) => case.named_fields(fields),
-            Pat::EnumShorthand { name, payload }
-                if name == case.label && matches!(case.tag, Tag::Variant(..) | Tag::Builtin(_)) =>
-            {
+            Pat::TupleStruct { fields, .. } if case.matches_constructor(&p.kind) => positional(fields),
+            Pat::Struct { fields, .. } if case.matches_constructor(&p.kind) => case.named_fields(fields),
+            Pat::EnumShorthand { payload, .. } if case.matches_constructor(&p.kind) => {
                 match payload {
                     Payload::Unit => vec![],
                     Payload::Tuple(fields) => positional(fields),
