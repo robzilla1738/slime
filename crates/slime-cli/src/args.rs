@@ -43,6 +43,10 @@ pub enum Command {
     Allocation { file:String, func:Option<String>, offset:Option<u32>, json:bool },
     /// Explain artifact size.
     Why { binary:String, source:Option<String>, target:Option<String>, json:bool },
+    /// Inspect workspace/files/AST items (`slime map [--sig] [--path DIR] [glob] [--json]`).
+    Map(crate::map::MapArgs),
+    /// Offline error code and topic reference (`slime explain <E0xxx|topic|--list> [--json]`).
+    Explain(crate::explain::ExplainArgs),
     /// Compare two packages and recheck known consumers.
     UpgradeDiff(crate::upgrade::UpgradeArgs),
     /// Print help text.
@@ -343,6 +347,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             _ => Err("usage: slime vendor <package> --into <client>".into()),
         },
         "new" => parse_new(rest),
+        "map" => crate::map::MapArgs::parse(rest).map(Command::Map),
+        "explain" => crate::explain::ExplainArgs::parse(rest).map(Command::Explain),
         "upgrade-diff" => crate::upgrade::UpgradeArgs::parse(rest).map(Command::UpgradeDiff),
         "check" => parse_check(rest),
         "fmt" => parse_fmt(rest),
@@ -1024,8 +1030,13 @@ Usage: slime <command> [options]
 Commands:
   vendor <package> --into <client>               Install a pinned source package offline
   new <name> [--template app|game|lib]           Scaffold a new Slime project
+  map [--sig] [--path DIR] [glob] [--json]       List packages, files, AST items, and signatures
+  explain <E0xxx|E_*|topic> [--json]             Explain a compiler error code or language topic
+  explain --list [--json]                        List all error codes and documentation topics
   check <file|pkg> [--locked] [--offline] [--json]
                                                  Parse, resolve, and type-check source or package
+  upgrade-diff <path> [--baseline OLD.wasm] [--json]
+                                                 Audit v0.2/v0.3 compatibility and v0.4 upgrades
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
   fmt <file> [--check]                           Format source (or verify formatting)

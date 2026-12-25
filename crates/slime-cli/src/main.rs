@@ -4,7 +4,9 @@ mod args;
 mod cartridge;
 mod commands;
 mod debugging;
+mod explain;
 mod handles;
+mod map;
 mod native_values;
 mod native_views;
 mod replay;
@@ -52,6 +54,8 @@ fn main() {
             target,
             json,
         } => commands::cmd_why(&binary, source.as_deref(), target.as_deref(), json),
+        Command::Map(args) => args.run(),
+        Command::Explain(args) => args.run(),
         Command::UpgradeDiff(args) => args.run(),
         Command::Usage(usage) => {
             println!("{usage}");

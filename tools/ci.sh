@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified Slime CI / verification ratchet script (19 gates).
+# Unified Slime CI / verification ratchet script (20 gates).
 # Runs:
 #   1. Host toolchain smoke verification (tools/check_env.sh --verify)
 #   2. Root Rust workspace tests (`cargo test --workspace --no-fail-fast`)
@@ -20,6 +20,7 @@
 #   17. Slime standard library examples and native host services
 #   18. Owned index verification and repeated cleanup
 #   19. Streaming JSON across chunk boundaries
+#   20. Compiler-verified code blocks in skills/slime/SKILL.md and docs/spec/*.md
 set -u
 
 RUNTIME_ONLY=0
@@ -252,6 +253,7 @@ if [ "$RUNTIME_ONLY" -eq 0 ]; then
   run_step "owned index: VM and WebAssembly" node packages/owned_index/check.mjs
   run_step "streaming JSON: WebAssembly split inputs" node packages/stream_parser/check.mjs
   run_step "benchmarks: provenance, statistics and evaluator" node bench/test_harness.mjs
+  run_step "docs: tools/check_docs_codeblocks.sh" ./tools/check_docs_codeblocks.sh
 
   # Detect and verify any standalone [workspace] crates not yet joined into root Cargo.toml.
   for manifest in crates/*/Cargo.toml; do

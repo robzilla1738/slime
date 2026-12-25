@@ -36,7 +36,9 @@ fn upgrade_diff_distinguishes_breakage_invalid_input_and_compatible_updates() {
             .output()
             .expect("run slime")
     };
-    assert_eq!(run(&["before"]).status.code(), Some(2));
+    assert_eq!(run(&[]).status.code(), Some(2));
+    assert_eq!(run(&["before", "before", "after"]).status.code(), Some(2));
+    assert!(run(&["before"]).status.success());
     assert_eq!(run(&["before", "client"]).status.code(), Some(1));
     assert!(run(&["before", "before", "--consumer", "client"])
         .status
