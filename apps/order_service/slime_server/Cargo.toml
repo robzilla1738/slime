@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "order_service_slime_server"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+slime-net = { path = "../../../crates/slime-net" }
+slime-store = { path = "../../../crates/slime-store" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"

@@ -155,20 +155,16 @@ pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, AppError> {
             if (data.len() & 1) != 0 {
                 return Err(AppError::new("wav", "odd 16-bit PCM byte length"));
             }
-            data.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
+            data.chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
                 .collect()
         }
         (3, 32) => {
             if (data.len() & 3) != 0 {
                 return Err(AppError::new("wav", "unaligned 32-bit float PCM byte length"));
             }
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
+            data.chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect()
         }
         _ => {

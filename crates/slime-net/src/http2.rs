@@ -2,7 +2,7 @@
 //! `WINDOW_UPDATE` flow control, `SETTINGS`/`PING`/`RST_STREAM`/`GOAWAY`/`CONTINUATION`,
 //! and strict `h2spec` protocol error enforcement.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::hpack::{HpackDecoder, HpackEncoder, HpackError};
@@ -21,6 +21,9 @@ pub const MAX_ALLOWED_FRAME_SIZE: usize = 16_777_215;
 
 /// Maximum buffered `HEADERS` + `CONTINUATION` block size (64 KiB) to prevent OOM DoS.
 pub const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of closed streams retained in [`H2Connection::streams`] (with empty buffers).
+pub const MAX_RETAINED_CLOSED_STREAMS: usize = 128;
 
 /// RFC 9113 §7 error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,6 +440,7 @@ pub struct H2Connection {
     pub decoder: HpackDecoder,
     /// Outbound control/response frames queued for writing.
     pub outbound: Vec<H2Frame>,
+    closed_streams: VecDeque<u32>,
     pending_headers: Option<(u32, bool, Vec<u8>)>,
     goaway_received: bool,
 }
@@ -456,6 +460,7 @@ impl H2Connection {
             encoder: HpackEncoder::new(4096),
             decoder: HpackDecoder::new(4096),
             outbound: Vec::new(),
+            closed_streams: VecDeque::new(),
             pending_headers: None,
             goaway_received: false,
         }
@@ -494,11 +499,18 @@ impl H2Connection {
             headers: Vec::new(),
             data: Vec::new(),
         });
+        let mut closed = false;
         if end_stream {
             entry.state = match entry.state {
-                H2StreamState::HalfClosedRemote => H2StreamState::Closed,
+                H2StreamState::HalfClosedRemote => {
+                    closed = true;
+                    H2StreamState::Closed
+                }
                 _ => H2StreamState::HalfClosedLocal,
             };
+        }
+        if closed {
+            self.mark_stream_closed(stream_id);
         }
         if stream_id > self.last_stream_id {
             self.last_stream_id = stream_id;
@@ -550,11 +562,18 @@ impl H2Connection {
         }
         self.conn_send_window -= n;
         stream.send_window -= n;
+        let mut closed = false;
         if end_stream {
             stream.state = match stream.state {
-                H2StreamState::HalfClosedRemote => H2StreamState::Closed,
+                H2StreamState::HalfClosedRemote => {
+                    closed = true;
+                    H2StreamState::Closed
+                }
                 _ => H2StreamState::HalfClosedLocal,
             };
+        }
+        if closed {
+            self.mark_stream_closed(stream_id);
         }
         self.outbound
             .push(H2Frame::data(stream_id, payload, end_stream));
@@ -923,11 +942,18 @@ impl H2Connection {
                 stream.recv_window -= flow_len;
                 stream.data.extend_from_slice(payload);
                 let end_stream = (h.flags & 0x1) != 0;
+                let mut closed = false;
                 if end_stream {
                     stream.state = match stream.state {
-                        H2StreamState::HalfClosedLocal => H2StreamState::Closed,
+                        H2StreamState::HalfClosedLocal => {
+                            closed = true;
+                            H2StreamState::Closed
+                        }
                         _ => H2StreamState::HalfClosedRemote,
                     };
+                }
+                if closed {
+                    self.mark_stream_closed(h.stream_id);
                 }
                 Ok(Some(H2Event::Data {
                     stream_id: h.stream_id,
@@ -970,7 +996,11 @@ impl H2Connection {
                         "RST_STREAM on idle stream",
                     ));
                 };
+                let was_closed = stream.state == H2StreamState::Closed;
                 stream.state = H2StreamState::Closed;
+                if !was_closed {
+                    self.mark_stream_closed(h.stream_id);
+                }
                 let code = u32::from_be_bytes([
                     frame.payload[0],
                     frame.payload[1],
@@ -1038,19 +1068,49 @@ impl H2Connection {
             headers: Vec::new(),
             data: Vec::new(),
         });
+        let mut closed = false;
         entry.state = if end_stream {
             match entry.state {
-                H2StreamState::HalfClosedLocal => H2StreamState::Closed,
+                H2StreamState::HalfClosedLocal => {
+                    closed = true;
+                    H2StreamState::Closed
+                }
                 _ => H2StreamState::HalfClosedRemote,
             }
         } else {
             entry.state
         };
-        entry.headers = headers.clone();
+        if closed {
+            self.mark_stream_closed(stream_id);
+        } else {
+            entry.headers = headers.clone();
+        }
         Ok(Some(H2Event::Headers {
             stream_id,
             headers,
             end_stream,
         }))
+    }
+
+    /// Free payload buffers on a closed stream and evict oldest closed entries past the cap.
+    fn mark_stream_closed(&mut self, stream_id: u32) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.state = H2StreamState::Closed;
+            stream.data = Vec::new();
+            stream.headers = Vec::new();
+        }
+        self.closed_streams.push_back(stream_id);
+        while self.closed_streams.len() > MAX_RETAINED_CLOSED_STREAMS {
+            let Some(old_id) = self.closed_streams.pop_front() else {
+                break;
+            };
+            if self
+                .streams
+                .get(&old_id)
+                .is_some_and(|s| s.state == H2StreamState::Closed)
+            {
+                self.streams.remove(&old_id);
+            }
+        }
     }
 }

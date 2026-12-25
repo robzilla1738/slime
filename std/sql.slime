@@ -1,0 +1,233 @@
+//! SQL identifier validation, positional parameter binding, row cursor, and migration helpers.
+
+pub const MAX_IDENT_LEN: usize = 63usize
+
+@copy
+pub enum SqlError {
+    EmptyIdent,
+    InvalidIdent,
+    IdentTooLong,
+    BadParam,
+    ParamOutOfRange,
+    CursorClosed,
+}
+
+@no_alloc
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+@no_alloc
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Validates unquoted ASCII SQL identifiers (`[A-Za-z_][A-Za-z0-9_]{0,62}`).
+@no_alloc
+pub fn validate_ident(name: [u8]) -> Result<(), SqlError> {
+    if name.len() == 0usize {
+        return Err(.EmptyIdent)
+    }
+    if name.len() > MAX_IDENT_LEN {
+        return Err(.IdentTooLong)
+    }
+    if !is_ident_start(name[0]) {
+        return Err(.InvalidIdent)
+    }
+    for i in 1usize..name.len() {
+        if !is_ident_cont(name[i]) {
+            return Err(.InvalidIdent)
+        }
+    }
+    Ok(())
+}
+
+/// Parses a 1-based positional parameter placeholder (`$1` or `?1`) starting at `pos`.
+@no_alloc
+pub fn parse_param_index(sql: [u8], pos: usize) -> Result<u32, SqlError> {
+    if pos + 1usize >= sql.len() {
+        return Err(.BadParam)
+    }
+    let marker = sql[pos]
+    if marker != 36u8 && marker != 63u8 {
+        return Err(.BadParam)
+    }
+    let mut i = pos + 1usize
+    let mut val = 0u32
+    let mut saw_digit = false
+    while i < sql.len() {
+        let b = sql[i]
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        saw_digit = true
+        let d = (b - 48u8).to_u32()
+        if val > 64u32 {
+            return Err(.ParamOutOfRange)
+        }
+        val = val * 10u32 + d
+        i = i + 1usize
+    }
+    if !saw_digit || val == 0u32 || val > 64u32 {
+        return Err(.ParamOutOfRange)
+    }
+    Ok(val)
+}
+
+/// Tracks bound state for up to 64 positional SQL parameters (`1..=expected`).
+@copy
+pub struct ParamBinder {
+    pub expected: u32,
+    pub bound_mask: u64,
+}
+
+impl ParamBinder {
+    @no_alloc
+    pub fn new(expected: u32) -> Result<ParamBinder, SqlError> {
+        if expected > 64u32 {
+            return Err(.ParamOutOfRange)
+        }
+        Ok(ParamBinder { expected, bound_mask: 0u64 })
+    }
+
+    @no_alloc
+    pub fn bind(mut self, index: u32) -> Result<(), SqlError> {
+        if index == 0u32 || index > self.expected {
+            return Err(.ParamOutOfRange)
+        }
+        self.bound_mask = self.bound_mask | (1u64 << (index - 1u32))
+        Ok(())
+    }
+
+    @no_alloc
+    pub fn is_complete(self) -> bool {
+        if self.expected == 0u32 {
+            return true
+        }
+        let full = if self.expected == 64u32 {
+            0xffffffffffffffffu64
+        } else {
+            (1u64 << self.expected) - 1u64
+        }
+        (self.bound_mask & full) == full
+    }
+}
+
+@copy
+pub struct RowCursor {
+    pub row_count: u32,
+    pub index: u32,
+    pub closed: bool,
+}
+
+impl RowCursor {
+    @no_alloc
+    pub fn new(row_count: u32) -> RowCursor {
+        RowCursor { row_count, index: 0u32, closed: false }
+    }
+
+    @no_alloc
+    pub fn next_row(mut self) -> Result<Option<u32>, SqlError> {
+        if self.closed {
+            return Err(.CursorClosed)
+        }
+        if self.index >= self.row_count {
+            return Ok(.None)
+        }
+        let current = self.index
+        self.index = self.index + 1u32
+        Ok(Some(current))
+    }
+
+    @no_alloc
+    pub fn remaining(self) -> u32 {
+        if self.closed || self.index >= self.row_count {
+            0u32
+        } else {
+            self.row_count - self.index
+        }
+    }
+
+    @no_alloc
+    pub fn close(mut self) {
+        self.closed = true
+    }
+}
+
+@copy
+pub struct MigrationStep {
+    pub version: u32,
+    pub checksum: u64,
+}
+
+@no_alloc
+pub fn can_apply_migration(current_version: u32, next: MigrationStep) -> bool {
+    next.version == current_version.saturating_add(1u32) && next.checksum != 0u64
+}
+
+@no_alloc
+pub fn is_migration_chain_valid(steps: [MigrationStep]) -> bool {
+    let mut prev = 0u32
+    for i in 0usize..steps.len() {
+        let s = steps[i]
+        if s.version <= prev || s.checksum == 0u64 {
+            return false
+        }
+        prev = s.version
+    }
+    true
+}
+
+test "sql identifier validation rejects injection patterns" {
+    validate_ident([111u8, 114u8, 100u8, 101u8, 114u8, 115u8])?
+    validate_ident([95u8, 105u8, 100u8, 49u8])?
+    match validate_ident([97u8, 59u8, 68u8]) {
+        Err(.InvalidIdent) => { assert true },
+        _ => { assert false },
+    }
+    match validate_ident([49u8, 97u8]) {
+        Err(.InvalidIdent) => { assert true },
+        _ => { assert false },
+    }
+    match validate_ident([97u8, 39u8, 32u8]) {
+        Err(.InvalidIdent) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "sql parameter parsing and binder completeness" {
+    let idx = parse_param_index([36u8, 49u8, 50u8, 32u8], 0usize)?
+    assert idx == 12u32
+    let idx2 = parse_param_index([63u8, 50u8], 0usize)?
+    assert idx2 == 2u32
+    match parse_param_index([36u8, 48u8], 0usize) {
+        Err(.ParamOutOfRange) => { assert true },
+        _ => { assert false },
+    }
+    let mut binder = ParamBinder.new(2u32)?
+    assert !binder.is_complete()
+    binder.bind(1u32)?
+    assert !binder.is_complete()
+    binder.bind(2u32)?
+    assert binder.is_complete()
+}
+
+test "sql row cursor and migration ordering" {
+    let mut cur = RowCursor.new(2u32)
+    assert cur.remaining() == 2u32
+    assert cur.next_row()? == Some(0u32)
+    assert cur.next_row()? == Some(1u32)
+    assert cur.next_row()? == .None
+    cur.close()
+    match cur.next_row() {
+        Err(.CursorClosed) => { assert true },
+        _ => { assert false },
+    }
+
+    let s1 = MigrationStep { version: 1u32, checksum: 11u64 }
+    let s2 = MigrationStep { version: 2u32, checksum: 22u64 }
+    assert can_apply_migration(0u32, s1)
+    assert !can_apply_migration(0u32, s2)
+    assert is_migration_chain_valid([s1, s2])
+    assert !is_migration_chain_valid([s2, s1])
+}

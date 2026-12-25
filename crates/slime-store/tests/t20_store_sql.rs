@@ -261,11 +261,11 @@ fn one_gib_store_cold_recovery_under_one_second() {
     );
     // Spot-check CRC32C-verified 1 MiB blob reads from first and last snapshot entries.
     assert_eq!(
-        recovered.get("blobs", &0u32.to_be_bytes()).expect("blob 0").unwrap().len(),
+        recovered.get("blobs", &0u32.to_be_bytes()).expect("blob 0").expect("present").len(),
         1024 * 1024
     );
     assert_eq!(
-        recovered.get("blobs", &1023u32.to_be_bytes()).expect("blob 1023").unwrap().len(),
+        recovered.get("blobs", &1023u32.to_be_bytes()).expect("blob 1023").expect("present").len(),
         1024 * 1024
     );
     eprintln!(
@@ -381,7 +381,7 @@ fn comptime_sql_checker_validates_schemas_params_joins_and_typos() {
     assert!(check_sql("SELECT id FROM orders WHERE note = 42;", &schemas).is_err());
     let star_left = check_sql("SELECT * FROM orders o LEFT JOIN users u ON o.customer_id = u.id;", &schemas)
         .expect("select * left join");
-    assert!(star_left.columns.iter().find(|c| c.name == "email").unwrap().nullable);
+    assert!(star_left.columns.iter().find(|c| c.name == "email").expect("email col").nullable);
     assert!(check_sql("SELECT id total FROM orders;", &schemas).is_err());
     assert!(check_sql("INSERT INTO orders (id) VALUES (1);", &schemas).is_err());
     let qual = check_sql("SELECT o.id FROM orders o WHERE $1 = o.id;", &schemas).expect("leading param");
@@ -405,9 +405,9 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
 
         let (tag, body) = read_frontend_raw(&mut sock).expect("sasl init");
         assert_eq!(tag, b'p');
-        let nul = body.iter().position(|&b| b == 0).unwrap();
-        let data_len = i32::from_be_bytes(body[nul + 1..nul + 5].try_into().unwrap()) as usize;
-        let client_first = std::str::from_utf8(&body[nul + 5..nul + 5 + data_len]).unwrap();
+        let nul = body.iter().position(|&b| b == 0).expect("mechanism nul");
+        let data_len = i32::from_be_bytes(body[nul + 1..nul + 5].try_into().expect("4B len")) as usize;
+        let client_first = std::str::from_utf8(&body[nul + 5..nul + 5 + data_len]).expect("utf8 client_first");
 
         let mut scram = ScramServer::new("s3cr3t-pass", b"slime-salt-16b!!".to_vec(), 4096, "srv-nonce");
         let server_first = scram.handle_client_first(client_first).expect("srv first");
@@ -416,11 +416,30 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
 
         let (tag2, body2) = read_frontend_raw(&mut sock).expect("sasl resp");
         assert_eq!(tag2, b'p');
-        let client_final = std::str::from_utf8(&body2).unwrap();
+        let client_final = std::str::from_utf8(&body2).expect("utf8 client_final");
         let server_final = scram.handle_client_final(client_final).expect("srv final");
         sock.write_all(&BackendMsg::AuthSaslFinal(server_final.into_bytes()).encode())
             .expect("sasl final");
         sock.write_all(&BackendMsg::AuthOk.encode()).expect("auth ok");
+        // Interleave PG v3 startup metadata messages (`S`, `K`, `N`) before ReadyForQuery.
+        sock.write_all(
+            &BackendMsg::ParameterStatus {
+                name: "server_version".into(),
+                value: "17.0".into(),
+            }
+            .encode(),
+        )
+        .expect("param status");
+        sock.write_all(
+            &BackendMsg::BackendKeyData {
+                process_id: 1234,
+                secret_key: 5678,
+            }
+            .encode(),
+        )
+        .expect("backend key");
+        sock.write_all(&BackendMsg::NoticeResponse("startup notice".into()).encode())
+            .expect("notice");
         sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).expect("ready");
 
         // Drain Parse/Bind/Describe/Execute/Sync and return 1 typed DataRow.
@@ -430,8 +449,18 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
                 break;
             }
         }
-        sock.write_all(&BackendMsg::ParseComplete.encode()).unwrap();
-        sock.write_all(&BackendMsg::BindComplete.encode()).unwrap();
+        sock.write_all(&BackendMsg::ParseComplete.encode()).expect("parse ok");
+        sock.write_all(&BackendMsg::BindComplete.encode()).expect("bind ok");
+        sock.write_all(&BackendMsg::NoticeResponse("query notice".into()).encode())
+            .expect("query notice");
+        sock.write_all(
+            &BackendMsg::ParameterStatus {
+                name: "application_name".into(),
+                value: "slime_shop".into(),
+            }
+            .encode(),
+        )
+        .expect("query param");
         sock.write_all(
             &BackendMsg::RowDescription(vec![
                 PgFieldDesc { name: "id".into(), type_oid: 20, format: 0 },
@@ -439,14 +468,14 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
             ])
             .encode(),
         )
-        .unwrap();
+        .expect("row desc");
         sock.write_all(
             &BackendMsg::DataRow(vec![Some(b"42".to_vec()), Some(b"mug".to_vec())]).encode(),
         )
-        .unwrap();
+        .expect("data row");
         sock.write_all(&BackendMsg::CommandComplete("SELECT 1".into()).encode())
-            .unwrap();
-        sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).unwrap();
+            .expect("cmd complete");
+        sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).expect("ready");
 
         let (t, _) = read_frontend_raw(&mut sock).expect("term");
         assert_eq!(t, b'X');
@@ -464,13 +493,23 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
 
     // Rogue server skipping SCRAM and sending AuthOk + ReadyForQuery must be rejected.
     let rogue_l = TcpListener::bind("127.0.0.1:0").expect("bind rogue");
-    let rogue_addr = rogue_l.local_addr().unwrap();
+    let rogue_addr = rogue_l.local_addr().expect("rogue addr");
     let rogue = thread::spawn(move || {
-        let (mut sock, _) = rogue_l.accept().unwrap();
-        let _ = read_startup(&mut sock).unwrap();
-        sock.write_all(&BackendMsg::AuthOk.encode()).unwrap();
-        sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).unwrap();
+        let (mut sock, _) = rogue_l.accept().expect("rogue accept");
+        let _ = read_startup(&mut sock).expect("rogue startup");
+        sock.write_all(&BackendMsg::AuthOk.encode()).expect("rogue auth ok");
+        sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).expect("rogue ready");
     });
     assert!(PgClient::connect_scram(rogue_addr, "slime", "pw", "shop").is_err());
-    rogue.join().unwrap();
+    rogue.join().expect("rogue join");
+
+    // Forged SCRAM server verifier (`v=...`) must be rejected via constant-time compare.
+    let mut bad_scram = slime_store::ScramClient::new("slime", "pw", "cnonce123");
+    let mut srv_s = ScramServer::new("pw", b"salt-16-bytes!!!".to_vec(), 4096, "snonce456");
+    let sf = srv_s
+        .handle_client_first(&bad_scram.client_first_message())
+        .expect("srv first");
+    let _ = bad_scram.handle_server_first(&sf).expect("cli final");
+    let forged = "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert!(bad_scram.verify_server_final(forged).is_err());
 }

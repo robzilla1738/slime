@@ -1,17 +1,10 @@
-[workspace]
-
 [package]
 name = "slime-io"
-version = "0.1.0"
-edition = "2021"
-rust-version = "1.83"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Unified OS non-blocking and deterministic in-memory capability I/O providers (T11 Phase A)."
 
-[lints.rust]
-unsafe_code = "forbid"
-missing_docs = "warn"
-
-[lints.clippy]
-all = "warn"
-unwrap_used = "warn"
+[lints]
+workspace = true

@@ -1,0 +1,234 @@
+//! 2D rect, SDF, camera, viewport, sprite draw command, and batching helpers.
+
+@copy
+pub struct Rect2D {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32 where self >= 0.0,
+    pub h: f32 where self >= 0.0,
+}
+
+impl Rect2D {
+    @no_alloc
+    pub fn contains(self, pt: vec2) -> bool {
+        pt.x >= self.x && pt.x <= self.x + self.w && pt.y >= self.y && pt.y <= self.y + self.h
+    }
+
+    @no_alloc
+    pub fn intersects(self, other: Rect2D) -> bool {
+        self.x <= other.x + other.w &&
+            self.x + self.w >= other.x &&
+            self.y <= other.y + other.h &&
+            self.y + self.h >= other.y
+    }
+}
+
+@copy
+pub struct Viewport {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f32 where self > 0.0,
+}
+
+impl Viewport {
+    @no_alloc
+    pub fn aspect(self) -> f32 {
+        let h = max(1u32, self.height).to_f32()
+        max(1u32, self.width).to_f32() / h
+    }
+
+    @no_alloc
+    pub fn physical_size(self) -> vec2 {
+        let s = max(0.25, self.dpr)
+        vec2(self.width.to_f32() * s, self.height.to_f32() * s)
+    }
+}
+
+@copy
+pub struct Camera2D {
+    pub center: vec2,
+    pub zoom: f32 where self > 0.0,
+    pub viewport_w: f32 where self > 0.0,
+    pub viewport_h: f32 where self > 0.0,
+}
+
+impl Camera2D {
+    @no_alloc
+    pub fn world_to_screen(self, world: vec2) -> vec2 {
+        let half = vec2(self.viewport_w * 0.5, self.viewport_h * 0.5)
+        half + (world - self.center) * max(0.0001, self.zoom)
+    }
+
+    @no_alloc
+    pub fn screen_to_world(self, screen: vec2) -> vec2 {
+        let half = vec2(self.viewport_w * 0.5, self.viewport_h * 0.5)
+        self.center + (screen - half) / max(0.0001, self.zoom)
+    }
+
+    @no_alloc
+    pub fn visible_rect(self) -> Rect2D {
+        let z = max(0.0001, self.zoom)
+        let w = self.viewport_w / z
+        let h = self.viewport_h / z
+        Rect2D { x: self.center.x - w * 0.5, y: self.center.y - h * 0.5, w, h }
+    }
+}
+
+@no_alloc
+pub fn sdf_circle(p: vec2, center: vec2, radius: f32) -> f32 {
+    (p - center).len() - max(0.0, radius)
+}
+
+@no_alloc
+pub fn sdf_rounded_box(p: vec2, half_size: vec2, radius: f32) -> f32 {
+    let r = max(0.0, radius)
+    let qx = abs(p.x) - half_size.x + r
+    let qy = abs(p.y) - half_size.y + r
+    let ox = max(qx, 0.0)
+    let oy = max(qy, 0.0)
+    let outside = vec2(ox, oy).len()
+    let inside = min(max(qx, qy), 0.0)
+    outside + inside - r
+}
+
+@copy
+pub enum DrawKind {
+    Sprite,
+    RoundedRect,
+    SdfCircle,
+}
+
+@copy
+pub struct DrawCmd {
+    pub kind: DrawKind,
+    pub layer: u16,
+    pub texture_id: u16,
+    pub rect: vec4,
+    pub uv: vec4,
+    pub color: vec4,
+    pub radius: f32,
+}
+
+@no_alloc
+fn draw_cmd_less(a: DrawCmd, b: DrawCmd) -> bool {
+    if a.layer != b.layer {
+        a.layer < b.layer
+    } else {
+        a.texture_id < b.texture_id
+    }
+}
+
+/// Fixed-capacity 2D draw command batch with deterministic layer/texture sorting.
+@copy
+pub struct SpriteBatch16 {
+    pub cmds: [DrawCmd; 16],
+    pub len: u32,
+}
+
+impl SpriteBatch16 {
+    @no_alloc
+    pub fn new() -> SpriteBatch16 {
+        let zero = DrawCmd {
+            kind: .Sprite,
+            layer: 0u16,
+            texture_id: 0u16,
+            rect: vec4(0.0, 0.0, 0.0, 0.0),
+            uv: vec4(0.0, 0.0, 1.0, 1.0),
+            color: vec4(1.0, 1.0, 1.0, 1.0),
+            radius: 0.0,
+        }
+        SpriteBatch16 { cmds: [zero; 16], len: 0u32 }
+    }
+
+    @no_alloc
+    pub fn try_push(mut self, cmd: DrawCmd) -> bool {
+        if self.len >= 16u32 {
+            return false
+        }
+        self.cmds[self.len] = cmd
+        self.len = self.len + 1u32
+        true
+    }
+
+    /// Stable insertion sort by `(layer, texture_id)` to minimize texture binds.
+    @no_alloc
+    pub fn sort_by_layer_and_texture(mut self) {
+        let mut i = 1u32
+        while i < self.len {
+            let key = self.cmds[i]
+            let mut j = i
+            while j > 0u32 && draw_cmd_less(key, self.cmds[j - 1u32]) {
+                self.cmds[j] = self.cmds[j - 1u32]
+                j = j - 1u32
+            }
+            self.cmds[j] = key
+            i = i + 1u32
+        }
+    }
+
+    @no_alloc
+    pub fn count_texture_switches(self) -> u32 {
+        if self.len == 0u32 {
+            return 0u32
+        }
+        let mut switches = 1u32
+        let mut prev = self.cmds[0].texture_id
+        let mut i = 1u32
+        while i < self.len {
+            if self.cmds[i].texture_id != prev {
+                switches = switches + 1u32
+                prev = self.cmds[i].texture_id
+            }
+            i = i + 1u32
+        }
+        switches
+    }
+}
+
+test "camera round-trip viewport and sdf sign" {
+    let vp = Viewport { x: 0u32, y: 0u32, width: 1280u32, height: 720u32, dpr: 2.0 }
+    assert abs(vp.aspect() - (1280.0 / 720.0)) < 0.001
+    let phys = vp.physical_size()
+    assert phys.x == 2560.0 && phys.y == 1440.0
+
+    let cam = Camera2D { center: vec2(10.0, 20.0), zoom: 2.0, viewport_w: 800.0, viewport_h: 600.0 }
+    let s = cam.world_to_screen(vec2(15.0, 10.0))
+    let w = cam.screen_to_world(s)
+    assert abs(w.x - 15.0) < 0.001 && abs(w.y - 10.0) < 0.001
+    assert cam.visible_rect().contains(vec2(10.0, 20.0))
+
+    assert sdf_circle(vec2(0.0, 0.0), vec2(0.0, 0.0), 5.0) < 0.0
+    assert sdf_circle(vec2(10.0, 0.0), vec2(0.0, 0.0), 5.0) > 0.0
+    assert sdf_rounded_box(vec2(0.0, 0.0), vec2(4.0, 3.0), 1.0) < 0.0
+    assert sdf_rounded_box(vec2(6.0, 0.0), vec2(4.0, 3.0), 1.0) > 0.0
+}
+
+test "sprite batch sorting minimizes texture switches" {
+    let mut batch = SpriteBatch16.new()
+    let base = DrawCmd {
+        kind: .Sprite,
+        layer: 1u16,
+        texture_id: 2u16,
+        rect: vec4(0.0, 0.0, 32.0, 32.0),
+        uv: vec4(0.0, 0.0, 1.0, 1.0),
+        color: vec4(1.0, 1.0, 1.0, 1.0),
+        radius: 0.0,
+    }
+    let mut c1 = base
+    c1.texture_id = 1u16
+    let mut c2 = base
+    c2.texture_id = 2u16
+    let mut c3 = base
+    c3.layer = 0u16
+    c3.texture_id = 5u16
+    assert batch.try_push(base)
+    assert batch.try_push(c1)
+    assert batch.try_push(c2)
+    assert batch.try_push(c3)
+    assert batch.count_texture_switches() == 4u32
+    batch.sort_by_layer_and_texture()
+    assert batch.cmds[0].layer == 0u16 && batch.cmds[0].texture_id == 5u16
+    assert batch.count_texture_switches() == 3u32
+}

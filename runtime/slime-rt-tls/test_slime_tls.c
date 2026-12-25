@@ -40,6 +40,13 @@ int main(void) {
     /* Live loopback TCP TLS-record framing round-trip */
     assert(slime_tls_tcp_loopback_echo_test() == SLIME_TLS_OK);
 
+#ifdef SLIME_USE_OPENSSL
+    assert(slime_tls_native_backend() == SLIME_TLS_BACKEND_OPENSSL);
+    assert(slime_tls_openssl_loopback_https_test() == SLIME_TLS_OK);
+#else
+    assert(slime_tls_openssl_loopback_https_test() == SLIME_TLS_ERR_UNSUPPORTED);
+#endif
+
     slime_tls_session_destroy(cli);
     slime_tls_session_destroy(srv);
     printf("[c11] slime-rt-tls (backend=%d): PASS\n", (int)slime_tls_native_backend());

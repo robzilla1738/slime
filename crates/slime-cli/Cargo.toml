@@ -27,6 +27,7 @@ slime-interop = { path = "../slime-interop" }
 slime-pkg = { path = "../slime-pkg" }
 slime-replay = { path = "../slime-replay" }
 slime-debug = { path = "../slime-debug" }
+slime-app = { path = "../slime-app" }
 slime-db = { path = "../slime-db" }
 slime-lsp = { path = "../slime-lsp" }
 

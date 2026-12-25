@@ -1,0 +1,159 @@
+//! Linear storage transactions (`Tx`), WAL sequence tracking, and idempotency ledger.
+
+@copy
+pub enum TxState {
+    Committed,
+    RolledBack,
+}
+
+@copy
+pub struct TxReceipt {
+    pub tx_id: u64,
+    pub wal_seq: u64,
+    pub writes: u32,
+    pub state: TxState,
+}
+
+/// Must-consume database transaction (`E_LINEAR_UNCONSUMED` if neither committed nor rolled back).
+@linear
+pub struct Tx {
+    pub tx_id: u64,
+    pub base_seq: u64,
+    pub writes: u32,
+}
+
+impl Tx {
+    @no_alloc
+    pub fn begin(tx_id: u64, base_seq: u64) -> Tx {
+        Tx { tx_id, base_seq, writes: 0u32 }
+    }
+
+    @no_alloc
+    pub fn record_write(take self) -> Tx {
+        let Tx { tx_id, base_seq, writes } = self
+        Tx { tx_id, base_seq, writes: writes.saturating_add(1u32) }
+    }
+
+    @no_alloc
+    pub fn commit(take self) -> TxReceipt {
+        let Tx { tx_id, base_seq, writes } = self
+        let wal_seq = if writes > 0u32 { base_seq.saturating_add(1u64) } else { base_seq }
+        TxReceipt { tx_id, wal_seq, writes, state: .Committed }
+    }
+
+    @no_alloc
+    pub fn rollback(take self) -> TxReceipt {
+        let Tx { tx_id, base_seq, writes } = self
+        TxReceipt { tx_id, wal_seq: base_seq, writes, state: .RolledBack }
+    }
+}
+
+/// Tracks strictly monotonic WAL commit sequence numbers across recovery/replay.
+@copy
+pub struct WalTracker {
+    pub committed_seq: u64,
+    pub gap_count: u32,
+}
+
+impl WalTracker {
+    @no_alloc
+    pub fn new(initial_seq: u64) -> WalTracker {
+        WalTracker { committed_seq: initial_seq, gap_count: 0u32 }
+    }
+
+    @no_alloc
+    pub fn accept_seq(mut self, seq: u64) -> bool {
+        if seq <= self.committed_seq {
+            return false
+        }
+        if seq > self.committed_seq.saturating_add(1u64) {
+            self.gap_count = self.gap_count.saturating_add(1u32)
+            return false
+        }
+        self.committed_seq = seq
+        true
+    }
+}
+
+@copy
+pub struct IdempotencyEntry {
+    pub key_hash: u64,
+    pub status_code: u32,
+    pub wal_seq: u64,
+    pub used: bool,
+}
+
+/// Fixed-capacity idempotency ledger preventing duplicate side effects on retries.
+@copy
+pub struct IdempotencyLedger16 {
+    pub entries: [IdempotencyEntry; 16],
+    pub write_pos: u32,
+}
+
+impl IdempotencyLedger16 {
+    @no_alloc
+    pub fn new() -> IdempotencyLedger16 {
+        let empty = IdempotencyEntry { key_hash: 0u64, status_code: 0u32, wal_seq: 0u64, used: false }
+        IdempotencyLedger16 { entries: [empty; 16], write_pos: 0u32 }
+    }
+
+    @no_alloc
+    pub fn lookup(self, key_hash: u64) -> Option<(u32, u64)> {
+        for i in 0u32..16u32 {
+            let e = self.entries[i]
+            if e.used && e.key_hash == key_hash {
+                return Some((e.status_code, e.wal_seq))
+            }
+        }
+        .None
+    }
+
+    /// Inserts a new key hash. Returns `false` if already present without overwriting.
+    @no_alloc
+    pub fn record(mut self, key_hash: u64, status_code: u32, wal_seq: u64) -> bool {
+        match self.lookup(key_hash) {
+            Some(_) => return false,
+            .None => {},
+        }
+        let slot = self.write_pos & 15u32
+        self.entries[slot] = IdempotencyEntry { key_hash, status_code, wal_seq, used: true }
+        self.write_pos = self.write_pos.wrapping_add(1u32)
+        true
+    }
+}
+
+test "linear Tx commit and rollback track wal seq" {
+    let t1 = Tx.begin(1u64, 10u64)
+    let t1 = t1.record_write()
+    let r1 = t1.commit()
+    assert r1.tx_id == 1u64 && r1.wal_seq == 11u64 && r1.writes == 1u32
+    match r1.state {
+        .Committed => { assert true },
+        _ => { assert false },
+    }
+
+    let t2 = Tx.begin(2u64, 11u64)
+    let t2 = t2.record_write()
+    let r2 = t2.rollback()
+    assert r2.wal_seq == 11u64
+    match r2.state {
+        .RolledBack => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "wal tracker and idempotency ledger reject duplicates and gaps" {
+    let mut wal = WalTracker.new(0u64)
+    assert wal.accept_seq(1u64)
+    assert !wal.accept_seq(1u64)
+    assert !wal.accept_seq(3u64)
+    assert wal.gap_count == 1u32
+    assert wal.accept_seq(2u64)
+    assert wal.committed_seq == 2u64
+
+    let mut ledger = IdempotencyLedger16.new()
+    assert ledger.record(0xabcdu64, 201u32, 1u64)
+    assert !ledger.record(0xabcdu64, 500u32, 2u64)
+    let Some((code, seq)) = ledger.lookup(0xabcdu64) else { assert false; return }
+    assert code == 201u32 && seq == 1u64
+}

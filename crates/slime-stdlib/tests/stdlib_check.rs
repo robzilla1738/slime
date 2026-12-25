@@ -26,7 +26,7 @@ fn repo_std_dir() -> PathBuf {
 
 #[test]
 fn all_std_modules_parse_format_roundtrip_and_type_check() {
-    assert_eq!(ALL_MODULES.len(), 11, "expected 11 std modules");
+    assert_eq!(ALL_MODULES.len(), 19, "expected 19 std modules");
     assert!(get_module("math").is_some());
     assert!(get_module("utf8").is_some());
     assert!(get_module("io").is_some());
@@ -34,12 +34,24 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert!(get_module("csv").is_some());
     assert!(get_module("collections").is_some());
     assert!(get_module("verify").is_some());
+    assert!(get_module("sim").is_some());
+    assert!(get_module("http").is_some());
+    assert!(get_module("ws").is_some());
+    assert!(get_module("rpc").is_some());
+    assert!(get_module("store").is_some());
+    assert!(get_module("sql").is_some());
+    assert!(get_module("render").is_some());
+    assert!(get_module("assets").is_some());
     assert!(get_module("nonexistent").is_none());
 
     assert_eq!(modules_in_layer(StdLayer::Freestanding).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Collections).count(), 2);
     assert_eq!(modules_in_layer(StdLayer::TextData).count(), 3);
     assert_eq!(modules_in_layer(StdLayer::Domain).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Simulation).count(), 1);
+    assert_eq!(modules_in_layer(StdLayer::Network).count(), 3);
+    assert_eq!(modules_in_layer(StdLayer::Storage).count(), 2);
+    assert_eq!(modules_in_layer(StdLayer::App).count(), 2);
 
     // Ensure disk `std/*.slime` matches embedded modules exactly (no orphaned files).
     let mut disk_files: Vec<String> = fs::read_dir(repo_std_dir())
@@ -58,17 +70,25 @@ fn all_std_modules_parse_format_roundtrip_and_type_check() {
     assert_eq!(
         disk_files,
         vec![
+            "assets.slime",
             "audio.slime",
             "collections.slime",
             "color.slime",
             "csv.slime",
+            "http.slime",
             "io.slime",
             "json.slime",
             "math.slime",
             "physics2d.slime",
+            "render.slime",
+            "rpc.slime",
+            "sim.slime",
+            "sql.slime",
+            "store.slime",
             "ui.slime",
             "utf8.slime",
             "verify.slime",
+            "ws.slime",
         ]
     );
 

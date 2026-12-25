@@ -25,7 +25,8 @@ extern "C" {
 typedef enum slime_tls_backend_t {
     SLIME_TLS_BACKEND_LOOPBACK = 0,
     SLIME_TLS_BACKEND_SECURE_TRANSPORT = 1, /* macOS Security.framework hook */
-    SLIME_TLS_BACKEND_OPENSSL = 2           /* Linux/POSIX OpenSSL hook */
+    SLIME_TLS_BACKEND_OPENSSL = 2,          /* POSIX OpenSSL TLS 1.3 backend */
+    SLIME_TLS_BACKEND_SCHANNEL = 3          /* Windows Schannel hook */
 } slime_tls_backend_t;
 
 typedef struct slime_tls_config_t {
@@ -71,6 +72,10 @@ int slime_tls_loopback_handshake(
 
 /* Socket connect/send/recv wrapper (TCP plain fd for native loopback; hooks for TLS 1.3). */
 int slime_tls_tcp_loopback_echo_test(void);
+
+/* Real OpenSSL TLS 1.3 loopback HTTPS + ALPN + peer-cert verification test.
+ * Returns SLIME_TLS_ERR_UNSUPPORTED unless built with -DSLIME_USE_OPENSSL. */
+int slime_tls_openssl_loopback_https_test(void);
 
 #ifdef __cplusplus
 }

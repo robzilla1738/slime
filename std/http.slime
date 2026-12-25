@@ -1,0 +1,267 @@
+//! HTTP/1.1 status, method, and header validators plus linear `Reply` obligation.
+//! Note: cancel hooks use explicit `Reply.on_cancel(take self)` because `@on_cancel`
+//! is not yet a registered attribute in `slime-hir`.
+
+pub const STATUS_OK: u16 = 200u16
+pub const STATUS_CREATED: u16 = 201u16
+pub const STATUS_NO_CONTENT: u16 = 204u16
+pub const STATUS_BAD_REQUEST: u16 = 400u16
+pub const STATUS_UNAUTHORIZED: u16 = 401u16
+pub const STATUS_FORBIDDEN: u16 = 403u16
+pub const STATUS_NOT_FOUND: u16 = 404u16
+pub const STATUS_CONFLICT: u16 = 409u16
+pub const STATUS_PAYLOAD_TOO_LARGE: u16 = 413u16
+pub const STATUS_INTERNAL_ERROR: u16 = 500u16
+pub const STATUS_SERVICE_UNAVAILABLE: u16 = 503u16
+
+@copy
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Head,
+    Options,
+}
+
+impl Method {
+    @no_alloc
+    pub fn from_bytes(raw: [u8]) -> Option<Method> {
+        let n = raw.len()
+        if n == 3usize && raw[0] == 71u8 && raw[1] == 69u8 && raw[2] == 84u8 {
+            return Some(.Get)
+        }
+        if n == 4usize && raw[0] == 80u8 && raw[1] == 79u8 && raw[2] == 83u8 && raw[3] == 84u8 {
+            return Some(.Post)
+        }
+        if n == 3usize && raw[0] == 80u8 && raw[1] == 85u8 && raw[2] == 84u8 {
+            return Some(.Put)
+        }
+        if n == 6usize && raw[0] == 68u8 && raw[1] == 69u8 && raw[2] == 76u8 && raw[3] == 69u8 && raw[4] == 84u8 && raw[5] == 69u8 {
+            return Some(.Delete)
+        }
+        if n == 5usize && raw[0] == 80u8 && raw[1] == 65u8 && raw[2] == 84u8 && raw[3] == 67u8 && raw[4] == 72u8 {
+            return Some(.Patch)
+        }
+        if n == 4usize && raw[0] == 72u8 && raw[1] == 69u8 && raw[2] == 65u8 && raw[3] == 68u8 {
+            return Some(.Head)
+        }
+        if n == 7usize && raw[0] == 79u8 && raw[1] == 80u8 && raw[2] == 84u8 && raw[3] == 73u8 && raw[4] == 79u8 && raw[5] == 78u8 && raw[6] == 83u8 {
+            return Some(.Options)
+        }
+        .None
+    }
+
+    @no_alloc
+    pub fn is_safe(self) -> bool {
+        match self {
+            .Get => true,
+            .Head => true,
+            .Options => true,
+            _ => false,
+        }
+    }
+
+    @no_alloc
+    pub fn is_idempotent(self) -> bool {
+        match self {
+            .Post => false,
+            .Patch => false,
+            _ => true,
+        }
+    }
+}
+
+@copy
+pub enum StatusClass {
+    Informational,
+    Success,
+    Redirect,
+    ClientError,
+    ServerError,
+}
+
+@no_alloc
+pub fn is_valid_status(code: u16) -> bool {
+    code >= 100u16 && code <= 599u16
+}
+
+@no_alloc
+pub fn status_class(code: u16) -> Option<StatusClass> {
+    if code >= 100u16 && code <= 199u16 {
+        return Some(.Informational)
+    }
+    if code >= 200u16 && code <= 299u16 {
+        return Some(.Success)
+    }
+    if code >= 300u16 && code <= 399u16 {
+        return Some(.Redirect)
+    }
+    if code >= 400u16 && code <= 499u16 {
+        return Some(.ClientError)
+    }
+    if code >= 500u16 && code <= 599u16 {
+        return Some(.ServerError)
+    }
+    .None
+}
+
+@no_alloc
+fn is_tchar(b: u8) -> bool {
+    if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 || b == 42u8 ||
+        b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 || b == 96u8 ||
+        b == 124u8 || b == 126u8
+}
+
+@no_alloc
+pub fn is_valid_header_name(name: [u8]) -> bool {
+    if name.len() == 0usize {
+        return false
+    }
+    for i in 0usize..name.len() {
+        if !is_tchar(name[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rejects NUL, CR, LF, and other C0 controls to prevent header injection.
+@no_alloc
+pub fn is_valid_header_value(value: [u8]) -> bool {
+    for i in 0usize..value.len() {
+        let b = value[i]
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+@no_alloc
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+@no_alloc
+pub fn header_name_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0usize..a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@no_alloc
+pub fn parse_content_length(value: [u8]) -> Option<u64> {
+    if value.len() == 0usize {
+        return .None
+    }
+    let mut acc = 0u64
+    for i in 0usize..value.len() {
+        let b = value[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    Some(acc)
+}
+
+@copy
+pub struct HttpResponse {
+    pub request_id: u64,
+    pub status: u16,
+    pub body_len: usize,
+    pub keep_alive: bool,
+    pub cancelled: bool,
+}
+
+/// Must-consume HTTP response obligation (`E_LINEAR_UNCONSUMED` if dropped unanswered).
+@linear
+pub struct Reply {
+    pub request_id: u64,
+    pub keep_alive: bool,
+}
+
+impl Reply {
+    @no_alloc
+    pub fn send(take self, status: u16, body_len: usize) -> HttpResponse {
+        let Reply { request_id, keep_alive } = self
+        let safe_status = if is_valid_status(status) { status } else { STATUS_INTERNAL_ERROR }
+        HttpResponse { request_id, status: safe_status, body_len, keep_alive, cancelled: false }
+    }
+
+    @no_alloc
+    pub fn reject(take self, status: u16) -> HttpResponse {
+        let Reply { request_id, keep_alive: _ } = self
+        let err_status = if status >= 400u16 && status <= 599u16 { status } else { STATUS_INTERNAL_ERROR }
+        HttpResponse { request_id, status: err_status, body_len: 0usize, keep_alive: false, cancelled: false }
+    }
+
+    /// Explicit cancellation path emitting `503 Service Unavailable` and closing keep-alive.
+    @no_alloc
+    pub fn on_cancel(take self) -> HttpResponse {
+        let Reply { request_id, keep_alive: _ } = self
+        HttpResponse {
+            request_id,
+            status: STATUS_SERVICE_UNAVAILABLE,
+            body_len: 0usize,
+            keep_alive: false,
+            cancelled: true,
+        }
+    }
+}
+
+test "http method and status helpers" {
+    let Some(get_m) = Method.from_bytes([71u8, 69u8, 84u8]) else { assert false; return }
+    let Some(post_m) = Method.from_bytes([80u8, 79u8, 83u8, 84u8]) else { assert false; return }
+    assert get_m.is_safe() && get_m.is_idempotent()
+    assert !post_m.is_safe() && !post_m.is_idempotent()
+    assert is_valid_status(STATUS_OK)
+    assert !is_valid_status(99u16)
+    match status_class(STATUS_NOT_FOUND) {
+        Some(.ClientError) => { assert true },
+        _ => { assert false },
+    }
+}
+
+test "http header validation and strict content length" {
+    assert is_valid_header_name([67u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 45u8, 84u8, 121u8, 112u8, 101u8])
+    assert !is_valid_header_name([65u8, 58u8, 66u8])
+    assert is_valid_header_value([116u8, 101u8, 120u8, 116u8])
+    assert !is_valid_header_value([116u8, 13u8, 10u8, 88u8])
+    assert header_name_eq([72u8, 111u8, 115u8, 116u8], [104u8, 111u8, 115u8, 116u8])
+    let Some(cl) = parse_content_length([49u8, 50u8, 56u8]) else { assert false; return }
+    assert cl == 128u64
+    match parse_content_length([43u8, 49u8]) {
+        .None => { assert true },
+        Some(_) => { assert false },
+    }
+}
+
+test "linear Reply send reject and on_cancel" {
+    let r1 = Reply { request_id: 1u64, keep_alive: true }
+    let ok = r1.send(STATUS_OK, 12usize)
+    assert ok.status == 200u16 && ok.keep_alive && !ok.cancelled
+
+    let r2 = Reply { request_id: 2u64, keep_alive: true }
+    let bad = r2.reject(200u16)
+    assert bad.status == STATUS_INTERNAL_ERROR && !bad.keep_alive
+
+    let r3 = Reply { request_id: 3u64, keep_alive: true }
+    let cxl = r3.on_cancel()
+    assert cxl.status == STATUS_SERVICE_UNAVAILABLE && !cxl.keep_alive && cxl.cancelled
+}

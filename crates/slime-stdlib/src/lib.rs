@@ -3,6 +3,10 @@
 //! - Layer 2 (`StdLayer::Collections`): `collections` (fixed-capacity `@no_alloc` + dynamic helpers)
 //! - Layer 3 (`StdLayer::TextData`): `utf8`, `json`, `csv` (`@no_alloc`, chunk-safe codecs)
 //! - Layer 4 (`StdLayer::Domain`): `ui`, `audio`, `physics2d` (media/GPU domain modules)
+//! - Layer 5 (`StdLayer::Simulation`): `sim` (deterministic clock, PRNG, tick queue, faults)
+//! - Layer 6 (`StdLayer::Network`): `http`, `ws`, `rpc` (HTTP/1.1 linear `Reply`, WS, RPC)
+//! - Layer 7 (`StdLayer::Storage`): `store`, `sql` (linear `Tx`, WAL, SQL validation)
+//! - Layer 8 (`StdLayer::App`): `render`, `assets` (2D render batching, asset sniffing)
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -17,6 +21,14 @@ pub enum StdLayer {
     TextData,
     /// Layer 4: domain-specific GPU UI, audio DSP, and 2D physics modules.
     Domain,
+    /// Layer 5: deterministic simulation clock, PRNG, tick queue, fault schedule, and replay hash.
+    Simulation,
+    /// Layer 6: HTTP/1.1 (`@linear Reply`), WebSocket RFC 6455, and typed RPC framing modules.
+    Network,
+    /// Layer 7: storage transactions (`@linear Tx`), WAL/idempotency tracking, and SQL helpers.
+    Storage,
+    /// Layer 8: 2D render batching and asset magic-byte/bounds validation modules.
+    App,
 }
 
 /// A single bundled standard library module source.
@@ -54,6 +66,22 @@ pub const CSV_SLIME: &str = include_str!("../../../std/csv.slime");
 pub const COLLECTIONS_SLIME: &str = include_str!("../../../std/collections.slime");
 /// Bounded VM-executed finite-state model checker (`explore`, `invariant`, `linearizable`).
 pub const VERIFY_SLIME: &str = include_str!("../../../std/verify.slime");
+/// Deterministic simulation clock, xorshift64 seed, tick queue, fault schedule, and replay hash.
+pub const SIM_SLIME: &str = include_str!("../../../std/sim.slime");
+/// HTTP/1.1 status/method/header validators and `@linear struct Reply` with explicit `on_cancel`.
+pub const HTTP_SLIME: &str = include_str!("../../../std/http.slime");
+/// RFC 6455 WebSocket opcode, close-code, frame-header validator, and XOR masking helpers.
+pub const WS_SLIME: &str = include_str!("../../../std/ws.slime");
+/// Typed `SRPC` request/response header framing, correlation ID matching, and status codes.
+pub const RPC_SLIME: &str = include_str!("../../../std/rpc.slime");
+/// Linear storage transaction `@linear struct Tx`, WAL sequence tracker, and idempotency ledger.
+pub const STORE_SLIME: &str = include_str!("../../../std/store.slime");
+/// SQL identifier validation, positional parameter binding, row cursor, and migration helpers.
+pub const SQL_SLIME: &str = include_str!("../../../std/sql.slime");
+/// 2D rect, SDF, camera, viewport, sprite draw commands, and texture-sorting batch helper.
+pub const RENDER_SLIME: &str = include_str!("../../../std/render.slime");
+/// Asset magic-byte sniffer (PNG, WAV, GLB/GLTF, TTF) and bounds-checked validators.
+pub const ASSETS_SLIME: &str = include_str!("../../../std/assets.slime");
 
 /// All bundled Slime standard library modules in canonical order.
 pub const ALL_MODULES: &[StdModule] = &[
@@ -122,6 +150,54 @@ pub const ALL_MODULES: &[StdModule] = &[
         path: "std/verify.slime",
         layer: StdLayer::Collections,
         source: VERIFY_SLIME,
+    },
+    StdModule {
+        name: "sim",
+        path: "std/sim.slime",
+        layer: StdLayer::Simulation,
+        source: SIM_SLIME,
+    },
+    StdModule {
+        name: "http",
+        path: "std/http.slime",
+        layer: StdLayer::Network,
+        source: HTTP_SLIME,
+    },
+    StdModule {
+        name: "ws",
+        path: "std/ws.slime",
+        layer: StdLayer::Network,
+        source: WS_SLIME,
+    },
+    StdModule {
+        name: "rpc",
+        path: "std/rpc.slime",
+        layer: StdLayer::Network,
+        source: RPC_SLIME,
+    },
+    StdModule {
+        name: "store",
+        path: "std/store.slime",
+        layer: StdLayer::Storage,
+        source: STORE_SLIME,
+    },
+    StdModule {
+        name: "sql",
+        path: "std/sql.slime",
+        layer: StdLayer::Storage,
+        source: SQL_SLIME,
+    },
+    StdModule {
+        name: "render",
+        path: "std/render.slime",
+        layer: StdLayer::App,
+        source: RENDER_SLIME,
+    },
+    StdModule {
+        name: "assets",
+        path: "std/assets.slime",
+        layer: StdLayer::App,
+        source: ASSETS_SLIME,
     },
 ];
 
