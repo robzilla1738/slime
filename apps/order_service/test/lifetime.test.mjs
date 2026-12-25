@@ -159,3 +159,51 @@ test("expiry closes after the final wire reply in a mixed pipeline", async t => 
   assert.match(replies.at(-1), /Connection: close/i);
   assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A", "B"], total: 7 });
 });
+
+test("shutdown drains one outstanding request without renewing keep-alive", async t => {
+  const { server, socket, database, closed, response } = await fixture(t, "shutdown.pause");
+  socket.write(request("A"));
+  await paused(database);
+  const shutdown = server.close();
+  const first = once(socket, "data");
+  writeFileSync(database + ".resume", "");
+  const [bytes] = await first;
+  if (/Connection: keep-alive/i.test(bytes.toString())) {
+    // A pooled agent would reuse the connection advertised by the first reply.
+    socket.write(request("B").replace("Host:", "Connection: close\r\nHost:"));
+  }
+  await closed;
+  await shutdown;
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+  assert.match(response(), /^HTTP\/1.1 200 /);
+  assert.match(response(), /"req_id":"A"/);
+  assert.match(response(), /Connection: close/i);
+  assert.deepEqual(server.socketCounters(), { expired: 0, draining: 0, drainTimeout: 0 });
+});
+
+test("shutdown refuses a successor sent while the admitted write drains", async t => {
+  const { server, socket, database, closed, response } = await fixture(t, "shutting.pause");
+  socket.write(request("A"));
+  await paused(database);
+  const shutdown = server.close();
+  socket.write(request("B").replace("Host:", "Connection: close\r\nHost:"));
+  writeFileSync(database + ".resume", "");
+  await closed;
+  await shutdown;
+  assert.match(response(), /^HTTP\/1.1 200 /);
+  assert.doesNotMatch(response(), /"req_id":"B"/);
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+});
+
+test("shutdown closes an incomplete body before it can enter the writer", async t => {
+  const { server, socket, database, closed, response } = await fixture(t, "shutdown.partial");
+  socket.write(request("A").slice(0, -1).replace("Host:", "Expect: 100-continue\r\nHost:"));
+  await once(socket, "data");
+  assert.match(response(), /^HTTP\/1.1 100 Continue/);
+  const shutdown = server.close();
+  assert.equal(server.close(), shutdown);
+  await closed;
+  await shutdown;
+  assert.doesNotMatch(response(), /HTTP\/1.1 200/);
+  assert.deepEqual(snapshot(database), { orders: [], requests: [], total: 0 });
+});

@@ -110,6 +110,18 @@ export async function startService({
     writer.postMessage(null);
     throw error;
   }
+  let closing;
+  async function shutdown() {
+    // Node closes the listener and idle sockets. Busy keep-alive sockets
+    // still need an explicit admission cutoff before draining their jobs.
+    const closed = new Promise(resolve => server.close(resolve));
+    connections.stopAdmission();
+    await closed;
+    writer.postMessage(null);
+    const [code] = await once(writer, "exit");
+    if (code !== 0) throw new Error(`writer exited with status ${code}`);
+  }
+
   return {
     port: server.address().port,
     socketCounters: connections.counters,
@@ -122,11 +134,8 @@ export async function startService({
         mainWasmKiB: api.memory.buffer.byteLength / 1024,
       };
     },
-    async close() {
-      await new Promise(resolve => server.close(resolve));
-      writer.postMessage(null);
-      const [code] = await once(writer, "exit");
-      if (code !== 0) throw new Error(`writer exited with status ${code}`);
+    close() {
+      return closing ??= shutdown();
     },
   };
 }

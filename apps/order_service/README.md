@@ -111,8 +111,10 @@ The first two responses are identical.
   before work, between rows and immediately before commit. SQLite lock waits are limited to 50 ms.
   An in-progress filesystem sync can outlast a timeout. The transaction
   commits the order rows, balance, payload hash and serialized result together
-  or rolls them back. SIGINT and SIGTERM stop admission and drain requests
-  before the worker closes its database. Use SIGKILL only in crash testing.
+  or rolls them back. SIGINT and SIGTERM stop admission on both the listener
+  and existing keep-alive sockets. Idle connections and incomplete requests
+  close immediately. Already admitted requests may drain within their original
+  deadlines before the worker closes its database. Use SIGKILL only in crash testing.
 
 ### Deployment boundary
 
