@@ -142,6 +142,13 @@ impl LspServer {
                             ("documentSymbolProvider", JsonValue::Bool(true)),
                             ("documentFormattingProvider", JsonValue::Bool(true)),
                             (
+                                "codeActionProvider",
+                                obj([(
+                                    "codeActionKinds",
+                                    JsonValue::Array(vec![JsonValue::String("quickfix".to_string())]),
+                                )]),
+                            ),
+                            (
                                 "codeLensProvider",
                                 obj([("resolveProvider", JsonValue::Bool(false))]),
                             ),
@@ -237,6 +244,7 @@ impl LspServer {
             }
             "textDocument/completion" => (self.handle_req(id, params, Self::on_completion), false),
             "textDocument/formatting" => (self.handle_req(id, params, Self::on_formatting), false),
+            "textDocument/codeAction" => (self.handle_req(id, params, Self::on_code_action), false),
             "textDocument/codeLens" => (self.handle_req(id, params, Self::on_code_lens), false),
             "slime/inspectLayout" | "slime/explainAllocation" | "slime/explainSize" => {
                 let out = id.map(|rid| match self.cost_request(method,params) {
@@ -614,6 +622,95 @@ impl LspServer {
             })
             .collect();
         Ok(JsonValue::Array(items))
+    }
+
+    fn on_code_action(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonValue::as_str)
+            .ok_or("missing textDocument.uri")?;
+        let Some(range) = params.get("range") else {
+            return Err("missing range");
+        };
+        let (Some((sl, sc)), Some((el, ec))) =
+            (extract_pos(range.get("start")), extract_pos(range.get("end")))
+        else {
+            return Err("missing range start/end");
+        };
+        if let Some(only) = params
+            .get("context")
+            .and_then(|c| c.get("only"))
+            .and_then(JsonValue::as_array)
+        {
+            let wants_quickfix = only.iter().any(|k| {
+                k.as_str()
+                    .is_some_and(|s| s == "quickfix" || s.starts_with("quickfix.") || s.is_empty())
+            });
+            if !only.is_empty() && !wants_quickfix {
+                return Ok(JsonValue::Array(Vec::new()));
+            }
+        }
+        let Some(fid) = self.file_id_for_uri(uri) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let Some(src) = self.db.source(fid) else {
+            return Ok(JsonValue::Array(Vec::new()));
+        };
+        let req_start = self.lsp_offset(fid, src, sl, sc).unwrap_or(0);
+        let req_end = self
+            .lsp_offset(fid, src, el, ec)
+            .unwrap_or(src.len())
+            .max(req_start);
+        let mut all = self.db.diagnostics(fid);
+        all.extend(self.db.cross_pkg_diagnostics_for_file(fid));
+        let mut actions = Vec::new();
+        for diag in &all {
+            if diag.suggestions.is_empty() {
+                continue;
+            }
+            let overlaps = |sp: Span| {
+                let s = sp.start as usize;
+                let e = sp.end as usize;
+                if s == e {
+                    s >= req_start && s <= req_end
+                } else {
+                    s <= req_end && e >= req_start
+                }
+            };
+            let diag_hits = diag.primary_span().is_some_and(overlaps)
+                || diag.suggestions.iter().any(|s| overlaps(s.span));
+            if !diag_hits {
+                continue;
+            }
+            let lsp_diag = self.with_line_index(fid, src, |file| diag_to_lsp(file, diag));
+            for sugg in &diag.suggestions {
+                let target_fid = if sugg.span.file.is_dummy() {
+                    fid
+                } else {
+                    sugg.span.file
+                };
+                let target_uri = self
+                    .db
+                    .file_path(target_fid)
+                    .map(|p| self.uri_for_db_path(p, uri))
+                    .unwrap_or_else(|| uri.to_string());
+                let target_src = self.db.source(target_fid).unwrap_or(src);
+                let text_edit = obj([
+                    ("range", self.span_range(target_fid, target_src, sugg.span)),
+                    ("newText", JsonValue::String(sugg.replacement.clone())),
+                ]);
+                let changes = obj([(target_uri.as_str(), JsonValue::Array(vec![text_edit]))]);
+                actions.push(obj([
+                    ("title", JsonValue::String(sugg.message.clone())),
+                    ("kind", JsonValue::String("quickfix".to_string())),
+                    ("isPreferred", JsonValue::Bool(sugg.is_safe())),
+                    ("diagnostics", JsonValue::Array(vec![lsp_diag.clone()])),
+                    ("edit", obj([("changes", changes)])),
+                ]));
+            }
+        }
+        Ok(JsonValue::Array(actions))
     }
 
     fn on_code_lens(&self, params: &JsonValue) -> Result<JsonValue, &'static str> {

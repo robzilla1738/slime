@@ -57,6 +57,20 @@ impl FileFingerprints {
         }
     }
 
+    /// Recomputes order-independent `combined_hash` accumulators after subset updates.
+    pub(crate) fn recompute_combined(&mut self) {
+        let mut sum = 0u64;
+        let mut xor = 0u64;
+        for (k, fp) in &self.defs {
+            let (a, b) = def_entry_mix(k, *fp);
+            sum = sum.wrapping_add(a);
+            xor ^= b;
+        }
+        self.def_acc_sum = sum;
+        self.def_acc_xor = xor;
+        self.combined_hash = combine_hash(self.config, self.defs.len(), sum, xor);
+    }
+
     /// Returns projection keys that were added, removed, or changed between `self` and `next`.
     pub fn diff_projections(&self, next: &Self) -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
@@ -167,6 +181,67 @@ impl FingerprintDiff {
         }
         prev
     }
+}
+
+/// Hashes only the specified definitions against `hir` without cloning `hir.defs`.
+pub(crate) fn compute_def_fingerprints_subset(
+    hir: &HirModule,
+    def_ids: &[DefId],
+) -> FileFingerprints {
+    let mut fp = FileFingerprints::empty();
+    for &did in def_ids {
+        if let Some(s) = hir.structs.get(&did) {
+            let mut h = Hasher::new();
+            h.write_str("struct");
+            h.write_str(&s.name);
+            hash_attrs(&mut h, &s.attrs);
+            if let Some(info) = hir.def(s.def_id) {
+                hash_vis(&mut h, info.vis);
+            }
+            hash_generics(&mut h, &s.generics);
+            hash_fields(&mut h, hir, &s.fields);
+            let sig_hash = h.finish();
+            record_struct_projections(&mut fp.projections, hir, s);
+            fp.defs.insert(
+                format!("struct:{}", s.name),
+                DefFingerprint {
+                    sig_hash,
+                    body_hash: sig_hash,
+                },
+            );
+        } else if let Some(e) = hir.enums.get(&did) {
+            let mut h = Hasher::new();
+            h.write_str("enum");
+            h.write_str(&e.name);
+            hash_attrs(&mut h, &e.attrs);
+            if let Some(info) = hir.def(e.def_id) {
+                hash_vis(&mut h, info.vis);
+            }
+            hash_generics(&mut h, &e.generics);
+            h.write_u64(e.variants.len() as u64);
+            for v in &e.variants {
+                hash_variant(&mut h, hir, v);
+            }
+            let sig_hash = h.finish();
+            record_enum_projections(&mut fp.projections, hir, e);
+            fp.defs.insert(
+                format!("enum:{}", e.name),
+                DefFingerprint {
+                    sig_hash,
+                    body_hash: sig_hash,
+                },
+            );
+        } else if let Some(f) = hir.fns.get(&did) {
+            let key = fn_key(hir, f);
+            let (dfp, eff, gen) = hash_fn_entry(hir, f);
+            if let Some(g) = gen {
+                fp.generics.insert(key.clone(), g);
+            }
+            fp.effects.insert(key.clone(), eff);
+            fp.defs.insert(key, dfp);
+        }
+    }
+    fp
 }
 
 /// Computes separate signature and body hashes for every definition in `hir`.

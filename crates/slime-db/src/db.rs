@@ -306,7 +306,7 @@ impl SlimeDb {
     ) -> UpdateReport {
         let start = Instant::now();
         let path = path.into();
-        let text = text.into();
+        let mut text = text.into();
         self.total_updates += 1;
 
         let existing_id = self.path_to_id.get(&path).copied();
@@ -364,6 +364,232 @@ impl SlimeDb {
                 None => None,
             }
         });
+
+        // Fast path 1b: instant recovery when editing back to the clean snapshot saved by `patch::make_error_outcome`.
+        // Guarded by empty `old.hir.items` and identical `combined_hash` so `old.index` is guaranteed clean
+        // and no signature/projection change is ever hidden from `update_overlay`.
+        if let Some(old) = prior.as_ref() {
+            if let Some(snap) = old.last_good.as_ref() {
+                if snap.target == target
+                    && snap.text == text
+                    && old.hir.items.is_empty()
+                    && old.fingerprints.combined_hash == snap.fingerprints.combined_hash
+                    && snap.hir.is_some()
+                    && snap.check.is_some()
+                {
+                    let mut old = prior.take().expect("checked is_some");
+                    let mut snap = old.last_good.take().expect("checked is_some");
+                    let hir = snap.hir.take().expect("checked is_some");
+                    let check = snap.check.take().expect("checked is_some");
+                    let syntax = snap.syntax.take().or_else(|| reparsed.take().map(|(m, _)| m));
+                    let rev = old.revision + 1;
+                    let mir_reused_functions = snap.verified.functions.len();
+                    let navigation_reused_functions = hir.fns.len();
+                    let reused_defs: Vec<String> = snap.fingerprints.defs.keys().cloned().collect();
+                    let mut index = old.index;
+                    index.rev_deps = snap.rev_deps;
+                    index.rev_proj_deps = snap.rev_proj_deps;
+                    self.total_cache_hits += 1;
+                    self.files.insert(
+                        fid,
+                        FileEntry {
+                            path: old.path,
+                            text,
+                            revision: rev,
+                            gpu_functions: snap.gpu_functions,
+                            target,
+                            verified: Some(snap.verified),
+                            mir_unique_names: snap.mir_unique_names,
+                            mir_fn_index: snap.mir_fn_index,
+                            mir_spec_gc: snap.mir_spec_gc,
+                            check_sigs: snap.check_sigs,
+                            cached_def_keys: snap.cached_def_keys,
+                            cached_all_fn_ids: snap.cached_all_fn_ids,
+                            cached_all_keys: snap.cached_all_keys,
+                            intervals_disjoint: snap.intervals_disjoint,
+                            last_reparse_items: None,
+                            fingerprints: snap.fingerprints,
+                            syntax,
+                            parse_diags: Vec::new(),
+                            hir,
+                            check,
+                            index,
+                            last_good: None,
+                        },
+                    );
+                    return UpdateReport {
+                        file: fid,
+                        revision: rev,
+                        cache_hit: true,
+                        check_skipped: true,
+                        changed_sigs: Vec::new(),
+                        changed_bodies: Vec::new(),
+                        rechecked_defs: Vec::new(),
+                        reused_defs,
+                        mir_reused_functions,
+                        mir_evicted_specializations: 0,
+                        index_reused: true,
+                        navigation_reused_functions,
+                        changed_generics: Vec::new(),
+                        changed_effects: Vec::new(),
+                        target_changed: false,
+                        config_changed: false,
+                        reused_callers: Vec::new(),
+                        affected_tests: Vec::new(),
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                    };
+                }
+            }
+        }
+
+        // Fast path 1c: fine-grained single-file mini-module splice for `sig`, `field_add`,
+        // `variant_add`, and clean -> error transitions when structs/enums are present.
+        let can_try_patch = reparsed.as_ref().is_some_and(|(module, edit)| {
+            prior.as_ref().is_some_and(|old| {
+                old.last_good.is_none()
+                    && old.target == target
+                    && old.parse_diags.is_empty()
+                    && old.hir.diagnostics.is_empty()
+                    && old.check.diagnostics.is_empty()
+                    && old.verified.as_ref().is_some_and(|v| {
+                        old.hir.fns.len() >= 128
+                            && (!old.hir.structs.is_empty() || !old.hir.enums.is_empty())
+                            && crate::patch::can_attempt_patch(&old.hir, v)
+                            && crate::patch::edit_matches_patch_shape(module, edit)
+                    })
+            })
+        });
+        if can_try_patch {
+            let (module, edit) = reparsed.take().expect("checked is_some");
+            let old = prior.take().expect("checked is_some");
+            let old_rev = old.revision;
+            let old_mir_unique = old.mir_unique_names;
+            let old_gpu = old.gpu_functions;
+            let input = Box::new(crate::patch::PatchInput {
+                fid,
+                path: old.path,
+                old_text: old.text,
+                new_text: text,
+                target,
+                new_ast: module,
+                edit,
+                hir: old.hir,
+                check: old.check,
+                verified: old.verified.expect("checked is_some"),
+                index: old.index,
+                fingerprints: old.fingerprints,
+            });
+            match crate::patch::try_patch_single_file(input) {
+                Ok(outcome) => {
+                    self.total_checks_run += 1;
+                    let is_err = outcome.is_error;
+                    let last_good = outcome.restore_saved_clean.map(
+                        |(saved_text, saved_hir, saved_check, saved_verified, saved_fp)| {
+                            let saved_rev_deps = outcome.index.rev_deps.clone();
+                            let saved_rev_proj_deps = outcome.index.rev_proj_deps.clone();
+                            Box::new(RecoverySnapshot {
+                                text: saved_text,
+                                target,
+                                gpu_functions: old_gpu.clone(),
+                                fingerprints: saved_fp,
+                                hir: Some(saved_hir),
+                                check: Some(saved_check),
+                                verified: saved_verified,
+                                rev_deps: saved_rev_deps,
+                                rev_proj_deps: saved_rev_proj_deps,
+                                syntax: None,
+                                dirty_items: None,
+                                check_sigs: None,
+                                mir_fn_index: None,
+                                mir_spec_gc: None,
+                                mir_unique_names: old_mir_unique,
+                                cached_def_keys: None,
+                                cached_all_fn_ids: None,
+                                cached_all_keys: None,
+                                intervals_disjoint: false,
+                            })
+                        },
+                    );
+                    let rep = UpdateReport {
+                        file: fid,
+                        revision: old_rev + 1,
+                        cache_hit: false,
+                        check_skipped: false,
+                        changed_sigs: outcome.changed_sigs,
+                        changed_bodies: outcome.changed_bodies,
+                        rechecked_defs: outcome.rechecked_defs,
+                        reused_defs: outcome.reused_defs,
+                        mir_reused_functions: outcome.mir_reused_functions,
+                        mir_evicted_specializations: 0,
+                        index_reused: false,
+                        navigation_reused_functions: outcome.navigation_reused_functions,
+                        changed_generics: Vec::new(),
+                        changed_effects: Vec::new(),
+                        target_changed: false,
+                        config_changed: false,
+                        reused_callers: Vec::new(),
+                        affected_tests: Vec::new(),
+                        elapsed_us: start.elapsed().as_micros() as u64,
+                    };
+                    self.files.insert(
+                        fid,
+                        FileEntry {
+                            path,
+                            text: outcome.new_text,
+                            revision: old_rev + 1,
+                            gpu_functions: if is_err { BTreeSet::new() } else { old_gpu },
+                            target,
+                            verified: outcome.verified,
+                            mir_unique_names: old_mir_unique,
+                            mir_fn_index: None,
+                            mir_spec_gc: None,
+                            check_sigs: None,
+                            cached_def_keys: None,
+                            cached_all_fn_ids: None,
+                            cached_all_keys: None,
+                            intervals_disjoint: false,
+                            last_reparse_items: Some(outcome.edit_new_items),
+                            fingerprints: outcome.fingerprints,
+                            syntax: Some(outcome.new_ast),
+                            parse_diags: Vec::new(),
+                            hir: outcome.hir,
+                            check: outcome.check,
+                            index: outcome.index,
+                            last_good,
+                        },
+                    );
+                    return rep;
+                }
+                Err(input) => {
+                    text = input.new_text;
+                    reparsed = Some((input.new_ast, input.edit));
+                    prior = Some(FileEntry {
+                        path: input.path,
+                        text: input.old_text,
+                        revision: old_rev,
+                        gpu_functions: old_gpu,
+                        target,
+                        verified: Some(input.verified),
+                        mir_unique_names: old_mir_unique,
+                        mir_fn_index: None,
+                        mir_spec_gc: None,
+                        check_sigs: None,
+                        cached_def_keys: None,
+                        cached_all_fn_ids: None,
+                        cached_all_keys: None,
+                        intervals_disjoint: false,
+                        last_reparse_items: None,
+                        fingerprints: input.fingerprints,
+                        syntax: None,
+                        parse_diags: Vec::new(),
+                        hir: input.hir,
+                        check: input.check,
+                        index: input.index,
+                        last_good: None,
+                    });
+                }
+            }
+        }
 
         // Fast path 2a: invalid -> clean recovery against the retained clean snapshot.
         // Only runs when the clean snapshot AST + caches are available and the edit
@@ -744,6 +970,7 @@ impl SlimeDb {
                 && !hir_has_linear_types(&old.hir);
             let fast_pure = check_cache_pure
                 && had_verified
+                && old.hir.enums.is_empty()
                 && !old.verified.as_ref().is_some_and(slime_mir::Module::has_linear_types);
             let edit_old_range = edit.old_range.clone();
             let edit_new_items =
@@ -2303,6 +2530,16 @@ impl SlimeDb {
         let mut out = entry.parse_diags.clone();
         out.extend(entry.hir.diagnostics.as_slice().iter().cloned());
         out.extend(entry.check.diagnostics.as_slice().iter().cloned());
+        if !out.is_empty() {
+            let sources = self.source_map();
+            let ctx = crate::fix_ctx::build_fix_context(
+                &entry.hir,
+                &entry.index,
+                entry.syntax.as_ref(),
+                sources,
+            );
+            slime_diagnostics::synthesize_suggestions(&mut out, sources, &ctx);
+        }
         out
     }
 

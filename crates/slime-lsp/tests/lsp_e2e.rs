@@ -630,3 +630,151 @@ fn vert(p: Particle) -> @builtin(position) vec4 {
     assert!(vert_title.contains("@gpu(vertex)"), "{vert_title}");
     assert!(vert_title.contains("1/4 cols (3 pruned)"), "{vert_title}");
 }
+
+#[test]
+fn code_action_returns_machine_applicable_quickfixes() {
+    let mut server = LspServer::new();
+    let init = server.handle_raw(
+        &obj([
+            ("jsonrpc", JsonValue::String("2.0".to_string())),
+            ("id", JsonValue::Number(1.0)),
+            ("method", JsonValue::String("initialize".to_string())),
+            ("params", obj([])),
+        ])
+        .to_json_string(),
+    );
+    let caps = init.0[0]
+        .get("result")
+        .unwrap()
+        .get("capabilities")
+        .unwrap();
+    assert!(
+        caps.get("codeActionProvider").is_some(),
+        "missing codeActionProvider in {caps:?}"
+    );
+
+    let cases = [
+        (
+            "file:///colon.slime",
+            "enum Mode { A, B }\nfn f() -> Mode { Mode::A }\n",
+            ".",
+            true,
+        ),
+        (
+            "file:///mut_arg.slime",
+            "fn bump(mut x: i32) { x += 1 }\nfn f() -> i32 { let mut n = 0\n bump(n)\n n }\n",
+            "mut ",
+            true,
+        ),
+        (
+            "file:///num_cast.slime",
+            "fn f(a: i32, b: i64) -> i32 { a + b }\n",
+            "(a + b).to_i32()",
+            true,
+        ),
+        (
+            "file:///step_cap.slime",
+            "@world struct W { t: i32 }\n@step fn s(mut w: W) uses { Gpu } { w.t += 1 }\n",
+            "@step fn s(mut w: W) { w.t += 1 }",
+            false,
+        ),
+    ];
+
+    for (idx, (uri, src, expected_repl, expect_preferred)) in cases.iter().enumerate() {
+        let _ = server.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("method", JsonValue::String("textDocument/didOpen".to_string())),
+                (
+                    "params",
+                    obj([(
+                        "textDocument",
+                        obj([
+                            ("uri", JsonValue::String((*uri).to_string())),
+                            ("languageId", JsonValue::String("slime".to_string())),
+                            ("version", JsonValue::Number(1.0)),
+                            ("text", JsonValue::String((*src).to_string())),
+                        ]),
+                    )]),
+                ),
+            ])
+            .to_json_string(),
+        );
+
+        let full_range = obj([
+            ("start", obj([("line", JsonValue::Number(0.0)), ("character", JsonValue::Number(0.0))])),
+            ("end", obj([("line", JsonValue::Number(10.0)), ("character", JsonValue::Number(0.0))])),
+        ]);
+        let res = server.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("id", JsonValue::Number((10 + idx) as f64)),
+                ("method", JsonValue::String("textDocument/codeAction".to_string())),
+                (
+                    "params",
+                    obj([
+                        ("textDocument", obj([("uri", JsonValue::String((*uri).to_string()))])),
+                        ("range", full_range.clone()),
+                        (
+                            "context",
+                            obj([
+                                ("diagnostics", JsonValue::Array(Vec::new())),
+                                ("only", JsonValue::Array(vec![JsonValue::String("quickfix".to_string())])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+            .to_json_string(),
+        );
+        let actions = res.0[0].get("result").unwrap().as_array().unwrap();
+        assert!(!actions.is_empty(), "expected quickfixes for {uri}: {res:?}");
+        let matched = actions.iter().any(|a| {
+            let preferred = matches!(a.get("isPreferred"), Some(JsonValue::Bool(b)) if *b == *expect_preferred);
+            let kind_ok = a.get("kind").and_then(JsonValue::as_str) == Some("quickfix");
+            let edits_match = a
+                .get("edit")
+                .and_then(|e| e.get("changes"))
+                .and_then(|c| c.get(uri))
+                .and_then(JsonValue::as_array)
+                .is_some_and(|edits| {
+                    edits.iter().any(|ed| {
+                        ed.get("newText").and_then(JsonValue::as_str) == Some(*expected_repl)
+                    })
+                });
+            preferred && kind_ok && edits_match
+        });
+        assert!(
+            matched,
+            "expected quickfix with newText={expected_repl:?} isPreferred={expect_preferred} for {uri}, got {actions:?}"
+        );
+
+        // Non-matching `context.only` returns empty array.
+        let filtered = server.handle_raw(
+            &obj([
+                ("jsonrpc", JsonValue::String("2.0".to_string())),
+                ("id", JsonValue::Number((20 + idx) as f64)),
+                ("method", JsonValue::String("textDocument/codeAction".to_string())),
+                (
+                    "params",
+                    obj([
+                        ("textDocument", obj([("uri", JsonValue::String((*uri).to_string()))])),
+                        ("range", full_range),
+                        (
+                            "context",
+                            obj([
+                                ("diagnostics", JsonValue::Array(Vec::new())),
+                                ("only", JsonValue::Array(vec![JsonValue::String("refactor".to_string())])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+            .to_json_string(),
+        );
+        assert!(
+            filtered.0[0].get("result").unwrap().as_array().unwrap().is_empty(),
+            "expected empty actions when filtering to refactor for {uri}"
+        );
+    }
+}

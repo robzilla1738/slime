@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::source::Span;
+use crate::source::{FileId, Span};
 
 /// Severity level of a diagnostic message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,6 +113,26 @@ impl Label {
     }
 }
 
+/// Coarse safety classification for automated fix tools (`slime fix`, LSP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ApplicabilityTier {
+    /// Safe to apply automatically without human review.
+    Safe,
+    /// Likely helpful, but requires human review before applying.
+    NeedsReview,
+}
+
+impl ApplicabilityTier {
+    /// Lowercase canonical string label used in JSON output.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::NeedsReview => "needs-review",
+        }
+    }
+}
+
 /// Confidence level of an automated source [`Suggestion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Applicability {
@@ -133,6 +153,21 @@ impl Applicability {
             Self::MaybeIncorrect => "maybe-incorrect",
             Self::HasPlaceholders => "has-placeholders",
         }
+    }
+
+    /// Coarse `Safe | NeedsReview` tier used by `slime fix` and LSP quick-fixes.
+    #[inline]
+    pub const fn tier(self) -> ApplicabilityTier {
+        match self {
+            Self::MachineApplicable => ApplicabilityTier::Safe,
+            Self::MaybeIncorrect | Self::HasPlaceholders => ApplicabilityTier::NeedsReview,
+        }
+    }
+
+    /// Returns `true` when this edit is safe to apply automatically.
+    #[inline]
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::MachineApplicable)
     }
 }
 
@@ -163,6 +198,42 @@ impl Suggestion {
             replacement: replacement.into(),
             applicability,
         }
+    }
+
+    /// Creates a safe, machine-applicable suggestion.
+    pub fn safe(
+        message: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        Self::new(message, span, replacement, Applicability::MachineApplicable)
+    }
+
+    /// Creates a suggestion that should be reviewed by a developer.
+    pub fn needs_review(
+        message: impl Into<String>,
+        span: Span,
+        replacement: impl Into<String>,
+    ) -> Self {
+        Self::new(message, span, replacement, Applicability::MaybeIncorrect)
+    }
+
+    /// Returns the file containing this edit.
+    #[inline]
+    pub const fn file_id(&self) -> FileId {
+        self.span.file
+    }
+
+    /// Returns the half-open byte range `[start, end)` to replace.
+    #[inline]
+    pub const fn byte_range(&self) -> std::ops::Range<usize> {
+        (self.span.start as usize)..(self.span.end as usize)
+    }
+
+    /// Returns `true` when this suggestion is safe to apply automatically.
+    #[inline]
+    pub const fn is_safe(&self) -> bool {
+        self.applicability.is_safe()
     }
 }
 
@@ -253,6 +324,21 @@ impl Diagnostic {
     pub fn with_suggestion(mut self, suggestion: Suggestion) -> Self {
         self.suggestions.push(suggestion);
         self
+    }
+
+    /// Appends multiple code-fix suggestions.
+    pub fn with_suggestions(
+        mut self,
+        suggestions: impl IntoIterator<Item = Suggestion>,
+    ) -> Self {
+        self.suggestions.extend(suggestions);
+        self
+    }
+
+    /// Returns `true` if at least one safe machine-applicable suggestion is attached.
+    #[inline]
+    pub fn has_safe_suggestion(&self) -> bool {
+        self.suggestions.iter().any(Suggestion::is_safe)
     }
 
     /// Returns the first primary label's span, falling back to the first label if any.

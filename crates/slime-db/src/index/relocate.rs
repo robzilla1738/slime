@@ -369,9 +369,15 @@ pub(super) fn restore_same_bindings(
     }
 
     // 3. Occurrences: if neither spans nor target defs shifted, skip completely!
+    let max_changed_def = changed_defs.iter().map(|d| d.0).max();
+    let is_changed_def = |id: DefId, set: &Option<HashSet<DefId>>| -> bool {
+        max_changed_def.is_some_and(|m| id.0 <= m)
+            && set.as_ref().is_some_and(|s| s.contains(&id))
+    };
     if byte_delta != 0 || local_delta != 0 {
         let occ_split = index.occurrences.partition_point(|o| o.span.start < old_range.end);
-        let changed_def_set: HashSet<DefId> = changed_defs.iter().copied().collect();
+        let changed_def_set: Option<HashSet<DefId>> =
+            (!changed_defs.is_empty()).then(|| changed_defs.iter().copied().collect());
         // Refresh prefix occurrences only when they reference a changed def
         // or a suffix def whose declaration shifted by `byte_delta`.
         if need_def_refresh {
@@ -380,7 +386,7 @@ pub(super) fn restore_same_bindings(
                     if !occ.is_def {
                         if occ.target_span.start >= old_range.end {
                             shift_span(&mut occ.target_span);
-                        } else if changed_def_set.contains(&id) {
+                        } else if is_changed_def(id, &changed_def_set) {
                             occ.target_span = new.defs[id.0 as usize].span;
                         }
                     }
@@ -409,7 +415,7 @@ pub(super) fn restore_same_bindings(
             } else if let Some(id) = occ.target_def {
                 occ.target_span = if occ.is_def {
                     occ.span
-                } else if occ.target_span.start >= old_range.end && !changed_def_set.contains(&id) {
+                } else if occ.target_span.start >= old_range.end && !is_changed_def(id, &changed_def_set) {
                     let mut sp = occ.target_span;
                     shift_span(&mut sp);
                     sp
