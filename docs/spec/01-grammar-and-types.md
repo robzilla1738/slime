@@ -18,7 +18,7 @@ Source files are UTF-8 encoded with extension `.slime`.
 ### 1.2 Identifiers & Keywords
 Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` (excluding keywords). `_` alone is a wildcard pattern, not a readable binding.
 
-Slime has **34 reserved keywords** (unchanged between v0.2.0 `70c5170` and v0.3 `f0fdfff`):
+Unchanged between v0.2.0 (`70c5170`) and v0.3 (`f0fdfff`), Slime has **34 reserved keywords**:
 
 ```text
 assert      break       capability  const       continue    else
