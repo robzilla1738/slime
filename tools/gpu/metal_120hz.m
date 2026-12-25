@@ -338,12 +338,19 @@ static BOOL verify_readbacks(Harness *h, double *reduce_err_out, uint32_t *matmu
     if (!px) return NO;
     [h->offscreen_tex getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, ht) mipmapLevel:0];
     uint32_t lit = 0;
+    BOOL is_bgra = (h->render_format == MTLPixelFormatBGRA8Unorm);
+    size_t r_off = is_bgra ? 2 : 0;
+    size_t b_off = is_bgra ? 0 : 2;
     for (size_t i = 0; i < (size_t)w * ht; i++) {
-        if (px[i * 4] > 20 || px[i * 4 + 1] > 20 || px[i * 4 + 2] > 25) {
+        if (px[i * 4 + r_off] > 20 || px[i * 4 + 1] > 20 || px[i * 4 + b_off] > 25) {
             lit++;
         }
     }
-    memcpy(center_px_out, px + ((ht / 2) * w + (w / 2)) * 4, 4);
+    const uint8_t *center = px + ((ht / 2) * w + (w / 2)) * 4;
+    center_px_out[0] = center[r_off];
+    center_px_out[1] = center[1];
+    center_px_out[2] = center[b_off];
+    center_px_out[3] = center[3];
     free(px);
     if (lit < 1000) {
         fprintf(stderr, "particles_draw lit only %u pixels (expected >= 1000)\n", lit);

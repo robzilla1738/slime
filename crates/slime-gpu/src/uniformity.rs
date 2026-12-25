@@ -18,8 +18,8 @@ use crate::ir::{
     GpuModule, GpuPlaceRoot, GpuStage, GpuStmt, GpuType,
 };
 
-/// Parameter dependency bitset: bit `i` set means value/barrier depends on parameter `i`.
-/// When a function has more than 64 parameters, dependencies saturate conservatively.
+/// Parameter dependency set: `non_uniform` or membership in `params` tracks what drives
+/// a value or barrier condition.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Dep {
     /// Inherently non-uniform (depends on thread ID, storage, workgroup memory, or texture).
@@ -345,47 +345,7 @@ impl<'a> Analyzer<'a> {
                     };
                     saw_barrier |= self.check_stmts(then_body, &mut then_state)?;
                     saw_barrier |= self.check_stmts(else_body, &mut else_state)?;
-
-                    state.join_locals_from(&then_state.locals);
-                    state.join_locals_from(&else_state.locals);
-
-                    let then_exited = then_state.terminated
-                        || !then_state.ret_cf.is_uniform()
-                        || !then_state.break_cf.is_uniform()
-                        || !then_state.continue_cf.is_uniform();
-                    let else_exited = else_state.terminated
-                        || !else_state.ret_cf.is_uniform()
-                        || !else_state.break_cf.is_uniform()
-                        || !else_state.continue_cf.is_uniform();
-
-                    state.ret_cf.merge_from(&then_state.ret_cf);
-                    state.ret_cf.merge_from(&else_state.ret_cf);
-                    state.break_cf.merge_from(&then_state.break_cf);
-                    state.break_cf.merge_from(&else_state.break_cf);
-                    state.continue_cf.merge_from(&then_state.continue_cf);
-                    state.continue_cf.merge_from(&else_state.continue_cf);
-
-                    if then_state.terminated && else_state.terminated {
-                        state.terminated = true;
-                    } else if then_exited || else_exited {
-                        if !cond_dep.is_uniform() {
-                            state.cf.merge_from(&cond_dep);
-                        }
-                        if !then_state.ret_cf.is_uniform() || !else_state.ret_cf.is_uniform() {
-                            state.cf.merge_from(&then_state.ret_cf);
-                            state.cf.merge_from(&else_state.ret_cf);
-                        }
-                        if !then_state.break_cf.is_uniform() || !else_state.break_cf.is_uniform() {
-                            state.cf.merge_from(&then_state.break_cf);
-                            state.cf.merge_from(&else_state.break_cf);
-                        }
-                        if !then_state.continue_cf.is_uniform()
-                            || !else_state.continue_cf.is_uniform()
-                        {
-                            state.cf.merge_from(&then_state.continue_cf);
-                            state.cf.merge_from(&else_state.continue_cf);
-                        }
-                    }
+                    merge_branch_states(state, &cond_dep, &then_state, &else_state);
                 }
                 GpuStmt::Loop { body, continuing } => {
                     saw_barrier |= self.check_loop(None, body, continuing, state)?;
@@ -501,6 +461,9 @@ impl<'a> Analyzer<'a> {
             if !body_state.break_cf.is_uniform() {
                 changed |= iter_cf.merge_from(&body_state.break_cf);
             }
+            if !cont_state.break_cf.is_uniform() {
+                changed |= iter_cf.merge_from(&cont_state.break_cf);
+            }
             if !body_state.continue_cf.is_uniform() {
                 cont_cf.merge_from(&body_state.continue_cf);
                 changed |= iter_cf.merge_from(&cont_cf);
@@ -596,17 +559,20 @@ impl<'a> Analyzer<'a> {
                 let mut ts = FlowState::new(branch_cf.clone());
                 ts.locals = state.locals.clone();
                 b |= self.check_stmts(then_body, &mut ts)?;
-                let (tv, tb) = self.eval_expr(then_value, &mut ts)?;
-                b |= tb;
+                if !ts.terminated {
+                    let (tv, tb) = self.eval_expr(then_value, &mut ts)?;
+                    b |= tb;
+                    d.merge_from(&tv);
+                }
                 let mut es = FlowState::new(branch_cf);
                 es.locals = state.locals.clone();
                 b |= self.check_stmts(else_body, &mut es)?;
-                let (ev, eb) = self.eval_expr(else_value, &mut es)?;
-                state.join_locals_from(&ts.locals);
-                state.join_locals_from(&es.locals);
-                b |= eb;
-                d.merge_from(&tv);
-                d.merge_from(&ev);
+                if !es.terminated {
+                    let (ev, eb) = self.eval_expr(else_value, &mut es)?;
+                    b |= eb;
+                    d.merge_from(&ev);
+                }
+                merge_branch_states(state, &d, &ts, &es);
                 Ok((d, b))
             }
             GpuExpr::Sample { args, .. } => {
@@ -690,6 +656,52 @@ impl<'a> Analyzer<'a> {
             saw_barrier |= b;
         }
         Ok((combined, saw_barrier))
+    }
+}
+
+fn merge_branch_states(
+    state: &mut FlowState,
+    cond_dep: &Dep,
+    then_state: &FlowState,
+    else_state: &FlowState,
+) {
+    state.join_locals_from(&then_state.locals);
+    state.join_locals_from(&else_state.locals);
+
+    let then_exited = then_state.terminated
+        || !then_state.ret_cf.is_uniform()
+        || !then_state.break_cf.is_uniform()
+        || !then_state.continue_cf.is_uniform();
+    let else_exited = else_state.terminated
+        || !else_state.ret_cf.is_uniform()
+        || !else_state.break_cf.is_uniform()
+        || !else_state.continue_cf.is_uniform();
+
+    state.ret_cf.merge_from(&then_state.ret_cf);
+    state.ret_cf.merge_from(&else_state.ret_cf);
+    state.break_cf.merge_from(&then_state.break_cf);
+    state.break_cf.merge_from(&else_state.break_cf);
+    state.continue_cf.merge_from(&then_state.continue_cf);
+    state.continue_cf.merge_from(&else_state.continue_cf);
+
+    if then_state.terminated && else_state.terminated {
+        state.terminated = true;
+    } else if then_exited || else_exited {
+        if !cond_dep.is_uniform() {
+            state.cf.merge_from(cond_dep);
+        }
+        if !then_state.ret_cf.is_uniform() || !else_state.ret_cf.is_uniform() {
+            state.cf.merge_from(&then_state.ret_cf);
+            state.cf.merge_from(&else_state.ret_cf);
+        }
+        if !then_state.break_cf.is_uniform() || !else_state.break_cf.is_uniform() {
+            state.cf.merge_from(&then_state.break_cf);
+            state.cf.merge_from(&else_state.break_cf);
+        }
+        if !then_state.continue_cf.is_uniform() || !else_state.continue_cf.is_uniform() {
+            state.cf.merge_from(&then_state.continue_cf);
+            state.cf.merge_from(&else_state.continue_cf);
+        }
     }
 }
 

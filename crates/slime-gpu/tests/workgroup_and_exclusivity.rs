@@ -1326,7 +1326,8 @@ fn gpu_binding_exclusivity_hazards_and_dirty_masks() {
     );
     assert!(planner.take_upload_mask(7).is_clean());
 
-    // validate_entry_access rejects binding a shader's read_write slot as Read.
+    // validate_entry_access rejects binding a shader's read_write slot as Read
+    // and rejects binding a shader's read-only slot as ReadWrite.
     let reduce = make_tiled_reduce_module();
     let bad_access = validate_entry_access(
         &reduce,
@@ -1338,4 +1339,72 @@ fn gpu_binding_exclusivity_hazards_and_dirty_masks() {
     )
     .expect_err("read_write slot bound Read must fail");
     assert_eq!(bad_access.kind, GpuErrorKind::BindingAlias);
+    let bad_rw_on_ro = validate_entry_access(
+        &reduce,
+        "tiled_reduce",
+        &[
+            GpuResourceBinding { resource: col0, group: 0, binding: 0, access: GpuAccessMode::ReadWrite },
+            GpuResourceBinding { resource: col1, group: 0, binding: 1, access: GpuAccessMode::ReadWrite },
+        ],
+    )
+    .expect_err("read-only slot bound ReadWrite must fail");
+    assert_eq!(bad_rw_on_ro.kind, GpuErrorKind::BindingAlias);
+}
+
+#[test]
+fn divergent_ifelse_expr_and_continuing_break_rejected() {
+    // 1. GpuExpr::IfElse with divergent early return followed by workgroup_barrier().
+    let mut m_ifelse = GpuModule::new("div_ifelse_return");
+    m_ifelse.add_function(GpuFunction {
+        name: "main".into(),
+        params: vec![lid_param("lid")],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([32, 1, 1]),
+        body: vec![
+            GpuStmt::Let {
+                id: 0,
+                name: "x".into(),
+                ty: GpuType::u32(),
+                mutable: false,
+                init: GpuExpr::IfElse {
+                    ty: GpuType::u32(),
+                    cond: Box::new(bin(
+                        GpuBinaryOp::Eq,
+                        vec_x(GpuExpr::Param(0)),
+                        GpuExpr::Literal(GpuLiteral::U32(0)),
+                    )),
+                    then_body: vec![GpuStmt::Return(None)],
+                    then_value: Box::new(GpuExpr::Literal(GpuLiteral::U32(0))),
+                    else_body: Vec::new(),
+                    else_value: Box::new(GpuExpr::Literal(GpuLiteral::U32(1))),
+                },
+            },
+            GpuStmt::barrier(GpuBarrier::WorkGroup),
+        ],
+    });
+    assert_divergent(&m_ifelse, "IfElse divergent early return before barrier");
+
+    // 2. Divergent break in Loop continuing block before barrier on next iteration.
+    let mut m_cont_break = GpuModule::new("div_cont_break");
+    m_cont_break.add_function(GpuFunction {
+        name: "main".into(),
+        params: vec![lid_param("lid")],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute),
+        workgroup_size: Some([32, 1, 1]),
+        body: vec![GpuStmt::Loop {
+            body: vec![GpuStmt::barrier(GpuBarrier::WorkGroup)],
+            continuing: vec![GpuStmt::If {
+                cond: bin(
+                    GpuBinaryOp::Eq,
+                    vec_x(GpuExpr::Param(0)),
+                    GpuExpr::Literal(GpuLiteral::U32(0)),
+                ),
+                then_body: vec![GpuStmt::Break],
+                else_body: Vec::new(),
+            }],
+        }],
+    });
+    assert_divergent(&m_cont_break, "divergent break in loop continuing block");
 }

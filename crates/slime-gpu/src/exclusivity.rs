@@ -296,6 +296,18 @@ pub fn validate_entry_access(
                 ),
             ));
         }
+        if matches!(global.space, GpuAddressSpace::Uniform | GpuAddressSpace::StorageRead)
+            && b.access == GpuAccessMode::ReadWrite
+        {
+            return Err(GpuError::with_context(
+                GpuErrorKind::BindingAlias,
+                entry_name,
+                format!(
+                    "@group({}) @binding({}) (`{}`) is read-only ({:?}) in shader but bound read-write",
+                    b.group, b.binding, global.name, global.space
+                ),
+            ));
+        }
     }
     Ok(())
 }
