@@ -21,6 +21,10 @@ use crate::db::{SlimeDb, UpdateReport};
 use crate::hash::compute_package_projections;
 use crate::index::{CompletionItem, CompletionKind, HoverInfo, Location};
 
+type DepProjMap = BTreeMap<String, BTreeSet<String>>;
+type ItemDepProjMap = BTreeMap<String, DepProjMap>;
+type CollectedDepProjections = (DepProjMap, DepProjMap, ItemDepProjMap, BTreeSet<String>);
+
 /// Detailed incremental invalidation report for a workspace/package file edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageUpdateReport {
@@ -69,6 +73,10 @@ pub struct LoadedPackage {
     pub exposed_types: BTreeMap<String, BTreeSet<String>>,
     /// Fine-grained dependency projection keys consumed by this package (`dep_pkg -> keys`).
     pub used_dep_projections: BTreeMap<String, BTreeSet<String>>,
+    /// Per-item dep projections (only non-empty entries stored) for O(1) incremental leaf/body updates.
+    item_dep_projections: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// Import-statement-level dep projections shared across all items in the file.
+    base_dep_projections: BTreeMap<String, BTreeSet<String>>,
     /// True if this package imports `dep_pkg.*` (glob import).
     pub glob_imports: BTreeSet<String>,
     /// Current semantic body hash (full file fingerprints).
@@ -164,7 +172,7 @@ impl SlimeDb {
                 }
                 let (pub_hash, pub_projections, exposed_types, body_hash) =
                     self.compute_pkg_hashes(target, report.file, &rp.public_items);
-                let (used_dep_projections, glob_imports) =
+                let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports) =
                     self.collect_dep_projections(report.file, &rp.deps, &rp.imports);
                 ws.path_to_pkg.insert(entry, rp.name.clone());
                 for dep in rp.deps.values() {
@@ -183,6 +191,8 @@ impl SlimeDb {
                         pub_projections,
                         exposed_types,
                         used_dep_projections,
+                        item_dep_projections,
+                        base_dep_projections,
                         glob_imports,
                         body_hash,
                         public_items: rp.public_items.clone(),
@@ -286,11 +296,19 @@ impl SlimeDb {
             Some(p) => (p.cross_diagnostics.is_empty(), p.deps.clone(), p.imports.clone()),
             None => (false, BTreeMap::new(), Vec::new()),
         };
+        let file_clean_for_skip = self.diagnostics(fid).is_empty()
+            || (!file_report.check_skipped
+                && self
+                    .last_reparse_items(fid)
+                    .is_some_and(|(s, e)| self.has_clean_range(fid, s..e)))
+            || (file_report.check_skipped
+                && self.syntax_ast(fid).is_some()
+                && self.hir(fid).is_some_and(|h| h.diagnostics.is_empty()));
         let can_skip_pkg_resolve = prev_clean
             && !file_report.config_changed
             && !file_report.target_changed
             && file_report.changed_sigs.is_empty()
-            && self.diagnostics(fid).is_empty()
+            && file_clean_for_skip
             && (file_report.check_skipped
                 || file_report.changed_bodies.iter().all(|k| {
                     self.workspace
@@ -300,7 +318,20 @@ impl SlimeDb {
                 }));
         if can_skip_pkg_resolve {
             let new_body_hash = self.file_combined_hash(fid).unwrap_or(DefHash(0));
-            let new_dep_projs = if !file_report.check_skipped && !cached_imports.is_empty() {
+            let incremental_item_range = (!file_report.check_skipped
+                && !cached_imports.is_empty()
+                && file_report.changed_bodies.len() <= 8)
+                .then(|| self.last_reparse_items(fid))
+                .flatten();
+            let updated_items = if let Some((start, end)) = incremental_item_range {
+                self.collect_item_range_dep_projections(fid, &pkg_deps, &cached_imports, start..end)
+            } else {
+                None
+            };
+            let new_dep_projs = if !file_report.check_skipped
+                && !cached_imports.is_empty()
+                && updated_items.is_none()
+            {
                 Some(self.collect_dep_projections(fid, &pkg_deps, &cached_imports))
             } else {
                 None
@@ -325,8 +356,32 @@ impl SlimeDb {
             if let Some(pkg) = ws.packages.get_mut(&pkg_name) {
                 private_body_changed = pkg.body_hash != new_body_hash;
                 pkg.body_hash = new_body_hash;
-                if let Some((used_dep_projections, glob_imports)) = new_dep_projs {
+                if let Some(updates) = updated_items {
+                    let mut dirty = false;
+                    for (item_key, item_map) in updates {
+                        let prev = pkg.item_dep_projections.get(&item_key);
+                        if item_map.is_empty() {
+                            if prev.is_some() {
+                                pkg.item_dep_projections.remove(&item_key);
+                                dirty = true;
+                            }
+                        } else if prev != Some(&item_map) {
+                            pkg.item_dep_projections.insert(item_key, item_map);
+                            dirty = true;
+                        }
+                    }
+                    if dirty {
+                        pkg.used_dep_projections = rebuild_used_dep_projections(
+                            &pkg.base_dep_projections,
+                            &pkg.item_dep_projections,
+                        );
+                    }
+                } else if let Some((used_dep_projections, base_dep_projections, item_dep_projections, glob_imports)) =
+                    new_dep_projs
+                {
                     pkg.used_dep_projections = used_dep_projections;
+                    pkg.base_dep_projections = base_dep_projections;
+                    pkg.item_dep_projections = item_dep_projections;
                     pkg.glob_imports = glob_imports;
                 }
             }
@@ -343,11 +398,54 @@ impl SlimeDb {
             };
         }
 
+        let can_skip_resolve_bindings = prev_clean
+            && pkg_deps.is_empty()
+            && !file_report.config_changed
+            && !file_report.target_changed
+            && self.diagnostics(fid).is_empty()
+            && self.last_reparse_items(fid).is_some_and(|(s, e)| {
+                self.syntax_ast(fid).is_some_and(|ast| {
+                    ast.items.get(s..e).is_some_and(|slice| {
+                        self.workspace
+                            .as_ref()
+                            .and_then(|w| w.packages.get(&pkg_name))
+                            .is_some_and(|pkg| {
+                                slice.iter().all(|item| match &item.kind {
+                                    slime_syntax::ast::ItemKind::Fn(f) => {
+                                        let name = &f.name.name;
+                                        match item.vis {
+                                            slime_syntax::ast::Visibility::Public(_) => {
+                                                pkg.public_items.contains(name)
+                                                    && !pkg.private_items.contains(name)
+                                            }
+                                            slime_syntax::ast::Visibility::Private => {
+                                                pkg.private_items.contains(name)
+                                                    && !pkg.public_items.contains(name)
+                                            }
+                                        }
+                                    }
+                                    slime_syntax::ast::ItemKind::Test(_) => true,
+                                    _ => false,
+                                })
+                            })
+                    })
+                })
+            });
         let OverlayBindings { public_items, private_items, imports, diagnostics } =
-            self.resolve_bindings(&pkg_name, fid, &text);
+            if can_skip_resolve_bindings {
+                let pkg = &self.workspace.as_ref().expect("tracked").packages[&pkg_name];
+                OverlayBindings {
+                    public_items: pkg.public_items.clone(),
+                    private_items: pkg.private_items.clone(),
+                    imports: cached_imports,
+                    diagnostics: Vec::new(),
+                }
+            } else {
+                self.resolve_bindings(&pkg_name, fid, &text)
+            };
         let (new_pub_hash, new_projections, new_exposed_types, new_body_hash) =
             self.compute_pkg_hashes(target, fid, &public_items);
-        let (used_dep_projections, glob_imports) =
+        let (used_dep_projections, base_dep_projections, item_dep_projections, glob_imports) =
             self.collect_dep_projections(fid, &pkg_deps, &imports);
 
         let (pub_iface_changed, changed_projections, private_body_changed, invalidated_dependents, reused_dependents) = {
@@ -399,6 +497,8 @@ impl SlimeDb {
             pkg.pub_projections = new_projections;
             pkg.exposed_types = new_exposed_types;
             pkg.used_dep_projections = used_dep_projections;
+            pkg.base_dep_projections = base_dep_projections;
+            pkg.item_dep_projections = item_dep_projections;
             pkg.glob_imports = glob_imports;
             pkg.body_hash = new_body_hash;
             pkg.public_items = public_items;
@@ -611,15 +711,70 @@ impl SlimeDb {
         (proj.iface_hash, proj.projections, proj.exposed_types, body_hash)
     }
 
+    fn collect_item_range_dep_projections(
+        &self,
+        file: FileId,
+        deps: &BTreeMap<String, String>,
+        imports: &[ImportDecl],
+        range: std::ops::Range<usize>,
+    ) -> Option<Vec<(String, DepProjMap)>> {
+        let module = self.syntax_ast(file)?;
+        let items = module.items.get(range)?;
+        let (mut alias_to_dep, mut globs) = (BTreeMap::new(), BTreeSet::new());
+        for imp in imports {
+            let Some(dep_alias) = imp.path.first() else { continue };
+            let Some(dep_canon) = deps.get(dep_alias) else { continue };
+            if imp.item == "*" {
+                globs.insert(dep_canon.clone());
+            } else {
+                alias_to_dep.insert(imp.alias.clone(), dep_canon.clone());
+            }
+        }
+        if alias_to_dep.is_empty() && globs.is_empty() {
+            return Some(Vec::new());
+        }
+        let all_deps: BTreeSet<String> = deps.values().cloned().collect();
+        let mut local_types = BTreeSet::new();
+        for item in &module.items {
+            match &item.kind {
+                slime_syntax::ast::ItemKind::Struct(s) => {
+                    local_types.insert(s.name.name.clone());
+                }
+                slime_syntax::ast::ItemKind::Enum(e) => {
+                    local_types.insert(e.name.name.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let key = match &item.kind {
+                slime_syntax::ast::ItemKind::Fn(f) => format!("fn:{}", f.name.name),
+                slime_syntax::ast::ItemKind::Test(t) => format!("test:{}", t.name),
+                _ => return None,
+            };
+            let mut item_used = BTreeMap::new();
+            collect_single_item_dep_projections(
+                item,
+                &alias_to_dep,
+                &globs,
+                &all_deps,
+                &local_types,
+                &mut item_used,
+            );
+            out.push((key, item_used));
+        }
+        Some(out)
+    }
+
     fn collect_dep_projections(
         &self,
         file: FileId,
         deps: &BTreeMap<String, String>,
         imports: &[ImportDecl],
-    ) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
-        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    ) -> CollectedDepProjections {
+        let mut base: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut globs = BTreeSet::new();
-        let mut imported_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut alias_to_dep: BTreeMap<String, String> = BTreeMap::new();
         for imp in imports {
             let Some(dep_alias) = imp.path.first() else {
@@ -630,7 +785,7 @@ impl SlimeDb {
             };
             if imp.item == "*" {
                 globs.insert(dep_canon.clone());
-                let entry = used.entry(dep_canon.clone()).or_default();
+                let entry = base.entry(dep_canon.clone()).or_default();
                 entry.insert("exports:glob".to_owned());
                 // Track enclosing submodule visibility (`use dep.sub.*`).
                 for depth in 1..imp.path.len() {
@@ -638,7 +793,7 @@ impl SlimeDb {
                     entry.insert(format!("vis:{sub}"));
                 }
             } else {
-                let entry = used.entry(dep_canon.clone()).or_default();
+                let entry = base.entry(dep_canon.clone()).or_default();
                 let qual = if imp.path.len() > 1 {
                     format!("{}.{}", imp.path[1..].join("."), imp.item)
                 } else {
@@ -656,32 +811,60 @@ impl SlimeDb {
                 entry.insert(format!("const:{}", imp.item));
                 entry.insert(format!("type:{}", imp.item));
                 entry.insert(format!("trait:{}", imp.item));
-                imported_names
-                    .entry(imp.alias.clone())
-                    .or_default()
-                    .push(dep_canon.clone());
                 alias_to_dep.insert(imp.alias.clone(), dep_canon.clone());
             }
         }
         // Harvest fine-grained field, variant, struct_shape, and enum_variants
-        // references from the file's source AST/index so cross-package edits
-        // know exact field/variant projections consumed by this package.
+        // references per item so later leaf/body edits only re-walk the edited item.
+        let mut by_item: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
         if !alias_to_dep.is_empty() || !globs.is_empty() {
             let all_deps: BTreeSet<String> = deps.values().cloned().collect();
+            let harvest = |module: &slime_syntax::ast::Module,
+                           by_item: &mut BTreeMap<String, BTreeMap<String, BTreeSet<String>>>| {
+                let mut local_types = BTreeSet::new();
+                for item in &module.items {
+                    match &item.kind {
+                        slime_syntax::ast::ItemKind::Struct(s) => {
+                            local_types.insert(s.name.name.clone());
+                        }
+                        slime_syntax::ast::ItemKind::Enum(e) => {
+                            local_types.insert(e.name.name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                for (idx, item) in module.items.iter().enumerate() {
+                    let mut item_used = BTreeMap::new();
+                    collect_single_item_dep_projections(
+                        item,
+                        &alias_to_dep,
+                        &globs,
+                        &all_deps,
+                        &local_types,
+                        &mut item_used,
+                    );
+                    if !item_used.is_empty() {
+                        let key = match &item.kind {
+                            slime_syntax::ast::ItemKind::Fn(f) => format!("fn:{}", f.name.name),
+                            slime_syntax::ast::ItemKind::Test(t) => format!("test:{}", t.name),
+                            _ => format!("item:{idx}"),
+                        };
+                        let entry = by_item.entry(key).or_default();
+                        for (dep, keys) in item_used {
+                            entry.entry(dep).or_default().extend(keys);
+                        }
+                    }
+                }
+            };
             if let Some(module) = self.syntax_ast(file) {
-                collect_ast_dep_projections(module, &alias_to_dep, &globs, &all_deps, &mut used);
+                harvest(module, &mut by_item);
             } else if let Some(src) = self.source(file) {
                 let parsed = slime_syntax::parse(file, src);
-                collect_ast_dep_projections(
-                    &parsed.module,
-                    &alias_to_dep,
-                    &globs,
-                    &all_deps,
-                    &mut used,
-                );
+                harvest(&parsed.module, &mut by_item);
             }
         }
-        (used, globs)
+        let used = rebuild_used_dep_projections(&base, &by_item);
+        (used, base, by_item, globs)
     }
 
     fn resolve_bindings(&self, name: &str, file: FileId, source: &str) -> OverlayBindings {
@@ -842,13 +1025,27 @@ fn affected_dependents_for_projections(
     invalidated.into_iter().collect()
 }
 
-/// Walks the parsed module AST to extract cross-package struct field, literal,
-/// enum variant, and exhaustive-match projections for imported symbols.
-fn collect_ast_dep_projections(
-    module: &slime_syntax::ast::Module,
+fn rebuild_used_dep_projections(
+    base: &BTreeMap<String, BTreeSet<String>>,
+    by_item: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut used = base.clone();
+    for item_map in by_item.values() {
+        for (dep, keys) in item_map {
+            used.entry(dep.clone()).or_default().extend(keys.iter().cloned());
+        }
+    }
+    used
+}
+
+/// Walks a single top-level AST item to extract cross-package struct field,
+/// literal, enum variant, and exhaustive-match projections.
+fn collect_single_item_dep_projections(
+    item: &slime_syntax::ast::Item,
     alias_to_dep: &BTreeMap<String, String>,
     globs: &BTreeSet<String>,
     all_deps: &BTreeSet<String>,
+    local_types: &BTreeSet<String>,
     used: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     use slime_syntax::ast::{
@@ -860,7 +1057,7 @@ fn collect_ast_dep_projections(
         alias_to_dep: &'a BTreeMap<String, String>,
         globs: &'a BTreeSet<String>,
         all_deps: &'a BTreeSet<String>,
-        local_types: BTreeSet<String>,
+        local_types: &'a BTreeSet<String>,
     }
 
     impl Ctx<'_> {
@@ -1350,60 +1547,46 @@ fn collect_ast_dep_projections(
         locals.restore(mark);
     }
 
-    let mut local_types = BTreeSet::new();
-    for item in &module.items {
-        match &item.kind {
-            ItemKind::Struct(s) => {
-                local_types.insert(s.name.name.clone());
-            }
-            ItemKind::Enum(e) => {
-                local_types.insert(e.name.name.clone());
-            }
-            _ => {}
-        }
-    }
     let ctx = Ctx { alias_to_dep, globs, all_deps, local_types };
 
-    for item in &module.items {
-        match &item.kind {
-            ItemKind::Fn(f) => {
-                let mut locals = ScopedLocals::new();
-                for p in &f.params {
-                    if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
-                        locals.insert(p.name.name.clone(), ty.to_owned());
-                    }
-                }
-                if let Some(body) = &f.body {
-                    walk_block(body, &ctx, used, &mut locals);
+    match &item.kind {
+        ItemKind::Fn(f) => {
+            let mut locals = ScopedLocals::new();
+            for p in &f.params {
+                if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
+                    locals.insert(p.name.name.clone(), ty.to_owned());
                 }
             }
-            ItemKind::Test(t) => {
-                let mut locals = ScopedLocals::new();
-                walk_block(&t.body, &ctx, used, &mut locals);
+            if let Some(body) = &f.body {
+                walk_block(body, &ctx, used, &mut locals);
             }
-            ItemKind::Impl(imp) => {
-                for assoc in &imp.items {
-                    if let ItemKind::Fn(m) = &assoc.kind {
-                        let mut locals = ScopedLocals::new();
-                        for p in &m.params {
-                            if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
-                                locals.insert(p.name.name.clone(), ty.to_owned());
-                            }
-                        }
-                        if let Some(body) = &m.body {
-                            walk_block(body, &ctx, used, &mut locals);
-                        }
-                    }
-                }
-            }
-            ItemKind::Const(c) => {
-                let mut locals = ScopedLocals::new();
-                if let Some(v) = &c.value {
-                    walk_expr(v, &ctx, used, &mut locals);
-                }
-            }
-            _ => {}
         }
+        ItemKind::Test(t) => {
+            let mut locals = ScopedLocals::new();
+            walk_block(&t.body, &ctx, used, &mut locals);
+        }
+        ItemKind::Impl(imp) => {
+            for assoc in &imp.items {
+                if let ItemKind::Fn(m) = &assoc.kind {
+                    let mut locals = ScopedLocals::new();
+                    for p in &m.params {
+                        if let Some(ty) = p.ty.as_ref().and_then(base_type_name) {
+                            locals.insert(p.name.name.clone(), ty.to_owned());
+                        }
+                    }
+                    if let Some(body) = &m.body {
+                        walk_block(body, &ctx, used, &mut locals);
+                    }
+                }
+            }
+        }
+        ItemKind::Const(c) => {
+            let mut locals = ScopedLocals::new();
+            if let Some(v) = &c.value {
+                walk_expr(v, &ctx, used, &mut locals);
+            }
+        }
+        _ => {}
     }
 }
 

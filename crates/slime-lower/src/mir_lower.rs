@@ -255,25 +255,23 @@ pub fn lower_to_mir_in_place_same_bindings(
         ..
     } = same;
     let pure = fn_index.unique_names
-        && hir.structs.is_empty()
-        && hir.enums.is_empty()
         && hir.traits.is_empty()
         && hir.impls.is_empty()
         && hir.type_aliases.is_empty()
         && hir.consts.is_empty()
         && hir.capabilities.is_empty()
-        && hir.imports.is_empty()
-        && previous.structs.is_empty()
-        && previous.enums.is_empty()
-        && previous.table_types.is_empty()
-        && previous.tables.is_empty()
-        && previous.globals.is_empty()
-        && previous.func_sigs.is_empty()
-        && previous.assertion_messages.is_empty()
+        && !previous.has_linear_types()
         && previous.functions.len() >= fn_index.def_to_func.len();
     if !pure {
         return InPlaceMirOutcome::Fallback(previous);
     }
+    let orig_structs = previous.structs.len();
+    let orig_enums = previous.enums.len();
+    let orig_table_types = previous.table_types.len();
+    let orig_tables = previous.tables.len();
+    let orig_globals = previous.globals.len();
+    let orig_sigs = previous.func_sigs.len();
+    let orig_asserts = previous.assertion_messages.len();
     let mut fids = Vec::with_capacity(changed_fn_ids.len());
     for &did in changed_fn_ids {
         let Some(hfn) = hir.fns.get(&did) else {
@@ -299,16 +297,56 @@ pub fn lower_to_mir_in_place_same_bindings(
     let mut ctx = MirLowerCtx::new(name, hir, check);
     ctx.module = previous;
     ctx.external_func_map = Some(&fn_index.def_to_func);
+    // Populate struct/enum name maps when relaxing past pure fn-only modules.
+    if orig_structs > 0 || orig_enums > 0 {
+        let mut sids: Vec<DefId> = hir.structs.keys().copied().collect();
+        sids.retain(|did| hir.structs[did].generics.is_empty());
+        sids.sort();
+        if sids.len() != orig_structs {
+            return InPlaceMirOutcome::Fallback(ctx.module);
+        }
+        for (idx, did) in sids.into_iter().enumerate() {
+            let sid = StructId(idx as u32);
+            if ctx.module.structs[idx].name != hir.structs[&did].name {
+                return InPlaceMirOutcome::Fallback(ctx.module);
+            }
+            ctx.struct_map.insert(did, sid);
+            let mut fmap = HashMap::new();
+            for (fi, f) in ctx.module.structs[idx].fields.iter().enumerate() {
+                fmap.insert(f.name.clone(), fi);
+            }
+            ctx.struct_fields.insert(sid, fmap);
+        }
+        let mut eids: Vec<DefId> = hir.enums.keys().copied().collect();
+        eids.retain(|did| hir.enums[did].generics.is_empty());
+        eids.sort();
+        if eids.len() != orig_enums {
+            return InPlaceMirOutcome::Fallback(ctx.module);
+        }
+        for (idx, did) in eids.into_iter().enumerate() {
+            let eid = EnumId(idx as u32);
+            if ctx.module.enums[idx].name != hir.enums[&did].name {
+                return InPlaceMirOutcome::Fallback(ctx.module);
+            }
+            ctx.enum_map.insert(did, eid);
+            for (vi, v) in hir.enums[&did].variants.iter().enumerate() {
+                if let HirVariantKind::Struct(fs) = &v.kind {
+                    let mut vmap = HashMap::new();
+                    for (fi, f) in fs.iter().enumerate() {
+                        vmap.insert(f.name.clone(), fi);
+                    }
+                    ctx.enum_variant_fields.insert((eid, vi as u32), vmap);
+                }
+            }
+        }
+    }
     let mut saved_slots: Vec<(FuncId, Function)> = Vec::with_capacity(fids.len());
+    let mut changed_contract_fids: BTreeSet<FuncId> = BTreeSet::new();
     for &(did, fid) in &fids {
         let hfn = &hir.fns[&did];
         let header = ctx.build_fn_header(hir, hfn, fid);
         if !registered_function_contract_matches(&ctx.module.functions[fid.index()], &header) {
-            for (rfid, prev_fn) in saved_slots.into_iter().rev() {
-                ctx.module.functions[rfid.index()] = prev_fn;
-            }
-            ctx.module.functions.truncate(orig_len);
-            return InPlaceMirOutcome::Fallback(ctx.module);
+            changed_contract_fids.insert(fid);
         }
         let saved = std::mem::replace(&mut ctx.module.functions[fid.index()], header);
         saved_slots.push((fid, saved));
@@ -317,17 +355,18 @@ pub fn lower_to_mir_in_place_same_bindings(
         }
         let broken = !ctx.diagnostics.is_empty()
             || ctx.module.functions.len() != orig_len
-            || !ctx.module.structs.is_empty()
-            || !ctx.module.enums.is_empty()
-            || !ctx.module.table_types.is_empty()
-            || !ctx.module.tables.is_empty()
-            || !ctx.module.globals.is_empty()
-            || !ctx.module.func_sigs.is_empty()
-            || !ctx.module.assertion_messages.is_empty()
-            || !registered_function_matches(
-                &ctx.module.functions[fid.index()],
-                &saved_slots.last().expect("pushed").1,
-            );
+            || ctx.module.structs.len() != orig_structs
+            || ctx.module.enums.len() != orig_enums
+            || ctx.module.table_types.len() != orig_table_types
+            || ctx.module.tables.len() != orig_tables
+            || ctx.module.globals.len() != orig_globals
+            || ctx.module.func_sigs.len() != orig_sigs
+            || ctx.module.assertion_messages.len() != orig_asserts
+            || (!changed_contract_fids.contains(&fid)
+                && !registered_function_matches(
+                    &ctx.module.functions[fid.index()],
+                    &saved_slots.last().expect("pushed").1,
+                ));
         if broken {
             for (rfid, prev_fn) in saved_slots.into_iter().rev() {
                 ctx.module.functions[rfid.index()] = prev_fn;
@@ -336,39 +375,59 @@ pub fn lower_to_mir_in_place_same_bindings(
             return InPlaceMirOutcome::Fallback(ctx.module);
         }
     }
-    if byte_delta != 0 {
-        let mut to_shift = Vec::new();
-        for (idx, func) in ctx.module.functions.iter().enumerate() {
-            if fids.iter().any(|&(_, fid)| fid.index() == idx) {
+    let updated_fids: Vec<bool> = if !changed_contract_fids.is_empty() || byte_delta != 0 {
+        let mut flags = vec![false; ctx.module.functions.len()];
+        for &(_, fid) in &fids {
+            flags[fid.index()] = true;
+        }
+        flags
+    } else {
+        Vec::new()
+    };
+    if !changed_contract_fids.is_empty() || byte_delta != 0 {
+        let mut shifted_log: Vec<(usize, MirSpan, MirSpan)> = Vec::new();
+        let mut failed = false;
+        for idx in 0..ctx.module.functions.len() {
+            if updated_fids[idx] {
                 continue;
             }
-            if func.span.start >= edit_old_range.end {
-                let s = i64::from(func.span.start) + byte_delta;
-                let e = i64::from(func.span.end) + byte_delta;
-                let old_sp = func.span;
-                let ok = s >= 0
-                    && e >= s
-                    && e <= i64::from(u32::MAX)
-                    && func.can_relocate_source_spans(
-                        old_sp,
-                        MirSpan::new(old_sp.file, s as u32, e as u32),
-                    );
-                if !ok {
-                    for (rfid, prev_fn) in saved_slots.into_iter().rev() {
-                        ctx.module.functions[rfid.index()] = prev_fn;
+            if !changed_contract_fids.is_empty()
+                && ctx.module.functions[idx].references_any_func(&changed_contract_fids)
+            {
+                failed = true;
+                break;
+            }
+            if byte_delta != 0 {
+                let old_sp = ctx.module.functions[idx].span;
+                if old_sp.start >= edit_old_range.end {
+                    let s = i64::from(old_sp.start) + byte_delta;
+                    let e = i64::from(old_sp.end) + byte_delta;
+                    let new_sp = MirSpan::new(old_sp.file, s as u32, e as u32);
+                    let ok = s >= 0
+                        && e >= s
+                        && e <= i64::from(u32::MAX)
+                        && ctx.module.functions[idx].relocate_source_spans_in_place(old_sp, new_sp);
+                    if !ok {
+                        failed = true;
+                        break;
                     }
-                    return InPlaceMirOutcome::Fallback(ctx.module);
+                    shifted_log.push((idx, old_sp, new_sp));
                 }
-                to_shift.push((idx, old_sp, MirSpan::new(old_sp.file, s as u32, e as u32)));
             }
         }
-        for (idx, old_sp, new_sp) in to_shift {
-            let shifted = ctx.module.functions[idx].relocate_source_spans_in_place(old_sp, new_sp);
-            debug_assert!(shifted, "preflighted span relocation");
+        if failed {
+            for (sidx, prev_sp, cur_sp) in shifted_log.into_iter().rev() {
+                let _ = ctx.module.functions[sidx].relocate_source_spans_in_place(cur_sp, prev_sp);
+            }
+            for (rfid, prev_fn) in saved_slots.into_iter().rev() {
+                ctx.module.functions[rfid.index()] = prev_fn;
+            }
+            ctx.module.functions.truncate(orig_len);
+            return InPlaceMirOutcome::Fallback(ctx.module);
         }
     }
     let reused: Vec<FuncId> = (0..fn_index.def_to_func.len())
-        .filter(|&i| !fids.iter().any(|&(_, fid)| fid.index() == i))
+        .filter(|&i| !updated_fids.get(i).copied().unwrap_or_else(|| fids.iter().any(|&(_, fid)| fid.index() == i)))
         .map(|i| FuncId(i as u32))
         .collect();
     InPlaceMirOutcome::Updated(ctx.module, reused)
@@ -725,6 +784,8 @@ fn registered_contracts_match(registered: &Module, previous: &Module) -> bool {
         && previous.func_sigs == registered.func_sigs
         && previous.adapted_slice_elements == registered.adapted_slice_elements
         && previous.narrow_fields == registered.narrow_fields
+        && previous.linear_structs == registered.linear_structs
+        && previous.linear_enums == registered.linear_enums
         && previous.world_type == registered.world_type
         && previous.budget_binary_kb == registered.budget_binary_kb
         && previous.budget_frame_ms == registered.budget_frame_ms
@@ -942,6 +1003,9 @@ impl<'a> MirLowerCtx<'a> {
                 span: Self::mir_span(s.span),
             });
             self.struct_map.insert(*did, sid);
+            if s.attrs.is_linear {
+                self.module.linear_structs.insert(sid);
+            }
             if s.attrs.is_world && self.module.world_type.is_none() {
                 self.module.world_type = Some(sid);
             }
@@ -960,6 +1024,9 @@ impl<'a> MirLowerCtx<'a> {
                 span: Self::mir_span(e.span),
             });
             self.enum_map.insert(*did, eid);
+            if e.attrs.is_linear {
+                self.module.linear_enums.insert(eid);
+            }
         }
 
         // Fill struct fields now that all StructId/EnumId slots exist.
@@ -1508,8 +1575,10 @@ impl<'a> MirLowerCtx<'a> {
                 }
             } else if p.mode == ParamMode::Mut
                 || (p.mode == ParamMode::Read && !self.module.is_type_copy(&base_ty)
-                    && (matches!(base_ty, Type::Struct(_)) || p.ty.as_ref().is_some_and(|t|
-                        self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
+                    && (matches!(base_ty, Type::Struct(_))
+                        || self.module.is_type_linear(&base_ty)
+                        || p.ty.as_ref().is_some_and(|t|
+                            self.read_by_reference(&slime_check::resolve_hir_type(self.hir, t)))))
             {
                 Type::Ref {
                     mutable: p.mode == ParamMode::Mut,
@@ -1914,6 +1983,13 @@ impl<'a> MirLowerCtx<'a> {
                 let init_op = self.shared_slice_operand(bc, init_op, &init_ty, span);
                 if let Some(fallback) = else_branch {
                     let tmp = bc.new_temp(init_ty.clone(), span);
+                    if self.module.is_type_linear(&init_ty) {
+                        self.module
+                            .unpacked_linear_temps
+                            .entry(bc.func.id)
+                            .or_default()
+                            .insert(tmp);
+                    }
                     bc.emit(Statement::Assign {
                         place: Place::local(tmp), rvalue: Rvalue::Use(init_op), span,
                     });
@@ -1945,6 +2021,13 @@ impl<'a> MirLowerCtx<'a> {
                     // The checker already proved every plain let irrefutable.
                     _ => {
                         let tmp = bc.new_temp(init_ty.clone(), span);
+                        if self.module.is_type_linear(&init_ty) {
+                            self.module
+                                .unpacked_linear_temps
+                                .entry(bc.func.id)
+                                .or_default()
+                                .insert(tmp);
+                        }
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
                             rvalue: Rvalue::Use(init_op),
@@ -3174,6 +3257,13 @@ impl<'a> MirLowerCtx<'a> {
         let sc_op = self.lower_expr(bc, scrutinee);
         let sc_ty = self.operand_ty(&bc.func, &sc_op);
         let sc_tmp = bc.new_temp(sc_ty.clone(), span);
+        if self.module.is_type_linear(&sc_ty) {
+            self.module
+                .unpacked_linear_temps
+                .entry(bc.func.id)
+                .or_default()
+                .insert(sc_tmp);
+        }
         bc.emit(Statement::Assign {
             place: Place::local(sc_tmp),
             rvalue: Rvalue::Use(sc_op),
@@ -3199,19 +3289,43 @@ impl<'a> MirLowerCtx<'a> {
             }
             let next_bb = bc.func.add_block();
             self.require_pattern(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, next_bb);
-            self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
             if let Some(guard) = &arm.guard {
-                let cond = self.lower_expr(bc, guard);
-                if bc.terminated {
-                    bc.cur_block = next_bb;
-                    bc.terminated = false;
-                    continue;
+                if self.module.is_type_linear(&sc_ty) {
+                    // Bind read-only refs while evaluating the guard so a failing
+                    // guard never moves linear payloads away from subsequent arms.
+                    let saved_locals = bc.locals.clone();
+                    let saved_refs = bc.is_ref_param.clone();
+                    self.bind_guard_refs_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
+                    let cond = self.lower_expr(bc, guard);
+                    bc.locals = saved_locals;
+                    bc.is_ref_param = saved_refs;
+                    if bc.terminated {
+                        bc.cur_block = next_bb;
+                        bc.terminated = false;
+                        continue;
+                    }
+                    let body_bb = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                        cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
+                    });
+                    bc.cur_block = body_bb;
+                    self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
+                } else {
+                    self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
+                    let cond = self.lower_expr(bc, guard);
+                    if bc.terminated {
+                        bc.cur_block = next_bb;
+                        bc.terminated = false;
+                        continue;
+                    }
+                    let body_bb = bc.func.add_block();
+                    bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
+                        cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
+                    });
+                    bc.cur_block = body_bb;
                 }
-                let body_bb = bc.func.add_block();
-                bc.func.block_mut(bc.cur_block).set_term(Terminator::Branch {
-                    cond, then_block: body_bb, else_block: next_bb, span: Self::mir_span(guard.span),
-                });
-                bc.cur_block = body_bb;
+            } else {
+                self.bind_pattern_mir(bc, Place::local(sc_tmp), &sc_ty, &arm.pattern, span);
             }
             let val = self.lower_expr(bc, &arm.body);
             if !bc.terminated {
@@ -3240,6 +3354,242 @@ impl<'a> MirLowerCtx<'a> {
             self.read_place_op(&bc.func, Place::local(ol))
         } else {
             Operand::Const(ConstValue::Unit)
+        }
+    }
+
+    fn bind_guard_refs_mir(
+        &mut self,
+        bc: &mut BodyCtx,
+        place: Place,
+        ty: &Type,
+        pat: &HirPattern,
+        span: MirSpan,
+    ) {
+        match &pat.kind {
+            HirPatternKind::Binding { local, name, subpattern, .. } => {
+                if self.module.is_type_copy(ty) {
+                    let ml = bc.func.add_local(name.clone(), ty.clone(), false, span);
+                    bc.locals.insert(*local, ml);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(ml),
+                        rvalue: Rvalue::Use(Operand::Copy(place.clone())),
+                        span,
+                    });
+                } else {
+                    let ref_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(ty.clone()),
+                    };
+                    let ml = bc.func.add_local(name.clone(), ref_ty, false, span);
+                    bc.locals.insert(*local, ml);
+                    bc.is_ref_param.insert(ml, true);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(ml),
+                        rvalue: Rvalue::Borrow {
+                            mutable: false,
+                            place: place.clone(),
+                        },
+                        span,
+                    });
+                }
+                if let Some(inner) = subpattern {
+                    self.bind_guard_refs_mir(bc, place, ty, inner, span);
+                }
+            }
+            HirPatternKind::Tuple(patterns) => {
+                if let Type::Tuple(types) = ty {
+                    for (i, (field, pattern)) in types.iter().zip(patterns).enumerate() {
+                        self.bind_guard_refs_mir(bc, place.clone().field(i as u32), field, pattern, span);
+                    }
+                }
+            }
+            HirPatternKind::Slice(items) => {
+                if let Type::Array(elem, _) | Type::Slice { elem, .. } = ty {
+                    for (i, item) in items.iter().enumerate() {
+                        let index = bc.literal_index(i, span);
+                        self.bind_guard_refs_mir(bc, place.clone().index(index), elem, item, span);
+                    }
+                }
+            }
+            HirPatternKind::Struct { res, fields, .. } => match ty {
+                Type::Struct(sid) => {
+                    for f in fields {
+                        let Some(&i) = self.struct_fields[sid].get(&f.name) else { continue };
+                        let field_ty = self.module.structs[sid.index()].fields[i].ty.clone();
+                        let source = place.clone().field(i as u32);
+                        if let Some(local) = f.shorthand_local {
+                            if self.module.is_type_copy(&field_ty) {
+                                let ml = bc.func.add_local(f.name.clone(), field_ty, false, span);
+                                bc.locals.insert(local, ml);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(ml),
+                                    rvalue: Rvalue::Use(Operand::Copy(source)),
+                                    span,
+                                });
+                            } else {
+                                let ref_ty = Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(field_ty),
+                                };
+                                let ml = bc.func.add_local(f.name.clone(), ref_ty, false, span);
+                                bc.locals.insert(local, ml);
+                                bc.is_ref_param.insert(ml, true);
+                                bc.emit(Statement::Assign {
+                                    place: Place::local(ml),
+                                    rvalue: Rvalue::Borrow {
+                                        mutable: false,
+                                        place: source,
+                                    },
+                                    span,
+                                });
+                            }
+                        } else if let Some(inner) = &f.pattern {
+                            self.bind_guard_refs_mir(bc, source, &field_ty, inner, span);
+                        }
+                    }
+                }
+                Type::Enum(eid) => {
+                    if let Resolution::Variant(_, vidx) = res {
+                        let vidx = *vidx as u32;
+                        let types = self.module.enums[eid.index()].variants[vidx as usize].payload.clone();
+                        for f in fields {
+                            let Some(&j) = self
+                                .enum_variant_fields
+                                .get(&(*eid, vidx))
+                                .and_then(|map| map.get(&f.name))
+                            else {
+                                continue;
+                            };
+                            let source = place.clone().downcast(vidx).field(j as u32);
+                            if let Some(local) = f.shorthand_local {
+                                let field_ty = types[j].clone();
+                                if self.module.is_type_copy(&field_ty) {
+                                    let ml = bc.func.add_local(f.name.clone(), field_ty, false, span);
+                                    bc.locals.insert(local, ml);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(ml),
+                                        rvalue: Rvalue::Use(Operand::Copy(source)),
+                                        span,
+                                    });
+                                } else {
+                                    let ref_ty = Type::Ref {
+                                        mutable: false,
+                                        inner: Box::new(field_ty),
+                                    };
+                                    let ml = bc.func.add_local(f.name.clone(), ref_ty, false, span);
+                                    bc.locals.insert(local, ml);
+                                    bc.is_ref_param.insert(ml, true);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(ml),
+                                        rvalue: Rvalue::Borrow {
+                                            mutable: false,
+                                            place: source,
+                                        },
+                                        span,
+                                    });
+                                }
+                            } else if let Some(inner) = &f.pattern {
+                                self.bind_guard_refs_mir(bc, source, &types[j], inner, span);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            HirPatternKind::TupleStruct { res, fields, .. } => {
+                let vidx = match res {
+                    Resolution::Builtin(BuiltinSym::Some) => 1u32,
+                    Resolution::Builtin(BuiltinSym::None | BuiltinSym::Ok) => 0u32,
+                    Resolution::Builtin(BuiltinSym::Err) => 1u32,
+                    Resolution::Variant(_, i) => *i as u32,
+                    _ => return,
+                };
+                if let Type::Enum(eid) = ty {
+                    let payload = self.module.enums[eid.index()].variants[vidx as usize].payload.clone();
+                    for (j, (pt, f)) in payload.iter().zip(fields).enumerate() {
+                        self.bind_guard_refs_mir(
+                            bc,
+                            place.clone().downcast(vidx).field(j as u32),
+                            pt,
+                            f,
+                            span,
+                        );
+                    }
+                }
+            }
+            HirPatternKind::EnumShorthand { name, payload } => {
+                let Type::Enum(eid) = ty else { return };
+                let Some(vidx) = self.module.enums[eid.index()]
+                    .variants
+                    .iter()
+                    .position(|v| &v.name == name)
+                else {
+                    return;
+                };
+                let types = self.module.enums[eid.index()].variants[vidx].payload.clone();
+                match payload {
+                    HirEnumPatPayload::Unit => {}
+                    HirEnumPatPayload::Tuple(fields) => {
+                        for (j, (pt, f)) in types.iter().zip(fields).enumerate() {
+                            self.bind_guard_refs_mir(
+                                bc,
+                                place.clone().downcast(vidx as u32).field(j as u32),
+                                pt,
+                                f,
+                                span,
+                            );
+                        }
+                    }
+                    HirEnumPatPayload::Struct { fields, .. } => {
+                        for f in fields {
+                            let Some(&j) = self
+                                .enum_variant_fields
+                                .get(&(*eid, vidx as u32))
+                                .and_then(|map| map.get(&f.name))
+                            else {
+                                continue;
+                            };
+                            let source = place.clone().downcast(vidx as u32).field(j as u32);
+                            if let Some(local) = f.shorthand_local {
+                                let field_ty = types[j].clone();
+                                if self.module.is_type_copy(&field_ty) {
+                                    let ml = bc.func.add_local(f.name.clone(), field_ty, false, span);
+                                    bc.locals.insert(local, ml);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(ml),
+                                        rvalue: Rvalue::Use(Operand::Copy(source)),
+                                        span,
+                                    });
+                                } else {
+                                    let ref_ty = Type::Ref {
+                                        mutable: false,
+                                        inner: Box::new(field_ty),
+                                    };
+                                    let ml = bc.func.add_local(f.name.clone(), ref_ty, false, span);
+                                    bc.locals.insert(local, ml);
+                                    bc.is_ref_param.insert(ml, true);
+                                    bc.emit(Statement::Assign {
+                                        place: Place::local(ml),
+                                        rvalue: Rvalue::Borrow {
+                                            mutable: false,
+                                            place: source,
+                                        },
+                                        span,
+                                    });
+                                }
+                            } else if let Some(inner) = &f.pattern {
+                                self.bind_guard_refs_mir(bc, source, &types[j], inner, span);
+                            }
+                        }
+                    }
+                }
+            }
+            HirPatternKind::Or(_)
+            | HirPatternKind::Wildcard
+            | HirPatternKind::Range { .. }
+            | HirPatternKind::Literal { .. }
+            | HirPatternKind::Path(..)
+            | HirPatternKind::Error => {}
         }
     }
 

@@ -429,6 +429,21 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
             out.narrow_fields.insert((new, field), width);
         }
     }
+    for &sid in &module.linear_structs {
+        if let Some(&new) = struct_map.get(&sid) {
+            out.linear_structs.insert(new);
+        }
+    }
+    for &eid in &module.linear_enums {
+        if let Some(&new) = enum_map.get(&eid) {
+            out.linear_enums.insert(new);
+        }
+    }
+    for (&fid, locals) in &module.unpacked_linear_temps {
+        if let Some(&new) = func_map.get(&fid) {
+            out.unpacked_linear_temps.insert(new, locals.clone());
+        }
+    }
     out.world_type = module.world_type.and_then(|w| struct_map.get(&w).copied());
 
     for &old in &live_structs {

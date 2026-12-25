@@ -29,8 +29,15 @@ pub fn verify_module_reusing(
     }
     let mut diags = Vec::new();
 
-    // 1. Validate struct @copy and @world invariants.
+    // 1. Validate struct @copy, @linear, and @world invariants.
     for s in &module.structs {
+        if s.is_copy && module.linear_structs.contains(&s.id) {
+            diags.push(MirDiagnostic::error(
+                "E_LINEAR_COPY",
+                format!("struct `{}` cannot be both `@copy` and `@linear`", s.name),
+                s.span,
+            ));
+        }
         if s.is_copy {
             for f in &s.fields {
                 if !module.is_type_copy(&f.ty) {
@@ -62,8 +69,15 @@ pub fn verify_module_reusing(
         }
     }
 
-    // 2. Validate enum @copy invariants and disallow escaping borrows in payloads.
+    // 2. Validate enum @copy/@linear invariants and disallow escaping borrows in payloads.
     for e in &module.enums {
+        if e.is_copy && module.linear_enums.contains(&e.id) {
+            diags.push(MirDiagnostic::error(
+                "E_LINEAR_COPY",
+                format!("enum `{}` cannot be both `@copy` and `@linear`", e.name),
+                e.span,
+            ));
+        }
         if e.is_copy {
             for v in &e.variants {
                 for p in &v.payload {

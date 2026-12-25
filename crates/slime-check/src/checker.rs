@@ -17,6 +17,8 @@ mod collections;
 mod gpu_resources;
 #[path = "layout_cycles.rs"]
 mod layout_cycles;
+#[path = "linear.rs"]
+mod linear;
 
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, ConstLen, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
@@ -190,6 +192,7 @@ pub enum OwnedCheckOutcome {
 pub struct CheckSigCache {
     fn_sigs: HashMap<DefId, FnSigInfo>,
     has_defaults: bool,
+    has_linear: bool,
     pointer_width: PointerWidth,
 }
 
@@ -197,9 +200,11 @@ pub struct CheckSigCache {
 pub fn build_sig_cache(hir: &HirModule, pointer_width: PointerWidth) -> CheckSigCache {
     let mut checker = Checker::new(hir, pointer_width);
     let has_defaults = checker.collect_signatures();
+    let has_linear = checker.module_has_linear;
     CheckSigCache {
         fn_sigs: checker.fn_sigs,
         has_defaults,
+        has_linear,
         pointer_width,
     }
 }
@@ -221,9 +226,8 @@ pub fn check_module_same_bindings_owned(
 ) -> OwnedCheckOutcome {
     if sig_cache.pointer_width != previous.pointer_width
         || sig_cache.fn_sigs.len() != hir.fns.len()
+        || sig_cache.has_linear
         || !hir.consts.is_empty()
-        || !hir.structs.is_empty()
-        || !hir.enums.is_empty()
         || !hir.traits.is_empty()
         || !hir.impls.is_empty()
         || !hir.trait_impls_by_pair.is_empty()
@@ -307,6 +311,12 @@ pub fn check_module_same_bindings_owned(
         previous.call_type_args.extend(result.call_type_args);
         result.expr_types = previous.expr_types;
         result.call_type_args = previous.call_type_args;
+        if !changed_sigs && !previous.diagnostics.is_empty() {
+            // Preserve untouched diagnostics (e.g. unresolved cross-package imports
+            // in unedited functions) when the caller confirmed no prior diagnostic
+            // overlaps the rechecked edit span.
+            result.diagnostics = previous.diagnostics;
+        }
         return OwnedCheckOutcome::Clean(result);
     }
 
@@ -477,6 +487,11 @@ fn merge_reusable_ranges(
 
 #[inline]
 fn map_merged_range(ranges: &[(u32, u32, i64)], id: HirId) -> Option<HirId> {
+    if ranges.len() == 1 {
+        let (start, end, delta) = ranges[0];
+        return (id.0 >= start && id.0 < end)
+            .then_some(HirId((i64::from(id.0) + delta) as u32));
+    }
     if ranges.len() <= 4 {
         for &(start, end, delta) in ranges {
             if id.0 < start {
@@ -773,10 +788,14 @@ struct Checker<'a> {
     /// Whether inside a loop (for `break`/`continue`).
     // None for while/for, Some((result type, saw break)) for value-producing loops.
     loops: Vec<Option<(Ty, bool)>>,
+    /// Cached flag: true iff any struct or enum in this module carries `@linear`.
+    module_has_linear: bool,
 }
 
 impl<'a> Checker<'a> {
     fn new(hir: &'a HirModule, pointer_width: PointerWidth) -> Self {
+        let module_has_linear = hir.structs.values().any(|s| s.attrs.is_linear)
+            || hir.enums.values().any(|e| e.attrs.is_linear);
         Self {
             pointer_width,
             hir,
@@ -804,6 +823,7 @@ impl<'a> Checker<'a> {
             split_owners: Vec::new(),
             shared_slices: HashSet::new(),
             loops: Vec::new(),
+            module_has_linear,
         }
     }
 
@@ -980,6 +1000,17 @@ impl<'a> Checker<'a> {
         layout_cycles::check(self.hir, &mut self.diagnostics);
         let structs: Vec<_> = self.hir.structs.values().cloned().collect();
         for s in &structs {
+            if s.attrs.is_linear && (s.attrs.is_copy || s.attrs.is_params) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`@linear` struct `{}` cannot also be marked `@copy` or `@params`",
+                        s.name
+                    ))
+                    .with_code("E_LINEAR_COPY")
+                    .with_primary(s.span, "conflicting `@copy`/`@linear` attributes")
+                    .with_help("remove `@copy`/`@params` for must-consume resources, or remove `@linear` for copyable data"),
+                );
+            }
             if s.attrs.is_copy {
                 for field in &s.fields {
                     let fty = self.lower_hir_type(&field.ty);
@@ -1038,6 +1069,17 @@ impl<'a> Checker<'a> {
 
         let enums: Vec<_> = self.hir.enums.values().cloned().collect();
         for e in &enums {
+            if e.attrs.is_linear && e.attrs.is_copy {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "`@linear` enum `{}` cannot also be marked `@copy`",
+                        e.name
+                    ))
+                    .with_code("E_LINEAR_COPY")
+                    .with_primary(e.span, "conflicting `@copy`/`@linear` attributes")
+                    .with_help("remove `@copy` for must-consume resources, or remove `@linear` for copyable data"),
+                );
+            }
             if e.attrs.is_copy {
                 for v in &e.variants {
                     let mut visiting = HashSet::new();
@@ -1321,6 +1363,18 @@ impl<'a> Checker<'a> {
         self.borrowed_views.clear();
         self.escaping_closure_locals.clear();
         let _ = self.check_block(&t.body, None);
+        if self.module_has_linear {
+            linear::check_test(
+                self.hir,
+                &self.local_types,
+                &self.expr_types,
+                &self.fn_sigs,
+                &self.call_type_args,
+                &self.tctx,
+                t,
+                &mut self.diagnostics,
+            );
+        }
         self.in_test = false;
         self.active_caps.clear();
         self.borrowed_views.clear();
@@ -1448,6 +1502,18 @@ impl<'a> Checker<'a> {
         }
         if let Some(ref tail) = body.tail {
             self.check_escaping_return(tail, &body_ty);
+        }
+        if self.module_has_linear {
+            linear::check_fn(
+                self.hir,
+                &self.local_types,
+                &self.expr_types,
+                &self.fn_sigs,
+                &self.call_type_args,
+                &self.tctx,
+                f,
+                &mut self.diagnostics,
+            );
         }
 
         self.cur_ret_ty = None;
@@ -1948,9 +2014,22 @@ impl<'a> Checker<'a> {
                 if !self.tctx.unify(&cty, &Ty::Bool) {
                     self.type_mismatch(cond.span, &Ty::Bool, &cty);
                 }
+                let before_moved = self.moved_locals.clone();
                 let then_ty = self.check_block(then_branch, expected);
+                let then_moved = std::mem::replace(&mut self.moved_locals, before_moved.clone());
                 if let Some(ref eb) = else_branch {
                     let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    let else_moved = std::mem::replace(&mut self.moved_locals, before_moved);
+                    if then_ty == Ty::Never && else_ty != Ty::Never {
+                        self.moved_locals = else_moved;
+                    } else if else_ty == Ty::Never && then_ty != Ty::Never {
+                        self.moved_locals = then_moved;
+                    } else {
+                        self.moved_locals = then_moved;
+                        for (k, v) in else_moved {
+                            self.moved_locals.entry(k).or_insert(v);
+                        }
+                    }
                     // In a slice context both branches must agree on the element
                     // type, but their backing arrays need not have the same length.
                     if let Some(slice @ Ty::Slice(_)) = expected.map(|ty| self.tctx.resolve(ty)) {
@@ -1967,6 +2046,10 @@ impl<'a> Checker<'a> {
                         if then_ty == Ty::Never { else_ty } else { then_ty }
                     }
                 } else {
+                    self.moved_locals = before_moved;
+                    for (k, v) in then_moved {
+                        self.moved_locals.entry(k).or_insert(v);
+                    }
                     Ty::Unit
                 }
             }
@@ -3340,6 +3423,8 @@ impl<'a> Checker<'a> {
                     if let Some(sig) = self.fn_sigs.get(mid).cloned() {
                         if sig.params.first().is_some_and(|p| p.1 == ParamMode::Mut) {
                             self.check_receiver_mut_exclusivity(base, args, call_span);
+                        } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+                            self.mark_moved_if_non_copy(base, &resolved);
                         }
                         self.require_capabilities(&sig.needs, call_span);
                         let g_vars: Vec<Ty> = (0..sig.num_generics)
@@ -3384,6 +3469,8 @@ impl<'a> Checker<'a> {
                         if let Some(root) = self.place_root_local(base) {
                             self.invalidate_borrowed_views(root, call_span);
                         }
+                    } else if sig.params.first().is_some_and(|p| p.1 == ParamMode::Take) {
+                        self.mark_moved_if_non_copy(base, &resolved);
                     }
                     self.require_capabilities(&sig.needs, call_span);
                     let mut g_vars: Vec<Ty> = Vec::with_capacity(sig.num_generics);
@@ -3873,7 +3960,10 @@ impl<'a> Checker<'a> {
         let mut out_ty = expected
             .cloned()
             .unwrap_or_else(|| self.tctx.fresh(InferKind::General));
+        let before_moved = self.moved_locals.clone();
+        let mut merged_moved: Option<HashMap<LocalId, Span>> = None;
         for arm in arms {
+            self.moved_locals = before_moved.clone();
             self.bind_pattern(&arm.pattern, &sc_resolved);
             let depth = self.split_owners.len();
             if let Some((owner, mutable)) = split {
@@ -3908,6 +3998,17 @@ impl<'a> Checker<'a> {
             }
             let bty = self.check_expr(&arm.body, Some(&out_ty));
             self.split_owners.truncate(depth);
+            if bty != Ty::Never {
+                let arm_moved = self.moved_locals.clone();
+                match &mut merged_moved {
+                    None => merged_moved = Some(arm_moved),
+                    Some(acc) => {
+                        for (k, v) in arm_moved {
+                            acc.entry(k).or_insert(v);
+                        }
+                    }
+                }
+            }
             if !self.tctx.unify(&out_ty, &bty) {
                 self.type_mismatch(arm.body.span, &out_ty, &bty);
             }
@@ -3915,6 +4016,7 @@ impl<'a> Checker<'a> {
                 out_ty = bty;
             }
         }
+        self.moved_locals = merged_moved.unwrap_or(before_moved);
         let ty = self.tctx.zonk(&sc_resolved, true);
         if let Some(diagnostic) = check_match_exhaustiveness(
             self.hir, &ty, arms, match_span, self.pointer_width, &|t| self.lower_hir_type(t),

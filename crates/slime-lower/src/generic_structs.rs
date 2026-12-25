@@ -39,6 +39,9 @@ impl MirLowerCtx<'_> {
             span: Self::mir_span(record.span),
         });
         self.struct_instances.insert(key, sid);
+        if record.attrs.is_linear {
+            self.module.linear_structs.insert(sid);
+        }
         let mut fields = Vec::with_capacity(record.fields.len());
         let mut indices = HashMap::new();
         for (idx, field) in record.fields.iter().enumerate() {
@@ -104,6 +107,9 @@ impl MirLowerCtx<'_> {
             span: Self::mir_span(decl.span),
         });
         self.enum_instances.insert(key, eid);
+        if decl.attrs.is_linear {
+            self.module.linear_enums.insert(eid);
+        }
         self.fill_enum(did, eid, &args);
         Some(eid)
     }

@@ -1396,6 +1396,7 @@ fn hash_test(hir: &HirModule, t: &HirTest) -> (DefHash, DefHash) {
 
 fn hash_attrs(h: &mut Hasher, attrs: &ValidatedAttrs) {
     h.write_bool(attrs.is_copy);
+    h.write_bool(attrs.is_linear);
     h.write_bool(attrs.is_world);
     h.write_bool(attrs.is_step);
     h.write_bool(attrs.is_render);

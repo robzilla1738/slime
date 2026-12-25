@@ -83,13 +83,28 @@ pub fn relower_module(
 ) -> Result<(crate::hir::HirModule, RelowerSummary), RelowerFallback> {
     use std::collections::HashSet;
 
-    if !hir.diagnostics.is_empty() || hir.has_shader_operations || !hir.imports.is_empty() {
+    if !hir.diagnostics.is_empty() || hir.has_shader_operations {
         return Err(RelowerFallback);
     }
     let first = edit.old_items.start;
     let old_end = edit.old_items.end;
     let new_end = first.checked_add(edit.new_item_count).ok_or(RelowerFallback)?;
-    if old_end > hir.items.len() || new_end > module.items.len() {
+    if new_end > module.items.len() {
+        return Err(RelowerFallback);
+    }
+    let leading_uses = module.items[..first]
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::Use(_)))
+        .count();
+    let hir_first = first.checked_sub(leading_uses).ok_or(RelowerFallback)?;
+    let hir_old_end = old_end.checked_sub(leading_uses).ok_or(RelowerFallback)?;
+    if hir_old_end > hir.items.len() {
+        return Err(RelowerFallback);
+    }
+    if module.items[first..new_end]
+        .iter()
+        .any(|item| matches!(item.kind, ItemKind::Use(_)))
+    {
         return Err(RelowerFallback);
     }
     if first == 0 {
@@ -107,11 +122,17 @@ pub fn relower_module(
             return Err(RelowerFallback);
         }
     }
+    let total_uses = leading_uses
+        + module.items[new_end..]
+            .iter()
+            .filter(|item| matches!(item.kind, ItemKind::Use(_)))
+            .count();
     let expected_len = hir
         .items
         .len()
         .checked_sub(edit.old_items.len())
         .and_then(|n| n.checked_add(edit.new_item_count))
+        .and_then(|n| n.checked_add(total_uses))
         .ok_or(RelowerFallback)?;
     if expected_len != module.items.len() {
         return Err(RelowerFallback);
@@ -140,7 +161,7 @@ pub fn relower_module(
         return Err(RelowerFallback);
     }
     // All replaced items must be top-level free functions or tests.
-    for item in &hir.items[first..old_end] {
+    for item in &hir.items[hir_first..hir_old_end] {
         match item {
             HirItem::Fn(id) => {
                 let f = hir.fns.get(id).ok_or(RelowerFallback)?;
@@ -159,7 +180,7 @@ pub fn relower_module(
     }
 
     let same_bindings = edit.old_items.len() == edit.new_item_count
-        && hir.items[first..old_end]
+        && hir.items[hir_first..hir_old_end]
             .iter()
             .zip(&module.items[first..new_end])
             .all(|(old_item, new_item)| match (old_item, &new_item.kind) {
@@ -173,13 +194,16 @@ pub fn relower_module(
             });
 
     if same_bindings {
-        if hir.items[old_end..]
+        if hir.items[hir_old_end..]
             .iter()
             .any(|item| !matches!(item, HirItem::Fn(_) | HirItem::Test(_)))
         {
             return Err(RelowerFallback);
         }
     } else {
+        if total_uses > 0 || !hir.imports.is_empty() {
+            return Err(RelowerFallback);
+        }
         // Pure top-level Fn/Test reorder, insertion, or removal: require no
         // non-fn/non-test declarations so DefId ordering is strictly Fns then Tests.
         if !hir.structs.is_empty()
@@ -207,8 +231,8 @@ pub fn relower_module(
             _ => None,
         }
     };
-    let old_hir_start = item_hir_range(&hir.items[first]).ok_or(RelowerFallback)?.start;
-    let old_hir_end = item_hir_range(&hir.items[old_end - 1]).ok_or(RelowerFallback)?.end;
+    let old_hir_start = item_hir_range(&hir.items[hir_first]).ok_or(RelowerFallback)?.start;
+    let old_hir_end = item_hir_range(&hir.items[hir_old_end - 1]).ok_or(RelowerFallback)?.end;
     let find_local_bound = |start_idx: usize| -> Option<u32> {
         for item in &hir.items[start_idx..] {
             match item {
@@ -223,8 +247,8 @@ pub fn relower_module(
         }
         Some(hir.locals.len() as u32)
     };
-    let old_local_start = find_local_bound(first).ok_or(RelowerFallback)?;
-    let old_local_end = find_local_bound(old_end).ok_or(RelowerFallback)?;
+    let old_local_start = find_local_bound(hir_first).ok_or(RelowerFallback)?;
+    let old_local_end = find_local_bound(hir_old_end).ok_or(RelowerFallback)?;
     if old_hir_end < old_hir_start || old_local_end < old_local_start {
         return Err(RelowerFallback);
     }
@@ -238,7 +262,7 @@ pub fn relower_module(
         if same_bindings {
             let mut fids = Vec::new();
             let mut tids = Vec::new();
-            for item in &hir.items[first..old_end] {
+            for item in &hir.items[hir_first..hir_old_end] {
                 match *item {
                     HirItem::Fn(id) => fids.push(id),
                     HirItem::Test(idx) => tids.push(hir.tests[idx].def_id),
@@ -596,7 +620,7 @@ pub fn relower_module(
 
     let mut old_replaced_ranges = Vec::new();
     if same_bindings {
-        for item in &hir.items[first..old_end] {
+        for item in &hir.items[hir_first..hir_old_end] {
             match *item {
                 HirItem::Fn(id) => {
                     if let Some(f) = hir.fns.get(&id) {
@@ -612,7 +636,7 @@ pub fn relower_module(
         }
     }
     // Remove replaced old fns before re-keying suffix fns.
-    for item in &hir.items[first..old_end] {
+    for item in &hir.items[hir_first..hir_old_end] {
         if let HirItem::Fn(old_id) = item {
             hir.fns.remove(old_id);
         }
@@ -623,13 +647,13 @@ pub fn relower_module(
     let mut old_tests_before = 0usize;
     let mut old_tests_in = 0usize;
     for (idx, item) in hir.items.iter().enumerate() {
-        if idx >= first && idx < old_end {
+        if idx >= hir_first && idx < hir_old_end {
             if matches!(item, HirItem::Test(_)) {
                 old_tests_in += 1;
             }
             continue;
         }
-        let is_prefix = idx < first;
+        let is_prefix = idx < hir_first;
         match *item {
             HirItem::Fn(old_id) => {
                 if is_prefix {
@@ -699,7 +723,7 @@ pub fn relower_module(
             info.hash = hash;
         }
         if edit.byte_delta != 0 {
-            for item in &hir.items[old_end..] {
+            for item in &hir.items[hir_old_end..] {
                 let id = match *item {
                     HirItem::Fn(id) => id,
                     HirItem::Test(tidx) => hir.tests[tidx].def_id,
@@ -764,13 +788,13 @@ pub fn relower_module(
         .splice(old_tests_before..old_tests_before + old_tests_in, new_tests);
 
     if let Some(remap) = &def_remap {
-        for item in &mut hir.items[..first] {
+        for item in &mut hir.items[..hir_first] {
             if let HirItem::Fn(id) = item {
                 *id = *remap.get(id).ok_or(RelowerFallback)?;
             }
         }
     }
-    for item in &mut hir.items[old_end..] {
+    for item in &mut hir.items[hir_old_end..] {
         match item {
             HirItem::Fn(id) => {
                 if let Some(remap) = &def_remap {
@@ -788,7 +812,7 @@ pub fn relower_module(
     } else {
         module.span.end
     };
-    hir.items.splice(first..old_end, new_hir_items);
+    hir.items.splice(hir_first..hir_old_end, new_hir_items);
 
     Ok((
         hir,
@@ -801,7 +825,7 @@ pub fn relower_module(
             byte_delta: edit.byte_delta,
             hir_delta,
             local_delta,
-            suffix_first_item: new_end,
+            suffix_first_item: new_end - leading_uses,
             suffix_new_start,
         },
     ))

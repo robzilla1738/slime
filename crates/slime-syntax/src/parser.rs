@@ -3334,15 +3334,50 @@ impl<'a> Parser<'a> {
     // Error Recovery
     // -------------------------------------------------------------------------
 
+    /// Deterministic top-level item recovery fence tokens recognized at brace depth 0.
+    fn is_top_level_recovery_fence(&self) -> bool {
+        matches!(
+            self.cur_kind(),
+            TokenKind::Fn
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Capability
+                | TokenKind::Trait
+                | TokenKind::Impl
+                | TokenKind::Type
+                | TokenKind::Const
+                | TokenKind::Extern
+                | TokenKind::Mod
+                | TokenKind::Test
+                | TokenKind::Pub
+                | TokenKind::Use
+                | TokenKind::At
+        )
+    }
+
     fn synchronize_item(&mut self) {
+        let mut brace_depth = 0usize;
         while !self.at_eof() {
-            if self.is_item_start() {
+            if brace_depth == 0 && self.is_top_level_recovery_fence() {
                 return;
             }
-            if self.eat(&TokenKind::RBrace).is_some() {
-                return;
+            match self.cur_kind() {
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    let _ = self.bump();
+                }
+                TokenKind::RBrace => {
+                    if brace_depth == 0 {
+                        let _ = self.bump();
+                        return;
+                    }
+                    brace_depth -= 1;
+                    let _ = self.bump();
+                }
+                _ => {
+                    let _ = self.bump();
+                }
             }
-            let _ = self.bump();
         }
     }
 

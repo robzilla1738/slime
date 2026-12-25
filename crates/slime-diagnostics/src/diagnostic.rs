@@ -299,6 +299,12 @@ impl DiagnosticBag {
         &self.items
     }
 
+    /// Returns all collected diagnostics as a mutable slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [Diagnostic] {
+        &mut self.items
+    }
+
     /// Consumes the bag and returns the underlying vector.
     pub fn into_vec(self) -> Vec<Diagnostic> {
         self.items

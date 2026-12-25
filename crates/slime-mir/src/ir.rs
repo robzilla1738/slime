@@ -20,6 +20,13 @@ pub struct SpecializationCost {
 pub struct Module {
     pub name: String,
     pub structs: Vec<StructDef>,
+    /// Structs explicitly annotated `@linear` (must be consumed on every CFG path).
+    pub linear_structs: std::collections::BTreeSet<StructId>,
+    /// Enums explicitly annotated `@linear` (must be consumed on every CFG path).
+    pub linear_enums: std::collections::BTreeSet<EnumId>,
+    /// Compiler-generated single-use destructuring temps verified by `ownership.rs`
+    /// to have all linear fields/variant payloads moved out.
+    pub unpacked_linear_temps: std::collections::BTreeMap<FuncId, std::collections::BTreeSet<LocalId>>,
     /// Physical integer widths (bits) at ABI boundaries. Values in MIR registers
     /// are still sign- or zero-extended to 32 bits for arithmetic.
     pub narrow_fields: std::collections::BTreeMap<(StructId, usize), u32>,
@@ -48,6 +55,9 @@ impl Module {
         Self {
             name: name.into(),
             structs: Vec::new(),
+            linear_structs: Default::default(),
+            linear_enums: Default::default(),
+            unpacked_linear_temps: Default::default(),
             narrow_fields: Default::default(),
             adapted_slice_elements: Vec::new(),
             assertion_messages: Default::default(),
@@ -219,6 +229,67 @@ impl Module {
         }
     }
 
+    /// Fast check for whether this module declares any `@linear` resource type.
+    pub fn has_linear_types(&self) -> bool {
+        !self.linear_structs.is_empty() || !self.linear_enums.is_empty()
+    }
+
+    /// Returns `true` if `ty` is `@linear` or transitively owns a `@linear` value.
+    /// Scoped borrows (`Ref`, `Slice`, `ColumnsView`) do not own the resource.
+    pub fn is_type_linear(&self, ty: &Type) -> bool {
+        if !self.has_linear_types() {
+            return false;
+        }
+        self.is_type_linear_inner(ty, &mut Vec::new())
+    }
+
+    fn is_type_linear_inner(&self, ty: &Type, visiting: &mut Vec<(bool, u32)>) -> bool {
+        match ty {
+            Type::Tuple(elems) => elems.iter().any(|e| self.is_type_linear_inner(e, visiting)),
+            Type::Array(elem, _) => self.is_type_linear_inner(elem, visiting),
+            Type::Table(etid) | Type::Columns(etid) => self
+                .table_types
+                .get(etid.index())
+                .is_some_and(|tt| self.is_type_linear_inner(&tt.elem_ty, visiting)),
+            Type::Struct(sid) => {
+                if self.linear_structs.contains(sid) {
+                    return true;
+                }
+                let key = (false, sid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                let Some(def) = self.structs.get(sid.index()) else {
+                    return false;
+                };
+                visiting.push(key);
+                let found = def.fields.iter().any(|f| self.is_type_linear_inner(&f.ty, visiting));
+                visiting.pop();
+                found
+            }
+            Type::Enum(eid) => {
+                if self.linear_enums.contains(eid) {
+                    return true;
+                }
+                let key = (true, eid.0);
+                if visiting.contains(&key) {
+                    return false;
+                }
+                let Some(def) = self.enums.get(eid.index()) else {
+                    return false;
+                };
+                visiting.push(key);
+                let found = def.variants.iter().any(|v| {
+                    v.payload.iter().any(|p| self.is_type_linear_inner(p, visiting))
+                });
+                visiting.pop();
+                found
+            }
+            Type::Ref { .. } | Type::Slice { .. } | Type::ColumnsView { .. } => false,
+            _ => false,
+        }
+    }
+
     pub fn type_needs_drop(&self, ty: &Type) -> bool {
         self.type_needs_drop_inner(ty, &mut Vec::new())
     }
@@ -371,35 +442,132 @@ impl Function {
     }
 
     /// Relocate every source location in place after a byte-identical move.
-    /// Preflights all spans first so returning `false` leaves the function unmodified.
+    /// Shifts in a single pass and rolls back if any non-synthetic span falls outside `old`.
     pub fn relocate_source_spans_in_place(&mut self, old: Span, new: Span) -> bool {
-        if !self.can_relocate_source_spans(old, new) {
+        if old.is_synthetic() || new.is_synthetic() || old.file != new.file {
+            return false;
+        }
+        let (Some(old_len), Some(new_len)) = (
+            old.end.checked_sub(old.start),
+            new.end.checked_sub(new.start),
+        ) else {
+            return false;
+        };
+        if old_len != new_len {
             return false;
         }
         if old == new {
             return true;
         }
-        let shift = |span: &mut Span| {
-            if !span.is_synthetic() {
-                let start = new.start + (span.start - old.start);
-                let end = new.start + (span.end - old.start);
-                *span = Span::new(new.file, start, end);
+        let old_start = old.start;
+        let old_end = old.end;
+        let old_file = old.file;
+        let new_start = new.start;
+        let new_file = new.file;
+        let delta = i64::from(new_start) - i64::from(old_start);
+        let fits_u32 = delta >= 0
+            || old_start >= (-delta) as u32;
+        let fits_top = delta <= 0 || old_end.checked_add(delta as u32).is_some();
+        let shift_one = |span: &mut Span| -> bool {
+            if span.is_synthetic() {
+                return true;
+            }
+            if span.file != old_file || span.start < old_start || span.end > old_end {
+                return false;
+            }
+            if fits_u32 && fits_top {
+                span.file = new_file;
+                span.start = (i64::from(span.start) + delta) as u32;
+                span.end = (i64::from(span.end) + delta) as u32;
+                true
+            } else {
+                let (Some(s), Some(e)) = (
+                    new_start.checked_add(span.start - old_start),
+                    new_start.checked_add(span.end - old_start),
+                ) else {
+                    return false;
+                };
+                *span = Span::new(new_file, s, e);
+                true
             }
         };
-        shift(&mut self.span);
-        for span in &mut self.lexical_scopes {
-            shift(span);
-        }
-        for local in &mut self.locals {
-            shift(&mut local.span);
-        }
-        for block in &mut self.blocks {
-            for statement in &mut block.stmts {
-                shift(statement.span_mut());
+        let undo_one = |span: &mut Span| {
+            if !span.is_synthetic() {
+                let s = old_start + (span.start - new_start);
+                let e = old_start + (span.end - new_start);
+                *span = Span::new(old_file, s, e);
             }
-            if let Some(span) = block.terminator.span_mut() {
-                shift(span);
+        };
+        if !shift_one(&mut self.span) {
+            return false;
+        }
+        let mut fail_scope = None;
+        for (i, s) in self.lexical_scopes.iter_mut().enumerate() {
+            if !shift_one(s) {
+                fail_scope = Some(i);
+                break;
             }
+        }
+        if let Some(i) = fail_scope {
+            for s in self.lexical_scopes[..i].iter_mut().rev() {
+                undo_one(s);
+            }
+            undo_one(&mut self.span);
+            return false;
+        }
+        let mut fail_local = None;
+        for (i, l) in self.locals.iter_mut().enumerate() {
+            if !shift_one(&mut l.span) {
+                fail_local = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = fail_local {
+            for l in self.locals[..i].iter_mut().rev() {
+                undo_one(&mut l.span);
+            }
+            for s in self.lexical_scopes.iter_mut().rev() {
+                undo_one(s);
+            }
+            undo_one(&mut self.span);
+            return false;
+        }
+        let mut fail_block: Option<(usize, Option<usize>)> = None;
+        'blocks: for (bi, block) in self.blocks.iter_mut().enumerate() {
+            for (si, st) in block.stmts.iter_mut().enumerate() {
+                if !shift_one(st.span_mut()) {
+                    fail_block = Some((bi, Some(si)));
+                    break 'blocks;
+                }
+            }
+            if let Some(sp) = block.terminator.span_mut() {
+                if !shift_one(sp) {
+                    fail_block = Some((bi, None));
+                    break 'blocks;
+                }
+            }
+        }
+        if let Some((bi, fail_stmt)) = fail_block {
+            let undo_len = fail_stmt.unwrap_or(self.blocks[bi].stmts.len());
+            for st in self.blocks[bi].stmts[..undo_len].iter_mut().rev() {
+                undo_one(st.span_mut());
+            }
+            for block in self.blocks[..bi].iter_mut().rev() {
+                if let Some(t_sp) = block.terminator.span_mut() {
+                    undo_one(t_sp);
+                }
+                for st in block.stmts.iter_mut().rev() {
+                    undo_one(st.span_mut());
+                }
+            }
+            for l in self.locals.iter_mut().rev() {
+                undo_one(&mut l.span);
+            }
+            for s in self.lexical_scopes.iter_mut().rev() {
+                undo_one(s);
+            }
+            undo_one(&mut self.span);
+            return false;
         }
         true
     }
@@ -425,6 +593,12 @@ impl Function {
     ) -> Option<()> {
         self.id = id;
         self.visit_func_ids_mut(|target| ids.get(target).copied())
+    }
+
+    /// Returns `true` if any operand or callback inside this function references a `FuncId` in `targets`.
+    pub fn references_any_func(&mut self, targets: &std::collections::BTreeSet<FuncId>) -> bool {
+        self.visit_func_ids_mut(|id| (!targets.contains(id)).then_some(*id))
+            .is_none()
     }
 
     fn visit_func_ids_mut(

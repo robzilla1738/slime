@@ -453,7 +453,7 @@ impl Ty {
                 }
                 let ok = hir
                     .def(*id)
-                    .map(|d| d.attrs.is_copy)
+                    .map(|d| d.attrs.is_copy && !d.attrs.is_linear)
                     .unwrap_or(false);
                 visiting.remove(id);
                 ok
@@ -477,6 +477,69 @@ impl Ty {
             | Self::TypeRef(_)
             | Self::Capability(_)
             | Self::Infer(_) => false,
+        }
+    }
+
+    /// Returns `true` if `self` is `@linear` or transitively contains a `@linear` value.
+    pub fn is_linear(&self, hir: &HirModule) -> bool {
+        let mut visiting = HashSet::new();
+        self.is_linear_inner(hir, &mut visiting)
+    }
+
+    fn is_linear_inner(&self, hir: &HirModule, visiting: &mut HashSet<DefId>) -> bool {
+        match self {
+            Self::Option(t)
+            | Self::VecList(t)
+            | Self::Table(t)
+            | Self::Columns(t)
+            | Self::Set(t)
+            | Self::Tape(t)
+            | Self::DiffWitness(t)
+            | Self::Array(t, _)
+            | Self::Range(t) => t.is_linear_inner(hir, visiting),
+            Self::Result(t, e) | Self::Map(t, e) | Self::Run(t, e) => {
+                t.is_linear_inner(hir, visiting) || e.is_linear_inner(hir, visiting)
+            }
+            Self::Branch(w, i, p) => {
+                w.is_linear_inner(hir, visiting)
+                    || i.is_linear_inner(hir, visiting)
+                    || p.is_linear_inner(hir, visiting)
+            }
+            Self::Tuple(elems) => elems.iter().any(|e| e.is_linear_inner(hir, visiting)),
+            Self::Named(id, args) => {
+                if hir.def(*id).is_some_and(|d| d.attrs.is_linear) {
+                    return true;
+                }
+                if args.iter().any(|a| a.is_linear_inner(hir, visiting)) {
+                    return true;
+                }
+                if !visiting.insert(*id) {
+                    return false;
+                }
+                let found = if let Some(s) = hir.structs.get(id) {
+                    s.fields.iter().any(|f| {
+                        let ty = subst_ty(&crate::resolve_hir_type(hir, &f.ty), args);
+                        ty.is_linear_inner(hir, visiting)
+                    })
+                } else if let Some(e) = hir.enums.get(id) {
+                    e.variants.iter().any(|v| match &v.kind {
+                        slime_hir::HirVariantKind::Unit => false,
+                        slime_hir::HirVariantKind::Tuple(ts) => ts.iter().any(|t| {
+                            let ty = subst_ty(&crate::resolve_hir_type(hir, t), args);
+                            ty.is_linear_inner(hir, visiting)
+                        }),
+                        slime_hir::HirVariantKind::Struct(fs) => fs.iter().any(|f| {
+                            let ty = subst_ty(&crate::resolve_hir_type(hir, &f.ty), args);
+                            ty.is_linear_inner(hir, visiting)
+                        }),
+                    })
+                } else {
+                    false
+                };
+                visiting.remove(id);
+                found
+            }
+            _ => false,
         }
     }
 }

@@ -1001,6 +1001,214 @@ fn invalidate_bound_local(state: &mut FlowState, local: LocalId) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn linear_fields_all_moved(
+    module: &Module,
+    ty: &Type,
+    moved: &BTreeSet<Vec<StaticProj>>,
+    prefix: &[StaticProj],
+) -> bool {
+    let is_prefix_moved = |path: &[StaticProj]| {
+        moved.iter().any(|m| m.len() <= path.len() && path[..m.len()] == m[..])
+    };
+    if is_prefix_moved(prefix) {
+        return true;
+    }
+    match ty {
+        Type::Struct(sid) => {
+            if module.linear_structs.contains(sid) {
+                return false;
+            }
+            let Some(def) = module.structs.get(sid.index()) else {
+                return true;
+            };
+            def.fields.iter().enumerate().all(|(i, f)| {
+                if !module.is_type_linear(&f.ty) {
+                    return true;
+                }
+                let mut next = prefix.to_vec();
+                next.push(StaticProj::Field(i as u32));
+                linear_fields_all_moved(module, &f.ty, moved, &next)
+            })
+        }
+        Type::Tuple(elems) => elems.iter().enumerate().all(|(i, e)| {
+            if !module.is_type_linear(e) {
+                return true;
+            }
+            let mut next = prefix.to_vec();
+            next.push(StaticProj::Field(i as u32));
+            linear_fields_all_moved(module, e, moved, &next)
+        }),
+        Type::Enum(eid) => {
+            if module.linear_enums.contains(eid) {
+                return false;
+            }
+            let Some(def) = module.enums.get(eid.index()) else {
+                return true;
+            };
+            let mut matched_variants = BTreeSet::new();
+            for m in moved {
+                if m.len() > prefix.len() && m[..prefix.len()] == prefix[..] {
+                    if let StaticProj::Downcast(v) = m[prefix.len()] {
+                        matched_variants.insert(v);
+                    }
+                }
+            }
+            if matched_variants.is_empty() {
+                return false;
+            }
+            matched_variants.into_iter().all(|v| {
+                let Some(var) = def.variants.get(v as usize) else {
+                    return false;
+                };
+                var.payload.iter().enumerate().all(|(i, p)| {
+                    if !module.is_type_linear(p) {
+                        return true;
+                    }
+                    let mut next = prefix.to_vec();
+                    next.push(StaticProj::Downcast(v));
+                    next.push(StaticProj::Field(i as u32));
+                    linear_fields_all_moved(module, p, moved, &next)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_unpacked_temp(module: &Module, func: &Function, local: LocalId) -> bool {
+    if local.index() < func.param_count {
+        return false;
+    }
+    if !module
+        .unpacked_linear_temps
+        .get(&func.id)
+        .is_some_and(|set| set.contains(&local))
+    {
+        return false;
+    }
+    let mut defs = 0usize;
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            match stmt {
+                Statement::Assign { place, rvalue, .. } => {
+                    if place.is_plain_local() && place.local == local {
+                        defs += 1;
+                    }
+                    if let Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) = rvalue {
+                        if p.is_plain_local() && p.local == local {
+                            return false;
+                        }
+                    }
+                    if let Rvalue::Borrow { mutable: true, place: bp } = rvalue {
+                        if bp.local == local {
+                            return false;
+                        }
+                    }
+                }
+                Statement::Drop { place, .. } if place.is_plain_local() && place.local == local => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Call { dst: Some(d), .. } = &block.terminator {
+            if d.is_plain_local() && d.local == local {
+                defs += 1;
+            }
+        }
+    }
+    defs == 1
+}
+
+fn unpacked_shell_fields_moved(
+    module: &Module,
+    ty: &Type,
+    move_state: &MoveState,
+) -> bool {
+    match (ty, move_state) {
+        (Type::Struct(sid), MoveState::Init) => module.structs.get(sid.index()).is_some_and(|def| {
+            def.fields.iter().all(|f| !module.is_type_linear(&f.ty))
+        }),
+        (Type::Tuple(elems), MoveState::Init) => elems.iter().all(|e| !module.is_type_linear(e)),
+        (Type::Enum(_), MoveState::Init) => true,
+        (Type::Struct(sid), MoveState::PartialMoved(moved)) => {
+            module.structs.get(sid.index()).is_some_and(|def| {
+                def.fields.iter().enumerate().all(|(i, f)| {
+                    !module.is_type_linear(&f.ty)
+                        || linear_fields_all_moved(module, &f.ty, moved, &[StaticProj::Field(i as u32)])
+                })
+            })
+        }
+        (Type::Tuple(elems), MoveState::PartialMoved(moved)) => {
+            elems.iter().enumerate().all(|(i, e)| {
+                !module.is_type_linear(e)
+                    || linear_fields_all_moved(module, e, moved, &[StaticProj::Field(i as u32)])
+            })
+        }
+        (Type::Enum(eid), MoveState::PartialMoved(moved)) => {
+            module.enums.get(eid.index()).is_some_and(|def| {
+                let mut touched = BTreeSet::new();
+                for m in moved {
+                    if let Some(StaticProj::Downcast(v)) = m.first() {
+                        touched.insert(*v);
+                    }
+                }
+                touched.into_iter().all(|v| {
+                    def.variants.get(v as usize).is_some_and(|var| {
+                        var.payload.iter().enumerate().all(|(i, p)| {
+                            !module.is_type_linear(p)
+                                || linear_fields_all_moved(
+                                    module,
+                                    p,
+                                    moved,
+                                    &[StaticProj::Downcast(v), StaticProj::Field(i as u32)],
+                                )
+                        })
+                    })
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+fn check_linear_unconsumed(
+    module: &Module,
+    func: &Function,
+    local: LocalId,
+    move_state: &MoveState,
+    span: Span,
+    reason: &str,
+    diags: &mut Vec<MirDiagnostic>,
+) {
+    let ty = &func.locals[local.index()].ty;
+    if !module.is_type_linear(ty) {
+        return;
+    }
+    if let MoveState::PartialMoved(moved) = move_state {
+        if linear_fields_all_moved(module, ty, moved, &[]) {
+            return;
+        }
+    }
+    if is_valid_unpacked_temp(module, func, local)
+        && unpacked_shell_fields_moved(module, ty, move_state)
+    {
+        return;
+    }
+    diags.push(
+        MirDiagnostic::error(
+            "E_LINEAR_UNCONSUMED",
+            format!(
+                "`@linear` value `{}` of type {:?} is unconsumed when {reason}",
+                func.locals[local.index()].name, ty
+            ),
+            span,
+        )
+        .with_func(&func.name),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_stmt(
     module: &Module,
     func: &Function,
@@ -1302,6 +1510,17 @@ fn check_stmt(
             // Now update LHS.
             if place.is_plain_local() {
                 let l_idx = place.local.index();
+                if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+                    check_linear_unconsumed(
+                        module,
+                        func,
+                        place.local,
+                        &state.moves[l_idx],
+                        *span,
+                        "overwritten by assignment",
+                        diags,
+                    );
+                }
                 // Overwriting a previously initialized owning local drops the old value deterministically.
                 let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                     || state.heap_allocs.contains(&place.local);
@@ -1353,6 +1572,29 @@ fn check_stmt(
                     }
                 }
                 // Re-initializing a moved static projection restores it if PartialMoved.
+                if module.has_linear_types() && state.moves[place.local.index()].owns_storage() {
+                    if let Ok((ty, _)) = place_type(module, func, place) {
+                        if module.is_type_linear(&ty) {
+                            let path_moved = static_proj_path(&place.projections).is_some_and(|written| {
+                                matches!(&state.moves[place.local.index()], MoveState::PartialMoved(set)
+                                    if set.iter().any(|m| m.len() <= written.len() && written[..m.len()] == m[..]))
+                            });
+                            if !path_moved {
+                                diags.push(
+                                    MirDiagnostic::error(
+                                        "E_LINEAR_UNCONSUMED",
+                                        format!(
+                                            "`@linear` value at `{}` overwritten without being consumed",
+                                            func.locals[place.local.index()].name
+                                        ),
+                                        *span,
+                                    )
+                                    .with_func(&func.name),
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Some(written) = static_proj_path(&place.projections) {
                     if !written.is_empty() {
                         if let MoveState::PartialMoved(ref mut set) = state.moves[place.local.index()] {
@@ -1569,6 +1811,17 @@ fn check_stmt(
         }
         Statement::Drop { place, span } => {
             if place.is_plain_local() {
+                if module.has_linear_types() && state.moves[place.local.index()].owns_storage() {
+                    check_linear_unconsumed(
+                        module,
+                        func,
+                        place.local,
+                        &state.moves[place.local.index()],
+                        *span,
+                        "dropped implicitly",
+                        diags,
+                    );
+                }
                 check_write_exclusivity(func, place, state, *span, diags);
                 invalidate_bound_local(state, place.local);
                 state.moves[place.local.index()] = MoveState::Moved;
@@ -1582,8 +1835,19 @@ fn check_stmt(
             state.borrows.remove(local);
             state.heap_allocs.remove(local);
         }
-        Statement::StorageDead { local, .. } => {
+        Statement::StorageDead { local, span } => {
             let l_idx = local.index();
+            if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+                check_linear_unconsumed(
+                    module,
+                    func,
+                    *local,
+                    &state.moves[l_idx],
+                    *span,
+                    "dropped at StorageDead",
+                    diags,
+                );
+            }
             let needs_drop =
                 module.type_needs_drop(&func.locals[l_idx].ty) || state.heap_allocs.contains(local);
             if needs_drop && state.moves[l_idx].owns_storage() {
@@ -1635,6 +1899,17 @@ fn check_terminator(
             if let Some(d) = dst {
                 if d.is_plain_local() {
                     let l_idx = d.local.index();
+                    if module.has_linear_types() && state.moves[l_idx].owns_storage() {
+                        check_linear_unconsumed(
+                            module,
+                            func,
+                            d.local,
+                            &state.moves[l_idx],
+                            *span,
+                            "overwritten by call result",
+                            diags,
+                        );
+                    }
                     let needs_drop = module.type_needs_drop(&func.locals[l_idx].ty)
                         || state.heap_allocs.contains(&d.local);
                     if needs_drop && state.moves[l_idx].owns_storage() {
@@ -1650,6 +1925,21 @@ fn check_terminator(
         }
         Terminator::Return { value, span } => {
             check_operand(module, func, value, state, *span, diags);
+            if module.has_linear_types() {
+                for (l_idx, move_state) in state.moves.iter().enumerate().take(func.locals.len()) {
+                    if move_state.owns_storage() {
+                        check_linear_unconsumed(
+                            module,
+                            func,
+                            LocalId(l_idx as u32),
+                            move_state,
+                            *span,
+                            "function returns",
+                            diags,
+                        );
+                    }
+                }
+            }
             // Deterministic LIFO RAII drop of all remaining initialized owning locals.
             if let Some(p) = plan {
                 for l_idx in (0..func.locals.len()).rev() {

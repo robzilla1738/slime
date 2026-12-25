@@ -17,7 +17,7 @@ use slime_diagnostics::{
     SourceMap, Span,
 };
 use slime_hir::{lower_module_for_target, relower_module, DefHash, DefId, HirModule, ModuleId};
-use slime_syntax::{ast, format_source, parse, reparse_module_range};
+use slime_syntax::{ast, format_source, parse, reparse_module_range, reparse_module_recovering};
 
 use crate::hash::{
     compute_def_fingerprints, compute_def_fingerprints_reusing, fn_key,
@@ -104,6 +104,15 @@ struct RecoverySnapshot {
     verified: slime_mir::Module,
     rev_deps: BTreeMap<String, BTreeSet<String>>,
     rev_proj_deps: BTreeMap<String, BTreeSet<String>>,
+    syntax: Option<ast::Module>,
+    check_sigs: Option<Box<slime_check::CheckSigCache>>,
+    mir_fn_index: Option<Box<slime_lower::MirFnIndex>>,
+    mir_spec_gc: Option<Box<SpecializationGc>>,
+    mir_unique_names: bool,
+    cached_def_keys: Option<HashMap<DefId, String>>,
+    cached_all_fn_ids: Option<BTreeSet<DefId>>,
+    cached_all_keys: Option<Vec<String>>,
+    intervals_disjoint: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -169,6 +178,7 @@ struct FileEntry {
     cached_all_fn_ids: Option<BTreeSet<DefId>>,
     cached_all_keys: Option<Vec<String>>,
     intervals_disjoint: bool,
+    last_reparse_items: Option<(usize, usize)>,
     fingerprints: FileFingerprints,
     syntax: Option<ast::Module>,
     parse_diags: Vec<Diagnostic>,
@@ -225,6 +235,41 @@ impl SlimeDb {
             .map(|e| e.fingerprints.combined_hash)
     }
 
+    /// Returns the item index range modified by the most recent incremental reparse.
+    pub(crate) fn last_reparse_items(&self, file: FileId) -> Option<(usize, usize)> {
+        self.files.get(&file).and_then(|e| e.last_reparse_items)
+    }
+
+    /// Returns `true` when `file` has no parse/HIR diagnostics and no check diagnostics
+    /// overlapping the AST item range `item_range`.
+    pub(crate) fn has_clean_range(&self, file: FileId, item_range: std::ops::Range<usize>) -> bool {
+        let Some(entry) = self.files.get(&file) else {
+            return false;
+        };
+        if !entry.parse_diags.is_empty() || !entry.hir.diagnostics.is_empty() {
+            return false;
+        }
+        if entry.check.diagnostics.is_empty() {
+            return true;
+        }
+        let Some(ast) = entry.syntax.as_ref() else {
+            return false;
+        };
+        let Some(items) = ast.items.get(item_range) else {
+            return false;
+        };
+        let (Some(first), Some(last)) = (items.first(), items.last()) else {
+            return false;
+        };
+        let byte_range = first.span.start..last.span.end;
+        entry
+            .check
+            .diagnostics
+            .as_slice()
+            .iter()
+            .all(|d| !diag_overlaps_range(d, &byte_range))
+    }
+
     /// Inserts or updates a source file and returns an exact incremental [`UpdateReport`].
     pub fn set_file(&mut self, path: impl Into<String>, text: impl Into<String>) -> UpdateReport {
         self.set_file_for_target(path, text, TargetKind::Native)
@@ -249,6 +294,7 @@ impl SlimeDb {
             if let Some(entry) = self.files.get_mut(&fid) {
                 if entry.target == target && entry.text == text {
                     entry.revision += 1;
+                    entry.last_reparse_items = None;
                     self.total_cache_hits += 1;
                     return UpdateReport {
                         file: fid,
@@ -284,67 +330,241 @@ impl SlimeDb {
         self.source_map.take();
 
         let mut prior = self.files.remove(&fid);
+        let mut recovered_parse: Option<(ast::Module, Vec<Diagnostic>)> = None;
         let mut reparsed = prior.as_mut().and_then(|old| {
             let mut module = old.syntax.take()?;
-            let edit = reparse_module_range(&mut module, &old.text, &text)?;
-            Some((module, edit))
+            match reparse_module_recovering(&mut module, &old.text, &text) {
+                Some((edit, diags)) if diags.is_empty() => Some((module, edit)),
+                Some((_edit, diags)) => {
+                    recovered_parse = Some((module, diags));
+                    None
+                }
+                None => None,
+            }
         });
+
+        // Fast path 2a: invalid -> clean recovery against the retained clean snapshot.
+        // Only runs when the clean snapshot AST + caches are available and the edit
+        // strictly touches matching Fn/Test items.
+        let mut recovery_idx_diff: Option<(std::ops::Range<u32>, i64, std::ops::Range<usize>)> = None;
+        let can_recover_owned = reparsed.is_some()
+            && recovered_parse.is_none()
+            && prior.as_ref().is_some_and(|old| {
+                old.last_good.as_ref().is_some_and(|snap| {
+                    snap.target == target
+                        && snap.syntax.is_some()
+                        && snap.check_sigs.is_some()
+                        && snap.mir_fn_index.is_some()
+                })
+            });
+        if can_recover_owned {
+            let (old_mod, old_edit) = reparsed.take().expect("checked is_some");
+            let mut old = prior.take().expect("checked is_some");
+            let mut snap = old.last_good.take().expect("checked is_some");
+            let mut snap_mod = snap.syntax.take().expect("checked is_some");
+            let snap_edit_opt = reparse_module_range(&mut snap_mod, &snap.text, &text);
+            let snap_matches = snap_edit_opt.as_ref().is_some_and(|edit| {
+                edit.old_items.len() == edit.new_item_count
+                    && hir_item_range(&snap_mod, &edit.old_items).is_some_and(|hir_range| {
+                        snap.hir.items.get(hir_range).is_some_and(|old_slice| {
+                            snap_mod
+                                .items
+                                .get(edit.old_items.start..edit.old_items.start + edit.new_item_count)
+                                .is_some_and(|new_slice| {
+                                    old_slice.iter().zip(new_slice).all(|(old_item, new_item)| {
+                                        match (old_item, &new_item.kind) {
+                                            (slime_hir::HirItem::Fn(id), ast::ItemKind::Fn(f)) => snap
+                                                .hir
+                                                .fns
+                                                .get(id)
+                                                .is_some_and(|old_f| old_f.name == f.name.name),
+                                            (slime_hir::HirItem::Test(idx), ast::ItemKind::Test(t)) => {
+                                                snap.hir
+                                                    .tests
+                                                    .get(*idx)
+                                                    .is_some_and(|old_t| old_t.name == t.name)
+                                            }
+                                            _ => false,
+                                        }
+                                    })
+                                })
+                        })
+                    })
+            });
+            let snap_edit_ok = snap_matches
+                && snap_edit_opt.as_ref().is_some_and(|snap_edit| {
+                    old.parse_diags.is_empty()
+                        && old.hir.diagnostics.is_empty()
+                        && old.fingerprints.config == snap.fingerprints.config
+                        && old_edit.old_items == snap_edit.old_items
+                        && old_edit.old_items.len() == old_edit.new_item_count
+                        && hir_item_range(&snap_mod, &snap_edit.old_items).is_some_and(|hr| {
+                            snap.hir.items[hr].iter().all(|it| match *it {
+                                slime_hir::HirItem::Fn(id) => {
+                                    let k = fn_key(&snap.hir, &snap.hir.fns[&id]);
+                                    matches!(
+                                        (old.fingerprints.defs.get(&k), snap.fingerprints.defs.get(&k)),
+                                        (Some(o), Some(s)) if o.sig_hash == s.sig_hash
+                                    )
+                                }
+                                slime_hir::HirItem::Test(tidx) => {
+                                    let k = format!("test:{}", snap.hir.tests[tidx].name);
+                                    matches!(
+                                        (old.fingerprints.defs.get(&k), snap.fingerprints.defs.get(&k)),
+                                        (Some(o), Some(s)) if o.sig_hash == s.sig_hash
+                                    )
+                                }
+                                _ => false,
+                            })
+                        })
+                });
+            if snap_edit_ok {
+                let snap_edit = snap_edit_opt.expect("checked is_some");
+                recovery_idx_diff = Some((
+                    old_edit.old_range.clone(),
+                    old_edit.byte_delta,
+                    old_edit.old_items.clone(),
+                ));
+                let mut idx_to_keep = std::mem::take(&mut old.index);
+                idx_to_keep.rev_deps = snap.rev_deps;
+                idx_to_keep.rev_proj_deps = snap.rev_proj_deps;
+                reparsed = Some((snap_mod, snap_edit));
+                prior = Some(FileEntry {
+                    path: old.path,
+                    text: snap.text,
+                    revision: old.revision,
+                    gpu_functions: snap.gpu_functions,
+                    target: snap.target,
+                    verified: Some(snap.verified),
+                    mir_unique_names: snap.mir_unique_names,
+                    mir_fn_index: snap.mir_fn_index,
+                    mir_spec_gc: snap.mir_spec_gc,
+                    check_sigs: snap.check_sigs,
+                    cached_def_keys: snap.cached_def_keys,
+                    cached_all_fn_ids: snap.cached_all_fn_ids,
+                    cached_all_keys: snap.cached_all_keys,
+                    intervals_disjoint: snap.intervals_disjoint,
+                    last_reparse_items: None,
+                    fingerprints: snap.fingerprints,
+                    syntax: None,
+                    parse_diags: Vec::new(),
+                    hir: snap.hir,
+                    check: snap.check,
+                    index: idx_to_keep,
+                    last_good: None,
+                });
+            } else {
+                snap.syntax = Some(snap_mod);
+                old.last_good = Some(snap);
+                reparsed = Some((old_mod, old_edit));
+                prior = Some(old);
+            }
+        }
 
         // Fast path 2: clean -> clean incremental edit with stable bindings.
         // Moves `hir`, `fingerprints`, `check`, `verified`, and `index` directly
         // without retaining duplicate copies of the 50k-line module.
         let can_try_owned = reparsed.as_ref().is_some_and(|(module, edit)| {
             prior.as_ref().is_some_and(|old| {
+                let check_ok = old.check.diagnostics.is_empty()
+                    || (old.verified.is_none()
+                        && old.check_sigs.is_some()
+                        && old.check.diagnostics.as_slice().iter().all(|d| {
+                            can_shift_diagnostic(d, &edit.old_range, edit.byte_delta)
+                        }));
                 old.last_good.is_none()
                     && old.target == target
                     && old.parse_diags.is_empty()
                     && old.hir.diagnostics.is_empty()
-                    && old.check.diagnostics.is_empty()
-                    && old.verified.is_some()
+                    && (old.verified.is_some() || old.check_sigs.is_some())
+                    && check_ok
                     && edit.old_items.len() == edit.new_item_count
-                    && old.hir.items.get(edit.old_items.clone()).is_some_and(|old_slice| {
-                        module
-                            .items
-                            .get(edit.old_items.start..edit.old_items.start + edit.new_item_count)
-                            .is_some_and(|new_slice| {
-                                old_slice.iter().zip(new_slice).all(|(old_item, new_item)| {
-                                    match (old_item, &new_item.kind) {
-                                        (slime_hir::HirItem::Fn(id), ast::ItemKind::Fn(f)) => {
-                                            old.hir
-                                                .fns
-                                                .get(id)
-                                                .is_some_and(|old_f| old_f.name == f.name.name)
+                    && hir_item_range(module, &edit.old_items).is_some_and(|hir_range| {
+                        old.hir.items.get(hir_range).is_some_and(|old_slice| {
+                            module
+                                .items
+                                .get(edit.old_items.start..edit.old_items.start + edit.new_item_count)
+                                .is_some_and(|new_slice| {
+                                    old_slice.iter().zip(new_slice).all(|(old_item, new_item)| {
+                                        match (old_item, &new_item.kind) {
+                                            (slime_hir::HirItem::Fn(id), ast::ItemKind::Fn(f)) => {
+                                                old.hir
+                                                    .fns
+                                                    .get(id)
+                                                    .is_some_and(|old_f| old_f.name == f.name.name)
+                                            }
+                                            (slime_hir::HirItem::Test(idx), ast::ItemKind::Test(t)) => {
+                                                old.hir
+                                                    .tests
+                                                    .get(*idx)
+                                                    .is_some_and(|old_t| old_t.name == t.name)
+                                            }
+                                            _ => false,
                                         }
-                                        (slime_hir::HirItem::Test(idx), ast::ItemKind::Test(t)) => {
-                                            old.hir
-                                                .tests
-                                                .get(*idx)
-                                                .is_some_and(|old_t| old_t.name == t.name)
-                                        }
-                                        _ => false,
-                                    }
+                                    })
                                 })
-                            })
+                        })
                     })
             })
         });
         if can_try_owned {
             let (module, edit) = reparsed.take().expect("checked is_some");
-            let old = prior.take().expect("checked is_some");
+            let mut old = prior.take().expect("checked is_some");
+            if edit.old_items.is_empty() && edit.new_item_count == 0 && edit.byte_delta == 0 {
+                old.text = text;
+                old.revision += 1;
+                old.syntax = Some(module);
+                old.last_reparse_items = Some((edit.old_items.start, edit.old_items.start));
+                self.total_cache_hits += 1;
+                let reused_defs = old
+                    .cached_all_keys
+                    .clone()
+                    .unwrap_or_else(|| old.fingerprints.defs.keys().cloned().collect());
+                let report = UpdateReport {
+                    file: fid,
+                    revision: old.revision,
+                    cache_hit: true,
+                    check_skipped: true,
+                    changed_sigs: Vec::new(),
+                    changed_bodies: Vec::new(),
+                    rechecked_defs: Vec::new(),
+                    reused_defs,
+                    mir_reused_functions: old.verified.as_ref().map_or(0, |m| m.functions.len()),
+                    mir_evicted_specializations: 0,
+                    index_reused: true,
+                    navigation_reused_functions: old.hir.fns.len(),
+                    changed_generics: Vec::new(),
+                    changed_effects: Vec::new(),
+                    target_changed: false,
+                    config_changed: false,
+                    reused_callers: Vec::new(),
+                    affected_tests: Vec::new(),
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                };
+                self.files.insert(fid, old);
+                return report;
+            }
             let old_mir_unique = old.mir_unique_names;
-            let fast_pure = old_mir_unique
-                && old.hir.imports.is_empty()
+            let old_has_diags = !old.check.diagnostics.is_empty();
+            let had_verified = old.verified.is_some();
+            let check_cache_pure = old_mir_unique
                 && old.hir.capabilities.is_empty()
-                && old.hir.structs.is_empty()
-                && old.hir.enums.is_empty()
                 && old.hir.traits.is_empty()
                 && old.hir.impls.is_empty()
                 && old.hir.type_aliases.is_empty()
-                && old.hir.consts.is_empty();
+                && old.hir.consts.is_empty()
+                && !hir_has_linear_types(&old.hir);
+            let fast_pure = check_cache_pure
+                && had_verified
+                && !old.verified.as_ref().is_some_and(slime_mir::Module::has_linear_types);
             let edit_old_range = edit.old_range.clone();
-            let (edit_old_items, prev_fn_meta, prev_index_snap) = if fast_pure {
-                let mut items = Vec::with_capacity(edit.old_items.len());
-                for item in &old.hir.items[edit.old_items.clone()] {
+            let edit_new_items =
+                (edit.old_items.start, edit.old_items.start + edit.new_item_count);
+            let (edit_old_items, prev_fn_meta, prev_index_snap) = if check_cache_pure {
+                let hir_range = hir_item_range(&module, &edit.old_items)
+                    .expect("checked in can_try_owned");
+                let mut items = Vec::with_capacity(hir_range.len());
+                for item in &old.hir.items[hir_range] {
                     match *item {
                         slime_hir::HirItem::Fn(id) => {
                             if let Some(f) = old.hir.fns.get(&id) {
@@ -370,7 +590,7 @@ impl SlimeDb {
             let old_text = old.text;
             let old_rev = old.revision;
             let old_gpu = old.gpu_functions;
-            let old_verified = old.verified.expect("checked is_some");
+            let old_verified = old.verified;
             let mut old_check_sigs = old.check_sigs;
             let mut old_mir_fn_index = old.mir_fn_index;
             let mut old_mir_spec_gc = old.mir_spec_gc;
@@ -423,11 +643,18 @@ impl SlimeDb {
                     } else {
                         (reuse::Reuse::default(), BTreeSet::new())
                     };
+                    let mut mir_changed_ids: Option<Vec<DefId>> = None;
                     let (mut check, saved_check) = if reuse.skip_module {
-                        (old_check, None)
+                        let mut c = old_check;
+                        if old_has_diags && summary.byte_delta != 0 {
+                            for d in c.diagnostics.as_mut_slice() {
+                                shift_diagnostic_in_place(d, edit_old_range.end, summary.byte_delta);
+                            }
+                        }
+                        (c, None)
                     } else if !reuse.ranges.is_empty() {
                         let outcome = if let (true, true, true, Some(sig_cache)) = (
-                            fast_pure,
+                            check_cache_pure,
                             fp_diff.is_some(),
                             edit_old_items
                                 .as_deref()
@@ -464,28 +691,68 @@ impl SlimeDb {
                             } else {
                                 Vec::new()
                             };
-                            match slime_check::check_module_same_bindings_owned(
-                                &hir,
-                                old_check,
-                                sig_cache,
-                                &summary.changed_defs,
-                                &rechecked_ids,
-                                !signatures.is_empty(),
-                                &reuse.ranges,
-                                &old_rechecked_ranges,
-                                summary.hir_delta,
-                            ) {
-                                OwnedCheckOutcome::Fallback(previous) => {
-                                    old_check_sigs = None;
-                                    try_check_module_incremental_owned(
-                                        &hir,
-                                        previous,
-                                        &reuse.ranges,
-                                        None,
-                                    )
+                            let direct_count: u32 = old_rechecked_ranges
+                                .iter()
+                                .map(|&(s, e)| e.saturating_sub(s))
+                                .sum();
+                            if old_has_diags
+                                && (!signatures.is_empty()
+                                    || summary.hir_delta != 0
+                                    || old_rechecked_ranges.is_empty()
+                                    || direct_count > 512)
+                            {
+                                old_check_sigs = None;
+                                OwnedCheckOutcome::Fallback(old_check)
+                            } else {
+                                mir_changed_ids = Some(rechecked_ids.clone());
+                                match slime_check::check_module_same_bindings_owned(
+                                    &hir,
+                                    old_check,
+                                    sig_cache,
+                                    &summary.changed_defs,
+                                    &rechecked_ids,
+                                    !signatures.is_empty(),
+                                    &reuse.ranges,
+                                    &old_rechecked_ranges,
+                                    summary.hir_delta,
+                                ) {
+                                    OwnedCheckOutcome::Clean(mut res) if old_has_diags => {
+                                        if summary.byte_delta != 0 {
+                                            for d in res.diagnostics.as_mut_slice() {
+                                                shift_diagnostic_in_place(
+                                                    d,
+                                                    edit_old_range.end,
+                                                    summary.byte_delta,
+                                                );
+                                            }
+                                        }
+                                        OwnedCheckOutcome::Clean(res)
+                                    }
+                                    OwnedCheckOutcome::WithErrors { previous, .. }
+                                        if old_has_diags =>
+                                    {
+                                        old_check_sigs = None;
+                                        OwnedCheckOutcome::Fallback(previous)
+                                    }
+                                    OwnedCheckOutcome::Fallback(previous) => {
+                                        old_check_sigs = None;
+                                        if old_has_diags {
+                                            OwnedCheckOutcome::Fallback(previous)
+                                        } else {
+                                            try_check_module_incremental_owned(
+                                                &hir,
+                                                previous,
+                                                &reuse.ranges,
+                                                None,
+                                            )
+                                        }
+                                    }
+                                    other => other,
                                 }
-                                other => other,
                             }
+                        } else if old_has_diags {
+                            old_check_sigs = None;
+                            OwnedCheckOutcome::Fallback(old_check)
                         } else {
                             try_check_module_incremental_owned(
                                 &hir,
@@ -500,6 +767,7 @@ impl SlimeDb {
                                 (current, Some(previous))
                             }
                             OwnedCheckOutcome::Fallback(previous) => {
+                                old_check_sigs = None;
                                 reuse = reuse::Reuse::default();
                                 (
                                     check_module_for_target(&hir, target.pointer_width()),
@@ -520,11 +788,11 @@ impl SlimeDb {
                         self.total_checks_run += 1;
                     }
                     let mut verified = None;
-                    let mut saved_verified = Some(old_verified);
+                    let mut saved_verified = old_verified;
                     let mut mir_reused_functions = 0;
                     let mut mir_evicted_specializations = 0;
                     let mut gpu_functions = BTreeSet::new();
-                    if !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
+                    if had_verified && !hir.diagnostics.has_errors() && !check.diagnostics.has_errors() {
                         let mut ran_in_place = false;
                         let result = if fast_pure {
                             let previous = saved_verified.take().expect("verified present");
@@ -540,13 +808,16 @@ impl SlimeDb {
                                 .is_some_and(|items| items.iter().all(|(_, _, _, is_fn)| *is_fn));
                             if only_fns {
                                 if let Some(fn_idx) = old_mir_fn_index.as_deref() {
+                                    let changed_ids = mir_changed_ids
+                                        .as_deref()
+                                        .unwrap_or(&summary.changed_defs);
                                     match slime_lower::lower_to_mir_in_place_same_bindings(
                                         &path,
                                         &hir,
                                         &check,
                                         same,
                                         fn_idx,
-                                        &summary.changed_defs,
+                                        changed_ids,
                                     ) {
                                         slime_lower::InPlaceMirOutcome::Updated(mir, reused) => {
                                             ran_in_place = true;
@@ -608,11 +879,15 @@ impl SlimeDb {
                             if ran_in_place {
                                 if let Some(gc) = old_mir_spec_gc.as_deref_mut() {
                                     let regular_fn_len = hir.fns.len();
-                                    let reused_set: std::collections::HashSet<_> =
-                                        reused.iter().copied().collect();
+                                    let mut is_reused = vec![false; mir.functions.len()];
+                                    for fid in &reused {
+                                        if let Some(slot) = is_reused.get_mut(fid.index()) {
+                                            *slot = true;
+                                        }
+                                    }
                                     let changed_fids: Vec<_> = (0..mir.functions.len())
+                                        .filter(|&i| !is_reused[i])
                                         .map(|i| slime_mir::FuncId(i as u32))
-                                        .filter(|fid| !reused_set.contains(fid))
                                         .collect();
                                     let gc_res = gc.update_and_collect(
                                         &mut mir,
@@ -677,6 +952,12 @@ impl SlimeDb {
                     let (index, navigation_reused_functions) = if let Some(old_items) =
                         edit_old_items.as_deref()
                     {
+                        let (idx_old_range, idx_byte_delta, idx_has_restored) =
+                            if let Some((rr, bd, _)) = &recovery_idx_diff {
+                                (rr.clone(), *bd, true)
+                            } else {
+                                (edit_old_range.clone(), summary.byte_delta, true)
+                            };
                         let suffix_new_start =
                             i64::from(edit_old_range.end) + summary.byte_delta;
                         let invert_span = |sp: Span| -> Option<Span> {
@@ -742,15 +1023,26 @@ impl SlimeDb {
                                 }
                             }
                         }
-                        let has_restored = !extra_reindexed && !reuse.ids.is_empty();
+                        let has_restored = if recovery_idx_diff.is_some() {
+                            idx_has_restored && !extra_reindexed && !reuse.ids.is_empty()
+                        } else {
+                            !extra_reindexed && !reuse.ids.is_empty()
+                        };
+                        let idx_excluded = if let Some((rr, _, _)) = &recovery_idx_diff {
+                            let mut ex = excluded_old_spans.clone();
+                            ex.push(Span::new(fid, rr.start, rr.end));
+                            ex
+                        } else {
+                            excluded_old_spans
+                        };
                         FileIndex::refresh_same_bindings(
                             &hir,
                             &check,
                             old_index,
-                            edit_old_range.clone(),
-                            summary.byte_delta,
+                            idx_old_range,
+                            idx_byte_delta,
                             summary.local_delta,
-                            &excluded_old_spans,
+                            &idx_excluded,
                             &removed_fn_keys,
                             &summary.changed_defs,
                             &reindex_ids,
@@ -837,7 +1129,7 @@ impl SlimeDb {
                         affected_tests: affected.into_iter().collect(),
                         elapsed_us: start.elapsed().as_micros() as u64,
                     };
-                    let last_good = if current_valid {
+                    let last_good = if current_valid || !had_verified {
                         None
                     } else {
                         drop(prev_fn_meta);
@@ -894,7 +1186,26 @@ impl SlimeDb {
                         } else {
                             BTreeSet::new()
                         };
+                        let snap_check_sigs = (old_mir_unique
+                            && rebuilt_hir.capabilities.is_empty()
+                            && rebuilt_hir.traits.is_empty()
+                            && rebuilt_hir.impls.is_empty()
+                            && rebuilt_hir.type_aliases.is_empty()
+                            && rebuilt_hir.consts.is_empty()
+                            && !hir_has_linear_types(&rebuilt_hir))
+                        .then(|| Box::new(slime_check::build_sig_cache(&rebuilt_hir, target.pointer_width())));
+                        let snap_mir_fn_index = snap_check_sigs
+                            .as_ref()
+                            .and_then(|_| {
+                                slime_lower::build_mir_fn_index(
+                                    &rebuilt_hir,
+                                    &rebuilt_check.shader_only,
+                                    old_mir_unique,
+                                )
+                            })
+                            .map(Box::new);
                         rebuilt_mir.map(|verified| {
+                            let snap_spec_gc = SpecializationGc::build(&verified).map(Box::new);
                             Box::new(RecoverySnapshot {
                                 text: old_text,
                                 target,
@@ -905,9 +1216,23 @@ impl SlimeDb {
                                 verified,
                                 rev_deps: saved_rev_deps.unwrap_or_default(),
                                 rev_proj_deps: saved_rev_proj_deps.unwrap_or_default(),
+                                syntax: Some(rebuilt_parsed.module),
+                                check_sigs: snap_check_sigs,
+                                mir_fn_index: snap_mir_fn_index,
+                                mir_spec_gc: snap_spec_gc,
+                                mir_unique_names: old_mir_unique,
+                                cached_def_keys: old_cached_def_keys.clone(),
+                                cached_all_fn_ids: old_cached_all_fn_ids.clone(),
+                                cached_all_keys: old_cached_all_keys.clone(),
+                                intervals_disjoint: old_intervals_disjoint,
                             })
                         })
                     };
+                    let keep_check_cache = check_cache_pure
+                        && (current_valid
+                            || (!had_verified
+                                && hir.diagnostics.is_empty()
+                                && old_check_sigs.is_some()));
                     self.files.insert(
                         fid,
                         FileEntry {
@@ -921,7 +1246,9 @@ impl SlimeDb {
                             },
                             target,
                             verified,
-                            mir_unique_names: if current_valid {
+                            mir_unique_names: if current_valid
+                                || (!had_verified && hir.diagnostics.is_empty())
+                            {
                                 old_mir_unique
                             } else {
                                 slime_lower::has_unique_fn_keys(&hir)
@@ -936,27 +1263,28 @@ impl SlimeDb {
                             } else {
                                 None
                             },
-                            check_sigs: if current_valid && fast_pure {
+                            check_sigs: if keep_check_cache {
                                 old_check_sigs
                             } else {
                                 None
                             },
-                            cached_def_keys: if current_valid {
+                            cached_def_keys: if keep_check_cache {
                                 old_cached_def_keys
                             } else {
                                 None
                             },
-                            cached_all_fn_ids: if current_valid {
+                            cached_all_fn_ids: if keep_check_cache {
                                 old_cached_all_fn_ids
                             } else {
                                 None
                             },
-                            cached_all_keys: if current_valid {
+                            cached_all_keys: if keep_check_cache {
                                 old_cached_all_keys
                             } else {
                                 None
                             },
-                            intervals_disjoint: current_valid && intervals_disjoint,
+                            intervals_disjoint: keep_check_cache && intervals_disjoint,
+                            last_reparse_items: Some(edit_new_items),
                             fingerprints,
                             syntax: Some(module),
                             parse_diags: Vec::new(),
@@ -984,7 +1312,7 @@ impl SlimeDb {
                         revision: old_rev,
                         gpu_functions: old_gpu,
                         target,
-                        verified: Some(old_verified),
+                        verified: old_verified,
                         mir_unique_names: old_mir_unique,
                         mir_fn_index: None,
                         mir_spec_gc: None,
@@ -993,6 +1321,7 @@ impl SlimeDb {
                         cached_all_fn_ids: None,
                         cached_all_keys: None,
                         intervals_disjoint: false,
+                        last_reparse_items: None,
                         fingerprints: old_fp,
                         syntax: Some(module),
                         parse_diags: Vec::new(),
@@ -1007,12 +1336,15 @@ impl SlimeDb {
 
         let (module, parse_diags) = match reparsed {
             Some((module, _edit)) => (module, Vec::new()),
-            None => match prior.as_mut().and_then(|old| old.syntax.take()) {
-                Some(module) => (module, Vec::new()),
-                None => {
-                    let parsed = parse(fid, &text);
-                    (parsed.module, parsed.diagnostics.as_slice().to_vec())
-                }
+            None => match recovered_parse {
+                Some((module, diags)) => (module, diags),
+                None => match prior.as_mut().and_then(|old| old.syntax.take()) {
+                    Some(module) => (module, Vec::new()),
+                    None => {
+                        let parsed = parse(fid, &text);
+                        (parsed.module, parsed.diagnostics.as_slice().to_vec())
+                    }
+                },
             },
         };
         let hir = lower_module_for_target(ModuleId(fid.0), &module, target.pointer_width());
@@ -1383,6 +1715,15 @@ impl SlimeDb {
                                 verified: m,
                                 rev_deps: old_rev_deps,
                                 rev_proj_deps: old_rev_proj_deps,
+                                syntax: None,
+                                check_sigs: None,
+                                mir_fn_index: None,
+                                mir_spec_gc: None,
+                                mir_unique_names: false,
+                                cached_def_keys: None,
+                                cached_all_fn_ids: None,
+                                cached_all_keys: None,
+                                intervals_disjoint: false,
                             }));
                         }
                     }
@@ -1528,6 +1869,11 @@ impl SlimeDb {
                 None => old.fingerprints,
             };
             let (rev_deps, rev_proj_deps) = saved_rev_deps.unwrap_or_default();
+            let snap_syntax = if old.parse_diags.is_empty() {
+                Some(parse(fid, &old.text).module)
+            } else {
+                None
+            };
             Some(Box::new(RecoverySnapshot {
                 text: old.text,
                 target: old.target,
@@ -1538,21 +1884,32 @@ impl SlimeDb {
                 verified: old.verified.expect("checked verified MIR"),
                 rev_deps,
                 rev_proj_deps,
+                syntax: snap_syntax,
+                check_sigs: old.check_sigs,
+                mir_fn_index: old.mir_fn_index,
+                mir_spec_gc: old.mir_spec_gc,
+                mir_unique_names: old.mir_unique_names,
+                cached_def_keys: old.cached_def_keys,
+                cached_all_fn_ids: old.cached_all_fn_ids,
+                cached_all_keys: old.cached_all_keys,
+                intervals_disjoint: old.intervals_disjoint,
             }))
         } else {
             None
         };
         let mir_unique_names = slime_lower::has_unique_fn_keys(&hir);
-        let pure_valid = verified.is_some()
+        let check_cache_pure = parse_diags.is_empty()
+            && hir.diagnostics.is_empty()
             && mir_unique_names
-            && hir.imports.is_empty()
             && hir.capabilities.is_empty()
-            && hir.structs.is_empty()
-            && hir.enums.is_empty()
             && hir.traits.is_empty()
             && hir.impls.is_empty()
             && hir.type_aliases.is_empty()
-            && hir.consts.is_empty();
+            && hir.consts.is_empty()
+            && !hir_has_linear_types(&hir);
+        let pure_valid = verified.is_some()
+            && check_cache_pure
+            && !verified.as_ref().is_some_and(slime_mir::Module::has_linear_types);
         let mir_fn_index = pure_valid
             .then(|| slime_lower::build_mir_fn_index(&hir, &check.shader_only, mir_unique_names))
             .flatten()
@@ -1561,9 +1918,10 @@ impl SlimeDb {
             .as_ref()
             .and_then(SpecializationGc::build)
             .map(Box::new);
-        let check_sigs = pure_valid
+        let check_sigs = check_cache_pure
             .then(|| Box::new(slime_check::build_sig_cache(&hir, target.pointer_width())));
-        let (cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint) = if pure_valid {
+        let (cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint) =
+            if check_cache_pure {
             let mut map = HashMap::with_capacity(hir.fns.len() + hir.tests.len());
             let mut fn_ids = BTreeSet::new();
             let mut intervals = Vec::with_capacity(hir.fns.len() + hir.tests.len());
@@ -1586,7 +1944,7 @@ impl SlimeDb {
             (None, None, None, false)
         };
         self.files.insert(fid, FileEntry {
-            path, text, revision, gpu_functions, target, verified, mir_unique_names, mir_fn_index, mir_spec_gc, check_sigs, cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint, fingerprints, syntax, parse_diags,
+            path, text, revision, gpu_functions, target, verified, mir_unique_names, mir_fn_index, mir_spec_gc, check_sigs, cached_def_keys, cached_all_fn_ids, cached_all_keys, intervals_disjoint, last_reparse_items: None, fingerprints, syntax, parse_diags,
             hir, check, index, last_good,
         });
         drop(prior);
@@ -1910,6 +2268,93 @@ fn diff_fingerprints(
         }
     });
     (changed_sigs, changed_bodies)
+}
+
+fn span_overlaps_range(span: Span, range: &std::ops::Range<u32>) -> bool {
+    if span.start == span.end {
+        span.start >= range.start && span.start <= range.end
+    } else {
+        span.start < range.end && span.end > range.start
+    }
+}
+
+fn diag_overlaps_range(d: &Diagnostic, range: &std::ops::Range<u32>) -> bool {
+    if d.labels.is_empty() {
+        return true;
+    }
+    d.labels.iter().any(|l| span_overlaps_range(l.span, range))
+        || d.suggestions.iter().any(|s| span_overlaps_range(s.span, range))
+}
+
+fn can_shift_span(span: Span, edit_old_range: &std::ops::Range<u32>, byte_delta: i64) -> bool {
+    if span.end <= edit_old_range.start {
+        return true;
+    }
+    if span.start < edit_old_range.end {
+        return false;
+    }
+    let s = i64::from(span.start) + byte_delta;
+    let e = i64::from(span.end) + byte_delta;
+    s >= 0 && e >= s && e <= i64::from(u32::MAX)
+}
+
+fn can_shift_diagnostic(
+    d: &Diagnostic,
+    edit_old_range: &std::ops::Range<u32>,
+    byte_delta: i64,
+) -> bool {
+    !diag_overlaps_range(d, edit_old_range)
+        && d.labels
+            .iter()
+            .all(|l| can_shift_span(l.span, edit_old_range, byte_delta))
+        && d.suggestions
+            .iter()
+            .all(|s| can_shift_span(s.span, edit_old_range, byte_delta))
+}
+
+fn shift_span_in_place(span: &mut Span, edit_old_end: u32, byte_delta: i64) {
+    if byte_delta != 0 && span.start >= edit_old_end {
+        span.start = (i64::from(span.start) + byte_delta) as u32;
+        span.end = (i64::from(span.end) + byte_delta) as u32;
+    }
+}
+
+fn shift_diagnostic_in_place(d: &mut Diagnostic, edit_old_end: u32, byte_delta: i64) {
+    if byte_delta == 0 {
+        return;
+    }
+    for l in &mut d.labels {
+        shift_span_in_place(&mut l.span, edit_old_end, byte_delta);
+    }
+    for s in &mut d.suggestions {
+        shift_span_in_place(&mut s.span, edit_old_end, byte_delta);
+    }
+}
+
+fn hir_item_range(
+    module: &ast::Module,
+    range: &std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let leading_uses = module
+        .items
+        .get(..range.start)?
+        .iter()
+        .filter(|item| matches!(item.kind, ast::ItemKind::Use(_)))
+        .count();
+    if module
+        .items
+        .get(range.clone())?
+        .iter()
+        .any(|item| matches!(item.kind, ast::ItemKind::Use(_)))
+    {
+        return None;
+    }
+    Some(range.start.checked_sub(leading_uses)?..range.end.checked_sub(leading_uses)?)
+}
+
+fn hir_has_linear_types(hir: &HirModule) -> bool {
+    hir.structs.values().any(|s| s.attrs.is_linear)
+        || hir.enums.values().any(|e| e.attrs.is_linear)
 }
 
 fn json_escape(s: &str) -> String {

@@ -41,6 +41,8 @@ pub struct BudgetAttr {
 pub struct ValidatedAttrs {
     /// `@copy` opt-in POD marker.
     pub is_copy: bool,
+    /// `@linear` opt-in must-consume resource marker.
+    pub is_linear: bool,
     /// `@world` closed state-graph marker.
     pub is_world: bool,
     /// `@step` simulation transition marker.
@@ -102,6 +104,10 @@ fn validate_for_site(
             "copy" => {
                 require_no_args(attr, diagnostics);
                 out.is_copy = true;
+            }
+            "linear" => {
+                require_no_args(attr, diagnostics);
+                out.is_linear = true;
             }
             "world" => {
                 require_no_args(attr, diagnostics);

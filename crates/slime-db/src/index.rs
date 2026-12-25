@@ -1945,6 +1945,9 @@ fn format_attr_tags(attrs: &ValidatedAttrs) -> Vec<String> {
     if attrs.is_copy {
         tags.push("@copy".to_string());
     }
+    if attrs.is_linear {
+        tags.push("@linear".to_string());
+    }
     if attrs.is_world {
         tags.push("@world".to_string());
     }
