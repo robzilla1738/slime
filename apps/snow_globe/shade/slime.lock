@@ -21,5 +21,5 @@ dependencies = ["globe_form"]
 name = "globe_shade"
 version = "1.0.0"
 source = "path:globe_shade"
-sha256 = "525be1c79e36de0962e61d4e153d1ab8cf9104d7f9971687fb74f3f9c44a2939"
+sha256 = "0022894eeee92933b8dc63b8ce3f35ecaa32554167614740ba6475faa199b29b"
 dependencies = ["globe_form", "globe_scene"]

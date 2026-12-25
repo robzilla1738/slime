@@ -14,7 +14,7 @@ dependencies = []
 name = "globe_figure"
 version = "1.0.0"
 source = "path:figure"
-sha256 = "b83a003d6c9393ae902658cb600a0a3c03b27d35977e03c4400b461bdb97f90e"
+sha256 = "541db69fe070598b884b42734d158c97831e867ddbeb14e6b99acb0240f2944b"
 dependencies = ["globe_core", "globe_form"]
 
 [[package]]
@@ -25,10 +25,17 @@ sha256 = "9b3facae904377db78b5da9ed0b6b8bb139b00d6a493921cb5e23787b01156a4"
 dependencies = []
 
 [[package]]
+name = "globe_glyph"
+version = "1.0.0"
+source = "path:glyph"
+sha256 = "edb3f524ecbf561a856a61537ee5ab0bf5210ffb5139bfd574bde93c90f9101d"
+dependencies = ["globe_core"]
+
+[[package]]
 name = "globe_mesh"
 version = "1.0.0"
 source = "path:mesh"
-sha256 = "76df58af61cdb1be627c20428f602ae09c65c5469cc02cd7c3426662b0e69566"
+sha256 = "a1c120d12fe4f220a8d847d877820186f44cafc00c153c22de257817bad5780e"
 dependencies = ["globe_core", "globe_figure", "globe_form", "globe_scene"]
 
 [[package]]
@@ -42,19 +49,19 @@ dependencies = ["globe_form"]
 name = "globe_shade"
 version = "1.0.0"
 source = "path:shade"
-sha256 = "8fd16cea438d1cb61fd325471578769fce9f77ada674e9802d27e706e380f950"
+sha256 = "98bd6a185a2c9d9337c96f87c6a551e2173b5f52bdea08c56b3564ea0f142fac"
 dependencies = ["globe_form", "globe_scene"]
 
 [[package]]
 name = "globe_stage"
 version = "1.0.0"
 source = "path:stage"
-sha256 = "dc262f54d5405ee3e1415642c54f69214db2493f992d1767553bb6f691e0e3f4"
-dependencies = ["globe_core", "globe_figure", "globe_form", "globe_mesh", "globe_scene", "globe_shade"]
+sha256 = "4e72702aa392dcd2e50aa271dc5ecabfff0a5da6388a4a5076ba7dc65e6782d0"
+dependencies = ["globe_core", "globe_figure", "globe_form", "globe_glyph", "globe_mesh", "globe_scene", "globe_shade"]
 
 [[package]]
 name = "snow_globe"
 version = "1.0.0"
 source = "path:snow_globe"
-sha256 = "c6b17e648bc63422fd6a0e06e4acfd98733ead83d067aecceebde199474ab6a3"
-dependencies = ["globe_core", "globe_figure", "globe_form", "globe_mesh", "globe_scene", "globe_shade", "globe_stage"]
+sha256 = "92bd4dfaa81e43d3dad4c8cad6366df276ff66fd1ba7e80905c8b12aea2a6a3a"
+dependencies = ["globe_core", "globe_figure", "globe_form", "globe_glyph", "globe_mesh", "globe_scene", "globe_shade", "globe_stage"]

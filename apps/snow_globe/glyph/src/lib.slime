@@ -1,0 +1,357 @@
+//! Lettering: an uncial hand, the round book hand the Gospels were copied in,
+//! written here stroke by stroke with a broad nib held at a steady slant.
+use globe_core.{put, dyn4, fu}
+
+/// A pen that turns strokes into short straight pieces.
+pub struct Nib { pub at: u32, pub n: u32, x: f32, y: f32, nx: f32, ny: f32, ox: f32, oy: f32, k: f32, run: bool }
+@no_alloc pub fn nib() -> Nib { Nib { at: 0u32, n: 0u32, x: 0.0, y: 0.0, nx: 0.064, ny: 0.032, ox: 0.0, oy: 0.0, k: 1.0, run: false } }
+const HEAD: u32 = 240u32
+
+@no_alloc fn go(mut p: Nib, x: f32, y: f32) { p.x = x
+    p.y = y
+    p.run = false }
+@no_alloc fn to(mut d: [f32], mut p: Nib, x: f32, y: f32) {
+    let r = p.at + p.n * 8u32
+    dyn4(mut d, r, vec4(p.x * p.k + p.ox, p.y * p.k + p.oy, x * p.k + p.ox, y * p.k + p.oy))
+    // The last two say whether the stroke begins or ends here.
+    dyn4(mut d, r + 4u32, vec4(p.nx * p.k, p.ny * p.k, if p.run { 0.0 } else { 1.0 }, 1.0))
+    if p.run { d[r - 1u32] = 0.0 }
+    p.run = true
+    p.n += 1u32
+    p.x = x
+    p.y = y
+}
+/// A curve pulled towards (cx, cy).
+@no_alloc fn bow(mut d: [f32], mut p: Nib, cx: f32, cy: f32, x: f32, y: f32) {
+    let ax = p.x
+    let ay = p.y
+    for i in 1u32..8u32 {
+        let t = i.to_f32() / 7.0
+        let u = 1.0 - t
+        to(mut d, mut p, ax * u * u + cx * 2.0 * u * t + x * t * t, ay * u * u + cy * 2.0 * u * t + y * t * t)
+    }
+}
+@no_alloc fn dot(mut d: [f32], mut p: Nib, x: f32, y: f32) {
+    go(mut p, x - 0.012, y + 0.026)
+    to(mut d, mut p, x + 0.012, y - 0.026)
+}
+/// A little wedge where an upright begins.
+@no_alloc fn stem(mut d: [f32], mut p: Nib, x: f32, top: f32, low: f32) {
+    go(mut p, x - 0.055, top - 0.050)
+    to(mut d, mut p, x, top)
+    to(mut d, mut p, x, low)
+}
+/// A slim four-cornered diamond, for the stars.
+@no_alloc fn rhomb(mut d: [f32], mut p: Nib, x: f32, y: f32, w: f32, h: f32, turn: f32) {
+    let ax = w * cos(turn)
+    let ay = w * sin(turn)
+    let bx = 0.0 - h * sin(turn)
+    let by = h * cos(turn)
+    p.nx = (0.0 - ax - bx) * 0.5
+    p.ny = (0.0 - ay - by) * 0.5
+    go(mut p, x + (bx - ax) * 0.5, y + (by - ay) * 0.5)
+    to(mut d, mut p, x + (ax - bx) * 0.5, y + (ay - by) * 0.5)
+}
+
+/// Signs beyond the letters.
+pub const SPACE: u32 = 99u32
+pub const STAR: u32 = 60u32
+pub const NOTE: u32 = 61u32
+pub const HUSH: u32 = 62u32
+pub const SPARK: u32 = 63u32
+pub const PLAQUE: u32 = 224u32
+@no_alloc
+pub fn cell_of(b: u32) -> u32 {
+    if b >= 97u32 && b <= 122u32 { return b - 97u32 }
+    if b >= 65u32 && b <= 90u32 { return b - 65u32 }
+    if b >= 48u32 && b <= 57u32 { return b - 22u32 }
+    if b == 46u32 { return 36u32 }
+    if b == 44u32 { return 37u32 }
+    if b == 59u32 { return 38u32 }
+    if b == 58u32 { return 39u32 }
+    if b == 39u32 { return 40u32 }
+    if b == 45u32 { return 41u32 }
+    SPACE
+}
+/// How far each letter carries the pen along.
+@no_alloc
+pub fn wide(k: u32) -> f32 {
+    let w = [0.64, 0.68, 0.60, 0.70, 0.66, 0.50, 0.70, 0.66, 0.23, 0.29, 0.60, 0.36, 1.00, 0.68, 0.70, 0.68, 0.70, 0.50, 0.57, 0.54, 0.68, 0.58, 0.88, 0.57, 0.57, 0.57,
+        0.60, 0.36, 0.56, 0.56, 0.58, 0.56, 0.56, 0.54, 0.56, 0.56, 0.22, 0.22, 0.24, 0.24, 0.18, 0.36]
+    if k < 42u32 { w[k] } else { 0.32 }
+}
+@no_alloc
+fn write(mut d: [f32], mut p: Nib, k: u32) {
+    p.nx = 0.064
+    p.ny = 0.032
+    match k {
+        0u32 => { go(mut p, 0.10, 0.62)
+            bow(mut d, mut p, 0.20, 0.72, 0.28, 0.58)
+            to(mut d, mut p, 0.52, 0.06)
+            to(mut d, mut p, 0.60, 0.06)
+            go(mut p, 0.36, 0.40)
+            bow(mut d, mut p, 0.04, 0.30, 0.07, 0.12)
+            bow(mut d, mut p, 0.10, -0.02, 0.24, 0.04)
+            bow(mut d, mut p, 0.36, 0.10, 0.44, 0.22) }
+        1u32 => { stem(mut d, mut p, 0.11, 1.02, 0.14)
+            bow(mut d, mut p, 0.13, 0.03, 0.32, 0.03)
+            bow(mut d, mut p, 0.58, 0.03, 0.58, 0.35)
+            bow(mut d, mut p, 0.58, 0.66, 0.36, 0.66)
+            bow(mut d, mut p, 0.20, 0.66, 0.12, 0.50) }
+        2u32 => { go(mut p, 0.54, 0.58)
+            bow(mut d, mut p, 0.46, 0.66, 0.34, 0.66)
+            bow(mut d, mut p, 0.07, 0.66, 0.07, 0.34)
+            bow(mut d, mut p, 0.07, 0.03, 0.34, 0.03)
+            bow(mut d, mut p, 0.48, 0.03, 0.56, 0.14) }
+        3u32 => { go(mut p, 0.10, 0.99)
+            bow(mut d, mut p, 0.60, 0.86, 0.61, 0.36)
+            bow(mut d, mut p, 0.61, 0.03, 0.34, 0.03)
+            bow(mut d, mut p, 0.07, 0.03, 0.07, 0.33)
+            bow(mut d, mut p, 0.07, 0.65, 0.35, 0.65)
+            bow(mut d, mut p, 0.49, 0.65, 0.57, 0.55) }
+        4u32 => { go(mut p, 0.08, 0.34)
+            to(mut d, mut p, 0.57, 0.41)
+            bow(mut d, mut p, 0.57, 0.66, 0.35, 0.66)
+            bow(mut d, mut p, 0.07, 0.66, 0.07, 0.33)
+            bow(mut d, mut p, 0.07, 0.03, 0.36, 0.03)
+            bow(mut d, mut p, 0.50, 0.03, 0.60, 0.15) }
+        5u32 => { go(mut p, 0.20, 0.60)
+            to(mut d, mut p, 0.20, -0.24)
+            go(mut p, 0.08, 0.54)
+            bow(mut d, mut p, 0.16, 0.68, 0.30, 0.68)
+            to(mut d, mut p, 0.49, 0.62)
+            go(mut p, 0.08, 0.34)
+            to(mut d, mut p, 0.42, 0.36) }
+        6u32 => { go(mut p, 0.55, 0.56)
+            bow(mut d, mut p, 0.46, 0.66, 0.34, 0.66)
+            bow(mut d, mut p, 0.07, 0.66, 0.07, 0.35)
+            bow(mut d, mut p, 0.07, 0.05, 0.31, 0.05)
+            bow(mut d, mut p, 0.48, 0.05, 0.58, 0.22)
+            go(mut p, 0.54, 0.68)
+            to(mut d, mut p, 0.60, 0.64)
+            to(mut d, mut p, 0.60, 0.02)
+            bow(mut d, mut p, 0.60, -0.27, 0.32, -0.27)
+            bow(mut d, mut p, 0.18, -0.27, 0.09, -0.18) }
+        7u32 => { stem(mut d, mut p, 0.11, 1.02, 0.03)
+            go(mut p, 0.12, 0.46)
+            bow(mut d, mut p, 0.22, 0.66, 0.37, 0.66)
+            bow(mut d, mut p, 0.57, 0.66, 0.57, 0.40)
+            bow(mut d, mut p, 0.57, 0.16, 0.48, 0.03) }
+        8u32 => { stem(mut d, mut p, 0.12, 0.67, 0.03)
+            dot(mut d, mut p, 0.12, 0.90) }
+        9u32 => { stem(mut d, mut p, 0.18, 0.67, -0.06)
+            bow(mut d, mut p, 0.18, -0.26, 0.00, -0.26)
+            dot(mut d, mut p, 0.18, 0.90) }
+        10u32 => { stem(mut d, mut p, 0.11, 1.02, 0.03)
+            go(mut p, 0.50, 0.65)
+            bow(mut d, mut p, 0.32, 0.42, 0.14, 0.34)
+            bow(mut d, mut p, 0.36, 0.32, 0.56, 0.03) }
+        11u32 => { stem(mut d, mut p, 0.11, 1.02, 0.14)
+            bow(mut d, mut p, 0.11, 0.03, 0.22, 0.03)
+            to(mut d, mut p, 0.33, 0.07) }
+        12u32 => { go(mut p, 0.50, 0.66)
+            to(mut d, mut p, 0.50, 0.03)
+            go(mut p, 0.49, 0.50)
+            bow(mut d, mut p, 0.42, 0.66, 0.27, 0.66)
+            bow(mut d, mut p, 0.07, 0.62, 0.07, 0.33)
+            bow(mut d, mut p, 0.07, 0.12, 0.20, 0.03)
+            go(mut p, 0.51, 0.50)
+            bow(mut d, mut p, 0.60, 0.66, 0.74, 0.66)
+            bow(mut d, mut p, 0.93, 0.62, 0.93, 0.35)
+            bow(mut d, mut p, 0.93, 0.14, 0.81, 0.03) }
+        13u32 => { stem(mut d, mut p, 0.11, 0.67, 0.03)
+            go(mut p, 0.12, 0.46)
+            bow(mut d, mut p, 0.22, 0.66, 0.37, 0.66)
+            bow(mut d, mut p, 0.57, 0.66, 0.57, 0.42)
+            to(mut d, mut p, 0.57, 0.03) }
+        14u32 => { go(mut p, 0.35, 0.66)
+            bow(mut d, mut p, 0.07, 0.66, 0.07, 0.34)
+            bow(mut d, mut p, 0.07, 0.03, 0.35, 0.03)
+            bow(mut d, mut p, 0.63, 0.03, 0.63, 0.35)
+            bow(mut d, mut p, 0.63, 0.66, 0.35, 0.66) }
+        15u32 => { stem(mut d, mut p, 0.11, 0.67, -0.28)
+            go(mut p, 0.12, 0.48)
+            bow(mut d, mut p, 0.20, 0.66, 0.35, 0.66)
+            bow(mut d, mut p, 0.60, 0.66, 0.60, 0.36)
+            bow(mut d, mut p, 0.60, 0.03, 0.32, 0.03)
+            bow(mut d, mut p, 0.20, 0.03, 0.12, 0.12) }
+        16u32 => { go(mut p, 0.57, 0.54)
+            bow(mut d, mut p, 0.48, 0.66, 0.34, 0.66)
+            bow(mut d, mut p, 0.07, 0.66, 0.07, 0.34)
+            bow(mut d, mut p, 0.07, 0.03, 0.32, 0.03)
+            bow(mut d, mut p, 0.48, 0.03, 0.58, 0.18)
+            go(mut p, 0.59, 0.66)
+            to(mut d, mut p, 0.59, -0.28) }
+        17u32 => { stem(mut d, mut p, 0.11, 0.67, 0.03)
+            go(mut p, 0.12, 0.42)
+            bow(mut d, mut p, 0.22, 0.66, 0.36, 0.66)
+            bow(mut d, mut p, 0.44, 0.66, 0.47, 0.58) }
+        18u32 => { go(mut p, 0.48, 0.58)
+            bow(mut d, mut p, 0.42, 0.66, 0.30, 0.66)
+            bow(mut d, mut p, 0.10, 0.66, 0.10, 0.51)
+            bow(mut d, mut p, 0.10, 0.40, 0.29, 0.35)
+            bow(mut d, mut p, 0.50, 0.29, 0.50, 0.17)
+            bow(mut d, mut p, 0.50, 0.03, 0.28, 0.03)
+            bow(mut d, mut p, 0.14, 0.03, 0.06, 0.13) }
+        19u32 => { go(mut p, 0.04, 0.56)
+            bow(mut d, mut p, 0.10, 0.66, 0.22, 0.65)
+            to(mut d, mut p, 0.51, 0.65)
+            go(mut p, 0.28, 0.64)
+            bow(mut d, mut p, 0.12, 0.42, 0.12, 0.26)
+            bow(mut d, mut p, 0.12, 0.03, 0.31, 0.03)
+            bow(mut d, mut p, 0.44, 0.03, 0.50, 0.12) }
+        20u32 => { stem(mut d, mut p, 0.11, 0.67, 0.24)
+            bow(mut d, mut p, 0.11, 0.03, 0.30, 0.03)
+            bow(mut d, mut p, 0.46, 0.03, 0.57, 0.20)
+            go(mut p, 0.57, 0.67)
+            to(mut d, mut p, 0.57, 0.03) }
+        21u32 => { go(mut p, 0.06, 0.66)
+            to(mut d, mut p, 0.30, 0.03)
+            to(mut d, mut p, 0.53, 0.66) }
+        22u32 => { go(mut p, 0.06, 0.66)
+            to(mut d, mut p, 0.26, 0.03)
+            to(mut d, mut p, 0.45, 0.58)
+            go(mut p, 0.43, 0.64)
+            to(mut d, mut p, 0.63, 0.03)
+            to(mut d, mut p, 0.83, 0.66) }
+        23u32 => { go(mut p, 0.07, 0.66)
+            to(mut d, mut p, 0.51, 0.03)
+            go(mut p, 0.50, 0.66)
+            to(mut d, mut p, 0.06, 0.03) }
+        24u32 => { go(mut p, 0.06, 0.66)
+            to(mut d, mut p, 0.31, 0.12)
+            go(mut p, 0.53, 0.66)
+            bow(mut d, mut p, 0.36, 0.08, 0.14, -0.27) }
+        25u32 => { go(mut p, 0.07, 0.62)
+            to(mut d, mut p, 0.50, 0.65)
+            to(mut d, mut p, 0.07, 0.04)
+            to(mut d, mut p, 0.52, 0.04) }
+        26u32 => { go(mut p, 0.30, 0.84)
+            bow(mut d, mut p, 0.07, 0.84, 0.07, 0.43)
+            bow(mut d, mut p, 0.07, 0.03, 0.30, 0.03)
+            bow(mut d, mut p, 0.53, 0.03, 0.53, 0.44)
+            bow(mut d, mut p, 0.53, 0.84, 0.30, 0.84) }
+        27u32 => { go(mut p, 0.06, 0.70)
+            to(mut d, mut p, 0.21, 0.84)
+            to(mut d, mut p, 0.21, 0.03) }
+        28u32 => { go(mut p, 0.08, 0.68)
+            bow(mut d, mut p, 0.14, 0.84, 0.28, 0.84)
+            bow(mut d, mut p, 0.48, 0.84, 0.48, 0.64)
+            bow(mut d, mut p, 0.48, 0.40, 0.07, 0.05)
+            to(mut d, mut p, 0.51, 0.04) }
+        29u32 => { go(mut p, 0.09, 0.74)
+            bow(mut d, mut p, 0.16, 0.84, 0.28, 0.84)
+            bow(mut d, mut p, 0.46, 0.84, 0.46, 0.66)
+            bow(mut d, mut p, 0.46, 0.48, 0.22, 0.46)
+            bow(mut d, mut p, 0.50, 0.46, 0.50, 0.24)
+            bow(mut d, mut p, 0.50, 0.03, 0.26, 0.03)
+            bow(mut d, mut p, 0.13, 0.03, 0.06, 0.12) }
+        30u32 => { go(mut p, 0.38, 0.84)
+            to(mut d, mut p, 0.06, 0.26)
+            to(mut d, mut p, 0.53, 0.26)
+            go(mut p, 0.39, 0.50)
+            to(mut d, mut p, 0.39, 0.03) }
+        31u32 => { go(mut p, 0.47, 0.83)
+            to(mut d, mut p, 0.15, 0.81)
+            to(mut d, mut p, 0.12, 0.48)
+            bow(mut d, mut p, 0.20, 0.54, 0.28, 0.54)
+            bow(mut d, mut p, 0.50, 0.54, 0.50, 0.29)
+            bow(mut d, mut p, 0.50, 0.03, 0.25, 0.03)
+            bow(mut d, mut p, 0.13, 0.03, 0.06, 0.10) }
+        32u32 => { go(mut p, 0.45, 0.78)
+            bow(mut d, mut p, 0.38, 0.84, 0.30, 0.84)
+            bow(mut d, mut p, 0.07, 0.84, 0.07, 0.36)
+            bow(mut d, mut p, 0.07, 0.03, 0.29, 0.03)
+            bow(mut d, mut p, 0.50, 0.03, 0.50, 0.27)
+            bow(mut d, mut p, 0.50, 0.50, 0.30, 0.50)
+            bow(mut d, mut p, 0.15, 0.50, 0.08, 0.36) }
+        33u32 => { go(mut p, 0.06, 0.80)
+            to(mut d, mut p, 0.49, 0.82)
+            bow(mut d, mut p, 0.25, 0.44, 0.19, 0.03) }
+        34u32 => { go(mut p, 0.29, 0.84)
+            bow(mut d, mut p, 0.10, 0.84, 0.10, 0.65)
+            bow(mut d, mut p, 0.10, 0.49, 0.29, 0.45)
+            bow(mut d, mut p, 0.51, 0.40, 0.51, 0.22)
+            bow(mut d, mut p, 0.51, 0.03, 0.29, 0.03)
+            bow(mut d, mut p, 0.06, 0.03, 0.06, 0.22)
+            bow(mut d, mut p, 0.06, 0.40, 0.29, 0.46)
+            bow(mut d, mut p, 0.47, 0.50, 0.47, 0.66)
+            bow(mut d, mut p, 0.47, 0.84, 0.29, 0.84) }
+        35u32 => { go(mut p, 0.12, 0.08)
+            bow(mut d, mut p, 0.19, 0.03, 0.27, 0.03)
+            bow(mut d, mut p, 0.50, 0.03, 0.50, 0.50)
+            bow(mut d, mut p, 0.50, 0.84, 0.28, 0.84)
+            bow(mut d, mut p, 0.07, 0.84, 0.07, 0.60)
+            bow(mut d, mut p, 0.07, 0.37, 0.27, 0.37)
+            bow(mut d, mut p, 0.42, 0.37, 0.49, 0.50) }
+        36u32 => { dot(mut d, mut p, 0.10, 0.06) }
+        37u32 => { dot(mut d, mut p, 0.10, 0.06)
+            go(mut p, 0.12, 0.05)
+            to(mut d, mut p, 0.05, -0.13) }
+        38u32 => { dot(mut d, mut p, 0.12, 0.48)
+            dot(mut d, mut p, 0.12, 0.06)
+            go(mut p, 0.14, 0.05)
+            to(mut d, mut p, 0.07, -0.13) }
+        39u32 => { dot(mut d, mut p, 0.12, 0.50)
+            dot(mut d, mut p, 0.12, 0.06) }
+        40u32 => { go(mut p, 0.10, 0.98)
+            to(mut d, mut p, 0.05, 0.76) }
+        41u32 => { go(mut p, 0.07, 0.33)
+            to(mut d, mut p, 0.29, 0.35) }
+        60u32 => { rhomb(mut d, mut p, 0.50, 0.42, 0.095, 0.70, 0.0)
+            rhomb(mut d, mut p, 0.50, 0.42, 0.095, 0.52, 1.5707963)
+            rhomb(mut d, mut p, 0.50, 0.42, 0.070, 0.30, 0.7853982)
+            rhomb(mut d, mut p, 0.50, 0.42, 0.070, 0.30, 2.3561945) }
+        61u32 => { note(mut d, mut p) }
+        62u32 => { note(mut d, mut p)
+            p.nx = 0.030
+            p.ny = 0.030
+            go(mut p, 0.02, 0.92)
+            to(mut d, mut p, 0.98, -0.06) }
+        63u32 => { rhomb(mut d, mut p, 0.50, 0.42, 0.13, 0.42, 0.0)
+            rhomb(mut d, mut p, 0.50, 0.42, 0.13, 0.42, 1.5707963) }
+        _ => {}
+    }
+}
+@no_alloc fn note(mut d: [f32], mut p: Nib) {
+    p.nx = 0.026
+    p.ny = 0.014
+    go(mut p, 0.42, 0.10)
+    to(mut d, mut p, 0.42, 0.92)
+    bow(mut d, mut p, 0.50, 0.74, 0.70, 0.66)
+    bow(mut d, mut p, 0.80, 0.56, 0.70, 0.38)
+    p.nx = 0.105
+    p.ny = 0.055
+    go(mut p, 0.32, 0.055)
+    to(mut d, mut p, 0.33, 0.125)
+}
+
+/// Write the whole sheet of letters into `d` from `at`: first where each
+/// letter's pieces are, then the pieces. Returns how many numbers it took.
+@no_alloc
+pub fn sheet(mut d: [f32], at: u32, plaque: str) -> u32 {
+    let mut p = nib()
+    p.at = at + HEAD * 4u32
+    for k in 0u32..HEAD {
+        let from = p.n
+        if k < 64u32 { write(mut d, mut p, k) }
+        if k == PLAQUE {
+            let mut long = 0.0
+            for i in 0..plaque.len() { long += wide(cell_of(plaque.as_bytes()[i].to_u32())) + 0.13 }
+            // The box is 9.6 by 1.92 with its middle at a height of a half.
+            p.k = 1.18
+            p.ox = 0.0 - (long - 0.13) * 0.5 * p.k
+            p.oy = 0.5 - 0.35 * p.k
+            for i in 0..plaque.len() {
+                let c = cell_of(plaque.as_bytes()[i].to_u32())
+                write(mut d, mut p, c)
+                p.ox += (wide(c) + 0.13) * p.k
+            }
+            p.k = 1.0
+            p.ox = 0.0
+            p.oy = 0.0
+        }
+        dyn4(mut d, at + k * 4u32, vec4((HEAD + from * 2u32).to_f32(), (p.n - from).to_f32(), 0.0, 0.0))
+    }
+    HEAD * 4u32 + p.n * 8u32
+}

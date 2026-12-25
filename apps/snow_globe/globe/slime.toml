@@ -12,3 +12,4 @@ globe_figure = { path = "../figure" }
 globe_mesh = { path = "../mesh" }
 globe_shade = { path = "../shade" }
 globe_stage = { path = "../stage" }
+globe_glyph = { path = "../glyph" }

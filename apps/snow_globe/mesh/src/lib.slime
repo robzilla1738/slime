@@ -162,7 +162,9 @@ pub const S_WELL: u32 = 13u32
     if s.kind == S_FIGURE { return part(s.man, s.layer, p) }
     if s.kind == S_HOUSE {
         let q = indoors(s.home, p)
-        return house_d(q, s.home) - (cloud(p * 55.0) - 0.5) * 0.0022
+        // No house reaches down into the cave below.
+        let hollow = egg(in_stable(p) - vec3(0.0, 0.02, -0.025), vec3(0.225, 0.230, 0.205))
+        return max(house_d(q, s.home) - (cloud(p * 55.0) - 0.5) * 0.0022, 0.0 - hollow)
     }
     if s.kind == S_CAVE { return cave(in_stable(p)) }
     if s.kind == S_THATCH {
@@ -637,6 +639,50 @@ pub fn grass(mut vb: [f32], mut ib: [u32], mut pen: Pen) {
     }
 }
 
+/// Snow banked against the glass all the way round, closing the world's edge.
+@no_alloc
+pub fn bank(mut vb: [f32], mut ib: [u32], mut pen: Pen) {
+    let base = pen.b + pen.v
+    let n = 240u32
+    for k in 0u32..n + 1u32 {
+        let a = k.to_f32() / n.to_f32() * TAU
+        let w = cloud(vec3(sin(a) * 9.0, 2.0, cos(a) * 9.0))
+        let q = polar(a, 0.80)
+        let y = land(q)
+        let up = 0.004 + 0.020 * w
+        for j in 0u32..7u32 {
+            let mut r = 0.795
+            let mut h = y - 0.010
+            let mut d = vec3(sin(a) * 0.2, 1.0, cos(a) * 0.2)
+            if j == 1u32 { r = 0.832
+                h = y + up * 0.35 }
+            if j == 2u32 { r = 0.868
+                h = mix(y, FLOOR, 0.5) + up * 0.85 }
+            if j == 3u32 { r = 0.893
+                h = FLOOR + 0.002 + up }
+            if j == 4u32 { r = 0.9080
+                h = FLOOR - 0.006 + up * 0.5
+                d = vec3(sin(a), 0.7, cos(a)) }
+            if j == 5u32 { r = 0.8990
+                h = -0.430
+                d = vec3(sin(a), -0.2, cos(a)) }
+            if j == 6u32 { r = 0.868
+                h = -0.490
+                d = vec3(sin(a), -0.5, cos(a)) }
+            let mut l = plain(vec3(0.80, 0.86, 0.95), 0.6, K_SNOW)
+            l.swing = 1.0
+            let _v = vert(mut vb, mut pen, vec3(sin(a) * r, h, cos(a) * r), norm3(d), if j < 6u32 { 1.0 } else { 0.4 }, l, 0.0)
+        }
+    }
+    for k in 0u32..n {
+        for j in 0u32..6u32 {
+            let a = base + k * 7u32 + j
+            tri(mut ib, mut pen, a, a + 7u32, a + 1u32)
+            tri(mut ib, mut pen, a + 1u32, a + 7u32, a + 8u32)
+        }
+    }
+}
+
 /// One rough stone.
 @no_alloc
 pub fn stone(mut vb: [f32], mut ib: [u32], mut pen: Pen, p: vec3, size: vec3, yaw: f32, seed: f32, rgb: vec3) {
@@ -973,7 +1019,8 @@ pub fn lay(mut vb: [f32], mut ib: [u32], mut pen: Pen, k: u32, coarse: f32) {
     else if k < 54u32 { leaves(mut vb, mut ib, mut pen, k - 45u32, 1.0 / coarse) }
     else if k < 58u32 { fronds(mut vb, mut ib, mut pen, k - 54u32) }
     else if k == 58u32 { straw(mut vb, mut ib, mut pen, vec3(0.0, FLOOR, STABLE_R + 0.045), 0.0) }
-    else if k == 59u32 { grass(mut vb, mut ib, mut pen) }
+    else if k == 59u32 { grass(mut vb, mut ib, mut pen)
+        bank(mut vb, mut ib, mut pen) }
     else if k < 64u32 { stones(mut vb, mut ib, mut pen, k - 60u32) }
     else if k == P_PANES { panes(mut vb, mut ib, mut pen) }
     else if k == P_STAND { stand_mesh(mut vb, mut ib, mut pen, 144u32) }
