@@ -1193,3 +1193,154 @@ fn outlined_slow_loop_emits_cold_noinline_and_exit_bound_assume() {
     assert!(ir.contains("cold noinline nounwind #0 {"), "expected cold noinline attr:\n{ir}");
     assert!(ir.contains("call void @llvm.assume(i1 "), "expected bounded-exit llvm.assume:\n{ir}");
 }
+
+#[test]
+fn outlined_slow_loop_preserves_struct_and_array_projection_writes() {
+    use slime_mir::{BinOp, Projection};
+
+    let mut m = Module::new("slow_lp_proj_writes");
+    let sid = m.add_struct(StructDef {
+        id: StructId(0),
+        name: "Acc".into(),
+        fields: vec![
+            FieldDef { name: "sum".into(), ty: Type::I32, default_value: None, span: sp() },
+            FieldDef { name: "count".into(), ty: Type::I32, default_value: None, span: sp() },
+        ],
+        is_copy: true,
+        is_world: false,
+        span: sp(),
+    });
+    let slice_ty = Type::Slice { elem: Box::new(Type::I32), mutable: false };
+
+    let build_sum_fn = |m: &mut Module, name: &str, use_array: bool| {
+        let mut f = Function::new(name, Type::I32, sp());
+        f.is_pub = true;
+        let xs = f.add_param("xs", slice_ty.clone(), false, sp());
+        let limit = f.add_param("limit", Type::U64, false, sp());
+        let i = f.add_local("i", Type::U64, true, sp());
+        let idx0 = f.add_local("idx0", Type::U64, false, sp());
+        let idx1 = f.add_local("idx1", Type::U64, false, sp());
+        let acc = f.add_local(
+            "acc",
+            if use_array { Type::Array(Box::new(Type::I32), 2) } else { Type::Struct(sid) },
+            true,
+            sp(),
+        );
+        let cond = f.add_local("cond", Type::Bool, false, sp());
+        let v = f.add_local("v", Type::I32, false, sp());
+        let is_z = f.add_local("is_z", Type::Bool, false, sp());
+        let cur_s = f.add_local("cur_s", Type::I32, false, sp());
+        let new_s = f.add_local("new_s", Type::I32, false, sp());
+        let cur_c = f.add_local("cur_c", Type::I32, false, sp());
+        let new_c = f.add_local("new_c", Type::I32, false, sp());
+        let next_i = f.add_local("next_i", Type::U64, false, sp());
+        let ret = f.add_local("ret", Type::I32, false, sp());
+
+        let p0 = if use_array {
+            Place { local: acc, projections: vec![Projection::Index(idx0)] }
+        } else {
+            Place { local: acc, projections: vec![Projection::Field(0)] }
+        };
+        let p1 = if use_array {
+            Place { local: acc, projections: vec![Projection::Index(idx1)] }
+        } else {
+            Place { local: acc, projections: vec![Projection::Field(1)] }
+        };
+
+        let b_entry = f.add_block();
+        let b_hdr = f.add_block();
+        let b_body = f.add_block();
+        let b_upd = f.add_block();
+        let b_exit = f.add_block();
+
+        f.block_mut(b_entry).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+        f.block_mut(b_entry).push(Statement::Assign { place: Place::local(idx0), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(0))), span: sp() });
+        f.block_mut(b_entry).push(Statement::Assign { place: Place::local(idx1), rvalue: Rvalue::Use(Operand::Const(ConstValue::U64(1))), span: sp() });
+        f.block_mut(b_entry).push(Statement::Assign {
+            place: Place::local(acc),
+            rvalue: Rvalue::Aggregate {
+                kind: if use_array { slime_mir::AggregateKind::Array(Type::I32) } else { slime_mir::AggregateKind::Struct(sid) },
+                operands: vec![Operand::Const(ConstValue::I32(0)), Operand::Const(ConstValue::I32(0))],
+            },
+            span: sp(),
+        });
+        f.block_mut(b_entry).set_term(Terminator::Goto(b_hdr));
+
+        f.block_mut(b_hdr).push(Statement::Assign {
+            place: Place::local(cond),
+            rvalue: Rvalue::BinaryOp { op: BinOp::Lt, lhs: Operand::copy_local(i), rhs: Operand::copy_local(limit) },
+            span: sp(),
+        });
+        f.block_mut(b_hdr).set_term(Terminator::Branch { cond: Operand::copy_local(cond), then_block: b_body, else_block: b_exit, span: sp() });
+
+        f.block_mut(b_body).push(Statement::Assign {
+            place: Place::local(v),
+            rvalue: Rvalue::Use(Operand::Copy(Place { local: xs, projections: vec![Projection::Index(i)] })),
+            span: sp(),
+        });
+        f.block_mut(b_body).push(Statement::Assign {
+            place: Place::local(is_z),
+            rvalue: Rvalue::BinaryOp { op: BinOp::Eq, lhs: Operand::copy_local(v), rhs: Operand::Const(ConstValue::I32(0)) },
+            span: sp(),
+        });
+        f.block_mut(b_body).set_term(Terminator::Branch { cond: Operand::copy_local(is_z), then_block: b_exit, else_block: b_upd, span: sp() });
+
+        f.block_mut(b_upd).push(Statement::Assign { place: Place::local(cur_s), rvalue: Rvalue::Use(Operand::Copy(p0.clone())), span: sp() });
+        f.block_mut(b_upd).push(Statement::Assign {
+            place: Place::local(new_s),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(cur_s), rhs: Operand::copy_local(v) },
+            span: sp(),
+        });
+        f.block_mut(b_upd).push(Statement::Assign { place: p0.clone(), rvalue: Rvalue::Use(Operand::copy_local(new_s)), span: sp() });
+        f.block_mut(b_upd).push(Statement::Assign { place: Place::local(cur_c), rvalue: Rvalue::Use(Operand::Copy(p1.clone())), span: sp() });
+        f.block_mut(b_upd).push(Statement::Assign {
+            place: Place::local(new_c),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(cur_c), rhs: Operand::Const(ConstValue::I32(1)) },
+            span: sp(),
+        });
+        f.block_mut(b_upd).push(Statement::Assign { place: p1.clone(), rvalue: Rvalue::Use(Operand::copy_local(new_c)), span: sp() });
+        f.block_mut(b_upd).push(Statement::Assign {
+            place: Place::local(next_i),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::copy_local(i), rhs: Operand::Const(ConstValue::U64(1)) },
+            span: sp(),
+        });
+        f.block_mut(b_upd).push(Statement::Assign { place: Place::local(i), rvalue: Rvalue::Use(Operand::copy_local(next_i)), span: sp() });
+        f.block_mut(b_upd).set_term(Terminator::Goto(b_hdr));
+
+        f.block_mut(b_exit).push(Statement::Assign {
+            place: Place::local(ret),
+            rvalue: Rvalue::BinaryOp { op: BinOp::CheckedAdd, lhs: Operand::Copy(p0), rhs: Operand::Copy(p1) },
+            span: sp(),
+        });
+        f.block_mut(b_exit).set_term(Terminator::Return { value: Operand::copy_local(ret), span: sp() });
+        m.add_function(f);
+    };
+
+    build_sum_fn(&mut m, "sum_until_zero_struct", false);
+    build_sum_fn(&mut m, "sum_until_zero_arr", true);
+
+    let opts = CodegenOptions { target: Target::Native, opt_level: OptLevel::O3, ..Default::default() };
+    let ir = emit_module(&m, &opts).expect("emit slow_lp_proj_writes").llvm_ir;
+    assert!(ir.contains("@__slime_slow_lp_0_"), "expected struct slow loop outline:\n{ir}");
+    assert!(ir.contains("@__slime_slow_lp_1_"), "expected array slow loop outline:\n{ir}");
+
+    let out = temp_out("slow_lp_proj_writes");
+    let main_c = r#"#include <stdint.h>
+typedef struct { const int32_t *ptr; uint64_t len; } Slice;
+extern int32_t sum_until_zero_struct(Slice xs, uint64_t limit);
+extern int32_t sum_until_zero_arr(Slice xs, uint64_t limit);
+int main(void) {
+    static const int32_t data[4] = { 10, 20, 0, 40 };
+    Slice s = { data, 4 };
+    if (sum_until_zero_struct(s, 4) != 32) return 1;
+    if (sum_until_zero_struct(s, 99) != 32) return 2;
+    if (sum_until_zero_arr(s, 4) != 32) return 3;
+    if (sum_until_zero_arr(s, 99) != 32) return 4;
+    return 0;
+}
+"#;
+    compile_native(&ir, &out, &opts, Some(main_c)).expect("compile slow_lp_proj_writes");
+    let run = Command::new(&out).output().expect("run slow_lp_proj_writes");
+    let _ = std::fs::remove_file(&out);
+    assert!(run.status.success(), "slow_lp_proj_writes failed: {:?}", run.status);
+}

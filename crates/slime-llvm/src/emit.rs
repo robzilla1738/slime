@@ -6946,6 +6946,12 @@ fn analyze_slow_loop_outline(
                         if !seen_defs.contains(&place.local) {
                             up_uses.insert(place.local);
                         }
+                        if !matches!(
+                            f.locals[place.local.index()].ty,
+                            Type::Slice { .. } | Type::Ref { .. }
+                        ) {
+                            all_written.insert(place.local);
+                        }
                         for proj in &place.projections {
                             if let Projection::Index(idx) = proj {
                                 all_touched.insert(*idx);
