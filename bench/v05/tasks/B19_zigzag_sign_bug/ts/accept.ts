@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { zzDec } from "./solution.ts"; test("B19_zigzag_sign_bug", () => { assert.equal(zzDec(1), -1); assert.equal(zzDec(2), 1); assert.equal(zzDec(3), -2); });

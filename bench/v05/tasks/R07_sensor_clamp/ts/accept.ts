@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { step } from "./index.ts"; test("R07_sensor_clamp", () => { const f = { prev: 100, deadband: 2, maxStep: 10 }; assert.equal(step(f, 101), 100); assert.equal(step(f, 150), 110); assert.equal(step(f, 60), 90); });

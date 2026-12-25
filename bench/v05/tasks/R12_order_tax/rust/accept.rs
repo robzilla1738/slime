@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::total(model::Order { subtotal: 5000, tax_pct: 10, exempt: true }), 5000); assert_eq!(logic::total(model::Order { subtotal: 1000, tax_pct: 10, exempt: false }), 1600); }

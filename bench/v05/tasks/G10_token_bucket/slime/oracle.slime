@@ -1,0 +1,14 @@
+@copy
+pub struct Bucket { pub tokens: i32, pub cap: i32, pub last_tick: i32, pub rate: i32 }
+
+pub fn bucket_take(b: Bucket, now: i32, cost: i32) -> (Bucket, bool) {
+    let dt = if now > b.last_tick { now - b.last_tick } else { 0 }
+    let refilled = b.tokens.saturating_add(dt.saturating_mul(b.rate))
+    let avail = if refilled > b.cap { b.cap } else { refilled }
+    let next_tick = if now > b.last_tick { now } else { b.last_tick }
+    if avail >= cost {
+        (Bucket { tokens: avail - cost, cap: b.cap, last_tick: next_tick, rate: b.rate }, true)
+    } else {
+        (Bucket { tokens: avail, cap: b.cap, last_tick: next_tick, rate: b.rate }, false)
+    }
+}

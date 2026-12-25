@@ -1,0 +1,6 @@
+test "parens" {
+    assert max_depth([1, 1, -1, 1, -1, -1, 0, 0], 6usize) == 2
+    assert max_depth([-1, 1, 0, 0, 0, 0, 0, 0], 2usize) == -1
+    assert max_depth([1, 1, -1, 0, 0, 0, 0, 0], 3usize) == -1
+    assert max_depth([0, 0, 0, 0, 0, 0, 0, 0], 2usize) == 0
+}

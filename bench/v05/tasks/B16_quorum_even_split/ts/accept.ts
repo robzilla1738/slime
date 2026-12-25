@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { hasQuorum } from "./solution.ts"; test("B16_quorum_even_split", () => { assert.equal(hasQuorum(2, 4), false); assert.equal(hasQuorum(3, 4), true); assert.equal(hasQuorum(2, 3), true); });

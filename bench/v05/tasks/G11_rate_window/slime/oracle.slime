@@ -1,0 +1,13 @@
+@copy
+pub struct Window { pub start: i32, pub size: i32, pub used: i32, pub limit: i32 }
+
+pub fn allow_hit(w: Window, now: i32) -> (Window, bool) {
+    let cur = if now - w.start >= w.size {
+        Window { start: now, size: w.size, used: 0, limit: w.limit }
+    } else { w }
+    if cur.used < cur.limit {
+        (Window { start: cur.start, size: cur.size, used: cur.used + 1, limit: cur.limit }, true)
+    } else {
+        (cur, false)
+    }
+}

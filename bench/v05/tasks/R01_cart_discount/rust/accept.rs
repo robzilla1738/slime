@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::line_total(model::CartLine { unit_cents: 100, qty: 5 }), 500); assert_eq!(logic::line_total(model::CartLine { unit_cents: 100, qty: 10 }), 900); assert_eq!(logic::line_total(model::CartLine { unit_cents: 1000, qty: 10 }), 9500); }

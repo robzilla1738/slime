@@ -1,0 +1,5 @@
+test "R14_health_quorum" {
+    assert status(model.Cluster { healthy: 2, total: 4 }) == 1
+    assert status(model.Cluster { healthy: 3, total: 4 }) == 2
+    assert status(model.Cluster { healthy: 0, total: 4 }) == 0
+}

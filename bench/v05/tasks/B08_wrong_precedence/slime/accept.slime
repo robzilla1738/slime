@@ -1,0 +1,3 @@
+test "B08_wrong_precedence" {
+    assert pct_of(50, 20) == 10 && pct_of(250, 10) == 25
+}

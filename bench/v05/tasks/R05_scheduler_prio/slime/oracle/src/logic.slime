@@ -1,0 +1,7 @@
+pub fn pick(aid: i32, ap: i32, aa: i32, bid: i32, bp: i32, ba: i32) -> i32 {
+    let sa = ap + aa / 10
+    let sb = bp + ba / 10
+    if sa > sb { return aid }
+    if sb > sa { return bid }
+    if aid < bid { aid } else { bid }
+}

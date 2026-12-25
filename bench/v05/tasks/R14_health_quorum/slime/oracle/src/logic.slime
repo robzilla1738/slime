@@ -1,0 +1,1 @@
+pub fn classify(h: i32, t: i32) -> i32 { if h * 2 > t { 2 } else if h > 0 { 1 } else { 0 } }

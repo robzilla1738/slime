@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { refill } from "./solution.ts"; test("B10_token_overfill", () => { assert.equal(refill(8, 10, 12), 12); assert.equal(refill(2, 3, 12), 5); });

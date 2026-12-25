@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { maj } from "./solution.ts"; test("B12_majority_unverified", () => { assert.equal(maj([1, 2, 3, 1, 3]), null); assert.equal(maj([2, 2, 1, 2, 3]), 2); });

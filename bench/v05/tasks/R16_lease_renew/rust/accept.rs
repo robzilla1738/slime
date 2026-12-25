@@ -1,0 +1,1 @@
+#[test] fn t() { let l = model::Lease { token: 5, expires_at: 100, grace: 10 }; assert_eq!(logic::renew(l, 5, 105, 50), None); assert_eq!(logic::renew(l, 6, 111, 50), None); assert_eq!(logic::renew(l, 6, 110, 50), Some(model::Lease { token: 6, expires_at: 160, grace: 10 })); }

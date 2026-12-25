@@ -1,0 +1,3 @@
+test "B18_circuit_no_reset" {
+    assert next_failures(4, true) == 0 && next_failures(2, false) == 3
+}

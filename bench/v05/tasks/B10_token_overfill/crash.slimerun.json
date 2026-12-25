@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B10_token_overfill",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B10_token_overfill",
+    "starter::refill"
+  ],
+  "verify_cmd": "slime prove B10_token_overfill.slimerun"
+}

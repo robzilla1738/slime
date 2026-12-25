@@ -1,0 +1,1 @@
+export function find(xs: readonly number[], len: number, t: number): number { let lo = 0, hi = len - 1; while (lo < hi) { const m = lo + Math.trunc((hi - lo) / 2); if (xs[m] === t) return m; if (xs[m] < t) lo = m + 1; else hi = m; } return -1; }

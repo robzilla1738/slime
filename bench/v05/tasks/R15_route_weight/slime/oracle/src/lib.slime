@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn select(a: model.Node, b: model.Node) -> i32 { logic.pick(a.id, a.weight, a.drained, b.id, b.weight, b.drained) }

@@ -1,0 +1,8 @@
+test "gcd lcm coprime" {
+    assert gcd(48, 18) == 6
+    assert gcd(-12, 8) == 4
+    assert lcm(12, 18) == 36
+    assert lcm(0, 9) == 0
+    assert is_coprime(14, 15)
+    assert !is_coprime(14, 21)
+}

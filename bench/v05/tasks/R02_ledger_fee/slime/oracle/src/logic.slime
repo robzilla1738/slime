@@ -1,0 +1,5 @@
+pub fn new_balance(balance: i64, min_bal: i64, amt: i64, fee_bps: i64) -> Option<i64> {
+    let total = amt + (amt * fee_bps) / 10000i64
+    if amt < 0i64 || balance - total < min_bal { return None }
+    Some(balance - total)
+}

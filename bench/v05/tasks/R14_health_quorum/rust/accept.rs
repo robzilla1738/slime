@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::status(model::Cluster { healthy: 2, total: 4 }), 1); assert_eq!(logic::status(model::Cluster { healthy: 3, total: 4 }), 2); assert_eq!(logic::status(model::Cluster { healthy: 0, total: 4 }), 0); }

@@ -1,0 +1,9 @@
+mod model
+mod logic
+
+pub fn reserve(s: model.Stock, qty: i32) -> Option<model.Stock> {
+    match logic.try_hold(s.on_hand, s.reserved, qty) {
+        Some(nr) => Some(model.Stock { on_hand: s.on_hand, reserved: nr }),
+        None => None,
+    }
+}

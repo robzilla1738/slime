@@ -1,0 +1,8 @@
+test "lower bound" {
+    let xs = [1, 3, 3, 5, 8, 12, 0, 0]
+    assert lower_bound(xs, 6usize, 0) == 0usize
+    assert lower_bound(xs, 6usize, 3) == 1usize
+    assert lower_bound(xs, 6usize, 4) == 3usize
+    assert lower_bound(xs, 6usize, 12) == 5usize
+    assert lower_bound(xs, 6usize, 99) == 6usize
+}

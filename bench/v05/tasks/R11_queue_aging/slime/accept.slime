@@ -1,0 +1,4 @@
+test "R11_queue_aging" {
+    assert next_lane(model.Lanes { high_len: 5, low_len: 1, low_wait: 10, max_wait: 10 }) == 2
+    assert next_lane(model.Lanes { high_len: 5, low_len: 1, low_wait: 3, max_wait: 10 }) == 1
+}

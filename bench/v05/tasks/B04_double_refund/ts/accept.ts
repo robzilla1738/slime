@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { refund } from "./solution.ts"; test("B04_double_refund", () => { assert.equal(refund({ cents: 500, refunded: true }), null); assert.deepEqual(refund({ cents: 500, refunded: false }), { cents: 500, refunded: true }); });

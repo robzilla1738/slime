@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { routable } from "./solution.ts"; test("B17_drain_ignored", () => { assert.equal(routable(true, true), false); assert.equal(routable(true, false), true); assert.equal(routable(false, false), false); });

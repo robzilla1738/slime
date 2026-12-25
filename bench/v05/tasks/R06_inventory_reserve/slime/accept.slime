@@ -1,0 +1,4 @@
+test "R06_inventory_reserve" {
+    assert reserve(model.Stock { on_hand: 10, reserved: 7 }, 5) == None
+    assert reserve(model.Stock { on_hand: 10, reserved: 7 }, 3) == Some(model.Stock { on_hand: 10, reserved: 10 })
+}

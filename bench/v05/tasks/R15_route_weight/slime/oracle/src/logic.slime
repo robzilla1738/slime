@@ -1,0 +1,6 @@
+pub fn pick(aid: i32, aw: i32, ad: bool, bid: i32, bw: i32, bd: bool) -> i32 {
+    let wa = if ad { -1 } else if aw > 100 { 100 } else { aw }
+    let wb = if bd { -1 } else if bw > 100 { 100 } else { bw }
+    if wa < 0 && wb < 0 { return -1 }
+    if wa >= wb { aid } else { bid }
+}

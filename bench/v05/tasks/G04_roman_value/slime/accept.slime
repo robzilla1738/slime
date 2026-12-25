@@ -1,0 +1,5 @@
+test "roman" {
+    assert roman_to_i32([88u8, 73u8, 86u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3usize) == 14
+    assert roman_to_i32([77u8, 67u8, 77u8, 88u8, 67u8, 73u8, 86u8, 0u8], 7usize) == 1994
+    assert roman_to_i32([65u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1usize) == -1
+}

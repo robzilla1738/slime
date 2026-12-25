@@ -1,0 +1,7 @@
+pub fn line_total(unit_cents: i32, qty: i32) -> i32 {
+    let gross = unit_cents * qty
+    if qty >= 10 {
+        let disc = gross / 10
+        gross - (if disc > 500 { 500 } else { disc })
+    } else { gross }
+}

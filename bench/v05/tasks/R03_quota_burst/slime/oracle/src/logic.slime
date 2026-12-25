@@ -1,0 +1,4 @@
+pub fn allow(used: i32, base: i32, burst: i32, cooldown: i32, now: i32) -> bool {
+    if now < cooldown { return false }
+    used < base + burst
+}

@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B16_quorum_even_split",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B16_quorum_even_split",
+    "starter::has_quorum"
+  ],
+  "verify_cmd": "slime prove B16_quorum_even_split.slimerun"
+}

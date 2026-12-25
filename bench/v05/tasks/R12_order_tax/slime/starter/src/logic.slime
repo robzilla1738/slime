@@ -1,0 +1,1 @@
+pub fn calc(sub: i32, pct: i32, _exempt: bool) -> i32 { sub + (sub * pct) / 100 + 500 }

@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B12_majority_unverified",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B12_majority_unverified",
+    "starter::maj"
+  ],
+  "verify_cmd": "slime prove B12_majority_unverified.slimerun"
+}

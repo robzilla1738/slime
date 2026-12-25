@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn allowed(p: model.Policy, need: u32) -> bool { logic.check(p.allow_mask, p.deny_mask, need) }

@@ -1,0 +1,6 @@
+test "R07_sensor_clamp" {
+    let f = model.Filter { prev: 100, deadband: 2, max_step: 10 }
+    assert step(f, 101) == 100
+    assert step(f, 150) == 110
+    assert step(f, 60) == 90
+}

@@ -1,0 +1,10 @@
+test "zigzag" {
+    assert zigzag_encode(0) == 0u32
+    assert zigzag_encode(-1) == 1u32
+    assert zigzag_encode(1) == 2u32
+    assert zigzag_encode(-2) == 3u32
+    assert zigzag_decode(zigzag_encode(-42)) == -42
+    assert varint_len(127u32) == 1usize
+    assert varint_len(128u32) == 2usize
+    assert varint_len(16384u32) == 3usize
+}

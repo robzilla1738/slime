@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { inWindow } from "./solution.ts"; test("B07_inverted_window", () => { assert.equal(inWindow(5, 1, 10), true); assert.equal(inWindow(0, 1, 10), false); assert.equal(inWindow(11, 1, 10), false); });

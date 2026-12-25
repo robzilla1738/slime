@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B04_double_refund",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B04_double_refund",
+    "starter::refund"
+  ],
+  "verify_cmd": "slime prove B04_double_refund.slimerun"
+}

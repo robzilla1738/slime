@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { select } from "./index.ts"; test("R15_route_weight", () => { assert.equal(select({ id: 1, weight: 90, drained: true }, { id: 2, weight: 10, drained: false }), 2); assert.equal(select({ id: 1, weight: 90, drained: true }, { id: 2, weight: 10, drained: true }), -1); });

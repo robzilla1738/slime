@@ -1,0 +1,10 @@
+pub fn collatz_steps(n0: i64) -> i32 {
+    if n0 <= 1i64 { return 0 }
+    let mut n = n0
+    let mut s = 0
+    while n != 1i64 {
+        n = if n % 2i64 == 0i64 { n / 2i64 } else { 3i64 * n + 1i64 }
+        s += 1
+    }
+    s
+}

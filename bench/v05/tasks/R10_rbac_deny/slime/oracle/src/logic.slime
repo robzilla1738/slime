@@ -1,0 +1,1 @@
+pub fn check(allow: u32, deny: u32, need: u32) -> bool { (deny & need) == 0u32 && (allow & need) == need }

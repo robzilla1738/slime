@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B08_wrong_precedence",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B08_wrong_precedence",
+    "starter::pct_of"
+  ],
+  "verify_cmd": "slime prove B08_wrong_precedence.slimerun"
+}

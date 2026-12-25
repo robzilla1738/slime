@@ -1,0 +1,1 @@
+pub fn trigger(c: i32, _b: i32, mc: i32, _mb: i32) -> bool { c >= mc }

@@ -1,0 +1,5 @@
+test "fnv1a" {
+    assert fnv1a_32([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 0usize) == 0x811c9dc5u32
+    assert fnv1a_32([97u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 1usize) == 0xe40c292cu32
+    assert fnv1a_32([102u8, 111u8, 111u8, 0u8, 0u8, 0u8, 0u8, 0u8], 3usize) == 0xa9f37ed7u32
+}

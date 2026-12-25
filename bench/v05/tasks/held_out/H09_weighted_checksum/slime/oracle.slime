@@ -1,0 +1,7 @@
+pub fn weighted_sum(xs: [i32; 6], len: usize) -> i32 {
+    let mut s = 0
+    for i in 0usize..len {
+        s += xs[i] * (i.to_i32() + 1)
+    }
+    s
+}

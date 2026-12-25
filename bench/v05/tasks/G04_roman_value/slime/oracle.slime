@@ -1,0 +1,27 @@
+fn sym_val(c: u8) -> i32 {
+    match c {
+        73u8 => 1,
+        86u8 => 5,
+        88u8 => 10,
+        76u8 => 50,
+        67u8 => 100,
+        68u8 => 500,
+        77u8 => 1000,
+        _ => -1,
+    }
+}
+
+pub fn roman_to_i32(buf: [u8; 8], len: usize) -> i32 {
+    let mut total = 0
+    for i in 0usize..len {
+        let cur = sym_val(buf[i])
+        if cur < 0 { return -1 }
+        if i + 1usize < len {
+            let nxt = sym_val(buf[i + 1usize])
+            if cur < nxt { total -= cur } else { total += cur }
+        } else {
+            total += cur
+        }
+    }
+    total
+}

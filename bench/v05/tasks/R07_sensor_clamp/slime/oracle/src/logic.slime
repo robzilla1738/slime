@@ -1,0 +1,7 @@
+pub fn apply(prev: i32, db: i32, ms: i32, raw: i32) -> i32 {
+    let d = raw - prev
+    if d <= db && d >= -db { return prev }
+    if d > ms { return prev + ms }
+    if d < -ms { return prev - ms }
+    raw
+}

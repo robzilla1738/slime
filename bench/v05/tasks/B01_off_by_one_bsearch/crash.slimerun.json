@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B01_off_by_one_bsearch",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B01_off_by_one_bsearch",
+    "starter::find"
+  ],
+  "verify_cmd": "slime prove B01_off_by_one_bsearch.slimerun"
+}

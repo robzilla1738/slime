@@ -1,0 +1,5 @@
+test "equilibrium" {
+    assert equilibrium([1, 7, 3, 6, 5, 6, 0, 0], 6usize) == 3
+    assert equilibrium([1, 2, 3, 0, 0, 0, 0, 0], 3usize) == -1
+    assert equilibrium([2, 1, -1, 0, 0, 0, 0, 0], 3usize) == 0
+}

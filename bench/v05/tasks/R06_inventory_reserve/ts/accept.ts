@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { reserve } from "./index.ts"; test("R06_inventory_reserve", () => { assert.equal(reserve({ onHand: 10, reserved: 7 }, 5), null); assert.deepEqual(reserve({ onHand: 10, reserved: 7 }, 3), { onHand: 10, reserved: 10 }); });

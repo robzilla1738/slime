@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B07_inverted_window",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B07_inverted_window",
+    "starter::in_window"
+  ],
+  "verify_cmd": "slime prove B07_inverted_window.slimerun"
+}

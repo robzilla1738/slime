@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::reserve(model::Stock { on_hand: 10, reserved: 7 }, 5), None); assert_eq!(logic::reserve(model::Stock { on_hand: 10, reserved: 7 }, 3), Some(model::Stock { on_hand: 10, reserved: 10 })); }

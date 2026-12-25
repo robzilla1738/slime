@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { nextLane } from "./index.ts"; test("R11_queue_aging", () => { assert.equal(nextLane({ highLen: 5, lowLen: 1, lowWait: 10, maxWait: 10 }), 2); assert.equal(nextLane({ highLen: 5, lowLen: 1, lowWait: 3, maxWait: 10 }), 1); });

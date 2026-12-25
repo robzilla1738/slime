@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn lookup(e: model.Entry, key: i32, now: i32) -> Option<i32> { logic.get_val(e.key, e.val, e.expires_at, key, now) }

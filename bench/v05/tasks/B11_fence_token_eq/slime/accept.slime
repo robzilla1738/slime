@@ -1,0 +1,3 @@
+test "B11_fence_token_eq" {
+    assert !accept_fence(7i64, 7i64) && accept_fence(7i64, 8i64)
+}

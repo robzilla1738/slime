@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B03_stale_state_reset",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B03_stale_state_reset",
+    "starter::next_acc"
+  ],
+  "verify_cmd": "slime prove B03_stale_state_reset.slimerun"
+}

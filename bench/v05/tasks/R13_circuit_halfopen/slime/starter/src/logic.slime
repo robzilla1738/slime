@@ -1,0 +1,1 @@
+pub fn next_state(_state: i32, _ok: i32, _need: i32) -> (i32, i32, i32) { (0, 0, 0) }

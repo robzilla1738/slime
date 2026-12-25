@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn delay(b: model.Backoff, attempt: u32, jitter: i32) -> i32 { logic.calc(b.base_ms, b.max_ms, attempt, jitter) }

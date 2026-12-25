@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B20_retry_off_by_one",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B20_retry_off_by_one",
+    "starter::should_retry"
+  ],
+  "verify_cmd": "slime prove B20_retry_off_by_one.slimerun"
+}

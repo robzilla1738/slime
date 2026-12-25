@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { nextAcc } from "./solution.ts"; test("B03_stale_state_reset", () => { assert.equal(nextAcc(50, 7, true), 7); assert.equal(nextAcc(10, 3, false), 13); });

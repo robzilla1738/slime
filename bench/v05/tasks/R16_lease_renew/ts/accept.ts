@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { renew } from "./index.ts"; test("R16_lease_renew", () => { const l = { token: 5, expiresAt: 100, grace: 10 }; assert.equal(renew(l, 5, 105, 50), null); assert.equal(renew(l, 6, 111, 50), null); assert.deepEqual(renew(l, 6, 110, 50), { token: 6, expiresAt: 160, grace: 10 }); });

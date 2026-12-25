@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { allowed } from "./index.ts"; test("R10_rbac_deny", () => { assert.equal(allowed({ allowMask: 7, denyMask: 2 }, 3), false); assert.equal(allowed({ allowMask: 7, denyMask: 2 }, 5), true); });

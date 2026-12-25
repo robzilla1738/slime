@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { lookup } from "./index.ts"; test("r04", () => { assert.equal(lookup({ key: 1, val: 99, expiresAt: 10 }, 1, 9), 99); assert.equal(lookup({ key: 1, val: 99, expiresAt: 10 }, 1, 10), null); assert.equal(lookup({ key: 1, val: 99, expiresAt: 0 }, 1, 999), 99); });

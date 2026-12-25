@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B19_zigzag_sign_bug",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B19_zigzag_sign_bug",
+    "starter::zz_dec"
+  ],
+  "verify_cmd": "slime prove B19_zigzag_sign_bug.slimerun"
+}

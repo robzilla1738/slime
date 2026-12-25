@@ -1,0 +1,3 @@
+@copy
+pub enum Light { Red, Yellow, Green }
+pub fn next_light(l: Light) -> Light { match l { Light.Red => Light.Green, Light.Green => Light.Yellow, Light.Yellow => Light.Red } }

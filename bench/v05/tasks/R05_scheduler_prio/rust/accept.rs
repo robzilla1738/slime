@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::pick_first(model::Job { id: 2, prio: 1, age: 50 }, model::Job { id: 1, prio: 4, age: 0 }), 2); assert_eq!(logic::pick_first(model::Job { id: 5, prio: 3, age: 10 }, model::Job { id: 2, prio: 4, age: 0 }), 2); }

@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { find } from "./solution.ts"; test("B01_off_by_one_bsearch", () => { assert.equal(find([2, 4, 6, 8, 10, 12], 6, 12), 5); });

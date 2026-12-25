@@ -1,0 +1,11 @@
+pub fn equilibrium(xs: [i32; 8], len: usize) -> i32 {
+    let mut total = 0i64
+    for i in 0usize..len { total += xs[i].to_i64() }
+    let mut left = 0i64
+    for i in 0usize..len {
+        let right = total - left - xs[i].to_i64()
+        if left == right { return i.to_i32() }
+        left += xs[i].to_i64()
+    }
+    -1
+}

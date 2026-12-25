@@ -1,0 +1,1 @@
+pub fn pick(hl: i32, ll: i32, _lw: i32, _mw: i32) -> i32 { if hl > 0 { 1 } else if ll > 0 { 2 } else { 0 } }

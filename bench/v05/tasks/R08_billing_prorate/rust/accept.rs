@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::due(model::PlanChange { old_cents: 1000, new_cents: 4000, days_left: 10, cycle_days: 30, credit: 200 }), 800); assert_eq!(logic::due(model::PlanChange { old_cents: 1000, new_cents: 1300, days_left: 10, cycle_days: 30, credit: 500 }), 0); }

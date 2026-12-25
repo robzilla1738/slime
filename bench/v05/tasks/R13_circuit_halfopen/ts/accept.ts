@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { onSuccess } from "./index.ts"; test("R13_circuit_halfopen", () => { const b1 = onSuccess({ state: 2, failures: 5, probeOk: 0 }, 2); const b2 = onSuccess(b1, 2); assert.equal(b1.state, 2); assert.equal(b1.probeOk, 1); assert.equal(b2.state, 0); });

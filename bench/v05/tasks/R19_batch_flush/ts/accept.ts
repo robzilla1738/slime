@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { shouldFlush } from "./index.ts"; test("R19_batch_flush", () => { assert.equal(shouldFlush({ count: 1, bytes: 4096, maxCount: 100, maxBytes: 4096 }), true); assert.equal(shouldFlush({ count: 1, bytes: 100, maxCount: 100, maxBytes: 4096 }), false); });

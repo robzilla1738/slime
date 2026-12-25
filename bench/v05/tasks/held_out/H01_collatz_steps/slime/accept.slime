@@ -1,0 +1,3 @@
+test "H01_collatz_steps" {
+    assert collatz_steps(1i64) == 0 && collatz_steps(6i64) == 8 && collatz_steps(27i64) == 111
+}

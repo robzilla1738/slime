@@ -1,0 +1,3 @@
+test "H09_weighted_checksum" {
+    assert weighted_sum([2, 3, 4, 0, 0, 0], 3usize) == 20 && weighted_sum([5, 0, 0, 0, 0, 0], 0usize) == 0
+}

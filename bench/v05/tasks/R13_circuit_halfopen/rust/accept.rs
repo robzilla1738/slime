@@ -1,0 +1,1 @@
+#[test] fn t() { let b1 = logic::on_success(model::Breaker { state: 2, failures: 5, probe_ok: 0 }, 2); let b2 = logic::on_success(b1, 2); assert!(b1.state == 2 && b1.probe_ok == 1 && b2.state == 0); }

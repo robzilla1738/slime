@@ -1,0 +1,1 @@
+pub fn check_renew(lt: i64, exp: i64, grace: i64, tok: i64, now: i64, ttl: i64) -> Option<i64> { if tok > lt && now <= exp + grace { Some(now + ttl) } else { None } }

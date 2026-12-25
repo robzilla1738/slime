@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { level } from "./index.ts"; test("R20_budget_alert", () => { assert.equal(level({ spent: 80, limit: 100 }), 1); assert.equal(level({ spent: 79, limit: 100 }), 0); assert.equal(level({ spent: 100, limit: 100 }), 2); });

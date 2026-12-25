@@ -1,0 +1,6 @@
+[package]
+name = "r04_cache_ttl"
+version = "0.1.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"

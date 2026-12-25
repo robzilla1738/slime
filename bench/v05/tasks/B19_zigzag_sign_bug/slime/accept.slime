@@ -1,0 +1,3 @@
+test "B19_zigzag_sign_bug" {
+    assert zz_dec(1u32) == -1 && zz_dec(2u32) == 1 && zz_dec(3u32) == -2
+}

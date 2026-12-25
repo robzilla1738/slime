@@ -1,0 +1,3 @@
+@copy
+pub struct Payment { pub cents: i32, pub refunded: bool }
+pub fn refund(p: Payment) -> Option<Payment> { if p.refunded { None } else { Some(Payment { cents: p.cents, refunded: true }) } }

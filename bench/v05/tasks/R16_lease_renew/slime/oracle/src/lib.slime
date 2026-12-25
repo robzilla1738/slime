@@ -1,0 +1,9 @@
+mod model
+mod logic
+
+pub fn renew(l: model.Lease, tok: i64, now: i64, ttl: i64) -> Option<model.Lease> {
+    match logic.check_renew(l.token, l.expires_at, l.grace, tok, now, ttl) {
+        Some(ne) => Some(model.Lease { token: tok, expires_at: ne, grace: l.grace }),
+        None => None,
+    }
+}

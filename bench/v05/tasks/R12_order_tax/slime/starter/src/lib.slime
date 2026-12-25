@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn total(o: model.Order) -> i32 { logic.calc(o.subtotal, o.tax_pct, o.exempt) }

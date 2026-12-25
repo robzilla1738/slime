@@ -1,0 +1,6 @@
+test "R03_quota_burst" {
+    assert check(model.Quota { used: 10, base: 10, burst: 5, cooldown_until: 0 }, 1)
+    assert !check(model.Quota { used: 15, base: 10, burst: 5, cooldown_until: 0 }, 1)
+    assert !check(model.Quota { used: 0, base: 10, burst: 5, cooldown_until: 20 }, 10)
+    assert check(model.Quota { used: 0, base: 10, burst: 5, cooldown_until: 20 }, 20)
+}

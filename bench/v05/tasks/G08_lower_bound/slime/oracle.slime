@@ -1,0 +1,9 @@
+pub fn lower_bound(xs: [i32; 8], len: usize, target: i32) -> usize {
+    let mut lo = 0usize
+    let mut hi = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize
+        if xs[mid] < target { lo = mid + 1usize } else { hi = mid }
+    }
+    lo
+}

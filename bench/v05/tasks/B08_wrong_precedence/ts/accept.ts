@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { pctOf } from "./solution.ts"; test("B08_wrong_precedence", () => { assert.equal(pctOf(50, 20), 10); assert.equal(pctOf(250, 10), 25); });

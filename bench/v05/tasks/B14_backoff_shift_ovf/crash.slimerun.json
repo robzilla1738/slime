@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B14_backoff_shift_ovf",
+  "trap_kind": "IntegerOverflow",
+  "location": "starter.slime:1:41",
+  "runtime_message": "shift left amount 40 >= bit width 32",
+  "call_chain": [
+    "test::B14_backoff_shift_ovf",
+    "starter::shift_mul"
+  ],
+  "verify_cmd": "slime prove B14_backoff_shift_ovf.slimerun"
+}

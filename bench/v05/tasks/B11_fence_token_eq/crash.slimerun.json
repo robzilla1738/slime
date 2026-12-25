@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B11_fence_token_eq",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B11_fence_token_eq",
+    "starter::accept_fence"
+  ],
+  "verify_cmd": "slime prove B11_fence_token_eq.slimerun"
+}

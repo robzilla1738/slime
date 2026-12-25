@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B05_negative_modulo",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B05_negative_modulo",
+    "starter::wrap_idx"
+  ],
+  "verify_cmd": "slime prove B05_negative_modulo.slimerun"
+}

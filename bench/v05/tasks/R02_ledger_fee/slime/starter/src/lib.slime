@@ -1,0 +1,9 @@
+mod model
+mod logic
+
+pub fn transfer(a: model.Account, amt: i64, fee_bps: i64) -> Option<model.Account> {
+    match logic.new_balance(a.balance, a.min_balance, amt, fee_bps) {
+        Some(nb) => Some(model.Account { balance: nb, min_balance: a.min_balance }),
+        None => None,
+    }
+}

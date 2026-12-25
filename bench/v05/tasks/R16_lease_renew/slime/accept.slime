@@ -1,0 +1,6 @@
+test "R16_lease_renew" {
+    let l = model.Lease { token: 5i64, expires_at: 100i64, grace: 10i64 }
+    assert renew(l, 5i64, 105i64, 50i64) == None
+    assert renew(l, 6i64, 111i64, 50i64) == None
+    assert renew(l, 6i64, 110i64, 50i64) == Some(model.Lease { token: 6i64, expires_at: 160i64, grace: 10i64 })
+}

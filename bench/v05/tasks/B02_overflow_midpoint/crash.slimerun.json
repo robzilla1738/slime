@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B02_overflow_midpoint",
+  "trap_kind": "IntegerOverflow",
+  "location": "starter.slime:1:39",
+  "runtime_message": "2000000000 + 2100000000 overflowed i32",
+  "call_chain": [
+    "test::B02_overflow_midpoint",
+    "starter::mid"
+  ],
+  "verify_cmd": "slime prove B02_overflow_midpoint.slimerun"
+}

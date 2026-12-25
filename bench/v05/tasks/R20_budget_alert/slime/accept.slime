@@ -1,0 +1,5 @@
+test "R20_budget_alert" {
+    assert level(model.Budget { spent: 80i64, limit: 100i64 }) == 1
+    assert level(model.Budget { spent: 79i64, limit: 100i64 }) == 0
+    assert level(model.Budget { spent: 100i64, limit: 100i64 }) == 2
+}

@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B13_overlap_touching",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B13_overlap_touching",
+    "starter::overlaps"
+  ],
+  "verify_cmd": "slime prove B13_overlap_touching.slimerun"
+}

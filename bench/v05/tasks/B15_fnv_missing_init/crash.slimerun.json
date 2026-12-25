@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B15_fnv_missing_init",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B15_fnv_missing_init",
+    "starter::hash1"
+  ],
+  "verify_cmd": "slime prove B15_fnv_missing_init.slimerun"
+}

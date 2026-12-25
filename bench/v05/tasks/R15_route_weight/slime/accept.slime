@@ -1,0 +1,4 @@
+test "R15_route_weight" {
+    assert select(model.Node { id: 1, weight: 90, drained: true }, model.Node { id: 2, weight: 10, drained: false }) == 2
+    assert select(model.Node { id: 1, weight: 90, drained: true }, model.Node { id: 2, weight: 10, drained: true }) == -1
+}

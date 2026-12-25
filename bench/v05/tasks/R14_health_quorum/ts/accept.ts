@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { status } from "./index.ts"; test("R14_health_quorum", () => { assert.equal(status({ healthy: 2, total: 4 }), 1); assert.equal(status({ healthy: 3, total: 4 }), 2); assert.equal(status({ healthy: 0, total: 4 }), 0); });

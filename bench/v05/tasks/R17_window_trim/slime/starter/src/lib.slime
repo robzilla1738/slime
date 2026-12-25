@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn trimmed_mean(s: model.Samples) -> i32 { logic.calc(s.xs, s.len) }

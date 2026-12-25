@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn next_lane(l: model.Lanes) -> i32 { logic.pick(l.high_len, l.low_len, l.low_wait, l.max_wait) }

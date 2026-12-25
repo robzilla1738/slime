@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-runtime",
+  "task": "B17_drain_ignored",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
+  "call_chain": [
+    "test::B17_drain_ignored",
+    "starter::routable"
+  ],
+  "verify_cmd": "slime prove B17_drain_ignored.slimerun"
+}

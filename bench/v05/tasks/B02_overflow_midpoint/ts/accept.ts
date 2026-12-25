@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { mid } from "./solution.ts"; test("B02_overflow_midpoint", () => { assert.equal(mid(2000000000, 2100000000), 2050000000); });

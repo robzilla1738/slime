@@ -1,0 +1,6 @@
+test "stairs" {
+    assert tribonacci_ways(0) == 1i64
+    assert tribonacci_ways(3) == 4i64
+    assert tribonacci_ways(4) == 7i64
+    assert tribonacci_ways(10) == 274i64
+}
