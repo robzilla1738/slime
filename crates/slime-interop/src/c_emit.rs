@@ -456,8 +456,8 @@ fn c_reserved(name: &str) -> bool {
             | "WCHAR_MIN" | "WCHAR_MAX" | "WINT_MIN" | "WINT_MAX"
             | "SIG_ATOMIC_MIN" | "SIG_ATOMIC_MAX")
         || name.contains("__")
-        || name.as_bytes().get(0) == Some(&b'_')
-            && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase)
+        || (name.as_bytes().first() == Some(&b'_')
+            && name.as_bytes().get(1).is_some_and(u8::is_ascii_uppercase))
 }
 
 fn emit_core_runtime_defs(out: &mut String) {
