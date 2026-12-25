@@ -626,3 +626,50 @@ fn native_views_preserve_foreign_storage_across_calls_and_splits() {
         }
     }
 }
+
+#[test]
+fn nested_slice_descriptors_expand_through_tuples_arrays_and_tags() {
+    let dir = std::env::temp_dir().join(format!("slime-nested-views-{}", std::process::id()));
+    fs::create_dir(&dir).expect("create nested slice fixture");
+    fs::write(
+        dir.join("nested_views.slime"),
+        include_str!("fixtures/nested_views.slime"),
+    )
+    .expect("Slime source");
+    run(Command::new(env!("CARGO_BIN_EXE_slime"))
+        .current_dir(&dir)
+        .args([
+            "build",
+            "nested_views.slime",
+            "--target",
+            "native",
+            "--lib",
+            "--release",
+            "--out",
+            ".",
+        ]));
+    for (compiler, standard, file) in [
+        ("cc", "-std=c11", "client.c"),
+        ("c++", "-std=c++17", "client.cpp"),
+    ] {
+        fs::write(dir.join(file), include_str!("fixtures/nested_views.c")).expect("C client");
+        run(Command::new(compiler).current_dir(&dir).args([
+            standard,
+            "-Wall",
+            "-Werror",
+            "-pedantic-errors",
+            file,
+            "libnested_views.a",
+            "-o",
+            "client",
+        ]));
+        run(&mut Command::new(dir.join("client")));
+        for (case, code) in [("bool", 13), ("tag", 13), ("bounds", 3)] {
+            let status = Command::new(dir.join("client"))
+                .arg(case)
+                .status()
+                .expect("invalid nested view");
+            assert_eq!(status.code(), Some(code), "{compiler} {case}");
+        }
+    }
+}

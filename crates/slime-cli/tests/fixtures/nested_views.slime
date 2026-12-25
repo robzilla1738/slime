@@ -1,0 +1,28 @@
+// Each nested element type is reached only through one aggregate shape.
+@copy pub enum State { Idle, Busy(bool) }
+@export pub fn peek(a: [(u32,[State])]) -> bool {
+    match a[0].1[0] { .Busy(b) => b, .Idle => false }
+}
+
+fn active(s: [State]) -> bool {
+    match s[0] { .Busy(b) => b, .Idle => false }
+}
+
+@no_alloc @export pub fn tail(a: [(u32,[State])]) -> bool {
+    active(a[1].1[1usize..2usize])
+}
+
+@no_alloc @export pub fn byte_at(a: [(u32,[u8])]) -> u8 { a[0].1[1] }
+
+@no_alloc @export pub fn nested_array(a: [([Option<bool>],u32);2]) -> bool {
+    match a[1].0[0] { .Some(b) => b, .None => false }
+}
+
+@copy pub enum Mode { Off, On(bool) }
+pub enum Listing { Empty, Active((u32,[Mode])) }
+@no_alloc @export pub fn nested_enum(a: [Listing]) -> bool {
+    match a[0] {
+        .Active(pair) => match pair.1[0] { .On(b) => b, .Off => false },
+        .Empty => false
+    }
+}

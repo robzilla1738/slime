@@ -17,10 +17,11 @@ pub fn bind(
     aliases: &mut Vec<(String, String)>,
     native: bool,
 ) -> Result<String, String> {
-    let mut c = String::new();
-    if !mir.adapted_slice_elements.is_empty() {
-        c.push_str(crate::native_views::DECLARATION);
-    }
+    let mut c = if native {
+        crate::native_views::adapters(api, mir)?
+    } else {
+        String::new()
+    };
     for handle in &api.handles {
         let symbol = &handle.destroy_symbol;
         if mir.functions.iter().any(|f| f.name == *symbol)
@@ -209,7 +210,6 @@ fn c_record_entry(
     let mut private = Vec::new();
     let mut args = Vec::new();
     let mut ret = spelling(&f.ret);
-    let mut helpers = String::new();
     let mut body = String::new();
     let mut finish = String::new();
     let mut writeback = String::new();
@@ -276,21 +276,9 @@ fn c_record_entry(
             }
             private.push("void *".into());
             args.push(bytes);
-        } else if let (AbiType::Slice { elem, mutable }, Some(storage)) = (
-            &p.ty,
-            crate::native_values::slice_element(mode)
-                .filter(|t| mir.adapted_slice_elements.contains(t)),
-        ) {
-            let mut view = crate::native_views::View {
-                api,
-                mir,
-                mutable: *mutable,
-                layouts: Default::default(),
-            };
-            let layout = view.layout(&mut helpers, &format!("{symbol}_view_{i}"), elem, storage)?;
-            body.push_str(&format!(
-                "__slime_view view{i} = {{a{i}.ptr, a{i}.len, {layout}}}; "
-            ));
+        } else if matches!(p.ty, AbiType::Slice { .. }) && mir.adapted_slice(mode) {
+            let constructor = crate::native_views::constructor(api, &p.ty);
+            body.push_str(&format!("__slime_view view{i} = {constructor}(a{i}); "));
             private.push("__slime_view *".into());
             args.push(format!("&view{i}"));
         } else if p.ty.is_fat_ptr() {
@@ -345,7 +333,7 @@ fn c_record_entry(
         params.push("void".into());
     }
     Ok(format!(
-        "extern void __slime_trap(int32_t);\n{helpers}extern {inner_ret} {symbol}({});\n{ret} {}({}) {{ {body} }}\n",
+        "extern void __slime_trap(int32_t);\nextern {inner_ret} {symbol}({});\n{ret} {}({}) {{ {body} }}\n",
         private.join(", "),
         f.export_symbol,
         params.join(", ")

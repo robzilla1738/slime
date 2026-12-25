@@ -67,7 +67,7 @@ impl Parameters {
         };
         // Adapted descriptors are internal LLVM values. Both sides use the
         // same aggregate signature rather than the public two-word C ABI.
-        if view::adapted(m, ty) {
+        if m.adapted_slice(ty) {
             *available = 0;
             return false;
         }

@@ -6,7 +6,7 @@ use slime_interop::{AbiType as Abi, ExportModule};
 use slime_mir::{Module, Type};
 use std::fmt::Write as _;
 
-pub const DECLARATION: &str = r#"
+const DECLARATION: &str = r#"
 typedef struct __slime_view {
     const void *ptr;
     size_t len, stride, alignment_mask;
@@ -16,15 +16,56 @@ typedef struct __slime_view {
 } __slime_view;
 "#;
 
-pub struct View<'a> {
-    pub api: &'a ExportModule,
-    pub mir: &'a Module,
-    pub mutable: bool,
-    pub layouts: std::collections::BTreeMap<String, String>,
+pub fn constructor(api: &ExportModule, abi: &Abi) -> String {
+    format!("__slime_view_{}", api.mangle_type_name(abi))
+}
+
+/// Emit one constructor per reachable public descriptor. Prototypes allow
+/// element loaders to expand nested views regardless of declaration order.
+pub fn adapters(api: &ExportModule, mir: &mut Module) -> Result<String, String> {
+    let slices = crate::native_values::register_views(api, mir);
+    if mir.adapted_slice_elements.is_empty() {
+        return Ok(String::new());
+    }
+    let mut declarations = String::from(DECLARATION);
+    declarations.push_str("extern void __slime_trap(int32_t);\n");
+    let mut helpers = String::new();
+    for (abi, storage) in slices {
+        let Abi::Slice { ref elem, mutable } = abi else {
+            unreachable!()
+        };
+        if !mir.adapted_slice_elements.contains(&storage) {
+            continue;
+        }
+        let name = constructor(api, &abi);
+        let public = slime_interop::c_emit::c_type_name(api, &abi);
+        let signature = format!("static __slime_view {name}({public} src)");
+        let _ = writeln!(declarations, "{signature};");
+        let mut view = View {
+            api,
+            mir,
+            mutable,
+            layouts: Default::default(),
+        };
+        let layout = view.layout(&mut helpers, &name, elem, &storage)?;
+        let _ = writeln!(
+            helpers,
+            "{signature} {{ return (__slime_view){{src.ptr, src.len, {layout}}}; }}"
+        );
+    }
+    declarations.push_str(&helpers);
+    Ok(declarations)
+}
+
+struct View<'a> {
+    api: &'a ExportModule,
+    mir: &'a Module,
+    mutable: bool,
+    layouts: std::collections::BTreeMap<String, String>,
 }
 
 impl View<'_> {
-    pub fn layout(
+    fn layout(
         &mut self,
         helpers: &mut String,
         name: &str,

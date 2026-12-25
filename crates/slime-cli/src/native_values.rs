@@ -5,77 +5,103 @@ use slime_llvm::{emit::llvm_type_size_align, Target};
 use slime_mir::{align_up, Module, Type};
 use std::fmt::Write as _;
 
-/// Register the private view ABI before generating any wrapper. Different
-/// Slime types may share a widened MIR element type (e.g. [u8; 3] and
-/// [u32; 3]), so every entry with that type must agree on the descriptor.
-pub fn register_views(api: &ExportModule, mir: &mut Module) {
-    let mut elements = Vec::new();
+/// Walk every exported value shape before emitting any adapter. The same
+/// widened MIR type may occur at several nesting depths or appear through
+/// two ABI types, e.g. [u8; 3] and [u32; 3].
+pub fn register_views(api: &ExportModule, mir: &mut Module) -> Vec<(Abi, Type)> {
+    let mut registry = Registry {
+        api,
+        mir,
+        elements: Vec::new(),
+        slices: Vec::new(),
+        seen: Default::default(),
+    };
     for export in &api.functions {
         let Some(func) = mir.func_by_name(&export.name) else {
             continue;
         };
         for (param, local) in export.params.iter().zip(func.param_locals()) {
-            let Abi::Slice { elem, .. } = &param.ty else {
-                continue;
+            let ty = match &local.ty {
+                Type::Ref { inner, .. } => inner.as_ref(),
+                t => t,
             };
-            let Some(storage) = slice_element(&local.ty) else {
-                continue;
-            };
-            let width = func.narrow_views.get(&local.id).copied();
-            register_element(api, mir, &mut elements, elem, storage, width);
+            registry.visit(&param.ty, ty);
         }
+        registry.visit(&export.ret, &func.ret_ty);
     }
+    let Registry {
+        elements, slices, ..
+    } = registry;
     mir.adapted_slice_elements = elements;
+    slices
 }
 
-pub fn slice_element(ty: &Type) -> Option<&Type> {
-    match ty {
-        Type::Ref { inner, .. } => slice_element(inner),
-        Type::Slice { elem, .. } => Some(elem),
-        _ => None,
-    }
+struct Registry<'a> {
+    api: &'a ExportModule,
+    mir: &'a Module,
+    elements: Vec<Type>,
+    slices: Vec<(Abi, Type)>,
+    seen: std::collections::HashSet<(Abi, Type)>,
 }
 
-fn register_element(
-    api: &ExportModule,
-    mir: &Module,
-    elements: &mut Vec<Type>,
-    abi: &Abi,
-    ty: &Type,
-    width: Option<u32>,
-) {
-    if !elements.contains(ty) && requires_conversion(api, mir, abi, ty, width) {
-        elements.push(ty.clone());
+impl Registry<'_> {
+    fn visit(&mut self, abi: &Abi, ty: &Type) {
+        if !self.seen.insert((abi.clone(), ty.clone())) {
+            return;
+        }
+        match (abi, ty) {
+            (Abi::Slice { elem, .. }, Type::Slice { elem: storage, .. }) => {
+                self.slices.push((abi.clone(), (**storage).clone()));
+                self.element(elem, storage);
+            }
+            // Splitting an array creates a view of its elements too.
+            (Abi::Array(elem, _), Type::Array(storage, _)) => self.element(elem, storage),
+            (Abi::Struct(id), Type::Struct(sid)) => {
+                for (f, t) in self.api.structs[id.0]
+                    .fields
+                    .iter()
+                    .zip(&self.mir.structs[sid.index()].fields)
+                {
+                    self.visit(&f.ty, &t.ty);
+                }
+            }
+            (Abi::Tuple(parts), Type::Tuple(fields)) => {
+                for (part, t) in parts.iter().zip(fields) {
+                    self.visit(part, t);
+                }
+            }
+            (_, Type::Enum(id)) => {
+                for (i, variant) in self.mir.enums[id.index()].variants.iter().enumerate() {
+                    let payload = match abi {
+                        Abi::Option(t) if i == 1 => Some(t.as_ref()),
+                        Abi::Result { ok, err } => {
+                            Some(if i == 0 { ok.as_ref() } else { err.as_ref() })
+                        }
+                        Abi::Enum(e) => self.api.enums[e.0].variants[i].payload.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(payload) = payload {
+                        match variant.payload.as_slice() {
+                            [one] => self.visit(payload, one),
+                            parts => self.visit(payload, &Type::Tuple(parts.to_vec())),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    // An array field can itself be split into two borrowed views.
-    match (abi, ty) {
-        (Abi::Array(inner, _), Type::Array(storage, _)) => {
-            let bits = match **inner {
-                Abi::I8 | Abi::U8 => Some(8),
-                Abi::I16 | Abi::U16 => Some(16),
-                _ => None,
-            };
-            register_element(api, mir, elements, inner, storage, bits)
+
+    fn element(&mut self, abi: &Abi, ty: &Type) {
+        let width = match abi {
+            Abi::I8 | Abi::U8 => Some(8),
+            Abi::I16 | Abi::U16 => Some(16),
+            _ => None,
+        };
+        if !self.elements.contains(ty) && requires_conversion(self.api, self.mir, abi, ty, width) {
+            self.elements.push(ty.clone());
         }
-        (Abi::Struct(id), Type::Struct(sid)) => {
-            for (f, t) in api.structs[id.0]
-                .fields
-                .iter()
-                .zip(&mir.structs[sid.index()].fields)
-            {
-                if matches!(f.ty, Abi::Array(..) | Abi::Struct(_) | Abi::Tuple(_)) {
-                    register_element(api, mir, elements, &f.ty, &t.ty, None);
-                }
-            }
-        }
-        (Abi::Tuple(parts), Type::Tuple(fields)) => {
-            for (part, t) in parts.iter().zip(fields) {
-                if matches!(part, Abi::Array(..) | Abi::Struct(_) | Abi::Tuple(_)) {
-                    register_element(api, mir, elements, part, t, None);
-                }
-            }
-        }
-        _ => {}
+        self.visit(abi, ty);
     }
 }
 
@@ -87,7 +113,9 @@ fn requires_conversion(
     width: Option<u32>,
 ) -> bool {
     match (abi, ty) {
-        (Abi::Option(_) | Abi::Result { .. }, _) => true,
+        // A nested descriptor can expand when any other export registers
+        // the same storage type. Convert its enclosing aggregate explicitly.
+        (Abi::Slice { .. } | Abi::Option(_) | Abi::Result { .. }, _) => true,
         (Abi::Enum(id), _) => !api.enums[id.0].is_unit_only(),
         (Abi::Struct(id), Type::Struct(sid)) => api.structs[id.0]
             .fields
@@ -117,11 +145,11 @@ pub fn needs_conversion(api: &ExportModule, ty: &Abi) -> bool {
         Abi::Struct(id) => api.structs[id.0]
             .fields
             .iter()
-            .any(|f| matches!(f.ty, Abi::Bool) || needs_conversion(api, &f.ty)),
+            .any(|f| matches!(f.ty, Abi::Bool | Abi::Slice { .. }) || needs_conversion(api, &f.ty)),
         Abi::Array(inner, _) => {
             matches!(
                 inner.as_ref(),
-                Abi::Bool | Abi::I8 | Abi::I16 | Abi::U8 | Abi::U16
+                Abi::Bool | Abi::I8 | Abi::I16 | Abi::U8 | Abi::U16 | Abi::Slice { .. }
             ) || needs_conversion(api, inner)
         }
         _ => false,
@@ -167,6 +195,20 @@ impl Conversion<'_> {
         let layout = |t| llvm_type_size_align(self.mir, t, Target::Native);
         match (abi, ty) {
             (Abi::Void, Type::Unit) => {}
+            (Abi::Slice { .. }, Type::Slice { elem, .. })
+                if self.mir.adapted_slice_elements.contains(elem) =>
+            {
+                if self.encode {
+                    let constructor = crate::native_views::constructor(self.api, abi);
+                    let _=writeln!(out, "{{ __slime_view view = {constructor}({value}); __builtin_memcpy({bytes}, &view, sizeof(view)); }}");
+                } else {
+                    // Only the public pointer and length leave the adapter.
+                    let _ = writeln!(
+                        out,
+                        "__builtin_memcpy(&({value}), {bytes}, sizeof({value}));"
+                    );
+                }
+            }
             (Abi::Bool, Type::Bool) => {
                 if self.encode {
                     let _ = writeln!(out, "if ({value} > 1) __slime_trap(13);");

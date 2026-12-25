@@ -1038,14 +1038,14 @@ impl<'a> MirLowerCtx<'a> {
                 HirExprKind::Path { res: Resolution::Local(hl), .. } => break *bc.locals.get(hl)?,
                 HirExprKind::Field { base, field, .. } => {
                     let ty = self.check.expr_types.get(&base.id)?;
-                    steps.push(Step::Field(self.field_idx_for_ty(ty, field)? as u32));
+                    steps.push((Step::Field(self.field_idx_for_ty(ty, field)? as u32), cur));
                     cur = base;
                 }
                 HirExprKind::Index { base, index } => {
                     if matches!(index.kind, HirExprKind::Range { .. }) {
                         return None;
                     }
-                    steps.push(Step::Index(index));
+                    steps.push((Step::Index(index), cur));
                     cur = base;
                 }
                 _ => return None,
@@ -1056,12 +1056,11 @@ impl<'a> MirLowerCtx<'a> {
         if bc.is_ref_param.get(&local).copied().unwrap_or(false) {
             place = place.deref();
         }
-        for step in steps.into_iter().rev() {
-            let projection = match step {
+        for (step, projected) in steps.into_iter().rev() {
+            match step {
                 Step::Field(i) => {
                     let ty = self.place_ty(&bc.func, &place);
                     place = vectors::lane(place, &ty, i, bc, Self::mir_span(expr.span));
-                    continue;
                 }
                 Step::Index(index) => {
                     let op = self.lower_expr(bc, index);
@@ -1077,10 +1076,26 @@ impl<'a> MirLowerCtx<'a> {
                             place = Place::local(self.buffer_view(bc, place, mutable, span));
                         }
                     }
-                    Projection::Index(idx)
+                    place.projections.push(Projection::Index(idx));
                 }
-            };
-            place.projections.push(projection);
+            }
+            // A nested shared descriptor owns its stride independently of
+            // the enclosing aggregate. Give it a typed header local before
+            // any further projection, preserving the original backing data.
+            if matches!(self.check.expr_types.get(&projected.id), Some(Ty::Slice(_) | Ty::Str)) {
+                let ty = self.place_ty(&bc.func, &place);
+                if matches!(ty, Type::Slice { mutable: false, .. }) {
+                    let span = Self::mir_span(projected.span);
+                    let view = bc.new_temp(ty, span);
+                    self.record_view_width(bc, view, projected);
+                    bc.emit(Statement::Assign {
+                        place: Place::local(view),
+                        rvalue: Rvalue::Use(Operand::Copy(place)),
+                        span,
+                    });
+                    place = Place::local(view);
+                }
+            }
         }
         Some(place)
     }

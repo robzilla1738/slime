@@ -3,16 +3,8 @@
 //! A null load function denotes ordinary Slime storage.
 use super::*;
 
-pub(super) fn adapted(m: &Module, ty: &Type) -> bool {
-    match ty {
-        Type::Slice { elem, .. } => m.adapted_slice_elements.contains(elem),
-        Type::Ref { inner, .. } => adapted(m, inner),
-        _ => false,
-    }
-}
-
 pub(super) fn header(m: &Module, ty: &Type) -> &'static str {
-    if adapted(m, ty) {
+    if m.adapted_slice(ty) {
         "%slime.View"
     } else {
         "%slime.Slice"
@@ -230,6 +222,31 @@ pub(super) struct ArrayPath {
 }
 
 impl FnEmitter<'_> {
+    // Intermediate slice headers reside inside the converted parent. Only
+    // the innermost projection can address a fixed array in C storage.
+    pub(super) fn projects_final_view(
+        &self,
+        place: &Place,
+        step: usize,
+    ) -> Result<bool, CodegenError> {
+        let mut prefix = Place::local(place.local);
+        prefix
+            .projections
+            .extend_from_slice(&place.projections[..=step]);
+        for next in &place.projections[step + 1..] {
+            if matches!(next, Projection::Index(_))
+                && place_type(self.m, self.f, &prefix)
+                    .map_err(CodegenError::new)?
+                    .0
+                    .is_slice()
+            {
+                return Ok(false);
+            }
+            prefix.projections.push(next.clone());
+        }
+        Ok(true)
+    }
+
     // Project through the actual C struct fields rather than returning a
     // pointer into an element temporary. Indices were checked by resolve_place.
     pub(super) fn project_array(

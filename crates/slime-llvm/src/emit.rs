@@ -1630,7 +1630,7 @@ pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32)
             Target::Wasm32 => (4, 4),
         },
         Type::Slice { .. } => match target {
-            Target::Native if view::adapted(m, ty) => (56, 8),
+            Target::Native if m.adapted_slice(ty) => (56, 8),
             Target::Native => (16, 8), // %slime.Slice = { ptr, i64 }
             Target::Wasm32 => (8, 4),  // %slime.Slice = { ptr, i32 }
         },
@@ -2293,13 +2293,14 @@ impl<'a> FnEmitter<'a> {
                             let address = self.index_address(elem, self.view_widths[place.local.index()],
                                 adapted.then_some(ptr.as_str()), &data_p, &idx_i64);
                             if adapted {
-                                if access == view::Access::Array {
+                                if access == view::Access::Array && self.projects_final_view(place, step)? {
                                     *path = Some(view::ArrayPath {
                                         header: ptr, address: address.clone(), steps: Vec::new(),
                                     });
                                     ptr = address;
                                 } else {
-                                    (ptr, pending) = self.view_element(&ptr, &address, elem, access, step + 1 == place.projections.len());
+                                    let mode = if access == view::Access::Array { view::Access::Read } else { access };
+                                    (ptr, pending) = self.view_element(&ptr, &address, elem, mode, step + 1 == place.projections.len());
                                 }
                             } else {
                                 ptr = address;
@@ -3334,7 +3335,9 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Subslice { place, start, end, .. } => {
                 let mut projection = None;
-                let (ptr, ty) = self.resolve_place(place, view::Access::Array, &mut projection)?;
+                let base_ty = place_type(self.m, self.f, place).map_err(CodegenError::new)?.0;
+                let mode = if base_ty.is_slice() { view::Access::Read } else { view::Access::Array };
+                let (ptr, ty) = self.resolve_place(place, mode, &mut projection)?;
                 let projected = projection.is_some();
                 let (data, len, elem, descriptor) = match ty {
                     Type::Array(elem, n) => if let Some(path) = projection {

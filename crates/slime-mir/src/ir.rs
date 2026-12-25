@@ -65,6 +65,16 @@ impl Module {
         }
     }
 
+    /// Public C slices are always two words. This selects the internal
+    /// storage-aware ABI for a slice value or a reference to its header.
+    pub fn adapted_slice(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Slice { elem, .. } => self.adapted_slice_elements.contains(elem),
+            Type::Ref { inner, .. } => self.adapted_slice(inner),
+            _ => false,
+        }
+    }
+
     pub fn add_struct(&mut self, mut def: StructDef) -> StructId {
         let id = StructId(self.structs.len() as u32);
         def.id = id;
