@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W5",
   "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
   "primary_metric": "seconds_per_successful_committed_request",
@@ -22,6 +22,14 @@
     "graceful_shutdown_and_buffer_release"
   ],
   "sampling_unit": "independent_steady_state_run",
+  "concurrency_ladder": [1, 4, 16, 32],
+  "steady_state_seconds": 30,
+  "warmup_seconds": 5,
+  "pilot_steady_state_seconds": 10,
+  "pilot_warmup_seconds": 2,
+  "min_runs_per_cell": 5,
+  "p99_ms_max": 100,
+  "error_cap": 0,
   "public_dev_seeds": [55001, 55002],
   "evaluation_seeds": "reviewer_draw"
 }

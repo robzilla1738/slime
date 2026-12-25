@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W10",
   "name": "Real-time 48 kHz 4-voice polyphonic DSP under load",
   "primary_metric": "callback_p99_9_ns_with_zero_underruns",

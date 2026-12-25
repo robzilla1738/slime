@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W1",
   "name": "Stream and filter 1 GiB JSONL log",
   "primary_metric": "seconds_per_gib_useful_input",
@@ -31,6 +31,10 @@
     "bucket_ms": 1000
   },
   "evaluation_seeds": "reviewer_draw",
+  "eval_generator": {
+    "file": "bench/v03/generators/w1_eval_gen.mjs",
+    "sha256": "b7afa78959571c4668a2c337cbf13050a7fe4a7a15812da560331ab709ef5a0b"
+  },
   "timing_boundaries": {
     "measured_window": "process_start_to_flush_complete",
     "target_input_bytes": 1073741824

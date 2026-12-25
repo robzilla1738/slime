@@ -1,7 +1,7 @@
 // Reconstruct the expected coverage independently of the runner. Only read
 // recorded data and registered inputs. Never execute the recorded commands.
 import { parserCases, verifyParserInputs } from "./w4_inputs.mjs";
-import { verifyProtocolManifest } from "./protocol.mjs";
+import { historicalProtocols, protocol, verifyProtocolManifest } from "./protocol.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +11,8 @@ import { dspLog, parseDspAudit } from "../lib/dsp_audit.mjs";
 import { sha256File } from "../lib/provenance.mjs";
 import {
   historicalManifestSha256,
+  historicalV2PostW7ContractSha256s,
+  historicalV2PostW7ManifestSha256,
   historicalW7ContractSha256,
   registeredManifestSha256,
   verifyContractManifest,
@@ -63,6 +65,18 @@ export function verifyFilterCoverage(w2, manifest, summary) {
   return { groups: seen.size, handle_probes: checked.size };
 }
 
+function expectedHistoricalContracts(registration, preW7 = false) {
+  return Object.fromEntries(Object.entries(registration.contracts).map(([wid, entry]) => [
+    wid,
+    {
+      ...entry,
+      sha256: preW7 && wid === "W7"
+        ? historicalW7ContractSha256
+        : historicalV2PostW7ContractSha256s[wid],
+    },
+  ]));
+}
+
 export function readVerifiedRun(dir) {
   assert.ok(dir, "provide a benchmark run directory");
   const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -70,8 +84,24 @@ export function readVerifiedRun(dir) {
   const contract = id => JSON.parse(fs.readFileSync(path.join(root, registration.contracts[id].file), "utf8"));
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8"));
   if (manifest.schema_version === 5) {
-    verifyProtocolManifest(manifest);
-    assert.equal(manifest.base_contract_revision, registration.contract_revision);
+    const historical = manifest.protocol_id !== protocol.id
+      ? historicalProtocols[manifest.protocol_id]
+      : null;
+    if (historical) {
+      assert.equal(manifest.protocol_sha256, historical.protocol_sha256, "historical protocol digest mismatch");
+      assert.equal(manifest.contract_manifest_sha256, historical.inputs_sha256, "historical manifest pin mismatch");
+      assert.equal(manifest.contract_revision, manifest.protocol_id);
+      assert.equal(manifest.base_contract_revision, historical.base_contract_revision);
+      assert.equal(manifest.input_class, "public_development");
+      const preW7 = historical.inputs_sha256 === historicalManifestSha256;
+      assert.deepEqual(manifest.contracts, expectedHistoricalContracts(registration, preW7),
+        "historical schema 5 contracts mismatch");
+    } else {
+      verifyProtocolManifest(manifest);
+      assert.equal(manifest.base_contract_revision, registration.contract_revision);
+      assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
+      assert.deepEqual(manifest.contracts, registration.contracts);
+    }
     if (manifest.cranelift_jit_dsp_release || manifest.dsp_log_sha256) {
       const log = path.join(dir, dspLog);
       assert.equal(sha256File(log), manifest.dsp_log_sha256, "DSP audit log digest");
@@ -83,21 +113,21 @@ export function readVerifiedRun(dir) {
     for (const name of ["harness_v03_w2", "harness_v03_w3", "harness_v03_w4"]) {
       assert.equal(sha256File(path.join(directory, name)), manifest.kernel_executables[name], name);
     }
-    assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
-    assert.deepEqual(manifest.contracts, registration.contracts);
   } else {
     assert.equal(manifest.schema_version, 4);
-    assert.equal(manifest.contract_revision, registration.contract_revision);
     assert.equal(manifest.protocol_id, undefined);
-    // Archived schema 4 runs may match either the active manifest pin or the
-    // exact pre-W7-amendment v0.3-contract-2 pin. Never accept other digests.
+    // Archived schema 4 runs may match the active v0.3-contract-3 pin or either
+    // exact historical v0.3-contract-2 pin. Never accept other digests or revisions.
     if (manifest.contract_manifest_sha256 === historicalManifestSha256) {
-      const expectedContracts = {
-        ...registration.contracts,
-        W7: { ...registration.contracts.W7, sha256: historicalW7ContractSha256 },
-      };
-      assert.deepEqual(manifest.contracts, expectedContracts, "historical schema 4 contracts mismatch");
+      assert.equal(manifest.contract_revision, "v0.3-contract-2");
+      assert.deepEqual(manifest.contracts, expectedHistoricalContracts(registration, true),
+        "historical schema 4 pre-W7 contracts mismatch");
+    } else if (manifest.contract_manifest_sha256 === historicalV2PostW7ManifestSha256) {
+      assert.equal(manifest.contract_revision, "v0.3-contract-2");
+      assert.deepEqual(manifest.contracts, expectedHistoricalContracts(registration, false),
+        "historical schema 4 post-W7 contracts mismatch");
     } else {
+      assert.equal(manifest.contract_revision, registration.contract_revision);
       assert.equal(manifest.contract_manifest_sha256, registeredManifestSha256);
       assert.deepEqual(manifest.contracts, registration.contracts);
     }

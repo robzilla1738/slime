@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W3",
   "name": "Dense particle physics (100k x 40 updates + SIMD/cache/phase strata)",
   "primary_metric": "elapsed_ns_combined_full_and_update_only",

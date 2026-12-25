@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W8",
   "name": "Embed the Lens parser from a release archive",
   "primary_metric": "capped_seconds_from_task_start_to_first_hidden_pass_in_all_clients",

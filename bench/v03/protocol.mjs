@@ -9,7 +9,20 @@ const load = name => readFileSync(new URL(name, import.meta.url));
 const bytes = load("protocol.json");
 export const protocol = JSON.parse(bytes);
 // v0.3-kernels-3 used 3011276985526e69c8422d386153a27e2df91cbc3c4330b1b702337c1447d920.
-export const protocolSha256 = "9035f5298883731245c50ed1d11bae3e5d9576b75e481d4fe4dbffc8609170d1";
+// v0.3-kernels-4 used 9035f5298883731245c50ed1d11bae3e5d9576b75e481d4fe4dbffc8609170d1.
+export const protocolSha256 = "5fdd67250c6cb6950cdc5fe9e5c76c340aab792d3b3b839f895b30cf223ed568";
+export const historicalProtocols = Object.freeze({
+  "v0.3-kernels-3": Object.freeze({
+    protocol_sha256: "3011276985526e69c8422d386153a27e2df91cbc3c4330b1b702337c1447d920",
+    inputs_sha256: "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a",
+    base_contract_revision: "v0.3-contract-2",
+  }),
+  "v0.3-kernels-4": Object.freeze({
+    protocol_sha256: "9035f5298883731245c50ed1d11bae3e5d9576b75e481d4fe4dbffc8609170d1",
+    inputs_sha256: "dc68c860b443050519250cce6cc35c7279a1f534407a466b99c7821b8b9c1c0e",
+    base_contract_revision: "v0.3-contract-2",
+  }),
+});
 
 export function verifyProtocol() {
   assert.equal(digest(bytes), protocolSha256, "kernel protocol changed");
@@ -23,7 +36,7 @@ export function verifyProtocolManifest(manifest) {
   assert.equal(manifest.contract_manifest_sha256, protocol.inputs_sha256);
   assert.equal(manifest.protocol_sha256, protocolSha256);
   assert.equal(manifest.contract_revision, protocol.id);
-  assert.equal(manifest.base_contract_revision, "v0.3-contract-2");
+  assert.equal(manifest.base_contract_revision, "v0.3-contract-3");
   assert.equal(manifest.protocol_id, protocol.id);
   assert.equal(manifest.input_class, "public_development");
   if (manifest.publishable) {

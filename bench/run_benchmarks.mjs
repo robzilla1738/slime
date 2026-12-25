@@ -59,6 +59,7 @@ function parseCliArgs(argv) {
     skipJit: false,
     resamples: 10000,
     v03FullStrata: false,
+    targetCpu: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -86,6 +87,7 @@ function parseCliArgs(argv) {
     else if (a === "--resamples" && i + 1 < argv.length) opts.resamples = Number(argv[++i]);
     else if (a === "--skip-jit") opts.skipJit = true;
     else if (a === "--full-strata") opts.v03FullStrata = true;
+    else if (a === "--target-cpu" && i + 1 < argv.length) opts.targetCpu = argv[++i];
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node bench/run_benchmarks.mjs [--suite legacy|v03|all] [--profile release|debug] " +
@@ -174,8 +176,15 @@ function invokeHarnessLines(exe, args, timeoutMs) {
   });
 }
 
+function defaultTargetCpu() {
+  if (process.arch === "x64") return "x86-64";
+  if (process.platform === "darwin" && process.arch === "arm64") return "apple-m1";
+  return "generic";
+}
+
 function runBalancedWorkload({
   trialStream,
+  excludedStream,
   meta,
   exe,
   buildArgs,
@@ -245,9 +254,19 @@ function runBalancedWorkload({
       variant: v,
       argv: [path.basename(exe), ...buildArgs(v)],
     });
+    if (warmReps > 0) {
+      invocations.push({
+        kind: "trial_warm",
+        workload_id: workloadId,
+        phase,
+        stratum,
+        variant: v,
+        argv: [path.basename(exe), "--repeat", String(warmReps + 1), ...buildArgs(v)],
+      });
+    }
   }
 
-  // 2. Excluded warm-up blocks.
+  // 2. Excluded warm-up blocks (logged separately for post-hoc reconciliation).
   for (let w = 0; w < warmup * cycle; w++) {
     const order = balancedBlockOrder(variants, w);
     for (const v of order) {
@@ -255,6 +274,14 @@ function runBalancedWorkload({
       if (warm.checksum !== refPrimary.checksum) {
         throw new ProvenanceError("CHECKSUM_MISMATCH", `warm-up drift in ${workloadId}/${v}`);
       }
+      excludedStream?.write(`${JSON.stringify({
+        exclusion_reason: "warmup_block",
+        workload_id: workloadId, phase, stratum, seed,
+        warmup_perm_idx: w, order_perm: order, variant: v,
+        process_mode: "cold_process", checksum: warm.checksum,
+        elapsed_ns: warm.elapsed_ns, peak_rss_bytes: warm.peak_rss_bytes,
+        timestamp_ns: Number(process.hrtime.bigint()),
+      })}\n`);
     }
   }
 
@@ -316,7 +343,18 @@ function runBalancedWorkload({
               `checksum drift during warm trial on ${workloadId}/${v}: ${rec.checksum} != ${refPrimary.checksum}`,
             );
           }
-          if (r === 0) continue; // Checked warm-up in this process.
+          if (r === 0) {
+            excludedStream?.write(`${JSON.stringify({
+              exclusion_reason: "warm_process_repeat_0",
+              workload_id: workloadId, phase, stratum, seed,
+              block_idx: Math.floor(b / cycle), permutation_idx: b % cycle,
+              order_perm: perm, pos_in_block: pos, variant: v,
+              process_mode: "warm_process", checksum: rec.checksum,
+              elapsed_ns: rec.elapsed_ns, peak_rss_bytes: rec.peak_rss_bytes,
+              timestamp_ns: Number(process.hrtime.bigint()),
+            })}\n`);
+            continue; // Checked warm-up in this process.
+          }
           trialStream.write(
             `${JSON.stringify({
               contract_revision: meta.contract_revision,
@@ -390,10 +428,14 @@ async function main() {
   const kernelHashes = {};
   let parserProbes;
   const invocations = [];
-  const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on"];
-  const clangBaseFlags = ["-std=c11", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"];
+  const targetCpu = opts.targetCpu ?? defaultTargetCpu();
+  const rustFlags = ["--crate-type=staticlib", "-C", "opt-level=3", "-C", "overflow-checks=on", "-C", `target-cpu=${targetCpu}`];
+  const clangTargetFlag = process.arch === "x64" ? `-march=${targetCpu}` : `-mcpu=${targetCpu}`;
+  const clangBaseFlags = ["-std=c11", "-O2", "-ffp-contract=off", clangTargetFlag, "-Wall", "-Wextra", "-Werror"];
   const trialsPath = path.join(outDir, "trials.jsonl");
+  const excludedPath = path.join(outDir, "excluded_trials.jsonl");
   const trialStream = fs.createWriteStream(trialsPath, { encoding: "utf8" });
+  const excludedStream = fs.createWriteStream(excludedPath, { encoding: "utf8" });
 
   const meta = {
     contract_revision: kernels ? protocol.id : contractManifest.contract_revision,
@@ -502,6 +544,7 @@ async function main() {
         process.stdout.write(`[legacy] ${cfg.workloadId} (${opts.blocks} blocks) ... `);
         const res = runBalancedWorkload({
           trialStream,
+          excludedStream,
           meta,
           ...cfg,
           blocks: opts.blocks,
@@ -576,7 +619,7 @@ async function main() {
         const field = phase === "construction_only" ? "construction_checksum" : "checksum";
         process.stdout.write(`[v03] ${workloadId} ${phase} n=${n} ... `);
         const res = runBalancedWorkload({
-          trialStream, meta, exe: v03Exes.w3, workloadId, phase, variants,
+          trialStream, excludedStream, meta, exe: v03Exes.w3, workloadId, phase, variants,
           stratum: `n=${n}_ticks=${ticks}`,
           seed: particleSeed,
           buildArgs: v => [phase, v, String(n), String(ticks), String(particleSeed)],
@@ -627,7 +670,7 @@ async function main() {
             const field = phase === "setup" ? "setup_checksum" : "plain_checksum";
             process.stdout.write(`[v03] W2_stable_filter ${phase} pct=${pct}% (${pat.name}) ... `);
             const res = runBalancedWorkload({
-              trialStream, meta, exe: v03Exes.w2, workloadId: "W2_stable_filter",
+              trialStream, excludedStream, meta, exe: v03Exes.w2, workloadId: "W2_stable_filter",
               phase, stratum, variants, seed,
               buildArgs: v => args(phase, v, w2N, seed),
               altBuildArgs: v => args(phase, v, altN, altSeed),
@@ -650,7 +693,7 @@ async function main() {
       for (const workload of parserWorkloads(buildTmp, cases)) {
         process.stdout.write(`[v03] W4_order_policy parse_and_decide ${workload.stratum} ... `);
         const result = runBalancedWorkload({
-          ...workload, trialStream, meta, exe: v03Exes.w4, blocks: opts.blocks,
+          ...workload, trialStream, excludedStream, meta, exe: v03Exes.w4, blocks: opts.blocks,
           warmup: opts.warmup, warmReps: opts.warmReps, timeoutMs: opts.timeoutMs, invocations,
         });
         console.log(`OK chk=${result.checksum} (${result.blocks} blocks)`);
@@ -666,6 +709,7 @@ async function main() {
         process.stdout.write(`[v03] W4_order_policy decision_kernel_only (${sk.name}) ... `);
         const res = runBalancedWorkload({
           trialStream,
+          excludedStream,
           meta,
           exe: v03Exes.w4,
           workloadId: "W4_order_policy",
@@ -691,6 +735,7 @@ async function main() {
       process.stdout.write(`[v03] W4_order_policy combined_legacy ... `);
       const resLeg = runBalancedWorkload({
         trialStream,
+        excludedStream,
         meta,
         exe: v03Exes.w4,
         workloadId: "W4_order_policy",
@@ -730,7 +775,8 @@ async function main() {
     }
 
     trialStream.end();
-    await finished(trialStream);
+    excludedStream.end();
+    await Promise.all([finished(trialStream), finished(excludedStream)]);
     // Reject changes during compilation or timing, including a checkout switch.
     if (opts.publish) {
       if (sha256File(provenance.cli.path) !== provenance.cli.sha256) {
@@ -756,6 +802,7 @@ async function main() {
       contract_manifest_sha256: registeredManifestSha256,
       contracts: contractManifest.contracts,
       trials_sha256: sha256File(trialsPath),
+      excluded_trials_sha256: sha256File(excludedPath),
       git_sha: provenance.git.git_rev,
       git_tree_sha: provenance.git.git_tree_sha,
       dirty: provenance.git.git_dirty,
@@ -789,6 +836,8 @@ async function main() {
         rust_flags: rustFlags,
         clang_flags: clangBaseFlags,
         slime_flags: ["build", "<file>", "--lib", "--target", "c", "--release"],
+        target_cpu: targetCpu,
+        slime_target_cpu: "compiler_default_baseline",
       },
       invocations,
       cranelift_jit_dsp_release: jitDsp,
@@ -820,7 +869,7 @@ async function main() {
     );
     fs.mkdirSync(path.dirname(archiveDir), { recursive: true });
     fs.mkdirSync(archiveDir);
-    for (const fname of ["manifest.json", "trials.jsonl", "summary.json", ...(jitDsp ? [dspLog] : [])]) {
+    for (const fname of ["manifest.json", "trials.jsonl", "excluded_trials.jsonl", "summary.json", ...(jitDsp ? [dspLog] : [])]) {
       fs.copyFileSync(path.join(outDir, fname), path.join(archiveDir, fname));
     }
     if (kernels) fs.cpSync(buildTmp, path.join(archiveDir, "artifacts"), { recursive: true });

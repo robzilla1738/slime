@@ -31,7 +31,7 @@ const repoRoot = path.resolve(__dirname, "..", "..");
 
 // 0. Verify frozen contract manifest SHA-256 digests.
 const manifest = verifyContractManifest(repoRoot);
-assert.equal(manifest.contract_revision, "v0.3-contract-2");
+assert.equal(manifest.contract_revision, "v0.3-contract-3");
 assert.equal(Object.keys(manifest.contracts).length, 10);
 
 // Missing entries must fail even if the remaining file digests match.
@@ -45,6 +45,12 @@ try {
   }
   for (const name of ["fixtures/generate_fixtures.mjs", "oracles/oracles.mjs"]) {
     fs.cpSync(path.join(__dirname, name), path.join(dir, name));
+  }
+  for (const entry of Object.values(manifest.contracts)) {
+    const c = JSON.parse(fs.readFileSync(path.join(repoRoot, entry.file), "utf8"));
+    if (c.eval_generator) {
+      fs.cpSync(path.join(repoRoot, c.eval_generator.file), path.join(scratch, c.eval_generator.file));
+    }
   }
   const generator = await import(pathToFileURL(path.join(dir, "fixtures/generate_fixtures.mjs")));
   generator.writePublicDevFixturesAndManifest();
@@ -84,6 +90,15 @@ try {
     fs.writeFileSync(path.join(dir, "contracts/manifest.json"), JSON.stringify(changed, null, 2) + "\n");
     assert.throws(() => verifyContractManifest(scratch), { code });
   }
+  // Tampered pinned eval generator must fail even when contracts/manifest.json is intact.
+  fs.cpSync(path.join(repoRoot, manifest.contracts.W3.file), path.join(scratch, manifest.contracts.W3.file));
+  fs.writeFileSync(path.join(dir, "contracts/manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  const w1GenPath = path.join(scratch, "bench/v03/generators/w1_eval_gen.mjs");
+  const origW1Gen = fs.readFileSync(w1GenPath);
+  fs.appendFileSync(w1GenPath, "// tampered\n");
+  assert.throws(() => verifyContractManifest(scratch), { code: "CONTRACT_TAMPERED" });
+  fs.writeFileSync(w1GenPath, origW1Gen);
+  assert.deepEqual(verifyContractManifest(scratch), manifest);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
@@ -339,9 +354,14 @@ function bellmanFord({ v_count: n, source, edges }) {
 const graphs = [...developmentGraphs()];
 assert.equal(graphs.length, 10);
 const serialized = graphs.map(g => JSON.stringify(g) + "\n").join("");
+// Prior v0.3-contract-2 payloads hashed to 7b2de200a7a4b11804e20ddde0d11c770f8cbc26b81af206b4ae1b58514c391c.
 assert.equal(createHash("sha256").update(serialized).digest("hex"),
-  "7b2de200a7a4b11804e20ddde0d11c770f8cbc26b81af206b4ae1b58514c391c",
+  "f4b0613102addbe286970cb6c639712c539eb626653ea68067352b7939cd4d74",
   "full development graph payloads changed");
+const legacySerialized = graphs.map(g => JSON.stringify({ ...g, contract_revision: "v0.3-contract-2" }) + "\n").join("");
+assert.equal(createHash("sha256").update(legacySerialized).digest("hex"),
+  "7b2de200a7a4b11804e20ddde0d11c770f8cbc26b81af206b4ae1b58514c391c",
+  "underlying development graph payloads changed across revision bump");
 assert.deepEqual(new Set(graphs.map(g => g.seed)), new Set([66001, 66002]));
 const sizes = { sparse_random: 200, dense_grid: 256, disconnected: 120, equal_cost_ties: 100, overflow_edge: 64 };
 for (const seed of [66001, 66002]) {

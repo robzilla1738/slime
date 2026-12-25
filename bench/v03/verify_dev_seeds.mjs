@@ -55,7 +55,7 @@ export function auditRun(dir, policy) {
     verifyProtocolManifest(manifest);
     assert.equal(manifest.base_contract_revision, policy.revision);
   } else {
-    assert.equal(manifest.contract_revision, policy.revision);
+    assert.ok(["v0.3-contract-2", policy.revision].includes(manifest.contract_revision), "unexpected contract revision");
   }
   const raw = fs.readFileSync(path.join(dir, "trials.jsonl"));
   if (manifest.schema_version >= 4) {

@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W6",
   "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
   "primary_metric": "elapsed_ns_geomean_across_5_graph_families",
@@ -28,7 +28,12 @@
     { "name": "overflow_edge", "dev_v": 64, "eval_v": 1000 }
   ],
   "public_dev_fixtures": "bench/v03/fixtures/w6_dev_graphs.json",
+  "dev_fixtures_note": "w6_dev_graphs.json holds compact oracle smoke graphs (V=8..64); fixtures/w6_development.mjs holds larger development graphs (V=64..256).",
   "public_dev_seeds": [66001, 66002],
   "evaluation_seeds": "reviewer_draw",
+  "eval_generator": {
+    "file": "bench/v03/generators/w6_eval_gen.mjs",
+    "sha256": "b152e898c5c209fbe59f78bbba45d73e66fe65b0567dd45149fb5e6ef1094408"
+  },
   "oracle": "bench/v03/oracles/oracles.mjs#oracleW6Dijkstra"
 }

@@ -7,13 +7,25 @@ import path from "node:path";
 import { parseDspAudit } from "../lib/dsp_audit.mjs";
 import { balancedBlockOrder, blockCycleLength, bootstrapPairedRatioCI } from "../lib/stats.mjs";
 import { summarizeRunData } from "../summarize_run.mjs";
-import { historicalManifestSha256, historicalW7ContractSha256, verifyContractManifest } from "./evaluate.mjs";
-import { correctPrimaryFamily, kernelHypotheses, protocol, protocolSha256 } from "./protocol.mjs";
+import {
+  historicalManifestSha256,
+  historicalV2PostW7ManifestSha256,
+  historicalW7ContractSha256,
+  verifyContractManifest,
+} from "./evaluate.mjs";
+import {
+  correctPrimaryFamily,
+  historicalProtocols,
+  kernelHypotheses,
+  protocol,
+  protocolSha256,
+  verifyProtocolManifest,
+} from "./protocol.mjs";
 import { auditRun, developmentSeedPolicy } from "./verify_dev_seeds.mjs";
 import { readVerifiedRun } from "./verify_w2.mjs";
 
 const manifest = {
-  schema_version: 5, contract_revision: protocol.id, base_contract_revision: "v0.3-contract-2",
+  schema_version: 5, contract_revision: protocol.id, base_contract_revision: "v0.3-contract-3",
   contract_manifest_sha256: protocol.inputs_sha256, protocol_id: protocol.id,
   protocol_sha256: protocolSha256, input_class: "public_development",
   config: { full_strata: true, blocks_requested: 2, bootstrap_resamples: 97 },
@@ -112,7 +124,7 @@ try {
     protocol_id: protocol.id,
     protocol_sha256: protocolSha256,
     contract_revision: protocol.id,
-    base_contract_revision: "v0.3-contract-2",
+    base_contract_revision: "v0.3-contract-3",
     contract_manifest_sha256: protocol.inputs_sha256,
     contracts: registration.contracts,
     trials_sha256: createHash("sha256").update(trialsText).digest("hex"),
@@ -141,6 +153,28 @@ try {
     JSON.stringify({ ...s5Manifest, trials_sha256: createHash("sha256").update(badRow).digest("hex") }));
   assert.throws(() => auditRun(tmpAudit, policy), /evaluation seed in development run/);
 
+  // Active verifyProtocolManifest rejects both historical protocols and manifests.
+  for (const [id, hist] of Object.entries(historicalProtocols)) {
+    assert.throws(() => verifyProtocolManifest({
+      ...s5Manifest, protocol_id: id, contract_revision: id,
+      protocol_sha256: hist.protocol_sha256, contract_manifest_sha256: hist.inputs_sha256,
+      base_contract_revision: hist.base_contract_revision,
+    }), /ERR_ASSERTION/);
+  }
+  assert.throws(() => verifyProtocolManifest({ ...s5Manifest, contract_manifest_sha256: historicalManifestSha256 }),
+    /ERR_ASSERTION/);
+  assert.throws(() => verifyProtocolManifest({ ...s5Manifest, contract_manifest_sha256: historicalV2PostW7ManifestSha256 }),
+    /ERR_ASSERTION/);
+
+  // readVerifiedRun rejects mixed historical protocol/manifest tuples.
+  const k4 = historicalProtocols["v0.3-kernels-4"];
+  writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify({
+    ...s5Manifest, protocol_id: "v0.3-kernels-4", contract_revision: "v0.3-kernels-4",
+    protocol_sha256: k4.protocol_sha256, contract_manifest_sha256: historicalManifestSha256,
+    base_contract_revision: k4.base_contract_revision,
+  }));
+  assert.throws(() => readVerifiedRun(tmpAudit), /historical manifest pin mismatch/);
+
   // Schema 4 historical manifest pin accepts only the exact historical W7 digest.
   const s4Bad = {
     schema_version: 4, contract_revision: "v0.3-contract-2",
@@ -155,7 +189,7 @@ try {
   };
   assert.notEqual(historicalW7ContractSha256, "0".repeat(64));
   writeFileSync(path.join(tmpAudit, "manifest.json"), JSON.stringify(s4BadW7));
-  assert.throws(() => readVerifiedRun(tmpAudit), /historical schema 4 contracts mismatch/);
+  assert.throws(() => readVerifiedRun(tmpAudit), /historical schema 4 pre-W7 contracts mismatch/);
 } finally {
   rmSync(tmpAudit, { recursive: true, force: true });
 }

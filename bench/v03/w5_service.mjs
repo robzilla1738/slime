@@ -15,9 +15,10 @@ assert(process.argv.length === 2 || (process.argv.length === 3 && process.argv[2
   "usage: node bench/v03/w5_service.mjs [--pilot]");
 const pilot = process.argv[2] === "--pilot";
 const host = new URL("../../apps/order_service/test/load-host.mjs", import.meta.url);
+const w5Contract = JSON.parse(readFileSync(new URL("./contracts/w5_service.json", import.meta.url), "utf8"));
 const work = mkdtempSync(join(tmpdir(), "slime-w5-"));
-const seconds = pilot ? 10 : 30;
-const warmup = pilot ? 2 : 5;
+const seconds = pilot ? w5Contract.pilot_steady_state_seconds : w5Contract.steady_state_seconds;
+const warmup = pilot ? w5Contract.pilot_warmup_seconds : w5Contract.warmup_seconds;
 const imports = process.env.W5_OUT ?? "target/w5/importer";
 const paths = {
   slime: join(imports, "slime_importer.wasm"),
@@ -144,7 +145,9 @@ async function run(language, concurrency, trial, order) {
   const committed = verifyDatabase(database, expected, sequence);
   const unacknowledged = committed - warm.completed - measured.completed;
   assert(unacknowledged >= 0 && committed <= sequence);
-  const eligible = measured.completed > 0 && measured.p99Ms <= 100 && !Object.keys(measured.errors).length && !Object.keys(warm.errors).length;
+  const eligible = measured.completed > 0 && measured.p99Ms <= w5Contract.p99_ms_max &&
+    Object.values(measured.errors).reduce((a, b) => a + b, 0) <= w5Contract.error_cap &&
+    Object.values(warm.errors).reduce((a, b) => a + b, 0) <= w5Contract.error_cap;
   const cpuSeconds = (after.cpu.user + after.cpu.system - before.cpu.user - before.cpu.system) / 1e6;
   console.log(JSON.stringify({
     pilot, trial, order, language, concurrency, startupMs, committed, node: process.version,
@@ -155,8 +158,8 @@ async function run(language, concurrency, trial, order) {
   }));
 }
 
-for (let trial = 0; trial < (pilot ? 1 : 5); trial++) {
-  for (const [index, concurrency] of [1, 4, 16, 32].entries()) {
+for (let trial = 0; trial < (pilot ? 1 : w5Contract.min_runs_per_cell); trial++) {
+  for (const [index, concurrency] of w5Contract.concurrency_ladder.entries()) {
     const languages = (index + trial) % 2 ? ["rust", "slime"] : ["slime", "rust"];
     for (const [order, language] of languages.entries()) await run(language, concurrency, trial, order);
   }

@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W4",
   "name": "Parse, decide, and aggregate orders (split kernel + legacy continuity)",
   "primary_metric": "seconds_per_100k_decisions",
@@ -20,7 +20,7 @@
     "checked_i64_totals",
     "text_bytes_and_compile_cost_reporting"
   ],
-  "phases": ["decision_kernel_only", "combined_legacy"],
+  "phases": ["parse_and_decide", "decision_kernel_only", "combined_legacy"],
   "strata": [
     { "id": 0, "name": "balanced", "n": 100000 },
     { "id": 1, "name": "skewed_90_10", "n": 100000 }
@@ -29,6 +29,7 @@
   "public_dev_seeds": [314159, 271828],
   "evaluation_seeds": "reviewer_draw",
   "timing_boundaries": {
+    "parse_and_decide": "buffer_parse_through_tuple_and_first_error_return",
     "decision_kernel_only": "pre-generated order batch, decision + checked aggregation loop only (zero RNG)",
     "combined_legacy": "v0.2-compatible inline RNG + decision + checked totals"
   },

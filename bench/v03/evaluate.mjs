@@ -21,15 +21,29 @@ function sha256File(p) {
   return crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
 }
 
-// Pre-freeze W7 strata amendment. Keep the prior v0.3-contract-2 manifest digest
-// strictly for read-only replay of archived schema 4 runs.
-// Fresh baselines are required. The fixture generator must never rewrite these pins.
+// Keep prior v0.3-contract-2 manifest digests strictly for read-only replay of
+// archived runs. Active contract verification and schema 5 v0.3-kernels-5 only
+// accept registeredManifestSha256. The fixture generator never rewrites these pins.
 export const historicalManifestSha256 =
   "df0ecf4ebe86d08d618b0e1b52c5ac93c960f0b604d54e43680f585239b4805a";
 export const historicalW7ContractSha256 =
   "ac0de5b1e55c14890f307647d515dc82352c861a8a526305ebd05e2b82f892b9";
-export const registeredManifestSha256 =
+export const historicalV2PostW7ManifestSha256 =
   "dc68c860b443050519250cce6cc35c7279a1f534407a466b99c7821b8b9c1c0e";
+export const historicalV2PostW7ContractSha256s = Object.freeze({
+  W1: "b0a4d4bfc143f548c9afe8a830b00cef8bf376870d6143816ab4745d02d3071a",
+  W2: "04ad56080db8647b1609dceb4f65b027af8639da8fd389a1739f88339a9dbf59",
+  W3: "9f507f2a906c2652ce0cb28899cf4c3d8fa3627306a52b44b13055864957969f",
+  W4: "657c47ace2aba435742c8c1a157f8d49af828b2db977a380a64a097b8f526a86",
+  W5: "80552184703cce0bc5f3b2348eef3cd6e1edc09fa44019ce119c04577e22ec94",
+  W6: "c2ffa8f50a0866d29778bb649f2c4b07ecf164900c955cd8ab1a01bcc82148bf",
+  W7: "c798f0aa568db328c37482fcce8cdd3375c60f3d008dbfb8be476d05f7fc002e",
+  W8: "c73fd2499d9ac498dce755f26e283a0c91b2655d5a23446a13c03aa83adcb45d",
+  W9: "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5",
+  W10: "ef688c1bc5d4f963ddebae384370e75a5483e88cf9ea4f5a4867d2f95c7d507b",
+});
+export const registeredManifestSha256 =
+  "198fb52b582848b612fb567ec2453f0972a188d22906b4e4ad6978bfd683c474";
 
 export function parseRegisteredManifest(bytes, { allowedManifestSha256 = [registeredManifestSha256] } = {}) {
   const manifest = JSON.parse(bytes);
@@ -48,7 +62,7 @@ export function parseRegisteredManifest(bytes, { allowedManifestSha256 = [regist
   const actual = crypto.createHash("sha256").update(bytes).digest("hex");
   if (!allowedManifestSha256.includes(actual)) {
     throw new EvaluationError("CONTRACT_TAMPERED",
-      `manifest differs from the registered v0.3-contract-2 bytes (got ${actual})`);
+      `manifest differs from the registered v0.3-contract-3 bytes (got ${actual})`);
   }
   return manifest;
 }
@@ -77,6 +91,19 @@ export function verifyContractManifest(repoRoot) {
     const contract = JSON.parse(fs.readFileSync(fp, "utf8"));
     if (contract.workload_id !== wid || contract.contract_revision !== manifest.contract_revision) {
       throw new EvaluationError("CONTRACT_TAMPERED", `workload or revision mismatch for ${wid}`);
+    }
+    if (contract.eval_generator) {
+      const genPath = path.join(repoRoot, contract.eval_generator.file);
+      if (!fs.existsSync(genPath)) {
+        throw new EvaluationError("FIXTURE_MISSING", `missing eval generator for ${wid}: ${contract.eval_generator.file}`);
+      }
+      const genSha = sha256File(genPath);
+      if (genSha !== contract.eval_generator.sha256) {
+        throw new EvaluationError(
+          "CONTRACT_TAMPERED",
+          `eval generator for ${wid} (${contract.eval_generator.file}) sha256 mismatch: expected ${contract.eval_generator.sha256}, actual ${genSha}`,
+        );
+      }
     }
   }
   for (const [k, entry] of Object.entries(manifest.public_dev_fixtures ?? {})) {

@@ -1,0 +1,92 @@
+// Verifies W2 table.retain_mut invokes its mutable predicate strictly once per
+// input row, preserves exact survivor order, and maintains live/stale handles.
+// Kept separate from timed bench/v03/slime/w2_stable_filter.slime so timed runs
+// remain uninstrumented.
+
+@copy
+struct Row {
+    seq: u32,
+    tag: u32,
+}
+
+@copy
+struct Probe {
+    h: Id<Row>,
+    expected_alive: bool,
+    expected_seq: u32,
+}
+
+fn check_strata(n: u32, survival_pct: u32, pattern: u32) {
+    let mut rows = table.<Row>.with_capacity(n)
+    let mut probes = table.<Probe>.with_capacity(n)
+    let mut expected_alive_count = 0u32
+    for i in 0u32..n {
+        let alive = if survival_pct == 0u32 {
+            false
+        } else if survival_pct >= 100u32 {
+            true
+        } else if pattern == 0u32 {
+            ((i + 1u32) * survival_pct / 100u32) > (i * survival_pct / 100u32)
+        } else {
+            (i % 100u32) < survival_pct
+        }
+        let tag = if alive { 1u32 } else { 0u32 }
+        if alive {
+            expected_alive_count += 1u32
+        }
+        match rows.try_insert(Row { seq: i, tag: tag }) {
+            .Ok(h) => {
+                let _ = probes.try_insert(Probe { h: h, expected_alive: alive, expected_seq: i })
+            }
+            .Err(_) => {
+                assert false
+            }
+        }
+    }
+
+    // Note: Slime `retain_mut` captures scalar locals by value (immutable snapshot copy),
+    // so an outer `let mut calls = 0` cannot count invocations across removed rows inside
+    // pure Slime. Mutating `r.seq` catches any double-visit of every surviving row.
+    rows.retain_mut(|mut r| {
+        r.seq = r.seq + 1000u32
+        r.tag == 1u32
+    })
+    assert rows.len().to_u32() == expected_alive_count
+
+    // Survivor order must stay strictly increasing.
+    let mut prev = 0u32
+    let mut first = true
+    for _, r in rows {
+        if first {
+            first = false
+        } else {
+            assert r.seq > prev
+        }
+        prev = r.seq
+    }
+
+    // Live handles resolve to their updated row; removed handles return None.
+    for _, pr in probes {
+        match rows.get(pr.h) {
+            .Some(r) => {
+                assert pr.expected_alive
+                assert r.seq == pr.expected_seq + 1000u32
+            }
+            .None => {
+                assert !pr.expected_alive
+            }
+        }
+    }
+}
+
+test "W2 retain_mut invokes predicate once across strata" {
+    check_strata(0u32, 0u32, 0u32)
+    check_strata(128u32, 0u32, 0u32)
+    check_strata(128u32, 1u32, 0u32)
+    check_strata(128u32, 1u32, 1u32)
+    check_strata(128u32, 50u32, 0u32)
+    check_strata(128u32, 50u32, 1u32)
+    check_strata(128u32, 99u32, 0u32)
+    check_strata(128u32, 99u32, 1u32)
+    check_strata(128u32, 100u32, 0u32)
+}

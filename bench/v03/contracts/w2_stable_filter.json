@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W2",
   "name": "Stable table filtering with in-place updates",
   "primary_metric": "ns_per_input_row_two_stage_geomean_across_7_survival_fractions",

@@ -19,7 +19,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const contractsDir = path.resolve(__dirname, "..", "contracts");
 
-export const CONTRACT_REVISION = "v0.3-contract-2";
+export const CONTRACT_REVISION = "v0.3-contract-3";
 
 export function generateW1SampleJsonl() {
   const lines = [

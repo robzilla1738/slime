@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "bench/v03/contracts/w9_lens.json",
-      "sha256": "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5"
+      "sha256": "c7bff66fdfe270774f81548cf5c073ded5f7512c350fab1c28d345a5e8e80432"
     },
     {
       "path": "bench/v03/w9/registration.mjs",

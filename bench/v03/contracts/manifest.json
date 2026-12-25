@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "frozen_status": "pending_independent_approval",
   "tuning_person_minutes_per_ecosystem_per_workload": 480,
   "evaluation": {
@@ -38,52 +38,52 @@
     "W1": {
       "file": "bench/v03/contracts/w1_stream_log.json",
       "name": "Stream and filter 1 GiB JSONL log",
-      "sha256": "b0a4d4bfc143f548c9afe8a830b00cef8bf376870d6143816ab4745d02d3071a"
+      "sha256": "4a87d812aef38ca48a264adad3a6bfd792c6b811d952bbc8be2c398d872530aa"
     },
     "W2": {
       "file": "bench/v03/contracts/w2_stable_filter.json",
       "name": "Stable table filtering with in-place updates",
-      "sha256": "04ad56080db8647b1609dceb4f65b027af8639da8fd389a1739f88339a9dbf59"
+      "sha256": "1d6a132b80a09e52dd2165dfcd71cfebe61442d917d477e5cf73a15c58bb7bcb"
     },
     "W3": {
       "file": "bench/v03/contracts/w3_particles.json",
       "name": "Dense particle physics (100k x 40 updates + SIMD/cache/phase strata)",
-      "sha256": "9f507f2a906c2652ce0cb28899cf4c3d8fa3627306a52b44b13055864957969f"
+      "sha256": "aa8cd4117de26a8efb69dec971ee07b07bfcbe5a7e653e2938e5b061bfe207c3"
     },
     "W4": {
       "file": "bench/v03/contracts/w4_order_policy.json",
       "name": "Parse, decide, and aggregate orders (split kernel + legacy continuity)",
-      "sha256": "657c47ace2aba435742c8c1a157f8d49af828b2db977a380a64a097b8f526a86"
+      "sha256": "9c20784a3039a8807e38c3e4ae21dd16e4a71eed1fddf732d61d31c9d664f508"
     },
     "W5": {
       "file": "bench/v03/contracts/w5_service.json",
       "name": "Persistent concurrent loopback order service (HTTP + SQLite)",
-      "sha256": "80552184703cce0bc5f3b2348eef3cd6e1edc09fa44019ce119c04577e22ec94"
+      "sha256": "bff9b425107b65989bc5fa949f59dd1759a23e3d6818ef6e7bf006d518e3dfaa"
     },
     "W6": {
       "file": "bench/v03/contracts/w6_graph_pq.json",
       "name": "Priority queue and weighted graph shortest-path traversal (Dijkstra)",
-      "sha256": "c2ffa8f50a0866d29778bb649f2c4b07ecf164900c955cd8ab1a01bcc82148bf"
+      "sha256": "597e784aec401723b0a13c3c299b10f52852f5493554a9081606e730e18e2066"
     },
     "W7": {
       "file": "bench/v03/contracts/w7_edit.json",
       "name": "Repair a consumer after an unfamiliar dependency change",
-      "sha256": "c798f0aa568db328c37482fcce8cdd3375c60f3d008dbfb8be476d05f7fc002e"
+      "sha256": "fda64ede09e7cd98a216622dacb57d89f78488c40eec3eb30784a0a98be05263"
     },
     "W8": {
       "file": "bench/v03/contracts/w8_embed.json",
       "name": "Embed the Lens parser from a release archive",
-      "sha256": "c73fd2499d9ac498dce755f26e283a0c91b2655d5a23446a13c03aa83adcb45d"
+      "sha256": "ab2ca07ef3f1d8593e4af33d134550f6fd7c61f95ce96d0c391eb6bf57a3c305"
     },
     "W9": {
       "file": "bench/v03/contracts/w9_lens.json",
       "name": "Ship the complete offline Lens GUI",
-      "sha256": "4585781196d243506202fa8605b1fae361c41d049b12b86523e7a05cc50d2be5"
+      "sha256": "c7bff66fdfe270774f81548cf5c073ded5f7512c350fab1c28d345a5e8e80432"
     },
     "W10": {
       "file": "bench/v03/contracts/w10_dsp.json",
       "name": "Real-time 48 kHz 4-voice polyphonic DSP under load",
-      "sha256": "ef688c1bc5d4f963ddebae384370e75a5483e88cf9ea4f5a4867d2f95c7d507b"
+      "sha256": "4823e228bb93d730c2a346ba26d08c23584810ed71020b02b35b8de4c52b04ff"
     }
   },
   "public_dev_fixtures": {
@@ -93,11 +93,11 @@
     },
     "w6_graphs": {
       "file": "bench/v03/fixtures/w6_dev_graphs.json",
-      "sha256": "109926b6e71b9c54e946e589be883709e2e2c368dcb3030aa63460098da7490b"
+      "sha256": "cba0dc8aa17ec1f72ee94f272005901d8a6ff3cf206bde765d988f633198c43e"
     },
     "expected_oracles": {
       "file": "bench/v03/fixtures/expected_dev_oracles.json",
-      "sha256": "f155d0535216dbfa4021a9ce390301f91f0099d4f0c2ca0358b8f0417f28e890"
+      "sha256": "77a457306389406d28fbd057c3f1b7510e32d106443a778d2d8aa799456d5ec9"
     }
   }
 }

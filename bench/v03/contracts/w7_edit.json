@@ -1,5 +1,5 @@
 {
-  "contract_revision": "v0.3-contract-2",
+  "contract_revision": "v0.3-contract-3",
   "workload_id": "W7",
   "name": "Repair a consumer after an unfamiliar dependency change",
   "primary_metric": "monotonic_ns_from_dependency_write_to_passing_hidden_consumer_test",
