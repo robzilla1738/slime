@@ -111,7 +111,7 @@ pub enum Command {
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json] [--filter <pat>]`
     Test {
         /// Source file or package directory / `slime.toml` path.
         file: String,
@@ -121,6 +121,8 @@ pub enum Command {
         backend: TestBackend,
         /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
         jit_verify: bool,
+        /// Execute `@gpu(vertex|fragment|compute)` entry points in the deterministic `slime-vm` shader oracle.
+        gpu_oracle: bool,
         /// Number of seeded cases executed for each `forall` property test.
         fuzz_cases: usize,
         /// Root PRNG seed for deterministic `forall` property testing.
@@ -528,6 +530,7 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut filter = None;
     let mut backend = TestBackend::Vm;
     let mut jit_verify = false;
+    let mut gpu_oracle = false;
     let mut fuzz_cases: usize = 64;
     let mut seed: u64 = 0;
     let mut locked = false;
@@ -561,6 +564,7 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
                 };
             }
             "--jit-verify" => jit_verify = true,
+            "--gpu-oracle" => gpu_oracle = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
             "--json" => json = true,
@@ -582,6 +586,7 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         filter,
         backend,
         jit_verify,
+        gpu_oracle,
         fuzz_cases,
         seed,
         locked,

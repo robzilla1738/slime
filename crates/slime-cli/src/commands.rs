@@ -722,12 +722,14 @@ pub fn cmd_run(
     Ok(0)
 }
 
-/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
+/// `slime test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json]`
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_test(
     file: &str,
     filter: Option<&str>,
     backend: TestBackend,
     jit_verify: bool,
+    gpu_oracle: bool,
     fuzz_cases: usize,
     seed: u64,
     locked: bool,
@@ -797,10 +799,10 @@ pub fn cmd_test(
     }
     let effective_verify = backend == TestBackend::Jit && jit_opts.verify_memory;
 
-    if tests.is_empty() {
+    if tests.is_empty() && !gpu_oracle {
         if json {
             println!(
-                "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"passed\":0,\"failed\":0,\"tests\":[]}}",
+                "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":false,\"passed\":0,\"failed\":0,\"tests\":[]}}",
                 json_escape(file)
             );
         } else {
@@ -877,18 +879,144 @@ pub fn cmd_test(
             json_escape(test_name)
         );
     }
+    if gpu_oracle {
+        run_gpu_oracle_for_path(
+            file,
+            &mut passed,
+            &mut failed,
+            filter,
+            json,
+            &mut results_json,
+            !tests.is_empty(),
+        )?;
+    }
     results_json.push(']');
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
     if json {
         println!(
-            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"passed\":{passed},\"failed\":{failed},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
+            "{{\"file\":\"{}\",\"backend\":\"{backend_name}\",\"jit_verify\":{effective_verify},\"gpu_oracle\":{gpu_oracle},\"passed\":{passed},\"failed\":{failed},\"elapsed_ms\":{total_ms:.3},\"tests\":{results_json}}}",
             json_escape(file)
         );
     } else {
         println!("test result: {passed} passed; {failed} failed ({total_ms:.2} ms)");
     }
     Ok(if failed == 0 { 0 } else { 1 })
+}
+
+fn run_gpu_oracle_for_path(
+    file: &str,
+    passed: &mut usize,
+    failed: &mut usize,
+    filter: Option<&str>,
+    json: bool,
+    results_json: &mut String,
+    need_comma_first: bool,
+) -> Result<(), String> {
+    use slime_gpu::{GpuAddressSpace, GpuStage, GpuType};
+    use slime_vm::gpu_oracle::{run_compute, run_fragment, run_vertex, OracleValue};
+    use std::collections::BTreeMap;
+
+    let source_path = if let Some(pkg_dir) = resolve_package_dir(file) {
+        let manifest = slime_pkg::Manifest::load(&pkg_dir.join("slime.toml"))?;
+        if let Some(lib) = manifest.lib {
+            pkg_dir.join(lib.path).to_string_lossy().into_owned()
+        } else {
+            pkg_dir.join("src/main.slime").to_string_lossy().into_owned()
+        }
+    } else {
+        file.to_owned()
+    };
+    let source = read_source(&source_path)?;
+    let gpu_mod = compile_to_gpu(&module_stem(&source_path), &source)
+        .map_err(|diags| render_diags(&source_path, &source, &diags, json))?;
+
+    let mut emitted_any = need_comma_first;
+    for func in &gpu_mod.functions {
+        let Some(stage) = func.stage else {
+            continue;
+        };
+        let label = format!("gpu_oracle::{}", func.name);
+        if let Some(pat) = filter {
+            if !label.contains(pat) && !func.name.contains(pat) {
+                continue;
+            }
+        }
+        let t0 = Instant::now();
+        let mut globals = BTreeMap::new();
+        let wg_total = func
+            .workgroup_size
+            .map(|[x, y, z]| (x as usize) * (y as usize) * (z as usize))
+            .unwrap_or(1)
+            .max(256);
+        for (idx, g) in gpu_mod.globals.iter().enumerate() {
+            if g.space == GpuAddressSpace::WorkGroup {
+                continue;
+            }
+            let val = match &g.ty {
+                GpuType::RuntimeArray { elem } => OracleValue::Array(
+                    (0..wg_total)
+                        .map(|_| OracleValue::zero_for(&gpu_mod, elem))
+                        .collect(),
+                ),
+                other => OracleValue::zero_for(&gpu_mod, other),
+            };
+            globals.insert(idx as u32, val);
+        }
+        let err_msg = match stage {
+            GpuStage::Compute => run_compute(&gpu_mod, &func.name, [1, 1, 1], &mut globals)
+                .err()
+                .map(|e| e.to_string()),
+            GpuStage::Vertex => {
+                let params = func
+                    .params
+                    .iter()
+                    .map(|p| OracleValue::zero_for(&gpu_mod, &p.ty))
+                    .collect();
+                run_vertex(&gpu_mod, &func.name, params, &globals)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+            GpuStage::Fragment => {
+                let params = func
+                    .params
+                    .iter()
+                    .map(|p| OracleValue::zero_for(&gpu_mod, &p.ty))
+                    .collect();
+                run_fragment(&gpu_mod, &func.name, params, &globals)
+                    .err()
+                    .map(|e| e.to_string())
+            }
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ok = err_msg.is_none();
+        if ok {
+            *passed += 1;
+        } else {
+            *failed += 1;
+        }
+        if !json {
+            if ok {
+                println!("test {label} ... ok ({ms:.2} ms)");
+            } else {
+                println!("test {label} ... FAILED ({ms:.2} ms): {}", err_msg.as_deref().unwrap_or(""));
+            }
+        }
+        if emitted_any {
+            results_json.push(',');
+        }
+        emitted_any = true;
+        let err_json = err_msg
+            .as_deref()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .unwrap_or_else(|| "null".to_owned());
+        let _ = write!(
+            results_json,
+            "{{\"name\":\"{}\",\"passed\":{ok},\"elapsed_ms\":{ms:.3},\"error\":{err_json},\"gpu_oracle\":true}}",
+            json_escape(&label)
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn format_located_trap(

@@ -403,7 +403,7 @@ impl<'a> LinearChecker<'a> {
                     );
                 }
             }
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
 

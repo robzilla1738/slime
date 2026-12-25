@@ -249,6 +249,10 @@ impl Relocator<'_> {
                 self.relocate_expr(target) && self.relocate_expr(value)
             }
             HirStmtKind::Expr { expr, has_semi: _ } => self.relocate_expr(expr),
+            HirStmtKind::WorkgroupVar { local, name: _, ty } => {
+                self.shift_local_id(local);
+                self.relocate_type(ty)
+            }
             HirStmtKind::Item => false,
         }
     }

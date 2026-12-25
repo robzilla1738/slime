@@ -1483,6 +1483,7 @@ impl SlimeDb {
                     expr_types: std::collections::HashMap::new(),
                     call_type_args: std::collections::HashMap::new(),
                     diagnostics: slime_diagnostics::DiagnosticBag::new(),
+                    gpu_dispatches: Vec::new(),
                 });
                 let (saved_v, rec_hir) = if c.diagnostics.has_errors() || reuse.ids.is_empty() {
                     if let Some(old) = prior.as_mut() {
@@ -1513,6 +1514,7 @@ impl SlimeDb {
                 expr_types: std::collections::HashMap::new(),
                 call_type_args: std::collections::HashMap::new(),
                 diagnostics: slime_diagnostics::DiagnosticBag::new(),
+                gpu_dispatches: Vec::new(),
             };
             let old_check = std::mem::replace(&mut old.check, dummy_check);
             let old_verified = old.verified.take();

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! End-to-end tests for Ticket 06 Part 2:
 //! - `test "name" (forall x: T, ...) { ... }` parsing, checking, lowering, VM execution
 //! - Coverage-guided edge scheduling and automatic shrinking (< 500 ms)

@@ -267,6 +267,7 @@ fn format_prop_args(params: &[ForallParam], args: &[PropValue]) -> String {
 
 /// Runs a `forall` property test in `slime-vm` with coverage-guided seeded
 /// generation and automatic shrinking on failure.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_forall_test(
     mir: &MirModule,
     sources: &SourceMap,

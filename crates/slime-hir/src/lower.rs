@@ -850,7 +850,7 @@ fn test_has_locals(block: &HirBlock) -> bool {
             expr_has_locals(target) || expr_has_locals(value)
         }
         HirStmtKind::Expr { expr, .. } => expr_has_locals(expr),
-        HirStmtKind::Item => true,
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => true,
     }) || block.tail.as_deref().is_some_and(expr_has_locals)
 }
 
@@ -2420,6 +2420,16 @@ impl<'a> LowerCtx<'a> {
                 expr: self.lower_expr(expr),
                 has_semi: *has_semi,
             },
+            StmtKind::WorkgroupVar { name, ty } => {
+                self.has_shader_operations = true;
+                let hty = self.lower_type(ty);
+                let local = self.alloc_local(name.name.clone(), true, ParamMode::Read, stmt.span);
+                HirStmtKind::WorkgroupVar {
+                    local,
+                    name: name.name.clone(),
+                    ty: hty,
+                }
+            }
             StmtKind::Item(_) => unreachable!("items lowered separately"),
             StmtKind::Empty => HirStmtKind::Item,
         };
@@ -3177,6 +3187,10 @@ fn hash_block(h: &mut Hasher, b: &Block) {
             StmtKind::Item(item) => {
                 h.write_str("item");
                 h.write_u64(hash_item(item).0);
+            }
+            StmtKind::WorkgroupVar { name, .. } => {
+                h.write_str("workgroup_var");
+                h.write_str(&name.name);
             }
             StmtKind::Expr { expr, .. } => {
                 h.write_str("expr");

@@ -2230,7 +2230,7 @@ impl<'a> MirLowerCtx<'a> {
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.lower_expr(bc, expr);
             }
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
 
@@ -7374,7 +7374,7 @@ fn collect_free_locals_block(block: &HirBlock, bound: &mut Vec<HirLocalId>, out:
                 collect_free_locals_expr(value, bound, out);
             }
             HirStmtKind::Expr { expr, .. } => collect_free_locals_expr(expr, bound, out),
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(ref tail) = block.tail {
@@ -7562,7 +7562,7 @@ fn collect_mut_free_locals_block(
                 collect_mut_free_locals_expr(value, bound, out);
             }
             HirStmtKind::Expr { expr, .. } => collect_mut_free_locals_expr(expr, bound, out),
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(tail) = &block.tail {
@@ -7963,7 +7963,7 @@ fn block_uses_host_replay(block: &HirBlock) -> bool {
             expr_uses_host_replay(target) || expr_uses_host_replay(value)
         }
         HirStmtKind::Expr { expr, .. } => expr_uses_host_replay(expr),
-        HirStmtKind::Item => false,
+        HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => false,
     }) || block.tail.as_deref().is_some_and(expr_uses_host_replay)
 }
 

@@ -774,6 +774,13 @@ impl Formatter {
                 }
                 self.out.push('\n');
             }
+            StmtKind::WorkgroupVar { name, ty } => {
+                self.out.push_str("@workgroup_var var ");
+                self.out.push_str(&name.name);
+                self.out.push_str(": ");
+                self.fmt_type(ty);
+                self.out.push('\n');
+            }
             StmtKind::Item(item) => self.fmt_item(item),
             StmtKind::Empty => {}
         }

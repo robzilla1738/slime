@@ -676,6 +676,13 @@ pub enum StmtKind {
         /// Whether an explicit `;` terminated the statement.
         has_semi: bool,
     },
+    /// Compute workgroup shared memory declaration (`@workgroup_var var name: [T; N]`).
+    WorkgroupVar {
+        /// Variable identifier.
+        name: Ident,
+        /// Declared fixed-size or legal GPU type.
+        ty: TypeExpr,
+    },
     /// Nested item declaration inside a block.
     Item(Box<Item>),
     /// Standalone `;`.

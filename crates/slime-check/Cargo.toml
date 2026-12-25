@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 slime-diagnostics = { path = "../slime-diagnostics" }
+slime-gpu = { path = "../slime-gpu" }
 slime-hir = { path = "../slime-hir" }
 slime-syntax = { path = "../slime-syntax" }
 

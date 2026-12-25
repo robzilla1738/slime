@@ -2018,30 +2018,6 @@ fn is_self_zeroing_xmm(mnem: &str, insn: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{detect_x86_simd, ir_trap_code};
-
-    #[test]
-    fn trap_label_and_x86_zeroing_idioms_are_accurate() {
-        assert_eq!(
-            ir_trap_code("call void @__slime_chk_slice_24_4(ptr %p, i64 %n)"),
-            "SliceBoundsOrAlignment"
-        );
-        assert_eq!(detect_x86_simd("  10:\txorps %xmm0, %xmm0"), None);
-        assert_eq!(detect_x86_simd("  11:\tpxor xmm1, xmm1"), None);
-        assert_eq!(detect_x86_simd("  12:\tvxorps xmm2, xmm2, xmm2"), None);
-        assert_eq!(
-            detect_x86_simd("  13:\txorps %xmm0, %xmm1"),
-            Some((128, "SSE2 (128-bit)"))
-        );
-        assert_eq!(
-            detect_x86_simd("  14:\taddps xmm0, xmm1"),
-            Some((128, "SSE2 (128-bit)"))
-        );
-    }
-}
-
 fn collect_remarks(stderr: &str, func_name: &str, export_symbol: Option<&str>) -> Vec<String> {
     stderr
         .lines()
@@ -2355,5 +2331,29 @@ impl CodegenExplainReport {
             let _ = writeln!(out, "    bb{} [{range}] ({} insts)", b.id, b.instruction_count);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_x86_simd, ir_trap_code};
+
+    #[test]
+    fn trap_label_and_x86_zeroing_idioms_are_accurate() {
+        assert_eq!(
+            ir_trap_code("call void @__slime_chk_slice_24_4(ptr %p, i64 %n)"),
+            "SliceBoundsOrAlignment"
+        );
+        assert_eq!(detect_x86_simd("  10:\txorps %xmm0, %xmm0"), None);
+        assert_eq!(detect_x86_simd("  11:\tpxor xmm1, xmm1"), None);
+        assert_eq!(detect_x86_simd("  12:\tvxorps xmm2, xmm2, xmm2"), None);
+        assert_eq!(
+            detect_x86_simd("  13:\txorps %xmm0, %xmm1"),
+            Some((128, "SSE2 (128-bit)"))
+        );
+        assert_eq!(
+            detect_x86_simd("  14:\taddps xmm0, xmm1"),
+            Some((128, "SSE2 (128-bit)"))
+        );
     }
 }

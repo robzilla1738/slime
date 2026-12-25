@@ -1242,6 +1242,11 @@ impl<'a> IndexBuilder<'a> {
                 self.visit_expr(value);
             }
             HirStmtKind::Expr { expr, .. } => self.visit_expr(expr),
+            HirStmtKind::WorkgroupVar { local, name, ty } => {
+                self.visit_type(ty);
+                let pty = format_hir_type(self.hir, ty);
+                self.push_local(*local, name, pty, stmt.span);
+            }
             HirStmtKind::Item => {}
         }
     }

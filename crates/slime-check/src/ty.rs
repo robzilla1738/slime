@@ -316,6 +316,8 @@ impl Ty {
             BuiltinSym::Vec => Self::VecList(Box::new(arg0(Self::Error))),
             BuiltinSym::Table => Self::Table(Box::new(arg0(Self::Error))),
             BuiltinSym::Columns => Self::Columns(Box::new(arg0(Self::Error))),
+            BuiltinSym::GpuBuf => Self::Slice(Box::new(arg0(Self::Error))),
+            BuiltinSym::GpuColumns => Self::Columns(Box::new(arg0(Self::Error))),
             BuiltinSym::Id => Self::Id(Box::new(arg0(Self::Error))),
             BuiltinSym::Map => Self::Map(Box::new(arg0(Self::Error)), Box::new(arg1(Self::Error))),
             BuiltinSym::Set => Self::Set(Box::new(arg0(Self::Error))),

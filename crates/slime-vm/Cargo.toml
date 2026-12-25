@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Deterministic MIR Reference Oracle interpreter for Slime"
 
 [dependencies]
+slime-gpu = { path = "../slime-gpu" }
 slime-mir = { path = "../slime-mir" }
 
 [lints]

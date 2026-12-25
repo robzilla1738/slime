@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use slime_check::{CheckResult, FloatTy, IntTy, Ty, VecElem};
 use slime_diagnostics::{Diagnostic, Span};
 use slime_gpu::{
-    GpuAddressSpace, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId,
+    GpuAddressSpace, GpuBarrier, GpuBinaryOp, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuGlobalId,
     GpuGlobalVar, GpuIoBinding, GpuLiteral, GpuMathFn, GpuModule, GpuParam, GpuPlace, GpuPlaceProj,
     GpuPlaceRoot, GpuReturn, GpuScalar, GpuSoaVertexColumn, GpuStage, GpuStmt, GpuStructDef,
     GpuStructField, GpuStructId, GpuTextureKind, GpuSampleMode, GpuType, GpuUnaryOp, GpuVecSize,
@@ -112,6 +112,21 @@ pub fn lower_to_gpu(
     if !lower.diagnostics.is_empty() {
         return Err(lower.diagnostics);
     }
+    if let Err(err) = slime_gpu::validate_barrier_uniformity(&lower.module) {
+        let code = err.code().unwrap_or("E_GPU_DIVERGENT_BARRIER");
+        let span = hir
+            .fns
+            .values()
+            .find(|f| err.context.as_deref() == Some(f.name.as_str()))
+            .map(|f| f.span)
+            .unwrap_or(Span::DUMMY);
+        lower.diagnostics.push(
+            Diagnostic::error(err.message)
+                .with_code(code)
+                .with_primary(span, "barrier executed in non-uniform control flow"),
+        );
+        return Err(lower.diagnostics);
+    }
     Ok(lower.module)
 }
 
@@ -136,6 +151,8 @@ struct FnCtx {
     /// Tracks which fields of vertex input struct params were actually read (for SoA column pruning).
     vert_param_struct: HashMap<LocalId, (String, DefId)>,
     used_vert_fields: HashSet<(String, String)>,
+    /// Compute `@workgroup_var` locals mapped to module-level `GpuAddressSpace::WorkGroup` globals.
+    workgroup_vars: HashMap<LocalId, GpuGlobalId>,
 }
 
 impl FnCtx {
@@ -147,6 +164,7 @@ impl FnCtx {
             next_local: 0,
             vert_param_struct: HashMap::new(),
             used_vert_fields: HashSet::new(),
+            workgroup_vars: HashMap::new(),
         }
     }
 
@@ -578,6 +596,12 @@ impl<'a> GpuLowerer<'a> {
                     self.unsupported(target.span, "invalid shader assignment target");
                 }
             }
+            HirStmtKind::WorkgroupVar { local, name, ty } => {
+                if let Some(gpu_ty) = self.lower_hir_type(ty, stmt.span) {
+                    let gid = self.module.add_workgroup_var(name.clone(), gpu_ty);
+                    ctx.workgroup_vars.insert(*local, gid);
+                }
+            }
             HirStmtKind::Expr { expr, .. } => self.lower_effect(expr, ctx, out),
             HirStmtKind::Item => self.unsupported(stmt.span, "local items in shaders"),
         }
@@ -595,6 +619,29 @@ impl<'a> GpuLowerer<'a> {
     }
 
     fn lower_effect(&mut self, expr: &HirExpr, ctx: &mut FnCtx, out: &mut Vec<GpuStmt>) {
+        if let HirExprKind::MethodCall {
+            base,
+            method,
+            args,
+            ..
+        } = &expr.kind
+        {
+            if args.is_empty()
+                && matches!(&base.kind, HirExprKind::Path { segments, .. } if segments.len() == 1 && segments[0] == "Gpu")
+            {
+                match method.as_str() {
+                    "workgroup_barrier" => {
+                        out.push(GpuStmt::barrier(GpuBarrier::WorkGroup));
+                        return;
+                    }
+                    "storage_barrier" => {
+                        out.push(GpuStmt::barrier(GpuBarrier::Storage));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if matches!(expr.kind, HirExprKind::For { .. }) {
             self.lower_range_loop(expr, ctx, out);
         } else if let HirExprKind::Loop(body) = &expr.kind {
@@ -675,6 +722,12 @@ impl<'a> GpuLowerer<'a> {
                     if ctx.mutable_params.contains(lid) {
                         return Some(GpuPlace {
                             root: GpuPlaceRoot::Param(ctx.param_index[lid]),
+                            projections: projs,
+                        });
+                    }
+                    if let Some(&gid) = ctx.workgroup_vars.get(lid) {
+                        return Some(GpuPlace {
+                            root: GpuPlaceRoot::Global(gid),
                             projections: projs,
                         });
                     }
@@ -760,7 +813,9 @@ impl<'a> GpuLowerer<'a> {
                 res: Resolution::Local(lid),
                 ..
             } => {
-                if let Some(&gid) = self.global_by_param.get(lid) {
+                if let Some(&gid) = ctx.workgroup_vars.get(lid) {
+                    GpuExpr::Global(gid)
+                } else if let Some(&gid) = self.global_by_param.get(lid) {
                     GpuExpr::Global(gid)
                 } else if let Some(&lidx) = ctx.local_index.get(lid) {
                     GpuExpr::Local(lidx)
@@ -1047,7 +1102,7 @@ impl<'a> GpuLowerer<'a> {
 
     fn lower_hir_type(&mut self, hty: &HirType, span: Span) -> Option<GpuType> {
         match &hty.kind {
-            HirTypeKind::Named { res, name, .. } => match res {
+            HirTypeKind::Named { res, name, args, .. } => match res {
                 Resolution::Builtin(b) => Some(match b {
                     BuiltinSym::Bool => GpuType::bool(),
                     BuiltinSym::I32 => GpuType::i32(),
@@ -1065,6 +1120,11 @@ impl<'a> GpuLowerer<'a> {
                     BuiltinSym::Mat2 => GpuType::mat2(),
                     BuiltinSym::Mat3 => GpuType::mat3(),
                     BuiltinSym::Mat4 => GpuType::mat4(),
+                    BuiltinSym::GpuBuf | BuiltinSym::GpuColumns => {
+                        let elem = args.first()?;
+                        let et = self.lower_hir_type(elem, elem.span)?;
+                        return Some(GpuType::runtime_array(et));
+                    }
                     BuiltinSym::GpuResource(kind) => match kind {
                         GpuResource::Texture2d => GpuType::Texture(GpuTextureKind::Float2d),
                         GpuResource::TextureCube => GpuType::Texture(GpuTextureKind::FloatCube),
@@ -1123,7 +1183,9 @@ impl<'a> GpuLowerer<'a> {
             Ty::Array(elem, Some(slime_check::ConstLen::Value(len))) => {
                 Some(GpuType::array(self.lower_checked_ty(elem)?, *len as u32))
             }
-            Ty::Slice(elem) => Some(GpuType::runtime_array(self.lower_checked_ty(elem)?)),
+            Ty::Slice(elem) | Ty::Columns(elem) => {
+                Some(GpuType::runtime_array(self.lower_checked_ty(elem)?))
+            }
             Ty::Named(def_id, _) => self.ensure_struct(*def_id).map(GpuType::Struct),
             _ => None,
         }

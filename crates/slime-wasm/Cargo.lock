@@ -189,6 +189,7 @@ name = "slime-check"
 version = "0.3.0-dev.2"
 dependencies = [
  "slime-diagnostics",
+ "slime-gpu",
  "slime-hir",
  "slime-syntax",
 ]
@@ -253,6 +254,7 @@ dependencies = [
 name = "slime-vm"
 version = "0.3.0-dev.2"
 dependencies = [
+ "slime-gpu",
  "slime-mir",
 ]
 

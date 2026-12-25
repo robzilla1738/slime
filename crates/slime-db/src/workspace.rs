@@ -1535,6 +1535,11 @@ fn collect_single_item_dep_projections(
                     walk_expr(target, ctx, used, locals);
                     walk_expr(value, ctx, used, locals);
                 }
+                StmtKind::WorkgroupVar { name, ty } => {
+                    if let Some(t) = base_type_name(ty) {
+                        locals.insert(name.name.clone(), t.to_owned());
+                    }
+                }
                 StmtKind::Expr { expr, .. } => {
                     walk_expr(expr, ctx, used, locals);
                 }

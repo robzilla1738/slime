@@ -1724,6 +1724,9 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             match self.cur_kind() {
                 TokenKind::Let => stmts.push(self.parse_let_stmt()),
+                TokenKind::At if self.at_workgroup_var_stmt() => {
+                    stmts.push(self.parse_workgroup_var_stmt());
+                }
                 _ if self.is_item_start() => {
                     let item = self.parse_item();
                     let span = item.span;
@@ -1789,6 +1792,38 @@ impl<'a> Parser<'a> {
         Block {
             stmts,
             tail,
+            span: start.merge(end),
+        }
+    }
+
+    fn at_workgroup_var_stmt(&self) -> bool {
+        matches!(self.cur_kind(), TokenKind::At)
+            && matches!(
+                self.peek_at(1).map(|t| &t.kind),
+                Some(TokenKind::Ident(s)) if s == "workgroup_var"
+            )
+    }
+
+    fn parse_workgroup_var_stmt(&mut self) -> Stmt {
+        let start = self.cur_span();
+        let _ = self.bump(); // `@`
+        let _ = self.bump(); // `workgroup_var`
+        match self.cur_kind() {
+            TokenKind::Ident(s) if s == "var" => {
+                let _ = self.bump();
+            }
+            _ => {
+                self.error_expected("`var` after `@workgroup_var`");
+            }
+        }
+        let name = self
+            .expect_ident("workgroup variable name")
+            .unwrap_or_else(|| Ident::new("_", self.cur_span()));
+        let _ = self.expect(&TokenKind::Colon, "`:` after workgroup variable name");
+        let ty = self.parse_type();
+        let end = self.eat(&TokenKind::Semi).map_or(ty.span, |t| t.span);
+        Stmt {
+            kind: StmtKind::WorkgroupVar { name, ty },
             span: start.merge(end),
         }
     }

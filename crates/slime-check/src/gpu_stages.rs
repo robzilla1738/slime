@@ -161,7 +161,7 @@ impl Scan<'_> {
                     self.expr(value);
                 }
                 HirStmtKind::Expr { expr, .. } => self.expr(expr),
-                HirStmtKind::Item => {}
+                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
         if let Some(tail) = &block.tail {

@@ -41,6 +41,10 @@ impl GpuResource {
 pub enum BuiltinSym {
     /// A GPU-only parameter type.
     GpuResource(GpuResource),
+    /// `gpu_buf<T>` shader storage buffer binding handle.
+    GpuBuf,
+    /// `gpu_columns<T>` SoA GPU column storage binding handle.
+    GpuColumns,
     /// Horizontal fragment derivative.
     Dpdx,
     /// Vertical fragment derivative.
@@ -283,6 +287,8 @@ impl BuiltinSym {
             "Vec" => Self::Vec,
             "table" => Self::Table,
             "columns" => Self::Columns,
+            "gpu_buf" => Self::GpuBuf,
+            "gpu_columns" => Self::GpuColumns,
             "Id" => Self::Id,
             "Map" => Self::Map,
             "Set" => Self::Set,
@@ -940,6 +946,15 @@ pub enum HirStmtKind {
         expr: HirExpr,
         /// Whether terminated by `;`.
         has_semi: bool,
+    },
+    /// Compute workgroup shared memory declaration (`@workgroup_var var name: [T; N]`).
+    WorkgroupVar {
+        /// Local binding ID.
+        local: LocalId,
+        /// Variable name.
+        name: String,
+        /// Declared type.
+        ty: HirType,
     },
     /// Nested item ignored/lowered separately.
     Item,

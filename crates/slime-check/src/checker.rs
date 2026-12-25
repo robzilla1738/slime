@@ -127,6 +127,8 @@ pub struct CheckResult {
     pub call_type_args: HashMap<HirId, Vec<Ty>>,
     /// Diagnostics produced by type, capability, exclusivity, `@copy`/`@world`, and refinement checks.
     pub diagnostics: DiagnosticBag,
+    /// Computed GPU dispatch barrier plans and dirty-column masks.
+    pub gpu_dispatches: Vec<crate::gpu_exclusivity::GpuDispatchSchedule>,
 }
 
 /// Runs all static semantic checks on a lowered [`HirModule`].
@@ -774,6 +776,8 @@ struct Checker<'a> {
     active_caps: HashSet<String>,
     /// Whether inside a `@step` function (forbids presentation/IO capabilities).
     in_step: bool,
+    /// Active `@gpu(...)` stage when checking a shader entry point.
+    current_gpu_stage: Option<slime_hir::GpuStage>,
     /// Active mutable loop iterations (Law of Exclusivity §2.4).
     active_mut_iters: Vec<ActiveMutIter>,
     /// Straight-line moved non-Copy locals.
@@ -815,6 +819,7 @@ impl<'a> Checker<'a> {
             in_test: false,
             active_caps: HashSet::new(),
             in_step: false,
+            current_gpu_stage: None,
             active_mut_iters: Vec::new(),
             moved_locals: HashMap::new(),
             borrowed_views: HashMap::new(),
@@ -845,12 +850,19 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+        let gpu_dispatches = crate::gpu_exclusivity::check_gpu_dispatches(
+            self.hir,
+            &self.local_types,
+            &self.tctx,
+            &mut self.diagnostics,
+        );
         CheckResult {
             pointer_width,
             expr_types: self.expr_types,
             call_type_args: self.call_type_args,
             diagnostics: self.diagnostics,
             shader_only: self.shader_only,
+            gpu_dispatches,
         }
     }
 
@@ -1532,6 +1544,7 @@ impl<'a> Checker<'a> {
         }
         self.in_test = false;
         self.in_step = f.attrs.is_step;
+        self.current_gpu_stage = f.attrs.gpu_stage;
         self.active_caps = f.needs.iter().cloned().collect();
         self.active_mut_iters.clear();
         self.moved_locals.clear();
@@ -1626,6 +1639,7 @@ impl<'a> Checker<'a> {
         self.current_fn_params.clear();
         self.active_type_param_bounds.clear();
         self.in_step = false;
+        self.current_gpu_stage = None;
         self.active_caps.clear();
         self.active_mut_iters.clear();
         self.moved_locals.clear();
@@ -1768,6 +1782,27 @@ impl<'a> Checker<'a> {
             }
             HirStmtKind::Expr { expr, .. } => {
                 let _ = self.check_expr(expr, None);
+            }
+            HirStmtKind::WorkgroupVar { local, name: _, ty } => {
+                if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
+                    self.diagnostics.push(
+                        Diagnostic::error("`@workgroup_var` is only legal inside `@gpu(compute)` functions")
+                            .with_code("E0331")
+                            .with_primary(stmt.span, "expected `@gpu(compute)` entry point"),
+                    );
+                }
+                let lowered = self.lower_hir_type(ty);
+                if matches!(
+                    self.tctx.resolve(&lowered),
+                    Ty::Slice(_) | Ty::Table(_) | Ty::Columns(_) | Ty::GpuResource(_)
+                ) {
+                    self.diagnostics.push(
+                        Diagnostic::error("`@workgroup_var` requires a fixed-size or scalar/vector/struct type")
+                            .with_code("E0331")
+                            .with_primary(ty.span, "unsized or host type is not allowed in workgroup memory"),
+                    );
+                }
+                self.local_types.insert(*local, lowered);
             }
             HirStmtKind::Item => {}
         }
@@ -3341,6 +3376,25 @@ impl<'a> Checker<'a> {
 
         // Capability calls: `Clock.delta_secs()`, `Input.held(.Space)`, `Gpu.draw_instanced(...)`, `Gpu.Null`, etc.
         if let Ty::Capability(cap_name) = &resolved {
+            if cap_name == "Gpu" && matches!(method, "workgroup_barrier" | "storage_barrier") {
+                if self.current_gpu_stage != Some(slime_hir::GpuStage::Compute) {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "`Gpu.{method}()` is only legal inside `@gpu(compute)` functions"
+                        ))
+                        .with_code("E0331")
+                        .with_primary(call_span, "barrier outside compute shader"),
+                    );
+                }
+                if !args.is_empty() {
+                    self.diagnostics.push(
+                        Diagnostic::error(format!("`Gpu.{method}()` takes no arguments"))
+                            .with_code("E0309")
+                            .with_primary(call_span, "expected 0 arguments"),
+                    );
+                }
+                return Ty::Unit;
+            }
             self.require_capabilities(std::slice::from_ref(cap_name), call_span);
             for a in args {
                 let _ = self.check_expr(&a.value, None);
@@ -5920,7 +5974,7 @@ fn collect_default_omitted_edges(
                 HirStmtKind::Expr { expr, .. } => {
                     collect_default_omitted_edges(hir, local_types, expr, out);
                 }
-                HirStmtKind::Item => {}
+                HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
             }
         }
         if let Some(t) = &block.tail {
@@ -6086,7 +6140,7 @@ fn collect_block_free_locals(
                 collect_expr_free_locals(value, &local_bound, out);
             }
             HirStmtKind::Expr { expr, .. } => collect_expr_free_locals(expr, &local_bound, out),
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(ref t) = block.tail {
@@ -6271,7 +6325,7 @@ fn collect_block_mut_free_locals(
                 collect_expr_mut_free_locals(value, &b, out);
             }
             HirStmtKind::Expr { expr, .. } => collect_expr_mut_free_locals(expr, &b, out),
-            HirStmtKind::Item => {}
+            HirStmtKind::WorkgroupVar { .. } | HirStmtKind::Item => {}
         }
     }
     if let Some(tail) = &block.tail {
