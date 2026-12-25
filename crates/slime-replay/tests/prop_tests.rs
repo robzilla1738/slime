@@ -147,6 +147,12 @@ fn shrink_minimizes_ints_floats_vecs_strings_structs_and_enums_under_50ms() {
     });
     assert_eq!(r_min.minimized, PropValue::I64(-101));
 
+    // Non-monotonic modular predicate (`x % 9 in 3..7`) shrinks directly to 3.
+    let r_mod = shrink_value(&PropValue::Usize(2_681_551_787_055_981_711), cfg, |v| {
+        matches!(v, PropValue::Usize(x) if (3..7).contains(&(*x % 9)))
+    });
+    assert_eq!(r_mod.minimized, PropValue::Usize(3));
+
     // 2. Float shrinks toward 0.0 / integer.
     let r_f64 = shrink_value(&PropValue::F64(-1234.75), cfg, |v| {
         matches!(v, PropValue::F64(x) if x.abs() >= 10.0)

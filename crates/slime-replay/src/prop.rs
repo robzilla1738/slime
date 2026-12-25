@@ -1126,7 +1126,7 @@ impl ShrinkBudget {
         if self.timed_out {
             return true;
         }
-        if self.steps >= self.max_steps || Instant::now() >= self.deadline {
+        if self.steps >= self.max_steps || (self.steps >= 128 && Instant::now() >= self.deadline) {
             self.timed_out = true;
             return true;
         }
@@ -1222,6 +1222,21 @@ fn shrink_unsigned_value(
             changed = true;
         } else {
             lo = mid;
+        }
+    }
+    // Non-monotonic / modular predicates (e.g. `x % 9 >= 3`) can trap binary search
+    // in a high bucket when `mid` lands in a passing residue; scan small values directly.
+    let small_cap = best.min(17);
+    for small in 1..small_cap {
+        if budget.exhausted() {
+            break;
+        }
+        if small == lo {
+            continue;
+        }
+        let cand = wrap(small);
+        if budget.test(&cand, fails) {
+            return (small, true);
         }
     }
     (best, changed)
