@@ -25,7 +25,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Install LLVM, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
         run: |
           sudo apt-get update
@@ -53,7 +53,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Install LLVM
         run: |
           brew install llvm
@@ -79,9 +79,6 @@ jobs:
     name: Windows x86-64 MSVC (COFF cartridge check)
     runs-on: windows-latest
     continue-on-error: true
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -89,28 +86,33 @@ jobs:
           components: clippy
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install LLVM
         run: |
           choco install -y llvm
-          echo "/c/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
       - name: Verify COFF ledger and emitter tests
         run: cargo test -p slime-interop --test coff_and_macho_ledger
       - name: Build slime-cli
         run: cargo build -p slime-cli --bin slime
       - name: Build and verify windows-x86_64-msvc cartridge
         run: |
-          set -euo pipefail
-          rm -rf target/msvc-src target/msvc-cartridge
-          cp -R examples/cartridge_demo target/msvc-src
-          ./target/debug/slime.exe build target/msvc-src --lib --target windows-x86_64-msvc --release --out target/msvc-cartridge
-          test -f target/msvc-cartridge/cartridge_demo.obj
-          test -f target/msvc-cartridge/cartridge_demo.lib
-          test -f target/msvc-cartridge/cartridge_demo.h
-          test -f target/msvc-cartridge/cartridge_demo.hlsl
-          for artifact in target/msvc-cartridge/cartridge_demo.obj target/msvc-cartridge/cartridge_demo.lib; do
-            ./target/debug/slime.exe size "$artifact" --why --json | node -e '
+          $ErrorActionPreference = "Stop"
+          if (Test-Path target/msvc-src) { Remove-Item -Recurse -Force target/msvc-src }
+          if (Test-Path target/msvc-cartridge) { Remove-Item -Recurse -Force target/msvc-cartridge }
+          Copy-Item -Recurse examples/cartridge_demo target/msvc-src
+          .\target\debug\slime.exe build target/msvc-src --lib --target windows-x86_64-msvc --release --out target/msvc-cartridge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in @("cartridge_demo.obj", "cartridge_demo.lib", "cartridge_demo.h", "cartridge_demo.hlsl")) {
+            if (-not (Test-Path "target/msvc-cartridge/$f")) {
+              throw "Missing output artifact: $f"
+            }
+          }
+          foreach ($artifact in @("target/msvc-cartridge/cartridge_demo.obj", "target/msvc-cartridge/cartridge_demo.lib")) {
+            $json = .\target\debug\slime.exe size $artifact --why --json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $json | node -e '
               const fs = require("node:fs");
               const report = JSON.parse(fs.readFileSync(0, "utf8"));
               if (report.unassigned_bytes !== 0) {
@@ -118,8 +120,9 @@ jobs:
                 process.exit(1);
               }
             '
-          done
-          cat > target/msvc-cartridge/abi_probe.c << 'EOF'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          @'
           #include "cartridge_demo.h"
           uint32_t probe_fnv(const uint8_t *p, size_t n) {
               SlimeSlice_U8 s = { p, n };
@@ -128,8 +131,10 @@ jobs:
           SlimeResult_Body2D_CartridgeError probe_val(SlimeVec2 a, SlimeVec2 b, float m, float r) {
               return validate_body(a, b, m, r);
           }
-          EOF
-          clang -target x86_64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra -Werror -pedantic-errors \
+          '@ | Set-Content -Path target/msvc-cartridge/abi_probe.c -Encoding utf8
+          clang -target x86_64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra -Werror -pedantic-errors `
             -Itarget/msvc-cartridge -c target/msvc-cartridge/abi_probe.c -o target/msvc-cartridge/probe_clang.obj
-          MSYS_NO_PATHCONV=1 cl.exe /nologo /std:c11 /W4 /WX /Itarget/msvc-cartridge /c \
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /std:c11 /W4 /WX /Itarget/msvc-cartridge /c `
             target/msvc-cartridge/abi_probe.c /Fotarget/msvc-cartridge/probe_msvc.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

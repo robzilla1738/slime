@@ -6912,7 +6912,7 @@ fn ty_may_contain_fn(ty: &Ty) -> bool {
 fn is_swizzle_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 4
-        && (s.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'w'))
+        && (s.chars().all(|c| matches!(c, 'w'..='z'))
             || s.chars().all(|c| matches!(c, 'r' | 'g' | 'b' | 'a')))
 }
 
