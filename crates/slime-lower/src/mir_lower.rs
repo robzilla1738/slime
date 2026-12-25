@@ -762,6 +762,9 @@ impl<'a> MirLowerCtx<'a> {
     }
 
     fn lower_all_bodies(&mut self, reuse: Option<&MirReuse<'_>>, reused: &mut Vec<FuncId>) {
+        // Keep this reference independent of the mutable lowering context so
+        // full rebuilds can read HIR bodies without cloning every function.
+        let hir = self.hir;
         let registered_count = self.module.functions.len();
         let entries: Vec<(DefId, FuncId)> = {
             let mut v: Vec<_> = self.func_map.iter().map(|(&d, &f)| (d, f)).collect();
@@ -769,7 +772,7 @@ impl<'a> MirLowerCtx<'a> {
             v
         };
         for (did, fid) in entries {
-            let hfn = &self.hir.fns[&did];
+            let hfn = &hir.fns[&did];
             if let Some(old) = reuse.filter(|old| old.definitions.contains(&did)) {
                 let previous = old.previous_hir.fns.get(&did);
                 let previous_fn = old.previous.functions.get(fid.index());
@@ -801,11 +804,8 @@ impl<'a> MirLowerCtx<'a> {
                     }
                 }
             }
-            if hfn.body.is_some() {
-                // Reused bodies need only their spans and source text. Clone
-                // the HIR body only when lowering must mutate this context.
-                let hfn = hfn.clone();
-                self.lower_fn_body(&hfn, fid, hfn.body.as_ref().expect("function body"));
+            if let Some(body) = &hfn.body {
+                self.lower_fn_body(hfn, fid, body);
             }
         }
     }

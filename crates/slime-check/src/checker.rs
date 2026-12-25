@@ -871,6 +871,9 @@ impl<'a> Checker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_all_items(&mut self, reused: &HashSet<DefId>) {
+        // Keep HIR access independent of mutable checker state. A full
+        // recheck must inspect every body, but need not clone their syntax.
+        let hir = self.hir;
         self.shader_only = gpu_resources::validate(self.hir, &mut self.diagnostics);
         let consts: Vec<_> = self.hir.consts.values().cloned().collect();
         for c in &consts {
@@ -889,8 +892,8 @@ impl<'a> Checker<'a> {
             if reused.contains(&def_id) {
                 continue;
             }
-            if let Some(f) = self.hir.fns.get(&def_id).cloned() {
-                self.check_fn(&f);
+            if let Some(f) = hir.fns.get(&def_id) {
+                self.check_fn(f);
             }
         }
 
