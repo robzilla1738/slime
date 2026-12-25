@@ -36,6 +36,17 @@ fn matrix_covers_semantic_domains() {
             "{category}"
         );
     }
+    for required in [
+        "32 CastKinds",
+        "F32ToBits",
+        "log2",
+        "StaticBytes",
+        "Subslice",
+        "BufferView",
+        "callbacks",
+    ] {
+        assert!(markdown.contains(required), "missing {required} in matrix");
+    }
 }
 
 #[test]
