@@ -383,11 +383,7 @@ fn validate_alpn_token(proto: &str) -> Result<(), TlsError> {
 }
 
 fn validate_http_field(value: &str, name: &'static str) -> Result<(), TlsError> {
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (name != "host" && b == b' '))
-    {
+    if value.is_empty() || value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(TlsError::InvalidHttpField(name));
     }
     Ok(())

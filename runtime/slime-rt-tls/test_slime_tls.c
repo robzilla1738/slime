@@ -5,9 +5,11 @@
 #include <string.h>
 
 int main(void) {
-    /* Reject legacy TLS < 1.2 */
+    /* Reject legacy TLS < 1.2 and unknown future version > 1.3 */
     slime_tls_config_t bad_cfg = { "example.com", "h2", true, 0x0301U };
     assert(slime_tls_session_create(&bad_cfg) == NULL);
+    slime_tls_config_t high_cfg = { "example.com", "h2", true, 0x0305U };
+    assert(slime_tls_session_create(&high_cfg) == NULL);
 
     slime_tls_config_t cli_cfg = { "localhost", "h2", true, 0x0304U };
     slime_tls_config_t srv_cfg = { "localhost", "h2", false, 0x0304U };

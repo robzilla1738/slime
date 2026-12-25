@@ -6,7 +6,7 @@ use slime_app::{
 };
 use slime_debug::checkpoint::{CapEvent, SessionMeta, SessionTrace, TraceOp};
 use slime_diagnostics::FileId;
-use slime_syntax::ast::{ItemKind, StructBody, TypeExpr, TypeKind};
+use slime_syntax::ast::{GenericArg, ItemKind, StructBody, TypeExpr, TypeKind};
 use slime_syntax::parse;
 
 /// Computes a deterministic 64-bit FNV-1a hash of source/shader bytes.
@@ -56,14 +56,33 @@ pub(crate) fn extract_state_schema(source: &str, generation: u64) -> Result<Stat
 
 fn map_field_type(ty: &TypeExpr) -> (FieldType, StateValue) {
     match &ty.kind {
-        TypeKind::Path(p) => match p.segments.last().map(|s| s.ident.name.as_str()).unwrap_or("") {
-            "bool" => (FieldType::Bool, StateValue::Bool(false)),
-            "f32" | "f64" => (FieldType::F64, StateValue::F64(0.0)),
-            "Vec" | "bytes" | "String" | "str" => {
-                (FieldType::Bytes, StateValue::Bytes(std::sync::Arc::new(Vec::new())))
+        TypeKind::Path(p) => {
+            let Some(last) = p.segments.last() else {
+                return (FieldType::I64, StateValue::I64(0));
+            };
+            match last.ident.name.as_str() {
+                "bool" => (FieldType::Bool, StateValue::Bool(false)),
+                "f32" | "f64" => (FieldType::F64, StateValue::F64(0.0)),
+                "Vec" => {
+                    let elem = last.generics.first().and_then(|g| match g {
+                        GenericArg::Type(t) => match &t.kind {
+                            TypeKind::Path(ep) => ep.segments.last().map(|s| s.ident.name.as_str()),
+                            _ => None,
+                        },
+                        GenericArg::Const(_) => None,
+                    });
+                    if matches!(elem, Some("f32" | "f64")) {
+                        (FieldType::VecF32, StateValue::VecF32(std::sync::Arc::new(Vec::new())))
+                    } else {
+                        (FieldType::Bytes, StateValue::Bytes(std::sync::Arc::new(Vec::new())))
+                    }
+                }
+                "bytes" | "String" | "str" => {
+                    (FieldType::Bytes, StateValue::Bytes(std::sync::Arc::new(Vec::new())))
+                }
+                _ => (FieldType::I64, StateValue::I64(0)),
             }
-            _ => (FieldType::I64, StateValue::I64(0)),
-        },
+        }
         TypeKind::Slice(_) | TypeKind::Array { .. } => {
             (FieldType::VecF32, StateValue::VecF32(std::sync::Arc::new(Vec::new())))
         }
@@ -234,7 +253,13 @@ mod tests {
             other => panic!("expected rollback, got {other:?}"),
         }
         assert_eq!(host.coordinator.schema.generation, gen_before);
-        assert_eq!(host.debug_trace.ops.len(), 51);
+        // Changing Vec element type (`Vec<u8> -> Vec<f32>`) must also roll back.
+        let bad_vec = "struct AppState { tick: i64, world: Vec<f32> }\n";
+        match host.apply_source_reload(bad_vec, 1) {
+            ReloadOutcome::RolledBack { kept_gen, .. } => assert_eq!(kept_gen, gen_before),
+            other => panic!("expected Vec element rollback, got {other:?}"),
+        }
+        assert_eq!(host.debug_trace.ops.len(), 52);
         assert!(!host.debug_trace.checkpoints.is_empty());
     }
 }

@@ -1,5 +1,8 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #endif
 
 #include "slime_tls.h"
@@ -49,8 +52,8 @@ slime_tls_session_t *slime_tls_session_create(const slime_tls_config_t *cfg) {
     if (!cfg) {
         return NULL;
     }
-    if (cfg->min_version != 0 && cfg->min_version < 0x0303U) {
-        /* Refuse legacy SSL/TLS < 1.2 unconditionally. */
+    if (cfg->min_version != 0 && cfg->min_version != 0x0303U && cfg->min_version != 0x0304U) {
+        /* Allow only TLS 1.2 (0x0303) or TLS 1.3 (0x0304). */
         return NULL;
     }
     slime_tls_session_t *s = (slime_tls_session_t *)calloc(1, sizeof(slime_tls_session_t));
@@ -487,16 +490,12 @@ static int run_openssl_loopback_case(
         exchange_http1,
         SLIME_TLS_ERR_IO
     };
-    pthread_t srv_thread;
-    if (pthread_create(&srv_thread, NULL, tls_server_thread, &srv_args) != 0) {
-        close(listen_fd);
-        return SLIME_TLS_ERR_IO;
-    }
-
     int rc = SLIME_TLS_ERR_IO;
     SSL_CTX *cli_ctx = SSL_CTX_new(TLS_client_method());
     SSL *ssl = NULL;
     int cli_fd = socket(AF_INET, SOCK_STREAM, 0);
+    bool thread_started = false;
+    pthread_t srv_thread;
     if (!cli_ctx || cli_fd < 0) {
         goto cleanup;
     }
@@ -518,9 +517,15 @@ static int run_openssl_loopback_case(
         SSL_CTX_set_verify(cli_ctx, SSL_VERIFY_NONE, NULL);
     }
 
+    /* Queue the TCP connection in the listen backlog before spawning srv_thread
+       so early client setup failures never deadlock pthread_join. */
     if (connect(cli_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         goto cleanup;
     }
+    if (pthread_create(&srv_thread, NULL, tls_server_thread, &srv_args) != 0) {
+        goto cleanup;
+    }
+    thread_started = true;
     ssl = SSL_new(cli_ctx);
     if (!ssl || SSL_set_fd(ssl, cli_fd) != 1) {
         goto cleanup;
@@ -599,7 +604,9 @@ cleanup:
     if (cli_ctx) {
         SSL_CTX_free(cli_ctx);
     }
-    (void)pthread_join(srv_thread, NULL);
+    if (thread_started) {
+        (void)pthread_join(srv_thread, NULL);
+    }
     close(listen_fd);
     return rc == SLIME_TLS_OK ? srv_args.result : rc;
 }

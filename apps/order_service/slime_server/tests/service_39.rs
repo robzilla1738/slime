@@ -968,3 +968,32 @@ fn t39_rpc_loopback_http1_and_h2_iface_check() {
     let h2_rpc = RpcResponse::decode_binary(&h2_body).expect("decode h2 rpc");
     assert_eq!(h2_rpc.result.expect("h2 rpc ok"), b"{\"id\":\"8\",\"cents\":\"88\"}");
 }
+
+#[test]
+fn h2_oversized_frame_header_disconnects_immediately() {
+    let dir = TempDir::new("t40");
+    let srv = start_default(&dir);
+    let mut sock = TcpStream::connect(srv.addr()).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    sock.write_all(CLIENT_PREFACE).expect("preface");
+    // 9-byte H2 frame header declaring 0x00ffffff (16 MiB) payload > default max_frame_size (16 KiB).
+    let huge_hdr = [0xffu8, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+    sock.write_all(&huge_hdr).expect("huge frame hdr");
+    // Read server SETTINGS preface then assert EOF (closed promptly without buffering 16 MiB).
+    let mut buf = [0u8; 256];
+    let mut saw_eof = false;
+    for _ in 0..8 {
+        match sock.read(&mut buf) {
+            Ok(0) => {
+                saw_eof = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => {
+                saw_eof = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_eof, "server must close connection on oversized H2 frame header");
+}

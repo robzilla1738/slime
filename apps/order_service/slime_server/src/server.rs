@@ -574,12 +574,16 @@ fn handle_h2(mut stream: TcpStream, mut buf: Vec<u8>, state: &SharedState) {
     }
 
     let mut pending: HashMap<u32, PendingH2Stream> = HashMap::new();
+    let max_h2_buf = conn.max_frame_size.saturating_add(9).saturating_add(4096);
     let mut tmp = [0u8; 4096];
 
     loop {
         while buf.len() >= 9 {
             let hdr_len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | (buf[2] as usize);
-            if hdr_len > conn.max_frame_size || buf.len() < 9 + hdr_len {
+            if hdr_len > conn.max_frame_size {
+                return;
+            }
+            if buf.len() < 9 + hdr_len {
                 break;
             }
             let Ok((frame, used)) = H2Frame::decode(&buf, conn.max_frame_size) else {
@@ -649,7 +653,12 @@ fn handle_h2(mut stream: TcpStream, mut buf: Vec<u8>, state: &SharedState) {
         }
         match stream.read(&mut tmp) {
             Ok(0) => return,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_h2_buf {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
             Err(_) => return,
         }
     }
@@ -764,7 +773,13 @@ fn handle_websocket(mut stream: TcpStream, mut buf: Vec<u8>, client_key: &str, s
         }
         match stream.read(&mut tmp) {
             Ok(0) => return,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => {
+                let max_ws_buf = state.cfg.max_body_bytes.saturating_add(14).max(65_536);
+                if buf.len().saturating_add(n) > max_ws_buf {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
             Err(_) => return,
         }
     }

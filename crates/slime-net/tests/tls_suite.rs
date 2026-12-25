@@ -231,6 +231,22 @@ fn https_over_records_round_trip_and_chunking() {
         encode_https_request("GET", "/", "evil\r\nHost: b", b""),
         Err(TlsError::InvalidHttpField("host"))
     ));
+    assert!(matches!(
+        encode_https_request("GET", "/", "bad host", b""),
+        Err(TlsError::InvalidHttpField("host"))
+    ));
+    assert!(matches!(
+        encode_https_request("G\tT", "/", "localhost", b""),
+        Err(TlsError::InvalidHttpField("method"))
+    ));
+    assert!(matches!(
+        encode_https_request("GET", "/a\x0bb", "localhost", b""),
+        Err(TlsError::InvalidHttpField("target"))
+    ));
+    assert!(matches!(
+        encode_https_request("GET", "/", "local\x7fhost", b""),
+        Err(TlsError::InvalidHttpField("host"))
+    ));
     let alert_wire = encode_tls_record(TlsContentType::Alert, &[2, 42]).expect("alert");
     assert!(matches!(
         decode_https_records(&alert_wire),
