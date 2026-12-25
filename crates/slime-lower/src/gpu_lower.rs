@@ -104,7 +104,7 @@ pub fn lower_to_gpu(
     fn_ids.sort();
     for fid in fn_ids {
         if let Some(f) = hir.fns.get(&fid).cloned() {
-            if f.attrs.gpu_stage.is_some() {
+            if f.attrs.gpu_stage.is_some() || f.attrs.is_cpu_gpu {
                 lower.lower_gpu_entry(&f);
             }
         }
@@ -232,7 +232,11 @@ impl<'a> GpuLowerer<'a> {
         for f in &sdef.fields {
             let ty = self.lower_hir_type(&f.ty, f.span)?;
             let binding = if let Some(loc) = f.attrs.location {
-                Some(GpuIoBinding::Location(loc))
+                Some(if f.attrs.is_flat_interpolate {
+                    GpuIoBinding::FlatLocation(loc)
+                } else {
+                    GpuIoBinding::Location(loc)
+                })
             } else {
                 f.attrs
                     .builtin
@@ -348,13 +352,12 @@ impl<'a> GpuLowerer<'a> {
     }
 
     fn lower_gpu_entry(&mut self, f: &HirFn) {
-        let Some(hir_stage) = f.attrs.gpu_stage else {
-            return;
-        };
-        let stage = match hir_stage {
-            HirGpuStage::Vertex => GpuStage::Vertex,
-            HirGpuStage::Fragment => GpuStage::Fragment,
-            HirGpuStage::Compute => GpuStage::Compute,
+        let stage = match f.attrs.gpu_stage {
+            Some(HirGpuStage::Vertex) => GpuStage::Vertex,
+            Some(HirGpuStage::Fragment) => GpuStage::Fragment,
+            Some(HirGpuStage::Compute) => GpuStage::Compute,
+            None if f.attrs.is_cpu_gpu => GpuStage::Compute,
+            None => return,
         };
         let mut ctx = FnCtx::new();
         let mut params = Vec::new();
@@ -472,7 +475,11 @@ impl<'a> GpuLowerer<'a> {
             }
 
             let binding = if let Some(loc) = p.attrs.location {
-                Some(GpuIoBinding::Location(loc))
+                Some(if p.attrs.is_flat_interpolate {
+                    GpuIoBinding::FlatLocation(loc)
+                } else {
+                    GpuIoBinding::Location(loc)
+                })
             } else if let Some(ref b) = p.attrs.builtin {
                 parse_gpu_builtin(b).map(GpuIoBinding::Builtin)
             } else if stage == GpuStage::Vertex {
@@ -496,7 +503,11 @@ impl<'a> GpuLowerer<'a> {
         let (ret_ty, ret_binding) = if let Some(ref r) = f.ret {
             let ty = self.lower_hir_type(r, r.span).unwrap_or(GpuType::Unit);
             let binding = if let Some(loc) = r.attrs.location {
-                Some(GpuIoBinding::Location(loc))
+                Some(if r.attrs.is_flat_interpolate {
+                    GpuIoBinding::FlatLocation(loc)
+                } else {
+                    GpuIoBinding::Location(loc)
+                })
             } else if let Some(ref b) = r.attrs.builtin {
                 parse_gpu_builtin(b).map(GpuIoBinding::Builtin)
             } else if stage == GpuStage::Fragment && !matches!(ty, GpuType::Struct(_) | GpuType::Unit) {

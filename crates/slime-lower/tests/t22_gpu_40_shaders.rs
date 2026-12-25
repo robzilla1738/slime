@@ -230,6 +230,48 @@ fn bad_bind(
     );
 }
 
+#[test]
+fn t22_cpu_gpu_dual_kernel_and_flat_interpolate() {
+    let dual_src = r#"
+@cpu_gpu
+fn scale_dual(
+    @builtin(global_invocation_id) gid: vec3u,
+    @storage(read) src: gpu_buf<f32>,
+    @storage(read_write) dst: gpu_buf<f32>,
+) {
+    let i = gid.x
+    dst[i] = src[i] * 2.5f32 + 1.0f32
+}
+"#;
+    let dual_bundle = compile_slime_shader("scale_dual", dual_src);
+    assert!(dual_bundle.shaders.wgsl.contains("@compute"));
+    assert!(dual_bundle.shaders.msl.contains("kernel void"));
+
+    let flat_src = r#"
+@copy
+struct FlatVarying {
+    @builtin(position) pos: vec4,
+    @interpolate(flat) @location(0) id: u32,
+}
+
+@gpu(vertex)
+fn vs(@location(0) p: vec2, @builtin(vertex_index) vid: u32) -> FlatVarying {
+    FlatVarying { pos: vec4(p.x, p.y, 0.0f32, 1.0f32), id: vid }
+}
+"#;
+    let flat_bundle = compile_slime_shader("flat_vs", flat_src);
+    assert!(
+        flat_bundle.shaders.wgsl.contains("@interpolate(flat)"),
+        "expected @interpolate(flat) in WGSL:\n{}",
+        flat_bundle.shaders.wgsl
+    );
+    assert!(
+        flat_bundle.shaders.msl.contains(", flat]]"),
+        "expected [[user(loc0), flat]] in MSL:\n{}",
+        flat_bundle.shaders.msl
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn t22_metal3_physical_gpu_readback_parity() {

@@ -20,6 +20,7 @@
 //! | 11 | `JitContext.edit_words` / `DispatchTable::{bind, edit_words}` | Raw pointer to immutable per-slot scalar literal words | `DispatchTable::edits` owns `Arc<Edit>` pinning `edit.words: Box<[u64]>` for the entire `CodeEpoch` lifetime; entries are never rebound after publication, and JIT code loads `edit_words[func_id]` only for functions compiled with `edit_words > 0`. | `CodeEpoch` (`Arc`) | Dropped with `DispatchTable` after last `Arc<CodeEpoch>` drains. | `live_inputs` |
 //! | 12 | `call_dispatch` shadow call-boundary registration | Passes `args.as_ptr()` and `ret_buf.as_mut_ptr()` as `usize` into `ShadowVerifier` | Registered only for the duration of `func(ctx_ptr, args_ptr, ret_ptr)` and popped before returning; no `&mut JitHostState` held across JIT entry. | `trampoline.rs` | Popped unconditionally on return from `func`. | `jit_verify` |
 //! | 13 | `read_trap_capture` / `JitContext.frame_stack_ptr` | Reads `host.frame_stack[0..depth]` via `slice::from_raw_parts` | `frame_stack_ptr` points to `host.frame_stack` with `frame_stack_len` initialized slots for the entire `with_scoped_host` call; no `&mut` borrow overlaps `read_trap_capture`. | `trampoline.rs` | `host.frame_stack` owned by `JitHostState`. | `trap_diagnostics` |
+//! | 14 | `DynamicLib` (`dlopen`/`dlsym`/`dlclose`) | Loads OS shared libraries and resolves raw C function pointers for Cranelift JIT `extern "c"` calls | Valid null-terminated library/symbol paths; handle stays alive as long as any resolved pointer is invoked; caller supplies matching C ABI signature. | `trampoline.rs` | `Drop` calls `dlclose(handle)`. | `tests/t13_dlopen_ffi.rs` |
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
@@ -782,6 +783,60 @@ pub(crate) fn write_raw_handle(ptr: *mut u8, h: slime_vm::HandleValue) -> bool {
 /// Simply forwards to [`with_bytes`] with strict non-null validation.
 pub(crate) fn read_arg_bytes<R>(ptr: *const u8, len: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     with_bytes(ptr, len, f)
+}
+
+/// Dynamically loaded shared library handle for live Cranelift JIT `extern "c"` FFI calls.
+#[cfg(unix)]
+pub struct DynamicLib {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn dlopen(filename: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+    fn dlsym(
+        handle: *mut std::ffi::c_void,
+        symbol: *const std::ffi::c_char,
+    ) -> *mut std::ffi::c_void;
+    fn dlclose(handle: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+impl DynamicLib {
+    /// Open a shared library (`RTLD_LAZY = 1`).
+    pub fn open(path: &str) -> Result<Self, String> {
+        let c_path = std::ffi::CString::new(path).map_err(|_| "library path contains NUL")?;
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 C string; `RTLD_LAZY` is 1 on POSIX.
+        let handle = unsafe { dlopen(c_path.as_ptr(), 1) };
+        if handle.is_null() {
+            return Err(format!("dlopen failed for `{path}`"));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Resolve a C symbol address suitable for `JITBuilder::symbol` or direct invocation.
+    pub fn symbol_addr(&self, name: &str) -> Result<*const u8, String> {
+        let c_name = std::ffi::CString::new(name).map_err(|_| "symbol name contains NUL")?;
+        // SAFETY: `self.handle` is a live handle from `dlopen`; `c_name` is NUL-terminated.
+        let ptr = unsafe { dlsym(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return Err(format!("dlsym failed for `{name}`"));
+        }
+        Ok(ptr.cast::<u8>())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DynamicLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was returned by `dlopen` and is closed exactly once on drop.
+            unsafe {
+                let _ = dlclose(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(test)]
