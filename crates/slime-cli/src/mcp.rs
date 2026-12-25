@@ -1,0 +1,331 @@
+//! Zero-dependency stdio MCP (Model Context Protocol) server (`slime mcp`).
+//!
+//! Supports both newline-delimited JSON-RPC 2.0 (standard MCP stdio framing)
+//! and `Content-Length` framed JSON-RPC 2.0, replying in the same framing
+//! detected on input.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+
+use slime_lsp::json::{parse_json, JsonValue};
+use slime_lsp::transport::write_message;
+use slime_syntax::Edition;
+
+use crate::commands::{fmt_path, json_escape, read_source, resolve_package_dir};
+use crate::context::{gather_context, render_json as render_context_json};
+use crate::explain::explain_query_json;
+use crate::fix::{check_source_full, fix_path, render_json as render_fix_json};
+use crate::guide::render_guide;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Ndjson,
+    ContentLength,
+}
+
+type ToolHandler = fn(&JsonValue) -> Result<(String, bool), String>;
+
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    schema_json: &'static str,
+    handler: ToolHandler,
+}
+
+const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "slime_check",
+        description: "Parse, resolve, type-check, and verify a Slime file or package.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+        handler: tool_check,
+    },
+    ToolSpec {
+        name: "slime_fix",
+        description: "Apply verified non-overlapping safe autofixes (or dry-run with plan=true).",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"plan":{"type":"boolean"},"edition":{"type":"string"}},"required":["path"]}"#,
+        handler: tool_fix,
+    },
+    ToolSpec {
+        name: "slime_context",
+        description: "Return a token-budgeted context slice (def, diagnostics/fixes, types, callers/callees, snippet).",
+        schema_json: r#"{"type":"object","properties":{"target":{"type":"string"},"path":{"type":"string"},"tokens":{"type":"integer"}},"required":["target"]}"#,
+        handler: tool_context,
+    },
+    ToolSpec {
+        name: "slime_explain",
+        description: "Explain a Slime error code (failing + fixed examples) or language/stdlib topic.",
+        schema_json: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#,
+        handler: tool_explain,
+    },
+    ToolSpec {
+        name: "slime_guide",
+        description: "Read the embedded Slime Agent Guide (SKILL.md), optionally filtered by section or --list.",
+        schema_json: r#"{"type":"object","properties":{"section":{"type":"string"},"list":{"type":"boolean"}}}"#,
+        handler: tool_guide,
+    },
+    ToolSpec {
+        name: "slime_fmt",
+        description: "Format a Slime file, directory, or package canonically (or verify with check=true).",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"check":{"type":"boolean"}},"required":["path"]}"#,
+        handler: tool_fmt,
+    },
+];
+
+/// Runs the `slime mcp` stdio server until EOF.
+pub(crate) fn cmd_mcp() -> Result<i32, String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    serve_stdio(&mut reader, &mut writer).map(|()| 0)
+}
+
+pub(crate) fn serve_stdio<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    while let Some((framing, payload)) = read_framed(reader)? {
+        if let Some(reply) = handle_message(&payload) {
+            write_framed(writer, framing, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_framed<R: BufRead>(reader: &mut R) -> Result<Option<(Framing, String)>, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("MCP stdin read error: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            let len: usize = rest
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid Content-Length header: `{trimmed}`"))?;
+            if len > 16 * 1024 * 1024 {
+                return Err("MCP message exceeds 16 MiB limit".to_owned());
+            }
+            // Drain remaining header lines until blank separator line.
+            loop {
+                line.clear();
+                let h = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("MCP header read error: {e}"))?;
+                if h == 0 {
+                    return Err("unexpected EOF in MCP headers".to_owned());
+                }
+                if line.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("MCP body read error: {e}"))?;
+            let text =
+                String::from_utf8(buf).map_err(|e| format!("MCP body is not UTF-8: {e}"))?;
+            return Ok(Some((Framing::ContentLength, text)));
+        }
+        return Ok(Some((Framing::Ndjson, trimmed.to_owned())));
+    }
+}
+
+fn write_framed<W: Write>(writer: &mut W, framing: Framing, payload: &str) -> Result<(), String> {
+    match framing {
+        Framing::ContentLength => write_message(writer, payload)
+            .map_err(|e| format!("MCP stdout write error: {e}")),
+        Framing::Ndjson => {
+            writer
+                .write_all(payload.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush())
+                .map_err(|e| format!("MCP stdout write error: {e}"))
+        }
+    }
+}
+
+fn json_id(msg: &JsonValue) -> String {
+    match msg.get("id") {
+        Some(v) => v.to_json_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn rpc_ok(id: &str, result_json: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result_json}}}"#)
+}
+
+fn rpc_err(id: &str, code: i32, message: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":"{}"}}}}"#,
+        json_escape(message)
+    )
+}
+
+fn handle_message(raw: &str) -> Option<String> {
+    let msg = match parse_json(raw) {
+        Ok(v) => v,
+        Err(e) => return Some(rpc_err("null", -32700, &format!("Parse error: {e}"))),
+    };
+    let method = msg.get("method").and_then(JsonValue::as_str).unwrap_or("");
+    let has_id = msg.get("id").is_some();
+    let id = json_id(&msg);
+
+    // Notifications carry no `id` and expect no reply.
+    if !has_id || method.starts_with("notifications/") {
+        return None;
+    }
+
+    let params = msg.get("params");
+    match method {
+        "initialize" => Some(rpc_ok(
+            &id,
+            concat!(
+                r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"slime-mcp","version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#""}}"#
+            ),
+        )),
+        "ping" => Some(rpc_ok(&id, "{}")),
+        "tools/list" => {
+            let tools: Vec<String> = TOOLS
+                .iter()
+                .map(|t| {
+                    format!(
+                        r#"{{"name":"{}","description":"{}","inputSchema":{}}}"#,
+                        t.name,
+                        json_escape(t.description),
+                        t.schema_json
+                    )
+                })
+                .collect();
+            Some(rpc_ok(&id, &format!(r#"{{"tools":[{}]}}"#, tools.join(","))))
+        }
+        "tools/call" => {
+            let Some(p) = params else {
+                return Some(rpc_err(&id, -32602, "missing params for tools/call"));
+            };
+            let Some(name) = p.get("name").and_then(JsonValue::as_str) else {
+                return Some(rpc_err(&id, -32602, "missing tool name"));
+            };
+            let empty_args = JsonValue::Object(BTreeMap::new());
+            let args = p.get("arguments").unwrap_or(&empty_args);
+            let Some(spec) = TOOLS.iter().find(|t| t.name == name) else {
+                return Some(rpc_err(&id, -32602, &format!("unknown tool `{name}`")));
+            };
+            let (text, is_error) = match (spec.handler)(args) {
+                Ok(res) => res,
+                Err(msg) => (format!(r#"{{"error":"{}"}}"#, json_escape(&msg)), true),
+            };
+            Some(rpc_ok(
+                &id,
+                &format!(
+                    r#"{{"content":[{{"type":"text","text":"{}"}}],"isError":{is_error}}}"#,
+                    json_escape(&text)
+                ),
+            ))
+        }
+        _ => Some(rpc_err(&id, -32601, &format!("method not found: `{method}`"))),
+    }
+}
+
+fn req_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("missing string argument `{key}`"))
+}
+
+fn opt_bool(args: &JsonValue, key: &str) -> bool {
+    matches!(args.get(key), Some(JsonValue::Bool(true)))
+}
+
+fn tool_check(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    if let Some(pkg_dir) = resolve_package_dir(path) {
+        let mut sources = slime_diagnostics::SourceMap::new();
+        let opts = slime_pkg::CompilePkgOptions {
+            target: slime_pkg::TargetKind::Native,
+            profile: slime_lower::BuildProfile::Dev,
+            locked: false,
+            offline: false,
+        };
+        return match slime_pkg::compile_package_with_sources(&pkg_dir, &opts, &mut sources) {
+            Ok(pkg) => Ok((
+                format!(
+                    r#"{{"ok":true,"package":"{}","packages":{}}}"#,
+                    json_escape(&pkg.graph.root_name),
+                    pkg.graph.packages.len()
+                ),
+                false,
+            )),
+            Err(diags) => Ok((
+                slime_diagnostics::render_diagnostics_json(&diags, &sources),
+                true,
+            )),
+        };
+    }
+    let src = read_source(path)?;
+    let (sources, diags) = check_source_full(path, &src);
+    let has_errors = diags
+        .iter()
+        .any(|d| d.severity == slime_diagnostics::Severity::Error);
+    if diags.is_empty() {
+        Ok((format!(r#"{{"ok":true,"file":"{}"}}"#, json_escape(path)), false))
+    } else {
+        Ok((
+            slime_diagnostics::render_diagnostics_json(&diags, &sources),
+            has_errors,
+        ))
+    }
+}
+
+fn tool_fix(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    let plan = opt_bool(args, "plan");
+    let edition = match args.get("edition").and_then(JsonValue::as_str) {
+        None | Some("") => None,
+        Some(raw) => Some(Edition::parse(raw)?),
+    };
+    let reports = fix_path(path, plan, edition)?;
+    let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
+    Ok((render_fix_json(&reports, plan, edition), remaining > 0))
+}
+
+fn tool_context(args: &JsonValue) -> Result<(String, bool), String> {
+    let target = req_str(args, "target")?;
+    let path = args.get("path").and_then(JsonValue::as_str);
+    let tokens = args
+        .get("tokens")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(2000);
+    let report = gather_context(target, path, tokens)?;
+    Ok((render_context_json(&report), false))
+}
+
+fn tool_explain(args: &JsonValue) -> Result<(String, bool), String> {
+    let query = req_str(args, "query")?;
+    Ok((explain_query_json(query)?, false))
+}
+
+fn tool_guide(args: &JsonValue) -> Result<(String, bool), String> {
+    let section = args.get("section").and_then(JsonValue::as_str);
+    let list = opt_bool(args, "list");
+    Ok((render_guide(section, list, true)?, false))
+}
+
+fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    let check = opt_bool(args, "check");
+    let rep = fmt_path(path, check)?;
+    let is_err = rep.errors > 0 || (check && rep.changed > 0);
+    Ok((rep.to_json(check), is_err))
+}

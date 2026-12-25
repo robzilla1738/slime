@@ -58,6 +58,12 @@ pub enum Command {
     Explain(crate::explain::ExplainArgs),
     /// Apply safe, verified machine-applicable fixes (`slime fix <path> [--plan] [--edition 0.4|0.5] [--json]`).
     Fix(crate::fix::FixArgs),
+    /// Token-budgeted semantic context slice (`slime context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]`).
+    Context(crate::context::ContextArgs),
+    /// Embedded Slime Agent Guide (`slime guide [--section TOPIC] [--list] [--json]`).
+    Guide(crate::guide::GuideArgs),
+    /// Zero-dependency stdio MCP server (`slime mcp`).
+    Mcp,
     /// Compare two packages and recheck known consumers.
     UpgradeDiff(crate::upgrade::UpgradeArgs),
     /// Print help text.
@@ -91,12 +97,14 @@ pub enum Command {
         /// Emit RFC 8259 JSON diagnostics.
         json: bool,
     },
-    /// `slime fmt <file> [--check]`
+    /// `slime fmt <file|dir|slime.toml> [--check] [--json]`
     Fmt {
-        /// Source file path.
+        /// Source file, directory, or `slime.toml` path.
         file: String,
-        /// Check formatting without rewriting the file.
+        /// Check formatting without rewriting files.
         check: bool,
+        /// Emit RFC 8259 JSON report.
+        json: bool,
     },
     /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--json]`
     Run {
@@ -385,6 +393,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "map" => crate::map::MapArgs::parse(rest).map(Command::Map),
         "explain" => crate::explain::ExplainArgs::parse(rest).map(Command::Explain),
         "fix" => crate::fix::FixArgs::parse(rest).map(Command::Fix),
+        "context" => crate::context::ContextArgs::parse(rest).map(Command::Context),
+        "guide" => crate::guide::GuideArgs::parse(rest).map(Command::Guide),
+        "mcp" => {
+            if !rest.is_empty() {
+                return Err(format!("unexpected option `{}` for `slime mcp`", rest[0]));
+            }
+            Ok(Command::Mcp)
+        }
         "upgrade-diff" => crate::upgrade::UpgradeArgs::parse(rest).map(Command::UpgradeDiff),
         "check" => parse_check(rest),
         "fmt" => parse_fmt(rest),
@@ -464,9 +480,11 @@ fn parse_check(args: &[String]) -> Result<Command, String> {
 fn parse_fmt(args: &[String]) -> Result<Command, String> {
     let mut file = None;
     let mut check = false;
+    let mut json = false;
     for a in args {
         match a.as_str() {
             "--check" => check = true,
+            "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime fmt`")),
             pos => {
                 if file.is_some() {
@@ -477,8 +495,9 @@ fn parse_fmt(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Fmt {
-        file: file.ok_or_else(|| "missing <file> for `slime fmt`".to_owned())?,
+        file: file.ok_or_else(|| "missing <file|dir|slime.toml> for `slime fmt`".to_owned())?,
         check,
+        json,
     })
 }
 
@@ -1163,11 +1182,15 @@ Commands:
                                                  Parse, resolve, and type-check source or package
   fix <file|pkg> [--plan] [--edition 0.4|0.5] [--json]
                                                  Apply safe, verified compiler quick-fixes
+  context <symbol|file:line> [--tokens N] [--path DIR|FILE] [--json]
+                                                 Emit token-budgeted semantic context slice
+  guide [--section TOPIC] [--list] [--json]      Read embedded Slime Agent Guide (SKILL.md)
+  mcp                                            Run zero-dep stdio MCP server (JSON-RPC 2.0)
   upgrade-diff <path> [--baseline OLD.wasm] [--json]
                                                  Audit v0.2/v0.3 compatibility and v0.4 upgrades
   upgrade-diff OLD NEW [--consumer DIR]... [--repin] [--json]
                                                  Check package changes and consumers (exit 3 on breakage)
-  fmt <file> [--check]                           Format source (or verify formatting)
+  fmt <file|dir|slime.toml> [--check] [--json]   Format file or package canonically (or verify)
   run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]
                                                  Compile and execute a Slime function
   test <file|pkg> [--filter PAT] [--backend vm|jit] [--jit-verify] [--gpu-oracle]

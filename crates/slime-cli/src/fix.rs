@@ -81,27 +81,204 @@ impl FixArgs {
     }
 
     pub(crate) fn run(self) -> Result<i32, String> {
-        let files = collect_target_files(&self.path)?;
-        let mut reports = Vec::with_capacity(files.len());
-        for file in &files {
-            let label = file.display().to_string();
-            let source = read_source(&label)?;
-            let report = fix_source(&label, &source, self.edition);
-            if !self.plan && report.rewritten != report.original {
-                fs::write(file, &report.rewritten)
-                    .map_err(|e| format!("failed to write `{label}`: {e}"))?;
-            }
-            reports.push(report);
-        }
-
+        let reports = fix_path(&self.path, self.plan, self.edition)?;
         if self.json {
             println!("{}", render_json(&reports, self.plan, self.edition));
         } else {
             print!("{}", render_human(&reports, self.plan));
         }
-
         let remaining: usize = reports.iter().map(|r| r.errors_after).sum();
         Ok(if remaining == 0 { 0 } else { 1 })
+    }
+}
+
+/// Fixes a single file or package directory (loading package context when `slime.toml` exists).
+pub(crate) fn fix_path(
+    raw: &str,
+    plan: bool,
+    edition: Option<Edition>,
+) -> Result<Vec<FixFileReport>, String> {
+    if let Some(pkg_dir) = crate::commands::resolve_package_dir(raw) {
+        let mut db = SlimeDb::new();
+        if db.load_package(&pkg_dir, slime_pkg::TargetKind::Native).is_ok() {
+            let entry_files: Vec<PathBuf> = db
+                .workspace()
+                .map(|ws| {
+                    ws.packages
+                        .values()
+                        .filter(|p| {
+                            p.root.canonicalize().ok() == pkg_dir.canonicalize().ok()
+                                || p.root == pkg_dir
+                        })
+                        .map(|p| p.entry_file.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !entry_files.is_empty() {
+                let mut reports = Vec::with_capacity(entry_files.len());
+                for file in &entry_files {
+                    let label = file.display().to_string();
+                    let source = read_source(&label)?;
+                    let report = fix_source_with_pkg(&mut db, file, &label, &source, edition);
+                    if !plan && report.rewritten != report.original {
+                        fs::write(file, &report.rewritten)
+                            .map_err(|e| format!("failed to write `{label}`: {e}"))?;
+                    }
+                    reports.push(report);
+                }
+                return Ok(reports);
+            }
+        }
+    }
+    let files = collect_target_files(raw)?;
+    let mut reports = Vec::with_capacity(files.len());
+    for file in &files {
+        let label = file.display().to_string();
+        let source = read_source(&label)?;
+        let report = fix_source(&label, &source, edition);
+        if !plan && report.rewritten != report.original {
+            fs::write(file, &report.rewritten)
+                .map_err(|e| format!("failed to write `{label}`: {e}"))?;
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+fn check_pkg_file(
+    db: &mut SlimeDb,
+    path: &Path,
+    label: &str,
+    source: &str,
+) -> (SourceMap, Vec<Diagnostic>) {
+    let mut sources = SourceMap::new();
+    let fid = sources.add_file(label, source);
+    let rep = db.update_overlay(path, source);
+    let mut diags = db.diagnostics(rep.file);
+    diags.extend(db.cross_pkg_diagnostics_for_file(rep.file));
+    if let Some(hir) = db.hir(rep.file) {
+        slime_hir::check_unresolved_imports(hir, &mut diags);
+    }
+    for d in &mut diags {
+        for l in &mut d.labels {
+            if l.span.file.is_dummy() {
+                l.span.file = fid;
+            }
+        }
+    }
+    let ctx = FixContext::default();
+    synthesize_suggestions(&mut diags, &sources, &ctx);
+    (sources, diags)
+}
+
+fn fix_source_with_pkg(
+    db: &mut SlimeDb,
+    path: &Path,
+    file_name: &str,
+    source: &str,
+    edition: Option<Edition>,
+) -> FixFileReport {
+    let (_, initial_diags) = check_pkg_file(db, path, file_name, source);
+    let errors_before = error_count(&initial_diags);
+    #[cfg(test)]
+    let had_suggestions = initial_diags.iter().any(|d| !d.suggestions.is_empty());
+
+    let mut current = source.to_owned();
+    let mut current_diags = initial_diags;
+    let mut current_errors = errors_before;
+    let mut applied = Vec::new();
+    let mut skipped = 0usize;
+    let mut edition_edits = 0usize;
+
+    if edition == Some(Edition::V05) {
+        let mut sm = SourceMap::new();
+        let fid = sm.add_file(file_name, &current);
+        let brace_edits = synthesize_edition_05_brace_edits(&current, fid);
+        if !brace_edits.is_empty() {
+            let (cand, accepted) = apply_non_overlapping_edits(&current, &brace_edits);
+            if cand != current {
+                let (_, cand_diags) = check_pkg_file(db, path, file_name, &cand);
+                let cand_errors = error_count(&cand_diags);
+                if cand_errors <= current_errors {
+                    edition_edits = accepted.len();
+                    applied.extend(accepted);
+                    current = cand;
+                    current_diags = cand_diags;
+                    current_errors = cand_errors;
+                } else {
+                    skipped += accepted.len();
+                }
+            }
+        }
+    }
+
+    for _ in 0..MAX_FIX_ROUNDS {
+        if current_errors == 0 {
+            break;
+        }
+        let safe_edits: Vec<Suggestion> = current_diags
+            .iter()
+            .flat_map(|d| d.suggestions.iter())
+            .filter(|s| s.is_safe())
+            .cloned()
+            .collect();
+        let unsafe_count: usize = current_diags
+            .iter()
+            .flat_map(|d| d.suggestions.iter())
+            .filter(|s| !s.is_safe())
+            .count();
+        if safe_edits.is_empty() {
+            skipped += unsafe_count;
+            break;
+        }
+        let (batch_src, batch_accepted) = apply_non_overlapping_edits(&current, &safe_edits);
+        if batch_src != current {
+            let (_, batch_diags) = check_pkg_file(db, path, file_name, &batch_src);
+            let batch_errors = error_count(&batch_diags);
+            if batch_errors < current_errors {
+                applied.extend(batch_accepted);
+                current = batch_src;
+                current_diags = batch_diags;
+                current_errors = batch_errors;
+                continue;
+            }
+        }
+        let mut improved = false;
+        for edit in &safe_edits {
+            let (cand_src, cand_accepted) =
+                apply_non_overlapping_edits(&current, std::slice::from_ref(edit));
+            if cand_src == current || cand_accepted.is_empty() {
+                continue;
+            }
+            let (_, cand_diags) = check_pkg_file(db, path, file_name, &cand_src);
+            let cand_errors = error_count(&cand_diags);
+            if cand_errors < current_errors {
+                applied.extend(cand_accepted);
+                current = cand_src;
+                current_diags = cand_diags;
+                current_errors = cand_errors;
+                improved = true;
+                break;
+            }
+        }
+        if !improved {
+            skipped += safe_edits.len() + unsafe_count;
+            break;
+        }
+    }
+
+    // Restore original overlay text inside `db` if dry-run doesn't write it? Caller uses fresh db per call.
+    FixFileReport {
+        file: file_name.to_owned(),
+        original: source.to_owned(),
+        rewritten: current,
+        errors_before,
+        errors_after: current_errors,
+        #[cfg(test)]
+        had_suggestions,
+        applied,
+        skipped,
+        edition_edits,
     }
 }
 
@@ -259,7 +436,7 @@ pub(crate) fn fix_source(file_name: &str, source: &str, edition: Option<Edition>
     }
 }
 
-fn collect_target_files(raw: &str) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn collect_target_files(raw: &str) -> Result<Vec<PathBuf>, String> {
     let p = Path::new(raw);
     if p.is_file() {
         if p.file_name().and_then(|n| n.to_str()) == Some("slime.toml") {
@@ -295,7 +472,7 @@ fn walk_slime(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         if path.is_dir() {
             if matches!(
                 path.file_name().and_then(|n| n.to_str()),
-                Some("target" | ".git" | "node_modules")
+                Some("target" | ".git" | "node_modules" | ".blood" | "dist")
             ) {
                 continue;
             }
@@ -340,7 +517,7 @@ fn render_human(reports: &[FixFileReport], plan: bool) -> String {
     out
 }
 
-fn render_json(reports: &[FixFileReport], plan: bool, edition: Option<Edition>) -> String {
+pub(crate) fn render_json(reports: &[FixFileReport], plan: bool, edition: Option<Edition>) -> String {
     let edition = match edition {
         Some(ed) => format!("\"{}\"", ed.as_str()),
         None => "null".to_owned(),

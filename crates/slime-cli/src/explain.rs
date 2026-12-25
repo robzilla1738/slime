@@ -116,6 +116,22 @@ impl ExplainArgs {
     }
 }
 
+/// Looks up an error code or documentation topic and renders it as RFC 8259 JSON.
+pub(crate) fn explain_query_json(query: &str) -> Result<String, String> {
+    if query.trim() == "--list" {
+        return Ok(list_json());
+    }
+    if let Some(err) = find_error(query) {
+        return Ok(error_json(err));
+    }
+    if let Some(topic) = find_topic(query) {
+        return Ok(topic_json(topic));
+    }
+    Err(format!(
+        "unknown error code or topic `{query}` (run `slime explain --list`)"
+    ))
+}
+
 fn find_error(query: &str) -> Option<&'static ErrorEntry> {
     let normalized = query.trim().to_ascii_uppercase();
     ERROR_CATALOG.iter().find(|e| e.code == normalized)

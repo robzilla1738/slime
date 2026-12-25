@@ -4,11 +4,14 @@ mod args;
 mod cartridge;
 mod codegen_explain;
 mod commands;
+mod context;
 mod debugging;
 mod explain;
 mod fix;
+mod guide;
 mod handles;
 mod map;
+mod mcp;
 mod native_values;
 mod native_views;
 mod prop_test;
@@ -60,6 +63,9 @@ fn main() {
         Command::Map(args) => args.run(),
         Command::Explain(args) => args.run(),
         Command::Fix(args) => args.run(),
+        Command::Context(args) => args.run(),
+        Command::Guide(args) => args.run(),
+        Command::Mcp => mcp::cmd_mcp(),
         Command::UpgradeDiff(args) => args.run(),
         Command::Usage(usage) => {
             println!("{usage}");
@@ -86,7 +92,7 @@ fn main() {
             offline,
             json,
         } => commands::cmd_check(&file, locked, offline, json),
-        Command::Fmt { file, check } => commands::cmd_fmt(&file, check),
+        Command::Fmt { file, check, json } => commands::cmd_fmt(&file, check, json),
         Command::Run {
             file,
             func,

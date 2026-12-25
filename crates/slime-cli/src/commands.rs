@@ -588,25 +588,116 @@ pub fn cmd_check(file: &str, locked: bool, offline: bool, json: bool) -> Result<
     Ok(if has_errors { 1 } else { 0 })
 }
 
-/// `slime fmt <file> [--check]`
-pub fn cmd_fmt(file: &str, check: bool) -> Result<i32, String> {
-    let source = read_source(file)?;
-    let formatted = format_source(&source).map_err(|diags| render_diags(file, &source, &diags, false))?;
+/// Summary of formatting a single file or package directory.
+#[derive(Clone, Debug)]
+pub(crate) struct FmtReport {
+    pub files: usize,
+    pub changed: usize,
+    pub errors: usize,
+    pub modified_files: Vec<String>,
+    pub error_messages: Vec<String>,
+}
+
+impl FmtReport {
+    pub(crate) fn to_json(&self, check: bool) -> String {
+        let modified = self
+            .modified_files
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(p)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let errs = self
+            .error_messages
+            .iter()
+            .map(|m| format!("\"{}\"", json_escape(m)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"schema_version":1,"check":{check},"files":{},"changed":{},"errors":{},"modified":[{modified}],"messages":[{errs}]}}"#,
+            self.files, self.changed, self.errors
+        )
+    }
+}
+
+/// Formats or checks a single `.slime` file, directory, or `slime.toml` package canonically,
+/// verifying idempotence (`fmt(fmt(src)) == fmt(src)`).
+pub(crate) fn fmt_path(raw: &str, check: bool) -> Result<FmtReport, String> {
+    let files = crate::fix::collect_target_files(raw)?;
+    let mut rep = FmtReport {
+        files: files.len(),
+        changed: 0,
+        errors: 0,
+        modified_files: Vec::new(),
+        error_messages: Vec::new(),
+    };
+    for file in &files {
+        let label = file.display().to_string();
+        let source = read_source(&label)?;
+        let formatted = match format_source(&source) {
+            Ok(s) => s,
+            Err(diags) => {
+                rep.errors += 1;
+                rep.error_messages
+                    .push(render_diags(&label, &source, &diags, false));
+                continue;
+            }
+        };
+        if let Ok(twice) = format_source(&formatted) {
+            if twice != formatted {
+                rep.errors += 1;
+                rep.error_messages
+                    .push(format!("{label}: formatter is not idempotent"));
+                continue;
+            }
+        }
+        if formatted != source {
+            rep.changed += 1;
+            rep.modified_files.push(label.clone());
+            if !check {
+                fs::write(file, formatted)
+                    .map_err(|e| format!("failed to write `{label}`: {e}"))?;
+            }
+        }
+    }
+    Ok(rep)
+}
+
+/// `slime fmt <file|dir|slime.toml> [--check] [--json]`
+pub fn cmd_fmt(path: &str, check: bool, json: bool) -> Result<i32, String> {
+    let rep = fmt_path(path, check)?;
+    if json {
+        println!("{}", rep.to_json(check));
+        return Ok(if rep.errors > 0 || (check && rep.changed > 0) {
+            1
+        } else {
+            0
+        });
+    }
+    for msg in &rep.error_messages {
+        eprint!("{msg}");
+    }
     if check {
-        if formatted == source {
-            println!("ok: {file} is formatted");
+        for f in &rep.modified_files {
+            eprintln!("diff: {f} requires formatting");
+        }
+        if rep.errors == 0 && rep.changed == 0 {
+            if rep.files == 1 {
+                println!("ok: {path} is formatted");
+            } else {
+                println!("ok: {} file(s) formatted", rep.files);
+            }
             return Ok(0);
         }
-        eprintln!("diff: {file} requires formatting");
         return Ok(1);
     }
-    if formatted != source {
-        fs::write(file, formatted).map_err(|e| format!("failed to write `{file}`: {e}"))?;
-        println!("formatted: {file}");
-    } else {
-        println!("unchanged: {file}");
+    if rep.changed > 0 {
+        for f in &rep.modified_files {
+            println!("formatted: {f}");
+        }
+    } else if rep.errors == 0 {
+        println!("unchanged: {path}");
     }
-    Ok(0)
+    Ok(if rep.errors > 0 { 1 } else { 0 })
 }
 
 /// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
