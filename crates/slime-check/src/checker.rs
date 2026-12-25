@@ -226,6 +226,28 @@ enum PlaceProj {
     Field(String),
     /// Constant literal index (`Some(i)`) or dynamic runtime index (`None`).
     Index(Option<i64>),
+    /// Known endpoints in half-open coordinates. Unknown endpoints are conservative.
+    Range { start: Option<i64>, end: Option<i64> },
+}
+
+impl PlaceProj {
+    fn from_index(index: &HirExpr) -> Self {
+        let HirExprKind::Range { start, end, inclusive } = &index.kind else {
+            return Self::Index(eval_const_i64(index));
+        };
+        let start = start.as_deref().map_or(Some(0), eval_const_i64);
+        let end = end.as_deref().and_then(eval_const_i64)
+            .and_then(|n| n.checked_add(i64::from(*inclusive)));
+        Self::Range { start, end }
+    }
+
+    fn interval(&self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Range { start, end } => (*start, *end),
+            Self::Index(index) => (*index, index.and_then(|i| i.checked_add(1))),
+            Self::Field(_) => (None, None),
+        }
+    }
 }
 
 /// Canonical root-and-projection path used for static exclusivity, slice aliasing, and mutable-iteration checks.
@@ -246,6 +268,16 @@ impl PlacePath {
             match (a, b) {
                 (PlaceProj::Field(fa), PlaceProj::Field(fb)) if fa != fb => return false,
                 (PlaceProj::Index(Some(ia)), PlaceProj::Index(Some(ib))) if ia != ib => return false,
+                (PlaceProj::Range { .. }, _) | (_, PlaceProj::Range { .. }) => {
+                    let (lo, hi) = a.interval();
+                    let (other_lo, other_hi) = b.interval();
+                    // Projections after a range are relative to that view.
+                    // They cannot establish disjointness in the original coordinates.
+                    return !(lo.zip(hi).is_some_and(|(x, y)| x == y)
+                        || other_lo.zip(other_hi).is_some_and(|(x, y)| x == y)
+                        || hi.zip(other_lo).is_some_and(|(x, y)| x <= y)
+                        || other_hi.zip(lo).is_some_and(|(x, y)| x <= y));
+                }
                 _ => {}
             }
         }
@@ -253,7 +285,11 @@ impl PlacePath {
     }
 
     fn has_dynamic_index(&self) -> bool {
-        self.projs.iter().any(|p| matches!(p, PlaceProj::Index(None)))
+        self.projs.iter().any(|p| matches!(p,
+            PlaceProj::Index(None)
+            | PlaceProj::Range { start: None, .. }
+            | PlaceProj::Range { end: None, .. }
+        ))
     }
 
     fn display(&self, hir: &HirModule) -> String {
@@ -274,6 +310,10 @@ impl PlacePath {
                     out.push(']');
                 }
                 PlaceProj::Index(None) => out.push_str("[_]"),
+                PlaceProj::Range { start, end } => {
+                    let label = |n: &Option<i64>| n.map_or_else(|| "_".to_owned(), |i| i.to_string());
+                    out.push_str(&format!("[{}..{}]", label(start), label(end)));
+                }
             }
         }
         out
@@ -2249,9 +2289,16 @@ impl<'a> Checker<'a> {
                         .with_primary(arg.span, "missing `mut` at call site"),
                     );
                 }
-                if let Some(root) = self.place_root_local(&arg.value) {
+                // Only an explicit call loan can create a mutable range.
+                // Binding a range to a local still creates a shared slice.
+                let borrowed = match &arg.value.kind {
+                    HirExprKind::Index { base, index } if matches!(index.kind, HirExprKind::Range { .. })
+                        && matches!(self.tctx.resolve(&pty), Ty::Slice(_)) => base.as_ref(),
+                    _ => &arg.value,
+                };
+                if let Some(root) = self.place_root_local(borrowed) {
                     if let Some(linfo) = self.hir.local(root) {
-                        if !linfo.is_mut || self.is_shared_view(&arg.value) {
+                        if !linfo.is_mut || self.is_shared_view(borrowed) {
                             self.diagnostics.push(
                                 Diagnostic::error(format!(
                                     "cannot pass immutable binding `{}` as `mut`",
@@ -2263,6 +2310,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                     self.invalidate_borrowed_views(root, arg.span);
+                } else if borrowed.id != arg.value.id {
+                    self.diagnostics.push(Diagnostic::error("mutable range requires writable backing storage")
+                        .with_code("E0405").with_primary(arg.span, "expected a mutable array or slice"));
                 }
             }
             if arg.mode == ArgMode::Take || pmode == ParamMode::Take {
@@ -3664,7 +3714,16 @@ impl<'a> Checker<'a> {
                 }
                 // Scalar and vector arguments are evaluated into values before
                 // the exclusive call loan begins. They retain no alias.
-                if p_i.overlaps(p_j) {
+                let aliased_views = p_i.root != p_j.root && {
+                    let owners = |root: &LocalId| self.borrowed_views.get(root).map(|v| v.owners.as_slice());
+                    match (owners(&p_i.root), owners(&p_j.root)) {
+                        (Some(a), Some(b)) => a.iter().any(|id| b.contains(id)),
+                        (Some(a), None) => a.contains(&p_j.root),
+                        (None, Some(b)) => b.contains(&p_i.root),
+                        _ => false,
+                    }
+                };
+                if p_i.overlaps(p_j) || aliased_views {
                     let value = &args[*idx_j].value;
                     if args[*idx_j].mode != ArgMode::Mut
                         && matches!(value.kind, HirExprKind::Path { .. } | HirExprKind::Field { .. } | HirExprKind::Index { .. }) {
@@ -4079,7 +4138,7 @@ impl<'a> Checker<'a> {
                     cur = base;
                 }
                 HirExprKind::Index { base, index } => {
-                    projs.push(PlaceProj::Index(eval_const_i64(index)));
+                    projs.push(PlaceProj::from_index(index));
                     cur = base;
                 }
                 _ => return None,

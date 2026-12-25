@@ -1,6 +1,69 @@
 //! Borrowed views use wide indices until the bounds check, even on wasm32.
 use super::*;
 
+/// Evaluate endpoints once, before borrowing a vector's allocation. For
+/// example, the upper bound may itself read the vector's length.
+pub(super) struct Window {
+    source: Place,
+    destination: Place,
+    start: Operand,
+    end: Option<Operand>,
+    inclusive: bool,
+    mutable: bool,
+    span: MirSpan,
+}
+
+impl Window {
+    fn emit(self, bc: &mut BodyCtx, place: Place) {
+        let Self {
+            destination,
+            start,
+            end,
+            inclusive,
+            mutable,
+            span,
+            ..
+        } = self;
+        let mut end = end.unwrap_or_else(|| slice_len(bc, &place, span));
+        if inclusive {
+            let len = slice_len(bc, &place, span);
+            let valid = bc.value(
+                Type::Bool,
+                Rvalue::BinaryOp {
+                    op: BinOp::Lt,
+                    lhs: end.clone(),
+                    rhs: len,
+                },
+                span,
+            );
+            bc.emit(Statement::Assert {
+                cond: valid,
+                code: TrapCode::OutOfBounds,
+                span,
+            });
+            end = bc.value(
+                Type::U64,
+                Rvalue::BinaryOp {
+                    op: BinOp::CheckedAdd,
+                    lhs: end,
+                    rhs: Operand::Const(ConstValue::U64(1)),
+                },
+                span,
+            );
+        }
+        bc.emit(Statement::Assign {
+            place: destination,
+            rvalue: Rvalue::Subslice {
+                place,
+                start,
+                end,
+                mutable,
+            },
+            span,
+        });
+    }
+}
+
 impl MirLowerCtx<'_> {
     fn wide_index(&mut self, bc: &mut BodyCtx, expr: &HirExpr, span: MirSpan) -> Operand {
         let index = self.lower_expr(bc, expr);
@@ -16,16 +79,7 @@ impl MirLowerCtx<'_> {
         base: &HirExpr,
         span: MirSpan,
     ) -> Place {
-        self.lower_place(bc, base).unwrap_or_else(|| {
-            let data = self.lower_expr(bc, base);
-            let tmp = bc.new_temp(self.operand_ty(&bc.func, &data), span);
-            bc.emit(Statement::Assign {
-                place: Place::local(tmp),
-                rvalue: Rvalue::Use(data),
-                span,
-            });
-            Place::local(tmp)
-        })
+        self.materialize_place(bc, base, false, span)
     }
 
     /// Build a shared view in the block that owns the selected storage. The
@@ -63,6 +117,67 @@ impl MirLowerCtx<'_> {
         )
     }
 
+    pub(super) fn materialize_place(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        mutable: bool,
+        span: MirSpan,
+    ) -> Place {
+        self.place_for_access(bc, expr, mutable).unwrap_or_else(|| {
+            let value = self.lower_expr(bc, expr);
+            let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
+            bc.emit(Statement::Assign {
+                place: Place::local(tmp),
+                rvalue: Rvalue::Use(value),
+                span,
+            });
+            Place::local(tmp)
+        })
+    }
+
+    pub(super) fn range_argument(
+        &mut self,
+        bc: &mut BodyCtx,
+        expr: &HirExpr,
+        mutable: bool,
+        pending: &mut Vec<Window>,
+    ) -> Option<Place> {
+        let HirExprKind::Index { base, index } = &expr.kind else {
+            return None;
+        };
+        if !matches!(index.kind, HirExprKind::Range { .. }) {
+            return None;
+        }
+        let span = Self::mir_span(expr.span);
+        let window = self.prepare_window(bc, base, index, mutable, span);
+        let destination = window.destination.clone();
+        if matches!(self.place_ty(&bc.func, &window.source), Type::Table(_)) {
+            pending.push(window);
+        } else {
+            let place = window.source.clone();
+            window.emit(bc, place);
+        }
+        Some(destination)
+    }
+
+    pub(super) fn activate_windows(&self, bc: &mut BodyCtx, windows: Vec<Window>) {
+        // Each distinct allocation is borrowed once, even when the call
+        // takes both shared and exclusive windows of the same vector.
+        let mut views = HashMap::new();
+        for window in &windows {
+            let view = views.entry(window.source.clone()).or_insert((false, None));
+            view.0 |= window.mutable;
+        }
+        for window in windows {
+            let (mutable, id) = views.get_mut(&window.source).expect("registered window");
+            let local = id.get_or_insert_with(|| {
+                self.buffer_view(bc, window.source.clone(), *mutable, window.span)
+            });
+            window.emit(bc, Place::local(*local));
+        }
+    }
+
     pub(super) fn lower_range_view(
         &mut self,
         bc: &mut BodyCtx,
@@ -70,6 +185,25 @@ impl MirLowerCtx<'_> {
         index: &HirExpr,
         span: MirSpan,
     ) -> Operand {
+        let window = self.prepare_window(bc, base, index, false, span);
+        let value = Operand::Copy(window.destination.clone());
+        let place = if matches!(self.place_ty(&bc.func, &window.source), Type::Table(_)) {
+            Place::local(self.buffer_view(bc, window.source.clone(), false, span))
+        } else {
+            window.source.clone()
+        };
+        window.emit(bc, place);
+        value
+    }
+
+    fn prepare_window(
+        &mut self,
+        bc: &mut BodyCtx,
+        base: &HirExpr,
+        index: &HirExpr,
+        mutable: bool,
+        span: MirSpan,
+    ) -> Window {
         let HirExprKind::Range {
             start,
             end,
@@ -78,59 +212,28 @@ impl MirLowerCtx<'_> {
         else {
             unreachable!()
         };
-        let place = self.as_view(bc, base, false, span);
-        let (Type::Array(elem, _) | Type::Slice { elem, .. }) = self.place_ty(&bc.func, &place)
-        else {
-            unreachable!("checked slice source")
+        let source = self.materialize_place(bc, base, mutable, span);
+        let elem = match self.place_ty(&bc.func, &source) {
+            Type::Array(elem, _) | Type::Slice { elem, .. } => elem,
+            Type::Table(id) => Box::new(self.module.table_types[id.index()].elem_ty.clone()),
+            _ => unreachable!("checked slice source"),
         };
         let start = start
             .as_ref()
             .map_or(Operand::Const(ConstValue::U64(0)), |x| {
                 self.wide_index(bc, x, span)
             });
-        let mut end = match end {
-            Some(x) => self.wide_index(bc, x, span),
-            None => slice_len(bc, &place, span),
-        };
-        if *inclusive {
-            let len = slice_len(bc, &place, span);
-            let valid = bc.value(
-                Type::Bool,
-                Rvalue::BinaryOp {
-                    op: BinOp::Lt,
-                    lhs: end.clone(),
-                    rhs: len,
-                },
-                span,
-            );
-            bc.emit(Statement::Assert {
-                cond: valid,
-                code: TrapCode::OutOfBounds,
-                span,
-            });
-            end = bc.value(
-                Type::U64,
-                Rvalue::BinaryOp {
-                    op: BinOp::CheckedAdd,
-                    lhs: end,
-                    rhs: Operand::Const(ConstValue::U64(1)),
-                },
-                span,
-            );
-        }
-        bc.value(
-            Type::Slice {
-                elem,
-                mutable: false,
-            },
-            Rvalue::Subslice {
-                place,
-                start,
-                end,
-                mutable: false,
-            },
+        let end = end.as_ref().map(|x| self.wide_index(bc, x, span));
+        let destination = Place::local(bc.new_temp(Type::Slice { elem, mutable }, span));
+        Window {
+            source,
+            destination,
+            start,
+            end,
+            inclusive: *inclusive,
+            mutable,
             span,
-        )
+        }
     }
 
     pub(super) fn lower_checked_slice_access(

@@ -844,3 +844,79 @@ pub fn payload(n: u32) -> u32 {
 "#;
     check_u32_vm_and_wasm("payload", src, &[(0, 20), (3, 16)]);
 }
+
+#[test]
+fn mutable_range_loans_update_only_the_selected_elements() {
+    let src = r#"
+fn fill(mut a: [u32]) { a.fill(7u32) }
+fn sum(a: [u32]) -> u32 { a[0] + a[1] }
+fn pair(mut a: [u32], mut b: [u32]) { a[0] = 5u32; b[0] = 6u32 }
+fn copy(b: [u32], mut a: [u32]) { a.copy_from(b) }
+fn edit(mut m: [u32]) -> u32 {
+    fill(mut m[1usize..3usize])
+    fill(mut m[4usize..4usize])
+    sum(m[1usize..3usize])
+}
+@export("exercise")
+pub fn exercise() -> u32 {
+    let mut m = [1u32, 2u32, 3u32, 4u32]
+    let x = edit(mut m)
+    x * 10000u32 + m[0] * 1000u32 + m[1] * 100u32 + m[2] * 10u32 + m[3]
+}
+@export("disjoint")
+pub fn disjoint() -> u32 {
+    let mut m = [1u32, 2u32, 3u32, 4u32]
+    pair(mut m[0usize..=1usize], mut m[2usize..])
+    copy(m[2usize..4usize], mut m[..2usize])
+    m[0] * 1000u32 + m[1] * 100u32 + m[2] * 10u32 + m[3]
+}
+@export("owned")
+pub fn owned() -> u32 {
+    let mut m: Vec<u32> = Vec.new()
+    m.push(1u32)
+    m.push(2u32)
+    m.push(3u32)
+    m.push(4u32)
+    fill(mut m[m.len()..m.len()])
+    pair(mut m[0usize..2usize], mut m[2usize..4usize])
+    copy(m[2usize..4usize], mut m[..2usize])
+    m[0] * 1000u32 + m[1] * 100u32 + m[2] * 10u32 + m[3]
+}
+@export("bounds")
+pub fn bounds(lo: usize, hi: usize) -> u32 {
+    let mut m = [1u32, 2u32, 3u32, 4u32]
+    fill(mut m[lo..hi])
+    m[0] + m[1] + m[2] + m[3]
+}
+"#;
+    for width in [PointerWidth::W32, PointerWidth::W64] {
+        let mut mir = compile_to_mir_for_target("ranges", src, BuildProfile::Release, width).expect("lower");
+        verify_all(&mut mir).expect("verify");
+        let mut vm = Vm::new(&mir);
+        for (name, expected) in [("exercise", 141774), ("disjoint", 6464), ("owned", 6464)] {
+            assert_eq!(vm.call_by_name(name, vec![]), Ok(Value::U32(expected)), "{name}");
+        }
+        let index = |n| if width == PointerWidth::W32 { Value::U32(n) } else { Value::U64(n.into()) };
+        if width == PointerWidth::W32 {
+            let opts = CodegenOptions {
+                target: Target::Wasm32,
+                opt_level: OptLevel::Oz,
+                wasm_exports: ["exercise", "disjoint", "owned", "bounds"].map(String::from).into(),
+                ..Default::default()
+            };
+            let ir = emit_module(&mir, &opts).expect("emit LLVM");
+            let wasm = compile_wasm(&ir.llvm_ir, &temp_dir("mut_range").join("ranges.wasm"), &opts).expect("Wasm");
+            assert_eq!(run_node_wasm(&wasm.path, "exercise", &[]), (0, 141774));
+            assert_eq!(run_node_wasm(&wasm.path, "disjoint", &[]), (0, 6464));
+            assert_eq!(run_node_wasm(&wasm.path, "owned", &[]), (0, 6464));
+            assert_eq!(run_node_wasm(&wasm.path, "bounds", &[2, 2]), (0, 10));
+            for args in [[2, 1], [1, 5]] {
+                assert_eq!(run_node_wasm(&wasm.path, "bounds", &args), (TrapCode::OutOfBounds as i32, 0));
+            }
+        }
+        for (lo, hi) in [(2, 1), (1, 5)] {
+            assert!(matches!(vm.call_by_name("bounds", vec![index(lo), index(hi)]),
+                Err(VmError::Trap { code: TrapCode::OutOfBounds, .. })));
+        }
+    }
+}

@@ -2896,6 +2896,7 @@ impl<'a> MirLowerCtx<'a> {
         let fid = self.func_map.get(&hfn.def_id).copied();
         let mut call_args = Vec::new();
         let mut pending_borrows = Vec::new();
+        let mut windows = Vec::new();
         let mut needs_slice_spec = false;
         let mut spec_param_tys = Vec::new();
         let mut callbacks = Vec::new();
@@ -2956,20 +2957,9 @@ impl<'a> MirLowerCtx<'a> {
                     }
                     _ => None,
                 };
+                let window = self.range_argument(bc, &a.value, p.mode == ParamMode::Mut, &mut windows);
                 if let Some(mutable) = borrow {
-                    let place = match self.place_for_access(bc, &a.value, mutable) {
-                        Some(place) => place,
-                        None => {
-                            let value = self.lower_expr(bc, &a.value);
-                            let tmp = bc.new_temp(self.operand_ty(&bc.func, &value), span);
-                            bc.emit(Statement::Assign {
-                                place: Place::local(tmp),
-                                rvalue: Rvalue::Use(value),
-                                span,
-                            });
-                            Place::local(tmp)
-                        }
-                    };
+                    let place = window.unwrap_or_else(|| self.materialize_place(bc, &a.value, mutable, span));
                     let inner = self.place_ty(&bc.func, &place);
                     needs_slice_spec |= matches!(&expected_pty, Some(Type::Ref { inner, .. }) if inner.is_slice())
                         && matches!(inner, Type::Array(_, _));
@@ -2984,7 +2974,7 @@ impl<'a> MirLowerCtx<'a> {
                     call_args.push(Operand::Move(Place::local(ref_tmp)));
                     continue;
                 }
-                let arg_op = self.lower_expr(bc, &a.value);
+                let arg_op = window.map(Operand::Copy).unwrap_or_else(|| self.lower_expr(bc, &a.value));
                 let arg_ty = self.operand_ty(&bc.func, &arg_op);
                 if matches!(expected_pty, Some(Type::Slice { mutable: false, .. })) {
                     if let (Type::Slice { mutable: true, .. }, Operand::Move(place)) = (&arg_ty, &arg_op) {
@@ -3019,6 +3009,7 @@ impl<'a> MirLowerCtx<'a> {
                 spec_param_tys.push(expected);
             }
         }
+        self.activate_windows(bc, windows);
         for borrow in pending_borrows {
             bc.emit(borrow);
         }

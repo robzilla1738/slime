@@ -239,3 +239,22 @@ fn check_llvm_branches(mir: &slime_mir::Module, width: PointerWidth) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn mutable_range_loans_require_exclusive_writable_storage() {
+    for (body, code) in [
+        ("pair(mut m[0usize..=2usize], mut m[2usize..4usize])", "E0404"),
+        ("copy(mut m[1usize..3usize], m[2usize..])", "E0404"),
+        ("copy(mut m[i..3usize], m[1usize..2usize])", "E0404"),
+        ("let mut v: Vec<u32> = Vec.new(); let mut s = v.as_mut_slice(); pair(mut s[..1usize], mut v[..1usize])", "E0404"),
+        ("let s = m[2usize..]; copy(mut m[1usize..3usize], s)", "E0404"),
+        ("fill(mut [1u32, 2u32][0usize..1usize])", "E0405"),
+        ("let mut s = m[1usize..3usize]; fill(mut s[0usize..])", "E0405"),
+        ("let a = [1u32, 2u32]; fill(mut a[0usize..1usize])", "E0405"),
+        ("let s = m[1usize..]; fill(mut m[1usize..2usize]); let x = s[0]", "E0409"),
+    ] {
+        let src = format!("fn pair(mut a: [u32], mut b: [u32]) {{}}\nfn copy(mut a: [u32], b: [u32]) {{}}\nfn fill(mut a: [u32]) {{}}\nfn bad(mut m: [u32], i: usize) {{ {body}; }}");
+        let errors = slime_lower::compile_source(&src).expect_err(body);
+        assert!(errors.iter().any(|d| d.code.is_some_and(|c| c.as_str() == code)), "{body}: {errors:?}");
+    }
+}
