@@ -94,6 +94,7 @@ struct NagaLowerer<'a> {
     const_handles: Vec<Handle<Constant>>,
     global_handles: Vec<Handle<GlobalVariable>>,
     func_handles: HashMap<GpuFuncId, Handle<Function>>,
+    span_table: Vec<crate::ir::GpuSpan>,
 }
 
 impl<'a> NagaLowerer<'a> {
@@ -108,7 +109,17 @@ impl<'a> NagaLowerer<'a> {
             const_handles: Vec::new(),
             global_handles: Vec::new(),
             func_handles: HashMap::new(),
+            span_table: Vec::new(),
         }
+    }
+
+    fn record_span(&mut self, gpu_span: Option<crate::ir::GpuSpan>) -> Span {
+        let Some(gs) = gpu_span else {
+            return Span::UNDEFINED;
+        };
+        let id = (self.span_table.len() as u32) + 1;
+        self.span_table.push(gs);
+        Span::new(id, id)
     }
 
     fn lower_scalar(s: GpuScalar) -> Scalar {
@@ -309,12 +320,13 @@ impl<'a> NagaLowerer<'a> {
         } else {
             def.name.clone()
         };
+        let nspan = self.record_span(self.src.struct_span(sid));
         let h = self.naga.types.insert(
             Type {
                 name: Some(name),
                 inner: TypeInner::Struct { members, span },
             },
-            Span::UNDEFINED,
+            nspan,
         );
         self.struct_types.insert(key, h);
         Ok(h)
@@ -392,7 +404,8 @@ impl<'a> NagaLowerer<'a> {
     }
 
     fn lower_globals(&mut self) -> Result<(), GpuError> {
-        for g in &self.src.globals {
+        for (gi, g) in self.src.globals.iter().enumerate() {
+            let gspan = self.src.global_span(GpuGlobalId(gi as u32));
             let (space, rule, binding) = match g.space {
                 GpuAddressSpace::Uniform => (
                     AddressSpace::Uniform,
@@ -432,7 +445,10 @@ impl<'a> NagaLowerer<'a> {
                 ),
                 GpuAddressSpace::WorkGroup => (AddressSpace::WorkGroup, LayoutRule::Std430, None),
             };
-            let ty = self.intern_type(&g.ty, Some(rule))?;
+            let ty = self
+                .intern_type(&g.ty, Some(rule))
+                .map_err(|e| if e.span.is_some() { e } else { e.with_span(gspan) })?;
+            let nspan = self.record_span(gspan);
             let h = self.naga.global_variables.append(
                 GlobalVariable {
                     name: Some(g.name.clone()),
@@ -441,7 +457,7 @@ impl<'a> NagaLowerer<'a> {
                     ty,
                     init: None,
                 },
-                Span::UNDEFINED,
+                nspan,
             );
             self.global_handles.push(h);
         }
@@ -461,8 +477,12 @@ impl<'a> NagaLowerer<'a> {
             }
         }
         for fid in order {
-            let f = self.lower_function(fid, false)?;
-            let fh = self.naga.functions.append(f, Span::UNDEFINED);
+            let fspan = self.src.func_span(fid);
+            let f = self
+                .lower_function(fid, false)
+                .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
+            let nspan = self.record_span(fspan);
+            let fh = self.naga.functions.append(f, nspan);
             self.func_handles.insert(fid, fh);
         }
 
@@ -470,8 +490,11 @@ impl<'a> NagaLowerer<'a> {
         for i in 0..self.src.functions.len() {
             if let Some(stage) = self.src.functions[i].stage {
                 let fid = GpuFuncId(i as u32);
+                let fspan = self.src.func_span(fid);
                 let src_fn = &self.src.functions[i];
-                let function = self.lower_function(fid, true)?;
+                let function = self
+                    .lower_function(fid, true)
+                    .map_err(|e| if e.span.is_some() { e } else { e.with_span(fspan) })?;
                 let naga_stage = match stage {
                     GpuStage::Vertex => ShaderStage::Vertex,
                     GpuStage::Fragment => ShaderStage::Fragment,
@@ -1756,12 +1779,43 @@ pub fn lower_and_emit(
 ) -> Result<EmittedShaders, GpuError> {
     let mut lowerer = NagaLowerer::new(module);
     lowerer.lower_all()?;
+    let span_table = lowerer.span_table;
     let naga_module = lowerer.naga;
 
     let mut validator = Validator::new(ValidationFlags::all(), options.capabilities);
-    let module_info = validator
-        .validate(&naga_module)
-        .map_err(|e| GpuError::with_context(GpuErrorKind::NagaValidation, &module.name, e.emit_to_string("")))?;
+    let module_info = validator.validate(&naga_module).map_err(|e| {
+        let mut resolved_span = None;
+        let mut label_note = String::new();
+        for (sp, label) in e.spans() {
+            if resolved_span.is_none() {
+                resolved_span = sp
+                    .to_range()
+                    .and_then(|r| r.start.checked_sub(1))
+                    .and_then(|idx| span_table.get(idx).copied());
+            }
+            if !label.is_empty() && label_note.is_empty() {
+                label_note = format!(" ({label})");
+            }
+        }
+        if resolved_span.is_none() {
+            if let naga::valid::ValidationError::EntryPoint { name, .. } = e.as_inner() {
+                if let Some((idx, _)) = module
+                    .functions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.stage.is_some() && &f.name == name)
+                {
+                    resolved_span = module.func_span(GpuFuncId(idx as u32));
+                }
+            }
+        }
+        GpuError::with_context(
+            GpuErrorKind::NagaValidation,
+            &module.name,
+            format!("{}{label_note}", e.as_inner()),
+        )
+        .with_span(resolved_span)
+    })?;
 
     let wgsl = naga::back::wgsl::write_string(
         &naga_module,

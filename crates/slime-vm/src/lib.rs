@@ -12,4 +12,4 @@ pub use caps::{CapabilityProvider, NullCapabilities, ScriptedCapabilities};
 pub use snapshot::{restore_world, snapshot_world, WorldSnapshot};
 pub use trace::{BranchEdgeEvent, VecWriteTracer, WriteEvent, WriteTraceHook};
 pub use value::{ColumnData, ColumnsInstance, HandleValue, RefStep, RefTarget, SlotEntry, TableInstance, Value};
-pub use vm::{const_to_value, Vm, VmConfig, VmError};
+pub use vm::{const_to_value, Vm, VmConfig, VmError, VmTrapDetail};

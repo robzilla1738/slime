@@ -15,8 +15,8 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::JITBuilder;
 use slime_mir::{
-    compute_struct_layout, FuncId, FuncSig, Function, LayoutRule, MirDiagnostic, Module, Span,
-    StructId, TrapCode, Type,
+    format_trap_detail, format_trap_report, compute_struct_layout, FuncId, FuncSig, Function,
+    LayoutRule, MirDiagnostic, Module, Span, StructId, TrapCode, TrapFrame, TrapOperandKind, Type,
 };
 use slime_vm::{CapabilityProvider, NullCapabilities, Value};
 
@@ -30,8 +30,63 @@ use crate::lower::RuntimeImports;
 use crate::runtime::JitHostState;
 use crate::shadow::{env_verify_memory, JitVerifyError, RegionKind, RetireReason, JIT_VERIFY_TRAP_CODE};
 use crate::trampoline::{
-    call_dispatch, read_trap_span, with_scoped_host, AlignedBuf, DispatchTable, OwnedJitModule, PinnedCodeGen,
+    call_dispatch, read_trap_capture, with_scoped_host, AlignedBuf, DispatchTable, OwnedJitModule,
+    PinnedCodeGen, TrapCapture,
 };
+
+/// Structured runtime metadata captured for the most recent trap in [`LiveSession`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JitTrapDetail {
+    /// Deterministic runtime trap code.
+    pub code: TrapCode,
+    /// Source span recorded at the trapping instruction.
+    pub span: Span,
+    /// Encoding describing how `(val0, val1)` decode.
+    pub operand_kind: TrapOperandKind,
+    /// First raw operand word captured at the trap site.
+    pub val0: u64,
+    /// Second raw operand word captured at the trap site.
+    pub val1: u64,
+    /// Formatted human-readable trap detail message.
+    pub detail: String,
+    /// Call stack ordered innermost-first: `(func_id, site_span_in_func)`.
+    pub stack: Vec<(FuncId, Span)>,
+}
+
+fn finalize_jit_trap(
+    host: &mut JitHostState,
+    module: &Module,
+    code: TrapCode,
+    capture: TrapCapture,
+) -> CraneliftError {
+    let pending = host.pending_trap_ops.take();
+    let (kind, val0, val1, rt_detail) = if capture.operand_kind != TrapOperandKind::None {
+        (capture.operand_kind, capture.val0, capture.val1, None)
+    } else if let Some((pk, pv0, pv1, pd)) = pending {
+        (pk, pv0, pv1, pd)
+    } else {
+        (TrapOperandKind::None, 0, 0, None)
+    };
+    let site_detail = rt_detail
+        .as_deref()
+        .or_else(|| module.assertion_messages.get(&capture.span).map(String::as_str))
+        .unwrap_or("");
+    let detail = format_trap_detail(kind, val0, val1, code, site_detail);
+    host.last_trap = Some(JitTrapDetail {
+        code,
+        span: capture.span,
+        operand_kind: kind,
+        val0,
+        val1,
+        detail: detail.clone(),
+        stack: capture.stack,
+    });
+    CraneliftError::Trap {
+        code,
+        message: detail,
+        span: capture.span,
+    }
+}
 
 /// Static verification policy applied when compiling or hot-swapping MIR functions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,7 +579,9 @@ impl LiveSession {
         self.host.register_epoch_literals(&epoch.inner.modules);
         let mut caps = NullCapabilities;
         let mut caps_slot = std::mem::take(&mut self.host.caps_slot);
-        let (status, trap_span) = caps_slot.with_caps(&mut caps, |installed| {
+        self.host.pending_trap_ops = None;
+        self.host.last_trap = None;
+        let (status, trap_capture) = caps_slot.with_caps(&mut caps, |installed| {
             self.host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
                 &epoch.inner.dispatch,
@@ -532,7 +589,12 @@ impl LiveSession {
                 self.options.max_call_depth,
                 |ctx_ptr| {
                     let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf);
-                    (st, read_trap_span(ctx_ptr))
+                    let cap = if st != 0 {
+                        read_trap_capture(ctx_ptr)
+                    } else {
+                        TrapCapture::default()
+                    };
+                    (st, cap)
                 },
             );
             *installed = std::mem::take(&mut self.host.caps_slot);
@@ -548,11 +610,7 @@ impl LiveSession {
         }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
-            return Err(CraneliftError::Trap {
-                code,
-                message: code.as_str().to_string(),
-                span: trap_span,
-            });
+            return Err(finalize_jit_trap(&mut self.host, &epoch.inner.module, code, trap_capture));
         }
         if let Err(code) = flush_res {
             return Err(CraneliftError::Trap {
@@ -562,6 +620,59 @@ impl LiveSession {
             });
         }
         Ok(())
+    }
+
+    /// Structured metadata for the most recent trap raised on this session.
+    pub fn last_trap(&self) -> Option<&JitTrapDetail> {
+        self.host.last_trap.as_ref()
+    }
+
+    /// Format the most recent trap identically to `slime-vm`, native LLVM
+    /// (`slime-rt-c`), and `wasm32` (`slime_host.mjs`).
+    pub fn format_last_trap_with(
+        &self,
+        resolve: impl Fn(Span) -> (String, u32, u32, String),
+    ) -> Option<String> {
+        let info = self.host.last_trap.as_ref()?;
+        let (file, line, col, expr_label) = resolve(info.span);
+        let module = &self.epoch.module;
+        let top_fn = info
+            .stack
+            .first()
+            .and_then(|(fid, _)| module.functions.get(fid.index()))
+            .map_or("", |f| f.name.as_str());
+        let mut frames = Vec::with_capacity(info.stack.len());
+        for (i, &(fid, caller_span)) in info.stack.iter().enumerate() {
+            let func = module.functions.get(fid.index());
+            let name = func.map_or("<unknown>", |f| f.name.as_str()).to_string();
+            let (ff, fl, fc) = if i == 0 {
+                (file.clone(), line, col)
+            } else if !caller_span.is_synthetic() {
+                let (cf, cl, cc, _) = resolve(caller_span);
+                (cf, cl, cc)
+            } else if let Some(f) = func {
+                let (ff, fl, fc, _) = resolve(f.span);
+                (ff, fl, fc)
+            } else {
+                (String::new(), 0, 0)
+            };
+            frames.push(TrapFrame {
+                function: name,
+                file: ff,
+                line: fl,
+                col: fc,
+            });
+        }
+        Some(format_trap_report(
+            info.code,
+            &info.detail,
+            &file,
+            line,
+            col,
+            top_fn,
+            &expr_label,
+            &frames,
+        ))
     }
 
     /// Returns the current swap generation (`0` before any hot-swap).
@@ -914,7 +1025,9 @@ impl LiveSession {
             host.register_epoch_literals(&epoch.inner.modules);
         }
         let mut caps_slot = std::mem::take(&mut host.caps_slot);
-        let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
+        host.pending_trap_ops = None;
+        host.last_trap = None;
+        let (status, trap_capture) = caps_slot.with_caps(caps, |installed| {
             host.caps_slot = std::mem::take(installed);
             let res = with_scoped_host(
                 &epoch.inner.dispatch,
@@ -922,7 +1035,12 @@ impl LiveSession {
                 max_call_depth,
                 |ctx_ptr| {
                     let st = call_dispatch(ctx_ptr, func_id.0, raw_args, ret_buf.as_bytes_mut());
-                    (st, read_trap_span(ctx_ptr))
+                    let cap = if st != 0 {
+                        read_trap_capture(ctx_ptr)
+                    } else {
+                        TrapCapture::default()
+                    };
+                    (st, cap)
                 },
             );
             *installed = std::mem::take(&mut host.caps_slot);
@@ -939,11 +1057,7 @@ impl LiveSession {
         }
         if status != 0 {
             let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
-            return Err(CraneliftError::Trap {
-                code,
-                message: code.as_str().to_string(),
-                span: trap_span,
-            });
+            return Err(finalize_jit_trap(host, &epoch.inner.module, code, trap_capture));
         }
         if let Err(code) = flush_res {
             return Err(CraneliftError::Trap {
@@ -1478,12 +1592,19 @@ fn invoke_on_host(
         }
     }
 
+    host.pending_trap_ops = None;
+    host.last_trap = None;
     let mut caps_slot = std::mem::take(&mut host.caps_slot);
-    let (status, trap_span) = caps_slot.with_caps(caps, |installed| {
+    let (status, trap_capture) = caps_slot.with_caps(caps, |installed| {
         host.caps_slot = std::mem::take(installed);
         let res = with_scoped_host(&epoch.dispatch, host, max_call_depth, |ctx_ptr| {
             let st = call_dispatch(ctx_ptr, func_id.0, &raw_args, ret_buf.as_bytes_mut());
-            (st, read_trap_span(ctx_ptr))
+            let cap = if st != 0 {
+                read_trap_capture(ctx_ptr)
+            } else {
+                TrapCapture::default()
+            };
+            (st, cap)
         });
         *installed = std::mem::take(&mut host.caps_slot);
         res
@@ -1518,11 +1639,7 @@ fn invoke_on_host(
     if status != 0 {
         host.release_tables(&arg_table_ids);
         let code = TrapCode::from_u32(status).unwrap_or(TrapCode::Panic);
-        return Err(CraneliftError::Trap {
-            code,
-            message: code.as_str().to_string(),
-            span: trap_span,
-        });
+        return Err(finalize_jit_trap(host, &module, code, trap_capture));
     }
     if let Err(code) = flush_res {
         host.release_tables(&arg_table_ids);

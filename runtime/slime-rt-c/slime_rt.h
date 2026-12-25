@@ -93,6 +93,13 @@ typedef void (*SlimeTrapFn)(int32_t code, const char *msg, const char *file, uin
 /* Trap / panic / assertion entrypoints. */
 const char *slime_trap_name(int32_t code);
 void slime_set_trap_handler(SlimeTrapFn fn);
+void slime_set_trap_table_json(const char *json);
+int  slime_load_trap_table(const char *path);
+uint32_t slime_frame_push(uint32_t func_id);
+void     slime_frame_set_site(uint32_t depth, uint32_t site_id);
+void     slime_frame_restore(uint32_t depth);
+void     slime_set_trap_site_id(uint32_t site_id);
+SLIME_NORETURN void slime_trap_site(int32_t code, uint32_t site_id, uint64_t val0, uint64_t val1);
 SLIME_NORETURN void slime_trap(int32_t code);
 SLIME_NORETURN void slime_panic(int32_t code, const char *msg, const char *file, uint32_t line);
 void slime_assert(int32_t cond, const char *msg, const char *file, uint32_t line);

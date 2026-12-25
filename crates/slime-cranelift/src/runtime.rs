@@ -12,7 +12,7 @@ use columns::HostColumns;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use slime_mir::{BlockId, FuncId, Module, Span, TrapCode, Type};
+use slime_mir::{pack_pair_u32, BlockId, FuncId, Module, Span, TrapCode, TrapOperandKind, Type};
 use slime_vm::{TableInstance, Value};
 
 use crate::layout::{
@@ -82,6 +82,12 @@ pub struct JitHostState {
     pub drop_count: u64,
     /// Captured stdout emitted by `print`/`println`.
     pub stdout: String,
+    /// Reusable call-chain stack written by compiled Cranelift prologues/calls.
+    pub(crate) frame_stack: Vec<crate::trampoline::TrapFrameSlot>,
+    /// Operand metadata recorded by a runtime helper just before returning a trap code.
+    pub(crate) pending_trap_ops: Option<(TrapOperandKind, u64, u64, Option<String>)>,
+    /// Structured metadata for the most recent trap raised on this session.
+    pub(crate) last_trap: Option<crate::session::JitTrapDetail>,
 }
 
 impl JitHostState {
@@ -119,7 +125,22 @@ impl JitHostState {
             free_count: 0,
             drop_count: 0,
             stdout: String::new(),
+            frame_stack: Vec::new(),
+            pending_trap_ops: None,
+            last_trap: None,
         })
+    }
+
+    pub(crate) fn record_rt_trap_ops(
+        &mut self,
+        kind: TrapOperandKind,
+        val0: u64,
+        val1: u64,
+        detail: Option<String>,
+    ) {
+        if self.pending_trap_ops.is_none() {
+            self.pending_trap_ops = Some((kind, val0, val1, detail));
+        }
     }
 
     #[inline]
@@ -673,6 +694,50 @@ fn err_code(code: TrapCode) -> u32 {
     code as u32
 }
 
+fn record_table_trap_ops(
+    host: &mut JitHostState,
+    table_id: u32,
+    len: u32,
+    expected_gen: u32,
+    handle: Option<slime_vm::HandleValue>,
+    idx: Option<u64>,
+    code: TrapCode,
+) {
+    match (code, handle) {
+        (TrapCode::WrongTable, Some(h)) => {
+            host.record_rt_trap_ops(TrapOperandKind::WrongTable, table_id as u64, h.table_id as u64, None);
+        }
+        (TrapCode::StaleHandle, Some(h)) => {
+            host.record_rt_trap_ops(
+                TrapOperandKind::Generation,
+                pack_pair_u32(table_id, h.slot),
+                pack_pair_u32(expected_gen, h.gen),
+                None,
+            );
+        }
+        (TrapCode::GenerationExhausted, Some(h)) => {
+            host.record_rt_trap_ops(
+                TrapOperandKind::GenerationExhausted,
+                pack_pair_u32(table_id, h.slot),
+                h.gen as u64,
+                None,
+            );
+        }
+        (TrapCode::AliasedPairMut, Some(h)) => {
+            host.record_rt_trap_ops(
+                TrapOperandKind::AliasedPairMut,
+                table_id as u64,
+                h.slot as u64,
+                None,
+            );
+        }
+        (TrapCode::OutOfBounds, _) => {
+            host.record_rt_trap_ops(TrapOperandKind::Bounds, idx.unwrap_or(0), len as u64, None);
+        }
+        _ => {}
+    }
+}
+
 extern "C" fn rt_read_global(ctx: *mut JitContext, gid: u32, out_ptr: *mut u8, out_len: u32) -> u32 {
     with_host_mut(ctx, |host| {
         if let Err(st) = host.shadow_check_write(out_ptr, out_len as usize) {
@@ -1211,7 +1276,12 @@ extern "C" fn rt_table_get(
         };
         let val = match tbl.instance.get(h) {
             Ok(v) => v,
-            Err(code) => return err_code(code),
+            Err(code) => {
+                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
+                let tid = tbl.instance.table_id;
+                record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
+                return err_code(code);
+            }
         };
         let elem_ty = tbl.elem_ty.clone();
         let module = Arc::clone(&host.module);
@@ -1277,7 +1347,12 @@ extern "C" fn rt_table_get_mut(
         };
         let dense = match tbl.instance.resolve_handle(h) {
             Ok(d) => d,
-            Err(code) => return err_code(code),
+            Err(code) => {
+                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
+                let tid = tbl.instance.table_id;
+                record_table_trap_ops(host, tid, tbl.instance.len(), expected, Some(h), None, code);
+                return err_code(code);
+            }
         };
         let elem_ty = tbl.elem_ty.clone();
         let Ok(elem_size) = type_size_abi(&host.module, &elem_ty) else {
@@ -1367,7 +1442,12 @@ extern "C" fn rt_table_get_at(
         };
         let val = match tbl.instance.get_at(dense_idx) {
             Ok(v) => v,
-            Err(code) => return err_code(code),
+            Err(code) => {
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
+                return err_code(code);
+            }
         };
         let elem_ty = tbl.elem_ty.clone();
         let module = Arc::clone(&host.module);
@@ -1430,7 +1510,12 @@ extern "C" fn rt_table_handle_at(
                 }
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1482,7 +1567,13 @@ extern "C" fn rt_table_set(
                 host.drop_pending_for(tbl_handle, Some(h.slot));
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1534,7 +1625,12 @@ extern "C" fn rt_table_set_at(
                 }
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, 0, None, Some(dense_idx as u64), code);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1577,7 +1673,13 @@ extern "C" fn rt_table_remove(
                 }
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1623,7 +1725,13 @@ extern "C" fn rt_table_swap_remove(
                 }
                 ok()
             }
-            Err(code) => err_code(code),
+            Err(code) => {
+                let expected = tbl.instance.slots.get(h.slot as usize).map_or(0, |e| e.gen);
+                let tid = tbl.instance.table_id;
+                let len = tbl.instance.len();
+                record_table_trap_ops(host, tid, len, expected, Some(h), None, code);
+                err_code(code)
+            }
         }
     })
     .unwrap_or_else(|| err_code(TrapCode::Panic))
@@ -1905,7 +2013,16 @@ extern "C" fn rt_table_pair_mut(
         host.drop_pending_for(tbl_handle, None);
         let (da, db, elem_ty, elem_size, ra, rb) = {
             let tbl = host.tables.get(&tbl_handle).ok_or(TrapCode::StaleHandle)?;
-            let (da, db) = tbl.instance.resolve_pair_mut(ha, hb)?;
+            let (da, db) = match tbl.instance.resolve_pair_mut(ha, hb) {
+                Ok(pair) => pair,
+                Err(code) => {
+                    let tid = tbl.instance.table_id;
+                    let len = tbl.instance.len();
+                    let expected = tbl.instance.slots.get(ha.slot as usize).map_or(0, |e| e.gen);
+                    record_table_trap_ops(host, tid, len, expected, Some(ha), None, code);
+                    return Err(code);
+                }
+            };
             let elem_ty = tbl.elem_ty.clone();
             let elem_size =
                 type_size_abi(&host.module, &elem_ty).map_err(|_| TrapCode::Panic)? as usize;
@@ -2300,8 +2417,24 @@ extern "C" fn rt_capability_call(
             .call_provider(|caps| caps.call(&cap, &method, &vals));
         let val = match call_res {
             Some(Ok(v)) => v,
-            Some(Err(code)) => return err_code(code),
-            None => return err_code(TrapCode::MissingCapability),
+            Some(Err(code)) => {
+                host.record_rt_trap_ops(
+                    TrapOperandKind::None,
+                    0,
+                    0,
+                    Some(format!("capability call `{cap}.{method}` failed")),
+                );
+                return err_code(code);
+            }
+            None => {
+                host.record_rt_trap_ops(
+                    TrapOperandKind::None,
+                    0,
+                    0,
+                    Some(format!("capability call `{cap}.{method}` failed")),
+                );
+                return err_code(TrapCode::MissingCapability);
+            }
         };
 
         if ret_type_idx != u32::MAX {

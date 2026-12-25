@@ -70,6 +70,7 @@ pub(crate) fn emit_helpers_for_type(
     target: Target,
     tbaa: &crate::tbaa::Tbaa,
     emit_table_conv: bool,
+    trap_mode: TrapMode,
 ) -> Result<(), CodegenError> {
     let tt = &m.table_types[etid as usize];
     if tt.buffer.is_some() {
@@ -121,7 +122,17 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %ovf = extractvalue {{ i32, i1 }} %sum, 1");
     let _ = writeln!(out, "  br i1 %ovf, label %fail, label %chk");
     let _ = writeln!(out, "fail:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::IntegerOverflow as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %len64_t = zext i32 %len to i64");
+        let _ = writeln!(out, "  %add64_t = zext i32 %add to i64");
+        let _ = writeln!(
+            out,
+            "  call void @__slime_trap_site(i32 {}, i32 -1, i64 %len64_t, i64 %add64_t)",
+            TrapCode::IntegerOverflow as u32
+        );
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::IntegerOverflow as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "chk:");
     let _ = writeln!(out, "  %need_grow = icmp ugt i32 %needed, %cap");
@@ -298,7 +309,17 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %oob = icmp uge i32 %idx, %len");
     let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok{}", tbaa.cold_trap_true());
     let _ = writeln!(out, "fail:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %idx64_t = zext i32 %idx to i64");
+        let _ = writeln!(out, "  %len64_t = zext i32 %len to i64");
+        let _ = writeln!(
+            out,
+            "  call void @__slime_trap_site(i32 {}, i32 -1, i64 %idx64_t, i64 %len64_t)",
+            TrapCode::OutOfBounds as u32
+        );
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "ok:");
     let _ = writeln!(out, "  %removed = call {row_ty} @__slime_col{etid}_read_at(ptr %c, i32 %idx)");
@@ -337,7 +358,17 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %oob = icmp uge i32 %idx, %len");
     let _ = writeln!(out, "  br i1 %oob, label %fail, label %ok{}", tbaa.cold_trap_true());
     let _ = writeln!(out, "fail:");
-    let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    if trap_mode == TrapMode::TrapSite {
+        let _ = writeln!(out, "  %idx64_t = zext i32 %idx to i64");
+        let _ = writeln!(out, "  %len64_t = zext i32 %len to i64");
+        let _ = writeln!(
+            out,
+            "  call void @__slime_trap_site(i32 {}, i32 -1, i64 %idx64_t, i64 %len64_t)",
+            TrapCode::OutOfBounds as u32
+        );
+    } else {
+        let _ = writeln!(out, "  call void @__slime_trap(i32 {})", TrapCode::OutOfBounds as u32);
+    }
     let _ = writeln!(out, "  unreachable");
     let _ = writeln!(out, "ok:");
     let _ = writeln!(out, "  %removed = call {row_ty} @__slime_col{etid}_read_at(ptr %c, i32 %idx)");

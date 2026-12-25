@@ -30,7 +30,7 @@ pub(crate) struct DebugInfo<'a> {
     native: bool,
     function: Span,
     scopes: Vec<(Span, usize)>,
-    locations: HashMap<u32, usize>,
+    locations: HashMap<(u32, u32), usize>,
 }
 
 impl<'a> DebugInfo<'a> {
@@ -174,12 +174,14 @@ impl<'a> DebugInfo<'a> {
     }
 
     fn location(&mut self, span: Span) -> usize {
-        let span = if span.file == self.function.file {
-            span
-        } else {
+        let span = if span.is_synthetic()
+            || self.sources.get(FileId(span.file)).is_none()
+        {
             self.function
+        } else {
+            span
         };
-        if let Some(&id) = self.locations.get(&span.start) {
+        if let Some(&id) = self.locations.get(&(span.file, span.start)) {
             return id;
         }
         let source = self
@@ -187,12 +189,21 @@ impl<'a> DebugInfo<'a> {
             .get(FileId(span.file))
             .expect("validated function source");
         let pos = source.line_col(span.start);
-        let scope = self.scope(span);
+        let scope = if span.file == self.function.file {
+            self.scope(span)
+        } else {
+            let file = self.files[span.file as usize];
+            let parent = self.scopes[0].1;
+            self.node(format!(
+                "distinct !DILexicalBlock(scope: !{parent}, file: !{file}, line: {}, column: {})",
+                pos.line, pos.column
+            ))
+        };
         let id = self.node(format!(
             "!DILocation(line: {}, column: {}, scope: !{scope})",
             pos.line, pos.column
         ));
-        self.locations.insert(span.start, id);
+        self.locations.insert((span.file, span.start), id);
         id
     }
 

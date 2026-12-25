@@ -52,7 +52,20 @@ pub fn compile_native(
         .map_err(|e| CodegenError::new(format!("failed to write {}: {}", ll_path.display(), e)))?;
 
     let mut shim = String::new();
-    if options.trap_mode == TrapMode::TrapCode {
+    let uses_trap_site = options.trap_mode == TrapMode::TrapSite
+        || llvm_ir.contains("@__slime_trap_site(");
+    if uses_trap_site {
+        shim.push_str(
+            "#include <stdint.h>\n\
+             #include \"slime_rt.h\"\n\
+             void __slime_trap_site(int32_t code, uint32_t site_id, uint64_t v0, uint64_t v1) { slime_trap_site(code, site_id, v0, v1); }\n\
+             void __slime_trap(int32_t code) { slime_trap_site(code, 0xffffffffu, 0, 0); }\n\
+             void __slime_set_trap_site_id(uint32_t site_id) { slime_set_trap_site_id(site_id); }\n\
+             uint32_t __slime_frame_push(uint32_t func_id) { return slime_frame_push(func_id); }\n\
+             void __slime_frame_set_site(uint32_t depth, uint32_t site_id) { slime_frame_set_site(depth, site_id); }\n\
+             void __slime_frame_restore(uint32_t depth) { slime_frame_restore(depth); }\n",
+        );
+    } else if options.trap_mode == TrapMode::TrapCode {
         shim.push_str(
             "#include <stdlib.h>\n\
              #include <stdint.h>\n\
@@ -65,7 +78,20 @@ pub fn compile_native(
         shim.push('\n');
     }
     let has_shim = !shim.is_empty();
+    let rt_c_path = tmp.join("slime_rt.c");
     if has_shim {
+        if uses_trap_site {
+            fs::write(
+                tmp.join("slime_rt.h"),
+                include_str!("../../../runtime/slime-rt-c/slime_rt.h"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.h: {e}")))?;
+            fs::write(
+                &rt_c_path,
+                include_str!("../../../runtime/slime-rt-c/slime_rt.c"),
+            )
+            .map_err(|e| CodegenError::new(format!("failed to stage slime_rt.c: {e}")))?;
+        }
         fs::write(&shim_path, shim).map_err(|e| {
             CodegenError::new(format!("failed to write {}: {}", shim_path.display(), e))
         })?;
@@ -81,7 +107,11 @@ pub fn compile_native(
         .arg("ir")
         .arg(&ll_path);
     if has_shim {
-        cmd.arg("-x").arg("c").arg(&shim_path);
+        cmd.arg("-x").arg("c");
+        if uses_trap_site {
+            cmd.arg("-I").arg(&tmp).arg(&rt_c_path);
+        }
+        cmd.arg(&shim_path);
     }
     cmd.arg("-o").arg(out_path).arg("-lm");
 
@@ -101,6 +131,20 @@ pub fn compile_native(
         bytes,
         debug_harness: (debug && has_shim).then_some(shim_path),
     })
+}
+
+/// Write a `TrapTable` sidecar file (`<artifact>.traps.json`) next to a compiled
+/// `.wasm` or native binary so release artifacts incur 0 bytes of embedded metadata.
+pub fn write_trap_sidecar(
+    artifact_path: &Path,
+    table: &slime_mir::TrapTable,
+) -> Result<PathBuf, CodegenError> {
+    let mut name = artifact_path.as_os_str().to_os_string();
+    name.push(".traps.json");
+    let sidecar = PathBuf::from(name);
+    fs::write(&sidecar, table.to_json())
+        .map_err(|e| CodegenError::new(format!("failed to write {}: {e}", sidecar.display())))?;
+    Ok(sidecar)
 }
 
 /// Compiles emitted LLVM IR to a freestanding `wasm32-unknown-unknown` module
@@ -220,6 +264,18 @@ pub fn compile_wasm_with_symbols(
         }
         if options.trap_mode == TrapMode::TrapCode {
             cmd.arg("-Wl,--export=__slime_trap_code");
+        } else if options.trap_mode == TrapMode::TrapSite {
+            for sym in [
+                "__slime_trap_code",
+                "__slime_trap_site_id",
+                "__slime_trap_val0",
+                "__slime_trap_val1",
+                "__slime_frame_depth",
+                "__slime_frame_funcs",
+                "__slime_frame_sites",
+            ] {
+                cmd.arg(format!("-Wl,--export={sym}"));
+            }
         }
     }
 

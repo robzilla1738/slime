@@ -36,36 +36,317 @@ export function trapName(code) {
   return TRAP_NAMES[code] ?? `UNKNOWN(${code})`;
 }
 
+const TRAP_SITE_NONE = 0xffffffff;
+
+function defaultTrapMessage(code) {
+  switch (code) {
+    case SLIME_TRAP.OVERFLOW: return "integer overflow";
+    case SLIME_TRAP.DIV_ZERO: return "division by zero";
+    case SLIME_TRAP.BOUNDS: return "index out of bounds";
+    case SLIME_TRAP.GENERATION: return "stale generational handle";
+    case SLIME_TRAP.PANIC: return "panic";
+    case SLIME_TRAP.ASSERT: return "assertion failed";
+    case SLIME_TRAP.OOM: return "out of memory";
+    case SLIME_TRAP.UNREACHABLE: return "entered unreachable code";
+    case SLIME_TRAP.EXCLUSIVITY: return "aliased mutable pair access";
+    case SLIME_TRAP.ALIGNMENT: return "unaligned memory access";
+    case SLIME_TRAP.WRONG_TABLE: return "handle belongs to a different table";
+    case SLIME_TRAP.GENERATION_EXHAUSTED: return "table slot generation exhausted";
+    case SLIME_TRAP.INVALID_ENUM_TAG: return "invalid enum discriminant";
+    case SLIME_TRAP.MISSING_CAPABILITY: return "missing capability handler";
+    case SLIME_TRAP.INVALID_REFINEMENT: return "refinement predicate failed";
+    case SLIME_TRAP.ALLOCATION_IN_NO_ALLOC: return "allocation in @no_alloc function";
+    case SLIME_TRAP.WORLD_CONSTRAINT: return "world constraint violated";
+    default: return "unknown trap";
+  }
+}
+
+function defaultOperandKind(code) {
+  switch (code) {
+    case SLIME_TRAP.BOUNDS: return "bounds";
+    case SLIME_TRAP.GENERATION: return "generation";
+    case SLIME_TRAP.WRONG_TABLE: return "wrong_table";
+    case SLIME_TRAP.GENERATION_EXHAUSTED: return "gen_exhausted";
+    case SLIME_TRAP.EXCLUSIVITY: return "aliased_pair";
+    case SLIME_TRAP.INVALID_ENUM_TAG: return "enum_tag";
+    case SLIME_TRAP.ALIGNMENT: return "alignment";
+    case SLIME_TRAP.OOM: return "oom";
+    case SLIME_TRAP.DIV_ZERO: return "div0_i64";
+    default: return "none";
+  }
+}
+
+function formatTrapFloat(v) {
+  if (Number.isNaN(v)) return "NaN";
+  if (!Number.isFinite(v)) return v < 0 ? "-inf" : "inf";
+  if (v === 0) return "0";
+  if (Math.abs(v) < 1e15 && Math.trunc(v) === v) return String(Math.trunc(v));
+  return v.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function f32FromU64(bits) {
+  const buf = new ArrayBuffer(4);
+  const dv = new DataView(buf);
+  dv.setUint32(0, Number(bits & 0xffffffffn), true);
+  return dv.getFloat32(0, true);
+}
+
+function f64FromU64(bits) {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setBigUint64(0, bits, true);
+  return dv.getFloat64(0, true);
+}
+
+function asI32(bits) {
+  return BigInt.asIntN(32, bits);
+}
+
+function asU32(bits) {
+  return BigInt.asUintN(32, bits);
+}
+
+function asI64(bits) {
+  return BigInt.asIntN(64, bits);
+}
+
+/**
+ * Decode `(kind, val0, val1)` into the exact human-readable detail message
+ * matching `slime-mir/src/trap.rs` and `runtime/slime-rt-c/slime_rt.c`.
+ */
+export function formatTrapDetail(kind, val0, val1, code, siteDetail = "") {
+  const v0 = typeof val0 === "bigint" ? val0 : BigInt(val0 >>> 0);
+  const v1 = typeof val1 === "bigint" ? val1 : BigInt(val1 >>> 0);
+  switch (kind) {
+    case "none":
+    case "":
+    case undefined:
+      return siteDetail || defaultTrapMessage(code);
+    case "bounds": return `index ${v0} >= len ${v1}`;
+    case "slice_range": return `range start ${v0} > end ${v1}`;
+    case "add_i32": return `${asI32(v0)} + ${asI32(v1)} overflowed i32`;
+    case "add_i64": return `${asI64(v0)} + ${asI64(v1)} overflowed i64`;
+    case "add_u32": return `${asU32(v0)} + ${asU32(v1)} overflowed u32`;
+    case "add_u64": return `${v0} + ${v1} overflowed u64`;
+    case "sub_i32": return `${asI32(v0)} - ${asI32(v1)} overflowed i32`;
+    case "sub_i64": return `${asI64(v0)} - ${asI64(v1)} overflowed i64`;
+    case "sub_u32": return `${asU32(v0)} - ${asU32(v1)} overflowed u32`;
+    case "sub_u64": return `${v0} - ${v1} overflowed u64`;
+    case "mul_i32": return `${asI32(v0)} * ${asI32(v1)} overflowed i32`;
+    case "mul_i64": return `${asI64(v0)} * ${asI64(v1)} overflowed i64`;
+    case "mul_u32": return `${asU32(v0)} * ${asU32(v1)} overflowed u32`;
+    case "mul_u64": return `${v0} * ${v1} overflowed u64`;
+    case "div0_i32": return `${asI32(v0)} / 0`;
+    case "div0_i64": return `${asI64(v0)} / 0`;
+    case "div0_u32": return `${asU32(v0)} / 0`;
+    case "div0_u64": return `${v0} / 0`;
+    case "div_ovf_i32": return `${asI32(v0)} / ${asI32(v1)} overflowed i32`;
+    case "div_ovf_i64": return `${asI64(v0)} / ${asI64(v1)} overflowed i64`;
+    case "rem0_i32": return `${asI32(v0)} % 0`;
+    case "rem0_i64": return `${asI64(v0)} % 0`;
+    case "rem0_u32": return `${asU32(v0)} % 0`;
+    case "rem0_u64": return `${v0} % 0`;
+    case "rem_ovf_i32": return `${asI32(v0)} % ${asI32(v1)} overflowed i32`;
+    case "rem_ovf_i64": return `${asI64(v0)} % ${asI64(v1)} overflowed i64`;
+    case "shl_ovf": return `shift left amount ${v0} >= bit width ${v1}`;
+    case "shr_ovf": return `shift right amount ${v0} >= bit width ${v1}`;
+    case "neg_ovf_i32": return `-(${asI32(v0)}) overflowed i32`;
+    case "neg_ovf_i64": return `-(${asI64(v0)}) overflowed i64`;
+    case "cast_i64": return `cast operand ${asI64(v0)} out of range`;
+    case "cast_u64": return `cast operand ${v0} out of range`;
+    case "cast_f32": return `cast operand ${formatTrapFloat(f32FromU64(v0))} out of range`;
+    case "cast_f64": return `cast operand ${formatTrapFloat(f64FromU64(v0))} out of range`;
+    case "generation": {
+      const tid = asU32(v0 >> 32n);
+      const slot = asU32(v0);
+      const exp = asU32(v1 >> 32n);
+      const got = asU32(v1);
+      return `stale handle (table ${tid}, slot ${slot}, got gen ${got}, expected gen ${exp})`;
+    }
+    case "wrong_table": return `handle belongs to table ${v1}, expected table ${v0}`;
+    case "gen_exhausted": {
+      const tid = asU32(v0 >> 32n);
+      const slot = asU32(v0);
+      return `generation exhausted (table ${tid}, slot ${slot}, gen ${v1})`;
+    }
+    case "aliased_pair": return `aliased mutable pair (table ${v0}, slot ${v1})`;
+    case "enum_tag": return `invalid enum tag ${v0} (expected ${v1})`;
+    case "enum_tag_lt": return `invalid enum tag ${v0} (expected < ${v1})`;
+    case "alignment": return `address 0x${v0.toString(16)} is not ${v1}-byte aligned`;
+    case "refine_i64": return `refinement failed for value ${asI64(v0)}`;
+    case "refine_u64": return `refinement failed for value ${v0}`;
+    case "refine_f32": return `refinement failed for value ${formatTrapFloat(f32FromU64(v0))}`;
+    case "refine_f64": return `refinement failed for value ${formatTrapFloat(f64FromU64(v0))}`;
+    case "oom": return `out of memory requesting ${v0} bytes`;
+    case "call_depth": return `call depth ${v0} exceeded limit ${v1}`;
+    default: return defaultTrapMessage(code);
+  }
+}
+
+/**
+ * Format a canonical Slime crash report matching `slime-vm`, `slime-cranelift`,
+ * and native LLVM (`runtime/slime-rt-c/slime_rt.c`) byte-for-byte.
+ */
+export function formatTrapReport(code, siteId, val0, val1, callStack = [], traps = null) {
+  const site =
+    traps?.sites && siteId !== TRAP_SITE_NONE
+      ? traps.sites.find((s) => s.id === siteId) ?? null
+      : null;
+  const kind = site && site.code === code ? site.operand_kind : defaultOperandKind(code);
+  const siteDetail = site && site.code === code ? site.detail ?? "" : "";
+  const detail = formatTrapDetail(kind, val0, val1, code, siteDetail);
+  const name = trapName(code);
+  let out = `trap [${code}] ${name}: ${detail}`;
+  if (site && (site.file || site.function || site.expr)) {
+    out += "\n  at ";
+    if (site.file) {
+      out += site.file;
+      if (site.line > 0) out += `:${site.line}:${site.col}`;
+    } else {
+      out += "<unknown>";
+    }
+    if (site.function) out += ` in ${site.function}`;
+    if (site.expr) out += ` (${site.expr})`;
+  }
+  const frames = [];
+  if (callStack.length > 0) {
+    out += "\n  stack:";
+    for (let i = 0; i < callStack.length; i++) {
+      const [funcId, callerSiteId] = callStack[i];
+      const fe = traps?.funcs?.find((f) => f.id === funcId) ?? null;
+      const fname = fe?.name || (i === 0 && site?.function ? site.function : "<unknown>");
+      let file = "";
+      let line = 0;
+      let col = 0;
+      if (i === 0 && site?.file) {
+        file = site.file;
+        line = site.line;
+        col = site.col;
+      } else if (callerSiteId !== TRAP_SITE_NONE) {
+        const cs = traps?.sites?.find((s) => s.id === callerSiteId) ?? null;
+        if (cs?.file) {
+          file = cs.file;
+          line = cs.line;
+          col = cs.col;
+        } else if (fe?.file) {
+          file = fe.file;
+          line = fe.line;
+          col = fe.col;
+        }
+      } else if (fe?.file) {
+        file = fe.file;
+        line = fe.line;
+        col = fe.col;
+      }
+      frames.push({ function: fname, file, line, col });
+      out += `\n    ${i}: ${fname}`;
+      if (file) {
+        out += line > 0 ? ` (${file}:${line}:${col})` : ` (${file})`;
+      }
+    }
+  }
+  return { report: out, detail, site, frames };
+}
+
 /** Error thrown when a Slime WebAssembly module traps via host import. */
 export class SlimeTrapError extends WebAssembly.RuntimeError {
-  constructor(code, message = "", loc = "") {
+  constructor(code, message = "", loc = "", extra = null) {
     const name = trapName(code);
     const detail = [name, message, loc].filter(Boolean).join(": ");
-    super(`Slime trap [${code}] ${detail}`);
+    super(extra?.report ?? `Slime trap [${code}] ${detail}`);
     this.name = "SlimeTrapError";
     this.code = code;
     this.trapKind = name;
     this.loc = loc;
+    this.report = extra?.report ?? null;
+    this.detail = extra?.detail ?? message;
+    this.siteId = extra?.siteId ?? TRAP_SITE_NONE;
+    this.val0 = extra?.val0 ?? 0n;
+    this.val1 = extra?.val1 ?? 0n;
+    this.file = extra?.site?.file ?? "";
+    this.line = extra?.site?.line ?? 0;
+    this.col = extra?.site?.col ?? 0;
+    this.function = extra?.site?.function ?? "";
+    this.exprLabel = extra?.site?.expr ?? "";
+    this.stackFrames = extra?.frames ?? [];
   }
 }
 
 // wasm-ld exports a data symbol as an immutable Global containing its
 // *address*. Read the cell from the current buffer, even after memory.grow.
-function invoke(exports, memory, name, args) {
+function invoke(exports, memory, name, args, traps = null) {
   const fn = exports[name];
   if (typeof fn !== "function") throw new Error(`Export "${name}" is not a callable function`);
   const cell = exports.__slime_trap_code;
   if (!(cell instanceof WebAssembly.Global) || !memory) return fn(...args);
   const offset = cell.value >>> 0;
   if (offset + 4 > memory.buffer.byteLength) return fn(...args);
-  new DataView(memory.buffer).setUint32(offset, 0, true);
+  const siteCell = exports.__slime_trap_site_id;
+  const val0Cell = exports.__slime_trap_val0;
+  const val1Cell = exports.__slime_trap_val1;
+  const depthCell = exports.__slime_frame_depth;
+  const funcsCell = exports.__slime_frame_funcs;
+  const sitesCell = exports.__slime_frame_sites;
+  const initDv = new DataView(memory.buffer);
+  initDv.setUint32(offset, 0, true);
+  if (siteCell instanceof WebAssembly.Global && (siteCell.value >>> 0) + 4 <= memory.buffer.byteLength) {
+    initDv.setUint32(siteCell.value >>> 0, TRAP_SITE_NONE, true);
+  }
+  if (depthCell instanceof WebAssembly.Global && (depthCell.value >>> 0) + 4 <= memory.buffer.byteLength) {
+    initDv.setUint32(depthCell.value >>> 0, 0, true);
+  }
   try {
     return fn(...args);
   } catch (error) {
     if (error instanceof WebAssembly.RuntimeError && !(error instanceof SlimeTrapError)) {
-      const code = new DataView(memory.buffer).getUint32(offset, true);
+      const dv = new DataView(memory.buffer);
+      const code = dv.getUint32(offset, true);
       if (code !== 0) {
-        const trap = new SlimeTrapError(code, "", name);
+        let trap;
+        if (siteCell instanceof WebAssembly.Global && (siteCell.value >>> 0) + 4 <= memory.buffer.byteLength) {
+          const siteId = dv.getUint32(siteCell.value >>> 0, true);
+          const val0 =
+            val0Cell instanceof WebAssembly.Global && (val0Cell.value >>> 0) + 8 <= memory.buffer.byteLength
+              ? dv.getBigUint64(val0Cell.value >>> 0, true)
+              : 0n;
+          const val1 =
+            val1Cell instanceof WebAssembly.Global && (val1Cell.value >>> 0) + 8 <= memory.buffer.byteLength
+              ? dv.getBigUint64(val1Cell.value >>> 0, true)
+              : 0n;
+          const callStack = [];
+          if (
+            depthCell instanceof WebAssembly.Global &&
+            funcsCell instanceof WebAssembly.Global &&
+            sitesCell instanceof WebAssembly.Global
+          ) {
+            const dOff = depthCell.value >>> 0;
+            const fOff = funcsCell.value >>> 0;
+            const sOff = sitesCell.value >>> 0;
+            if (dOff + 4 <= memory.buffer.byteLength) {
+              const depth = Math.min(dv.getUint32(dOff, true), 512);
+              for (let slot = depth - 1; slot >= 0; slot--) {
+                const fid = fOff + slot * 4 + 4 <= memory.buffer.byteLength ? dv.getUint32(fOff + slot * 4, true) : 0;
+                const csite =
+                  slot + 1 < depth && sOff + slot * 4 + 4 <= memory.buffer.byteLength
+                    ? dv.getUint32(sOff + slot * 4, true)
+                    : TRAP_SITE_NONE;
+                callStack.push([fid, csite]);
+              }
+            }
+          }
+          const formatted = formatTrapReport(code, siteId, val0, val1, callStack, traps);
+          const loc = formatted.site?.file
+            ? `${formatted.site.file}:${formatted.site.line}:${formatted.site.col}`
+            : name;
+          trap = new SlimeTrapError(code, formatted.detail, loc, {
+            ...formatted,
+            siteId,
+            val0,
+            val1,
+          });
+        } else {
+          trap = new SlimeTrapError(code, "", name);
+        }
         trap.cause = error;
         throw trap;
       }
@@ -816,16 +1097,18 @@ export async function loadSlimeWasm(source, options = {}) {
               : typeof val,
   }));
 
+  const traps = options.traps ?? null;
   return {
     module,
     instance,
     exports,
     memory: memoryHelper,
     rawBytes,
+    traps,
     listExports: () => exportList,
     measure: (level = 9) => measureWasmBytes(rawBytes, level),
     call(name, ...args) {
-      return invoke(exports, wasmMemory, name, args);
+      return invoke(exports, wasmMemory, name, args, traps);
     },
     /**
      * Attach Canvas/WebGPU bootstrap hooks and start a requestAnimationFrame loop.
