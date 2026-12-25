@@ -1004,7 +1004,8 @@ impl<'a> MirLowerCtx<'a> {
                         }
                     }
                     HirPatternKind::Wildcard => {}
-                    HirPatternKind::Tuple(_) | HirPatternKind::Struct { .. } | HirPatternKind::Slice(_) => {
+                    // The checker already proved every plain let irrefutable.
+                    _ => {
                         let tmp = bc.new_temp(init_ty.clone(), span);
                         bc.emit(Statement::Assign {
                             place: Place::local(tmp),
@@ -1013,7 +1014,6 @@ impl<'a> MirLowerCtx<'a> {
                         });
                         self.bind_pattern_mir(bc, Place::local(tmp), &init_ty, pattern, span);
                     }
-                    _ => self.pattern_error(pattern, "refutable binding requires if let or match"),
                 }
             }
             HirStmtKind::Assign { target, op, value } => {
@@ -2248,15 +2248,10 @@ impl<'a> MirLowerCtx<'a> {
             }
             HirPatternKind::Tuple(patterns) => {
                 if let Type::Tuple(types) = ty {
-                    // Move the tuple once before moving non-Copy fields independently.
-                    let tuple = bc.new_temp(ty.clone(), span);
-                    bc.emit(Statement::Assign {
-                        place: Place::local(tuple),
-                        rvalue: Rvalue::Use(self.read_place_op(&bc.func, place)),
-                        span,
-                    });
+                    // The scrutinee is already stable. Bind each projection directly so a
+                    // Copy field inside an @ pattern never consumes its enclosing tuple.
                     for (i, (field, pattern)) in types.iter().zip(patterns).enumerate() {
-                        self.bind_pattern_mir(bc, Place::local(tuple).field(i as u32), field, pattern, span);
+                        self.bind_pattern_mir(bc, place.clone().field(i as u32), field, pattern, span);
                     }
                 }
             }
@@ -2811,7 +2806,7 @@ impl<'a> MirLowerCtx<'a> {
                         },
                         span,
                     });
-                    return Operand::Copy(Place::local(tmp));
+                    return self.read_place_op(&bc.func, Place::local(tmp));
                 }
                 BuiltinSym::Ok | BuiltinSym::Err => {
                     let is_ok = *sym == BuiltinSym::Ok;

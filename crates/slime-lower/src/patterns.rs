@@ -256,9 +256,22 @@ impl MirLowerCtx<'_> {
         alts: &[HirPattern],
         span: MirSpan,
     ) {
-        let Some(&selector) = bc.selectors.get(&pat.id) else {
-            return;
-        };
+        // Plain let skips the match test, but an exhaustive union can still
+        // bind the same name from different projections on each branch.
+        if !bc.selectors.contains_key(&pat.id) {
+            let mut names = Vec::new();
+            collect_pattern_locals(pat, &mut names);
+            if names.is_empty() {
+                return;
+            }
+            let fail = bc.func.add_block();
+            bc.func.block_mut(fail).set_term(Terminator::Trap {
+                code: TrapCode::Unreachable,
+                span,
+            });
+            self.require_pattern(bc, place.clone(), ty, pat, fail);
+        }
+        let selector = bc.selectors[&pat.id];
         let join = bc.func.add_block();
         let dispatch = bc.cur_block;
         let mut targets = Vec::new();

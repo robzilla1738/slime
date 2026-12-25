@@ -86,3 +86,58 @@ fn reject_mismatched_exits_and_fallthrough_bindings() {
         );
     }
 }
+
+#[test]
+fn irrefutable_patterns_bind_projections_without_consuming_whole_values() {
+    let source = r#"
+struct Owned { n: u32 }
+enum Wrap { One(u32) }
+enum Choice { Left(u32, bool), Right(bool, u32) }
+
+fn extract(choice: Choice) -> u32 {
+    let .Left(x, _) | .Right(_, x) = choice
+    x
+}
+
+fn inspect(o: Option<(Owned, u32)>) -> u32 {
+    match o { Some(pair @ (_, n)) => pair.0.n + n, None => 0u32 }
+}
+
+fn main() -> u32 {
+    let pair @ (_, n) = (Owned { n: 5u32 }, 6u32)
+    let Wrap.One(a) = Wrap.One(7u32)
+    let .One(b) = Wrap.One(8u32)
+    let (x, y) = (Owned { n: 9u32 }, Owned { n: 10u32 })
+    let left = extract(Choice.Left(11u32, true))
+    let right = extract(Choice.Right(false, 12u32))
+    let nested = inspect(Some((Owned { n: 13u32 }, 14u32)))
+    pair.0.n + n + a + b + x.n + y.n + left + 100u32 * right + nested
+}
+"#;
+    let mut mir = compile_to_mir("bindings", source).expect("lower");
+    verify_all(&mut mir).expect("verify");
+    let expected = Value::U32(1283);
+    assert_eq!(
+        Vm::new(&mir).call_by_name("main", vec![]),
+        Ok(expected.clone())
+    );
+    let mut jit = LiveSession::new(mir, JitOptions::default()).expect("jit");
+    assert_eq!(jit.call_by_name("main", vec![]).expect("run"), expected);
+}
+
+#[test]
+fn plain_let_rejects_partial_coverage_and_duplicate_ownership_before_lowering() {
+    for (pattern, value, message) in [
+        ("Choice.Left(x)", "Choice.Left(7u32)", "refutable binding"),
+        ("p @ (x, _)", "(Owned { n: 3u32 }, 1u32)", "non-Copy field"),
+    ] {
+        let src = format!(
+            "struct Owned {{ n: u32 }}\nenum Choice {{ Left(u32), Right }}\nfn bad() {{ let {pattern} = {value} }}"
+        );
+        let diagnostics = compile_source(&src).expect_err(pattern);
+        assert!(
+            diagnostics.iter().any(|d| d.message.contains(message)),
+            "{diagnostics:?}"
+        );
+    }
+}
