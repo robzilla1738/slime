@@ -5,12 +5,13 @@ import { fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync } from "node:fs";
+import http from "node:http";
 import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHistogram } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { call, wasm } from "./driver.mjs";
+import { wasm } from "./driver.mjs";
 import { memoryTrend } from "./trial-report.mjs";
 
 const identities = 256;
@@ -30,6 +31,27 @@ async function message(command) {
 
 const request = id => ({ req_id: String(id), csv: `${id},1` });
 const outcome = id => JSON.stringify({ req_id: String(id), decisions: [1], total_cents: String(id) });
+
+// Use an explicit keep-alive pool matching w5_service.mjs; fetch() opens a new
+// TCP connection per request when keepAliveTimeout is 2 seconds.
+function submit(agent, port, payload) {
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: "127.0.0.1", port, agent, path: "/import", method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+    }, res => {
+      let data = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { data += chunk; });
+      res.on("end", () => resolve([res.statusCode, data]));
+      res.on("error", reject);
+    });
+    req.setTimeout(5000, () => req.destroy(new Error("client_timeout")));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
 
 function checkDatabase() {
   const db = new DatabaseSync(database, { readOnly: true });
@@ -51,7 +73,7 @@ function checkDatabase() {
   }
 }
 
-async function replay(port) {
+async function replay(agent, port) {
   const errors = {};
   const latency = createHistogram();
   const start = performance.now();
@@ -63,7 +85,7 @@ async function replay(port) {
       const sent = process.hrtime.bigint();
       const id = index + 1;
       try {
-        const [status, body] = await call(port, "/import", request(id), AbortSignal.timeout(5000));
+        const [status, body] = await submit(agent, port, request(id));
         if (status !== 200) throw new Error(`HTTP_${status}`);
         if (body !== outcome(id)) throw new Error("incorrect_response");
         completed++;
@@ -81,17 +103,18 @@ async function replay(port) {
   return { elapsedMs: performance.now() - start, completed, errors, p99Ms: latency.percentile(99) / 1e6 };
 }
 
+const agent = new http.Agent({ keepAlive: true, maxSockets: clients });
 let record;
 try {
   const { port } = await message();
   for (let id = 1; id <= identities; id++) {
-    const response = await call(port, "/import", request(id), AbortSignal.timeout(5000));
+    const response = await submit(agent, port, request(id));
     assert.deepEqual(response, [200, outcome(id)]);
   }
   checkDatabase();
   const load1 = loadavg()[0];
   const before = await message("measure");
-  const measured = await replay(port);
+  const measured = await replay(agent, port);
   const { cpu, peakKiB, samples } = await message("finish");
   const cpuSeconds = (cpu.user + cpu.system - before.cpu.user - before.cpu.system) / 1e6;
   record = {
@@ -101,6 +124,7 @@ try {
     load1, peakKiB, ...memoryTrend(samples, 30_000), memory: samples,
   };
 } finally {
+  agent.destroy();
   if (child.connected) child.send("stop");
   const [code] = await exited;
   assert.equal(code, 0);

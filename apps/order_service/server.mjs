@@ -7,15 +7,21 @@ import { writerQueue } from "./admission.mjs";
 import { trackConnections } from "./lifetime.mjs";
 import { readBody } from "./body.mjs";
 
-function send(res, status, body) {
-  if (res.destroyed || res.writableEnded) return;
-  if (status >= 400) res.setHeader("Connection", "close");
-  res.writeHead(status, { "Content-Type": "application/json" });
+function send(res, status, body, connection) {
+  if (res.destroyed || res.writableEnded || res.headersSent) return;
+  if (status >= 400) {
+    res.setHeader("Connection", "close");
+    connection?.closing();
+  }
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body),
+  });
   res.end(body);
 }
 
-function reject(res, status, error) {
-  send(res, status, JSON.stringify({ error }));
+function reject(res, status, error, connection) {
+  send(res, status, JSON.stringify({ error }), connection);
 }
 
 function lookup(url) {
@@ -55,8 +61,8 @@ export async function startService({
     if (res.destroyed || res.writableEnded) return;
     // A worker message can reach the HTTP event loop ahead of an overdue timer.
     const connection = connections.lookup(res.req.socket);
-    if (!connection?.beforeDeadline(res)) return reject(res, 504, "deadline");
-    send(res, status, body);
+    if (!connection?.beforeDeadline(res)) return reject(res, 504, "deadline", connection);
+    send(res, status, body, connection);
   });
 
   async function handle(req, res) {
@@ -65,7 +71,7 @@ export async function startService({
     const deadline = performance.now() + deadlineMs;
     const alarm = setTimeout(() => {
       queue.cancel(res);
-      reject(res, 504, "deadline");
+      reject(res, 504, "deadline", connection);
     }, deadlineMs);
     res.once("close", () => {
       clearTimeout(alarm);
@@ -76,23 +82,29 @@ export async function startService({
     try {
       if (turn) {
         await turn;
-        if (res.destroyed || res.writableEnded || !connection.accepts()) return;
-        if (performance.now() >= deadline) return reject(res, 504, "deadline");
+        if (res.destroyed || res.writableEnded || !connection.accepts()) {
+          clearTimeout(alarm);
+          return;
+        }
+        if (performance.now() >= deadline) return reject(res, 504, "deadline", connection);
       }
       if (req.method === "GET" && req.url === "/health") {
         connection.admitted(res, deadline);
-        return send(res, 200, '{"ok":true}');
+        return send(res, 200, '{"ok":true}', connection);
       }
       const job = await readJob(req, api);
-      if (res.destroyed || res.writableEnded || !connection.accepts()) return;
-      if (performance.now() >= deadline) return reject(res, 504, "deadline");
-      if (!queue.admit(res, { ...job, deadline })) return reject(res, 429, "queue_full");
+      if (res.destroyed || res.writableEnded || !connection.accepts()) {
+        clearTimeout(alarm);
+        return;
+      }
+      if (performance.now() >= deadline) return reject(res, 504, "deadline", connection);
+      if (!queue.admit(res, { ...job, deadline })) return reject(res, 429, "queue_full", connection);
       connection.admitted(res, deadline);
     } catch (error) {
-      if (error instanceof Problem) return reject(res, error.status, error.message);
-      if (!req.aborted) {
+      if (error instanceof Problem) return reject(res, error.status, error.message, connection);
+      if (!res.destroyed && !res.writableEnded && !req.aborted) {
         console.error(error);
-        reject(res, 500, "internal");
+        reject(res, 500, "internal", connection);
       }
     } finally {
       // Preserve admission order without waiting for the SQLite response.
@@ -108,6 +120,7 @@ export async function startService({
     await once(server, "listening");
   } catch (error) {
     writer.postMessage(null);
+    await once(writer, "exit").catch(() => {});
     throw error;
   }
   let closing;

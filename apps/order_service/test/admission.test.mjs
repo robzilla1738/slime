@@ -21,6 +21,11 @@ test("a contiguous body is consumed in place and fragments preserve the exact by
   await assert.rejects(readBody(request(fragment, fragment, Buffer.from("!"))), { status: 413 });
   const joined = await readBody(request(bytes.subarray(0, 5), bytes.subarray(5, 10), bytes.subarray(10)));
   assert.deepEqual(joined, bytes);
+  for (const bad of ["", "-1", "abc", "12.5", "1e2", "9007199254740993", ["5", "5"]]) {
+    const req = request(bytes);
+    req.headers["content-length"] = bad;
+    await assert.rejects(readBody(req), { status: 400, message: "invalid_content_length" });
+  }
 });
 
 test("cancel frees a waiting slot immediately but retains the active slot through acknowledgement", () => {

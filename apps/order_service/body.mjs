@@ -3,7 +3,12 @@ import { Problem } from "./importer.mjs";
 const maxBytes = 16 * 1024;
 
 export async function readBody(req) {
-  const declared = Number(req.headers["content-length"] ?? maxBytes);
+  const rawLength = req.headers["content-length"];
+  if (rawLength !== undefined && (typeof rawLength !== "string" || !/^\d+$/.test(rawLength))) {
+    throw new Problem(400, "invalid_content_length");
+  }
+  const declared = rawLength === undefined ? maxBytes : Number(rawLength);
+  if (!Number.isSafeInteger(declared)) throw new Problem(400, "invalid_content_length");
   if (declared > maxBytes) throw new Problem(413, "body_too_large");
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new Problem(415, "expected_json");

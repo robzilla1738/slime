@@ -5,12 +5,13 @@ import { execFileSync, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import http from "node:http";
 import { loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { call, wasm } from "./driver.mjs";
+import { wasm } from "./driver.mjs";
 
 const identities = 256, clients = 4, intervalMs = 20, durationMs = 6500;
 const database = join(mkdtempSync(join(tmpdir(), "slime-memory-")), "orders.sqlite");
@@ -71,11 +72,31 @@ async function sample(phase) {
   assert(point.main.jobs.active + point.main.jobs.waiting <= clients);
 }
 
+const agent = new http.Agent({ keepAlive: true, maxSockets: clients });
+function submit(port, payload) {
+  const body = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: "127.0.0.1", port, agent, path: "/import", method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+    }, res => {
+      let data = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => { data += chunk; });
+      res.on("end", () => resolve([res.statusCode, data]));
+      res.on("error", reject);
+    });
+    req.setTimeout(5000, () => req.destroy(new Error("client_timeout")));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 try {
   const { port } = await message();
   const send = async id => {
     const body = { req_id: String(id), csv: id + ",1" };
-    const reply = await call(port, "/import", body, AbortSignal.timeout(5000));
+    const reply = await submit(port, body);
     assert.deepEqual(reply, [200, outcome(id)]);
   };
   console.log(JSON.stringify({
@@ -114,6 +135,7 @@ try {
   assert(completed >= identities);
   console.log(JSON.stringify({ phase: "verified", completed, before, after, load1: loadavg()[0] }));
 } finally {
+  agent.destroy();
   if (child.connected) child.send("stop");
   const [status] = await exited;
   assert.equal(status, 0);

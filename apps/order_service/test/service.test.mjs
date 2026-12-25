@@ -158,6 +158,35 @@ test("malformed, nested, oversized and out-of-range input never mutates the ledg
     [200, '{"req_id":"A","decisions":[1],"total_cents":"9223372036854775807"}']);
   assert.deepEqual(await call(port, "/import", b), problem(422, "total_overflow"));
   assert.deepEqual(await call(port, "/requests/B"), problem(404, "unknown_request"));
+  const badType = await fetch(`http://127.0.0.1:${port}/import`, {
+    method: "POST", headers: { "content-type": "text/plain" }, body: JSON.stringify(b),
+  });
+  assert.equal(badType.status, 415);
+  assert.equal(badType.headers.get("transfer-encoding"), null);
+  assert.equal(Number(badType.headers.get("content-length")), Buffer.byteLength(await badType.clone().text()));
+  assert.equal(await badType.text(), JSON.stringify({ error: "expected_json" }));
+  const health = await fetch(`http://127.0.0.1:${port}/health`);
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get("transfer-encoding"), null);
+  assert.equal(Number(health.headers.get("content-length")), Buffer.byteLength(await health.text()));
+});
+
+test("non-insert transactions persist receipts without mutating orders or ledger total", async t => {
+  const { port, database } = await start(t, "no-insert");
+  assert.deepEqual(await call(port, "/import", a), reply);
+  assert.deepEqual(await call(port, "/import", { req_id: "R1", csv: "7,7\n7,9\n8,-5" }),
+    [200, '{"req_id":"R1","decisions":[2,4,3],"total_cents":"7"}']);
+  assert.deepEqual(await call(port, "/requests/R1"),
+    [200, '{"req_id":"R1","decisions":[2,4,3],"total_cents":"7"}']);
+  assert.deepEqual(await call(port, "/orders/8"), problem(404, "unknown_order"));
+  const db = new DatabaseSync(database, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT total FROM ledger").get().total, 7);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM orders").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM requests").get().n, 2);
+  } finally {
+    db.close();
+  }
 });
 
 test("real SQLite contention and page exhaustion roll back mutations", async t => {

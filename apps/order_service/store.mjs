@@ -51,7 +51,7 @@ export function openStore(db, importer) {
       decisions.push(code);
     }
     const outcome = JSON.stringify({ req_id: reqId, decisions, total_cents: String(summary.total_cents) });
-    update.run(summary.total_cents);
+    if (summary.inserted > 0n) update.run(summary.total_cents);
     record.run(reqId, hash, outcome);
     return outcome;
   }

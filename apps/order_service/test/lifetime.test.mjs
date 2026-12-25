@@ -210,3 +210,34 @@ test("shutdown closes an incomplete body before it can enter the writer", async 
   assert.doesNotMatch(response(), /HTTP\/1.1 200/);
   assert.deepEqual(snapshot(database), { orders: [], requests: [], total: 0 });
 });
+
+test("a pipelined import behind a 400 Connection: close reply is never committed", async t => {
+  const { server, socket, database, closed, response } = await fixture(t, "reject-pipe.pause");
+  const bad = "POST /import HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
+    "Content-Length: 1\r\n\r\n{";
+  socket.write(request("A"));
+  await paused(database);
+  const parsed = Promise.withResolvers();
+  const emit = Server.prototype.emit;
+  let seen = 0;
+  t.mock.method(Server.prototype, "emit", function (event, ...args) {
+    const result = emit.call(this, event, ...args);
+    if (event === "request" && args[0].url === "/import" && ++seen === 2) parsed.resolve();
+    return result;
+  });
+  socket.write(bad + request("C"));
+  await parsed.promise;
+  await nextTurn();
+  writeFileSync(database + ".resume", "");
+  await closed;
+  const replies = response().split("HTTP/1.1 ").slice(1);
+  assert.equal(replies.length, 2);
+  assert.match(replies[0], /^200 /);
+  assert.match(replies[0], /Content-Length: \d+/i);
+  assert.match(replies[0], /"req_id":"A"/);
+  assert.match(replies[1], /^400 /);
+  assert.match(replies[1], /Connection: close/i);
+  assert.match(replies[1], /Content-Length: \d+/i);
+  assert.deepEqual(snapshot(database), { orders: [["7", 7]], requests: ["A"], total: 7 });
+  assert.deepEqual(server.socketCounters(), { expired: 0, draining: 0, drainTimeout: 0 });
+});

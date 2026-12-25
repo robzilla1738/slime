@@ -30,11 +30,13 @@ export function trackConnections(server, tls) {
     let reading = false;
     const readers = [];
     let accepting = true;
+    let draining = false;
     let timer = setTimeout(retire, lifetimeMs);
 
     function retire(shutdown = false) {
-      if (!accepting) return;
+      if (draining) return;
       accepting = false;
+      draining = true;
       if (!shutdown) counts.expired++;
       clearTimeout(timer);
       if (!pending.size) return socket.destroy();
@@ -58,6 +60,11 @@ export function trackConnections(server, tls) {
         if (performance.now() >= until) retire();
         return accepting && !socket.destroyed;
       },
+      // Stop admitting later pipelined requests after queuing Connection: close
+      // without destroying an in-flight reply or distorting expiry counters.
+      closing() {
+        accepting = false;
+      },
       // The HTTP parser can emit several requests before a preceding
       // body's async iterator completes. Only overlapping requests wait.
       beginRead() {
@@ -77,7 +84,7 @@ export function trackConnections(server, tls) {
         return now < pending.get(response);
       },
       finished(response) {
-        if (pending.delete(response) && !accepting && pending.size === 0) {
+        if (pending.delete(response) && draining && pending.size === 0) {
           // Keep the hard drain timer until TCP closes, even for a stalled reader.
           if (!socket.destroyed) socket.destroySoon();
         }
