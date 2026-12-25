@@ -9,8 +9,10 @@ function isStorageError(error) {
   return error?.code === "ERR_SQLITE_ERROR" && STORAGE_ERRORS.includes(error.errcode & 255);
 }
 
-function checkDeadline(isCancelled, deadline) {
-  if (isCancelled() || performance.now() >= deadline) {
+const isCancelledFlag = cancelled => Atomics.load(cancelled, 0) !== 0;
+
+function checkDeadline(isCancelled, cancelArg, deadline) {
+  if (isCancelled(cancelArg) || performance.now() >= deadline) {
     throw new Problem(504, "deadline");
   }
 }
@@ -35,17 +37,34 @@ export function openStore(db, importer) {
   const insert = db.prepare("INSERT INTO orders VALUES(?,?)");
   const balance = db.prepare("SELECT total FROM ledger WHERE id=1");
   const update = db.prepare("UPDATE ledger SET total=? WHERE id=1");
+  // Array rows avoid node:sqlite's dictionary-object allocation and old-space
+  // promotion overhead in Node 24 while preserving identical column semantics.
+  request.setReturnArrays(true);
+  order.setReturnArrays(true);
+  balance.setReturnArrays(true);
   balance.setReadBigInts(true);
   order.setReadBigInts(true);
   const scratch = importer._scratch;
+  let batchSlots = new Int32Array(0);
+  let batchLive = new Int32Array(0);
+  let batchHeaders = [];
 
-  function applyRows(reqId, hash, rowCount, getId, getCents, isCancelled, deadline) {
+  function ensureBatchCapacity(capacity) {
+    if (batchSlots.length >= capacity) return;
+    batchSlots = new Int32Array(capacity);
+    batchLive = new Int32Array(capacity);
+    while (batchHeaders.length < capacity) {
+      batchHeaders.push({ op: 0, key: "", deadline: 0, hash: "", rowCount: 0, base: 0 });
+    }
+  }
+
+  function applyRows(reqId, hash, rowCount, getId, getCents, isCancelled, cancelArg, deadline) {
     const previous = request.get(reqId);
     if (previous) {
-      if (previous.payload_hash !== hash) throw new Problem(409, "payload_conflict");
-      return previous.outcome;
+      if (previous[0] !== hash) throw new Problem(409, "payload_conflict");
+      return previous[1];
     }
-    const totalBefore = balance.get().total;
+    const totalBefore = balance.get()[0];
     const { dv } = scratch.sync();
     const sPtr = scratch.summaryPtr;
     dv.setBigUint64(sPtr + 0, 0n, true);
@@ -62,12 +81,12 @@ export function openStore(db, importer) {
 
     let decisionsText = "";
     for (let i = 0; i < rowCount; i++) {
-      checkDeadline(isCancelled, deadline);
+      checkDeadline(isCancelled, cancelArg, deadline);
       const id = getId(i);
       const cents = getCents(i);
       const idText = String(id);
       const existing = order.get(idText);
-      const code = scratch.applyRow(sPtr, id, cents, existing ? 1 : 0, existing?.cents ?? 0n) >>> 0;
+      const code = scratch.applyRow(sPtr, id, cents, existing ? 1 : 0, existing ? existing[0] : 0n) >>> 0;
       const outDv = scratch.sync().dv;
       if (outDv.getUint32(sPtr + 72, true)) throw new Problem(422, "total_overflow");
       if (code === 1) insert.run(idText, cents);
@@ -82,31 +101,30 @@ export function openStore(db, importer) {
     return outcome;
   }
 
-  function runRead(op, key, isCancelled, deadline) {
-    checkDeadline(isCancelled, deadline);
+  function runRead(op, key, isCancelled, cancelArg, deadline) {
+    checkDeadline(isCancelled, cancelArg, deadline);
     if (op === OP_GET_ORDER) {
       const row = order.get(key);
       if (!row) throw new Problem(404, "unknown_order");
-      return `{"id":"${key}","cents":"${row.cents}"}`;
+      return `{"id":"${key}","cents":"${row[0]}"}`;
     }
     const row = request.get(key);
     if (!row) throw new Problem(404, "unknown_request");
-    return row.outcome;
+    return row[1];
   }
 
   function execute(job) {
-    const isCancelled = () => Atomics.load(job.cancelled, 0) !== 0;
-    if (job.orderId) return runRead(OP_GET_ORDER, job.orderId, isCancelled, job.deadline);
-    if (!job.rows) return runRead(2, job.reqId, isCancelled, job.deadline);
-    checkDeadline(isCancelled, job.deadline);
+    if (job.orderId) return runRead(OP_GET_ORDER, job.orderId, isCancelledFlag, job.cancelled, job.deadline);
+    if (!job.rows) return runRead(2, job.reqId, isCancelledFlag, job.cancelled, job.deadline);
+    checkDeadline(isCancelledFlag, job.cancelled, job.deadline);
     db.exec("BEGIN IMMEDIATE");
     try {
-      checkDeadline(isCancelled, job.deadline);
+      checkDeadline(isCancelledFlag, job.cancelled, job.deadline);
       const outcome = applyRows(
         job.reqId, job.hash, job.rows.length,
-        i => job.rows[i].id, i => job.rows[i].cents, isCancelled, job.deadline,
+        i => job.rows[i].id, i => job.rows[i].cents, isCancelledFlag, job.cancelled, job.deadline,
       );
-      checkDeadline(isCancelled, job.deadline);
+      checkDeadline(isCancelledFlag, job.cancelled, job.deadline);
       db.exec("COMMIT");
       return outcome;
     } finally {
@@ -129,32 +147,31 @@ export function openStore(db, importer) {
 
   function executeWriteRun(arena, headers, slots, start, end) {
     // Filter already-expired writes before taking the SQLite write lock.
-    const live = [];
+    let liveCount = 0;
     for (let i = start; i < end; i++) {
       if (arena.isCancelled(slots[i]) || performance.now() >= headers[i].deadline) {
         arena.writeReply(slots[i], 504, DEADLINE_BODY);
       } else {
-        live.push(i);
+        batchLive[liveCount++] = i;
       }
     }
-    if (!live.length) return;
+    if (!liveCount) return;
 
-    if (live.length === 1) {
-      const i = live[0];
+    if (liveCount === 1) {
+      const i = batchLive[0];
       const slot = slots[i];
       const h = headers[i];
-      const isCancelled = () => arena.isCancelled(slot);
       try {
-        checkDeadline(isCancelled, h.deadline);
+        checkDeadline(arena.isCancelled, slot, h.deadline);
         db.exec("BEGIN IMMEDIATE");
         try {
-          checkDeadline(isCancelled, h.deadline);
+          checkDeadline(arena.isCancelled, slot, h.deadline);
           const outcome = applyRows(
             h.key, h.hash, h.rowCount,
             idx => arena.rowId(h.base, idx), idx => arena.rowCents(h.base, idx),
-            isCancelled, h.deadline,
+            arena.isCancelled, slot, h.deadline,
           );
-          checkDeadline(isCancelled, h.deadline);
+          checkDeadline(arena.isCancelled, slot, h.deadline);
           db.exec("COMMIT");
           arena.writeReply(slot, 200, outcome);
         } finally {
@@ -168,20 +185,20 @@ export function openStore(db, importer) {
 
     // Group-commit batching: one BEGIN IMMEDIATE / COMMIT (one WAL+FULL fsync)
     // with per-job SAVEPOINT isolation so 409/422/504 never abort siblings.
-    const staged = [];
+    let stagedCount = 0;
     try {
       db.exec("BEGIN IMMEDIATE");
     } catch (error) {
       if (!isStorageError(error)) throw error;
-      for (const i of live) arena.writeReply(slots[i], 503, STORAGE_BODY);
+      for (let k = 0; k < liveCount; k++) arena.writeReply(slots[batchLive[k]], 503, STORAGE_BODY);
       return;
     }
     try {
-      for (const i of live) {
+      for (let k = 0; k < liveCount; k++) {
+        const i = batchLive[k];
         const slot = slots[i];
         const h = headers[i];
-        const isCancelled = () => arena.isCancelled(slot);
-        if (isCancelled() || performance.now() >= h.deadline) {
+        if (arena.isCancelled(slot) || performance.now() >= h.deadline) {
           arena.writeReply(slot, 504, DEADLINE_BODY);
           continue;
         }
@@ -190,11 +207,11 @@ export function openStore(db, importer) {
           const outcome = applyRows(
             h.key, h.hash, h.rowCount,
             idx => arena.rowId(h.base, idx), idx => arena.rowCents(h.base, idx),
-            isCancelled, h.deadline,
+            arena.isCancelled, slot, h.deadline,
           );
           db.exec("RELEASE job");
           arena.writeReply(slot, 200, outcome);
-          staged.push(slot);
+          stagedCount++;
         } catch (error) {
           if (error instanceof Problem) {
             if (db.isTransaction) {
@@ -206,29 +223,28 @@ export function openStore(db, importer) {
           }
         }
       }
-      if (staged.length) db.exec("COMMIT");
+      if (stagedCount) db.exec("COMMIT");
       else if (db.isTransaction) db.exec("ROLLBACK");
     } catch (error) {
       if (db.isTransaction) db.exec("ROLLBACK");
       if (!isStorageError(error)) throw error;
-      for (const i of live) arena.writeReply(slots[i], 503, STORAGE_BODY);
+      for (let k = 0; k < liveCount; k++) arena.writeReply(slots[batchLive[k]], 503, STORAGE_BODY);
     }
   }
 
   execute.batch = (arena, count) => {
-    const slots = new Int32Array(count);
-    const headers = new Array(count);
+    ensureBatchCapacity(Math.max(arena.capacity, count));
     for (let i = 0; i < count; i++) {
-      slots[i] = arena.ring[i];
-      headers[i] = arena.readJobHeader(slots[i]);
+      batchSlots[i] = arena.ring[i];
+      arena.readJobHeaderInto(batchSlots[i], batchHeaders[i]);
     }
     let i = 0;
     while (i < count) {
-      if (headers[i].op !== OP_IMPORT) {
-        const slot = slots[i];
-        const h = headers[i];
+      if (batchHeaders[i].op !== OP_IMPORT) {
+        const slot = batchSlots[i];
+        const h = batchHeaders[i];
         try {
-          const body = runRead(h.op, h.key, () => arena.isCancelled(slot), h.deadline);
+          const body = runRead(h.op, h.key, arena.isCancelled, slot, h.deadline);
           arena.writeReply(slot, 200, body);
         } catch (error) {
           if (!writeError(arena, slot, error)) throw error;
@@ -236,8 +252,8 @@ export function openStore(db, importer) {
         i++;
       } else {
         const start = i;
-        while (i < count && headers[i].op === OP_IMPORT) i++;
-        executeWriteRun(arena, headers, slots, start, i);
+        while (i < count && batchHeaders[i].op === OP_IMPORT) i++;
+        executeWriteRun(arena, batchHeaders, batchSlots, start, i);
       }
     }
   };

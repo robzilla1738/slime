@@ -47,6 +47,12 @@ export function attachSlotArena(sab, capacity) {
     return text.length;
   }
 
+  function readAscii(offset, length) {
+    let text = "";
+    for (let i = 0; i < length; i++) text += String.fromCharCode(bytes[offset + i]);
+    return text;
+  }
+
   return {
     sab,
     capacity,
@@ -86,16 +92,22 @@ export function attachSlotArena(sab, capacity) {
       view.setUint32(base + OFF_ROW_COUNT, rowCount, true);
       writeAscii(base + OFF_HASH, 64, hashHex);
     },
-    readJobHeader(slot) {
+    readJobHeaderInto(slot, out) {
       const base = slotBase(slot);
       const op = view.getUint32(base + OFF_OP, true);
-      const deadline = view.getFloat64(base + OFF_DEADLINE, true);
       const keyLen = view.getUint32(base + OFF_KEY_LEN, true);
-      const key = decoder.decode(bytes.subarray(base + OFF_KEY, base + OFF_KEY + keyLen));
-      if (op !== OP_IMPORT) return { op, key, deadline, hash: "", rowCount: 0, base };
-      const rowCount = view.getUint32(base + OFF_ROW_COUNT, true);
-      const hash = decoder.decode(bytes.subarray(base + OFF_HASH, base + OFF_HASH + 64));
-      return { op, key, deadline, hash, rowCount, base };
+      out.op = op;
+      out.deadline = view.getFloat64(base + OFF_DEADLINE, true);
+      out.key = readAscii(base + OFF_KEY, keyLen);
+      out.base = base;
+      if (op !== OP_IMPORT) {
+        out.hash = "";
+        out.rowCount = 0;
+      } else {
+        out.rowCount = view.getUint32(base + OFF_ROW_COUNT, true);
+        out.hash = readAscii(base + OFF_HASH, 64);
+      }
+      return out;
     },
     rowId(base, index) {
       return view.getBigUint64(base + OFF_ROWS + index * 16, true);
@@ -105,10 +117,20 @@ export function attachSlotArena(sab, capacity) {
     },
     writeReply(slot, status, text) {
       const base = slotBase(slot);
-      const { read, written } = encoder.encodeInto(
-        text, bytes.subarray(base + OFF_REPLY, base + OFF_REPLY + MAX_REPLY_BYTES),
-      );
-      if (read < text.length) throw new Problem(500, "internal");
+      const offset = base + OFF_REPLY;
+      const len = text.length;
+      if (len > MAX_REPLY_BYTES) throw new Problem(500, "internal");
+      let written = len;
+      for (let i = 0; i < len; i++) {
+        const code = text.charCodeAt(i);
+        if (code >= 128) {
+          const result = encoder.encodeInto(text, bytes.subarray(offset, offset + MAX_REPLY_BYTES));
+          if (result.read < len) throw new Problem(500, "internal");
+          written = result.written;
+          break;
+        }
+        bytes[offset + i] = code;
+      }
       view.setInt32(base + OFF_STATUS, status, true);
       view.setUint32(base + OFF_REPLY_LEN, written, true);
     },
