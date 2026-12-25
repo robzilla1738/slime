@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86-64 (22-gate CI + clippy + wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install LLVM, GTK3, X11, Xvfb, SQLite, and SPIR-V tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            llvm clang lld \
+            libgtk-3-dev libx11-dev xvfb \
+            libsqlite3-dev pkg-config spirv-tools
+      - name: Strict workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check wasm32-unknown-unknown crates
+        run: |
+          cargo check -p slime-lower --target wasm32-unknown-unknown
+          cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Run full CI suite
+        run: bash tools/ci.sh
+
+  macos:
+    name: macOS ARM64 (tests + wasm + docs + perf gate)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install LLVM
+        run: |
+          brew install llvm
+          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
+      - name: Strict workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests (excluding Linux-only X11 test)
+        env:
+          SLIME_ENFORCE_TIMING: "0"
+        run: cargo test --workspace --no-fail-fast -- --skip v02_asteroids_dual_target_release_and_rule_change
+      - name: Check and test slime-wasm and wasm32 lowering
+        run: |
+          cargo check -p slime-lower --target wasm32-unknown-unknown
+          cargo clippy --manifest-path crates/slime-wasm/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/slime-wasm/Cargo.toml
+          cargo check --manifest-path crates/slime-wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Verify docs code blocks
+        run: bash tools/check_docs_codeblocks.sh
+      - name: Run release perf gate
+        run: bash tools/perf_gate.sh
+
+  windows-msvc:
+    name: Windows x86-64 MSVC (COFF cartridge check)
+    runs-on: windows-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install LLVM
+        run: |
+          choco install -y llvm
+          echo "/c/Program Files/LLVM/bin" >> "$GITHUB_PATH"
+      - name: Verify COFF ledger and emitter tests
+        run: cargo test -p slime-interop --test coff_and_macho_ledger
+      - name: Build slime-cli
+        run: cargo build -p slime-cli --bin slime
+      - name: Build and verify windows-x86_64-msvc cartridge
+        run: |
+          set -euo pipefail
+          rm -rf target/msvc-src target/msvc-cartridge
+          cp -R examples/cartridge_demo target/msvc-src
+          ./target/debug/slime.exe build target/msvc-src --lib --target windows-x86_64-msvc --release --out target/msvc-cartridge
+          test -f target/msvc-cartridge/cartridge_demo.obj
+          test -f target/msvc-cartridge/cartridge_demo.lib
+          test -f target/msvc-cartridge/cartridge_demo.h
+          test -f target/msvc-cartridge/cartridge_demo.hlsl
+          for artifact in target/msvc-cartridge/cartridge_demo.obj target/msvc-cartridge/cartridge_demo.lib; do
+            ./target/debug/slime.exe size "$artifact" --why --json | node -e '
+              const fs = require("node:fs");
+              const report = JSON.parse(fs.readFileSync(0, "utf8"));
+              if (report.unassigned_bytes !== 0) {
+                console.error("non-zero unassigned_bytes:", report.unassigned_bytes);
+                process.exit(1);
+              }
+            '
+          done
+          cat > target/msvc-cartridge/abi_probe.c << 'EOF'
+          #include "cartridge_demo.h"
+          uint32_t probe_fnv(const uint8_t *p, size_t n) {
+              SlimeSlice_U8 s = { p, n };
+              return fnv1a_32(s);
+          }
+          SlimeResult_Body2D_CartridgeError probe_val(SlimeVec2 a, SlimeVec2 b, float m, float r) {
+              return validate_body(a, b, m, r);
+          }
+          EOF
+          clang -target x86_64-pc-windows-msvc -std=c11 -O2 -Wall -Wextra -Werror -pedantic-errors \
+            -Itarget/msvc-cartridge -c target/msvc-cartridge/abi_probe.c -o target/msvc-cartridge/probe_clang.obj
+          MSYS_NO_PATHCONV=1 cl.exe /nologo /std:c11 /W4 /WX /Itarget/msvc-cartridge /c \
+            target/msvc-cartridge/abi_probe.c /Fotarget/msvc-cartridge/probe_msvc.obj

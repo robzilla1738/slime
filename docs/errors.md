@@ -11,7 +11,7 @@ Use `slime check PATH` for the source location and `slime check PATH --json` for
 | E0312 | A match leaves an uncovered case. Add the missing pattern. A guarded arm can fall through. |
 | E0314 | A control-flow exit is invalid. A `let … else` failure block must diverge and only a `loop` accepts a value on `break`. |
 | E0319 | The literal does not fit the chosen integer type. Check the suffix and target pointer width. |
-| E0320 | Check the primary label for a pattern incompatible with its input or an array beyond the supported size. See [pattern rules](spec/01-grammar-and-types.md#25-patterns). |
+| E0320 | Check the primary label for a pattern incompatible with its input or an array beyond the supported size. See [pattern rules](spec/01-grammar-and-types.md#2-formal-ebnf-grammar). |
 | E0323 | The compiler cannot lower this expression. The primary label identifies the unsupported operation. |
 | E0404 | A loan conflicts with another access. Check all views of the same storage and whether the compiler can prove the ranges disjoint. |
 | E0405 | The operation requires writable storage. Check the owner, the view and the call-site `mut` mode. |

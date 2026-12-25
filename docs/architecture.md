@@ -131,7 +131,7 @@ slime/
 
 ## 5. Verification strategy
 
-The [v0.3 CI runner](../tools/ci.sh) defines 19 standard gates. It exercises the toolchain, Rust workspace tests and strict Clippy, standard library, Lens clients, native workers, persistent service, Slimefall, owned index, streaming JSON, benchmark harness, two web gates, C, native runtime, X11, compiled importer matrix, editor and graph oracle. Standalone crates can add checks. [Candidate verification](v0.3-remaining.md#candidate-and-publication) also requires independent and device evidence.
+The [v0.3 CI runner](../tools/ci.sh) defines 19 standard gates. It exercises the toolchain, Rust workspace tests and strict Clippy, standard library, Lens clients, native workers, persistent service, Slimefall, owned index, streaming JSON, benchmark harness, two web gates, C, native runtime, X11, compiled importer matrix, editor and graph oracle. Standalone crates can add checks. [Candidate verification](v0.3-remaining.md#open-external-custody-human-study--hardware-gates) also requires independent and device evidence.
 
 ### Historical v0.2 coverage
 
