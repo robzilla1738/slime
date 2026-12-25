@@ -538,9 +538,11 @@ name = "slime-cli"
 version = "0.4.0"
 dependencies = [
  "gimli",
+ "semver",
  "slime-check",
  "slime-cranelift",
  "slime-db",
+ "slime-debug",
  "slime-diagnostics",
  "slime-gpu",
  "slime-hir",
@@ -584,6 +586,10 @@ dependencies = [
  "slime-syntax",
  "slime-vm",
 ]
+
+[[package]]
+name = "slime-debug"
+version = "0.4.0"
 
 [[package]]
 name = "slime-diagnostics"

@@ -57,6 +57,8 @@ pub struct BuildRequest<'a> {
     pub window: bool,
     /// Use shipping `--release` profile (strips dev/test/replay/HUD/scrubber).
     pub release: bool,
+    /// Opt-in flight recording for `--release` builds (`0 B` linked when omitted).
+    pub record: bool,
     pub opt: Option<OptLevel>,
     pub target_cpu: slime_llvm::TargetCpu,
     pub simd128: Option<bool>,
@@ -282,7 +284,7 @@ fn adapter_descriptor_json(
     )
 }
 
-fn parse_typed_arg(spec: &str, expected: &MirType) -> Result<Value, String> {
+pub(crate) fn parse_typed_arg(spec: &str, expected: &MirType) -> Result<Value, String> {
     let (ty_hint, raw) = match spec.split_once(':') {
         Some((t, r)) => (Some(t.to_ascii_lowercase()), r),
         None => (None, spec),
@@ -708,12 +710,15 @@ pub fn cmd_fmt(path: &str, check: bool, json: bool) -> Result<i32, String> {
 }
 
 /// `slime run <file> [--fn F] [--arg T:V] [--backend vm|jit|native] [--jit-verify] [--json]`
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_run(
     file: &str,
     func_opt: Option<&str>,
     raw_args: &[String],
     backend: RunBackend,
     jit_verify: bool,
+    save_run: Option<&str>,
+    no_record: bool,
     json: bool,
 ) -> Result<i32, String> {
     let source = read_source(file)?;
@@ -765,12 +770,54 @@ pub fn cmd_run(
             let mut vm = Vm::new(&mir);
             match vm.call_by_name(&target_name, vals) {
                 Ok(v) => ("vm", format_value(&v), value_to_json(&v), vm.take_stdout()),
-                Err(VmError::Trap { code, message, .. }) => {
+                Err(VmError::Trap { code, message, span }) => {
                     let stdout = vm.take_stdout();
                     if !json && !stdout.is_empty() {
                         print!("{stdout}");
                     }
-                    return Err(format!("vm trap {code:?} ({}): {message}", code as u32));
+                    let mut saved_note = String::new();
+                    if !no_record {
+                        let (line, col) = if span.start == 0 && span.end == 0 {
+                            (1, 1)
+                        } else {
+                            let prefix = &source[..(span.start as usize).min(source.len())];
+                            let l = prefix.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+                            let c = prefix.rsplit('\n').next().map_or(0, str::len) as u32 + 1;
+                            (l, c)
+                        };
+                        let save_override = save_run.filter(|s| !s.is_empty());
+                        let trap_kind = match code {
+                            slime_mir::TrapCode::IntegerOverflow => slime_debug::TrapKind::Overflow,
+                            slime_mir::TrapCode::OutOfBounds => slime_debug::TrapKind::Bounds,
+                            slime_mir::TrapCode::DivideByZero => slime_debug::TrapKind::DivZero,
+                            slime_mir::TrapCode::Panic | slime_mir::TrapCode::Unreachable => {
+                                slime_debug::TrapKind::Panic
+                            }
+                            _ => slime_debug::TrapKind::Assertion,
+                        };
+                        let code_s = format!("{code:?}");
+                        match crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                            save_path: save_override,
+                            file,
+                            func: &target_name,
+                            args: raw_args,
+                            trap_kind,
+                            trap_code: &code_s,
+                            message: &message,
+                            line,
+                            col,
+                            stdout: &stdout,
+                        }) {
+                            Ok(p) => saved_note = format!(" (saved .slimerun: {})", p.display()),
+                            Err(e) => {
+                                saved_note = format!(" (failed to save .slimerun: {e})");
+                                if !json {
+                                    eprintln!("warning: failed to save .slimerun: {e}");
+                                }
+                            }
+                        }
+                    }
+                    return Err(format!("vm trap {code:?} ({}): {message}{saved_note}", code as u32));
                 }
                 Err(e) => {
                     let stdout = vm.take_stdout();
@@ -912,6 +959,8 @@ pub fn cmd_test(
     seed: u64,
     locked: bool,
     offline: bool,
+    save_run: Option<&str>,
+    no_record: bool,
     json: bool,
 ) -> Result<i32, String> {
     let mut sources = SourceMap::new();
@@ -1048,6 +1097,36 @@ pub fn cmd_test(
             passed += 1;
         } else {
             failed += 1;
+            if !no_record {
+                let save_override = save_run.filter(|s| !s.is_empty());
+                let msg = err_msg.as_deref().unwrap_or("test failed");
+                match crate::v05_cli::save_crash_slimerun(&crate::v05_cli::CrashRecord {
+                    save_path: save_override,
+                    file,
+                    func: fn_name,
+                    args: &[],
+                    trap_kind: slime_debug::TrapKind::Assertion,
+                    trap_code: "TEST_FAIL",
+                    message: msg,
+                    line: 1,
+                    col: 1,
+                    stdout: "",
+                }) {
+                    Ok(p) => {
+                        if !json {
+                            eprintln!("saved failure recording: {}", p.display());
+                        }
+                    }
+                    Err(e) => {
+                        if !json {
+                            eprintln!("warning: failed to save failure recording: {e}");
+                        }
+                        if save_override.is_some() {
+                            return Err(format!("failed to save `--save-run` recording: {e}"));
+                        }
+                    }
+                }
+            }
         }
         if !json {
             if ok {
@@ -2169,6 +2248,11 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
     let checks = SizeChecks::new(&size_rep, &budget, &byte_budget);
     let all_passed = checks.passed();
 
+    if req.record {
+        eprintln!(
+            "note: --record opted in; native runtime flight-recorder linking is deferred to slime-llvm Phase B"
+        );
+    }
     if req.json {
         let size_json = format_size_json_with_checks(&size_rep, &checks);
         let specializations = costs.json(&mir, &size_rep);
@@ -2192,8 +2276,9 @@ pub fn cmd_build(req: BuildRequest<'_>) -> Result<i32, String> {
             .map(|f| format!("\"{}\"", json_escape(f)))
             .collect::<Vec<_>>()
             .join(",");
+        let record_json = if req.record { ",\"record\":true" } else { "" };
         println!(
-            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"target_cpu\":\"{}\",\"resolved_cpu\":\"{}\",\"target_features\":[{feat_json}],\"simd128\":{},\"host_allocator\":{},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
+            "{{\"ok\":{all_passed},\"profile\":\"{}\",\"optimization\":\"{}\",\"target_cpu\":\"{}\",\"resolved_cpu\":\"{}\",\"target_features\":[{feat_json}],\"simd128\":{},\"host_allocator\":{}{record_json},\"artifacts\":[{arts}],\"raw_bytes\":{},\"debug_bytes\":{debug_bytes},\"specializations\":{specializations},\"size\":{size_json}}}",
             profile_name,
             opt.as_flag(),
             json_escape(&cpu_info.requested),

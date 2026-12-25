@@ -106,7 +106,7 @@ pub enum Command {
         /// Emit RFC 8259 JSON report.
         json: bool,
     },
-    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--json]`
+    /// `slime run <file> [--fn <name>] [--arg <spec>]... [--backend vm|jit|native] [--jit-verify] [--save-run [PATH]] [--no-record] [--json]`
     Run {
         /// Source file path.
         file: String,
@@ -118,10 +118,14 @@ pub enum Command {
         backend: RunBackend,
         /// Enable Cranelift shadow/epoch memory verifier (requires `--backend jit`).
         jit_verify: bool,
+        /// Save `.slimerun` recording on crash (explicit path or default `.slime/runs/...`).
+        save_run: Option<String>,
+        /// Disable automatic `.slimerun` crash recording.
+        no_record: bool,
         /// Emit JSON result.
         json: bool,
     },
-    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--json] [--filter <pat>]`
+    /// `slime test <file|pkg> [--backend vm|jit] [--jit-verify] [--gpu-oracle] [--fuzz-cases N] [--seed S] [--locked] [--offline] [--save-run [PATH]] [--no-record] [--json] [--filter <pat>]`
     Test {
         /// Source file or package directory / `slime.toml` path.
         file: String,
@@ -141,6 +145,10 @@ pub enum Command {
         locked: bool,
         /// Forbid network/non-local fetches.
         offline: bool,
+        /// Save `.slimerun` recording on test failure.
+        save_run: Option<String>,
+        /// Disable automatic `.slimerun` failure recording.
+        no_record: bool,
         /// Emit JSON test report.
         json: bool,
     },
@@ -156,6 +164,8 @@ pub enum Command {
         window: bool,
         /// Shipping profile (`--release`: strips dev/test/replay/HUD/scrubber).
         release: bool,
+        /// Opt-in flight recording for `--release` builds (`0 B` linked when omitted).
+        record: bool,
         opt: Option<slime_llvm::OptLevel>,
         target_cpu: slime_llvm::TargetCpu,
         simd128: Option<bool>,
@@ -336,6 +346,63 @@ pub enum Command {
     },
     /// `slime lsp`
     Lsp,
+    /// `slime gpu cost <file|pkg> [--json]`
+    GpuCost { target: String, json: bool },
+    /// `slime bind <header.h> --out <pkg_dir> [--name N] [--lib L] [--json]`
+    Bind {
+        header: String,
+        out_dir: String,
+        name: Option<String>,
+        lib: Option<String>,
+        json: bool,
+    },
+    /// `slime audit [<file|pkg>] [--json]`
+    Audit { target: Option<String>, json: bool },
+    /// `slime add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]`
+    Add {
+        source: String,
+        client_path: String,
+        rev: Option<String>,
+        registry: Option<String>,
+        pubkey: Option<String>,
+        caps: Vec<String>,
+        allow_trusted: bool,
+        json: bool,
+    },
+    /// `slime publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]`
+    Publish {
+        pkg_path: String,
+        dry_run: bool,
+        baseline: Option<String>,
+        json: bool,
+    },
+    /// `slime open <file.slimerun> [--json]`
+    Open { path: String, json: bool },
+    /// `slime query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]`
+    QuerySlimerun {
+        path: String,
+        kind: String,
+        at: Option<String>,
+        target: Option<String>,
+        json: bool,
+    },
+    /// `slime dap [<file.slimerun>]`
+    Dap { path: Option<String> },
+    /// `slime prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]`
+    Prove {
+        path: String,
+        source: Option<String>,
+        continue_sim: bool,
+        sims: usize,
+        json: bool,
+    },
+    /// `slime keep <file.slimerun> --name NAME [--out FILE] [--json]`
+    KeepSlimerun {
+        path: String,
+        name: String,
+        out: Option<String>,
+        json: bool,
+    },
 }
 
 fn next_arg(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -415,6 +482,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "branch" => parse_branch(rest),
         "compare" => parse_compare(rest),
         "keep" => parse_keep(rest),
+        "gpu" => parse_gpu(rest),
+        "bind" => parse_bind(rest),
+        "audit" => parse_audit(rest),
+        "add" => parse_add(rest),
+        "publish" => parse_publish(rest),
+        "open" => parse_open(rest),
+        "dap" => parse_dap(rest),
+        "prove" => parse_prove(rest),
         other => Err(format!("unknown subcommand `{other}` (run `slime --help`)")),
     }
 }
@@ -507,6 +582,8 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut fn_args = Vec::new();
     let mut backend = RunBackend::Vm;
     let mut jit_verify = false;
+    let mut save_run = None;
+    let mut no_record = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -523,6 +600,18 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                 };
             }
             "--jit-verify" => jit_verify = true,
+            "--save-run" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') && next.ends_with(".slimerun") {
+                        i += 1;
+                        save_run = Some(next.clone());
+                    }
+                }
+                if save_run.is_none() {
+                    save_run = Some(String::new());
+                }
+            }
+            "--no-record" => no_record = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime run`")),
             pos => {
@@ -543,6 +632,8 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         args: fn_args,
         backend,
         jit_verify,
+        save_run,
+        no_record,
         json,
     })
 }
@@ -557,6 +648,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
     let mut seed: u64 = 0;
     let mut locked = false;
     let mut offline = false;
+    let mut save_run = None;
+    let mut no_record = false;
     let mut json = false;
     let mut i = 0;
     while i < args.len() {
@@ -589,6 +682,18 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
             "--gpu-oracle" => gpu_oracle = true,
             "--locked" => locked = true,
             "--offline" => offline = true,
+            "--save-run" => {
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') && next.ends_with(".slimerun") {
+                        i += 1;
+                        save_run = Some(next.clone());
+                    }
+                }
+                if save_run.is_none() {
+                    save_run = Some(String::new());
+                }
+            }
+            "--no-record" => no_record = true,
             "--json" => json = true,
             f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime test`")),
             pos => {
@@ -613,6 +718,8 @@ fn parse_test(args: &[String]) -> Result<Command, String> {
         seed,
         locked,
         offline,
+        save_run,
+        no_record,
         json,
     })
 }
@@ -623,6 +730,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
     let mut lib = false;
     let mut window = false;
     let mut release = false;
+    let mut record = false;
     let mut opt = None;
     let mut target_cpu = None;
     let mut simd128 = None;
@@ -664,6 +772,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
             "--lib" => lib = true,
             "--window" => window = true,
             "--release" => release = true,
+            "--record" => record = true,
             "--target-cpu" => {
                 let value = next_arg(args, &mut i, "--target-cpu")?;
                 target_cpu = Some(slime_llvm::TargetCpu::parse(&value).map_err(|e| e.message)?);
@@ -741,6 +850,7 @@ fn parse_build(args: &[String]) -> Result<Command, String> {
         lib,
         window,
         release,
+        record,
         debug,
         locked,
         offline,
@@ -868,6 +978,38 @@ fn parse_inspect(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_query(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| a.ends_with(".slimerun")) {
+        let path = args[0].clone();
+        let mut kind = None;
+        let mut at = None;
+        let mut target = None;
+        let mut json = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--at" => at = Some(next_arg(args, &mut i, "--at")?),
+                "--target" => target = Some(next_arg(args, &mut i, "--target")?),
+                "--json" => json = true,
+                f if f.starts_with('-') => {
+                    return Err(format!("unknown option `{f}` for `slime query <.slimerun>`"));
+                }
+                p => {
+                    if kind.is_some() {
+                        return Err(format!("unexpected extra argument `{p}`"));
+                    }
+                    kind = Some(p.to_owned());
+                }
+            }
+            i += 1;
+        }
+        return Ok(Command::QuerySlimerun {
+            path,
+            kind: kind.ok_or_else(|| "missing query kind (events|tasks|value|last-write)".to_owned())?,
+            at,
+            target,
+            json,
+        });
+    }
     let mut pos = Vec::new();
     let mut offset = None;
     let mut json = false;
@@ -1083,6 +1225,31 @@ fn parse_compare(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_keep(args: &[String]) -> Result<Command, String> {
+    if args.first().is_some_and(|a| a.ends_with(".slimerun")) {
+        let path = args[0].clone();
+        let mut name = None;
+        let mut out = None;
+        let mut json = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--name" => name = Some(next_arg(args, &mut i, "--name")?),
+                "--out" | "-o" => out = Some(next_arg(args, &mut i, "--out")?),
+                "--json" => json = true,
+                f if f.starts_with('-') => {
+                    return Err(format!("unknown option `{f}` for `slime keep <.slimerun>`"));
+                }
+                p => return Err(format!("unexpected extra argument `{p}`")),
+            }
+            i += 1;
+        }
+        return Ok(Command::KeepSlimerun {
+            path,
+            name: name.ok_or_else(|| "missing `--name <test_name>` for `slime keep`".to_owned())?,
+            out,
+            json,
+        });
+    }
     if args.iter().any(|a| a == "--replay") {
         let mut token = None;
         let mut file = None;
@@ -1224,5 +1391,244 @@ Commands:
                                                  Emit a runnable `.slime` regression test
   keep --replay <token> [--file PATH] [--name NAME] [--out OUT.slime | --stdout]
                                                  Emit a `test \"...\"` snippet from a `forall` replay token
+  keep <file.slimerun> --name NAME [--out FILE] [--json]
+                                                 Delta-minimize a `.slimerun` into a regression test
+  open <file.slimerun> [--json]                  Inspect a `.slimerun` timeline summary
+  query <file.slimerun> <events|tasks|value|last-write> [--at STEP|crash] [--target SPEC] [--json]
+  dap [<file.slimerun>]                          Run Content-Length stdio DAP server
+  prove <file.slimerun> [--source FILE] [--continue sim] [--sims N] [--json]
+                                                 Differentially verify a fix against `.slimerun`
+  gpu cost <file|pkg> [--json]                   Estimate GPU pass costs, bottlenecks & savings
+  bind <header.h> --out DIR [--name N] [--lib L] [--json]
+                                                 Generate safe Slime FFI bindings from C11 header
+  audit [<file|pkg>] [--json]                    Audit `trusted` FFI packages and replay fidelity
+  add <source> [--path DIR] [--rev REV] [--registry DIR] [--pubkey HEX] [--cap C]... [--allow-trusted] [--json]
+                                                 Add pinned Git or signed registry package + Trust Card
+  publish [<pkg_dir>] --dry-run [--baseline OLD] [--json]
+                                                 Run pre-publish check, Trust Card & semver diff
   lsp                                            Run Slime LSP 3.17 server over stdio
 ");
+
+fn parse_gpu(args: &[String]) -> Result<Command, String> {
+    if args.first().map(String::as_str) != Some("cost") {
+        return Err("usage: slime gpu cost <file|pkg> [--json]".to_owned());
+    }
+    let mut target = None;
+    let mut json = false;
+    for a in &args[1..] {
+        match a.as_str() {
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime gpu cost`")),
+            p => {
+                if target.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                target = Some(p.to_owned());
+            }
+        }
+    }
+    Ok(Command::GpuCost {
+        target: target.ok_or_else(|| "missing <file|pkg> for `slime gpu cost`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_bind(args: &[String]) -> Result<Command, String> {
+    let mut header = None;
+    let mut out_dir = None;
+    let mut name = None;
+    let mut lib = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => out_dir = Some(next_arg(args, &mut i, "--out")?),
+            "--name" => name = Some(next_arg(args, &mut i, "--name")?),
+            "--lib" => lib = Some(next_arg(args, &mut i, "--lib")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime bind`")),
+            p => {
+                if header.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                header = Some(p.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Bind {
+        header: header.ok_or_else(|| "missing <header.h> for `slime bind`".to_owned())?,
+        out_dir: out_dir.ok_or_else(|| "missing `--out <pkg_dir>` for `slime bind`".to_owned())?,
+        name,
+        lib,
+        json,
+    })
+}
+
+fn parse_audit(args: &[String]) -> Result<Command, String> {
+    let mut target = None;
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime audit`")),
+            p => {
+                if target.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                target = Some(p.to_owned());
+            }
+        }
+    }
+    Ok(Command::Audit { target, json })
+}
+
+fn parse_add(args: &[String]) -> Result<Command, String> {
+    let mut source = None;
+    let mut client_path = ".".to_owned();
+    let mut rev = None;
+    let mut registry = None;
+    let mut pubkey = None;
+    let mut caps = Vec::new();
+    let mut allow_trusted = false;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => client_path = next_arg(args, &mut i, "--path")?,
+            "--rev" => rev = Some(next_arg(args, &mut i, "--rev")?),
+            "--registry" => registry = Some(next_arg(args, &mut i, "--registry")?),
+            "--pubkey" => pubkey = Some(next_arg(args, &mut i, "--pubkey")?),
+            "--cap" => caps.push(next_arg(args, &mut i, "--cap")?),
+            "--allow-trusted" => allow_trusted = true,
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime add`")),
+            p => {
+                if source.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                source = Some(p.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Add {
+        source: source.ok_or_else(|| "missing <source> for `slime add`".to_owned())?,
+        client_path,
+        rev,
+        registry,
+        pubkey,
+        caps,
+        allow_trusted,
+        json,
+    })
+}
+
+fn parse_publish(args: &[String]) -> Result<Command, String> {
+    let mut pkg_path = ".".to_owned();
+    let mut has_path = false;
+    let mut dry_run = false;
+    let mut baseline = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--baseline" => baseline = Some(next_arg(args, &mut i, "--baseline")?),
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime publish`")),
+            p => {
+                if has_path {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                has_path = true;
+                pkg_path = p.to_owned();
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Publish {
+        pkg_path,
+        dry_run,
+        baseline,
+        json,
+    })
+}
+
+fn parse_open(args: &[String]) -> Result<Command, String> {
+    let mut path = None;
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime open`")),
+            p => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                path = Some(p.to_owned());
+            }
+        }
+    }
+    Ok(Command::Open {
+        path: path.ok_or_else(|| "missing <file.slimerun> for `slime open`".to_owned())?,
+        json,
+    })
+}
+
+fn parse_dap(args: &[String]) -> Result<Command, String> {
+    let mut path = None;
+    for a in args {
+        if a.starts_with('-') {
+            return Err(format!("unknown option `{a}` for `slime dap`"));
+        }
+        if path.is_some() {
+            return Err(format!("unexpected extra argument `{a}`"));
+        }
+        path = Some(a.to_owned());
+    }
+    Ok(Command::Dap { path })
+}
+
+fn parse_prove(args: &[String]) -> Result<Command, String> {
+    let mut path = None;
+    let mut source = None;
+    let mut continue_sim = false;
+    let mut sims = 0usize;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => source = Some(next_arg(args, &mut i, "--source")?),
+            "--continue" => {
+                let mode = next_arg(args, &mut i, "--continue")?;
+                if mode != "sim" {
+                    return Err(format!("unsupported `--continue` mode `{mode}` (expected `sim`)"));
+                }
+                continue_sim = true;
+            }
+            "--sims" => {
+                let raw = next_arg(args, &mut i, "--sims")?;
+                sims = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid `--sims` value `{raw}`"))?;
+            }
+            "--json" => json = true,
+            f if f.starts_with('-') => return Err(format!("unknown option `{f}` for `slime prove`")),
+            p => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra argument `{p}`"));
+                }
+                path = Some(p.to_owned());
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Prove {
+        path: path.ok_or_else(|| "missing <file.slimerun> for `slime prove`".to_owned())?,
+        source,
+        continue_sim,
+        sims,
+        json,
+    })
+}

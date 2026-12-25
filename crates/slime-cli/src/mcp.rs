@@ -69,6 +69,36 @@ const TOOLS: &[ToolSpec] = &[
         schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"check":{"type":"boolean"}},"required":["path"]}"#,
         handler: tool_fmt,
     },
+    ToolSpec {
+        name: "slime_query",
+        description: "Query a recorded .slimerun session (events, tasks, value, last-write).",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string"},"at":{"type":"string"},"target":{"type":"string"}},"required":["path","kind"]}"#,
+        handler: tool_query_slimerun,
+    },
+    ToolSpec {
+        name: "slime_prove",
+        description: "Differentially prove a candidate fix against a recorded .slimerun crash (fixed | still_broken | diverged).",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"source":{"type":"string"},"continue_sim":{"type":"boolean"},"sims":{"type":"integer"}},"required":["path"]}"#,
+        handler: tool_prove,
+    },
+    ToolSpec {
+        name: "slime_keep",
+        description: "Delta-minimize a .slimerun recording, scrub secrets, and emit a deterministic Slime test block.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string"},"out":{"type":"string"}},"required":["path","name"]}"#,
+        handler: tool_keep,
+    },
+    ToolSpec {
+        name: "slime_gpu_cost",
+        description: "Analyze static @gpu pass costs, bottleneck rankings, and occupancy estimates.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+        handler: tool_gpu_cost,
+    },
+    ToolSpec {
+        name: "slime_audit",
+        description: "Audit trusted FFI packages, extern \"c\" symbols, raw pointers, and replay fidelity.",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+        handler: tool_audit,
+    },
 ];
 
 /// Runs the `slime mcp` stdio server until EOF.
@@ -331,4 +361,42 @@ fn tool_fmt(args: &JsonValue) -> Result<(String, bool), String> {
     let rep = fmt_path(path, check)?;
     let is_err = rep.errors > 0 || (check && rep.changed > 0);
     Ok((rep.to_json(check), is_err))
+}
+
+fn tool_query_slimerun(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    let kind = req_str(args, "kind")?;
+    let at = args.get("at").and_then(JsonValue::as_str);
+    let target = args.get("target").and_then(JsonValue::as_str);
+    Ok((
+        crate::v05_cli::query_slimerun_render(path, kind, at, target, true)?,
+        false,
+    ))
+}
+
+fn tool_prove(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    let source = args.get("source").and_then(JsonValue::as_str);
+    let continue_sim = opt_bool(args, "continue_sim");
+    let sims = args.get("sims").and_then(JsonValue::as_usize).unwrap_or(0);
+    let (code, text) = crate::v05_cli::prove_render(path, source, continue_sim, sims, true)?;
+    Ok((text, code == 1))
+}
+
+fn tool_keep(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    let name = req_str(args, "name")?;
+    let out = args.get("out").and_then(JsonValue::as_str);
+    Ok((crate::v05_cli::keep_slimerun_render(path, name, out, true)?, false))
+}
+
+fn tool_gpu_cost(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = req_str(args, "path")?;
+    Ok((crate::v05_cli::gpu_cost_render(path, true)?, false))
+}
+
+fn tool_audit(args: &JsonValue) -> Result<(String, bool), String> {
+    let path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
+    let report = crate::v05_cli::audit_target(path)?;
+    Ok((slime_interop::audit::format_audit_json(&report), false))
 }
