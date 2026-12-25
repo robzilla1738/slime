@@ -259,12 +259,30 @@ pub fn check_module_same_bindings_owned(
     }
 
     checker.shader_only = gpu_resources::validate(checker.hir, &mut checker.diagnostics);
-    for &def_id in rechecked_ids {
+    // Match `check_all_items`: check functions in ascending `DefId` order, then
+    // tests in module order, regardless of caller-supplied `rechecked_ids` order.
+    let sorted_rechecked;
+    let ordered_rechecked: &[DefId] = if rechecked_ids.windows(2).all(|w| w[0] <= w[1]) {
+        rechecked_ids
+    } else {
+        let mut ids = rechecked_ids.to_vec();
+        ids.sort_unstable();
+        sorted_rechecked = ids;
+        &sorted_rechecked
+    };
+    let mut rechecked_tests = Vec::new();
+    for &def_id in ordered_rechecked {
         if let Some(f) = hir.fns.get(&def_id) {
             checker.check_fn(f);
-        } else if let Some(t) = hir.tests.iter().find(|t| t.def_id == def_id) {
-            checker.check_test_item(t);
+        } else if let Some(idx) = hir.tests.iter().position(|t| t.def_id == def_id) {
+            rechecked_tests.push(idx);
         }
+    }
+    if rechecked_tests.len() > 1 {
+        rechecked_tests.sort_unstable();
+    }
+    for idx in rechecked_tests {
+        checker.check_test_item(&hir.tests[idx]);
     }
     if sig_cache.has_defaults || new_default {
         checker.check_default_cycles();
@@ -6535,5 +6553,48 @@ mod same_bindings_tests {
         };
         assert_eq!(warm.call_type_args, cold.call_type_args);
         assert_eq!(warm.expr_types, cold.expr_types);
+    }
+
+    #[test]
+    fn same_bindings_owned_emits_diagnostics_in_def_id_order() {
+        let before = "fn retired() -> u32 { 0u32 }\n@copy pub struct Item { pub value: u32 }\nfn item() -> Option<Item> { Some(Item { value: 7u32 }) }\nfn read() -> u32 { match item() { Some(v) => v.value, None => 0u32 } }\n";
+        let after = before.replace("fn item() -> Option<Item>", "fn item() -> Item");
+        let p0 = parse(FileId(0), before);
+        let h0 = lower_module(ModuleId(0), &p0.module);
+        let c0 = check_module_for_target(&h0, PointerWidth::W64);
+        let mut sigs = build_sig_cache(&h0, PointerWidth::W64);
+
+        let p1 = parse(FileId(0), &after);
+        let h1 = lower_module(ModuleId(0), &p1.module);
+        let cold = check_module_for_target(&h1, PointerWidth::W64);
+        assert_eq!(cold.diagnostics.len(), 4);
+
+        fn find_fn<'a>(m: &'a HirModule, name: &str) -> &'a HirFn {
+            m.fns
+                .values()
+                .find(|f| f.name == name)
+                .expect("expected function")
+        }
+        let retired_old = find_fn(&h0, "retired").node_ids.clone();
+        let retired_new = find_fn(&h1, "retired");
+        let item_id = find_fn(&h1, "item").def_id;
+        let read_id = find_fn(&h1, "read").def_id;
+        assert!(item_id < read_id);
+
+        let reusable = vec![(retired_new.def_id, retired_old, retired_new.node_ids.clone())];
+        let OwnedCheckOutcome::WithErrors { current, .. } = check_module_same_bindings_owned(
+            &h1,
+            c0,
+            &mut sigs,
+            &[item_id],
+            &[read_id, item_id],
+            true,
+            &reusable,
+            &[],
+            0,
+        ) else {
+            panic!("expected diagnostic-bearing incremental check");
+        };
+        assert_eq!(current.diagnostics, cold.diagnostics);
     }
 }

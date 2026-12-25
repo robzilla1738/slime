@@ -670,11 +670,14 @@ impl SlimeDb {
                             {
                                 summary.changed_defs.clone()
                             } else {
-                                hir.fns
+                                let mut ids: Vec<DefId> = hir
+                                    .fns
                                     .keys()
                                     .copied()
                                     .filter(|id| !reuse.ids.contains(id))
-                                    .collect()
+                                    .collect();
+                                ids.sort_unstable();
+                                ids
                             };
                             let old_rechecked_ranges: Vec<(u32, u32)> = if summary.hir_delta == 0
                                 && rechecked_ids.len() == summary.replaced_ranges.len()
