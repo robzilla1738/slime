@@ -259,7 +259,27 @@ pub(crate) fn emit_helpers_for_type(
     let _ = writeln!(out, "  %ok = icmp ult i32 %len, %cap");
     let _ = writeln!(out, "  br i1 %ok, label %ins, label %full");
     let _ = writeln!(out, "ins:");
-    let _ = writeln!(out, "  call void @__slime_col{etid}_write_at(ptr %c, i32 %len, {row_ty} %val)");
+    let _ = writeln!(out, "  %cols_p = getelementptr %slime.Columns, ptr %c, i32 0, i32 0");
+    let _ = writeln!(out, "  %cols = load ptr, ptr %cols_p{hdr_tbaa}");
+    let _ = writeln!(
+        out,
+        "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %cols), \"dereferenceable\"(ptr %cols, i64 {}) ]",
+        col_count * ptr_bytes
+    );
+    let _ = writeln!(out, "  %idx64 = zext i32 %len to i64");
+    for (ci, (cty, orig_ty, _)) in col_meta.iter().enumerate() {
+        let ctbaa = tbaa.col_suffix(ci, orig_ty);
+        let _ = writeln!(out, "  %cp{ci} = getelementptr inbounds ptr, ptr %cols, i32 {ci}");
+        let _ = writeln!(out, "  %c{ci} = load ptr, ptr %cp{ci}{cols_tbaa}");
+        let _ = writeln!(out, "  %ep{ci} = getelementptr inbounds {cty}, ptr %c{ci}, i64 %idx64");
+        let fv = if is_struct {
+            let _ = writeln!(out, "  %f{ci} = extractvalue {row_ty} %val, {ci}");
+            format!("%f{ci}")
+        } else {
+            "%val".to_owned()
+        };
+        let _ = writeln!(out, "  store {cty} {fv}, ptr %ep{ci}{ctbaa}");
+    }
     let _ = writeln!(out, "  %nlen = add nuw i32 %len, 1");
     let _ = writeln!(out, "  store i32 %nlen, ptr %len_p{hdr_tbaa}");
     let _ = writeln!(out, "  ret i1 true");

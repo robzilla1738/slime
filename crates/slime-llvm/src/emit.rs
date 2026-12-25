@@ -136,6 +136,12 @@ pub struct EmittedModule {
 
 /// Emits self-contained, well-typed LLVM 18 IR (opaque pointers `ptr`) for `module`.
 /// Runs whole-program reachability tree-shaking first when `options.tree_shake` is set.
+fn is_aarch64_native(options: &CodegenOptions) -> bool {
+    options.target == Target::Native
+        && (options.native_triple.starts_with("arm64")
+            || options.native_triple.starts_with("aarch64"))
+}
+
 pub fn emit_module(module: &Module, options: &CodegenOptions) -> Result<EmittedModule, CodegenError> {
     emit_module_with_sources(module, options, None)
 }
@@ -339,6 +345,10 @@ pub fn emit_module_with_sources(
     let _ = writeln!(out, "declare i64 @llvm.ssub.sat.i64(i64, i64)");
     let _ = writeln!(out, "declare i32 @llvm.usub.sat.i32(i32, i32)");
     let _ = writeln!(out, "declare i64 @llvm.usub.sat.i64(i64, i64)");
+    if is_aarch64_native(options) {
+        let _ = writeln!(out, "declare i32 @llvm.fptosi.sat.i32.f32(float)");
+        let _ = writeln!(out, "declare i64 @llvm.fptosi.sat.i64.f64(double)");
+    }
     for op in ["sqrt", "fabs", "floor", "ceil"] {
         let _ = writeln!(out, "declare float @llvm.{op}.f32(float)");
         let _ = writeln!(out, "declare double @llvm.{op}.f64(double)");
@@ -2867,6 +2877,9 @@ fn emit_slice_check_helpers(
     }
 }
 
+type InvLenTrampolineMap =
+    std::collections::BTreeMap<(u32, u32), (String, Vec<(LocalId, LocalId)>)>;
+
 struct FnEmitter<'a> {
     m: &'a Module,
     f: &'a Function,
@@ -2894,6 +2907,12 @@ struct FnEmitter<'a> {
     cur_stmt: usize,
     in_fast_loop: bool,
     fast_loop_preheader: Option<u32>,
+    fast_loop_header: Option<u32>,
+    fast_loop_exit_lt: std::collections::HashMap<u32, Vec<LocalId>>,
+    fast_loop_exit_le: std::collections::HashMap<u32, Vec<LocalId>>,
+    fast_loop_exits: std::collections::BTreeMap<u32, String>,
+    inv_len_trampolines: InvLenTrampolineMap,
+    inv_len_enter_trampolines: std::collections::BTreeMap<(u32, u32), (String, Vec<String>)>,
     fast_loop_blocks: std::collections::HashSet<u32>,
     cloned_loop_blocks: std::collections::HashSet<u32>,
     fast_loop_sites: std::collections::HashSet<(u32, usize)>,
@@ -2947,6 +2966,12 @@ impl<'a> FnEmitter<'a> {
             cur_stmt: 0,
             in_fast_loop: false,
             fast_loop_preheader: None,
+            fast_loop_header: None,
+            fast_loop_exit_lt: std::collections::HashMap::new(),
+            fast_loop_exit_le: std::collections::HashMap::new(),
+            fast_loop_exits: std::collections::BTreeMap::new(),
+            inv_len_trampolines: std::collections::BTreeMap::new(),
+            inv_len_enter_trampolines: std::collections::BTreeMap::new(),
             fast_loop_blocks: std::collections::HashSet::new(),
             cloned_loop_blocks: std::collections::HashSet::new(),
             fast_loop_sites: std::collections::HashSet::new(),
@@ -2979,6 +3004,60 @@ impl<'a> FnEmitter<'a> {
         } else {
             format!("bb{target_bb}")
         }
+    }
+
+    fn term_block_label(&mut self, target_bb: u32) -> String {
+        if self.in_fast_loop && !self.fast_loop_blocks.contains(&target_bb) {
+            let needs_assume = self.fast_loop_exit_lt.contains_key(&target_bb)
+                || self.fast_loop_exit_le.contains_key(&target_bb);
+            if needs_assume {
+                let h = self.fast_loop_header.expect("fast_loop_header");
+                return self
+                    .fast_loop_exits
+                    .entry(target_bb)
+                    .or_insert_with(|| format!("lp_ex_{h}_{target_bb}"))
+                    .clone();
+            }
+        }
+        if !self.in_fast_loop && self.outline_ctx.is_none() {
+            if let Some(cur) = self.cur_block {
+                if !self.preheader_redirects.contains(&(cur, target_bb)) {
+                    let mut pairs = Vec::new();
+                    for plan in &self.slice_dom.inv_len_exits {
+                        if plan.exit_edges.contains(&(cur, target_bb)) {
+                            pairs.push((plan.idx_local, plan.slice_local));
+                        }
+                    }
+                    if !pairs.is_empty() {
+                        return self
+                            .inv_len_trampolines
+                            .entry((cur, target_bb))
+                            .or_insert_with(|| (format!("inv_ex_{cur}_{target_bb}"), pairs))
+                            .0
+                            .clone();
+                    }
+                    let mut p_oks = Vec::new();
+                    if let Some(slids) = self.slice_dom.len_nz_edges.get(&(cur, target_bb)) {
+                        for &slid in slids {
+                            if let Some(p_ok) = self.slice_dom.lookup_p_ok(slid, cur) {
+                                if !p_oks.contains(&p_ok) {
+                                    p_oks.push(p_ok);
+                                }
+                            }
+                        }
+                    }
+                    if !p_oks.is_empty() {
+                        return self
+                            .inv_len_enter_trampolines
+                            .entry((cur, target_bb))
+                            .or_insert_with(|| (format!("inv_en_{cur}_{target_bb}"), p_oks))
+                            .0
+                            .clone();
+                    }
+                }
+            }
+        }
+        self.block_label(target_bb)
     }
 
     fn next_tmp(&mut self) -> String {
@@ -3077,7 +3156,6 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "  {data_p} = load ptr, ptr {data_pp}");
         let nz_pbad = if elem_sz > 0 {
             let nz = self.next_tmp();
-            let is_null = self.next_tmp();
             let pi = self.next_tmp();
             let bytes = if stride > 1 {
                 let b = self.next_tmp();
@@ -3086,22 +3164,25 @@ impl<'a> FnEmitter<'a> {
             } else {
                 check_len.clone()
             };
-            let end = self.next_tmp();
-            let wraps = self.next_tmp();
+            // For `1 <= bytes < 2^W - 1` (guaranteed when `!len_bad && nz`),
+            // `pi == 0 || (pi + bytes) < pi` is equivalent to `(pi - 1) >= ~bytes`.
+            let pm1 = self.next_tmp();
+            let inv_b = self.next_tmp();
             let mut pbad = self.next_tmp();
             let _ = writeln!(self.out, "  {nz} = icmp ne {len_ty} {check_len}, 0");
-            let _ = writeln!(self.out, "  {is_null} = icmp eq ptr {data_p}, null");
             let _ = writeln!(self.out, "  {pi} = ptrtoint ptr {data_p} to {len_ty}");
-            let _ = writeln!(self.out, "  {end} = add {len_ty} {pi}, {bytes}");
-            let _ = writeln!(self.out, "  {wraps} = icmp ult {len_ty} {end}, {pi}");
-            let _ = writeln!(self.out, "  {pbad} = or i1 {is_null}, {wraps}");
+            let _ = writeln!(self.out, "  {pm1} = sub {len_ty} {pi}, 1");
+            let _ = writeln!(self.out, "  {inv_b} = xor {len_ty} {bytes}, -1");
+            let _ = writeln!(self.out, "  {pbad} = icmp uge {len_ty} {pm1}, {inv_b}");
             if self.opts.target == Target::Wasm32 {
+                let end = self.next_tmp();
                 let pages = self.next_tmp();
                 let pages64 = self.next_tmp();
                 let cap = self.next_tmp();
                 let end64 = self.next_tmp();
                 let out_mem = self.next_tmp();
                 let nb = self.next_tmp();
+                let _ = writeln!(self.out, "  {end} = add {len_ty} {pi}, {bytes}");
                 let _ = writeln!(self.out, "  {pages} = call i32 @llvm.wasm.memory.size.i32(i32 0)");
                 let _ = writeln!(self.out, "  {pages64} = zext i32 {pages} to i64");
                 let _ = writeln!(self.out, "  {cap} = shl i64 {pages64}, 16");
@@ -3166,29 +3247,57 @@ impl<'a> FnEmitter<'a> {
                 let ok = self.next_lbl("slice_ok");
                 // Branch sequentially rather than folding `len_bad | (nz & pbad)`
                 // so LLVM never inserts `freeze` or clones hot loops into dead paths.
-                if let Some((nz, pbad)) = nz_pbad {
-                    let chk_nz = self.next_lbl("slice_nz");
-                    let chk_p = self.next_lbl("slice_ptr");
+                let in_cloned_loop = self.cur_block.is_some_and(|bb| self.cloned_loop_blocks.contains(&bb));
+                let need_p_ok = !self.in_fast_loop
+                    && !in_cloned_loop
+                    && key.is_some_and(|l| self.slice_dom.uses_len_nz(l));
+                let p_ok_opt = if let Some((nz, pbad)) = nz_pbad {
                     let _ = writeln!(
                         self.out,
-                        "  br i1 {len_bad}, label %{slow}, label %{chk_nz}{}",
-                        self.tbaa.cold_trap_true()
+                        "  br i1 {len_bad}, label %{slow}, label %{}{}",
+                        if need_p_ok { "slice_nz_p_" } else { "slice_nz_" },
+                        self.lbl
                     );
-                    let _ = writeln!(self.out, "{chk_nz}:");
-                    let _ = writeln!(self.out, "  br i1 {nz}, label %{chk_p}, label %{ok}");
-                    let _ = writeln!(self.out, "{chk_p}:");
-                    let _ = writeln!(
-                        self.out,
-                        "  br i1 {pbad}, label %{slow}, label %{ok}{}",
-                        self.tbaa.cold_trap_true()
-                    );
+                    if need_p_ok {
+                        // Emit `p_ok` and fold `nz` with `pbad` via `select` (keeping
+                        // `len_bad` separate so LLVM never inserts `freeze`) so
+                        // `InstCombine` preserves dominated `p_ok` assumes before
+                        // `SimplifyCFG` collapses sequential branches.
+                        let chk_p = format!("slice_nz_p_{}", self.lbl);
+                        self.lbl += 1;
+                        let p_ok = self.next_tmp();
+                        let nz_bad = self.next_tmp();
+                        let _ = writeln!(self.out, "{chk_p}:");
+                        let _ = writeln!(self.out, "  {p_ok} = xor i1 {pbad}, true");
+                        let _ = writeln!(self.out, "  {nz_bad} = select i1 {nz}, i1 {pbad}, i1 false");
+                        let _ = writeln!(
+                            self.out,
+                            "  br i1 {nz_bad}, label %{slow}, label %{ok}{}",
+                            self.tbaa.cold_trap_true()
+                        );
+                        Some(p_ok)
+                    } else {
+                        let chk_nz = format!("slice_nz_{}", self.lbl);
+                        self.lbl += 1;
+                        let chk_p = self.next_lbl("slice_ptr");
+                        let _ = writeln!(self.out, "{chk_nz}:");
+                        let _ = writeln!(self.out, "  br i1 {nz}, label %{chk_p}, label %{ok}");
+                        let _ = writeln!(self.out, "{chk_p}:");
+                        let _ = writeln!(
+                            self.out,
+                            "  br i1 {pbad}, label %{slow}, label %{ok}{}",
+                            self.tbaa.cold_trap_true()
+                        );
+                        None
+                    }
                 } else {
                     let _ = writeln!(
                         self.out,
                         "  br i1 {len_bad}, label %{slow}, label %{ok}{}",
                         self.tbaa.cold_trap_true()
                     );
-                }
+                    None
+                };
                 let _ = writeln!(self.out, "{slow}:");
                 let _ = writeln!(
                     self.out,
@@ -3196,10 +3305,12 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  unreachable");
                 let _ = writeln!(self.out, "{ok}:");
-                let in_cloned_loop = self.cur_block.is_some_and(|bb| self.cloned_loop_blocks.contains(&bb));
                 if !self.in_fast_loop && !in_cloned_loop {
                     if let (Some(local), Some(cur_bb)) = (key, self.cur_block) {
                         self.slice_dom.record(local, cur_bb, (data_p.clone(), len_i64.clone(), len_i32.clone()));
+                        if let Some(p_ok) = p_ok_opt {
+                            self.slice_dom.record_p_ok(local, cur_bb, p_ok);
+                        }
                     }
                 }
                 return (data_p, len_i64, len_i32);
@@ -3642,6 +3753,18 @@ impl<'a> FnEmitter<'a> {
                                 let _ = writeln!(self.out, "{}:", bad);
                                 self.emit_trap(TrapCode::OutOfBounds);
                                 let _ = writeln!(self.out, "{}:", ok);
+                                // `idx < len` guarantees `len != 0`, so the dominating
+                                // slice header validation guarantees `!pbad` here.
+                                if let Some(local) = cache_key {
+                                    let dom_bb = if self.in_fast_loop {
+                                        self.fast_loop_preheader
+                                    } else {
+                                        self.cur_block
+                                    };
+                                    if let Some(p_ok) = dom_bb.and_then(|bb| self.slice_dom.lookup_p_ok(local, bb)) {
+                                        let _ = writeln!(self.out, "  call void @llvm.assume(i1 {p_ok})");
+                                    }
+                                }
                             }
                             let adapted = self.m.adapted_slice_elements.contains(elem);
                             let address = self.index_address(elem, self.view_widths[place.local.index()],
@@ -4699,6 +4822,38 @@ impl<'a> FnEmitter<'a> {
                 self.emit_unop(*op, &t, &v)
             }
             Rvalue::Cast { kind, operand } => {
+                if is_aarch64_native(self.opts)
+                    && matches!(kind, CastKind::F32ToI32Checked | CastKind::F64ToI64Checked)
+                {
+                    if let Some((base_op, lo_s, hi_s, fty, ity)) =
+                        self.try_pow2_mul_range(operand, *kind == CastKind::F32ToI32Checked)
+                    {
+                        let (base_v, _) = self.eval_operand(&base_op)?;
+                        let (v, _) = self.eval_operand(operand)?;
+                        let out = self.next_tmp();
+                        let ge_lo = self.next_tmp();
+                        let lt_hi = self.next_tmp();
+                        let valid = self.next_tmp();
+                        let bl = self.next_lbl("f2i_bad");
+                        let ok = self.next_lbl("f2i_ok");
+                        let _ = writeln!(self.out, "  {ge_lo} = fcmp oge {fty} {base_v}, {lo_s}");
+                        let _ = writeln!(self.out, "  {lt_hi} = fcmp olt {fty} {base_v}, {hi_s}");
+                        let _ = writeln!(self.out, "  {valid} = and i1 {ge_lo}, {lt_hi}");
+                        let _ = writeln!(
+                            self.out,
+                            "  {out} = call {ity} @llvm.fptosi.sat.{ity}.{fty}({fty} {v})"
+                        );
+                        let _ = writeln!(
+                            self.out,
+                            "  br i1 {valid}, label %{ok}, label %{bl}{}",
+                            self.tbaa.cold_trap_false()
+                        );
+                        let _ = writeln!(self.out, "{bl}:");
+                        self.emit_trap(TrapCode::IntegerOverflow);
+                        let _ = writeln!(self.out, "{ok}:");
+                        return Ok(out);
+                    }
+                }
                 let (v, _t) = self.eval_operand(operand)?;
                 self.emit_cast(*kind, &v)
             }
@@ -6029,6 +6184,93 @@ impl<'a> FnEmitter<'a> {
         })
     }
 
+    /// Exact IEEE-754 power-of-two scale fold for checked float->signed-int casts:
+    /// when `operand` is a local defined in the current block as `x * 2^k` (`k >= 1`,
+    /// exact normal power of 2, mantissa 0), `x * 2^k in [-2^B, 2^B)` is bit-identical
+    /// to `x in [-2^(B-k), 2^(B-k))` for every float (including NaN, Inf, -0, subnormals).
+    fn try_pow2_mul_range(
+        &self,
+        operand: &Operand,
+        is_f32: bool,
+    ) -> Option<(Operand, String, String, &'static str, &'static str)> {
+        let (Operand::Copy(op_p) | Operand::Move(op_p)) = operand else {
+            return None;
+        };
+        if !op_p.is_plain_local() {
+            return None;
+        }
+        let cur_bb = self.cur_block?;
+        let block = self.f.blocks.iter().find(|b| b.id.0 == cur_bb)?;
+        let stmts = block.stmts.get(..self.cur_stmt)?;
+        let mut mul_idx = None;
+        let mut found: Option<(Operand, u32)> = None;
+        for (i, s) in stmts.iter().enumerate().rev() {
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if place.local == op_p.local && place.projections.is_empty() {
+                    if let Rvalue::BinaryOp { op: BinOp::FMul, lhs, rhs } = rvalue {
+                        let pow2_exp = |o: &Operand| -> Option<u32> {
+                            match (is_f32, o) {
+                                (true, Operand::Const(ConstValue::F32(c))) => {
+                                    let bits = c.to_bits();
+                                    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+                                    if (bits >> 31) == 0 && (bits & 0x007f_ffff) == 0 && (1..=23).contains(&exp) {
+                                        Some(exp as u32)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                (false, Operand::Const(ConstValue::F64(c))) => {
+                                    let bits = c.to_bits();
+                                    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+                                    if (bits >> 63) == 0 && (bits & 0x000f_ffff_ffff_ffff) == 0 && (1..=52).contains(&exp) {
+                                        Some(exp as u32)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(k) = pow2_exp(rhs) {
+                            found = Some((lhs.clone(), k));
+                        } else if let Some(k) = pow2_exp(lhs) {
+                            found = Some((rhs.clone(), k));
+                        }
+                    }
+                    mul_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let (base_op, k) = found?;
+        let base_local = match &base_op {
+            Operand::Copy(p) | Operand::Move(p) => p.local,
+            _ => return None,
+        };
+        let mi = mul_idx?;
+        for s in &stmts[mi + 1..] {
+            match s {
+                Statement::Assign { place, rvalue, .. } => {
+                    if place.local == base_local {
+                        return None;
+                    }
+                    if matches!(rvalue, Rvalue::Borrow { place: bp, mutable: true } if bp.local == base_local) {
+                        return None;
+                    }
+                }
+                Statement::Drop { place, .. } if place.local == base_local => return None,
+                _ => {}
+            }
+        }
+        if is_f32 {
+            let bound = (1u64 << (31 - k)) as f32;
+            Some((base_op, fmt_f32(-bound), fmt_f32(bound), "float", "i32"))
+        } else {
+            let bound = (1u64 << (63 - k)) as f64;
+            Some((base_op, fmt_f64(-bound), fmt_f64(bound), "double", "i64"))
+        }
+    }
+
     fn emit_cast(&mut self, kind: CastKind, v: &str) -> Result<String, CodegenError> {
         let out = self.next_tmp();
         Ok(match kind {
@@ -6150,52 +6392,39 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {out} = fptoui {ty} {v} to i32");
                 out
             }
-            CastKind::F32ToI32Checked => {
-                let nan = self.next_tmp();
-                let lo = self.next_tmp();
-                let hi = self.next_tmp();
-                let b0 = self.next_tmp();
-                let bad = self.next_tmp();
+            CastKind::F32ToI32Checked | CastKind::F64ToI64Checked => {
+                let (fty, ity, lo, hi) = if kind == CastKind::F32ToI32Checked {
+                    ("float", "i32", fmt_f32(-2147483648.0), fmt_f32(2147483648.0))
+                } else {
+                    ("double", "i64", fmt_f64(-9223372036854775808.0), fmt_f64(9223372036854775808.0))
+                };
+                let ge_lo = self.next_tmp();
+                let lt_hi = self.next_tmp();
+                let valid = self.next_tmp();
                 let bl = self.next_lbl("f2i_bad");
                 let ok = self.next_lbl("f2i_ok");
-                let _ = writeln!(self.out, "  {} = fcmp uno float {}, {}", nan, v, v);
-                let _ = writeln!(self.out, "  {} = fcmp olt float {}, {}", lo, v, fmt_f32(-2147483648.0));
-                let _ = writeln!(self.out, "  {} = fcmp oge float {}, {}", hi, v, fmt_f32(2147483648.0));
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", b0, nan, lo);
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, b0, hi);
+                // Ordered comparisons reject NaN. On ARM64, `fptosi.sat` computed
+                // before the branch lets LLVM emit `fcvtzs` (and fold pow2 scales)
+                // while still trapping on `!valid`. Other targets keep plain
+                // `fptosi` after the branch to avoid extra saturating select code.
+                let _ = writeln!(self.out, "  {ge_lo} = fcmp oge {fty} {v}, {lo}");
+                let _ = writeln!(self.out, "  {lt_hi} = fcmp olt {fty} {v}, {hi}");
+                let _ = writeln!(self.out, "  {valid} = and i1 {ge_lo}, {lt_hi}");
+                let use_sat = is_aarch64_native(self.opts);
+                if use_sat {
+                    let _ = writeln!(self.out, "  {out} = call {ity} @llvm.fptosi.sat.{ity}.{fty}({fty} {v})");
+                }
                 let _ = writeln!(
                     self.out,
-                    "  br i1 {}, label %{}, label %{}{}",
-                    bad, bl, ok, self.tbaa.cold_trap_true()
+                    "  br i1 {valid}, label %{ok}, label %{bl}{}",
+                    self.tbaa.cold_trap_false()
                 );
-                let _ = writeln!(self.out, "{}:", bl);
+                let _ = writeln!(self.out, "{bl}:");
                 self.emit_trap(TrapCode::IntegerOverflow);
-                let _ = writeln!(self.out, "{}:", ok);
-                let _ = writeln!(self.out, "  {} = fptosi float {} to i32", out, v);
-                out
-            }
-            CastKind::F64ToI64Checked => {
-                let nan = self.next_tmp();
-                let lo = self.next_tmp();
-                let hi = self.next_tmp();
-                let b0 = self.next_tmp();
-                let bad = self.next_tmp();
-                let bl = self.next_lbl("f2i_bad");
-                let ok = self.next_lbl("f2i_ok");
-                let _ = writeln!(self.out, "  {} = fcmp uno double {}, {}", nan, v, v);
-                let _ = writeln!(self.out, "  {} = fcmp olt double {}, {}", lo, v, fmt_f64(-9223372036854775808.0));
-                let _ = writeln!(self.out, "  {} = fcmp oge double {}, {}", hi, v, fmt_f64(9223372036854775808.0));
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", b0, nan, lo);
-                let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, b0, hi);
-                let _ = writeln!(
-                    self.out,
-                    "  br i1 {}, label %{}, label %{}{}",
-                    bad, bl, ok, self.tbaa.cold_trap_true()
-                );
-                let _ = writeln!(self.out, "{}:", bl);
-                self.emit_trap(TrapCode::IntegerOverflow);
-                let _ = writeln!(self.out, "{}:", ok);
-                let _ = writeln!(self.out, "  {} = fptosi double {} to i64", out, v);
+                let _ = writeln!(self.out, "{ok}:");
+                if !use_sat {
+                    let _ = writeln!(self.out, "  {out} = fptosi {fty} {v} to {ity}");
+                }
                 out
             }
             CastKind::I64ToU64Wrap | CastKind::U64ToI64Wrap => v.to_string(),
@@ -6223,7 +6452,8 @@ impl<'a> FnEmitter<'a> {
     fn emit_term(&mut self, term: &Terminator) -> Result<(), CodegenError> {
         match term {
             Terminator::Goto(b) => {
-                let _ = writeln!(self.out, "  br label %{}", self.block_label(b.0));
+                let lbl = self.term_block_label(b.0);
+                let _ = writeln!(self.out, "  br label %{lbl}");
             }
             Terminator::Branch {
                 cond,
@@ -6232,12 +6462,11 @@ impl<'a> FnEmitter<'a> {
                 ..
             } => {
                 let (c, _) = self.eval_operand(cond)?;
+                let then_lbl = self.term_block_label(then_block.0);
+                let else_lbl = self.term_block_label(else_block.0);
                 let _ = writeln!(
                     self.out,
-                    "  br i1 {}, label %{}, label %{}",
-                    c,
-                    self.block_label(then_block.0),
-                    self.block_label(else_block.0)
+                    "  br i1 {c}, label %{then_lbl}, label %{else_lbl}"
                 );
             }
             Terminator::SwitchInt {
@@ -6248,12 +6477,10 @@ impl<'a> FnEmitter<'a> {
             } => {
                 let (v, ty) = self.eval_operand(discr)?;
                 let lty = llvm_type(self.m, &ty);
+                let oth_lbl = self.term_block_label(otherwise.0);
                 let _ = writeln!(
                     self.out,
-                    "  switch {} {}, label %{} [",
-                    lty,
-                    v,
-                    self.block_label(otherwise.0)
+                    "  switch {lty} {v}, label %{oth_lbl} ["
                 );
                 for (k, b) in targets {
                     let k_str = match ty {
@@ -6261,7 +6488,8 @@ impl<'a> FnEmitter<'a> {
                         Type::I32 | Type::U32 => (*k as i32).to_string(),
                         _ => (*k as i64).to_string(),
                     };
-                    let _ = writeln!(self.out, "    {} {}, label %{}", lty, k_str, self.block_label(b.0));
+                    let t_lbl = self.term_block_label(b.0);
+                    let _ = writeln!(self.out, "    {lty} {k_str}, label %{t_lbl}");
                 }
                 let _ = writeln!(self.out, "  ]");
             }
@@ -6369,7 +6597,8 @@ impl<'a> FnEmitter<'a> {
                     self.store_place(d, &dp, &dt, &store_val);
                     self.finish_writes(false);
                 }
-                let _ = writeln!(self.out, "  br label %{}", self.block_label(next.0));
+                let next_lbl = self.term_block_label(next.0);
+                let _ = writeln!(self.out, "  br label %{next_lbl}");
             }
             Terminator::Return { value, .. } => {
                 let ret_lty = llvm_type(self.m, &self.f.ret_ty);
@@ -6583,6 +6812,10 @@ impl<'a> FnEmitter<'a> {
 
         self.in_fast_loop = true;
         self.fast_loop_preheader = Some(plan.preheader);
+        self.fast_loop_header = Some(plan.header);
+        self.fast_loop_exit_lt = plan.exit_bounded_locals.clone();
+        self.fast_loop_exit_le = plan.exit_le_locals.clone();
+        self.fast_loop_exits.clear();
         self.fast_loop_blocks = plan.blocks.clone();
         self.fast_loop_sites = plan.fast_sites.clone();
         self.fast_loop_slices = cached_slices;
@@ -6601,8 +6834,53 @@ impl<'a> FnEmitter<'a> {
                 return Err(CodegenError::new("foreign element borrow must end at a call"));
             }
         }
+        let exits = std::mem::take(&mut self.fast_loop_exits);
+        if !exits.is_empty() {
+            let lim_ty = llvm_type(self.m, &self.f.locals[plan.limit_local.index()].ty);
+            let mut slice_lens: Vec<String> = Vec::with_capacity(plan.slices.len());
+            for slid in &plan.slices {
+                if let Some((_, len_i64, len_i32)) = self.fast_loop_slices.get(slid) {
+                    slice_lens.push(if lim_ty == "i32" { len_i32.clone() } else { len_i64.clone() });
+                }
+            }
+            for (ebb, lbl) in exits {
+                let _ = writeln!(self.out, "{lbl}:");
+                let lim_val = self.load_local(plan.limit_local);
+                if let Some(lids) = plan.exit_bounded_locals.get(&ebb) {
+                    for lid in lids {
+                        let v = self.load_local(*lid);
+                        let cmp = self.next_tmp();
+                        let _ = writeln!(self.out, "  {cmp} = icmp ult {lim_ty} {v}, {lim_val}");
+                        let _ = writeln!(self.out, "  call void @llvm.assume(i1 {cmp})");
+                        for slen in &slice_lens {
+                            let scmp = self.next_tmp();
+                            let _ = writeln!(self.out, "  {scmp} = icmp ult {lim_ty} {v}, {slen}");
+                            let _ = writeln!(self.out, "  call void @llvm.assume(i1 {scmp})");
+                        }
+                    }
+                }
+                if let Some(lids) = plan.exit_le_locals.get(&ebb) {
+                    for lid in lids {
+                        let v = self.load_local(*lid);
+                        let cmp = self.next_tmp();
+                        let _ = writeln!(self.out, "  {cmp} = icmp ule {lim_ty} {v}, {lim_val}");
+                        let _ = writeln!(self.out, "  call void @llvm.assume(i1 {cmp})");
+                        // Close transitivity `v <= limit && limit <= slice.len()` for LLVM CVP.
+                        for slen in &slice_lens {
+                            let scmp = self.next_tmp();
+                            let _ = writeln!(self.out, "  {scmp} = icmp ule {lim_ty} {v}, {slen}");
+                            let _ = writeln!(self.out, "  call void @llvm.assume(i1 {scmp})");
+                        }
+                    }
+                }
+                let _ = writeln!(self.out, "  br label %bb{ebb}");
+            }
+        }
         self.in_fast_loop = false;
         self.fast_loop_preheader = None;
+        self.fast_loop_header = None;
+        self.fast_loop_exit_lt.clear();
+        self.fast_loop_exit_le.clear();
         self.fast_loop_blocks.clear();
         self.fast_loop_sites.clear();
         self.fast_loop_slices.clear();
@@ -6670,14 +6948,27 @@ impl<'a> FnEmitter<'a> {
                 }
             };
             let emit_exit_assumes = |em: &mut Self, ebb: u32| {
-                if let Some(lids) = plan.exit_bounded_locals.get(&ebb) {
+                let has_lt = plan.exit_bounded_locals.contains_key(&ebb);
+                let has_le = plan.exit_le_locals.contains_key(&ebb);
+                if has_lt || has_le {
                     let lim_ty = llvm_type(em.m, &em.f.locals[plan.limit_local.index()].ty);
                     let lim_val = em.load_local(plan.limit_local);
-                    for lid in lids {
-                        if let Some((_, v)) = extracted.iter().find(|(l, _)| l == lid) {
-                            let cmp = em.next_tmp();
-                            let _ = writeln!(em.out, "  {cmp} = icmp ult {lim_ty} {v}, {lim_val}");
-                            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+                    if let Some(lids) = plan.exit_bounded_locals.get(&ebb) {
+                        for lid in lids {
+                            if let Some((_, v)) = extracted.iter().find(|(l, _)| l == lid) {
+                                let cmp = em.next_tmp();
+                                let _ = writeln!(em.out, "  {cmp} = icmp ult {lim_ty} {v}, {lim_val}");
+                                let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+                            }
+                        }
+                    }
+                    if let Some(lids) = plan.exit_le_locals.get(&ebb) {
+                        for lid in lids {
+                            if let Some((_, v)) = extracted.iter().find(|(l, _)| l == lid) {
+                                let cmp = em.next_tmp();
+                                let _ = writeln!(em.out, "  {cmp} = icmp ule {lim_ty} {v}, {lim_val}");
+                                let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+                            }
                         }
                     }
                 }
@@ -7398,6 +7689,61 @@ fn emit_function(
     }
     for (plan, outlined) in loop_plans.iter().zip(outlined_plans.iter()) {
         em.emit_loop_guard_and_clone(plan, outlined.as_ref())?;
+    }
+    let inv_trampolines = std::mem::take(&mut em.inv_len_trampolines);
+    for ((_src, ebb), (lbl, pairs)) in inv_trampolines {
+        let _ = writeln!(em.out, "{lbl}:");
+        for (idx_local, slice_local) in pairs {
+            let idx_ty = llvm_type(em.m, &em.f.locals[idx_local.index()].ty);
+            let idx_v = em.load_local(idx_local);
+            let (sptr, sty) = em.emit_place_ptr(&Place::local(slice_local))?;
+            let actual_ptr = match sty {
+                Type::Ref { .. } => {
+                    let p = em.next_tmp();
+                    let _ = writeln!(em.out, "  {p} = load ptr, ptr {sptr}");
+                    p
+                }
+                _ => sptr,
+            };
+            let len_p = em.next_tmp();
+            let _ = writeln!(em.out, "  {len_p} = getelementptr %slime.Slice, ptr {actual_ptr}, i32 0, i32 1");
+            let len_v = match em.opts.target {
+                Target::Native => {
+                    let l64 = em.next_tmp();
+                    let _ = writeln!(em.out, "  {l64} = load i64, ptr {len_p}");
+                    if idx_ty == "i32" {
+                        let l32 = em.next_tmp();
+                        let _ = writeln!(em.out, "  {l32} = trunc i64 {l64} to i32");
+                        l32
+                    } else {
+                        l64
+                    }
+                }
+                Target::Wasm32 => {
+                    let l32 = em.next_tmp();
+                    let _ = writeln!(em.out, "  {l32} = load i32, ptr {len_p}");
+                    if idx_ty == "i64" {
+                        let l64 = em.next_tmp();
+                        let _ = writeln!(em.out, "  {l64} = zext i32 {l32} to i64");
+                        l64
+                    } else {
+                        l32
+                    }
+                }
+            };
+            let cmp = em.next_tmp();
+            let _ = writeln!(em.out, "  {cmp} = icmp ule {idx_ty} {idx_v}, {len_v}");
+            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {cmp})");
+        }
+        let _ = writeln!(em.out, "  br label %bb{ebb}");
+    }
+    let inv_enter_trampolines = std::mem::take(&mut em.inv_len_enter_trampolines);
+    for ((_src, then_bb), (lbl, p_oks)) in inv_enter_trampolines {
+        let _ = writeln!(em.out, "{lbl}:");
+        for p_ok in p_oks {
+            let _ = writeln!(em.out, "  call void @llvm.assume(i1 {p_ok})");
+        }
+        let _ = writeln!(em.out, "  br label %bb{then_bb}");
     }
 
     out.push_str(&em.scratch);

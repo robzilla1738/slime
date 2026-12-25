@@ -41,6 +41,22 @@ pub(crate) struct LoopBoundPlan {
     /// External exit block -> immutable `body_bounded_defs` locals guaranteed `< limit_local`
     /// on every edge from `blocks` to that exit block.
     pub(crate) exit_bounded_locals: HashMap<u32, Vec<LocalId>>,
+    /// External exit block -> locals guaranteed `<= limit_local` on every edge
+    /// from `blocks` to that exit block (entry-bounded `idx_local`, or
+    /// accumulators initialized `<= limit_local` and only assigned
+    /// `body_bounded_defs` / `limit_local` / pre-increment `idx_local`).
+    pub(crate) exit_le_locals: HashMap<u32, Vec<LocalId>>,
+}
+
+/// A pure single-entry ascending loop `idx < inv_slice.len()` where `idx` is
+/// entry-bounded `<= inv_slice.len()` and steps only by `+1`. Emits
+/// `llvm.assume(idx <= inv_slice.len())` on edges targeting `exit_blocks`.
+#[derive(Clone, Debug)]
+pub(crate) struct InvLenExitPlan {
+    pub(crate) slice_local: LocalId,
+    pub(crate) idx_local: LocalId,
+    /// `(block_id, exit_block_id)` edges where `idx_local <= slice_local.len()`.
+    pub(crate) exit_edges: HashSet<(u32, u32)>,
 }
 
 pub(crate) struct SliceDom {
@@ -50,7 +66,13 @@ pub(crate) struct SliceDom {
     invariant: Vec<bool>,
     /// Per invariant slice local: validated `(def_block, (data_p, len_i64, len_i32))` entries.
     validated: HashMap<LocalId, Vec<(u32, SliceHeaderTriple)>>,
+    /// Per invariant slice local: `(def_block, p_ok_ssa)` where `len != 0 => p_ok`.
+    validated_p_ok: HashMap<LocalId, Vec<(u32, String)>>,
     pub(crate) loop_plans: Vec<LoopBoundPlan>,
+    pub(crate) inv_len_exits: Vec<InvLenExitPlan>,
+    /// `(src_bb, dst_bb)` edges where `slice_local.len() != 0` is guaranteed.
+    pub(crate) len_nz_edges: HashMap<(u32, u32), Vec<LocalId>>,
+    len_nz_locals: HashSet<LocalId>,
 }
 
 impl SliceDom {
@@ -62,13 +84,24 @@ impl SliceDom {
         let idom = compute_idom(f, &block_index);
         let invariant = compute_invariant_slice_locals(m, f);
         let loop_plans = compute_loop_bound_plans(m, f, &block_index, &idom, &invariant);
+        let inv_len_exits = compute_inv_len_exits(f, &block_index, &idom, &invariant, &loop_plans);
+        let len_nz_edges = compute_len_nz_edges(f, &invariant);
+        let len_nz_locals = len_nz_edges.values().flat_map(|v| v.iter().copied()).collect();
         Self {
             idom,
             block_index,
             invariant,
             validated: HashMap::new(),
+            validated_p_ok: HashMap::new(),
             loop_plans,
+            inv_len_exits,
+            len_nz_edges,
+            len_nz_locals,
         }
+    }
+
+    pub(crate) fn uses_len_nz(&self, local: LocalId) -> bool {
+        self.len_nz_locals.contains(&local)
     }
 
     pub(crate) fn is_invariant(&self, local: LocalId) -> bool {
@@ -106,6 +139,20 @@ impl SliceDom {
         if self.is_invariant(local) {
             self.validated.entry(local).or_default().push((cur_block, triple));
         }
+    }
+
+    pub(crate) fn record_p_ok(&mut self, local: LocalId, cur_block: u32, p_ok: String) {
+        if self.is_invariant(local) {
+            self.validated_p_ok.entry(local).or_default().push((cur_block, p_ok));
+        }
+    }
+
+    pub(crate) fn lookup_p_ok(&self, local: LocalId, cur_block: u32) -> Option<String> {
+        let entries = self.validated_p_ok.get(&local)?;
+        entries
+            .iter()
+            .find(|(def_bb, _)| self.dominates(*def_bb, cur_block))
+            .map(|(_, p_ok)| p_ok.clone())
     }
 }
 
@@ -651,8 +698,9 @@ fn compute_loop_bound_plans(
             continue;
         }
         let mut exit_bounded_locals: HashMap<u32, Vec<LocalId>> = HashMap::new();
+        let mut exit_le_locals: HashMap<u32, Vec<LocalId>> = HashMap::new();
         let lim_ty = &f.locals[limit_local.index()].ty;
-        if matches!(lim_ty, Type::U32 | Type::U64) && !body_bounded_defs.is_empty() {
+        if matches!(lim_ty, Type::U32 | Type::U64) {
             let mut exit_preds: HashMap<u32, Vec<usize>> = HashMap::new();
             for &bi in &loop_set {
                 let mut push = |tb: u32| {
@@ -678,8 +726,66 @@ fn compute_loop_bound_plans(
                     | Terminator::Unreachable { .. } => {}
                 }
             }
+            let idx_entry_le = entry_le_limit(f, pre, idx_map, &preds, idx_local, limit_local);
+            let mut le_candidates: Vec<LocalId> = Vec::new();
+            if idx_entry_le {
+                le_candidates.push(idx_local);
+            }
+            for cand in &f.locals {
+                let lid = cand.id;
+                if lid == idx_local || lid == limit_local || cand.ty != *lim_ty {
+                    continue;
+                }
+                if !entry_le_limit(f, pre, idx_map, &preds, lid, limit_local) {
+                    continue;
+                }
+                let mut acc_ok = true;
+                for &bi in &loop_set {
+                    let b = &f.blocks[bi];
+                    let mut idx_mutated = false;
+                    for s in &b.stmts {
+                        if stmt_borrows_mut(s, lid) {
+                            acc_ok = false;
+                            break;
+                        }
+                        if let Statement::Assign { place, rvalue, .. } = s {
+                            if place_writes_local(place, lid) {
+                                let rhs_ok = matches!(
+                                    rvalue,
+                                    Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                                        if src.is_plain_local()
+                                            && (src.local == limit_local
+                                                || body_bounded_defs.contains(&src.local)
+                                                || (src.local == idx_local
+                                                    && pre_inc.contains(&bi)
+                                                    && !idx_mutated))
+                                );
+                                if !rhs_ok {
+                                    acc_ok = false;
+                                    break;
+                                }
+                            }
+                            if place_writes_local(place, idx_local) {
+                                idx_mutated = true;
+                            }
+                        }
+                    }
+                    if matches!(&b.terminator, Terminator::Call { dst: Some(d), .. } if d.local == lid) {
+                        acc_ok = false;
+                    }
+                    if !acc_ok {
+                        break;
+                    }
+                }
+                if acc_ok {
+                    le_candidates.push(lid);
+                }
+            }
+            le_candidates.sort_by_key(|l| l.0);
             for (ebb, preds) in exit_preds {
-                if preds.iter().all(|&bi| pre_inc.contains(&bi) && bi != h && bi != body_idx) {
+                let all_pre_inc = !body_bounded_defs.is_empty()
+                    && preds.iter().all(|&bi| pre_inc.contains(&bi) && bi != h && bi != body_idx);
+                if all_pre_inc {
                     let mut lids: Vec<LocalId> = body_bounded_defs
                         .iter()
                         .copied()
@@ -689,6 +795,19 @@ fn compute_loop_bound_plans(
                     if !lids.is_empty() {
                         exit_bounded_locals.insert(ebb, lids);
                     }
+                }
+                let idx_pre_inc_exit = preds
+                    .iter()
+                    .all(|&bi| (pre_inc.contains(&bi) && bi != h && bi != body_idx) || bi == h);
+                let mut le_lids = Vec::new();
+                for &lid in &le_candidates {
+                    if lid == idx_local && !idx_pre_inc_exit {
+                        continue;
+                    }
+                    le_lids.push(lid);
+                }
+                if !le_lids.is_empty() {
+                    exit_le_locals.insert(ebb, le_lids);
                 }
             }
         }
@@ -702,9 +821,693 @@ fn compute_loop_bound_plans(
             slices,
             fast_sites,
             exit_bounded_locals,
+            exit_le_locals,
         });
     }
     plans
+}
+
+/// Returns `true` when `x <= limit` is statically guaranteed on exit from `pre`
+/// (assuming `limit` is unchanged): either `x` and `limit` share a copy-alias
+/// root, `x` is assigned `0`, or `x` aliases a local proven `< limit` /
+/// `<= limit` (including checked unsigned `limit - x`) on a dominating
+/// single-predecessor branch into `pre`.
+fn entry_le_limit(
+    f: &Function,
+    pre: usize,
+    _idx_map: &HashMap<u32, usize>,
+    preds: &[Vec<usize>],
+    x: LocalId,
+    limit: LocalId,
+) -> bool {
+    if x == limit {
+        return true;
+    }
+    // Check whether `x` and `limit` hold the exact same value (or `x == 0`) at exit
+    // from `pre` via forward local value numbering (handles `comma = end; lim = end`
+    // regardless of statement order).
+    {
+        let mut next_id = 1u32; // 0 = constant zero
+        let mut vals: HashMap<LocalId, u32> = HashMap::new();
+        let val_of = |l: LocalId, vals: &mut HashMap<LocalId, u32>, next_id: &mut u32| -> u32 {
+            *vals.entry(l).or_insert_with(|| {
+                let id = *next_id;
+                *next_id += 1;
+                id
+            })
+        };
+        for s in &f.blocks[pre].stmts {
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if place.is_plain_local() {
+                    let vid = match rvalue {
+                        Rvalue::Use(Operand::Const(ConstValue::U32(0) | ConstValue::U64(0))) => 0,
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                            if src.is_plain_local() =>
+                        {
+                            val_of(src.local, &mut vals, &mut next_id)
+                        }
+                        _ => {
+                            let id = next_id;
+                            next_id += 1;
+                            id
+                        }
+                    };
+                    vals.insert(place.local, vid);
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    vals.insert(place.local, id);
+                }
+            }
+        }
+        let vx = val_of(x, &mut vals, &mut next_id);
+        let vl = val_of(limit, &mut vals, &mut next_id);
+        if vx == 0 || vx == vl {
+            return true;
+        }
+    }
+    // Otherwise resolve `limit` through earlier single-pred copy aliases and check
+    // dominating `< / <=` branches or checked unsigned `limit - x`.
+    let mut limit_aliases = HashSet::new();
+    limit_aliases.insert(limit);
+    let mut cur_lim = limit;
+    let mut lim_bb = pre;
+    for _ in 0..4 {
+        let b = &f.blocks[lim_bb];
+        let mut stop = false;
+        for s in b.stmts.iter().rev() {
+            if stmt_borrows_mut(s, cur_lim) {
+                stop = true;
+                break;
+            }
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if place_writes_local(place, cur_lim) {
+                    match rvalue {
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                            if src.is_plain_local() =>
+                        {
+                            cur_lim = src.local;
+                            limit_aliases.insert(cur_lim);
+                        }
+                        _ => {
+                            stop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if stop || preds[lim_bb].len() != 1 {
+            break;
+        }
+        let p = preds[lim_bb][0];
+        if matches!(&f.blocks[p].terminator, Terminator::Call { dst: Some(d), .. } if d.local == cur_lim) {
+            break;
+        }
+        lim_bb = p;
+    }
+    let mut cur_x = x;
+    let mut cur_bb = pre;
+    for _ in 0..4 {
+        let b = &f.blocks[cur_bb];
+        let mut resolved_zero = false;
+        let mut invalidated = false;
+        for s in b.stmts.iter().rev() {
+            if stmt_borrows_mut(s, cur_x) {
+                return false;
+            }
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if place_writes_local(place, cur_x) {
+                    match rvalue {
+                        Rvalue::Use(Operand::Const(ConstValue::U32(0) | ConstValue::U64(0))) => {
+                            resolved_zero = true;
+                            break;
+                        }
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                            if src.is_plain_local() =>
+                        {
+                            cur_x = src.local;
+                            if limit_aliases.contains(&cur_x) {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            invalidated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if resolved_zero {
+            return true;
+        }
+        if invalidated {
+            return false;
+        }
+        if preds[cur_bb].len() != 1 {
+            return false;
+        }
+        let p = preds[cur_bb][0];
+        let pb = &f.blocks[p];
+        let cur_id = b.id.0;
+        if let Terminator::Branch { cond, then_block, else_block, .. } = &pb.terminator {
+            let (Operand::Copy(cp) | Operand::Move(cp)) = cond else {
+                return false;
+            };
+            if cp.is_plain_local() {
+                let is_then = then_block.0 == cur_id && else_block.0 != cur_id;
+                let is_else = else_block.0 == cur_id && then_block.0 != cur_id;
+                if is_then || is_else {
+                    let mut cond_ok = None;
+                    for s in pb.stmts.iter().rev() {
+                        if stmt_borrows_mut(s, cur_x) {
+                            return false;
+                        }
+                        if let Statement::Assign { place, rvalue, .. } = s {
+                            if place_writes_local(place, cur_x) {
+                                break;
+                            }
+                            if place_writes_local(place, cp.local) && cond_ok.is_none() {
+                                cond_ok = match rvalue {
+                                    Rvalue::BinaryOp { op, lhs, rhs } => {
+                                        let pl = |o: &Operand| match o {
+                                            Operand::Copy(q) | Operand::Move(q)
+                                                if q.is_plain_local() =>
+                                            {
+                                                Some(q.local)
+                                            }
+                                            _ => None,
+                                        };
+                                        match (op, pl(lhs), pl(rhs)) {
+                                            (BinOp::Lt | BinOp::Le, Some(a), Some(c))
+                                                if a == cur_x && limit_aliases.contains(&c) && is_then =>
+                                            {
+                                                Some(true)
+                                            }
+                                            (BinOp::Gt | BinOp::Ge, Some(a), Some(c))
+                                                if limit_aliases.contains(&a) && c == cur_x && is_then =>
+                                            {
+                                                Some(true)
+                                            }
+                                            (BinOp::Lt | BinOp::Le, Some(a), Some(c))
+                                                if limit_aliases.contains(&a) && c == cur_x && is_else =>
+                                            {
+                                                Some(true)
+                                            }
+                                            (BinOp::Gt | BinOp::Ge, Some(a), Some(c))
+                                                if a == cur_x && limit_aliases.contains(&c) && is_else =>
+                                            {
+                                                Some(true)
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                    if cond_ok == Some(true) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Checked unsigned `limit - cur_x` succeeding guarantees `cur_x <= limit`.
+        if pb.stmts.iter().any(|s| {
+            matches!(
+                s,
+                Statement::Assign {
+                    rvalue: Rvalue::BinaryOp {
+                        op: BinOp::CheckedSub,
+                        lhs: Operand::Copy(lp) | Operand::Move(lp),
+                        rhs: Operand::Copy(rp) | Operand::Move(rp),
+                    },
+                    ..
+                } if lp.is_plain_local() && rp.is_plain_local() && limit_aliases.contains(&lp.local) && rp.local == cur_x
+            )
+        }) && !pb.stmts.iter().any(|s| {
+            stmt_borrows_mut(s, limit)
+                || stmt_borrows_mut(s, cur_x)
+                || matches!(s, Statement::Assign { place, .. }
+                    if place_writes_local(place, limit) || place_writes_local(place, cur_x))
+        }) {
+            return true;
+        }
+        if matches!(&pb.terminator, Terminator::Call { dst: Some(d), .. } if d.local == limit || d.local == cur_x) {
+            return false;
+        }
+        cur_bb = p;
+    }
+    false
+}
+
+/// Detects pure single-entry ascending loops of the form `while idx < slice.len()`
+/// (where `slice` is invariant and `len` is reloaded/cast inside the header block),
+/// recording exit edges where `idx <= slice.len()` is guaranteed.
+fn compute_inv_len_exits(
+    f: &Function,
+    idx_map: &HashMap<u32, usize>,
+    idom: &[Option<usize>],
+    invariant: &[bool],
+    existing: &[LoopBoundPlan],
+) -> Vec<InvLenExitPlan> {
+    let n = f.blocks.len();
+    let succs: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| block_succs(&b.terminator, idx_map))
+        .collect();
+    let mut preds = vec![Vec::new(); n];
+    for (u, list) in succs.iter().enumerate() {
+        for &v in list {
+            preds[v].push(u);
+        }
+    }
+    let claimed: HashSet<u32> = existing.iter().flat_map(|p| p.blocks.iter().copied()).collect();
+    let mut out = Vec::new();
+    for h in 0..n {
+        if idom[h].is_none() || claimed.contains(&f.blocks[h].id.0) {
+            continue;
+        }
+        let backedges: Vec<usize> = preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| dominates_idx(idom, h, p))
+            .collect();
+        if backedges.is_empty() {
+            continue;
+        }
+        let external_preds: Vec<usize> = preds[h]
+            .iter()
+            .copied()
+            .filter(|&p| !dominates_idx(idom, h, p) && idom[p].is_some())
+            .collect();
+        if external_preds.len() != 1 {
+            continue;
+        }
+        let pre = external_preds[0];
+        let Terminator::Branch { cond, then_block, .. } = &f.blocks[h].terminator else {
+            continue;
+        };
+        let (Operand::Copy(cond_p) | Operand::Move(cond_p)) = cond else {
+            continue;
+        };
+        if !cond_p.is_plain_local() {
+            continue;
+        }
+        // Header must derive `limit_local` purely from `Len(inv_slice)` (+ optional U32->U64 cast)
+        // and compare `idx_local < limit_local`.
+        let mut len_tmps: HashMap<LocalId, LocalId> = HashMap::new();
+        let mut cmp_pair = None;
+        let mut pure = true;
+        for s in &f.blocks[h].stmts {
+            match s {
+                Statement::Assign { place, rvalue, .. } if place.is_plain_local() => match rvalue {
+                    Rvalue::Len(sp)
+                        if sp.is_plain_local()
+                            && invariant.get(sp.local.index()).copied().unwrap_or(false) =>
+                    {
+                        len_tmps.insert(place.local, sp.local);
+                    }
+                    Rvalue::Cast {
+                        kind: slime_mir::CastKind::U32ToU64,
+                        operand: Operand::Copy(sp) | Operand::Move(sp),
+                    } if sp.is_plain_local() && len_tmps.contains_key(&sp.local) => {
+                        let slid = len_tmps[&sp.local];
+                        len_tmps.insert(place.local, slid);
+                    }
+                    Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp)) if sp.is_plain_local() => {
+                        if let Some(&slid) = len_tmps.get(&sp.local) {
+                            len_tmps.insert(place.local, slid);
+                        }
+                    }
+                    Rvalue::BinaryOp { op: BinOp::Lt, lhs, rhs }
+                        if place.local == cond_p.local =>
+                    {
+                        let (
+                            Operand::Copy(lp) | Operand::Move(lp),
+                            Operand::Copy(rp) | Operand::Move(rp),
+                        ) = (lhs, rhs)
+                        else {
+                            pure = false;
+                            break;
+                        };
+                        if lp.is_plain_local()
+                            && rp.is_plain_local()
+                            && len_tmps.contains_key(&rp.local)
+                        {
+                            cmp_pair = Some((lp.local, len_tmps[&rp.local]));
+                        } else {
+                            pure = false;
+                        }
+                    }
+                    _ => {
+                        pure = false;
+                        break;
+                    }
+                },
+                _ => {
+                    pure = false;
+                    break;
+                }
+            }
+        }
+        let Some((idx_local, slice_local)) = cmp_pair.filter(|_| pure) else {
+            continue;
+        };
+        if !is_unsigned_idx_ty(&f.locals[idx_local.index()].ty) {
+            continue;
+        }
+        // Gather natural loop body.
+        let mut loop_set = HashSet::new();
+        loop_set.insert(h);
+        let mut stack = Vec::new();
+        for be in backedges {
+            if loop_set.insert(be) {
+                stack.push(be);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &p in &preds[cur] {
+                if loop_set.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+        let block_ids: HashSet<u32> = loop_set.iter().map(|&bi| f.blocks[bi].id.0).collect();
+        let Some(&body_idx) = idx_map.get(&then_block.0) else {
+            continue;
+        };
+        if !loop_set.contains(&body_idx)
+            || loop_set
+                .iter()
+                .any(|&bi| bi != h && preds[bi].iter().any(|p| !loop_set.contains(p)))
+        {
+            continue;
+        }
+        // Verify `idx_local` only steps by `+1` and is never borrowed or written by a call.
+        let mut valid = true;
+        let mut write_counts: HashMap<LocalId, usize> = HashMap::new();
+        let mut inc_tmps: HashSet<LocalId> = HashSet::new();
+        let mut idx_mut_blocks: HashSet<usize> = HashSet::new();
+        for &bi in &loop_set {
+            for s in &f.blocks[bi].stmts {
+                if stmt_borrows_mut(s, idx_local) {
+                    valid = false;
+                    break;
+                }
+                if let Statement::Assign { place, rvalue, .. } = s {
+                    if place.is_plain_local() {
+                        *write_counts.entry(place.local).or_insert(0) += 1;
+                    }
+                    if is_plus_one_rvalue(rvalue, idx_local) && place.is_plain_local() {
+                        if place.local != idx_local {
+                            inc_tmps.insert(place.local);
+                        } else {
+                            idx_mut_blocks.insert(bi);
+                        }
+                    } else if place_writes_local(place, idx_local) {
+                        let ok_tmp = matches!(
+                            rvalue,
+                            Rvalue::Use(Operand::Copy(p) | Operand::Move(p))
+                                if p.is_plain_local() && inc_tmps.contains(&p.local)
+                        );
+                        if !ok_tmp {
+                            valid = false;
+                            break;
+                        }
+                        idx_mut_blocks.insert(bi);
+                    }
+                }
+            }
+            if matches!(&f.blocks[bi].terminator, Terminator::Call { dst: Some(d), .. } if d.local == idx_local) {
+                valid = false;
+            }
+            if !valid {
+                break;
+            }
+        }
+        if !valid || inc_tmps.iter().any(|t| write_counts.get(t).copied().unwrap_or(0) != 1) {
+            continue;
+        }
+        if !entry_le_inv_slice_len(f, pre, &preds, idx_local, slice_local) {
+            continue;
+        }
+        // Any exit edge from a block in `loop_set` that has NOT crossed an `idx_local`
+        // mutation block (including header-false and short-circuit `&&` exits!) satisfies
+        // `idx_local <= slice_local.len()`.
+        let mut pre_inc: HashSet<usize> = HashSet::new();
+        let mut q = vec![h];
+        while let Some(cur) = q.pop() {
+            if !pre_inc.insert(cur) || idx_mut_blocks.contains(&cur) {
+                continue;
+            }
+            for &nx in &succs[cur] {
+                if nx != h && loop_set.contains(&nx) {
+                    q.push(nx);
+                }
+            }
+        }
+        let mut exit_edges = HashSet::new();
+        for &bi in &pre_inc {
+            if idx_mut_blocks.contains(&bi) {
+                continue;
+            }
+            let bid = f.blocks[bi].id.0;
+            let mut add = |tb: u32| {
+                if !block_ids.contains(&tb) {
+                    exit_edges.insert((bid, tb));
+                }
+            };
+            match &f.blocks[bi].terminator {
+                Terminator::Goto(t) => add(t.0),
+                Terminator::Branch { then_block, else_block, .. } => {
+                    add(then_block.0);
+                    add(else_block.0);
+                }
+                Terminator::SwitchInt { targets, otherwise, .. } => {
+                    for (_, t) in targets {
+                        add(t.0);
+                    }
+                    add(otherwise.0);
+                }
+                Terminator::Call { next, .. } => add(next.0),
+                Terminator::Return { .. } | Terminator::Trap { .. } | Terminator::Unreachable { .. } => {}
+            }
+        }
+        if !exit_edges.is_empty() {
+            out.push(InvLenExitPlan { slice_local, idx_local, exit_edges });
+        }
+    }
+    out
+}
+
+/// Finds branch edges `(src_bb, dst_bb)` where an invariant slice's length is
+/// statically guaranteed `!= 0` (e.g., `then` of `idx < s.len()` / `s.len() > idx`
+/// / `s.len() != 0`, or `else` of `s.len() == 0`).
+fn compute_len_nz_edges(f: &Function, invariant: &[bool]) -> HashMap<(u32, u32), Vec<LocalId>> {
+    let mut out: HashMap<(u32, u32), Vec<LocalId>> = HashMap::new();
+    for b in &f.blocks {
+        let Terminator::Branch { cond, then_block, else_block, .. } = &b.terminator else {
+            continue;
+        };
+        let (Operand::Copy(cp) | Operand::Move(cp)) = cond else {
+            continue;
+        };
+        if !cp.is_plain_local() || then_block == else_block {
+            continue;
+        }
+        let mut len_tmps: HashMap<LocalId, LocalId> = HashMap::new();
+        for s in &b.stmts {
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if !place.is_plain_local() {
+                    continue;
+                }
+                match rvalue {
+                    Rvalue::Len(sp)
+                        if sp.is_plain_local()
+                            && invariant.get(sp.local.index()).copied().unwrap_or(false) =>
+                    {
+                        len_tmps.insert(place.local, sp.local);
+                    }
+                    Rvalue::Cast {
+                        kind: slime_mir::CastKind::U32ToU64,
+                        operand: Operand::Copy(sp) | Operand::Move(sp),
+                    } if sp.is_plain_local() && len_tmps.contains_key(&sp.local) => {
+                        let slid = len_tmps[&sp.local];
+                        len_tmps.insert(place.local, slid);
+                    }
+                    Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp)) if sp.is_plain_local() => {
+                        if let Some(&slid) = len_tmps.get(&sp.local) {
+                            len_tmps.insert(place.local, slid);
+                        } else {
+                            len_tmps.remove(&place.local);
+                        }
+                    }
+                    Rvalue::BinaryOp { op, lhs, rhs } if place.local == cp.local => {
+                        let len_of = |o: &Operand| match o {
+                            Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => {
+                                len_tmps.get(&p.local).copied()
+                            }
+                            _ => None,
+                        };
+                        let is_zero = |o: &Operand| {
+                            matches!(o, Operand::Const(ConstValue::U32(0) | ConstValue::U64(0)))
+                        };
+                        let is_uns = |o: &Operand| match o {
+                            Operand::Copy(p) | Operand::Move(p) if p.is_plain_local() => {
+                                is_unsigned_idx_ty(&f.locals[p.local.index()].ty)
+                            }
+                            Operand::Const(ConstValue::U32(_) | ConstValue::U64(_)) => true,
+                            _ => false,
+                        };
+                        let hit = match op {
+                            BinOp::Lt if is_uns(lhs) => len_of(rhs).map(|s| (then_block.0, s)),
+                            BinOp::Gt if is_uns(rhs) => len_of(lhs).map(|s| (then_block.0, s)),
+                            BinOp::Ne if is_zero(rhs) => len_of(lhs).map(|s| (then_block.0, s)),
+                            BinOp::Ne if is_zero(lhs) => len_of(rhs).map(|s| (then_block.0, s)),
+                            BinOp::Eq if is_zero(rhs) => len_of(lhs).map(|s| (else_block.0, s)),
+                            BinOp::Eq if is_zero(lhs) => len_of(rhs).map(|s| (else_block.0, s)),
+                            _ => None,
+                        };
+                        if let Some((dst, slid)) = hit {
+                            out.entry((b.id.0, dst)).or_default().push(slid);
+                        }
+                        len_tmps.remove(&place.local);
+                    }
+                    _ => {
+                        len_tmps.remove(&place.local);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn entry_le_inv_slice_len(
+    f: &Function,
+    pre: usize,
+    preds: &[Vec<usize>],
+    x: LocalId,
+    slice_local: LocalId,
+) -> bool {
+    let mut cur_x = x;
+    let mut cur_bb = pre;
+    for _ in 0..6 {
+        let b = &f.blocks[cur_bb];
+        let mut resolved_zero = false;
+        let mut invalidated = false;
+        for s in b.stmts.iter().rev() {
+            if stmt_borrows_mut(s, cur_x) {
+                return false;
+            }
+            if let Statement::Assign { place, rvalue, .. } = s {
+                if place_writes_local(place, cur_x) {
+                    match rvalue {
+                        Rvalue::Use(Operand::Const(ConstValue::U32(0) | ConstValue::U64(0))) => {
+                            resolved_zero = true;
+                            break;
+                        }
+                        Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+                            if src.is_plain_local() =>
+                        {
+                            cur_x = src.local;
+                        }
+                        _ => {
+                            invalidated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if resolved_zero {
+            return true;
+        }
+        if invalidated || preds[cur_bb].len() != 1 {
+            return false;
+        }
+        let p = preds[cur_bb][0];
+        let pb = &f.blocks[p];
+        let cur_id = b.id.0;
+        if let Terminator::Branch { cond, then_block, else_block, .. } = &pb.terminator {
+            let (Operand::Copy(cp) | Operand::Move(cp)) = cond else {
+                return false;
+            };
+            if cp.is_plain_local() {
+                let is_then = then_block.0 == cur_id && else_block.0 != cur_id;
+                let is_else = else_block.0 == cur_id && then_block.0 != cur_id;
+                if is_then || is_else {
+                    let mut len_tmps: HashSet<LocalId> = HashSet::new();
+                    for s in &pb.stmts {
+                        if let Statement::Assign { place, rvalue, .. } = s {
+                            if place.is_plain_local() {
+                                match rvalue {
+                                    Rvalue::Len(sp)
+                                        if sp.is_plain_local() && sp.local == slice_local =>
+                                    {
+                                        len_tmps.insert(place.local);
+                                    }
+                                    Rvalue::Cast {
+                                        kind: slime_mir::CastKind::U32ToU64,
+                                        operand: Operand::Copy(sp) | Operand::Move(sp),
+                                    } if sp.is_plain_local() && len_tmps.contains(&sp.local) => {
+                                        len_tmps.insert(place.local);
+                                    }
+                                    Rvalue::Use(Operand::Copy(sp) | Operand::Move(sp))
+                                        if sp.is_plain_local() && len_tmps.contains(&sp.local) =>
+                                    {
+                                        len_tmps.insert(place.local);
+                                    }
+                                    _ => {
+                                        len_tmps.remove(&place.local);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut matched = false;
+                    for s in pb.stmts.iter().rev() {
+                        if let Statement::Assign { place, rvalue, .. } = s {
+                            if place_writes_local(place, cur_x) {
+                                break;
+                            }
+                            if place_writes_local(place, cp.local) {
+                                if let Rvalue::BinaryOp { op, lhs, rhs } = rvalue {
+                                    let pl = |o: &Operand| match o {
+                                        Operand::Copy(q) | Operand::Move(q)
+                                            if q.is_plain_local() =>
+                                        {
+                                            Some(q.local)
+                                        }
+                                        _ => None,
+                                    };
+                                    matched = matches!(
+                                        (op, pl(lhs), pl(rhs)),
+                                        (BinOp::Lt | BinOp::Le, Some(a), Some(c))
+                                            if a == cur_x && len_tmps.contains(&c) && is_then
+                                    ) || matches!(
+                                        (op, pl(lhs), pl(rhs)),
+                                        (BinOp::Gt | BinOp::Ge, Some(a), Some(c))
+                                            if len_tmps.contains(&a) && c == cur_x && is_then
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if matched {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur_bb = p;
+    }
+    false
 }
 
 fn block_succs(term: &Terminator, idx_map: &HashMap<u32, usize>) -> Vec<usize> {
