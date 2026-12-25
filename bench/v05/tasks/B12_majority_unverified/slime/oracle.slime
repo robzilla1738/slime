@@ -1,0 +1,12 @@
+pub fn maj(xs: [i32; 5]) -> Option<i32> {
+    let mut c = 0
+    let mut n = 0
+    for i in 0usize..5usize {
+        if n == 0 { c = xs[i]; n = 1 } else if xs[i] == c { n += 1 } else { n -= 1 }
+    }
+    let mut h = 0
+    for i in 0usize..5usize {
+        if xs[i] == c { h += 1 }
+    }
+    if h > 2 { Some(c) } else { None }
+}

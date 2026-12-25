@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { debit } from "./solution.ts"; test("B06_underflow_balance", () => { assert.equal(debit(100, 100), 0); assert.equal(debit(100, 101), null); });

@@ -1,0 +1,8 @@
+pub fn calc(base_ms: i32, max_ms: i32, attempt: u32, jitter: i32) -> i32 {
+    let sh = if attempt > 20u32 { 20u32 } else { attempt }
+    let raw = base_ms.saturating_mul(1 << sh)
+    let capped = if raw > max_ms { max_ms } else { raw }
+    let j = if jitter < 0 { 0 } else if jitter > 50 { 50 } else { jitter }
+    let next = capped + j
+    if next > max_ms { max_ms } else { next }
+}

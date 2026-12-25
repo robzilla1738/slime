@@ -1,0 +1,6 @@
+test "R13_circuit_halfopen" {
+    let b = model.Breaker { state: 2, failures: 5, probe_ok: 0 }
+    let b1 = on_success(b, 2)
+    let b2 = on_success(b1, 2)
+    assert b1.state == 2 && b1.probe_ok == 1 && b2.state == 0
+}

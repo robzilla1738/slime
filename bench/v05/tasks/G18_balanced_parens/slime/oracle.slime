@@ -1,0 +1,15 @@
+pub fn max_depth(toks: [i32; 8], len: usize) -> i32 {
+    let mut depth = 0
+    let mut best = 0
+    for i in 0usize..len {
+        let t = toks[i]
+        if t == 1 {
+            depth += 1
+            if depth > best { best = depth }
+        } else if t == -1 {
+            depth -= 1
+            if depth < 0 { return -1 }
+        }
+    }
+    if depth == 0 { best } else { -1 }
+}

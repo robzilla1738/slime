@@ -1,0 +1,5 @@
+pub fn calc(oc: i32, nc: i32, dl: i32, cd: i32, cr: i32) -> i32 {
+    let pr = ((nc - oc) * dl) / cd
+    let net = pr - cr
+    if net < 0 { 0 } else { net }
+}

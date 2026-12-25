@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B03_stale_state_reset",
+  "trap": "ASSERT",
+  "failing_expr": "assert next_acc(50, 7, true) == 7 && next_acc(10, 3, false) == 13",
+  "root_cause_last_write": "acc not zeroed when reset == true",
+  "call_chain": [
+    "test::B03_stale_state_reset",
+    "starter::nextAcc"
+  ],
+  "verify_cmd": "slime prove B03_stale_state_reset.slimerun"
+}

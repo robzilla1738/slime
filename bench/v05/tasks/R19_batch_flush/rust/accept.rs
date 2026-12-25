@@ -1,0 +1,1 @@
+#[test] fn t() { assert!(logic::should_flush(model::Batch { count: 1, bytes: 4096, max_count: 100, max_bytes: 4096 })); assert!(!logic::should_flush(model::Batch { count: 1, bytes: 100, max_count: 100, max_bytes: 4096 })); }

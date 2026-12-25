@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { pickFirst } from "./index.ts"; test("r05", () => { assert.equal(pickFirst({ id: 2, prio: 1, age: 50 }, { id: 1, prio: 4, age: 0 }), 2); assert.equal(pickFirst({ id: 5, prio: 3, age: 10 }, { id: 2, prio: 4, age: 0 }), 2); });

@@ -1,0 +1,8 @@
+pub fn fnv1a_32(buf: [u8; 8], len: usize) -> u32 {
+    let mut h = 0x811c9dc5u32
+    for i in 0usize..len {
+        h = h ^ buf[i].to_u32()
+        h = h.wrapping_mul(0x01000193u32)
+    }
+    h
+}

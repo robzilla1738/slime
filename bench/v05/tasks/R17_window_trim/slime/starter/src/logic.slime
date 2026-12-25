@@ -1,0 +1,5 @@
+pub fn calc(xs: [i32; 5], len: usize) -> i32 {
+    let mut sum = 0
+    for i in 0usize..len { sum += xs[i] }
+    sum / len.to_i32()
+}

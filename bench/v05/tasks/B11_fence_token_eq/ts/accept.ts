@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { acceptFence } from "./solution.ts"; test("B11_fence_token_eq", () => { assert.equal(acceptFence(7, 7), false); assert.equal(acceptFence(7, 8), true); });

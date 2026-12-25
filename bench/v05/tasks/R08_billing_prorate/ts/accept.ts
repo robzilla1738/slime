@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { due } from "./index.ts"; test("R08_billing_prorate", () => { assert.equal(due({ oldCents: 1000, newCents: 4000, daysLeft: 10, cycleDays: 30, credit: 200 }), 800); assert.equal(due({ oldCents: 1000, newCents: 1300, daysLeft: 10, cycleDays: 30, credit: 500 }), 0); });

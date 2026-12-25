@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { wrapIdx } from "./solution.ts"; test("B05_negative_modulo", () => { assert.equal(wrapIdx(-1, 8), 7); assert.equal(wrapIdx(-9, 8), 7); assert.equal(wrapIdx(10, 8), 2); });

@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { lineTotal } from "./index.ts"; test("r01", () => { assert.equal(lineTotal({ unitCents: 100, qty: 5 }), 500); assert.equal(lineTotal({ unitCents: 100, qty: 10 }), 900); assert.equal(lineTotal({ unitCents: 1000, qty: 10 }), 9500); });

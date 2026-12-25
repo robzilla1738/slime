@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B14_backoff_shift_ovf",
+  "trap": "OVERFLOW",
+  "failing_expr": "assert shift_mul(40u32) == (1u32 << 30u32) && shift_mul(3u32) == 8u32",
+  "root_cause_last_write": "shift count 40 >= bit width 32",
+  "call_chain": [
+    "test::B14_backoff_shift_ovf",
+    "starter::shiftMul"
+  ],
+  "verify_cmd": "slime prove B14_backoff_shift_ovf.slimerun"
+}

@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn pick_first(a: model.Job, b: model.Job) -> i32 { logic.pick(a.id, a.prio, a.age, b.id, b.prio, b.age) }

@@ -1,0 +1,4 @@
+test "R19_batch_flush" {
+    assert should_flush(model.Batch { count: 1, bytes: 4096, max_count: 100, max_bytes: 4096 })
+    assert !should_flush(model.Batch { count: 1, bytes: 100, max_count: 100, max_bytes: 4096 })
+}

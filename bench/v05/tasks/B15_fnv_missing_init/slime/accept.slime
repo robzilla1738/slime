@@ -1,0 +1,3 @@
+test "B15_fnv_missing_init" {
+    assert hash1(97u8) == 0xe40c292cu32
+}

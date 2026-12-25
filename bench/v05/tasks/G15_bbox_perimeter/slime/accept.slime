@@ -1,0 +1,6 @@
+test "bbox" {
+    let pts = [Pt { x: -1, y: 2 }, Pt { x: 4, y: -3 }, Pt { x: 2, y: 5 }, Pt { x: 0, y: 0 }]
+    assert manhattan(pts[0usize], pts[1usize]) == 10
+    assert bbox_perimeter(pts, 4usize) == 26
+    assert bbox_perimeter(pts, 0usize) == 0
+}

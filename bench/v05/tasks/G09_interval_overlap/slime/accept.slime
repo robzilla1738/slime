@@ -1,0 +1,8 @@
+test "spans" {
+    let s1 = compare_spans(0, 10, 5, 15)
+    assert s1.overlap == 5 && s1.merged_len == 15
+    let s2 = compare_spans(0, 5, 5, 10)
+    assert s2.overlap == 0 && s2.merged_len == 10
+    let s3 = compare_spans(2, 8, 12, 16)
+    assert s3.overlap == 0 && s3.merged_len == 10
+}

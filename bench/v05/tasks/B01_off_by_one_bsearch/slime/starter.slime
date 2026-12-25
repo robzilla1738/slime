@@ -1,0 +1,10 @@
+pub fn find(xs: [i32; 6], len: usize, t: i32) -> i32 {
+    let mut lo = 0usize
+    let mut hi = len - 1usize
+    while lo < hi {
+        let m = lo + (hi - lo) / 2usize
+        if xs[m] == t { return m.to_i32() }
+        if xs[m] < t { lo = m + 1usize } else { hi = m }
+    }
+    -1
+}

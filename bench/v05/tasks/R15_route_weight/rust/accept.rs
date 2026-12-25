@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::select(model::Node { id: 1, weight: 90, drained: true }, model::Node { id: 2, weight: 10, drained: false }), 2); assert_eq!(logic::select(model::Node { id: 1, weight: 90, drained: true }, model::Node { id: 2, weight: 10, drained: true }), -1); }

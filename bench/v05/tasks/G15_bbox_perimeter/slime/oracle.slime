@@ -1,0 +1,21 @@
+@copy
+pub struct Pt { pub x: i32, pub y: i32 }
+
+fn abs_i32(x: i32) -> i32 { if x < 0 { -x } else { x } }
+
+pub fn manhattan(a: Pt, b: Pt) -> i32 { abs_i32(a.x - b.x) + abs_i32(a.y - b.y) }
+
+pub fn bbox_perimeter(pts: [Pt; 4], len: usize) -> i32 {
+    if len == 0usize { return 0 }
+    let mut min_x = pts[0usize].x
+    let mut max_x = min_x
+    let mut min_y = pts[0usize].y
+    let mut max_y = min_y
+    for i in 1usize..len {
+        if pts[i].x < min_x { min_x = pts[i].x }
+        if pts[i].x > max_x { max_x = pts[i].x }
+        if pts[i].y < min_y { min_y = pts[i].y }
+        if pts[i].y > max_y { max_y = pts[i].y }
+    }
+    2 * ((max_x - min_x) + (max_y - min_y))
+}

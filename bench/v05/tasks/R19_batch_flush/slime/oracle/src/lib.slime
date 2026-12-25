@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn should_flush(b: model.Batch) -> bool { logic.trigger(b.count, b.bytes, b.max_count, b.max_bytes) }

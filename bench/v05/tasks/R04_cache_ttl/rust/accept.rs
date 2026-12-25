@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::lookup(model::Entry { key: 1, val: 99, expires_at: 10 }, 1, 9), Some(99)); assert_eq!(logic::lookup(model::Entry { key: 1, val: 99, expires_at: 10 }, 1, 10), None); assert_eq!(logic::lookup(model::Entry { key: 1, val: 99, expires_at: 0 }, 1, 999), Some(99)); }

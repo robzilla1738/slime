@@ -1,0 +1,2 @@
+@copy
+pub struct Account { pub balance: i64, pub min_balance: i64 }

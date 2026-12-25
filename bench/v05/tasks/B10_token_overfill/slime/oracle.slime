@@ -1,0 +1,1 @@
+pub fn refill(tokens: i32, added: i32, cap: i32) -> i32 { let s = tokens + added; if s > cap { cap } else { s } }

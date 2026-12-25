@@ -1,0 +1,8 @@
+@copy
+pub enum DivErr { Zero, Overflow }
+
+pub fn safe_div(a: i32, b: i32) -> Result<i32, DivErr> {
+    if b == 0 { return Err(DivErr.Zero) }
+    if a == -2147483647 - 1 && b == -1 { return Err(DivErr.Overflow) }
+    Ok(a / b)
+}

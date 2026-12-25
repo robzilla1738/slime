@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { overlaps } from "./solution.ts"; test("B13_overlap_touching", () => { assert.equal(overlaps(0, 5, 5, 10), false); assert.equal(overlaps(0, 6, 5, 10), true); });

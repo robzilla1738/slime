@@ -1,0 +1,1 @@
+pub fn calc(oc: i32, nc: i32, _dl: i32, _cd: i32, _cr: i32) -> i32 { nc - oc }

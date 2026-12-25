@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { exposedLen } from "./index.ts"; test("R18_audit_redact", () => { assert.equal(exposedLen({ byteLen: 50, sensitive: true, maxLen: 16 }), 0); assert.equal(exposedLen({ byteLen: 50, sensitive: false, maxLen: 16 }), 16); });

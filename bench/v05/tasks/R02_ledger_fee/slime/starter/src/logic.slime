@@ -1,0 +1,4 @@
+pub fn new_balance(balance: i64, _min_bal: i64, amt: i64, _fee_bps: i64) -> Option<i64> {
+    if amt < 0i64 || balance < amt { return None }
+    Some(balance - amt)
+}

@@ -1,0 +1,9 @@
+pub fn max_sum(xs: [i32; 4]) -> i32 {
+    let mut cur = 0
+    let mut best = 0
+    for i in 0usize..4usize {
+        cur = if cur + xs[i] > xs[i] { cur + xs[i] } else { xs[i] }
+        if cur > best { best = cur }
+    }
+    best
+}

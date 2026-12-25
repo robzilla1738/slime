@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::next_lane(model::Lanes { high_len: 5, low_len: 1, low_wait: 10, max_wait: 10 }), 2); assert_eq!(logic::next_lane(model::Lanes { high_len: 5, low_len: 1, low_wait: 3, max_wait: 10 }), 1); }

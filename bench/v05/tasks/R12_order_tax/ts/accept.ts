@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { total } from "./index.ts"; test("R12_order_tax", () => { assert.equal(total({ subtotal: 5000, taxPct: 10, exempt: true }), 5000); assert.equal(total({ subtotal: 1000, taxPct: 10, exempt: false }), 1600); });

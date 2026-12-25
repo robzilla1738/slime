@@ -1,0 +1,5 @@
+test "R02_ledger_fee" {
+    let a = model.Account { balance: 10000i64, min_balance: 500i64 }
+    assert transfer(a, 1000i64, 150i64) == Some(model.Account { balance: 8985i64, min_balance: 500i64 })
+    assert transfer(a, 9500i64, 100i64) == None
+}

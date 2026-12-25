@@ -1,0 +1,4 @@
+test "R17_window_trim" {
+    assert trimmed_mean(model.Samples { xs: [1, 10, 12, 14, 1000], len: 5usize }) == 12
+    assert trimmed_mean(model.Samples { xs: [1, 2, 0, 0, 0], len: 2usize }) == -1
+}

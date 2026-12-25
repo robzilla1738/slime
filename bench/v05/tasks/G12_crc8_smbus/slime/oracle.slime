@@ -1,0 +1,14 @@
+pub fn crc8(buf: [u8; 9], len: usize) -> u8 {
+    let mut crc = 0u8
+    for i in 0usize..len {
+        crc = crc ^ buf[i]
+        for _b in 0..8 {
+            if (crc & 0x80u8) != 0u8 {
+                crc = (crc << 1u32) ^ 0x07u8
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}

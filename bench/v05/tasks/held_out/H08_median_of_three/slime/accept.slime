@@ -1,0 +1,3 @@
+test "H08_median_of_three" {
+    assert median3(3, 1, 2) == 2 && median3(9, 9, 1) == 9 && median3(-5, 0, -2) == -2
+}

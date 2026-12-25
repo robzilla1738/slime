@@ -1,0 +1,5 @@
+pub fn get_val(ek: i32, ev: i32, exp: i32, key: i32, now: i32) -> Option<i32> {
+    if ek != key { return None }
+    if exp != 0 && now >= exp { return None }
+    Some(ev)
+}

@@ -1,0 +1,7 @@
+mod model
+mod logic
+
+pub fn on_success(b: model.Breaker, need: i32) -> model.Breaker {
+    let (s, f, p) = logic.next_state(b.state, b.probe_ok, need)
+    model.Breaker { state: s, failures: f, probe_ok: p }
+}

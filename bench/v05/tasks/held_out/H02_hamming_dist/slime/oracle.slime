@@ -1,0 +1,9 @@
+pub fn hamming(a: u32, b: u32) -> i32 {
+    let mut x = a ^ b
+    let mut n = 0
+    while x != 0u32 {
+        x = x & (x - 1u32)
+        n += 1
+    }
+    n
+}

@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn step(f: model.Filter, raw: i32) -> i32 { logic.apply(f.prev, f.deadband, f.max_step, raw) }

@@ -1,0 +1,7 @@
+pub fn count_in(xs: [i32; 6], len: usize, lo: i32, hi: i32) -> i32 {
+    let mut n = 0
+    for i in 0usize..len {
+        if xs[i] >= lo && xs[i] <= hi { n += 1 }
+    }
+    n
+}

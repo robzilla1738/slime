@@ -1,0 +1,1 @@
+pub fn pick(aid: i32, ap: i32, _aa: i32, bid: i32, bp: i32, _ba: i32) -> i32 { if ap >= bp { aid } else { bid } }

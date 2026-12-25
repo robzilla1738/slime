@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { nextFailures } from "./solution.ts"; test("B18_circuit_no_reset", () => { assert.equal(nextFailures(4, true), 0); assert.equal(nextFailures(2, false), 3); });

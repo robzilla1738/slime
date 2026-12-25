@@ -1,0 +1,3 @@
+test "H05_sat_counter" {
+    assert sat_step(3, true) == 3 && sat_step(0, false) == 0 && sat_step(1, true) == 2
+}

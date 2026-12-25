@@ -1,0 +1,3 @@
+test "B10_token_overfill" {
+    assert refill(8, 10, 12) == 12 && refill(2, 3, 12) == 5
+}

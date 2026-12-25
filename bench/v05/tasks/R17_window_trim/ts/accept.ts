@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { trimmedMean } from "./index.ts"; test("R17_window_trim", () => { assert.equal(trimmedMean({ xs: [1, 10, 12, 14, 1000], len: 5 }), 12); assert.equal(trimmedMean({ xs: [1, 2, 0, 0, 0], len: 2 }), -1); });

@@ -1,0 +1,1 @@
+pub fn try_hold(on_hand: i32, reserved: i32, qty: i32) -> Option<i32> { if qty >= 0 && on_hand - reserved >= qty { Some(reserved + qty) } else { None } }

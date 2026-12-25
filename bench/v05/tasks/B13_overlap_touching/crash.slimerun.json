@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B13_overlap_touching",
+  "trap": "ASSERT",
+  "failing_expr": "assert !overlaps(0, 5, 5, 10) && overlaps(0, 6, 5, 10)",
+  "root_cause_last_write": "used '<=' instead of '<' on half-open boundaries",
+  "call_chain": [
+    "test::B13_overlap_touching",
+    "starter::overlaps"
+  ],
+  "verify_cmd": "slime prove B13_overlap_touching.slimerun"
+}

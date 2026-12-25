@@ -1,0 +1,3 @@
+test "H07_safe_div_result" {
+    assert safe_div(20, 4) == Ok(5) && safe_div(1, 0) == Err(DivErr.Zero) && safe_div(-2147483647 - 1, -1) == Err(DivErr.Overflow)
+}

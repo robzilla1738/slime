@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B07_inverted_window",
+  "trap": "ASSERT",
+  "failing_expr": "assert in_window(5, 1, 10) && !in_window(0, 1, 10) && !in_window(11, 1, 10)",
+  "root_cause_last_write": "returned true outside [start, end]",
+  "call_chain": [
+    "test::B07_inverted_window",
+    "starter::inWindow"
+  ],
+  "verify_cmd": "slime prove B07_inverted_window.slimerun"
+}

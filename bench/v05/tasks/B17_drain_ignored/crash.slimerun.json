@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B17_drain_ignored",
+  "trap": "ASSERT",
+  "failing_expr": "assert !routable(true, true) && routable(true, false) && !routable(false, false)",
+  "root_cause_last_write": "drained=true endpoint marked routable",
+  "call_chain": [
+    "test::B17_drain_ignored",
+    "starter::routable"
+  ],
+  "verify_cmd": "slime prove B17_drain_ignored.slimerun"
+}

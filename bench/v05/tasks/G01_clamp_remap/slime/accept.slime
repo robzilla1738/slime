@@ -1,0 +1,8 @@
+test "clamp and remap" {
+    assert clamp_i32(-5, 0, 10) == 0
+    assert clamp_i32(15, 0, 10) == 10
+    assert clamp_i32(4, 0, 10) == 4
+    assert remap_i32(5, 0, 10, 100, 200) == 150
+    assert remap_i32(-2, 0, 10, 100, 200) == 100
+    assert remap_i32(5, 4, 4, 7, 9) == 7
+}

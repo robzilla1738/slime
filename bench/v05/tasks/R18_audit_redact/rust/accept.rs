@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::exposed_len(model::Event { byte_len: 50, sensitive: true, max_len: 16 }), 0); assert_eq!(logic::exposed_len(model::Event { byte_len: 50, sensitive: false, max_len: 16 }), 16); }

@@ -1,0 +1,4 @@
+test "R10_rbac_deny" {
+    assert !allowed(model.Policy { allow_mask: 7u32, deny_mask: 2u32 }, 3u32)
+    assert allowed(model.Policy { allow_mask: 7u32, deny_mask: 2u32 }, 5u32)
+}

@@ -1,0 +1,5 @@
+test "R09_retry_jitter" {
+    let b = model.Backoff { base_ms: 100, max_ms: 1000 }
+    assert delay(b, 2u32, 25) == 425
+    assert delay(b, 25u32, 50) == 1000
+}

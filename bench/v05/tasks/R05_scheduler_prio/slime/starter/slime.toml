@@ -1,0 +1,6 @@
+[package]
+name = "r05_scheduler_prio"
+version = "0.1.0"
+edition = "2026"
+[lib]
+path = "src/lib.slime"

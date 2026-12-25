@@ -1,0 +1,10 @@
+pub fn max_subarray(xs: [i32; 8], len: usize) -> i32 {
+    let mut cur = xs[0usize]
+    let mut best = xs[0usize]
+    for i in 1usize..len {
+        let cand = cur + xs[i]
+        cur = if cand > xs[i] { cand } else { xs[i] }
+        if cur > best { best = cur }
+    }
+    best
+}

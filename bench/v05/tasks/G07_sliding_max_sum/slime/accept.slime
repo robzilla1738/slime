@@ -1,0 +1,5 @@
+test "kadane" {
+    assert max_subarray([-2, 1, -3, 4, -1, 2, 1, -5], 8usize) == 6
+    assert max_subarray([-8, -3, -6, -2, -5, -4, 0, 0], 6usize) == -2
+    assert max_subarray([7, 0, 0, 0, 0, 0, 0, 0], 1usize) == 7
+}

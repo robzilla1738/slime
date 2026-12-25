@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B04_double_refund",
+  "trap": "ASSERT",
+  "failing_expr": "assert refund(Payment { cents: 500, refunded: true }) == None && refund(Payment { cents: 500, refunded: false }) == Some(Payment { cents: 500, refunded: true })",
+  "root_cause_last_write": "refunded flag was not checked before issuing refund",
+  "call_chain": [
+    "test::B04_double_refund",
+    "starter::refund"
+  ],
+  "verify_cmd": "slime prove B04_double_refund.slimerun"
+}

@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { shiftMul } from "./solution.ts"; test("B14_backoff_shift_ovf", () => { assert.equal(shiftMul(40), 1 << 30); assert.equal(shiftMul(3), 8); });

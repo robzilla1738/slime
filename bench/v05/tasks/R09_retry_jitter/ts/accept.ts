@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { delay } from "./index.ts"; test("R09_retry_jitter", () => { const b = { baseMs: 100, maxMs: 1000 }; assert.equal(delay(b, 2, 25), 425); assert.equal(delay(b, 25, 50), 1000); });

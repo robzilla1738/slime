@@ -1,0 +1,4 @@
+@copy
+pub struct V2 { pub x: i32, pub y: i32 }
+pub fn dot(a: V2, b: V2) -> i32 { a.x * b.x + a.y * b.y }
+pub fn norm2(a: V2) -> i32 { dot(a, a) }

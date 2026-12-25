@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B05_negative_modulo",
+  "trap": "BOUNDS",
+  "failing_expr": "assert wrap_idx(-1, 8) == 7 && wrap_idx(-9, 8) == 7 && wrap_idx(10, 8) == 2",
+  "root_cause_last_write": "negative index produced by raw remainder",
+  "call_chain": [
+    "test::B05_negative_modulo",
+    "starter::wrapIdx"
+  ],
+  "verify_cmd": "slime prove B05_negative_modulo.slimerun"
+}

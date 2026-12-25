@@ -1,0 +1,5 @@
+test "R01_cart_discount" {
+    assert eval(model.CartLine { unit_cents: 100, qty: 5 }) == 500
+    assert eval(model.CartLine { unit_cents: 100, qty: 10 }) == 900
+    assert eval(model.CartLine { unit_cents: 1000, qty: 10 }) == 9500
+}

@@ -1,0 +1,1 @@
+#[test] fn t() { let a = model::Account { balance: 10000, min_balance: 500 }; assert_eq!(logic::transfer(a, 1000, 150), Some(model::Account { balance: 8985, min_balance: 500 })); assert_eq!(logic::transfer(a, 9500, 100), None); }

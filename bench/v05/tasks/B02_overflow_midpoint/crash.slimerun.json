@@ -1,0 +1,12 @@
+{
+  "format": "SLMRUN01-summary",
+  "task": "B02_overflow_midpoint",
+  "trap": "OVERFLOW",
+  "failing_expr": "assert mid(2000000000, 2100000000) == 2050000000",
+  "root_cause_last_write": "lo + hi overflowed i32::MAX",
+  "call_chain": [
+    "test::B02_overflow_midpoint",
+    "starter::mid"
+  ],
+  "verify_cmd": "slime prove B02_overflow_midpoint.slimerun"
+}

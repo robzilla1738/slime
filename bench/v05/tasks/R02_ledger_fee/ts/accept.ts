@@ -1,0 +1,1 @@
+import assert from "node:assert/strict"; import test from "node:test"; import { transfer } from "./index.ts"; test("r02", () => { assert.deepEqual(transfer({ balance: 10000, minBalance: 500 }, 1000, 150), { balance: 8985, minBalance: 500 }); assert.equal(transfer({ balance: 10000, minBalance: 500 }, 9500, 100), null); });

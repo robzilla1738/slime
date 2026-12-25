@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn level(b: model.Budget) -> i32 { logic.classify(b.spent, b.limit) }

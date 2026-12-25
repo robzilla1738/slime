@@ -1,0 +1,13 @@
+pub fn calc(xs: [i32; 5], len: usize) -> i32 {
+    if len < 3usize { return -1 }
+    let mut mn = xs[0usize]
+    let mut mx = mn
+    let mut sum = 0
+    for i in 0usize..len {
+        let v = xs[i]
+        sum += v
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+    }
+    (sum - mn - mx) / (len - 2usize).to_i32()
+}

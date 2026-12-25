@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn check(q: model.Quota, now: i32) -> bool { logic.allow(q.used, q.base, q.burst, q.cooldown_until, now) }

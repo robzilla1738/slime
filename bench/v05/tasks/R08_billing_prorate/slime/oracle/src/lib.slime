@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn due(p: model.PlanChange) -> i32 { logic.calc(p.old_cents, p.new_cents, p.days_left, p.cycle_days, p.credit) }

@@ -1,0 +1,1 @@
+#[test] fn t() { assert_eq!(logic::level(model::Budget { spent: 80, limit: 100 }), 1); assert_eq!(logic::level(model::Budget { spent: 79, limit: 100 }), 0); assert_eq!(logic::level(model::Budget { spent: 100, limit: 100 }), 2); }

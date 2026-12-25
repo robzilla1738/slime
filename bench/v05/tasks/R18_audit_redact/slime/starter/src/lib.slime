@@ -1,0 +1,4 @@
+mod model
+mod logic
+
+pub fn exposed_len(e: model.Event) -> i32 { logic.calc(e.byte_len, e.sensitive, e.max_len) }

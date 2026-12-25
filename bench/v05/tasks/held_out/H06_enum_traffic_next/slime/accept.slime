@@ -1,0 +1,3 @@
+test "H06_enum_traffic_next" {
+    assert next_light(Light.Red) == Light.Green && next_light(Light.Green) == Light.Yellow && next_light(Light.Yellow) == Light.Red
+}
