@@ -1,9 +1,9 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B01_off_by_one_bsearch",
-  "trap": "ASSERT",
-  "failing_expr": "assert find([2, 4, 6, 8, 10, 12], 6usize, 12) == 5",
-  "root_cause_last_write": "hi initialized to len - 1 with exclusive loop condition",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B01_off_by_one_bsearch",
     "starter::find"

@@ -9,13 +9,13 @@
 
 | Language | Passed | Check+Test p50 (ms) | p95 (ms) | Total LOC | Total Bytes | Est. Tokens (`bytes/3.5`) | Lexical Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `slime` | 60/60 | 13.6 | 20.15 | 463 | 12808 | 3684 | 4093 |
-| `rust` | 60/60 | 223.42 | 295.44 | 299 | 14619 | 4205 | 5242 |
-| `ts` | 60/60 | 130.04 | 164.16 | 307 | 16173 | 4646 | 5436 |
+| `slime` | 60/60 | 15 | 48.56 | 463 | 12808 | 3684 | 4093 |
+| `rust` | 60/60 | 265.54 | 692.8 | 299 | 14619 | 4205 | 5242 |
+| `ts` | 60/60 | 174.19 | 278.16 | 307 | 16173 | 4646 | 5436 |
 
 ## Bug-Fix Diagnostic / Provenance Payload (`B01..B20`)
 
 - Avg plain failure output est. tokens (Slime no-run): `59`
-- Avg `crash.slimerun.json` provenance est. tokens: `110`
+- Avg `crash.slimerun.json` provenance est. tokens: `93`
 
-*Note: Phase A reports verified baseline corpus engineering metrics. Live frontier-model completion rates (`--agent-cmd`) and `tsc --strict` checks run in Phase B.*
+*Note: Phase A reports verified baseline corpus engineering metrics. Rust/TS reference oracles use compact 1-2 line style while Slime oracles are formatted across multiple lines (explaining higher Slime LOC despite fewer bytes/tokens). Live frontier-model completion rates (`--agent-cmd`) and `tsc --strict` checks run in Phase B.*

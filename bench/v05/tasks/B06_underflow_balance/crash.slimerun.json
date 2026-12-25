@@ -1,9 +1,9 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B06_underflow_balance",
-  "trap": "ASSERT",
-  "failing_expr": "assert debit(100, 100) == Some(0) && debit(100, 101) == None",
-  "root_cause_last_write": "strict '>' blocked emptying balance to 0",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B06_underflow_balance",
     "starter::debit"

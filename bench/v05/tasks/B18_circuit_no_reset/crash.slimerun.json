@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B18_circuit_no_reset",
-  "trap": "ASSERT",
-  "failing_expr": "assert next_failures(4, true) == 0 && next_failures(2, false) == 3",
-  "root_cause_last_write": "failures stayed 4 after ok == true",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B18_circuit_no_reset",
-    "starter::nextFailures"
+    "starter::next_failures"
   ],
   "verify_cmd": "slime prove B18_circuit_no_reset.slimerun"
 }

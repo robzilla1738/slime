@@ -1,9 +1,9 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B02_overflow_midpoint",
-  "trap": "OVERFLOW",
-  "failing_expr": "assert mid(2000000000, 2100000000) == 2050000000",
-  "root_cause_last_write": "lo + hi overflowed i32::MAX",
+  "trap_kind": "IntegerOverflow",
+  "location": "starter.slime:1:39",
+  "runtime_message": "2000000000 + 2100000000 overflowed i32",
   "call_chain": [
     "test::B02_overflow_midpoint",
     "starter::mid"

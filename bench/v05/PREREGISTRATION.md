@@ -64,4 +64,4 @@ Each condition shares identical:
 2. All `40 × 3 = 120` `R01..R20` and `B01..B20` starter workspaces fail the hidden acceptance suite pre-fix/pre-refactor.
 3. Empirical offline compile/check latency, LOC, and token counts across all `180` reference solutions (`bench/v05/results/baseline_corpus_metrics.{json,md}`).
 
-Live frontier-model completions (`--agent-cmd`), `tsc --strict` typechecking (when `tsc` is installed), and binary `.slimerun` replay via `slime prove` execute in Phase B once `t-cli-unify` lands.
+Live frontier-model completions (`--agent-cmd`), `tsc --strict` typechecking (when `tsc` is installed), and binary `.slimerun` replay via `slime prove` execute in Phase B once `t-cli-unify` lands. Note that baseline Rust/TS oracles use compact 1–2 line formatting while Slime oracles are multi-line formatted; primary token comparisons use bytes/3.5 and lexical tokens. All `B01..B20/crash.slimerun.json` files contain strictly unspoiled runtime crash metadata captured by executing the starter against hidden inputs (no root-cause fix hints and no expected oracle assertions).

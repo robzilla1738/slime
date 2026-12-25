@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B16_quorum_even_split",
-  "trap": "ASSERT",
-  "failing_expr": "assert !has_quorum(2, 4) && has_quorum(3, 4) && has_quorum(2, 3)",
-  "root_cause_last_write": "votes=2, total=4 returned true",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B16_quorum_even_split",
-    "starter::hasQuorum"
+    "starter::has_quorum"
   ],
   "verify_cmd": "slime prove B16_quorum_even_split.slimerun"
 }

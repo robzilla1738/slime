@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B11_fence_token_eq",
-  "trap": "ASSERT",
-  "failing_expr": "assert !accept_fence(7i64, 7i64) && accept_fence(7i64, 8i64)",
-  "root_cause_last_write": "duplicate fencing token 7 accepted",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B11_fence_token_eq",
-    "starter::acceptFence"
+    "starter::accept_fence"
   ],
   "verify_cmd": "slime prove B11_fence_token_eq.slimerun"
 }

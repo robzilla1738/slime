@@ -1,9 +1,9 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B15_fnv_missing_init",
-  "trap": "ASSERT",
-  "failing_expr": "assert hash1(97u8) == 0xe40c292cu32",
-  "root_cause_last_write": "hash offset basis initialized to 0",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B15_fnv_missing_init",
     "starter::hash1"

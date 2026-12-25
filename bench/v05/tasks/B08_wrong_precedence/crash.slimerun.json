@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B08_wrong_precedence",
-  "trap": "ASSERT",
-  "failing_expr": "assert pct_of(50, 20) == 10 && pct_of(250, 10) == 25",
-  "root_cause_last_write": "(amt / 100) truncated to 0 before * pct",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B08_wrong_precedence",
-    "starter::pctOf"
+    "starter::pct_of"
   ],
   "verify_cmd": "slime prove B08_wrong_precedence.slimerun"
 }

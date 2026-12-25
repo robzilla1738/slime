@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B19_zigzag_sign_bug",
-  "trap": "ASSERT",
-  "failing_expr": "assert zz_dec(1u32) == -1 && zz_dec(2u32) == 1 && zz_dec(3u32) == -2",
-  "root_cause_last_write": "positive mask instead of -(z & 1)",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B19_zigzag_sign_bug",
-    "starter::zzDec"
+    "starter::zz_dec"
   ],
   "verify_cmd": "slime prove B19_zigzag_sign_bug.slimerun"
 }

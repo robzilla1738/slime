@@ -1,9 +1,9 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B17_drain_ignored",
-  "trap": "ASSERT",
-  "failing_expr": "assert !routable(true, true) && routable(true, false) && !routable(false, false)",
-  "root_cause_last_write": "drained=true endpoint marked routable",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B17_drain_ignored",
     "starter::routable"

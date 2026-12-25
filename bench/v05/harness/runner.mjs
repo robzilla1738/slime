@@ -228,6 +228,7 @@ function solutionSourcePath(langDir, lang) {
 function main() {
   const args = process.argv.slice(2);
   const verifyAll = args.includes("--verify-all");
+  const writeResults = args.includes("--write-results");
   const pilotOnly = args.includes("--pilot");
   const taskIdx = args.indexOf("--task");
   const filterTask = taskIdx >= 0 ? args[taskIdx + 1] : null;
@@ -254,10 +255,13 @@ function main() {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "t25-agent-"));
       try {
         const langDir = path.join(taskDir, lang);
+        const ext = lang === "slime" ? "slime" : lang === "rust" ? "rs" : "ts";
+        const acceptFile = path.join(langDir, `accept.${ext}`);
         const starterDir = path.join(langDir, "starter");
-        const starterFile = path.join(langDir, `starter.${lang === "slime" ? "slime" : lang === "rust" ? "rs" : "ts"}`);
-        if (fs.existsSync(starterDir)) copyDir(starterDir, tmp);
-        else if (fs.existsSync(starterFile)) fs.copyFileSync(starterFile, path.join(tmp, path.basename(starterFile)));
+        const starterFile = path.join(langDir, `starter.${ext}`);
+        const isDir = fs.existsSync(starterDir) && fs.statSync(starterDir).isDirectory();
+        if (isDir) copyDir(starterDir, tmp);
+        else if (fs.existsSync(starterFile)) fs.copyFileSync(starterFile, path.join(tmp, `starter.${ext}`));
         const env = {
           ...process.env,
           T25_TASK: name,
@@ -269,10 +273,41 @@ function main() {
         };
         const t0 = performance.now();
         const ares = spawnSync(agentCmd, { shell: true, env, encoding: "utf8", timeout: 120000 });
-        const ms = performance.now() - t0;
-        const ok = ares.status === 0;
+        const agentMs = performance.now() - t0;
+        // Grade mutated workspace against hidden acceptance suite (kept outside tmp during agent run).
+        let grade;
+        if (isDir) {
+          grade = lang === "slime"
+            ? runSlime(slimeBin, taskDir, path.dirname(tmp), path.basename(tmp), acceptFile)
+            : lang === "rust"
+              ? runRust(taskDir, path.dirname(tmp), path.basename(tmp), acceptFile)
+              : runTs(hasTsc, taskDir, path.dirname(tmp), path.basename(tmp), acceptFile);
+        } else {
+          const solName = fs.existsSync(path.join(tmp, `solution.${ext}`)) ? "solution" : "starter";
+          const solPath = path.join(tmp, `${solName}.${ext}`);
+          if (!fs.existsSync(solPath)) {
+            grade = { ok: false, ms: 0, diag_bytes: 0 };
+          } else {
+            grade = lang === "slime"
+              ? runSlime(slimeBin, taskDir, tmp, solName, acceptFile)
+              : lang === "rust"
+                ? runRust(taskDir, tmp, solName, acceptFile)
+                : runTs(hasTsc, taskDir, tmp, solName, acceptFile);
+          }
+        }
+        const ok = grade.ok;
         if (ok) passed += 1;
-        runs.push({ task: name, condition, ok, ms, stdout_bytes: Buffer.byteLength(ares.stdout || "") });
+        runs.push({
+          task: name,
+          condition,
+          agent_exit: ares.status,
+          ok,
+          ms: Number((agentMs + grade.ms).toFixed(2)),
+          agent_ms: Number(agentMs.toFixed(2)),
+          grade_ms: Number(grade.ms.toFixed(2)),
+          diag_bytes: grade.diag_bytes,
+          stdout_bytes: Buffer.byteLength(ares.stdout || ""),
+        });
       } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
       }
@@ -404,7 +439,7 @@ function main() {
     held_out: heldOutResults,
   };
 
-  if (verifyAll && !pilotOnly && !filterTask) {
+  if (verifyAll && writeResults && !pilotOnly && !filterTask) {
     fs.mkdirSync(RESULTS_DIR, { recursive: true });
     fs.writeFileSync(
       path.join(RESULTS_DIR, "baseline_corpus_metrics.json"),
@@ -432,7 +467,7 @@ function main() {
       `- Avg plain failure output est. tokens (Slime no-run): \`${report.bugfix_diag_avg_est_tokens}\``,
       `- Avg \`crash.slimerun.json\` provenance est. tokens: \`${report.bugfix_slimerun_avg_est_tokens}\``,
       "",
-      "*Note: Phase A reports verified baseline corpus engineering metrics. Live frontier-model completion rates (`--agent-cmd`) and `tsc --strict` checks run in Phase B.*",
+      "*Note: Phase A reports verified baseline corpus engineering metrics. Rust/TS reference oracles use compact 1-2 line style while Slime oracles are formatted across multiple lines (explaining higher Slime LOC despite fewer bytes/tokens). Live frontier-model completion rates (`--agent-cmd`) and `tsc --strict` checks run in Phase B.*",
       "",
     ].join("\n");
     fs.writeFileSync(path.join(RESULTS_DIR, "baseline_corpus_metrics.md"), md);

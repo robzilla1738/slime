@@ -1,12 +1,12 @@
 {
-  "format": "SLMRUN01-summary",
+  "format": "SLMRUN01-runtime",
   "task": "B09_kadane_all_neg",
-  "trap": "ASSERT",
-  "failing_expr": "assert max_sum([-9, -3, -7, -5]) == -3",
-  "root_cause_last_write": "best initialized to 0 instead of xs[0]",
+  "trap_kind": "AssertFailed",
+  "location": "accept.slime:<hidden>",
+  "runtime_message": "assertion failed",
   "call_chain": [
     "test::B09_kadane_all_neg",
-    "starter::maxSum"
+    "starter::max_sum"
   ],
   "verify_cmd": "slime prove B09_kadane_all_neg.slimerun"
 }
