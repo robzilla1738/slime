@@ -323,6 +323,18 @@ pub fn emit_module_with_sources(
     let _ = writeln!(out, "declare double @llvm.pow.f64(double, double)");
     let _ = writeln!(out, "declare float @llvm.trunc.f32(float)");
     let _ = writeln!(out, "declare double @llvm.trunc.f64(double)");
+    let _ = writeln!(
+        out,
+        "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)"
+    );
+    let _ = writeln!(
+        out,
+        "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)"
+    );
+    let _ = writeln!(
+        out,
+        "declare void @llvm.memset.p0.p0.i64(ptr writeonly, i8, i64, i1 immarg)"
+    );
     let _ = writeln!(out);
 
     // Emit allocator ONLY if actually used (pure compute kernels stay tiny with zero allocator!).
@@ -757,6 +769,41 @@ fn emit_wasm32_libc_shims(out: &mut String) {
     let _ = writeln!(out, "  store i8 %b, ptr %dp");
     let _ = writeln!(out, "  %ni = add i32 %i, 1");
     let _ = writeln!(out, "  br label %loop");
+    let _ = writeln!(out, "exit:");
+    let _ = writeln!(out, "  ret ptr %dst");
+    let _ = writeln!(out, "}}");
+
+    let _ = writeln!(
+        out,
+        "define weak ptr @memmove(ptr %dst, ptr %src, i32 %len) nounwind nobuiltin \"no-builtins\" {{"
+    );
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  %di = ptrtoint ptr %dst to i32");
+    let _ = writeln!(out, "  %si = ptrtoint ptr %src to i32");
+    let _ = writeln!(out, "  %fwd = icmp ule i32 %di, %si");
+    let _ = writeln!(out, "  br i1 %fwd, label %fwd_loop, label %bwd_loop");
+    let _ = writeln!(out, "fwd_loop:");
+    let _ = writeln!(out, "  %i = phi i32 [ 0, %entry ], [ %ni, %fwd_body ]");
+    let _ = writeln!(out, "  %fdone = icmp uge i32 %i, %len");
+    let _ = writeln!(out, "  br i1 %fdone, label %exit, label %fwd_body");
+    let _ = writeln!(out, "fwd_body:");
+    let _ = writeln!(out, "  %fsp = getelementptr i8, ptr %src, i32 %i");
+    let _ = writeln!(out, "  %fb = load i8, ptr %fsp");
+    let _ = writeln!(out, "  %fdp = getelementptr i8, ptr %dst, i32 %i");
+    let _ = writeln!(out, "  store i8 %fb, ptr %fdp");
+    let _ = writeln!(out, "  %ni = add i32 %i, 1");
+    let _ = writeln!(out, "  br label %fwd_loop");
+    let _ = writeln!(out, "bwd_loop:");
+    let _ = writeln!(out, "  %rem = phi i32 [ %len, %entry ], [ %nrem, %bwd_body ]");
+    let _ = writeln!(out, "  %bdone = icmp eq i32 %rem, 0");
+    let _ = writeln!(out, "  br i1 %bdone, label %exit, label %bwd_body");
+    let _ = writeln!(out, "bwd_body:");
+    let _ = writeln!(out, "  %nrem = sub i32 %rem, 1");
+    let _ = writeln!(out, "  %bsp = getelementptr i8, ptr %src, i32 %nrem");
+    let _ = writeln!(out, "  %bb = load i8, ptr %bsp");
+    let _ = writeln!(out, "  %bdp = getelementptr i8, ptr %dst, i32 %nrem");
+    let _ = writeln!(out, "  store i8 %bb, ptr %bdp");
+    let _ = writeln!(out, "  br label %bwd_loop");
     let _ = writeln!(out, "exit:");
     let _ = writeln!(out, "  ret ptr %dst");
     let _ = writeln!(out, "}}");
@@ -1743,6 +1790,13 @@ fn is_zst(m: &Module, ty: &Type, target: Target) -> bool {
     llvm_type_size_align(m, ty, target).0 == 0
 }
 
+/// Large aggregates copy through memory intrinsics instead of by-value SSA
+/// `load`/`store` so LLVM avoids expanding hundreds or thousands of fields.
+fn is_large_copy_type(m: &Module, ty: &Type, target: Target) -> bool {
+    matches!(ty, Type::Struct(_) | Type::Tuple(_) | Type::Array(_, _) | Type::Enum(_))
+        && llvm_type_size_align(m, ty, target).0 > 64
+}
+
 fn fmt_f32(v: f32) -> String {
     let f = v as f64;
     format!("0x{:016X}", f.to_bits())
@@ -1872,6 +1926,32 @@ impl<'a> FnEmitter<'a> {
     fn emit_trap(&mut self, code: TrapCode) {
         let _ = writeln!(self.out, "  call void @__slime_trap(i32 {})", code as u32);
         let _ = writeln!(self.out, "  unreachable");
+    }
+
+    fn emit_type_size_i64(&mut self, ty: &Type) -> String {
+        let lty = llvm_type(self.m, ty);
+        let sz_p = self.next_tmp();
+        let sz = self.next_tmp();
+        let _ = writeln!(self.out, "  {sz_p} = getelementptr {lty}, ptr null, i32 1");
+        let _ = writeln!(self.out, "  {sz} = ptrtoint ptr {sz_p} to i64");
+        sz
+    }
+
+    fn emit_copy_type(&mut self, dst: &str, src: &str, ty: &Type, overlapping: bool) {
+        let sz = self.emit_type_size_i64(ty);
+        let intrinsic = if overlapping { "memmove" } else { "memcpy" };
+        let _ = writeln!(
+            self.out,
+            "  call void @llvm.{intrinsic}.p0.p0.i64(ptr {dst}, ptr {src}, i64 {sz}, i1 false)"
+        );
+    }
+
+    fn emit_zero_type(&mut self, ptr: &str, ty: &Type) {
+        let sz = self.emit_type_size_i64(ty);
+        let _ = writeln!(
+            self.out,
+            "  call void @llvm.memset.p0.p0.i64(ptr {ptr}, i8 0, i64 {sz}, i1 false)"
+        );
     }
 
     /// Validates a host-supplied or internal `%slime.Slice` header:
@@ -2706,6 +2786,36 @@ impl<'a> FnEmitter<'a> {
                 // evaluate `rvalue` BEFORE resolving `place` so traps on the RHS precede LHS traps.
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
+                if let Rvalue::Use(op @ (Operand::Copy(src) | Operand::Move(src))) = rvalue {
+                    if is_large_copy_type(self.m, &lhs_ty, self.opts.target)
+                        && self.place_width(src).is_none()
+                        && self.place_width(place).is_none()
+                        && place_type(self.m, self.f, src).ok().is_some_and(|(st, _)| st == lhs_ty)
+                    {
+                        let (src_ptr, actual_ty) = self.emit_place_ptr(src)?;
+                        let (lhs_ptr, _) = self.place_address(place, view::Access::Write)?;
+                        let disjoint = place.is_plain_local()
+                            && src.is_plain_local()
+                            && place.local != src.local;
+                        self.emit_copy_type(&lhs_ptr, &src_ptr, &actual_ty, !disjoint);
+                        if matches!(op, Operand::Move(_))
+                            && self.m.type_needs_drop(&actual_ty)
+                            && place != src
+                        {
+                            let ne = self.next_tmp();
+                            let do_zero = self.next_lbl("mv_zero");
+                            let done = self.next_lbl("mv_done");
+                            let _ = writeln!(self.out, "  {ne} = icmp ne ptr {lhs_ptr}, {src_ptr}");
+                            let _ = writeln!(self.out, "  br i1 {ne}, label %{do_zero}, label %{done}");
+                            let _ = writeln!(self.out, "{do_zero}:");
+                            self.emit_zero_type(&src_ptr, &actual_ty);
+                            let _ = writeln!(self.out, "  br label %{done}");
+                            let _ = writeln!(self.out, "{done}:");
+                        }
+                        self.finish_writes(false);
+                        return Ok(());
+                    }
+                }
                 if let Rvalue::Borrow { place: source, .. } = rvalue {
                     if self.opts.target == Target::Native && place.is_plain_local() {
                         self.borrow_widths.insert(place.local, self.place_width(source));
@@ -4502,6 +4612,21 @@ impl<'a> FnEmitter<'a> {
                             arg_strs.push(format!("{prefix} {ptr}"));
                             continue;
                         }
+                        if self.place_width(p).is_none()
+                            && is_large_copy_type(self.m, ty, self.opts.target)
+                        {
+                            let (src_ptr, src_ty) = self.emit_place_ptr(p)?;
+                            let lty = llvm_type(self.m, &src_ty);
+                            let (_, al) = llvm_type_size_align(self.m, &src_ty, self.opts.target);
+                            let slot = self.next_tmp();
+                            let _ = writeln!(self.scratch, "  {} = alloca {}, align {}", slot, lty, al);
+                            self.emit_copy_type(&slot, &src_ptr, &src_ty, false);
+                            if matches!(a, Operand::Move(_)) && self.m.type_needs_drop(&src_ty) {
+                                self.emit_zero_type(&src_ptr, &src_ty);
+                            }
+                            arg_strs.push(format!("{prefix} {slot}"));
+                            continue;
+                        }
                     }
                     let (v, t) = self.eval_operand(a)?;
                     let v = self.borrow_argument(callee, index, a, &t, v, &mut writebacks);
@@ -4614,9 +4739,15 @@ fn emit_function(
                 let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
             } else if abi::indirect(m, &local.ty, options).is_some() {
-                let loaded = em.next_tmp();
-                let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
-                em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
+                if is_large_copy_type(m, &local.ty, options.target)
+                    && em.place_width(&Place::local(local.id)).is_none()
+                {
+                    em.emit_copy_type(&format!("%l{i}"), &format!("%p{i}"), &local.ty, false);
+                } else {
+                    let loaded = em.next_tmp();
+                    let _ = writeln!(em.out, "  {} = load {}, ptr %p{}", loaded, lty, i);
+                    em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &loaded);
+                }
             } else {
                 em.store_place(&Place::local(local.id), &format!("%l{i}"), &local.ty, &format!("%p{i}"));
             }
