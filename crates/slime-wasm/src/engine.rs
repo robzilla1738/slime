@@ -67,11 +67,13 @@ fn parse_request(req_json: &str) -> Result<Request, String> {
         .get("args")
         .and_then(JsonValue::as_array)
         .map_or_else(Vec::new, |slice| slice.to_vec());
-    let budget = obj
-        .get("budget")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(DEFAULT_MAX_STEPS)
-        .clamp(1, HARD_MAX_STEPS);
+    let budget = match obj.get("budget") {
+        None | Some(JsonValue::Null) => DEFAULT_MAX_STEPS,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "field `budget` must be a non-negative integer".to_owned())?
+            .clamp(1, HARD_MAX_STEPS),
+    };
     let pointer_width = match obj.get("pointer_width").and_then(JsonValue::as_u64) {
         Some(64) => PointerWidth::W64,
         _ => PointerWidth::W32,
@@ -674,10 +676,10 @@ fn parse_vm_arg(raw: &JsonValue, expected: &MirType) -> Result<Value, String> {
     }
     match expected {
         MirType::Bool => raw.as_bool().map(Value::Bool).ok_or_else(|| "expected bool".into()),
-        MirType::I32 => raw.as_f64().map(|n| Value::I32(n as i32)).ok_or_else(|| "expected number".into()),
-        MirType::I64 => raw.as_f64().map(|n| Value::I64(n as i64)).ok_or_else(|| "expected number".into()),
-        MirType::U32 => raw.as_f64().map(|n| Value::U32(n as u32)).ok_or_else(|| "expected number".into()),
-        MirType::U64 => raw.as_f64().map(|n| Value::U64(n as u64)).ok_or_else(|| "expected number".into()),
+        MirType::I32 => checked_int_arg(raw, i32::MIN as f64, i32::MAX as f64, "i32").map(|n| Value::I32(n as i32)),
+        MirType::I64 => checked_int_arg(raw, i64::MIN as f64, i64::MAX as f64, "i64").map(|n| Value::I64(n as i64)),
+        MirType::U32 => checked_int_arg(raw, 0.0, u32::MAX as f64, "u32").map(|n| Value::U32(n as u32)),
+        MirType::U64 => checked_int_arg(raw, 0.0, u64::MAX as f64, "u64").map(|n| Value::U64(n as u64)),
         MirType::F32 => raw.as_f64().map(|n| Value::F32(n as f32)).ok_or_else(|| "expected number".into()),
         MirType::F64 => raw.as_f64().map(Value::F64).ok_or_else(|| "expected number".into()),
         MirType::Vec2 => parse_vec(raw, 2).map(|v| Value::Vec2([v[0], v[1]])),
@@ -685,6 +687,16 @@ fn parse_vm_arg(raw: &JsonValue, expected: &MirType) -> Result<Value, String> {
         MirType::Vec4 => parse_vec(raw, 4).map(|v| Value::Vec4([v[0], v[1], v[2], v[3]])),
         _ => Err("unsupported complex argument type for browser run".into()),
     }
+}
+
+fn checked_int_arg(raw: &JsonValue, min: f64, max: f64, ty: &str) -> Result<f64, String> {
+    let n = raw
+        .as_f64()
+        .ok_or_else(|| format!("expected integer for `{ty}`"))?;
+    if n.fract() != 0.0 || n < min || n > max {
+        return Err(format!("value `{n}` is not a valid `{ty}` integer"));
+    }
+    Ok(n)
 }
 
 fn parse_vec(raw: &JsonValue, len: usize) -> Result<Vec<f32>, String> {
@@ -768,8 +780,14 @@ fn value_to_json(module: &MirModule, val: &Value) -> String {
         Value::I64(v) => format!("\"{v}\""),
         Value::U32(v) => v.to_string(),
         Value::U64(v) => format!("\"{v}\""),
-        Value::F32(v) if v.is_finite() => format!("{v}"),
-        Value::F64(v) if v.is_finite() => format!("{v}"),
+        Value::F32(v) => fmt_f32_json(*v),
+        Value::F64(v) => {
+            if v.is_finite() {
+                format!("{v}")
+            } else {
+                "null".to_owned()
+            }
+        }
         Value::Vec2(v) => format!("[{},{}]", fmt_f32_json(v[0]), fmt_f32_json(v[1])),
         Value::Vec3(v) => format!(
             "[{},{},{}]",

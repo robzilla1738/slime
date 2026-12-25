@@ -105,14 +105,41 @@ async function encodeSnippet(text) {
   return "u." + toBase64Url(raw);
 }
 
+const MAX_SHARED_SNIPPET_BYTES = 1_000_000;
+
 async function decodeSnippet(hashValue) {
   if (hashValue.startsWith("z.") && "DecompressionStream" in window) {
     const bytes = fromBase64Url(hashValue.slice(2));
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
-    return new TextDecoder().decode(await new Response(stream).arrayBuffer());
+    const reader = new Blob([bytes])
+      .stream()
+      .pipeThrough(new DecompressionStream("deflate-raw"))
+      .getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_SHARED_SNIPPET_BYTES) {
+        await reader.cancel();
+        throw new Error("Shared snippet exceeds 1 MB limit");
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new TextDecoder().decode(merged);
   }
   if (hashValue.startsWith("u.")) {
-    return new TextDecoder().decode(fromBase64Url(hashValue.slice(2)));
+    const bytes = fromBase64Url(hashValue.slice(2));
+    if (bytes.byteLength > MAX_SHARED_SNIPPET_BYTES) {
+      throw new Error("Shared snippet exceeds 1 MB limit");
+    }
+    return new TextDecoder().decode(bytes);
   }
   return null;
 }
@@ -256,7 +283,7 @@ for (const ex of EXAMPLES) {
 }
 
 function syncExclToggle() {
-  if (currentExample.brokenSource) {
+  if (currentExample?.brokenSource) {
     exclToggleBtn.hidden = false;
     exclToggleBtn.textContent = isBrokenMode ? "Apply Fix" : "Break E0404";
   } else {
@@ -265,7 +292,7 @@ function syncExclToggle() {
 }
 
 exclToggleBtn.addEventListener("click", () => {
-  if (!currentExample.brokenSource) return;
+  if (!currentExample?.brokenSource) return;
   isBrokenMode = !isBrokenMode;
   codeInput.value = isBrokenMode ? currentExample.brokenSource : currentExample.source;
   syncExclToggle();
@@ -1098,6 +1125,8 @@ async function init() {
       : `slime_wasm.wasm · ${fmtBytes(engine.rawBytes)} raw`;
 
     if (initialCode) {
+      currentExample = null;
+      isBrokenMode = false;
       codeInput.value = initialCode;
       syncExclToggle();
       renderGutter();

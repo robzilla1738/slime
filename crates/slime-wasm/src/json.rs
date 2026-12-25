@@ -30,7 +30,14 @@ impl JsonValue {
 
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
-            Self::Number(n) if n.is_finite() && *n >= 0.0 => Some(*n as u64),
+            Self::Number(n)
+                if n.is_finite()
+                    && *n >= 0.0
+                    && n.fract() == 0.0
+                    && *n <= (u64::MAX as f64) =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -57,10 +64,13 @@ impl JsonValue {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = parser.parse_value()?;
     parser.skip_ws();
@@ -73,6 +83,7 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -119,12 +130,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn enter_container(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.enter_container()?;
         self.expect(b'{')?;
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(map));
         }
         loop {
@@ -139,6 +160,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(map));
                 }
                 _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
@@ -147,11 +169,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.enter_container()?;
         self.expect(b'[')?;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
@@ -161,6 +185,7 @@ impl<'a> Parser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),

@@ -164,6 +164,38 @@ assert.equal(dspRun.alloc_count, 0);
 assert.equal(dspRun.value_json.length, 64);
 assert.ok(Math.abs(dspRun.value_json[16] - 0.5) < 0.01);
 
+// 11. Security & input validation: deep JSON nesting (25,000 brackets directly on C-ABI), fractional ints, non-finite floats
+const { instance: rawInst } = await WebAssembly.instantiate(wasmBytes, {});
+const rawDeep = new TextEncoder().encode("[".repeat(25_000) + "]".repeat(25_000));
+const deepPtr = rawInst.exports.slime_wasm_alloc(rawDeep.byteLength);
+new Uint8Array(rawInst.exports.memory.buffer, deepPtr, rawDeep.byteLength).set(rawDeep);
+const deepOk = rawInst.exports.slime_wasm_check(deepPtr, rawDeep.byteLength);
+const deepMsg = new TextDecoder().decode(
+  new Uint8Array(rawInst.exports.memory.buffer, rawInst.exports.slime_wasm_result_ptr(), rawInst.exports.slime_wasm_result_len())
+);
+rawInst.exports.slime_wasm_free(deepPtr, rawDeep.byteLength);
+assert.equal(deepOk, 0);
+assert.match(JSON.parse(deepMsg).error, /depth/);
+
+const deepArgs = engine.run("pub fn main() -> i32 { 1 }", "main", 1000, {
+  args: JSON.parse("[" + "[".repeat(70) + "]".repeat(70) + "]"),
+});
+assert.equal(deepArgs.ok, false);
+assert.match(deepArgs.error, /depth/);
+assert.equal(engine.check("pub fn main() -> i32 { 1 }").ok, true, "engine stays healthy after deep JSON error");
+
+const fracArg = engine.run("pub fn f(x: i32) -> i32 { x }", "f", 1000, { args: [1.9] });
+assert.equal(fracArg.ok, false);
+assert.match(fracArg.error, /integer/);
+
+const fracBudget = engine.run("pub fn main() -> i32 { 1 }", "main", 1.9);
+assert.equal(fracBudget.ok, false);
+assert.match(fracBudget.error, /integer/);
+
+const nanRun = engine.run("pub fn main() -> f32 { 0.0 / 0.0 }", "main", 1000);
+assert.equal(nanRun.ok, true);
+assert.equal(nanRun.value_json, null);
+
 console.log(
-  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 10 engine checks passed.`
+  `PASS slime_wasm.wasm (${sizeInfo.raw_bytes} B raw / ${sizeInfo.gzip_bytes} B gz-9): all 11 engine checks passed.`
 );

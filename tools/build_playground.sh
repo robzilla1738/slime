@@ -45,8 +45,9 @@ cp -R packages/order_policy/{src,slime.toml} "$TMP/order_policy/"
 cp "$TMP/order_policy_out/order_policy.wasm" "$DEMOS_DIR/order_policy.wasm"
 
 echo "==> Building Apex Vela (3D WebGPU racing game)"
-mkdir -p "$TMP/apex_vela"
-"$COMPILER" build apps/apex_vela/game --lib --target web --release --host-allocator --out "$TMP/apex_vela"
+mkdir -p "$TMP/apex_vela" "$TMP/apex_vela_src"
+cp -R apps/apex_vela/. "$TMP/apex_vela_src/"
+"$COMPILER" build "$TMP/apex_vela_src/game" --lib --target web --release --host-allocator --out "$TMP/apex_vela"
 node -e '
 const fs = require("node:fs");
 const path = require("node:path");

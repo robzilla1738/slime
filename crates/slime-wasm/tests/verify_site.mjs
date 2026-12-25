@@ -243,6 +243,14 @@ try {
     if (width === 390) await saveShot(cdp, "07-mobile-390-dark.png");
   }
 
+  // Shared #code= link hides Break E0404 toggle and runs shared code
+  const sharedHash = "u." + Buffer.from("pub fn main() -> i32 { 77 }").toString("base64url");
+  await cdp.send("Page.navigate", { url: "about:blank" });
+  await cdp.send("Page.navigate", { url: `${baseUrl}#code=${sharedHash}` });
+  await waitFor(cdp, `document.querySelector(".value-display")?.textContent === "77"`, 10000, "shared #code execution");
+  const exclHidden = await evalJs(cdp, `document.getElementById("btn-excl-toggle").hidden`);
+  assert.equal(exclHidden, true, "Break E0404 must be hidden for shared #code= snippets");
+
   assert.deepEqual(failedRequests, [], `Failed HTTP requests: ${JSON.stringify(failedRequests)}`);
   assert.deepEqual(pageErrors, [], `Page errors: ${JSON.stringify(pageErrors)}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${JSON.stringify(consoleErrors)}`);
