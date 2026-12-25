@@ -1,0 +1,46 @@
+//! Correctly-rounded (round-to-nearest-even, 0 ULP) IEEE-754 `f32` and `f64` math.
+//!
+//! Designed for bit-identical replay across `slime-vm`, `slime-cranelift`,
+//! `slime-llvm` native targets, and freestanding `wasm32`:
+//! - Pure safe Rust (`#![forbid(unsafe_code)]`) with zero external dependencies.
+//! - Zero implicit FMA contraction (explicit `fma`/`fmaf` only).
+//! - Canonical quiet NaNs (`0x7fc0_0000` for `f32`, `0x7ff8_0000_0000_0000` for `f64`).
+
+mod bf;
+mod dd;
+mod f32_math;
+mod f64_math;
+mod fma;
+mod tables;
+
+pub use f32_math::{
+    acosf, asinf, atan2f, atanf, cosf, expf, log2f, logf, powf, sinf, sqrtf, tanf,
+};
+pub use f64_math::{acos, asin, atan, atan2, cos, exp, log, log2, pow, sin, sqrt, tan};
+pub use fma::{fma, fmaf, soft_fma, soft_fmaf};
+
+/// Canonical quiet NaN bit pattern for `f32`.
+pub const CANON_NAN_F32_BITS: u32 = 0x7fc0_0000;
+
+/// Canonical quiet NaN bit pattern for `f64`.
+pub const CANON_NAN_F64_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// Normalizes any NaN payload/sign to `0x7fc0_0000`, leaving all other values untouched.
+#[inline(always)]
+pub fn canon_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        f32::from_bits(CANON_NAN_F32_BITS)
+    } else {
+        x
+    }
+}
+
+/// Normalizes any NaN payload/sign to `0x7ff8_0000_0000_0000`, leaving all other values untouched.
+#[inline(always)]
+pub fn canon_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::from_bits(CANON_NAN_F64_BITS)
+    } else {
+        x
+    }
+}
