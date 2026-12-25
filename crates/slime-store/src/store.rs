@@ -42,6 +42,8 @@ pub struct Store<F: StoreFs> {
     checkpoint_seq: u64,
     durable_seq: u64,
     wal_len: u64,
+    /// Set true if a failed WAL rollback truncate leaves the tail uncertain; fails closed.
+    wal_dirty: bool,
     /// On-disk CoW page directory `(table, key) -> (offset, len, entry_crc32c)`.
     snapshot_index: BTreeMap<(String, Vec<u8>), SnapEntry>,
     /// Uncheckpointed committed mutations (`Some(v)` = put, `None` = tombstone).
@@ -98,7 +100,8 @@ impl<F: StoreFs> Store<F> {
             if crc32c(&idx_bytes[..idx_body_end]) != stored_icrc {
                 return Err(StoreError::Corrupt("snapshot.cow index CRC32C mismatch".into()));
             }
-            let count = u64::from_le_bytes(idx_bytes[..8].try_into().expect("8B")) as usize;
+            let count = usize::try_from(u64::from_le_bytes(idx_bytes[..8].try_into().expect("8B")))
+                .map_err(|_| StoreError::Corrupt("snapshot index count overflow".into()))?;
             let mut cur = &idx_bytes[8..idx_body_end];
             for _ in 0..count {
                 let tlen = u16::from_le_bytes(
@@ -192,6 +195,7 @@ impl<F: StoreFs> Store<F> {
             checkpoint_seq,
             durable_seq,
             wal_len: cursor as u64,
+            wal_dirty: false,
             snapshot_index,
             overlay,
             row_counters,
@@ -260,6 +264,11 @@ impl<F: StoreFs> Store<F> {
     }
 
     fn commit_ops(&mut self, ops: &[WalOp]) -> Result<u64, StoreError> {
+        if self.wal_dirty {
+            return Err(StoreError::InvalidState(
+                "WAL tail is dirty after failed rollback; reopen store to recover".into(),
+            ));
+        }
         if ops.is_empty() {
             return Ok(self.durable_seq);
         }
@@ -267,11 +276,15 @@ impl<F: StoreFs> Store<F> {
         let frame = encode_wal_frame(next_seq, ops)?;
         let prev_len = self.wal_len;
         if let Err(err) = self.fs.append(WAL_NAME, &frame) {
-            let _ = self.fs.truncate(WAL_NAME, prev_len);
+            if self.fs.truncate(WAL_NAME, prev_len).is_err() {
+                self.wal_dirty = true;
+            }
             return Err(err);
         }
         if let Err(err) = self.fs.sync(WAL_NAME) {
-            let _ = self.fs.truncate(WAL_NAME, prev_len);
+            if self.fs.truncate(WAL_NAME, prev_len).is_err() || self.fs.sync(WAL_NAME).is_err() {
+                self.wal_dirty = true;
+            }
             return Err(err);
         }
         self.wal_len += frame.len() as u64;
@@ -287,6 +300,11 @@ impl<F: StoreFs> Store<F> {
 
     /// Materializes a new atomic CoW `snapshot.cow` up to `durable_seq`, then truncates `wal.log`.
     pub fn checkpoint(&mut self) -> Result<u64, StoreError> {
+        if self.wal_dirty {
+            return Err(StoreError::InvalidState(
+                "WAL tail is dirty after failed rollback; reopen store to recover".into(),
+            ));
+        }
         let mut live_keys: std::collections::BTreeSet<(String, Vec<u8>)> =
             self.snapshot_index.keys().cloned().collect();
         for (k, v) in &self.overlay {
@@ -303,7 +321,9 @@ impl<F: StoreFs> Store<F> {
         idx_buf.extend_from_slice(&(live_keys.len() as u64).to_le_bytes());
 
         for (table, key) in live_keys {
-            let val = self.get(&table, &key)?.unwrap_or_default();
+            let val = self
+                .get(&table, &key)?
+                .ok_or_else(|| StoreError::Corrupt(format!("missing live entry in `{table}` during checkpoint")))?;
             let offset = (SNAPSHOT_HEADER_LEN + data_buf.len()) as u64;
             let len = u32::try_from(val.len())
                 .map_err(|_| StoreError::InvalidState("entry exceeds u32::MAX".into()))?;
@@ -345,22 +365,21 @@ impl<F: StoreFs> Store<F> {
         self.snapshot_index = new_index;
         self.overlay.clear();
 
-        self.fs.truncate(WAL_NAME, 0)?;
-        self.fs.sync(WAL_NAME)?;
+        if let Err(err) = self.fs.truncate(WAL_NAME, 0).and_then(|()| self.fs.sync(WAL_NAME)) {
+            self.wal_dirty = true;
+            return Err(err);
+        }
         self.wal_len = 0;
         Ok(self.checkpoint_seq)
     }
 
     /// Writes a deterministic `snapshot.cow` directly via `std::io::Write` with the exact same
-    /// format & CRC32C protection as [`Self::checkpoint`] (used to materialize large multi-GiB stores).
+    /// format & CRC32C protection as [`Self::checkpoint`] (buffered helper for small streams).
     pub fn write_snapshot_file<W: std::io::Write>(
         writer: &mut W,
         checkpoint_seq: u64,
         entries: impl Iterator<Item = (String, Vec<u8>, Vec<u8>)>,
     ) -> Result<usize, StoreError> {
-        // Note: callers needing exact byte length before streaming header write a placeholder
-        // header, stream data, write footer index, then seek back to patch header — see
-        // `write_snapshot_seekable`. This helper buffers small streams directly.
         let mut data_buf = Vec::new();
         let mut idx_rows = Vec::new();
         for (table, key, val) in entries {

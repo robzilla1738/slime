@@ -347,7 +347,7 @@ impl BackendMsg {
             b'T' => {
                 let count = read_u16(&body, 0)? as usize;
                 let mut cur = &body[2..];
-                let mut fields = Vec::with_capacity(count);
+                let mut fields = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let (name, rest) = read_cstr(cur)?;
                     if rest.len() < 18 {
@@ -363,7 +363,7 @@ impl BackendMsg {
             b'D' => {
                 let count = read_u16(&body, 0)? as usize;
                 let mut cur = &body[2..];
-                let mut cols = Vec::with_capacity(count);
+                let mut cols = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
                     let len = i32::from_be_bytes(
                         cur.get(..4)
@@ -372,8 +372,10 @@ impl BackendMsg {
                             .expect("4B"),
                     );
                     cur = &cur[4..];
-                    if len < 0 {
+                    if len == -1 {
                         cols.push(None);
+                    } else if len < -1 {
+                        return Err(PgError::Protocol(format!("invalid negative DataRow len {len}")));
                     } else {
                         let ulen = len as usize;
                         let val = cur
@@ -494,16 +496,20 @@ impl PgClient {
             )
             .map_err(|e| PgError::Io(e.to_string()))?;
 
-        let nonce_seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(1)
-            ^ u128::from(std::process::id());
-        let client_nonce = b64_encode(&nonce_seed.to_le_bytes());
+        let client_nonce = generate_client_nonce()?;
         let mut scram = ScramClient::new(user, password, &client_nonce);
+        #[derive(PartialEq, Eq)]
+        enum ScramState {
+            Init,
+            SentFirst,
+            SentFinal,
+            ServerVerified,
+            Authed,
+        }
+        let mut state = ScramState::Init;
         loop {
             match BackendMsg::read_from(&mut stream)? {
-                BackendMsg::AuthSasl(mechs) => {
+                BackendMsg::AuthSasl(mechs) if state == ScramState::Init => {
                     if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
                         return Err(PgError::Auth("server does not offer SCRAM-SHA-256".into()));
                     }
@@ -512,24 +518,31 @@ impl PgClient {
                         data: scram.client_first_message().into_bytes(),
                     };
                     stream.write_all(&msg.encode()).map_err(|e| PgError::Io(e.to_string()))?;
+                    state = ScramState::SentFirst;
                 }
-                BackendMsg::AuthSaslContinue(data) => {
+                BackendMsg::AuthSaslContinue(data) if state == ScramState::SentFirst => {
                     let s = std::str::from_utf8(&data)
                         .map_err(|_| PgError::Auth("non-UTF-8 SCRAM server-first".into()))?;
                     let reply = scram.handle_server_first(s)?;
                     stream
                         .write_all(&FrontendMsg::SaslResponse(reply.into_bytes()).encode())
                         .map_err(|e| PgError::Io(e.to_string()))?;
+                    state = ScramState::SentFinal;
                 }
-                BackendMsg::AuthSaslFinal(data) => {
+                BackendMsg::AuthSaslFinal(data) if state == ScramState::SentFinal => {
                     let s = std::str::from_utf8(&data)
                         .map_err(|_| PgError::Auth("non-UTF-8 SCRAM server-final".into()))?;
                     scram.verify_server_final(s)?;
+                    state = ScramState::ServerVerified;
                 }
-                BackendMsg::AuthOk => {}
-                BackendMsg::ReadyForQuery(_) => return Ok(Self { stream }),
+                BackendMsg::AuthOk if state == ScramState::ServerVerified => {
+                    state = ScramState::Authed;
+                }
+                BackendMsg::ReadyForQuery(_) if state == ScramState::Authed => {
+                    return Ok(Self { stream });
+                }
                 BackendMsg::ErrorResponse(e) => return Err(PgError::Server(e)),
-                other => return Err(PgError::Protocol(format!("unexpected auth msg: {other:?}"))),
+                other => return Err(PgError::Auth(format!("unexpected auth state/msg: {other:?}"))),
             }
         }
     }
@@ -619,7 +632,8 @@ pub struct ScramClient {
 impl ScramClient {
     /// Creates a new `SCRAM-SHA-256` client handshake.
     pub fn new(user: &str, password: &str, client_nonce: &str) -> Self {
-        let bare = format!("n={user},r={client_nonce}");
+        let escaped_user = user.replace('=', "=3D").replace(',', "=2C");
+        let bare = format!("n={escaped_user},r={client_nonce}");
         Self {
             password: password.to_owned(),
             client_nonce: client_nonce.to_owned(),
@@ -645,11 +659,11 @@ impl ScramClient {
             } else if let Some(v) = part.strip_prefix("s=") {
                 salt_b64 = Some(v);
             } else if let Some(v) = part.strip_prefix("i=") {
-                iters = v.parse::<u32>().ok().filter(|&n| n >= 1);
+                iters = v.parse::<u32>().ok().filter(|&n| (1..=1_000_000).contains(&n));
             }
         }
         let nonce = nonce.ok_or_else(|| PgError::Auth("SCRAM missing nonce".into()))?;
-        if !nonce.starts_with(&self.client_nonce) {
+        if !nonce.starts_with(&self.client_nonce) || nonce.len() <= self.client_nonce.len() {
             return Err(PgError::Auth("SCRAM server nonce mismatch".into()));
         }
         let salt = b64_decode(salt_b64.ok_or_else(|| PgError::Auth("SCRAM missing salt".into()))?)
@@ -693,6 +707,7 @@ pub struct ScramServer {
     salt: Vec<u8>,
     iters: u32,
     server_nonce: String,
+    client_nonce: String,
     client_first_bare: String,
     server_first: String,
 }
@@ -708,6 +723,7 @@ impl ScramServer {
             salt,
             iters,
             server_nonce: server_nonce.to_owned(),
+            client_nonce: String::new(),
             client_first_bare: String::new(),
             server_first: String::new(),
         }
@@ -721,7 +737,9 @@ impl ScramServer {
         let client_nonce = bare
             .split(',')
             .find_map(|p| p.strip_prefix("r="))
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| PgError::Auth("SCRAM client missing nonce".into()))?;
+        self.client_nonce = client_nonce.to_owned();
         self.client_first_bare = bare.to_owned();
         self.server_first = format!(
             "r={client_nonce}{},s={},i={}",
@@ -737,6 +755,10 @@ impl ScramServer {
         let (no_proof, p_b64) = msg
             .split_once(",p=")
             .ok_or_else(|| PgError::Auth("SCRAM client-final missing proof".into()))?;
+        let expected_no_proof = format!("c=biws,r={}{}", self.client_nonce, self.server_nonce);
+        if no_proof != expected_no_proof {
+            return Err(PgError::Auth("SCRAM client-final channel/nonce mismatch".into()));
+        }
         let proof = b64_decode(p_b64).map_err(PgError::Auth)?;
         if proof.len() != 32 {
             return Err(PgError::Auth("SCRAM proof wrong length".into()));
@@ -901,6 +923,27 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
+fn generate_client_nonce() -> Result<String, PgError> {
+    let mut raw = [0u8; 18];
+    #[cfg(unix)]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| PgError::Io(format!("failed to open /dev/urandom: {e}")))?;
+        f.read_exact(&mut raw)
+            .map_err(|e| PgError::Io(format!("failed to read /dev/urandom: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+            ^ u128::from(std::process::id());
+        raw[..16].copy_from_slice(&seed.to_le_bytes());
+    }
+    Ok(b64_encode(&raw))
+}
+
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     let val = |c: u8| -> Result<u8, String> {
         match c {
@@ -916,19 +959,25 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
     if !bytes.len().is_multiple_of(4) {
         return Err("base64 length must be a multiple of 4".into());
     }
+    let chunks = bytes.as_chunks::<4>().0;
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
         if chunk[2] == b'=' {
-            if chunk[3] != b'=' {
+            if !is_last || chunk[3] != b'=' {
                 return Err("invalid base64 padding".into());
             }
         } else {
             let c = val(chunk[2])?;
             out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
+            if chunk[3] == b'=' {
+                if !is_last {
+                    return Err("invalid base64 padding".into());
+                }
+            } else {
                 let d = val(chunk[3])?;
                 out.push((c << 6) | d);
             }

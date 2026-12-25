@@ -269,5 +269,21 @@ where
             actual: converted.len(),
         });
     }
+    for (val, field) in converted.iter().zip(&new.fields) {
+        match val.field_type() {
+            None if field.nullable => {}
+            Some(vt) if vt == field.ty => {}
+            _ => {
+                return Err(MigrationError::IncompatibleType {
+                    field: field.name.clone(),
+                    from: val
+                        .field_type()
+                        .map_or("NULL", FieldType::as_str)
+                        .to_owned(),
+                    to: format!("{}{}", field.ty.as_str(), if field.nullable { "?" } else { "" }),
+                });
+            }
+        }
+    }
     Ok(converted)
 }

@@ -59,6 +59,7 @@ int64_t slime_sqlite_col_i64(const slime_sqlite_stmt_t *stmt, int col);
 double slime_sqlite_col_f64(const slime_sqlite_stmt_t *stmt, int col);
 const char *slime_sqlite_col_text(const slime_sqlite_stmt_t *stmt, int col, size_t *out_len);
 const uint8_t *slime_sqlite_col_blob(const slime_sqlite_stmt_t *stmt, int col, size_t *out_len);
+/* Linear consume: frees `stmt`; callers must not pass `stmt` again after finalize. */
 int slime_sqlite_finalize(slime_sqlite_stmt_t *stmt);
 
 #ifdef __cplusplus

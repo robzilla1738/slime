@@ -177,8 +177,9 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>, SqlCheckError> {
                             break;
                         }
                     } else {
-                        s.push(bytes[i] as char);
-                        i += 1;
+                        let ch = sql[i..].chars().next().ok_or_else(|| err("invalid UTF-8 in SQL"))?;
+                        s.push(ch);
+                        i += ch.len_utf8();
                     }
                 }
                 if !closed {
@@ -216,8 +217,9 @@ fn tokenize(sql: &str) -> Result<Vec<Tok>, SqlCheckError> {
                 }
                 out.push(Tok::Ident(sql[start..i].to_owned()));
             }
-            other => {
-                return Err(err(format!("unexpected character `{}` in SQL", other as char)));
+            _ => {
+                let ch = sql[i..].chars().next().unwrap_or('?');
+                return Err(err(format!("unexpected character `{ch}` in SQL")));
             }
         }
     }
@@ -284,6 +286,8 @@ pub fn parse_create_table(ddl: &str) -> Result<StructSchema, SqlCheckError> {
         });
         if p.peek_is(&Tok::Comma) {
             p.pos += 1;
+        } else if !p.peek_is(&Tok::RParen) {
+            return Err(err(format!("expected `,` or `)` in CREATE TABLE near `{:?}`", p.peek())));
         }
     }
     p.expect_tok(&Tok::RParen)?;
@@ -348,7 +352,7 @@ fn check_select(
     p.expect_kw("FROM")?;
 
     let mut scope: BTreeMap<String, &StructSchema> = BTreeMap::new();
-    let mut ordered_tables: Vec<&StructSchema> = Vec::new();
+    let mut ordered_tables: Vec<(&StructSchema, bool)> = Vec::new();
     let mut nullable_aliases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     let base_name = p.expect_ident()?;
@@ -356,7 +360,7 @@ fn check_select(
     let base_alias = parse_optional_alias(p, &["JOIN", "LEFT", "INNER", "WHERE", "GROUP", "ORDER", "LIMIT"])
         .unwrap_or_else(|| base_name.clone());
     scope.insert(base_alias, base_schema);
-    ordered_tables.push(base_schema);
+    ordered_tables.push((base_schema, false));
 
     while p.peek_kw("JOIN") || p.peek_kw("INNER") || p.peek_kw("LEFT") {
         let is_left = p.peek_kw("LEFT");
@@ -372,7 +376,7 @@ fn check_select(
             nullable_aliases.insert(jalias.clone());
         }
         scope.insert(jalias, jschema);
-        ordered_tables.push(jschema);
+        ordered_tables.push((jschema, is_left));
         if p.peek_kw("ON") {
             p.pos += 1;
             check_bool_expr(p, &scope, &nullable_aliases, params)?;
@@ -412,7 +416,7 @@ fn check_select(
     }
     if p.peek_kw("LIMIT") {
         p.pos += 1;
-        let (lty, _) = check_expr(p, &scope, &nullable_aliases, params, Some(FieldType::I64))?;
+        let (lty, _, _) = check_expr(p, &scope, &nullable_aliases, params, Some(FieldType::I64))?;
         if lty != FieldType::I64 {
             return Err(err(format!("LIMIT expects integer, got `{}`", lty.as_str())));
         }
@@ -424,21 +428,22 @@ fn check_select(
     while pp.pos < pp.toks.len() {
         if pp.peek_is(&Tok::Star) {
             pp.pos += 1;
-            for t in &ordered_tables {
+            for (t, is_left) in &ordered_tables {
                 for f in &t.fields {
                     columns.push(ResultColumn {
                         name: f.name.clone(),
                         ty: f.ty,
-                        nullable: f.nullable,
+                        nullable: f.nullable || *is_left,
                     });
                 }
             }
         } else {
-            let default_name = match pp.peek() {
-                Some(Tok::Ident(s)) => s.clone(),
+            let default_name = match (pp.peek(), pp.toks.get(pp.pos + 1), pp.toks.get(pp.pos + 2)) {
+                (Some(Tok::Ident(_)), Some(Tok::Dot), Some(Tok::Ident(col))) => col.clone(),
+                (Some(Tok::Ident(s)), _, _) => s.clone(),
                 _ => format!("col_{}", columns.len()),
             };
-            let (ty, nullable) = check_expr(&mut pp, &scope, &nullable_aliases, params, None)?;
+            let (ty, nullable, _) = check_expr(&mut pp, &scope, &nullable_aliases, params, None)?;
             let name = if pp.peek_kw("AS") {
                 pp.pos += 1;
                 pp.expect_ident()?
@@ -449,8 +454,11 @@ fn check_select(
         }
         if pp.peek_is(&Tok::Comma) {
             pp.pos += 1;
-        } else {
-            break;
+        } else if pp.pos < pp.toks.len() {
+            return Err(err(format!(
+                "expected `,` or `FROM` in SELECT list near `{:?}`",
+                pp.peek()
+            )));
         }
     }
     if columns.is_empty() {
@@ -476,9 +484,19 @@ fn check_insert(
         cols.push(field);
         if p.peek_is(&Tok::Comma) {
             p.pos += 1;
+        } else if !p.peek_is(&Tok::RParen) {
+            return Err(err(format!("expected `,` or `)` in INSERT column list near `{:?}`", p.peek())));
         }
     }
     p.expect_tok(&Tok::RParen)?;
+    for f in &schema.fields {
+        if !f.nullable && f.default_val.is_none() && !cols.iter().any(|c| c.name == f.name) {
+            return Err(err(format!(
+                "INSERT into `{tname}` omits required NOT NULL column `{}`",
+                f.name
+            )));
+        }
+    }
     p.expect_kw("VALUES")?;
     p.expect_tok(&Tok::LParen)?;
     let empty_scope = BTreeMap::new();
@@ -488,7 +506,7 @@ fn check_insert(
         let Some(field) = cols.get(val_idx) else {
             return Err(err(format!("INSERT into `{tname}` supplies too many VALUES")));
         };
-        let (vty, vnull) = check_expr(p, &empty_scope, &empty_null, params, Some(field.ty))?;
+        let (vty, vnull, _) = check_expr(p, &empty_scope, &empty_null, params, Some(field.ty))?;
         if vnull && !field.nullable {
             return Err(err(format!("column `{}` is NOT NULL", field.name)));
         }
@@ -503,6 +521,8 @@ fn check_insert(
         val_idx += 1;
         if p.peek_is(&Tok::Comma) {
             p.pos += 1;
+        } else if !p.peek_is(&Tok::RParen) {
+            return Err(err(format!("expected `,` or `)` in INSERT VALUES near `{:?}`", p.peek())));
         }
     }
     p.expect_tok(&Tok::RParen)?;
@@ -532,7 +552,7 @@ fn check_update(
         let cname = p.expect_ident()?;
         let (_, field) = lookup_column(schema, &cname)?;
         p.expect_tok(&Tok::Eq)?;
-        let (vty, vnull) = check_expr(p, &scope, &empty_null, params, Some(field.ty))?;
+        let (vty, vnull, _) = check_expr(p, &scope, &empty_null, params, Some(field.ty))?;
         if vnull && !field.nullable {
             return Err(err(format!("column `{}` is NOT NULL", field.name)));
         }
@@ -583,7 +603,7 @@ fn check_bool_expr(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
 ) -> Result<(), SqlCheckError> {
-    let (ty, _) = check_expr(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
+    let (ty, _, _) = check_expr(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
     if ty != FieldType::Bool {
         return Err(err(format!("expected boolean predicate, got `{}`", ty.as_str())));
     }
@@ -596,18 +616,21 @@ fn check_expr(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
     expected: Option<FieldType>,
-) -> Result<(FieldType, bool), SqlCheckError> {
-    let (mut lhs_ty, mut lhs_null) = check_and(p, scope, nullable_aliases, params, expected)?;
+) -> Result<(FieldType, bool, bool), SqlCheckError> {
+    let (mut lhs_ty, mut lhs_null, mut lhs_lit_null) =
+        check_and(p, scope, nullable_aliases, params, expected)?;
     while p.peek_kw("OR") {
         p.pos += 1;
-        let (rhs_ty, rhs_null) = check_and(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
+        let (rhs_ty, rhs_null, _) =
+            check_and(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
         if lhs_ty != FieldType::Bool || rhs_ty != FieldType::Bool {
             return Err(err("OR operands must be bool"));
         }
         lhs_ty = FieldType::Bool;
         lhs_null |= rhs_null;
+        lhs_lit_null = false;
     }
-    Ok((lhs_ty, lhs_null))
+    Ok((lhs_ty, lhs_null, lhs_lit_null))
 }
 
 fn check_and(
@@ -616,18 +639,21 @@ fn check_and(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
     expected: Option<FieldType>,
-) -> Result<(FieldType, bool), SqlCheckError> {
-    let (mut lhs_ty, mut lhs_null) = check_cmp(p, scope, nullable_aliases, params, expected)?;
+) -> Result<(FieldType, bool, bool), SqlCheckError> {
+    let (mut lhs_ty, mut lhs_null, mut lhs_lit_null) =
+        check_cmp(p, scope, nullable_aliases, params, expected)?;
     while p.peek_kw("AND") {
         p.pos += 1;
-        let (rhs_ty, rhs_null) = check_cmp(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
+        let (rhs_ty, rhs_null, _) =
+            check_cmp(p, scope, nullable_aliases, params, Some(FieldType::Bool))?;
         if lhs_ty != FieldType::Bool || rhs_ty != FieldType::Bool {
             return Err(err("AND operands must be bool"));
         }
         lhs_ty = FieldType::Bool;
         lhs_null |= rhs_null;
+        lhs_lit_null = false;
     }
-    Ok((lhs_ty, lhs_null))
+    Ok((lhs_ty, lhs_null, lhs_lit_null))
 }
 
 fn check_cmp(
@@ -636,15 +662,40 @@ fn check_cmp(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
     expected: Option<FieldType>,
-) -> Result<(FieldType, bool), SqlCheckError> {
-    let (lhs_ty, lhs_null) = check_add(p, scope, nullable_aliases, params, expected)?;
+) -> Result<(FieldType, bool, bool), SqlCheckError> {
+    // Avoid leaking `Bool` from WHERE/ON/AND/OR into a leading parameter in `WHERE $1 = col`.
+    let deferred_param = matches!(p.peek(), Some(Tok::Param(_)))
+        && matches!(
+            p.toks.get(p.pos + 1),
+            Some(Tok::Eq | Tok::Neq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge)
+        );
+    if deferred_param {
+        let Some(Tok::Param(idx)) = p.next() else {
+            unreachable!()
+        };
+        p.pos += 1; // comparison operator
+        let (rhs_ty, _, _) = check_add(p, scope, nullable_aliases, params, None)?;
+        if let Some(&prev) = params.get(idx) {
+            if prev != rhs_ty {
+                return Err(err(format!(
+                    "parameter `${idx}` used with conflicting types `{}` and `{}`",
+                    prev.as_str(),
+                    rhs_ty.as_str()
+                )));
+            }
+        } else {
+            params.insert(*idx, rhs_ty);
+        }
+        return Ok((FieldType::Bool, false, false));
+    }
+    let (lhs_ty, lhs_null, lhs_lit_null) = check_add(p, scope, nullable_aliases, params, expected)?;
     if p.peek_kw("IS") {
         p.pos += 1;
         if p.peek_kw("NOT") {
             p.pos += 1;
         }
         p.expect_kw("NULL")?;
-        return Ok((FieldType::Bool, false));
+        return Ok((FieldType::Bool, false, false));
     }
     let is_cmp = matches!(
         p.peek(),
@@ -652,17 +703,18 @@ fn check_cmp(
     );
     if is_cmp {
         p.pos += 1;
-        let (rhs_ty, rhs_null) = check_add(p, scope, nullable_aliases, params, Some(lhs_ty))?;
-        if lhs_ty != rhs_ty && !lhs_null && !rhs_null {
+        let (rhs_ty, _, rhs_lit_null) =
+            check_add(p, scope, nullable_aliases, params, Some(lhs_ty))?;
+        if lhs_ty != rhs_ty && !lhs_lit_null && !rhs_lit_null {
             return Err(err(format!(
                 "comparison type mismatch: `{}` vs `{}`",
                 lhs_ty.as_str(),
                 rhs_ty.as_str()
             )));
         }
-        return Ok((FieldType::Bool, false));
+        return Ok((FieldType::Bool, false, false));
     }
-    Ok((lhs_ty, lhs_null))
+    Ok((lhs_ty, lhs_null, lhs_lit_null))
 }
 
 fn check_add(
@@ -671,11 +723,12 @@ fn check_add(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
     expected: Option<FieldType>,
-) -> Result<(FieldType, bool), SqlCheckError> {
-    let (mut ty, mut null) = check_primary(p, scope, nullable_aliases, params, expected)?;
+) -> Result<(FieldType, bool, bool), SqlCheckError> {
+    let (mut ty, mut null, mut lit_null) =
+        check_primary(p, scope, nullable_aliases, params, expected)?;
     while matches!(p.peek(), Some(Tok::Plus | Tok::Minus)) {
         p.pos += 1;
-        let (rty, rnull) = check_primary(p, scope, nullable_aliases, params, Some(ty))?;
+        let (rty, rnull, _) = check_primary(p, scope, nullable_aliases, params, Some(ty))?;
         if ty != rty || !matches!(ty, FieldType::I64 | FieldType::F64) {
             return Err(err(format!(
                 "arithmetic expects matching numeric operands, got `{}` and `{}`",
@@ -685,8 +738,9 @@ fn check_add(
         }
         ty = rty;
         null |= rnull;
+        lit_null = false;
     }
-    Ok((ty, null))
+    Ok((ty, null, lit_null))
 }
 
 fn check_primary(
@@ -695,11 +749,11 @@ fn check_primary(
     nullable_aliases: &std::collections::BTreeSet<String>,
     params: &mut BTreeMap<usize, FieldType>,
     expected: Option<FieldType>,
-) -> Result<(FieldType, bool), SqlCheckError> {
+) -> Result<(FieldType, bool, bool), SqlCheckError> {
     match p.next() {
-        Some(Tok::Int(_)) => Ok((FieldType::I64, false)),
-        Some(Tok::Float(_)) => Ok((FieldType::F64, false)),
-        Some(Tok::Str(_)) => Ok((FieldType::Text, false)),
+        Some(Tok::Int(_)) => Ok((FieldType::I64, false, false)),
+        Some(Tok::Float(_)) => Ok((FieldType::F64, false, false)),
+        Some(Tok::Str(_)) => Ok((FieldType::Text, false, false)),
         Some(Tok::Param(idx)) => {
             if let Some(exp) = expected {
                 if let Some(&prev) = params.get(idx) {
@@ -713,9 +767,9 @@ fn check_primary(
                 } else {
                     params.insert(*idx, exp);
                 }
-                Ok((exp, false))
+                Ok((exp, false, false))
             } else if let Some(&prev) = params.get(idx) {
-                Ok((prev, false))
+                Ok((prev, false, false))
             } else {
                 Err(err(format!("cannot infer type for SQL parameter `${idx}`")))
             }
@@ -728,10 +782,10 @@ fn check_primary(
         Some(Tok::Ident(name)) => {
             let upper = name.to_ascii_uppercase();
             if upper == "TRUE" || upper == "FALSE" {
-                return Ok((FieldType::Bool, false));
+                return Ok((FieldType::Bool, false, false));
             }
             if upper == "NULL" {
-                return Ok((expected.unwrap_or(FieldType::Text), true));
+                return Ok((expected.unwrap_or(FieldType::Text), true, true));
             }
             if p.peek_is(&Tok::LParen) {
                 // Aggregate call: COUNT(*), COUNT(col), SUM(col), AVG(col), MIN(col), MAX(col).
@@ -743,18 +797,18 @@ fn check_primary(
                         } else {
                             let _ = check_expr(p, scope, nullable_aliases, params, None)?;
                         }
-                        (FieldType::I64, false)
+                        (FieldType::I64, false, false)
                     }
                     "SUM" | "MIN" | "MAX" => {
-                        let (ty, _) = check_expr(p, scope, nullable_aliases, params, None)?;
-                        (ty, true)
+                        let (ty, _, _) = check_expr(p, scope, nullable_aliases, params, None)?;
+                        (ty, true, false)
                     }
                     "AVG" => {
-                        let (ty, _) = check_expr(p, scope, nullable_aliases, params, None)?;
+                        let (ty, _, _) = check_expr(p, scope, nullable_aliases, params, None)?;
                         if !matches!(ty, FieldType::I64 | FieldType::F64) {
                             return Err(err("AVG expects numeric argument"));
                         }
-                        (FieldType::F64, true)
+                        (FieldType::F64, true, false)
                     }
                     other => return Err(err(format!("unsupported SQL function `{other}`"))),
                 };
@@ -769,7 +823,7 @@ fn check_primary(
                 };
                 let (_, field) = lookup_column(schema, &col)?;
                 let nullable = field.nullable || nullable_aliases.contains(name.as_str());
-                return Ok((field.ty, nullable));
+                return Ok((field.ty, nullable, false));
             }
             // Unqualified column lookup across tables in scope.
             let mut found = None;
@@ -778,7 +832,7 @@ fn check_primary(
                     if found.is_some() {
                         return Err(err(format!("ambiguous column `{name}`; qualify with table alias")));
                     }
-                    found = Some((field.ty, field.nullable || nullable_aliases.contains(alias.as_str())));
+                    found = Some((field.ty, field.nullable || nullable_aliases.contains(alias.as_str()), false));
                 }
             }
             if let Some(hit) = found {

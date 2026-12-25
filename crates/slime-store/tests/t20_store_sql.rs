@@ -88,7 +88,11 @@ fn one_million_crash_injected_wal_and_cow_trials_preserve_serializability() {
                 // Normal or fault-injected commit.
                 let inject_enospc = action == 11;
                 if inject_enospc {
-                    store.fs_mut().enospc_partial_bytes = Some(rng.next_usize(28));
+                    if (rng.next_u64() & 1) == 0 {
+                        store.fs_mut().enospc_partial_bytes = Some(rng.next_usize(28));
+                    } else {
+                        store.fs_mut().fail_next_sync = true;
+                    }
                 }
                 let mut tx = store.begin_tx();
                 let is_del = (rng.next_u64() & 7) == 0;
@@ -318,6 +322,10 @@ fn schema_evolution_handles_add_reorder_and_blocks_breaking_types() {
     })
     .expect("explicit migrator");
     assert_eq!(explicit[0], SqlValue::Text("7".into()));
+    assert!(matches!(
+        migrate_record_with(&old, &breaking, &row, |r| vec![r[0].clone(), r[1].clone()]),
+        Err(MigrationError::IncompatibleType { field, .. }) if field == "id"
+    ));
 }
 
 #[test]
@@ -365,6 +373,20 @@ fn comptime_sql_checker_validates_schemas_params_joins_and_typos() {
     )
     .expect_err("NOT NULL violation must fail");
     assert!(bad_null.message.contains("NOT NULL"), "{bad_null}");
+
+    // Regression checks from #83: UTF-8 string literals, nullable col type mismatch, SELECT * LEFT JOIN,
+    // missing comma, omitted NOT NULL column, qualified default col name, and leading param `WHERE $1 = col`.
+    check_sql("SELECT o.id FROM orders o WHERE o.note = 'café ☕';", &schemas)
+        .expect("utf8 literal");
+    assert!(check_sql("SELECT id FROM orders WHERE note = 42;", &schemas).is_err());
+    let star_left = check_sql("SELECT * FROM orders o LEFT JOIN users u ON o.customer_id = u.id;", &schemas)
+        .expect("select * left join");
+    assert!(star_left.columns.iter().find(|c| c.name == "email").unwrap().nullable);
+    assert!(check_sql("SELECT id total FROM orders;", &schemas).is_err());
+    assert!(check_sql("INSERT INTO orders (id) VALUES (1);", &schemas).is_err());
+    let qual = check_sql("SELECT o.id FROM orders o WHERE $1 = o.id;", &schemas).expect("leading param");
+    assert_eq!(qual.columns[0].name, "id");
+    assert_eq!(qual.params, vec![FieldType::I64]);
 }
 
 #[test]
@@ -439,4 +461,16 @@ fn pg_wire_v3_scram_sha256_and_extended_query_over_loopback_tcp() {
     assert_eq!(res.rows, vec![vec![Some(b"42".to_vec()), Some(b"mug".to_vec())]]);
     client.close();
     srv.join().expect("server thread");
+
+    // Rogue server skipping SCRAM and sending AuthOk + ReadyForQuery must be rejected.
+    let rogue_l = TcpListener::bind("127.0.0.1:0").expect("bind rogue");
+    let rogue_addr = rogue_l.local_addr().unwrap();
+    let rogue = thread::spawn(move || {
+        let (mut sock, _) = rogue_l.accept().unwrap();
+        let _ = read_startup(&mut sock).unwrap();
+        sock.write_all(&BackendMsg::AuthOk.encode()).unwrap();
+        sock.write_all(&BackendMsg::ReadyForQuery(b'I').encode()).unwrap();
+    });
+    assert!(PgClient::connect_scram(rogue_addr, "slime", "pw", "shop").is_err());
+    rogue.join().unwrap();
 }
