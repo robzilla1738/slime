@@ -51,6 +51,8 @@ pub enum SizeKind {
     Elf,
     /// Thin 64-bit little-endian Mach-O object or image.
     MachO,
+    /// Windows COFF object (`.obj`) or static archive (`.lib`).
+    Coff,
 }
 
 impl SizeKind {
@@ -60,6 +62,7 @@ impl SizeKind {
             SizeKind::Wasm => "wasm",
             SizeKind::Elf => "elf",
             SizeKind::MachO => "macho",
+            SizeKind::Coff => "coff",
         }
     }
 }

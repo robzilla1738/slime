@@ -1,0 +1,299 @@
+//! On-disk section and container accounting for COFF objects (`.obj`) and
+//! COFF static archives (`.lib`).
+
+use std::collections::BTreeMap;
+
+use crate::{SectionEntry, SizeKind, SizeReport};
+
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+const COFF_HEADER_SIZE: usize = 20;
+const SECTION_HEADER_SIZE: usize = 40;
+const SYMBOL_SIZE: usize = 18;
+const RELOC_SIZE: usize = 10;
+const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+const AR_MEMBER_HEADER_SIZE: usize = 60;
+
+/// Returns `true` when `bytes` begins with a supported COFF machine header
+/// (`i386`, `x86_64`, or `arm64`) and fits its section table.
+pub fn is_coff_object(bytes: &[u8]) -> bool {
+    if bytes.len() < COFF_HEADER_SIZE {
+        return false;
+    }
+    let machine = u16le(bytes, 0);
+    if !matches!(
+        machine,
+        IMAGE_FILE_MACHINE_I386 | IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64
+    ) {
+        return false;
+    }
+    let num_sections = usize::from(u16le(bytes, 2));
+    let opt_size = usize::from(u16le(bytes, 16));
+    let table_end = COFF_HEADER_SIZE
+        .checked_add(opt_size)
+        .and_then(|o| num_sections.checked_mul(SECTION_HEADER_SIZE).and_then(|t| o.checked_add(t)));
+    matches!(table_end, Some(end) if end <= bytes.len())
+}
+
+/// Returns `true` when `bytes` begins with the Unix/COFF `!<arch>\n` archive magic.
+pub fn is_coff_archive(bytes: &[u8]) -> bool {
+    bytes.starts_with(AR_MAGIC)
+}
+
+/// Parses a COFF object file (`.obj`) into exact non-overlapping section and
+/// container-overhead entries. Verified all-zero alignment gaps are attributed
+/// to `__coff_align_pad`; non-zero unexplained gaps remain unassigned.
+pub fn parse_coff_size(
+    artifact: impl Into<String>,
+    bytes: &[u8],
+) -> Result<SizeReport, &'static str> {
+    let (sections, code_bytes) = parse_coff_ranges(bytes)?;
+    Ok(SizeReport {
+        artifact: artifact.into(),
+        kind: SizeKind::Coff,
+        raw_bytes: bytes.len() as u64,
+        gzip_bytes: None,
+        code_bytes,
+        sections,
+        functions: Vec::new(),
+    })
+}
+
+/// Parses a COFF static archive (`.lib`) composed of COFF `.obj` members.
+/// Archive headers, linker member indices (`/`), longname tables (`//`), and
+/// alignment pad bytes are attributed to container sections.
+pub fn parse_coff_archive_size(
+    artifact: impl Into<String>,
+    bytes: &[u8],
+) -> Result<SizeReport, &'static str> {
+    if !is_coff_archive(bytes) {
+        return Err("expected COFF archive magic !<arch>\\n");
+    }
+    let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut code_bytes = 0u64;
+    let mut add = |name: String, len: u64| {
+        if len > 0 {
+            *totals.entry(name).or_default() += len;
+        }
+    };
+    add("__ar_header".to_owned(), AR_MAGIC.len() as u64);
+
+    let mut pos = AR_MAGIC.len();
+    let mut saw_coff_member = false;
+    while pos < bytes.len() {
+        let hdr = bytes
+            .get(pos..pos.checked_add(AR_MEMBER_HEADER_SIZE).ok_or("archive offset overflow")?)
+            .ok_or("truncated archive member header")?;
+        if &hdr[58..60] != b"`\n" {
+            return Err("invalid archive member terminator");
+        }
+        let name = std::str::from_utf8(&hdr[0..16])
+            .map_err(|_| "invalid archive member name")?
+            .trim_end();
+        let size_str = std::str::from_utf8(&hdr[48..58])
+            .map_err(|_| "invalid archive member size")?
+            .trim();
+        let size: usize = size_str
+            .parse()
+            .map_err(|_| "non-numeric archive member size")?;
+        add("__ar_header".to_owned(), AR_MEMBER_HEADER_SIZE as u64);
+        let data_start = pos + AR_MEMBER_HEADER_SIZE;
+        let data_end = data_start
+            .checked_add(size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or("archive member exceeds file")?;
+        let payload = &bytes[data_start..data_end];
+        if name == "/" {
+            add("__ar_symtab".to_owned(), size as u64);
+        } else if name == "//" {
+            add("__ar_strtab".to_owned(), size as u64);
+        } else if is_coff_object(payload) {
+            saw_coff_member = true;
+            let (member_sections, member_code) = parse_coff_ranges(payload)?;
+            code_bytes = code_bytes
+                .checked_add(member_code)
+                .ok_or("COFF code size overflow")?;
+            for entry in member_sections {
+                add(entry.name, entry.bytes);
+            }
+        } else {
+            return Err("unsupported non-COFF member in archive");
+        }
+        pos = data_end;
+        if pos % 2 == 1 {
+            if pos >= bytes.len() {
+                return Err("truncated archive alignment byte");
+            }
+            if bytes[pos] == b'\n' || bytes[pos] == 0 {
+                add("__ar_pad".to_owned(), 1);
+            }
+            pos += 1;
+        }
+    }
+    if !saw_coff_member {
+        return Err("COFF archive contains no object members");
+    }
+    let sections = totals
+        .into_iter()
+        .map(|(name, bytes)| SectionEntry { name, bytes })
+        .collect();
+    Ok(SizeReport {
+        artifact: artifact.into(),
+        kind: SizeKind::Coff,
+        raw_bytes: bytes.len() as u64,
+        gzip_bytes: None,
+        code_bytes,
+        sections,
+        functions: Vec::new(),
+    })
+}
+
+fn parse_coff_ranges(bytes: &[u8]) -> Result<(Vec<SectionEntry>, u64), &'static str> {
+    if !is_coff_object(bytes) {
+        return Err("expected a valid COFF object (i386, x86_64, or arm64)");
+    }
+    let num_sections = usize::from(u16le(bytes, 2));
+    let symtab_off = u32le(bytes, 8) as usize;
+    let num_symbols = u32le(bytes, 12) as usize;
+    let opt_size = usize::from(u16le(bytes, 16));
+    let sec_table_start = COFF_HEADER_SIZE + opt_size;
+    let header_end = sec_table_start + num_sections * SECTION_HEADER_SIZE;
+
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    ranges.push((0, header_end, "__coff_header".to_owned()));
+
+    // Locate optional string table right after symbol table.
+    let strtab = if symtab_off != 0 {
+        let sym_bytes = num_symbols
+            .checked_mul(SYMBOL_SIZE)
+            .ok_or("COFF symbol table overflow")?;
+        let sym_end = symtab_off
+            .checked_add(sym_bytes)
+            .filter(|&end| end <= bytes.len())
+            .ok_or("COFF symbol table exceeds file")?;
+        if sym_bytes > 0 {
+            ranges.push((symtab_off, sym_end, "__coff_symtab".to_owned()));
+        }
+        if sym_end + 4 <= bytes.len() {
+            let str_size = u32le(bytes, sym_end) as usize;
+            if str_size >= 4 {
+                let str_end = sym_end
+                    .checked_add(str_size)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or("COFF string table exceeds file")?;
+                ranges.push((sym_end, str_end, "__coff_strtab".to_owned()));
+                Some(&bytes[sym_end..str_end])
+            } else {
+                return Err("invalid COFF string table length");
+            }
+        } else {
+            None
+        }
+    } else if num_symbols != 0 {
+        return Err("COFF symbol count without symbol table offset");
+    } else {
+        None
+    };
+
+    let mut code_bytes = 0u64;
+    for i in 0..num_sections {
+        let off = sec_table_start + i * SECTION_HEADER_SIZE;
+        let hdr = &bytes[off..off + SECTION_HEADER_SIZE];
+        let raw_size = u32le(hdr, 16) as usize;
+        let raw_ptr = u32le(hdr, 20) as usize;
+        let reloc_ptr = u32le(hdr, 24) as usize;
+        let num_relocs = usize::from(u16le(hdr, 32));
+        let characteristics = u32le(hdr, 36);
+        let name = resolve_section_name(&hdr[0..8], strtab)?;
+
+        let is_uninit = (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
+        if raw_size > 0 && raw_ptr != 0 && !is_uninit {
+            let end = raw_ptr
+                .checked_add(raw_size)
+                .filter(|&end| end <= bytes.len())
+                .ok_or("COFF section data exceeds file")?;
+            if raw_ptr < header_end {
+                return Err("COFF section overlaps header");
+            }
+            if (characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)) != 0
+                || name == ".text"
+                || name.starts_with(".text$")
+            {
+                code_bytes = code_bytes
+                    .checked_add(raw_size as u64)
+                    .ok_or("COFF code size overflow")?;
+            }
+            ranges.push((raw_ptr, end, name));
+        }
+
+        if num_relocs > 0 {
+            let rel_bytes = num_relocs
+                .checked_mul(RELOC_SIZE)
+                .ok_or("COFF relocation table overflow")?;
+            let rel_end = reloc_ptr
+                .checked_add(rel_bytes)
+                .filter(|&end| end <= bytes.len())
+                .ok_or("COFF relocation table exceeds file")?;
+            if reloc_ptr < header_end {
+                return Err("COFF relocation table overlaps header");
+            }
+            ranges.push((reloc_ptr, rel_end, "__coff_relocs".to_owned()));
+        }
+    }
+
+    ranges.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err("overlapping COFF file ranges");
+    }
+
+    let mut totals: BTreeMap<String, u64> = BTreeMap::new();
+    let mut prev_end = 0usize;
+    for (start, end, name) in ranges {
+        if start > prev_end && bytes[prev_end..start].iter().all(|&b| b == 0) {
+            *totals.entry("__coff_align_pad".to_owned()).or_default() += (start - prev_end) as u64;
+        }
+        *totals.entry(name).or_default() += (end - start) as u64;
+        prev_end = end;
+    }
+    if prev_end < bytes.len() && bytes[prev_end..].iter().all(|&b| b == 0) {
+        *totals.entry("__coff_align_pad".to_owned()).or_default() += (bytes.len() - prev_end) as u64;
+    }
+
+    let sections = totals
+        .into_iter()
+        .filter(|(_, len)| *len > 0)
+        .map(|(name, bytes)| SectionEntry { name, bytes })
+        .collect();
+    Ok((sections, code_bytes))
+}
+
+fn resolve_section_name(raw: &[u8], strtab: Option<&[u8]>) -> Result<String, &'static str> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = std::str::from_utf8(&raw[..end]).map_err(|_| "invalid COFF section name")?;
+    if let Some(rest) = s.strip_prefix('/') {
+        let off: usize = rest.parse().map_err(|_| "invalid COFF long section offset")?;
+        let tab = strtab.ok_or("COFF long section name missing string table")?;
+        let tail = tab.get(off..).ok_or("COFF long section offset out of bounds")?;
+        let nul = tail.iter().position(|&b| b == 0).ok_or("unterminated COFF section name")?;
+        Ok(String::from_utf8_lossy(&tail[..nul]).into_owned())
+    } else {
+        Ok(s.to_owned())
+    }
+}
+
+fn u16le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn u32le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}

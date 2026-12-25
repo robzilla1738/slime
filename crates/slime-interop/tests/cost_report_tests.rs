@@ -543,5 +543,5 @@ fn elf_and_macho_container_sections_avoid_double_counting() {
     if macho_sr.sections.iter().any(|s| s.name == "__LD,__compact_unwind") {
         assert!(category_bytes(&macho_why, ByteCategory::ContainerOverhead) >= 32);
     }
-    assert!(macho_why.unassigned_bytes > 0);
+    assert_eq!(macho_why.unassigned_bytes, 0, "Mach-O --why must have 0 B unassigned");
 }

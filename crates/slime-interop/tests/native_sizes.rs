@@ -43,7 +43,11 @@ fn cross_target_objects_exclude_zero_fill() {
         assert!(report.sections.iter().all(|s| !s.name.ends_with("bss")));
         let ledger = build_byte_ledger(&report, &Default::default());
         let used: u64 = ledger.entries.iter().map(|e| e.linked_bytes).sum();
-        assert!(ledger.unassigned_bytes > 0);
+        if kind == SizeKind::MachO {
+            assert_eq!(ledger.unassigned_bytes, 0, "Mach-O byte ledger must be 0 B unassigned");
+        } else {
+            assert!(ledger.unassigned_bytes > 0);
+        }
         assert_eq!(used + ledger.unassigned_bytes, bytes.len() as u64);
     }
     fs::remove_dir_all(&dir).expect("cleanup");
@@ -74,7 +78,14 @@ fn macho_rejects_invalid_ranges_before_attribution() {
     }
     let report = parse_macho_size("good", &bytes).expect("valid fixture");
     assert_eq!(report.code_bytes, 4);
-    assert_eq!(report.sections.len(), 2);
+    assert_eq!(
+        report
+            .sections
+            .iter()
+            .filter(|s| !s.name.starts_with("__macho_"))
+            .count(),
+        2
+    );
     for end in 0..bytes.len() {
         assert!(
             parse_macho_size("truncated", &bytes[..end]).is_err(),

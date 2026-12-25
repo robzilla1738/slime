@@ -1225,9 +1225,40 @@ pub(crate) fn is_container_section(name: &str) -> bool {
             | "__DATA,__mod_init_func"
             | "__LLVM,__bitcode"
             | "__LLVM,__cmdline"
+            | "__macho_header"
+            | "__macho_relocs"
+            | "__macho_symtab"
+            | "__macho_strtab"
+            | "__macho_linkedit"
+            | "__macho_align_pad"
+            // Standard COFF and archive container/metadata sections.
+            | "__coff_header"
+            | "__coff_relocs"
+            | "__coff_symtab"
+            | "__coff_strtab"
+            | "__coff_align_pad"
+            | "__ar_header"
+            | "__ar_symtab"
+            | "__ar_strtab"
+            | "__ar_pad"
+            | ".drectve"
+            | ".pdata"
+            | ".xdata"
+            | ".sxdata"
+            | ".chks64"
+            | ".voltbl"
+            | ".00cfg"
+            | ".gfids$y"
+            | ".giats$y"
+            | ".gljmp$y"
+            | ".retplne"
+            | ".reloc"
+            | ".buildid"
     ) || name.starts_with(".rela.")
         || name.starts_with(".rel.")
         || name.starts_with(".note")
+        || name.starts_with(".debug$")
+        || name.starts_with(".CRT$")
         || name == ".gnu.build-id"
         || name == ".llvm_addrsig"
 }
@@ -1245,6 +1276,7 @@ fn classify_section(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> B
             | "__TEXT,__text"
             | "code"
             | ".rodata"
+            | ".rdata"
             | "data"
             | ".data"
             | "__TEXT,__const"
@@ -1256,8 +1288,11 @@ fn classify_section(name: &str, overrides: &BTreeMap<String, ByteCategory>) -> B
             | "__DATA,__const"
             | "__DATA_CONST,__const"
     ) || name.starts_with(".text.")
+        || name.starts_with(".text$")
         || name.starts_with(".rodata.")
+        || name.starts_with(".rdata$")
         || name.starts_with(".data.")
+        || name.starts_with(".data$")
     {
         return ByteCategory::Application;
     }

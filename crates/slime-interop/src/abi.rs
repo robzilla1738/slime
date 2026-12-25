@@ -1250,7 +1250,8 @@ pub(crate) fn is_valid_ident(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-pub(crate) fn to_pascal_case(s: &str) -> String {
+/// Converts `snake_case` to `PascalCase`.
+pub fn to_pascal_case(s: &str) -> String {
     let mut out = String::new();
     for part in s.split('_').filter(|p| !p.is_empty()) {
         let mut chars = part.chars();

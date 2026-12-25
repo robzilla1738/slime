@@ -10,13 +10,16 @@
 
 pub mod abi;
 pub mod c_emit;
+pub mod coff_size;
 pub mod cost_report;
 pub mod elf_size;
 pub mod fixtures;
 mod macho_size;
+pub mod rust_emit;
 pub mod size_report;
 mod slime_wasm;
 pub use slime_wasm::Passing;
+pub mod swift_emit;
 pub mod ts_emit;
 pub mod wasm_size;
 
@@ -26,6 +29,7 @@ pub use abi::{
     TargetAbi, TrapCode, TypeLayout, VariantLayout,
 };
 pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
+pub use coff_size::{is_coff_archive, is_coff_object, parse_coff_archive_size, parse_coff_size};
 pub use cost_report::{
     build_enum_layout_report, build_html_bundle_why_report, build_size_why_report,
     build_struct_layout_report, format_allocation_report_human, format_allocation_report_json,
@@ -36,12 +40,17 @@ pub use cost_report::{
 };
 pub use elf_size::{parse_elf_size, ElfSection, ElfSizeError, ElfSizeReport};
 pub use macho_size::parse_macho_size;
+pub use rust_emit::{emit_rust_cartridge, RustCartridgeFiles, RustEmitOptions};
 pub use size_report::{
     build_byte_ledger, diff_size_reports, evaluate_budgets, evaluate_byte_budgets,
     format_ledger_json, format_size_diff_human, format_size_diff_json, format_size_json,
     format_size_table, BudgetCheck, BudgetOutcome, ByteBudget, ByteBudgetCheck, ByteBudgetOutcome,
     ByteLedger, ByteLedgerEntry, SectionEntry, SizeDelta, SizeDiff, SizeChecks, SizeKind, SizeReport,
     SymbolSize, DECIMAL_MB_BYTES,
+};
+pub use swift_emit::{
+    emit_module_map, emit_swift_wrapper, SwiftEmitOptions, SwiftMetalBinding, SwiftShaderEntry,
+    SwiftShaderInfo, SwiftVertexColumn,
 };
 pub use ts_emit::{emit_mjs_wrapper, emit_slime_mjs_wrapper, emit_ts_declarations, TsEmitOptions};
 pub use wasm_size::{

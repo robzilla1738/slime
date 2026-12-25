@@ -155,6 +155,14 @@ function readExportNumber(val) {
 export class SlimeLinearMemory {
   #liveSlabs = new Map();
   #freeLists = new Map();
+  #lastBuffer = null;
+  #generation = 0;
+  #u8 = null;
+  #i32 = null;
+  #u32 = null;
+  #f32 = null;
+  #f64 = null;
+  #view = null;
 
   /**
    * @param {WebAssembly.Memory} memory
@@ -165,6 +173,7 @@ export class SlimeLinearMemory {
     this.memory = memory;
     this.exports = exports;
     this.growable = options.growable ?? true;
+    this.#lastBuffer = memory.buffer;
 
     const heapBase =
       readExportNumber(options.initialHeapOffset) ??
@@ -177,40 +186,87 @@ export class SlimeLinearMemory {
     this.highWater = this.heapBase;
   }
 
+  #syncBuffer() {
+    const current = this.memory.buffer;
+    if (this.#lastBuffer !== current) {
+      this.#lastBuffer = current;
+      this.#generation += 1;
+      this.#u8 = null;
+      this.#i32 = null;
+      this.#u32 = null;
+      this.#f32 = null;
+      this.#f64 = null;
+      this.#view = null;
+    }
+    return current;
+  }
+
+  /** Monotonic counter incremented whenever `memory.grow` replaces the backing `ArrayBuffer`. */
+  get generation() {
+    this.#syncBuffer();
+    return this.#generation;
+  }
+
   get buffer() {
-    return this.memory.buffer;
+    return this.#syncBuffer();
   }
 
   get byteLength() {
-    return this.memory.buffer.byteLength;
+    return this.#syncBuffer().byteLength;
   }
 
   get u8() {
-    return new Uint8Array(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#u8) this.#u8 = new Uint8Array(buf);
+    return this.#u8;
   }
 
   get i32() {
-    return new Int32Array(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#i32) this.#i32 = new Int32Array(buf);
+    return this.#i32;
   }
 
   get u32() {
-    return new Uint32Array(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#u32) this.#u32 = new Uint32Array(buf);
+    return this.#u32;
   }
 
   get f32() {
-    return new Float32Array(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#f32) this.#f32 = new Float32Array(buf);
+    return this.#f32;
   }
 
   get f64() {
-    return new Float64Array(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#f64) this.#f64 = new Float64Array(buf);
+    return this.#f64;
   }
 
   get view() {
-    return new DataView(this.memory.buffer);
+    const buf = this.#syncBuffer();
+    if (!this.#view) this.#view = new DataView(buf);
+    return this.#view;
+  }
+
+  /** Explicitly grow linear memory by `pages` 64 KiB pages and invalidate cached views. */
+  grow(pages) {
+    if (!Number.isSafeInteger(pages) || pages < 0) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, `invalid grow page count ${pages}`);
+    }
+    if (pages === 0) return this.byteLength / 65536;
+    if (!this.growable) {
+      throw new SlimeTrapError(SLIME_TRAP.OOM, "linear memory growth disabled");
+    }
+    const prev = this.memory.grow(pages);
+    this.#syncBuffer();
+    return prev;
   }
 
   ensureCapacity(endOffset) {
-    const current = this.memory.buffer.byteLength;
+    const current = this.#syncBuffer().byteLength;
     if (endOffset <= current) return;
     if (!this.growable) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `linear memory limit ${current} < ${endOffset}`);
@@ -221,6 +277,7 @@ export class SlimeLinearMemory {
     if (prev < 0) {
       throw new SlimeTrapError(SLIME_TRAP.OOM, `failed to grow memory by ${neededPages} pages`);
     }
+    this.#syncBuffer();
   }
 
   /**
@@ -451,6 +508,7 @@ export class SlimeLinearMemory {
    * Note: views become detached after `memory.grow()`.
    */
   columnView(offset, count, type = "f32") {
+    const buf = this.#syncBuffer();
     const checkAlign = (align) => {
       if (offset % align !== 0) {
         throw new SlimeTrapError(
@@ -462,26 +520,71 @@ export class SlimeLinearMemory {
     switch (type) {
       case "u8":
         this.checkRange(offset, count);
-        return new Uint8Array(this.memory.buffer, offset, count);
+        return new Uint8Array(buf, offset, count);
       case "i32":
         checkAlign(4);
         this.checkRange(offset, count * 4);
-        return new Int32Array(this.memory.buffer, offset, count);
+        return new Int32Array(buf, offset, count);
       case "u32":
         checkAlign(4);
         this.checkRange(offset, count * 4);
-        return new Uint32Array(this.memory.buffer, offset, count);
+        return new Uint32Array(buf, offset, count);
       case "f32":
         checkAlign(4);
         this.checkRange(offset, count * 4);
-        return new Float32Array(this.memory.buffer, offset, count);
+        return new Float32Array(buf, offset, count);
       case "f64":
         checkAlign(8);
         this.checkRange(offset, count * 8);
-        return new Float64Array(this.memory.buffer, offset, count);
+        return new Float64Array(buf, offset, count);
       default:
         throw new Error(`Unsupported columnView type: ${type}`);
     }
+  }
+
+  /**
+   * Auto-refreshing typed-array view handle that transparently rebuilds its
+   * backing view whenever `memory.grow` replaces `memory.buffer`.
+   */
+  liveView(offset, count, type = "f32") {
+    let cached = this.columnView(offset, count, type);
+    let gen = this.#generation;
+    const self = this;
+    const refresh = () => {
+      const currentGen = self.generation;
+      if (currentGen !== gen) {
+        cached = self.columnView(offset, count, type);
+        gen = currentGen;
+      }
+      return cached;
+    };
+    return {
+      offset,
+      count,
+      type,
+      get generation() {
+        refresh();
+        return gen;
+      },
+      get view() {
+        return refresh();
+      },
+      get length() {
+        return count;
+      },
+      get byteLength() {
+        return refresh().byteLength;
+      },
+      read(index) {
+        return refresh()[index];
+      },
+      write(index, value) {
+        refresh()[index] = value;
+      },
+      toArray() {
+        return Array.from(refresh());
+      },
+    };
   }
 }
 
