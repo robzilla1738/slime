@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+#[path = "view.rs"]
+mod view;
 #[path = "abi.rs"]
 pub(crate) mod abi;
 use crate::debug::DebugInfo;
@@ -211,6 +213,9 @@ pub fn emit_module_with_sources(
         match options.target {
             Target::Native => {
                 let _ = writeln!(out, "%slime.Slice = type {{ ptr, i64 }}");
+                if !m.adapted_slice_elements.is_empty() {
+                    let _ = writeln!(out, "%slime.View = type {{ ptr, i64, i64, i64, ptr, ptr, ptr }}");
+                }
             }
             Target::Wasm32 => {
                 let _ = writeln!(out, "%slime.Slice = type {{ ptr, i32 }}");
@@ -1625,6 +1630,7 @@ pub fn llvm_type_size_align(m: &Module, ty: &Type, target: Target) -> (u32, u32)
             Target::Wasm32 => (4, 4),
         },
         Type::Slice { .. } => match target {
+            Target::Native if view::adapted(m, ty) => (56, 8),
             Target::Native => (16, 8), // %slime.Slice = { ptr, i64 }
             Target::Wasm32 => (8, 4),  // %slime.Slice = { ptr, i32 }
         },
@@ -1715,7 +1721,7 @@ pub(crate) fn llvm_type(_m: &Module, ty: &Type) -> String {
         Type::Table(_) => "%slime.Table".into(),
         Type::Handle(_) => "%slime.Handle".into(),
         Type::Ref { .. } | Type::Func(_) => "ptr".into(),
-        Type::Slice { .. } => "%slime.Slice".into(),
+        Type::Slice { .. } => view::header(_m,ty).into(),
     }
 }
 
@@ -1826,6 +1832,9 @@ struct FnEmitter<'a> {
     /// Tracks locals that came from `Alloc` so `Drop` frees them (vs non-owning borrows).
     alloc_locals: Vec<bool>,
     view_widths: Vec<Option<u32>>,
+    direct_writes: Vec<view::Writeback>,
+    borrow_writes: Vec<view::Writeback>,
+    borrow_widths: std::collections::HashMap<LocalId, Option<u32>>,
     literals: std::collections::BTreeMap<Vec<u8>, usize>,
 }
 
@@ -1841,6 +1850,9 @@ impl<'a> FnEmitter<'a> {
             lbl: 0,
             alloc_locals: vec![false; f.locals.len()],
             view_widths: view_widths(f, opts.target),
+            direct_writes: Vec::new(),
+            borrow_writes: Vec::new(),
+            borrow_widths: Default::default(),
             literals: Default::default(),
         }
     }
@@ -1875,10 +1887,12 @@ impl<'a> FnEmitter<'a> {
         elem_ty: &Type,
         width: Option<u32>,
     ) -> (String, String, String) {
+        let adapted = self.m.adapted_slice_elements.contains(elem_ty);
+        let header = if adapted { "%slime.View" } else { "%slime.Slice" };
         let len_p = self.next_tmp();
         let _ = writeln!(
             self.out,
-            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 1",
+            "  {} = getelementptr {header}, ptr {}, i32 0, i32 1",
             len_p, slice_ptr
         );
         let (len_i64, len_i32) = match self.opts.target {
@@ -1913,6 +1927,9 @@ impl<'a> FnEmitter<'a> {
         if stride > 0 {
             match self.opts.target {
                 Target::Native => {
+                    let stride = if adapted {
+                        self.view_field(slice_ptr, 2, "i64")
+                    } else { stride.to_string() };
                     let pair = self.next_tmp();
                     let mul_ovf = self.next_tmp();
                     let too_big = self.next_tmp();
@@ -1969,7 +1986,7 @@ impl<'a> FnEmitter<'a> {
         let data_p = self.next_tmp();
         let _ = writeln!(
             self.out,
-            "  {} = getelementptr %slime.Slice, ptr {}, i32 0, i32 0",
+            "  {} = getelementptr {header}, ptr {}, i32 0, i32 0",
             data_pp, slice_ptr
         );
         let _ = writeln!(self.out, "  {} = load ptr, ptr {}", data_p, data_pp);
@@ -2039,7 +2056,10 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "{memory_ok}:");
             }
 
-            if elem_align > 1 {
+            if adapted || elem_align > 1 {
+                let mask = if adapted {
+                    self.view_field(slice_ptr, 3, "i64")
+                } else { (elem_align - 1).to_string() };
                 let rem = self.next_tmp();
                 let mis = self.next_tmp();
                 let align_bad = self.next_lbl("slice_misaligned");
@@ -2049,7 +2069,7 @@ impl<'a> FnEmitter<'a> {
                     rem,
                     p_int_ty,
                     pi,
-                    elem_align - 1
+                    mask
                 );
                 let _ = writeln!(self.out, "  {} = icmp ne {} {}, 0", mis, p_int_ty, rem);
                 let _ = writeln!(
@@ -2069,11 +2089,20 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_place_ptr(&mut self, place: &Place) -> Result<(String, Type), CodegenError> {
+        self.place_address(place, view::Access::Read)
+    }
+
+    fn place_address(&mut self, place: &Place, access: view::Access) -> Result<(String, Type), CodegenError> {
+        self.resolve_place(place, access, &mut None)
+    }
+
+    fn resolve_place(&mut self, place: &Place, access: view::Access, path: &mut Option<view::ArrayPath>) -> Result<(String, Type), CodegenError> {
+        let mut pending = None;
         let mut ptr = format!("%l{}", place.local.0);
         let mut ty = self.f.locals[place.local.index()].ty.clone();
         let mut downcast: Option<u32> = None;
 
-        for proj in &place.projections {
+        for (step, proj) in place.projections.iter().enumerate() {
             match proj {
                 Projection::Deref => {
                     let Type::Ref { inner, .. } = ty else {
@@ -2086,6 +2115,7 @@ impl<'a> FnEmitter<'a> {
                     downcast = None;
                 }
                 Projection::Field(idx) => {
+                    if let Some(projection) = path { projection.steps.push(idx.to_string()); }
                     let i = *idx as usize;
                     match ty {
                         Type::Struct(sid) => {
@@ -2178,6 +2208,7 @@ impl<'a> FnEmitter<'a> {
                         let _ = writeln!(self.out, "  {} = zext i32 {} to i64", t, idx_val);
                         t
                     };
+                    if let Some(projection) = path { projection.steps.push(idx_i64.clone()); }
                     match ty {
                         Type::Array(ref elem, len) => {
                             let oob = self.next_tmp();
@@ -2258,18 +2289,25 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
                             let _ = writeln!(self.out, "{}:", ok);
-                            let elty = storage_type(self.m, elem, self.view_widths[place.local.index()]);
-                            let np = self.next_tmp();
-                            let _ = writeln!(
-                                self.out,
-                                "  {} = getelementptr {}, ptr {}, i64 {}",
-                                np, elty, data_p, idx_i64
-                            );
-                            ptr = np;
-                            ty = (**elem).clone();
-                            if self.needs_foreign_validation(&ty) {
-                                self.validate_foreign_value(&ptr, &ty);
+                            let adapted = self.m.adapted_slice_elements.contains(elem);
+                            let address = self.index_address(elem, self.view_widths[place.local.index()],
+                                adapted.then_some(ptr.as_str()), &data_p, &idx_i64);
+                            if adapted {
+                                if access == view::Access::Array {
+                                    *path = Some(view::ArrayPath {
+                                        header: ptr, address: address.clone(), steps: Vec::new(),
+                                    });
+                                    ptr = address;
+                                } else {
+                                    (ptr, pending) = self.view_element(&ptr, &address, elem, access, step + 1 == place.projections.len());
+                                }
+                            } else {
+                                ptr = address;
+                                if self.needs_foreign_validation(elem) {
+                                    self.validate_foreign_value(&ptr, elem);
+                                }
                             }
+                            ty = (**elem).clone();
                         }
                         other => {
                             return Err(CodegenError::new(format!(
@@ -2310,6 +2348,9 @@ impl<'a> FnEmitter<'a> {
                     downcast = Some(*variant);
                 }
             }
+        }
+        if let Some(write) = pending {
+            self.defer_write(write, access, place, &ptr, &ty);
         }
         Ok((ptr, ty))
     }
@@ -2664,14 +2705,20 @@ impl<'a> FnEmitter<'a> {
                 // evaluate `rvalue` BEFORE resolving `place` so traps on the RHS precede LHS traps.
                 let (lhs_ty, _) = place_type(self.m, self.f, place)
                     .map_err(CodegenError::new)?;
+                if let Rvalue::Borrow { place: source, .. } = rvalue {
+                    if self.opts.target == Target::Native && place.is_plain_local() {
+                        self.borrow_widths.insert(place.local, self.place_width(source));
+                    }
+                }
                 let val = self.emit_rvalue(rvalue, &lhs_ty)?;
-                let (lhs_ptr, actual_ty) = self.emit_place_ptr(place)?;
+                let (lhs_ptr, actual_ty) = self.place_address(place, view::Access::Write)?;
                 if let Rvalue::Alloc { .. } = rvalue {
                     if place.is_plain_local() {
                         self.alloc_locals[place.local.index()] = true;
                     }
                 }
                 self.store_place(place, &lhs_ptr, &actual_ty, &val);
+                self.finish_writes(false);
             }
             Statement::WriteGlobal { global, value, .. } => {
                 let (v, ty) = self.eval_operand(value)?;
@@ -3127,7 +3174,10 @@ impl<'a> FnEmitter<'a> {
     fn emit_rvalue(&mut self, rv: &Rvalue, _dst_ty: &Type) -> Result<String, CodegenError> {
         match rv {
             Rvalue::Use(op) => Ok(self.eval_operand(op)?.0),
-            Rvalue::Borrow { place, .. } => Ok(self.emit_place_ptr(place)?.0),
+            Rvalue::Borrow { place, mutable } => {
+                let access = if *mutable { view::Access::BorrowMut } else { view::Access::Read };
+                Ok(self.place_address(place, access)?.0)
+            }
             Rvalue::BinaryOp { op, lhs, rhs } => {
                 let (l, lt) = self.eval_operand(lhs)?;
                 let (r, _rt) = self.eval_operand(rhs)?;
@@ -3283,12 +3333,17 @@ impl<'a> FnEmitter<'a> {
                 Ok(format!("{{ ptr @.slime.str.{}.{id}, {word} {} }}", self.f.id.0, bytes.len()))
             }
             Rvalue::Subslice { place, start, end, .. } => {
-                let (ptr, ty) = self.emit_place_ptr(place)?;
-                let (data, len, elem) = match ty {
-                    Type::Array(elem, n) => (ptr, n.to_string(), elem),
+                let mut projection = None;
+                let (ptr, ty) = self.resolve_place(place, view::Access::Array, &mut projection)?;
+                let projected = projection.is_some();
+                let (data, len, elem, descriptor) = match ty {
+                    Type::Array(elem, n) => if let Some(path) = projection {
+                        let header = self.project_array(path, &ptr, &elem, n, self.place_width(place));
+                        (self.view_field(&header, 0, "ptr"), n.to_string(), elem, Some(header))
+                    } else { (ptr, n.to_string(), elem, None) },
                     Type::Slice { elem, .. } => {
                         let (data, len, _) = self.emit_validate_slice(&ptr, &elem, self.view_widths[place.local.index()]);
-                        (data, len, elem)
+                        (data, len, elem, Some(ptr))
                     }
                     _ => return Err(CodegenError::new("subslice requires contiguous storage")),
                 };
@@ -3305,13 +3360,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  br i1 {invalid}, label %{trap}, label %{ok}\n{trap}:");
                 self.emit_trap(TrapCode::OutOfBounds);
                 let _ = writeln!(self.out, "{ok}:");
-                let base = self.next_tmp();
+                let width = self.place_width(place);
+                let physical = descriptor.as_deref().filter(|_| projected || self.m.adapted_slice_elements.contains(&elem));
+                let base = self.index_address(&elem, width, physical, &data, &lo);
                 let count = self.next_tmp();
-                let header = self.next_tmp();
-                let result = self.next_tmp();
-                let _ = writeln!(self.out, "  {base} = getelementptr {}, ptr {data}, i64 {lo}", storage_type(self.m, &elem, self.place_width(place)));
                 let _ = writeln!(self.out, "  {count} = sub i64 {hi}, {lo}");
-                let _ = writeln!(self.out, "  {header} = insertvalue %slime.Slice undef, ptr {base}, 0");
                 let length = if self.opts.target == Target::Wasm32 {
                     let narrow = self.next_tmp();
                     let _ = writeln!(self.out, "  {narrow} = trunc i64 {count} to i32");
@@ -3319,8 +3372,7 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     format!("i64 {count}")
                 };
-                let _ = writeln!(self.out, "  {result} = insertvalue %slime.Slice {header}, {length}, 1");
-                Ok(result)
+                Ok(self.make_view(&elem, width, descriptor.as_deref(), &base, &length))
             }
             Rvalue::Len(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place)?;
@@ -3377,11 +3429,10 @@ impl<'a> FnEmitter<'a> {
                 } else {
                     format!("i32 {len}")
                 };
-                let header = self.next_tmp();
-                let result = self.next_tmp();
-                let _ = writeln!(self.out, "  {header} = insertvalue %slime.Slice undef, ptr {data}, 0");
-                let _ = writeln!(self.out, "  {result} = insertvalue %slime.Slice {header}, {length}, 1");
-                Ok(result)
+                let Type::Slice { elem, .. } = _dst_ty else {
+                    return Err(CodegenError::new("buffer view requires slice destination"));
+                };
+                Ok(self.make_view(elem, self.place_width(table), None, &data, &length))
             }
             Rvalue::TableLen { table } => {
                 let (tptr, _) = self.emit_place_ptr(table)?;
@@ -4429,7 +4480,8 @@ impl<'a> FnEmitter<'a> {
                 };
                 let mut arg_strs = Vec::with_capacity(args.len());
                 let mut params = abi::Parameters::new(self.m, self.opts, ret_ty);
-                for (a, ty) in args.iter().zip(param_tys) {
+                let mut writebacks = Vec::new();
+                for (index, (a, ty)) in args.iter().zip(param_tys).enumerate() {
                     if params.stack_slice(self.m, ty) {
                         let ptr = match a {
                             Operand::Copy(p) | Operand::Move(p) if ty.is_slice() => self.emit_place_ptr(p)?.0,
@@ -4449,11 +4501,13 @@ impl<'a> FnEmitter<'a> {
                         }
                     }
                     let (v, t) = self.eval_operand(a)?;
+                    let v = self.borrow_argument(callee, index, a, &t, v, &mut writebacks);
                     let lty = llvm_type(self.m, &t);
                     if native_slice_ref(&t, self.opts.target) {
                         let header = self.next_tmp();
-                        let _ = writeln!(self.out, "  {header} = load %slime.Slice, ptr {v}");
-                        arg_strs.push(format!("%slime.Slice {header}"));
+                        let descriptor = view::header(self.m, &t);
+                        let _ = writeln!(self.out, "  {header} = load {descriptor}, ptr {v}");
+                        arg_strs.push(format!("{descriptor} {header}"));
                     } else if let Some(prefix) = indirect {
                         let (_, al) = llvm_type_size_align(self.m, &t, self.opts.target);
                         let slot = self.next_tmp();
@@ -4465,33 +4519,18 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
                 let ret_lty = llvm_type(self.m, ret_ty);
-                if ret_lty == "{}" {
-                    let _ = writeln!(
-                        self.out,
-                        "  call void {}({})",
-                        callee_str,
-                        arg_strs.join(", ")
-                    );
-                } else if let Some(d) = dst {
-                    let res = self.next_tmp();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = call {} {}({})",
-                        res,
-                        ret_lty,
-                        callee_str,
-                        arg_strs.join(", ")
-                    );
-                    let (dp, dt) = self.emit_place_ptr(d)?;
+                let result = (ret_lty != "{}" && dst.is_some()).then(|| self.next_tmp());
+                let assign = result.as_ref().map_or(String::new(), |v| format!("{v} = "));
+                let result_ty = if ret_lty == "{}" { "void" } else { &ret_lty };
+                let _ = writeln!(self.out, "  {assign}call {result_ty} {callee_str}({})", arg_strs.join(", "));
+                for borrow in writebacks {
+                    self.transfer_borrow(&borrow, true);
+                }
+                self.finish_writes(true);
+                if let (Some(d), Some(res)) = (dst, result) {
+                    let (dp, dt) = self.place_address(d, view::Access::Write)?;
                     self.store_place(d, &dp, &dt, &res);
-                } else {
-                    let _ = writeln!(
-                        self.out,
-                        "  call {} {}({})",
-                        ret_lty,
-                        callee_str,
-                        arg_strs.join(", ")
-                    );
+                    self.finish_writes(false);
                 }
                 let _ = writeln!(self.out, "  br label %bb{}", next.0);
             }
@@ -4567,8 +4606,9 @@ fn emit_function(
                 let _ = writeln!(em.out, "  %slice{i} = load %slime.Slice, ptr %p{i}");
                 let _ = writeln!(em.out, "  store %slime.Slice %slice{i}, ptr %l{i}");
             } else if native_slice_ref(&local.ty, options.target) {
-                let _ = writeln!(em.out, "  %slice{i} = alloca %slime.Slice");
-                let _ = writeln!(em.out, "  store %slime.Slice %p{i}, ptr %slice{i}");
+                let descriptor = view::header(m, &local.ty);
+                let _ = writeln!(em.out, "  %slice{i} = alloca {descriptor}");
+                let _ = writeln!(em.out, "  store {descriptor} %p{i}, ptr %slice{i}");
                 let _ = writeln!(em.out, "  store ptr %slice{i}, ptr %l{i}");
             } else if abi::indirect(m, &local.ty, options).is_some() {
                 let loaded = em.next_tmp();
@@ -4590,6 +4630,9 @@ fn emit_function(
         }
         let start = em.out.len();
         em.emit_term(&block.terminator)?;
+        if !em.borrow_writes.is_empty() || !em.direct_writes.is_empty() {
+            return Err(CodegenError::new("foreign element borrow must end at a call"));
+        }
         if let Some(info) = &mut debug { info.annotate(&mut em.out, start, block.terminator.span()); }
     }
 

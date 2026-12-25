@@ -1,0 +1,105 @@
+@copy pub enum State { Idle, Busy(bool) }
+@copy pub struct Row { pub id: u32, pub state: State }
+@export pub fn first(x: [State]) -> bool {
+    match x[0] { .Busy(b) => b, .Idle => false }
+}
+@export pub fn put(mut x: [State]) { x[1] = .Busy(true) }
+@export pub fn option_at(opts: [Option<bool>]) -> bool {
+    match opts[0] { .Some(b) => b, .None => false }
+}
+@export pub fn results(mut outcome: [Result<u32,u64>]) { outcome[1] = .Ok(8u32) }
+@export pub fn rows(items: [Row]) -> u32 { items[0].id }
+@export pub fn narrow(bytes: [[u8;3]]) -> u8 { bytes[0][0] }
+@export pub fn pairs(values: [(u16,u32)]) -> u32 { values[0].1 }
+@no_alloc
+fn flip(mut s: State) {
+    let value = match s { .Busy(b) => !b, .Idle => true }
+    s = .Busy(value)
+}
+@no_alloc
+fn inspect(s: [State]) -> bool { first(s) }
+@no_alloc
+fn mutate(mut s: [State]) -> bool {
+    flip(mut s[0])
+    inspect(s)
+}
+@no_alloc @export
+pub fn reborrow(mut s: [State]) -> bool {
+    match s.split_at_mut(1usize) {
+        Some((mut a, mut b)) => {
+            a[0] = .Busy(false)
+            mutate(mut b)
+        },
+        None => false
+    }
+}
+@no_alloc @export
+pub fn tail(s: [State]) -> bool { inspect(s[1usize..s.len()]) }
+@no_alloc @export
+pub fn local() -> bool {
+    let xs = [State.Busy(false), State.Busy(true)]
+    inspect(xs[1usize..2usize])
+}
+@no_alloc @export
+pub fn set_opt(mut opts: [Option<bool>]) {
+    opts[1] = .Some(true)
+    opts[0] = .None
+}
+@no_alloc @export
+pub fn touch(mut items: [Row]) {
+    flip(mut items[1].state)
+    items[1].id += 10u32
+}
+@no_alloc @export
+pub fn flip_all(mut items: [State]) {
+    for i in 0usize..items.len() { flip(mut items[i]) }
+}
+@no_alloc @export
+pub fn mutate_bytes(mut bytes: [[u8;3]]) { bytes[1][2] = 9u8 }
+@no_alloc @export
+pub fn last_word(x: [[u32; 3]]) -> u32 { x[1][2] }
+fn set_byte(mut values: [u8]) { values[0] = 234u8 }
+@no_alloc @export
+pub fn subbytes(mut bytes: [[u8;3]]) {
+    match bytes[1].split_at_mut(1usize) {
+        Some((mut a, mut b)) => { set_byte(mut b) },
+        None => {}
+    }
+}
+@no_alloc @export
+pub fn subread(bytes: [[u8;3]]) -> u8 {
+    let view = bytes[1][1usize..3usize]
+    view[0]
+}
+@no_alloc @export
+pub fn substate(mut xs: [[State;2]]) {
+    match xs[1].split_at_mut(0usize) {
+        Some((mut a, mut b)) => { put(mut b) },
+        None => {}
+    }
+}
+@no_alloc fn alter_fixed(mut a: [u8;3]) {
+    a[2] = 123u8
+}
+@no_alloc @export pub fn fixed(mut a: [[u8;3]]) {
+    alter_fixed(mut a[1])
+}
+@copy pub struct Packet { pub state: State, pub flags: [u8;3] }
+@no_alloc @export pub fn nested(mut a: [Packet]) {
+    match a[1].flags.split_at_mut(1usize) {
+        Some((mut x,mut y)) => { set_byte(mut y) },
+        None => {}
+    }
+}
+@no_alloc fn change(mut id: u32, mut state: State) {
+    id = 42u32
+    state = .Busy(true)
+}
+@no_alloc @export pub fn fields(mut a: [Row]) {
+    change(mut a[0].id, mut a[0].state)
+}
+
+@no_alloc @export pub fn result_at(data: [Result<u32,u64>]) -> u32 {
+    match data[1] { .Ok(n) => n, .Err(_) => 0u32 }
+}
+@no_alloc @export pub fn pair_head(values: [(u16,u32)]) -> u16 { values[0].0 }

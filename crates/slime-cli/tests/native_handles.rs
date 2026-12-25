@@ -562,72 +562,67 @@ fn c_tagged_values_translate_payloads_and_validate_tags() {
 }
 
 #[test]
-fn native_slice_layout_mismatches_are_located_before_emission() {
-    let dir =
-        std::env::temp_dir().join(format!("slime-incompatible-slices-{}", std::process::id()));
+fn native_views_preserve_foreign_storage_across_calls_and_splits() {
+    let dir = std::env::temp_dir().join(format!("slime-tagged-views-{}", std::process::id()));
     fs::create_dir(&dir).expect("create slice layout fixture");
     fs::write(
-        dir.join("mismatch.slime"),
-        r#"@copy pub enum State { Idle, Busy(bool) }
-@copy pub struct Row { pub id: u32, pub state: State }
-@export pub fn first(x: [State]) -> bool {
-    match x[0] { .Busy(b) => b, .Idle => false }
-}
-@export pub fn put(mut x: [State]) { x[1] = .Busy(true) }
-@export pub fn option_at(opts: [Option<bool>]) -> bool {
-    match opts[0] { .Some(b) => b, .None => false }
-}
-@export pub fn results(mut outcome: [Result<u32,u64>]) { outcome[1] = .Ok(8u32) }
-@export pub fn rows(items: [Row]) -> u32 { items[0].id }
-@export pub fn narrow(bytes: [[u8;3]]) -> u8 { bytes[0][0] }
-@export pub fn pairs(values: [(u16,u32)]) -> u32 { values[0].1 }
-"#,
+        dir.join("tagged_views.slime"),
+        include_str!("fixtures/tagged_views.slime"),
     )
-    .expect("write incompatible exports");
-
-    for target in ["native", "c"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_slime"))
+    .expect("Slime exports");
+    for (target, profile) in [("native", "--release"), ("c", "--debug")] {
+        run(Command::new(env!("CARGO_BIN_EXE_slime"))
             .current_dir(&dir)
             .args([
                 "build",
-                "mismatch.slime",
+                "tagged_views.slime",
                 "--target",
                 target,
                 "--lib",
-                "--json",
+                profile,
+                "--emit-llvm",
                 "--out",
                 ".",
-            ])
-            .output()
-            .expect("build slice layout fixture");
-        let report = String::from_utf8(result.stdout).expect("UTF-8 diagnostics");
-        assert_eq!(result.status.code(), Some(1), "{report}");
-        assert!(
-            report.starts_with('['),
-            "{} {report}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(report.matches(r#""code":"E0611""#).count(), 7, "{report}");
-        for (name, line) in [
-            ("first", 3),
-            ("put", 6),
-            ("option_at", 7),
-            ("results", 10),
-            ("rows", 11),
-            ("narrow", 12),
-            ("pairs", 13),
-        ] {
-            let entry = report
-                .split_once(&format!("native C export `{name}`"))
-                .expect("named export")
-                .1;
-            let span = entry.split_once("labels").expect("primary span").0;
-            assert!(span.contains("mismatch.slime"), "{entry}");
+            ]));
+        let linked = fs::read_to_string(dir.join("tagged_views.ll")).expect("linked adapter IR");
+        for allocator in ["@malloc(", "@calloc(", "@realloc(", "@__slime_alloc("] {
             assert!(
-                span.contains(&format!(r#""start_line":{line},"#)),
-                "{entry}"
+                !linked.contains(allocator),
+                "unexpected allocator {allocator} in {profile}"
             );
         }
-        assert!(!dir.join("libmismatch.a").exists() && !dir.join("mismatch.h").exists());
+        for (compiler, standard, file) in [
+            ("cc", "-std=c11", "client.c"),
+            ("c++", "-std=c++17", "client.cpp"),
+        ] {
+            fs::write(dir.join(file), include_str!("fixtures/tagged_views.c")).expect("C client");
+            run(Command::new(compiler).current_dir(&dir).args([
+                standard,
+                "-Wall",
+                "-Werror",
+                "-pedantic-errors",
+                file,
+                "libtagged_views.a",
+                "-o",
+                "client",
+            ]));
+            run(&mut Command::new(dir.join("client")));
+            for (case, code) in [
+                ("tag", 13),
+                ("bool", 13),
+                ("opt_flag", 13),
+                ("opt_val", 13),
+                ("align", 10),
+                ("length", 1),
+                ("null", 3),
+                ("bounds", 3),
+            ] {
+                let status = Command::new(dir.join("client"))
+                    .arg(case)
+                    .status()
+                    .expect("negative client");
+                assert_eq!(status.code(), Some(code), "{compiler} {profile} {case}");
+            }
+        }
     }
 }

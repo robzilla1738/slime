@@ -53,6 +53,11 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     let mut live_tables = BTreeSet::new();
     let mut live_sigs = BTreeSet::new();
 
+    // These element types are part of the native export contract.
+    for elem in &module.adapted_slice_elements {
+        mark_type(module, elem, &mut live_structs, &mut live_enums,
+            &mut live_table_types, &mut live_tables, &mut live_sigs);
+    }
     if let Some(wid) = module.world_type {
         mark_struct(
             module,
@@ -353,6 +358,7 @@ pub fn tree_shake(module: &Module, explicit_roots: &[FuncId]) -> (Module, ShakeS
     };
 
     let mut out = Module::new(module.name.clone());
+    out.adapted_slice_elements = module.adapted_slice_elements.iter().map(remap_ty).collect();
     out.budget_binary_kb = module.budget_binary_kb;
     out.budget_frame_ms = module.budget_frame_ms;
     for (&(sid, field), &width) in &module.narrow_fields {

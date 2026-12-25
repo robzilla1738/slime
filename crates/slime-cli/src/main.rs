@@ -5,6 +5,7 @@ mod commands;
 mod debugging;
 mod handles;
 mod native_values;
+mod native_views;
 mod replay;
 mod specializations;
 mod templates;

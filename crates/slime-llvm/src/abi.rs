@@ -65,6 +65,12 @@ impl Parameters {
         let Some(available) = &mut self.remaining_gprs else {
             return false;
         };
+        // Adapted descriptors are internal LLVM values. Both sides use the
+        // same aggregate signature rather than the public two-word C ABI.
+        if view::adapted(m, ty) {
+            *available = 0;
+            return false;
+        }
         let slice = ty.is_slice() || native_slice_ref(ty, Target::Native);
         if slice && *available < 2 {
             return true;
@@ -108,7 +114,7 @@ pub(super) fn signature(m: &Module, f: &Function, opts: &CodegenOptions) -> Vec<
             if params.stack_slice(m, &l.ty) {
                 format!("ptr byval(%slime.Slice) align 8 %p{i}")
             } else if native_slice_ref(&l.ty, opts.target) {
-                format!("%slime.Slice %p{i}")
+                format!("{} %p{i}", view::header(m, &l.ty))
             } else if let Some(prefix) = indirect(m, &l.ty, opts) {
                 format!("{prefix} %p{i}")
             } else {

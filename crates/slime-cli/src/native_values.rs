@@ -5,12 +5,11 @@ use slime_llvm::{emit::llvm_type_size_align, Target};
 use slime_mir::{align_up, Module, Type};
 use std::fmt::Write as _;
 
-// A borrowed slice cannot use the by-value conversion below. Its descriptor
-// has no storage-class field, so every projection must agree on the stride,
-// field offsets and discriminants, including after a reborrow.
-pub fn slice_diagnostics(api: &ExportModule, mir: &Module) -> Vec<slime_diagnostics::Diagnostic> {
-    use slime_diagnostics::{Diagnostic, FileId, Span};
-    let mut errors = Vec::new();
+/// Register the private view ABI before generating any wrapper. Different
+/// Slime types may share a widened MIR element type (e.g. [u8; 3] and
+/// [u32; 3]), so every entry with that type must agree on the descriptor.
+pub fn register_views(api: &ExportModule, mir: &mut Module) {
+    let mut elements = Vec::new();
     for export in &api.functions {
         let Some(func) = mir.func_by_name(&export.name) else {
             continue;
@@ -19,69 +18,96 @@ pub fn slice_diagnostics(api: &ExportModule, mir: &Module) -> Vec<slime_diagnost
             let Abi::Slice { elem, .. } = &param.ty else {
                 continue;
             };
-            let descriptor = match &local.ty {
-                Type::Ref { inner, .. } => inner.as_ref(),
-                ty => ty,
-            };
-            let Type::Slice { elem: storage, .. } = descriptor else {
+            let Some(storage) = slice_element(&local.ty) else {
                 continue;
             };
             let width = func.narrow_views.get(&local.id).copied();
-            if let Some(reason) = incompatible_element(api, mir, elem, storage, width) {
-                let span = local.span;
-                errors.push(
-                    Diagnostic::error(format!(
-                        "native C export `{}` cannot borrow slice `{}` of `{}`",
-                        export.export_symbol,
-                        param.name,
-                        slime_interop::c_emit::c_type_name(api, elem)
-                    ))
-                    .with_code("E0611")
-                    .with_primary(Span::new(FileId(span.file), span.start, span.end), reason),
-                );
-            }
+            register_element(api, mir, &mut elements, elem, storage, width);
         }
     }
-    errors
+    mir.adapted_slice_elements = elements;
 }
 
-fn incompatible_element(
+pub fn slice_element(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Ref { inner, .. } => slice_element(inner),
+        Type::Slice { elem, .. } => Some(elem),
+        _ => None,
+    }
+}
+
+fn register_element(
+    api: &ExportModule,
+    mir: &Module,
+    elements: &mut Vec<Type>,
+    abi: &Abi,
+    ty: &Type,
+    width: Option<u32>,
+) {
+    if !elements.contains(ty) && requires_conversion(api, mir, abi, ty, width) {
+        elements.push(ty.clone());
+    }
+    // An array field can itself be split into two borrowed views.
+    match (abi, ty) {
+        (Abi::Array(inner, _), Type::Array(storage, _)) => {
+            let bits = match **inner {
+                Abi::I8 | Abi::U8 => Some(8),
+                Abi::I16 | Abi::U16 => Some(16),
+                _ => None,
+            };
+            register_element(api, mir, elements, inner, storage, bits)
+        }
+        (Abi::Struct(id), Type::Struct(sid)) => {
+            for (f, t) in api.structs[id.0]
+                .fields
+                .iter()
+                .zip(&mir.structs[sid.index()].fields)
+            {
+                if matches!(f.ty, Abi::Array(..) | Abi::Struct(_) | Abi::Tuple(_)) {
+                    register_element(api, mir, elements, &f.ty, &t.ty, None);
+                }
+            }
+        }
+        (Abi::Tuple(parts), Type::Tuple(fields)) => {
+            for (part, t) in parts.iter().zip(fields) {
+                if matches!(part, Abi::Array(..) | Abi::Struct(_) | Abi::Tuple(_)) {
+                    register_element(api, mir, elements, part, t, None);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn requires_conversion(
     api: &ExportModule,
     mir: &Module,
     abi: &Abi,
     ty: &Type,
     width: Option<u32>,
-) -> Option<&'static str> {
+) -> bool {
     match (abi, ty) {
-        (Abi::Option(_) | Abi::Result { .. }, _) => {
-            Some("C and Slime use different tags for this slice element")
-        }
-        (Abi::Enum(id), _) if !api.enums[id.0].is_unit_only() => {
-            Some("tagged enum payloads require conversion before borrowing")
-        }
+        (Abi::Option(_) | Abi::Result { .. }, _) => true,
+        (Abi::Enum(id), _) => !api.enums[id.0].is_unit_only(),
         (Abi::Struct(id), Type::Struct(sid)) => api.structs[id.0]
             .fields
             .iter()
             .zip(&mir.structs[sid.index()].fields)
             .enumerate()
-            .find_map(|(i, (field, storage))| {
+            .any(|(i, (field, storage))| {
                 let bits = mir.narrow_fields.get(&(*sid, i)).copied();
-                incompatible_element(api, mir, &field.ty, &storage.ty, bits)
+                requires_conversion(api, mir, &field.ty, &storage.ty, bits)
             }),
         (Abi::Tuple(parts), Type::Tuple(fields)) => parts
             .iter()
             .zip(fields)
-            .find_map(|(part, field)| incompatible_element(api, mir, part, field, None)),
+            .any(|(part, field)| requires_conversion(api, mir, part, field, None)),
         (Abi::Array(inner, _), Type::Array(storage, _)) => {
-            incompatible_element(api, mir, inner, storage, width)
+            requires_conversion(api, mir, inner, storage, width)
         }
-        (Abi::I8 | Abi::U8, _) if width != Some(8) => {
-            Some("the C element stores a byte where Slime uses a 32-bit integer")
-        }
-        (Abi::I16 | Abi::U16, _) if width != Some(16) => {
-            Some("the C element stores a 16-bit integer where Slime uses a 32-bit integer")
-        }
-        _ => None,
+        (Abi::I8 | Abi::U8, _) => width != Some(8),
+        (Abi::I16 | Abi::U16, _) => width != Some(16),
+        _ => false,
     }
 }
 
