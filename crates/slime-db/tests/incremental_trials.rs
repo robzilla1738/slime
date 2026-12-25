@@ -394,6 +394,25 @@ fn large_edit_smoke() {
     compare(50_000, 12, 1);
 }
 
+/// Run this as a standalone process with the platform's peak-RSS observer.
+/// It excludes clean-oracle databases and compiler process memory.
+#[test]
+#[ignore = "isolated editor cache memory observation"]
+fn editor_cache_memory() {
+    let mut buffer = Buffer::new(50_000);
+    let mut db = SlimeDb::new();
+    let mut rng = SEED ^ 50_000;
+    db.set_file_for_target(SOURCE, buffer.render(), buffer.target);
+    for step in 0..12 {
+        buffer.broken = false;
+        let kind = buffer.edit(step, &mut rng);
+        let report = db.set_file_for_target(SOURCE, buffer.render(), buffer.target);
+        assert_eq!(db.verified_mir(report.file).is_none(), buffer.broken);
+        println!("step={step} kind={kind} update_us={} mir_reused={}",
+            report.elapsed_us, report.mir_reused_functions);
+    }
+}
+
 #[test]
 #[ignore = "1,000 seeded release-mode edit comparisons"]
 fn differential_trial() {

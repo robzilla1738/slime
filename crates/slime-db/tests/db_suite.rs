@@ -285,6 +285,53 @@ fn moved_parameterized_callee_retains_verified_body() {
 }
 
 #[test]
+fn recovers_from_intervening_invalid_edits_using_last_clean_revision() {
+    let original = "fn helper(x: u32) -> u32 { x + 7u32 }\nfn broken() -> u32 { 1u32 }\npub fn caller() -> u32 { helper(2u32) + broken() }\n";
+    let invalid = original.replace("1u32", "missing");
+    let still_invalid = invalid.replace("missing", "another_missing");
+    let parse_invalid = "fn helper(";
+    let recovered = original.replace("1u32", "3u32");
+    let mut warm = SlimeDb::new();
+    let first = warm.set_file("recover.slime", original);
+    assert!(warm.verified_mir(first.file).is_some());
+    for source in [&invalid, &still_invalid, parse_invalid, &recovered] {
+        let updated = warm.set_file("recover.slime", source);
+        let mut cold = SlimeDb::new();
+        let reference = cold.set_file("recover.slime", source);
+        assert_eq!(warm.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+        assert_eq!(warm.file_index(updated.file).unwrap().hovers,
+            cold.file_index(reference.file).unwrap().hovers);
+        assert_eq!(warm.file_index(updated.file).unwrap().occurrences,
+            cold.file_index(reference.file).unwrap().occurrences);
+        assert_eq!(warm.check_result(updated.file).unwrap().expr_types,
+            cold.check_result(reference.file).unwrap().expr_types);
+        match (warm.verified_mir(updated.file), cold.verified_mir(reference.file)) {
+            (Some(actual), Some(expected)) => {
+                assert_eq!(actual.functions, expected.functions);
+                assert!(updated.mir_reused_functions >= 1);
+            }
+            (None, None) => {}
+            _ => panic!("warm and cold verification differ"),
+        }
+    }
+}
+
+#[test]
+fn invalid_revision_does_not_reuse_clean_snapshot_across_target() {
+    let original = "fn wide() -> usize { 4294967296usize }\nfn other() -> u32 { 7u32 }\n";
+    let invalid = original.replace("7u32", "missing");
+    let mut warm = SlimeDb::new();
+    warm.set_file_for_target("target-recover.slime", original, TargetKind::Native);
+    warm.set_file_for_target("target-recover.slime", &invalid, TargetKind::Native);
+    let updated = warm.set_file_for_target("target-recover.slime", original, TargetKind::Web);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file_for_target("target-recover.slime", original, TargetKind::Web);
+    assert_eq!(warm.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert!(warm.verified_mir(updated.file).is_none());
+    assert_eq!(updated.mir_reused_functions, 0);
+}
+
+#[test]
 fn moved_declaration_relowers_generated_table_callback() {
     let prefix = "@copy pub struct Row { pub n: u32 }\n";
     let tail = "fn count() -> usize { let mut rows = table.<Row>.with_capacity(2u32)\nlet _ = rows.insert(Row { n: 1u32 })\nrows.retain_mut(|mut row| row.n > 0u32)\nrows.len() }\n";

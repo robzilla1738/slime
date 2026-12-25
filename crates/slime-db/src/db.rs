@@ -41,11 +41,11 @@ pub struct UpdateReport {
     pub rechecked_defs: Vec<String>,
     /// Definitions whose checked results were retained.
     pub reused_defs: Vec<String>,
-    /// Verified MIR function bodies retained from the preceding revision.
+    /// Verified MIR function bodies retained from a prior clean revision.
     pub mir_reused_functions: usize,
     /// Navigation index retained because the source and indexed semantics agree.
     pub index_reused: bool,
-    /// Function navigation entries relocated from the preceding index.
+    /// Function navigation entries relocated from a prior clean index.
     pub navigation_reused_functions: usize,
     /// Changes to generic parameters and constraints.
     pub changed_generics: Vec<String>,
@@ -96,6 +96,9 @@ struct FileEntry {
     hir: HirModule,
     check: CheckResult,
     index: FileIndex,
+    // At most one prior clean revision survives an invalid edit sequence.
+    // It supplies verified bodies for recovery without retaining every edit.
+    last_good: Option<Box<FileEntry>>,
 }
 
 /// Multi-file definition-addressed incremental query database for Slime.
@@ -211,18 +214,26 @@ impl SlimeDb {
         let syntax = parse_diags.is_empty().then_some(module);
         let fingerprints = compute_def_fingerprints(&hir);
         let prev = prior.as_ref();
+        let recovering_from_invalid = prev.is_some_and(|old| old.last_good.is_some());
+        let reusable = prev.map(|old| old.last_good.as_deref().unwrap_or(old));
         let target_changed = prev.is_some_and(|old| old.target != target);
         let config_changed = prev.is_some_and(|old| old.fingerprints.config != fingerprints.config);
         let (signatures, bodies) = match prev {
             Some(old) => diff_fingerprints(&old.fingerprints, &fingerprints),
             None => (fingerprints.defs.keys().cloned().collect(), BTreeSet::new()),
         };
+        let (reuse_signatures, reuse_bodies) = match reusable {
+            Some(old) if recovering_from_invalid => {
+                diff_fingerprints(&old.fingerprints, &fingerprints)
+            }
+            _ => (signatures.clone(), bodies.clone()),
+        };
 
-        let mut reuse = prev
-            .filter(|_| !target_changed && !config_changed && parse_diags.is_empty())
-            .map(|old| reuse::plan(old, &hir, &fingerprints, &signatures, &bodies))
+        let mut reuse = reusable
+            .filter(|old| old.target == target && old.fingerprints.config == fingerprints.config && parse_diags.is_empty())
+            .map(|old| reuse::plan(old, &hir, &fingerprints, &reuse_signatures, &reuse_bodies))
             .unwrap_or_default();
-        let mut check = match prev {
+        let mut check = match reusable {
             Some(old) if reuse.skip_module => old.check.clone(),
             Some(old) if !reuse.ranges.is_empty() => {
                 match &reuse.def_remap {
@@ -253,7 +264,7 @@ impl SlimeDb {
                 .filter(|(_, function)| reuse.keys.contains(&fn_key(&hir, function)))
                 .map(|(id, _)| *id)
                 .collect();
-            let mir_reuse = prev
+            let mir_reuse = reusable
                 .filter(|_| !reusable_functions.is_empty())
                 .and_then(|old| old.verified.as_ref().map(|previous| slime_lower::MirReuse {
                     previous,
@@ -273,8 +284,8 @@ impl SlimeDb {
                 // Successful GPU lowering enumerates all transitive helpers.
                 // Reuse its clean verdict only when the checker reused each
                 // of these bodies and no interface or layout changed.
-                if let Some(old) = prev.filter(|old| {
-                    signatures.is_empty()
+                if let Some(old) = reusable.filter(|old| {
+                    reuse_signatures.is_empty()
                         && reuse.def_remap.is_none()
                         && !old.gpu_functions.is_empty()
                         && old.gpu_functions.is_subset(&reuse.keys)
@@ -325,16 +336,25 @@ impl SlimeDb {
                 && old.check.call_type_args == check.call_type_args
         });
         let mut navigation_keys = reuse.keys.clone();
-        if let Some(old) = prev.filter(|old| {
+        if let Some(old) = reusable.filter(|old| {
             old.target == target
                 && parse_diags.is_empty()
                 && check.diagnostics.is_empty()
         }) {
             navigation_keys.extend(reuse::index_keys(old, &hir, &fingerprints));
         }
-        let previous_index = prior.as_mut().map(|old| {
-            (std::mem::take(&mut old.index), &old.hir, old.text.as_str())
-        });
+        let current_valid = parse_diags.is_empty() && hir.diagnostics.is_empty()
+            && check.diagnostics.is_empty() && verified.is_some();
+        let previous_index = match prior.as_mut() {
+            Some(old) if current_valid && old.last_good.is_some() => {
+                let good = old.last_good.as_deref_mut().expect("checked snapshot");
+                Some((std::mem::take(&mut good.index), &good.hir, good.text.as_str()))
+            }
+            Some(old) if current_valid || old.last_good.is_some() || old.verified.is_none() => {
+                Some((std::mem::take(&mut old.index), &old.hir, old.text.as_str()))
+            }
+            _ => None,
+        };
         let (index, navigation_reused_functions) = match previous_index {
             Some((index, _, _)) if index_reused => (index, hir.fns.len()),
             previous => FileIndex::refresh(&hir, &check, &text, previous, &navigation_keys),
@@ -365,9 +385,18 @@ impl SlimeDb {
             affected_tests: affected.into_iter().collect(),
             elapsed_us: 0,
         };
+        let last_good = if current_valid {
+            None
+        } else if prior.as_ref().is_some_and(|old| old.last_good.is_some()) {
+            prior.as_mut().and_then(|old| old.last_good.take())
+        } else if prior.as_ref().is_some_and(|old| old.verified.is_some()) {
+            prior.take().map(Box::new)
+        } else {
+            None
+        };
         self.files.insert(fid, FileEntry {
             path, text, revision, gpu_functions, target, verified, fingerprints, syntax, parse_diags,
-            hir, check, index,
+            hir, check, index, last_good,
         });
         drop(prior);
         report.elapsed_us = start.elapsed().as_micros() as u64;
@@ -708,4 +737,25 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::SlimeDb;
+
+    #[test]
+    fn invalid_edit_sequence_retains_at_most_one_clean_revision() {
+        let mut db = SlimeDb::new();
+        let first = db.set_file("bounded.slime", "fn value() -> u32 { 1u32 }");
+        for step in 0..20 {
+            db.set_file("bounded.slime", format!("fn value() -> u32 {{ absent_{step} }}"));
+            let current = db.files.get(&first.file).unwrap();
+            assert!(current.verified.is_none());
+            let clean = current.last_good.as_ref().expect("one clean snapshot");
+            assert!(clean.verified.is_some());
+            assert!(clean.last_good.is_none());
+        }
+        db.set_file("bounded.slime", "fn value() -> u32 { 2u32 }");
+        assert!(db.files.get(&first.file).unwrap().last_good.is_none());
+    }
 }
