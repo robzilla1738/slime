@@ -419,3 +419,40 @@ fn generic_enum_payloads_are_checked_before_lowering() {
         "E0408", "infinite size",
     );
 }
+
+#[test]
+fn generic_layout_follows_arguments_and_detects_growth_through_indirection() {
+    let holder = "enum Holder<T> { Value(T) }";
+    for declaration in [
+        "enum Loop { Next(Holder<Loop>) }",
+        "struct Loop { value: Holder<Holder<Loop>> }",
+        "struct Wrap<T> { inner: Holder<Option<T>> }\nenum Loop { More { next: Wrap<Loop> } }",
+        "enum Loop { Node(Option<Holder<Loop>>) }",
+    ] {
+        assert_rejected_with(&format!("{holder}\n{declaration}"), "E0408", "infinite size");
+    }
+    for source in [
+        "enum Rec<T> { Leaf(T), More(Vec<Rec<Option<T>>>) }",
+        "struct A<T> { next: Id<B<T>> }\nenum B<U> { Again(Id<A<Option<U>>>) }",
+        "enum Pair<A, B> { Next(Id<Pair<B, Option<A>>>) }",
+        "struct Wrap<T> { inner: Vec<T> }\nenum Rec<T> { Node(Wrap<Rec<Option<T>>>) }",
+    ] {
+        assert_rejected_with(source, "E0408", "unbounded generic specialization");
+    }
+}
+
+#[test]
+fn generic_layout_accepts_finite_wrappers_and_stable_recursive_specializations() {
+    for source in [
+        "enum Holder<T> { Value(T) }\nstruct Pair { x: Holder<Holder<u32>> }",
+        "enum Rec<T> { Leaf(T), More(Option<Id<Rec<T>>>) }",
+        "enum Rec<T> { Leaf(T), Children(Vec<Rec<T>>) }",
+        "enum Flip<A, B> { Next(Id<Flip<B, A>>) }",
+        "enum Reset<A, B> { Next(Id<Reset<u32, Option<A>>>) }",
+        "enum Phantom<T> { Empty }\nstruct Loop { zero: Phantom<Loop> }",
+        "struct Wrap<T> { next: Id<T> }\nenum Loop { More(Wrap<Loop>) }",
+    ] {
+        let errors = check_src(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}

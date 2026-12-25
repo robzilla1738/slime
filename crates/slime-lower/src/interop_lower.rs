@@ -41,11 +41,10 @@ fn lower_abi(name: &str, hir: &HirModule, item: Option<DefId>) -> Result<ExportM
     };
 
     if let Some(id) = item {
-        if hir.structs.contains_key(&id) {
-            lower.ensure_struct_or_handle(id);
-        } else if hir.enums.contains_key(&id) {
-            lower.ensure_enum(id);
-        } else {
+        let Some(def) = hir.def(id) else {
+            return Err(vec![Diagnostic::error("unknown type")]);
+        };
+        if lower.lower_nominal(id, def.span).is_none() {
             return Err(vec![Diagnostic::error("expected a record or enum")]);
         }
     }
@@ -207,20 +206,8 @@ impl<'a> InteropLowerer<'a> {
                             return self.lower_type(target, is_mut_param, span);
                         }
                     }
-                    if let Some(record) = self.hir.structs.get(def_id) {
-                        if !record.generics.is_empty() {
-                            self.diagnostics.push(
-                                Diagnostic::error(format!("generic struct `{name}` has no stable ABI name"))
-                                    .with_code("E0611")
-                                    .with_primary(span, "export a non-generic record with explicit field types"),
-                            );
-                            return AbiType::Void;
-                        }
-                        return self.ensure_struct_or_handle(*def_id);
-                    }
-                    if self.hir.enums.contains_key(def_id) {
-                        let eid = self.ensure_enum(*def_id);
-                        return AbiType::Enum(eid);
+                    if let Some(ty) = self.lower_nominal(*def_id, span) {
+                        return ty;
                     }
                     self.diagnostics.push(
                         Diagnostic::error(format!("cannot export unresolved type `{name}`"))
@@ -262,6 +249,29 @@ impl<'a> InteropLowerer<'a> {
                 AbiType::Void
             }
         }
+    }
+
+    // ABI identifiers are keyed by declaration, so even phantom arguments
+    // would conflate distinct concrete types at the public boundary.
+    fn lower_nominal(&mut self, id: DefId, span: Span) -> Option<AbiType> {
+        let (kind, name) = if let Some(record) = self.hir.structs.get(&id) {
+            if record.generics.is_empty() {
+                return Some(self.ensure_struct_or_handle(id));
+            }
+            ("struct", &record.name)
+        } else {
+            let decl = self.hir.enums.get(&id)?;
+            if decl.generics.is_empty() {
+                return Some(AbiType::Enum(self.ensure_enum(id)));
+            }
+            ("enum", &decl.name)
+        };
+        self.diagnostics.push(
+            Diagnostic::error(format!("generic {kind} `{name}` has no stable ABI name"))
+                .with_code("E0611")
+                .with_primary(span, "export a non-generic type with explicit field types"),
+        );
+        Some(AbiType::Void)
     }
 
     fn ensure_struct_or_handle(&mut self, def_id: DefId) -> AbiType {

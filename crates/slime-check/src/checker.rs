@@ -15,6 +15,8 @@ use slime_syntax::ast::{ArgMode, AssignOp, BinaryOp, Literal, ParamMode, UnaryOp
 mod collections;
 #[path = "gpu_resources.rs"]
 mod gpu_resources;
+#[path = "layout_cycles.rs"]
+mod layout_cycles;
 
 use crate::exhaust::check_match_exhaustiveness;
 use crate::ty::{subst_ty, FloatTy, InferKind, IntTy, Ty, TypeCtx, VecElem};
@@ -547,19 +549,9 @@ impl<'a> Checker<'a> {
             );
         }
 
+        layout_cycles::check(self.hir, &mut self.diagnostics);
         let structs: Vec<_> = self.hir.structs.values().cloned().collect();
         for s in &structs {
-            if let Some(cycle_path) = self.find_recursive_value_cycle(s.def_id) {
-                self.diagnostics.push(
-                    Diagnostic::error(format!(
-                        "recursive value type `{}` has infinite size (`{cycle_path}`)",
-                        s.name
-                    ))
-                    .with_code("E0408")
-                    .with_primary(s.span, "direct value-type cycle without indirection")
-                    .with_help("break the cycle using `Id<T>` into a `table<T>`, or `Vec<T>`"),
-                );
-            }
             if s.attrs.is_copy {
                 for field in &s.fields {
                     let fty = self.lower_hir_type(&field.ty);
@@ -618,11 +610,6 @@ impl<'a> Checker<'a> {
 
         let enums: Vec<_> = self.hir.enums.values().cloned().collect();
         for e in &enums {
-            if let Some(cycle) = self.find_recursive_value_cycle(e.def_id) {
-                self.diagnostics.push(Diagnostic::error(format!(
-                    "recursive value type `{}` has infinite size (`{cycle}`)", e.name))
-                    .with_code("E0408").with_primary(e.span, "direct value-type cycle without indirection"));
-            }
             if e.attrs.is_copy {
                 for v in &e.variants {
                     let mut visiting = HashSet::new();
@@ -668,81 +655,6 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-        }
-    }
-
-    fn find_recursive_value_cycle(&self, root: DefId) -> Option<String> {
-        let root_name = self
-            .hir
-            .def(root)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "?".to_owned());
-        self.walk_value_cycle(
-            &self_type_for_def(self.hir, root),
-            root,
-            &mut Vec::new(),
-            &mut vec![root_name],
-        )
-    }
-
-    fn walk_value_cycle(
-        &self,
-        ty: &Ty,
-        root: DefId,
-        stack: &mut Vec<DefId>,
-        path: &mut Vec<String>,
-    ) -> Option<String> {
-        match ty {
-            // Indirection breaks infinite value size (heap collections and generational handles).
-            Ty::VecList(_) | Ty::Table(_) | Ty::Id(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Slice(_) => {
-                None
-            }
-            Ty::Array(elem, _) | Ty::Option(elem) => self.walk_value_cycle(elem, root, stack, path),
-            Ty::Result(a, b) => self
-                .walk_value_cycle(a, root, stack, path)
-                .or_else(|| self.walk_value_cycle(b, root, stack, path)),
-            Ty::Tuple(elems) => elems
-                .iter()
-                .find_map(|e| self.walk_value_cycle(e, root, stack, path)),
-            Ty::Named(id, _) => {
-                if *id == root && !stack.is_empty() {
-                    let next_name = self.hir.def(*id).map(|d| d.name.as_str()).unwrap_or("?");
-                    path.push(next_name.to_owned());
-                    let desc = path.join(" -> ");
-                    let _ = path.pop();
-                    return Some(desc);
-                }
-                if stack.contains(id) {
-                    return None;
-                }
-                stack.push(*id);
-                let found = if let Some(s) = self.hir.structs.get(id) {
-                    s.fields.iter().find_map(|f| {
-                        let fty = self.lower_hir_type(&f.ty);
-                        path.push(f.name.clone());
-                        let res = self.walk_value_cycle(&fty, root, stack, path);
-                        let _ = path.pop();
-                        res
-                    })
-                } else if let Some(e) = self.hir.enums.get(id) {
-                    e.variants.iter().find_map(|v| match &v.kind {
-                        HirVariantKind::Unit => None,
-                        HirVariantKind::Tuple(ts) => ts.iter().find_map(|t| {
-                            let fty = self.lower_hir_type(t);
-                            self.walk_value_cycle(&fty, root, stack, path)
-                        }),
-                        HirVariantKind::Struct(fs) => fs.iter().find_map(|f| {
-                            let fty = self.lower_hir_type(&f.ty);
-                            self.walk_value_cycle(&fty, root, stack, path)
-                        }),
-                    })
-                } else {
-                    None
-                };
-                let _ = stack.pop();
-                found
-            }
-            _ => None,
         }
     }
 
