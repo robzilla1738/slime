@@ -876,10 +876,11 @@ pub fn f08_puff(i: Puff, @binding(0, 0) @uniform frame: Frame) -> @location(0) v
     let mut g = 0.0
     let mut tone = i.c.xyz
     let fade = ramp(1.0, 0.55, r)
-    if i.k.x == 0.0 {
+    // The kind comes blended from the corners, so it is never compared exactly.
+    if i.k.x < 0.5 {
         // A plain soft glow.
         g = (exp(0.0 - r * r * 7.0) * 0.6 + 0.10 / (0.05 + r * r * 9.0) * 0.35) * fade
-    } else if i.k.x == 1.0 {
+    } else if i.k.x < 1.5 {
         // The star: a hard bright heart, long rays, the lowest longest.
         let a = abs(q)
         let ray = exp(0.0 - a.x * 95.0) * ramp(1.0, 0.0, a.y * (if q.y < 0.0 { 1.0 } else { 1.65 })) + exp(0.0 - a.y * 95.0) * ramp(0.62, 0.0, a.x)
@@ -889,7 +890,7 @@ pub fn f08_puff(i: Puff, @binding(0, 0) @uniform frame: Frame) -> @location(0) v
         let tw = 0.90 + 0.10 * sin(t * 3.1) * sin(t * 1.7)
         g = (exp(0.0 - r * r * 900.0) * 9.0 + 0.0035 / (r * r + 0.0016) + (ray + small) * 1.5 * tw) * fade
         tone = mix(tone, vec3(1.0, 0.97, 0.90), ramp(0.10, 0.0, r))
-    } else if i.k.x == 2.0 {
+    } else if i.k.x < 2.5 {
         // A flame: licks upward, white at the root, red at the tip.
         let y = q.y * 0.5 + 0.5
         let sway = (cloud(vec3(t * 1.9, y * 2.2 - t * 2.6, i.k.y * 9.0)) - 0.5) * y * 0.9
@@ -897,13 +898,13 @@ pub fn f08_puff(i: Puff, @binding(0, 0) @uniform frame: Frame) -> @location(0) v
         let d = abs(q.x + sway) / max(w, 0.02)
         g = ramp(1.0, 0.15, d) * ramp(0.0, 0.06, y) * ramp(1.0, 0.50, y) * 2.2
         tone = mix(vec3(1.0, 0.72, 0.30), vec3(1.0, 0.16, 0.02), ramp(0.05, 0.85, y + d * 0.35))
-    } else if i.k.x == 3.0 {
+    } else if i.k.x < 3.5 {
         // A halo: a thin ring of light, soft within.
         g = exp(0.0 - sq((r - 0.62) * 26.0)) * 1.0 + ramp(0.66, 0.30, r) * 0.13 + exp(0.0 - r * r * 5.0) * 0.12
-    } else if i.k.x == 4.0 {
+    } else if i.k.x < 4.5 {
         // Rays standing out behind an angel.
-        let a = atan2(q.x, q.y)
-        let rays = 0.55 + 0.45 * sin(a * 9.0 + t * 0.25) * sin(a * 23.0 - t * 0.4)
+        let u = q / max(r, 0.001)
+        let rays = ramp(0.28, 0.72, cloud(vec3(u.x * 5.5, u.y * 5.5, t * 0.16)))
         g = (exp(0.0 - r * r * 4.5) * 0.55 + rays * exp(0.0 - r * 2.6) * 0.45) * fade
     } else {
         // Sparks and motes.

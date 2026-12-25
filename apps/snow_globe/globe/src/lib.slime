@@ -144,7 +144,10 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
 /// Draw fewer dots when the picture cannot keep up.
 @no_alloc fn pace(mut g: Globe, mut c: [u32], mut d: [f32], inp: [f32], dt: f32) {
     if g.shown < 2.0 || g.p[9] > 0.0 { return }
-    g.slow = damp(g.slow, dt, 1.2, dt)
+    // A phone saving power shows thirty pictures a second, however easy they
+    // are. Only a picture that takes long to draw counts as slow.
+    let took = if max(inp[11], inp[13]) < 19.0 { min(dt, 0.017) } else { dt }
+    g.slow = damp(g.slow, took, 1.2, dt)
     if g.slow > 0.0262 && g.scale > 0.52 {
         g.scale = g.scale * 0.84
         g.slow = 0.012
@@ -158,7 +161,9 @@ pub fn frame(mut g: Globe, inp: [f32], mut vb: [f32], mut ib: [u32], mut d: [f32
 /// How the row of stars lies: middle, height, step between them.
 @no_alloc fn row(inp: [f32]) -> vec3 {
     let step = clamp(inp[1] * 0.082, 26.0, 38.0)
-    vec3(inp[1] * 0.5, inp[2] - max(inp[6], 12.0) - 26.0, step)
+    // Under the words where they stand at the side, in the middle elsewhere.
+    let x = if inp[1] / inp[2] > 1.25 { max(inp[3], 0.0) + inp[1] * 0.062 + step * 3.5 + 6.0 } else { inp[1] * 0.5 }
+    vec3(x, inp[2] - max(inp[6], 12.0) - 26.0, step)
 }
 @no_alloc fn go(mut g: Globe, ch: u32) {
     g.from = yaw_now(g)
