@@ -94,6 +94,8 @@ impl RandomCap for OsRandom {
     }
 
     fn fill_bytes(&mut self, dst: &mut [u8]) {
-        let _ = self.file.read_exact(dst);
+        self.file
+            .read_exact(dst)
+            .expect("OS /dev/urandom entropy read failed");
     }
 }

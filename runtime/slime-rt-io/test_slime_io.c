@@ -144,6 +144,25 @@ int main(void) {
     assert(mem.vt->clock_timer_poll(mem.ctx, fired, 4) == 0);
     slime_io_mem_clock_advance_ns(&mem, 50000000ULL);
     assert(mem.vt->clock_timer_poll(mem.ctx, fired, 4) == 1 && fired[0] == tid);
+    /* Regression checks: self-rename, read_dir("/"), occupied backlog, >64 timers */
+    assert(mem.vt->fs_rename(mem.ctx, "/mem/wal", "/mem/wal") == SLIME_IO_OK);
+    wb = NULL; wl = 0;
+    assert(mem.vt->fs_read(mem.ctx, "/mem/wal", &wb, &wl) == SLIME_IO_OK && wl == 4);
+    slime_io_free_buf(wb);
+    assert(mem.vt->fs_write(mem.ctx, "/top.txt", (const uint8_t *)"z", 1) == SLIME_IO_OK);
+    char **rnames = NULL; size_t rcnt = 0;
+    assert(mem.vt->fs_read_dir(mem.ctx, "/", &rnames, &rcnt) == SLIME_IO_OK);
+    assert(rcnt == 1 && strcmp(rnames[0], "top.txt") == 0);
+    slime_io_free_names(rnames, rcnt);
+    slime_sockaddr_t laddr = { {127, 0, 0, 1}, 0 }, lbound = { {0, 0, 0, 0}, 0 };
+    uint64_t lfd = 0, c1 = 0, c2 = 0;
+    assert(mem.vt->net_tcp_listen(mem.ctx, laddr, &lfd, &lbound) == SLIME_IO_OK);
+    assert(mem.vt->net_tcp_connect(mem.ctx, lbound, &c1) == SLIME_IO_OK);
+    assert(mem.vt->net_tcp_connect(mem.ctx, lbound, &c2) == SLIME_IO_ERR_WOULD_BLOCK);
+    mem.vt->net_tcp_close(mem.ctx, c1);
+    mem.vt->net_listener_close(mem.ctx, lfd);
+    for (int i = 0; i < 64; i++) assert(mem.vt->clock_timer_add(mem.ctx, 50000000ULL + (uint64_t)i) != 0);
+    assert(mem.vt->clock_timer_add(mem.ctx, 90000000ULL) == 0);
     slime_io_destroy(&mem);
 
     /* 3. Real OS provider (live macOS kqueue + sockets + temp dir fs) */

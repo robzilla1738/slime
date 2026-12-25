@@ -199,6 +199,16 @@ fn mem_fs_power_loss_torn_writes_and_fault_injection() {
         fs.read("/db/wal").expect_err("eio").kind,
         IoErrorKind::Io
     );
+    fs.rename("/db/wal", "/db/wal").expect("self rename preserves file");
+    assert_eq!(fs.read("/db/wal").expect("wal intact"), b"committed");
+    assert_eq!(
+        fs.append("/missing/f", b"x").expect_err("missing parent").kind,
+        IoErrorKind::NotFound
+    );
+    assert_eq!(
+        fs.rename("/db/wal", "/missing/f").expect_err("missing dst parent").kind,
+        IoErrorKind::NotFound
+    );
 }
 
 #[test]

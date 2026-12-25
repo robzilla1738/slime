@@ -12,6 +12,7 @@
 #include "slime_io.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,7 +215,7 @@ static slime_io_err_t os_fs_write_mode(const char *path, const uint8_t *data, si
         fclose(f);
         return map_errno(e);
     }
-    fclose(f);
+    if (fclose(f) != 0) return map_errno(errno);
     return SLIME_IO_OK;
 }
 
@@ -362,7 +363,11 @@ static slime_io_err_t os_net_tcp_accept(void *ctx, uint64_t listener, uint64_t *
     socklen_t slen = sizeof(sin);
     int fd = accept((int)listener, (struct sockaddr *)&sin, &slen);
     if (fd < 0) return map_errno(errno);
-    set_nonblock(fd);
+    if (set_nonblock(fd) != 0) {
+        int e = errno;
+        close(fd);
+        return map_errno(e);
+    }
     *out_stream = (uint64_t)fd;
     if (out_peer) *out_peer = from_in_addr(&sin);
     return SLIME_IO_OK;
@@ -379,7 +384,11 @@ static slime_io_err_t os_net_tcp_connect(void *ctx, slime_sockaddr_t addr, uint6
         close(fd);
         return map_errno(e);
     }
-    set_nonblock(fd);
+    if (set_nonblock(fd) != 0) {
+        int e = errno;
+        close(fd);
+        return map_errno(e);
+    }
     *out_stream = (uint64_t)fd;
     return SLIME_IO_OK;
 }
@@ -472,7 +481,8 @@ static slime_io_err_t os_reactor_poll(void *ctx, uint64_t timeout_ms, slime_reac
 #elif defined(SLIME_USE_EPOLL)
     struct epoll_event evs[32];
     int cap = (max_events < 32) ? (int)max_events : 32;
-    int n = epoll_wait(o->reactor_fd, evs, cap, (int)timeout_ms);
+    int wait_ms = (timeout_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    int n = epoll_wait(o->reactor_fd, evs, cap, wait_ms);
     if (n < 0) return (errno == EINTR) ? SLIME_IO_OK : map_errno(errno);
     for (int i = 0; i < n; i++) {
         uint32_t mask = 0;
@@ -504,12 +514,11 @@ static uint64_t os_clock_unix_ms(void *ctx) {
 
 static uint64_t os_clock_timer_add(void *ctx, uint64_t deadline_ns) {
     os_ctx_t *o = (os_ctx_t *)ctx;
+    if (o->timer_count >= 64) return 0;
     uint64_t id = o->next_timer_id++;
-    if (o->timer_count < 64) {
-        o->timers[o->timer_count].id = id;
-        o->timers[o->timer_count].deadline_ns = deadline_ns;
-        o->timer_count++;
-    }
+    o->timers[o->timer_count].id = id;
+    o->timers[o->timer_count].deadline_ns = deadline_ns;
+    o->timer_count++;
 #if defined(SLIME_USE_KQUEUE)
     uint64_t now = os_clock_now_ns(ctx);
     intptr_t ms = (deadline_ns > now) ? (intptr_t)((deadline_ns - now + 999999ULL) / 1000000ULL) : 1;
@@ -770,7 +779,8 @@ static mem_file_t *mem_alloc_file(mem_ctx_t *m, const char *path) {
 static slime_io_err_t mem_console_write(void *ctx, int is_stderr, const uint8_t *data, size_t len) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
     (void)is_stderr;
-    size_t copy = (m->console_len + len <= sizeof(m->console_out)) ? len : (sizeof(m->console_out) - m->console_len);
+    size_t avail = sizeof(m->console_out) - m->console_len;
+    size_t copy = (len <= avail) ? len : avail;
     if (copy > 0) {
         memcpy(m->console_out + m->console_len, data, copy);
         m->console_len += copy;
@@ -860,8 +870,20 @@ static slime_io_err_t mem_fs_append(void *ctx, const char *path, const uint8_t *
 
 static slime_io_err_t mem_fs_rename(void *ctx, const char *from, const char *to) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
+    uint64_t ph = slime_fnv1a64(from, strlen(from));
+    slime_io_err_t fe = mem_take_fault(m, from);
+    if (fe != SLIME_IO_OK) { mem_emit(m, SLIME_CAP_FS, 4, (uint16_t)fe, ph, 0, NULL); return fe; }
     mem_file_t *src = mem_find_file(m, from);
-    if (!src || src->pending_removed || (!src->has_pending && !src->has_committed)) return SLIME_IO_ERR_NOT_FOUND;
+    if (!src || src->pending_removed || (!src->has_pending && !src->has_committed)) {
+        mem_emit(m, SLIME_CAP_FS, 4, SLIME_IO_ERR_NOT_FOUND, ph, 0, NULL);
+        return SLIME_IO_ERR_NOT_FOUND;
+    }
+    if (strcmp(from, to) == 0) {
+        slime_fs_meta_t meta;
+        mem_fs_stat_internal(src, &meta);
+        mem_emit(m, SLIME_CAP_FS, 4, 0, ph, 0, &meta);
+        return SLIME_IO_OK;
+    }
     const uint8_t *data = src->has_pending ? src->pending : src->committed;
     size_t len = src->has_pending ? src->pending_len : src->committed_len;
     slime_io_err_t rc = mem_fs_write(ctx, to, data, len);
@@ -870,17 +892,20 @@ static slime_io_err_t mem_fs_rename(void *ctx, const char *from, const char *to)
     free(src->pending);
     src->pending = NULL;
     src->has_pending = 0;
+    mem_emit(m, SLIME_CAP_FS, 4, 0, ph, 0, NULL);
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t mem_fs_sync(void *ctx, const char *path) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
+    uint64_t ph = slime_fnv1a64(path, strlen(path));
     mem_file_t *f = mem_find_file(m, path);
-    if (!f) return SLIME_IO_ERR_NOT_FOUND;
+    if (!f) { mem_emit(m, SLIME_CAP_FS, 5, SLIME_IO_ERR_NOT_FOUND, ph, 0, NULL); return SLIME_IO_ERR_NOT_FOUND; }
     if (f->pending_removed) {
         free(f->committed);
         free(f->pending);
         f->used = 0;
+        mem_emit(m, SLIME_CAP_FS, 5, 0, ph, 0, NULL);
         return SLIME_IO_OK;
     }
     if (f->has_pending) {
@@ -892,52 +917,74 @@ static slime_io_err_t mem_fs_sync(void *ctx, const char *path) {
         f->pending_len = 0;
         f->has_pending = 0;
     }
+    slime_fs_meta_t meta;
+    mem_fs_stat_internal(f, &meta);
+    mem_emit(m, SLIME_CAP_FS, 5, 0, ph, 0, &meta);
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t mem_fs_remove(void *ctx, const char *path) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
+    uint64_t ph = slime_fnv1a64(path, strlen(path));
     mem_file_t *f = mem_find_file(m, path);
-    if (!f) return SLIME_IO_ERR_NOT_FOUND;
+    if (!f) { mem_emit(m, SLIME_CAP_FS, 6, SLIME_IO_ERR_NOT_FOUND, ph, 0, NULL); return SLIME_IO_ERR_NOT_FOUND; }
     f->pending_removed = 1;
     free(f->pending);
     f->pending = NULL;
     f->has_pending = 0;
+    mem_emit(m, SLIME_CAP_FS, 6, 0, ph, 0, NULL);
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t mem_fs_mkdir_all(void *ctx, const char *path) {
-    (void)ctx; (void)path;
+    mem_ctx_t *m = (mem_ctx_t *)ctx;
+    mem_emit(m, SLIME_CAP_FS, 7, 0, slime_fnv1a64(path, strlen(path)), 0, NULL);
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t mem_fs_read_dir(void *ctx, const char *path, char ***out_names, size_t *out_count) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
     size_t plen = strlen(path);
+    int is_root = (plen == 1 && path[0] == '/');
     char **names = (char **)malloc(MEM_MAX_FILES * sizeof(char *));
     if (!names) return SLIME_IO_ERR_OTHER;
     size_t count = 0;
     for (int i = 0; i < MEM_MAX_FILES; i++) {
         mem_file_t *f = &m->files[i];
         if (!f->used || f->pending_removed || (!f->has_pending && !f->has_committed)) continue;
-        if (strncmp(f->path, path, plen) == 0 && f->path[plen] == '/') {
-            const char *rest = f->path + plen + 1;
-            if (rest[0] != '\0' && strchr(rest, '/') == NULL) {
-                names[count++] = dup_str(rest);
+        const char *rest = NULL;
+        if (is_root && f->path[0] == '/') {
+            rest = f->path + 1;
+        } else if (!is_root && strncmp(f->path, path, plen) == 0 && f->path[plen] == '/') {
+            rest = f->path + plen + 1;
+        }
+        if (rest && rest[0] != '\0' && strchr(rest, '/') == NULL) {
+            char *copy = dup_str(rest);
+            if (!copy) {
+                slime_io_free_names(names, count);
+                return SLIME_IO_ERR_OTHER;
             }
+            names[count++] = copy;
         }
     }
     if (count > 1) qsort(names, count, sizeof(char *), cmp_str_ptr);
     *out_names = names;
     *out_count = count;
+    mem_emit(m, SLIME_CAP_FS, 8, 0, slime_fnv1a64(path, plen), (uint64_t)count, NULL);
     return SLIME_IO_OK;
 }
 
 static slime_io_err_t mem_fs_stat(void *ctx, const char *path, slime_fs_meta_t *out_meta) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
+    uint64_t ph = slime_fnv1a64(path, strlen(path));
     mem_file_t *f = mem_find_file(m, path);
-    if (!f || f->pending_removed || (!f->has_pending && !f->has_committed)) return SLIME_IO_ERR_NOT_FOUND;
-    return mem_fs_stat_internal(f, out_meta);
+    if (!f || f->pending_removed || (!f->has_pending && !f->has_committed)) {
+        mem_emit(m, SLIME_CAP_FS, 9, SLIME_IO_ERR_NOT_FOUND, ph, 0, NULL);
+        return SLIME_IO_ERR_NOT_FOUND;
+    }
+    slime_io_err_t rc = mem_fs_stat_internal(f, out_meta);
+    mem_emit(m, SLIME_CAP_FS, 9, 0, ph, out_meta->size, out_meta);
+    return rc;
 }
 
 static mem_sock_t *mem_find_sock(mem_ctx_t *m, uint64_t id) {
@@ -994,9 +1041,14 @@ static slime_io_err_t mem_net_tcp_connect(void *ctx, slime_sockaddr_t addr, uint
         }
     }
     if (!listener) return SLIME_IO_ERR_CONN_REFUSED;
+    if (listener->pending_accept != 0) return SLIME_IO_ERR_WOULD_BLOCK;
     mem_sock_t *c = mem_alloc_sock(m);
+    if (!c) return SLIME_IO_ERR_OTHER;
     mem_sock_t *s = mem_alloc_sock(m);
-    if (!c || !s) return SLIME_IO_ERR_OTHER;
+    if (!s) {
+        c->used = 0;
+        return SLIME_IO_ERR_OTHER;
+    }
     c->peer_id = s->id;
     s->peer_id = c->id;
     listener->pending_accept = s->id;
@@ -1042,6 +1094,11 @@ static void mem_net_close(void *ctx, uint64_t id) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
     mem_sock_t *s = mem_find_sock(m, id);
     if (!s) return;
+    if (s->is_listener && s->pending_accept) {
+        mem_sock_t *p = mem_find_sock(m, s->pending_accept);
+        if (p) p->used = 0;
+        s->pending_accept = 0;
+    }
     if (s->peer_id) {
         mem_sock_t *p = mem_find_sock(m, s->peer_id);
         if (p) { p->closed = 1; p->peer_id = 0; }
@@ -1079,12 +1136,11 @@ static uint64_t mem_clock_unix_ms(void *ctx) {
 
 static uint64_t mem_clock_timer_add(void *ctx, uint64_t deadline_ns) {
     mem_ctx_t *m = (mem_ctx_t *)ctx;
+    if (m->timer_count >= MEM_MAX_TIMERS) return 0;
     uint64_t id = m->next_id++;
-    if (m->timer_count < MEM_MAX_TIMERS) {
-        m->timers[m->timer_count].id = id;
-        m->timers[m->timer_count].deadline_ns = deadline_ns;
-        m->timer_count++;
-    }
+    m->timers[m->timer_count].id = id;
+    m->timers[m->timer_count].deadline_ns = deadline_ns;
+    m->timer_count++;
     return id;
 }
 
@@ -1205,7 +1261,7 @@ size_t slime_io_mem_fs_power_loss(slime_io_t *io) {
 
 void slime_io_mem_clock_advance_ns(slime_io_t *io, uint64_t delta_ns) {
     mem_ctx_t *m = (mem_ctx_t *)io->ctx;
-    m->now_ns += delta_ns;
+    m->now_ns = (delta_ns > UINT64_MAX - m->now_ns) ? UINT64_MAX : (m->now_ns + delta_ns);
 }
 
 void slime_io_mem_net_add_dns(slime_io_t *io, const char *host, const uint8_t ip[4]) {

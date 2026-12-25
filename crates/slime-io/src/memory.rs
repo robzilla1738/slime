@@ -165,6 +165,14 @@ impl FsCap for MemFs {
     fn append(&mut self, path: &str, data: &[u8]) -> IoResult<()> {
         let norm = normalize_path(path);
         self.take_fault(&norm)?;
+        if let Some(parent) = parent_dir(&norm) {
+            if !self.dir_exists(&parent) {
+                return Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("missing parent dir {parent}"),
+                ));
+            }
+        }
         let mut buf = self
             .lookup_file(&norm)
             .map(|f| f.data.clone())
@@ -193,10 +201,21 @@ impl FsCap for MemFs {
         let nt = normalize_path(to);
         self.take_fault(&nf)?;
         self.take_fault(&nt)?;
+        if let Some(parent) = parent_dir(&nt) {
+            if !self.dir_exists(&parent) {
+                return Err(IoError::new(
+                    IoErrorKind::NotFound,
+                    format!("missing parent dir {parent}"),
+                ));
+            }
+        }
         let file = self
             .lookup_file(&nf)
             .cloned()
             .ok_or_else(|| IoError::new(IoErrorKind::NotFound, format!("missing source {nf}")))?;
+        if nf == nt {
+            return Ok(());
+        }
         self.pending_files.remove(&nf);
         self.pending_removed.insert(nf);
         self.pending_removed.remove(&nt);
