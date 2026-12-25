@@ -10,6 +10,8 @@
 
 pub mod abi;
 pub mod audio_abi;
+pub mod audit;
+pub mod bind;
 pub mod c_emit;
 pub mod clap_emit;
 pub mod coff_size;
@@ -36,6 +38,15 @@ pub use audio_abi::{
     AudioContract, AudioFieldLayout, AudioParamKind, AudioParamSpec, AudioStructLayout,
     AUDIO_ABI_VERSION, DSP_CMD_ALL_NOTES_OFF, DSP_CMD_NOTE_OFF, DSP_CMD_NOTE_ON,
     DSP_CMD_SET_PARAM,
+};
+pub use audit::{
+    build_audit_report, format_audit_human, format_audit_json, AuditFidelity, AuditPackage,
+    AuditParam, AuditReport, AuditSymbol, PointerKind, AUDIT_SCHEMA_VERSION,
+};
+pub use bind::{
+    bind_header, bind_header_to_package, parse_clang_ast_json, BindError, BindOptions,
+    BoundConstant, BoundEnum, BoundField, BoundFunc, BoundHeader, BoundParam, BoundResult,
+    BoundStruct, BoundTypedef, CType, LinearHandlePair, SkippedDecl, StructLayoutInfo,
 };
 pub use c_emit::{emit_c_header, emit_slime_c_header, validate_c_names, CEmitOptions};
 pub use clap_emit::{emit_clap_descriptor_header, ClapEmitOptions};

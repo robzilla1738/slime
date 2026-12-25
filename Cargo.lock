@@ -612,6 +612,7 @@ dependencies = [
  "flate2",
  "slime-diagnostics",
  "slime-mir",
+ "slime-syntax",
 ]
 
 [[package]]

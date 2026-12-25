@@ -1,0 +1,2191 @@
+//! C11 header ingestion engine powering `slime bind <header.h> --out <pkg>`.
+//!
+//! Invokes `clang -Xclang -ast-dump=json -fsyntax-only` (and `-dM -E` for simple
+//! numeric macro constants), parses the AST JSON in pure safe Rust, computes
+//! C11 struct layouts, detects `@linear` lifecycle handle pairs, classifies
+//! `.slimerun` replay fidelity, and emits a valid `trusted = true` Slime package.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write as _};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::abi::TargetAbi;
+use crate::audit::{
+    build_audit_report, AuditFidelity, AuditPackage, AuditParam, AuditReport, AuditSymbol,
+    PointerKind,
+};
+
+/// Errors produced during C11 header ingestion or package emission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindError {
+    /// Failed to invoke `clang` or another host tool.
+    ToolIo(String),
+    /// `clang` exited non-zero while parsing the header.
+    ClangFailed(String),
+    /// Malformed or unexpected JSON emitted by `clang -ast-dump=json`.
+    InvalidAstJson(String),
+    /// Invalid output path or filesystem write failure.
+    Io(String),
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BindError::ToolIo(msg) => write!(f, "failed to run clang: {msg}"),
+            BindError::ClangFailed(msg) => write!(f, "clang header parse failed: {msg}"),
+            BindError::InvalidAstJson(msg) => write!(f, "invalid clang AST JSON: {msg}"),
+            BindError::Io(msg) => write!(f, "bind I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BindError {}
+
+/// Configuration for `slime bind <header.h> --out <pkg>`.
+#[derive(Clone, Debug)]
+pub struct BindOptions {
+    /// Path to the C11 header file.
+    pub header: PathBuf,
+    /// Slime package name emitted in `slime.toml`.
+    pub package_name: String,
+    /// Output package directory.
+    pub out_dir: PathBuf,
+    /// Extra `-I` include directories passed to `clang`.
+    pub include_dirs: Vec<PathBuf>,
+    /// Extra `-D` macro definitions passed to `clang`.
+    pub defines: Vec<String>,
+    /// Optional `--target=<triple>` override for cross-platform layout calculation.
+    pub target_triple: Option<String>,
+    /// Optional `-isysroot <path>` override (auto-detected on macOS when omitted).
+    pub sysroot: Option<PathBuf>,
+    /// Target pointer/alignment model used for C11 struct layout calculation.
+    pub target_abi: TargetAbi,
+    /// Optional native link library name (e.g., `"sqlite3"`, `"z"`, `"SDL3"`).
+    pub link_lib: Option<String>,
+    /// Include declarations originating in transitively included system headers.
+    pub allow_system_decls: bool,
+}
+
+impl BindOptions {
+    /// Creates default binding options for a C11 header targeting LP64 native ABI.
+    pub fn new(
+        header: impl Into<PathBuf>,
+        package_name: impl Into<String>,
+        out_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            header: header.into(),
+            package_name: package_name.into(),
+            out_dir: out_dir.into(),
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
+            target_triple: None,
+            sysroot: None,
+            target_abi: TargetAbi::NATIVE64,
+            link_lib: None,
+            allow_system_decls: false,
+        }
+    }
+}
+
+/// Parsed C11 type mapped onto Slime's FFI type system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CType {
+    /// C `void`.
+    Void,
+    /// C `_Bool` / `bool`.
+    Bool,
+    /// Signed 8-bit integer (`signed char`, `int8_t`).
+    I8,
+    /// Signed 16-bit integer (`short`, `int16_t`).
+    I16,
+    /// Signed 32-bit integer (`int`, `int32_t`).
+    I32,
+    /// Signed 64-bit integer (`long long`, `int64_t`).
+    I64,
+    /// Unsigned 8-bit integer (`unsigned char`, `char`, `uint8_t`).
+    U8,
+    /// Unsigned 16-bit integer (`unsigned short`, `uint16_t`).
+    U16,
+    /// Unsigned 32-bit integer (`unsigned int`, `uint32_t`).
+    U32,
+    /// Unsigned 64-bit integer (`unsigned long long`, `uint64_t`).
+    U64,
+    /// Pointer-sized signed integer (`ssize_t`, `ptrdiff_t`, `intptr_t`).
+    ISize,
+    /// Pointer-sized unsigned integer (`size_t`, `uintptr_t`).
+    USize,
+    /// IEEE-754 `float`.
+    F32,
+    /// IEEE-754 `double`.
+    F64,
+    /// Named struct, enum, or typedef identifier.
+    Named(String),
+    /// Raw pointer (`const T*` -> `Ptr<T>`, `T*` -> `MutPtr<T>`).
+    Ptr {
+        /// True when the pointee is `const`-qualified.
+        const_pointee: bool,
+        /// Pointee type.
+        pointee: Box<CType>,
+    },
+    /// Fixed-size C array (`T[N]`).
+    Array {
+        /// Element type.
+        elem: Box<CType>,
+        /// Element count.
+        len: u64,
+    },
+    /// C function pointer callback (emitted as raw `Ptr<u8>` with signature note).
+    FnPtr {
+        /// Original C signature string.
+        signature: String,
+    },
+    /// Unsupported scalar or aggregate type (e.g. `long double`, `__int128`).
+    Unsupported(String),
+}
+
+impl CType {
+    /// Renders this type in Slime FFI syntax.
+    pub fn to_slime(&self) -> String {
+        match self {
+            CType::Void => "()".to_owned(),
+            CType::Bool => "bool".to_owned(),
+            CType::I8 => "i8".to_owned(),
+            CType::I16 => "i16".to_owned(),
+            CType::I32 => "i32".to_owned(),
+            CType::I64 => "i64".to_owned(),
+            CType::U8 => "u8".to_owned(),
+            CType::U16 => "u16".to_owned(),
+            CType::U32 => "u32".to_owned(),
+            CType::U64 => "u64".to_owned(),
+            CType::ISize => "isize".to_owned(),
+            CType::USize => "usize".to_owned(),
+            CType::F32 => "f32".to_owned(),
+            CType::F64 => "f64".to_owned(),
+            CType::Named(name) => sanitize_ident(name),
+            CType::Ptr {
+                const_pointee,
+                pointee,
+            } => {
+                let inner = match pointee.as_ref() {
+                    CType::Void => "u8".to_owned(),
+                    other => other.to_slime(),
+                };
+                if *const_pointee {
+                    format!("Ptr<{inner}>")
+                } else {
+                    format!("MutPtr<{inner}>")
+                }
+            }
+            CType::Array { elem, len } => format!("[{}; {len}]", elem.to_slime()),
+            CType::FnPtr { .. } => "Ptr<u8>".to_owned(),
+            CType::Unsupported(_) => "Ptr<u8>".to_owned(),
+        }
+    }
+
+    /// Returns the highest-risk pointer/callback exposure contained in this type.
+    pub fn pointer_kind(&self) -> Option<PointerKind> {
+        match self {
+            CType::FnPtr { .. } => Some(PointerKind::Callback),
+            CType::Ptr {
+                const_pointee,
+                pointee,
+            } => {
+                let own = if *const_pointee {
+                    PointerKind::ConstPtr
+                } else {
+                    PointerKind::MutPtr
+                };
+                match pointee.pointer_kind() {
+                    Some(PointerKind::Callback) => Some(PointerKind::Callback),
+                    Some(PointerKind::MutPtr) => Some(PointerKind::MutPtr),
+                    _ => Some(own),
+                }
+            }
+            CType::Array { elem, .. } => elem.pointer_kind(),
+            _ => None,
+        }
+    }
+
+    /// Counts raw pointer / callback slots inside this type.
+    pub fn raw_ptr_count(&self) -> usize {
+        match self {
+            CType::Ptr { pointee, .. } => 1 + usize::from(matches!(pointee.as_ref(), CType::Ptr { .. })),
+            CType::FnPtr { .. } => 1,
+            CType::Array { elem, .. } => elem.raw_ptr_count(),
+            _ => 0,
+        }
+    }
+}
+
+/// Computed C11 byte layout for a struct or union.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructLayoutInfo {
+    /// Total ABI byte size including trailing padding.
+    pub size: u64,
+    /// Required ABI alignment in bytes.
+    pub align: u64,
+    /// Trailing padding bytes appended after the last field.
+    pub trailing_padding: u64,
+    /// True if all field types had statically known sizes.
+    pub complete: bool,
+}
+
+/// Field belonging to a bound C11 struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundField {
+    /// Original C field name (synthesized if anonymous).
+    pub name: String,
+    /// Mapped C/Slime type.
+    pub ty: CType,
+    /// Computed byte offset within the parent struct.
+    pub offset: u64,
+    /// Computed byte size of this field (`None` if type size unknown).
+    pub size: Option<u64>,
+    /// Leading padding bytes immediately before this field.
+    pub padding_before: u64,
+    /// True when the field is a C bitfield (layout approximated or skipped).
+    pub is_bitfield: bool,
+    /// Optional note (e.g., C function pointer signature).
+    pub note: Option<String>,
+}
+
+/// Extracted C11 struct or union declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundStruct {
+    /// Struct tag name (e.g., `SDL_Rect`, `z_stream_s`, `sqlite3`).
+    pub name: String,
+    /// True for forward/opaque declarations lacking a body in the header.
+    pub is_opaque: bool,
+    /// True when declared as a C `union`.
+    pub is_union: bool,
+    /// Extracted fields (empty for opaque handles).
+    pub fields: Vec<BoundField>,
+    /// Computed layout (`None` for opaque handles).
+    pub layout: Option<StructLayoutInfo>,
+}
+
+/// Extracted C11 enum declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundEnum {
+    /// Enum tag name (synthesized for anonymous enums).
+    pub name: String,
+    /// Enumerators `(name, value)`.
+    pub variants: Vec<(String, i64)>,
+}
+
+/// Extracted C11 `typedef` alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundTypedef {
+    /// Alias identifier.
+    pub name: String,
+    /// Target type.
+    pub target: CType,
+}
+
+/// Extracted numeric `#define` constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundConstant {
+    /// Macro identifier.
+    pub name: String,
+    /// Evaluated signed 64-bit integer value.
+    pub value: i64,
+    /// True when the value fits in `i32`.
+    pub fits_i32: bool,
+}
+
+/// Extracted C function parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundParam {
+    /// Parameter name (synthesized as `argN` when unnamed in C).
+    pub name: String,
+    /// Mapped parameter type.
+    pub ty: CType,
+}
+
+/// Extracted C `extern "c"` function declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundFunc {
+    /// Original C symbol name.
+    pub name: String,
+    /// Parameter list.
+    pub params: Vec<BoundParam>,
+    /// Return type.
+    pub ret: CType,
+    /// True if any parameter or return carries a callback function pointer.
+    pub has_callback: bool,
+    /// True if any parameter or return carries a `MutPtr`.
+    pub has_mut_ptr: bool,
+    /// Replay fidelity classification for this call edge.
+    pub fidelity: AuditFidelity,
+    /// Short explanation of the fidelity tag.
+    pub fidelity_reason: String,
+}
+
+/// Detected `@linear` lifecycle handle pair (`open`/`close`, `create`/`destroy`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearHandlePair {
+    /// Generated Slime `@linear` wrapper struct name (e.g., `Sqlite3Handle`).
+    pub wrapper_name: String,
+    /// Underlying C handle type name (e.g., `sqlite3`, `SDL_Window`, `z_stream_s`).
+    pub handle_type: String,
+    /// Constructor function names paired with `destructor`.
+    pub constructors: Vec<String>,
+    /// Destructor function name consuming the handle.
+    pub destructor: String,
+    /// Matched lifecycle pattern label (e.g., `"open/close"`).
+    pub pattern: String,
+}
+
+/// Declaration skipped during binding (e.g., variadic function or non-integer macro).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedDecl {
+    /// Declaration name.
+    pub name: String,
+    /// Reason it was skipped.
+    pub reason: String,
+}
+
+/// Parsed representation of one C11 header before package emission.
+#[derive(Clone, Debug)]
+pub struct BoundHeader {
+    /// Source header path string.
+    pub source_header: String,
+    /// Owning Slime package name.
+    pub package_name: String,
+    /// Generated capability wrapper name.
+    pub capability_name: String,
+    /// Extracted structs, unions, and opaque handle tags.
+    pub structs: Vec<BoundStruct>,
+    /// Extracted enums.
+    pub enums: Vec<BoundEnum>,
+    /// Extracted typedef aliases.
+    pub typedefs: Vec<BoundTypedef>,
+    /// Extracted numeric `#define` constants.
+    pub constants: Vec<BoundConstant>,
+    /// Extracted `extern "c"` functions.
+    pub functions: Vec<BoundFunc>,
+    /// Detected `@linear` handle wrapper pairs.
+    pub linear_handles: Vec<LinearHandlePair>,
+    /// Skipped variadic or unsupported declarations.
+    pub skipped: Vec<SkippedDecl>,
+}
+
+/// Result of binding a C11 header and writing or rendering its Slime package.
+#[derive(Clone, Debug)]
+pub struct BoundResult {
+    /// Package directory written (or configured output directory).
+    pub package_dir: PathBuf,
+    /// Parsed header IR.
+    pub header: BoundHeader,
+    /// Emitted `slime.toml` manifest contents.
+    pub manifest_toml: String,
+    /// Emitted `src/lib.slime` contents.
+    pub slime_source: String,
+    /// Audit summary for this bound package.
+    pub audit: AuditReport,
+}
+
+/// Invokes `clang`, binds the C11 header, and returns the generated package contents
+/// without writing files to disk.
+pub fn bind_header(opts: &BindOptions) -> Result<BoundResult, BindError> {
+    let header_path = &opts.header;
+    let ast_json = run_clang_ast_json(opts)?;
+    let macro_defs = run_clang_macros(opts).unwrap_or_default();
+    let header_text = fs::read_to_string(header_path).unwrap_or_default();
+    let header_macro_names = collect_header_macro_names(&header_text);
+
+    let mut bound = parse_clang_ast_json(
+        &ast_json,
+        &header_path.to_string_lossy(),
+        &opts.package_name,
+        opts.target_abi,
+        opts.allow_system_decls,
+    )?;
+
+    let mut constants = extract_macro_constants(&macro_defs, &header_macro_names);
+    let existing_consts: BTreeSet<String> = bound
+        .enums
+        .iter()
+        .flat_map(|e| e.variants.iter().map(|(n, _)| n.clone()))
+        .collect();
+    constants.retain(|c| !existing_consts.contains(&c.name));
+    bound.constants = constants;
+
+    let manifest_toml = emit_manifest_toml(opts);
+    let slime_source = emit_slime_source(&bound);
+    let audit = build_audit_report(vec![audit_package_from_header(&bound)]);
+
+    Ok(BoundResult {
+        package_dir: opts.out_dir.clone(),
+        header: bound,
+        manifest_toml,
+        slime_source,
+        audit,
+    })
+}
+
+/// Binds a C11 header and writes `slime.toml` and `src/lib.slime` into `opts.out_dir`.
+pub fn bind_header_to_package(opts: &BindOptions) -> Result<BoundResult, BindError> {
+    let result = bind_header(opts)?;
+    let src_dir = opts.out_dir.join("src");
+    fs::create_dir_all(&src_dir).map_err(|e| BindError::Io(e.to_string()))?;
+    fs::write(opts.out_dir.join("slime.toml"), &result.manifest_toml)
+        .map_err(|e| BindError::Io(e.to_string()))?;
+    fs::write(src_dir.join("lib.slime"), &result.slime_source)
+        .map_err(|e| BindError::Io(e.to_string()))?;
+    Ok(result)
+}
+
+/// Builds an [`AuditPackage`] from a parsed [`BoundHeader`].
+pub fn audit_package_from_header(bound: &BoundHeader) -> AuditPackage {
+    let symbols = bound
+        .functions
+        .iter()
+        .map(|f| {
+            let mut raw_ptr_count = f.ret.raw_ptr_count();
+            let params = f
+                .params
+                .iter()
+                .map(|p| {
+                    raw_ptr_count += p.ty.raw_ptr_count();
+                    AuditParam {
+                        name: p.name.clone(),
+                        ty: p.ty.to_slime(),
+                        pointer_kind: p.ty.pointer_kind(),
+                    }
+                })
+                .collect();
+            AuditSymbol {
+                name: f.name.clone(),
+                params,
+                ret_ty: f.ret.to_slime(),
+                ret_pointer_kind: f.ret.pointer_kind(),
+                raw_ptr_count,
+                has_mut_ptr: f.has_mut_ptr,
+                has_callback: f.has_callback,
+                capability: Some(bound.capability_name.clone()),
+                fidelity: f.fidelity,
+                reason: f.fidelity_reason.clone(),
+            }
+        })
+        .collect();
+    AuditPackage {
+        name: bound.package_name.clone(),
+        trusted: true,
+        source_header: Some(bound.source_header.clone()),
+        capabilities: vec![bound.capability_name.clone()],
+        symbols,
+        linear_handles: bound
+            .linear_handles
+            .iter()
+            .map(|h| h.wrapper_name.clone())
+            .collect(),
+        skipped_symbols: bound.skipped.iter().map(|s| s.name.clone()).collect(),
+    }
+}
+
+/// Parses `clang -Xclang -ast-dump=json -fsyntax-only` output into a [`BoundHeader`].
+pub fn parse_clang_ast_json(
+    ast_json: &str,
+    source_header: &str,
+    package_name: &str,
+    target_abi: TargetAbi,
+    allow_system_decls: bool,
+) -> Result<BoundHeader, BindError> {
+    let root = Json::parse(ast_json).map_err(BindError::InvalidAstJson)?;
+    let inner = root
+        .get("inner")
+        .and_then(Json::as_array)
+        .ok_or_else(|| BindError::InvalidAstJson("missing top-level `inner` array".to_owned()))?;
+
+    let target_norm = normalize_header_key(source_header);
+    let mut typedefs_map: BTreeMap<String, CType> = BTreeMap::new();
+    let mut typedef_list: Vec<BoundTypedef> = Vec::new();
+    let mut structs_map: BTreeMap<String, BoundStruct> = BTreeMap::new();
+    let mut enums_list: Vec<BoundEnum> = Vec::new();
+    let mut seen_enum_variants: BTreeSet<String> = BTreeSet::new();
+    let mut funcs_map: BTreeMap<String, BoundFunc> = BTreeMap::new();
+    let mut skipped: Vec<SkippedDecl> = Vec::new();
+    let mut skipped_names: BTreeSet<String> = BTreeSet::new();
+    let mut last_file: Option<String> = None;
+    let mut anon_enum_idx = 0usize;
+
+    // Pass 1: gather typedefs from all included files so desugared lookups work reliably.
+    let mut raw_typedefs: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for node in inner {
+        if node.get("kind").and_then(Json::as_str) == Some("TypedefDecl") {
+            if let Some(name) = node.get("name").and_then(Json::as_str) {
+                if let Some(ty_obj) = node.get("type") {
+                    if let Some(qt) = ty_obj.get("qualType").and_then(Json::as_str) {
+                        let dq = ty_obj
+                            .get("desugaredQualType")
+                            .and_then(Json::as_str)
+                            .map(str::to_owned);
+                        raw_typedefs.insert(name.to_owned(), (qt.to_owned(), dq));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: collect target-header declarations (tracking clang's sticky `loc.file`).
+    for node in inner {
+        if let Some(f) = extract_loc_file(node) {
+            last_file = Some(f);
+        }
+        let in_target = allow_system_decls
+            || match &last_file {
+                Some(f) => header_matches(f, &target_norm),
+                None => true,
+            };
+        if !in_target {
+            continue;
+        }
+        let Some(kind) = node.get("kind").and_then(Json::as_str) else {
+            continue;
+        };
+        match kind {
+            "TypedefDecl" => {
+                let Some(name) = node.get("name").and_then(Json::as_str) else {
+                    continue;
+                };
+                if is_compiler_builtin_name(name) {
+                    continue;
+                }
+                let Some(ty_obj) = node.get("type") else {
+                    continue;
+                };
+                let qt = ty_obj.get("qualType").and_then(Json::as_str).unwrap_or("");
+                let dq = ty_obj.get("desugaredQualType").and_then(Json::as_str);
+                let parsed = parse_c_type(qt, dq);
+                if matches!(&parsed, CType::Named(n) if n == name) {
+                    continue;
+                }
+                if !typedefs_map.contains_key(name) {
+                    typedefs_map.insert(name.to_owned(), parsed.clone());
+                    typedef_list.push(BoundTypedef {
+                        name: name.to_owned(),
+                        target: parsed,
+                    });
+                }
+            }
+            "RecordDecl" => {
+                let Some(name) = node.get("name").and_then(Json::as_str) else {
+                    continue;
+                };
+                if name.is_empty() || is_compiler_builtin_name(name) {
+                    continue;
+                }
+                let is_union = node.get("tagUsed").and_then(Json::as_str) == Some("union");
+                let complete = node
+                    .get("completeDefinition")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                if !complete {
+                    structs_map.entry(name.to_owned()).or_insert_with(|| BoundStruct {
+                        name: name.to_owned(),
+                        is_opaque: true,
+                        is_union,
+                        fields: Vec::new(),
+                        layout: None,
+                    });
+                    continue;
+                }
+                let mut fields = Vec::new();
+                let mut anon_idx = 0usize;
+                if let Some(children) = node.get("inner").and_then(Json::as_array) {
+                    for ch in children {
+                        if ch.get("kind").and_then(Json::as_str) != Some("FieldDecl") {
+                            continue;
+                        }
+                        let raw_name = ch.get("name").and_then(Json::as_str).unwrap_or("");
+                        let fname = if raw_name.is_empty() {
+                            anon_idx += 1;
+                            format!("_anon_{anon_idx}")
+                        } else {
+                            raw_name.to_owned()
+                        };
+                        let is_bitfield = ch
+                            .get("isBitfield")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false);
+                        let ty_obj = ch.get("type");
+                        let qt = ty_obj
+                            .and_then(|t| t.get("qualType"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("int");
+                        let dq = ty_obj
+                            .and_then(|t| t.get("desugaredQualType"))
+                            .and_then(Json::as_str);
+                        let cty = resolve_scalar_typedefs(parse_c_type(qt, dq), &raw_typedefs, 0);
+                        let note = match &cty {
+                            CType::FnPtr { signature } => Some(format!("callback: {signature}")),
+                            CType::Unsupported(raw) => Some(format!("unsupported C type: {raw}")),
+                            _ if is_bitfield => Some("bitfield".to_owned()),
+                            _ => None,
+                        };
+                        fields.push(BoundField {
+                            name: fname,
+                            ty: cty,
+                            offset: 0,
+                            size: None,
+                            padding_before: 0,
+                            is_bitfield,
+                            note,
+                        });
+                    }
+                }
+                structs_map.insert(
+                    name.to_owned(),
+                    BoundStruct {
+                        name: name.to_owned(),
+                        is_opaque: false,
+                        is_union,
+                        fields,
+                        layout: None,
+                    },
+                );
+            }
+            "EnumDecl" => {
+                let raw_name = node.get("name").and_then(Json::as_str).unwrap_or("");
+                let name = if raw_name.is_empty() {
+                    anon_enum_idx += 1;
+                    format!("AnonEnum{anon_enum_idx}")
+                } else {
+                    raw_name.to_owned()
+                };
+                let mut variants = Vec::new();
+                let mut next_val = 0i64;
+                if let Some(children) = node.get("inner").and_then(Json::as_array) {
+                    for ch in children {
+                        if ch.get("kind").and_then(Json::as_str) != Some("EnumConstantDecl") {
+                            continue;
+                        }
+                        let Some(vname) = ch.get("name").and_then(Json::as_str) else {
+                            continue;
+                        };
+                        let val = extract_enum_value(ch).unwrap_or(next_val);
+                        next_val = val.wrapping_add(1);
+                        if seen_enum_variants.insert(vname.to_owned()) {
+                            variants.push((vname.to_owned(), val));
+                        }
+                    }
+                }
+                if !variants.is_empty() {
+                    enums_list.push(BoundEnum { name, variants });
+                }
+            }
+            "FunctionDecl" => {
+                let Some(name) = node.get("name").and_then(Json::as_str) else {
+                    continue;
+                };
+                if is_compiler_builtin_name(name) {
+                    continue;
+                }
+                if node.get("storageClass").and_then(Json::as_str) == Some("static") {
+                    continue;
+                }
+                let is_variadic = node
+                    .get("variadic")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                    || node
+                        .get("type")
+                        .and_then(|t| t.get("qualType"))
+                        .and_then(Json::as_str)
+                        .is_some_and(|qt| qt.contains("..."));
+                if is_variadic {
+                    if skipped_names.insert(name.to_owned()) {
+                        skipped.push(SkippedDecl {
+                            name: name.to_owned(),
+                            reason: "variadic C function".to_owned(),
+                        });
+                    }
+                    continue;
+                }
+                let fn_qt = node
+                    .get("type")
+                    .and_then(|t| t.get("qualType"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("int ()");
+                let ret_qt = extract_return_qual_type(fn_qt);
+                let ret_raw = parse_c_type(ret_qt, None);
+                let ret = resolve_scalar_typedefs(ret_raw, &raw_typedefs, 0);
+
+                let mut params = Vec::new();
+                if let Some(children) = node.get("inner").and_then(Json::as_array) {
+                    let mut p_idx = 0usize;
+                    let mut used_pnames: BTreeSet<String> = BTreeSet::new();
+                    for ch in children {
+                        if ch.get("kind").and_then(Json::as_str) != Some("ParmVarDecl") {
+                            continue;
+                        }
+                        let raw_p = ch.get("name").and_then(Json::as_str).unwrap_or("");
+                        let mut pname = if raw_p.is_empty() {
+                            format!("arg{p_idx}")
+                        } else {
+                            sanitize_ident(raw_p)
+                        };
+                        while !used_pnames.insert(pname.clone()) {
+                            pname = format!("{pname}_{p_idx}");
+                        }
+                        p_idx += 1;
+                        let ty_obj = ch.get("type");
+                        let qt = ty_obj
+                            .and_then(|t| t.get("qualType"))
+                            .and_then(Json::as_str)
+                            .unwrap_or("int");
+                        let dq = ty_obj
+                            .and_then(|t| t.get("desugaredQualType"))
+                            .and_then(Json::as_str);
+                        let pty = resolve_scalar_typedefs(parse_c_type(qt, dq), &raw_typedefs, 0);
+                        params.push(BoundParam {
+                            name: pname,
+                            ty: pty,
+                        });
+                    }
+                }
+
+                let (has_mut_ptr, has_callback, fidelity, fidelity_reason) =
+                    classify_fn_fidelity(&params, &ret);
+                funcs_map.entry(name.to_owned()).or_insert(BoundFunc {
+                    name: name.to_owned(),
+                    params,
+                    ret,
+                    has_callback,
+                    has_mut_ptr,
+                    fidelity,
+                    fidelity_reason,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: compute C11 struct layouts once all structs/typedefs are collected.
+    let layout_snapshot: BTreeMap<String, BoundStruct> = structs_map.clone();
+    for st in structs_map.values_mut() {
+        if !st.is_opaque {
+            compute_struct_layout(st, &layout_snapshot, &raw_typedefs, target_abi);
+        }
+    }
+
+    // Drop typedef aliases whose name matches a struct tag (e.g., `typedef struct sqlite3 sqlite3`).
+    typedef_list.retain(|td| !structs_map.contains_key(&td.name));
+
+    let functions: Vec<BoundFunc> = funcs_map.into_values().collect();
+    let linear_handles = detect_linear_handles(&functions, &raw_typedefs, &structs_map);
+    let capability_name = format!("{}Cap", to_pascal_case(package_name));
+
+    Ok(BoundHeader {
+        source_header: source_header.to_owned(),
+        package_name: package_name.to_owned(),
+        capability_name,
+        structs: structs_map.into_values().collect(),
+        enums: enums_list,
+        typedefs: typedef_list,
+        constants: Vec::new(),
+        functions,
+        linear_handles,
+        skipped,
+    })
+}
+
+fn classify_fn_fidelity(params: &[BoundParam], ret: &CType) -> (bool, bool, AuditFidelity, String) {
+    let mut has_mut_ptr = false;
+    let mut has_callback = false;
+    for p in params {
+        match p.ty.pointer_kind() {
+            Some(PointerKind::Callback) => has_callback = true,
+            Some(PointerKind::MutPtr) => has_mut_ptr = true,
+            _ => {}
+        }
+    }
+    match ret.pointer_kind() {
+        Some(PointerKind::Callback) => has_callback = true,
+        Some(PointerKind::MutPtr) => has_mut_ptr = true,
+        _ => {}
+    }
+    if has_callback {
+        (
+            has_mut_ptr,
+            true,
+            AuditFidelity::BoundaryTainted,
+            "passes or returns a C function pointer callback".to_owned(),
+        )
+    } else if has_mut_ptr {
+        (
+            true,
+            false,
+            AuditFidelity::BoundaryTainted,
+            "crosses a mutable raw pointer (MutPtr<T>) boundary".to_owned(),
+        )
+    } else {
+        (
+            false,
+            false,
+            AuditFidelity::ValueLogged,
+            "pure values and/or read-only Ptr<T> inputs".to_owned(),
+        )
+    }
+}
+
+fn detect_linear_handles(
+    functions: &[BoundFunc],
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    structs: &BTreeMap<String, BoundStruct>,
+) -> Vec<LinearHandlePair> {
+    const PAIRS: &[(&str, &str, &str)] = &[
+        ("open", "close", "open/close"),
+        ("create", "destroy", "create/destroy"),
+        ("init", "end", "init/end"),
+        ("prepare", "finalize", "prepare/finalize"),
+        ("alloc", "free", "alloc/free"),
+    ];
+
+    // Map canonical handle type -> list of (func_name, ctor_stem, pattern_idx).
+    let mut ctors: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+    let mut dtors: BTreeMap<String, Vec<(String, String, usize)>> = BTreeMap::new();
+
+    for f in functions {
+        let base = f.name.trim_end_matches('_');
+        let base_no_ver = strip_version_suffix(base);
+        for (pidx, &(ctor_kw, dtor_kw, _)) in PAIRS.iter().enumerate() {
+            if let Some(stem) = match_lifecycle_keyword(base_no_ver, ctor_kw) {
+                for h in candidate_ctor_handles(f, raw_typedefs, structs) {
+                    ctors
+                        .entry(h)
+                        .or_default()
+                        .push((f.name.clone(), stem.clone(), pidx));
+                }
+            }
+            if let Some(stem) = match_lifecycle_keyword(base_no_ver, dtor_kw) {
+                if let Some(h) = candidate_dtor_handle(f, raw_typedefs, structs) {
+                    dtors
+                        .entry(h)
+                        .or_default()
+                        .push((f.name.clone(), stem, pidx));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut used_wrappers = BTreeSet::new();
+    for (handle, dtor_list) in dtors {
+        let Some(ctor_list) = ctors.get(&handle) else {
+            continue;
+        };
+        let mut chosen: Option<(String, Vec<String>, &'static str)> = None;
+        for (dfname, dstem, pidx) in &dtor_list {
+            let matching_ctors: Vec<String> = ctor_list
+                .iter()
+                .filter(|(_, cstem, cpidx)| cpidx == pidx && stems_compatible(cstem, dstem))
+                .map(|(n, _, _)| n.clone())
+                .collect();
+            if !matching_ctors.is_empty() {
+                let exact_dtor = dfname.trim_end_matches('_') == strip_version_suffix(dfname.trim_end_matches('_'));
+                if chosen.is_none() || exact_dtor {
+                    chosen = Some((dfname.clone(), matching_ctors, PAIRS[*pidx].2));
+                    if exact_dtor {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((destructor, mut constructors, pattern)) = chosen {
+            constructors.sort();
+            constructors.dedup();
+            let base_name = to_pascal_case(handle.trim_end_matches("_s"));
+            let mut wrapper_name = format!("{base_name}Handle");
+            if !used_wrappers.insert(wrapper_name.clone()) {
+                wrapper_name = format!("{base_name}LinearHandle");
+                let _ = used_wrappers.insert(wrapper_name.clone());
+            }
+            out.push(LinearHandlePair {
+                wrapper_name,
+                handle_type: handle,
+                constructors,
+                destructor,
+                pattern: pattern.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+fn strip_version_suffix(name: &str) -> &str {
+    // Strip trailing `_v2`, `_v3`, `2` (for `open_v2`, `prepare_v3`, `close_v2`).
+    if let Some((head, tail)) = name.rsplit_once('_') {
+        if tail.len() >= 2
+            && (tail.starts_with('v') || tail.starts_with('V'))
+            && tail[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return head;
+        }
+    }
+    name
+}
+
+/// Matches a lifecycle verb (`open`, `create`, `init`, `prepare`, `alloc`) inside
+/// snake_case (`sqlite3_open`), CamelCase (`SDL_CreateWindow`), or compact (`gzopen`) names.
+fn match_lifecycle_keyword(name: &str, kw: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind(kw) {
+        let after = pos + kw.len();
+        let ok_before = pos == 0
+            || name.as_bytes()[pos - 1] == b'_'
+            || (pos >= 1 && name.as_bytes()[pos - 1].is_ascii_lowercase() && name.as_bytes()[pos].is_ascii_uppercase())
+            || (kw == "open" || kw == "close" || kw == "init" || kw == "end");
+        let ok_after = after == name.len()
+            || name.as_bytes()[after] == b'_'
+            || name.as_bytes()[after].is_ascii_uppercase();
+        if ok_before && ok_after {
+            let prefix = name[..pos].trim_end_matches('_');
+            let suffix = name[after..].trim_start_matches('_');
+            let stem = if !suffix.is_empty() {
+                format!("{prefix}_{suffix}").to_ascii_lowercase()
+            } else {
+                prefix.to_ascii_lowercase()
+            };
+            return Some(stem);
+        }
+    }
+    None
+}
+
+fn stems_compatible(a: &str, b: &str) -> bool {
+    a == b || a.trim_matches('_') == b.trim_matches('_')
+}
+
+fn unwrap_handle_name(
+    ty: &CType,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    structs: &BTreeMap<String, BoundStruct>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match ty {
+        CType::Ptr { pointee, .. } => {
+            if matches!(pointee.as_ref(), CType::Void) {
+                return None;
+            }
+            unwrap_handle_name(pointee, raw_typedefs, structs, depth + 1)
+        }
+        CType::Named(name) => {
+            if structs.contains_key(name) {
+                return Some(name.clone());
+            }
+            if let Some((qt, dq)) = raw_typedefs.get(name) {
+                let target = parse_c_type(qt, dq.as_deref());
+                if !matches!(&target, CType::Named(n) if n == name) {
+                    if let Some(found) = unwrap_handle_name(&target, raw_typedefs, structs, depth + 1)
+                    {
+                        return Some(found);
+                    }
+                }
+                if matches!(target, CType::Ptr { .. }) {
+                    return Some(name.clone());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn candidate_ctor_handles(
+    f: &BoundFunc,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    structs: &BTreeMap<String, BoundStruct>,
+) -> Vec<String> {
+    let mut handles = Vec::new();
+    if let Some(h) = unwrap_handle_name(&f.ret, raw_typedefs, structs, 0) {
+        handles.push(h);
+    }
+    for p in &f.params {
+        // Out-parameter `T **` (e.g., `sqlite3_open(const char*, sqlite3**)`)
+        // or caller-allocated init `T *` (e.g., `deflateInit_(z_streamp, ...)`).
+        let is_out_or_mut = matches!(&p.ty, CType::Ptr { const_pointee: false, .. });
+        if is_out_or_mut {
+            if let Some(h) = unwrap_handle_name(&p.ty, raw_typedefs, structs, 0) {
+                handles.push(h);
+            }
+        }
+    }
+    handles.sort();
+    handles.dedup();
+    handles
+}
+
+fn candidate_dtor_handle(
+    f: &BoundFunc,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    structs: &BTreeMap<String, BoundStruct>,
+) -> Option<String> {
+    let first = f.params.first()?;
+    unwrap_handle_name(&first.ty, raw_typedefs, structs, 0)
+}
+
+fn compute_struct_layout(
+    st: &mut BoundStruct,
+    all_structs: &BTreeMap<String, BoundStruct>,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    abi: TargetAbi,
+) {
+    let mut offset = 0u64;
+    let mut max_align = 1u64;
+    let mut complete = true;
+    for field in &mut st.fields {
+        let Some((sz, al)) =
+            c_type_size_align(&field.ty, all_structs, raw_typedefs, abi, 0)
+        else {
+            complete = false;
+            field.size = None;
+            continue;
+        };
+        max_align = max_align.max(al);
+        if st.is_union {
+            field.offset = 0;
+            field.padding_before = 0;
+            field.size = Some(sz);
+            offset = offset.max(sz);
+        } else {
+            let aligned = align_up(offset, al);
+            field.padding_before = aligned - offset;
+            field.offset = aligned;
+            field.size = Some(sz);
+            offset = aligned + sz;
+        }
+    }
+    let total = align_up(offset, max_align);
+    st.layout = Some(StructLayoutInfo {
+        size: total,
+        align: max_align,
+        trailing_padding: total.saturating_sub(offset),
+        complete,
+    });
+}
+
+fn c_type_size_align(
+    ty: &CType,
+    structs: &BTreeMap<String, BoundStruct>,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    abi: TargetAbi,
+    depth: usize,
+) -> Option<(u64, u64)> {
+    if depth > 8 {
+        return None;
+    }
+    let ptr = abi.ptr_bytes as u64;
+    let align64 = abi.align_64 as u64;
+    match ty {
+        CType::Void => None,
+        CType::Bool | CType::I8 | CType::U8 => Some((1, 1)),
+        CType::I16 | CType::U16 => Some((2, 2)),
+        CType::I32 | CType::U32 | CType::F32 => Some((4, 4)),
+        CType::I64 | CType::U64 | CType::F64 => Some((8, align64)),
+        CType::ISize | CType::USize | CType::Ptr { .. } | CType::FnPtr { .. } => Some((ptr, ptr)),
+        CType::Array { elem, len } => {
+            let (es, ea) = c_type_size_align(elem, structs, raw_typedefs, abi, depth + 1)?;
+            Some((es.checked_mul(*len)?, ea))
+        }
+        CType::Named(name) => {
+            if let Some(st) = structs.get(name) {
+                if st.is_opaque {
+                    return None;
+                }
+                let mut off = 0u64;
+                let mut ma = 1u64;
+                for f in &st.fields {
+                    let (fs, fa) =
+                        c_type_size_align(&f.ty, structs, raw_typedefs, abi, depth + 1)?;
+                    ma = ma.max(fa);
+                    off = if st.is_union {
+                        off.max(fs)
+                    } else {
+                        align_up(off, fa) + fs
+                    };
+                }
+                return Some((align_up(off, ma), ma));
+            }
+            if let Some((qt, dq)) = raw_typedefs.get(name) {
+                let target = parse_c_type(qt, dq.as_deref());
+                if !matches!(&target, CType::Named(n) if n == name) {
+                    return c_type_size_align(&target, structs, raw_typedefs, abi, depth + 1);
+                }
+            }
+            // Fallback: enums are `int`-sized in standard C11.
+            Some((4, 4))
+        }
+        CType::Unsupported(_) => None,
+    }
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return value;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+fn resolve_scalar_typedefs(
+    ty: CType,
+    raw_typedefs: &HashMap<String, (String, Option<String>)>,
+    depth: usize,
+) -> CType {
+    if depth > 8 {
+        return ty;
+    }
+    match ty {
+        CType::Ptr {
+            const_pointee,
+            pointee,
+        } => CType::Ptr {
+            const_pointee,
+            pointee: Box::new(resolve_scalar_typedefs(*pointee, raw_typedefs, depth + 1)),
+        },
+        CType::Array { elem, len } => CType::Array {
+            elem: Box::new(resolve_scalar_typedefs(*elem, raw_typedefs, depth + 1)),
+            len,
+        },
+        CType::Named(ref name) => {
+            if let Some((qt, dq)) = raw_typedefs.get(name) {
+                let parsed = parse_c_type(qt, dq.as_deref());
+                if !matches!(&parsed, CType::Named(n) if n == name)
+                    && matches!(
+                        parsed,
+                        CType::Bool
+                            | CType::I8
+                            | CType::I16
+                            | CType::I32
+                            | CType::I64
+                            | CType::U8
+                            | CType::U16
+                            | CType::U32
+                            | CType::U64
+                            | CType::ISize
+                            | CType::USize
+                            | CType::F32
+                            | CType::F64
+                            | CType::Void
+                            | CType::Ptr { .. }
+                            | CType::FnPtr { .. }
+                    )
+                {
+                    return resolve_scalar_typedefs(parsed, raw_typedefs, depth + 1);
+                }
+            }
+            ty
+        }
+        other => other,
+    }
+}
+
+fn extract_return_qual_type(fn_qt: &str) -> &str {
+    // Handles both `int (const char *, sqlite3 **)` and `void (*(*)(int))(double)`.
+    if let Some(idx) = fn_qt.find('(') {
+        fn_qt[..idx].trim()
+    } else {
+        fn_qt.trim()
+    }
+}
+
+/// Parses a clang C11 `qualType` string (optionally using `desugaredQualType`).
+fn parse_c_type(qual: &str, desugared: Option<&str>) -> CType {
+    let q = strip_c_attributes(qual);
+    if q.contains("(*") {
+        return CType::FnPtr {
+            signature: q.trim().to_owned(),
+        };
+    }
+    if let Some(arr) = parse_c_array(&q, desugared) {
+        return arr;
+    }
+    let parsed = parse_c_ptr_or_base(&q);
+    if matches!(&parsed, CType::Unsupported(_)) {
+        if let Some(dq) = desugared {
+            if dq != qual {
+                return parse_c_type(dq, None);
+            }
+        }
+    }
+    parsed
+}
+
+fn strip_c_attributes(s: &str) -> String {
+    let mut out = s.trim().to_owned();
+    for tok in [
+        " _Nullable",
+        " _Nonnull",
+        " _Null_unspecified",
+        " __restrict__",
+        " __restrict",
+        " restrict",
+        " volatile",
+    ] {
+        out = out.replace(tok, "");
+    }
+    for prefix in ["volatile ", "restrict ", "__restrict ", "__extension__ "] {
+        while let Some(rest) = out.strip_prefix(prefix) {
+            out = rest.trim_start().to_owned();
+        }
+    }
+    out
+}
+
+fn parse_c_array(s: &str, desugared: Option<&str>) -> Option<CType> {
+    let trimmed = s.trim();
+    if !trimmed.ends_with(']') {
+        return None;
+    }
+    let open = trimmed.rfind('[')?;
+    let dim_str = trimmed[open + 1..trimmed.len() - 1].trim();
+    let len = dim_str.parse::<u64>().ok()?;
+    let elem_str = trimmed[..open].trim();
+    let elem = parse_c_type(elem_str, desugared.and_then(|d| d.rfind('[').map(|i| d[..i].trim())));
+    Some(CType::Array {
+        elem: Box::new(elem),
+        len,
+    })
+}
+
+fn parse_c_ptr_or_base(s: &str) -> CType {
+    let mut cur = s.trim();
+    // Peel trailing `*` / `* const` layers right-to-left.
+    if let Some(star) = cur.rfind('*') {
+        let after = cur[star + 1..].trim();
+        let valid_after = after.is_empty() || after == "const";
+        if valid_after {
+            let before = cur[..star].trim();
+            let (is_const, inner_str) = strip_outer_const(before);
+            let inner = parse_c_ptr_or_base(inner_str);
+            return CType::Ptr {
+                const_pointee: is_const,
+                pointee: Box::new(inner),
+            };
+        }
+    }
+    let (_, base) = strip_outer_const(cur);
+    cur = base;
+    for kw in ["struct ", "union ", "enum "] {
+        if let Some(rest) = cur.strip_prefix(kw) {
+            cur = rest.trim();
+        }
+    }
+    match cur {
+        "void" => CType::Void,
+        "bool" | "_Bool" => CType::Bool,
+        "char" | "unsigned char" | "uint8_t" | "__uint8_t" => CType::U8,
+        "signed char" | "int8_t" | "__int8_t" => CType::I8,
+        "short" | "short int" | "signed short" | "signed short int" | "int16_t" | "__int16_t" => {
+            CType::I16
+        }
+        "unsigned short" | "unsigned short int" | "uint16_t" | "__uint16_t" => CType::U16,
+        "int" | "signed" | "signed int" | "int32_t" | "__int32_t" => CType::I32,
+        "unsigned" | "unsigned int" | "uint32_t" | "__uint32_t" => CType::U32,
+        "long" | "long int" | "signed long" | "signed long int" | "long long"
+        | "long long int" | "signed long long" | "signed long long int" | "int64_t"
+        | "__int64_t" => CType::I64,
+        "unsigned long" | "unsigned long int" | "unsigned long long"
+        | "unsigned long long int" | "uint64_t" | "__uint64_t" => CType::U64,
+        "size_t" | "__darwin_size_t" | "uintptr_t" => CType::USize,
+        "ssize_t" | "__darwin_ssize_t" | "ptrdiff_t" | "intptr_t" => CType::ISize,
+        "float" => CType::F32,
+        "double" => CType::F64,
+        "long double" | "__int128" | "unsigned __int128" => CType::Unsupported(cur.to_owned()),
+        other if is_valid_c_ident(other) => CType::Named(other.to_owned()),
+        other => CType::Unsupported(other.to_owned()),
+    }
+}
+
+fn strip_outer_const(s: &str) -> (bool, &str) {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("const ") {
+        return (true, rest.trim());
+    }
+    if let Some(rest) = t.strip_suffix(" const") {
+        return (true, rest.trim());
+    }
+    (false, t)
+}
+
+fn emit_manifest_toml(opts: &BindOptions) -> String {
+    let mut out = String::new();
+    out.push_str("[package]\n");
+    let _ = writeln!(out, "name = \"{}\"", opts.package_name);
+    out.push_str("version = \"0.1.0\"\n");
+    out.push_str("edition = \"0.5\"\n");
+    out.push_str("trusted = true\n");
+    if let Some(lib) = &opts.link_lib {
+        out.push_str("\n[native]\n");
+        let _ = writeln!(out, "link = [\"{lib}\"]");
+    }
+    out
+}
+
+fn emit_slime_source(bound: &BoundHeader) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "// Auto-generated by `slime bind` from `{}`.",
+        bound.source_header
+    );
+    out.push_str("// Package requires `trusted = true` in `slime.toml` for raw Ptr/MutPtr types.\n\n");
+
+    if !bound.constants.is_empty() {
+        out.push_str("// Numeric macro constants\n");
+        for c in &bound.constants {
+            let ty = if c.fits_i32 { "i32" } else { "i64" };
+            let _ = writeln!(out, "pub const {}: {ty} = {}", sanitize_ident(&c.name), c.value);
+        }
+        out.push('\n');
+    }
+
+    if !bound.enums.is_empty() {
+        out.push_str("// C11 enum constants\n");
+        for en in &bound.enums {
+            let _ = writeln!(out, "pub type {} = i32", sanitize_ident(&en.name));
+            for (vname, val) in &en.variants {
+                let ty = if i32::try_from(*val).is_ok() {
+                    "i32"
+                } else {
+                    "i64"
+                };
+                let _ = writeln!(out, "pub const {}: {ty} = {val}", sanitize_ident(vname));
+            }
+        }
+        out.push('\n');
+    }
+
+    if !bound.structs.is_empty() {
+        out.push_str("// C11 structs and opaque handles\n");
+        for st in &bound.structs {
+            let sname = sanitize_ident(&st.name);
+            if st.is_opaque {
+                let _ = writeln!(out, "// opaque C handle `struct {}`", st.name);
+                let _ = writeln!(out, "pub struct {sname} {{}}");
+            } else if st.is_union {
+                if let Some(layout) = &st.layout {
+                    let _ = writeln!(
+                        out,
+                        "// C11 union `{}` (size={}, align={})",
+                        st.name, layout.size, layout.align
+                    );
+                    let size = layout.size.max(1);
+                    let _ = writeln!(out, "@copy");
+                    let _ = writeln!(out, "pub struct {sname} {{");
+                    let _ = writeln!(out, "    bytes: [u8; {size}]");
+                    out.push_str("}\n");
+                } else {
+                    let _ = writeln!(out, "pub struct {sname} {{}}");
+                }
+            } else {
+                if let Some(layout) = &st.layout {
+                    let _ = writeln!(
+                        out,
+                        "// C11 layout: size={}, align={}, trailing_padding={}",
+                        layout.size, layout.align, layout.trailing_padding
+                    );
+                }
+                let _ = writeln!(out, "@copy");
+                let _ = writeln!(out, "pub struct {sname} {{");
+                let mut used_fields = BTreeSet::new();
+                for (i, field) in st.fields.iter().enumerate() {
+                    let mut fname = sanitize_ident(&field.name);
+                    while !used_fields.insert(fname.clone()) {
+                        fname = format!("{fname}_{i}");
+                    }
+                    let size_note = field
+                        .size
+                        .map(|s| format!(", size={s}"))
+                        .unwrap_or_default();
+                    let extra = field
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "    // offset={}{size_note}{extra}",
+                        field.offset
+                    );
+                    let _ = writeln!(out, "    {fname}: {}", field.ty.to_slime());
+                }
+                out.push_str("}\n");
+            }
+        }
+        out.push('\n');
+    }
+
+    if !bound.typedefs.is_empty() {
+        out.push_str("// C11 typedef aliases\n");
+        let struct_names: BTreeSet<String> =
+            bound.structs.iter().map(|s| sanitize_ident(&s.name)).collect();
+        let enum_names: BTreeSet<String> =
+            bound.enums.iter().map(|e| sanitize_ident(&e.name)).collect();
+        for td in &bound.typedefs {
+            let name = sanitize_ident(&td.name);
+            if struct_names.contains(&name) || enum_names.contains(&name) {
+                continue;
+            }
+            if let CType::FnPtr { signature } = &td.target {
+                let _ = writeln!(out, "// function pointer typedef: {signature}");
+            }
+            let target = td.target.to_slime();
+            if target != name {
+                let _ = writeln!(out, "pub type {name} = {target}");
+            }
+        }
+        out.push('\n');
+    }
+
+    if !bound.skipped.is_empty() {
+        out.push_str("// Skipped unsupported/variadic declarations:\n");
+        for sk in &bound.skipped {
+            let _ = writeln!(out, "// - {}: {}", sk.name, sk.reason);
+        }
+        out.push('\n');
+    }
+
+    out.push_str("extern \"c\" {\n");
+    for f in &bound.functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret = if matches!(f.ret, CType::Void) {
+            String::new()
+        } else {
+            format!(" -> {}", f.ret.to_slime())
+        };
+        let _ = writeln!(
+            out,
+            "    // .slimerun fidelity: {} ({})",
+            f.fidelity.as_str(),
+            f.fidelity_reason
+        );
+        let _ = writeln!(out, "    pub fn {}({params}){ret}", sanitize_ident(&f.name));
+    }
+    out.push_str("}\n\n");
+
+    if !bound.linear_handles.is_empty() {
+        out.push_str("// Auto-detected @linear lifecycle handle wrappers\n");
+        for h in &bound.linear_handles {
+            let _ = writeln!(
+                out,
+                "// lifecycle {}: ctor(s) [{}] -> dtor `{}`",
+                h.pattern,
+                h.constructors.join(", "),
+                h.destructor
+            );
+            let _ = writeln!(out, "@linear");
+            let _ = writeln!(out, "pub struct {} {{", h.wrapper_name);
+            let _ = writeln!(out, "    raw: MutPtr<{}>", sanitize_ident(&h.handle_type));
+            out.push_str("}\n");
+            let _ = writeln!(out, "impl {} {{", h.wrapper_name);
+            let dtor_fn = bound.functions.iter().find(|f| f.name == h.destructor);
+            let ret = dtor_fn
+                .filter(|f| !matches!(f.ret, CType::Void))
+                .map(|f| format!(" -> {}", f.ret.to_slime()))
+                .unwrap_or_default();
+            let _ = writeln!(out, "    pub fn close(take self){ret} {{");
+            let _ = writeln!(out, "        {}(self.raw)", sanitize_ident(&h.destructor));
+            out.push_str("    }\n");
+            out.push_str("}\n\n");
+        }
+    }
+
+    let _ = writeln!(out, "capability {} {{", bound.capability_name);
+    for f in &bound.functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, p.ty.to_slime()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ret = if matches!(f.ret, CType::Void) {
+            String::new()
+        } else {
+            format!(" -> {}", f.ret.to_slime())
+        };
+        let _ = writeln!(out, "    // fidelity: {}", f.fidelity.as_str());
+        let _ = writeln!(out, "    fn {}({params}){ret}", sanitize_ident(&f.name));
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn run_clang_ast_json(opts: &BindOptions) -> Result<String, BindError> {
+    let mut cmd = clang_base_cmd(opts);
+    cmd.args(["-std=c11", "-Xclang", "-ast-dump=json", "-fsyntax-only"])
+        .arg(&opts.header);
+    let output = cmd
+        .output()
+        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    if !output.status.success() {
+        return Err(BindError::ClangFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))
+}
+
+fn run_clang_macros(opts: &BindOptions) -> Result<String, BindError> {
+    let mut cmd = clang_base_cmd(opts);
+    cmd.args(["-std=c11", "-dM", "-E"]).arg(&opts.header);
+    let output = cmd
+        .output()
+        .map_err(|e| BindError::ToolIo(e.to_string()))?;
+    if !output.status.success() {
+        return Err(BindError::ClangFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| BindError::InvalidAstJson(e.to_string()))
+}
+
+fn clang_base_cmd(opts: &BindOptions) -> Command {
+    let mut cmd = Command::new("clang");
+    if let Some(triple) = &opts.target_triple {
+        cmd.arg(format!("--target={triple}"));
+    }
+    if let Some(sysroot) = &opts.sysroot {
+        cmd.arg("-isysroot").arg(sysroot);
+    } else if cfg!(target_os = "macos") {
+        if let Ok(out) = Command::new("xcrun").arg("--show-sdk-path").output() {
+            if out.status.success() {
+                let sdk = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !sdk.is_empty() {
+                    cmd.arg("-isysroot").arg(sdk);
+                }
+            }
+        }
+    }
+    for dir in &opts.include_dirs {
+        cmd.arg("-I").arg(dir);
+    }
+    for def in &opts.defines {
+        cmd.arg(format!("-D{def}"));
+    }
+    cmd
+}
+
+fn collect_header_macro_names(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let Some(rest) = after_hash.trim_start().strip_prefix("define") else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let body = rest.trim_start();
+        let ident_end = body
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(body.len());
+        if ident_end == 0 {
+            continue;
+        }
+        // Skip function-like macros `#define FOO(x) ...`.
+        if body.as_bytes().get(ident_end) == Some(&b'(') {
+            continue;
+        }
+        names.insert(body[..ident_end].to_owned());
+    }
+    names
+}
+
+fn extract_macro_constants(dm_output: &str, allowed: &BTreeSet<String>) -> Vec<BoundConstant> {
+    let mut raw: BTreeMap<String, String> = BTreeMap::new();
+    for line in dm_output.lines() {
+        let Some(rest) = line.strip_prefix("#define ") else {
+            continue;
+        };
+        let Some((name, val)) = rest.split_once(' ') else {
+            continue;
+        };
+        if allowed.contains(name) && !is_compiler_builtin_name(name) {
+            raw.insert(name.to_owned(), val.trim().to_owned());
+        }
+    }
+    let mut resolved: BTreeMap<String, i64> = BTreeMap::new();
+    // Fixed-point passes evaluate dependent macros like `SQLITE_ABORT_ROLLBACK (SQLITE_ABORT | (2<<8))`.
+    for _ in 0..4 {
+        let mut progress = false;
+        for (name, expr) in &raw {
+            if resolved.contains_key(name) {
+                continue;
+            }
+            if let Some(val) = eval_c_int_expr(expr, &resolved) {
+                resolved.insert(name.clone(), val);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    resolved
+        .into_iter()
+        .map(|(name, value)| BoundConstant {
+            name,
+            value,
+            fits_i32: i32::try_from(value).is_ok(),
+        })
+        .collect()
+}
+
+/// Evaluates simple C integer macro expressions (`|`, `&`, `^`, `<<`, `>>`, `+`, `-`, `~`, parens).
+fn eval_c_int_expr(src: &str, env: &BTreeMap<String, i64>) -> Option<i64> {
+    let mut p = IntExprParser {
+        s: src.as_bytes(),
+        i: 0,
+        env,
+    };
+    let v = p.parse_bitor()?;
+    p.skip_ws();
+    (p.i == p.s.len()).then_some(v)
+}
+
+struct IntExprParser<'a> {
+    s: &'a [u8],
+    i: usize,
+    env: &'a BTreeMap<String, i64>,
+}
+
+impl IntExprParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, tok: &[u8]) -> bool {
+        self.skip_ws();
+        if self.s[self.i..].starts_with(tok) {
+            self.i += tok.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_bitor(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bitxor()?;
+        loop {
+            self.skip_ws();
+            if self.s[self.i..].starts_with(b"|") && !self.s[self.i..].starts_with(b"||") {
+                self.i += 1;
+                lhs |= self.parse_bitxor()?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat(b"^") {
+            lhs ^= self.parse_bitand()?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            self.skip_ws();
+            if self.s[self.i..].starts_with(b"&") && !self.s[self.i..].starts_with(b"&&") {
+                self.i += 1;
+                lhs &= self.parse_shift()?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            if self.eat(b"<<") {
+                let rhs = self.parse_add()?;
+                if !(0..64).contains(&rhs) {
+                    return None;
+                }
+                lhs = lhs.wrapping_shl(rhs as u32);
+            } else if self.eat(b">>") {
+                let rhs = self.parse_add()?;
+                if !(0..64).contains(&rhs) {
+                    return None;
+                }
+                lhs = lhs.wrapping_shr(rhs as u32);
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_add(&mut self) -> Option<i64> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            if self.eat(b"+") {
+                lhs = lhs.checked_add(self.parse_unary()?)?;
+            } else if self.eat(b"-") {
+                lhs = lhs.checked_sub(self.parse_unary()?)?;
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<i64> {
+        if self.eat(b"(") {
+            let v = self.parse_bitor()?;
+            return self.eat(b")").then_some(v);
+        }
+        if self.eat(b"-") {
+            return self.parse_unary()?.checked_neg();
+        }
+        if self.eat(b"+") {
+            return self.parse_unary();
+        }
+        if self.eat(b"~") {
+            return Some(!self.parse_unary()?);
+        }
+        self.skip_ws();
+        let start = self.i;
+        if start >= self.s.len() {
+            return None;
+        }
+        if self.s[start].is_ascii_digit() {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+            let raw = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+            let trimmed = raw.trim_end_matches(['u', 'U', 'l', 'L']);
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(|u| i64::try_from(u).ok())
+            } else if trimmed.len() > 1 && trimmed.starts_with('0') {
+                u64::from_str_radix(&trimmed[1..], 8)
+                    .ok()
+                    .and_then(|u| i64::try_from(u).ok())
+            } else {
+                trimmed.parse::<i64>().ok()
+            }
+        } else if self.s[start].is_ascii_alphabetic() || self.s[start] == b'_' {
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+            let ident = std::str::from_utf8(&self.s[start..self.i]).ok()?;
+            self.env.get(ident).copied()
+        } else {
+            None
+        }
+    }
+}
+
+fn extract_enum_value(node: &Json) -> Option<i64> {
+    let children = node.get("inner")?.as_array()?;
+    let ce = children
+        .iter()
+        .find(|c| c.get("kind").and_then(Json::as_str) == Some("ConstantExpr"))?;
+    if let Some(s) = ce.get("value").and_then(Json::as_str) {
+        return s.parse::<i64>().ok();
+    }
+    None
+}
+
+fn extract_loc_file(node: &Json) -> Option<String> {
+    let loc = node.get("loc")?;
+    if let Some(f) = loc.get("file").and_then(Json::as_str) {
+        return Some(f.to_owned());
+    }
+    loc.get("expansionLoc")
+        .and_then(|e| e.get("file"))
+        .and_then(Json::as_str)
+        .map(str::to_owned)
+}
+
+fn normalize_header_key(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+fn header_matches(file: &str, target_basename: &str) -> bool {
+    Path::new(file)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|b| b == target_basename)
+}
+
+fn is_compiler_builtin_name(name: &str) -> bool {
+    name.starts_with("__builtin")
+        || name.starts_with("__darwin")
+        || name == "__va_list_tag"
+        || name == "__gnuc_va_list"
+}
+
+fn is_valid_c_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (i, ch) in raw.chars().enumerate() {
+        if (i == 0 && (ch.is_ascii_alphabetic() || ch == '_'))
+            || (i > 0 && (ch.is_ascii_alphanumeric() || ch == '_'))
+        {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        return "c_unnamed".to_owned();
+    }
+    if is_slime_keyword(&out) {
+        format!("c_{out}")
+    } else {
+        out
+    }
+}
+
+fn is_slime_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "mod"
+            | "use"
+            | "pub"
+            | "fn"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "type"
+            | "capability"
+            | "const"
+            | "extern"
+            | "test"
+            | "let"
+            | "mut"
+            | "take"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "assert"
+            | "where"
+            | "uses"
+            | "with"
+            | "self"
+            | "Self"
+            | "true"
+            | "false"
+            | "view"
+            | "from"
+    )
+}
+
+fn to_pascal_case(s: &str) -> String {
+    let mut out = String::new();
+    for part in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if part.is_empty() {
+            continue;
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        "Handle".to_owned()
+    } else {
+        out
+    }
+}
+
+// --- Minimal zero-dependency RFC 8259 JSON parser (bounded recursion depth) ---
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num,
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(HashMap<String, Json>),
+}
+
+impl Json {
+    fn parse(input: &str) -> Result<Self, String> {
+        let mut p = JsonParser {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 0,
+        };
+        let v = p.parse_value()?;
+        p.skip_ws();
+        Ok(v)
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(m) => m.get(key),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
+
+impl JsonParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<Json, String> {
+        self.skip_ws();
+        if self.depth >= 256 {
+            return Err("JSON nesting depth exceeded 256".to_owned());
+        }
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?;
+        match b {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_string().map(Json::Str),
+            b't' => self.expect_lit(b"true", Json::Bool(true)),
+            b'f' => self.expect_lit(b"false", Json::Bool(false)),
+            b'n' => self.expect_lit(b"null", Json::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(format!("unexpected JSON byte 0x{b:02x} at {}", self.pos)),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8], val: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at {}", self.pos))
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<Json, String> {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9' => self.pos += 1,
+                _ => break,
+            }
+        }
+        Ok(Json::Num)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // skip opening '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let &esc = self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated JSON escape".to_owned())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xd800..=0xdbff).contains(&code)
+                            && self.bytes[self.pos..].starts_with(b"\\u")
+                        {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if (0xdc00..=0xdfff).contains(&low) {
+                                let cp = 0x10000
+                                    + (((u32::from(code) - 0xd800) << 10)
+                                        | (u32::from(low) - 0xdc00));
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                }
+                            }
+                        } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                            out.push(ch);
+                        }
+                    }
+                    _ => out.push(esc as char),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                let start = self.pos - 1;
+                while self.pos < self.bytes.len() && (self.bytes[self.pos] & 0xc0) == 0x80 {
+                    self.pos += 1;
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+                out.push_str(s);
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\uXXXX escape".to_owned())?;
+        self.pos += 4;
+        let s = std::str::from_utf8(slice).map_err(|_| "invalid \\uXXXX escape".to_owned())?;
+        u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\uXXXX escape".to_owned())
+    }
+
+    fn parse_arr(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Json::Arr(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<Json, String> {
+        self.pos += 1;
+        self.depth += 1;
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Json::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(format!("expected JSON object key at {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(format!("expected ':' at {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Json::Obj(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+            }
+        }
+    }
+}
