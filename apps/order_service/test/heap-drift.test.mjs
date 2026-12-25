@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,6 +97,8 @@ process.on("message", async command => {
   if (command === "sample") {
     const wPre = await writerCmd("stats");
     const mPre = getHeapStatistics();
+    await new Promise(resolve => setImmediate(resolve));
+    global.gc();
     global.gc();
     const mPost = getHeapStatistics();
     const wPost = await writerCmd("gc");
@@ -123,7 +125,10 @@ const { serve } = await import(loopUrl);
 const bc = new BroadcastChannel(workerData.database);
 bc.unref();
 bc.onmessage = event => {
-  if (event.data === "gc") global.gc();
+  if (event.data === "gc") {
+    global.gc();
+    global.gc();
+  }
   const hs = getHeapStatistics();
   bc.postMessage({ used: hs.used_heap_size, ext: hs.external_memory });
 };
@@ -135,68 +140,73 @@ test("post-GC and writer pre-GC heap slope stay flat across sustained replay", a
   const database = join(dir, "orders.sqlite");
   const hostPath = join(dir, "host.mjs");
   const writerPath = join(dir, "writer.mjs");
-  writeFileSync(hostPath, hostSource);
-  writeFileSync(writerPath, writerSource);
-  const serviceUrl = new URL("../server.mjs", import.meta.url).href;
-  const importerUrl = new URL("../importer.mjs", import.meta.url).href;
-  const loopUrl = new URL("../worker-loop.mjs", import.meta.url).href;
-  const child = fork(
-    hostPath,
-    [serviceUrl, writerPath, database, wasm],
-    {
-      execArgv: ["--expose-gc"],
-      env: { ...process.env, SERVICE_URLS: `${importerUrl},${loopUrl}` },
-    },
-  );
-  const exited = once(child, "exit");
-  const send = async command => {
-    const next = once(child, "message");
-    if (command) child.send(command);
-    const [reply] = await Promise.race([next, exited.then(() => { throw new Error("unexpected server exit"); })]);
-    return reply;
-  };
-
-  const agent = new http.Agent({ keepAlive: true, maxSockets: clients });
-  const points = [];
   try {
-    const { port } = await send();
-    for (let id = 1; id <= identities; id++) {
-      const [status, body] = await submit(agent, port, id);
-      assert.equal(status, 200);
-      assert.equal(body, outcome(id));
-    }
-    // Warm up JIT tiers and initial arenas before collecting steady-state samples.
-    await runRound(agent, port, roundSize);
-    points.push({ reqs: 0, ...(await send("sample")) });
-    for (let round = 1; round <= rounds; round++) {
+    writeFileSync(hostPath, hostSource);
+    writeFileSync(writerPath, writerSource);
+    const serviceUrl = new URL("../server.mjs", import.meta.url).href;
+    const importerUrl = new URL("../importer.mjs", import.meta.url).href;
+    const loopUrl = new URL("../worker-loop.mjs", import.meta.url).href;
+    const child = fork(
+      hostPath,
+      [serviceUrl, writerPath, database, wasm],
+      {
+        execArgv: ["--expose-gc"],
+        env: { ...process.env, SERVICE_URLS: `${importerUrl},${loopUrl}` },
+      },
+    );
+    const exited = once(child, "exit");
+    const send = async command => {
+      const next = once(child, "message");
+      if (command) child.send(command);
+      const [reply] = await Promise.race([next, exited.then(() => { throw new Error("unexpected server exit"); })]);
+      return reply;
+    };
+
+    const agent = new http.Agent({ keepAlive: true, maxSockets: clients });
+    const points = [];
+    try {
+      const { port } = await send();
+      for (let id = 1; id <= identities; id++) {
+        const [status, body] = await submit(agent, port, id);
+        assert.equal(status, 200);
+        assert.equal(body, outcome(id));
+      }
+      // Warm up JIT tiers and initial arenas before collecting steady-state samples.
       await runRound(agent, port, roundSize);
-      points.push({ reqs: round * roundSize, ...(await send("sample")) });
+      await runRound(agent, port, roundSize);
+      points.push({ reqs: 0, ...(await send("sample")) });
+      for (let round = 1; round <= rounds; round++) {
+        await runRound(agent, port, roundSize);
+        points.push({ reqs: round * roundSize, ...(await send("sample")) });
+      }
+    } finally {
+      agent.destroy();
+      if (child.connected) child.send("stop");
+      const [code] = await exited;
+      assert.equal(code, 0);
+    }
+
+    const slope = key => linearSlope(points.map(p => ({ x: p.reqs, y: p[key] })));
+    const writerPostSlope = slope("writerPost");
+    const writerPreSlope = slope("writerPre");
+    const mainPostSlope = slope("mainPost");
+    assert.equal(points.at(-1).mainWasm, points[0].mainWasm);
+    assert.ok(points.at(-1).writerExt <= points[0].writerExt,
+      `writerExternal grew ${points.at(-1).writerExt - points[0].writerExt} B`);
+    assert.ok(writerPostSlope < 4, `writerPost slope ${writerPostSlope.toFixed(2)} B/req`);
+    assert.ok(mainPostSlope < 8, `mainPost slope ${mainPostSlope.toFixed(2)} B/req`);
+    // Prior Node 24 StatementSync.get() object rows drifted +72..78 B/req pre-GC.
+    assert.ok(writerPreSlope < 25, `writerPre slope ${writerPreSlope.toFixed(2)} B/req`);
+
+    const db = new DatabaseSync(database, { readOnly: true });
+    try {
+      assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
+      assert.equal(db.prepare("SELECT count(*) AS n FROM requests").get().n, identities);
+      assert.equal(db.prepare("SELECT total FROM ledger").get().total, identities);
+    } finally {
+      db.close();
     }
   } finally {
-    agent.destroy();
-    if (child.connected) child.send("stop");
-    const [code] = await exited;
-    assert.equal(code, 0);
-  }
-
-  const slope = key => linearSlope(points.map(p => ({ x: p.reqs, y: p[key] })));
-  const writerPostSlope = slope("writerPost");
-  const writerPreSlope = slope("writerPre");
-  const mainPostSlope = slope("mainPost");
-  assert.equal(points.at(-1).mainWasm, points[0].mainWasm);
-  assert.ok(points.at(-1).writerExt <= points[0].writerExt,
-    `writerExternal grew ${points.at(-1).writerExt - points[0].writerExt} B`);
-  assert.ok(writerPostSlope < 4, `writerPost slope ${writerPostSlope.toFixed(2)} B/req`);
-  assert.ok(mainPostSlope < 8, `mainPost slope ${mainPostSlope.toFixed(2)} B/req`);
-  // Prior Node 24 StatementSync.get() object rows drifted +72..78 B/req pre-GC.
-  assert.ok(writerPreSlope < 25, `writerPre slope ${writerPreSlope.toFixed(2)} B/req`);
-
-  const db = new DatabaseSync(database, { readOnly: true });
-  try {
-    assert.equal(db.prepare("PRAGMA quick_check").get().quick_check, "ok");
-    assert.equal(db.prepare("SELECT count(*) AS n FROM requests").get().n, identities);
-    assert.equal(db.prepare("SELECT total FROM ledger").get().total, identities);
-  } finally {
-    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
