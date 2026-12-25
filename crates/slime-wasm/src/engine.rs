@@ -947,6 +947,10 @@ pub fn list_std_json() -> String {
             StdLayer::Collections => "collections",
             StdLayer::TextData => "text_data",
             StdLayer::Domain => "domain",
+            StdLayer::Simulation => "simulation",
+            StdLayer::Network => "network",
+            StdLayer::Storage => "storage",
+            StdLayer::App => "app",
         };
         out.push_str("{\"name\":");
         write_json_str(&mut out, m.name);
