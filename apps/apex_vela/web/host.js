@@ -80,6 +80,7 @@ async function run(bytes, shaders, manifest) {
     groups.clear();
     let i = 1, pass, enc, p, shown;
     const end = list[0] + 1, next = () => list[i++];
+    const needPass = op => { if (!pass) throw Error(`op ${op} without active render pass`); };
     while (i < end) {
       const op = next();
       if (op === 1) { const id = next(), size = next(), usage = next(); replace(buf[id]?.b); buf[id] = { b: dev.createBuffer({ size, usage }) }; }
@@ -125,6 +126,7 @@ async function run(bytes, shaders, manifest) {
       }
       else if (op === 6) { const id = next(), at = next(), s = src[next()], first = next(), n = next(); dev.queue.writeBuffer(buf[id].b, at, ram, s.at + first * 4, n * 4); }
       else if (op === 7) {
+        if (pass) throw Error("render pass already active before op 7");
         const color = next(), layer = next(), mip = next(), res = next(), dep = next(), load = next(), loadD = next(), keepD = next(), vx = next(), vy = next(), vw = next(), vh = next();
         enc ??= dev.createCommandEncoder(); shown ||= color === 0;
         pass = enc.beginRenderPass({
@@ -133,8 +135,15 @@ async function run(bytes, shaders, manifest) {
         });
         if (vw) { pass.setViewport(vx, vy, vw, vh, 0, 1); pass.setScissorRect(vx, vy, vw, vh); }
       }
-      else if (op === 8) { p = pipe[next()]; pass.setPipeline(p.p); }
+      else if (op === 8) {
+        needPass(8);
+        const pid = next();
+        p = pipe[pid];
+        if (!p) throw Error("missing pipeline " + pid);
+        pass.setPipeline(p.p);
+      }
       else if (op === 9) {
+        needPass(9);
         if (!p) throw Error("missing pipeline before resource bind");
         const from = i, ub = next(), offset = next(), size = next();
         const fields = list.subarray(i, i + bindings.words);
@@ -147,14 +156,35 @@ async function run(bytes, shaders, manifest) {
         groups.set(key, set);
         set.forEach((s, n) => pass.setBindGroup(n, s));
       }
-      else if (op === 10) { const slot = next(), id = next(); pass.setVertexBuffer(slot, buf[id].b, next()); }
-      else if (op === 11) pass.setIndexBuffer(buf[next()].b, "uint32");
-      else if (op === 12) { const n = next(), m = next(), f = next(); pass.drawIndexed(n, m, f, 0, next()); }
-      else if (op === 13) { const n = next(), m = next(), f = next(); pass.draw(n, m, f, next()); }
-      else if (op === 14) { if (!pass) throw Error("end pass without active render pass"); pass.end(); pass = null; }
+      else if (op === 10) {
+        needPass(10);
+        const slot = next(), id = next(), b = buf[id]?.b;
+        if (!b) throw Error("missing vertex buffer " + id);
+        pass.setVertexBuffer(slot, b, next());
+      }
+      else if (op === 11) {
+        needPass(11);
+        const id = next(), b = buf[id]?.b;
+        if (!b) throw Error("missing index buffer " + id);
+        pass.setIndexBuffer(b, "uint32");
+      }
+      else if (op === 12) {
+        needPass(12);
+        if (!p) throw Error("drawIndexed without pipeline");
+        const n = next(), m = next(), f = next();
+        pass.drawIndexed(n, m, f, 0, next());
+      }
+      else if (op === 13) {
+        needPass(13);
+        if (!p) throw Error("draw without pipeline");
+        const n = next(), m = next(), f = next();
+        pass.draw(n, m, f, next());
+      }
+      else if (op === 14) { needPass(14); pass.end(); pass = null; p = null; }
       else if (op === 15) { canvas.width = next(); canvas.height = next(); }
       else throw new Error("unknown drawing step " + op + " at " + i);
     }
+    if (pass) throw Error("unclosed render pass at end of frame");
     if (enc) dev.queue.submit([enc.finish()]);
     // WebGPU retains submitted objects. Never retire a buffer or image still
     // referenced by an encoder whose work has yet to be submitted.

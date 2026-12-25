@@ -770,6 +770,32 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             },
             GpuExpr::Math { func, args } => match func {
                 GpuMathFn::Dot | GpuMathFn::Length | GpuMathFn::LengthSq => Ok(GpuType::f32()),
+                GpuMathFn::Min
+                | GpuMathFn::Max
+                | GpuMathFn::Clamp
+                | GpuMathFn::Mix
+                | GpuMathFn::Smoothstep
+                | GpuMathFn::Step
+                | GpuMathFn::Atan2
+                | GpuMathFn::Pow => {
+                    let mut first_ty = None;
+                    for a in args {
+                        let ty = self.infer_expr_type(a)?;
+                        if matches!(ty, GpuType::Vector { .. }) {
+                            return Ok(ty);
+                        }
+                        if first_ty.is_none() {
+                            first_ty = Some(ty);
+                        }
+                    }
+                    first_ty.ok_or_else(|| {
+                        GpuError::with_context(
+                            GpuErrorKind::Lowering,
+                            self.func_name,
+                            format!("math intrinsic {func:?} requires arguments"),
+                        )
+                    })
+                }
                 _ => self.infer_expr_type(
                     args.first().ok_or_else(|| {
                         GpuError::with_context(

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{GpuError, GpuErrorKind};
 use crate::ir::{
-    GpuAddressSpace, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuIoBinding, GpuModule,
-    GpuSampleMode, GpuStage, GpuStmt, GpuStructId, GpuTextureKind, GpuType,
+    GpuAddressSpace, GpuBuiltin, GpuExpr, GpuFuncId, GpuFunction, GpuIoBinding, GpuMathFn,
+    GpuModule, GpuSampleMode, GpuStage, GpuStmt, GpuStructId, GpuTextureKind, GpuType,
 };
 use crate::layout::{compute_struct_layout, compute_type_layout, referenced_globals_from, LayoutRule};
 
@@ -291,7 +291,14 @@ fn check_single_binding(
                     format!("duplicate `@location({loc})` on `{name}`"),
                 ));
             }
-            if matches!(ty, GpuType::Unit | GpuType::Matrix { .. } | GpuType::Array { .. }) {
+            if matches!(
+                ty,
+                GpuType::Unit
+                    | GpuType::Matrix { .. }
+                    | GpuType::Array { .. }
+                    | GpuType::Texture(_)
+                    | GpuType::Sampler { .. }
+            ) {
                 return Err(GpuError::with_context(
                     GpuErrorKind::Validation,
                     ctx,
@@ -322,8 +329,65 @@ fn check_single_binding(
     Ok(())
 }
 
+fn is_handle_type(ty: &GpuType) -> bool {
+    matches!(ty, GpuType::Texture(_) | GpuType::Sampler { .. })
+}
+
+const STAGE_VERTEX: u8 = 1;
+const STAGE_FRAGMENT: u8 = 2;
+const STAGE_COMPUTE: u8 = 4;
+
+fn compute_stage_reachability(module: &GpuModule) -> Vec<u8> {
+    let mut masks = vec![0u8; module.functions.len()];
+    let mut stack = Vec::new();
+    for (i, func) in module.functions.iter().enumerate() {
+        let bit = match func.stage {
+            Some(GpuStage::Vertex) => STAGE_VERTEX,
+            Some(GpuStage::Fragment) => STAGE_FRAGMENT,
+            Some(GpuStage::Compute) => STAGE_COMPUTE,
+            None => continue,
+        };
+        masks[i] |= bit;
+        stack.push((i, bit));
+    }
+    let mut callees = Vec::new();
+    while let Some((idx, bit)) = stack.pop() {
+        callees.clear();
+        direct_callees_stmts(&module.functions[idx].body, &mut callees);
+        for callee in &callees {
+            let cidx = callee.0 as usize;
+            if let Some(slot) = masks.get_mut(cidx) {
+                if (*slot & bit) == 0 {
+                    *slot |= bit;
+                    stack.push((cidx, bit));
+                }
+            }
+        }
+    }
+    masks
+}
+
+fn non_fragment_stage_label(stage_mask: u8) -> Option<&'static str> {
+    if (stage_mask & STAGE_VERTEX) != 0 {
+        Some("vertex")
+    } else if (stage_mask & STAGE_COMPUTE) != 0 {
+        Some("compute")
+    } else {
+        None
+    }
+}
+
 fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), GpuError> {
-    for func in &module.functions {
+    let stage_masks = compute_stage_reachability(module);
+    let mut entry_names = HashSet::new();
+    for (idx, func) in module.functions.iter().enumerate() {
+        if func.stage.is_some() && !entry_names.insert(func.name.as_str()) {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &func.name,
+                "duplicate shader entry point name",
+            ));
+        }
         for p in &func.params {
             if matches!(p.ty, GpuType::Unit) {
                 return Err(GpuError::with_context(
@@ -332,7 +396,21 @@ fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), 
                     format!("parameter `{}` cannot have unit type `()`", p.name),
                 ));
             }
+            if p.mutable && is_handle_type(&p.ty) {
+                return Err(GpuError::with_context(
+                    GpuErrorKind::Validation,
+                    &func.name,
+                    format!("resource handle parameter `{}` cannot be mutable", p.name),
+                ));
+            }
             validate_value_type_not_runtime(module, &p.ty, &func.name)?;
+        }
+        if is_handle_type(&func.ret.ty) {
+            return Err(GpuError::with_context(
+                GpuErrorKind::Validation,
+                &func.name,
+                "resource handle cannot be returned from a shader function",
+            ));
         }
         validate_value_type_not_runtime(module, &func.ret.ty, &func.name)?;
 
@@ -430,7 +508,7 @@ fn validate_functions(module: &GpuModule, limits: &BackendLimits) -> Result<(), 
             }
         }
 
-        validate_stmts(module, func, &func.body)?;
+        validate_stmts(module, func, &func.body, stage_masks[idx])?;
     }
     Ok(())
 }
@@ -439,12 +517,20 @@ fn validate_stmts(
     module: &GpuModule,
     func: &GpuFunction,
     stmts: &[GpuStmt],
+    stage_mask: u8,
 ) -> Result<(), GpuError> {
     for stmt in stmts {
         match stmt {
             GpuStmt::Let { ty, init, .. } => {
+                if is_handle_type(ty) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        "resource handle cannot be stored in a local variable",
+                    ));
+                }
                 validate_value_type_not_runtime(module, ty, &func.name)?;
-                validate_expr(module, func, init)?;
+                validate_expr(module, func, init, stage_mask)?;
             }
             GpuStmt::Assign { target, value } => {
                 if let crate::ir::GpuPlaceRoot::Global(gid) = target.root {
@@ -468,23 +554,23 @@ fn validate_stmts(
                 }
                 for proj in &target.projections {
                     if let crate::ir::GpuPlaceProj::Index(idx) = proj {
-                        validate_expr(module, func, idx)?;
+                        validate_expr(module, func, idx, stage_mask)?;
                     }
                 }
-                validate_expr(module, func, value)?;
+                validate_expr(module, func, value, stage_mask)?;
             }
             GpuStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                validate_expr(module, func, cond)?;
-                validate_stmts(module, func, then_body)?;
-                validate_stmts(module, func, else_body)?;
+                validate_expr(module, func, cond, stage_mask)?;
+                validate_stmts(module, func, then_body, stage_mask)?;
+                validate_stmts(module, func, else_body, stage_mask)?;
             }
             GpuStmt::Loop { body, continuing } => {
-                validate_stmts(module, func, body)?;
-                validate_stmts(module, func, continuing)?;
+                validate_stmts(module, func, body, stage_mask)?;
+                validate_stmts(module, func, continuing, stage_mask)?;
             }
             GpuStmt::For {
                 init,
@@ -493,24 +579,38 @@ fn validate_stmts(
                 body,
             } => {
                 if let Some(i) = init {
-                    validate_stmts(module, func, std::slice::from_ref(i.as_ref()))?;
+                    validate_stmts(module, func, std::slice::from_ref(i.as_ref()), stage_mask)?;
                 }
-                validate_expr(module, func, cond)?;
+                validate_expr(module, func, cond, stage_mask)?;
                 if let Some(s) = step {
-                    validate_stmts(module, func, std::slice::from_ref(s.as_ref()))?;
+                    validate_stmts(module, func, std::slice::from_ref(s.as_ref()), stage_mask)?;
                 }
-                validate_stmts(module, func, body)?;
+                validate_stmts(module, func, body, stage_mask)?;
             }
             GpuStmt::Return(Some(expr)) | GpuStmt::Expr(expr) => {
-                validate_expr(module, func, expr)?;
+                validate_expr(module, func, expr, stage_mask)?;
             }
-            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue | GpuStmt::Discard => {}
+            GpuStmt::Discard => {
+                if let Some(stage) = non_fragment_stage_label(stage_mask) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!("`discard` is only valid in fragment shaders (reachable from {stage})"),
+                    ));
+                }
+            }
+            GpuStmt::Return(None) | GpuStmt::Break | GpuStmt::Continue => {}
         }
     }
     Ok(())
 }
 
-fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Result<(), GpuError> {
+fn validate_expr(
+    module: &GpuModule,
+    func: &GpuFunction,
+    expr: &GpuExpr,
+    stage_mask: u8,
+) -> Result<(), GpuError> {
     match expr {
         GpuExpr::Call { func: callee, args } => {
             let target = module.functions.get(callee.0 as usize).ok_or_else(|| {
@@ -528,7 +628,7 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
                 ));
             }
             for a in args {
-                validate_expr(module, func, a)?;
+                validate_expr(module, func, a, stage_mask)?;
             }
         }
         GpuExpr::Swizzle { base, components } => {
@@ -546,17 +646,46 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
                     "swizzle component index out of range (0..=3)",
                 ));
             }
-            validate_expr(module, func, base)?;
+            validate_expr(module, func, base, stage_mask)?;
+        }
+        GpuExpr::Math { func: math_fn, args } => {
+            if matches!(
+                math_fn,
+                GpuMathFn::Dpdx | GpuMathFn::Dpdy | GpuMathFn::Fwidth
+            ) {
+                if let Some(stage) = non_fragment_stage_label(stage_mask) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!(
+                            "derivative `{math_fn:?}` is only valid in fragment shaders (reachable from {stage})"
+                        ),
+                    ));
+                }
+            }
+            for a in args {
+                validate_expr(module, func, a, stage_mask)?;
+            }
         }
         GpuExpr::VectorCompose { args, .. }
         | GpuExpr::ArrayCompose { args, .. }
-        | GpuExpr::StructCompose { args, .. }
-        | GpuExpr::Math { args, .. } => {
+        | GpuExpr::StructCompose { args, .. } => {
             for a in args {
-                validate_expr(module, func, a)?;
+                validate_expr(module, func, a, stage_mask)?;
             }
         }
         GpuExpr::Sample { texture, sampler, mode, args } => {
+            if *mode == GpuSampleMode::Auto {
+                if let Some(stage) = non_fragment_stage_label(stage_mask) {
+                    return Err(GpuError::with_context(
+                        GpuErrorKind::Validation,
+                        &func.name,
+                        format!(
+                            "implicit-derivative `sample` is only valid in fragment shaders (reachable from {stage}); use `sample_level` or `sample_grad`"
+                        ),
+                    ));
+                }
+            }
             let kind = match resource_handle_type(module, func, texture)? {
                 GpuType::Texture(kind) => kind,
                 _ => return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
@@ -582,47 +711,47 @@ fn validate_expr(module: &GpuModule, func: &GpuFunction, expr: &GpuExpr) -> Resu
                 return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
                     "depth comparison requires a depth texture and comparison sampler; color sampling requires a regular sampler"));
             }
-            for a in args { validate_expr(module, func, a)?; }
+            for a in args { validate_expr(module, func, a, stage_mask)?; }
         }
         GpuExpr::Load { texture, coord, level } => {
             if !matches!(resource_handle_type(module, func, texture)?, GpuType::Texture(GpuTextureKind::Float2d | GpuTextureKind::Depth2d)) {
                 return Err(GpuError::with_context(GpuErrorKind::Validation, &func.name,
                     "texture load requires a 2D texture handle"));
             }
-            validate_expr(module, func, coord)?;
-            validate_expr(module, func, level)?;
+            validate_expr(module, func, coord, stage_mask)?;
+            validate_expr(module, func, level, stage_mask)?;
         }
         GpuExpr::IfElse { cond, then_body, then_value, else_body, else_value, .. } => {
-            validate_expr(module, func, cond)?;
-            validate_stmts(module, func, then_body)?;
-            validate_expr(module, func, then_value)?;
-            validate_stmts(module, func, else_body)?;
-            validate_expr(module, func, else_value)?;
+            validate_expr(module, func, cond, stage_mask)?;
+            validate_stmts(module, func, then_body, stage_mask)?;
+            validate_expr(module, func, then_value, stage_mask)?;
+            validate_stmts(module, func, else_body, stage_mask)?;
+            validate_expr(module, func, else_value, stage_mask)?;
         }
         GpuExpr::MatrixCompose { columns, .. } => {
             for c in columns {
-                validate_expr(module, func, c)?;
+                validate_expr(module, func, c, stage_mask)?;
             }
         }
         GpuExpr::Field { base, .. }
         | GpuExpr::Unary { expr: base, .. }
-        | GpuExpr::Cast { expr: base, .. } => validate_expr(module, func, base)?,
+        | GpuExpr::Cast { expr: base, .. } => validate_expr(module, func, base, stage_mask)?,
         GpuExpr::Index { base, index } => {
-            validate_expr(module, func, base)?;
-            validate_expr(module, func, index)?;
+            validate_expr(module, func, base, stage_mask)?;
+            validate_expr(module, func, index, stage_mask)?;
         }
         GpuExpr::Binary { lhs, rhs, .. } => {
-            validate_expr(module, func, lhs)?;
-            validate_expr(module, func, rhs)?;
+            validate_expr(module, func, lhs, stage_mask)?;
+            validate_expr(module, func, rhs, stage_mask)?;
         }
         GpuExpr::Select {
             cond,
             then_val,
             else_val,
         } => {
-            validate_expr(module, func, cond)?;
-            validate_expr(module, func, then_val)?;
-            validate_expr(module, func, else_val)?;
+            validate_expr(module, func, cond, stage_mask)?;
+            validate_expr(module, func, then_val, stage_mask)?;
+            validate_expr(module, func, else_val, stage_mask)?;
         }
         GpuExpr::Literal(_)
         | GpuExpr::Param(_)

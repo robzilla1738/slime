@@ -58,4 +58,107 @@ const renumbered = structuredClone(manifest);
 renumbered.resources.find(r => r.name === "sky_reflection").binding = 100;
 pipeline.resources = apexBindings(renumbered).forEntry(car);
 assert.ok(groups().some(group => group.entries.some(e => e.binding === 100)));
-console.log("Apex Vela manifest, cube, shadow, sampler, frame and binding reassignment checks passed.");
+
+// Exercise host.js render-pass command guards directly against malformed draw lists.
+async function runHostList(frames) {
+  const memory = new WebAssembly.Memory({ initial: 8 });
+  const sizes = [64, 64, 64, 256, 64, 64];
+  let cursor = 0;
+  let cmdAt = 0;
+  let frameIndex = 0;
+  const noop = () => {};
+  const passObj = {
+    setViewport: noop, setScissorRect: noop, setPipeline: noop, setBindGroup: noop,
+    setVertexBuffer: noop, setIndexBuffer: noop, drawIndexed: noop, draw: noop, end: noop,
+  };
+  const deviceStub = {
+    limits: { minUniformBufferOffsetAlignment: 256 },
+    addEventListener: noop,
+    lost: new Promise(() => {}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createBuffer: ({ size }) => ({ size, destroy: noop }),
+    createTexture: () => ({ destroy: noop, createView: () => ({}) }),
+    createSampler: () => ({}),
+    createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+    createCommandEncoder: () => ({ beginRenderPass: () => passObj, finish: () => ({}) }),
+    queue: { writeBuffer: noop, submit: noop, onSubmittedWorkDone: async () => {} },
+  };
+  let raf = null;
+  let halted = null;
+  const waitEl = { hidden: true, textContent: "" };
+  const sandbox = {
+    GPUTextureUsage: { TEXTURE_BINDING: 4 },
+    navigator: { gpu: { requestAdapter: async () => ({ requestDevice: async () => deviceStub }), getPreferredCanvasFormat: () => "bgra8unorm" } },
+    document: {
+      body: { clientWidth: 640, clientHeight: 480 },
+      hidden: false,
+      getElementById: id => id === "view" ? { getContext: () => ({ configure: noop, getCurrentTexture: () => ({ createView: () => ({}) }) }), width: 640, height: 480 } : waitEl,
+      addEventListener: noop,
+    },
+    getComputedStyle: () => ({ paddingLeft: "0", paddingTop: "0", paddingRight: "0", paddingBottom: "0" }),
+    matchMedia: () => ({ matches: false }),
+    addEventListener: noop,
+    devicePixelRatio: 1,
+    performance: { now: () => 0 },
+    localStorage: { getItem: () => "" },
+    requestAnimationFrame: cb => { raf = cb; },
+    WebAssembly: {
+      instantiate: async () => ({
+        instance: {
+          exports: {
+            memory,
+            need: i => sizes[i],
+            __slime_bump_alloc: (n, align = 16) => { cursor = (cursor + align - 1) & ~(align - 1); const p = cursor; cursor += n; return p; },
+            start: noop,
+            resume: noop,
+            frame: (_g, _i, _in, _v, _ix, _d, cmdRef) => {
+              const words = frames[Math.min(frameIndex++, frames.length - 1)];
+              cmdAt = new Uint32Array(memory.buffer, cmdRef, 1)[0];
+              const out = new Uint32Array(memory.buffer, cmdAt, 256);
+              out[0] = words.length;
+              out.set(words, 1);
+            },
+            sound: noop,
+            save: () => 0,
+          },
+        },
+      }),
+    },
+    Uint32Array, Float32Array, Uint8Array, Map, Set, Error, RangeError, Number, String, Array, Date, Math,
+  };
+  runInNewContext(read("resources.js") + "\n" + read("host.js"), sandbox);
+  const origHalt = sandbox.halt;
+  sandbox.halt = e => { halted = e; origHalt(e); };
+  await sandbox.run(new Uint8Array(), "", manifest);
+  raf(0);
+  for (let k = 1; k < frames.length; k++) {
+    await Promise.resolve();
+    raf(k * 16);
+  }
+  return halted;
+}
+
+const beginPass = [7, 0, 0, 0, 9999, 9999, 0, 0, 0, 0, 0, 0, 0];
+const createPipe = [5, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0];
+for (const [frames, pattern] of [
+  [[[8, 1]], /op 8 without active render pass/],
+  [[[9, 1, 0, 0]], /op 9 without active render pass/],
+  [[[10, 0, 1, 0]], /op 10 without active render pass/],
+  [[[11, 1]], /op 11 without active render pass/],
+  [[[12, 3, 1, 0, 0]], /op 12 without active render pass/],
+  [[[13, 3, 1, 0, 0]], /op 13 without active render pass/],
+  [[[14]], /op 14 without active render pass/],
+  [[[...beginPass, ...beginPass]], /render pass already active before op 7/],
+  [[beginPass], /unclosed render pass at end of frame/],
+  [[[...beginPass, 8, 99, 14]], /missing pipeline 99/],
+  [[[...beginPass, 10, 0, 99, 0, 14]], /missing vertex buffer 99/],
+  [[[...beginPass, 11, 99, 14]], /missing index buffer 99/],
+  [[[...beginPass, 12, 3, 1, 0, 0, 14]], /drawIndexed without pipeline/],
+  [[[...beginPass, 13, 3, 1, 0, 0, 14]], /draw without pipeline/],
+  [[createPipe, [...beginPass, 8, 1, 14, ...beginPass, 13, 3, 1, 0, 0, 14]], /draw without pipeline/],
+]) {
+  const err = await runHostList(frames);
+  assert.ok(err && pattern.test(err.message), `expected ${pattern}, got ${err?.message}`);
+}
+assert.equal(await runHostList([[...beginPass, 14]]), null);
+console.log("Apex Vela manifest, cube, shadow, sampler, frame, binding reassignment, and host pass guards passed.");

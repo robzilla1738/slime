@@ -1421,3 +1421,209 @@ fn disjoint_entries_have_independent_metal_and_stage_limits() {
     assert!(output.manifest.metal_bindings.iter().all(|binding|
         binding.namespace == "buffer" && binding.slot == 0));
 }
+
+#[test]
+fn broadcast_math_infers_vector_type_across_all_backends() {
+    let mut module = GpuModule::new("broadcast_math");
+    module.add_function(GpuFunction {
+        name: "frag_broadcast".into(),
+        params: vec![GpuParam {
+            mutable: false,
+            name: "uv".into(),
+            ty: GpuType::vec2(),
+            binding: Some(GpuIoBinding::Location(0)),
+        }],
+        ret: GpuReturn {
+            ty: GpuType::vec4(),
+            binding: Some(GpuIoBinding::Location(0)),
+        },
+        stage: Some(GpuStage::Fragment),
+        workgroup_size: None,
+        body: vec![
+            // smoothstep(0.0, 1.0, uv) + 0.5 previously mis-inferred f32 and emitted Splat(vec2).
+            GpuStmt::Let {
+                id: 0,
+                name: "curved".into(),
+                ty: GpuType::vec2(),
+                mutable: false,
+                init: GpuExpr::Binary {
+                    op: GpuBinaryOp::Add,
+                    lhs: Box::new(GpuExpr::Math {
+                        func: GpuMathFn::Smoothstep,
+                        args: vec![
+                            GpuExpr::Literal(GpuLiteral::F32(0.0)),
+                            GpuExpr::Literal(GpuLiteral::F32(1.0)),
+                            GpuExpr::Param(0),
+                        ],
+                    }),
+                    rhs: Box::new(GpuExpr::Literal(GpuLiteral::F32(0.5))),
+                },
+            },
+            GpuStmt::Return(Some(GpuExpr::VectorCompose {
+                size: GpuVecSize::Quad,
+                scalar: GpuScalar::F32,
+                args: vec![
+                    GpuExpr::Local(0),
+                    GpuExpr::Math {
+                        func: GpuMathFn::Min,
+                        args: vec![
+                            GpuExpr::Literal(GpuLiteral::F32(0.0)),
+                            GpuExpr::Literal(GpuLiteral::F32(1.0)),
+                        ],
+                    },
+                    GpuExpr::Literal(GpuLiteral::F32(1.0)),
+                ],
+            })),
+        ],
+    });
+    let compiled = compile_gpu_module(&module, &BackendLimits::default(), &CompileOptions::default())
+        .expect("broadcast smoothstep + scalar must compile across WGSL/SPIR-V/MSL/HLSL");
+    assert!(compiled.shaders.wgsl.contains("smoothstep("));
+    assert!(!compiled.shaders.spirv_words.is_empty());
+    assert!(!compiled.shaders.msl.is_empty());
+    assert!(!compiled.shaders.hlsl.is_empty());
+}
+
+#[test]
+fn validator_enforces_fragment_only_ops_duplicate_entries_and_handle_positions() {
+    let make_tex_mod = |stage: GpuStage, use_helper: bool, body_stmt: GpuStmt| -> GpuModule {
+        let mut m = GpuModule::new("stage_check");
+        let helper = if use_helper {
+            Some(m.add_function(GpuFunction {
+                name: "frag_only_helper".into(),
+                params: Vec::new(),
+                ret: GpuReturn { ty: GpuType::Unit, binding: None },
+                stage: None,
+                workgroup_size: None,
+                body: vec![body_stmt.clone()],
+            }))
+        } else {
+            None
+        };
+        let body = if let Some(fid) = helper {
+            vec![GpuStmt::Expr(GpuExpr::Call { func: fid, args: Vec::new() })]
+        } else {
+            vec![body_stmt]
+        };
+        let mut entry_body = body;
+        let ret = if stage == GpuStage::Vertex {
+            entry_body.push(GpuStmt::Return(Some(GpuExpr::VectorCompose {
+                size: GpuVecSize::Quad,
+                scalar: GpuScalar::F32,
+                args: vec![GpuExpr::Literal(GpuLiteral::F32(0.0))],
+            })));
+            GpuReturn { ty: GpuType::vec4(), binding: Some(GpuIoBinding::Builtin(GpuBuiltin::Position)) }
+        } else {
+            GpuReturn { ty: GpuType::Unit, binding: None }
+        };
+        m.add_function(GpuFunction {
+            name: "entry".into(),
+            params: Vec::new(),
+            ret,
+            stage: Some(stage),
+            workgroup_size: (stage == GpuStage::Compute).then_some([1, 1, 1]),
+            body: entry_body,
+        });
+        m
+    };
+
+    // Discard and derivatives rejected in vertex/compute (directly and via helpers), allowed in fragment.
+    for stmt in [
+        GpuStmt::Discard,
+        GpuStmt::Expr(GpuExpr::Math {
+            func: GpuMathFn::Dpdx,
+            args: vec![GpuExpr::Literal(GpuLiteral::F32(1.0))],
+        }),
+    ] {
+        assert!(validate_gpu_module(&make_tex_mod(GpuStage::Fragment, true, stmt.clone()), &BackendLimits::default()).is_ok());
+        assert!(validate_gpu_module(&make_tex_mod(GpuStage::Vertex, false, stmt.clone()), &BackendLimits::default()).is_err());
+        assert!(validate_gpu_module(&make_tex_mod(GpuStage::Compute, true, stmt), &BackendLimits::default()).is_err());
+    }
+
+    // Implicit-derivative sample rejected in compute helper.
+    let mut auto_mod = GpuModule::new("auto_sample_compute");
+    let tex = auto_mod.add_global(GpuGlobalVar {
+        name: "t".into(), group: 0, binding: 0, space: GpuAddressSpace::Handle,
+        ty: GpuType::Texture(GpuTextureKind::Float2d), source_table: None, source_column: None,
+    });
+    let smp = auto_mod.add_global(GpuGlobalVar {
+        name: "s".into(), group: 0, binding: 1, space: GpuAddressSpace::Handle,
+        ty: GpuType::Sampler { comparison: false }, source_table: None, source_column: None,
+    });
+    let sample_helper = auto_mod.add_function(GpuFunction {
+        name: "do_sample".into(), params: Vec::new(),
+        ret: GpuReturn { ty: GpuType::vec4(), binding: None },
+        stage: None, workgroup_size: None,
+        body: vec![GpuStmt::Return(Some(GpuExpr::Sample {
+            texture: Box::new(GpuExpr::Global(tex)),
+            sampler: Box::new(GpuExpr::Global(smp)),
+            mode: GpuSampleMode::Auto,
+            args: vec![GpuExpr::VectorCompose {
+                size: GpuVecSize::Bi, scalar: GpuScalar::F32,
+                args: vec![GpuExpr::Literal(GpuLiteral::F32(0.5))],
+            }],
+        }))],
+    });
+    auto_mod.add_function(GpuFunction {
+        name: "cs".into(), params: Vec::new(),
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Compute), workgroup_size: Some([1, 1, 1]),
+        body: vec![GpuStmt::Expr(GpuExpr::Call { func: sample_helper, args: Vec::new() })],
+    });
+    assert!(validate_gpu_module(&auto_mod, &BackendLimits::default())
+        .expect_err("implicit-derivative sample in compute helper")
+        .message
+        .contains("sample_level"));
+
+    // Duplicate entry point names rejected before lowering.
+    let mut dup = GpuModule::new("dup_entries");
+    for _ in 0..2 {
+        dup.add_function(GpuFunction {
+            name: "same".into(), params: Vec::new(),
+            ret: GpuReturn { ty: GpuType::Unit, binding: None },
+            stage: Some(GpuStage::Compute), workgroup_size: Some([1, 1, 1]),
+            body: Vec::new(),
+        });
+    }
+    assert!(validate_gpu_module(&dup, &BackendLimits::default())
+        .expect_err("duplicate entry name")
+        .message
+        .contains("duplicate"));
+
+    // Opaque handles rejected in return types, mutable params, locals, and @location IO.
+    let mut bad_ret = GpuModule::new("bad_handle_ret");
+    bad_ret.add_function(GpuFunction {
+        name: "ret_tex".into(), params: Vec::new(),
+        ret: GpuReturn { ty: GpuType::Texture(GpuTextureKind::Float2d), binding: None },
+        stage: None, workgroup_size: None, body: Vec::new(),
+    });
+    assert!(validate_gpu_module(&bad_ret, &BackendLimits::default()).is_err());
+
+    let mut bad_mut = GpuModule::new("bad_handle_mut");
+    bad_mut.add_function(GpuFunction {
+        name: "mut_smp".into(),
+        params: vec![GpuParam {
+            mutable: true, name: "s".into(),
+            ty: GpuType::Sampler { comparison: false }, binding: None,
+        }],
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: None, workgroup_size: None, body: Vec::new(),
+    });
+    assert!(validate_gpu_module(&bad_mut, &BackendLimits::default()).is_err());
+
+    let mut bad_local = GpuModule::new("bad_handle_local");
+    let lt = bad_local.add_global(GpuGlobalVar {
+        name: "t".into(), group: 0, binding: 0, space: GpuAddressSpace::Handle,
+        ty: GpuType::Texture(GpuTextureKind::Float2d), source_table: None, source_column: None,
+    });
+    bad_local.add_function(GpuFunction {
+        name: "loc_tex".into(), params: Vec::new(),
+        ret: GpuReturn { ty: GpuType::Unit, binding: None },
+        stage: Some(GpuStage::Fragment), workgroup_size: None,
+        body: vec![GpuStmt::Let {
+            id: 0, name: "x".into(), ty: GpuType::Texture(GpuTextureKind::Float2d),
+            mutable: false, init: GpuExpr::Global(lt),
+        }],
+    });
+    assert!(validate_gpu_module(&bad_local, &BackendLimits::default()).is_err());
+}
