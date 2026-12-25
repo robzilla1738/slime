@@ -345,12 +345,20 @@ impl SlimeDb {
         }
         let current_valid = parse_diags.is_empty() && hir.diagnostics.is_empty()
             && check.diagnostics.is_empty() && verified.is_some();
+        // Navigation keys above were proved against `reusable`. During a
+        // continuing invalid sequence that is the last clean snapshot, not
+        // the immediately previous invalid index. Rebuild navigation for the
+        // invalid revision instead of mixing those two source histories.
+        if !current_valid && recovering_from_invalid {
+            navigation_keys.clear();
+        }
         let previous_index = match prior.as_mut() {
             Some(old) if current_valid && old.last_good.is_some() => {
                 let good = old.last_good.as_deref_mut().expect("checked snapshot");
                 Some((std::mem::take(&mut good.index), &good.hir, good.text.as_str()))
             }
-            Some(old) if current_valid || old.last_good.is_some() || old.verified.is_none() => {
+            Some(_) if !current_valid && recovering_from_invalid => None,
+            Some(old) if current_valid || old.verified.is_none() => {
                 Some((std::mem::take(&mut old.index), &old.hir, old.text.as_str()))
             }
             _ => None,

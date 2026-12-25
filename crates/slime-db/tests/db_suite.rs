@@ -613,3 +613,22 @@ fn eta() {}";
         );
     }
 }
+
+#[test]
+fn consecutive_invalid_edits_cannot_relocate_hovers_from_an_unproven_revision() {
+    let clean = "fn value() -> u32 { 1u32 }\nfn caller() { let item = value() }\nfn other() -> u32 { 1u32 }\n";
+    let invalid = clean.replace("other() -> u32 { 1u32 }", "other() -> u32 { false }");
+    let changed = invalid.replace("value() -> u32 { 1u32 }", "value() -> bool { true }");
+    let mut warm = SlimeDb::new();
+    warm.set_file("hover.slime", clean);
+    warm.set_file("hover.slime", changed);
+    let updated = warm.set_file("hover.slime", &invalid);
+    let mut cold = SlimeDb::new();
+    let reference = cold.set_file("hover.slime", &invalid);
+    assert!(warm.verified_mir(updated.file).is_none());
+    assert_eq!(warm.diagnostics_json(updated.file), cold.diagnostics_json(reference.file));
+    assert_eq!(warm.check_result(updated.file).unwrap().expr_types,
+        cold.check_result(reference.file).unwrap().expr_types);
+    assert_eq!(warm.file_index(updated.file).unwrap().hovers,
+        cold.file_index(reference.file).unwrap().hovers);
+}
