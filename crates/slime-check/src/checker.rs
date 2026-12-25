@@ -3779,7 +3779,11 @@ impl<'a> Checker<'a> {
                 }
                 return Ty::Unit;
             }
-            self.require_capabilities(std::slice::from_ref(cap_name), call_span);
+            let is_provider_ctor =
+                matches!(method, "Fixed" | "Scripted" | "Virtual" | "Seeded" | "Memory" | "Mock");
+            if !is_provider_ctor {
+                self.require_capabilities(std::slice::from_ref(cap_name), call_span);
+            }
             for a in args {
                 let _ = self.check_expr(&a.value, None);
             }
@@ -3787,9 +3791,7 @@ impl<'a> Checker<'a> {
                 ("Clock", "delta_secs") => Ty::Float(FloatTy::F32),
                 ("Input", "pressed" | "held" | "released") => Ty::Bool,
                 ("Gpu", "draw_instanced" | "dispatch") => Ty::Unit,
-                (_, "Fixed" | "Scripted" | "Virtual" | "Seeded" | "Memory" | "Mock") => {
-                    Ty::Capability(cap_name.clone())
-                }
+                _ if is_provider_ctor => Ty::Capability(cap_name.clone()),
                 _ => {
                     if let Some(cdef) = self.hir.capabilities.get(cap_name) {
                         if let Some(&oid) = cdef.ops.get(method) {
@@ -4974,7 +4976,7 @@ impl<'a> Checker<'a> {
                         .with_code("E0315")
                         .with_primary(span, format!("requires capability `{cap}`"))
                         .with_help(format!(
-                            "add `needs {{ {cap} }}` to the enclosing function or wrap the call in `provide {{ ... }} {{ ... }}`"
+                            "add `uses {{ {cap} }}` to the enclosing function or wrap the call in `with {{ ... }} {{ ... }}`"
                         )),
                 );
             }

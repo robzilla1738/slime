@@ -221,7 +221,7 @@ pub struct FnItem {
     pub params: Vec<Param>,
     /// Optional explicit return type (may carry attributes such as `@location(0)`).
     pub ret: Option<TypeExpr>,
-    /// Optional capability clause (`needs { Input, Clock, Gpu }`).
+    /// Optional capability clause (`uses { Input, Clock, Gpu }`).
     pub needs: Option<NeedsClause>,
     /// Optional `where` clause (trait bounds and/or refinement predicates).
     pub where_clause: Option<WhereClause>,
@@ -288,12 +288,12 @@ pub struct Param {
     pub span: Span,
 }
 
-/// Capability requirement clause: `needs { Input, Clock, Gpu }`.
+/// Capability requirement clause: `uses { Input, Clock, Gpu }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeedsClause {
     /// Required capability paths.
     pub capabilities: Vec<Path>,
-    /// Full span including `needs` and `{ ... }`.
+    /// Full span including `uses` and `{ ... }`.
     pub span: Span,
 }
 

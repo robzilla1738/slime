@@ -72,7 +72,7 @@ fn leaf(units: i32) -> i32 {
     assert!(apply_and_check(base, &base.replace("cost + 1", "cost + 42"), PointerWidth::W64, "leaf body"));
     assert!(apply_and_check(base, &base.replace("pub fn quote(x: i32) -> i32 { identity(x) + price() }", "pub fn quote(x: i32, fee: i32) -> i32 { identity(x) + price() + fee }"), PointerWidth::W64, "signature edit"));
     assert!(apply_and_check(base, &base.replace("fn identity<T>", "fn identity<T: Ord>"), PointerWidth::W64, "constraint edit"));
-    assert!(apply_and_check(base, &base.replace("fn draw() {}", "fn draw() needs { Gpu } {}"), PointerWidth::W64, "effect edit"));
+    assert!(apply_and_check(base, &base.replace("fn draw() {}", "fn draw() uses { Gpu } {}"), PointerWidth::W64, "effect edit"));
     assert!(apply_and_check(base, &base.replace("// note", "// 🍃 123456"), PointerWidth::W64, "unicode trivia"));
     assert!(apply_and_check(base, &base.replace("fn price() -> i32 { 7 }\nfn limit() -> i32 { 100 }", "fn limit() -> i32 { 100 }\nfn price() -> i32 { 7 }"), PointerWidth::W64, "move"));
     let deleted = base.replace("fn retired() -> bool { false }\n", "");

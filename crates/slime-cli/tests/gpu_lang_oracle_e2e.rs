@@ -124,7 +124,7 @@ fn copy_buf(
     dst[i] = src[i]
 }
 
-fn run_bad(buf: gpu_buf<f32>) needs { Gpu } {
+fn run_bad(buf: gpu_buf<f32>) uses { Gpu } {
     Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf)
 }
 "#;
@@ -153,7 +153,7 @@ fn step_cols(
     pos[i] = pos[i] + vel[i]
 }
 
-fn run_overlap(cols: columns<Particle>) needs { Gpu } {
+fn run_overlap(cols: columns<Particle>) uses { Gpu } {
     Gpu.dispatch(step_cols, [1u32, 1u32, 1u32], cols.project(pos), cols.project(pos))
 }
 "#;
@@ -182,7 +182,7 @@ fn step_cols(
     pos[i] = pos[i] + vel[i]
 }
 
-fn run_good(cols: columns<Particle>) needs { Gpu } {
+fn run_good(cols: columns<Particle>) uses { Gpu } {
     Gpu.dispatch(step_cols, [1u32, 1u32, 1u32], cols.project(vel), cols.project(pos))
     Gpu.dispatch(step_cols, [1u32, 1u32, 1u32], cols.project(pos), cols.project(vel))
 }

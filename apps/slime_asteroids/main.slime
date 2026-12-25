@@ -340,7 +340,7 @@ fn glow_frag(input: GlowVarying) -> @location(0) vec4 {
 
 @budget(frame_ms <= 8.0)
 @render
-pub fn draw(world: GameWorld) needs { Gpu } {
+pub fn draw(world: GameWorld) uses { Gpu } {
     Gpu.draw_instanced(glow_vert, glow_frag, world.particles, world.camera)
 }
 
@@ -550,7 +550,7 @@ test "ship thrusts, wraps arena bounds, and spawns bullets" {
 }
 
 test "bullet destroys asteroid, awards score, and particles expire cleanly" {
-    provide { Gpu.Null } {
+    with { Gpu.Null } {
         let mut world = GameWorld.new(7u32)
         let params = GameParams {
             turn_rate: 3.8,

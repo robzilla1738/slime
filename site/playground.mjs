@@ -171,8 +171,8 @@ $("btn-share").addEventListener("click", async () => {
 const SLIME_KEYWORDS = new Set([
   "assert", "break", "capability", "const", "continue", "else", "enum", "extern",
   "fn", "for", "forall", "if", "impl", "in", "let", "loop", "match", "mod", "mut",
-  "needs", "provide", "pub", "return", "self", "struct", "take", "test", "trait",
-  "type", "use", "where", "while",
+  "pub", "return", "self", "struct", "take", "test", "trait", "type", "use",
+  "uses", "where", "while", "with",
 ]);
 const SLIME_TYPES = new Set([
   "Self", "Option", "Result", "Vec", "Map", "Set", "Some", "None", "Ok", "Err", "String",

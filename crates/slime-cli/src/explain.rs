@@ -294,7 +294,7 @@ const ERROR_CATALOG: &[ErrorEntry] = &[
     ErrorEntry { code: "E_INDIRECT_IN_NO_ALLOC", phase: "mir/no_alloc", summary: "`@no_alloc` function reaches an indirect/closure call that cannot be proved allocation-free.", fix: "Call concrete `@no_alloc` functions directly or inline the helper." },
     ErrorEntry { code: "E_LINEAR_COPY", phase: "check/linear", summary: "`@linear` resource type was implicitly copied or marked `@copy`.", fix: "Pass `@linear` handles by read/mut view or consume them explicitly with `take` instead of copying." },
     ErrorEntry { code: "E_LINEAR_UNCONSUMED", phase: "check/linear", summary: "`@linear` resource handle was dropped or overwritten without being consumed on every path.", fix: "Consume the handle via a `take self` method (or destructure it) on every exit path, including early `?`/`return`/`break`." },
-    ErrorEntry { code: "E_MISSING_CAPABILITY", phase: "mir/verify", summary: "Function calls an operation requiring a capability not declared in its `needs { ... }` clause.", fix: "Add the missing capability to `needs { ... }` or satisfy it inside `provide { ... } { ... }`." },
+    ErrorEntry { code: "E_MISSING_CAPABILITY", phase: "mir/verify", summary: "Function calls an operation requiring a capability not declared in its `uses { ... }` clause.", fix: "Add the missing capability to `uses { ... }` or satisfy it inside `with { ... } { ... }`." },
     ErrorEntry { code: "E_MOVE_OUT_OF_BORROW", phase: "mir/ownership", summary: "Attempted to move an owned value out of a borrowed parameter or view.", fix: "Read the value by view or change the parameter mode to `take`." },
     ErrorEntry { code: "E_MUTABILITY", phase: "mir/verify", summary: "Attempted write to an immutable MIR place or binding.", fix: "Declare the binding `let mut` and pass `mut` where exclusive access is required." },
     ErrorEntry { code: "E_RELEASE_DEV_CAP", phase: "mir/release", summary: "Release build (`--release`) reaches a dev-only `Replay.*` or `__test_*` function.", fix: "Keep replay and tests out of release entry points." },
@@ -358,7 +358,7 @@ const TOPICS: &[TopicEntry] = &[
         name: "gpu",
         aliases: &["shaders", "naga", "wgsl", "msl", "hlsl", "spirv"],
         summary: "`@gpu(vertex|fragment|compute)` lowering through Naga to WGSL, SPIR-V, MSL, and HLSL.",
-        body: "Pure `@no_alloc` functions with empty `needs { }` compile via Naga IR to WGSL, SPIR-V, MSL, and HLSL.\n\
+        body: "Pure `@no_alloc` functions with empty `uses { }` compile via Naga IR to WGSL, SPIR-V, MSL, and HLSL.\n\
                - Stages: `@gpu(vertex)`, `@gpu(fragment)`, `@gpu(compute)` + `@workgroup_size(x, y, z)`.\n\
                - Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, fixed arrays `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices, and `@binding(group, slot)` textures/samplers.\n\
                - No recursion (`E_GPU_RECURSION`), no host effects (`E_GPU_EFFECT`), no `table`/`columns` allocation inside shaders (`E_GPU_ILLEGAL_OP`).\n\
@@ -380,8 +380,8 @@ const TOPICS: &[TopicEntry] = &[
     TopicEntry {
         name: "errors",
         aliases: &["result", "option", "try"],
-        summary: "Single error channel: `Result<T, E>`, `Option<T>`, and `?` (no `fails`/`null`/exceptions).",
-        body: "Slime has no `null`, no exceptions, and no `fails` keyword.\n\
+        summary: "Single error channel: `Result<T, E>`, `Option<T>`, and `?` (no `null` or exceptions).",
+        body: "Slime uses a single value-based error channel with no `null` and no exceptions.\n\
                - Use `Option<T>` (`Some(v)` / `None`) for absence and `Result<T, E>` (`Ok(v)` / `Err(e)`) for errors.\n\
                - Postfix `?` propagates `Err`/`None` out of matching functions (or fails `test \"...\"` cleanly).\n\
                - Integer arithmetic traps on overflow (`OVERFLOW` = 1) in both debug and release; use `.wrapping_*`, `.saturating_*`, or `.checked_*` explicitly.",
@@ -396,9 +396,9 @@ const TOPICS: &[TopicEntry] = &[
     },
     TopicEntry {
         name: "worlds",
-        aliases: &["world", "replay", "tape", "capabilities", "needs", "provide"],
-        summary: "Explicit `needs`/`provide` capabilities and opt-in `@world` deterministic replay.",
-        body: "Effects (`Gpu`, `Window`, `Input`, `Audio`, `Clock`, `Fs`, `Net`, `Random`) require `needs { ... }` and are specialized statically via `provide { ... } { ... }`.\n\
+        aliases: &["world", "replay", "tape", "capabilities", "uses", "with"],
+        summary: "Explicit `uses`/`with` capabilities and opt-in `@world` deterministic replay.",
+        body: "Effects (`Gpu`, `Window`, `Input`, `Audio`, `Clock`, `Fs`, `Net`, `Random`) declare `uses { ... }` and are specialized statically via `with { ... } { ... }`.\n\
                - `@world`, `@params`, `@step`, and `@render` are opt-in and excluded from release binaries that do not use history.\n\
                - Ticks are strictly 0-based: `state[0]` is initial state, and `inputs[t]` transitions `state[t]` -> `state[t + 1]`.",
     },

@@ -177,10 +177,10 @@ fn private_body_vs_public_sig_and_effect_invalidation_plus_overlay_isolation() {
     assert!(r_sig.pub_iface_changed);
     assert_eq!(r_sig.invalidated_dependents, vec!["client"]);
 
-    // 3. Effect (`needs { Fs }`) change in `policy` -> `client` MUST be invalidated!
+    // 3. Effect (`uses { Fs }`) change in `policy` -> `client` MUST be invalidated!
     let eff_edit = sig_edit.replace(
         "pub fn compute(x: i32, bias: i32) -> i32",
-        "pub fn compute(x: i32, bias: i32) -> i32 needs { Fs }",
+        "pub fn compute(x: i32, bias: i32) -> i32 uses { Fs }",
     );
     let r_eff = db.update_overlay(&policy_p, &eff_edit);
     assert!(r_eff.pub_iface_changed);
@@ -258,7 +258,7 @@ fn randomized_25_edit_sequence_warm_equals_clean_cold_build_every_step() {
                 let _ = db.update_overlay(&policy_p, &policy_txt);
             }
             5 => {
-                policy_txt = "use base.{double}\npub fn compute(x: i32) -> i32 needs { Clock } { double(x) }\n".to_string();
+                policy_txt = "use base.{double}\npub fn compute(x: i32) -> i32 uses { Clock } { double(x) }\n".to_string();
                 let _ = db.update_overlay(&policy_p, &policy_txt);
             }
             _ => {

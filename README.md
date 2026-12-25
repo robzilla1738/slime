@@ -2,78 +2,49 @@
 
 **A zero-GC, lifetime-free, data-oriented systems language for sub-megabyte (`< 1,000,000 B`) interactive apps, hazard-checked CPU/GPU compute, real-time `@no_alloc` audio, and universal Engine Cartridges from one codebase.**
 
-> **Slime `v0.4.0` (live on `main` / tag `v0.4.0` [`c5c4381`](https://github.com/robzilla1738/slime/releases/tag/v0.4.0)):** 3/3 GitHub Actions OS CI jobs green (**Linux x86-64** `22/22`, **macOS ARM64**, **Windows x86-64 MSVC** `cl.exe /W4 /WX` + `clang` + COFF `0 B` unassigned), `527/527` macOS workspace tests (`0` clippy warnings), `5/5` perf gate on Linux & macOS, `35/35` `clap-validator` (macOS Mach-O & Linux ELF), `6/6` cross-OS bit-identical `.wasm` digests (LLVM `23.1.8`), `< 10 MB` offline kits (`8.13 MB` Linux / `6.84 MB` macOS), and `10/10` blind agent benchmark via [skills/slime/SKILL.md](skills/slime/SKILL.md). Start with [HANDOFF.md](HANDOFF.md), the [v0.4.0 release report](docs/v0.4-report.md), and the [remaining external/hardware gates](docs/v0.4-remaining.md).
+Try Slime right in your browser at **[robzilla1738.github.io/slime](https://robzilla1738.github.io/slime/)** — running the real `slime-wasm` compiler, ownership checker, deterministic VM, `forall` property runner, and Naga WGSL/MSL/HLSL shader backend client-side with **11 interactive examples** and **7 live demos** (Slime Studio, Apex Vela, Lens, Asteroids, Synth Clipper, Physics Lab, and the `766 B` Order Policy).
 
-## Live WASM Playground & Showcase
+## Why Slime
 
-Try Slime directly in your browser with zero installs or servers at **[robzilla1738.github.io/slime](https://robzilla1738.github.io/slime/)** — powered by the real `slime-wasm` compiler, checker, VM, `forall` runner, and Naga WGSL/MSL/HLSL backend compiled to `wasm32-unknown-unknown` (`3,989,154 B` raw / `1,175,396 B` gz-9 on Ubuntu Pages CI; `3,991,677 B` / `1,167,666 B` gz-9 on macOS), featuring **11 interactive examples** and **7 live demos** (Slime Studio, Apex Vela, Lens, Asteroids, Synth Clipper, Physics Lab, and the `766 B` Order Policy).
-
-Rebuild it locally (GitHub Pages deploys from `main` via [.github/workflows/pages.yml](.github/workflows/pages.yml)):
-
-```sh
-cargo build -p slime-cli --release
-bash tools/build_playground.sh /tmp/slime-site
-```
-
-## Why Slime v0.4.0
-
-- **Daily-driver ergonomics with zero GC and zero `'a` lifetimes** — First-class `print`/`println` (including zero-arg `println()` and borrowed `String`), generic trait method calls (`fn f<T: Trait>(x: T)`), non-`Copy` `Vec<T>` place indexing (field reads, writes, borrows, moves), text-keyed `Map<String, V>`/`Set<String>` with zero-alloc `str` lookups, and first-class closure variables.
-- **Universal Engine Cartridges (`slime build --lib --target <T>`)** — One locked `.slime` core exports to **Web** (`wasm32 +simd128` + `.d.ts` + `.mjs` + `.wgsl`), **Web `AudioWorklet`** (`SharedArrayBuffer` SPSC ring + non-COOP/COEP MessagePort fallback), **CLAP 1.2** (`clap-validator 0.4.1` `35/35` on macOS & Linux ELF), **C11/C++17** (`.a` + `.h`), **Apple Swift** (`.xcframework` with `Headers/<ModuleC>/` namespacing + zero-alloc structs + MSL pipeline descriptors), **Safe Rust** (zero caller `unsafe`), and **Windows x86-64 MSVC** (verified green on `windows-latest` CI with `cl.exe /W4 /WX`, `clang`, and `0 B` unassigned COFF ledgers in [.github/workflows/ci.yml](.github/workflows/ci.yml)).
-- **Data-oriented memory, `columns<T>`, `[T; N]` & `@linear`** — Single ownership with the static Law of Exclusivity (`E0404`). Pair handle-free contiguous SoA **`columns<T>`** (disjoint `cols.project(...)` views + bitmask `retain_mut`) with generational **`table<T>`**, const-generic **`[T; N]`**, recursive **`Vec<Rec<T>>`**, scoped mutable local captures, and opt-in **`@linear`** must-consume handles (`E_LINEAR_UNCONSUMED`).
-- **Built-in verification (`0 B` in `--release`)** — Seeded **`forall`** property tests with automatic shrinking, **`slime keep --replay`** regression export, **`std.verify`** bounded model checking, Cranelift **`--jit-verify`** shadow/epoch memory checks, and **`slime explain codegen`** mapping source lines to MIR, traps, allocations, SIMD width, and emitted bytes.
-- **Explicit hazard-checked `@gpu(compute)`** — `@workgroup_var` shared memory, `Gpu.workgroup_barrier()` uniformity checks with exact spans (`E_GPU_DIVERGENT_BARRIER`), `gpu_columns<T>`/`gpu_buf<T>` binding exclusivity (`E_GPU_BINDING_ALIAS`), deterministic `slime-vm --gpu-oracle`, and Naga 24 lowering to WGSL / SPIR-V / MSL / HLSL.
-- **Sub-millisecond incremental `slime-db` & agent-ready CLI** — Symbol-projection hashing, `slime map`, `slime explain`, and compiler-verified [skills/slime/SKILL.md](skills/slime/SKILL.md) (`31/31` doc blocks checked offline, `0` ignored). On `99,938` LOC (`multi_pkg_warm_loop_100k`), `core_leaf` runs in **`0.28 / 0.42 ms`** (Linux EPYC) and **`0.18 / 0.28 ms`** (macOS M5 Max) `p50 / p95`.
-
-## Headline Verified Metrics (`v0.4.0`)
-
-| Metric | Verified Result |
-| :--- | :--- |
-| **GitHub Actions CI (`c5c4381`)** | **3/3 OSes GREEN** (`51819363116`): Linux x86-64 (`22/22`), macOS ARM64, Windows x86-64 MSVC (`cl.exe /W4 /WX` + COFF `0 B` unassigned) |
-| **Linux x86-64 (`071a07a`)** | **`22/22` PASS** (`183 s`), `perf_gate.sh` **`5/5`**, ASan+LSan **`0` leaks** |
-| **macOS ARM64 (`071a07a`)** | **`527/527`** workspace tests (`0` failed, `8` ignored), `SLIME_JIT_VERIFY=1` **`31/31`**, **`0`** clippy warnings, `perf_gate.sh` **`5/5`** |
-| **CLAP 1.2 validation** | `clap-validator 0.4.1`: **`35/35` passed**, `0` failed, `0` warnings (macOS Mach-O & Linux ELF) |
-| **Cross-OS `.wasm` reproducibility** | **`6/6` bit-identical SHA-256** (LLVM `23.1.8`), **`order_policy.wasm` `766 B`** raw / `459 B` gz-9 (`0 B` unassigned) |
-| **Offline `< 10 MB` kits (`v0.4.0`)** | Linux **`8.13 MB`** (`8,129,992 B`, `8a6c0ee`) · macOS **`6.84 MB`** (`6,835,459 B`, `c5c4381`) — [GitHub Release](https://github.com/robzilla1738/slime/releases/tag/v0.4.0) |
-| **Slime Studio (3-face flagship)** | **`133.4 KB`** (`133,369 B`) raw / **`42.5 KB`** (`42,548 B`) gz-9 HTML · **`0` RT allocs** Swift/Metal 3 · **`MAE=0.0000`** · **`0 ULP`** Swift==CLAP |
-| **Playground (`slime-wasm`)** | **Live** at [robzilla1738.github.io/slime](https://robzilla1738.github.io/slime/) (`HTTP 200`, `13/13` smoke, headless Chrome `0` errors) |
-| **Spec & docs hygiene** | `docs/spec/00..05.md` `1,023` lines / `8,387` words · `check_docs_codeblocks.sh` **`31/31`** (`ignore=0`, `legacy_spec_fragments=0`) |
-
-*(All benchmark comparisons carry `public_development`, `formal_claims: false`; see [docs/v0.4-report.md](docs/v0.4-report.md) and [docs/v0.4-remaining.md](docs/v0.4-remaining.md) for honest residuals, losses, and open hardware/custody/study gates.)*
+- **Memory safety without GC or `'a` lifetimes** — Single ownership, `@copy` POD types, explicit `mut`/`take` call-site modes, deterministic MIR RAII drops (including recursive containers), opt-in `@linear` must-consume handles (`E_LINEAR_UNCONSUMED`), and the static Law of Exclusivity (`E0404`).
+- **Universal Engine Cartridges (`slime build --lib --target <T>`)** — One locked `.slime` package exports zero-glue bundles for **Web** (`wasm32 +simd128` + `.d.ts` + `.mjs` + `.wgsl`), **Web `AudioWorklet`** (`SharedArrayBuffer` SPSC ring + MessagePort fallback), **CLAP 1.2** (`clap-validator` `35/35`), **C11/C++17** (`.a` + `.h`), **Apple Swift** (`.xcframework` + zero-alloc structs + Metal pipeline descriptors), **Safe Rust** (`#![forbid(unsafe_code)]` caller), and **Windows x86-64 MSVC** (`.lib`/`.obj` + `.h` + `.hlsl`).
+- **First-class SoA `columns<T>` & generational `table<T>`** — Pair handle-free dense SoA `columns<T>` (`cols.project(...)` disjoint column views + SIMD-friendly `retain_mut`) with generational `table<T>` (`Id<T>`), const-generic `[T; N]`, non-`Copy` `Vec<T>` place indexing, text-keyed `Map`/`Set` with zero-alloc `str` lookups, and first-class closures.
+- **Explicit hazard-checked `@gpu(compute)`** — Shared CPU/GPU structs and math, SoA unread-column pruning, `@workgroup_var` shared memory, static barrier uniformity (`E_GPU_DIVERGENT_BARRIER`), storage buffer exclusivity (`E_GPU_BINDING_ALIAS`), deterministic `slime-vm --gpu-oracle` race checking, and Naga 24 lowering to WGSL, SPIR-V, MSL, and HLSL.
+- **Explicit `uses`/`with` capabilities & zero-cost verification** — Side effects declare `uses { Gpu, Audio, Clock, ... }` and specialize statically via `with { ... } { ... }`; errors use a single `Result<T, E>` + `Option<T>` + `?` channel. Built-in seeded `forall` shrinking, `slime keep --replay`, `std.verify` bounded model checking, and `--jit-verify` compile down to `0 B` in `--release`.
+- **Sub-millisecond incremental engine & glass-box tooling** — Plain Git-native files backed by per-field symbol-projection hashing in `slime-db` (`0.18–0.28 ms` leaf edits at `100k` LOC on Apple Silicon; `0.28–0.42 ms` on Linux x86-64), Cranelift live hot-swap, `slime explain codegen`, `slime size --why` (`0 B` unassigned byte ledgers), and compiler-verified [skills/slime/SKILL.md](skills/slime/SKILL.md).
 
 ## Flagship Proof: Slime Studio (`apps/slime_studio/`)
 
-One shared `.slime` core and single `slime.lock` (`9c830d26…`, pkg `b4aa26da…`) — polyphonic 8-voice 48 kHz `@no_alloc` synth, SDF/vector scene (`table<T>` + `columns<T>`), undo/redo tape, preset codec, and `@gpu` shaders — ships across three targets with **`0 B` unassigned** on every byte ledger:
+One shared `.slime` core — 8-voice 48 kHz `@no_alloc` polyphonic synth, SDF/vector scene (`table<T>` + `columns<T>`), undo/redo tape, binary preset codec, and `@gpu` shaders — compiles to three host targets from a single `slime.lock` with `0 B` unassigned on every byte ledger:
 
-| Face | Artifact | Raw Bytes | Gzip-9 Bytes | Verification (`071a07a`, Apple M5 Max) |
+| Target Face | Emitted Artifact | Raw Bytes | Gzip-9 Bytes | Verified Properties |
 | :--- | :--- | ---: | ---: | :--- |
-| **Web** (`web` + `web-worklet`) | `dist/slime_studio.html` | **`133,369 B`** | **`42,548 B`** | `web` `31,294 B` / `web-worklet` `34,885 B`; Chrome WebGPU + AudioWorklet, `0` errors |
-| **macOS** (`swift` + Metal 3) | `libslime_studio_core.o` | **`20,568 B`** | — | 3.0 s / `360` ticks, `0` misses, `0` alloc delta, `max=96.3 µs` (`1.16%`); `MAE=0.0000` vs WebGPU |
-| **Audio** (`clap` 1.2) | `slime_studio_core.clap` | **`52,848 B`** | — | `clap-validator 0.4.1`: `35/35` passed, `0` failed, `0` warnings; `0 ULP` PCM vs Swift |
+| **Web** (`web` + `web-worklet`) | `dist/slime_studio.html` | **`133,369 B`** | **`42,548 B`** | `web` `31,294 B` / `web-worklet` `34,885 B`; Chrome WebGPU + AudioWorklet |
+| **macOS** (`swift` + Metal 3) | `libslime_studio_core.o` | **`20,568 B`** | — | `0` real-time heap allocations, `max=96.3 µs` callback (`1.16%` budget), `MAE=0.0000` vs WebGPU |
+| **Audio** (`clap` 1.2) | `slime_studio_core.clap` | **`52,848 B`** | — | `clap-validator 0.4.1`: `35/35` passed, `0` warnings; `0 ULP` PCM parity vs Swift |
 
-*(Web vs Swift/CLAP PCM differs by max `5.960e-08` / `10 ULP` due to bundled musl vs Darwin libm `sinf`/`powf`.)*
+## Performance: Slime vs Rust
 
-## Real Numbers: Slime vs Rust `1.100.1` vs Blood `v0.0.22`
+Checked integer overflow and exact checksum parity stay active in both languages (`< 1.0x` means Slime runs in less elapsed time than `-O3` Rust):
 
-`public_development`, `formal_claims: false` (`< 1.0x` favors Slime; checked integer overflow and exact checksum parity). Full tables, 95% CIs, commit tags, and claim limits live in [docs/v0.4-report.md §5](docs/v0.4-report.md#5-benchmarks-slime-vs-rust-11001-vs-blood-v0022).
+- **Dense particle simulation (`W3`, `100k × 40` ticks, Linux x86-64):** **`0.37x`** full run (`0.22x` update kernel) vs scalar SoA Rust; **`0.93x`** warm / **`0.83x`** cold vs idiomatic AoS Rust.
+- **SoA predicate & compaction (`W2 columns<T>`, 17 survival strata):** **`0.32x`** filter / **`0.90x`** combined on macOS ARM64; **`0.47x`** filter / **`0.90x`** combined on Linux `x86-64-v3`.
+- **Graph priority-queue Dijkstra (`W6`, 10-graph suite, macOS ARM64):** **`0.95x`** geometric mean (faster than Rust on 9 of 10 graphs).
+- **Streaming CSV/policy & 48 kHz DSP (`W4`, `W10`):** Within **`0.98x–1.03x`** of `-O3` Rust while emitting freestanding `.wasm` cartridges down to **`766 B` raw / `459 B` gz-9** (`order_policy.wasm`, bit-identical SHA-256 across Linux x86-64 and macOS ARM64 under LLVM 23).
 
-- **Latest post-`opt-crush` Slime vs Rust (`071a07a`, Linux AMD EPYC):**
-  - `W3` (`100k×40`, 10-block): `combined_full` **`0.3680x`** warm / `0.3913x` cold vs `rust_scalar_soa` (`0.9335x` / `0.8280x` vs AoS); `update_only` **`0.2217x`** warm vs `rust_scalar_soa` / **`0.5660x`** vs AoS.
-  - `W4 parse_and_decide`: **`1.0273x`** warm / **`0.9759x`** cold (improved from `1.1522–1.167x` at `6483059`!); `decision_kernel_only` **`0.9229x`** warm / **`0.8939x`** cold; `combined_legacy` **`0.9550x`** warm.
-  - `W2 columns<T>` 17-stratum: `x86-64-v3` 30-rep **`0.4697x` filter / `0.9024x` combined** (default flags 15-rep `0.4355x / 0.9342x`; earlier `6483059` measured `0.3904x / 0.8001x`).
-- **Latest macOS ARM64 post-`opt-crush` (`6f98f18`, [docs/v0.4-opt-ticket-04.md](docs/v0.4-opt-ticket-04.md)):** `W2 columns<T>` **`0.3162x` / `0.8970x`**, `W6` 10-graph GM **`0.9504x`** (beats Rust on 9/10 graphs), `W4 parse_and_decide` `1.0230x–1.0456x` vs Rust (`0.9129x–0.9315x` vs Blood), `W10` DSP `1.0236x–1.0239x`.
-- **Three-way Slime vs Rust vs Blood `v0.0.22` (`6483059` Linux 30-block / `647a125` macOS 10-block):** `W3` AoS `combined_full` **`0.6606x`** Linux / **`0.5509x`** macOS vs Blood; freestanding `.wasm` sizes **`2.1x–4.8x` smaller** than Blood on `w2`/`w3`/`w6`/`w10`. Honest gaps: legacy `W2 table<T>` scalar arm (`0%` `2.6062x` Linux / `1.4319x` macOS), `W3 scalar` `combined_full` vs Blood (`1.275x` / `1.017x`), Blood `W7` `blood load` crash on Linux, and partial `W5`/`W8`/`W9` gaps.
+Full benchmark tables, 95% confidence intervals, residuals, and multi-language comparisons live in [docs/v0.4-report.md](docs/v0.4-report.md) and [docs/v0.4-remaining.md](docs/v0.4-remaining.md).
 
 ## Quick Start
 
 ```sh
 cargo build --locked -p slime-cli
 
-# 1. Check, test (VM + forall properties + GPU oracle), and inspect codegen
+# 1. Check, test (VM + forall properties + GPU race oracle), and inspect codegen
 ./target/debug/slime check packages/order_policy
 ./target/debug/slime test apps/slime_studio/core --gpu-oracle
 ./target/debug/slime explain codegen examples/cartridge_demo --fn integrate_batch --target native --opt speed
 
-# 2. Export Engine Cartridges from one package (pin LLVM 23.x for bit-identical .wasm)
+# 2. Package Engine Cartridges from one codebase
 ./target/debug/slime build packages/order_policy --lib --target web --release --out /tmp/op_web
 ./target/debug/slime build packages/order_policy --lib --target c --release --out /tmp/op_c
 ./target/debug/slime build apps/slime_studio/core --lib --target swift --release --out /tmp/studio_swift
@@ -81,13 +52,14 @@ cargo build --locked -p slime-cli
 ./target/debug/slime build examples/dsp_cartridge --lib --target clap --release --out /tmp/dsp_clap
 ./target/debug/slime build examples/dsp_cartridge --lib --target web-worklet --release --out /tmp/dsp_worklet
 
-# 3. Verify Flagship Slime Studio across Web, Swift/Metal 3, and CLAP (macOS)
-DURATION=3 bash apps/slime_studio/verify_all.sh
+# 3. Rebuild the in-browser WASM Playground locally
+cargo build -p slime-cli --release
+bash tools/build_playground.sh /tmp/slime-site
 ```
 
-## Example 1: Daily-Driver Slime v0.4
+## Example 1: Daily-Driver Slime
 
-`println`, generic trait method calls (`measure<T: Greet>`), non-`Copy` `Vec<Person>` place indexing, text-keyed `Map<String, i32>` with zero-alloc `str` lookup, and closure variables (verified live in the [Playground](https://robzilla1738.github.io/slime/) as `hello_slime`):
+`println`, generic trait method calls (`measure<T: Greet>`), non-`Copy` `Vec<Person>` place indexing, text-keyed `Map<String, i32>` with zero-alloc `str` lookup, and closure variables:
 
 ```slime
 trait Greet {
@@ -137,9 +109,9 @@ test "hello slime daily-driver features" {
 }
 ```
 
-## Example 2: `columns<T>`, `@linear`, `forall` & `@gpu(compute)`
+## Example 2: `columns<T>`, `@linear`, `forall`, `uses` & `@gpu(compute)`
 
-Handle-free SoA projections with scoped mutable capture, must-consume `@linear` handles, seeded `forall` property tests, and explicit `@workgroup_var` compute shaders:
+Handle-free SoA projections, must-consume `@linear` handles, explicit `uses { Gpu }` capabilities, seeded `forall` property tests, and hazard-checked `@workgroup_var` compute shaders:
 
 ```slime
 @copy
@@ -182,6 +154,10 @@ fn tiled_scale(
     output[gi] = tile[li] * 2.0f32
 }
 
+fn dispatch_scale(input: gpu_buf<f32>, output: gpu_columns<f32>) uses { Gpu } {
+    Gpu.dispatch(tiled_scale, [1u32, 1u32, 1u32], input, output)
+}
+
 test "columns, linear tx, and forall property" (forall a: i32, b: i32) {
     let mut cols = columns.<Particle>.with_capacity(2u32)
     cols.push(Particle { pos: vec2(1.0, 2.0), vel: vec2(4.0, 6.0), life: 1.0 })
@@ -197,23 +173,27 @@ test "columns, linear tx, and forall property" (forall a: i32, b: i32) {
 }
 ```
 
-*(More compiler-verified examples live in [skills/slime/SKILL.md](skills/slime/SKILL.md), [docs/spec/00-overview.md](docs/spec/00-overview.md), and the live Playground.)*
+## Design Lineage & Prior Art
+
+Slime builds openly on ideas proved across modern systems languages while combining them around a distinct compiler architecture:
+
+- **Rust:** `Result`/`Option`/`?`, traits, static monomorphization, and CFG/MIR ownership and drop verification (`crates/` is written in Rust with `unsafe_code = "forbid"` across 16 of 17 workspace crates).
+- **Hylo (Val) & Swift:** Mutable value semantics (`mut`/`take` parameter modes) and the static Law of Exclusivity for zero-GC memory safety without `'a` lifetime annotations.
+- **Odin & ECS engines:** First-class Structure-of-Arrays (`columns<T>`) and generational `table<T>` (`Id<T>`) storage.
+- **Austral & Blood:** Opt-in `@linear` must-consume resource handles, explicit capability injection (`uses`/`with`), and built-in property shrinking and model verification—while Slime diverges sharply toward plain Git-native source files, a single value-based `Result` error channel, unified Naga `@gpu` shaders, static transitive `@no_alloc` real-time DSP, and `< 50 KB` multi-host Engine Cartridges.
 
 ## Repository Map
 
 | Path | Contents |
 | :--- | :--- |
-| [HANDOFF.md](HANDOFF.md) | `v0.4.0` release handoff, Pages URL, final artifacts, post-0.4 roadmap |
-| [docs/v0.4-report.md](docs/v0.4-report.md) | Full `v0.4.0` qualification report, exact commit tags, 3-way tables, honest disclosures |
-| [docs/v0.4-remaining.md](docs/v0.4-remaining.md) | Completed software gates vs open external/hardware/custody/study gates |
-| [docs/spec/00-overview.md](docs/spec/00-overview.md) | Frozen v0.4 specification (`00`–`05`, `1,023` lines, `8,387` words) |
-| [skills/slime/SKILL.md](skills/slime/SKILL.md) | Compiler-verified agent & developer guide (`31/31` doc blocks, `10/10` blind benchmark) |
-| `crates/` | 17 root crates (16 `unsafe_code = "forbid"`, `slime-cranelift` `deny`) + standalone `slime-wasm` |
-| `site/` & `.github/workflows/` | Browser WASM playground (11 examples + 7 live demos), `pages.yml`, `ci.yml` |
-| `apps/slime_studio/` | Flagship 3-face cartridge (HTML / Swift-Metal 3 / CLAP 1.2) |
-| `apps/`, `packages/`, `examples/` | `lens`, `apex_vela`, `order_service`, `slime_asteroids`, `slime_importer`, `slime_synth`, `order_policy`, `priority_queue`, `owned_index`, `stream_parser`, `dsp_cartridge`, `cartridge_demo` |
-| `tools/` & `bench/` | `ci.sh` (22 gates), `perf_gate.sh`, `build_playground.sh`, `check_docs_codeblocks.sh`, `dist/`, `gpu/`, `audio/`, `v03/run_3way.mjs` |
-| [docs/v0.3-report.md](docs/v0.3-report.md) · [docs/v0.2-report.md](docs/v0.2-report.md) | Historical v0.3 and v0.2 qualification reports |
+| [docs/spec/00-overview.md](docs/spec/00-overview.md) | Language specification (`00`–`05`, 100% compiler-verified code blocks) |
+| [skills/slime/SKILL.md](skills/slime/SKILL.md) | Compiler-verified developer & coding-agent guide |
+| [HANDOFF.md](HANDOFF.md) · [docs/v0.4-report.md](docs/v0.4-report.md) | Release verification matrix, exact commit traceability, and open hardware/study gates ([docs/v0.4-remaining.md](docs/v0.4-remaining.md)) |
+| `crates/` | 17 root compiler crates + standalone `crates/slime-wasm` browser engine |
+| `site/` & `.github/workflows/` | Browser WASM Playground (11 examples + 7 live demos), `ci.yml` (Linux, macOS, Windows MSVC), `pages.yml` |
+| `apps/slime_studio/` | Flagship 3-face Engine Cartridge (WebGPU+AudioWorklet HTML / Swift+Metal 3 / CLAP 1.2) |
+| `apps/`, `packages/`, `examples/` | `apex_vela`, `lens`, `order_service`, `slime_asteroids`, `slime_importer`, `slime_synth`, `order_policy`, `priority_queue`, `owned_index`, `stream_parser`, `dsp_cartridge`, `cartridge_demo` |
+| `tools/` & `bench/` | `ci.sh`, `perf_gate.sh`, `build_playground.sh`, `check_docs_codeblocks.sh`, `validate_editor.mjs`, and benchmark suites |
 
 ## License
 

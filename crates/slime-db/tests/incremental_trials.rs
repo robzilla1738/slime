@@ -79,7 +79,7 @@ impl Buffer {
         };
         let bound = if self.bounded { ": Ord" } else { "" };
         let ret = if self.explicit_return { "return " } else { "" };
-        let effect = if self.effect { " needs { Gpu }" } else { "" };
+        let effect = if self.effect { " uses { Gpu }" } else { "" };
         let (param, arg, extra) = if self.two_args {
             (", fee: i32", ", 1", " + fee")
         } else {

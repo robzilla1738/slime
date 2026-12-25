@@ -6,7 +6,7 @@
  *   3. Compiles EVERY regex in `slime.tmLanguage.json` (`match`, `begin`, `end`, `while`,
  *      plus `language-configuration.json` patterns) with `new RegExp(...)`.
  *   4. Extracts the exact 34 reserved keywords from `docs/spec/01-grammar-and-types.md`
- *      and verifies 100% coverage (and zero banned keywords like `fails`/`null`/`as`)
+ *      and verifies 100% coverage (and zero banned keywords like `null`/`unsafe`/`as`)
  *      in `slime.tmLanguage.json`.
  *   5. Spot-checks regex matches for attributes (`@!`, `@gpu`), raw strings (`r#"..."#`),
  *      numeric suffixes (`10u32`, `1.5f32`), `.Variant` shorthand, and nested block comments.
@@ -105,7 +105,7 @@ function main() {
       `keyword "${kw}" is not matched by slime.tmLanguage.json`
     );
   }
-  for (const banned of ["fails", "null", "nil", "unsafe", "try", "catch", "throw", "class", "extends", "as"]) {
+  for (const banned of ["null", "nil", "unsafe", "try", "catch", "throw", "class", "extends", "as", "needs", "provide"]) {
     assert.ok(
       !kwPatterns.some((re) => re.test(banned)),
       `banned keyword "${banned}" must not match keyword rules`

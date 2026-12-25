@@ -13,14 +13,15 @@ Every `slime` code block below is compiled, executed, or checked for its exact d
 
 - **No `::` separator:** use `.` for module paths, associated functions, and enum variants (`Option.None`, `columns.<Particle>.new()`). `::` fails with `E0008`.
 - **Optional semicolons** at newlines. Keep binary operators at the end of the previous line; method chains may start with `.`.
-- **34 keywords:** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut needs provide pub return self Self struct take test trait true type use where while`.
-- **No** `'a` lifetimes, `unsafe`, `null`, `nil`, `fails`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
+- **34 keywords:** `assert break capability const continue else enum extern false fn for if impl in let loop match mod mut pub return self Self struct take test trait true type use uses where while with`.
+- **No** `'a` lifetimes, `unsafe`, `null`, `nil`, `try`, `catch`, `throw`, `class`, `extends`, or `as`.
 - **Numeric defaults & casts:** unsuffixed ints default to `i32` (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`); unsuffixed floats default to `f32` (`f32`/`f64`). No implicit widening/narrowing — use `.to_i32()`, `.to_u32()`, `.to_f32()`, `u8.try_from(x)`. IEEE-754 bitcasts use `.to_bits()`, `f32.from_bits(u32)`, and `f64.from_bits(u64)`.
 - **Built-in console output:** `print(x)`, `println(x)`, and zero-arg `println()` support `str`, `String` (borrowed, non-consuming), `bool`, all signed/unsigned ints, `f32`, and `f64` (`E0302` otherwise; `E0309` on bad arity/labels). Rejected in `@no_alloc` (`E_ALLOC_IN_NO_ALLOC`) and `@gpu` (direct/transitive, including via methods, `E_GPU_EFFECT`). Zero runtime/import overhead when unused.
 - **Standalone stdlib imports:** `use std.<mod>.*` / `use std.<mod>.{...}` resolves embedded `std/` modules across CLI, package, and `slime-wasm` builds (embedded `test` blocks are stripped). Unresolved `use` declarations emit `E0211`.
 - **Checked arithmetic everywhere** (debug and release trap with `OVERFLOW = 1` / `DIV_ZERO = 2`). Use `.wrapping_add`, `.saturating_sub`, or `.checked_mul` explicitly.
 - **Explicit generic calls** use `.<T>`: `columns.<Particle>.with_capacity(16u32)`.
 - **Parameter passing modes:** `x: T` (read view), `mut x: T` (caller writes `f(mut x)` or `E0406`), `take x: T` (move ownership).
+- **Explicit capabilities:** declare required host effects with `uses { Gpu, Clock, ... }` after the return type and bind providers statically with `with { Gpu.Null } { ... }`.
 - **Single error channel:** `Result<T, E>` + `Option<T>` + `?` (`E0313` on mismatch). `match` must be exhaustive (`E0312`).
 - **`where` refinements:** put `where` before `= default` on struct fields (`life: f32 where self >= 0.0 = 1.0`). Non-bool predicate is `E0501`.
 
@@ -395,7 +396,7 @@ pub fn bad(mut cols: columns<Sample>) {
 
 ## 8. Unified CPU + GPU Shaders (`@gpu`, `@workgroup_var`, Exclusivity & Oracle)
 
-`@gpu(vertex|fragment|compute)` functions are pure, `@no_alloc`, non-recursive (`E_GPU_RECURSION`), with empty `needs { }` (`E_GPU_EFFECT`) and no `print`/`println` (direct or transitive, including via method calls, `E_GPU_EFFECT`). Naga lowers them to WGSL, SPIR-V, MSL, and HLSL.
+`@gpu(vertex|fragment|compute)` functions are pure, `@no_alloc`, non-recursive (`E_GPU_RECURSION`), with empty `uses { }` (`E_GPU_EFFECT`) and no `print`/`println` (direct or transitive, including via method calls, `E_GPU_EFFECT`). Naga lowers them to WGSL, SPIR-V, MSL, and HLSL.
 - Legal types: `bool`, `i32`, `u32`, `f32`, `vec2/3/4*`, `mat2/3/4`, `[T; N]`, legal `@copy` structs, `@storage(read|read_write)` slices or `gpu_buf<T>`/`gpu_columns<T>`, and `@binding(group, slot)` textures/samplers.
 - `@uniform` uses `std140`; `@storage` uses `std430`. Inspect with `slime inspect layout <file> --type <T>` and `slime inspect draw <file>`.
 - **Workgroup memory & barriers:** declare `@workgroup_var var tile: [T; N]` and call `Gpu.workgroup_barrier()`. Barriers inside divergent control flow fail with `E_GPU_DIVERGENT_BARRIER`.
@@ -488,7 +489,7 @@ fn copy_buf(
     dst[i] = src[i]
 }
 
-fn bad_dispatch(buf: gpu_buf<f32>) needs { Gpu } {
+fn bad_dispatch(buf: gpu_buf<f32>) uses { Gpu } {
     Gpu.dispatch(copy_buf, [1u32, 1u32, 1u32], buf, buf)
 }
 ```

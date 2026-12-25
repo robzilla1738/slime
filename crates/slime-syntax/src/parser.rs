@@ -701,7 +701,7 @@ impl<'a> Parser<'a> {
             None
         };
 
-        let needs = if self.check(&TokenKind::Needs) {
+        let needs = if self.check(&TokenKind::Uses) {
             Some(self.parse_needs_clause())
         } else {
             None
@@ -724,8 +724,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_needs_clause(&mut self) -> NeedsClause {
-        let start = self.bump().span; // `needs`
-        let _ = self.expect(&TokenKind::LBrace, " after `needs`");
+        let start = self.bump().span; // `uses`
+        let _ = self.expect(&TokenKind::LBrace, " after `uses`");
         self.delim_depth += 1;
         let mut capabilities = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
@@ -737,14 +737,14 @@ impl<'a> Parser<'a> {
                 if self.pos == before {
                     let _ = self.bump();
                 } else {
-                    self.error_expected("`,` or `}` in `needs` clause");
+                    self.error_expected("`,` or `}` in `uses` clause");
                     break;
                 }
             }
         }
         self.delim_depth = self.delim_depth.saturating_sub(1);
         let end = self
-            .expect(&TokenKind::RBrace, " to close `needs` clause")
+            .expect(&TokenKind::RBrace, " to close `uses` clause")
             .map(|t| t.span)
             .unwrap_or_else(|| self.prev_span());
         NeedsClause {
@@ -1393,7 +1393,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        let needs = if self.check(&TokenKind::Needs) {
+        let needs = if self.check(&TokenKind::Uses) {
             Some(self.parse_needs_clause())
         } else {
             None
@@ -1653,7 +1653,7 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                let needs = if self.check(&TokenKind::Needs) {
+                let needs = if self.check(&TokenKind::Uses) {
                     Some(self.parse_needs_clause())
                 } else {
                     None
@@ -2402,7 +2402,7 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for_expr(),
             TokenKind::While => self.parse_while_expr(),
             TokenKind::Loop => self.parse_loop_expr(),
-            TokenKind::Provide => self.parse_provide_expr(),
+            TokenKind::With => self.parse_provide_expr(),
             TokenKind::Return => self.parse_return_expr(),
             TokenKind::Break => self.parse_break_expr(),
             TokenKind::Continue => {
@@ -2936,8 +2936,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_provide_expr(&mut self) -> Expr {
-        let start = self.bump().span; // `provide`
-        let _ = self.expect(&TokenKind::LBrace, " after `provide`");
+        let start = self.bump().span; // `with`
+        let _ = self.expect(&TokenKind::LBrace, " after `with`");
         self.delim_depth += 1;
         let mut providers = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
@@ -2948,12 +2948,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if !self.eat_field_sep() && !self.check(&TokenKind::RBrace) {
-                self.error_expected("`,` or `}` in `provide` block");
+                self.error_expected("`,` or `}` in `with` block");
                 break;
             }
         }
         self.delim_depth = self.delim_depth.saturating_sub(1);
-        let _ = self.expect(&TokenKind::RBrace, " to close `provide` bindings");
+        let _ = self.expect(&TokenKind::RBrace, " to close `with` bindings");
         let body = self.parse_block();
         let span = start.merge(body.span);
         Expr {
@@ -3472,7 +3472,7 @@ impl<'a> Parser<'a> {
                             | TokenKind::For
                             | TokenKind::While
                             | TokenKind::Loop
-                            | TokenKind::Provide
+                            | TokenKind::With
                     ))
             {
                 return;

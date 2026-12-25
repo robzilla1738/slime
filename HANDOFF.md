@@ -7,7 +7,7 @@ Slime `v0.4.0` is **merged to `main`, live on GitHub Pages at [robzilla1738.gith
 - **[README.md](README.md)** — `v0.4.0` overview, live Playground URL, daily-driver + systems quickstart, headline metrics.
 - **[v0.4.0 release report](docs/v0.4-report.md)** — Complete evidence index (Tickets 01–14, 4 daily-driver fixes, WASM Playground), commit traceability, `22/22` Linux CI, `527/527` macOS tests, `6/6` cross-OS bit-identical `.wasm` SHA-256 table, post-`opt-crush` + 3-way benchmarks, W5, `slime-db` 100k, separated GPU/Audio matrix, Slime Studio, honest claim boundaries (`public_development`, `formal_claims: false`).
 - **[Remaining external gates](docs/v0.4-remaining.md)** — Completed software gates vs disclosed residuals, unavailable hardware, custody, and human-study gates.
-- **[Frozen v0.4 spec](docs/spec/00-overview.md)** (`1,023` lines, `8,387` words) · **[Agent skill](skills/slime/SKILL.md)** (`31/31` verified blocks) · **[Ticket 04 opt report](docs/v0.4-opt-ticket-04.md)** · **[Blood v0.0.22 status](docs/v0.4-blood-status.md)**.
+- **[Frozen v0.4 spec](docs/spec/00-overview.md)** (`1,034` lines, `8,531` words; `uses`/`with` capability keywords + Prior Art & Design Lineage) · **[Agent skill](skills/slime/SKILL.md)** (`31/31` verified blocks) · **[Ticket 04 opt report](docs/v0.4-opt-ticket-04.md)** · **[Blood v0.0.22 status](docs/v0.4-blood-status.md)**.
 - **Historical references:** [v0.3 report](docs/v0.3-report.md), [v0.3 remaining](docs/v0.3-remaining.md), [v0.3 compat](docs/v0.3-compat.md), [v0.3 platforms](docs/v0.3-platforms.md).
 
 ## Start from GitHub
@@ -35,7 +35,7 @@ cargo build --locked -p slime-cli
 | **WASM Playground (`site/`)** | `c5c4381` | **Live** at [robzilla1738.github.io/slime](https://robzilla1738.github.io/slime/) (`HTTP 200`, `11` interactive examples + `7` live demos, `13/13` smoke, headless Chrome `0` errors) |
 | **W5 `order_service` (Node 24)** | `071a07a` | **`39/39` PASS**; 3-min endurance `writerHeapKiB` flat (`+33.09 KiB/min` OLS vs `+821.05` RC, `0` errors, `mainWasm=0.00 MiB`) |
 | **`slime-db` 100k incremental** | `071a07a` | Multi-pkg `core_leaf` **`0.28 / 0.42 ms`** Linux, **`0.18 / 0.28 ms`** macOS; single-file `100k` leaf `2.79 / 3.50 ms` Linux, `1.08 / 1.47 ms` macOS |
-| **Docs & spec hygiene** | `071a07a` | `docs/spec/00..05.md` `1,023` lines / `8,387` words; `check_docs_codeblocks.sh` **`31/31`** (`ignore=0`, `legacy_spec_fragments=0`) |
+| **Docs & spec hygiene** | `HEAD` | `docs/spec/00..05.md` `1,034` lines / `8,531` words; `check_docs_codeblocks.sh` **`31/31`** (`ignore=0`, `legacy_spec_fragments=0`) |
 
 ## Post-`v0.4.0` roadmap
 

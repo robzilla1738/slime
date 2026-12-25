@@ -1,6 +1,6 @@
-//! Static semantic checker for Slime v0.1.
+//! Static semantic checker for Slime.
 //!
-//! Performs bidirectional type inference, exhaustiveness checking, capability (`needs`/`provide`)
+//! Performs bidirectional type inference, exhaustiveness checking, capability (`uses`/`with`)
 //! checking, `@copy`/`@world` closure validation, `where` refinement predicate and literal bounds
 //! verification, move tracking, and Law of Exclusivity enforcement (including the teaching
 //! diagnostic for structural mutation during mutable `table<T>` iteration).

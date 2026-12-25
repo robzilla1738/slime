@@ -53,7 +53,7 @@ pub fn twice(x: i32) -> i32 { x + x }
 pub struct Row { pub x: i64 }
 @copy
 pub enum NewError { Invalid }
-pub fn value(row: Row) -> Result<i64, NewError> needs { Clock } { Ok(row.x) }
+pub fn value(row: Row) -> Result<i64, NewError> uses { Clock } { Ok(row.x) }
 pub fn twice(x: i32, y: i32) -> i32 { x + y }
 "#,
     );
@@ -187,7 +187,7 @@ fn adding_a_function_and_relaxing_effects_preserves_existing_callers() {
         "math",
         "1.0.0",
         "",
-        "pub fn val() -> i32 needs { Clock } { 1 }",
+        "pub fn val() -> i32 uses { Clock } { 1 }",
     );
     let new = package(
         "effects",
@@ -195,7 +195,7 @@ fn adding_a_function_and_relaxing_effects_preserves_existing_callers() {
         "math",
         "1.1.0",
         "",
-        "@no_alloc\npub fn val() -> i32 { 1 }\npub fn extra() -> i32 needs { Clock } { 2 }",
+        "@no_alloc\npub fn val() -> i32 { 1 }\npub fn extra() -> i32 uses { Clock } { 2 }",
     );
     let upgrade = compare_upgrade(&old, &new, &[]).expect("upgrade");
     assert!(!upgrade.changes.is_empty());

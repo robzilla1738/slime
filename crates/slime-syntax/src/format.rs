@@ -315,7 +315,7 @@ impl Formatter {
     }
 
     fn fmt_needs(&mut self, needs: &NeedsClause) {
-        self.out.push_str("needs { ");
+        self.out.push_str("uses { ");
         for (i, cap) in needs.capabilities.iter().enumerate() {
             if i > 0 {
                 self.out.push_str(", ");
@@ -1062,7 +1062,7 @@ impl Formatter {
                 self.fmt_expr(body, ExprCtx::Normal);
             }
             ExprKind::Provide { providers, body } => {
-                self.out.push_str("provide { ");
+                self.out.push_str("with { ");
                 for (i, p) in providers.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");

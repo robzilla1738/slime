@@ -20,8 +20,8 @@ Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`) and property/mode
    - Shared `@copy` structs, `@no_alloc` math helpers, `columns<T>`/`table<T>` column pruning, `@workgroup_var` shared memory, `Gpu.workgroup_barrier()` uniformity checking (`E_GPU_DIVERGENT_BARRIER`), GPU storage binding exclusivity (`E_GPU_BINDING_ALIAS`), and a deterministic `slime-vm` `--gpu-oracle`.
 
 3. **Explicit Capabilities & Single Error Channel**
-   - External effects (`Gpu`, `Input`, `Audio`, `Clock`, `Window`, `Fs`, `Net`, `Random`) appear in `needs { ... }` and specialize statically via `provide { ... }`.
-   - Error handling uses one channel: `Result<T, E>` (and `Option<T>`) with `?`. There is no `fails` keyword, `null`, or exceptions.
+   - External effects (`Gpu`, `Input`, `Audio`, `Clock`, `Window`, `Fs`, `Net`, `Random`) appear in `uses { ... }` and specialize statically via `with { ... }`.
+   - Error handling uses one value channel: `Result<T, E>` (and `Option<T>`) with `?`. There is no `null` and there are no exceptions.
 
 4. **Hard Performance, Safety, and Verification Contracts**
    - Checked integer arithmetic everywhere (debug and release), transitive `@no_alloc` checks, `where` refinements, `--target-cpu`, `--simd128`, enum SROA, and canonical loop check elision.
@@ -39,36 +39,47 @@ Opt-in deterministic replay (`@world`, `Tape<I>`, `Run<W, I>`) and property/mode
 
 ## 2. Differentiation Summary
 
-| Dimension | **Rust** | **Zig / Odin** | **Blood** | **Slime v0.4** |
+| Dimension | **Rust** | **Zig / Odin** | **C++ / Shader Glue** | **Slime v0.4** |
 | :--- | :--- | :--- | :--- | :--- |
-| **Memory safety** | Borrow checker + `'a` + `unsafe` | Manual alloc/free | Value semantics + inferred borrows | Zero-GC exclusivity + `columns<T>`/`table<T>` + opt-in `@linear` (no `'a`) |
-| **CPU + GPU** | External crates | Separate shaders | Separate shaders | Explicit `@gpu` via Naga IR, `@workgroup_var`, binding exclusivity & VM oracle |
-| **Error channel** | `Result<T, E>` + `?` | Error unions | Effects / handlers | Single channel: `Result<T, E>` + `Option<T>` + `?` |
-| **Verification** | External proptest/loom | External tools | Tests | Built-in `forall` shrinking, `keep --replay`, `std.verify`, `--jit-verify`, opt-in `@world` |
-| **Cartridge targets** | `wasm-bindgen` + `cbindgen` | Manual headers | Binaries / WASM | One CLI: Web, Worklet, CLAP, C, Swift `.xcframework`, Safe Rust, MSVC |
+| **Memory safety** | Borrow checker + `'a` + `unsafe` | Manual alloc/free | Manual / RAII + UB | Zero-GC exclusivity + `columns<T>`/`table<T>` + opt-in `@linear` (no `'a`) |
+| **CPU + GPU** | External crates + separate WGSL | Separate shaders | Separate HLSL/MSL/GLSL | Explicit `@gpu` via Naga IR, `@workgroup_var`, binding exclusivity & VM oracle |
+| **Effects & errors** | Ambient I/O + `Result<T, E>` | Ambient I/O + error unions | Ambient I/O + exceptions/codes | Explicit `uses`/`with` capabilities; single `Result<T, E>` + `Option<T>` + `?` channel |
+| **Verification** | External proptest/loom | External tools | External sanitizers/fuzzers | Built-in `forall` shrinking, `keep --replay`, `std.verify`, `--jit-verify`, opt-in `@world` |
+| **Cartridge targets** | `wasm-bindgen` + `cbindgen` + `uniffi` | Manual headers / glue | Manual per-OS/plugin SDKs | One CLI: Web, Worklet, CLAP, C, Swift `.xcframework`, Safe Rust, MSVC |
 
 ---
 
-## 3. Explicit Non-Goals (v0.4)
+## 3. Prior Art & Design Lineage
+
+Slime builds openly on proven ideas from systems languages and compiler research while combining them around a distinct thesis:
+
+- **Rust:** `Result`/`Option`/`?`, traits, monomorphization, and CFG/MIR ownership and drop verification.
+- **Hylo (Val) & Swift:** Mutable value semantics (`mut`/`take` parameter modes) and the static Law of Exclusivity for compile-time memory safety without `'a` lifetime annotations.
+- **Odin & ECS game engines:** Data-oriented Structure-of-Arrays (`columns<T>`) and generational `table<T>` (`Id<T>`) storage as first-class language primitives.
+- **Austral & Blood:** Opt-in `@linear` must-consume resource handles, explicit capability injection (`uses`/`with`), and built-in property shrinking and finite-state verification—while Slime diverges toward plain Git-native source files, a single value-based `Result` error channel, unified Naga `@gpu` shaders, static transitive `@no_alloc` DSP, and `< 50 KB` multi-host Engine Cartridges.
+
+---
+
+## 4. Explicit Non-Goals (v0.4)
 
 To hold this specification at or below **22 pages** and keep the compiler auditable:
 
 - **No custom optimizing backend:** Release native and `wasm32` target **LLVM**; dev/hot-swap targets **Cranelift** / `slime-vm`; GPU targets **Naga 24**.
-- **No GC, no `'a` lifetimes, no `unsafe` in `.slime` source, no `null`, no exceptions, no `fails` effect channel.**
+- **No GC, no `'a` lifetimes, no `unsafe` in `.slime` source, no `null`, and no exceptions.**
 - **No magic single-body CPU/GPU OpenCL illusion** — `@gpu(compute)` stays explicit while sharing structs, math, layouts, and the VM oracle.
 - **No dependent-type SMT prover, no user macros, no multi-OS GUI toolkit, no broad backend stdlib, and no self-hosting in v0.4.**
 
 ---
 
-## 4. Specification Index & Conventions
+## 5. Specification Index & Conventions
 
 | Chapter | Normative Contents |
 | :--- | :--- |
-| [00-overview.md](00-overview.md) | Positioning, pillars, differentiation, non-goals |
+| [00-overview.md](00-overview.md) | Positioning, pillars, differentiation, prior art, non-goals |
 | [01-grammar-and-types.md](01-grammar-and-types.md) | Lexing, EBNF grammar, const generics `[T; N]`, math types, overflow, `Result`/`Option`/`?` |
 | [02-memory-and-tables.md](02-memory-and-tables.md) | Ownership, exclusivity, `columns<T>`, `table<T>`, recursive drops, `mut` captures, `@linear`, `@no_alloc`, traps |
 | [03-gpu-and-shaders.md](03-gpu-and-shaders.md) | `@gpu`, `@workgroup_var`, barrier uniformity, `gpu_buf<T>`/`gpu_columns<T>` exclusivity, `std140`/`std430`, VM oracle |
-| [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `needs`/`provide`, `forall` shrinking, `std.verify`, opt-in `@world`/`Tape<I>`/`Run<W, I>`, multi-rate audio |
+| [04-capabilities-and-worlds.md](04-capabilities-and-worlds.md) | `uses`/`with`, `forall` shrinking, `std.verify`, opt-in `@world`/`Tape<I>`/`Run<W, I>`, multi-rate audio |
 | [05-interop-and-budgets.md](05-interop-and-budgets.md) | 7 cartridge targets, `--target-cpu`/`--simd128`, `@budget`, `slime size --why`, `slime dev`, v0.4 CLI surface |
 
 - **0-based tick indexing:** Tick `0` holds the initial world state; `inputs[t]` (`0 <= t < N`) transitions `state[t]` → `state[t + 1]`.

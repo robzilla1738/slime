@@ -143,10 +143,10 @@ pub enum TokenKind {
     Assert,
     /// `where`
     Where,
-    /// `needs`
-    Needs,
-    /// `provide`
-    Provide,
+    /// `uses`
+    Uses,
+    /// `with`
+    With,
     /// `self`
     SelfLower,
     /// `Self`
@@ -319,8 +319,6 @@ impl TokenKind {
             "match" => Self::Match,
             "mod" => Self::Mod,
             "mut" => Self::Mut,
-            "needs" => Self::Needs,
-            "provide" => Self::Provide,
             "pub" => Self::Pub,
             "return" => Self::Return,
             "self" => Self::SelfLower,
@@ -332,8 +330,10 @@ impl TokenKind {
             "true" => Self::True,
             "type" => Self::Type,
             "use" => Self::Use,
+            "uses" => Self::Uses,
             "where" => Self::Where,
             "while" => Self::While,
+            "with" => Self::With,
             _ => return None,
         })
     }
@@ -370,8 +370,8 @@ impl TokenKind {
             Self::Return => "`return`",
             Self::Assert => "`assert`",
             Self::Where => "`where`",
-            Self::Needs => "`needs`",
-            Self::Provide => "`provide`",
+            Self::Uses => "`uses`",
+            Self::With => "`with`",
             Self::SelfLower => "`self`",
             Self::SelfUpper => "`Self`",
             Self::True => "`true`",

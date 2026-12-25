@@ -453,7 +453,7 @@ fn type_label(ty: &slime_hir::HirType, display: &dyn Fn(&str) -> String) -> Stri
             let mut effects = needs.clone();
             effects.sort();
             format!(
-                "fn({}) -> {} needs {{{}}}",
+                "fn({}) -> {} uses {{{}}}",
                 args.join(", "),
                 format_hir_ty(ret),
                 effects.join(", ")

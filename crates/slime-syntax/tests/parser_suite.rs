@@ -83,15 +83,15 @@ fn vert(p: Particle, @uniform cam: Camera, @builtin(vertex_index) vi: u32) -> @l
 }
 
 @no_alloc
-fn filter_items(items: [i32], pred: fn(mut i32) -> bool) -> Result<Option<Vec<i32>>, String> needs { Clock } where items: Sized {
+fn filter_items(items: [i32], pred: fn(mut i32) -> bool) -> Result<Option<Vec<i32>>, String> uses { Clock } where items: Sized {
     let _dt = Clock.delta_secs()
     let raw = r#"hello "world"\n"#
     let _ = raw
     Ok(None)
 }
 
-test "capability provide and match" {
-    provide { Clock.Fixed(dt: 1.0 / 60.0), Input.Scripted([0 => .Space]), Gpu.Null } {
+test "capability with and match" {
+    with { Clock.Fixed(dt: 1.0 / 60.0), Input.Scripted([0 => .Space]), Gpu.Null } {
         let mut x = 0
         for i in 0..=10 {
             x += i
@@ -253,7 +253,7 @@ fn fuzz_corpus_never_panics_or_loops() {
         "impl for {}",
         "match { => => }",
         "for in { }",
-        "provide { } { }",
+        "with { } { }",
         "let = ;",
         "a + * / % -",
         "<<<< >>>>",
@@ -281,7 +281,7 @@ fn fuzz_corpus_never_panics_or_loops() {
     let hang_regressions = [
         "enum E {\n  Self\n}",
         "struct S {\n  Self\n}",
-        "fn f() { provide {\n  =>\n} {} }",
+        "fn f() { with {\n  =>\n} {} }",
         "fn f() { match x {\n  =>\n} }",
         "fn f() { let S {\n  Self\n} = x }",
         "fn f() { S {\n  Self\n} }",
@@ -311,7 +311,7 @@ fn token_soup_fuzz_2500_inputs_terminates_without_panicking() {
     const TOKENS: &[&str] = &[
         "fn", "struct", "enum", "trait", "impl", "capability", "mod", "use", "pub", "let", "mut",
         "take", "const", "type", "extern", "test", "if", "else", "match", "for", "in", "while",
-        "loop", "break", "continue", "return", "assert", "where", "needs", "provide", "self",
+        "loop", "break", "continue", "return", "assert", "where", "uses", "with", "self",
         "Self", "true", "false", "x", "Foo", "_", "(", ")", "{", "}", "[", "]", "<", ">", "<<",
         ">>", "<=", ">=", "==", "!=", "=", "+=", ".", "..", "..=", ",", ";", ":", "::", "->", "=>",
         "@", "@!", "?", "+", "-", "*", "/", "%", "!", "~", "&", "&&", "|", "||", "^", "0", "1.5f32",
@@ -341,9 +341,15 @@ fn token_soup_fuzz_2500_inputs_terminates_without_panicking() {
 
 #[test]
 fn reserved_words_are_located_at_the_binding() {
-    let repro = include_str!("../../../apps/apex_vela/notes/repros/reserved_needs.slime");
+    let legacy_repro = include_str!("../../../apps/apex_vela/notes/repros/reserved_needs.slime");
+    assert!(
+        !parse(FileId(0), legacy_repro).diagnostics.has_errors(),
+        "`needs` is now a valid identifier"
+    );
+    let uses_src = "pub fn stop(speed: f32) -> f32 {\n    let uses = speed * 0.5\n    uses\n}\n";
     for (source, word, offset) in [
-        (repro, "needs", repro.find("let needs").expect("repro binding") + 4),
+        (uses_src, "uses", uses_src.find("let uses").expect("uses binding") + 4),
+        ("fn f(with: i32) {}", "with", "fn f(".len()),
         ("fn f(mut where: i32) {}", "where", "fn f(mut ".len()),
     ] {
         let parsed = parse(FileId(0), source);
@@ -353,5 +359,5 @@ fn reserved_words_are_located_at_the_binding() {
         assert_eq!(&source[span.start as usize..span.end as usize], word);
         assert_eq!(span.start as usize, offset);
     }
-    assert_clean_roundtrip("fn draw() needs { Gpu } {}");
+    assert_clean_roundtrip("fn draw() uses { Gpu } {}");
 }

@@ -14,18 +14,18 @@ Source files are UTF-8 `.slime` modules.
 ### 1.2 Identifiers & Keywords
 Identifiers match ASCII `[A-Za-z_][A-Za-z0-9_]*` excluding reserved keywords. `_` is a wildcard pattern, not a readable binding.
 
-Unchanged since v0.2, Slime has **34 reserved keywords**:
+Slime has **34 reserved keywords**:
 
 ```text
 assert      break       capability  const       continue    else
 enum        extern      false       fn          for         if
 impl        in          let         loop        match       mod
-mut         needs       provide     pub         return      self
-Self        struct      take        test        trait       true
-type        use         where       while
+mut         pub         return      self        Self        struct
+take        test        trait       true        type        use
+uses        where       while       with
 ```
 
-There is no `fails`, `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in type constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`), console output functions (`print`, `println`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@no_alloc`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not keywords.
+There is no `null`, `nil`, `unsafe`, `try`, `catch`, `throw`, `class`, `extends`, or `as` keyword. Built-in type constructors (`table`, `columns`, `gpu_buf`, `gpu_columns`), console output functions (`print`, `println`), and `@`-attributes (`@world`, `@copy`, `@linear`, `@gpu`, `@no_alloc`, `@workgroup_var`, `@workgroup_size`, `@export`, `@budget`, `@step`, `@render`, `@params`) are not keywords.
 
 ### 1.3 Literals
 - **Integer (`INT_LIT`):** decimal, `0x` hex, `0o` octal, `0b` binary, with `_` separators and optional suffix (`i8 i16 i32 i64 isize u8 u16 u32 u64 usize`). Unsuffixed literals infer from context and default to `i32`. Out-of-range literals (including directly negated forms such as `-128i8` vs `128i8`) fail with `E0319`. `isize`/`usize` bounds match pointer width (32-bit on `wasm32`, 64-bit on native). Fixed array lengths must fit in `u32` (`E0320`). Digits before `..` or `.IDENT` do not lex as floats.
@@ -114,7 +114,7 @@ ExternFnDecl  = 'extern' STR_LIT FnSig ';'? ;
 
 FnDecl        = FnSig Block ;
 FnSig         = 'fn' IDENT GenericParams? '(' ParamList? ')'
-                ('->' Attr* Type)? ('needs' '{' Path (',' Path)* ','? '}')? WhereClause? ;
+                ('->' Attr* Type)? ('uses' '{' Path (',' Path)* ','? '}')? WhereClause? ;
 ParamList     = Param (',' Param)* ','? ;
 Param         = Attr* ('mut' | 'take')? 'self'
               | Attr* ('mut' | 'take')? IDENT ':' Type ('where' RefinementExpr)? ('=' Expr)? ;
@@ -149,7 +149,7 @@ Primary       = Literal | 'self' | 'Self' | IDENT
               | '.' IDENT ('(' CallArgs? ')')?
               | StructLit | TupleOrGroup | ArrayLit | Closure | Block
               | IfExpr | MatchExpr | LoopExpr | WhileExpr | ForExpr
-              | ProvideExpr | 'return' Expr? | 'break' Expr? | 'continue' ;
+              | WithExpr | 'return' Expr? | 'break' Expr? | 'continue' ;
 StructLit     = Path '{' (IDENT (':' Expr)? (',' IDENT (':' Expr)?)* ','?)? '}' ;
 TupleOrGroup  = '(' (Expr (',' Expr)* ','?)? ')' ;
 ArrayLit      = '[' (Expr (';' Expr | (',' Expr)* ','?))? ']' ;
@@ -166,7 +166,7 @@ MatchExpr     = 'match' NoStructExpr '{' (Pattern ('if' Expr)? '=>' (Block | Exp
 LoopExpr      = 'loop' Block ;
 WhileExpr     = 'while' ('let' Pattern '=')? NoStructExpr Block ;
 ForExpr       = 'for' Pattern (',' Pattern)* 'in' NoStructExpr Block ;
-ProvideExpr   = 'provide' '{' (Expr (',' Expr)* ','?)? '}' Block ;
+WithExpr      = 'with' '{' (Expr (',' Expr)* ','?)? '}' Block ;
 
 Pattern       = SinglePattern ('|' SinglePattern)* ;
 SinglePattern = '_' | 'mut'? IDENT ('@' SinglePattern)?

@@ -222,7 +222,7 @@ pub enum GpuParamAttr {
     Builtin(String),
 }
 
-/// Explicit capability set declared in `needs { ... }`.
+/// Explicit capability set declared in `uses { ... }`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapabilitySet {
     pub caps: BTreeSet<String>,

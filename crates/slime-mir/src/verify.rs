@@ -1058,7 +1058,7 @@ fn verify_stmt(
                 diags.push(err(
                     "E_MISSING_CAPABILITY",
                     format!(
-                        "capability call `{}.{}` requires `needs {{ {} }}` on function `{}`",
+                        "capability call `{}.{}` requires `uses {{ {} }}` on function `{}`",
                         cap, method, cap, func.name
                     ),
                     *span,

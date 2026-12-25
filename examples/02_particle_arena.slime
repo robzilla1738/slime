@@ -192,12 +192,12 @@ fn advect_particles(
 
 @budget(frame_ms <= 8.0)
 @render
-pub fn draw(arena: Arena) needs { Gpu } {
+pub fn draw(arena: Arena) uses { Gpu } {
     Gpu.draw_instanced(particle_vert, particle_frag, arena.particles, arena.camera)
 }
 
 test "particles expire and enemies separate deterministically" {
-    provide { Gpu.Null } {
+    with { Gpu.Null } {
         let mut arena = Arena.new(64, 16)
         let params = ArenaParams {
             gravity: 9.8,

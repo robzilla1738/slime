@@ -119,7 +119,7 @@
         },
         {
           "name": "keyword.declaration.slime",
-          "match": "\\b(?:capability|const|enum|extern|fn|impl|let|mod|mut|needs|provide|pub|struct|take|test|trait|type|use)\\b"
+          "match": "\\b(?:capability|const|enum|extern|fn|impl|let|mod|mut|pub|struct|take|test|trait|type|use|uses|with)\\b"
         },
         {
           "name": "constant.language.boolean.slime",

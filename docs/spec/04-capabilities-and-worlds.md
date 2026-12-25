@@ -1,12 +1,12 @@
 # Slime Specification — 04 · Capabilities, Verification, and Worlds (v0.4)
 
-Slime keeps side effects explicit through statically specialized capabilities (`needs` / `provide`), bakes seeded property shrinking (`forall`) and bounded model checking (`std.verify`) into `slime test`, and retains opt-in programmable history (`@world`, `Tape<I>`, `Run<W, I>`) with **zero bytes** linked into `--release` builds that omit them.
+Slime keeps side effects explicit through statically specialized capabilities (`uses` / `with`), bakes seeded property shrinking (`forall`) and bounded model checking (`std.verify`) into `slime test`, and retains opt-in programmable history (`@world`, `Tape<I>`, `Run<W, I>`) with **zero bytes** linked into `--release` builds that omit them.
 
 ---
 
-## 1. Explicit Capabilities (`needs` / `provide`)
+## 1. Explicit Capabilities (`uses` / `with`)
 
-Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `needs { ... }` and bind concrete providers at composition boundaries via `provide { ... } { ... }`:
+Ordinary functions have no ambient access to hardware, clocks, files, sockets, or OS entropy. Side effects declare `uses { ... }` and bind concrete providers at composition boundaries via `with { ... } { ... }`:
 
 | Capability | Purpose | Typical Headless/Test Provider |
 | :--- | :--- | :--- |
@@ -24,12 +24,12 @@ struct Controls { braking: bool }
 
 enum Key { Space }
 
-fn read_controls() -> Controls needs { Input } {
+fn read_controls() -> Controls uses { Input } {
     Controls { braking: Input.held(Key.Space) }
 }
 ```
 
-Capability calls are statically monomorphized—no vtables or mock code survive into release builds. Errors still flow through `Result<T, E>` (no `fails` keyword).
+Capability calls are statically monomorphized—no vtables or mock code survive into release builds. Errors flow through `Result<T, E>` and `Option<T>`.
 
 ---
 
@@ -72,7 +72,7 @@ Plain libraries and DSP kernels never require `@world`. Programs opting into rew
 - **`@world struct W`**: closed, pointer-free serializable state graph (`E0402` / `E_WORLD_INVALID` if it contains raw pointers, live OS/GPU handles, views, or closures).
 - **`@params struct P`**: typed tunable parameters swapped cleanly without arbitrary symbol patching.
 - **`@step fn advance(mut w: W, input: I [, params: P])`**: pure logical step (rejects `Gpu`/`Window`/`Fs`/`Net`, `E0315`).
-- **`@render fn draw(w: W [, alpha: f32]) needs { Gpu }`**: read-only presentation.
+- **`@render fn draw(w: W [, alpha: f32]) uses { Gpu }`**: read-only presentation.
 
 **Strict 0-based tick indexing:** `run.at(0)` is the initial state before any inputs execute; `inputs[t]` (`0 <= t < N`) transitions `state[t]` → `state[t + 1]`; `run.branch(after: t)` inherits `0..=t` untouched and first executes `inputs[t]`.
 

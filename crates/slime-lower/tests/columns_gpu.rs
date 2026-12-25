@@ -68,7 +68,7 @@ pub fn cs(
     particles[i].pos = particles[i].pos + particles[i].vel
 }}
 
-pub fn frame() -> usize needs {{ Gpu }} {{
+pub fn frame() -> usize uses {{ Gpu }} {{
     let mut ps: {collection_decl} = {ctor}
     ps.{push_method}(Particle {{ pos: vec2(1.0, 2.0), vel: vec2(0.5, 0.25), life: 1.0 }})
     let cam = Camera {{ scale: vec2(1.0, 1.0) }}

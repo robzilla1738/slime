@@ -236,7 +236,7 @@ fn checked_types_rekey_nested_nominals_after_declaration_removal() {
 
     let effect_changed = original.replace(
         "fn item() -> Option<Item> {",
-        "fn item() -> Option<Item> needs { Clock } {",
+        "fn item() -> Option<Item> uses { Clock } {",
     );
     let mut invalid = SlimeDb::new();
     invalid.set_file("effect.slime", original);
@@ -393,7 +393,7 @@ fn semantic_queries_on_golden_particle_arena_and_landing_flight() {
     let vert_hover = db.hover(af, vert_off).unwrap();
     assert!(vert_hover.attrs.iter().any(|a| a == "@gpu(vertex)"), "{vert_hover:?}");
 
-    // Hover on `draw` declaration shows needs { Gpu } and @render.
+    // Hover on `draw` declaration shows uses { Gpu } and @render.
     let draw_off = find_offset(&arena_src, "pub fn draw(");
     let draw_hover = db.hover(af, draw_off).unwrap();
     assert!(draw_hover.needs.contains(&"Gpu".to_string()), "{draw_hover:?}");
@@ -609,7 +609,7 @@ fn zeta() {}";
     let after = "
 fn beta() {}
 fn delta() -> i32 { 2 }
-fn epsilon() needs { Gpu } {}
+fn epsilon() uses { Gpu } {}
 fn gamma<T: Ord>(x: T) -> T { x }
 fn eta() {}";
     let mut db = SlimeDb::new();

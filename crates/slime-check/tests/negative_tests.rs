@@ -178,14 +178,20 @@ fn rejects_missing_capabilities_and_io_in_step() {
         "missing capability `Clock`",
     );
     assert_rejected_with(
-        "@step\nfn advance() needs { Gpu } {}",
+        "@step\nfn advance() uses { Gpu } {}",
         "E0315",
         "cannot require capability `Gpu`",
     );
     assert_rejected_with(
-        "fn draw() needs { Gpu } {}\n@step\nfn tick() { draw() }",
+        "fn draw() uses { Gpu } {}\n@step\nfn tick() { draw() }",
         "E0315",
         "`@step` function cannot call operation requiring capability `Gpu`",
+    );
+    assert!(
+        check_src(
+            "fn dt() -> f32 uses { Clock } { Clock.delta_secs() }\nfn run() -> f32 { with { Clock.Fixed(dt: 0.5) } { dt() } }"
+        )
+        .is_empty()
     );
 }
 

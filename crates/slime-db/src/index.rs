@@ -16,12 +16,12 @@ use slime_syntax::ast::ParamMode;
 
 use crate::hash::{def_key, fn_key};
 
-/// Exact Slime v0.1 reserved keywords (34 total, matching `docs/spec/01-grammar-and-types.md`).
+/// Exact Slime reserved keywords (34 total, matching `docs/spec/01-grammar-and-types.md`).
 pub const SLIME_KEYWORDS: [&str; 34] = [
     "assert", "break", "capability", "const", "continue", "else", "enum", "extern", "false",
-    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "mut", "needs", "provide",
-    "pub", "return", "self", "Self", "struct", "take", "test", "trait", "true", "type", "use",
-    "where", "while",
+    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "mut", "pub", "return",
+    "self", "Self", "struct", "take", "test", "trait", "true", "type", "use", "uses", "where",
+    "while", "with",
 ];
 
 /// Source location returned by `goto_definition` and `references`.
@@ -1802,8 +1802,8 @@ impl<'a> IndexBuilder<'a> {
             md.push('\n');
         }
         md.push_str(&type_str);
-        if !needs.is_empty() && !type_str.contains("needs {") {
-            md.push_str(&format!(" needs {{ {} }}", needs.join(", ")));
+        if !needs.is_empty() && !type_str.contains("uses {") {
+            md.push_str(&format!(" uses {{ {} }}", needs.join(", ")));
         }
         md.push_str("\n```");
         self.idx.hovers.push(HoverInfo {
@@ -2051,7 +2051,7 @@ fn format_fn_sig(hir: &HirModule, f: &HirFn) -> String {
     let needs = if f.needs.is_empty() {
         String::new()
     } else {
-        format!(" needs {{ {} }}", f.needs.join(", "))
+        format!(" uses {{ {} }}", f.needs.join(", "))
     };
     format!("fn {}({}){ret}{needs}", f.name, params.join(", "))
 }
@@ -2090,7 +2090,7 @@ fn format_hir_type(_hir: &HirModule, ty: &HirType) -> String {
             let ns = if needs.is_empty() {
                 String::new()
             } else {
-                format!(" needs {{ {} }}", needs.join(", "))
+                format!(" uses {{ {} }}", needs.join(", "))
             };
             format!("fn({}) -> {}{ns}", ps.join(", "), format_hir_type(_hir, ret))
         }
