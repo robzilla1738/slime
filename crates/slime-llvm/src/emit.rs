@@ -2020,7 +2020,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  br i1 {}, label %{}, label %{}{}",
-                    ovf, bad, ok, self.tbaa.cold_branch_suffix()
+                    ovf, bad, ok, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", bad);
                 self.emit_trap(TrapCode::IntegerOverflow);
@@ -2040,9 +2040,13 @@ impl<'a> FnEmitter<'a> {
         let (elem_sz, elem_align) = storage_layout(self.m, elem_ty, self.opts.target, width);
         let stride = align_up(elem_sz, elem_align);
 
-        let bytes = self.next_tmp();
+        let mut bytes = self.next_tmp();
         if stride > 0 {
             match self.opts.target {
+                Target::Native if !adapted && stride == 1 => {
+                    // `len_i64 <= u32::MAX < i64::MAX` was just verified above.
+                    bytes = len_i64.clone();
+                }
                 Target::Native => {
                     let stride = if adapted {
                         self.view_field(slice_ptr, 2, "i64")
@@ -2069,7 +2073,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(
                         self.out,
                         "  br i1 {}, label %{}, label %{}{}",
-                        bad_c, bad, ok, self.tbaa.cold_branch_suffix()
+                        bad_c, bad, ok, self.tbaa.cold_trap_true()
                     );
                     let _ = writeln!(self.out, "{}:", bad);
                     self.emit_trap(TrapCode::OutOfBounds);
@@ -2098,7 +2102,7 @@ impl<'a> FnEmitter<'a> {
                     let _ = writeln!(
                         self.out,
                         "  br i1 {}, label %{}, label %{}{}",
-                        bad_c, bad, ok, self.tbaa.cold_branch_suffix()
+                        bad_c, bad, ok, self.tbaa.cold_trap_true()
                     );
                     let _ = writeln!(self.out, "{}:", bad);
                     self.emit_trap(TrapCode::OutOfBounds);
@@ -2136,7 +2140,7 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(
                 self.out,
                 "  br i1 {}, label %{}, label %{}{}",
-                is_null, null_bad, null_ok, self.tbaa.cold_branch_suffix()
+                is_null, null_bad, null_ok, self.tbaa.cold_trap_true()
             );
             let _ = writeln!(self.out, "{}:", null_bad);
             self.emit_trap(TrapCode::OutOfBounds);
@@ -2158,7 +2162,7 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(
                 self.out,
                 "  br i1 {wraps}, label %{wrap_bad}, label %{range_ok}{}",
-                self.tbaa.cold_branch_suffix()
+                self.tbaa.cold_trap_true()
             );
             let _ = writeln!(self.out, "{wrap_bad}:");
             self.emit_trap(TrapCode::OutOfBounds);
@@ -2182,7 +2186,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  br i1 {outside}, label %{memory_bad}, label %{memory_ok}{}",
-                    self.tbaa.cold_branch_suffix()
+                    self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{memory_bad}:");
                 self.emit_trap(TrapCode::OutOfBounds);
@@ -2207,8 +2211,8 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp ne {} {}, 0", mis, p_int_ty, rem);
                 let _ = writeln!(
                     self.out,
-                    "  br i1 {}, label %{}, label %{}",
-                    mis, align_bad, ptr_done
+                    "  br i1 {}, label %{}, label %{}{}",
+                    mis, align_bad, ptr_done, self.tbaa.cold_trap_true()
                 );
                 let _ = writeln!(self.out, "{}:", align_bad);
                 self.emit_trap(TrapCode::Alignment);
@@ -2354,8 +2358,8 @@ impl<'a> FnEmitter<'a> {
                             let ok = self.next_lbl("idx_ok");
                             let _ = writeln!(
                                 self.out,
-                                "  br i1 {}, label %{}, label %{}",
-                                oob, bad, ok
+                                "  br i1 {}, label %{}, label %{}{}",
+                                oob, bad, ok, self.tbaa.cold_trap_true()
                             );
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
@@ -2388,8 +2392,8 @@ impl<'a> FnEmitter<'a> {
                             let ok = self.next_lbl("idx_ok");
                             let _ = writeln!(
                                 self.out,
-                                "  br i1 {}, label %{}, label %{}",
-                                oob, bad, ok
+                                "  br i1 {}, label %{}, label %{}{}",
+                                oob, bad, ok, self.tbaa.cold_trap_true()
                             );
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
@@ -2416,8 +2420,8 @@ impl<'a> FnEmitter<'a> {
                             let ok = self.next_lbl("slice_ok");
                             let _ = writeln!(
                                 self.out,
-                                "  br i1 {}, label %{}, label %{}",
-                                oob, bad, ok
+                                "  br i1 {}, label %{}, label %{}{}",
+                                oob, bad, ok, self.tbaa.cold_trap_true()
                             );
                             let _ = writeln!(self.out, "{}:", bad);
                             self.emit_trap(TrapCode::OutOfBounds);
@@ -3332,7 +3336,7 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(
             self.out,
             "  br i1 {}, label %{}, label %{}{}",
-            oob, bad, ok, self.tbaa.cold_branch_suffix()
+            oob, bad, ok, self.tbaa.cold_trap_true()
         );
         let _ = writeln!(self.out, "{}:", bad);
         self.emit_trap(TrapCode::OutOfBounds);
@@ -3830,7 +3834,11 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 0", bytes, pair);
                 let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 1", ovf, pair);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, bad, ok);
+                let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}{}",
+            ovf, bad, ok, self.tbaa.cold_trap_true()
+        );
                 let _ = writeln!(self.out, "{}:", bad);
                 self.emit_trap(TrapCode::OutOfMemory);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -3853,7 +3861,11 @@ impl<'a> FnEmitter<'a> {
         );
         let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 0", val, lty, pair);
         let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 1", ovf, lty, pair);
-        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, bad, ok);
+        let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}{}",
+            ovf, bad, ok, self.tbaa.cold_trap_true()
+        );
         let _ = writeln!(self.out, "{}:", bad);
         self.emit_trap(TrapCode::IntegerOverflow);
         let _ = writeln!(self.out, "{}:", ok);
@@ -4444,7 +4456,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp slt i64 {}, -2147483648", lo, v);
                 let _ = writeln!(self.out, "  {} = icmp sgt i64 {}, 2147483647", hi, v);
                 let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, lo, hi);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    bad, bl, ok, self.tbaa.cold_trap_true()
+                );
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -4460,7 +4476,11 @@ impl<'a> FnEmitter<'a> {
                 let bl = self.next_lbl("cast_bad");
                 let ok = self.next_lbl("cast_ok");
                 let _ = writeln!(self.out, "  {} = icmp ugt i64 {}, 4294967295", bad, v);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    bad, bl, ok, self.tbaa.cold_trap_true()
+                );
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -4474,7 +4494,11 @@ impl<'a> FnEmitter<'a> {
                 let bl = self.next_lbl("cast_bad");
                 let ok = self.next_lbl("cast_ok");
                 let _ = writeln!(self.out, "  {} = icmp slt i{bits} {}, 0", bad, v);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    bad, bl, ok, self.tbaa.cold_trap_true()
+                );
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -4522,7 +4546,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {nonnegative} = fcmp oge {ty} {v}, 0.0");
                 let _ = writeln!(self.out, "  {fits} = fcmp olt {ty} {v}, 4294967296.0");
                 let _ = writeln!(self.out, "  {valid} = and i1 {nonnegative}, {fits}");
-                let _ = writeln!(self.out, "  br i1 {valid}, label %{ok}, label %{trap}");
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {valid}, label %{ok}, label %{trap}{}",
+                    self.tbaa.cold_trap_false()
+                );
                 let _ = writeln!(self.out, "{trap}:");
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{ok}:");
@@ -4542,7 +4570,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = fcmp oge float {}, {}", hi, v, fmt_f32(2147483648.0));
                 let _ = writeln!(self.out, "  {} = or i1 {}, {}", b0, nan, lo);
                 let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, b0, hi);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    bad, bl, ok, self.tbaa.cold_trap_true()
+                );
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -4562,7 +4594,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = fcmp oge double {}, {}", hi, v, fmt_f64(9223372036854775808.0));
                 let _ = writeln!(self.out, "  {} = or i1 {}, {}", b0, nan, lo);
                 let _ = writeln!(self.out, "  {} = or i1 {}, {}", bad, b0, hi);
-                let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", bad, bl, ok);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}{}",
+                    bad, bl, ok, self.tbaa.cold_trap_true()
+                );
                 let _ = writeln!(self.out, "{}:", bl);
                 self.emit_trap(TrapCode::IntegerOverflow);
                 let _ = writeln!(self.out, "{}:", ok);
@@ -4755,7 +4791,7 @@ fn emit_function(
         || f.name == "main"
         || m.entry_points.contains(&f.id)
         || options.wasm_exports.contains(&f.name);
-    let linkage = if options.target == Target::Wasm32 && !is_exported {
+    let linkage = if !is_exported {
         "internal "
     } else {
         ""

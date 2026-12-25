@@ -35,7 +35,8 @@ pub(crate) fn is_plain_soa_leaf(ty: &Type) -> bool {
 
 pub(crate) struct Tbaa {
     nodes: Vec<String>,
-    pub(crate) cold_prof: usize,
+    pub(crate) cold_true: usize,
+    pub(crate) cold_false: usize,
     pub(crate) hdr: Option<usize>,
     pub(crate) cols: Option<usize>,
     col_tags: Vec<usize>,
@@ -53,9 +54,10 @@ impl Tbaa {
                 id
             }
         };
-        let cold_prof = alloc("!{!\"branch_weights\", i32 1, i32 2000}".to_owned());
+        let cold_true = alloc("!{!\"branch_weights\", i32 1, i32 2000}".to_owned());
+        let cold_false = alloc("!{!\"branch_weights\", i32 2000, i32 1}".to_owned());
         if !uses_tables {
-            return Self { nodes, cold_prof, hdr: None, cols: None, col_tags: Vec::new() };
+            return Self { nodes, cold_true, cold_false, hdr: None, cols: None, col_tags: Vec::new() };
         }
         let root = alloc("!{!\"Slime TBAA\"}".to_owned());
         let hdr_ty = alloc(format!("!{{!\"slime_tbl_hdr\", !{root}, i64 0}}"));
@@ -67,7 +69,7 @@ impl Tbaa {
             let ty = alloc(format!("!{{!\"slime_tbl_col_{ci}\", !{root}, i64 0}}"));
             col_tags.push(alloc(format!("!{{!{ty}, !{ty}, i64 0}}")));
         }
-        Self { nodes, cold_prof, hdr: Some(hdr), cols: Some(cols), col_tags }
+        Self { nodes, cold_true, cold_false, hdr: Some(hdr), cols: Some(cols), col_tags }
     }
 
     pub(crate) fn hdr_suffix(&self) -> String {
@@ -85,8 +87,12 @@ impl Tbaa {
         self.col_tags.get(ci).map_or_else(String::new, |id| format!(", !tbaa !{id}"))
     }
 
-    pub(crate) fn cold_branch_suffix(&self) -> String {
-        format!(", !prof !{}", self.cold_prof)
+    pub(crate) fn cold_trap_true(&self) -> String {
+        format!(", !prof !{}", self.cold_true)
+    }
+
+    pub(crate) fn cold_trap_false(&self) -> String {
+        format!(", !prof !{}", self.cold_false)
     }
 
     pub(crate) fn finish(&self, out: &mut String) {
